@@ -51,10 +51,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_input::{
     evdev::{
-        dispatch_key_to_node, dispatch_key_with_scan_to_node, dispatch_rel_to_node, key, msc, rel,
-        DeviceCaps, DeviceId, DeviceNode, EvdevEvent, EventType, ROUTER,
+        dispatch_key_with_scan_to_node, dispatch_rel_to_node, key, msc, rel, DeviceCaps, DeviceId,
+        DeviceNode, EvdevEvent, EventType, Keymap, ROUTER,
     },
-    push_global, push_key, AbsoluteEvent, ButtonEvent, InputEvent, PointerEvent, ScrollEvent,
+    push_global, push_key, AbsoluteEvent, ButtonEvent, InputEvent, KeyCode, PointerEvent,
+    ScrollEvent,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -127,8 +128,12 @@ pub static ATTACHED_GENERIC_COUNT: core::sync::atomic::AtomicU32 =
 /// BTN_LEFT/RIGHT/MIDDLE/SIDE/EXTRA, REL_X/Y for any relative
 /// field), so libinput classified devices by buttons and axes
 /// they do not have.
+///
+/// Every key and button usage also gets a keymap row, mapped or
+/// not, so `EVIOCSKEYCODE` can give it any keycode.
 fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
+    let mut keymap = Keymap::new();
     let mut has_keyboard_keys = false;
     for field in descriptor
         .fields
@@ -159,12 +164,11 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
                 // fields declare the range values can take.
                 // Either way advertise only mapped codes.
                 for usage in usages {
-                    if usage <= 0xFF {
-                        let kc = usage_to_keycode(usage as u8);
-                        if kc != narf_input::KeyCode::Unknown && kc as u16 != 0 {
-                            caps.add_key(kc as u16);
-                            has_keyboard_keys = true;
-                        }
+                    // 0x00..=0x03 are "no key" and the error codes.
+                    if (0x04..=0xFF).contains(&usage) {
+                        let code = keymap_code(usage_to_keycode(usage as u8));
+                        keymap.push(hid_scancode(field.usage_page, usage), code);
+                        has_keyboard_keys |= code != key::KEY_RESERVED;
                     }
                 }
             }
@@ -174,16 +178,21 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
                         caps.add_rel(rel::REL_HWHEEL);
                         continue;
                     }
-                    let kc = consumer_usage_to_keycode(usage);
-                    if kc != narf_input::KeyCode::Unknown && kc as u16 != 0 {
-                        caps.add_key(kc as u16);
+                    if usage != 0 {
+                        keymap.push(
+                            hid_scancode(field.usage_page, usage),
+                            keymap_code(consumer_usage_to_keycode(usage)),
+                        );
                     }
                 }
             }
             USAGE_PAGE_BUTTON => {
                 for usage in usages {
-                    if let Some(code) = button_usage_to_evdev(usage) {
-                        caps.add_key(code);
+                    if usage != 0 {
+                        keymap.push(
+                            hid_scancode(field.usage_page, usage),
+                            button_usage_to_evdev(usage).unwrap_or(key::KEY_RESERVED),
+                        );
                     }
                 }
             }
@@ -208,10 +217,27 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
     // keyboard-page keys — not mice/touchpads/consumer-only nodes.
     if has_keyboard_keys {
         caps.add_rep();
-        // Raw HID usage as MSC_SCAN before each keyboard EV_KEY.
+    }
+    // Raw HID usage as MSC_SCAN before each EV_KEY, buttons included.
+    if !keymap.entries().is_empty() {
         caps.add_msc(msc::MSC_SCAN);
     }
+    caps.set_keymap(keymap);
     caps
+}
+
+/// The scancode Linux hid-input gives a usage (`usage->hid`): the
+/// `MSC_SCAN` value and what `EVIOCSKEYCODE` looks a key up by.
+fn hid_scancode(page: u16, usage: u16) -> u32 {
+    (u32::from(page) << 16) | u32::from(usage)
+}
+
+/// The keymap entry for a decoded key: `KEY_RESERVED` when unmapped.
+fn keymap_code(code: KeyCode) -> u16 {
+    match code {
+        KeyCode::Unknown => key::KEY_RESERVED,
+        code => code as u16,
+    }
 }
 
 /// Button-page usage → evdev button code (Linux hid-input:
@@ -598,16 +624,7 @@ fn dispatch_usage_value(
         USAGE_PAGE_KEYBOARD => {
             // Keyboard page: bit-per-key (modifier byte style).
             // Val=1 → press, val=0 → release.
-            let code = usage_to_keycode(usage as u8);
-            // Legacy ring.
-            push_key(code, val != 0);
-            // evdev ROUTER, MSC_SCAN ((page << 16) | usage) first.
-            dispatch_key_with_scan_to_node(
-                node,
-                code as u16,
-                val != 0,
-                ((page as u32) << 16) | usage as u32,
-            );
+            dispatch_key(node, page, usage, usage_to_keycode(usage as u8), val != 0);
             1
         }
         USAGE_PAGE_GENERIC_DESKTOP => {
@@ -660,9 +677,12 @@ fn dispatch_usage_value(
             // evdev ROUTER (tracker #3723): buttons previously
             // never reached the node, so a generic mouse could
             // move the pointer but not click in libinput.
-            if let Some(code) = button_usage_to_evdev(usage) {
-                dispatch_key_to_node(node, code, val != 0);
-            }
+            dispatch_key_with_scan_to_node(
+                node,
+                button_usage_to_evdev(usage).unwrap_or(key::KEY_RESERVED),
+                val != 0,
+                hid_scancode(page, usage),
+            );
             1
         }
         USAGE_PAGE_CONSUMER if usage == CONSUMER_AC_PAN => {
@@ -673,22 +693,14 @@ fn dispatch_usage_value(
             1
         }
         USAGE_PAGE_CONSUMER => {
-            let kc = consumer_usage_to_keycode(usage);
-            use narf_input::KeyCode;
-            if kc != KeyCode::Unknown {
-                // Legacy ring.
-                push_key(kc, val != 0);
-                // evdev ROUTER.
-                dispatch_key_to_node(node, kc as u16, val != 0);
-                1
-            } else {
-                // Raw fallback for unknown consumer codes.
-                push_global(InputEvent::Button(ButtonEvent {
-                    code: usage,
-                    pressed: val != 0,
-                }));
-                1
-            }
+            dispatch_key(
+                node,
+                page,
+                usage,
+                consumer_usage_to_keycode(usage),
+                val != 0,
+            );
+            1
         }
         _ => {
             // Unknown usage page: raw delivery via ButtonEvent (legacy only).
@@ -701,34 +713,37 @@ fn dispatch_usage_value(
     }
 }
 
+/// Deliver one key usage to the legacy ring and to `node`, both through
+/// the node's keymap; `code` stands for a usage that has no row.
+fn dispatch_key(node: &DeviceNode, page: u16, usage: u16, code: KeyCode, pressed: bool) {
+    let scan = hid_scancode(page, usage);
+    let mapped = node.console_key_for(scan, code);
+    if page == USAGE_PAGE_CONSUMER && mapped == KeyCode::Unknown {
+        // Raw fallback for unknown consumer codes.
+        push_global(InputEvent::Button(ButtonEvent {
+            code: usage,
+            pressed,
+        }));
+    } else {
+        push_key(mapped, pressed);
+    }
+    // evdev ROUTER, MSC_SCAN first.
+    dispatch_key_with_scan_to_node(node, code as u16, pressed, scan);
+}
+
 /// Dispatch an Array-field usage (press or release) to both legacy ring
 /// and evdev ROUTER DeviceNode.
 fn dispatch_array_usage(page: u16, usage: u32, pressed: bool, node: &DeviceNode) -> usize {
     match page {
         USAGE_PAGE_KEYBOARD if usage <= 0xFF => {
-            let kc = usage_to_keycode(usage as u8);
-            // Legacy ring.
-            push_key(kc, pressed);
-            // evdev ROUTER, MSC_SCAN ((page << 16) | usage) first.
-            dispatch_key_with_scan_to_node(node, kc as u16, pressed, ((page as u32) << 16) | usage);
+            let code = usage_to_keycode(usage as u8);
+            dispatch_key(node, page, usage as u16, code, pressed);
             1
         }
         USAGE_PAGE_CONSUMER => {
-            let kc = consumer_usage_to_keycode(usage as u16);
-            use narf_input::KeyCode;
-            if kc != KeyCode::Unknown {
-                // Legacy ring.
-                push_key(kc, pressed);
-                // evdev ROUTER.
-                dispatch_key_to_node(node, kc as u16, pressed);
-                1
-            } else {
-                push_global(InputEvent::Button(ButtonEvent {
-                    code: usage as u16,
-                    pressed,
-                }));
-                1
-            }
+            let code = consumer_usage_to_keycode(usage as u16);
+            dispatch_key(node, page, usage as u16, code, pressed);
+            1
         }
         _ => {
             // Unknown usage: raw fallback (legacy only).

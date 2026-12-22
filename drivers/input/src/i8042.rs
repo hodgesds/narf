@@ -39,7 +39,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_arch::x86_64::io_port::{inb, outb};
 use narf_input::{
     evdev::{
-        dispatch_key_with_scan_to_node, key, led, msc, DeviceCaps, DeviceId, DeviceNode, ROUTER,
+        dispatch_key_with_scan_to_node, key, led, msc, DeviceCaps, DeviceId, DeviceNode, Keymap,
+        ROUTER,
     },
     push_key, KeyCode,
 };
@@ -429,15 +430,8 @@ pub unsafe fn init() -> Result<(), InitError> {
         "",
         narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0001, 0x0001, 0),
     );
-    // Full scancode-set-1 range (codes 1..=127) + extended set.
-    for c in 1u16..=127 {
-        caps.add_key(c);
-    }
-    for c in [
-        97u16, 100, 103, 104, 105, 106, 107, 108, 109, 110, 111, 125, 126, 127,
-    ] {
-        caps.add_key(c);
-    }
+    // Every key the scancode table maps; EVIOCSKEYCODE can move them.
+    caps.set_keymap(default_keymap());
     // Lock LEDs: this keyboard answers the PS/2 Set-LEDs command;
     // LED state changes on the node are driven to `on_led_state`.
     caps.add_led(led::LED_NUML);
@@ -447,7 +441,6 @@ pub unsafe fn init() -> Result<(), InitError> {
     caps.add_rep();
     // Raw scancodes (EV_MSC MSC_SCAN) precede each EV_KEY.
     caps.add_msc(msc::MSC_SCAN);
-    let _ = key::KEY_A; // ensure import is used
     let (dev_id, node_arc) = ROUTER.register_device(caps);
     node_arc.set_led_sink(on_led_state);
     KBD_NODE_PTR.store(Arc::as_ptr(&node_arc) as *mut DeviceNode, Ordering::Release);
@@ -899,20 +892,109 @@ fn decode(byte: u8, extended: bool) -> KeyCode {
     KeyCode::from_evdev(byte as u16)
 }
 
+/// Set by [`scancode`] on keys behind an `0xE0` prefix.
+const SCAN_EXTENDED: u8 = 0x80;
+
+/// The scancode Linux's atkbd gives a set-1 make code
+/// (`atkbd_compat_scancode`): the make code itself, with bit 7 set behind
+/// an `0xE0` prefix. It is the `MSC_SCAN` value and the keymap index, so
+/// Right Ctrl (0x9D) and Left Ctrl (0x1D) stay apart.
+fn scancode(make: u8, extended: bool) -> u32 {
+    u32::from(if extended { make | SCAN_EXTENDED } else { make })
+}
+
+/// `atkbd_compat_scancode` of Pause, which atkbd files under `E0 45`.
+const SCAN_PAUSE: u32 = 0xC5;
+
+/// Size of atkbd's keycode table (`ATKBD_KEYMAP_SIZE`).
+const KEYMAP_SIZE: usize = 512;
+
+/// Keys [`decode`] has no `KeyCode` for: the international and F13..F15
+/// keys, then the `0xE0` media, browser and power keys. `(scancode,
+/// keycode)`, the assignments of `atkbd_set2_keycode` seen through
+/// `atkbd_unxlate_table` (Linux `drivers/input/keyboard/atkbd.c`).
+const EXTRA_KEYS: &[(u8, u16)] = &[
+    (0x54, 99),  // KEY_SYSRQ (Alt + Print Screen)
+    (0x56, 86),  // KEY_102ND
+    (0x59, 117), // KEY_KPEQUAL
+    (0x5C, 95),  // KEY_KPJPCOMMA
+    (0x5D, 183), // KEY_F13
+    (0x5E, 184), // KEY_F14
+    (0x5F, 185), // KEY_F15
+    (0x70, 93),  // KEY_KATAKANAHIRAGANA
+    (0x73, 89),  // KEY_RO
+    (0x76, 85),  // KEY_ZENKAKUHANKAKU
+    (0x77, 91),  // KEY_HIRAGANA
+    (0x78, 90),  // KEY_KATAKANA
+    (0x79, 92),  // KEY_HENKAN
+    (0x7B, 94),  // KEY_MUHENKAN
+    (0x7D, 124), // KEY_YEN
+    (0x7E, 121), // KEY_KPCOMMA
+    (0x90, 165), // KEY_PREVIOUSSONG
+    (0x99, 163), // KEY_NEXTSONG
+    (0xA0, 113), // KEY_MUTE
+    (0xA1, 140), // KEY_CALC
+    (0xA2, 164), // KEY_PLAYPAUSE
+    (0xA4, 166), // KEY_STOPCD
+    (0xAE, 114), // KEY_VOLUMEDOWN
+    (0xB0, 115), // KEY_VOLUMEUP
+    (0xB2, 172), // KEY_HOMEPAGE
+    (0xC5, 119), // KEY_PAUSE
+    (0xC6, 119), // KEY_PAUSE (Ctrl + Break)
+    (0xCE, 118), // KEY_KPPLUSMINUS
+    (0xDE, 116), // KEY_POWER
+    (0xDF, 142), // KEY_SLEEP
+    (0xE3, 143), // KEY_WAKEUP
+    (0xE5, 217), // KEY_SEARCH
+    (0xE6, 156), // KEY_BOOKMARKS
+    (0xE7, 173), // KEY_REFRESH
+    (0xE8, 128), // KEY_STOP
+    (0xE9, 159), // KEY_FORWARD
+    (0xEA, 158), // KEY_BACK
+    (0xEB, 157), // KEY_COMPUTER
+    (0xEC, 155), // KEY_MAIL
+    (0xED, 226), // KEY_MEDIA
+];
+
+/// The keymap the keyboard starts with, indexed by [`scancode`].
+fn default_keymap() -> Keymap {
+    let mut table = alloc::vec![key::KEY_RESERVED; KEYMAP_SIZE];
+    for make in 0..SCAN_EXTENDED {
+        for extended in [false, true] {
+            match decode(make, extended) {
+                KeyCode::Unknown => {}
+                code => table[scancode(make, extended) as usize] = code as u16,
+            }
+        }
+    }
+    for &(scan, code) in EXTRA_KEYS {
+        table[usize::from(scan)] = code;
+    }
+    Keymap::dense(&table)
+}
+
+/// Test hook: the keymap a fresh keyboard gets.
+#[doc(hidden)]
+pub fn __default_keymap_for_test() -> Keymap {
+    default_keymap()
+}
+
 /// Emit one decoded key event: the legacy global ring (for the FB
 /// status panel / console consumer) and the evdev node, if
-/// registered.
+/// registered. Both go by the node's keymap, so an `EVIOCSKEYCODE`
+/// remap reaches the console too.
 fn emit_key(code: KeyCode, pressed: bool, scan: u32) {
-    let _ = push_key(code, pressed);
-
     let raw = KBD_NODE_PTR.load(Ordering::Acquire);
-    if !raw.is_null() {
+    if raw.is_null() {
+        let _ = push_key(code, pressed);
+    } else {
         // SAFETY: `raw` was written once in init() (before IRQs were
         // armed) as `Arc::as_ptr` of the node, just null-checked, and
         // the Arc is kept alive by KBD_EVDEV_NODE + ROUTER for the
         // device's lifetime — so the borrow is valid and aligned.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let node_ref: &DeviceNode = unsafe { &*raw };
+        let _ = push_key(node_ref.console_key_for(scan, code), pressed);
         dispatch_key_with_scan_to_node(node_ref, code as u16, pressed, scan);
     }
 }
@@ -938,14 +1020,14 @@ fn e1_step(byte: u8) -> bool {
         _ => {
             STATE.e1_stage.store(E1_IDLE, Ordering::Release);
             if matches!(stage, E1_GOT_PRESS | E1_GOT_PREFIX2 | E1_GOT_REL_9D) {
-                emit_key(KeyCode::Pause, false, 0x45);
+                emit_key(KeyCode::Pause, false, SCAN_PAUSE);
             }
             return false;
         }
     };
     STATE.e1_stage.store(next, Ordering::Release);
     if let Some(pressed) = emit {
-        emit_key(KeyCode::Pause, pressed, 0x45);
+        emit_key(KeyCode::Pause, pressed, SCAN_PAUSE);
     }
     true
 }
@@ -983,7 +1065,7 @@ fn process_byte(byte: u8) {
     if extended && make == 0x2A {
         return;
     }
-    emit_key(decode(make, extended), pressed, u32::from(make));
+    emit_key(decode(make, extended), pressed, scancode(make, extended));
 }
 
 /// IRQ-1 handler. Under [`PORT_LOCK`], takes the controller's byte if

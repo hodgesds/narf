@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
 
 //! `/dev/input/` subdirectory and per-device event-file nodes.
 //!
@@ -28,10 +29,9 @@
 //! };                                          // 24 bytes total
 //! ```
 //!
-//! If the ring is empty and `buf` is non-zero, the read awaits one
-//! `WaitEventFuture` and then drains whatever arrived — matching Linux
-//! blocking-fd semantics (O_RDONLY with no O_NONBLOCK).  A non-blocking
-//! caller sets buf to length 0, which returns 0 immediately.
+//! Each open has its own queue. A read of an empty one is would-block:
+//! `-EAGAIN` on an O_NONBLOCK fd, otherwise the syscall layer parks the
+//! reader on the queue's readiness until an event arrives.
 //!
 //! # Layout
 //!
@@ -43,8 +43,7 @@
 //! ```
 //!
 //! `/dev/input/mice` (multiplexed mouse) is deferred to a later wave.
-//! The `EVIOCG*` capability ioctls evdev readers issue at startup are
-//! implemented here (`ioctl`).
+//! The `EVIOC*` ioctls are in [`evdev_ioctl`].
 
 extern crate alloc;
 
@@ -54,10 +53,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem;
 
-use narf_input::evdev::{DeviceId, EvdevEvent, EventType, ROUTER};
+use narf_input::evdev::{DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER};
+use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN};
+use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
+
+mod evdev_ioctl;
+pub(crate) mod evdev_tests;
 
 /// Owner and permission bits of one evdev node.
 #[derive(Clone, Copy)]
@@ -194,50 +197,14 @@ fn unpack_linux_event(buf: &[u8]) -> Option<EvdevEvent> {
     })
 }
 
-// ── User-pointer copy (ioctl out) ─────────────────────────────────────────────
+// ── User-pointer copy (uinput ioctls) ─────────────────────────────────────────────
 //
 // Mirrors the pattern in `devfs_pty.rs`: the SMAP/STAC bracket is opened
 // per access so a CPL=0 store into a user-only PTE doesn't fault once
 // CR4.SMAP=1.  See `[[project_user_cstr_page_safety]]`.
 
-/// Copy `src` into the user buffer at `uptr`.  Returns the number of
-/// bytes written.  `src.len()` is the caller's responsibility to bound
-/// (the ioctl handlers truncate to the request's `size` field).
-///
-/// # Safety
-/// `uptr` must be a valid user-space pointer with at least `src.len()`
-/// bytes writable, or null (rejected).
-#[cfg(target_arch = "x86_64")]
-unsafe fn copy_to_user_bytes(uptr: usize, src: &[u8]) -> Result<usize, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees `uptr` is a valid writable user pointer of
-    // at least `src.len()` bytes; `with_user_access` opens the SMAP window
-    // and the byte copy stays within that range.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), uptr as *mut u8, src.len());
-        });
-    }
-    Ok(src.len())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn copy_to_user_bytes(uptr: usize, src: &[u8]) -> Result<usize, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees `uptr` is a valid writable user pointer of
-    // at least `src.len()` bytes (no SMAP outside x86_64).
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.as_ptr(), uptr as *mut u8, src.len());
-    }
-    Ok(src.len())
-}
-
-/// Copy `dst.len()` bytes from the user buffer at `uptr` — the mirror
-/// of [`copy_to_user_bytes`], used by the uinput setup ioctls.
+/// Copy `dst.len()` bytes from the user buffer at `uptr`, for the uinput
+/// setup ioctls.
 ///
 /// # Safety
 /// `uptr` must be a valid user-space pointer with at least `dst.len()`
@@ -318,9 +285,6 @@ fn apply_uinput_setup(caps: &mut DeviceCaps, setup: &[u8]) -> Result<(), FsError
 /// `dir(2) | size(14) | type(8) | nr(8)`.
 /// Ref: `include/uapi/asm-generic/ioctl.h`.
 mod ioc {
-    // Completes the `_IOC` field set for reference/symmetry with the
-    // size/typ/nr accessors below; not all callers decode the direction.
-    #[allow(dead_code)]
     pub const fn dir(cmd: u32) -> u32 {
         (cmd >> 30) & 0x3
     }
@@ -337,29 +301,6 @@ mod ioc {
 
 /// evdev ioctl type byte (`'E'`).  Ref: `include/uapi/linux/input.h`.
 const EVIOC_TYPE: u32 = b'E' as u32;
-
-/// `EV_VERSION` reported by `EVIOCGVERSION`.
-/// Ref: `include/uapi/linux/input.h:53`.
-const EV_VERSION: i32 = 0x01_0001;
-
-/// Fixed `nr` values for the non-parametric evdev ioctls.
-const EVIOC_NR_GVERSION: u32 = 0x01; // EVIOCGVERSION
-const EVIOC_NR_GID: u32 = 0x02; // EVIOCGID
-const EVIOC_NR_REP: u32 = 0x03; // EVIOCGREP (_IOR) / EVIOCSREP (_IOW), same nr
-const EVIOC_NR_GPHYS: u32 = 0x07; // EVIOCGPHYS(len) — physical location string
-const EVIOC_NR_GUNIQ: u32 = 0x08; // EVIOCGUNIQ(len) — unique id string
-const EVIOC_NR_GPROP: u32 = 0x09; // EVIOCGPROP(len) — INPUT_PROP_* bitmap
-const EVIOC_NR_GMTSLOTS: u32 = 0x0a; // EVIOCGMTSLOTS(len) — MT slot state
-const EVIOC_NR_GNAME: u32 = 0x06; // EVIOCGNAME(len)
-const EVIOC_NR_GKEY: u32 = 0x18; // EVIOCGKEY(len) — current key state
-const EVIOC_NR_GLED: u32 = 0x19; // EVIOCGLED(len) — current LED state
-const EVIOC_NR_GSND: u32 = 0x1a; // EVIOCGSND(len) — current sound state
-const EVIOC_NR_GSW: u32 = 0x1b; // EVIOCGSW(len) — current switch state
-const EVIOC_NR_GBIT_BASE: u32 = 0x20; // EVIOCGBIT(ev, len) → 0x20 + ev
-const EVIOC_NR_GABS_BASE: u32 = 0x40; // EVIOCGABS(abs) → 0x40 + abs
-const EVIOC_NR_GRAB: u32 = 0x90; // EVIOCGRAB
-const EVIOC_NR_REVOKE: u32 = 0x91; // EVIOCREVOKE
-const EVIOC_NR_SCLOCKID: u32 = 0xa0; // EVIOCSCLOCKID — set the event clock
 
 /// Render an identity string the way the string `EVIOCG*` ioctls do:
 /// bytes plus a trailing NUL, truncated by the caller to the user's
@@ -386,62 +327,23 @@ pub enum DeviceKind {
     UserDevice,
 }
 
-/// EVIOCGRAB state: device -> grabbing client. Linux
-/// `evdev_grab` makes the grabber the only client that receives
-/// events; a second grab is `-EBUSY`. The ring underneath is
-/// still shared (#4139 per-client rings remainder), so the grab
-/// is enforced at the file layer: non-grabber reads/poll see
-/// nothing and cannot drain events out from under the grabber.
-static EVDEV_GRABS: IrqSafeSpinLock<Vec<(DeviceId, u64)>> = IrqSafeSpinLock::new(Vec::new());
-/// EVIOCREVOKE state: revoked client ids. A revoked client's
-/// reads fail `-ENODEV` (Linux `evdev_revoke`); the id is never
-/// reused, so the entry can stay.
-static EVDEV_REVOKED: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
-static EVDEV_NEXT_CLIENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
-fn next_evdev_client_id() -> u64 {
-    EVDEV_NEXT_CLIENT.fetch_add(1, core::sync::atomic::Ordering::AcqRel)
-}
-
-/// Whether `client` may receive events from `device`: no grab,
-/// or it is the grabber; revoked clients never may.
-fn evdev_client_may_read(device: DeviceId, client: u64) -> bool {
-    if EVDEV_REVOKED.lock().contains(&client) {
-        return false;
-    }
-    match EVDEV_GRABS.lock().iter().find(|(d, _)| *d == device) {
-        None => true,
-        Some((_, owner)) => *owner == client,
-    }
-}
-
-fn evdev_client_revoked(client: u64) -> bool {
-    EVDEV_REVOKED.lock().contains(&client)
-}
-
-/// One open file bound to a single evdev `DeviceId`.
+/// `/dev/input/eventN`: one open of it (Linux `struct evdev_client`), or the
+/// prototype a devfs lookup returns.
 ///
-/// Each `open("/dev/input/eventN")` creates a fresh `InputEventFile`
-/// wrapping a new `Reader` allocated from `ROUTER`.  The reader
-/// shares the per-device ring with all other open fds on the same
-/// device (single shared ring, Linux-like fan-out semantics).
+/// The prototype has no client, so a `stat` or an `O_PATH` open neither
+/// takes the events waiting for the first real opener nor counts as a
+/// reader of the device. `open(2)` turns it into a client through
+/// [`FileOps::open_instance_checked`].
 ///
 /// Ref: `evdev.c` `struct evdev_client` (line 36).
 pub struct InputEventFile {
     device_id: DeviceId,
-    /// Per-open client identity for EVIOCGRAB/EVIOCREVOKE
-    /// (Linux `struct evdev_client`): unique per open, never
-    /// reused while the grab table could still name it.
-    client_id: u64,
     /// Minor number (0-based index) — stored for `stat()`.
     event_num: u32,
     kind: DeviceKind,
-    /// Mutex-wrapped Reader so `read()` and `poll_readiness()` can
-    /// share the file over concurrent tasks.  `IrqSafeSpinLock` is
-    /// used here because `narf_input::evdev::Reader` is `Send` and
-    /// we need a lock that is safe across async suspension points
-    /// in this crate's environment.
-    reader: IrqSafeSpinLock<Option<narf_input::evdev::Reader>>,
+    /// This open's client: its queue, masks, clock, grab and poll state.
+    /// `None` on the prototype.
+    reader: Option<Reader>,
 }
 
 impl core::fmt::Debug for InputEventFile {
@@ -450,128 +352,87 @@ impl core::fmt::Debug for InputEventFile {
             .field("device_id", &self.device_id)
             .field("event_num", &self.event_num)
             .field("kind", &self.kind)
+            .field("open", &self.reader.is_some())
             .finish()
     }
 }
 
-impl Drop for InputEventFile {
-    fn drop(&mut self) {
-        // Linux releases the grab when the grabbing client
-        // closes (evdev_release -> evdev_ungrab).
-        EVDEV_GRABS
-            .lock()
-            .retain(|(d, owner)| !(*d == self.device_id && *owner == self.client_id));
-    }
-}
-
 impl InputEventFile {
-    /// Create a new file bound to `device_id`.
+    /// Create a new file bound to `device_id`, as `open(2)` does
+    /// (`evdev_open`).
     ///
     /// Returns `None` if the device is not found in `ROUTER` (e.g.
     /// it was removed between enumeration and open).
     pub fn open(device_id: DeviceId, kind: DeviceKind) -> Option<Self> {
         let reader = ROUTER.open_reader(device_id)?;
-        let event_num = device_id.0.saturating_sub(1);
+        // A Linux client's timestamps are CLOCK_REALTIME until
+        // EVIOCSCLOCKID says otherwise.
+        reader.start_on_clock(EventClock::Realtime);
         Some(Self {
             device_id,
-            client_id: next_evdev_client_id(),
-            event_num,
+            event_num: device_id.0.saturating_sub(1),
             kind,
-            reader: IrqSafeSpinLock::new(Some(reader)),
+            reader: Some(reader),
         })
     }
 
-    /// Non-blocking drain: pop up to `n` events from the reader into
-    /// the raw byte slice, packing each into a 24-byte Linux
-    /// `input_event`.  Returns the number of *bytes* written.
-    fn drain_into(&self, buf: &mut [u8]) -> usize {
-        let max_events = buf.len() / LINUX_INPUT_EVENT_SIZE;
-        if max_events == 0 {
-            return 0;
+    /// The node itself, without a client. `None` if there is no such
+    /// device.
+    fn prototype(device_id: DeviceId, kind: DeviceKind) -> Option<Self> {
+        ROUTER.device_ids().contains(&device_id).then(|| Self {
+            device_id,
+            event_num: device_id.0.saturating_sub(1),
+            kind,
+            reader: None,
+        })
+    }
+
+    fn reader(&self) -> Result<&Reader, FsError> {
+        // Only an O_PATH descriptor has no client, and the syscall layer
+        // refuses I/O on those first.
+        self.reader.as_ref().ok_or(FsError::BadFd)
+    }
+
+    /// `evdev_read`, short of the wait: whole events only, `-ENODEV` once
+    /// the device is gone or this client revoked, would-block while the
+    /// queue is empty.
+    fn read_events(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        let reader = self.reader()?;
+        if !buf.is_empty() && buf.len() < LINUX_INPUT_EVENT_SIZE {
+            return Err(FsError::InvalidData);
         }
-        let mut written = 0usize;
-        let mut g = self.reader.lock();
-        let reader = match g.as_mut() {
-            Some(r) => r,
-            None => return 0,
-        };
-        for i in 0..max_events {
-            match reader.poll_event() {
-                Some(ev) => {
-                    let packed = pack_linux_event(&ev);
-                    let dst =
-                        &mut buf[i * LINUX_INPUT_EVENT_SIZE..(i + 1) * LINUX_INPUT_EVENT_SIZE];
-                    dst.copy_from_slice(&packed);
-                    written += LINUX_INPUT_EVENT_SIZE;
-                }
-                None => break,
-            }
+        if !reader.is_valid() || reader.is_revoked() {
+            return Err(FsError::NoDevice);
         }
-        written
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut read = 0;
+        for record in buf.chunks_exact_mut(LINUX_INPUT_EVENT_SIZE) {
+            let Some(event) = reader.poll_event() else {
+                break;
+            };
+            record.copy_from_slice(&pack_linux_event(&event));
+            read += LINUX_INPUT_EVENT_SIZE;
+        }
+        if read == 0 {
+            return Err(FsError::WouldBlock);
+        }
+        Ok(read)
     }
 }
 
 impl FileOps for InputEventFile {
-    /// Read events from the device ring into `buf`.
+    /// Read queued events into `buf` as 24-byte Linux `input_event`
+    /// records. An empty queue is `WouldBlock`: `-EAGAIN` for an
+    /// `O_NONBLOCK` caller, while a blocking read parks on this client's
+    /// readiness and comes back for the event itself, so each event is
+    /// delivered once. `offset` is ignored (event stream, not seekable).
     ///
-    /// - `buf` must hold at least `LINUX_INPUT_EVENT_SIZE` (24) bytes;
-    ///   smaller buffers return `Ok(0)` immediately (non-blocking).
-    /// - Fast path: drain whatever is already queued (non-blocking).
-    /// - Slow path: if the ring is empty, open a temporary reader and
-    ///   await `WaitEventFuture` for one event, then return that event.
-    ///   Any further events that arrived are left in the ring for the
-    ///   next read call.
-    /// - Every returned event is packed into the 24-byte Linux
-    ///   `input_event` wire format.
-    /// - `offset` is ignored (event stream, not seekable).
-    ///
-    /// Ref: `evdev.c::evdev_read` lines ~441-490.
+    /// Ref: `evdev.c::evdev_read`.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            if evdev_client_revoked(self.client_id) {
-                // Linux: a revoked client's read is -ENODEV.
-                return Err(FsError::NotFound);
-            }
-            if buf.len() < LINUX_INPUT_EVENT_SIZE {
-                // Non-blocking or zero-size: return immediately.
-                return Ok(0);
-            }
-            if !evdev_client_may_read(self.device_id, self.client_id) {
-                // Grabbed by another client: no events, and no
-                // draining the shared ring out from under it.
-                return Ok(0);
-            }
-
-            // Fast path: drain whatever is already queued.
-            let n = self.drain_into(buf);
-            if n > 0 {
-                return Ok(n);
-            }
-
-            // Slow path: ring is empty — block until an event arrives.
-            //
-            // We open a temporary reader for the await because
-            // `IrqSafeSpinLock` guards cannot be held across `await`
-            // suspension points.  The temporary reader shares the same
-            // device node ring, so the first event dispatched while we
-            // park will be returned by `wait_event_async`.
-            //
-            // Ref: `evdev.c::evdev_read` `wait_event_interruptible` path.
-            let wait_reader = ROUTER.open_reader(self.device_id);
-            if let Some(wr) = wait_reader {
-                // Block until one event or device-removal.
-                if let Some(ev) = wr.wait_event_async().await {
-                    // `wait_event_async` consumed the event from the ring.
-                    // Pack it into the 24-byte Linux record at buf[0..24].
-                    let packed = pack_linux_event(&ev);
-                    buf[..LINUX_INPUT_EVENT_SIZE].copy_from_slice(&packed);
-                    return Ok(LINUX_INPUT_EVENT_SIZE);
-                }
-            }
-
-            // Device was removed or not found.
-            Ok(0)
-        })
+        let result = self.read_events(buf);
+        Box::pin(async move { result })
     }
 
     /// Write events into the device.
@@ -596,6 +457,10 @@ impl FileOps for InputEventFile {
     /// `evdev.c::evdev_write` + `input.c::input_inject_event`.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            let reader = self.reader()?;
+            if !reader.is_valid() || reader.is_revoked() {
+                return Err(FsError::NoDevice);
+            }
             if self.kind == DeviceKind::Hardware {
                 return self.write_hardware_led(buf);
             }
@@ -706,402 +571,49 @@ impl FileOps for InputEventFile {
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
-    /// Poll readiness: `POLL_IN` if the ring has any events queued.
-    ///
-    /// Uses `has_pending()` (non-destructive) so the check does not
-    /// consume events as a side effect.
-    ///
-    /// Ref: `evdev.c::evdev_poll` — `POLLIN|POLLRDNORM` when
-    /// `evdev_client_events()` is non-zero.
+    /// `evdev_poll`: readable while this client has events queued, writable
+    /// while the device exists, `POLLHUP | POLLERR` once it is gone or the
+    /// client revoked.
     fn poll_readiness(&self) -> u32 {
-        if !evdev_client_may_read(self.device_id, self.client_id) {
-            return 0;
-        }
-        let g = self.reader.lock();
-        if let Some(r) = g.as_ref() {
-            if r.has_pending() {
-                return POLL_IN;
-            }
-        }
-        0
+        self.reader.as_ref().map_or(0, |r| r.readiness().mask())
     }
 
-    /// The router owns the device cell, while this file owns its Reader
-    /// behind a lock. Delegate through the Reader rather than returning a
-    /// borrowed cell so the FileOps reference never outlives that lock.
-    fn arm_readiness(
-        &self,
-        task_id: u64,
-        interest: u32,
-        waker: &core::task::Waker,
-    ) -> Option<core::task::Poll<u32>> {
-        self.reader
-            .lock()
-            .as_ref()
-            .map(|reader| reader.arm_readiness(task_id, interest, waker))
+    fn readiness(&self) -> Option<&Readiness> {
+        self.reader.as_ref().map(Reader::readiness)
     }
 
-    fn arm_readiness_persistent(
-        &self,
-        id: u64,
-        interest: u32,
-        waker: &core::task::Waker,
-    ) -> Option<u32> {
-        self.reader
-            .lock()
-            .as_ref()
-            .map(|reader| reader.arm_readiness_persistent(id, interest, waker))
-    }
-
-    fn arm_readiness_persistent_exclusive(
-        &self,
-        id: u64,
-        interest: u32,
-        waker: &core::task::Waker,
-    ) -> Option<u32> {
-        self.reader
-            .lock()
-            .as_ref()
-            .map(|reader| reader.arm_readiness_persistent_exclusive(id, interest, waker))
-    }
-
-    fn disarm_readiness(&self, task_id: u64) -> bool {
-        if let Some(reader) = self.reader.lock().as_ref() {
-            reader.disarm_readiness(task_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// evdev's `read()` blocks internally on an empty ring (matching Linux
-    /// blocking-fd semantics). A non-blocking caller — libinput opens the
-    /// node `O_RDWR|O_NONBLOCK` — must get `EAGAIN` instead. Opting in here
-    /// makes `sys_read` poll the read future once and return `EAGAIN` on an
-    /// empty ring rather than spin-pumping `poll_blocking` for millions of
-    /// iterations and surfacing the wrong errno.
+    /// The read path answers at once — events or would-block — so `sys_read`
+    /// polls it once and parks on the readiness cell.
     fn nonblock_read_eagain(&self) -> bool {
         true
     }
 
-    /// `EVIOCG*` capability ioctls — what evdev readers (evtest,
-    /// libinput) issue right after `open()` to learn the device's
-    /// version, id, name, and supported event/key/axis bits.
-    ///
-    /// All handlers decode the `_IOC` `cmd` word into `dir/size/type/nr`
-    /// (see `ioc`), answer from the device's `DeviceCaps` pulled out of
-    /// `ROUTER`, and copy the result into the user pointer `arg`.  The
-    /// requested length (`_IOC` size, or the EVIOCGABS struct length) is
-    /// the upper bound on bytes written; we return the actual count.
-    ///
-    /// Unknown requests return `Unsupported` → `-ENOTTY`, matching Linux.
-    ///
-    /// Ref: `drivers/input/evdev.c::evdev_do_ioctl`.
-    fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        // Only the evdev ('E') type is handled here.
-        if ioc::typ(cmd) != EVIOC_TYPE {
-            return Err(FsError::Unsupported);
-        }
-        let nr = ioc::nr(cmd);
-        let size = ioc::size(cmd) as usize;
+    /// An event stream: no file position (`stream_open`).
+    fn is_stream(&self) -> bool {
+        true
+    }
 
-        match nr {
-            EVIOC_NR_GVERSION => {
-                // EVIOCGVERSION → i32 EV_VERSION.
-                // SAFETY: `arg` is the user `int *` validated by the
-                // syscall layer before dispatch.
-                let n = unsafe { copy_to_user_bytes(arg, &EV_VERSION.to_le_bytes())? };
-                Ok(n as u64)
-            }
-            EVIOC_NR_GID => {
-                // EVIOCGID → struct input_id { bustype, vendor, product,
-                // version } — the identity the producing transport
-                // registered, not a synthetic all-virtual id.
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                let mut id = [0u8; 8];
-                id[0..2].copy_from_slice(&caps.id.bustype.to_le_bytes());
-                id[2..4].copy_from_slice(&caps.id.vendor.to_le_bytes());
-                id[4..6].copy_from_slice(&caps.id.product.to_le_bytes());
-                id[6..8].copy_from_slice(&caps.id.version.to_le_bytes());
-                // SAFETY: `arg` is the user `struct input_id *`.
-                let n = unsafe { copy_to_user_bytes(arg, &id)? };
-                Ok(n as u64)
-            }
-            EVIOC_NR_REP => {
-                // EVIOCGREP/EVIOCSREP: unsigned int[2] {delay, period}
-                // ms. Linux returns -ENOSYS when EV_REP is not in
-                // evbit (evdev_do_ioctl; FsError::Unsupported is
-                // the closest mapping in this layer); direction (_IOC dir: 2=read,
-                // 1=write) distinguishes get from set at the same nr.
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                if caps.evbit & (1 << (EventType::Rep as u16)) == 0 {
-                    return Err(FsError::Unsupported);
-                }
-                if ioc::dir(cmd) == 1 {
-                    let mut buf = [0u8; 8];
-                    // SAFETY: `arg` is the user unsigned int[2] buffer.
-                    unsafe { copy_from_user_bytes(arg, &mut buf)? };
-                    let delay = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-                    let period = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                    if !ROUTER.set_rep(self.device_id, delay, period) {
-                        return Err(FsError::NotFound);
-                    }
-                    Ok(0)
-                } else {
-                    let rep = ROUTER
-                        .device_state(self.device_id)
-                        .map(|st| st.rep)
-                        .ok_or(FsError::NotFound)?;
-                    let mut buf = [0u8; 8];
-                    buf[0..4].copy_from_slice(&rep[0].to_le_bytes());
-                    buf[4..8].copy_from_slice(&rep[1].to_le_bytes());
-                    // SAFETY: `arg` is the user unsigned int[2] buffer.
-                    let n = unsafe { copy_to_user_bytes(arg, &buf)? };
-                    Ok(n as u64)
-                }
-            }
-            EVIOC_NR_GNAME => {
-                // EVIOCGNAME(len) → NUL-terminated device name, truncated
-                // to the requested length.  Returns the byte count copied.
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                let name = identity_bytes(&caps.name, "narf-input");
-                let take = name.len().min(size.max(1));
-                // SAFETY: `arg` is the user name buffer of `size` bytes.
-                let n = unsafe { copy_to_user_bytes(arg, &name[..take])? };
-                Ok(n as u64)
-            }
-            EVIOC_NR_GPHYS | EVIOC_NR_GUNIQ => {
-                // EVIOCGPHYS / EVIOCGUNIQ(len) → the device's topology /
-                // unique strings, same wire shape as EVIOCGNAME.
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                let value = if nr == EVIOC_NR_GPHYS {
-                    &caps.phys
-                } else {
-                    &caps.uniq
-                };
-                let bytes = identity_bytes(value, "");
-                let take = bytes.len().min(size.max(1));
-                // SAFETY: `arg` is the user string buffer of `size` bytes.
-                let n = unsafe { copy_to_user_bytes(arg, &bytes[..take])? };
-                Ok(n as u64)
-            }
-            EVIOC_NR_GPROP => {
-                // EVIOCGPROP(len) → the INPUT_PROP_* bitmap. libinput
-                // reads BUTTONPAD/DIRECT from here to classify the
-                // device; an all-zero answer misclassifies touchpads.
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                let src = caps.propbit.as_bytes();
-                let take = src.len().min(size);
-                // SAFETY: `arg` is the user bitmap buffer of `size` bytes.
-                let n = unsafe { copy_to_user_bytes(arg, &src[..take])? };
-                Ok(n as u64)
-            }
-            EVIOC_NR_GRAB => {
-                // EVIOCGRAB: nonzero arg grabs, zero ungrabs
-                // (Linux `evdev_do_ioctl`: `if (p) evdev_grab
-                // else evdev_ungrab`). A grab held by another
-                // client is -EBUSY; re-grabbing your own device
-                // succeeds, as does ungrapping when you hold no
-                // grab (Linux answers 0 for a non-grabber ungrab
-                // only when no grab exists; a foreign grab makes
-                // it -EINVAL — mirrored below).
-                let mut grabs = EVDEV_GRABS.lock();
-                let held = grabs
-                    .iter()
-                    .find(|(d, _)| *d == self.device_id)
-                    .map(|(_, owner)| *owner);
-                if arg != 0 {
-                    match held {
-                        None => {
-                            grabs.push((self.device_id, self.client_id));
-                            Ok(0)
-                        }
-                        Some(owner) if owner == self.client_id => Ok(0),
-                        Some(_) => Err(FsError::Busy),
-                    }
-                } else {
-                    match held {
-                        None => Ok(0),
-                        Some(owner) if owner == self.client_id => {
-                            grabs.retain(|(d, _)| *d != self.device_id);
-                            Ok(0)
-                        }
-                        Some(_) => Err(FsError::InvalidData),
-                    }
-                }
-            }
-            EVIOC_NR_REVOKE => {
-                // EVIOCREVOKE. Linux `drivers/input/evdev.c`:
-                //   case EVIOCREVOKE:
-                //       if (p)  return -EINVAL;     // p == the arg as a pointer
-                //       else    return evdev_revoke(...);   // returns 0
-                // systemd-logind calls `ioctl(fd, EVIOCREVOKE, NULL)` on session
-                // stop. Without this arm it fell to the generic `Unsupported`
-                // relay, which — because EVIOCREVOKE is `_IOW('E',0x91,int)` —
-                // copy_from_user'd the NULL arg and returned EFAULT, so logind
-                // logged "Failed to revoke evdev device ... Bad address".
-                // Accept the revoke (no-op: NARF is single-reader and logind
-                // revokes only when tearing the session down); a non-NULL arg is
-                // -EINVAL exactly as the kernel returns it.
-                if arg != 0 {
-                    return Err(FsError::InvalidData); // -EINVAL
-                }
-                // Real revoke: this client stops receiving
-                // events (reads -ENODEV) and any grab it held
-                // is released, as in Linux `evdev_revoke`.
-                EVDEV_GRABS
-                    .lock()
-                    .retain(|(d, owner)| !(*d == self.device_id && *owner == self.client_id));
-                let mut revoked = EVDEV_REVOKED.lock();
-                if !revoked.contains(&self.client_id) {
-                    revoked.push(self.client_id);
-                }
-                Ok(0)
-            }
-            EVIOC_NR_SCLOCKID => {
-                // EVIOCSCLOCKID — libinput selects CLOCK_MONOTONIC at startup.
-                // Our event timestamps are already monotonic; accept + no-op.
-                Ok(0)
-            }
-            EVIOC_NR_GLED => {
-                // EVIOCGLED(len) → the device's current LED bitmap,
-                // maintained by the input core (`dev->led`) — bit N
-                // set means LED code N is lit. The bitmap is copied
-                // out little-endian (LED codes 0..16 fit the first
-                // two bytes); the rest of the requested length is
-                // zeros, matching the fixed-size bitmap copy Linux
-                // performs.
-                let leds = ROUTER.led_state(self.device_id).ok_or(FsError::NotFound)?;
-                let mut bytes = alloc::vec![0u8; size];
-                let le = leds.to_le_bytes();
-                let take = le.len().min(size);
-                bytes[..take].copy_from_slice(&le[..take]);
-                // SAFETY: `arg` is the user buffer of `size` bytes, validated
-                // by the syscall layer before dispatch.
-                let n = unsafe { copy_to_user_bytes(arg, &bytes)? };
-                Ok(n as u64)
-            }
-            EVIOC_NR_GKEY | EVIOC_NR_GSND | EVIOC_NR_GSW => {
-                // Current key/sound/switch state from the input
-                // core (`dev->key`/`dev->snd`/`dev->sw`), zero-padded
-                // to the requested length. libevdev issues these at
-                // device init and after SYN_DROPPED to resync; the
-                // old all-zero synthesis told it every held key,
-                // closed lid and live switch was at rest.
-                let state = ROUTER
-                    .device_state(self.device_id)
-                    .ok_or(FsError::NotFound)?;
-                let src: &[u8] = match nr {
-                    EVIOC_NR_GKEY => state.key.as_bytes(),
-                    EVIOC_NR_GSND => state.snd.as_bytes(),
-                    _ => state.sw.as_bytes(),
-                };
-                let mut bytes = alloc::vec![0u8; size];
-                let take = src.len().min(size);
-                bytes[..take].copy_from_slice(&src[..take]);
-                // SAFETY: `arg` is the user buffer of `size` bytes, validated
-                // by the syscall layer before dispatch.
-                let n = unsafe { copy_to_user_bytes(arg, &bytes)? };
-                Ok(n as u64)
-            }
-            EVIOC_NR_GMTSLOTS => {
-                // EVIOCGMTSLOTS(len): user passes
-                // `struct input_mt_request_layout { __u32 code;
-                // __s32 values[] }`; fill values[] with the
-                // per-slot state of that MT axis (Linux
-                // `evdev.c::handle_eviocgmtslots`). A non-MT code
-                // or a device with no MT slots is -EINVAL, as in
-                // Linux. libevdev uses this to resync contacts
-                // after SYN_DROPPED.
-                if size < 4 {
-                    return Err(FsError::InvalidData);
-                }
-                let mut code_bytes = [0u8; 4];
-                // SAFETY: `arg` is the user layout struct, validated
-                // by the syscall layer before dispatch.
-                unsafe { copy_from_user_bytes(arg, &mut code_bytes)? };
-                let code = u32::from_le_bytes(code_bytes) as u16;
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                let slots = caps
-                    .abs_info(narf_input::abs::ABS_MT_SLOT)
-                    .map(|info| (info.max + 1).max(0) as usize)
-                    .ok_or(FsError::InvalidData)?;
-                let state = ROUTER
-                    .device_state(self.device_id)
-                    .ok_or(FsError::NotFound)?;
-                let values = state
-                    .mt_slot_values(code, slots)
-                    .ok_or(FsError::InvalidData)?;
-                let capacity = (size - 4) / 4;
-                let mut bytes = Vec::with_capacity(values.len().min(capacity) * 4);
-                for v in values.iter().take(capacity) {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                // SAFETY: values[] follows the code word in the
-                // user buffer of `size` bytes.
-                unsafe { copy_to_user_bytes(arg + 4, &bytes)? };
-                Ok(0)
-            }
-            nr if (EVIOC_NR_GBIT_BASE..EVIOC_NR_GABS_BASE).contains(&nr) => {
-                // EVIOCGBIT(ev, len): nr = 0x20 + ev.  ev == 0 asks for
-                // the EV_* type bitmask; otherwise the per-type code bits.
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                let ev = (nr - EVIOC_NR_GBIT_BASE) as u16;
-                if ev == 0 {
-                    // EV_* type bitmask: evbit is a u32 little-endian word.
-                    let bytes = caps.evbit.to_le_bytes();
-                    let take = bytes.len().min(size);
-                    // SAFETY: `arg` is the user bitmask buffer of `size` bytes.
-                    let n = unsafe { copy_to_user_bytes(arg, &bytes[..take])? };
-                    Ok(n as u64)
-                } else {
-                    let src: &[u8] = match EventType::from_raw(ev) {
-                        Some(EventType::Key) => caps.keybit.as_bytes(),
-                        Some(EventType::Rel) => caps.relbit.as_bytes(),
-                        Some(EventType::Abs) => caps.absbit.as_bytes(),
-                        Some(EventType::Led) => caps.ledbit.as_bytes(),
-                        Some(EventType::Sw) => caps.swbit.as_bytes(),
-                        Some(EventType::Snd) => caps.sndbit.as_bytes(),
-                        Some(EventType::Rep) => caps.repbit.as_bytes(),
-                        Some(EventType::Msc) => caps.mscbit.as_bytes(),
-                        // No bitmap tracked for other types — report none.
-                        _ => &[],
-                    };
-                    let take = src.len().min(size);
-                    // SAFETY: `arg` is the user bitmask buffer of `size` bytes.
-                    let n = unsafe { copy_to_user_bytes(arg, &src[..take])? };
-                    Ok(n as u64)
-                }
-            }
-            nr if (EVIOC_NR_GABS_BASE..EVIOC_NR_GABS_BASE + 0x40).contains(&nr) => {
-                // EVIOCGABS(abs): nr = 0x40 + abs.  struct input_absinfo is six
-                // i32s { value, minimum, maximum, fuzz, flat, resolution }.
-                // Report the device's real range so libinput can map an
-                // absolute pointer onto the output — an all-zero range makes
-                // libinput discard the axis and the pointer never moves.
-                let axis = (nr - EVIOC_NR_GABS_BASE) as u16;
-                let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-                let mut absinfo = [0u8; 24];
-                if let Some(info) = caps.abs_info(axis) {
-                    // Current value from the input core, not a
-                    // synthesised 0 (Linux `input_absinfo.value`).
-                    let value = ROUTER
-                        .device_state(self.device_id)
-                        .and_then(|st| st.abs.get(axis as usize).copied())
-                        .unwrap_or(0);
-                    absinfo[0..4].copy_from_slice(&value.to_le_bytes());
-                    absinfo[4..8].copy_from_slice(&info.min.to_le_bytes());
-                    absinfo[8..12].copy_from_slice(&info.max.to_le_bytes());
-                    absinfo[12..16].copy_from_slice(&info.fuzz.to_le_bytes());
-                    absinfo[16..20].copy_from_slice(&info.flat.to_le_bytes());
-                    absinfo[20..24].copy_from_slice(&info.res.to_le_bytes());
-                }
-                // SAFETY: `arg` is the user `struct input_absinfo *`.
-                let n = unsafe { copy_to_user_bytes(arg, &absinfo)? };
-                Ok(n as u64)
-            }
-            _ => Err(FsError::Unsupported),
-        }
+    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+        self.open_instance_checked(false).ok().flatten()
+    }
+
+    /// `evdev_open`: a fresh client, or `-ENODEV` when the device went away
+    /// after the lookup.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let file = Self::open(self.device_id, self.kind).ok_or(FsError::NoDevice)?;
+        Ok(Some(Arc::new(file)))
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        let result = self
+            .reader()
+            .and_then(|reader| evdev_ioctl::evdev_ioctl(reader, cmd, arg, context));
+        Box::pin(async move { result })
     }
 }
 
@@ -1594,7 +1106,7 @@ impl DirOps for DevInputDir {
         let n_str = name.strip_prefix("event")?;
         let n: u32 = n_str.parse().ok()?;
         let device_id = DeviceId(n + 1);
-        let file = InputEventFile::open(device_id, DeviceKind::Hardware)?;
+        let file = InputEventFile::prototype(device_id, DeviceKind::Hardware)?;
         Some(Arc::new(file) as Arc<dyn FileOps>)
     }
 
@@ -1644,60 +1156,6 @@ impl DirOps for DevInputDir {
         Box::pin(async move { Ok(self.enumerate(cursor, max)) })
     }
 }
-
-// ── EVIOCREVOKE errno parity (kernel test) ────────────────────────────────────
-// Constructed in-module because `InputEventFile`'s fields are private and
-// `InputEventFile::open` needs a ROUTER-registered device (absent in a test).
-// The REVOKE ioctl arm is pure argument logic — it never touches the reader.
-fn smoke_evdev_eviocrevoke_errno() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-    // EVIOCREVOKE = _IOW('E', 0x91, int) = 0x4004_4591.
-    const EVIOCREVOKE: u32 = 0x4004_4591;
-    if ioc::nr(EVIOCREVOKE) != EVIOC_NR_REVOKE {
-        return TestResult::Fail("EVIOCREVOKE nr must decode to 0x91");
-    }
-    let f = InputEventFile {
-        device_id: DeviceId(1),
-        client_id: next_evdev_client_id(),
-        event_num: 0,
-        kind: DeviceKind::Hardware,
-        reader: IrqSafeSpinLock::new(None),
-    };
-    // Linux drivers/input/evdev.c: a NULL arg revokes and returns 0 — this is
-    // what systemd-logind issues on session stop. Must NOT fall to the generic
-    // Unsupported relay (which copy_from_user'd the NULL arg → EFAULT).
-    if !matches!(f.ioctl(EVIOCREVOKE, 0), Ok(0)) {
-        return TestResult::Fail("EVIOCREVOKE(NULL) must return Ok(0), not EFAULT/ENOTTY");
-    }
-    // `if (p) return -EINVAL;` — a non-NULL arg is -EINVAL (FsError::InvalidData).
-    if !matches!(f.ioctl(EVIOCREVOKE, 1), Err(FsError::InvalidData)) {
-        return TestResult::Fail("EVIOCREVOKE(non-NULL) must return -EINVAL");
-    }
-    // EVIOCGRAB is real: exclusive, EBUSY for a second client,
-    // ungrab frees it, revoke ends the client's access.
-    const EVIOCGRAB: u32 = 0x4004_4590;
-    let g = InputEventFile {
-        device_id: DeviceId(1),
-        client_id: next_evdev_client_id(),
-        event_num: 0,
-        kind: DeviceKind::Hardware,
-        reader: IrqSafeSpinLock::new(None),
-    };
-    if !matches!(g.ioctl(EVIOCGRAB, 1), Ok(0)) {
-        return TestResult::Fail("EVIOCGRAB(1) must succeed");
-    }
-    if evdev_client_may_read(DeviceId(1), f.client_id) {
-        return TestResult::Fail("non-grabber may read a grabbed device");
-    }
-    if !matches!(f.ioctl(EVIOCGRAB, 1), Err(FsError::Busy)) {
-        return TestResult::Fail("second EVIOCGRAB must be -EBUSY");
-    }
-    if !matches!(g.ioctl(EVIOCGRAB, 0), Ok(0)) || !evdev_client_may_read(DeviceId(1), f.client_id) {
-        return TestResult::Fail("ungrab did not free the device");
-    }
-    TestResult::Pass
-}
-narf_kernel_test::kernel_test_in!("filesystem/devfs_input", smoke_evdev_eviocrevoke_errno);
 
 // ── Identity publication (issues #764/#769) ───────────────────────────────────
 // A registered device with a real transport identity must surface

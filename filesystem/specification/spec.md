@@ -133,6 +133,13 @@ is installed before the boot snapshot. Late registrations emit parent then
 child ADD notifications after publication; removal emits child then parent
 REMOVE notifications and removes discovery links. Refresh preserves existing
 kobject identity and emits no duplicate ADD notifications.
+A lookup of `/dev/input/eventN` returns the node without an evdev client;
+`open(2)` creates one, so `stat` and `O_PATH` take no events and count as no
+reader. Reads return whole 24-byte `struct input_event` records: `EAGAIN` (or
+a wait on the client's readiness) while the client's queue is empty, `EINVAL`
+below one record, `ENODEV` once the device is gone or the client revoked. The
+`EVIOC*` ioctls follow `evdev_do_ioctl`, with `EINVAL` for an unknown request;
+the force-feedback ones are not implemented.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its

@@ -2771,6 +2771,7 @@ kernel_test_in!(
 ///    Linux `input_event`, with tv_sec/tv_usec present and type/code/value
 ///    unpacking to the event that was dispatched.
 fn smoke_dev_input_read_one_event_correct_layout() -> TestResult {
+    use crate::devfs_input::evdev_tests::ioctl_into;
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::FileOps;
     use narf_input::evdev::key::KEY_A;
@@ -2789,7 +2790,6 @@ fn smoke_dev_input_read_one_event_correct_layout() -> TestResult {
         code: KEY_A,
         value: 1,
     };
-    node.dispatch(sent);
 
     let file = match InputEventFile::open(id, DeviceKind::Hardware) {
         Some(f) => f,
@@ -2798,6 +2798,13 @@ fn smoke_dev_input_read_one_event_correct_layout() -> TestResult {
             return TestResult::Fail("open returned None");
         }
     };
+    // EVIOCSCLOCKID(CLOCK_MONOTONIC): report the stamp as the driver made
+    // it, as libinput asks for.
+    if ioctl_into(&file, 0x4004_45a0, &mut 1u32.to_ne_bytes()) != Ok(0) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("EVIOCSCLOCKID refused CLOCK_MONOTONIC");
+    }
+    node.dispatch(sent);
 
     let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE];
     let result = poll_once_devfs_input(file.read(0, &mut buf));
@@ -3006,6 +3013,15 @@ fn smoke_dev_input_write_uinput_injects_event() -> TestResult {
         }
     };
 
+    // Each open has its own queue, so the reader has to be there first.
+    let reader = match ROUTER.open_reader(id) {
+        Some(r) => r,
+        None => {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("open_reader returned None");
+        }
+    };
+
     // Build a 24-byte Linux input_event (tv_sec/tv_usec zero, EV_KEY KEY_A press).
     let mut payload = [0u8; LINUX_INPUT_EVENT_SIZE];
     payload[16..18].copy_from_slice(&(EventType::Key as u16).to_le_bytes());
@@ -3022,14 +3038,6 @@ fn smoke_dev_input_write_uinput_injects_event() -> TestResult {
         }
     }
 
-    // Open a reader and check the event arrived.
-    let reader = match ROUTER.open_reader(id) {
-        Some(r) => r,
-        None => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("open_reader returned None after inject");
-        }
-    };
     let ev_got = reader.poll_event();
     ROUTER.unregister_device(id);
 
@@ -3077,87 +3085,6 @@ fn smoke_dev_input_open_by_path() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs_input", smoke_dev_input_open_by_path);
 
-/// 8. EVIOCGVERSION / EVIOCGBIT(EV_KEY) / EVIOCGNAME — the capability
-///    ioctls evdev readers issue at startup.
-///
-/// The handlers copy into `arg` via `copy_to_user_bytes`, whose only
-/// effect in kernel-test context is the SMAP STAC/CLAC bracket; a kernel
-/// stack buffer address is a valid destination inside that window.
-fn smoke_dev_input_eviocg_ioctls() -> TestResult {
-    use crate::devfs_input::{DeviceKind, InputEventFile};
-    use crate::FileOps;
-    use narf_input::evdev::key::KEY_A;
-    use narf_input::evdev::{DeviceCaps, EventType, ROUTER};
-
-    // _IOC(dir, type, nr, size) helper mirroring the kernel macro.
-    fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
-        (dir << 30) | (size << 16) | ((b'E' as u32) << 8) | nr
-    }
-    const READ: u32 = 2;
-
-    let mut caps = DeviceCaps::new();
-    caps.add_key(KEY_A);
-    let (id, _node) = ROUTER.register_device(caps);
-
-    let file = match InputEventFile::open(id, DeviceKind::Hardware) {
-        Some(f) => f,
-        None => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("open returned None");
-        }
-    };
-
-    // EVIOCGVERSION → i32 0x010001.
-    let mut ver = 0i32;
-    let cmd = ioc(READ, 0x01, 4);
-    match file.ioctl(cmd, &mut ver as *mut i32 as usize) {
-        Ok(4) => {}
-        _ => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("EVIOCGVERSION returned wrong count");
-        }
-    }
-    if ver != 0x01_0001 {
-        ROUTER.unregister_device(id);
-        return TestResult::Fail("EVIOCGVERSION value mismatch");
-    }
-
-    // EVIOCGBIT(EV_KEY, 96) → keybit; bit KEY_A must be set.
-    let mut keybit = [0u8; 96];
-    let cmd = ioc(READ, 0x20 + EventType::Key as u32, keybit.len() as u32);
-    match file.ioctl(cmd, keybit.as_mut_ptr() as usize) {
-        Ok(n) if n as usize == keybit.len() => {}
-        _ => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("EVIOCGBIT(EV_KEY) returned wrong count");
-        }
-    }
-    let byte = (KEY_A / 8) as usize;
-    let bit = KEY_A % 8;
-    if keybit[byte] & (1u8 << bit) == 0 {
-        ROUTER.unregister_device(id);
-        return TestResult::Fail("EVIOCGBIT(EV_KEY) did not reflect KEY_A");
-    }
-
-    // EVIOCGNAME(32) → non-empty NUL-terminated string.
-    let mut name = [0u8; 32];
-    let cmd = ioc(READ, 0x06, name.len() as u32);
-    let nlen = match file.ioctl(cmd, name.as_mut_ptr() as usize) {
-        Ok(n) => n as usize,
-        _ => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("EVIOCGNAME failed");
-        }
-    };
-    ROUTER.unregister_device(id);
-
-    if nlen < 2 || name[0] == 0 || name[nlen - 1] != 0 {
-        return TestResult::Fail("EVIOCGNAME did not return a NUL-terminated name");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("filesystem/devfs_input", smoke_dev_input_eviocg_ioctls);
-
 static DEVFS_LED_SINK_LAST: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 static DEVFS_LED_SINK_CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -3166,12 +3093,13 @@ fn devfs_recording_led_sink(bitmap: u16) {
     DEVFS_LED_SINK_CALLS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
 }
 
-/// 8b. Keyboard LED path (issue #768): a `write()` of an EV_LED
+/// 8. Keyboard LED path (issue #768): a `write()` of an EV_LED
 ///     record on a HARDWARE device file is accepted (Linux evdev
 ///     injection), updates the core LED state, fires the producer
 ///     sink, and is reported back truthfully by EVIOCGLED;
 ///     EVIOCGBIT(EV_LED) reflects the declared ledbit.
 fn smoke_dev_input_hardware_write_drives_leds() -> TestResult {
+    use crate::devfs_input::evdev_tests::ioctl_into;
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::FileOps;
     use core::sync::atomic::Ordering;
@@ -3225,7 +3153,7 @@ fn smoke_dev_input_hardware_write_drives_leds() -> TestResult {
     // EVIOCGLED(4) → byte 0 bit LED_CAPSL (1) set, all else zero.
     let mut ledbuf = [0u8; 4];
     let cmd = ioc(READ, 0x19, ledbuf.len() as u32);
-    match file.ioctl(cmd, ledbuf.as_mut_ptr() as usize) {
+    match ioctl_into(&file, cmd, &mut ledbuf) {
         Ok(n) if n as usize == ledbuf.len() => {}
         _ => {
             ROUTER.unregister_device(id);
@@ -3240,7 +3168,7 @@ fn smoke_dev_input_hardware_write_drives_leds() -> TestResult {
     // EVIOCGBIT(EV_LED, 4) → ledbit byte 0 has Num/Caps/Scroll.
     let mut ledbit = [0u8; 4];
     let cmd = ioc(READ, 0x20 + EventType::Led as u32, ledbit.len() as u32);
-    match file.ioctl(cmd, ledbit.as_mut_ptr() as usize) {
+    match ioctl_into(&file, cmd, &mut ledbit) {
         Ok(n) if n as usize == ledbit.len() => {}
         _ => {
             ROUTER.unregister_device(id);

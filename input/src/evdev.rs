@@ -14,7 +14,7 @@
 //!   Router (global)
 //!        │  fan-out to every Reader attached to that DeviceId
 //!        ▼
-//!   DeviceNode::ring (per-device, 256-event bounded ring)
+//!   one bounded ring per Reader (Linux `struct evdev_client`)
 //!        │  Reader::poll_event() / wait_event_async()
 //!        ▼
 //!   Session manager / test harness
@@ -201,6 +201,8 @@ pub mod key {
     // with the parallel USB-HID-keyboard work (a merge may union these).
 
     pub const KEY_RESERVED: u16 = 0;
+    /// Highest valid `EV_KEY` code (`KEY_MAX`).
+    pub const KEY_MAX: u16 = 0x2ff;
     pub const KEY_ESC: u16 = 1;
     pub const KEY_1: u16 = 2;
     pub const KEY_2: u16 = 3;
@@ -397,6 +399,13 @@ impl CapBitmap {
         }
     }
 
+    /// Every bit set.
+    pub const fn full() -> Self {
+        Self {
+            words: [u64::MAX; CAP_BITS.div_ceil(64)],
+        }
+    }
+
     pub fn set(&mut self, code: u16) {
         let c = code as usize;
         if c < CAP_BITS {
@@ -434,6 +443,158 @@ impl CapBitmap {
                 core::mem::size_of_val(&self.words),
             )
         }
+    }
+}
+
+/// One row of a device's scancode table.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KeymapEntry {
+    /// What the hardware sends: an atkbd compat scancode, or a HID usage
+    /// (`page << 16 | id`). The value `MSC_SCAN` reports.
+    pub scancode: u32,
+    /// The `KEY_*` / `BTN_*` it produces; `KEY_RESERVED` when unmapped.
+    pub keycode: u16,
+}
+
+/// A device's scancode table, in `EVIOCGKEYCODE_V2` index order.
+///
+/// Linux has two shapes of this: the dense array of
+/// `input_default_getkeycode` / atkbd, where the index is the scancode, and
+/// hid-input's list of key usages, looked up by usage
+/// (`hidinput_locate_usage`). Both are a list of rows here; a dense table is
+/// one whose row `i` has scancode `i`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keymap {
+    entries: Vec<KeymapEntry>,
+}
+
+impl Keymap {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// A dense table: `table[scancode]` is the keycode.
+    pub fn dense(table: &[u16]) -> Self {
+        Self {
+            entries: table
+                .iter()
+                .enumerate()
+                .map(|(scancode, &keycode)| KeymapEntry {
+                    scancode: scancode as u32,
+                    keycode,
+                })
+                .collect(),
+        }
+    }
+
+    /// Append one row. A scancode already present keeps its first row, the
+    /// one a lookup finds. `keycode` past `KEY_MAX` is stored unmapped.
+    pub fn push(&mut self, scancode: u32, keycode: u16) {
+        if self.position(scancode).is_some() {
+            return;
+        }
+        self.entries.push(KeymapEntry {
+            scancode,
+            keycode: if keycode > key::KEY_MAX {
+                key::KEY_RESERVED
+            } else {
+                keycode
+            },
+        });
+    }
+
+    pub fn entries(&self) -> &[KeymapEntry] {
+        &self.entries
+    }
+
+    fn position(&self, scancode: u32) -> Option<usize> {
+        // A dense table answers at once; this runs per keystroke.
+        if self
+            .entries
+            .get(scancode as usize)
+            .is_some_and(|e| e.scancode == scancode)
+        {
+            return Some(scancode as usize);
+        }
+        self.entries.iter().position(|e| e.scancode == scancode)
+    }
+
+    fn locate(&self, selector: KeymapSelector) -> Option<usize> {
+        match selector {
+            KeymapSelector::Index(index) => {
+                (usize::from(index) < self.entries.len()).then_some(usize::from(index))
+            }
+            KeymapSelector::Scancode(scancode) => self.position(scancode),
+        }
+    }
+}
+
+/// How `struct input_keymap_entry` names a row: by table index
+/// (`INPUT_KEYMAP_BY_INDEX`) or by scancode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeymapSelector {
+    Index(u16),
+    Scancode(u32),
+}
+
+/// Clock an evdev client's timestamps are on (`EVIOCSCLOCKID`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EventClock {
+    /// `CLOCK_REALTIME`, what a Linux client gets until it asks otherwise.
+    Realtime,
+    /// `CLOCK_MONOTONIC`, what drivers stamp events with.
+    Monotonic,
+    /// `CLOCK_BOOTTIME`.
+    Boottime,
+}
+
+impl EventClock {
+    /// `evdev_set_clk_type`'s argument decode; `None` is its `-EINVAL`.
+    pub const fn from_clockid(clockid: u32) -> Option<Self> {
+        Some(match clockid {
+            0 => EventClock::Realtime,
+            1 => EventClock::Monotonic,
+            7 => EventClock::Boottime,
+            _ => return None,
+        })
+    }
+
+    /// Nanoseconds to add to a monotonic stamp. Plain atomic loads, so the
+    /// dispatch path may call it from an IRQ.
+    fn offset_ns(self) -> i64 {
+        match self {
+            EventClock::Realtime => narf_time::wall::wall_offset_ns(),
+            EventClock::Monotonic => 0,
+            EventClock::Boottime => narf_time::boot_offset_ns() as i64,
+        }
+    }
+
+    fn stamp(self, monotonic_ns: u64) -> u64 {
+        monotonic_ns.saturating_add_signed(self.offset_ns())
+    }
+}
+
+/// Highest event type (`EV_MAX`).
+pub const EV_MAX: u16 = 0x1f;
+
+/// Number of codes a client mask covers for one event type
+/// (`evdev_get_mask_cnt`, `drivers/input/evdev.c`); 0 for a type masks do
+/// not apply to. Type 0 is the mask of event *types*, not of `EV_SYN`
+/// codes.
+pub const fn mask_code_count(type_: u32) -> usize {
+    match type_ {
+        0x00 => EV_MAX as usize + 1,
+        0x01 => key::KEY_MAX as usize + 1,
+        0x02 => 0x10, // REL_CNT
+        0x03 => 0x40, // ABS_CNT
+        0x04 => 0x08, // MSC_CNT
+        0x05 => 0x11, // SW_CNT
+        0x11 => 0x10, // LED_CNT
+        0x12 => 0x08, // SND_CNT
+        0x15 => 0x80, // FF_CNT
+        _ => 0,
     }
 }
 
@@ -543,6 +704,11 @@ pub struct DeviceCaps {
     pub abs_info: Vec<(u16, crate::AxisInfo)>,
     /// Bitmask of supported event types (bit = `EventType as u16`).
     pub evbit: u32,
+    /// Scancode table handed to the input core at registration (Linux
+    /// `dev->keycode` / `keycodemax`). [`DeviceNode`] takes it over, so it
+    /// reads back empty from a registered device; use
+    /// [`DeviceNode::keymap_entry`].
+    pub keymap: Keymap,
 }
 
 impl Default for DeviceCaps {
@@ -566,6 +732,7 @@ impl Default for DeviceCaps {
             mscbit: CapBitmap::new(),
             abs_info: Vec::new(),
             evbit: 0,
+            keymap: Keymap::new(),
         }
     }
 }
@@ -585,6 +752,18 @@ impl DeviceCaps {
         // weston drops every input device after reading its (otherwise
         // correct) caps.
         self.evbit |= 1 << (EventType::Syn as u16);
+    }
+
+    /// Attach the producer's scancode table and declare every key it maps,
+    /// as Linux keyboard drivers fill `keybit` from `dev->keycode`. This is
+    /// what makes `EVIOCGKEYCODE` / `EVIOCSKEYCODE` work on the device.
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        for entry in keymap.entries() {
+            if entry.keycode != key::KEY_RESERVED {
+                self.add_key(entry.keycode);
+            }
+        }
+        self.keymap = keymap;
     }
 
     /// Declare support for `EV_REL` axis `c`.
@@ -708,9 +887,20 @@ pub struct DeviceId(pub u32);
 /// Ring capacity per device node (evdev default `EVDEV_BUF_PACKETS * 64`
 /// is typically 512; we use 256 to match the existing per-class rings).
 const RING_CAP: usize = 256;
-/// Linux `POLLIN`; kept local because `narf-input` must not depend on the VFS
-/// crate that consumes this readiness bit.
+/// Linux `POLL*`; kept local because `narf-input` must not depend on the VFS
+/// crate that consumes these readiness bits.
 const POLL_IN: u32 = 0x0001;
+const POLL_OUT: u32 = 0x0004;
+const POLL_ERR: u32 = 0x0008;
+const POLL_HUP: u32 = 0x0010;
+const POLL_RDNORM: u32 = 0x0040;
+const POLL_WRNORM: u32 = 0x0100;
+/// `evdev_poll`: an event is queued.
+const READABLE: u32 = POLL_IN | POLL_RDNORM;
+/// `evdev_poll`: the device exists and the client is not revoked.
+const WRITABLE: u32 = POLL_OUT | POLL_WRNORM;
+/// `evdev_poll`: the device is gone or the client revoked.
+const HUNG_UP: u32 = POLL_HUP | POLL_ERR;
 
 /// Slots of MT state kept per device (Linux allocates
 /// `dev->mt->num_slots` from the driver; NARF caps advertised
@@ -842,13 +1032,130 @@ impl DeviceState {
     }
 }
 
-/// One client's ring + waker (Linux `struct evdev_client`):
-/// every open fd gets its own queue, so readers fan out instead
-/// of stealing each other's events (#4139).
+/// One client's ring (Linux `struct evdev_client`): every open fd gets its
+/// own queue, so readers fan out instead of stealing each other's events
+/// (#4139).
 struct ClientRing {
     ring: alloc::collections::VecDeque<EvdevEvent>,
     waker: Option<Waker>,
     alive: bool,
+    /// This client's readable level. Per client, as Linux's
+    /// `evdev_client.wait` is: an event another client has yet to read must
+    /// not make this one's poll return.
+    readiness: Arc<Readiness>,
+    clock: EventClock,
+    /// `evmasks[]`: the types this client has set a mask for. A type with
+    /// no entry passes everything.
+    masks: Vec<(u16, CapBitmap)>,
+    /// A mask dropped an event of the frame being delivered.
+    frame_filtered: bool,
+    /// Events delivered since the last `SYN_REPORT`.
+    frame_len: usize,
+    revoked: bool,
+}
+
+impl ClientRing {
+    fn new(ring: alloc::collections::VecDeque<EvdevEvent>, readiness: Arc<Readiness>) -> Self {
+        Self {
+            ring,
+            waker: None,
+            alive: true,
+            readiness,
+            clock: EventClock::Monotonic,
+            masks: Vec::new(),
+            frame_filtered: false,
+            frame_len: 0,
+            revoked: false,
+        }
+    }
+
+    fn mask(&self, type_: u16) -> Option<&CapBitmap> {
+        self.masks.iter().find(|(t, _)| *t == type_).map(|(_, m)| m)
+    }
+
+    /// `__evdev_is_filtered`.
+    fn is_filtered(&self, type_: u16, code: u16) -> bool {
+        // "EV_SYN and unknown codes are never filtered"
+        if type_ == EventType::Syn as u16 || type_ > EV_MAX {
+            return false;
+        }
+        if self.mask(0).is_some_and(|types| !types.get(type_)) {
+            return true;
+        }
+        if usize::from(code) >= mask_code_count(u32::from(type_)) {
+            return false;
+        }
+        self.mask(type_).is_some_and(|codes| !codes.get(code))
+    }
+
+    /// `evdev_pass_values` for one event: filter, stamp, queue.
+    fn pass(&mut self, ev: EvdevEvent) {
+        if self.is_filtered(ev.type_ as u16, ev.code) {
+            self.frame_filtered = true;
+            return;
+        }
+        if ev.type_ == EventType::Syn && ev.code == syn::SYN_REPORT {
+            let empty = self.frame_filtered && self.frame_len == 0;
+            self.frame_filtered = false;
+            self.frame_len = 0;
+            // "drop empty SYN_REPORT": the masks ate the whole frame.
+            if empty {
+                return;
+            }
+        } else {
+            self.frame_len += 1;
+        }
+        DeviceNodeInner::push_ring(
+            &mut self.ring,
+            EvdevEvent {
+                time: self.clock.stamp(ev.time),
+                ..ev
+            },
+        );
+        self.readiness.set_event(READABLE, 0, READABLE);
+        if let Some(w) = self.waker.take() {
+            narf_lib::deferred_wake::push_pending(core::iter::once(Some(w)));
+        }
+    }
+
+    fn note_drained(&self) {
+        if self.ring.is_empty() {
+            self.readiness.set(0, READABLE);
+        }
+    }
+
+    /// `__evdev_flush_queue`: drop queued events of `type_`, and any
+    /// `SYN_REPORT` that is left closing an empty frame.
+    fn flush_type(&mut self, type_: EventType) {
+        // "init to 1 so a leading SYN_REPORT will not be dropped"
+        let mut kept = 1usize;
+        self.ring.retain(|ev| {
+            let is_report = ev.type_ == EventType::Syn && ev.code == syn::SYN_REPORT;
+            if ev.type_ == type_ || (is_report && kept == 0) {
+                return false;
+            }
+            kept = if is_report { 0 } else { kept + 1 };
+            true
+        });
+        self.note_drained();
+    }
+
+    /// Empty the queue and, if it held anything, leave the client a
+    /// `SYN_DROPPED` so it resynchronises (`evdev_set_clk_type`).
+    fn restart_stream(&mut self) {
+        if self.ring.is_empty() {
+            return;
+        }
+        self.ring.clear();
+        self.queue_syn_dropped();
+    }
+
+    /// `__evdev_queue_syn_dropped`.
+    fn queue_syn_dropped(&mut self) {
+        let now = self.clock.stamp(narf_time::monotonic_ns());
+        DeviceNodeInner::push_ring(&mut self.ring, EvdevEvent::syn_dropped(now));
+        self.readiness.set_event(READABLE, 0, READABLE);
+    }
 }
 
 /// Internal mutable state of a device node's reader set + rings.
@@ -857,21 +1164,29 @@ struct DeviceNodeInner {
     /// first client to open (boot-time key/lid priming).
     backlog: alloc::collections::VecDeque<EvdevEvent>,
     clients: Vec<ClientRing>,
+    /// The client holding `EVIOCGRAB` (`evdev->grab`), by slot.
+    grab: Option<usize>,
     /// Input-core device state for the `EVIOCG*` state ioctls.
     state: DeviceState,
+    /// `dev->keycode[]`, rewritten by `EVIOCSKEYCODE`.
+    keymap: Keymap,
+    /// `dev->keybit`, which follows the keymap.
+    keybit: CapBitmap,
+    /// `dev->absinfo[]`, rewritten by `EVIOCSABS`.
+    abs_info: Vec<(u16, crate::AxisInfo)>,
 }
 
 impl DeviceNodeInner {
-    fn new() -> Self {
+    fn new(caps: &mut DeviceCaps) -> Self {
         Self {
             backlog: alloc::collections::VecDeque::with_capacity(RING_CAP),
             clients: Vec::new(),
+            grab: None,
             state: DeviceState::default(),
+            keymap: core::mem::take(&mut caps.keymap),
+            keybit: caps.keybit.clone(),
+            abs_info: caps.abs_info.clone(),
         }
-    }
-
-    fn any_pending(&self) -> bool {
-        !self.backlog.is_empty() || self.clients.iter().any(|c| c.alive && !c.ring.is_empty())
     }
 
     /// Push one event, dropping the oldest and synthesising SYN_DROPPED
@@ -895,26 +1210,30 @@ impl DeviceNodeInner {
         ring.push_back(ev);
     }
 
-    /// Fan one event out to every live client's ring (or the
-    /// backlog when nobody has the device open).
+    /// Fan one event out to every live client's ring, or to the grabbing
+    /// client's alone (`evdev_events`), or to the backlog when nobody has
+    /// the device open.
     fn push(&mut self, ev: EvdevEvent) {
-        let mut delivered = false;
-        for client in self.clients.iter_mut().filter(|c| c.alive) {
-            Self::push_ring(&mut client.ring, ev);
-            delivered = true;
+        let grab = self.grab;
+        let mut open = false;
+        for (slot, client) in self.clients.iter_mut().enumerate() {
+            if !client.alive {
+                continue;
+            }
+            open = true;
+            if client.revoked || grab.is_some_and(|holder| holder != slot) {
+                continue;
+            }
+            client.pass(ev);
         }
-        if !delivered {
+        if !open {
             Self::push_ring(&mut self.backlog, ev);
         }
     }
 
-    /// Wake all parked reader wakers.
-    fn wake_readers(&mut self) {
-        for client in self.clients.iter_mut() {
-            if let Some(w) = client.waker.take() {
-                narf_lib::deferred_wake::push_pending(core::iter::once(Some(w)));
-            }
-        }
+    /// The live client in `slot`.
+    fn client(&mut self, slot: usize) -> Option<&mut ClientRing> {
+        self.clients.get_mut(slot).filter(|c| c.alive)
     }
 }
 
@@ -924,14 +1243,11 @@ impl DeviceNodeInner {
 /// Analogous to Linux `struct evdev` (`evdev.c:27`).
 pub struct DeviceNode {
     pub id: DeviceId,
+    /// Capabilities as registered. [`DeviceNode::current_caps`] adds what
+    /// `EVIOCSKEYCODE` and `EVIOCSABS` have changed since.
     pub caps: DeviceCaps,
     alive: AtomicBool,
     inner: IrqSafeSpinLock<DeviceNodeInner>,
-    /// The durable readable level for this device's event ring. Every open
-    /// evdev file reaches this cell through its Reader, so dispatch wakes only
-    /// poll/epoll waiters interested in this device rather than every parked
-    /// I/O waiter in the system.
-    readiness: Readiness,
     /// Count of push calls (diagnostic).
     pub push_count: AtomicU32,
     /// Count of dropped events (diagnostic).
@@ -1044,13 +1360,13 @@ pub fn request_sysrq(code: u16) {
 }
 
 impl DeviceNode {
-    fn new(id: DeviceId, caps: DeviceCaps) -> Self {
+    fn new(id: DeviceId, mut caps: DeviceCaps) -> Self {
+        let inner = DeviceNodeInner::new(&mut caps);
         Self {
             id,
             caps,
             alive: AtomicBool::new(true),
-            inner: IrqSafeSpinLock::new(DeviceNodeInner::new()),
-            readiness: Readiness::new(0),
+            inner: IrqSafeSpinLock::new(inner),
             push_count: AtomicU32::new(0),
             drop_count: AtomicU32::new(0),
             readers: AtomicU32::new(0),
@@ -1172,11 +1488,6 @@ impl DeviceNode {
                 self.drop_count.fetch_add(1, Ordering::Relaxed);
             }
             self.push_count.fetch_add(1, Ordering::Relaxed);
-            // Keep the ring and the readiness level under the same device lock.
-            // A poller can therefore either observe the queued event while arming,
-            // or register first and be woken by this IRQ-safe cell update.
-            self.readiness.set_event(POLL_IN, 0, POLL_IN);
-            g.wake_readers();
         }
         // Fire the producer's output hook outside the ring lock —
         // the hook may itself take producer locks (i8042's LED
@@ -1196,11 +1507,16 @@ impl DeviceNode {
         self.alive.store(false, Ordering::Release);
         let now = narf_time::monotonic_ns();
         let mut g = self.inner.lock();
+        // Every client learns of the removal, a grab and masks aside.
+        g.grab = None;
         g.push(EvdevEvent::syn_dropped(now));
-        // The queued terminal marker is readable and must wake every poller
-        // before it can observe device removal.
-        self.readiness.set_event(POLL_IN, 0, POLL_IN);
-        g.wake_readers();
+        for client in g.clients.iter_mut().filter(|c| c.alive) {
+            // `evdev_hangup`: wake every poller with EPOLLHUP | EPOLLERR.
+            client.readiness.set(HUNG_UP, WRITABLE);
+            if let Some(w) = client.waker.take() {
+                narf_lib::deferred_wake::push_pending(core::iter::once(Some(w)));
+            }
+        }
     }
 
     /// `true` while the device is registered.
@@ -1216,7 +1532,8 @@ impl DeviceNode {
 
     /// Allocate a client ring for a new Reader and return its
     /// index. The first live client inherits the backlog.
-    fn alloc_waker_slot(&self) -> usize {
+    fn alloc_client(&self) -> (usize, Arc<Readiness>) {
+        let readiness = Arc::new(Readiness::new(WRITABLE));
         let mut g = self.inner.lock();
         let backlog = if g.clients.iter().all(|c| !c.alive) {
             core::mem::replace(
@@ -1226,45 +1543,45 @@ impl DeviceNode {
         } else {
             alloc::collections::VecDeque::with_capacity(RING_CAP)
         };
-        // Reuse a dead slot so the table stays bounded by opens.
-        if let Some(idx) = g.clients.iter().position(|c| !c.alive) {
-            g.clients[idx] = ClientRing {
-                ring: backlog,
-                waker: None,
-                alive: true,
-            };
-            return idx;
+        if !backlog.is_empty() {
+            readiness.set(READABLE, 0);
         }
-        let idx = g.clients.len();
-        g.clients.push(ClientRing {
-            ring: backlog,
-            waker: None,
-            alive: true,
-        });
-        idx
+        let client = ClientRing::new(backlog, readiness.clone());
+        // Reuse a dead slot so the table stays bounded by opens.
+        let slot = match g.clients.iter().position(|c| !c.alive) {
+            Some(slot) => {
+                g.clients[slot] = client;
+                slot
+            }
+            None => {
+                g.clients.push(client);
+                g.clients.len() - 1
+            }
+        };
+        (slot, readiness)
     }
 
-    fn release_client(&self, slot_idx: usize) {
+    /// `evdev_release`: the grab goes with its holder.
+    fn release_client(&self, slot: usize) {
         let mut g = self.inner.lock();
-        if let Some(client) = g.clients.get_mut(slot_idx) {
+        if g.grab == Some(slot) {
+            g.grab = None;
+        }
+        if let Some(client) = g.clients.get_mut(slot) {
             client.alive = false;
             client.ring.clear();
             client.waker = None;
-        }
-        if !g.any_pending() {
-            self.readiness.set(0, POLL_IN);
+            client.masks.clear();
         }
     }
 
-    /// Pop the oldest event for the client at `slot_idx`, or
+    /// Pop the oldest event for the client at `slot`, or
     /// return `Poll::Pending` + register `cx.waker()`.
-    fn poll_for_reader(&self, slot_idx: usize, cx: &mut Context<'_>) -> Poll<Option<EvdevEvent>> {
+    fn poll_for_reader(&self, slot: usize, cx: &mut Context<'_>) -> Poll<Option<EvdevEvent>> {
         let mut g = self.inner.lock();
-        if let Some(client) = g.clients.get_mut(slot_idx) {
+        if let Some(client) = g.clients.get_mut(slot) {
             if let Some(ev) = client.ring.pop_front() {
-                if !g.any_pending() {
-                    self.readiness.set(0, POLL_IN);
-                }
+                client.note_drained();
                 return Poll::Ready(Some(ev));
             }
             client.waker = Some(cx.waker().clone());
@@ -1273,6 +1590,89 @@ impl DeviceNode {
             return Poll::Ready(None);
         }
         Poll::Pending
+    }
+
+    // ── Keymap and axis parameters ─────────────────────────────────
+
+    /// The capability set as it stands now: the registered one with the
+    /// key bits `EVIOCSKEYCODE` moved and the ranges `EVIOCSABS` set.
+    pub fn current_caps(&self) -> DeviceCaps {
+        let mut caps = self.caps.clone();
+        let g = self.inner.lock();
+        caps.keybit = g.keybit.clone();
+        caps.abs_info.clone_from(&g.abs_info);
+        caps
+    }
+
+    /// `input_get_keycode`: the row `selector` names, with its index.
+    /// `None` (Linux `-EINVAL`) when there is no such row, or the device
+    /// has no keymap at all.
+    pub fn keymap_entry(&self, selector: KeymapSelector) -> Option<(u16, KeymapEntry)> {
+        let g = self.inner.lock();
+        let index = g.keymap.locate(selector)?;
+        Some((index as u16, g.keymap.entries[index]))
+    }
+
+    /// `input_set_keycode`: remap one row. `false` is Linux's `-EINVAL`: a
+    /// keycode past `KEY_MAX`, or no such row.
+    ///
+    /// A key that no row produces any more leaves `keybit`, and if it is
+    /// down it is released first, since its real release will now arrive
+    /// under another code.
+    pub fn set_keycode(&self, selector: KeymapSelector, keycode: u16) -> bool {
+        if keycode > key::KEY_MAX {
+            return false;
+        }
+        let stuck = {
+            let mut g = self.inner.lock();
+            let Some(index) = g.keymap.locate(selector) else {
+                return false;
+            };
+            let old = core::mem::replace(&mut g.keymap.entries[index].keycode, keycode);
+            if !g.keymap.entries.iter().any(|e| e.keycode == old) {
+                g.keybit.clear(old);
+            }
+            g.keybit.set(keycode);
+            // "Make sure KEY_RESERVED did not get enabled."
+            g.keybit.clear(key::KEY_RESERVED);
+            (!g.keybit.get(old) && g.state.key.get(old)).then_some(old)
+        };
+        if let Some(code) = stuck {
+            dispatch_key_to_node(self, code, false);
+        }
+        true
+    }
+
+    /// The keycode `scancode` produces on this device. `fallback`, the
+    /// producer's own translation, stands for a scancode the keymap has no
+    /// row for.
+    pub fn keycode_for(&self, scancode: u32, fallback: u16) -> u16 {
+        let g = self.inner.lock();
+        match g.keymap.position(scancode) {
+            Some(index) => g.keymap.entries[index].keycode,
+            None => fallback,
+        }
+    }
+
+    /// [`DeviceNode::keycode_for`] for the in-kernel console, which takes
+    /// [`crate::KeyCode`]s: `Unknown` for a scancode mapped to nothing.
+    pub fn console_key_for(&self, scancode: u32, fallback: crate::KeyCode) -> crate::KeyCode {
+        match self.keycode_for(scancode, fallback as u16) {
+            key::KEY_RESERVED => crate::KeyCode::Unknown,
+            code => crate::KeyCode::from_evdev(code),
+        }
+    }
+
+    /// `EVIOCSABS`: replace an axis's value and range.
+    pub fn set_abs(&self, axis: u16, value: i32, info: crate::AxisInfo) {
+        let mut g = self.inner.lock();
+        if let Some(slot) = g.state.abs.get_mut(usize::from(axis)) {
+            *slot = value;
+        }
+        match g.abs_info.iter_mut().find(|(code, _)| *code == axis) {
+            Some((_, current)) => *current = info,
+            None => g.abs_info.push((axis, info)),
+        }
     }
 }
 
@@ -1289,23 +1689,42 @@ impl DeviceNode {
 /// Analogous to Linux `struct evdev_client` (`evdev.c:36`).
 pub struct Reader {
     node: Arc<DeviceNode>,
-    waker_slot: usize,
+    slot: usize,
+    readiness: Arc<Readiness>,
+}
+
+/// A grab request refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GrabError {
+    /// The device is already grabbed (`-EBUSY`), by this client or another.
+    Busy,
+    /// This client does not hold the grab it wants to drop (`-EINVAL`).
+    NotHeld,
 }
 
 impl core::fmt::Debug for Reader {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Reader")
             .field("device", &self.node.id)
-            .field("waker_slot", &self.waker_slot)
+            .field("slot", &self.slot)
             .finish()
     }
 }
 
 impl Reader {
     fn new(node: Arc<DeviceNode>) -> Self {
-        let waker_slot = node.alloc_waker_slot();
+        let (slot, readiness) = node.alloc_client();
         node.readers.fetch_add(1, Ordering::AcqRel);
-        Self { node, waker_slot }
+        Self {
+            node,
+            slot,
+            readiness,
+        }
+    }
+
+    /// The device this reader is attached to.
+    pub fn node(&self) -> &Arc<DeviceNode> {
+        &self.node
     }
 
     /// Non-blocking poll: returns the oldest event or `None` if the ring
@@ -1313,13 +1732,9 @@ impl Reader {
     /// and the ring is drained.
     pub fn poll_event(&self) -> Option<EvdevEvent> {
         let mut g = self.node.inner.lock();
-        let event = g
-            .clients
-            .get_mut(self.waker_slot)
-            .and_then(|c| c.ring.pop_front());
-        if !g.any_pending() {
-            self.node.readiness.set(0, POLL_IN);
-        }
+        let client = g.client(self.slot)?;
+        let event = client.ring.pop_front();
+        client.note_drained();
         event
     }
 
@@ -1327,10 +1742,11 @@ impl Reader {
     /// event pending. Used by `poll_readiness()` to avoid draining the
     /// ring as a side-effect of checking.
     pub fn has_pending(&self) -> bool {
-        let g = self.node.inner.lock();
-        g.clients
-            .get(self.waker_slot)
-            .is_some_and(|c| c.alive && !c.ring.is_empty())
+        self.node
+            .inner
+            .lock()
+            .client(self.slot)
+            .is_some_and(|c| !c.ring.is_empty())
     }
 
     /// Is the underlying device still alive?
@@ -1346,32 +1762,134 @@ impl Reader {
         WaitEventFuture { reader: self }
     }
 
-    /// Atomically arm a poll/epoll waiter on this device's event ring.
-    pub fn arm_readiness(&self, task_id: u64, interest: u32, waker: &Waker) -> Poll<u32> {
-        self.node.readiness.arm(task_id, interest, waker)
+    /// This client's poll level: readable while its ring holds an event,
+    /// writable while the device exists, hung up afterwards (`evdev_poll`).
+    pub fn readiness(&self) -> &Readiness {
+        &self.readiness
     }
 
-    /// Persistently arm an epoll registration on this device's event ring.
-    pub fn arm_readiness_persistent(&self, id: u64, interest: u32, waker: &Waker) -> u32 {
-        self.node.readiness.arm_persistent(id, interest, waker)
+    /// `EVIOCGRAB(1)`: from here on only this client gets the device's
+    /// events. Linux refuses a second grab even from the holder.
+    pub fn grab(&self) -> Result<(), GrabError> {
+        let mut g = self.node.inner.lock();
+        if g.grab.is_some() {
+            return Err(GrabError::Busy);
+        }
+        g.grab = Some(self.slot);
+        Ok(())
     }
 
-    /// Persistently arm an exclusive epoll registration on this event ring.
-    pub fn arm_readiness_persistent_exclusive(&self, id: u64, interest: u32, waker: &Waker) -> u32 {
+    /// `EVIOCGRAB(0)`.
+    pub fn ungrab(&self) -> Result<(), GrabError> {
+        let mut g = self.node.inner.lock();
+        if g.grab != Some(self.slot) {
+            return Err(GrabError::NotHeld);
+        }
+        g.grab = None;
+        Ok(())
+    }
+
+    /// `evdev_revoke`: this client gets no more events and drops its grab.
+    pub fn revoke(&self) {
+        let mut g = self.node.inner.lock();
+        if g.grab == Some(self.slot) {
+            g.grab = None;
+        }
+        if let Some(client) = g.client(self.slot) {
+            client.revoked = true;
+            client.ring.clear();
+            client.readiness.set(HUNG_UP, READABLE | WRITABLE);
+        }
+    }
+
+    pub fn is_revoked(&self) -> bool {
         self.node
-            .readiness
-            .arm_persistent_exclusive(id, interest, waker)
+            .inner
+            .lock()
+            .client(self.slot)
+            .is_some_and(|c| c.revoked)
     }
 
-    /// Remove this task's poll/epoll registration from the device cell.
-    pub fn disarm_readiness(&self, task_id: u64) {
-        self.node.readiness.disarm(task_id);
+    /// Put a just-opened client on `clock`, restamping what it inherited
+    /// from the backlog.
+    pub fn start_on_clock(&self, clock: EventClock) {
+        let mut g = self.node.inner.lock();
+        if let Some(client) = g.client(self.slot) {
+            let from = client.clock.offset_ns();
+            for ev in client.ring.iter_mut() {
+                ev.time = clock.stamp(ev.time.saturating_add_signed(-from));
+            }
+            client.clock = clock;
+        }
+    }
+
+    /// `evdev_set_clk_type`: "Flush pending events and queue SYN_DROPPED
+    /// event, but only if the queue is not empty."
+    pub fn set_clock(&self, clock: EventClock) {
+        let mut g = self.node.inner.lock();
+        if let Some(client) = g.client(self.slot) {
+            if client.clock != clock {
+                client.clock = clock;
+                client.restart_stream();
+            }
+        }
+    }
+
+    /// `evdev_set_mask` for a type [`mask_code_count`] covers.
+    pub fn set_mask(&self, type_: u16, mask: CapBitmap) {
+        let mut g = self.node.inner.lock();
+        if let Some(client) = g.client(self.slot) {
+            match client.masks.iter_mut().find(|(t, _)| *t == type_) {
+                Some((_, current)) => *current = mask,
+                None => client.masks.push((type_, mask)),
+            }
+        }
+    }
+
+    /// The mask set for `type_`; `None` while everything passes.
+    pub fn mask(&self, type_: u16) -> Option<CapBitmap> {
+        self.node
+            .inner
+            .lock()
+            .client(self.slot)
+            .and_then(|c| c.mask(type_).cloned())
+    }
+
+    /// `evdev_handle_get_val`: the current state bitmap of `type_`
+    /// (key, LED, sound or switch), read together with dropping this
+    /// client's queued events of that type, which it already reflects.
+    /// `None` for any other type.
+    pub fn sync_state(&self, type_: EventType) -> Option<CapBitmap> {
+        let mut g = self.node.inner.lock();
+        let bits = match type_ {
+            EventType::Key => g.state.key.clone(),
+            EventType::Sw => g.state.sw.clone(),
+            EventType::Snd => g.state.snd.clone(),
+            EventType::Led => {
+                let mut bits = CapBitmap::new();
+                bits.words[0] = u64::from(self.node.led_state());
+                bits
+            }
+            _ => return None,
+        };
+        if let Some(client) = g.client(self.slot) {
+            client.flush_type(type_);
+        }
+        Some(bits)
+    }
+
+    /// `evdev_queue_syn_dropped`: a state copy failed after the matching
+    /// events were flushed, so the client has to resynchronise.
+    pub fn queue_syn_dropped(&self) {
+        if let Some(client) = self.node.inner.lock().client(self.slot) {
+            client.queue_syn_dropped();
+        }
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.node.release_client(self.waker_slot);
+        self.node.release_client(self.slot);
         self.node.readers.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1391,7 +1909,7 @@ impl core::future::Future for WaitEventFuture<'_> {
     type Output = Option<EvdevEvent>;
 
     fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.reader.node.poll_for_reader(self.reader.waker_slot, cx)
+        self.reader.node.poll_for_reader(self.reader.slot, cx)
     }
 }
 
@@ -1536,7 +2054,7 @@ impl Router {
             .devices
             .iter()
             .find(|n| n.id == id && n.is_alive())
-            .map(|n| n.caps.clone())
+            .map(|n| n.current_caps())
     }
 
     /// Current LED bitmap of a registered device, or `None` if the
@@ -1630,20 +2148,29 @@ pub fn dispatch_key_to_node(node: &DeviceNode, code: u16, pressed: bool) {
 /// in the same frame, as Linux atkbd/hid do, then SYN_REPORT.
 /// Keymap-from-scancode tools read the MSC_SCAN; consumers that
 /// do not know it ignore it within the frame.
+///
+/// The node's keymap decides the keycode, so a remap through
+/// `EVIOCSKEYCODE` takes effect here; `code` stands for a scancode the
+/// keymap has no row for. A scancode that maps to nothing (`KEY_RESERVED`,
+/// or past `KEY_MAX`) reports only its `MSC_SCAN`: that is how a user finds
+/// out which scancode an unknown key sends.
 pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: bool, scan: u32) {
     let now = narf_time::monotonic_ns();
+    let code = node.keycode_for(scan, code);
     node.dispatch(EvdevEvent {
         time: now,
         type_: EventType::Msc,
         code: msc::MSC_SCAN,
         value: scan as i32,
     });
-    node.dispatch(EvdevEvent {
-        time: now,
-        type_: EventType::Key,
-        code,
-        value: if pressed { 1 } else { 0 },
-    });
+    if code != key::KEY_RESERVED && code <= key::KEY_MAX {
+        node.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code,
+            value: if pressed { 1 } else { 0 },
+        });
+    }
     node.dispatch(EvdevEvent::syn_report(now));
 }
 
@@ -1706,7 +2233,7 @@ pub fn snapshot_devices() -> Vec<DeviceSnapshot> {
         .map(|n| DeviceSnapshot {
             id: n.id,
             alive: true,
-            caps: n.caps.clone(),
+            caps: n.current_caps(),
         })
         .collect()
 }
