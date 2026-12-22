@@ -244,7 +244,7 @@ registry's PCM/control files implement the ALSA ABI; syscall handlers contain
 no sound-card lookup or driver-specific request branches. Device mmap validation
 runs before VMA replacement, and direct mappings atomically retain their backing
 allocation and frames. Device errors propagate instead of selecting a copied
-file fallback. Mapped-file owners enforce device protection limits on mprotect.
+file fallback. A mapping keeps its device's protection limits for mprotect.
 ALSA's EBADFD (77), ENXIO (6), EPIPE (32), ESTRPIPE (86), ENOSPC (28),
 EAGAIN (11), ENOTTY (25) and EFAULT
 (14) remain distinct. PCM EPIPE does not raise the pipe/socket SIGPIPE signal.
@@ -463,7 +463,8 @@ ELF `PT_LOAD` construction follows Linux's BSS split: file-image pages are
 materialized, the unused tail of the final file page is zero-filled, and every
 following full page through `p_memsz` is private anonymous demand-zero memory.
 Untouched BSS therefore consumes neither a frame nor fork-COW ownership, while
-first access observes zeroes with the segment's original permissions.
+first access observes zeroes with the segment's original permissions. A segment
+with a zero `p_memsz` maps nothing.
 
 The stat family (`stat`, `lstat`, `fstat`, `newfstatat`) writes the
 architecture's uapi `struct stat`: the 144-byte x86_64 layout
@@ -709,7 +710,7 @@ file (`FileOps::anon_name`, perf events among them), a `memfd_secret`
 file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
 `noexec` mount. It also clears the mapping's `VM_MAYEXEC`
-(`MappingProvenance::noexec`): `mprotect` refuses `PROT_EXEC` on it with
+(`RegionPerms::NO_MAY_EXEC`): `mprotect` refuses `PROT_EXEC` on it with
 `EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
 such a mapping.
 
@@ -878,8 +879,14 @@ discarding resident private backing. Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
 fragment unchanged. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
-`VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, and a SysV
-segment attached with `SHM_RDONLY` cannot be made writable. `mincore(2)` samples
+`VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, a SysV
+segment attached with `SHM_RDONLY` cannot be made writable, and `mmap` gives a
+file mapping the limits that `do_mmap` and `f_op->mmap` do (no write through a
+shared mapping of a descriptor not open for writing or of a write-sealed memfd,
+no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
+`mmap_shared_max_prot` leaves out). The limits are part of the mapping, go with
+its splits, moves and fork copies, and are asked under the locks the change is
+published under. `mincore(2)` samples
 the complete range under one coherent
 address-space metadata snapshot, reports lazy pages as nonresident and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
@@ -1618,7 +1625,8 @@ validation order. `shmat(2)` validates signed ids and address shape first,
 rounds `SHM_RND` addresses to `SHMLBA`, requires a non-null address for
 `SHM_REMAP`, ignores otherwise unknown attach bits, and checks the requested
 read/write/execute permission before mapping. A fixed attach rejects overlap
-with `EINVAL` unless `SHM_REMAP` is present; replacement, registration, and
+with `EINVAL` unless `SHM_REMAP` is present, then an address below the lowest
+one `mmap` gives (`USER_FIXED_FLOOR`) with `EPERM`; replacement, registration, and
 materialization maintain exact rollback and backing-lifetime accounting. Like
 a `MAP_FIXED` `mmap`, `SHM_REMAP` retires the file-mapping owner rows (§3.2)
 of what it replaces in the same VMA transaction, and with them the lifetime
@@ -3347,7 +3355,8 @@ and the change. `munmap`, `shmat(SHM_REMAP)`, `mremap`, `mbind` and `mseal`
 check under the VMA transaction they change in, and a destructive `MAP_FIXED`
 `mmap` checks again under the transaction it publishes in, since it prepares
 the new backing between the two. `mprotect` cannot hold the transaction,
-which the address space takes inside each change, so it holds
+which the address space takes inside each change (with the check of
+`RegionPerms::may`), so it holds
 `mapped_file::with_unsplittable_lock` (a per-address-space lock ordered after
 a SysV mapping transaction and before the VMA transaction) from its check to
 its last change; every publication of a `no_split` row (an `mmap` of a file
@@ -4142,9 +4151,13 @@ an address space of its own class (`load_elf_into_at_file` answers
   loader run directly; randomized by the user-image slot) and whether it
   wants `READ_IMPLIES_EXEC` (no PT_GNU_STACK). Fork copies the entry and the
   address-space drop hook removes it. `brk(2)` on an IA-32 address space grows
-  from `start_brk` up to the mmap floor.
+  from `start_brk` up to the mmap floor; an image whose `start_brk` is below
+  the lowest mappable address has no heap, and its break stays where it is.
 - `MAP_FIXED`/`MREMAP_FIXED` in an IA-32 address space may name any address
   from `COMPAT32_MMAP_MIN_ADDR` (64 KiB, Linux's default `mmap_min_addr`).
+- The same floors hold for the address of `shmat(2)` and for every nonempty
+  PT_LOAD of a program or its interpreter at its load address: below them both
+  are `EPERM` (`security_mmap_addr`).
 - `MAP_FIXED`/`MREMAP_FIXED` in a 64-bit address space may name any address
   from `USER_FIXED_FLOOR` (64 KiB, Linux's default `mmap_min_addr`). The floor
   was 512 GiB while PML4[0] carried the kernel low identity map; e9011c1 left

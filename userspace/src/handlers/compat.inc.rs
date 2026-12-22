@@ -4754,6 +4754,11 @@ fn do_execve_resolved(
             ctx.set_return(errno_ret(EACCES));
             return;
         }
+        // `security_mmap_addr` refused one of the image's segments.
+        Err(crate::process::ProcessLoadError::Load(crate::LoadBytesError::BelowMmapMinAddr)) => {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
         Err(_) => {
             // Malformed ELF (bad magic, unsupported class, etc.) → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));
@@ -21978,7 +21983,7 @@ mod handler_sys_mlock2;
 mod handler_sys_mlockall;
 #[path = "sys_mmap.rs"]
 mod handler_sys_mmap;
-pub(crate) use handler_sys_mmap::load_file_demand_page;
+pub(crate) use handler_sys_mmap::{load_file_demand_page, user_fixed_floor};
 #[path = "sys_mount.rs"]
 mod handler_sys_mount;
 #[path = "sys_mount_for_test.rs"]

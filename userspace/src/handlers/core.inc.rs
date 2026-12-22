@@ -12961,11 +12961,13 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// flags would not change, and otherwise its split is EINVAL after that VMA's
 /// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
 ///
-/// Linux makes those checks and changes under one `mmap_write_lock`. The
-/// address space takes its VMA transaction inside each change here, so the
-/// whole call holds [`crate::mapped_file::with_unsplittable_lock`] instead:
-/// a CLONE_VM sibling cannot map or move a perf ring into the range's ends
-/// between the check and the change that would cut it.
+/// Linux makes those checks and changes under one `mmap_write_lock`. What a
+/// mapping may never become ([`RegionPerms::may`]) is in the mapping itself,
+/// and the address space asks it under the locks that publish the change. It
+/// takes its VMA transaction inside each change here, so the whole call holds
+/// [`crate::mapped_file::with_unsplittable_lock`] instead: a CLONE_VM sibling
+/// cannot map or move a perf ring into the range's ends between the check and
+/// the change that would cut it.
 fn mprotect_core(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
@@ -13003,9 +13005,6 @@ fn mprotect_unsplit(
         if next < lo {
             mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
         }
-        if !crate::mapped_file::protection_allowed(as_ref.identity(), lo, hi - lo, prot) {
-            return Err(EACCES);
-        }
         let Some(old) = as_ref
             .perms_intersecting(VirtAddr::new(lo), hi - lo)
             .first()
@@ -13013,7 +13012,7 @@ fn mprotect_unsplit(
         else {
             return Err(ENOMEM);
         };
-        if mdwe_denies(task, old, perms.prot_only()) {
+        if !old.may(perms) || mdwe_denies(task, old, perms.prot_only()) {
             return Err(EACCES);
         }
         // `if (newflags == oldflags)`: the protection bits and, as
@@ -13076,9 +13075,6 @@ fn mprotect_apply(
     prot: u32,
     key: Option<u8>,
 ) -> Result<(), i64> {
-    if !crate::mapped_file::protection_allowed(as_ref.identity(), base.as_u64(), len, prot) {
-        return Err(EACCES);
-    }
     let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
     let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a

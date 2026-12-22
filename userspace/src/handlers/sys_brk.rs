@@ -262,6 +262,46 @@ mod tests {
         smoke_brk_break_is_address_space_scoped_and_inherited
     );
 
+    /// An IA-32 heap starts at the lowest mappable address or above it. An
+    /// image that would put it lower has none: the break stays where it is and
+    /// nothing is mapped.
+    fn smoke_brk_compat32_heap_starts_at_the_lowest_mappable_address() -> TestResult {
+        const FLOOR: u64 = AddressSpace::COMPAT32_MMAP_MIN_ADDR;
+        for (start_brk, has_heap) in [(0, false), (0x1000, false), (FLOOR, true)] {
+            // SAFETY: kernel tests run with paging live and the frame
+            // allocator initialised, satisfying new_for_user's contract.
+            let aspace = match unsafe { AddressSpace::new_for_user_compat32() } {
+                Ok(aspace) => aspace,
+                Err(_) => return TestResult::Fail("new_for_user_compat32 failed"),
+            };
+            let mm = crate::compat32::mm::CompatMm {
+                start_brk,
+                read_implies_exec: false,
+            };
+            crate::compat32::mm::register(aspace.identity(), mm);
+            let start = brk_core(&aspace, 0);
+            if (start == start_brk) != has_heap {
+                return TestResult::Fail("wrong start of an IA-32 heap");
+            }
+            for wanted in [start_brk + 0x2000, start + 0x2000] {
+                let end = if has_heap { wanted } else { start };
+                if brk_core(&aspace, wanted) != end {
+                    return TestResult::Fail("wrong break of an IA-32 heap");
+                }
+            }
+            if aspace.lookup(VirtAddr::new(start_brk)).is_some() != has_heap
+                || aspace.lookup(VirtAddr::new(start)).is_some() != has_heap
+            {
+                return TestResult::Fail("wrong mappings of an IA-32 heap");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace",
+        smoke_brk_compat32_heap_starts_at_the_lowest_mappable_address
+    );
+
     /// Count heap VMAs (bases inside the brk arena) currently registered.
     fn heap_vma_count(aspace: &AddressSpace) -> usize {
         aspace
