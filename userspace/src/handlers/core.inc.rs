@@ -640,6 +640,8 @@ pub fn install_task_id_lookup(lookup: TaskIdLookupFn) {
         }
         crate::task::with_task_local(tid, |task| task.storage_io.clone())
     });
+    // What an I/O scheduler goes by (`bio_set_ioprio`).
+    narf_block::dispatch::install_ioprio(current_ioprio);
     // Disks whose queue has `add_random` on feed completion timings to
     // the CSPRNG pool (`add_disk_randomness`).
     narf_block::knobs::install_disk_randomness(Some(

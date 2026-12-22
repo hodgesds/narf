@@ -8197,6 +8197,35 @@ fn ioprio_of_task(task: u64) -> u32 {
         .unwrap_or(IOPRIO_DEFAULT)
 }
 
+/// `get_current_ioprio`: what `ioprio_set` gave the calling task, or by its
+/// scheduling policy and nice value (`task_nice_ioclass`,
+/// `task_nice_ioprio`).
+pub(crate) fn current_ioprio() -> u16 {
+    const CLASS_SHIFT: u32 = 13;
+    let task = current_task_id();
+    let given = if IOPRIO_ROWS.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        0
+    } else {
+        IOPRIO_TABLE
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&task))
+            .map_or(0, |v| v.load(core::sync::atomic::Ordering::Acquire))
+    };
+    if given >> CLASS_SHIFT != 0 {
+        return given as u16;
+    }
+    let class = match sched_policy_of(task).0 {
+        // SCHED_FIFO, SCHED_RR, SCHED_DEADLINE.
+        1 | 2 | 6 => 1,
+        // SCHED_IDLE.
+        5 => 3,
+        _ => 2,
+    };
+    let level = (nice_of_task(task) + 20).clamp(0, 39) / 5;
+    ((class << CLASS_SHIFT) | level) as u16
+}
+
 /// Materialise/update a task's `io_context`. The Arc is load-bearing:
 /// `clone(CLONE_IO)` installs the same Arc in parent and child, so a later
 /// ioprio_set through either task is immediately visible through the other.

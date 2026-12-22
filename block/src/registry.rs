@@ -633,14 +633,6 @@ fn register_entry(
     };
     // Outside the registry lock: the hook may read the device.
     crate::disk_policy::note_registered(&entry, replaced);
-    // Wave G: pair every registered device with a default
-    // `IoScheduler` slot (boxed `DeadlineScheduler`). Reservation is
-    // idempotent on `name` — a second `register_block_device` for
-    // the same name resets the policy to the default, matching the
-    // entry-replace semantics above. A driver that installed a
-    // non-default policy must re-`install_io_scheduler` after
-    // re-bring-up.
-    crate::io_scheduler::reserve_io_scheduler_slot(name);
     Ok(())
 }
 

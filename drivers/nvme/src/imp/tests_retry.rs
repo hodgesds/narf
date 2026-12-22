@@ -386,7 +386,7 @@ fn smoke_nvme_timed_out_buffer_retained_while_device_live() -> TestResult {
     let retained0 = super::retained_io_buffers();
     let post = |fx: &super::tests_cid::FakeCidCtrl| -> Option<Cmd> {
         let q = fx.ctrl.io_queues()[0].clone();
-        let tag = q.try_alloc_tag(None)?;
+        let tag = q.try_alloc_tag()?;
         let mut sqe = super::Sqe::zero();
         sqe.cdw0 = super::IoOpcode::Read as u32;
         sqe.nsid = 1;

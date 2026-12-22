@@ -173,23 +173,43 @@ not a copy stage.
 
 ### 3.3 I/O scheduler
 
-Baseline algorithm: **deadline + fair-share**.
+`block/src/mq_deadline.rs` is Linux's **mq-deadline**
+(`block/mq-deadline.c`), one per disk, in the software stage (§3.8). A
+disk with a queue has it or none (`queue/scheduler`,
+`QueueKnobs::set_scheduler`); as `elevator_get_default` has it, a disk with
+one hardware queue starts with mq-deadline and one with several without.
 
-- Each request carries a `QosHint`. Latency-class requests get a
-  short deadline (default 1 ms); throughput-class requests get a
-  longer deadline (default 100 ms); background-class requests yield
-  to the others.
-- **Per-`Cap<BlockDevice>` rate limiting**, not per-task. Each cap
-  carries a configurable token bucket (tokens-per-second, default
-  unlimited). Revocation of the cap atomically removes its bucket
-  from the scheduler's accounting table. Per-cap is correct because
-  one task may hold multiple caps with different rates (e.g. a fast
-  log device + a throttled scratch device).
-- Priority inversion avoided by treating the highest-class pending
-  request as the scheduler's head-of-line.
+- **Classes.** A request carries its submitter's I/O priority
+  (`ioprio_set`, else from its scheduling policy and nice value, through
+  the hook `dispatch::install_ioprio`). Real-time requests go before
+  best-effort ones and those before idle ones, and a class waits while a
+  higher one has requests queued or at the device; a request that waited for
+  `prio_aging_expire` (10 s) goes regardless.
+- **Order.** Within a class, reads and writes go in batches of up to
+  `fifo_batch` (16) requests by ascending sector. A new batch starts with
+  the oldest request once that has waited `read_expire` (500 ms) or
+  `write_expire` (5 s), else goes on from where the last one ended. Reads go
+  first, but at most `writes_starved` (2) batches while a write waits.
+- **Merging** with the neighbours by sector (`elv_merge`), in front only
+  with `front_merges`.
+- **Limits.** `nr_requests` counts the requests of a hardware queue in the
+  scheduler and at the device (twice the device's tags at first, up to
+  2048); writes take only the first `async_depth` of these tags
+  (`dd_limit_depth`).
 
-Deliberately simpler than Linux's mq-deadline/BFQ. Replaceable per
-device via `BlockSchedulerPolicy` if a specific workload demands it.
+`Tunable` names these settings, `QueueKnobs::set_sched_tunable` changes
+them. A change of scheduler moves the queued requests over in order of
+arrival. `QosHint` is a hint to the driver and does not enter into this.
+
+LINUX-GAP: there is no kyber and no BFQ; two queued requests do not merge
+with each other, be it that a third one joined them or that one comes from a
+plug (`blk_mq_sched_try_insert_merge`); a request takes a device tag of any
+hardware queue, not only its submitter's; `/proc/diskstats` counts from the
+dispatch, not from the submission; `async_depth` starts over with the new `nr_requests` when that is stored,
+where 6.8 takes the old, and compares the tag
+number in the whole hardware queue, where Linux 6.8 does so in each word of
+its bitmap; a switch does not wait for the requests at the device. There
+are no zoned disks, so no zone locks.
 
 ### 3.4 Multi-queue dispatch
 
@@ -624,9 +644,11 @@ impl QueueKnobs {
     pub fn set_nomerges(&self, v: u32);
     pub fn set_rq_affinity(&self, v: u32);
     pub fn plug(self: &Arc<Self>) -> dispatch::Plug;                         // blk_start_plug
-    pub fn hctx_tags(&self) -> Vec<dispatch::HctxTags>; // per hctx: busy, tag bitmap, waiting
+    pub fn set_scheduler(&self, scheduler: Scheduler);  // None | MqDeadline; elevator_change
+    pub fn set_sched_tunable(&self, which: Tunable, value: i32) -> Result<(), KnobError>;
+    pub fn hctx_tags(&self) -> Vec<dispatch::HctxTags>; // per hctx: tags of device and scheduler, waiting
     pub fn run_hw_queues(&self);                                             // blk_mq_run_hw_queues
-    /* getters: max_sectors(), ra_pages(), io_pages(), nr_requests(), ... */
+    /* getters: max_sectors(), ra_pages(), io_pages(), nr_requests(), scheduler(), ... */
 }
 pub fn knobs_of(name: &str) -> Option<Arc<QueueKnobs>>;
 pub fn ra_pages_of(name: &str) -> Option<(u32, u32)>;                        // (ra_pages, io_pages)
@@ -657,21 +679,40 @@ What each knob does:
   (`userspace/src/fd/readahead.rs`).
 
 The queued path behind a registered disk (`PolicyQueue`) goes through the
-software stage (`block/src/dispatch.rs`, Linux blk-mq with no elevator):
+software stage (`block/src/dispatch.rs`, Linux blk-mq). Without a scheduler:
 splitting as above, `nr_requests` tags per hardware queue (submitting CPU
 `% nr_hw_queues`) with submitters parked on a waker when none is free,
 back/front merges with waiting requests and the task's plug
 (`blk_bio_list_merge`, `blk_attempt_plug_merge`; `nomerges = 2` turns
-them off, and 1 equals 0 because there is no elevator), counted in the
+them off, 1 only the lookup by sector in a scheduler), counted in the
 `merged` diskstats, and per-task `Plug`s flushed at 32 requests, a
-128 KiB request, or the first wait. A tag is released when the
-submission future observes its completion or is dropped. Tags are numbered
+128 KiB request, or the first wait. A tag is released when the submission
+future or the stage observes its completion, or the future is dropped. Tags are numbered
 per hardware queue, lowest free first (`rq->tag`); `hctx_tags()` reports
-which are in use for blk-mq debugfs (filesystem §3). A flush is sequenced
+which are in use for blk-mq debugfs (filesystem §3). With the scheduler
+(§3.3) a submission instead waits for one of its hardware queue's
+`nr_requests` scheduler tags, then in the scheduler, until a device tag
+(`device_tags()`) of any hardware queue is free and it is chosen; every
+queued read and write goes this way, not the synchronous calls nor
+`BlockQueue::discard`, and both tags go back together.
+
+A driver's future sends its request when first polled and is done when
+polled again. The stage does this itself: it polls a request as it dispatches
+it, so that the device gets them in the order chosen, and polls those their
+drivers have woken before it looks for the next to dispatch. While requests
+wait, or if no submitter waits for the request, a completion queues that as
+work on `kblockd`, and otherwise in 3 ms, in case the submitter does not look.
+The requests of a queue without an interrupt, which ask for another poll at
+each, are polled by their submitters and by one work, not by other submitters.
+And a scheduler that holds requests back although the device has
+tags left is asked again after 3 ms (`BLK_MQ_BUDGET_DELAY`). No submitter
+has to run for another's request to go on. A flush is sequenced
 behind the stage (`REQ_PREFLUSH`): submitting one flushes every plug and
-the flush command reaches the driver only after every request that was
-plugged or waiting on a tag ahead of it has been dispatched, so a flush
-cannot overtake queued writes; requests already at the device were
+the flush command reaches the driver only after every write that was
+plugged, waiting on a tag or in the scheduler ahead of it has been
+dispatched, so a flush cannot overtake queued writes, which the scheduler
+lets go before all else for it (LINUX-GAP: Linux sends the flush past the
+scheduler, and as there it covers completed writes only); requests already at the device were
 submitted before it. The synchronous guard's `flush` drains the stage the
 same way before forwarding. A declared write-through queue
 (`write_cache = "write through"`) and a device with no real flush keep
@@ -683,7 +724,7 @@ submitting task, so `rq_affinity` picks the CPU the completion's wake runs
 that task on (`dispatch::completion_cpu`, after `blk_mq_complete_need_ipi`):
 2 the submitting CPU while it is online, 0 the CPU the completion fired on,
 both through `narf_scheduler::wake_on`; 1 (the default) is the executor's
-ordinary wake placement. The I/O scheduler stays `none`.
+ordinary wake placement.
 
 ### 3.9 Inline encryption (`block/src/blk_crypto/`)
 
@@ -830,17 +871,15 @@ its own and stripes are not read in parallel.
   previously-submitted write on the same device has completed.
 - Discard is advisory (blocks may or may not be zeroed on next read
   unless `WriteZeroes` is used); document this to callers.
-- QoS hints are hints. The scheduler never misses a hard deadline
-  because of a QoS reordering; it only reorders within the slack.
+- QoS hints are hints, passed on to the driver. The scheduler goes by I/O
+  priority, sector and age (§3.3).
 - **Submission and completion rings inherit `ipc/` §4 in full:**
   explicit release/acquire barrier pair on indices (matters on
   aarch64), cache-line partitioning, 2-bit wrap counter +
   AVAIL/USED flag, no silent completion drops.
 - **Submission back-pressure: standard `ipc/` blocking-via-waker.**
   A consumer that submits faster than the device can absorb is
-  blocked until queue space frees. Latency-class submissions are
-  scheduled ahead of background-class ones within the slack but
-  receive no exemption from back-pressure.
+  blocked until queue space frees. No I/O priority is exempt.
 - **Cancellation:** dropping the Future returned by `submit` requests
   cancellation, not blind discard. The driver returns a definitive
   `Cancelled` completion; the DMA buffer is reclaimed only after
@@ -875,7 +914,7 @@ Largely arch-neutral. Two points of contact:
 
 | Stage | Lands                                                          |
 | ----- | -------------------------------------------------------------- |
-| 3     | Core `BlockDevice` trait + `cancel`, single-queue deadline scheduler, flush, virtio-blk backing, **composable device stacking via `stack(inner: Cap<BlockDevice, _>, transform: BlockTransform) -> Cap<BlockDevice, _>`** so `crypto/` can register encrypted-at-rest as the first transform without forcing a Stage 4 retrofit of `filesystem/`. |
+| 3     | Core `BlockDevice` trait + `cancel`, mq-deadline scheduler, flush, virtio-blk backing, **composable device stacking via `stack(inner: Cap<BlockDevice, _>, transform: BlockTransform) -> Cap<BlockDevice, _>`** so `crypto/` can register encrypted-at-rest as the first transform without forcing a Stage 4 retrofit of `filesystem/`. |
 | 4     | Multi-queue dispatch, discard/TRIM, write-zeroes, per-consumer fair-share, NVMe backing. |
 | post-1.0 | Zoned block devices, atomic writes, write hints (stream IDs). |
 
@@ -895,6 +934,9 @@ unless the FS layer above intercepts. This keeps `block/`
 simple and lets per-FS caching strategies coexist.
 
 ### 8.2 Request fairness (resolved)
+
+**Status:** not implemented; the scheduler is mq-deadline (§3.3), which
+knows classes and no shares.
 
 **Decision:** **per-cap-chain fair share** with a fallback
 to per-process when the cap chain is unidentifiable. The

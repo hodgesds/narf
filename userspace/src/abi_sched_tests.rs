@@ -2896,6 +2896,33 @@ kernel_test_in!(
 
 // ── ioprio_set: ioprio_check_cap + set_task_ioprio ──────────────────
 
+/// `get_current_ioprio`, which a request is submitted with: from policy and
+/// nice until `ioprio_set` gives one.
+fn smoke_abi_sched_ioprio_of_a_submission() -> TestResult {
+    with_setup(|| {
+        let current = crate::handlers::current_ioprio;
+        if current() != (2 << 13) | 4 {
+            return Err("nice 0 is best effort, level 4");
+        }
+        if call(Syscall::Setpriority.raw(), a2(0, 0, 19)) != Some(0) || current() != (2 << 13) | 7 {
+            return Err("nice 19 is best effort, level 7");
+        }
+        if setscheduler(0, SCHED_FIFO, 10) != Some(0) || current() >> 13 != 1 {
+            return Err("a SCHED_FIFO task submits in the real-time class");
+        }
+        if call(
+            Syscall::IoprioSet.raw(),
+            a2(IOPRIO_WHO_PROCESS_W, 0, 3 << 13),
+        ) != Some(0)
+            || current() != 3 << 13
+        {
+            return Err("ioprio_set goes before policy and nice");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sched_ioprio_of_a_submission);
+
 fn smoke_abi_sched_ioprio_set_class_and_level_checks() -> TestResult {
     with_setup(|| {
         // Only IOPRIO_CLASS_NONE/RT/BE/IDLE (0..=3) exist; 4..=7 fall to
