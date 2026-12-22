@@ -46,6 +46,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use narf_block::disk_policy::DevId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{FsError, FsInstance, ModuleMountPins};
@@ -54,6 +55,9 @@ use crate::{FsError, FsInstance, ModuleMountPins};
 /// `Arc`'s strong count.
 pub struct SuperActive {
     identity: usize,
+    /// The registration of the block device it is on (`s_bdev`), when it was
+    /// mounted from one.
+    device: IrqSafeSpinLock<Option<DevId>>,
     /// `None` only once the shutdown has taken it.
     inner: Option<Shutdown>,
 }
@@ -92,6 +96,7 @@ pub(crate) fn activate(
     }
     let active = Arc::new(SuperActive {
         identity,
+        device: IrqSafeSpinLock::new(None),
         inner: Some(Shutdown {
             fs: Arc::clone(fs),
             _module_pins: module_pins,
@@ -116,7 +121,41 @@ pub(crate) fn active_filesystems() -> Vec<Arc<dyn FsInstance>> {
     filesystems
 }
 
+/// The superblocks mounted from the block device registered as `id`.
+pub(crate) fn filesystems_on(id: DevId) -> Vec<Arc<dyn FsInstance>> {
+    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let filesystems = live
+        .iter()
+        .filter(|active| *active.device.lock() == Some(id))
+        .filter_map(|active| active.inner.as_ref().map(|inner| Arc::clone(&inner.fs)))
+        .collect();
+    // As in `active_filesystems`.
+    drop(live);
+    filesystems
+}
+
 impl SuperActive {
+    /// Note the block device the superblock was mounted from, which a later
+    /// rename of the device, or of the path that led to it, does not change.
+    /// A type that takes no device calls its source what it likes.
+    pub(crate) fn note_device(&self, source: &str) {
+        let nodev = self.inner.as_ref().is_some_and(|inner| {
+            crate::lookup_fstype(inner.fs.fs_type()).is_some_and(|t| !t.requires_device)
+        });
+        if nodev {
+            return;
+        }
+        let id = crate::fs_registry::block_source_name(source).and_then(|name| {
+            narf_block::block_devices()
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.dev_id)
+        });
+        if id.is_some() {
+            *self.device.lock() = id;
+        }
+    }
+
     /// Linux `sb->s_iflags & SB_I_NOEXEC` of this superblock
     /// ([`crate::super_magic::sb_noexec`]); false once it is shut down.
     pub fn sb_noexec(&self) -> bool {

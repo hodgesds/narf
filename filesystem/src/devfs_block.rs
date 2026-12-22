@@ -212,10 +212,26 @@ impl BlockFile {
         }
     }
 
+    /// Logical block size. A registered device is asked each time: a mapped
+    /// device takes on its table's block size and length while it is open.
+    #[inline]
+    fn logical_block_size(&self) -> u32 {
+        if self.name.is_some() {
+            self.dev.lba_size()
+        } else {
+            self.block_size
+        }
+    }
+
     /// Total byte capacity.
     #[inline]
     fn byte_capacity(&self) -> u64 {
-        self.lba_count.saturating_mul(self.block_size as u64)
+        let blocks = if self.name.is_some() {
+            self.dev.capacity()
+        } else {
+            self.lba_count
+        };
+        blocks.saturating_mul(u64::from(self.logical_block_size()))
     }
 
     /// Handle the standard block-device size/geometry ioctls that
@@ -237,6 +253,7 @@ impl BlockFile {
         const BLKDISCARD: u32 = 0x1277; // _IO(0x12,119), arg -> u64 range[2]
         const BLKSECDISCARD: u32 = 0x127D; // _IO(0x12,125), arg -> u64 range[2]
         const BLKZEROOUT: u32 = 0x127F; // _IO(0x12,127), arg -> u64 range[2]
+        const HDIO_GETGEO: u32 = 0x0301; // include/uapi/linux/hdreg.h, struct hd_geometry
 
         let capacity = self.byte_capacity();
         match cmd {
@@ -257,21 +274,21 @@ impl BlockFile {
             }
             BLKSSZGET => {
                 // Logical sector size, written as a C `int` (4 bytes).
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKPBSZGET => {
                 // Physical block size. We don't track a separate physical
                 // size, so report the logical size (correct for 512n/4Kn;
                 // conservative for 512e).
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKBSZGET => {
                 // Linux's historical command encodes sizeof(size_t), but
                 // blkdev_ioctl uses put_int. Writing eight bytes corrupts
                 // callers such as libblkid that pass a four-byte int.
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKDISCARD | BLKSECDISCARD | BLKZEROOUT => {
@@ -282,7 +299,7 @@ impl BlockFile {
                 ctx.read(arg, &mut raw)?;
                 let start = u64::from_le_bytes(raw[0..8].try_into().unwrap());
                 let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-                let bs = u64::from(self.block_size.max(1));
+                let bs = u64::from(self.logical_block_size().max(1));
                 if start % bs != 0
                     || len % bs != 0
                     || start.checked_add(len).is_none_or(|end| end > capacity)
@@ -311,6 +328,21 @@ impl BlockFile {
                 self.dev
                     .trim(self.start_lba + start / bs, len / bs)
                     .map_err(Self::map_io)?;
+                Ok(0)
+            }
+            HDIO_GETGEO => {
+                // `dm_blk_getgeo`; no other device here reports a geometry.
+                let geometry = self
+                    .name
+                    .as_deref()
+                    .and_then(crate::device_mapper::geometry)
+                    .ok_or(FsError::NotATty)?;
+                let mut raw = [0u8; 16];
+                raw[0] = geometry.heads;
+                raw[1] = geometry.sectors;
+                raw[2..4].copy_from_slice(&geometry.cylinders.to_le_bytes());
+                raw[8..].copy_from_slice(&geometry.start.to_le_bytes());
+                ctx.write(arg, &raw)?;
                 Ok(0)
             }
             BLKFLSBUF => {
@@ -362,7 +394,7 @@ impl BlockFile {
     /// returns the short count read so far (Linux `blkdev_read_iter`); a
     /// failure on the first chunk is the error.
     fn read_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize, FsError> {
-        let bs = self.block_size as u64;
+        let bs = self.logical_block_size() as u64;
         let capacity = self.byte_capacity();
 
         if offset >= capacity {
@@ -375,7 +407,7 @@ impl BlockFile {
         if len == 0 {
             return Ok(0);
         }
-        let max_lbas = Self::max_chunk_lbas(self.block_size);
+        let max_lbas = Self::max_chunk_lbas(self.logical_block_size());
         let mut done = 0usize;
         while done < len {
             let pos = offset + done as u64;
@@ -417,7 +449,7 @@ impl BlockFile {
         if src.is_empty() {
             return Ok(0);
         }
-        let bs = self.block_size as u64;
+        let bs = self.logical_block_size() as u64;
         let capacity = self.byte_capacity();
 
         if offset >= capacity {
@@ -426,7 +458,7 @@ impl BlockFile {
         // Clamp write length to device capacity.
         let avail = (capacity - offset) as usize;
         let len = src.len().min(avail);
-        let max_lbas = Self::max_chunk_lbas(self.block_size);
+        let max_lbas = Self::max_chunk_lbas(self.logical_block_size());
         let mut done = 0usize;
         while done < len {
             let pos = offset + done as u64;
@@ -478,7 +510,7 @@ impl FileOps for BlockFile {
 
     fn stat(&self) -> Stat {
         let size = self.byte_capacity();
-        let bs = self.block_size as u64;
+        let bs = self.logical_block_size() as u64;
         let blocks = size.div_ceil(bs);
         // A persisted chmod (udev coldplug) overrides the default 0o660.
         let perms = self

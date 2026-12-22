@@ -339,6 +339,21 @@ impl QueueKnobs {
         self.recompute();
     }
 
+    /// Take the limits of a stacked device whose table changed
+    /// (`dm_table_set_restrictions`): they may differ in any way from the
+    /// previous table's, and `rotational` follows the devices below.
+    pub fn restack(&self, dev: &dyn BlockDeviceSync) {
+        if !self.ready() {
+            self.ensure(dev);
+            return;
+        }
+        let limits = DeviceLimits::read(dev);
+        self.rotational
+            .store(limits.topo.rotational, Ordering::Relaxed);
+        *self.hw.lock() = Some(limits);
+        self.commit();
+    }
+
     /// The device limits as last read.
     pub fn device_limits(&self) -> Option<DeviceLimits> {
         *self.hw.lock()

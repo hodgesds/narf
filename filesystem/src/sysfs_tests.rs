@@ -1678,7 +1678,7 @@ fn smoke_sysfs_device_mapper_lifecycle() -> TestResult {
             || mapped.attr_show("size").as_deref() != Some("0\n")
             || dm.attr_show("name").as_deref() != Some("smoke-sysfs-crypt\n")
             || dm.attr_show("uuid").as_deref() != Some("CRYPT-fixture\n")
-            || dm.attr_show("suspended").as_deref() != Some("1\n")
+            || dm.attr_show("suspended").as_deref() != Some("0\n")
             || devnums.get_symlink("253:250").as_deref()
                 != Some("../../devices/virtual/block/dm-250")
             || root

@@ -731,6 +731,56 @@ LINUX-GAP: no request merging by DUN contiguity, no capability intersection
 for stacked devices other than partitions, the fallback keys one transform
 per key instead of keeping keyslots.
 
+### 3.10 Device-mapper tables (`block/src/dm/`)
+
+Linux dm tables and targets (`drivers/md/dm-table.c`), without the mapped
+device itself: names, ioctls, suspension and the registry entry are
+`narf_filesystem::device_mapper` (filesystem §3.0a.1).
+
+```rust
+pub type DeviceLookup<'a> = &'a dyn Fn(&str) -> Result<Arc<TableDevice>, i32>;
+pub struct TableBuilder<'a>;                     // new(read_only, lookup)
+//   add_target(kind, begin, len, params), complete() -> Result<Table, TableError>
+pub struct TableError { target: Option<String>, message, errno }
+pub struct Table;  // sectors, devices, status(StatusType), message(sector, argv),
+                   // calculate_limits, supports_discards, capabilities,
+                   // read / write / discard / flush, set_event_sink,
+                   // has_no_data_devices
+pub trait Target { name, read, write, discard, status, spans, lists_devices,
+                   discards, flushes, io_hints, message, as_crypt }
+pub static TARGET_TYPES: &[TargetType];          // crypt, striped, linear, zero, error
+pub struct TableDevice;                          // a registered device, once per table
+pub struct Limits;                               // blk_stack_limits
+```
+
+Sectors are 512 bytes. Targets cover the device from sector 0 without gaps;
+`TableBuilder` applies `dm_table_add_target`'s checks and returns the message
+Linux logs. A `Table` is immutable. `calculate_limits` stacks the limits of
+every device a target maps, checks that each mapped area lies inside its
+device on block boundaries, and that requests split at target boundaries stay
+aligned to each target's block size.
+
+A request is cut at target and stripe-chunk boundaries and its pieces go to the
+devices one after another; the first failure is the result. A flush reaches
+every device once. FUA is passed to the devices. Discards need every target to
+take them and, but for `zero` and `error`, every device below. `striped`
+counts I/O errors per stripe, marks a stripe failed in its status and raises a
+table event for the first errors.
+
+A mapped device can hold requests back while it is suspended, and with it every
+device mapped onto it. `BlockDeviceSync::held_back() -> Option<HeldBack>` is the
+wait until such a device takes requests again; wrappers forward it. `SyncBlock`
+awaits it before it performs a request, flush or discard, so a waiting async
+submitter leaves its CPU to other tasks. The synchronous calls wait themselves,
+which only a task that can be parked may do. A device suspended between the two
+is waited for by the synchronous call.
+
+`QueueKnobs::restack(dev)` takes over the limits of a stacked device whose
+table changed.
+
+LINUX-GAP: I/O is synchronous, so a mapped device has no submission queue of
+its own and stripes are not read in parallel.
+
 ## 4. Invariants & safety properties
 
 - No byte of I/O data ever lives in `block/` address space; all
