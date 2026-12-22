@@ -829,6 +829,47 @@ enum CutModel {
     DropVolatile,
 }
 
+/// Whether e2fsck's repair `line` is its own doing: e2fsprogs' orphan pass
+/// (`release_inode_blocks`) releases the external xattr block of an orphan
+/// it only truncates, as of one it deletes, and pass 1 then corrects that
+/// inode's `i_blocks` by the block it dropped. The kernel's orphan cleanup
+/// (`ext4_orphan_cleanup` → `ext4_truncate`) keeps the xattrs, and `e2fsck
+/// -fn` finds the cut itself consistent. Only that exact fix is excused: an
+/// orphan e2fsck truncated, short by one block, which held an xattr block
+/// in the cut (`raw`, before e2fsck touched it).
+fn orphan_xattr_fix(line: &str, text: &str, raw: &Path, block_size: u32) -> bool {
+    let Some(rest) = line.trim().strip_prefix("Inode ") else {
+        return false;
+    };
+    let Some((ino, rest)) = rest.split_once(", i_blocks is ") else {
+        return false;
+    };
+    let Some((had, rest)) = rest.split_once(", should be ") else {
+        return false;
+    };
+    let Some((want, _)) = rest.split_once('.') else {
+        return false;
+    };
+    let (Ok(had), Ok(want)) = (had.parse::<u64>(), want.parse::<u64>()) else {
+        return false;
+    };
+    if had != want + u64::from(block_size / 512)
+        || !text.contains(&format!("Truncating orphaned inode {ino} "))
+    {
+        return false;
+    }
+    let stat = std::process::Command::new("debugfs")
+        .args(["-R", &format!("stat <{ino}>")])
+        .arg(raw)
+        .output()
+        .expect("run debugfs stat");
+    String::from_utf8_lossy(&stat.stdout)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("File ACL: "))
+        .and_then(|acl| acl.split_whitespace().next()?.parse::<u64>().ok())
+        .is_some_and(|acl| acl != 0)
+}
+
 /// `log[..cut]` applied to `image` under `model`.
 fn apply_cut(image: &Path, log: &[dev::Ev], cut: usize, model: CutModel) {
     use std::os::unix::fs::FileExt;
@@ -1041,15 +1082,25 @@ fn crash_one(
             // e2fsck's optional optimizations ("extent tree could be
             // shorter. Optimize?") are not repairs: Linux leaves such trees
             // too, and `e2fsck -fn` does not count them.
-            let repaired = text
+            let repairs: Vec<&str> = text
                 .lines()
-                .any(|l| (l.contains("Fix?") || l.contains("? yes")) && !l.contains("Optimize?"));
-            if fsck.status.code() != Some(0) || repaired {
-                return Err(format!(
-                    "cut {cut}/{} {model:?}: e2fsck -fy had to repair ({:?}):\n{text}",
-                    log.len(),
-                    fsck.status.code()
-                ));
+                .filter(|l| (l.contains("Fix?") || l.contains("? yes")) && !l.contains("Optimize?"))
+                .collect();
+            if fsck.status.code() != Some(0) || !repairs.is_empty() {
+                // The cut as it was before e2fsck touched it, to reproduce.
+                let failed = dir.join("fail-cut.img");
+                std::fs::copy(&base, &failed).unwrap();
+                apply_cut(&failed, &log, cut, model);
+                let own = |l: &&str| orphan_xattr_fix(l, &text, &failed, block_size);
+                if fsck.status.code() == Some(1) && !repairs.is_empty() && repairs.iter().all(own) {
+                    std::fs::remove_file(&failed).unwrap();
+                } else {
+                    return Err(format!(
+                        "cut {cut}/{} {model:?}: e2fsck -fy had to repair ({:?}):\n{text}",
+                        log.len(),
+                        fsck.status.code()
+                    ));
+                }
             }
             let (code, out) = check::e2fsck(&image);
             if code != 0 {
