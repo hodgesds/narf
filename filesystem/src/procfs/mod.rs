@@ -4188,7 +4188,7 @@ fn gen_sched() -> String {
     s
 }
 
-fn gen_partitions() -> String {
+pub(crate) fn gen_partitions() -> String {
     use core::fmt::Write as _;
     // Linux format:
     //   major minor  #blocks  name
@@ -4196,9 +4196,13 @@ fn gen_partitions() -> String {
     // #blocks is capacity_kb, derived from capacity * lba_size.
     let mut s = String::from("major minor  #blocks  name\n");
     for (i, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::device_mapper::device_number(dev.name)
-            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, i as u32));
+        let (major, minor) = crate::devfs_block::device_number(dev.name, i);
         let bytes = dev.dev.capacity().saturating_mul(dev.dev.lba_size() as u64);
+        // `show_partition` leaves out a disk without a size, like a zram
+        // device that is not configured.
+        if bytes == 0 {
+            continue;
+        }
         let kb = bytes / 1024;
         let _ = writeln!(s, "{major:>5}  {minor:>4}  {kb:>10}  {}", dev.name);
     }

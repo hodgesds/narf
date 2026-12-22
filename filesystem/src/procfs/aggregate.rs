@@ -199,11 +199,10 @@ pub(crate) fn disk_stat_line(stats: &narf_block::stats::DiskStats, partition: bo
     line
 }
 
-fn gen_diskstats() -> Vec<u8> {
+pub(crate) fn gen_diskstats() -> Vec<u8> {
     let mut s = String::new();
-    for (minor, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::device_mapper::device_number(dev.name)
-            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, minor as u32));
+    for (index, dev) in narf_block::block_devices().iter().enumerate() {
+        let (major, minor) = crate::devfs_block::device_number(dev.name, index);
         let _ = write!(s, "{:4} {:7} {} ", major, minor, dev.name);
         s.push_str(&disk_stat_line(
             &dev.stats,

@@ -4495,7 +4495,13 @@ driver's attributes with its formats and errors: `disksize`, `initstate`,
 `compact`, `idle`, `io_stat`, `mm_stat` and `debug_stat`.
 `/sys/class/zram-control/` has `hot_add` and `hot_remove`. `reset` and
 `hot_remove` are `EBUSY` while the node is open or the device is mounted, an
-active swap area or mapped by device-mapper.
+active swap area or mapped by device-mapper. Something that only walks the block
+registry also holds a device for a moment, so they wait up to 200 ms before they
+say so.
+
+`devfs_block::device_number` (crate-private) gives the device number that `/dev`,
+sysfs, `/proc/partitions`, `/proc/diskstats`, device-mapper and the io controller
+show for a disk. `/proc/partitions` leaves out a disk of size 0.
 
 A discard frees the pages it covers, and swap frees each page as soon as it no
 longer needs it. The write policy for disks (`narf.disks=`) does not apply.

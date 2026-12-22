@@ -16,6 +16,10 @@
 //! The device is in the block registry from the start, as its gendisk is on
 //! Linux, and [`ZramFile`] is its node.
 //!
+//! Mounting, `swapon` and mapping a device do not go through an open node, so
+//! a device that is about to lose its store looks for such users itself
+//! ([`ZramDevice::claim`]).
+//!
 //! LINUX-GAP: LZ4 is the only compressor, and there is neither writeback to a
 //! backing device nor recompression: this is a kernel built without
 //! `CONFIG_ZRAM_WRITEBACK` and `CONFIG_ZRAM_MULTI_COMP`.
@@ -51,7 +55,7 @@ struct State {
     limit_pages: u64,
     /// Open nodes of the device.
     opens: usize,
-    /// Being reset or removed: it cannot be opened (`zram->claim`).
+    /// Being added, reset or removed: it cannot be opened (`zram->claim`).
     claimed: bool,
     failed_reads: u64,
     failed_writes: u64,
@@ -151,7 +155,8 @@ pub fn add() -> Result<u32, FsError> {
                 store: None,
                 limit_pages: 0,
                 opens: 0,
-                claimed: false,
+                // Until it is registered, so that it cannot be removed before.
+                claimed: true,
                 failed_reads: 0,
                 failed_writes: 0,
             }),
@@ -161,6 +166,8 @@ pub fn add() -> Result<u32, FsError> {
     };
     narf_block::register_block_device(device.name, device.clone() as Arc<dyn BlockDeviceSync>);
     crate::sysfs::refresh_block_devices();
+    // Before the uevent: udev opens the node on it.
+    device.state.lock().claimed = false;
     crate::sysfs::block_device_added(device.name);
     Ok(device.number)
 }
@@ -168,8 +175,8 @@ pub fn add() -> Result<u32, FsError> {
 /// `zram_remove`: drop device `number` and what it holds.
 pub fn remove(number: u32) -> Result<(), FsError> {
     let device = find(number).ok_or(FsError::NoDevice)?;
+    // Not given back: nobody configures or opens the device any more.
     device.claim()?;
-    device.drop_store();
     crate::sysfs::block_device_removed(device.name);
     narf_block::unregister_block_device(device.name);
     crate::sysfs::refresh_block_devices();
@@ -178,21 +185,30 @@ pub fn remove(number: u32) -> Result<(), FsError> {
     Ok(())
 }
 
+/// How often [`held`] looks, and the milliseconds between two looks.
+const HELD_LOOKS: u32 = 20;
+const HELD_PAUSE_MS: u64 = 10;
+
 /// Whether anything but the registry holds the device called `name`: a mount,
 /// a swap area, a mapping. Open nodes are counted apart
-/// ([`ZramDevice::claim`]).
+/// ([`ZramDevice::claim`]). May sleep.
 fn held(name: &str) -> bool {
-    // A snapshot of the registry holds every device for a moment, so one look
-    // is not enough to say yes.
-    (0..100).all(|_| {
-        core::hint::spin_loop();
+    // A snapshot of the registry holds every device while its owner walks it,
+    // which `sync` or a scan for a volume's disks may do I/O in. So one look is
+    // not enough to say yes.
+    (0..HELD_LOOKS).all(|look| {
+        if look != 0 {
+            crate::wait_sync(narf_time::sleep_ms(HELD_PAUSE_MS));
+        }
         // The registry's reference, and this one.
         narf_block::find_block_device(name).is_some_and(|dev| Arc::strong_count(&dev) > 2)
     })
 }
 
 impl ZramDevice {
-    /// Keep the device from being opened, unless something uses it.
+    /// Keep the device from being opened and take its store away, with the
+    /// limit and the statistics (`zram_reset_device`), unless something uses
+    /// it.
     fn claim(&self) -> Result<(), FsError> {
         {
             let mut state = self.state.lock();
@@ -205,26 +221,36 @@ impl ZramDevice {
             self.state.lock().claimed = false;
             return Err(FsError::Busy);
         }
-        Ok(())
-    }
-
-    /// `zram_reset_device`: back to size 0, without limit or statistics.
-    fn drop_store(&self) {
-        let store = {
+        // Whoever finds the device from here on sees one of size 0, which can
+        // be neither mounted nor used for swap. Who found it since `held`
+        // looked shows now, and gets the store back.
+        let store = self.state.lock().store.take();
+        if store.is_some() && held(self.name) {
+            let mut state = self.state.lock();
+            state.store = store;
+            state.claimed = false;
+            return Err(FsError::Busy);
+        }
+        {
             let mut state = self.state.lock();
             state.limit_pages = 0;
             state.failed_reads = 0;
             state.failed_writes = 0;
-            state.store.take()
-        };
-        // Outside the lock: this frees every page.
+        }
+        if let Some(entry) = narf_block::block_devices()
+            .iter()
+            .find(|entry| entry.name == self.name)
+        {
+            entry.stats.reset();
+        }
+        // Under no lock: this frees every page.
         drop(store);
+        Ok(())
     }
 
     /// `reset_store`.
     pub(crate) fn reset(&self) -> Result<(), FsError> {
         self.claim()?;
-        self.drop_store();
         self.state.lock().claimed = false;
         Ok(())
     }
@@ -327,7 +353,8 @@ impl BlockDeviceSync for ZramDevice {
         let store = self.range(lba, n_blocks.into())?;
         let len = usize::from(n_blocks) * PAGE;
         let out = out.get_mut(..len).ok_or(BlockIoError::BufferTooSmall)?;
-        for (page, to) in (lba..).zip(out.as_chunks_mut::<PAGE>().0) {
+        for (page, to) in (lba..).zip(out.chunks_exact_mut(PAGE)) {
+            let to = to.try_into().map_err(|_| BlockIoError::BufferTooSmall)?;
             if store.read(page, to).is_err() {
                 self.state.lock().failed_reads += 1;
                 return Err(BlockIoError::DriverError);
@@ -341,7 +368,8 @@ impl BlockDeviceSync for ZramDevice {
         let len = usize::from(n_blocks) * PAGE;
         let data = data.get(..len).ok_or(BlockIoError::BufferTooSmall)?;
         let limit = self.limit_pages();
-        for (page, from) in (lba..).zip(data.as_chunks::<PAGE>().0) {
+        for (page, from) in (lba..).zip(data.chunks_exact(PAGE)) {
+            let from = from.try_into().map_err(|_| BlockIoError::BufferTooSmall)?;
             match store.write(page, from, limit) {
                 Ok(()) => {}
                 Err(ZramError::OutOfRange) => return Err(BlockIoError::OutOfRange),
@@ -361,9 +389,7 @@ impl BlockDeviceSync for ZramDevice {
     /// `zram_bio_discard`.
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), BlockIoError> {
         let store = self.range(lba, n_blocks)?;
-        for page in lba..lba + n_blocks {
-            store.free(page);
-        }
+        store.free(lba, n_blocks);
         Ok(())
     }
 
@@ -384,6 +410,8 @@ impl BlockDeviceSync for ZramDevice {
             io_opt: PAGE as u32,
             max_discard_sectors: u32::MAX,
             discard_granularity: PAGE as u32,
+            // A page of zeros takes no memory (`ZRAM_SAME`).
+            max_write_zeroes_sectors: u32::MAX,
             ..BlockTopology::default()
         }
     }

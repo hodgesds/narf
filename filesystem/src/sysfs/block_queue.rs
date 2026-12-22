@@ -365,7 +365,8 @@ pub(super) fn add_disk_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice,
     // Every NARF disk numbers its partitions from the extended range
     // (`BLOCK_EXT_MAJOR`), so `disk->minors` is 0 and up to
     // `DISK_MAX_PARTS` partitions are allowed — except a device-mapper
-    // disk, which Linux allocates one minor with `GENHD_FL_NO_PART`.
+    // or zram disk, which Linux allocates one minor with
+    // `GENHD_FL_NO_PART`.
     let (range, ext_range) = if no_part { (1, 1) } else { (0, DISK_MAX_PARTS) };
     kobject_add_attr(kobj, "range", move || line(range));
     kobject_add_attr(kobj, "ext_range", move || line(ext_range));

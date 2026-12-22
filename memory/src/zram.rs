@@ -162,11 +162,10 @@ fn new_stream() -> Option<Stream> {
 
 /// `page_same_filled`: the word `page` repeats.
 fn same_filled(page: &[u8; ZPAGE_SIZE]) -> Option<u64> {
-    let (words, _) = page.as_chunks::<8>();
-    let first = words[0];
+    let word = *page.first_chunk::<8>()?;
     // The last word first: it differs in most pages that do.
-    (words[words.len() - 1] == first && words.iter().all(|word| *word == first))
-        .then(|| u64::from_ne_bytes(first))
+    (page.ends_with(&word) && page.chunks_exact(8).all(|other| *other == word))
+        .then(|| u64::from_ne_bytes(word))
 }
 
 impl ZramStore {
@@ -239,8 +238,8 @@ impl ZramStore {
         match slots.get(index) {
             None | Some(Slot::Empty) => out.fill(0),
             Some(Slot::Same(word)) => {
-                for to in out.as_chunks_mut::<8>().0 {
-                    *to = word.to_ne_bytes();
+                for to in out.chunks_exact_mut(8) {
+                    to.copy_from_slice(&word.to_ne_bytes());
                 }
             }
             Some(Slot::Stored { head, .. }) if head.len() == ZPAGE_SIZE => {
@@ -369,21 +368,31 @@ impl ZramStore {
         c.pages_stored.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Forget page `page`: a discard (`zram_bio_discard`), or a swap slot that
-    /// is no longer used (`zram_slot_free_notify`).
-    pub fn free(&self, page: u64) {
-        let Ok((group, index)) = self.group_of(page) else {
-            return;
-        };
-        self.counters.notify_free.fetch_add(1, Ordering::Relaxed);
-        let old = {
-            let mut slots = group.lock();
-            slots
-                .get_mut(index)
-                .map(|slot| core::mem::replace(slot, Slot::Empty))
-        };
-        if let Some(old) = old {
-            self.release(old);
+    /// Forget `count` pages from `page`: a discard (`zram_bio_discard`), or a
+    /// swap slot that is no longer used (`zram_slot_free_notify`). Groups that
+    /// were never written cost one look, so discarding a whole new disk is
+    /// quick.
+    pub fn free(&self, page: u64, count: u64) {
+        let end = page.saturating_add(count).min(self.pages);
+        let mut at = page;
+        while at < end {
+            let Ok((group, index)) = self.group_of(at) else {
+                return;
+            };
+            let here = (end - at).min((SLOTS_PER_GROUP - index) as u64) as usize;
+            self.counters
+                .notify_free
+                .fetch_add(here as u64, Ordering::Relaxed);
+            at += here as u64;
+            for index in index..index + here {
+                // The lock is taken anew for each page: what it held is freed
+                // under no lock.
+                let old = match group.lock().get_mut(index) {
+                    Some(slot) => core::mem::replace(slot, Slot::Empty),
+                    None => break,
+                };
+                self.release(old);
+            }
         }
     }
 }
@@ -464,12 +473,31 @@ mod tests {
         if stats.compr_data_size != ZPAGE_SIZE as u64 || stats.used_pages != 1 {
             return TestResult::Fail("an incompressible page must take one page");
         }
-        store.free(pages - 1);
+        store.free(pages - 1, 1);
         let stats = store.stats();
         if (stats.pages_stored, stats.compr_data_size, stats.used_pages) != (0, 0, 0)
             || stats.notify_free != 1
         {
             return TestResult::Fail("a freed page is still counted");
+        }
+        // A range that starts and ends inside groups, over one never written.
+        let group = SLOTS_PER_GROUP as u64;
+        for at in [1, 2, group - 1, 2 * group] {
+            if store.write(at, &contents[3], 0).is_err() {
+                return TestResult::Fail("a write failed");
+            }
+        }
+        store.free(2, 2 * group - 2);
+        if store.stats().pages_stored != 2
+            || !reads_as(&store, 1, &contents[3])
+            || !reads_as(&store, group - 1, &zero)
+            || !reads_as(&store, 2 * group, &contents[3])
+        {
+            return TestResult::Fail("freeing a range freed other pages");
+        }
+        store.free(0, u64::MAX);
+        if store.stats().pages_stored != 0 || store.stats().used_pages != 0 {
+            return TestResult::Fail("freeing every page left some");
         }
         if !reads_as(&store, pages - 1, &zero) {
             return TestResult::Fail("a freed page is not zero");

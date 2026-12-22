@@ -1367,7 +1367,6 @@ pub fn populate_block_class() {
 /// Callers release device-mapper and block-registry locks before entering here.
 /// This updates the graph only; the caller owns its operation's uevent/cookie.
 pub fn refresh_block_devices() {
-    use crate::devfs_block::BLOCK_EXT_MAJOR;
     let mut published = BLOCK_PUBLICATION.lock();
     let registered = narf_block::block_devices();
     // A partition lives in its disk's directory.
@@ -1390,10 +1389,7 @@ pub fn refresh_block_devices() {
                     dir: placements
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
-                    number: crate::device_mapper::device_number(dev.name)
-                        .or_else(|| crate::devfs_loop::device_number(dev.name))
-                        .or_else(|| crate::devfs_zram::device_number(dev.name))
-                        .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
+                    number: crate::devfs_block::device_number(dev.name, index),
                     backing: mapping.as_ref().and_then(|info| info.backing),
                     backing_id: mapping.and_then(|info| info.backing_id),
                 },

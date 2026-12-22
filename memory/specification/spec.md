@@ -489,7 +489,7 @@ impl ZramStore {
     pub fn read(&self, page: u64, out: &mut [u8; 4096]) -> Result<(), ZramError>;
     pub fn write(&self, page: u64, data: &[u8; 4096], limit_pages: u64)
         -> Result<(), ZramError>;
-    pub fn free(&self, page: u64);          // discard, or a freed swap slot
+    pub fn free(&self, page: u64, count: u64);   // discard, or a freed swap slot
     pub fn stats(&self) -> ZramStats;
     pub fn reset_max_used(&self);
     pub fn pages(&self) -> u64;

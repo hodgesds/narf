@@ -67,6 +67,25 @@ fn smoke_zram_configure_and_reset() -> TestResult {
             show(disk, "dev") == format!("{ZRAM_MAJOR}:{number}\n"),
             "wrong device number",
         )?;
+        let listed = |size: &str| {
+            let line = format!("{ZRAM_MAJOR:>5}  {number:>4}  {size:>10}  {name}\n");
+            crate::procfs::gen_partitions().contains(&line)
+        };
+        check(
+            !crate::procfs::gen_partitions().contains(&format!(" {name}\n")),
+            "/proc/partitions lists a disk without a size",
+        )?;
+        // Reads completed, by the line of the disk in /proc/diskstats.
+        let reads = || {
+            let text = String::from_utf8(crate::procfs::aggregate::gen_diskstats()).ok()?;
+            let start = format!("{ZRAM_MAJOR:4} {number:7} {name} ");
+            let line = text.lines().find_map(|line| line.strip_prefix(&start))?;
+            line.split_whitespace().next()?.parse::<u64>().ok()
+        };
+        check(
+            reads().is_some(),
+            "/proc/diskstats has another device number",
+        )?;
         for (attr, text) in [
             ("disksize", "0"),
             ("disksize", "much"),
@@ -103,6 +122,15 @@ fn smoke_zram_configure_and_reset() -> TestResult {
             "the size is not rounded up to a page",
         )?;
         check(
+            listed("980"),
+            "/proc/partitions does not list the disk under its number",
+        )?;
+        check(
+            crate::cgroupfs::io::unit_dev(&name)
+                == Some((u64::from(ZRAM_MAJOR) << 20) | u64::from(number)),
+            "the io controller has another device number",
+        )?;
+        check(
             show(disk, "initstate") == "1\n"
                 && store(disk, "idle", "all") == Ok(())
                 && store(disk, "compact", "1") == Ok(()),
@@ -122,6 +150,10 @@ fn smoke_zram_configure_and_reset() -> TestResult {
             .flatten()
             .ok_or("the node cannot be opened")?;
         check(
+            crate::wait_sync(open.read(0, &mut [0u8; 16])) == Ok(16) && reads() > Some(0),
+            "a read is not counted",
+        )?;
+        check(
             store(disk, "reset", "1") == Err(FsError::Busy) && remove(number) == Err(FsError::Busy),
             "an open device must be EBUSY",
         )?;
@@ -132,7 +164,12 @@ fn smoke_zram_configure_and_reset() -> TestResult {
             "a device in use must be EBUSY",
         )?;
         drop(user);
+        check(
+            show(disk, "disksize") == "1003520\n",
+            "a refused reset changed the device",
+        )?;
         check(store(disk, "reset", "1\n") == Ok(()), "reset failed")?;
+        check(reads() == Some(0), "a reset keeps the I/O counts")?;
         check(
             show(disk, "disksize") == "0\n" && store(disk, "disksize", "64K") == Ok(()),
             "a reset device cannot be configured again",

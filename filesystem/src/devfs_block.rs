@@ -587,6 +587,15 @@ impl FileOps for BlockFile {
 
 // ── lookup helper ─────────────────────────────────────────────────────
 
+/// `(major, minor)` of the registered block device `name`, entry `index` of the
+/// registry. Every place that shows a device number asks here.
+pub(crate) fn device_number(name: &str, index: usize) -> (u32, u32) {
+    crate::device_mapper::device_number(name)
+        .or_else(|| crate::devfs_loop::device_number(name))
+        .or_else(|| crate::devfs_zram::device_number(name))
+        .unwrap_or((BLOCK_EXT_MAJOR, index as u32))
+}
+
 /// Attempt to resolve `name` as a registered block device, returning
 /// a `BlockFile` if found.
 ///
@@ -594,10 +603,7 @@ impl FileOps for BlockFile {
 pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
         let mut file = BlockFile::from_dev(dev);
-        let (major, minor) = crate::device_mapper::device_number(name)
-            .or_else(|| crate::devfs_loop::device_number(name))
-            .or_else(|| crate::devfs_zram::device_number(name))
-            .unwrap_or((BLOCK_EXT_MAJOR, minor as u32));
+        let (major, minor) = device_number(name, minor);
         file.rdev = crate::devfs::linux_makedev(major, minor);
         // Carry the registry name so chown/chmod persist across lookups.
         file.name = Some(String::from(name));

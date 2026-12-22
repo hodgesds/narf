@@ -32,14 +32,18 @@
 //! Single-page fault-in still reads exactly one page. Batch
 //! failure is all-or-nothing in the populated map: bytes may
 //! have reached the platter, but no slot is marked populated,
-//! so the caller rolls the run back exactly as with zram.
+//! so the caller rolls the run back exactly as with the
+//! in-RAM backend, and the device is told that the run's
+//! pages are unused.
 //!
 //! Swap-out runs when memory is short, so staging a run in one
 //! buffer is an optimisation: when the buffer cannot be had,
 //! the pages are transferred one by one from their frames.
 //! Freeing slots starts no I/O. The device hears of unused
 //! space in whole clusters ([`SwapBackend::discard_range`]),
-//! and only for areas that asked for it.
+//! and only for areas that asked for it. A device that keeps
+//! its pages in RAM also hears of every freed slot at once
+//! ([`SwapBlockIo::page_freed`]).
 
 extern crate alloc as alloc_crate;
 
@@ -356,7 +360,14 @@ impl<D: SwapBlockIo> SwapBackend for BlockSwapBackend<D> {
                     .write_sectors(first + i as u64 * SECTORS_PER_PAGE, frame(phys))
             })
         };
-        written.map_err(|()| SwapError::BackendFull)?;
+        if written.is_err() {
+            // Some of the pages may have been stored. Nobody will free these
+            // slots, so a device that keeps pages in RAM hears of it here.
+            for page in slots.iter().filter_map(|slot| Self::slot_page(*slot)) {
+                self.dev.page_freed(page * SECTORS_PER_PAGE);
+            }
+            return Err(SwapError::BackendFull);
+        }
         let mut inner = self.inner.lock();
         for slot in slots {
             Self::set_populated(&mut inner, slot.raw(), true);
@@ -447,6 +458,7 @@ mod tests {
         data: IrqSafeSpinLock<Vec<u8>>,
         fail_writes: core::sync::atomic::AtomicBool,
         discards: IrqSafeSpinLock<Vec<(u64, u64)>>,
+        freed: IrqSafeSpinLock<Vec<u64>>,
     }
 
     impl RamDev {
@@ -466,6 +478,7 @@ mod tests {
                 data: IrqSafeSpinLock::new(data),
                 fail_writes: core::sync::atomic::AtomicBool::new(false),
                 discards: IrqSafeSpinLock::new(Vec::new()),
+                freed: IrqSafeSpinLock::new(Vec::new()),
             })
         }
     }
@@ -493,6 +506,9 @@ mod tests {
         }
         fn discard_sectors(&self, lba: u64, sectors: u64) {
             self.discards.lock().push((lba, sectors));
+        }
+        fn page_freed(&self, lba: u64) {
+            self.freed.lock().push(lba);
         }
     }
 
@@ -569,15 +585,20 @@ mod tests {
         if backend.write_batch(&bad_slots, &bad_src).is_ok() || backend.populated_pages() != 4 {
             return TestResult::Fail("badpage run not refused whole");
         }
-        // Device failure: nothing becomes populated.
+        // Device failure: nothing becomes populated, and the device may
+        // forget what it stored of the run.
         dev.fail_writes
             .store(true, core::sync::atomic::Ordering::Relaxed);
         if backend
-            .write_batch(&[SwapSlot(10)], &[frame_with(3)])
+            .write_batch(&[SwapSlot(10), SwapSlot(11)], &bad_src)
             .is_ok()
             || backend.populated_pages() != 4
         {
             return TestResult::Fail("failed write populated a slot");
+        }
+        if core::mem::take(&mut *dev.freed.lock()) != [11 * SECTORS_PER_PAGE, 12 * SECTORS_PER_PAGE]
+        {
+            return TestResult::Fail("the device keeps the pages of a failed write");
         }
         dev.fail_writes
             .store(false, core::sync::atomic::Ordering::Relaxed);
@@ -591,6 +612,9 @@ mod tests {
         }
         if !dev.discards.lock().is_empty() {
             return TestResult::Fail("freeing slots started a discard");
+        }
+        if dev.freed.lock().len() != slots.len() {
+            return TestResult::Fail("the device did not hear of the freed slots");
         }
         backend.discard_range(SwapSlot(0), 4);
         if dev.discards.lock().as_slice() != [(SECTORS_PER_PAGE, 4 * SECTORS_PER_PAGE)] {
