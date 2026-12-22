@@ -6,6 +6,7 @@
 //! root digests were computed from the documented format
 //! (Documentation/admin-guide/device-mapper/verity.rst) outside the kernel.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -18,22 +19,39 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::super::tests::{build_as, Disk};
 use super::super::{EventSink, StatusType, Table};
 use super::reed_solomon::{self, alpha, mul, N};
+use super::{Bitset, Cache};
 use crate::registry::BlockIoError;
 use core::sync::atomic::Ordering;
 
 const SIZE: usize = 512;
 const BLOCKS: usize = 260;
-/// 17, 2 and 1 blocks of sixteen digests each.
-const HASH_BLOCKS: usize = 20;
-/// The tree starts here on the hash device.
+/// The tree starts here on the hash device. That of [`SMALL`] has 17, 2 and
+/// 1 blocks of sixteen digests each.
 const HASH_START: usize = 1;
 const SALT: &str = "000102030405060708090a0b0c0d0e0f";
 const SHA256_ROOT: &str = "24d2aa5da9ca832a0c7873438686cff6802a6836ecf4d2bffd078bedfd615968";
 const SHA1_ROOT: &str = "0324b9918c42229e40be6ba417cd7416fe0cf5a0";
+/// Blocks of 4096 bytes in a tree of 1024-byte ones, and the other way round.
+const PAGE_ON_KIB_ROOT: &str = "a9aa815d20eb343f62ed94c14788c27c26834eaf1929113bb039d11e7ca984b5";
+const KIB_ON_PAGE_ROOT: &str = "10331bb6129f97ab9fcd131554c30b4d941d74ef";
 const SHA1_V0_ROOT: &str = "61b04b9126f34c8116876de8aeb169e588c0faf1";
 /// The one block of zeroes in the fixture.
 const ZERO_BLOCK: usize = 73;
 const ROOTS: usize = 2;
+
+/// Block sizes in bytes, and data blocks.
+#[derive(Clone, Copy)]
+struct Shape {
+    data: usize,
+    hash: usize,
+    blocks: usize,
+}
+
+const SMALL: Shape = Shape {
+    data: SIZE,
+    hash: SIZE,
+    blocks: BLOCKS,
+};
 
 macro_rules! check {
     ($cond:expr, $msg:literal) => {
@@ -61,10 +79,16 @@ struct Image {
     root: String,
     alg: &'static str,
     version: u8,
+    shape: Shape,
 }
 
 impl Image {
     fn new(alg: &'static str, version: u8) -> Option<Self> {
+        Self::of_shape(alg, version, SMALL)
+    }
+
+    /// The devices have 512-byte blocks whatever the shape.
+    fn of_shape(alg: &'static str, version: u8, shape: Shape) -> Option<Self> {
         let tfm = api::alloc_hash(alg).ok()?;
         let salt: Vec<u8> = (0..16).collect();
         let digest = |block: &[u8]| {
@@ -75,23 +99,25 @@ impl Image {
             };
             tfm.digest_sync(&message).ok()
         };
-        let disks = [BLOCKS, HASH_START + HASH_BLOCKS, 8].map(|n| Arc::new(Disk::new(n, 512)));
+        let data = Disk::new(shape.blocks * shape.data / 512, 512);
         let mut below = Vec::new();
-        for (i, block) in disks[0].bytes.lock().chunks_mut(SIZE).enumerate() {
+        for (i, block) in data.bytes.lock().chunks_mut(shape.data).enumerate() {
             block.fill(byte_of(i));
             below.push(digest(block)?);
         }
         // Lowest level first; the device holds the highest first.
+        let size = below[0].len();
+        let per_block = 1 << (shape.hash / size).ilog2();
         let slot = if version == 0 {
-            below[0].len()
+            size
         } else {
-            SIZE / 16
+            shape.hash / per_block
         };
         let mut levels = Vec::new();
         while below.len() > 1 {
             let mut level = Vec::new();
-            for digests in below.chunks(16) {
-                let mut block = alloc::vec![0u8; SIZE];
+            for digests in below.chunks(per_block) {
+                let mut block = alloc::vec![0u8; shape.hash];
                 for (place, digest) in block.chunks_mut(slot).zip(digests) {
                     place[..digest.len()].copy_from_slice(digest);
                 }
@@ -101,53 +127,62 @@ impl Image {
             levels.push(level);
         }
         let tree: Vec<u8> = levels.into_iter().rev().flatten().flatten().collect();
-        disks[1].bytes.lock()[HASH_START * SIZE..].copy_from_slice(&tree);
+        let start = HASH_START * shape.hash;
+        let hash = Disk::new((start + tree.len()) / 512, 512);
+        hash.bytes.lock()[start..].copy_from_slice(&tree);
+        let disks = [data, hash, Disk::new(32, 512)].map(Arc::new);
         let root = below[0].iter().map(|b| format!("{b:02x}")).collect();
         Some(Self {
             disks,
             root,
             alg,
             version,
+            shape,
         })
     }
 
     fn line(&self, options: &str) -> String {
         format!(
-            "{} 8:0 8:1 512 512 {BLOCKS} {HASH_START} {} {} {SALT}{options}",
-            self.version, self.alg, self.root
+            "{} 8:0 8:1 {} {} {} {HASH_START} {} {} {SALT}{options}",
+            self.version, self.shape.data, self.shape.hash, self.shape.blocks, self.alg, self.root
         )
     }
 
     fn table(&self, options: &str) -> Result<Table, &'static str> {
         let line = self.line(options);
+        let sectors = self.shape.blocks * self.shape.data / 512;
         build_as(
             true,
             &self.disks,
-            &[(0, BLOCKS as u64, "verity", line.as_str())],
+            &[(0, sectors as u64, "verity", line.as_str())],
         )
         .map_err(|_| "verity table refused")
     }
 
     /// Damage `block` of device `disk`.
     fn damage(&self, disk: usize, block: usize) {
-        for byte in &mut self.disks[disk].bytes.lock()[block * SIZE..][..SIZE] {
+        let size = [self.shape.data, self.shape.hash][disk];
+        for byte in &mut self.disks[disk].bytes.lock()[block * size..][..size] {
             *byte ^= 0x5a;
         }
     }
 
-    /// `veritysetup format --fec-device`: parity over the data and the tree.
-    fn add_parity(&self) -> &'static str {
+    /// `veritysetup format --fec-device`: parity of `roots` bytes over the
+    /// data and the tree, whose blocks have one size. Returns the options.
+    fn add_parity(&self, roots: usize) -> String {
+        let size = self.shape.data;
         let mut run = self.disks[0].bytes.lock().clone();
-        run.extend_from_slice(&self.disks[1].bytes.lock()[HASH_START * SIZE..]);
-        let columns = N - ROOTS;
-        let round = (BLOCKS + HASH_BLOCKS).div_ceil(columns) * SIZE;
+        run.extend_from_slice(&self.disks[1].bytes.lock()[HASH_START * size..]);
+        let blocks = run.len() / size;
+        let columns = N - roots;
+        let round = blocks.div_ceil(columns) * size;
         let mut parity = self.disks[2].bytes.lock();
         for row in 0..round {
             let message = (0..columns).map(|c| run.get(c * round + row).copied().unwrap_or(0));
-            let at = SIZE + row * ROOTS;
-            parity[at..at + ROOTS].copy_from_slice(&encode(message, ROOTS));
+            let at = size + row * roots;
+            parity[at..at + roots].copy_from_slice(&encode(message, roots));
         }
-        " 8 use_fec_from_device 8:2 fec_blocks 280 fec_start 1 fec_roots 2"
+        format!(" 8 use_fec_from_device 8:2 fec_blocks {blocks} fec_start 1 fec_roots {roots}")
     }
 }
 
@@ -226,6 +261,87 @@ fn smoke_dm_verity_good_images() -> TestResult {
     verdict(good_images())
 }
 kernel_test_in!("block/dm", smoke_dm_verity_good_images);
+
+/// Data and hash blocks of different sizes, larger than the devices' blocks.
+fn block_sizes() -> Result<(), &'static str> {
+    for (alg, data, hash, blocks, root) in [
+        ("sha256", 4096, 1024, 40, PAGE_ON_KIB_ROOT),
+        ("sha1", 1024, 4096, 300, KIB_ON_PAGE_ROOT),
+    ] {
+        let shape = Shape { data, hash, blocks };
+        let image = Image::of_shape(alg, 1, shape).ok_or("hash algorithm missing")?;
+        check!(image.root == root, "the fixture's root digest");
+        let table = image.table(" 1 check_at_most_once")?;
+        let limits = table.calculate_limits().map_err(|_| "limits")?;
+        check!(
+            limits.logical_block_size == data as u32 && limits.physical_block_size == data as u32,
+            "block size is the data block's"
+        );
+        let sectors = (data / 512) as u64;
+        let mut all = alloc::vec![0u8; blocks * data];
+        check!(
+            table.read(0, &mut all).is_ok() && all == *image.disks[0].bytes.lock(),
+            "read of the whole device"
+        );
+        let out = &mut all[..data];
+        check!(
+            table.read(1, out).is_err() && table.read(0, &mut out[..512]).is_err(),
+            "part of a data block"
+        );
+        // Verified above, so only a new table sees the damage.
+        image.damage(0, 33);
+        check!(table.read(33 * sectors, out).is_ok(), "check_at_most_once");
+        let table = image.table("")?;
+        check!(
+            table.read(33 * sectors, out).is_err()
+                && table.read(32 * sectors, out).is_ok()
+                && table.read(34 * sectors, out).is_ok(),
+            "only the damaged block fails"
+        );
+    }
+    Ok(())
+}
+fn smoke_dm_verity_block_sizes() -> TestResult {
+    verdict(block_sizes())
+}
+kernel_test_in!("block/dm", smoke_dm_verity_block_sizes);
+
+/// The bits of `check_at_most_once` across pieces, and the least recently
+/// used hash block going first.
+fn bookkeeping() -> Result<(), &'static str> {
+    let bits = Bitset::new(70_000).map_err(|_| "allocation")?;
+    for bit in [0, 63, 64, 32_767, 32_768, 69_999] {
+        let (word, mask) = bits.at(bit).ok_or("a bit is missing")?;
+        check!(
+            word.fetch_or(mask, Ordering::Relaxed) & mask == 0,
+            "shared bit"
+        );
+    }
+    check!(bits.at(1 << 20).is_none(), "a bit past the end");
+
+    let mut cache = Cache {
+        blocks: BTreeMap::new(),
+        order: BTreeMap::new(),
+        clock: 0,
+        max: 3,
+    };
+    for block in 0..3 {
+        cache.insert(block, Arc::new(Vec::new()));
+    }
+    check!(cache.get(0).is_some(), "a kept block");
+    // Again, as two readers at once do.
+    cache.insert(2, Arc::new(Vec::new()));
+    cache.insert(3, Arc::new(Vec::new()));
+    check!(
+        cache.blocks.keys().eq([0, 2, 3].iter()) && cache.order.len() == 3,
+        "the least recently used goes"
+    );
+    Ok(())
+}
+fn smoke_dm_verity_bookkeeping() -> TestResult {
+    verdict(bookkeeping())
+}
+kernel_test_in!("block/dm", smoke_dm_verity_bookkeeping);
 
 struct Uevents(IrqSafeSpinLock<Vec<String>>);
 impl EventSink for Uevents {
@@ -322,7 +438,7 @@ kernel_test_in!("block/dm", smoke_dm_verity_features);
 
 fn repair() -> Result<(), &'static str> {
     let image = Image::new("sha256", 1).ok_or("sha256")?;
-    let options = image.add_parity();
+    let options = &image.add_parity(ROOTS);
     let table = image.table(options)?;
     check!(
         status(&table, StatusType::Table) == image.line(options) && table.devices().len() == 3,
@@ -353,6 +469,27 @@ fn repair() -> Result<(), &'static str> {
     check!(read(&table, 7).is_err(), "nothing to repair from");
     image.disks[0].failing.store(false, Ordering::Relaxed);
     check!(read(&table, 7) == Ok(byte_of(7)), "device back");
+
+    // Pages, and parity for three known bad blocks in a row.
+    let page = Shape {
+        data: 4096,
+        hash: 4096,
+        blocks: 40,
+    };
+    let image = Image::of_shape("sha256", 1, page).ok_or("sha256")?;
+    let options = &image.add_parity(3);
+    let table = image.table(options)?;
+    let mut out = alloc::vec![0u8; 4096];
+    for block in [3, 17, 39] {
+        image.damage(0, block);
+        check!(
+            table.read(block as u64 * 8, &mut out).is_ok()
+                && out.iter().all(|b| *b == byte_of(block)),
+            "bad pages"
+        );
+    }
+    image.damage(0, 20);
+    check!(table.read(20 * 8, &mut out).is_err(), "four bad pages");
     Ok(())
 }
 fn smoke_dm_verity_repair() -> TestResult {
@@ -448,7 +585,7 @@ fn refusals() -> Result<(), &'static str> {
             "Hash device is too small for fec_blocks (-7)",
         ),
         (
-            image.line(" 8 use_fec_from_device 8:2 fec_roots 2 fec_blocks 280 fec_start 5"),
+            image.line(" 8 use_fec_from_device 8:2 fec_roots 2 fec_blocks 280 fec_start 29"),
             "FEC device is too small (-7)",
         ),
     ];

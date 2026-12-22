@@ -132,11 +132,12 @@ pub(crate) fn decode(code: &mut [u8; N], roots: usize, erasures: &[usize]) -> Op
         locator = next;
     }
     let degree = locator.iter().rposition(|c| *c != 0)?;
+    let locator = &locator[..=degree];
 
     // Error evaluator: syndromes times locator, modulo x^roots.
     let mut evaluator = [0u8; MAX_ROOTS];
     for (i, e) in evaluator[..roots].iter_mut().enumerate() {
-        *e = (0..=i).fold(0, |acc, j| acc ^ mul(locator[j], syndromes[i - j]));
+        *e = (0..=i.min(degree)).fold(0, |acc, j| acc ^ mul(locator[j], syndromes[i - j]));
     }
 
     // Every root of the locator is an error position (Chien), with its
@@ -146,7 +147,7 @@ pub(crate) fn decode(code: &mut [u8; N], roots: usize, erasures: &[usize]) -> Op
     for position in 0..N {
         let x = alpha(N - 1 - position);
         let inverse = div(1, x);
-        if eval(&locator, inverse) != 0 {
+        if eval(locator, inverse) != 0 {
             continue;
         }
         // The formal derivative keeps the odd coefficients.
@@ -157,12 +158,16 @@ pub(crate) fn decode(code: &mut [u8; N], roots: usize, erasures: &[usize]) -> Op
             .step_by(2)
             .rev()
             .fold(0, |acc, c| mul(acc, square) ^ c);
-        if found == errors.len() || derivative == 0 {
+        if derivative == 0 {
             return None;
         }
         let value = mul(x, div(eval(&evaluator[..roots], inverse), derivative));
         errors[found] = (position, value);
         found += 1;
+        // No more roots than the degree.
+        if found == degree {
+            break;
+        }
     }
     if found != degree {
         return None;

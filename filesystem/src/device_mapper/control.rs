@@ -30,9 +30,8 @@ pub(super) const MAX_REQUEST: usize = 1024 * 1024;
 /// `sizeof(struct dm_target_spec)`.
 const SPEC: usize = 40;
 
-/// The interface version: the last before the IMA status type (4.45), which
-/// is not implemented.
-const VERSION: [u32; 3] = [4, 44, 0];
+/// The interface version, Linux v6.8's.
+const VERSION: [u32; 3] = [4, 48, 0];
 
 // `param->flags`.
 pub(super) const READONLY: u32 = 1;
@@ -55,6 +54,7 @@ pub(super) const SECURE: u32 = 1 << 15;
 pub(super) const DATA_OUT: u32 = 1 << 16;
 pub(super) const DEFERRED: u32 = 1 << 17;
 const INTERNAL_SUSPEND: u32 = 1 << 18;
+const IMA_MEASUREMENT: u32 = 1 << 19;
 
 // Commands (`_IOC_NR`).
 pub(super) const VERSION_CMD: u8 = 0;
@@ -158,7 +158,7 @@ fn find(b: &[u8]) -> Result<Arc<Mapping>, FsError> {
         .ok_or(FsError::NoDeviceAddress)
 }
 
-/// `__dev_status`, and the name and uuid `__find_device_hash_cell` fills in.
+/// `__dev_status`, and the mapping's name and uuid.
 fn snapshot(map: &Mapping, b: &mut [u8]) {
     let query_inactive = u32_at(b, 28) & QUERY_INACTIVE != 0;
     let mut flags = u32_at(b, 28) & !(SUSPENDED | READONLY | ACTIVE | INTERNAL_SUSPEND | INACTIVE);
@@ -193,6 +193,11 @@ fn snapshot(map: &Mapping, b: &mut [u8]) {
     put32(b, 28, flags);
     put32(b, 32, map.live.event_nr());
     put64(b, 40, map.dev());
+    name_reply(&md, b);
+}
+
+/// The name and uuid `__find_device_hash_cell` fills in.
+fn name_reply(md: &Metadata, b: &mut [u8]) {
     text_field(b, 48, MAX_NAME, &md.name);
     text_field(b, 176, MAX_UUID, &md.uuid);
 }
@@ -391,18 +396,17 @@ fn table_load(b: &mut [u8], size: usize) -> Result<(), FsError> {
     Ok(())
 }
 
-/// `do_resume`: switch to the loaded table, if there is one, and let I/O
-/// through again.
+/// `do_resume` once the device is suspended, if it had to be: switch to the
+/// loaded table, if there is one, and let I/O through again. The caller
+/// holds [`CONTROL`].
 fn resume(map: &Mapping, b: &mut [u8]) -> Result<(), FsError> {
     let cookie = u32_at(b, 32);
     let mut resized = false;
     let table = map.metadata.lock().inactive.take();
     if let Some(table) = table {
-        if !map.live.is_suspended() {
-            map.live.suspend();
-        }
         let old = map.live.sectors();
-        map.live.bind(table).map_err(|error| {
+        let open = map.open_count() != 0;
+        map.live.bind(table, open).map_err(|error| {
             log_table_error(map, &error);
             errno_error(error.errno)
         })?;
@@ -435,18 +439,34 @@ fn resume(map: &Mapping, b: &mut [u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-fn dev_suspend(b: &mut [u8]) -> Result<(), FsError> {
+/// DM_DEV_SUSPEND (`dev_suspend`), which suspends or resumes. Its waits, for
+/// the filesystem on top to be written back and for the requests in the
+/// device to finish, hold only the mapping's own lock.
+pub(super) async fn dev_suspend(b: &mut [u8]) -> Result<(), FsError> {
+    validate(DEV_SUSPEND, b)?;
+    put32(b, 12, FIXED as u32);
     let map = find(b)?;
-    if u32_at(b, 28) & SUSPENDED == 0 {
-        return resume(&map, b);
-    }
+    let flags = u32_at(b, 28);
+    let suspend = flags & SUSPENDED != 0;
     // The kernel's own mapping of a mounted root: the tools that would
     // resume it may live on it.
-    if map.is_boot_root() {
+    if suspend && map.is_boot_root() {
         return Err(FsError::Busy);
     }
-    if !map.live.is_suspended() {
-        map.live.suspend();
+    let _suspending = map.suspending.lock().await;
+    let stops = suspend || map.metadata.lock().inactive.is_some();
+    if stops && !map.live.is_suspended() {
+        if flags & (NOFLUSH | SKIP_LOCKFS) == 0 {
+            write_back(&map).await?;
+        }
+        map.live.suspend().await?;
+    }
+    let _control = CONTROL.lock().await;
+    if map.live.is_removed() {
+        return Err(FsError::NoDeviceAddress);
+    }
+    if !suspend {
+        return resume(&map, b);
     }
     snapshot(&map, b);
     Ok(())
@@ -471,6 +491,7 @@ fn dev_create(b: &mut [u8]) -> Result<(), FsError> {
 
 fn dev_remove(b: &mut [u8]) -> Result<(), FsError> {
     let map = find(b)?;
+    name_reply(&map.metadata.lock(), b);
     if map.open_count() != 0 {
         if u32_at(b, 28) & DEFERRED == 0 {
             return Err(FsError::Busy);
@@ -578,6 +599,7 @@ fn dev_rename(b: &mut [u8], size: usize) -> Result<(), FsError> {
         return Err(FsError::Busy);
     }
     let map = find(b)?;
+    let asked = field(&b[NAME]).to_vec();
     let announced = {
         let mut md = map.metadata.lock();
         if !uuid {
@@ -607,6 +629,11 @@ fn dev_rename(b: &mut [u8], size: usize) -> Result<(), FsError> {
         set_flag(b, UEVENT_GENERATED);
     }
     snapshot(&map, b);
+    // The reply keeps the name the caller gave.
+    if !asked.is_empty() {
+        b[NAME].fill(0);
+        b[NAME][..asked.len()].copy_from_slice(&asked);
+    }
     Ok(())
 }
 
@@ -813,6 +840,13 @@ fn validate(cmd: u8, b: &mut [u8]) -> Result<(), FsError> {
     if matches!(cmd, REMOVE_ALL | LIST_DEVICES | LIST_VERSIONS) {
         return Ok(());
     }
+    // There is no IMA to measure for (`STATUSTYPE_IMA`); an ordinary status
+    // must not pass for a measurement.
+    if matches!(cmd, TABLE_STATUS | DEV_WAIT)
+        && flags & (IMA_MEASUREMENT | STATUS_TABLE) == IMA_MEASUREMENT
+    {
+        return Err(FsError::InvalidData);
+    }
     if cmd == DEV_CREATE {
         if b[NAME.start] == 0 {
             return Err(FsError::InvalidData);
@@ -828,7 +862,8 @@ fn validate(cmd: u8, b: &mut [u8]) -> Result<(), FsError> {
 /// Run command `cmd` on the request `b`, whose caller provided `size`
 /// bytes (`b` holds at least [`HEADER`]). On success the first `data_size`
 /// bytes of `b` are the reply; they never include what the caller sent as
-/// table parameters. The caller holds [`CONTROL`].
+/// table parameters. The caller holds [`CONTROL`]. DEV_SUSPEND waits, so it is
+/// [`dev_suspend`]'s.
 pub(super) fn dispatch(cmd: u8, b: &mut [u8], size: usize) -> Result<(), FsError> {
     if cmd == VERSION_CMD {
         return Ok(());
@@ -844,7 +879,6 @@ pub(super) fn dispatch(cmd: u8, b: &mut [u8], size: usize) -> Result<(), FsError
         DEV_CREATE => dev_create(b)?,
         DEV_REMOVE => dev_remove(b)?,
         DEV_RENAME => dev_rename(b, size)?,
-        DEV_SUSPEND => dev_suspend(b)?,
         DEV_STATUS => snapshot(&find(b)?, b),
         TABLE_LOAD => table_load(b, size)?,
         TABLE_CLEAR => {
@@ -889,16 +923,8 @@ fn table_status(map: &Mapping, b: &mut [u8], size: usize) {
 /// back what is mounted from the device. Nothing stops the filesystem from
 /// dirtying more before the suspension holds its writes back, so the image is
 /// one a journal recovers, not a frozen one.
-async fn sync_before_suspend(b: &[u8]) -> Result<(), FsError> {
-    let map = find(b)?;
-    let flags = u32_at(b, 28);
-    let suspends = flags & SUSPENDED != 0 || map.metadata.lock().inactive.is_some();
-    if !suspends
-        || flags & (NOFLUSH | SKIP_LOCKFS) != 0
-        || map.live.is_suspended()
-        || map.live.table().is_none()
-        || map.is_boot_root()
-    {
+async fn write_back(map: &Mapping) -> Result<(), FsError> {
+    if map.live.table().is_none() {
         return Ok(());
     }
     for fs in crate::filesystems_on_block_device(map.registry_name) {
@@ -972,11 +998,10 @@ async fn ctl_ioctl(
         let map = find(&b)?;
         map.live.wait_event(u32_at(&b, 32)).await?;
         table_status(&map, &mut b, size);
+    } else if cmd == DEV_SUSPEND {
+        dev_suspend(&mut b).await?;
     } else {
         let _guard = CONTROL.lock().await;
-        if cmd == DEV_SUSPEND {
-            sync_before_suspend(&b).await?;
-        }
         dispatch(cmd, &mut b, size)?;
         if DEVICES
             .lock()

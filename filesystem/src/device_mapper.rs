@@ -114,6 +114,10 @@ struct Mapping {
     // live adapter has no reference back to Mapping, so this is not a cycle.
     guarded: Arc<dyn BlockDeviceSync>,
     metadata: IrqSafeSpinLock<Metadata>,
+    /// Held over a suspension or resume (`md->suspend_lock`), whose waits
+    /// must not hold up the other mappings: the I/O waited for may itself
+    /// wait for one of them to resume. Taken before [`CONTROL`].
+    suspending: Mutex<()>,
     /// DM_COOKIE of the resume uevent still to be emitted (0: none). Set only
     /// by [`activate_boot_root`]; sysfs takes it after the mapping's ADD.
     activation_cookie: AtomicU32,
@@ -278,6 +282,7 @@ fn publish(
             announced: false,
             deferred_remove: false,
         }),
+        suspending: Mutex::new(()),
         activation_cookie: AtomicU32::new(0),
     });
     DEVICES.lock().push(map.clone());
@@ -357,8 +362,8 @@ pub fn activate_boot_root(
     }
     let device = TableDevice::new(entry.dev.clone(), entry.name, backing_dev, entry.dev_id);
     let table = Arc::new(Table::from_crypt(crypt, device));
-    let live = Arc::new(LiveDevice::default());
-    live.bind(table.clone())
+    let live = LiveDevice::new();
+    live.bind(table.clone(), false)
         .map_err(|_| BlockIoError::DriverError)?;
     let mut refused = BlockIoError::DriverError;
     let map = publish(
@@ -428,6 +433,9 @@ fn forget_mapper_links(registry_name: &str) {
 #[doc(hidden)]
 pub(crate) fn __dispatch_for_test(cmd: u8, buffer: &mut [u8]) -> Result<(), FsError> {
     let size = buffer.len();
+    if cmd == control::DEV_SUSPEND {
+        return crate::wait_sync(control::dev_suspend(buffer));
+    }
     control::dispatch(cmd, buffer, size)
 }
 

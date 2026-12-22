@@ -85,14 +85,22 @@ pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, us
 /// a partition's flush is the disk's flush — sent through an entry the
 /// `narf.disks` policy currently lets write. A disk with no writable entry
 /// never received a write from this kernel, so there is nothing of ours in
-/// its cache and it is left alone. Returns `(flushed, failed)`.
+/// its cache and it is left alone. A device that holds requests back (a
+/// suspended mapping) is left alone too: its flush would wait for whoever
+/// suspended it, and Linux's `sync(2)` sends a clean block device nothing.
+/// So is one of no size, a mapping without a table. Returns
+/// `(flushed, failed)`.
 pub fn flush_block_devices() -> (usize, usize) {
     let devices = narf_block::block_devices();
     let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();
     let mut flushed = 0;
     let mut failed = 0;
     for entry in &devices {
-        if done.contains(&entry.disk) || entry.dev.is_read_only() {
+        if done.contains(&entry.disk)
+            || entry.dev.is_read_only()
+            || entry.dev.capacity() == 0
+            || entry.dev.held_back().is_some()
+        {
             continue;
         }
         done.push(entry.disk);

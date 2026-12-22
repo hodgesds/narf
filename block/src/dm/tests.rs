@@ -106,8 +106,11 @@ impl BlockDeviceSync for Disk {
     }
 }
 
+/// A table line: begin, length, type and parameters.
+type Line<'a> = (u64, u64, &'a str, &'a str);
+
 /// `disks[n]` answers to `8:n`.
-fn build(disks: &[Arc<Disk>], lines: &[(u64, u64, &str, &str)]) -> Result<Table, TableError> {
+fn build(disks: &[Arc<Disk>], lines: &[Line<'_>]) -> Result<Table, TableError> {
     build_as(false, disks, lines)
 }
 
@@ -115,7 +118,7 @@ fn build(disks: &[Arc<Disk>], lines: &[(u64, u64, &str, &str)]) -> Result<Table,
 pub(super) fn build_as(
     read_only: bool,
     disks: &[Arc<Disk>],
-    lines: &[(u64, u64, &str, &str)],
+    lines: &[Line<'_>],
 ) -> Result<Table, TableError> {
     let lookup = |path: &str| -> Result<Arc<TableDevice>, i32> {
         let index = path
@@ -137,7 +140,7 @@ pub(super) fn build_as(
     builder.complete()
 }
 
-fn refusal(disks: &[Arc<Disk>], lines: &[(u64, u64, &str, &str)]) -> String {
+fn refusal(disks: &[Arc<Disk>], lines: &[Line<'_>]) -> String {
     match build(disks, lines) {
         Ok(_) => "accepted".into(),
         Err(e) => e.to_string(),
@@ -360,7 +363,7 @@ kernel_test_in!("block/dm", smoke_dm_zero_and_error);
 /// Linux's messages for refused tables.
 fn smoke_dm_table_refusals() -> TestResult {
     let disks = [Arc::new(Disk::new(64, 512))];
-    let cases: [(&[(u64, u64, &str, &str)], &str); 19] = [
+    let cases: [(&[Line<'_>], &str); 19] = [
         (&[], "no targets specified (-22)"),
         (&[(0, 0, "zero", "")], "zero-length target (-22)"),
         (&[(0, u64::MAX, "zero", "")], "too large device (-22)"),
@@ -443,14 +446,23 @@ fn smoke_dm_limits() -> TestResult {
         Arc::new(coarse),
         Arc::new(advanced),
     ];
-    let bind = |lines: &[(u64, u64, &str, &str)]| {
+    let bind = |lines: &[Line<'_>]| {
         build(&disks, lines).and_then(|t| t.calculate_limits().map(|l| (t, l)))
     };
-    let message = |lines: &[(u64, u64, &str, &str)]| bind(lines).err().map(|e| e.message);
+    let message = |lines: &[Line<'_>]| bind(lines).err().map(|e| e.message);
     check!(
         message(&[(0, 257, "linear", "8:0 0")]) == Some("device too small for target")
-            && message(&[(0, 8, "linear", "8:0 249")]) == Some("device too small for target"),
+            && message(&[(0, 8, "linear", "8:0 249")]) == Some("device too small for target")
+            && message(&[(0, 8, "linear", "8:2 18446744073709551615")])
+                == Some("device too small for target"),
         "range past the device"
+    );
+    let empty = |lines: &[Line<'_>]| build(&disks, lines).is_ok_and(|t| t.has_no_data_devices());
+    check!(
+        empty(&[(0, 8, "error", ""), (8, 8, "error", "")])
+            && !empty(&[(0, 8, "error", ""), (8, 8, "zero", "")])
+            && !empty(&[(0, 8, "error", "8:0 0")]),
+        "tables without data devices"
     );
     check!(
         message(&[(0, 8, "linear", "8:1 4")])

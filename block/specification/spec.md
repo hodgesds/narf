@@ -744,10 +744,14 @@ pub struct TableBuilder<'a>;                     // new(read_only, lookup)
 pub struct TableError { target: Option<String>, message, errno }
 pub struct Table;  // sectors, devices, status(StatusType), message(sector, argv),
                    // calculate_limits, supports_discards, capabilities,
-                   // read / write / discard / flush, set_event_sink
-pub trait Target { name, read, write, discard, status, spans, discards, flushes,
-                   io_hints, message, as_crypt }
+                   // read / write / discard / flush, set_event_sink,
+                   // has_no_data_devices, immutable_type, may_replace,
+                   // postsuspend
+pub trait Target { name, read, write, discard, status, spans, lists_devices,
+                   discards, flushes, io_hints, postsuspend, message, as_crypt }
 pub static TARGET_TYPES: &[TargetType]; // crypt, striped, linear, zero, error, verity
+pub trait EventSink { table_event, uevent(key, value) } // the mapped device
+pub struct TableEvent;                           // trigger, uevent: to the bound sink
 pub struct TableDevice;                          // a registered device, once per table
 pub struct Limits;                               // blk_stack_limits
 ```
@@ -768,18 +772,27 @@ table event for the first errors.
 
 `verity` (`dm/verity/`, read-only tables) checks every data block against a
 hash tree, formats 1 and 0, with any hash of the crypto API. Verified hash
-blocks are kept (2 MiB, dropped on suspension). A corrupt block fails the read
+blocks are kept (2 MiB, or 16 blocks if that is more; dropped on suspension). A
+hash block is at most 1 MiB, where Linux sets no limit but the block layer's. A corrupt block fails the read
 with an I/O error, sets the status to `C`, is logged and is announced in a
 CHANGE uevent (`DM_VERITY_ERR_BLOCK_NR=<0 data|1 hash>,<block>`), the last two
 for the first 100. `ignore_corruption`, `restart_on_corruption` (through
 `verity::install_restart`), `panic_on_corruption`, `ignore_zero_blocks`,
 `check_at_most_once` and `try_verify_in_tasklet` (no effect: reads verify where
-they are issued) are taken, and so are the four FEC options: a block that is
-corrupt or unreadable is rebuilt from Reed-Solomon parity, first by the code
+they are issued) are taken, and so are the four FEC options: a corrupt
+block, or a data block that cannot be read, is rebuilt from Reed-Solomon parity, first by the code
 alone, then with the hashes naming the bad blocks. Root hash signatures
 (`root_hash_sig_key_desc`) are refused as unrecognized, as by a kernel built
 without them: there is no PKCS#7 verification. A table holding `verity` is not
 replaced by one of another type, except `error`'s.
+
+A mapped device can hold requests back while it is suspended, and with it every
+device mapped onto it. `BlockDeviceSync::held_back() -> Option<HeldBack>` is the
+wait until such a device takes requests again; wrappers forward it. `SyncBlock`
+awaits it before it performs a request, flush or discard, so a waiting async
+submitter leaves its CPU to other tasks. The synchronous calls wait themselves,
+which only a task that can be parked may do. A device suspended between the two
+is waited for by the synchronous call.
 
 `QueueKnobs::restack(dev)` takes over the limits of a stacked device whose
 table changed.

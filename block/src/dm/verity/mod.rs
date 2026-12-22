@@ -15,7 +15,7 @@
 //! Reed-Solomon parity when the table names some ([`fec`]).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, TryReserveError};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -43,7 +43,8 @@ const MAX_LEVELS: usize = 63;
 const MAX_REPORTED: u32 = 100;
 /// `DM_VERITY_ENV_VAR_NAME`: the uevent variable naming a corrupt block.
 const ERR_BLOCK: &str = "DM_VERITY_ERR_BLOCK_NR";
-/// Largest data block (a page, as on Linux) and hash block.
+/// Largest data block (a page, as on Linux) and hash block. LINUX-GAP: Linux
+/// takes any power of two for a hash block; tools stop at 512 KiB.
 const MAX_DATA_BLOCK: u32 = 4096;
 const MAX_HASH_BLOCK: u32 = 1 << 20;
 /// Verified hash blocks kept, in bytes.
@@ -161,33 +162,64 @@ impl Tree {
 
 /// Verified hash blocks, the least recently used going first.
 struct Cache {
+    /// By block number, with the time of the last use.
     blocks: BTreeMap<u64, (u64, Arc<Vec<u8>>)>,
+    /// Block numbers by time of last use.
+    order: BTreeMap<u64, u64>,
     clock: u64,
     max: usize,
 }
 
 impl Cache {
     fn get(&mut self, block: u64) -> Option<Arc<Vec<u8>>> {
-        self.clock += 1;
         let (used, data) = self.blocks.get_mut(&block)?;
+        self.clock += 1;
+        self.order.remove(&*used);
+        self.order.insert(self.clock, block);
         *used = self.clock;
         Some(data.clone())
     }
 
     fn insert(&mut self, block: u64, data: Arc<Vec<u8>>) {
-        while self.blocks.len() >= self.max {
-            let oldest = self
-                .blocks
-                .iter()
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(block, _)| *block);
-            match oldest {
-                Some(oldest) => self.blocks.remove(&oldest),
-                None => break,
-            };
+        if self.blocks.len() >= self.max && !self.blocks.contains_key(&block) {
+            if let Some((_, oldest)) = self.order.pop_first() {
+                self.blocks.remove(&oldest);
+            }
         }
         self.clock += 1;
-        self.blocks.insert(block, (self.clock, data));
+        if let Some((used, _)) = self.blocks.insert(block, (self.clock, data)) {
+            self.order.remove(&used);
+        }
+        self.order.insert(self.clock, block);
+    }
+}
+
+/// `validated_blocks`: a bit for each data block, in pieces that a large
+/// device's bits can be allocated in.
+struct Bitset(Vec<Vec<AtomicU64>>);
+
+impl Bitset {
+    /// Words in a piece, which fill a page.
+    const PIECE: usize = 512;
+
+    fn new(bits: u64) -> Result<Self, TryReserveError> {
+        let count = usize::try_from(bits.div_ceil(64 * Self::PIECE as u64)).unwrap_or(usize::MAX);
+        let mut pieces = Vec::new();
+        pieces.try_reserve_exact(count)?;
+        for _ in 0..count {
+            let mut piece = Vec::new();
+            piece.try_reserve_exact(Self::PIECE)?;
+            piece.resize_with(Self::PIECE, || AtomicU64::new(0));
+            pieces.push(piece);
+        }
+        Ok(Self(pieces))
+    }
+
+    /// The word and mask of `bit`.
+    fn at(&self, bit: u64) -> Option<(&AtomicU64, u64)> {
+        let word = usize::try_from(bit / 64).ok()?;
+        let piece = self.0.get(word / Self::PIECE)?;
+        Some((piece.get(word % Self::PIECE)?, 1 << (bit % 64)))
     }
 }
 
@@ -197,8 +229,8 @@ struct Verity {
     mode: Mode,
     /// `ignore_zero_blocks`: the digest of a block of zeroes.
     zero_digest: Option<Vec<u8>>,
-    /// `check_at_most_once`: a bit for each data block already verified.
-    validated: Option<Vec<AtomicU64>>,
+    /// `check_at_most_once`: the data blocks already verified.
+    validated: Option<Bitset>,
     /// `try_verify_in_tasklet`: accepted and reported; reads verify where
     /// they are issued in any case.
     tasklet: bool,
@@ -312,8 +344,7 @@ impl Verity {
     }
 
     fn validated_bit(&self, block: u64) -> Option<(&AtomicU64, u64)> {
-        let word = self.validated.as_ref()?.get((block / 64) as usize)?;
-        Some((word, 1 << (block % 64)))
+        self.validated.as_ref()?.at(block)
     }
 
     /// Check data block `block`, read into `data` (`verity_verify_io`).
@@ -464,7 +495,11 @@ impl Target for Verity {
     /// `verity_postsuspend`: what was verified before may be checked again
     /// after, on a device that may have changed meanwhile.
     fn postsuspend(&self) {
-        let old = core::mem::take(&mut self.cache.lock().blocks);
+        let old = {
+            let mut cache = self.cache.lock();
+            cache.order.clear();
+            core::mem::take(&mut cache.blocks)
+        };
         drop(old);
     }
 }
@@ -691,8 +726,13 @@ pub(super) fn ctr(
                 errno::E2BIG,
             ));
         }
-        let words = data_blocks.div_ceil(64) as usize;
-        Some((0..words).map(|_| AtomicU64::new(0)).collect())
+        let bits = Bitset::new(data_blocks).map_err(|_| {
+            CtrError::new(
+                "failed to allocate bitset for check_at_most_once",
+                errno::ENOMEM,
+            )
+        })?;
+        Some(bits)
     } else {
         None
     };
@@ -706,6 +746,7 @@ pub(super) fn ctr(
         fec,
         cache: IrqSafeSpinLock::new(Cache {
             blocks: BTreeMap::new(),
+            order: BTreeMap::new(),
             clock: 0,
             max: (CACHE_BYTES >> hash_bits).max(16),
         }),
