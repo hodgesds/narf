@@ -58,6 +58,7 @@ pub mod nonboot_cpu;
 pub mod orderly;
 pub mod pci_acpi;
 pub mod pci_firmware;
+pub mod pci_intx;
 pub mod pci_pm;
 pub mod pci_sysfs_acpi;
 pub mod pci_wake;

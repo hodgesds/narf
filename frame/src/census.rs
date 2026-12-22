@@ -556,6 +556,10 @@ pub fn capture() {
 // `gpiochip-devfs`, `acpi-gpio-opregion`, `spidev-devfs`,
 // `goodix-gt9xx`, `pcieport` and `ipmi-si`; late `acpi-gpio-events`,
 // `goodix-berlin-dt-late` and `bluetooth-h4-boot`. Total is now 387.
+// DELTA (2026-12-22, PVSCSI): Subsys gains `pvscsi` (after `mpt3sas`,
+// its registration order in `drivers/storage/src/lib.rs`), Late gains
+// `pvscsi-monitor` and `scsi-media-monitor` (before `rtsx-card-poll`).
+// Derived from the registration sites.
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -652,6 +656,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "megaraid",
         "smartpqi",
         "mpt3sas",
+        "pvscsi",
         "sdhci",
         "rtsx",
         "usbfs-devfs",
@@ -878,6 +883,8 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "typec-usb-role-class",
         "usbpd-ucsi-acpi",
         "usbpd-tcpc-probe",
+        "pvscsi-monitor",
+        "scsi-media-monitor",
         "rtsx-card-poll",
         "sdhci-idle-monitor",
         "sdhci-card-poll",
@@ -1023,8 +1030,8 @@ const NET_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Names the storage facade registers when frame's
-/// `drivers-storage` group is selected: six Subsys registrations,
-/// the Late RTSX card-detect poll and the two Late SDHCI monitors,
+/// `drivers-storage` group is selected: seven Subsys registrations,
+/// the Late PVSCSI, SCSI media, RTSX card-detect and two SDHCI monitors,
 /// and the Device-stage VMD registration, from
 /// `narf_drivers_storage::register_initcalls`. Same maintenance
 /// rule as `NET_GROUP_NAMES`. (The two SDHCI Late names were
@@ -1039,8 +1046,11 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
     "megaraid",
     "smartpqi",
     "mpt3sas",
+    "pvscsi",
     "sdhci",
     "rtsx",
+    "pvscsi-monitor",
+    "scsi-media-monitor",
     "rtsx-card-poll",
     "sdhci-idle-monitor",
     "sdhci-card-poll",

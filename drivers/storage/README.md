@@ -23,14 +23,18 @@ sizes, user capacity, and lifetime/health estimates. `rtsx` drives Realtek
 card-reader bridges and provides the block-device bridge that publishes an
 enumerated card as a block device. The enterprise storage controllers —
 `megaraid`, `smartpqi`, and `mpt3sas` — bring up LSI/Broadcom MegaRAID,
-Microsemi smartpqi, and Fusion-MPT SAS/SATA HBAs respectively. `ufs` / `ufshci_driver` cover
+Microsemi smartpqi, and Fusion-MPT SAS/SATA HBAs respectively. `pvscsi` drives
+VMware's paravirtual SCSI adapter through the shared SCSI disk layer in
+[`core/`](./core/). `ufs` / `ufshci_driver` cover
 Universal Flash Storage host-controller bring-up (probe/platform glue,
 UTRL/UTMRL DMA, SCSI UPIU data path, LUN block publication), and `vmd` handles
 Intel Volume Management Device, which re-roots a subtree of NVMe/storage
 functions behind a PCIe bridge and must inject its children into the bus
 registry early enough for the same PCI walk to probe them.
 
-All drivers are clean-room implementations traced to public specifications
+Except for `mtd` and `pvscsi` (with the shared SCSI layer), which
+are credited derived works of their Linux counterparts, the drivers are
+clean-room implementations traced to public specifications
 (Serial ATA AHCI 1.3.1, the SD Host Controller and Physical Layer Simplified
 Specifications, JEDEC JESD84/JESD223/JESD220, and the respective controller
 programming references) rather than GPL Linux source. The crate registers

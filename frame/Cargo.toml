@@ -330,6 +330,7 @@ default = [
     "narf-drivers-storage/mpt3sas",
     "narf-drivers-storage/rtsx",
     "narf-drivers-storage/sdhci",
+    "narf-drivers-storage/pvscsi",
     "narf-drivers-storage/smartpqi",
     "narf-drivers-storage/vmd",
 ]

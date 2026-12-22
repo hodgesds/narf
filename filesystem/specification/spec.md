@@ -2062,7 +2062,7 @@ replayed.
 
 Linux `drivers/scsi/{sg.c,scsi_ioctl.c}` for every logical unit in
 `narf_block::scsi_device`: SATA disks and ATAPI drives (`drivers/storage/ahci`,
-through a translation like libata's), USB storage and virtio-scsi.
+through a translation like libata's), PVSCSI, USB storage and virtio-scsi.
 
 - **Node.** Char major 21, listed in `/proc/devices` as `21 sg`; the lowest
   free minor, which stays taken until a removed device's last open file is

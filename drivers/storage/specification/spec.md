@@ -97,13 +97,64 @@ All driver code is derived strictly from the references below.
   `drivers/nvmem/core.c` (GPL-2.0, in `nvmem.rs`), the
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
-  "no GPL source" note above covers the other drivers only.
+  "no GPL source" note above covers the other drivers only (and not
+  the SCSI layer and PVSCSI below).
 - **Devicetree `mtd/partitions/fixed-partitions.yaml`** and
   **`mtd/mtd-physmap.yaml`** bindings.
+
+### SCSI disk layer (`core::scsi_cmd`, `core::scsi_disk`) with PVSCSI
+
+- **Linux v6.8** `drivers/scsi/scsi_lib.c`, `drivers/scsi/scsi_error.c`,
+  `drivers/scsi/sd.c`, `include/scsi/scsi_proto.h` (GPL-2.0): credited
+  derived work — command timeouts, sense and host-status dispositions,
+  cache, FUA and discard rules.
+- **Linux v6.8** `drivers/scsi/vmw_pvscsi.c`, `drivers/scsi/vmw_pvscsi.h`
+  (GPL-2.0-only): credited derived work.
+- **T10 SPC-4 / SBC-3** — CDB, mode page, VPD page and sense layouts.
 
 ## Scope
 
 ### Landed
+- **SCSI disk layer** (`core::scsi_disk`): a host driver implements
+  `ScsiHost` — `limits()`, `dma()`, `submit(ScsiCmd) -> BoxedScsi`,
+  `execute(&ScsiCmd) -> ScsiResult` — and hands each logical unit to
+  `ScsiDisk::attach()` and `publish()`. The layer discovers capacity
+  (READ CAPACITY 16, then 10), write cache, write protection and DPOFUA
+  (MODE SENSE), limits, rotation and provisioning (VPD B0h/B1h/B2h);
+  serves `BlockDeviceSync` through bounce buffers and `BlockQueue`,
+  including `submit_sg`, from caller memory; emulates FUA by a cache
+  drain where DPOFUA is absent; and discards by UNMAP or WRITE SAME(16).
+  Contract: a host completes each command exactly once, reports a
+  timed-out command only after the device can no longer touch its memory,
+  and treats a dropped `submit` future as a request to cancel — the
+  command's `Payload` stays referenced until the device is done with it.
+  `ScsiHost::unit_changed` reports unit attentions; the host answers by
+  calling `revalidate()` from process context. A CD-ROM (peripheral type
+  5) attaches the same way and is published as `sr<N>`: read-only,
+  removable, 2048-byte blocks, no commands queued to an empty drive.
+  A `ScsiBlock` belongs to the medium that was in the drive when it was
+  made: once that medium is gone, every read, write, flush and discard of
+  it, and every further chunk or retry of one under way, fails.
+  `spawn_media_monitor()` runs the one task that asks published drives for
+  media events (`GET EVENT STATUS NOTIFICATION`, else TEST UNIT READY),
+  revalidates a changed one, registers it again under its name with a new
+  `ScsiBlock`, and replaces its partitions by those of the new medium; the
+  storage facade starts it at `Stage::Late` (`scsi-media-monitor`) when a
+  driver that can have such drives probed.
+- **SCSI units** (`core::scsi_unit`): `publish()` also registers every disk and
+  CD-ROM drive as a SCSI logical unit (`narf_block::scsi_device`), for
+  `/dev/sg*` and `SG_IO`, and `publish_other()` a unit of another type (tape,
+  changer), which has nothing else. `ScsiDisk::pass_through` sends such a
+  command once and passes its outcome on with the sense bytes as they came; it
+  takes note of a unit attention and rereads the disk after a MODE SELECT. A
+  host sends them with `execute_long()`, which lets other tasks run however
+  long the command may take, and offers `reset()` for `SG_SCSI_RESET`. A
+  command moves 512 KiB at most.
+- **PVSCSI** (`pvscsi`): request/completion/message rings, 256 or 1024
+  queued commands of up to 128 segments, request-kick coalescing where
+  the device offers it, MSI-X / MSI / INTx with a polled fallback,
+  hot-plug, abort → device → bus → adapter reset escalation, suspend,
+  resume and shutdown. Built in only.
 - **MTD core** (`mtd`): the `mtd_info` model (`MtdInfo` over a
   driver's `MtdOps`: read with ECC report, write, erase, OOB, bad
   blocks, lock/unlock, sync) with `mtdcore.c`'s bounds, read-only,
@@ -472,6 +523,11 @@ All driver code is derived strictly from the references below.
   smoke tests independent of MMIO.
 
 ### Out of scope (deferred)
+- SCSI disk layer: LUNs other than 0, peripheral types other than
+  disks and CD-ROMs, CD writing, tray control and audio, protection information (T10 PI), persistent
+  reservations, zoned devices. `megaraid`,
+  `mpt3sas`, `smartpqi`, `virtio-scsi` and `usb-storage` keep their own
+  SCSI paths.
 - 3.3 V High-Speed 50 MHz switch (the follow-on to the UHS-I work
   in #838); CMD6 driver-strength / current-limit selection (cards
   stay at default strength); re-tuning (Capabilities retuning modes

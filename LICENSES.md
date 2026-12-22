@@ -51,4 +51,5 @@ license terms of upstream material used in NARF.
 
 - [Linux kernel source tree at v7.4-rc5](https://github.com/torvalds/linux/tree/v7.4-rc5)
 - [Intel iwlwifi](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/intel/iwlwifi)
+- [VMware PVSCSI](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/vmw_pvscsi.c) and the SCSI midlayer and disk driver ([`scsi_lib.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/scsi_lib.c), [`scsi_error.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/scsi_error.c), [`sd.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/sd.c)), in `drivers/storage/pvscsi/` and `drivers/storage/core/src/scsi_{cmd,disk}.rs`
 - [Realtek rtlwifi](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi), [rtw88](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtw88), and [rtw89](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtw89)

@@ -56,6 +56,7 @@ device to the highest-specificity matching probe.
 | `narf-drivers-net` (rtl8125)     | 0x10EC : 0x8125 / 0x3000 | clean-room PCI match + reset + MAC decode + TX descriptor layout |
 | `narf-drivers-net` (iwlwifi)     | 0x8086 : AX200/AX201/AX210/AX211 | structural probe only — operational register map blocked on public docs |
 | `narf-drivers-storage` (AHCI)    | 0x8086 : 0x2922 (ICH9), 0x3A22 (ICH10)  | HBA reset + port enumeration + IDENTIFY DEVICE + READ/WRITE DMA EXT + READ/WRITE FPDMA QUEUED (NCQ) + port-multiplier topology snapshot |
+| `narf-drivers-storage` (pvscsi)  | 0x15AD : 0x07C0                         | VMware PVSCSI: request/completion/message rings, zero-copy SG, MSI-X/MSI/INTx, hot-plug, abort → reset escalation; Linux `vmw_pvscsi.c` port |
 | `narf-drivers-storage` (SDHCI)   | PCI class 08:05 (any vendor)            | software reset + 3.3V power + 400 kHz init clock + CMD0/CMD8/ACMD41/CMD2/CMD3/CMD7 SD identification + CMD17/CMD24 PIO read/write_block |
 | `narf-drivers-net` (igc)         | 0x8086 : 0x15F2/0x15F3/0x0D9F (I225) + 0x125B/0x125C/0x125D (I226) | clean-room from public Intel datasheets — CTRL.RST reset + RAL/RAH MAC + legacy TX + RX rings + tx/rx |
 | `narf-drivers-net` (rtl8139)     | 0x10EC : 0x8139                         | clean-room from public Realtek programming guide — CONFIG1 unlock + CR.RST + IDR0..5 MAC + 64 KiB RX ring + 4 × 2 KiB TX buffers + tx/rx + link status |

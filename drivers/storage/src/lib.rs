@@ -25,6 +25,8 @@ pub use narf_drivers_storage_ahci::ahci;
 pub use narf_drivers_storage_megaraid::megaraid;
 #[cfg(feature = "mpt3sas")]
 pub use narf_drivers_storage_mpt3sas::mpt3sas;
+#[cfg(feature = "pvscsi")]
+pub use narf_drivers_storage_pvscsi as pvscsi;
 #[cfg(feature = "rtsx")]
 pub use narf_drivers_storage_rtsx::rtsx;
 #[cfg(feature = "sdhci")]
@@ -46,16 +48,20 @@ pub use narf_drivers_storage_core::*;
     feature = "ahci",
     feature = "megaraid",
     feature = "mpt3sas",
+    feature = "pvscsi",
     feature = "rtsx",
     feature = "sdhci",
     feature = "smartpqi",
     feature = "vmd"
 ))]
 mod e2e_tests;
+#[cfg(feature = "kernel-test")]
+mod scsi_tests;
 #[cfg(all(
     feature = "ahci",
     feature = "megaraid",
     feature = "mpt3sas",
+    feature = "pvscsi",
     feature = "rtsx",
     feature = "sdhci",
     feature = "smartpqi",
@@ -73,7 +79,7 @@ mod tests;
 /// entry here trips the census the same way a missing
 /// `STORAGE_GROUP_NAMES` entry would. `sdhci` owns three names
 /// (its Subsys registration plus the two Late monitors); `rtsx`
-/// owns two; `vmd` owns the Device-stage `intel-vmd`.
+/// and `pvscsi` own two each; `vmd` owns the Device-stage `intel-vmd`.
 pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     #[cfg(feature = "ahci")]
     "ahci",
@@ -83,10 +89,16 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "smartpqi",
     #[cfg(feature = "mpt3sas")]
     "mpt3sas",
+    #[cfg(feature = "pvscsi")]
+    "pvscsi",
     #[cfg(feature = "sdhci")]
     "sdhci",
     #[cfg(feature = "rtsx")]
     "rtsx",
+    #[cfg(feature = "pvscsi")]
+    "pvscsi-monitor",
+    #[cfg(feature = "pvscsi")]
+    "scsi-media-monitor",
     #[cfg(feature = "rtsx")]
     "rtsx-card-poll",
     #[cfg(feature = "sdhci")]
@@ -110,6 +122,7 @@ pub fn register_initcalls() {
         feature = "ahci",
         feature = "megaraid",
         feature = "mpt3sas",
+        feature = "pvscsi",
         feature = "rtsx",
         feature = "sdhci",
         feature = "smartpqi",
@@ -140,6 +153,11 @@ pub fn register_initcalls() {
         narf_drivers_storage_mpt3sas::register();
         InitResult::Ok
     });
+    #[cfg(feature = "pvscsi")]
+    narf_init::register(Stage::Subsys, "pvscsi", || {
+        narf_drivers_storage_pvscsi::register();
+        InitResult::Ok
+    });
     #[cfg(feature = "sdhci")]
     narf_init::register(Stage::Subsys, "sdhci", || {
         narf_drivers_storage_sdhci::register();
@@ -148,6 +166,26 @@ pub fn register_initcalls() {
     #[cfg(feature = "rtsx")]
     narf_init::register(Stage::Subsys, "rtsx", || {
         narf_drivers_storage_rtsx::register();
+        InitResult::Ok
+    });
+    // PVSCSI monitor: recovers overdue queued commands and follows the
+    // adapter's hot-plug messages. NotPresent when no adapter probed (the
+    // USB supervisor rule).
+    #[cfg(feature = "pvscsi")]
+    narf_init::register(Stage::Late, "pvscsi-monitor", || {
+        if !narf_drivers_storage_pvscsi::is_probed() {
+            return InitResult::NotPresent;
+        }
+        narf_drivers_storage_pvscsi::spawn_monitor_task();
+        InitResult::Ok
+    });
+    // CD-ROM drives report a changed medium only when asked.
+    #[cfg(feature = "pvscsi")]
+    narf_init::register(Stage::Late, "scsi-media-monitor", || {
+        if !narf_drivers_storage_pvscsi::is_probed() {
+            return InitResult::NotPresent;
+        }
+        scsi_disk::spawn_media_monitor();
         InitResult::Ok
     });
     // RTSX card-detect poll: cards inserted after probe produce no

@@ -25,5 +25,18 @@ device itself, and per-driver crates depend on it (the
   exclusion for a synchronous transfer spins on a per-device
   `AtomicBool` without masking interrupts, instead of holding the
   driver's global spinlock across the whole device round-trip.
+- `src/scsi_cmd.rs` — SCSI commands as a host sees them (`ScsiCmd`,
+  `ScsiResult`), CDB builders, parsers for the capacity, mode, VPD and sense
+  data a disk returns, and the retry decision for each outcome. Derived from
+  Linux `drivers/scsi/{scsi_lib,scsi_error,sd}.c`.
+- `src/scsi_disk.rs` — the disk on top of a SCSI host: a host driver
+  implements `ScsiHost` (queue a command, or run it synchronously) and gets
+  capacity and cache discovery, retries, scatter-gather and bounce handling,
+  flush, FUA, discard, and block-device publication. CD-ROM drives are
+  published read-only as `sr<N>`; one task polls them all for media changes.
+  Handles and partitions belong to one medium: after a swap the old ones
+  fail and the registry has new ones.
+- `src/scsi_unit.rs` — the units of such a host as SCSI devices for `/dev/sg*`
+  and `SG_IO` (`narf_block::scsi_device`).
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)

@@ -5699,6 +5699,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                     pci,
                     print_id: first_print_id + port,
                     port_no: port + 1,
+                    devno: 0,
                     host_no: first_host_no + port,
                     model: planned.identity.model.clone(),
                     firmware: planned.identity.firmware.clone(),

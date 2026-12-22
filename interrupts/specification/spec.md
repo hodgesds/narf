@@ -486,7 +486,8 @@ own device, quiesces it and returns `Handled`, or returns `None`, which the
 dispatcher's `note_interrupt` judges. `free_irq(name, cookie)` removes it and
 synchronizes (the last one masks the line); the last `SharedLine` dropped
 frees the vector. `oneshot::Line` claims its source exclusively in the same
-registry.
+registry; `shared_intx::is_exclusive(source)` tells such a claim from a route
+outside the registry.
 
 `of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
 Linux `of_irq_parse_pci` for a root-bus function (the caller swizzles a

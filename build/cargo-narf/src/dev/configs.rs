@@ -36,7 +36,7 @@
 //! Key validity is closed per table, grounded in the facades'
 //! manifests at the build's tip: `[drivers.net]` is the 18
 //! per-driver features of `narf-drivers-net`, `[drivers.storage]`
-//! is the 7 per-driver features of `narf-drivers-storage` PLUS the
+//! is the 8 per-driver features of `narf-drivers-storage` PLUS the
 //! special key `nvme`, which maps to the standalone dual-build
 //! crate `drivers/nvme` (not a facade feature), `[drivers.accel]`
 //! is `intel_npu`, `[drivers.bluetooth]` is the two standalone
@@ -230,13 +230,13 @@ pub const NET_KEYS: &[&str] = &[
     "vmxnet3",
 ];
 
-/// Per-driver keys of `[drivers.storage]`: the 7 per-driver
+/// Per-driver keys of `[drivers.storage]`: the 8 per-driver
 /// features of `narf-drivers-storage`
 /// (`drivers/storage/Cargo.toml`, `default` list) PLUS the special
 /// key `nvme`, which maps to the standalone dual-build crate
 /// `drivers/nvme` (not a facade feature).
 pub const STORAGE_KEYS: &[&str] = &[
-    "ahci", "megaraid", "mpt3sas", "rtsx", "sdhci", "smartpqi", "vmd", "nvme",
+    "ahci", "megaraid", "mpt3sas", "pvscsi", "rtsx", "sdhci", "smartpqi", "vmd", "nvme",
 ];
 
 /// Per-driver keys of `[drivers.platform]`: the dual-build platform
@@ -423,7 +423,7 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (57 of 66: 15 net + 4 storage + `intel_npu` + 4 fs
+/// Valid `"m"` keys (57 of 67: 15 net + 4 storage + `intel_npu` + 4 fs
 /// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
 /// + 1 thunderbolt + 1 video + 1 virtio):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
@@ -525,10 +525,12 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 ///   facade's `virtio-blk-module-only` suppression leaves the
 ///   PCI functions to the `.ko` under `"m"`/`"n"` (#4080).
 ///
-/// NOT valid `"m"` (7 keys): every other net key (`bnxt`, `cxgb4`,
+/// NOT valid `"m"` (8 keys): every other net key (`bnxt`, `cxgb4`,
 /// `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
-/// `smartpqi`, `vmd` — tracker #3944 remainder). They split two
-/// ways, and the split
+/// `smartpqi`, `vmd` — tracker #3944 remainder) plus
+/// `pvscsi`, built in only (the SCSI disk layer under them has no
+/// block KABI path yet).
+/// The others split two ways, and the split
 /// decides what conversion means (tracker #3944 lane 2):
 /// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
 ///   explicit refusal markers whose datapath programmes
@@ -1011,7 +1013,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
             else {
                 bail!(
                     "--config {} selects {key:?} = \"m\" in [drivers.{group}], but no loadable module \
-                     can be built for it (design §5.2/§5.6): its module crate is registration-only — \
+                     can be built for it (design §5.2/§5.6): its module crate is missing or registration-only — \
                      the module probe registers the PCI id and returns `-ENOSYS` (for bnxt/cxgb4/enic \
                      there is no datapath in either build yet, #3948/#3949/#3950; for the rest the built-in \
                      datapath is not yet wired over the KABI). A driver with no real-datapath \
@@ -1352,10 +1354,10 @@ mod tests {
                 expressed += 1;
             }
         }
-        // 18 net + 8 storage + 1 accel + 8 platform + 1 serial +
+        // 18 net + 9 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
         // 1 video + 1 virtio + 2 gpu + 4 fs.
-        assert_eq!(expressed, 66);
+        assert_eq!(expressed, 67);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -2071,8 +2073,10 @@ mod tests {
         let storage = std::fs::read_to_string(root.join("drivers/storage/Cargo.toml"))
             .expect("read storage facade manifest");
         for key in STORAGE_KEYS.iter().filter(|k| **k != "nvme") {
+            // Package names are hyphenated.
+            let package = key.replace('_', "-");
             assert!(
-                storage.contains(&format!("{key} = [\"dep:narf-drivers-storage-{key}\"]")),
+                storage.contains(&format!("{key} = [\"dep:narf-drivers-storage-{package}\"]")),
                 "storage key {key:?} has no per-driver feature in drivers/storage/Cargo.toml"
             );
         }

@@ -2770,6 +2770,7 @@ dependencies = [
  "narf-drivers-storage-megaraid",
  "narf-drivers-storage-mpt3sas",
  "narf-drivers-storage-mtd",
+ "narf-drivers-storage-pvscsi",
  "narf-drivers-storage-rtsx",
  "narf-drivers-storage-sdhci",
  "narf-drivers-storage-smartpqi",
@@ -2814,7 +2815,14 @@ dependencies = [
 name = "narf-drivers-storage-core"
 version = "7.0.0"
 dependencies = [
+ "narf-block",
+ "narf-bus",
+ "narf-drivers",
+ "narf-filesystem",
+ "narf-io",
  "narf-lib",
+ "narf-scheduler",
+ "narf-time",
 ]
 
 [[package]]
@@ -2879,6 +2887,26 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-storage-pvscsi"
+version = "7.0.0"
+dependencies = [
+ "narf-block",
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers-storage-core",
+ "narf-filesystem",
+ "narf-interrupts",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-power",
+ "narf-scheduler",
  "narf-time",
 ]
 
@@ -4268,6 +4296,7 @@ dependencies = [
  "narf-efi",
  "narf-event-bus",
  "narf-filesystem",
+ "narf-firmware-fdt",
  "narf-firmware-smbios",
  "narf-init",
  "narf-input",
