@@ -4393,12 +4393,16 @@ fn mknod_create(
 /// EROFS), a Landlock domain forbids the node, or the caller may not make it
 /// in that directory (`vfs_mknod`'s `may_create`: EACCES, or EOVERFLOW for ids
 /// that the mount does not map): the bind then has to fail.
-pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
+///
+/// Without `make` the checks alone are done.
+pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64> {
     // Abstract namespace (sun_path[0] == '\0') has no filesystem presence.
     if path.is_empty() || path.starts_with('\0') {
         return Ok(());
     }
-    let abs = resolve_from_pin(current_task_id(), path);
+    // Symlinks on the way may lead to another mount than the one spelled, and
+    // that is the one the node goes on.
+    let abs = unix_expand_parent_symlinks(resolve_from_pin(current_task_id(), path));
     let path_ref = abs.trim_end_matches('/');
     if path_ref.is_empty() {
         return Ok(());
@@ -4413,6 +4417,9 @@ pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
         let kind = narf_filesystem::FileType::Socket;
         crate::landlock::path_make(task, path_ref, &*parent, kind)?;
         may_create_in(&*parent, task).map_err(|errno| -errno)?;
+        if !make {
+            return Ok(());
+        }
         let mode = (0o777 & !current_umask()) as u16;
         let inherited = inherit_acls_from_parent(&*parent, mode, false);
         if !parent.can_own(inherited.uid, inherited.gid) {
@@ -19977,6 +19984,9 @@ pub(crate) fn ptrace_may_access(caller: u64, target: u64) -> bool {
 pub(crate) enum PtraceCreds {
     Real,
     Fs,
+    /// The fs ids of `access_override_creds` (`access(2)`): the real ids, and
+    /// the capabilities that go with the real uid.
+    Access,
 }
 
 /// [`ptrace_may_access`] with an explicit credential mode.
@@ -19990,14 +20000,17 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     // system, not over a namespace: NARF's ptrace tables are keyed on the
     // outer pid, so an inner-namespace tracer has already been translated
     // by the time it reaches here.
-    let privileged = task_capable(caller, CAP_SYS_PTRACE);
-
     let c = read_uidgid(caller);
+    let privileged = if creds == PtraceCreds::Access && !issecure(caller, SECURE_NO_SETUID_FIXUP) {
+        c.uid == 0 && read_caps(caller).permitted & (1u64 << CAP_SYS_PTRACE) != 0
+    } else {
+        task_capable(caller, CAP_SYS_PTRACE)
+    };
     let t = read_uidgid(target);
     // `if (mode & PTRACE_MODE_FSCREDS) { caller_uid = cred->fsuid; ... }
     //  else { caller_uid = cred->uid; ... }`
     let (caller_uid, caller_gid) = match creds {
-        PtraceCreds::Real => (c.uid, c.gid),
+        PtraceCreds::Real | PtraceCreds::Access => (c.uid, c.gid),
         PtraceCreds::Fs => (c.fsuid, c.fsgid),
     };
     let same_user = caller_uid == t.euid
@@ -20798,6 +20811,14 @@ fn dir_permitted(
         request,
         acl.as_ref(),
     ) {
+        return true;
+    }
+    // `generic_permission`: either capability, held over the namespace of a
+    // directory's owner, grants reading and searching it.
+    if [CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE]
+        .into_iter()
+        .any(|cap| capable_wrt_inode(task, uid, gid, cap))
+    {
         return true;
     }
     // `proc_fd_permission`: a process may always search and list its own `fd`

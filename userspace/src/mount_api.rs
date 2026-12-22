@@ -42,7 +42,7 @@ use crate::handlers::{
     current_clone_mount_tree, current_clone_tree_at, current_fs_arc_at, current_mount_devname_at,
     current_mount_flags_exact, current_mount_list, current_mount_tree_on_top,
     current_set_mount_flags, current_share_mount_group, current_task_id, fd_path_for_task,
-    mount_admin, parse_proc_self_fd, path_at_or_under, resolve_at_path, resolve_from_pin,
+    mount_admin, path_at_or_under, proc_fd_magic_target, resolve_at_path, resolve_from_pin,
     stat_path_dir_aware,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
@@ -1802,10 +1802,13 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     // attaching it literally below procfs makes the syscall report success
     // while systemd's subsequent /proc/self/mountinfo scan cannot find its
     // `Where=` path.
-    let target_path = parse_proc_self_fd(to_path.as_str())
-        .and_then(|fd| fd_path_for_task(task, fd))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or(to_path);
+    let target_path = match proc_fd_magic_target(task, &to_path) {
+        Ok(target) => target.unwrap_or(to_path),
+        Err(errno) => {
+            ctx.set_return(err(errno));
+            return;
+        }
+    };
     // A relative target resolves against `to_dfd`, as for any *at call.
     let target = match resolve_at_mount_path(task, a.arg2, &target_path) {
         Ok(target) => target,

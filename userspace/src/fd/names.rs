@@ -28,8 +28,8 @@
 //! without a trailing slash; a reader's `chroot` is applied when the link is
 //! rendered.
 //!
-//! One path can lead to different places in two mount namespaces, so each
-//! named file is listed with the mount it was opened on ([`MountView`]), and a
+//! One path can lead to different places in two mount namespaces, so a name
+//! goes with the mount that the file was opened on ([`MountView`]), and a
 //! call changes the names of those files alone that are in the place it
 //! changed.
 
@@ -37,6 +37,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 use core::ops::Bound;
 
 use narf_filesystem::{DirOps, HeldInode, InodeHold, InodeKey, MountView};
@@ -117,14 +118,7 @@ fn deleted_key(path: &str) -> Arc<str> {
     Arc::from(alloc::format!("\0{path}"))
 }
 
-/// An open file in the index.
-#[derive(Clone)]
-struct Listed {
-    file: Weak<OpenFileDescription>,
-    view: Option<MountView>,
-}
-
-type Files = Vec<Listed>;
+type Files = Vec<Weak<OpenFileDescription>>;
 type Names = BTreeMap<Arc<str>, Files>;
 
 const SHARDS: usize = 64;
@@ -156,11 +150,9 @@ fn shard_of(path: &str) -> &'static Shard {
     &INDEX[(hash as usize) & (SHARDS - 1)]
 }
 
-fn insert(path: Arc<str>, file: &Arc<OpenFileDescription>, view: Option<MountView>) {
-    let file = Arc::downgrade(file);
+fn insert(path: Arc<str>, file: Weak<OpenFileDescription>) {
     let shard = shard_of(&path);
-    let mut names = shard.names.lock();
-    names.entry(path).or_default().push(Listed { file, view });
+    shard.names.lock().entry(path).or_default().push(file);
 }
 
 /// Drop `file` from the files listed at `path`. Returns whether it was there.
@@ -170,7 +162,7 @@ fn remove(path: &str, file: *const OpenFileDescription) -> bool {
         return false;
     };
     let before = files.len();
-    files.retain(|other| !core::ptr::eq(other.file.as_ptr(), file));
+    files.retain(|other| !core::ptr::eq(other.as_ptr(), file));
     let found = files.len() != before;
     if files.is_empty() {
         names.remove(path);
@@ -208,7 +200,7 @@ pub(crate) fn bind(
     let previous = file.name.lock().replace(FileName {
         path: Arc::clone(&path),
         mount_id,
-        view: view.clone(),
+        view,
         mount_root,
         is_dir,
         deleted: false,
@@ -218,7 +210,7 @@ pub(crate) fn bind(
     if let Some(previous) = previous {
         unlist(&previous, Arc::as_ptr(file));
     }
-    insert(path, file, view);
+    insert(path, Arc::downgrade(file));
 }
 
 /// `d_tmpfile`: `file` is an inode created without a name inside the
@@ -236,14 +228,14 @@ pub(crate) fn bind_unlinked(
     *file.name.lock() = Some(FileName {
         path: Arc::from(path),
         mount_id,
-        view: view.clone(),
+        view,
         mount_root: false,
         is_dir: false,
         deleted: true,
         orphan: false,
         parent: Some(parent),
     });
-    insert(key, file, view);
+    insert(key, Arc::downgrade(file));
 }
 
 /// `file` was opened again through a descriptor of `source`, which has lost its
@@ -254,10 +246,9 @@ pub(crate) fn bind_again(file: &Arc<OpenFileDescription>, source: &OpenFileDescr
         return;
     };
     let key = (!name.orphan).then(|| deleted_key(&name.path));
-    let view = name.view.clone();
     *file.name.lock() = Some(name);
     if let Some(key) = key {
-        insert(key, file, view);
+        insert(key, Arc::downgrade(file));
     }
 }
 
@@ -268,56 +259,108 @@ pub(super) fn unbind(file: &OpenFileDescription) -> Option<FileName> {
     Some(name)
 }
 
-/// A live open file, with the path it was listed under.
+/// The open files found in the index, with the path each is listed under.
+type Listed = Vec<(Arc<str>, Weak<OpenFileDescription>)>;
+
+/// Live open files, with the path each was listed under.
 type Taken = Vec<(Arc<str>, Arc<OpenFileDescription>)>;
 
 /// The place in the tree that a call changes: which files, of those that have
 /// a name there, are the ones it is about.
-struct Place {
-    views: Vec<MountView>,
-    /// The caller is in the initial mount namespace, where the files with no
-    /// mount of their own are named.
+struct Place<'a> {
+    /// The path of the directory that the changed name is in.
+    dir: &'a str,
+    /// The changed name, for a call that changes what is below it too.
+    tree: Option<&'a str>,
+    caller: OnceCell<CallerView>,
+}
+
+/// What the caller's mount namespace has at a [`Place`].
+struct CallerView {
+    /// The mount that covers the directory, and the mounts below the tree.
+    mounts: Vec<MountView>,
+    /// The directory itself.
+    dir: Option<HeldInode>,
+    /// It is the initial namespace, where the files that were opened on no
+    /// mount are named.
     initial: bool,
 }
 
-impl Place {
-    /// What the caller has at `path`, a name on the mount of the directory it
-    /// is in, and, with `tree`, on the mounts below it.
-    fn at(path: &str, tree: bool) -> Self {
+/// The directory `dir` on the mount `view`.
+fn directory_on(view: &MountView, dir: &str) -> Option<HeldInode> {
+    let (root, way) = view.way_to(dir)?;
+    let found = narf_filesystem::resolve_directory_dentry_async(root, way);
+    crate::handlers::poll_blocking(found)?
+        .ok()?
+        .directory()
+        .map(HeldInode::Dir)
+}
+
+impl CallerView {
+    fn of(dir: &str, tree: Option<&str>) -> Self {
+        let ns = crate::handlers::current_mount_namespace();
+        let mounts = match &ns {
+            Some(ns) => ns.store().mount_views(dir, tree),
+            None => narf_filesystem::registry().mount_views(dir, tree),
+        };
+        let found = mounts.first().and_then(|view| directory_on(view, dir));
+        Self {
+            mounts,
+            dir: found,
+            initial: ns.is_none(),
+        }
+    }
+}
+
+impl<'a> Place<'a> {
+    /// What the caller has at `path` and, with `tree`, below it.
+    fn at(path: &'a str, tree: bool) -> Self {
         let dir = match path.rsplit_once('/') {
             Some((dir, _)) if !dir.is_empty() => dir,
             _ => "/",
         };
-        let tree = tree.then_some(path);
-        match crate::handlers::current_mount_namespace() {
-            Some(ns) => Self {
-                views: ns.store().mount_views(dir, tree),
-                initial: false,
-            },
-            None => Self {
-                views: narf_filesystem::registry().mount_views(dir, tree),
-                initial: true,
-            },
+        Self {
+            dir,
+            tree: tree.then_some(path),
+            caller: OnceCell::new(),
         }
     }
 
+    /// Whether a file that is listed under a path in this place, and was opened
+    /// on the mount `view`, is there: both mounts lead to one directory.
+    ///
+    /// A file on a mount below the place is in it when the caller has that
+    /// mount too. One that only another namespace has keeps its path when the
+    /// tree above it is moved here, and so do the names on it.
     fn holds(&self, view: Option<&MountView>) -> bool {
-        match view {
-            Some(view) => self.views.iter().any(|own| own.same_place(view)),
-            None => self.initial,
+        let caller = self
+            .caller
+            .get_or_init(|| CallerView::of(self.dir, self.tree));
+        let Some(view) = view else {
+            return caller.initial;
+        };
+        if caller.mounts.iter().any(|own| own.is_same_mount(view)) {
+            return true;
         }
+        let theirs = directory_on(view, self.dir);
+        caller
+            .dir
+            .as_ref()
+            .zip(theirs)
+            .is_some_and(|(own, theirs)| own.is(&theirs))
     }
 
     /// Unlist those of `listed` that are in this place and return them, if
     /// they are alive and nobody else unlisted them meanwhile.
     ///
-    /// Not under an index lock: telling two mounts apart may drop a dentry,
+    /// Not under an index lock: telling two places apart looks directories up,
     /// and dropping the last reference to a description runs [`unbind`].
-    fn take(&self, listed: Vec<(Arc<str>, Listed)>, out: &mut Taken) {
-        for (key, Listed { file, view }) in listed {
+    fn take(&self, listed: Listed, out: &mut Taken) {
+        for (key, file) in listed {
             let Some(file) = file.upgrade() else {
                 continue;
             };
+            let view = file.name().and_then(|name| name.view);
             if self.holds(view.as_ref()) && remove(&key, Arc::as_ptr(&file)) {
                 out.push((key, file));
             }
@@ -349,12 +392,16 @@ impl Place {
     fn take_below(&self, path: &str, out: &mut Taken) {
         let below = alloc::format!("{}/", path.trim_end_matches('/'));
         for shard in INDEX.iter() {
-            let listed: Vec<(Arc<str>, Listed)> = shard
+            let listed: Listed = shard
                 .names
                 .lock()
                 .range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded))
                 .take_while(|(key, _)| key.starts_with(below.as_str()))
-                .flat_map(|(key, files)| files.iter().map(|file| (Arc::clone(key), file.clone())))
+                .flat_map(|(key, files)| {
+                    files
+                        .iter()
+                        .map(move |file| (Arc::clone(key), file.clone()))
+                })
                 .collect();
             self.take(listed, out);
         }
@@ -377,14 +424,16 @@ fn move_tree(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: &st
             continue;
         };
         let moved: Arc<str> = Arc::from(alloc::format!("{to}{below}"));
-        let view = match file.name.lock().as_mut() {
+        let renamed = match file.name.lock().as_mut() {
             Some(name) if !name.deleted => {
                 name.path = Arc::clone(&moved);
-                name.view.clone()
+                true
             }
-            _ => continue,
+            _ => false,
         };
-        insert(moved, file, view);
+        if renamed {
+            insert(moved, Arc::downgrade(file));
+        }
     }
 }
 
@@ -397,29 +446,25 @@ fn move_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: 
             continue;
         };
         let moved: Arc<str> = Arc::from(alloc::format!("{to}{below}"));
-        let view = match file.name.lock().as_mut() {
-            Some(name) => {
-                name.path = Arc::clone(&moved);
-                name.view.clone()
-            }
-            None => continue,
-        };
-        insert(deleted_key(&moved), file, view);
+        if let Some(name) = file.name.lock().as_mut() {
+            name.path = Arc::clone(&moved);
+        }
+        insert(deleted_key(&moved), Arc::downgrade(file));
     }
 }
 
 fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&Arc<dyn DirOps>>) {
     for (_, file) in files {
         let parent = parent.map(|dir| Parent::of(dir, file));
-        let (key, view) = match file.name.lock().as_mut() {
+        let key = match file.name.lock().as_mut() {
             Some(name) if !name.deleted => {
                 name.deleted = true;
                 name.parent = parent;
-                (deleted_key(&name.path), name.view.clone())
+                deleted_key(&name.path)
             }
             _ => continue,
         };
-        insert(key, file, view);
+        insert(key, Arc::downgrade(file));
     }
 }
 
@@ -435,19 +480,18 @@ pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &Arc<dyn Dir
     if old == new {
         return;
     }
-    // `new` is on the mount that `old` is on.
-    let place = Place::at(old, tree);
+    let (from, to) = (Place::at(old, tree), Place::at(new, tree));
     let mut replaced = Vec::new();
-    place.take_exact(new, &mut replaced);
+    to.take_exact(new, &mut replaced);
     mark_deleted(&replaced, Some(new_parent));
     let moved = if tree {
         // An empty directory may have been replaced.
-        orphan(&place.take_deleted(new));
-        move_deleted(&place.take_deleted(old), old, new);
-        place.take_tree(old)
+        orphan(&to.take_deleted(new));
+        move_deleted(&from.take_deleted(old), old, new);
+        from.take_tree(old)
     } else {
         let mut moved = Vec::new();
-        place.take_exact(old, &mut moved);
+        from.take_exact(old, &mut moved);
         moved
     };
     move_tree(&moved, old, new);
@@ -507,7 +551,7 @@ pub(crate) fn any_unpinned_under(prefix: &str) -> bool {
             .lock()
             .iter()
             .filter(|(name, _)| ***name == *prefix || name.starts_with(below.as_str()))
-            .flat_map(|(_, files)| files.iter().filter_map(|listed| listed.file.upgrade()))
+            .flat_map(|(_, files)| files.iter().filter_map(Weak::upgrade))
             .collect();
         files
             .iter()
@@ -525,7 +569,7 @@ pub(crate) fn any_on_mounts(ids: &BTreeSet<u64>) -> bool {
             .lock()
             .values()
             .flatten()
-            .filter_map(|listed| listed.file.upgrade())
+            .filter_map(Weak::upgrade)
             .collect();
         files.iter().any(|file| {
             file.name()

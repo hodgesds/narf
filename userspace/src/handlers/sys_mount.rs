@@ -317,10 +317,13 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // those checks is what keeps "mkdir the target first" distinguishable
     // from "you may not mount" — the collapse this handler's header comment
     // is about.
-    let target_path = parse_proc_self_fd(target_raw.as_str())
-        .and_then(|fd| fd_path_for_task(current_task_id(), fd))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or(target_raw);
+    let target_path = match proc_fd_magic_target(current_task_id(), &target_raw) {
+        Ok(target) => target.unwrap_or(target_raw),
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     // Resolve target under the calling task's chroot. `user_path_at(AT_FDCWD,
     // dir_name, ...)` is an ordinary lookup: a relative `dir_name` starts at
     // the caller's working directory. bubblewrap builds its root that way —
@@ -412,10 +415,13 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // Resolve source under chroot too when it's a path (bind / tmpfs
     // source-as-label is harmless to pass through; block-device names
     // don't start with `/` so apply_chroot is a no-op).
-    let source_path = parse_proc_self_fd(source.as_str())
-        .and_then(|fd| fd_path_for_task(current_task_id(), fd))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or_else(|| source.clone());
+    let source_path = match proc_fd_magic_target(current_task_id(), &source) {
+        Ok(target) => target.unwrap_or_else(|| source.clone()),
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     // A bind or move source is a path (`kern_path(dev_name, LOOKUP_FOLLOW)`
     // in `do_loopback` / `do_move_mount_old`), so a relative one is relative
     // to the working directory. For every other mount the source is a device

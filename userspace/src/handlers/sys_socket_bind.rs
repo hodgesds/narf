@@ -53,11 +53,9 @@ pub(crate) fn sys_socket_bind(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EADDRINUSE));
                 return;
             }
-            if sock.is_fresh() {
-                if let Err(errno) = create_unix_socket_node(&path) {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
+            if let Err(errno) = create_unix_socket_node(&path, sock.is_fresh()) {
+                ctx.set_return(errno_ret(errno));
+                return;
             }
         }
     }

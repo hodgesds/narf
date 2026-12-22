@@ -161,7 +161,7 @@ fn access_creds(eaccess: bool) -> PtraceCreds {
     if eaccess {
         PtraceCreds::Fs
     } else {
-        PtraceCreds::Real
+        PtraceCreds::Access
     }
 }
 

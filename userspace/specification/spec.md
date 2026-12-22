@@ -1358,9 +1358,11 @@ it, and a removed or replaced name is marked deleted. `fd::names` keeps the
 reverse map those calls need, every named open file by path, which is also
 what answers `umount(2)`'s busy check. Each entry carries the mount it was
 opened on (`MountView`: the mount's root directory and the depth of its
-mountpoint), and those calls change the entries that are on the mount they
-changed. One path in two mount namespaces is one place when both show the same
-mount there, and two when they do not.
+mountpoint), and those calls change the entries for which that mount leads to
+the directory they changed. One path in two mount namespaces is one place when
+both lead to one directory there, over whichever mounts, and two when they do
+not. A file on a mount that only another namespace has keeps its path when a
+directory above the mountpoint is renamed, as the mount itself does.
 
 `/proc/<pid>/fd/<n>` (and `/proc/<pid>/task/<tid>/fd/<n>`, so
 `/proc/thread-self/fd/<n>`) renders the name as `d_path` does: relative to the
@@ -1379,9 +1381,10 @@ names the descriptor of the task that `<pid>` is in the caller's PID namespace
 thread group. A `self/fd/` directory opened through a `/proc` fd records that
 own-namespace pid, which is how Chromium's sandbox walks it after chrooting.
 The check is the same for every call that follows the link (`open`, `stat`,
-`statx`, `access`, `chmod`, `chown`, `linkat`, the calls that go through
-`user_path_lookup`) and fails with `EACCES`; `access(2)` without `AT_EACCESS`
-asks for the real ids.
+`statx`, `access`, `chmod`, `chown`, `linkat`, `execve`, `mount`, `move_mount`,
+the calls that go through `user_path_lookup`) and fails with `EACCES`.
+`access(2)` without `AT_EACCESS` asks for the real ids at a path that names the
+link itself.
 Stdin is `O_RDONLY`, stdout/stderr are
 `O_WRONLY`, and sockets/socketpairs are `O_RDWR`; constructors do not rely on
 type-based access-mode exceptions. Sequential transfer syscalls pin these
@@ -2558,9 +2561,10 @@ Opening a directory other than with `O_PATH` needs read permission on it
 caller's own `/proc/<pid>/fd`. `O_CREAT` of a name that is not there is `EROFS`
 on a read-only mount, before write permission on the directory is asked, and
 an existing file still opens there for reading. `bind(2)` of a pathname
-`AF_UNIX` address makes its node as `mknod(2)` does: `EROFS` on a read-only
-mount, then Landlock, then write and search permission on the directory
-(`EACCES`). A core file is not written to a read-only mount.
+`AF_UNIX` address asks for its node what `mknod(2)` does: `EROFS` on a
+read-only mount, then Landlock, then write and search permission on the
+directory (`EACCES`), all before the socket's own `EINVAL` for one that is
+bound already. A core file is not written to a read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's

@@ -2994,7 +2994,7 @@ fn lookup_errno(
 ///
 /// `Err(EACCES)` when `task` may not follow the link: see
 /// [`may_follow_proc_fd`].
-fn proc_fd_magic_target(
+pub(crate) fn proc_fd_magic_target(
     task: u64,
     user_path: &str,
 ) -> Result<Option<alloc::string::String>, i64> {
@@ -3573,7 +3573,12 @@ fn stat_ino_path_dir_aware_depth(
     // error stands.
     let retried = |result: Result<PathStat, narf_filesystem::FsError>| {
         result.map_err(|error| match first {
-            Some(first) if !error.stops_lookup() => first,
+            Some(first)
+                if !error.stops_lookup()
+                    && error != narf_filesystem::FsError::PermissionDenied =>
+            {
+                first
+            }
             _ => error,
         })
     };
@@ -4329,18 +4334,22 @@ fn do_execve_resolved(
     // O_PATH then execve("/proc/self/fd/<N>"). Resolve N to the fd's real
     // filesystem path (on-disk binary) or, failing that, its bytes (memfd).
     if image_override.is_none() {
-        if let Some(n) = parse_proc_self_fd(&path_owned) {
-            let t = current_task_id();
+        let t = current_task_id();
+        if let Some((owner, n)) = proc_fd_link_owner(t, &path_owned) {
+            if !may_follow_proc_fd(t, owner, PtraceCreds::Fs) {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             // Only an ABSOLUTE filesystem path is exec'able by re-reading the FS.
             // A pathless/anonymous fd (a memfd — systemd seals its sd-executor
             // into a memfd and fexecve's /proc/self/fd/N — whose recorded "path"
             // is an `anon_inode:` link, never a `/` path) must be exec'd from the
             // fd's own bytes instead.
-            let fs_path = fd_path_string_of(t, n).filter(|p| p.starts_with('/'));
+            let fs_path = fd_path_for_task(owner, n).filter(|p| p.starts_with('/'));
             if let Some(real) = fs_path {
                 path_owned = real;
             } else {
-                match read_fd_image(t, n) {
+                match read_fd_image(t, owner, n) {
                     Ok(image) => image_override = image,
                     Err(errno) => {
                         ctx.set_return(errno_ret(errno));
@@ -5473,8 +5482,12 @@ fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::H
 ///
 /// `Err` is the positive errno of a file that the calling `task` may not
 /// execute.
-pub(crate) fn read_fd_image(task: u64, fd: u32) -> Result<Option<ExecOverride>, i64> {
-    let opened = fd::with_table(task, |table| {
+pub(crate) fn read_fd_image(
+    task: u64,
+    owner: u64,
+    fd: u32,
+) -> Result<Option<ExecOverride>, i64> {
+    let opened = fd::with_table(owner, |table| {
         Some((table.get(fd)?.ops.clone(), table.description(fd)?))
     })
     .flatten();

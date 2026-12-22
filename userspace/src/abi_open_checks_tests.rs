@@ -45,13 +45,13 @@ fn bind(path: &core::ffi::CStr) -> Option<i64> {
     let name = path.to_bytes_with_nul();
     address[..2].copy_from_slice(&AF_UNIX.to_ne_bytes());
     address[2..2 + name.len()].copy_from_slice(name);
-    let socket = call(Syscall::Socket.raw(), a2(u64::from(AF_UNIX), 1, 0))?;
+    let socket = call(Syscall::SocketOpen.raw(), a2(u64::from(AF_UNIX), 1, 0))?;
     if socket < 0 {
         return None;
     }
     let length = 2 + name.len() as u64;
     let bound = call(
-        Syscall::Bind.raw(),
+        Syscall::SocketBind.raw(),
         a2(socket as u64, address.as_ptr() as u64, length),
     );
     let _ = call(Syscall::Close.raw(), a0(socket as u64));

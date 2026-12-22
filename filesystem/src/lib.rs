@@ -7747,10 +7747,10 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
 
 /// Where a mount stands in the tree and what it shows there: the half of
 /// `struct mount` by which a path in one mount namespace can be told from the
-/// same path in another. It keeps the mount from nothing.
+/// same path in another. It outlives the mount, and does not keep it busy.
 #[derive(Clone)]
 pub struct MountView {
-    root: Weak<Dentry>,
+    root: Arc<Dentry>,
     /// The length of the mountpoint's path.
     at: usize,
 }
@@ -7764,30 +7764,28 @@ impl core::fmt::Debug for MountView {
 }
 
 impl MountView {
-    fn of(mount: &MountLookup) -> Self {
-        Self {
-            root: Weak::clone(&mount.root),
+    /// `None` for a mount that is just going away.
+    fn of(mount: &MountLookup) -> Option<Self> {
+        Some(Self {
+            root: mount.root.upgrade()?,
             at: mount.path.len(),
-        }
+        })
     }
 
-    /// Whether a path that is on both mounts leads to one place: they are
-    /// mounted at the same depth of it and show the same directory there. A
-    /// copied namespace shares the root dentry; a propagated mount has its own
-    /// for the same directory.
-    ///
-    /// May drop the last reference to a dentry, so not under a spin lock.
-    pub fn same_place(&self, other: &Self) -> bool {
-        if self.at != other.at {
-            return false;
-        }
-        if Weak::ptr_eq(&self.root, &other.root) {
-            return true;
-        }
-        let shown = |view: &Self| view.root.upgrade()?.directory().map(HeldInode::Dir);
-        shown(self)
-            .zip(shown(other))
-            .is_some_and(|(one, two)| one.is(&two))
+    /// Whether a path that is on both mounts is one place because the mounts
+    /// are: they stand at the same depth of it and share the root dentry, as a
+    /// copied namespace's do. `false` does not make it two: a propagated mount
+    /// has its own root dentry for the same directory, and a bind mount may
+    /// show at a path what is there without it.
+    pub fn is_same_mount(&self, other: &Self) -> bool {
+        self.at == other.at && Arc::ptr_eq(&self.root, &other.root)
+    }
+
+    /// The mount's root and the path from there to `dir`, a directory whose
+    /// path runs over the mountpoint. `None` for a mountpoint below `dir`.
+    pub fn way_to<'a>(&self, dir: &'a str) -> Option<(Arc<Dentry>, &'a str)> {
+        let below = dir.get(self.at..)?;
+        Some((Arc::clone(&self.root), below.trim_start_matches('/')))
     }
 }
 
@@ -10678,7 +10676,7 @@ impl VfsRegistry {
             .mounts
             .iter()
             .find(|mount| mount.id == id)
-            .map(MountView::of)
+            .and_then(MountView::of)
     }
 
     /// The views of the mount that covers `dir` and, with `tree`, of every
@@ -10696,7 +10694,7 @@ impl VfsRegistry {
         covering_mount_lookup(&table.mounts, dir)
             .into_iter()
             .chain(below)
-            .map(MountView::of)
+            .filter_map(MountView::of)
             .collect()
     }
 
