@@ -492,9 +492,10 @@ impl FileOps for InputEventFile {
     /// validated before any record is dispatched, so a denied write
     /// changes no state. Anything else — an `EV_KEY` record above
     /// all, a mixed buffer, an LED code the device does not declare,
-    /// an LED record for a device with no LED capability, nothing but
-    /// `SYN_REPORT`s, or a malformed length — is `PermissionDenied`, exactly as every
-    /// hardware write was before the LED path existed. Accepted
+    /// any record for a device with no LEDs, or a malformed length —
+    /// is `PermissionDenied`, exactly as every hardware write was
+    /// before the LED path existed. A write is ignored while another
+    /// client holds the grab (`input_inject_event`). Accepted
     /// records flow through `ROUTER.dispatch`, which updates the
     /// core LED bitmap and fires the producer's output hook (the
     /// i8042 Set-LEDs exchange / I2C-HID Output report sync).
@@ -510,7 +511,10 @@ impl FileOps for InputEventFile {
             let mut ev = unpack_linux_event(src).ok_or(FsError::PermissionDenied)?;
             let allowed = match ev.type_ {
                 EventType::Led => caps.ledbit.get(ev.code),
-                EventType::Syn => ev.code == syn::SYN_REPORT,
+                // On its own too: some programs write an event at a time.
+                EventType::Syn => {
+                    ev.code == syn::SYN_REPORT && caps.evbit & (1 << EventType::Led as u16) != 0
+                }
                 _ => false,
             };
             if !allowed {
@@ -520,11 +524,10 @@ impl FileOps for InputEventFile {
             ev.time = narf_time::monotonic_ns();
             events.push(ev);
         }
-        if !events.is_empty() && events.iter().all(|ev| ev.type_ == EventType::Syn) {
-            return Err(FsError::PermissionDenied);
-        }
-        for ev in events {
-            ROUTER.dispatch(self.device_id, ev);
+        if !self.reader()?.is_grabbed_by_another() {
+            for ev in events {
+                ROUTER.dispatch(self.device_id, ev);
+            }
         }
         Ok(buf.len())
     }
