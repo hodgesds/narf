@@ -3054,6 +3054,83 @@ kernel_test_in!(
     smoke_abi_ioerrno_linkat_across_filesystems_is_exdev
 );
 
+/// `link` by path makes the link in the caller's mount namespace, where its
+/// checks looked, and never in the initial one.
+fn smoke_abi_ioerrno_link_stays_in_the_mount_namespace() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    with_memfs("/abi-lns", "lns", &[], || {
+        let dir = b"/abi-lns/d\0";
+        let sub = b"/abi-lns/d/sub\0";
+        let source = b"/abi-lns/d/source\0";
+        let make = || {
+            expect(
+                call_mkdir(sub.as_ptr() as u64, 0o755),
+                0,
+                "mkdir setup failed",
+            )?;
+            let fd = open_fd_flags(source, u64::from(crate::fd::O_RDWR) | 0o100)?;
+            let _ = call(Syscall::Close.raw(), a0(u64::from(fd)));
+            Ok::<(), &'static str>(())
+        };
+        let link = |new: &[u8]| {
+            call(
+                Syscall::Linkat.raw(),
+                a4(
+                    AT_FDCWD,
+                    source.as_ptr() as u64,
+                    AT_FDCWD,
+                    new.as_ptr() as u64,
+                    0,
+                ),
+            )
+        };
+        expect(
+            call_mkdir(dir.as_ptr() as u64, 0o755),
+            0,
+            "mkdir setup failed",
+        )?;
+        // The same names exist below the mount the namespace puts on top.
+        make()?;
+        expect(
+            call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)),
+            0,
+            "unshare(CLONE_NEWNS) failed",
+        )?;
+        let result = (|| {
+            let ns = crate::handlers::current_mount_namespace()
+                .ok_or("unshare did not install a mount namespace")?;
+            let auth = narf_filesystem::bootstrap_mount_authority();
+            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
+                alloc::sync::Arc::new(MemFs::with_seeds("lns-private", &[]));
+            if ns.mount_arc(&auth, "/abi-lns/d", fs).is_err() {
+                return Err("the private mount failed");
+            }
+            make()?;
+            for new in [&b"/abi-lns/d/same\0"[..], &b"/abi-lns/d/sub/other\0"[..]] {
+                expect(link(new), 0, "link in a private mount namespace failed")?;
+                if call_open(new.as_ptr() as u64, 0).is_none_or(|fd| fd < 0) {
+                    return Err("the link is not in the caller's mount namespace");
+                }
+            }
+            Ok(())
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        result?;
+        for new in [&b"/abi-lns/d/same\0"[..], &b"/abi-lns/d/sub/other\0"[..]] {
+            expect(
+                call_open(new.as_ptr() as u64, 0),
+                ENOENT,
+                "link in a private mount namespace made the link in the initial one",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_link_stays_in_the_mount_namespace
+);
+
 /// `open_by_handle_at` opens a file without the walk that would have checked
 /// search permission on the way to it, so `may_decode_fh` wants
 /// CAP_DAC_READ_SEARCH in the initial user namespace, before it decodes the

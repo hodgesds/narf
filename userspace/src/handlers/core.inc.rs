@@ -5548,7 +5548,8 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         return;
     };
     if old_path[..old_split] != new_path[..new_split] {
-        let outcome = narf_filesystem::registry().resolve_two_parents_absolute(
+        // In the caller's mount namespace, where every check above looked.
+        let outcome = current_resolve_two_parents_absolute(
             &old_path,
             &new_path,
             |_fs, old_dir, old_leaf, new_dir, new_leaf| {
@@ -5595,14 +5596,13 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         return;
     }
     let new_leaf = alloc::string::String::from(&new_path[new_split + 1..]);
-    let outcome =
-        narf_filesystem::registry().resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
-            match poll_blocking(parent.link(old_leaf, &new_leaf)) {
-                // `IS_DIRSYNC(dir)`: the new name commits before returning.
-                Some(Ok(())) => Some(dirsync_parent(&new_path, &*parent)),
-                other => other,
-            }
-        });
+    let outcome = current_resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
+        match poll_blocking(parent.link(old_leaf, &new_leaf)) {
+            // `IS_DIRSYNC(dir)`: the new name commits before returning.
+            Some(Ok(())) => Some(dirsync_parent(&new_path, &*parent)),
+            other => other,
+        }
+    });
     match outcome {
         Some(Some(Ok(()))) => {
             crate::mqueue::notify_create(&new_path, false);
