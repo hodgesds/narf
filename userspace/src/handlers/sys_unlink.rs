@@ -106,7 +106,10 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
                 refused = Some(-errno);
                 return (false, None);
             }
-            if victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
+            // An owner the mount does not map comes first: -EOVERFLOW, below.
+            if victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0
+                && !narf_filesystem::has_unmapped_id((victim_uid, victim_gid))
+            {
                 refused = Some(-EPERM);
                 return (false, None);
             }

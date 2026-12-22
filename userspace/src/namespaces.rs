@@ -1643,6 +1643,25 @@ impl UserNamespace {
         OVERFLOW_ID
     }
 
+    /// The ID mapping of a mount made with this namespace
+    /// (`alloc_mnt_idmap`), for a filesystem mounted from the namespace `fs`,
+    /// or from the initial one. The filesystem's ids are read as ids in this
+    /// namespace: `make_vfsuid` is `from_kuid(fs)`, then `map_id_down`.
+    pub fn mount_idmap(&self, fs: Option<&UserNamespace>) -> Arc<narf_filesystem::idmap::IdMap> {
+        // One after the other: `fs` may be this namespace's parent, and is
+        // never locked together with it.
+        let maps = |ns: &UserNamespace| {
+            let inner = ns.inner.lock();
+            (inner.uid_map.clone(), inner.gid_map.clone())
+        };
+        let (uid, gid) = maps(self);
+        let (fs_uid, fs_gid) = fs.map(maps).unzip();
+        narf_filesystem::idmap::IdMap::new(
+            idmap_ranges(&uid, fs_uid.as_deref()),
+            idmap_ranges(&gid, fs_gid.as_deref()),
+        )
+    }
+
     /// Translate a host uid to the id this ns sees, or `None` if the
     /// host uid isn't mapped into this ns.
     pub fn translate_uid_from_host(&self, host: u32) -> Option<u32> {
@@ -1915,6 +1934,36 @@ fn translate_range_to_host(map: &[IdMapEntry], start: u32, count: u32) -> Option
             None
         }
     })
+}
+
+/// Where a mount with the map `mount` shows the ids of a filesystem whose own
+/// namespace has the map `fs`: an id in one is the same id in the other.
+fn idmap_ranges(
+    mount: &[IdMapEntry],
+    fs: Option<&[IdMapEntry]>,
+) -> Vec<narf_filesystem::idmap::IdRange> {
+    // Without a namespace of its own, the filesystem's ids are the kernel's.
+    let identity = [IdMapEntry {
+        inner_start: 0,
+        outer_start: 0,
+        count: u32::MAX,
+    }];
+    let mut ranges = Vec::new();
+    for shown in mount {
+        for stored in fs.unwrap_or(&identity) {
+            let start = shown.inner_start.max(stored.inner_start);
+            let end = |run: &IdMapEntry| run.inner_start.saturating_add(run.count);
+            let end = end(shown).min(end(stored));
+            if start < end {
+                ranges.push(narf_filesystem::idmap::IdRange {
+                    fs: stored.outer_start + (start - stored.inner_start),
+                    mount: shown.outer_start + (start - shown.inner_start),
+                    count: end - start,
+                });
+            }
+        }
+    }
+    ranges
 }
 
 /// `translate` is the parent's `map_id_range_down`.

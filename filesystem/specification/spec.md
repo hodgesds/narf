@@ -2449,6 +2449,28 @@ original, but what is mounted where a copy was left out stays. A mountpoint is m
 filesystem when it is attached, so renaming the root directory of a bind mount
 leaves that bind receiving under the old name.
 
+`idmap` is ID-mapped mounts (`fs/mnt_idmapping.c`). `IdMap` pairs runs of a
+filesystem's ids with a mount's, and `IdmappedFs::mapped(fs, map)` is the
+filesystem as such a mount shows it: owners, ACL entries and the root id of
+`security.capability` are translated both ways in everything reached from its
+root. `IdmappedFs::unmapped` takes a mapping off, and `FsInstance::idmapped`
+returns the filesystem below it and the map. A bind or clone keeps the mapping.
+
+- An id without a counterpart shows as `INVALID_ID`; `has_unmapped_id` tells.
+  Such an inode is never writable (`posix_access_ok`), and changing its mode or
+  times is `Overflow`, as is giving any inode an owner without a counterpart.
+  `DirOps::can_own(uid, gid)` says beforehand whether a new entry can have
+  these owners.
+- `FileOps::unmapped` returns the node below the mount's view of it, for a
+  directory that stores a node it is handed (`link_node`).
+- `FsInstance::user_ns` / `set_user_ns` hold the user namespace a filesystem
+  was mounted from (`s_user_ns`), where it keeps one: tmpfs does.
+- A method added to `FileOps`, `DirOps`, `FsInstance` or `IoctlContext` has to be
+  forwarded in `idmap.rs`.
+
+LINUX-GAP: an ACL entry for an id without a counterpart is left out, where
+Linux shows it with id -1.
+
 Persistent-format drivers may expose a typed assembly entry point in addition
 to the generic mount registry. Btrfs provides
 `BtrfsVolume::mount_devices(Vec<Arc<B>>, DomainId)` and the corresponding

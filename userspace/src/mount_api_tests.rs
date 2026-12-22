@@ -142,7 +142,7 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
             },
         )
     });
-    let first = Arc::new(MountObjectFile { id, root });
+    let first = Arc::new(MountObjectFile::new(id, root));
     let alias = first.clone();
     drop(first);
     if !with_mounts(|mounts| mounts.contains_key(&id)) {
@@ -223,7 +223,7 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
         )
     });
     let fd_no = fd::with_table(TASK, |table| {
-        table.open(entry(Arc::new(MountObjectFile { id, root })))
+        table.open(entry(Arc::new(MountObjectFile::new(id, root))))
     })
     .flatten()
     .unwrap();
@@ -232,15 +232,21 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
     if !with_mounts(|mounts| mounts.contains_key(&mid)) || released.load(Ordering::Relaxed) != 0 {
         return TestResult::Fail("concurrent close destroyed in-flight mount");
     }
-    set_detached_attr(
+    let set = set_detached_attr(
         mid,
+        None,
         &MountAttr {
             attr_set: MOUNT_ATTR_RDONLY,
             attr_clr: 0,
             propagation: 0,
+            idmap: IdmapChange::Keep,
         },
         false,
+        false,
     );
+    if set.is_err() {
+        return TestResult::Fail("changing a detached mount failed");
+    }
     drop(operation);
     if with_mounts(|mounts| mounts.contains_key(&mid)) || released.load(Ordering::Relaxed) != 1 {
         return TestResult::Fail("operation completion resurrected abandoned mount attributes");

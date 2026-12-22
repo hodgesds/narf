@@ -681,6 +681,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     };
     ctx.set_return(match fs_type.init(&request) {
         Ok(fs) => {
+            fs.set_user_ns(ns_owner_for(current_task_id()));
             match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {
                 Ok(_) => SyscallReturn::ok(0),
                 Err(error) => mount_attach_errno(error),

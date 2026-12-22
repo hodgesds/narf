@@ -524,6 +524,13 @@ impl UpperDir {
             };
 
             for (slot, name) in missing.iter().rev() {
+                let lower = slot.lower_metadata.as_ref();
+                if let Some(lower) = lower {
+                    let (uid, gid) = copied_owners(lower.dir_owners())?;
+                    if !parent_dir.can_own(uid, gid) {
+                        return Err(FsError::Overflow);
+                    }
+                }
                 let created = match parent_dir.mkdir(name).await {
                     Ok(dir) => dir,
                     Err(FsError::Busy) => parent_dir
@@ -532,10 +539,12 @@ impl UpperDir {
                         .map_err(|_| FsError::Busy)?,
                     Err(error) => return Err(error),
                 };
-                if let Some(lower) = slot.lower_metadata.as_ref() {
-                    created.set_dir_mode_async(lower.dir_mode()).await?;
+                if let Some(lower) = lower {
+                    // The owners first: until it has them, an ID mapping may
+                    // not let the mode be set.
                     let (uid, gid) = lower.dir_owners();
                     created.set_dir_owners_async(uid, gid).await?;
+                    created.set_dir_mode_async(lower.dir_mode()).await?;
                 }
                 parent_dir = slot.publish(created);
                 self.mount.copied();
@@ -713,6 +722,15 @@ impl DirSearch {
             self.redirect = Some(redirect);
         }
     }
+}
+
+/// The owners of a copy. `ovl_copy_up_one` is `EOVERFLOW` for an inode that
+/// the lower layer's ID mapping leaves without one.
+fn copied_owners(owners: (u32, u32)) -> Result<(u32, u32), FsError> {
+    if crate::has_unmapped_id(owners) {
+        return Err(FsError::Overflow);
+    }
+    Ok(owners)
 }
 
 /// A mounted overlay. A missing upper creates Linux's read-only lower-only
@@ -1741,6 +1759,12 @@ const NO_INODE_KEY: InodeKey = InodeKey {
 };
 
 impl DirOps for OverlayDir {
+    fn can_own(&self, uid: u32, gid: u32) -> bool {
+        // `ovl_create_or_link` makes it in the upper layer, whose mount may
+        // have an ID mapping.
+        (self.mount.upper.as_ref()).is_none_or(|upper| upper.can_own(uid, gid))
+    }
+
     fn ino(&self) -> u64 {
         self.upper_dir().map_or_else(
             || self.lowers.first().map_or(0, |lower| lower.dir.ino()),
@@ -2291,6 +2315,8 @@ impl OverlayFile {
             if let Some(file) = self.copied_up() {
                 return Ok(file);
             }
+            // Before anything is made.
+            copied_owners(self.lower.owners())?;
             let place = self.place.lock().clone();
             let copied = match place {
                 Some((dir, name)) => {

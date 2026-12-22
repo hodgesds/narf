@@ -431,27 +431,107 @@ fn attr_propagation(attr: &MountAttr) -> Option<MntPropagation> {
     }
 }
 
-/// `do_mount_setattr` on the detached mount `mid`, and on the mounts below it
-/// when `recursive`. Each keeps what earlier requests set: `fsmount(fd, 0,
-/// MOUNT_ATTR_NODEV)` followed by a request for read-only is a `nodev,ro`
-/// mount.
-fn set_detached_attr(mid: u64, attr: &MountAttr, recursive: bool) {
+/// `do_mount_setattr` on the detached mount `mid`, whose fd is `file` once it
+/// has one, and on the mounts below it when `recursive`. Each keeps what
+/// earlier requests set: `fsmount(fd, 0, MOUNT_ATTR_NODEV)` followed by a
+/// request for read-only is a `nodev,ro` mount. `replace` is
+/// [`can_idmap_mount`]'s. Errors are positive errnos, and change nothing.
+///
+/// LINUX-GAP: a file opened through the fd before keeps the mapping it was
+/// opened with, and one open for writing does not make this `EBUSY`
+/// (`mnt_hold_writers`).
+fn set_detached_attr(
+    mid: u64,
+    file: Option<&dyn FileOps>,
+    attr: &MountAttr,
+    recursive: bool,
+    replace: bool,
+) -> Result<(), i64> {
+    let taken = if recursive { usize::MAX } else { 1 };
+    let filesystems = |mount: &MountObject| -> alloc::vec::Vec<Arc<dyn FsInstance>> {
+        core::iter::once(&mount.fs)
+            .chain(mount.descendants.iter().map(|mount| &mount.fs))
+            .take(taken)
+            .cloned()
+            .collect()
+    };
+    let before = match attr.idmap {
+        IdmapChange::Keep => alloc::vec::Vec::new(),
+        // An fd whose mount was attached since: "Mount already has an
+        // idmapping", or "already been visible in the filesystem hierarchy".
+        _ => match with_mounts(|mounts| mounts.get(&mid).map(filesystems)) {
+            Some(before) => before,
+            None if mount_object(file).is_some_and(|file| file.root().is_idmapped()) => {
+                return Err(EPERM);
+            }
+            None => return Err(EINVAL),
+        },
+    };
+    for fs in &before {
+        can_idmap_mount(&attr.idmap, fs, replace)?;
+    }
+    let mapped: alloc::vec::Vec<Arc<dyn FsInstance>> = before
+        .iter()
+        .filter_map(|fs| idmap_mount(&attr.idmap, fs))
+        .collect();
     let kind = attr_propagation(attr);
-    with_mounts(|mounts| {
+    // What the mounts showed before is dropped with no lock held.
+    let replaced = with_mounts(|mounts| {
         let Some(mount) = mounts.get_mut(&mid) else {
-            return;
+            if mapped.is_empty() {
+                return Ok(mapped);
+            }
+            return Err((EINVAL, mapped));
         };
+        let now = filesystems(mount);
+        let same = before.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b));
+        if !mapped.is_empty() && !same {
+            // Another request mapped it first.
+            return Err((EPERM, mapped));
+        }
+        let mut mapped = mapped.into_iter();
+        let mut replaced = alloc::vec::Vec::with_capacity(now.len());
+        let mut swap = |fs: &mut Arc<dyn FsInstance>| {
+            if let Some(mapped) = mapped.next() {
+                replaced.push(core::mem::replace(fs, mapped));
+            }
+        };
+        swap(&mut mount.fs);
         mount.flags = mount_attr_to_mnt_flags(mount.flags, attr);
         if let Some(kind) = kind {
             mount.propagation.change(kind);
         }
         for below in mount.descendants.iter_mut().filter(|_| recursive) {
+            swap(&mut below.fs);
             below.flags = mount_attr_to_mnt_flags(below.flags, attr);
             if let Some(kind) = kind {
                 below.propagation.change(kind);
             }
         }
+        Ok(replaced)
     });
+    let replaced = match replaced {
+        Ok(replaced) => replaced,
+        Err((errno, unused)) => {
+            drop(unused);
+            return Err(errno);
+        }
+    };
+    if !replaced.is_empty() {
+        let file = mount_object(file);
+        let fs = with_mounts(|mounts| mounts.get(&mid).map(|mount| mount.fs.clone()));
+        if let (Some(file), Some(fs)) = (file, fs) {
+            let root = MountRoot::of(&fs);
+            let old = core::mem::replace(&mut *file.root.lock(), root);
+            drop(old);
+        }
+    }
+    drop(replaced);
+    Ok(())
+}
+
+fn mount_object(file: Option<&dyn FileOps>) -> Option<&MountObjectFile> {
+    file?.as_any()?.downcast_ref()
 }
 
 /// Linux fdget: the operation owns a file reference even if another thread
@@ -510,7 +590,10 @@ fn build_fs_from_source(
             initial_namespace: crate::handlers::current_mount_namespace().is_none(),
             read_only,
         })
-        .map(Some)
+        .map(|fs| {
+            fs.set_user_ns(crate::handlers::ns_owner_for(current_task_id()));
+            Some(fs)
+        })
 }
 
 /// Errors from filesystem construction/attachment are independent of the ABI.
@@ -698,15 +781,40 @@ struct MountObjectFile {
     /// The inode the fd names. Linux `fsmount` and `open_tree` hand back
     /// `dentry_open(path, O_PATH)` of the mount's root (`fs/namespace.c`),
     /// so the fd `fstat`s as that directory, not as an anonymous inode.
-    root: MountRoot,
+    /// Replaced when the mount gets an ID mapping, which shows in it.
+    root: IrqSafeSpinLock<MountRoot>,
 }
 
+impl MountObjectFile {
+    fn new(id: u64, root: MountRoot) -> Self {
+        Self {
+            id,
+            root: IrqSafeSpinLock::new(root),
+        }
+    }
+
+    fn root(&self) -> MountRoot {
+        self.root.lock().clone()
+    }
+}
+
+#[derive(Clone)]
 enum MountRoot {
     Directory(Arc<dyn narf_filesystem::DirOps>),
     File(Arc<dyn FileOps>),
 }
 
 impl MountRoot {
+    /// Whether it shows its mount's ID mapping.
+    fn is_idmapped(&self) -> bool {
+        const INVALID: u32 = narf_filesystem::idmap::INVALID_ID;
+        match self {
+            // Every mapping leaves this id out, and nothing else does.
+            Self::Directory(dir) => !dir.can_own(INVALID, INVALID),
+            Self::File(file) => file.unmapped().is_some(),
+        }
+    }
+
     fn of(fs: &Arc<dyn FsInstance>) -> Self {
         fs.root_file()
             .map_or_else(|| Self::Directory(fs.root()), Self::File)
@@ -775,30 +883,34 @@ macro_rules! stub_fileops {
 stub_fileops!(FsContextFile, fs_context_id);
 
 impl FileOps for MountObjectFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn ino(&self) -> u64 {
-        match &self.root {
+        match self.root() {
             MountRoot::Directory(dir) => dir.ino(),
             MountRoot::File(file) => file.ino(),
         }
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        match &self.root {
+        match self.root() {
             MountRoot::Directory(dir) => dir.inode_attrs(),
             MountRoot::File(file) => file.inode_attrs(),
         }
     }
 
     fn owners(&self) -> (u32, u32) {
-        match &self.root {
+        match self.root() {
             MountRoot::Directory(dir) => dir.dir_owners(),
             MountRoot::File(file) => file.owners(),
         }
     }
 
     fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {
-        match &self.root {
-            MountRoot::Directory(dir) => Some(dir.clone()),
+        match self.root() {
+            MountRoot::Directory(dir) => Some(dir),
             MountRoot::File(_) => None,
         }
     }
@@ -812,7 +924,7 @@ impl FileOps for MountObjectFile {
     }
 
     fn stat(&self) -> Stat {
-        match &self.root {
+        match self.root() {
             MountRoot::File(file) => file.stat(),
             MountRoot::Directory(dir) => Stat {
                 size: 0,
@@ -887,11 +999,136 @@ fn validate_open_tree_flags(flags: u64) -> Result<(), i64> {
 /// E2BIG. Attribute values are validated even though NARF currently treats
 /// the supported per-mount settings as compatibility no-ops.
 /// The parsed, validated `struct mount_attr`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MountAttr {
     attr_set: u64,
     attr_clr: u64,
     propagation: u64,
+    idmap: IdmapChange,
+}
+
+/// What a `struct mount_attr` asks of a mount's ID mapping.
+#[derive(Clone)]
+enum IdmapChange {
+    Keep,
+    Clear,
+    /// The mapping of this user namespace.
+    Set(MappingUserNs),
+}
+
+#[cfg(feature = "container")]
+type MappingUserNs = Arc<crate::namespaces::UserNamespace>;
+/// There are no user namespaces to take a mapping from.
+#[cfg(not(feature = "container"))]
+type MappingUserNs = core::convert::Infallible;
+
+/// `FS_ALLOW_IDMAP`, by `file_system_type::name`.
+const IDMAP_FILESYSTEMS: &[&str] = &[
+    "btrfs", "ceph", "erofs", "ext4", "f2fs", "msdos", "ntfs3", "squashfs", "tmpfs", "vfat", "xfs",
+];
+
+/// `build_mount_idmapped`: the user namespace behind `userns_fd`. Errors are
+/// positive errnos.
+fn mapping_user_ns(userns_fd: u64) -> Result<MappingUserNs, i64> {
+    if userns_fd > i32::MAX as u64 {
+        return Err(EINVAL);
+    }
+    let file = fd::with_table(current_task_id(), |table| {
+        table.get(userns_fd as u32).map(|entry| entry.ops.clone())
+    })
+    .flatten()
+    .ok_or(EBADF)?;
+    #[cfg(feature = "container")]
+    {
+        let held = file
+            .as_any()
+            .and_then(|any| any.downcast_ref::<crate::namespaces::NsFd>())
+            .map(|ns| ns.held().clone());
+        let Some(crate::namespaces::HeldNs::User(ns)) = held else {
+            return Err(EINVAL);
+        };
+        // "The initial idmapping cannot be used to create an idmapped mount."
+        if ns.is_initial() || !crate::handlers::ns_capable(&ns, crate::handlers::CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        Ok(ns)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        drop(file);
+        Err(EINVAL)
+    }
+}
+
+/// `can_idmap_mount`, up to the test that the mount is not attached yet.
+/// `replace` is `MOUNT_KATTR_IDMAP_REPLACE`: the mount was only just cloned.
+fn can_idmap_mount(
+    change: &IdmapChange,
+    fs: &Arc<dyn FsInstance>,
+    replace: bool,
+) -> Result<(), i64> {
+    let owner = fs.user_ns();
+    #[cfg(feature = "container")]
+    let owner = (owner.as_ref()).and_then(|owner| {
+        owner
+            .as_any()
+            .downcast_ref::<crate::namespaces::UserNamespace>()
+    });
+    match change {
+        IdmapChange::Keep => return Ok(()),
+        IdmapChange::Clear => {}
+        // "Creating an idmapped mount with the filesystem wide idmapping
+        // doesn't make sense so block that."
+        #[cfg(feature = "container")]
+        IdmapChange::Set(ns) => {
+            if owner.is_some_and(|owner| owner.id() == ns.id()) {
+                return Err(EINVAL);
+            }
+        }
+        #[cfg(not(feature = "container"))]
+        IdmapChange::Set(never) => match *never {},
+    }
+    if fs.idmapped().is_some() && !replace {
+        return Err(EPERM);
+    }
+    if !IDMAP_FILESYSTEMS.contains(&fs.fs_type()) {
+        return Err(EINVAL);
+    }
+    // "We're not controlling the superblock." Without this a container could
+    // make files of the host its own through a mapping.
+    #[cfg(feature = "container")]
+    let controls = match owner {
+        Some(owner) => crate::handlers::ns_capable(owner, crate::handlers::CAP_SYS_ADMIN),
+        None => crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN),
+    };
+    #[cfg(not(feature = "container"))]
+    let controls = owner.is_none() && crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN);
+    if !controls {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+/// `do_idmap_mount`: `fs` as the mount shows it after `change`; `None` when
+/// that is as before.
+fn idmap_mount(change: &IdmapChange, fs: &Arc<dyn FsInstance>) -> Option<Arc<dyn FsInstance>> {
+    use narf_filesystem::idmap::IdmappedFs;
+    match change {
+        IdmapChange::Keep => None,
+        IdmapChange::Clear => Some(IdmappedFs::unmapped(fs)),
+        #[cfg(feature = "container")]
+        IdmapChange::Set(ns) => {
+            let owner = fs.user_ns();
+            let owner = (owner.as_ref()).and_then(|owner| {
+                owner
+                    .as_any()
+                    .downcast_ref::<crate::namespaces::UserNamespace>()
+            });
+            Some(IdmappedFs::mapped(fs, ns.mount_idmap(owner)))
+        }
+        #[cfg(not(feature = "container"))]
+        IdmapChange::Set(never) => match *never {},
+    }
 }
 
 impl MountAttr {
@@ -958,38 +1195,23 @@ fn validate_mount_attr(ptr: u64, size: usize, idmap_replace: bool) -> Result<Mou
         return Err(EINVAL);
     }
 
-    if (attr_set | attr_clr) & MOUNT_ATTR_IDMAP != 0 {
-        if attr_clr & MOUNT_ATTR_IDMAP != 0 && !idmap_replace {
-            return Err(EINVAL);
-        }
-        // `build_mount_idmapped`: "Removal of idmappings is equivalent to
-        // setting nop_mnt_idmap" — a clear without a set returns 0 before
-        // `userns_fd` is looked at (probed on 6.18: open_tree_attr(CLONE)
-        // clearing IDMAP with a closed userns_fd succeeds). NARF mounts are
-        // never idmapped, so there is nothing to remove.
-        if attr_clr & MOUNT_ATTR_IDMAP != 0 && attr_set & MOUNT_ATTR_IDMAP == 0 {
-            return Ok(MountAttr {
-                attr_set,
-                attr_clr,
-                propagation,
-            });
-        }
-        if userns_fd > i32::MAX as u64 {
-            return Err(EINVAL);
-        }
-        // NARF does not expose Linux user-namespace fds, so a numerically
-        // valid descriptor cannot satisfy the proc-ns-file requirement.
-        let exists = fd::with_table(current_task_id(), |table| {
-            table.get(userns_fd as u32).is_some()
-        })
-        .unwrap_or(false);
-        return Err(if exists { EINVAL } else { EBADF });
-    }
+    // `build_mount_idmapped`. "Removal of idmappings is equivalent to setting
+    // nop_mnt_idmap": a clear without a set does not look at `userns_fd`.
+    let idmap = if (attr_set | attr_clr) & MOUNT_ATTR_IDMAP == 0 {
+        IdmapChange::Keep
+    } else if attr_clr & MOUNT_ATTR_IDMAP != 0 && !idmap_replace {
+        return Err(EINVAL);
+    } else if attr_set & MOUNT_ATTR_IDMAP == 0 {
+        IdmapChange::Clear
+    } else {
+        IdmapChange::Set(mapping_user_ns(userns_fd)?)
+    };
 
     Ok(MountAttr {
         attr_set,
         attr_clr,
         propagation,
+        idmap,
     })
 }
 
@@ -1488,17 +1710,20 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
     // switch is total — `MOUNT_ATTR_RELATIME` (0) is `mnt_flags |=
     // MNT_RELATIME` — so the whole atime field is replaced, which is what
     // clearing `MOUNT_ATTR__ATIME` first expresses.
-    set_detached_attr(
+    let _ = set_detached_attr(
         mid,
+        None,
         &MountAttr {
             attr_set: attr_flags,
             attr_clr: MOUNT_ATTR__ATIME,
             propagation: 0,
+            idmap: IdmapChange::Keep,
         },
+        false,
         false,
     );
     match install_fd(
-        Arc::new(MountObjectFile { id: mid, root }),
+        Arc::new(MountObjectFile::new(mid, root)),
         flags & FSMOUNT_CLOEXEC != 0,
     ) {
         Some(n) => ctx.set_return(ok(n as u64)),
@@ -1753,7 +1978,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
             let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             with_mounts(|m| m.insert(mid, selected));
             match install_fd(
-                Arc::new(MountObjectFile { id: mid, root }),
+                Arc::new(MountObjectFile::new(mid, root)),
                 a.arg2 & OPEN_TREE_CLOEXEC != 0,
             ) {
                 Some(n) => ctx.set_return(ok(n as u64)),
@@ -1850,7 +2075,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
     match install_fd(
-        Arc::new(MountObjectFile { id: mid, root }),
+        Arc::new(MountObjectFile::new(mid, root)),
         a.arg2 & OPEN_TREE_CLOEXEC != 0,
     ) {
         Some(n) => ctx.set_return(ok(n as u64)),
@@ -1900,10 +2125,11 @@ pub fn sys_open_tree_attr(ctx: &mut dyn TrapContext) {
                 if attr.is_nop() {
                     return Ok(());
                 }
-                if let Some((mid, _file)) = mount_file.as_ref() {
+                if let Some((mid, file)) = mount_file.as_ref() {
                     // Detached: land the attributes when move_mount attaches it.
-                    set_detached_attr(*mid, &attr, a.arg2 & AT_RECURSIVE != 0);
-                    return Ok(());
+                    let recursive = a.arg2 & AT_RECURSIVE != 0;
+                    let cloned = a.arg2 & OPEN_TREE_CLONE != 0;
+                    return set_detached_attr(*mid, Some(&**file), &attr, recursive, cloned);
                 }
                 let path = resolve_at_mount_path(task, u64::from(fd_no), "")?;
                 require_mountpoint(&path)?;
@@ -2053,9 +2279,14 @@ pub fn sys_mount_setattr(ctx: &mut dyn TrapContext) {
     // against the detached mount now and apply them in `sys_move_mount`. Any
     // other fd names the path it was opened on, below.
     if a.arg2 & AT_EMPTY_PATH != 0 {
-        if let Some((mid, _mount_file)) = mount_of(task, a.arg0 as u32) {
-            set_detached_attr(mid, &attr, a.arg2 & AT_RECURSIVE != 0);
-            ctx.set_return(ok(0));
+        if let Some((mid, file)) = mount_of(task, a.arg0 as u32) {
+            let recursive = a.arg2 & AT_RECURSIVE != 0;
+            ctx.set_return(
+                match set_detached_attr(mid, Some(&*file), &attr, recursive, false) {
+                    Ok(()) => ok(0),
+                    Err(errno) => err(errno),
+                },
+            );
             return;
         }
     }
@@ -2081,6 +2312,16 @@ pub fn sys_mount_setattr(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // `can_idmap_mount`: "Mount has already been visible in the filesystem
+    // hierarchy." Tested last, and before anything changes.
+    if !matches!(attr.idmap, IdmapChange::Keep) {
+        let refused = current_fs_arc_at(&path)
+            .ok_or(ENOENT)
+            .and_then(|fs| can_idmap_mount(&attr.idmap, &fs, false))
+            .err();
+        ctx.set_return(err(refused.unwrap_or(EINVAL)));
+        return;
+    }
     // The propagation half is `do_change_type`'s, the same one mount(2)
     // reaches with MS_SHARED & co; `validate_mount_attr` has already held it
     // to at most one of the four types.

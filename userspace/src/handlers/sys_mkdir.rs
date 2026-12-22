@@ -174,6 +174,7 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
                         Some(narf_filesystem::FsError::QuotaExceeded) => EDQUOT,
                         Some(narf_filesystem::FsError::Corrupted) => EUCLEAN,
                         Some(narf_filesystem::FsError::BadChecksum) => EBADMSG,
+                        Some(narf_filesystem::FsError::Overflow) => EOVERFLOW,
                         _ => EIO,
                     };
                     ctx.set_return(errno_ret(errno));

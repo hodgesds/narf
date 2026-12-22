@@ -160,8 +160,8 @@ These are explicit implementation gaps, not claimed compatibility:
    reverse map from a file range to its mappings and no
    cross-address-space PTE invalidation, and freeing the frame would hand
    the buddy allocator a page userspace can still write.
-2. Transparent huge pages, nontrivial NUMA policies, idmapped mounts,
-   casefolding (`CONFIG_UNICODE`), and fscrypt are not implemented.
+2. Transparent huge pages, nontrivial NUMA policies, casefolding
+   (`CONFIG_UNICODE`), and fscrypt are not implemented.
    Unsupported mount policies are rejected rather than accepted as no-ops.
 3. `MS_REC` and `MS_RELATIME` are accepted and dropped — there is no mount
    propagation to recurse over and no per-inode atime policy to relax.

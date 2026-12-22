@@ -329,7 +329,7 @@ fn access_accessor(
         if ids.uid != 0 {
             acc.dac_override = false;
             acc.dac_read_search = false;
-        } else if initial_ns {
+        } else if initial_ns && !narf_filesystem::has_unmapped_id((file_uid, file_gid)) {
             // A non-initial user namespace never holds DAC authority over
             // host inodes (see `current_accessor`); that stays withheld.
             let permitted = read_caps(task).permitted;
