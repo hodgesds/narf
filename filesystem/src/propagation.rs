@@ -207,6 +207,15 @@ impl MountPropagation {
         }
     }
 
+    /// Whether this is the same state as `other`.
+    fn is_like(&self, other: &Self) -> bool {
+        let of = |state: &Self| {
+            let master = state.master().map_or(0, |group| group.id);
+            (state.group_id(), master, state.unbindable)
+        };
+        of(self) == of(other)
+    }
+
     /// `change_mnt_propagation`.
     pub fn change(&mut self, kind: MntPropagation) {
         if kind == MntPropagation::Shared {
@@ -400,7 +409,7 @@ fn parent_index(mounts: &[Mount], index: usize) -> Option<usize> {
 
 /// [`parent_index`] of every entry of a tree or table whose mounts are at
 /// `paths`, in attachment order. The root of a detached tree is at `""`.
-fn parents<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<Option<usize>> {
+pub(crate) fn parents<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<Option<usize>> {
     let mut latest: BTreeMap<&str, usize> = BTreeMap::new();
     paths
         .enumerate()
@@ -579,30 +588,30 @@ impl Reached {
     }
 }
 
-/// Answers whether a task of the mount namespace with this table has its root
-/// at this path; installed by the crate that keeps the tasks.
+/// The root directories of the tasks in the mount namespace with a table, as
+/// paths in it, or `None` when no task is in it. Installed by the crate that
+/// keeps the tasks.
 static TASK_ROOT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the callback behind [`has_task_root`]. It is called with no lock
-/// held.
-pub fn install_task_root_hook(hook: fn(&VfsRegistry, &str) -> bool) {
+/// Install the callback that lists task roots. It is called with no lock held.
+pub fn install_task_root_hook(hook: fn(&VfsRegistry) -> Option<Vec<String>>) {
     TASK_ROOT_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Whether `path` is the root of the namespace with the table `registry`, or
-/// of a task in it (`chroot`, `pivot_root`, or a first process started on the
-/// installed system's root).
-fn has_task_root(registry: &VfsRegistry, path: &str) -> bool {
-    if path == "/" {
-        return true;
-    }
+/// The root directories in use in the namespace with the table `registry`:
+/// the namespace's own, and that of each task in it (`chroot`, `pivot_root`,
+/// or a first process started on the installed system's root). `None` when no
+/// task is in it, as in one that `unshare` has only just copied.
+fn task_roots(registry: &VfsRegistry) -> Option<BTreeSet<String>> {
     let raw = TASK_ROOT_HOOK.load(Ordering::Acquire);
-    if raw == 0 {
-        return false;
+    let mut roots = BTreeSet::new();
+    if raw != 0 {
+        // SAFETY: `install_task_root_hook` stores only values of this type.
+        let hook: fn(&VfsRegistry) -> Option<Vec<String>> = unsafe { core::mem::transmute(raw) };
+        roots.extend(hook(registry)?);
     }
-    // SAFETY: `install_task_root_hook` stores only values of this type.
-    let hook: fn(&VfsRegistry, &str) -> bool = unsafe { core::mem::transmute(raw) };
-    hook(registry, path)
+    roots.insert(String::from("/"));
+    Some(roots)
 }
 
 /// A mount table taking part in one operation.
@@ -671,6 +680,9 @@ struct Receiver {
     /// The mountpoint relative to this mount.
     rel: String,
     root: Arc<Dentry>,
+    /// Whether something is mounted at the mountpoint: the copy goes beneath
+    /// it.
+    covered: bool,
     /// [`Survey::spare_roots`].
     spared: bool,
 }
@@ -700,12 +712,14 @@ impl Survey {
             && self.receivers.len() == other.receivers.len()
             && (self.receivers.iter().zip(&other.receivers)).all(|(a, b)| {
                 (a.mount, a.shared, a.group) == (b.mount, b.shared, b.group)
-                    && a.rel == b.rel
+                    && (&a.rel, a.covered) == (&b.rel, b.covered)
                     && a.path == b.path
             })
             && self.groups == other.groups
             && self.moving.len() == other.moving.len()
-            && (self.moving.iter().zip(&other.moving)).all(|((a, _), (b, _))| a == b)
+            && (self.moving.iter().zip(&other.moving)).all(|((a, moved), (b, other))| {
+                a == b && moved.propagation.is_like(&other.propagation)
+            })
     }
 
     /// The state each mount of the source tree has once attached:
@@ -726,17 +740,30 @@ impl Survey {
             .collect()
     }
 
-    /// Leave out the receivers whose own root the copy would go on, where that
-    /// is some task's root directory. Called with no lock held.
+    /// Leave out the receivers where the copy would cover a task's root
+    /// directory. Called with no lock held.
     ///
     /// LINUX-GAP: Linux mounts those copies as well. No walk of such a task
     /// starts above its root, so the copy shows in mountinfo and hides
     /// nothing from it. A table looks a path up by name, where the copy would
-    /// cover everything the task can reach.
+    /// cover everything the task can reach. A root that is a directory below
+    /// the mountpoint is covered all the same: leaving the copy out would
+    /// hide the mount from every other task.
     fn spare_roots(&mut self, own: &VfsRegistry) {
-        for receiver in &mut self.receivers {
-            receiver.spared = receiver.rel.is_empty()
-                && has_task_root(self.tables[receiver.table].registry(own), &receiver.path);
+        let mut roots: BTreeMap<usize, Option<BTreeSet<String>>> = BTreeMap::new();
+        for receiver in self
+            .receivers
+            .iter_mut()
+            .filter(|receiver| !receiver.covered)
+        {
+            let roots = roots
+                .entry(receiver.table)
+                .or_insert_with(|| task_roots(self.tables[receiver.table].registry(own)));
+            receiver.spared = match roots {
+                Some(roots) => roots.contains(&join(&receiver.path, &receiver.rel)),
+                // Whoever enters it may have its root on this mount.
+                None => receiver.rel.is_empty(),
+            };
         }
     }
 
@@ -911,17 +938,19 @@ fn insert_copies<'a>(
 /// The entries of one table an unmount takes: `victims`, and each mount at
 /// one of `sites` on a mount that receives from there — unless something is
 /// mounted on it that stays. A mount covering its root is no obstacle: it
-/// moves down to the mountpoint.
-fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[Site]) -> Vec<usize> {
+/// moves down to the mountpoint. Each site comes with the superblock of what
+/// was unmounted there: a receiver may have been left without its copy
+/// ([`Survey::spare_roots`]), and what is mounted there instead is not one.
+fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) -> Vec<usize> {
     if sites.is_empty() {
         return victims.to_vec();
     }
     let parents = table_parents(mounts);
     // The groups that receive what happens at each place there is a site.
-    let mut places: BTreeMap<&str, Vec<Reached>> = BTreeMap::new();
-    for site in sites {
+    let mut places: BTreeMap<&str, Vec<(Reached, usize)>> = BTreeMap::new();
+    for (site, superblock) in sites {
         let reached = places.entry(site.at.as_str()).or_default();
-        reached.push(Reached::from(site.group));
+        reached.push((Reached::from(site.group), *superblock));
     }
     let is_victim = |index: usize| victims.binary_search(&index).is_ok();
     let mut cut: Vec<bool> = (0..mounts.len())
@@ -939,8 +968,10 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[Site]) -> Vec<us
                 return false;
             };
             let at = join(&parent.fs.show_root(), rel);
-            (places.get_mut(at.as_str()))
-                .is_some_and(|sites| sites.iter_mut().any(|site| site.contains(&group)))
+            (places.get_mut(at.as_str())).is_some_and(|sites| {
+                let superblock = mounts[index].fs.backing_identity();
+                (sites.iter_mut()).any(|(site, of)| *of == superblock && site.contains(&group))
+            })
         })
         .collect();
     // Children come after their parents, so going backwards each mount's are
@@ -982,8 +1013,12 @@ fn remove_cut(
             moved.parent = parent;
         }
     }
+    let left = mounts.len() - cut.len();
     let mut removed = Vec::with_capacity(cut.len());
-    for (index, mount) in core::mem::take(mounts).into_iter().enumerate() {
+    for (index, mount) in core::mem::replace(mounts, Vec::with_capacity(left))
+        .into_iter()
+        .enumerate()
+    {
         if cut.binary_search(&index).is_ok() {
             removed.push(mount);
         } else {
@@ -1073,8 +1108,11 @@ impl VfsRegistry {
         survey.tables = tables(self);
         for (table, entry) in survey.tables.iter().enumerate() {
             let mounts = entry.registry(self).inner.lock();
+            let latest: BTreeMap<&str, usize> = (mounts.iter().enumerate())
+                .map(|(index, mount)| (mount.path.as_str(), index))
+                .collect();
             let mut added = if table == 0 { attached } else { 0 };
-            for mount in mounts.iter() {
+            for (index, mount) in mounts.iter().enumerate() {
                 if Some(mount.id) == parent {
                     continue;
                 }
@@ -1096,6 +1134,8 @@ impl VfsRegistry {
                     path: mount.path.clone(),
                     shared: mount.is_shared(),
                     group: group.id,
+                    covered: (latest.get(join(&mount.path, rel).as_str()))
+                        .is_some_and(|&top| top > index),
                     rel: String::from(rel),
                     root: Arc::clone(&mount.root),
                     spared: false,
@@ -1302,11 +1342,12 @@ impl VfsRegistry {
             } else {
                 alloc::vec![top]
             };
-            let sites: Vec<Site> = victims
+            let sites: Vec<(Site, usize)> = victims
                 .iter()
                 .filter_map(|&victim| {
                     let parent = parents[victim]?;
-                    site_on(&mounts[parent], &mounts[victim].path)
+                    let site = site_on(&mounts[parent], &mounts[victim].path)?;
+                    Some((site, mounts[victim].fs.backing_identity()))
                 })
                 .collect();
             (victims, sites)

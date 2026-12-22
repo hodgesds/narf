@@ -55,7 +55,7 @@ fn install_proc_mountinfo_hook() {
         narf_userspace::handlers::proc_ns_mountinfo_generation,
     );
     narf_filesystem::install_mount_change_hook(wake_mountinfo_waiters);
-    narf_filesystem::propagation::install_task_root_hook(narf_userspace::handlers::has_task_root);
+    narf_filesystem::propagation::install_task_root_hook(narf_userspace::handlers::task_roots_in);
 
     // cgroup.events changes on a KERNEL-side transition (a task entering or
     // leaving a cgroup), so no userspace write path exists to hang an

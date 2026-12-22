@@ -30,11 +30,9 @@ impl FsInstance for ReleaseProbe {
 }
 impl Drop for ReleaseProbe {
     fn drop(&mut self) {
-        // Destruction may reenter filesystem code. Check all three locks
+        // Destruction may reenter filesystem code. Check both locks
         // without hanging the regression if one is accidentally retained.
-        let unlocked = CONTEXTS.try_lock().is_some()
-            && MOUNTS.try_lock().is_some()
-            && MOUNT_ATTRS.try_lock().is_some();
+        let unlocked = CONTEXTS.try_lock().is_some() && MOUNTS.try_lock().is_some();
         self.0
             .store(if unlocked { 1 } else { 2 }, Ordering::Relaxed);
     }
@@ -138,12 +136,12 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
                     devname: None,
                     propagation: MountPropagation::default(),
                 }],
+                flags: narf_filesystem::mnt_flags::READONLY,
                 devname: None,
                 propagation: MountPropagation::default(),
             },
         )
     });
-    with_mount_attrs(|attrs| attrs.insert(id, MOUNT_ATTR_RDONLY));
     let first = Arc::new(MountObjectFile { id, root });
     let alias = first.clone();
     drop(first);
@@ -152,11 +150,10 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
     }
     drop(alias);
     if with_mounts(|mounts| mounts.contains_key(&id))
-        || with_mount_attrs(|attrs| attrs.contains_key(&id))
         || child_released.load(Ordering::Relaxed) != 1
         || root_released.load(Ordering::Relaxed) != 0
     {
-        return TestResult::Fail("detached tree/attrs leaked or namespace mount released");
+        return TestResult::Fail("detached tree leaked or namespace mount released");
     }
     drop(namespace_mount);
     if root_released.load(Ordering::Relaxed) != 1 {
@@ -219,6 +216,7 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
             MountObject {
                 fs,
                 descendants: alloc::vec::Vec::new(),
+                flags: 0,
                 devname: None,
                 propagation: MountPropagation::default(),
             },
@@ -234,19 +232,17 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
     if !with_mounts(|mounts| mounts.contains_key(&mid)) || released.load(Ordering::Relaxed) != 0 {
         return TestResult::Fail("concurrent close destroyed in-flight mount");
     }
-    record_detached_attr(
+    set_detached_attr(
         mid,
         &MountAttr {
             attr_set: MOUNT_ATTR_RDONLY,
             attr_clr: 0,
             propagation: 0,
         },
+        false,
     );
     drop(operation);
-    if with_mounts(|mounts| mounts.contains_key(&mid))
-        || with_mount_attrs(|attrs| attrs.contains_key(&mid))
-        || released.load(Ordering::Relaxed) != 1
-    {
+    if with_mounts(|mounts| mounts.contains_key(&mid)) || released.load(Ordering::Relaxed) != 1 {
         return TestResult::Fail("operation completion resurrected abandoned mount attributes");
     }
     TestResult::Pass

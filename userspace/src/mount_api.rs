@@ -211,6 +211,9 @@ struct MountObject {
     fs: Arc<dyn FsInstance>,
     /// The mounts below the root.
     descendants: alloc::vec::Vec<TreeMount>,
+    /// The root mount's `MNT_*` set: what it was cloned or made with, and
+    /// each `mount_setattr(fd, "", AT_EMPTY_PATH)` since.
+    flags: u64,
     /// `mnt_devname`: the context's `source` for an `fsmount`, the cloned
     /// mount's for an `open_tree`.
     devname: Option<String>,
@@ -231,27 +234,22 @@ impl MountObject {
         Some(Self {
             fs: root.fs,
             descendants: mounts.collect(),
+            flags: root.flags,
             devname: root.devname.as_deref().map(String::from),
             propagation: root.propagation,
         })
     }
 
-    /// The tree `move_mount` attaches, its root with the `MNT_*` set `flags`.
-    fn into_tree(self, flags: u64) -> alloc::vec::Vec<TreeMount> {
+    /// The tree `move_mount` attaches.
+    fn into_tree(self) -> alloc::vec::Vec<TreeMount> {
         let root = TreeMount {
             path: String::new(),
             fs: self.fs,
-            flags,
+            flags: self.flags,
             devname: self.devname.as_deref().map(Arc::from),
             propagation: self.propagation,
         };
         core::iter::once(root).chain(self.descendants).collect()
-    }
-
-    /// The propagation state of the mount `path` is on.
-    fn propagation_at(&self, path: &str) -> &MountPropagation {
-        self.covering(path)
-            .map_or(&self.propagation, |mount| &mount.propagation)
     }
 
     /// The mount below the root that covers `path`, the topmost of a stack.
@@ -362,7 +360,15 @@ impl MountObject {
             return Err(ENOTDIR);
         }
         let selected_path = alloc::format!("/{}", parts.join("/"));
-        let propagation = base.propagation_at(&selected_path).clone();
+        // `clone_mnt` of the mount the path is on.
+        let (flags, devname, propagation) = match base.covering(&selected_path) {
+            Some(mount) => (
+                mount.flags,
+                mount.devname.as_deref().map(String::from),
+                mount.propagation.clone(),
+            ),
+            None => (base.flags, base.devname.clone(), base.propagation.clone()),
+        };
         let descendants = if recursive && fs.root_file().is_none() {
             let root = ("", base.propagation.is_unbindable());
             let mounts: alloc::vec::Vec<(&str, bool)> = core::iter::once(root)
@@ -393,7 +399,8 @@ impl MountObject {
         Ok(Self {
             fs,
             descendants,
-            devname: base.devname.clone(),
+            flags,
+            devname,
             propagation,
         })
     }
@@ -412,30 +419,6 @@ fn with_mounts<R>(f: impl FnOnce(&mut BTreeMap<u64, MountObject>) -> R) -> R {
     f(g.get_or_insert_with(BTreeMap::new))
 }
 
-/// Per-detached-mount attributes pending from `mount_setattr(fd, AT_EMPTY_PATH)`,
-/// keyed by the same id as [`MOUNTS`]. NARF applies mount flags at the mount
-/// POINT, but the new-mount-API sets a mount read-only (etc.) while it is still
-/// detached, before `move_mount` gives it a path. Record it here and apply it in
-/// `sys_move_mount` once the mount is attached.
-///
-/// The value is the detached mount's accumulated `MNT_*` set, not the last
-/// request: `fsmount(fd, 0, MOUNT_ATTR_NODEV)` followed by
-/// `mount_setattr(fd, "", AT_EMPTY_PATH, {RDONLY})` is a `nodev,ro` mount,
-/// and keeping only the second request dropped the `nodev`.
-static MOUNT_ATTRS: IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> = IrqSafeSpinLock::new(None);
-fn with_mount_attrs<R>(f: impl FnOnce(&mut BTreeMap<u64, u64>) -> R) -> R {
-    let mut g = MOUNT_ATTRS.lock();
-    f(g.get_or_insert_with(BTreeMap::new))
-}
-
-/// Fold `attr` into the detached mount `mid`'s pending flags.
-fn record_detached_attr(mid: u64, attr: &MountAttr) {
-    with_mount_attrs(|m| {
-        let flags = mount_attr_to_mnt_flags(m.get(&mid).copied().unwrap_or(0), attr);
-        m.insert(mid, flags);
-    });
-}
-
 /// `propagation` of a `struct mount_attr`, held to at most one type by
 /// `validate_mount_attr`; `None` when it asks for no change.
 fn attr_propagation(attr: &MountAttr) -> Option<MntPropagation> {
@@ -449,15 +432,16 @@ fn attr_propagation(attr: &MountAttr) -> Option<MntPropagation> {
 }
 
 /// `do_mount_setattr` on the detached mount `mid`, and on the mounts below it
-/// when `recursive`. The root's flags are recorded for `move_mount`; the rest
-/// changes now.
+/// when `recursive`. Each keeps what earlier requests set: `fsmount(fd, 0,
+/// MOUNT_ATTR_NODEV)` followed by a request for read-only is a `nodev,ro`
+/// mount.
 fn set_detached_attr(mid: u64, attr: &MountAttr, recursive: bool) {
-    record_detached_attr(mid, attr);
     let kind = attr_propagation(attr);
     with_mounts(|mounts| {
         let Some(mount) = mounts.get_mut(&mid) else {
             return;
         };
+        mount.flags = mount_attr_to_mnt_flags(mount.flags, attr);
         if let Some(kind) = kind {
             mount.propagation.change(kind);
         }
@@ -738,7 +722,6 @@ impl Drop for FsContextFile {
 impl Drop for MountObjectFile {
     fn drop(&mut self) {
         let mount = with_mounts(|mounts| mounts.remove(&self.id));
-        with_mount_attrs(|attrs| attrs.remove(&self.id));
         // Attached mounts have already transferred their references to the
         // namespace; abandoned detached trees must release theirs here.
         drop(mount);
@@ -1477,24 +1460,24 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
             MountObject {
                 fs,
                 descendants: alloc::vec::Vec::new(),
+                flags: 0,
                 devname: Some(devname),
                 propagation: MountPropagation::default(),
             },
         )
     });
-    // The detached mount carries `attr_flags` from birth. NARF applies mount
-    // flags at the mount POINT, so record them the way
-    // `mount_setattr(fd, AT_EMPTY_PATH)` does and let `move_mount` land them.
-    // `fsmount`'s atime switch is total — `MOUNT_ATTR_RELATIME` (0) is
-    // `mnt_flags |= MNT_RELATIME` — so the whole atime field is replaced,
-    // which is what clearing `MOUNT_ATTR__ATIME` first expresses.
-    record_detached_attr(
+    // The detached mount carries `attr_flags` from birth. `fsmount`'s atime
+    // switch is total — `MOUNT_ATTR_RELATIME` (0) is `mnt_flags |=
+    // MNT_RELATIME` — so the whole atime field is replaced, which is what
+    // clearing `MOUNT_ATTR__ATIME` first expresses.
+    set_detached_attr(
         mid,
         &MountAttr {
             attr_set: attr_flags,
             attr_clr: MOUNT_ATTR__ATIME,
             propagation: 0,
         },
+        false,
     );
     match install_fd(
         Arc::new(MountObjectFile { id: mid, root }),
@@ -1663,11 +1646,9 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    // The mount has carried any attrs `mount_setattr(fd, AT_EMPTY_PATH)`
-    // recorded since it was made, so it is attached with them — as its copies
-    // on the mounts the target's propagates to are.
-    let flags = with_mount_attrs(|m| m.get(&mid).copied()).unwrap_or(0);
-    match current_mount_tree_on_top(&auth, &target, mount.into_tree(flags)) {
+    // Its copies on the mounts that the target's propagates to get the same
+    // flags as the mount itself.
+    match current_mount_tree_on_top(&auth, &target, mount.into_tree()) {
         Ok(()) => {}
         // `tree_contains_unbindable`: refused on a shared destination.
         Err(FsError::InvalidData) => {
@@ -1684,7 +1665,6 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    with_mount_attrs(|m| m.remove(&mid));
     // The complete detached tree has been attached; consume it.
     with_mounts(|m| m.remove(&mid));
     ctx.set_return(ok(0));
@@ -1812,23 +1792,19 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     // fd_path_of() deliberately strips the task's chroot prefix. Resolve
     // them back to the backing mount-table path before cloning the tree.
     let path = apply_chroot(&visible_path);
-    // `clone_mnt`: the copy keeps the source mount's `mnt_devname`.
+    // `clone_mnt`: the copy keeps the source mount's `mnt_devname` and flags.
     let covering = || {
         current_fs_arc_at(&path).map(|fs| MountObject {
             fs,
             descendants: alloc::vec::Vec::new(),
+            flags: 0,
             devname: current_mount_devname_at(&path),
             propagation: MountPropagation::default(),
         })
     };
-    // `clone_mnt` copies `mnt_flags` too: a clone of a read-only mount is one.
-    let mut flags = 0;
     let mount = if a.arg2 & OPEN_TREE_CLONE != 0 {
         match current_clone_mount_tree(&path, a.arg2 & AT_RECURSIVE != 0, CloneFor::Detached) {
-            Ok(tree) => {
-                flags = tree.first().map_or(0, |root| root.flags);
-                MountObject::from_tree(tree)
-            }
+            Ok(tree) => MountObject::from_tree(tree),
             // `__do_loopback`: the source is unbindable.
             Err(FsError::InvalidData) => {
                 ctx.set_return(err(EINVAL));
@@ -1847,9 +1823,6 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     let root = MountRoot::of(&mount.fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
-    if flags != 0 {
-        with_mount_attrs(|m| m.insert(mid, flags));
-    }
     match install_fd(
         Arc::new(MountObjectFile { id: mid, root }),
         a.arg2 & OPEN_TREE_CLOEXEC != 0,

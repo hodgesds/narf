@@ -2217,9 +2217,10 @@ LINUX-GAP: `MNT_LOCKED` is not modelled, so a mount propagated into a less
 privileged user namespace can be unmounted there. A copy that would go on a
 mount whose root is the root of its namespace or of a task there
 (`install_task_root_hook`) is not made: on Linux it hides nothing from that
-task, here it would hide every path. A mountpoint is matched by its path inside the filesystem when it
-is attached, so renaming the root directory of a bind mount leaves that bind
-receiving under the old name.
+task, here it would hide every path. A task whose root is a directory below the
+mountpoint does lose sight of it. A mountpoint is matched by its path inside the
+filesystem when it is attached, so renaming the root directory of a bind mount
+leaves that bind receiving under the old name.
 
 Persistent-format drivers may expose a typed assembly entry point in addition
 to the generic mount registry. Btrfs provides

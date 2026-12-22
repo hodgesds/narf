@@ -57,6 +57,7 @@ fn fixture() -> Result<(MountObject, u64), &'static str> {
                 tree_mount("/sub/mounted", mounted),
                 tree_mount("/sibling", unrelated),
             ],
+            flags: 0,
             devname: Some(String::from("source-device")),
             propagation: MountPropagation::default(),
         },
@@ -169,6 +170,7 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
                 Ok(MountObject {
                     fs: host.clone(),
                     descendants: alloc::vec::Vec::new(),
+                    flags: 0,
                     devname: Some(String::from("caller-device")),
                     propagation: MountPropagation::default(),
                 })

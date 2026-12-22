@@ -816,40 +816,63 @@ fn fs_structs_in(table: &narf_filesystem::VfsRegistry) -> alloc::collections::BT
     keys
 }
 
-/// Whether a task of the mount namespace with the table `table` has its root
-/// at the host-absolute `path` — see
+/// The root directories of the tasks in the mount namespace with the table
+/// `table`; `None` when none is in it — see
 /// [`narf_filesystem::propagation::install_task_root_hook`].
-pub fn has_task_root(table: &narf_filesystem::VfsRegistry, path: &str) -> bool {
-    if ROOT_DIR_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return false;
+pub fn task_roots_in(
+    table: &narf_filesystem::VfsRegistry,
+) -> Option<alloc::vec::Vec<alloc::string::String>> {
+    let keys = fs_structs_in(table);
+    // The initial namespace is never without a task: the kernel's own have
+    // their root at `/`.
+    if keys.is_empty() && !core::ptr::eq(table, narf_filesystem::registry()) {
+        return None;
     }
-    fs_structs_in(table).into_iter().any(|key| {
-        root_dir_key_prefix(key).is_some_and(|root| root.trim_end_matches('/') == path)
-    })
+    let roots = keys.into_iter().filter_map(root_dir_key_prefix);
+    Some(
+        roots
+            .map(|root| alloc::string::String::from(root.trim_end_matches('/')))
+            .collect(),
+    )
 }
 
-/// Is the mount `id` of the namespace with the table `table` held by the cwd
-/// or root of a task there? `fs_struct.pwd` and `fs_struct.root` are each a
+/// The mounts that the cwds and roots of the tasks in the mount namespace with
+/// the table `table` are on. `fs_struct.pwd` and `fs_struct.root` are each a
 /// reference on a mount, which is half of why `umount(2)` answers -EBUSY.
 ///
-/// The pins say which mount each was opened on. A pin goes stale when
-/// `pivot_root` attaches the old root again, so the mount the path reaches now
-/// counts as well. The path alone is not enough: a task in a mount stacked on
-/// this one, or in another namespace, has the same path.
-fn any_task_dir_on(table: &narf_filesystem::VfsRegistry, id: u64) -> bool {
-    fs_structs_in(table).into_iter().any(|key| {
-        let pinned = task_map_get(&FS_PATH_TABLE, key).is_some_and(|paths| {
-            paths.pwd.mount_id == id || paths.root.is_some_and(|root| root.mount_id == id)
-        });
+/// The pins say which mount each was opened on: the path is not enough, as a
+/// task on a mount stacked on this one, or beneath it, has the same path. A
+/// pin names a mount of the table the task was in when it was taken, so after
+/// `unshare(CLONE_NEWNS)` the mount that the path reaches counts instead.
+fn task_dir_mounts(table: &narf_filesystem::VfsRegistry) -> alloc::collections::BTreeSet<u64> {
+    let mounts = table.mount_ids();
+    let mut used = alloc::collections::BTreeSet::new();
+    for key in fs_structs_in(table) {
+        let pins = task_map_get(&FS_PATH_TABLE, key);
+        let mut hold = |pin: Option<u64>, path: &str| {
+            let path = path.trim_end_matches('/');
+            let reached = || table.mount_id_at(if path.is_empty() { "/" } else { path });
+            used.extend(pin.filter(|id| mounts.contains(id)).or_else(reached));
+        };
         let root = root_dir_key_prefix(key).unwrap_or_default();
         let root = root.trim_end_matches('/');
+        let root_pin = pins.as_ref().and_then(|paths| paths.root.as_ref());
+        hold(root_pin.map(|pin| pin.mount_id), root);
         let cwd = task_map_get(&CWD_TABLE, key).unwrap_or_default();
-        let on = |path: &str| {
-            let path = path.trim_end_matches('/');
-            table.mount_id_at(if path.is_empty() { "/" } else { path }) == Some(id)
-        };
-        pinned || on(root) || on(&alloc::format!("{root}{cwd}"))
-    })
+        let pwd_pin = pins.as_ref().map(|paths| paths.pwd.mount_id);
+        hold(pwd_pin, &alloc::format!("{root}{cwd}"));
+    }
+    used
+}
+
+/// Is the mount `id`, of a table where `used` are the mounts tasks have their
+/// cwd or root on ([`task_dir_mounts`]), one of them?
+fn is_task_dir_mount(
+    table: &narf_filesystem::VfsRegistry,
+    used: &alloc::collections::BTreeSet<u64>,
+    id: u64,
+) -> bool {
+    table.mount_aliases(id).iter().any(|id| used.contains(id))
 }
 
 /// Compare a host-view normalized path with one path in the task's chroot
@@ -6296,17 +6319,40 @@ fn propagated_unmount_busy(target: &str) -> bool {
         return false;
     }
     let ids: alloc::vec::Vec<u64> = copies.iter().map(|copy| copy.id).collect();
+    if crate::fd::names::any_on_mounts(&ids) {
+        return true;
+    }
+    // The copies in one table come one after the other.
+    let mut used: Option<(usize, alloc::collections::BTreeSet<u64>)> = None;
     copies.iter().any(|copy| {
         let ns = if copy.own {
             own.as_ref()
         } else {
             copy.namespace.as_ref()
         };
-        match ns {
-            Some(ns) => any_task_dir_on(ns.store(), copy.id),
-            None => any_task_dir_on(narf_filesystem::registry(), copy.id),
+        let table = match ns {
+            Some(ns) => ns.store(),
+            None => narf_filesystem::registry(),
+        };
+        let at = core::ptr::from_ref(table) as usize;
+        if used.as_ref().is_none_or(|(of, _)| *of != at) {
+            used = Some((at, task_dir_mounts(table)));
         }
-    }) || crate::fd::names::any_on_mounts(&ids)
+        (used.as_ref()).is_some_and(|(_, used)| is_task_dir_mount(table, used, copy.id))
+    })
+}
+
+/// `propagate_mount_busy`'s reference count for the mount `id` at `target` of
+/// the caller's namespace: a cwd or root on it, or a file opened through it.
+fn mount_in_use(target: &str, id: u64) -> bool {
+    let ns = current_mount_namespace();
+    let table = match ns.as_ref() {
+        Some(ns) => ns.store(),
+        None => narf_filesystem::registry(),
+    };
+    is_task_dir_mount(table, &task_dir_mounts(table), id)
+        || crate::fd::names::any_on_mounts(&table.mount_aliases(id))
+        || crate::fd::names::any_unpinned_under(target)
 }
 
 fn current_mount_list_with_names() -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)>

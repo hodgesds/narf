@@ -398,7 +398,7 @@ fn smoke_abi_propagation_copy_does_not_cover_a_task_root() -> TestResult {
     with_setup(|| {
         const JAILED: u64 = 0x5052;
         make_targets(&["/abi-jail", "/abi-jail-bind"]);
-        narf_filesystem::propagation::install_task_root_hook(crate::handlers::has_task_root);
+        narf_filesystem::propagation::install_task_root_hook(crate::handlers::task_roots_in);
         crate::task::release_task(JAILED);
         let _ = crate::task::Task::new_registered(JAILED, JAILED);
         let id_at = |path: &str| narf_filesystem::registry().mount_id_at(path);
@@ -501,12 +501,42 @@ kernel_test_in!(
     smoke_abi_propagation_covered_copy_is_not_busy
 );
 
+/// A cwd holds the mount it was opened on, not one mounted over that later,
+/// though both have the same path.
+fn smoke_abi_propagation_cwd_beneath_is_not_busy() -> TestResult {
+    with_setup(|| {
+        make_targets(&["/abi-below"]);
+        let result = (|| {
+            if mount(c"none", c"/abi-below", 0) != Some(0)
+                || call(Syscall::Chdir.raw(), a0(c"/abi-below".as_ptr() as u64)) != Some(0)
+                || mount(c"none", c"/abi-below", 0) != Some(0)
+            {
+                return Err("could not mount over the cwd");
+            }
+            if umount(c"/abi-below") != Some(0) {
+                return Err("a cwd beneath a mount made it busy");
+            }
+            if umount(c"/abi-below") != Some(EBUSY) {
+                return Err("unmounting the mount the cwd is on must be -EBUSY");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Chdir.raw(), a0(c"/".as_ptr() as u64));
+        let _ = narf_filesystem::registry().unmount_tree("/abi-below");
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_cwd_beneath_is_not_busy
+);
+
 /// `mount_setattr(fd, "", AT_EMPTY_PATH | AT_RECURSIVE)` on a detached tree
 /// changes the mounts below its root as well.
 fn smoke_abi_propagation_recursive_attr_on_detached_tree() -> TestResult {
     with_setup(|| {
         const MOUNT_ATTR_RDONLY: u64 = 1;
-        make_targets(&["/abi-rec", "/abi-rec-to"]);
+        make_targets(&["/abi-rec", "/abi-rec-to", "/abi-rec-copy"]);
         let result = (|| {
             if mount(c"none", c"/abi-rec", 0) != Some(0) {
                 return Err("could not set up a mount");
@@ -558,9 +588,37 @@ fn smoke_abi_propagation_recursive_attr_on_detached_tree() -> TestResult {
             if read_only("/abi-rec") || read_only("/abi-rec/sub") {
                 return Err("changing the clone changed the mounts it was cloned from");
             }
+            // `clone_mnt` copies the flags, from a path and from a mount's fd.
+            let first = call(
+                Syscall::OpenTree.raw(),
+                a2(AT_FDCWD, c"/abi-rec-to".as_ptr() as u64, OPEN_TREE_CLONE),
+            )
+            .filter(|fd| *fd >= 0)
+            .ok_or("cloning the read-only mount failed")? as u64;
+            let second = call(
+                Syscall::OpenTree.raw(),
+                a2(first, c"".as_ptr() as u64, OPEN_TREE_CLONE | AT_EMPTY_PATH),
+            )
+            .filter(|fd| *fd >= 0);
+            let _ = call(Syscall::Close.raw(), a0(first));
+            let second = second.ok_or("cloning the detached mount failed")? as u64;
+            let moved = call(
+                Syscall::MoveMount.raw(),
+                a4(
+                    second,
+                    c"".as_ptr() as u64,
+                    AT_FDCWD,
+                    c"/abi-rec-copy".as_ptr() as u64,
+                    MOVE_MOUNT_F_EMPTY_PATH,
+                ),
+            );
+            let _ = call(Syscall::Close.raw(), a0(second));
+            if moved != Some(0) || !read_only("/abi-rec-copy") {
+                return Err("a clone of a read-only mount is writable");
+            }
             Ok(())
         })();
-        for path in ["/abi-rec-to", "/abi-rec"] {
+        for path in ["/abi-rec-copy", "/abi-rec-to", "/abi-rec"] {
             let _ = narf_filesystem::registry().unmount_tree(path);
         }
         result

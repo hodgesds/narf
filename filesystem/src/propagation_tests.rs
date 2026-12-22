@@ -632,3 +632,71 @@ kernel_test_in!(
     "filesystem/propagation",
     smoke_propagation_long_chain_of_empty_groups
 );
+
+/// Two receivers in one table, one on the other below the mountpoint: the
+/// outer copy hides the inner receiver, and the copy on that.
+fn copies_on_nested_receivers() -> Outcome {
+    let ns = shared_ns()?;
+    let auth = bootstrap_mount_authority();
+    if ns.bind_mount_on_top(&auth, "/s", "/a").is_err()
+        || ns.bind_mount_on_top(&auth, "/s", "/a/x/in").is_err()
+    {
+        return Err("binding a shared mount failed");
+    }
+    let before = ns.list();
+    mount(&ns, "/s/x", "prop-over")?;
+    let at = |path: &str| ns.list().iter().rposition(|mount| mount == path);
+    let (outer, inner) = (at("/a/x"), at("/a/x/in/x"));
+    if outer.is_none() || inner.is_none() || outer < inner {
+        return Err("the copy on the outer mount does not hide the one on the inner");
+    }
+    if reached(&ns, "/a/x/in").as_deref() != Some("prop-over") {
+        return Err("a mount below the mountpoint shows through the copy");
+    }
+    if ns.unmount("/s/x").is_err() || ns.list() != before {
+        return Err("an unmount did not take exactly the copies");
+    }
+    if reached(&ns, "/a/x/in").as_deref() != Some("prop-shared") {
+        return Err("a hidden mount did not appear again");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_copies_on_nested_receivers() -> TestResult {
+    report(copies_on_nested_receivers())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_copies_on_nested_receivers
+);
+
+/// An unmount leaves alone what someone mounted where a copy would be, whether
+/// the copy was made ([`Survey::spare_roots`]) or not.
+fn unmount_takes_only_copies() -> Outcome {
+    let ns = shared_ns()?;
+    let auth = bootstrap_mount_authority();
+    if ns.bind_mount_on_top(&auth, "/s", "/a").is_err() {
+        return Err("binding a shared mount failed");
+    }
+    ns.change_propagation_at("/a", MntPropagation::Slave, false);
+    mount(&ns, "/s", "prop-over")?;
+    mount(&ns, "/a", "prop-own")?;
+    if ns.unmount("/s").is_err() || reached(&ns, "/s").as_deref() != Some("prop-shared") {
+        return Err("the shared mount could not be uncovered");
+    }
+    if reached(&ns, "/a").as_deref() != Some("prop-own") {
+        return Err("an unmount took a mount that is no copy");
+    }
+    if ns.unmount("/a").is_err() || reached(&ns, "/a").as_deref() != Some("prop-shared") {
+        return Err("a copy was left behind");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_unmount_takes_only_copies() -> TestResult {
+    report(unmount_takes_only_copies())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_unmount_takes_only_copies
+);

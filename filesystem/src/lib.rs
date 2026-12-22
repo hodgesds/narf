@@ -7077,11 +7077,12 @@ fn mountinfo_rows(mounts: &[Mount]) -> Vec<MountInfoRow> {
 /// subset.
 fn mountinfo_rows_of(mounts: &[&Mount], root: &str) -> Vec<MountInfoRow> {
     let visible = propagation::visible_groups(mounts, root);
+    let parents = propagation::parents(mounts.iter().map(|mount| mount.path.as_str()));
     mounts
         .iter()
         .copied()
-        .enumerate()
-        .map(|(index, mount)| {
+        .zip(parents)
+        .map(|(mount, parent)| {
             // The parent is the mount this one was attached on: the mount a
             // walk reached at its mountpoint just before it ([`covering_mount`]
             // over the earlier entries). The kernel's boot-time attaches go
@@ -7089,12 +7090,7 @@ fn mountinfo_rows_of(mounts: &[&Mount], root: &str) -> Vec<MountInfoRow> {
             // so the ESP at /mnt/boot, found before the distro root at /mnt,
             // still sits after it here. A later mount over an ancestor covers
             // this one; it is never its parent.
-            let parent = mounts[..index]
-                .iter()
-                .rev()
-                .find(|candidate| mount_covers_path(&candidate.path, &mount.path))
-                .map(|candidate| candidate.id)
-                .unwrap_or(0);
+            let parent = parent.map_or(0, |parent| mounts[parent].id);
             (
                 mount.id,
                 parent,
@@ -7943,11 +7939,13 @@ impl MountNamespace {
         // be remapped old -> new: a copy's `parent` names the covering
         // mount's copy in THIS namespace, as `copy_mnt_ns` rewires
         // `mnt_parent` to the cloned parent.
-        let new_ids: Vec<u64> = mounts.iter().map(|_| alloc_mount_id()).collect();
+        let new_ids: alloc::collections::BTreeMap<u64, u64> = mounts
+            .iter()
+            .map(|mount| (mount.id, alloc_mount_id()))
+            .collect();
         let copied: Vec<Mount> = mounts
             .iter()
-            .enumerate()
-            .map(|(index, m)| Mount {
+            .map(|m| Mount {
                 path: m.path.clone(),
                 fs: m.fs.clone(),
                 root: m.root.clone(),
@@ -7956,14 +7954,9 @@ impl MountNamespace {
                 // dentry — the same rule as the flags, peer group,
                 // source and superblock pin below.
                 mountpoint: m.mountpoint.clone(),
-                parent: m.parent.and_then(|parent| {
-                    mounts
-                        .iter()
-                        .position(|candidate| candidate.id == parent)
-                        .map(|position| new_ids[position])
-                }),
+                parent: m.parent.and_then(|parent| new_ids.get(&parent).copied()),
                 handle: Cap::<MountPoint, Write>::bootstrap(),
-                id: new_ids[index],
+                id: new_ids[&m.id],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
                 flags: core::sync::atomic::AtomicU64::new(m.flags()),
@@ -9730,9 +9723,10 @@ impl VfsRegistry {
         // but their parent ids must name the COPIES, not the
         // originals that stay in the table at their old paths:
         // follow-up from a copy lands in the moved tree.
-        let mut id_map: Vec<(u64, u64)> = Vec::new();
+        let mut id_map: alloc::collections::BTreeMap<u64, u64> =
+            alloc::collections::BTreeMap::new();
         if let Some(original_root) = originals.first() {
-            id_map.push((*original_root, root_id));
+            id_map.insert(*original_root, root_id);
         }
         let mut below: Vec<Mount> = Vec::new();
         for (index, mount) in q.iter().enumerate() {
@@ -9741,16 +9735,11 @@ impl VfsRegistry {
             }
             originals.push(mount.id);
             let copy = mount.attached_copy(relocate(&mount.path));
-            id_map.push((mount.id, copy.id));
+            id_map.insert(mount.id, copy.id);
             below.push(copy);
         }
         for copy in &mut below {
-            copy.parent = copy.parent.and_then(|parent| {
-                id_map
-                    .iter()
-                    .find(|(old, _)| *old == parent)
-                    .map(|(_, new)| *new)
-            });
+            copy.parent = copy.parent.and_then(|parent| id_map.get(&parent).copied());
         }
         let mut copies = alloc::vec![root_id];
         copies.extend(below.iter().map(|mount| mount.id));
@@ -9758,7 +9747,7 @@ impl VfsRegistry {
         // Each copy and the entry it was made from are one mount, and the
         // copy is it now: the entry left at the old path takes no part in
         // propagation, or what the copy receives would appear there again.
-        for mount in q.iter_mut().filter(|mount| originals.contains(&mount.id)) {
+        for mount in (q.iter_mut()).filter(|mount| id_map.contains_key(&mount.id)) {
             mount.propagation = propagation::MountPropagation::default();
         }
         q.push(root_copy);
@@ -10136,6 +10125,28 @@ impl VfsRegistry {
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
         self.mount_identity_at(abs).map(|identity| identity.0)
+    }
+
+    /// The ids of every mount in the table.
+    pub fn mount_ids(&self) -> alloc::collections::BTreeSet<u64> {
+        self.inner.lock().iter().map(|mount| mount.id).collect()
+    }
+
+    /// The ids the mount `id` has had in this table: its own, and those of the
+    /// entries `pivot_root` made it from, which is what a reference taken
+    /// before the pivot still names.
+    pub fn mount_aliases(&self, id: u64) -> Vec<u64> {
+        let mut aliases = alloc::vec![id];
+        for pivot in self.pivots.lock().iter().rev() {
+            // The attachment stands for the old root's mount, if it had one.
+            let made = pivot.copies.iter().rev().zip(pivot.originals.iter().rev());
+            for (copy, original) in made {
+                if aliases.contains(copy) {
+                    aliases.push(*original);
+                }
+            }
+        }
+        aliases
     }
 
     /// Unmount the FS at `path`. The `handle` cap must be live and

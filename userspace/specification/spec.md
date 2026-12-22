@@ -515,9 +515,11 @@ Mounts and unmounts propagate between peer groups and to slaves as
 bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
 shared mount, a move of a tree holding an unbindable mount onto a shared one,
 and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
-A detached mount keeps the group of the mount it was cloned from, and
-`mount_setattr` changes its propagation at once. `umount2` is `EBUSY` while a
-copy it would take is in use in its own namespace. `/proc/<pid>/mountinfo`
+A detached mount keeps the group, the `MNT_*` flags and the source of the mount
+it was cloned from, and `mount_setattr` changes them at once, with
+`AT_RECURSIVE` on every mount of the tree. `umount2` is `EBUSY` while a cwd, a
+root or an open file is on the mount itself, whatever has the same path, or
+while a copy it would take is in use in its own namespace. `/proc/<pid>/mountinfo`
 prints the optional propagation fields and `statmount(2)` fills
 `mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
 `move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
