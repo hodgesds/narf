@@ -52,11 +52,12 @@
 //!    and the limited-CCE check.
 //! 3. Firmware selection: the name Linux computes from the version
 //!    (`btintel_get_fw_name_tlv` / `btintel_get_fw_name`) under the
-//!    `intel/` prefix first. For the PIDs narf first supported
-//!    (0x0026 / 0x0029 / 0x0032 / 0x0033 / 0x0036) the provisioned
-//!    pairs named by `narf_bluetooth::btusb_quirks::firmware_paths`
-//!    stay as a fallback; any other part loads only the image its
-//!    own version names, so it never boots another chip's image.
+//!    `intel/` prefix first. For the TLV PIDs narf first supported
+//!    (0x0032 / 0x0033 / 0x0036) the provisioned pairs named by
+//!    `narf_bluetooth::btusb_quirks::firmware_paths` stay as a
+//!    fallback for the first image; any other part loads only the
+//!    image its own version names, so it never boots another chip's
+//!    image.
 //! 4. If the image's embedded build (in its Write Boot Params
 //!    command, opcode 0xFC0E) matches the running build, the
 //!    download is skipped and only the boot runs. SfP / WsP skip this
@@ -77,7 +78,9 @@
 //!    {reset_type 0x00, patch_enable 0x01, ddc_reload 0x00,
 //!    boot_option 0x01, boot_param}, which gets no Command Complete —
 //!    then wait up to 5 s for the bootup event 0xFF/0x02. A failed
-//!    download or boot hard-resets the controller to its bootloader.
+//!    download or boot hard-resets the controller to its bootloader,
+//!    except when the bootloader refused the image or the file is
+//!    shorter than its RSA header, as in Linux.
 //! 7. DDC: each record of the `.ddc` file as one Intel Write DDC
 //!    command (opcode 0xFC8B), best-effort — the device works
 //!    without DDC parameters.
@@ -427,7 +430,7 @@ pub(crate) fn legacy_firmware_base(ver: &IntelVersion, dev_revid: Option<u16>) -
 /// stand in for the computed name: only for the PIDs they were
 /// staged for.
 pub(crate) fn uses_provisioned_fallback(product_id: u16) -> bool {
-    matches!(product_id, 0x0026 | 0x0029 | 0x0032 | 0x0033 | 0x0036)
+    matches!(product_id, 0x0032 | 0x0033 | 0x0036)
 }
 
 /// Parsed `intel_boot_params` (fields this loader uses).
@@ -726,6 +729,12 @@ const BULK_RX_LEN: usize = 512;
 /// Vendor events kept for a later wait; older ones are dropped.
 const KEPT_VENDOR_EVENTS: usize = 16;
 
+/// Whether a failed bulk transfer halted its endpoint: babble (3), USB
+/// transaction error (4) or stall (6) completions (xHCI §4.10.2).
+fn halts_endpoint(error: &crate::xhci::XhciError) -> bool {
+    matches!(error, crate::xhci::XhciError::CmdFailed(3 | 4 | 6))
+}
+
 /// Take one whole HCI event (code, length, parameters) off the front of
 /// `bytes`, which collects what bulk-IN delivered. `None` until the
 /// whole event is there.
@@ -895,7 +904,7 @@ pub(crate) async fn setup_intel(
         generation,
         bootloader: AtomicBool::new(false),
         bulk_rx: IrqSafeSpinLock::new(None),
-        bulk_used: AtomicBool::new(false),
+        bulk_rx_halted: AtomicBool::new(false),
         bulk_bytes: IrqSafeSpinLock::new(Vec::new()),
         vendor_events: IrqSafeSpinLock::new(VecDeque::new()),
     };
@@ -941,8 +950,9 @@ struct Link<'a> {
     /// that failed stays here: the controller holds it until the
     /// endpoint is reset.
     bulk_rx: IrqSafeSpinLock<Option<BulkToken>>,
-    /// Whether this setup ever staged a bulk-IN receive.
-    bulk_used: AtomicBool,
+    /// Whether the kept bulk-IN receive failed with a completion code
+    /// that halts the endpoint.
+    bulk_rx_halted: AtomicBool,
     /// Bulk-IN bytes not yet forming a whole event.
     bulk_bytes: IrqSafeSpinLock<Vec<u8>>,
     /// Intel vendor events received while waiting for something else:
@@ -971,19 +981,23 @@ impl Link<'_> {
                 self.generation,
                 BULK_RX_LEN,
             ) {
-                Ok(token) => {
-                    self.bulk_used.store(true, Ordering::Relaxed);
-                    token
-                }
+                Ok(token) => token,
                 Err(_) => return,
             },
         };
         let mut buf = [0u8; BULK_RX_LEN];
         match self.xhci.poll_bulk_in(&token, &mut buf) {
             Ok(Some(n)) => self.bulk_bytes.lock().extend_from_slice(&buf[..n]),
-            // Still pending, or failed: a failed receive stays held by
-            // the controller until `finish` resets the endpoint.
-            Ok(None) | Err(_) => *self.bulk_rx.lock() = Some(token),
+            Ok(None) => *self.bulk_rx.lock() = Some(token),
+            // A failed receive stays held by the controller until
+            // `finish` gives the endpoint back; later polls of it only
+            // fail again, so note now whether it halted the endpoint.
+            Err(error) => {
+                if halts_endpoint(&error) {
+                    self.bulk_rx_halted.store(true, Ordering::Relaxed);
+                }
+                *self.bulk_rx.lock() = Some(token);
+            }
         }
     }
 
@@ -1138,7 +1152,8 @@ impl Link<'_> {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) if !deadline.expired() => narf_scheduler::yield_now().await,
                 result => {
-                    self.release(token, self.bulk_out_dci).await;
+                    let halted = matches!(&result, Err(error) if halts_endpoint(error));
+                    self.release(token, self.bulk_out_dci, halted).await;
                     return Err(IntelError::Transport(match result {
                         Ok(_) => BtUsbError::EventTimeout,
                         Err(_) => BtUsbError::CommandTransfer,
@@ -1151,12 +1166,11 @@ impl Link<'_> {
     /// Give back an endpoint this setup used: a halted endpoint is reset
     /// on both sides (xHC Reset Endpoint, then CLEAR_FEATURE
     /// ENDPOINT_HALT to the device), a running one has its transfer
-    /// stopped.
-    async fn release(&self, token: BulkToken, dci: u8) {
-        if self
-            .xhci
-            .endpoint_halted(self.slot_id, self.generation, dci)
-        {
+    /// stopped. Stopping a halted endpoint would fail after claiming
+    /// the slot, so whether it halted comes from the failed transfer's
+    /// own completion code.
+    async fn release(&self, token: BulkToken, dci: u8, halted: bool) {
+        if halted {
             let _ = self
                 .xhci
                 .reset_endpoint(self.slot_id, self.generation, dci)
@@ -1165,7 +1179,15 @@ impl Link<'_> {
             let address = (dci >> 1) | if dci & 1 == 1 { 0x80 } else { 0x00 };
             let _ = self
                 .xhci
-                .control_out(self.slot_id, 0x02, 0x01, 0, u16::from(address), &[])
+                .control_out_generation(
+                    self.slot_id,
+                    self.generation,
+                    0x02,
+                    0x01,
+                    0,
+                    u16::from(address),
+                    &[],
+                )
                 .await;
         } else {
             let _ = self.xhci.stop_bulk(&token).await;
@@ -1214,14 +1236,12 @@ impl Link<'_> {
     }
 
     /// Withdraw any bulk-IN receive this setup staged, so the transport
-    /// owns the endpoint afterwards. Runs once.
+    /// owns the endpoint afterwards.
     async fn finish(&self) {
         let token = self.bulk_rx.lock().take();
-        if !self.bulk_used.swap(false, Ordering::Relaxed) {
-            return;
-        }
         if let Some(token) = token {
-            self.release(token, self.bulk_in_dci).await;
+            let halted = self.bulk_rx_halted.swap(false, Ordering::Relaxed);
+            self.release(token, self.bulk_in_dci, halted).await;
         }
     }
 }
