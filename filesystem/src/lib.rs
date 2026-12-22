@@ -7756,6 +7756,58 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
         }
 }
 
+/// Where a mount stands in the tree and what it shows there: the half of
+/// `struct mount` by which a path in one mount namespace can be told from the
+/// same path in another. It outlives the mount, and does not keep it busy.
+#[derive(Clone)]
+pub struct MountView {
+    root: Arc<Dentry>,
+    superblock: Weak<super_active::SuperActive>,
+    /// The length of the mountpoint's path.
+    at: usize,
+}
+
+impl core::fmt::Debug for MountView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MountView")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MountView {
+    /// `None` for a mount that is just going away.
+    fn of(mount: &MountLookup) -> Option<Self> {
+        Some(Self {
+            root: mount.root.upgrade()?,
+            superblock: Weak::clone(&mount.active),
+            at: mount.path.len(),
+        })
+    }
+
+    /// Whether a path that is on both mounts is one place because the mounts
+    /// are: they stand at the same depth of it and share the root dentry, as a
+    /// copied namespace's do. `false` does not make it two: a propagated mount
+    /// has its own root dentry for the same directory, and a bind mount may
+    /// show at a path what is there without it.
+    pub fn is_same_mount(&self, other: &Self) -> bool {
+        self.at == other.at && Arc::ptr_eq(&self.root, &other.root)
+    }
+
+    /// Whether both are mounts of one superblock (`mnt_sb`). Nothing on two is
+    /// one place.
+    pub fn is_same_superblock(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.superblock, &other.superblock)
+    }
+
+    /// The mount's root and the path from there to `dir`, a directory whose
+    /// path runs over the mountpoint. `None` for a mountpoint below `dir`.
+    pub fn way_to<'a>(&self, dir: &'a str) -> Option<(Arc<Dentry>, &'a str)> {
+        let below = dir.get(self.at..)?;
+        Some((Arc::clone(&self.root), below.trim_start_matches('/')))
+    }
+}
+
 /// Immutable mount-routing state published to pathname readers with QSBR.
 ///
 /// The authoritative [`Mount`] keeps mutable flags, propagation state and the
@@ -10633,6 +10685,36 @@ impl VfsRegistry {
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
         self.mount_identity_at(abs).map(|identity| identity.0)
+    }
+
+    /// The view of the mount `id`, if the table has it.
+    pub fn mount_view(&self, id: u64) -> Option<MountView> {
+        let guard = narf_rcu::pin();
+        let table = self.lookup.load(&guard).as_ref()?;
+        table
+            .mounts
+            .iter()
+            .find(|mount| mount.id == id)
+            .and_then(MountView::of)
+    }
+
+    /// The views of the mount that covers `dir` and, with `tree`, of every
+    /// mount below that path.
+    pub fn mount_views(&self, dir: &str, tree: Option<&str>) -> Vec<MountView> {
+        let guard = narf_rcu::pin();
+        let Some(table) = self.lookup.load(&guard).as_ref() else {
+            return Vec::new();
+        };
+        let below = table.mounts.iter().filter(|mount| {
+            tree.is_some_and(|tree| {
+                mount.path.len() > tree.len() && mount_covers_path(tree, &mount.path)
+            })
+        });
+        covering_mount_lookup(&table.mounts, dir)
+            .into_iter()
+            .chain(below)
+            .filter_map(MountView::of)
+            .collect()
     }
 
     /// Record that a task is in the namespace with this table.

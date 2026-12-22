@@ -778,6 +778,82 @@ kernel_test_in!(
     smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access
 );
 
+/// `proc_pid_get_link` asks for ptrace access whatever the system call that
+/// follows the link does with the file, so a caller without it can neither
+/// change nor look at another process's file through its descriptors.
+fn smoke_abi_procfd_changes_through_a_link_need_ptrace_access() -> TestResult {
+    const R_OK: u64 = 4;
+    const AT_EACCESS: u64 = 0x200;
+    with_fs(|| {
+        // The caller owns the file, so nothing but the link is in the way.
+        let path = c"/pf/f".as_ptr() as u64;
+        let owned = call(Syscall::Fchownat.raw(), a4(AT_FDCWD, path, 957, 957, 0)) == Some(0);
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        fork_process(OTHER);
+        let link = alloc::format!("/proc/{OTHER}/fd/{fd}");
+        let linked = symlink(&link, "/pf/ln");
+        let link = alloc::format!("{link}\0");
+        let link = link.as_ptr() as u64;
+        let mut sb = [0u8; 256];
+        let sb = sb.as_mut_ptr() as u64;
+        let all = |link: u64| {
+            [
+                call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, link, 0o600)),
+                call(Syscall::Fchownat.raw(), a4(AT_FDCWD, link, 957, 957, 0)),
+                call(Syscall::Newfstatat.raw(), a3(AT_FDCWD, link, sb, 0)),
+                call(
+                    Syscall::Faccessat2.raw(),
+                    a3(AT_FDCWD, link, R_OK, AT_EACCESS),
+                ),
+                call(Syscall::Statx.raw(), a4(AT_FDCWD, link, 0, 0x7ff, sb)),
+            ]
+        };
+        let through = c"/pf/ln".as_ptr() as u64;
+        // The fs ids alone change, and with them the effective capabilities.
+        let _ = call(Syscall::Setfsgid.raw(), a0(957));
+        let _ = call(Syscall::Setfsuid.raw(), a0(957));
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, crate::handlers::CAP_FULL_SET);
+        let by_name = call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, path, 0o640));
+        let refused = [all(link), all(through)];
+        // `do_mount` looks its target up before it asks who may mount.
+        let mount = call(
+            Syscall::Mount.raw(),
+            a4(
+                c"tmpfs".as_ptr() as u64,
+                link,
+                c"tmpfs".as_ptr() as u64,
+                0,
+                0,
+            ),
+        );
+        // The real ids are root's still, and `access(2)` goes by them and by
+        // the permitted capabilities.
+        let real = call(Syscall::Faccessat.raw(), a2(AT_FDCWD, link, R_OK));
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        let allowed = all(link);
+        reap_process(OTHER);
+        close(fd);
+        if !owned || !linked || by_name != Some(0) {
+            return Err("fixture: the caller does not own the file");
+        }
+        if refused != [[Some(EACCES); 5]; 2] || mount != Some(EACCES) {
+            return Err("another user's /proc/<pid>/fd link was followed without ptrace access");
+        }
+        if allowed != [Some(0); 5] {
+            return Err("root could not follow another process's /proc/<pid>/fd link");
+        }
+        if real != Some(0) {
+            return Err("access(2) did not follow the link by the caller's real ids");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_changes_through_a_link_need_ptrace_access
+);
+
 // ─────────────────────── the name follows the file ───────────────────────
 
 /// `d_move`: after `rename(2)` of the file, of its directory, or into another
@@ -893,6 +969,131 @@ fn smoke_abi_procfd_unlink_reads_deleted() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/procfd", smoke_abi_procfd_unlink_reads_deleted);
+
+/// One path is two places once a mount namespace has a mount of its own there:
+/// what is renamed or removed on it says nothing about a file that was opened
+/// on the other mount. A mount that both namespaces have is one place.
+fn smoke_abi_procfd_name_is_of_the_mount_it_was_opened_on() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    with_fs(|| {
+        let file = open("/pf/f", O_RDONLY, "open failed")?;
+        let inner = open("/pf/d/f", O_RDONLY, "open(d/f) failed")?;
+        let dir = open("/pf/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let r = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+                return Err("fixture: unshare(CLONE_NEWNS) failed");
+            }
+            if !rename("/pf/f", "/pf/g") {
+                return Err("fixture: rename on the shared mount failed");
+            }
+            expect(
+                file,
+                "/pf/g",
+                "a rename in a copied namespace is not followed by the file",
+            )?;
+            let mounted = call(
+                Syscall::Mount.raw(),
+                a4(
+                    c"tmpfs".as_ptr() as u64,
+                    c"/pf".as_ptr() as u64,
+                    c"tmpfs".as_ptr() as u64,
+                    0,
+                    0,
+                ),
+            );
+            if mounted != Some(0) {
+                return Err("fixture: could not mount over /pf");
+            }
+            if !create("/pf/g") || !mkdir("/pf/d") || !create("/pf/d/f") {
+                return Err("fixture: could not fill the second tmpfs");
+            }
+            let own = open("/pf/g", O_RDONLY, "open on the second tmpfs failed")?;
+            let done = rename("/pf/d", "/pf/e") && unlink("/pf/e/f") && unlink("/pf/g");
+            let gone = expect(
+                own,
+                "/pf/g (deleted)",
+                "a file removed on its own mount does not read (deleted)",
+            );
+            close(own);
+            if !done {
+                return Err("fixture: changes on the second tmpfs failed");
+            }
+            gone?;
+            expect(
+                file,
+                "/pf/g",
+                "unlink on another mount renamed a file opened on this one",
+            )?;
+            expect(
+                dir,
+                "/pf/d",
+                "rename on another mount renamed a directory opened on this one",
+            )?;
+            expect(
+                inner,
+                "/pf/d/f",
+                "rename on another mount renamed a file below that directory",
+            )
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        for fd in [file, inner, dir] {
+            close(fd);
+        }
+        r
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_name_is_of_the_mount_it_was_opened_on
+);
+
+/// A directory bound over itself, as service sandboxes do for the paths they
+/// may write, is the same directory: a name changed on either mount changes
+/// for a file opened on the other.
+fn smoke_abi_procfd_name_is_followed_across_a_self_bind() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    const MS_BIND: u64 = 1 << 12;
+    with_fs(|| {
+        let before = open("/pf/d/f", O_RDONLY, "open(d/f) failed")?;
+        let r = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+                return Err("fixture: unshare(CLONE_NEWNS) failed");
+            }
+            let path = c"/pf/d".as_ptr() as u64;
+            if call(Syscall::Mount.raw(), a4(path, path, 0, MS_BIND, 0)) != Some(0) {
+                return Err("fixture: could not bind the directory over itself");
+            }
+            if !rename("/pf/d/f", "/pf/d/g") {
+                return Err("fixture: rename on the bind mount failed");
+            }
+            expect(
+                before,
+                "/pf/d/g",
+                "a rename on the bind mount is not followed by a file below it",
+            )?;
+            let on_bind = open("/pf/d/g", O_RDONLY, "open on the bind mount failed")?;
+            crate::handlers::clear_current_mount_namespace_for_test();
+            let done = unlink("/pf/d/g");
+            let gone = expect(
+                on_bind,
+                "/pf/d/g (deleted)",
+                "an unlink below the bind mount is not seen by a file on it",
+            );
+            close(on_bind);
+            if !done {
+                return Err("fixture: unlink failed");
+            }
+            gone
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        close(before);
+        r
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_name_is_followed_across_a_self_bind
+);
 
 // ─────────────────────── files with no path ───────────────────────
 

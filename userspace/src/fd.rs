@@ -1289,7 +1289,7 @@ fn fresh_table() -> FdTable {
             names::bind(
                 &description,
                 String::from("/dev/console"),
-                None,
+                names::OpenedOn::default(),
                 false,
                 false,
             );

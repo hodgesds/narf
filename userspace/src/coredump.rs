@@ -1364,6 +1364,14 @@ fn dump_to_file(
         return;
     }
 
+    if crate::handlers::mnt_want_write(&path).is_err() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} {path} is on a read-only mount; skipping core dump"
+        );
+        return;
+    }
+
     // `filename_unlinkat` and `filp_open(O_CREAT | O_EXCL, 0600)` run with
     // the crashing task's credentials: without write permission on the
     // directory there is no core, and nothing of anyone else's is removed

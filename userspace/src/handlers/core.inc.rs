@@ -2709,8 +2709,13 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(EISDIR)); // -EISDIR
                 return;
             }
-            // An `O_PATH` open has no `security_file_open`.
+            // An `O_PATH` open has neither `may_open`'s permission check nor
+            // `security_file_open`.
             if flags & O_PATH == 0 {
+                if !dir_read_permitted(&*dirops, task) {
+                    ctx.set_return(errno_ret(EACCES));
+                    return;
+                }
                 let dir = crate::landlock::Found::Dir(&*dirops);
                 match crate::landlock::file_open(task, path, dir, landlock_open) {
                     Ok(denied) => reservation.deny_landlock(denied),
@@ -2754,6 +2759,10 @@ fn open_impl_reserved(
                 let kind = narf_filesystem::FileType::File;
                 crate::landlock::path_make(task, path, parent, kind)
             };
+            // `lookup_open`: without write access to the mount
+            // (`mnt_want_write` in `open_last_lookups`) a name that is not
+            // there cannot be made, and that comes before `may_o_create`.
+            let read_only = mnt_want_write(path).is_err();
             let accessor = current_accessor(task);
             // `open(O_CREAT)` -> `vfs_create` -> `shmem_create` ->
             // `simple_acl_create`. A parent with a default ACL replaces the
@@ -2793,6 +2802,9 @@ fn open_impl_reserved(
                     // `PermissionDenied` is the refusal the create-result
                     // match below already maps to EACCES, which is the
                     // errno `may_create` produces.
+                    if read_only {
+                        return Some(Err(narf_filesystem::FsError::ReadOnly));
+                    }
                     if landlock_create(&*parent).is_err() {
                         return Some(Err(narf_filesystem::FsError::PermissionDenied));
                     }
@@ -2818,6 +2830,9 @@ fn open_impl_reserved(
                 })
                 .or_else(|| {
                     resolve_parent_dir_async(path).map(|(parent, leaf)| {
+                        if read_only {
+                            return Some(Err(narf_filesystem::FsError::ReadOnly));
+                        }
                         if landlock_create(&*parent).is_err() {
                             return Some(Err(narf_filesystem::FsError::PermissionDenied));
                         }
@@ -4415,15 +4430,20 @@ fn mknod_create(
 /// `unlink`/`chmod` on the bound path behave like Linux — wayland, dbus,
 /// and shells all probe the socket path this way.
 ///
-/// `Err` (a positive errno) when a Landlock domain forbids the node, or for a
-/// caller whose ids the mount does not map (`vfs_mknod`'s EOVERFLOW): the bind
-/// then has to fail.
-pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
+/// `Err` (a positive errno) when the mount is read-only (`filename_create`'s
+/// EROFS), a Landlock domain forbids the node, or the caller may not make it
+/// in that directory (`vfs_mknod`'s `may_create`: EACCES, or EOVERFLOW for ids
+/// that the mount does not map): the bind then has to fail.
+///
+/// Without `make` the checks alone are done.
+pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64> {
     // Abstract namespace (sun_path[0] == '\0') has no filesystem presence.
     if path.is_empty() || path.starts_with('\0') {
         return Ok(());
     }
-    let abs = resolve_from_pin(current_task_id(), path);
+    // Symlinks on the way may lead to another mount than the one spelled, and
+    // that is the one the node goes on.
+    let abs = unix_expand_parent_symlinks(resolve_from_pin(current_task_id(), path));
     let path_ref = abs.trim_end_matches('/');
     if path_ref.is_empty() {
         return Ok(());
@@ -4434,8 +4454,13 @@ pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
         // setgid group or fsgid. A root-owned marker makes an unprivileged
         // creator's later chmod fail with EPERM (e.g. Codex daemon startup).
         let task = current_task_id();
+        mnt_want_write(path_ref).map_err(|errno| -errno)?;
         let kind = narf_filesystem::FileType::Socket;
         crate::landlock::path_make(task, path_ref, &*parent, kind)?;
+        may_create_in(&*parent, task).map_err(|errno| -errno)?;
+        if !make {
+            return Ok(());
+        }
         let mode = (0o777 & !current_umask()) as u16;
         let inherited = inherit_acls_from_parent(&*parent, mode, false);
         if !parent.can_own(inherited.uid, inherited.gid) {
@@ -19979,6 +20004,9 @@ pub(crate) fn ptrace_may_access(caller: u64, target: u64) -> bool {
 pub(crate) enum PtraceCreds {
     Real,
     Fs,
+    /// The fs ids of `access_override_creds` (`access(2)`): the real ids, and
+    /// the capabilities that go with the real uid.
+    Access,
 }
 
 /// [`ptrace_may_access`] with an explicit credential mode.
@@ -19992,14 +20020,22 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     // system, not over a namespace: NARF's ptrace tables are keyed on the
     // outer pid, so an inner-namespace tracer has already been translated
     // by the time it reaches here.
-    let privileged = task_capable(caller, CAP_SYS_PTRACE);
-
     let c = read_uidgid(caller);
+    let privileged = if creds == PtraceCreds::Access && !issecure(caller, SECURE_NO_SETUID_FIXUP) {
+        #[cfg(feature = "container")]
+        let initial_ns = crate::namespaces::current_user_ns(caller).is_initial();
+        #[cfg(not(feature = "container"))]
+        let initial_ns = true;
+        let permitted = read_caps(caller).permitted & (1u64 << CAP_SYS_PTRACE) != 0;
+        initial_ns && c.uid == 0 && permitted
+    } else {
+        task_capable(caller, CAP_SYS_PTRACE)
+    };
     let t = read_uidgid(target);
     // `if (mode & PTRACE_MODE_FSCREDS) { caller_uid = cred->fsuid; ... }
     //  else { caller_uid = cred->uid; ... }`
     let (caller_uid, caller_gid) = match creds {
-        PtraceCreds::Real => (c.uid, c.gid),
+        PtraceCreds::Real | PtraceCreds::Access => (c.uid, c.gid),
         PtraceCreds::Fs => (c.fsuid, c.fsgid),
     };
     let same_user = caller_uid == t.euid
@@ -20740,16 +20776,43 @@ fn dir_search_permitted(path: &str, task: u64) -> bool {
 /// check search permission; re-resolving the same path for the second
 /// question doubled their path-walk cost.
 fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
+    let search = narf_filesystem::AccessRequest {
+        read: false,
+        write: false,
+        exec: true,
+    };
+    dir_permitted(dir, task, search)
+}
+
+/// `inode_permission(idmap, dir, MAY_READ)`: may `task` open the directory to
+/// list it?
+fn dir_read_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
+    let read = narf_filesystem::AccessRequest {
+        read: true,
+        write: false,
+        exec: false,
+    };
+    dir_permitted(dir, task, read)
+}
+
+/// [`dir_search_permitted_resolved`] or [`dir_read_permitted`].
+fn dir_permitted(
+    dir: &dyn narf_filesystem::DirOps,
+    task: u64,
+    request: narf_filesystem::AccessRequest,
+) -> bool {
     let (uid, gid) = dir.dir_owners();
     let mode = dir.dir_mode();
     // Every open asks this of every directory on its way, so where the mode
     // alone decides it does so here: see [`dir_write_permitted`]. The owner is
     // never subject to an ACL.
+    let wanted = u16::from(request.read) * 0o4 + u16::from(request.exec);
+    let others = wanted * 0o11;
     if current_host_fsuid(task) == uid {
-        if mode & 0o100 != 0 {
+        if mode & (wanted << 6) == wanted << 6 {
             return true;
         }
-    } else if mode & 0o011 == 0o011 && dir.access_acl_present() == Some(false) {
+    } else if mode & others == others && dir.access_acl_present() == Some(false) {
         return true;
     }
     let acl = match poll_blocking(narf_filesystem::acl_of_dir(
@@ -20762,6 +20825,22 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
         Some(Err(_)) => return false,
         None => None,
     };
+    #[allow(unused_mut)]
+    let mut accessor = accessor_for_inode(task, uid, gid);
+    // `capable_wrt_inode_uidgid`: in a user namespace of its own, a task's
+    // capabilities reach the directories whose owners that namespace maps.
+    #[cfg(feature = "container")]
+    {
+        let ns = crate::namespaces::current_user_ns(task);
+        if !ns.is_initial()
+            && !narf_filesystem::has_unmapped_id((uid, gid))
+            && ns.translate_uid_from_host(uid).is_some()
+            && ns.translate_gid_from_host(gid).is_some()
+        {
+            accessor.dac_override = task_capable_in_own_ns(task, CAP_DAC_OVERRIDE);
+            accessor.dac_read_search = task_capable_in_own_ns(task, CAP_DAC_READ_SEARCH);
+        }
+    }
     if narf_filesystem::posix_access_ok_with_acl(
         narf_filesystem::FileOwner {
             uid,
@@ -20769,17 +20848,13 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
             perms: mode,
             is_dir: true,
         },
-        &accessor_for_inode(task, uid, gid),
-        narf_filesystem::AccessRequest {
-            read: false,
-            write: false,
-            exec: true,
-        },
+        &accessor,
+        request,
         acl.as_ref(),
     ) {
         return true;
     }
-    // `proc_fd_permission`: a process may always search its own `fd`
+    // `proc_fd_permission`: a process may always search and list its own `fd`
     // directory, whoever that belongs to.
     dir.as_any()
         .and_then(|any| any.downcast_ref::<narf_filesystem::procfs::pid_ext::ProcFdDir>())
