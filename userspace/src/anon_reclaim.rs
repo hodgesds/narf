@@ -71,7 +71,9 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut freed = 0usize;
     for members in [true, false] {
-        if !members && !(last_try && swap) {
+        // The second pass goes through everybody else's memory and can only swap
+        // it out, so it is kept for the last try.
+        if !(members || (last_try && swap)) {
             break;
         }
         for &(tid, pid) in &tasks {
