@@ -66,10 +66,7 @@ pub fn register_block_device_with_meta(                     // block/src/registr
   its hardware identity registers through `register_block_device_with_identity`
   (`DiskIdentity`) so consumers can find the disk regardless of order.
 - Registration is **idempotent on `name`** (`block/src/registry.rs:107`) — a
-  re-bring-up replaces the entry rather than doubling it. It also reserves a
-  default `IoScheduler` slot (a boxed `DeadlineScheduler`) for the device
-  (`block/src/registry.rs:120`); if you installed a non-default I/O scheduler
-  you must re-`install_io_scheduler` after re-registering.
+  re-bring-up replaces the entry rather than doubling it.
 - `register_block_device_with_meta` attaches GPT `partlabel`/`partuuid`
   (`PartitionMetadata`, `block/src/registry.rs:53`) so boot-time
   `root=PARTLABEL=` / `root=PARTUUID=` selectors match. The partition scanner
@@ -120,9 +117,9 @@ from your PCI probe after bring-up.
   `block/src/lib.rs:153`/`:189`). You only need it if you're writing a
   high-throughput native-async driver; for everything else, `BlockDeviceSync` +
   the `SyncBlock` bridge is the path.
-- I/O-scheduler policy is pluggable via `install_io_scheduler` /
-  `IoScheduler` (`block/src/lib.rs:48`) but that's an I/O-path extension, not a
-  device-driver seam.
+- A device with one submission queue gets the mq-deadline I/O scheduler, one
+  with several gets none; `/sys/block/<name>/queue/scheduler` changes it. A
+  driver sees no difference but the order of the requests.
 - Block devices automatically appear as `/dev/<name>` nodes — no separate devfs
   registration (see [chardev.md](chardev.md) §"auto-block").
 

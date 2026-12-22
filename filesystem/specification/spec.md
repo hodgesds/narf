@@ -117,10 +117,12 @@ request queue gets the queue files (`state` with the `run` / `start` /
 `kick` writes, `pm_only`, `poll_stat`, `requeue_list`, `zone_wplugs`),
 `hctx<N>/` per hardware queue (`state`, `flags`, `dispatch`, `ctx_map`,
 `tags_bitmap` from the block stage's numbered tags in
-`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap`, `active`,
-`dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
-for the CPUs it serves (`cpu % nr_hw_queues`). `busy` and `tags` are not
-published (no per-request records, no `sbitmap_queue`).
+`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap` from its
+scheduler tags, `active`, `dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
+for the CPUs it serves (`cpu % nr_hw_queues`). With mq-deadline there is
+`sched/` (`batching`, `starved`, `async_depth`, `dispatch`,
+`owned_by_driver`, `queued`). `busy`, `tags` and the scheduler's request
+lists are not published (no per-request records, no `sbitmap_queue`).
 `dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
 and writes `narf_console::dynamic_debug`'s callsite table; a write over
 4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters
@@ -3576,7 +3578,12 @@ writable knobs `max_sectors_kb`, `discard_max_bytes`, `read_ahead_kb`,
 validates them. They read and write the disk's `narf_block::QueueKnobs`
 (block §3.8), shared with its partitions, and take effect there: request
 and discard splitting, write-through, tag depth, merging, iostats,
-add_random and rotational (which btrfs turns into `ssd`). `read_ahead_kb`
+add_random and rotational (which btrfs turns into `ssd`). `scheduler`
+(`elv_iosched_show`: `none [mq-deadline] `) chooses between mq-deadline and
+none (block §3.3), any other name is `EINVAL`; a disk without a queue shows
+`none` and ignores a store. While it is mq-deadline, `iosched/` holds
+`read_expire`, `write_expire`, `writes_starved`, `front_merges`,
+`async_depth`, `fifo_batch` and `prio_aging_expire`. `read_ahead_kb`
 sizes the on-demand read-ahead of files on the disk: a description's
 `file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
 `page_cache_async_ra`) takes `ra_pages` from it on first use, and

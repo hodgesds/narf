@@ -1344,6 +1344,13 @@ pub fn populate_block_class() {
 /// This updates the graph only; the caller owns its operation's uevent/cookie.
 pub fn refresh_block_devices() {
     use crate::devfs_block::BLOCK_EXT_MAJOR;
+    // A disk gets its scheduler with its limits, for which the driver is
+    // asked outside the lock.
+    for disk in narf_block::block_devices() {
+        if disk.partno.is_none() && disk.dev.queue().is_some() {
+            disk.knobs.ensure(&*disk.dev);
+        }
+    }
     let mut published = BLOCK_PUBLICATION.lock();
     let registered = narf_block::block_devices();
     // A partition lives in its disk's directory.

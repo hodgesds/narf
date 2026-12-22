@@ -16,22 +16,27 @@
 //!   `start` / `kick` writes), `zone_wplugs` (no zoned disks);
 //! * `hctx<N>/` per hardware queue: `state` and `flags` (none set),
 //!   `dispatch` (no driver-busy list), `ctx_map` (the CPUs mapped to it,
-//!   none pending), `tags_bitmap` (the stage's numbered tags over
-//!   `nr_requests` bits, `sbitmap_bitmap_show`), `sched_tags` and
-//!   `sched_tags_bitmap` (empty: the scheduler is `none`), `active` (0:
+//!   none pending), `tags_bitmap` (the stage's numbered tags,
+//!   `sbitmap_bitmap_show`), `sched_tags_bitmap` (those of the scheduler,
+//!   empty without one), `sched_tags` (empty, as `tags` below), `active` (0:
 //!   tags are not shared), `dispatch_busy` (0: drivers never answer
 //!   BUSY), `type` (`default`);
 //! * `hctx<N>/cpu<M>/` per CPU the queue serves (`cpu % nr_hw_queues`):
 //!   `default_rq_list`, `read_rq_list`, `poll_rq_list`, empty (NARF has
-//!   no per-CPU software queues).
+//!   no per-CPU software queues);
+//! * `sched/` while the scheduler is mq-deadline
+//!   (`deadline_queue_debugfs_attrs`): `batching`, `starved`,
+//!   `async_depth`, `dispatch` (empty: nothing is inserted at the head),
+//!   `owned_by_driver`, `queued`.
 //!
-//! LINUX-GAP: `hctx<N>/busy` (each in-flight request's
-//! `blk_mq_debugfs_rq_show` line: its `%p`, `cmd_flags`, `rq_flags`) and
-//! `hctx<N>/tags` (the `sbitmap_queue` internals: `wake_batch`, wait
-//! queues, allocation hints) are not published: the stage keeps neither,
+//! LINUX-GAP: `hctx<N>/busy` and the scheduler's `*_fifo_list` and
+//! `*_next_rq` (a `blk_mq_debugfs_rq_show` line for each request: its `%p`,
+//! `cmd_flags`, `rq_flags`) and `hctx<N>/tags` (the `sbitmap_queue`
+//! internals: `wake_batch`, wait queues, allocation hints) are not
+//! published: the stage keeps neither,
 //! and a FIFO of waiters is not an `sbitmap_queue`. The queue flags NARF
 //! has no layer for (`STATS`, `QOS_ENABLED`: no blk-stat / rq-qos) never
-//! appear; there are no `rqos/` or `sched/` directories.
+//! appear; there is no `rqos/` directory.
 //!
 //! The tree follows the block registry: a refresh hook on `block/` adds a
 //! directory for each registered whole disk and removes those gone. Every
@@ -44,7 +49,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_block::knobs::QueueKnobs;
+use narf_block::knobs::{QueueKnobs, Scheduler};
+use narf_block::mq_deadline::{SchedState, Tunable};
 
 use super::{DebugDir, DebugFile};
 use crate::FsError;
@@ -215,10 +221,12 @@ fn add_queue_files(dir: &DebugDir, disk: &'static str) {
     dir.ensure_file("pm_only", || text_file(0o600, "0\n"));
     dir.ensure_file("state", || {
         disk_file(0o600, disk, |k| {
-            flags_text(
-                queue_flags(k.nomerges(), k.rq_affinity()),
-                &QUEUE_FLAG_NAMES,
-            )
+            const SQ_SCHED: u64 = 1 << 12;
+            let mut flags = queue_flags(k.nomerges(), k.rq_affinity());
+            if k.scheduler() == Some(Scheduler::MqDeadline) {
+                flags |= SQ_SCHED;
+            }
+            flags_text(flags, &QUEUE_FLAG_NAMES)
         })
         .store(move |buf| {
             let knobs = mq_knobs(disk).ok_or(FsError::NoDevice)?;
@@ -246,14 +254,57 @@ fn add_hctx_files(dir: &DebugDir, disk: &'static str, hctx: u32) {
                 .get(hctx as usize)
                 .map(|t| t.bitmap.clone())
                 .unwrap_or_default();
-            sbitmap_bitmap_show(&words, k.nr_requests() as usize)
+            sbitmap_bitmap_show(&words, k.device_tags() as usize)
         })
     });
     dir.ensure_file("sched_tags", || text_file(0o400, ""));
-    dir.ensure_file("sched_tags_bitmap", || text_file(0o400, ""));
+    dir.ensure_file("sched_tags_bitmap", || {
+        disk_file(0o400, disk, move |k| {
+            if k.scheduler() != Some(Scheduler::MqDeadline) {
+                return String::new();
+            }
+            let tags = k.hctx_tags();
+            let words = tags
+                .get(hctx as usize)
+                .map(|t| t.sched_bitmap.clone())
+                .unwrap_or_default();
+            sbitmap_bitmap_show(&words, k.nr_requests() as usize)
+        })
+    });
     dir.ensure_file("active", || text_file(0o400, "0\n"));
     dir.ensure_file("dispatch_busy", || text_file(0o400, "0\n"));
     dir.ensure_file("type", || text_file(0o400, "default\n"));
+}
+
+/// `deadline_queue_debugfs_attrs` (less the request lists).
+fn add_sched_files(dir: &DebugDir, disk: &'static str) {
+    let counter = |show: fn(&QueueKnobs, SchedState) -> String| {
+        disk_file(0o400, disk, move |k| {
+            k.sched_state().map_or_else(String::new, |s| show(k, s))
+        })
+    };
+    let classes = |[rt, be, idle]: [u32; 3]| format!("{rt} {be} {idle}\n");
+    dir.ensure_file("batching", || counter(|_, s| format!("{}\n", s.batching)));
+    dir.ensure_file("starved", || counter(|_, s| format!("{}\n", s.starved)));
+    dir.ensure_file("async_depth", || {
+        counter(|k, _| {
+            k.sched_tunable(Tunable::AsyncDepth)
+                .map_or_else(String::new, |n| format!("{n}\n"))
+        })
+    });
+    dir.ensure_file("dispatch", || text_file(0o400, ""));
+    dir.ensure_file("owned_by_driver", || {
+        disk_file(0o400, disk, move |k| {
+            k.sched_state()
+                .map_or_else(String::new, |s| classes(s.owned_by_driver))
+        })
+    });
+    dir.ensure_file("queued", || {
+        disk_file(0o400, disk, move |k| {
+            k.sched_state()
+                .map_or_else(String::new, |s| classes(s.queued))
+        })
+    });
 }
 
 /// `blk_mq_debugfs_ctx_attrs`.
@@ -281,6 +332,13 @@ pub fn populate_disk(dir: &DebugDir, disk: &'static str) {
         return;
     };
     add_queue_files(dir, disk);
+    if knobs.scheduler() == Some(Scheduler::MqDeadline) {
+        if let Some(sched) = dir.dir("sched") {
+            add_sched_files(&sched, disk);
+        }
+    } else {
+        dir.remove("sched");
+    }
     let nr_hw = knobs.nr_hw_queues();
     let cpus = narf_lib::smp::cpu_count();
     for name in stale(dir, "hctx", |i| i < nr_hw) {

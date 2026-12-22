@@ -23,8 +23,10 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 
-use narf_block::knobs::{DeviceLimits, Feature, KnobError, QueueKnobs};
+use narf_block::knobs::{DeviceLimits, Feature, KnobError, QueueKnobs, Scheduler};
+use narf_block::mq_deadline::Tunable;
 use narf_block::registry::{BlockDeviceSync, RegisteredBlockDevice};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, kstrtoull10, Kobject,
@@ -120,13 +122,90 @@ fn feature_attr(
     );
 }
 
+/// `queue/scheduler`: `elv_iosched_show` / `elv_iosched_store`.
+fn add_scheduler_attr(
+    queue: &Arc<Kobject>,
+    dev: &Weak<dyn BlockDeviceSync>,
+    knobs: &Arc<QueueKnobs>,
+) {
+    let dir = Arc::downgrade(queue);
+    let (iosched_dev, iosched_knobs) = (dev.clone(), knobs.clone());
+    knob_attr(
+        queue,
+        "scheduler",
+        dev,
+        knobs,
+        |k| {
+            let Some(current) = k.scheduler() else {
+                return "none\n".to_string();
+            };
+            let mut text = String::new();
+            for one in [Scheduler::None, Scheduler::MqDeadline] {
+                if one == current {
+                    text += &format!("[{}] ", one.name());
+                } else {
+                    text += &format!("{} ", one.name());
+                }
+            }
+            text + "\n"
+        },
+        move |k, buf| {
+            // A disk without a request queue takes anything and does nothing.
+            if k.scheduler().is_none() {
+                return Ok(());
+            }
+            // `strscpy` into `ELV_NAME_MAX` bytes.
+            let buf = &buf[..buf.len().min(15)];
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            let name = core::str::from_utf8(&buf[..end])
+                .map_err(|_| FsError::InvalidData)?
+                .trim_matches(|c: char| c.is_ascii_whitespace());
+            k.set_scheduler(Scheduler::parse(name).ok_or(FsError::InvalidData)?);
+            if let Some(queue) = dir.upgrade() {
+                update_iosched(&queue, &iosched_dev, &iosched_knobs);
+            }
+            Ok(())
+        },
+    );
+    update_iosched(queue, dev, knobs);
+}
+
+/// `queue/iosched/` (`elv_register_queue`): the settings of the disk's
+/// scheduler, while it has one.
+fn update_iosched(queue: &Arc<Kobject>, dev: &Weak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) {
+    /// Of two stores at once, the later one here sees both choices made.
+    static UPDATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+    let _guard = UPDATE.lock();
+    if knobs.scheduler() != Some(Scheduler::MqDeadline) {
+        queue.remove_child("iosched");
+        return;
+    }
+    let iosched = get_or_create_child(queue, "iosched");
+    for which in Tunable::ALL {
+        knob_attr(
+            &iosched,
+            which.name(),
+            dev,
+            knobs,
+            move |k| k.sched_tunable(which).map_or_else(String::new, line),
+            move |k, buf| {
+                // `kstrtoint(page, 0, ..)`.
+                let value = core::str::from_utf8(buf)
+                    .ok()
+                    .and_then(|text| crate::fsopts::kstrtoint(text, 0))
+                    .ok_or(FsError::InvalidData)?;
+                k.set_sched_tunable(which, value).map_err(knob_err)
+            },
+        );
+    }
+}
+
 /// Populate a whole disk's `queue/` directory (`blk_register_queue`).
 fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
     let knobs = &entry.knobs;
     let dev: Weak<dyn BlockDeviceSync> = Arc::downgrade(&entry.dev);
 
-    // No elevator is attached to any NARF queue.
-    kobject_add_attr(queue, "scheduler", || "none\n".to_string());
+    add_scheduler_attr(queue, &dev, knobs);
     let logical = dev.clone();
     kobject_add_attr(queue, "logical_block_size", move || {
         line(logical.upgrade().map_or(0, |d| d.lba_size()))
@@ -210,8 +289,9 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
         },
     );
 
-    // nr_requests: `queue_requests_store` with no elevator — the tags each
-    // hardware queue may have at the device; submitters beyond it wait.
+    // nr_requests: `queue_requests_store` — the requests each hardware
+    // queue may have at the device, or with a scheduler there and in the
+    // scheduler; submitters beyond it wait.
     knob_attr(
         queue,
         "nr_requests",

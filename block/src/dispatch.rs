@@ -8,8 +8,8 @@
 
 //! The queued path's software stage: what sits between a registry
 //! consumer's [`crate::BlockQueue::submit`] and the driver's queue (Linux
-//! blk-mq's bio splitting, plugging, merging and tag allocation, with no
-//! elevator).
+//! blk-mq's bio splitting, plugging, merging and tag allocation) and, for a
+//! disk that has one, the I/O scheduler ([`crate::mq_deadline`]).
 //!
 //! * **Splitting** — a read or write larger than the disk's `max_sectors`
 //!   is cut into children (`bio_split_rw`), a discard larger than
@@ -21,6 +21,14 @@
 //!   when a completion frees a tag and dispatches it (AGENTS.md invariant 8:
 //!   SQ-full blocks via waker). A submitting CPU maps to hardware queue
 //!   `cpu % nr_hw_queues`.
+//! * **Scheduler** — with one, `nr_requests` counts the scheduler tags of a
+//!   hardware queue, and the device has as many tags as it can take. A
+//!   submission waits in the FIFO for a scheduler tag, then in the scheduler,
+//!   which is one for the whole disk, until a device tag of any hardware
+//!   queue is free and it is that request's turn. Every request goes this
+//!   way. A scheduler can be changed at any time: what is queued goes over in
+//!   order of arrival, and a request at the device returns its device tag as
+//!   before ([`Stage::set_scheduler`]).
 //! * **Merging** (`nomerges` != 2) — a submission physically adjacent to a
 //!   request still waiting in its hardware queue (the eight most recent,
 //!   `blk_bio_list_merge`) or to the tail of its task's plug
@@ -29,6 +37,8 @@
 //!   device as one scatter-gather command over every part's pages; each
 //!   part's future completes with the merged request's result. A merge is
 //!   counted in the disk's `merged` statistics, the merged request once.
+//!   Requests of different I/O priority do not merge. With a scheduler the
+//!   candidates are its neighbours by sector (`elv_merge`).
 //! * **Plugging** — [`Plug`] (`blk_start_plug` / `blk_finish_plug`) holds a
 //!   task's submissions back so neighbours can merge; they go out when the
 //!   plug ends, when 32 requests or a 128 KiB request are plugged
@@ -80,10 +90,11 @@ use narf_capabilities::{Cap, Read, Write};
 use narf_io::sg::PageList;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
 
 use crate::knobs::QueueKnobs;
+use crate::mq_deadline::{Deadline, Dir, Prio, SchedState, Tunable};
 use crate::queue::{ready_completion, BlockQueue, BoxedCompletion};
 use crate::sg::SgRequest;
 use crate::stats::{Accounting, Operation, Transfer};
@@ -249,6 +260,8 @@ struct Req {
     lba: u64,
     blocks: u32,
     qos: QosHint,
+    /// `bio->bi_ioprio`.
+    ioprio: u16,
     user_tag: u64,
     /// The payload in LBA order (one piece unless merged).
     pieces: Vec<Piece>,
@@ -263,6 +276,14 @@ impl Req {
 
     fn data(&self) -> bool {
         matches!(self.op, BlockOp::Read | BlockOp::Write { .. })
+    }
+
+    /// `rq_data_dir`.
+    fn dir(&self) -> Dir {
+        match self.op {
+            BlockOp::Read => Dir::Read,
+            _ => Dir::Write,
+        }
     }
 }
 
@@ -367,17 +388,38 @@ fn issue(inner: &Arc<dyn BlockQueue>, req: Req) -> (BoxedCompletion, Option<Cap<
 
 // ── tags and in-flight requests ──────────────────────────────────
 
+/// A scheduler tag (`rq->internal_tag`): room in the scheduler, given back
+/// when the request is done.
+struct SchedTag {
+    /// The [`StageState::epoch`] it belongs to.
+    epoch: u64,
+    hctx: usize,
+    num: u32,
+    prio: Prio,
+}
+
+/// A request in the scheduler.
+struct SchedReq {
+    entry: Arc<Entry>,
+    tag: SchedTag,
+}
+
 /// One tag of a hardware queue, returned (and the queue kicked) on drop.
 struct Tag {
     knobs: Arc<QueueKnobs>,
     hctx: usize,
     /// The tag's number in its hardware queue (`rq->tag`).
     num: u32,
+    /// The request came through the scheduler.
+    sched: Option<SchedTag>,
 }
 
 impl Drop for Tag {
     fn drop(&mut self) {
-        self.knobs.stage.release(self.hctx, self.num, &self.knobs);
+        let sched = self.sched.take();
+        self.knobs
+            .stage
+            .release(self.hctx, self.num, sched, &self.knobs);
     }
 }
 
@@ -616,6 +658,8 @@ struct Entry {
     accounting: Accounting,
     knobs: Arc<QueueKnobs>,
     lbs: u32,
+    /// First 512-byte sector of the registration on the disk.
+    start_sector: u64,
     st: IrqSafeSpinLock<EntryState>,
     wake: Arc<WakeList>,
 }
@@ -630,6 +674,7 @@ impl Entry {
             accounting: path.accounting.clone(),
             knobs: path.knobs.clone(),
             lbs: path.lbs(),
+            start_sector: path.start_sector,
             st: IrqSafeSpinLock::new(EntryState {
                 phase: Phase::Queued(req),
                 parts: alloc::vec![Part {
@@ -664,9 +709,23 @@ impl Entry {
         }
     }
 
+    /// What the scheduler goes by: class, direction and first sector of the
+    /// queued request.
+    fn order(&self) -> Option<(Prio, Dir, u64)> {
+        match &self.st.lock().phase {
+            Phase::Queued(r) => Some((
+                Prio::of(r.ioprio),
+                r.dir(),
+                self.start_sector + r.lba * u64::from((self.lbs / 512).max(1)),
+            )),
+            _ => None,
+        }
+    }
+
     /// Merge `new` into this queued request if it may (`blk_try_merge` +
-    /// `ll_back_merge_fn` / `ll_front_merge_fn`). Returns the part index.
-    fn try_merge(&self, new: &Req, key: u64) -> Option<usize> {
+    /// `ll_back_merge_fn` / `ll_front_merge_fn`). Returns the part index and
+    /// whether `new` went in front.
+    fn try_merge(&self, new: &Req, key: u64) -> Option<(usize, bool)> {
         if self.key != key || new.nomerge || !new.data() || !self.inner.supports_sg() {
             return None;
         }
@@ -674,7 +733,7 @@ impl Entry {
         let Phase::Queued(req) = &mut st.phase else {
             return None;
         };
-        if req.nomerge || req.op != new.op {
+        if req.nomerge || req.op != new.op || req.ioprio != new.ioprio {
             return None;
         }
         let back = req.lba.checked_add(u64::from(req.blocks)) == Some(new.lba);
@@ -720,7 +779,7 @@ impl Entry {
             alive: true,
             done: false,
         });
-        Some(idx)
+        Some((idx, !back))
     }
 
     /// Send this entry's request to the device; the caller holds a tag on
@@ -858,40 +917,54 @@ impl Drop for PartFuture {
 
 // ── the stage ────────────────────────────────────────────────────
 
+/// Numbered tags (`struct blk_mq_tags`).
 #[derive(Default)]
-struct Hctx {
+struct Tags {
     /// Tags in use.
     busy: u32,
     /// Which tags are in use, bit `n` for tag `n` (`bitmap_tags`).
-    tags: Vec<u64>,
-    /// Requests waiting for a tag, oldest first.
-    waiting: VecDeque<Arc<Entry>>,
+    words: Vec<u64>,
 }
 
-impl Hctx {
-    /// Take the lowest free tag. Only called below `nr_requests` in use,
-    /// so the number is below it too.
-    fn take_tag(&mut self) -> u32 {
-        let word = match self.tags.iter().position(|w| *w != u64::MAX) {
-            Some(i) => i,
-            None => {
-                self.tags.push(0);
-                self.tags.len() - 1
-            }
-        };
-        let bit = self.tags[word].trailing_ones();
-        self.tags[word] |= 1 << bit;
+impl Tags {
+    /// The lowest free tag.
+    fn lowest(&self) -> u32 {
+        let full = self.words.iter().take_while(|w| **w == u64::MAX).count();
+        let bit = self.words.get(full).map_or(0, |w| w.trailing_ones());
+        full as u32 * 64 + bit
+    }
+
+    /// Take the lowest free tag. Only called below the limit in use, so the
+    /// number is below it too.
+    fn take(&mut self) -> u32 {
+        let num = self.lowest();
+        let word = num as usize / 64;
+        if self.words.len() <= word {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1 << (num % 64);
         self.busy += 1;
-        word as u32 * 64 + bit
+        num
     }
 
     /// Return tag `num`.
-    fn put_tag(&mut self, num: u32) {
-        if let Some(w) = self.tags.get_mut(num as usize / 64) {
+    fn put(&mut self, num: u32) {
+        if let Some(w) = self.words.get_mut(num as usize / 64) {
             *w &= !(1 << (num % 64));
         }
         self.busy = self.busy.saturating_sub(1);
     }
+}
+
+#[derive(Default)]
+struct Hctx {
+    /// The device's.
+    tags: Tags,
+    /// The scheduler's, if there is one.
+    sched_tags: Tags,
+    /// Requests waiting for a tag, the scheduler's if there is one, oldest
+    /// first.
+    waiting: VecDeque<Arc<Entry>>,
 }
 
 /// One hardware queue's tags, for `/sys/kernel/debug/block/<disk>/hctxN/`.
@@ -903,6 +976,9 @@ pub struct HctxTags {
     pub bitmap: Vec<u64>,
     /// Requests waiting for a tag.
     pub waiting: usize,
+    /// Scheduler tags in use, and which.
+    pub sched_busy: u32,
+    pub sched_bitmap: Vec<u64>,
 }
 
 /// One task's plug.
@@ -918,6 +994,88 @@ struct StageState {
     plugs: Vec<PlugList>,
     /// Flushes waiting for the stage to drain ahead of them.
     flush_waiters: Vec<Waker>,
+    /// `q->elevator`: mq-deadline, or none.
+    sched: Option<Box<Deadline<SchedReq>>>,
+    /// Counts the changes of `sched`. A tag of an earlier one is void.
+    epoch: u64,
+}
+
+/// A request to send to the device: its hardware queue and tag there, and
+/// its scheduler tag.
+type Picked = (Arc<Entry>, usize, u32, Option<SchedTag>);
+
+impl StageState {
+    /// The longest waiting request of `hctx`, if there is a tag for it.
+    fn pick_fifo(&mut self, hctx: usize, limit: u32) -> Option<Picked> {
+        let h = self.hctx.get_mut(hctx)?;
+        if h.tags.busy >= limit {
+            return None;
+        }
+        let entry = h.waiting.pop_front()?;
+        Some((entry, hctx, h.tags.take(), None))
+    }
+
+    /// Move requests of `hctx` that wait for a scheduler tag into the
+    /// scheduler (`blk_mq_get_tag` for `__blk_mq_alloc_requests`,
+    /// `dd_insert_request`).
+    fn admit(&mut self, hctx: usize, knobs: &QueueKnobs, now: u64) {
+        let (Some(sched), Some(h)) = (self.sched.as_mut(), self.hctx.get_mut(hctx)) else {
+            return;
+        };
+        let limit = knobs.nr_requests().max(1);
+        // `dd_limit_depth`: of the writes, only so many.
+        let writes = limit.min(sched.tunable(Tunable::AsyncDepth, limit).max(1) as u32);
+        let mut at = 0;
+        while h.sched_tags.busy < limit {
+            let Some(entry) = h.waiting.get(at) else {
+                return;
+            };
+            let Some((prio, dir, sector)) = entry.order() else {
+                h.waiting.remove(at);
+                continue;
+            };
+            let below = if dir == Dir::Read { limit } else { writes };
+            if h.sched_tags.lowest() >= below {
+                at += 1;
+                continue;
+            }
+            if let Some(entry) = h.waiting.remove(at) {
+                let tag = SchedTag {
+                    epoch: self.epoch,
+                    hctx,
+                    num: h.sched_tags.take(),
+                    prio,
+                };
+                sched.insert(SchedReq { entry, tag }, prio, dir, sector, now);
+            }
+        }
+    }
+
+    /// The scheduler's choice, if any hardware queue has a tag for it; one of
+    /// `hctx` first.
+    fn pick_scheduled(&mut self, hctx: usize, knobs: &QueueKnobs) -> Option<Picked> {
+        let now = narf_time::monotonic_ns() / 1_000_000;
+        self.admit(hctx, knobs, now);
+        let limit = knobs.queue_depth().max(1);
+        let free = core::iter::once(hctx)
+            .chain(0..self.hctx.len())
+            .find(|i| self.hctx.get(*i).is_some_and(|h| h.tags.busy < limit))?;
+        let SchedReq { entry, tag } = self.sched.as_mut()?.dispatch(now)?;
+        Some((entry, free, self.hctx[free].tags.take(), Some(tag)))
+    }
+
+    /// A request that came through the scheduler is done.
+    fn put_sched_tag(&mut self, tag: SchedTag) {
+        if tag.epoch != self.epoch {
+            return;
+        }
+        if let Some(sched) = self.sched.as_mut() {
+            sched.completed(tag.prio);
+        }
+        if let Some(h) = self.hctx.get_mut(tag.hctx) {
+            h.sched_tags.put(tag.num);
+        }
+    }
 }
 
 /// Per-disk software stage. Lives in the disk's [`QueueKnobs`].
@@ -941,6 +1099,8 @@ impl Stage {
                 hctx: Vec::new(),
                 plugs: Vec::new(),
                 flush_waiters: Vec::new(),
+                sched: None,
+                epoch: 0,
             }),
             flush_waiting: AtomicUsize::new(0),
         }
@@ -952,7 +1112,7 @@ impl Stage {
             .lock()
             .hctx
             .iter()
-            .map(|h| (h.busy, h.waiting.len()))
+            .map(|h| (h.tags.busy, h.waiting.len()))
             .collect()
     }
 
@@ -963,43 +1123,119 @@ impl Stage {
             .hctx
             .iter()
             .map(|h| HctxTags {
-                busy: h.busy,
-                bitmap: h.tags.clone(),
+                busy: h.tags.busy,
+                bitmap: h.tags.words.clone(),
                 waiting: h.waiting.len(),
+                sched_busy: h.sched_tags.busy,
+                sched_bitmap: h.sched_tags.words.clone(),
             })
             .collect()
     }
 
-    /// Return tag `num` of `hctx` and dispatch what waits for it.
-    fn release(&self, hctx: usize, num: u32, knobs: &QueueKnobs) {
-        if let Some(h) = self.st.lock().hctx.get_mut(hctx) {
-            h.put_tag(num);
-        }
-        self.kick(hctx, knobs);
+    /// Whether the disk has an I/O scheduler, by its state then.
+    pub(crate) fn sched_state(&self) -> Option<SchedState> {
+        self.st.lock().sched.as_ref().map(|s| s.state())
     }
 
-    /// Dispatch waiting requests of `hctx` while it has free tags.
+    /// A setting of the scheduler, if there is one.
+    pub(crate) fn tunable(&self, which: Tunable, nr_requests: u32) -> Option<i32> {
+        let st = self.st.lock();
+        st.sched.as_ref().map(|s| s.tunable(which, nr_requests))
+    }
+
+    /// Change it. False without a scheduler.
+    pub(crate) fn set_tunable(&self, which: Tunable, value: i32, knobs: &QueueKnobs) -> bool {
+        let set = match self.st.lock().sched.as_mut() {
+            Some(sched) => {
+                sched.set_tunable(which, value);
+                true
+            }
+            None => false,
+        };
+        // More room for writes, perhaps.
+        self.kick_all(knobs);
+        set
+    }
+
+    /// `nr_requests` changed.
+    pub(crate) fn depth_updated(&self) {
+        if let Some(sched) = self.st.lock().sched.as_mut() {
+            sched.depth_updated();
+        }
+    }
+
+    /// `elevator_switch`, `elevator_disable`: give the disk mq-deadline, or
+    /// take it away. Linux freezes the queue for it, that is waits for every
+    /// request to finish. Here a request finishes when its submitter looks,
+    /// which it may do only after this returns; so the ones at the device
+    /// stay there and the queued ones move over. `changed` runs under the
+    /// stage's lock.
+    pub(crate) fn set_scheduler(&self, on: bool, knobs: &QueueKnobs, changed: impl FnOnce()) {
+        let new = on.then(|| Box::new(Deadline::new()));
+        {
+            let mut st = self.st.lock();
+            if st.sched.is_some() == on {
+                return;
+            }
+            let old = core::mem::replace(&mut st.sched, new);
+            st.epoch += 1;
+            for h in &mut st.hctx {
+                h.sched_tags = Tags::default();
+            }
+            changed();
+            for req in old
+                .map_or_else(Vec::new, |old| old.into_requests())
+                .into_iter()
+                .rev()
+            {
+                // Ahead of those that had no scheduler tag yet.
+                if let Some(h) = st.hctx.get_mut(req.entry.hctx) {
+                    h.waiting.push_front(req.entry);
+                }
+            }
+        }
+        self.kick_all(knobs);
+    }
+
+    /// Return tag `num` of `hctx`, and the request's scheduler tag, and
+    /// dispatch what waits for them.
+    fn release(&self, hctx: usize, num: u32, sched: Option<SchedTag>, knobs: &QueueKnobs) {
+        let also = sched.as_ref().map(|t| t.hctx).filter(|h| *h != hctx);
+        {
+            let mut st = self.st.lock();
+            if let Some(h) = st.hctx.get_mut(hctx) {
+                h.tags.put(num);
+            }
+            if let Some(tag) = sched {
+                st.put_sched_tag(tag);
+            }
+        }
+        self.kick(hctx, knobs);
+        if let Some(hctx) = also {
+            self.kick(hctx, knobs);
+        }
+    }
+
+    /// Dispatch waiting requests of `hctx` while it has free tags; with a
+    /// scheduler, those it chooses while any hardware queue has.
     fn kick(&self, hctx: usize, knobs: &QueueKnobs) {
         loop {
-            let entry = {
+            let picked = {
                 let mut st = self.st.lock();
-                let limit = knobs.nr_requests().max(1);
-                let Some(h) = st.hctx.get_mut(hctx) else {
-                    return;
-                };
-                if h.busy >= limit {
-                    return;
+                if st.sched.is_some() {
+                    st.pick_scheduled(hctx, knobs)
+                } else {
+                    st.pick_fifo(hctx, knobs.nr_requests().max(1))
                 }
-                let Some(entry) = h.waiting.pop_front() else {
-                    return;
-                };
-                (entry, h.take_tag())
             };
-            let (entry, num) = entry;
+            let Some((entry, hctx, num, sched)) = picked else {
+                return;
+            };
             let tag = Tag {
                 knobs: entry.knobs.clone(),
                 hctx,
                 num,
+                sched,
             };
             entry.dispatch(tag);
         }
@@ -1054,7 +1290,7 @@ impl Stage {
 
     /// Take a queued entry whose submitters all went away off its list.
     fn withdraw(&self, entry: &Arc<Entry>) {
-        {
+        let scheduled = {
             let mut st = self.st.lock();
             for plug in st.plugs.iter_mut() {
                 plug.entries.retain(|e| !Arc::ptr_eq(e, entry));
@@ -1062,9 +1298,22 @@ impl Stage {
             if let Some(h) = st.hctx.get_mut(entry.hctx) {
                 h.waiting.retain(|e| !Arc::ptr_eq(e, entry));
             }
-        }
+            let req = st
+                .sched
+                .as_mut()
+                .and_then(|s| s.withdraw(|r| Arc::ptr_eq(&r.entry, entry)));
+            let scheduled = req.is_some();
+            if let Some(req) = req {
+                st.put_sched_tag(req.tag);
+            }
+            scheduled
+        };
         // The entry will never be dispatched; a flush behind it may go.
         self.wake_flush_waiters();
+        if scheduled {
+            // So may one that waits for its scheduler tag.
+            self.kick(entry.hctx, &entry.knobs);
+        }
     }
 
     /// Sequence a flush behind everything now in the stage: flush every
@@ -1082,6 +1331,9 @@ impl Stage {
                     touched.push(i);
                 }
                 entries.extend(h.waiting.iter().cloned());
+            }
+            if let Some(sched) = &st.sched {
+                entries.extend(sched.iter().map(|r| r.entry.clone()));
             }
             let mut plugged = Vec::new();
             for plug in st.plugs.iter_mut() {
@@ -1291,6 +1543,7 @@ impl Path<'_> {
             lba: req.lba,
             blocks: req.blocks,
             qos: req.qos,
+            ioprio: current_ioprio(),
             user_tag,
             nomerge: matches!(req.op, BlockOp::Write { fua: true }),
             pieces: alloc::vec![Piece { payload, bytes }],
@@ -1314,6 +1567,7 @@ impl Path<'_> {
             lba: req.lba,
             blocks: req.blocks,
             qos: req.qos,
+            ioprio: current_ioprio(),
             user_tag,
             nomerge: matches!(req.op, BlockOp::Write { fua: true }),
             pieces: alloc::vec![Piece {
@@ -1369,6 +1623,7 @@ impl Path<'_> {
                 lba,
                 blocks,
                 qos: req.qos,
+                ioprio: req.ioprio,
                 user_tag: req.user_tag,
                 nomerge: true,
                 pieces: alloc::vec![piece.slice(at, bytes)],
@@ -1399,7 +1654,7 @@ impl Path<'_> {
         if let Some(plug) = st.plugs.iter_mut().find(|p| p.task == task) {
             if merges {
                 if let Some(last) = plug.entries.last() {
-                    if let Some(idx) = last.try_merge(&req, self.key) {
+                    if let Some((idx, _)) = last.try_merge(&req, self.key) {
                         let entry = last.clone();
                         drop(st);
                         self.accounting.note_merge(op);
@@ -1425,29 +1680,47 @@ impl Path<'_> {
             stage.flush_entries(flushed, knobs);
             return part(entry, 0);
         }
-        // 2. Merge with a request still waiting on this hardware queue.
+        // 2. Merge with a request in the scheduler, or without one with a
+        // request still waiting on this hardware queue.
         if merges {
-            let found = st.hctx[hctx]
-                .waiting
-                .iter()
-                .rev()
-                .take(MERGE_SCAN)
-                .find_map(|e| e.try_merge(&req, self.key).map(|idx| (e.clone(), idx)));
+            let join = |e: &Arc<Entry>| {
+                e.try_merge(&req, self.key)
+                    .map(|(idx, front)| ((e.clone(), idx), front))
+            };
+            let lbs_sectors = u64::from(knobs.logical_block_sectors());
+            let found = match st.sched.as_mut() {
+                Some(sched) => sched.merge(
+                    Prio::of(req.ioprio),
+                    req.dir(),
+                    self.start_sector + req.lba * lbs_sectors,
+                    u64::from(req.blocks) * lbs_sectors,
+                    knobs.nomerges() == 1,
+                    |r| join(&r.entry),
+                ),
+                None => st.hctx[hctx]
+                    .waiting
+                    .iter()
+                    .rev()
+                    .take(MERGE_SCAN)
+                    .find_map(|e| join(e).map(|(found, _)| found)),
+            };
             if let Some((entry, idx)) = found {
                 drop(st);
                 self.accounting.note_merge(op);
                 return part(entry, idx);
             }
         }
-        // 3. A free tag and nobody ahead: issue now.
+        // 3. A free tag, nobody ahead and no scheduler to ask: issue now.
+        let scheduled = st.sched.is_some();
         let h = &mut st.hctx[hctx];
-        if h.waiting.is_empty() && h.busy < knobs.nr_requests().max(1) {
-            let num = h.take_tag();
+        if !scheduled && h.waiting.is_empty() && h.tags.busy < knobs.nr_requests().max(1) {
+            let num = h.tags.take();
             drop(st);
             let tag = Tag {
                 knobs: knobs.clone(),
                 hctx,
                 num,
+                sched: None,
             };
             let io = self.accounting.start_request(op, bytes);
             return Box::pin(InflightFuture {
@@ -1456,13 +1729,31 @@ impl Path<'_> {
                 wake: None,
             });
         }
-        // 4. Wait for a tag.
+        // 4. Wait for a tag, or for the scheduler to choose it.
         let entry = Entry::new(self, hctx, req);
         h.waiting.push_back(entry.clone());
         drop(st);
         stage.kick(hctx, knobs);
         part(entry, 0)
     }
+}
+
+/// The I/O priority of the submitting task (`get_current_ioprio`), from
+/// [`install_ioprio`]; the default is that of a task of nice 0.
+fn current_ioprio() -> u16 {
+    /// `IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, IOPRIO_BE_NORM)`.
+    const NORMAL: u16 = (2 << 13) | 4;
+    IOPRIO.get().map_or(NORMAL, |of_task| of_task())
+}
+
+/// `fn() -> ioprio` of the calling task.
+type IoprioLookup = fn() -> u16;
+
+static IOPRIO: OnceLock<IoprioLookup> = OnceLock::new();
+
+/// Install what knows the tasks' I/O priorities (`ioprio_set`).
+pub fn install_ioprio(lookup: IoprioLookup) {
+    let _ = IOPRIO.set(lookup);
 }
 
 fn part(entry: Arc<Entry>, idx: usize) -> BoxedCompletion {
