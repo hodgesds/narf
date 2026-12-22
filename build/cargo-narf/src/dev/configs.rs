@@ -34,7 +34,7 @@
 //!   hardware. Never silently `"n"` or `"y"`.
 //!
 //! Key validity is closed per table, grounded in the facades'
-//! manifests at the build's tip: `[drivers.net]` is the 18
+//! manifests at the build's tip: `[drivers.net]` is the 19
 //! per-driver features of `narf-drivers-net`, `[drivers.storage]`
 //! is the 9 per-driver features of `narf-drivers-storage` PLUS the
 //! special key `nvme`, which maps to the standalone dual-build
@@ -207,13 +207,14 @@ impl FootprintBudget {
     }
 }
 
-/// Per-driver keys of `[drivers.net]`: the 18 per-driver features
+/// Per-driver keys of `[drivers.net]`: the 19 per-driver features
 /// of `narf-drivers-net` (`drivers/net/Cargo.toml`, `default` list).
 pub const NET_KEYS: &[&str] = &[
     "aqc1xx",
     "atheros",
     "bnxt",
     "cxgb4",
+    "e100",
     "e1000",
     "enic",
     "forcedeth",
@@ -423,7 +424,7 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (57 of 68: 15 net + 4 storage + `intel_npu` + 4 fs
+/// Valid `"m"` keys (57 of 69: 15 net + 4 storage + `intel_npu` + 4 fs
 /// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
 /// + 1 thunderbolt + 1 video + 1 virtio):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
@@ -525,11 +526,11 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 ///   facade's `virtio-blk-module-only` suppression leaves the
 ///   PCI functions to the `.ko` under `"m"`/`"n"` (#4080).
 ///
-/// NOT valid `"m"` (9 keys): every other net key (`bnxt`, `cxgb4`,
-/// `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
+/// NOT valid `"m"` (10 keys): every other net key (`bnxt`, `cxgb4`,
+/// `e100`, `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
 /// `smartpqi`, `vmd` — tracker #3944 remainder) plus `ata_piix` and
 /// `pvscsi`, built in only (the SCSI disk layer under them has no
-/// block KABI path yet).
+/// block KABI path yet); `e100` has no module form yet either.
 /// The others split two ways, and the split
 /// decides what conversion means (tracker #3944 lane 2):
 /// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
@@ -1354,10 +1355,10 @@ mod tests {
                 expressed += 1;
             }
         }
-        // 18 net + 10 storage + 1 accel + 8 platform + 1 serial +
+        // 19 net + 10 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
         // 1 video + 1 virtio + 2 gpu + 4 fs.
-        assert_eq!(expressed, 68);
+        assert_eq!(expressed, 69);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }

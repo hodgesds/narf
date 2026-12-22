@@ -73,6 +73,7 @@ members = [
     "drivers/net/atheros",
     "drivers/net/bnxt",
     "drivers/net/cxgb4",
+    "drivers/net/e100",
     "drivers/net/e1000",
     "drivers/net/enic",
     "drivers/net/forcedeth",

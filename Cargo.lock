@@ -1948,6 +1948,7 @@ dependencies = [
  "narf-drivers-net-bnxt",
  "narf-drivers-net-core",
  "narf-drivers-net-cxgb4",
+ "narf-drivers-net-e100",
  "narf-drivers-net-e1000",
  "narf-drivers-net-enic",
  "narf-drivers-net-forcedeth",
@@ -2086,6 +2087,28 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-net",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-net-e100"
+version = "7.0.0"
+dependencies = [
+ "narf-arch",
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers",
+ "narf-drivers-net-core",
+ "narf-firmware",
+ "narf-interrupts",
+ "narf-io",
+ "narf-ipc",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-net",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
