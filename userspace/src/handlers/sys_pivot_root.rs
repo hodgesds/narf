@@ -239,7 +239,7 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
     // `chroot_fs_refs`: a cwd at the old root moves onto the new root's
     // mount; any other keeps the mount it is on.
     if cwd_host.trim_end_matches('/') == prior_root.trim_end_matches('/') {
-        set_fs_pwd_mount(task, new_root_active.clone());
+        set_fs_pwd_mount(task, new_root_active.clone(), new_root_pin.clone());
     }
     // And for every other task of the namespace: one whose root or cwd is
     // the old root moves to the new one.

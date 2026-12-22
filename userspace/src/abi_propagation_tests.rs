@@ -531,6 +531,74 @@ kernel_test_in!(
     smoke_abi_propagation_cwd_beneath_is_not_busy
 );
 
+/// `chroot_fs_refs` moves a cwd at the old root onto the new one, so it does
+/// not hold the old root's mount: a plain unmount of `put_old` works.
+fn smoke_abi_propagation_pivoted_cwd_leaves_the_old_root() -> TestResult {
+    with_setup(|| {
+        const OTHER: u64 = 0x5054;
+        make_targets(&["/abi-pivot"]);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        crate::task::release_task(OTHER);
+        let _ = crate::task::Task::new_registered(OTHER, OTHER);
+        let result = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+                return Err("unshare(CLONE_NEWNS) failed");
+            }
+            let ns = crate::handlers::current_mount_namespace()
+                .ok_or("unshare(CLONE_NEWNS) installed no namespace")?;
+            crate::handlers::install_mount_namespace(OTHER, Arc::clone(&ns));
+            ns.change_propagation_at("/", narf_filesystem::MntPropagation::Private, true);
+            // An old root with nothing mounted on it.
+            for path in ns.list().iter().rev().filter(|path| *path != "/") {
+                let _ = ns.unmount_tree(path);
+            }
+            let chdir = |path: &core::ffi::CStr| {
+                call(Syscall::Chdir.raw(), a0(path.as_ptr() as u64)) == Some(0)
+            };
+            set_task(OTHER);
+            let entered = chdir(c"/");
+            set_task(FAKE_TASK);
+            if !entered
+                || !chdir(c"/")
+                || mount(c"none", c"/abi-pivot", 0) != Some(0)
+                || call(
+                    Syscall::Mkdir.raw(),
+                    a1(c"/abi-pivot/old".as_ptr() as u64, 0o755),
+                ) != Some(0)
+                || call(
+                    Syscall::PivotRoot.raw(),
+                    a1(
+                        c"/abi-pivot".as_ptr() as u64,
+                        c"/abi-pivot/old".as_ptr() as u64,
+                    ),
+                ) != Some(0)
+            {
+                return Err("could not pivot into a new root");
+            }
+            if !chdir(c"/old") || umount(c"/old") != Some(EBUSY) {
+                return Err("a cwd in the old root must hold it");
+            }
+            if !chdir(c"/") || umount(c"/old") != Some(0) {
+                return Err("a cwd that moved to the new root holds the old one");
+            }
+            Ok(())
+        })();
+        set_task(OTHER);
+        crate::handlers::clear_current_mount_namespace_for_test();
+        crate::handlers::__test_fs_release(OTHER);
+        crate::task::release_task(OTHER);
+        set_task(FAKE_TASK);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_pivoted_cwd_leaves_the_old_root
+);
+
 /// `mount_setattr(fd, "", AT_EMPTY_PATH | AT_RECURSIVE)` on a detached tree
 /// changes the mounts below its root as well.
 fn smoke_abi_propagation_recursive_attr_on_detached_tree() -> TestResult {

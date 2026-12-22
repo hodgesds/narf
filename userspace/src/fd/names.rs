@@ -27,7 +27,7 @@
 //! without a trailing slash; a reader's `chroot` is applied when the link is
 //! rendered.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -294,7 +294,7 @@ pub(crate) fn any_unpinned_under(prefix: &str) -> bool {
 }
 
 /// Whether a live open file was opened through one of the mounts `ids`.
-pub(crate) fn any_on_mounts(ids: &[u64]) -> bool {
+pub(crate) fn any_on_mounts(ids: &BTreeSet<u64>) -> bool {
     INDEX.iter().any(|shard| {
         // A description may be closed by the time it is looked at, and this
         // reference its last; its drop takes the shard lock.

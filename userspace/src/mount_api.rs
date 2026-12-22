@@ -1797,7 +1797,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
         current_fs_arc_at(&path).map(|fs| MountObject {
             fs,
             descendants: alloc::vec::Vec::new(),
-            flags: 0,
+            flags: crate::handlers::current_mount_flags_at(&path),
             devname: current_mount_devname_at(&path),
             propagation: MountPropagation::default(),
         })

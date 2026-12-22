@@ -172,6 +172,10 @@ pub struct MountPropagation {
     master: Option<Arc<PeerGroup>>,
     /// `MNT_UNBINDABLE`.
     unbindable: bool,
+    /// Where on this mount a copy was left out ([`Survey::spare_roots`]), and
+    /// the superblock it would have been of: what is mounted there is not that
+    /// copy, and stays when the original is unmounted.
+    left_out: BTreeMap<String, usize>,
 }
 
 impl MountPropagation {
@@ -248,6 +252,7 @@ impl MountPropagation {
                 peer: None,
                 master: Some(Arc::clone(&peer.0)),
                 unbindable: self.unbindable,
+                left_out: self.left_out.clone(),
             },
             None => self.clone(),
         }
@@ -262,12 +267,14 @@ impl MountPropagation {
                 peer: Some(Membership::join(PeerGroup::new(master))),
                 master: None,
                 unbindable: false,
+                left_out: BTreeMap::new(),
             }
         } else {
             Self {
                 peer: None,
                 master,
                 unbindable: false,
+                left_out: BTreeMap::new(),
             }
         }
     }
@@ -588,30 +595,27 @@ impl Reached {
     }
 }
 
-/// The root directories of the tasks in the mount namespace with a table, as
-/// paths in it, or `None` when no task is in it. Installed by the crate that
-/// keeps the tasks.
+/// The root directories of the tasks in the mount namespaces with these
+/// tables, as paths in each. Installed by the crate that keeps the tasks.
+type TaskRootHook = fn(&[&VfsRegistry]) -> Vec<BTreeSet<String>>;
 static TASK_ROOT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the callback that lists task roots. It is called with no lock held.
-pub fn install_task_root_hook(hook: fn(&VfsRegistry) -> Option<Vec<String>>) {
+pub fn install_task_root_hook(hook: TaskRootHook) {
     TASK_ROOT_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// The root directories in use in the namespace with the table `registry`:
-/// the namespace's own, and that of each task in it (`chroot`, `pivot_root`,
-/// or a first process started on the installed system's root). `None` when no
-/// task is in it, as in one that `unshare` has only just copied.
-fn task_roots(registry: &VfsRegistry) -> Option<BTreeSet<String>> {
+/// The root directories of the tasks in the namespaces with these tables
+/// (`chroot`, `pivot_root`, or a first process started on the installed
+/// system's root), besides `/`.
+fn task_roots(registries: &[&VfsRegistry]) -> Vec<BTreeSet<String>> {
     let raw = TASK_ROOT_HOOK.load(Ordering::Acquire);
-    let mut roots = BTreeSet::new();
-    if raw != 0 {
-        // SAFETY: `install_task_root_hook` stores only values of this type.
-        let hook: fn(&VfsRegistry) -> Option<Vec<String>> = unsafe { core::mem::transmute(raw) };
-        roots.extend(hook(registry)?);
+    if raw == 0 || registries.is_empty() {
+        return alloc::vec![BTreeSet::new(); registries.len()];
     }
-    roots.insert(String::from("/"));
-    Some(roots)
+    // SAFETY: `install_task_root_hook` stores only values of this type.
+    let hook: TaskRootHook = unsafe { core::mem::transmute(raw) };
+    hook(registries)
 }
 
 /// A mount table taking part in one operation.
@@ -750,20 +754,26 @@ impl Survey {
     /// the mountpoint is covered all the same: leaving the copy out would
     /// hide the mount from every other task.
     fn spare_roots(&mut self, own: &VfsRegistry) {
-        let mut roots: BTreeMap<usize, Option<BTreeSet<String>>> = BTreeMap::new();
-        for receiver in self
-            .receivers
-            .iter_mut()
-            .filter(|receiver| !receiver.covered)
-        {
-            let roots = roots
-                .entry(receiver.table)
-                .or_insert_with(|| task_roots(self.tables[receiver.table].registry(own)));
-            receiver.spared = match roots {
-                Some(roots) => roots.contains(&join(&receiver.path, &receiver.rel)),
-                // Whoever enters it may have its root on this mount.
-                None => receiver.rel.is_empty(),
-            };
+        let uncovered = self.receivers.iter().filter(|receiver| !receiver.covered);
+        let tables: BTreeSet<usize> = uncovered.map(|receiver| receiver.table).collect();
+        let entered: Vec<(usize, &VfsRegistry)> = tables
+            .into_iter()
+            .map(|table| (table, self.tables[table].registry(own)))
+            .filter(|(_, registry)| registry.entered())
+            .collect();
+        let registries: Vec<&VfsRegistry> = entered.iter().map(|(_, table)| *table).collect();
+        let roots: BTreeMap<usize, BTreeSet<String>> = (entered.iter().map(|(table, _)| *table))
+            .zip(task_roots(&registries))
+            .collect();
+        for receiver in self.receivers.iter_mut().filter(|r| !r.covered) {
+            let at = join(&receiver.path, &receiver.rel);
+            receiver.spared = at == "/"
+                || match roots.get(&receiver.table) {
+                    Some(roots) => roots.contains(&at),
+                    // A namespace `unshare` or `clone` has only just copied:
+                    // the task it is for may have its root on this mount.
+                    None => receiver.rel.is_empty(),
+                };
         }
     }
 
@@ -849,6 +859,7 @@ impl Survey {
     fn commit(
         &self,
         own: &VfsRegistry,
+        superblock: usize,
         copies: &mut [Vec<Mount>],
         displaced: &mut Vec<Arc<Dentry>>,
     ) {
@@ -857,7 +868,22 @@ impl Survey {
                 continue;
             }
             let registry = table.registry(own);
+            let receivers: BTreeMap<u64, &Receiver> = (self.receivers.iter())
+                .filter(|receiver| receiver.table == index)
+                .map(|receiver| (receiver.mount, receiver))
+                .collect();
             let mut mounts = registry.inner.lock();
+            for mount in mounts.iter_mut() {
+                let Some(receiver) = receivers.get(&mount.id) else {
+                    continue;
+                };
+                let left_out = &mut mount.propagation.left_out;
+                if receiver.spared {
+                    left_out.insert(receiver.rel.clone(), superblock);
+                } else {
+                    left_out.remove(&receiver.rel);
+                }
+            }
             let copies = (self.receivers.iter().zip(copies.iter_mut()))
                 .filter(|(receiver, copy)| receiver.table == index && !copy.is_empty());
             insert_copies(&mut mounts, copies, displaced);
@@ -938,9 +964,9 @@ fn insert_copies<'a>(
 /// The entries of one table an unmount takes: `victims`, and each mount at
 /// one of `sites` on a mount that receives from there — unless something is
 /// mounted on it that stays. A mount covering its root is no obstacle: it
-/// moves down to the mountpoint. Each site comes with the superblock of what
-/// was unmounted there: a receiver may have been left without its copy
-/// ([`Survey::spare_roots`]), and what is mounted there instead is not one.
+/// moves down to the mountpoint, though that keeps the mount it is then on.
+/// Each site comes with the superblock of what was unmounted there
+/// ([`MountPropagation::left_out`]).
 fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) -> Vec<usize> {
     if sites.is_empty() {
         return victims.to_vec();
@@ -969,20 +995,32 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) 
             };
             let at = join(&parent.fs.show_root(), rel);
             (places.get_mut(at.as_str())).is_some_and(|sites| {
-                let superblock = mounts[index].fs.backing_identity();
-                (sites.iter_mut()).any(|(site, of)| *of == superblock && site.contains(&group))
+                let own = mounts[index].fs.backing_identity();
+                let left_out = parent.propagation.left_out.get(rel).copied();
+                (sites.iter_mut()).any(|(site, superblock)| {
+                    let is_copy = own == *superblock || left_out != Some(*superblock);
+                    is_copy && site.contains(&group)
+                })
             })
         })
         .collect();
     // Children come after their parents, so going backwards each mount's are
     // settled before it is.
     let mut held = alloc::vec![false; mounts.len()];
+    let mut topped = alloc::vec![false; mounts.len()];
     for index in (0..mounts.len()).rev() {
         if held[index] && !is_victim(index) {
             cut[index] = false;
         }
-        if let (false, Some(parent)) = (cut[index], parents[index]) {
-            held[parent] |= mounts[parent].path != mounts[index].path;
+        // It stays, or what is on its root does and takes its place.
+        if !cut[index] || topped[index] {
+            if let Some(parent) = parents[index] {
+                if mounts[parent].path == mounts[index].path {
+                    topped[parent] = true;
+                } else {
+                    held[parent] = true;
+                }
+            }
         }
     }
     (0..mounts.len()).filter(|&index| cut[index]).collect()
@@ -1211,7 +1249,10 @@ impl VfsRegistry {
                 active,
             });
         }
-        let handle = source.first().ok_or(FsError::InvalidData)?.handle;
+        let (handle, superblock) = source
+            .first()
+            .map(|root| (root.handle, root.fs.backing_identity()))
+            .ok_or(FsError::InvalidData)?;
         let mut displaced = Vec::new();
         for surveys in 1.. {
             if plan.full {
@@ -1241,7 +1282,7 @@ impl VfsRegistry {
                 self.publish_lookup_locked(&mounts);
                 self.mountinfo_generation.fetch_add(1, Ordering::AcqRel);
             }
-            plan.commit(self, &mut copies, &mut displaced);
+            plan.commit(self, superblock, &mut copies, &mut displaced);
             // Everything `now`, `plan` and `copies` still hold is released
             // with no lock held.
             drop(topology);
@@ -1269,9 +1310,12 @@ impl VfsRegistry {
                 return Err(FsError::NoSpace);
             }
             plan.spare_roots(self);
-            let (target_mountpoint, target_parent) = match plan.moving.first() {
-                Some((_, root)) => self.mountpoint_for_attach(target, root.fs.as_ref()),
-                None => (None, None),
+            let ((target_mountpoint, target_parent), superblock) = match plan.moving.first() {
+                Some((_, root)) => (
+                    self.mountpoint_for_attach(target, root.fs.as_ref()),
+                    root.fs.backing_identity(),
+                ),
+                None => ((None, None), 0),
             };
             let paths: Vec<String> = plan.moving.iter().map(|(_, m)| m.path.clone()).collect();
             let states = plan.states(plan.moving.iter().map(|(_, m)| &m.propagation));
@@ -1314,7 +1358,7 @@ impl VfsRegistry {
                 self.publish_lookup_locked(&mounts);
                 self.mountinfo_generation.fetch_add(1, Ordering::AcqRel);
             }
-            plan.commit(self, &mut copies, &mut displaced);
+            plan.commit(self, superblock, &mut copies, &mut displaced);
             drop(topology);
             break;
         }

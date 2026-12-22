@@ -2218,7 +2218,10 @@ privileged user namespace can be unmounted there. A copy that would go on a
 mount whose root is the root of its namespace or of a task there
 (`install_task_root_hook`) is not made: on Linux it hides nothing from that
 task, here it would hide every path. A task whose root is a directory below the
-mountpoint does lose sight of it. A mountpoint is matched by its path inside the
+mountpoint does lose sight of it. Nor is a copy made on a mount's root in a
+namespace that no task has entered yet, as the one it is made for may have its
+root there. Whatever is mounted where a copy was made is unmounted with the
+original, but what is mounted where a copy was left out stays. A mountpoint is matched by its path inside the
 filesystem when it is attached, so renaming the root directory of a bind mount
 leaves that bind receiving under the old name.
 

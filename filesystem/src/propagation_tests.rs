@@ -345,6 +345,28 @@ fn busy_copy_stays() -> Outcome {
     if host.unmount_tree("/s/t").is_err() || has(&service, "/s/t") || has(&service, "/s/t/u") {
         return Err("a lazy unmount left copies behind");
     }
+    // What is mounted over a copy moves down to the mount below it, which
+    // then has a mount on it that stays.
+    mount(&host, "/s/t", "prop-t")?;
+    mount(&host, "/s/t/u", "prop-u")?;
+    mount(&service, "/s/t/u", "prop-mine")?;
+    let covered = service.list().len();
+    if host.unmount_tree("/s/t").is_err()
+        || service.list().len() != covered - 1
+        || reached(&service, "/s/t").as_deref() != Some("prop-t")
+        || reached(&service, "/s/t/u").as_deref() != Some("prop-mine")
+    {
+        return Err("a lazy unmount took the mount below one that stays");
+    }
+    // Something else mounted where the copy was goes with the original.
+    mount(&host, "/s/y", "prop-y")?;
+    if service.unmount("/s/y").is_err() {
+        return Err("unmounting a copy failed");
+    }
+    mount(&service, "/s/y", "prop-mine")?;
+    if host.unmount("/s/y").is_err() || has(&service, "/s/y") {
+        return Err("an unmount did not take what replaced its copy");
+    }
     Ok(())
 }
 

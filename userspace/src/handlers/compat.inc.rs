@@ -512,20 +512,18 @@ pub(crate) fn set_cwd(task: u64, path: &str) {
     ensure_fs_paths(task);
 }
 
-/// Make `active` the mount `task`'s cwd holds, its path unchanged —
-/// `chroot_fs_refs` moving a cwd at the old root onto the new one.
-///
-/// L2 leaves the pin's mount half alone here: the pin still names the
-/// old mount's id and superblock while the string half has moved on.
-/// The dentry half is still the right directory, so nothing read from
-/// the pin is wrong about *where* the cwd is — only about which mount
-/// it is on — and L5 (pivot_root via pins) re-pins the mount half.
-/// Refs #3177.
+/// Move `task`'s cwd onto the directory `pin` of the mount `active`, its path
+/// unchanged — `chroot_fs_refs` moving a cwd at the old root onto the new one.
 pub(crate) fn set_fs_pwd_mount(
     task: u64,
     active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
 ) {
-    set_fs_mount_key(fs_key(task), false, active);
+    let key = fs_key(task);
+    set_fs_mount_key(key, false, active.clone());
+    if let Some((dentry, mount_id)) = pin {
+        set_pwd_pin_key(key, FsPath { dentry, mount_id, active });
+    }
 }
 
 // ── fs_struct pins (Refs #3177) ─────────────────────────────────────
@@ -780,25 +778,26 @@ pub(crate) fn path_at_or_under(path: &str, prefix: &str) -> bool {
         || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
-/// Whether `task`'s mount namespace is the one with the table `table`.
-fn mounts_are_in(task: u64, table: &narf_filesystem::VfsRegistry) -> bool {
-    match mount_namespace_of(task) {
-        Some(ns) => core::ptr::eq(ns.store(), table),
-        None => core::ptr::eq(narf_filesystem::registry(), table),
-    }
+/// Which mount table `table` is, to tell it from the others.
+fn mount_table_key(table: &narf_filesystem::VfsRegistry) -> usize {
+    core::ptr::from_ref(table) as usize
 }
 
-/// The keys of every fs_struct a task of the mount namespace with the table
-/// `table` uses.
-fn fs_structs_in(table: &narf_filesystem::VfsRegistry) -> alloc::collections::BTreeSet<u64> {
-    let mut keys = alloc::collections::BTreeSet::new();
+/// The keys of every fs_struct in use, by the mount table
+/// ([`mount_table_key`]) of the tasks that use it.
+fn fs_structs_by_table(
+) -> alloc::collections::BTreeMap<usize, alloc::collections::BTreeSet<u64>> {
+    let table_of = |task: u64| match mount_namespace_of(task) {
+        Some(ns) => mount_table_key(ns.store()),
+        None => mount_table_key(narf_filesystem::registry()),
+    };
+    let mut structs: alloc::collections::BTreeMap<usize, alloc::collections::BTreeSet<u64>> =
+        alloc::collections::BTreeMap::new();
     let mut used = alloc::collections::BTreeSet::new();
     for task in crate::task::task_ids() {
         let key = fs_key(task);
         used.insert(key);
-        if mounts_are_in(task, table) {
-            keys.insert(key);
-        }
+        structs.entry(table_of(task)).or_default().insert(key);
     }
     // A task outside the task table has the fs_struct of its own id.
     let mut others: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -808,46 +807,51 @@ fn fs_structs_in(table: &narf_filesystem::VfsRegistry) -> alloc::collections::BT
     for shard in &ROOT_DIR_TABLE {
         others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
     }
-    keys.extend(
-        others
-            .into_iter()
-            .filter(|key| !used.contains(key) && mounts_are_in(*key, table)),
-    );
-    keys
+    for key in others {
+        if !used.contains(&key) {
+            structs.entry(table_of(key)).or_default().insert(key);
+        }
+    }
+    structs
 }
 
-/// The root directories of the tasks in the mount namespace with the table
-/// `table`; `None` when none is in it — see
+/// The root directories, where they are not `/`, of the tasks in the mount
+/// namespace with each of `tables` — see
 /// [`narf_filesystem::propagation::install_task_root_hook`].
 pub fn task_roots_in(
-    table: &narf_filesystem::VfsRegistry,
-) -> Option<alloc::vec::Vec<alloc::string::String>> {
-    let keys = fs_structs_in(table);
-    // The initial namespace is never without a task: the kernel's own have
-    // their root at `/`.
-    if keys.is_empty() && !core::ptr::eq(table, narf_filesystem::registry()) {
-        return None;
+    tables: &[&narf_filesystem::VfsRegistry],
+) -> alloc::vec::Vec<alloc::collections::BTreeSet<alloc::string::String>> {
+    if ROOT_DIR_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return alloc::vec![alloc::collections::BTreeSet::new(); tables.len()];
     }
-    let roots = keys.into_iter().filter_map(root_dir_key_prefix);
-    Some(
-        roots
+    let structs = fs_structs_by_table();
+    let roots_of = |table: &&narf_filesystem::VfsRegistry| {
+        let keys = structs.get(&mount_table_key(table)).into_iter().flatten();
+        keys.filter_map(|&key| root_dir_key_prefix(key))
             .map(|root| alloc::string::String::from(root.trim_end_matches('/')))
-            .collect(),
-    )
+            .collect()
+    };
+    tables.iter().map(roots_of).collect()
 }
 
-/// The mounts that the cwds and roots of the tasks in the mount namespace with
-/// the table `table` are on. `fs_struct.pwd` and `fs_struct.root` are each a
-/// reference on a mount, which is half of why `umount(2)` answers -EBUSY.
+/// The mounts of `table` that the cwds and roots of the fs_structs `keys` are
+/// on, those of the tasks in its namespace. `fs_struct.pwd` and
+/// `fs_struct.root` are each a reference on a mount, which is half of why
+/// `umount(2)` answers -EBUSY.
 ///
 /// The pins say which mount each was opened on: the path is not enough, as a
-/// task on a mount stacked on this one, or beneath it, has the same path. A
-/// pin names a mount of the table the task was in when it was taken, so after
-/// `unshare(CLONE_NEWNS)` the mount that the path reaches counts instead.
-fn task_dir_mounts(table: &narf_filesystem::VfsRegistry) -> alloc::collections::BTreeSet<u64> {
+/// task on a mount stacked on this one, or beneath it, has the same path.
+///
+/// LINUX-GAP: a pin names a mount of the table the task was in when it was
+/// taken, so after `unshare(CLONE_NEWNS)`, or once that mount was detached,
+/// the mount that the path reaches counts instead.
+fn task_dir_mounts(
+    table: &narf_filesystem::VfsRegistry,
+    keys: Option<&alloc::collections::BTreeSet<u64>>,
+) -> alloc::collections::BTreeSet<u64> {
     let mounts = table.mount_ids();
     let mut used = alloc::collections::BTreeSet::new();
-    for key in fs_structs_in(table) {
+    for &key in keys.into_iter().flatten() {
         let pins = task_map_get(&FS_PATH_TABLE, key);
         let mut hold = |pin: Option<u64>, path: &str| {
             let path = path.trim_end_matches('/');
@@ -6318,13 +6322,11 @@ fn propagated_unmount_busy(target: &str) -> bool {
     if copies.is_empty() {
         return false;
     }
-    let ids: alloc::vec::Vec<u64> = copies.iter().map(|copy| copy.id).collect();
-    if crate::fd::names::any_on_mounts(&ids) {
-        return true;
-    }
+    let structs = fs_structs_by_table();
+    let mut ids = alloc::collections::BTreeSet::new();
     // The copies in one table come one after the other.
     let mut used: Option<(usize, alloc::collections::BTreeSet<u64>)> = None;
-    copies.iter().any(|copy| {
+    for copy in &copies {
         let ns = if copy.own {
             own.as_ref()
         } else {
@@ -6334,12 +6336,16 @@ fn propagated_unmount_busy(target: &str) -> bool {
             Some(ns) => ns.store(),
             None => narf_filesystem::registry(),
         };
-        let at = core::ptr::from_ref(table) as usize;
-        if used.as_ref().is_none_or(|(of, _)| *of != at) {
-            used = Some((at, task_dir_mounts(table)));
+        let key = mount_table_key(table);
+        if used.as_ref().is_none_or(|(of, _)| *of != key) {
+            used = Some((key, task_dir_mounts(table, structs.get(&key))));
         }
-        (used.as_ref()).is_some_and(|(_, used)| is_task_dir_mount(table, used, copy.id))
-    })
+        if (used.as_ref()).is_some_and(|(_, used)| is_task_dir_mount(table, used, copy.id)) {
+            return true;
+        }
+        ids.extend(table.mount_aliases(copy.id));
+    }
+    crate::fd::names::any_on_mounts(&ids)
 }
 
 /// `propagate_mount_busy`'s reference count for the mount `id` at `target` of
@@ -6350,8 +6356,10 @@ fn mount_in_use(target: &str, id: u64) -> bool {
         Some(ns) => ns.store(),
         None => narf_filesystem::registry(),
     };
-    is_task_dir_mount(table, &task_dir_mounts(table), id)
-        || crate::fd::names::any_on_mounts(&table.mount_aliases(id))
+    let structs = fs_structs_by_table();
+    let used = task_dir_mounts(table, structs.get(&mount_table_key(table)));
+    is_task_dir_mount(table, &used, id)
+        || crate::fd::names::any_on_mounts(&table.mount_aliases(id).into_iter().collect())
         || crate::fd::names::any_unpinned_under(target)
 }
 
@@ -6786,6 +6794,7 @@ pub fn install_initial_mount_namespace(task: u64) {
 /// path.
 pub fn install_mount_namespace(task: u64, ns: alloc::sync::Arc<narf_filesystem::MountNamespace>) {
     task_mount_ns_init();
+    ns.store().set_entered();
     let mut g = TASK_MOUNT_NS.lock();
     if let Some(m) = g.as_mut() {
         if m.insert(task, ns).is_none() {
@@ -7312,12 +7321,10 @@ pub(crate) fn pivot_cwd(
 /// that did not move is left where it is when the new root falls outside
 /// that root.
 ///
-/// The pins move with the strings: a moved root takes the new root's
-/// dentry (`new_root_pin`, resolved by the caller before the attach
-/// rearranged the spellings); a moved cwd keeps its dentry — the
-/// directory object does not change, only its spelling — so its pin is
-/// preserved, and its mount half goes stale exactly as the caller's does
-/// ([`set_fs_pwd_mount`]; L5 re-pins it). Refs #3177.
+/// The pins move with the strings: a moved root or cwd takes the new root's
+/// (`new_root_pin`, resolved by the caller before the attach rearranged the
+/// spellings); a cwd elsewhere keeps its own, as the directory does not
+/// change, only its spelling. Refs #3177.
 pub(crate) fn chroot_fs_refs(
     task: u64,
     old_root: &str,
@@ -7375,7 +7382,10 @@ pub(crate) fn chroot_fs_refs(
             );
             if cwd_moves {
                 set_fs_mount_key(key, false, active.clone());
-                ensure_fs_paths_key(key, initial_pwd.clone());
+                match &new_root_pin {
+                    Some(pin) => set_pwd_pin_key(key, pin.clone()),
+                    None => ensure_fs_paths_key(key, initial_pwd.clone()),
+                }
             }
             continue;
         }
@@ -7395,7 +7405,10 @@ pub(crate) fn chroot_fs_refs(
         if let Some(cwd) = in_frame {
             task_map_set(&CWD_TABLE, key, cwd);
             set_fs_mount_key(key, false, active.clone());
-            ensure_fs_paths_key(key, initial_pwd.clone());
+            match &new_root_pin {
+                Some(pin) => set_pwd_pin_key(key, pin.clone()),
+                None => ensure_fs_paths_key(key, initial_pwd.clone()),
+            }
         }
     }
 }

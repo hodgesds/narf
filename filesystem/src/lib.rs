@@ -7382,6 +7382,8 @@ pub struct VfsRegistry {
     /// Old roots [`VfsRegistry::attach_old_root`] reattached, while their
     /// attachment is still mounted. Always taken after `inner`.
     pivots: IrqSafeSpinLock<Vec<PivotedRoot>>,
+    /// Whether a task has been in the namespace ([`VfsRegistry::entered`]).
+    entered: core::sync::atomic::AtomicBool,
 }
 
 /// One `pivot_root`: the old root's tree at `old_root`, minus the new root's
@@ -7410,6 +7412,7 @@ static REGISTRY: VfsRegistry = VfsRegistry {
     lookup: RcuAtomic::null(),
     mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
     pivots: IrqSafeSpinLock::new(Vec::new()),
+    entered: core::sync::atomic::AtomicBool::new(true),
 };
 
 static NEXT_MOUNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -7996,6 +7999,7 @@ impl MountNamespace {
                 // The copies have new mount ids, so no earlier pivot's
                 // attachment exists in this table.
                 pivots: IrqSafeSpinLock::new(Vec::new()),
+                entered: core::sync::atomic::AtomicBool::new(false),
             }),
         });
         ns_tree_add(
@@ -10125,6 +10129,18 @@ impl VfsRegistry {
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
         self.mount_identity_at(abs).map(|identity| identity.0)
+    }
+
+    /// Record that a task is in the namespace with this table.
+    pub fn set_entered(&self) {
+        self.entered
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a task is, or was, in the namespace with this table. One that
+    /// was only just copied has none until its first task moves in.
+    fn entered(&self) -> bool {
+        self.entered.load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// The ids of every mount in the table.

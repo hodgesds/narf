@@ -519,8 +519,10 @@ A detached mount keeps the group, the `MNT_*` flags and the source of the mount
 it was cloned from, and `mount_setattr` changes them at once, with
 `AT_RECURSIVE` on every mount of the tree. `umount2` is `EBUSY` while a cwd, a
 root or an open file is on the mount itself, whatever has the same path, or
-while a copy it would take is in use in its own namespace. `/proc/<pid>/mountinfo`
-prints the optional propagation fields and `statmount(2)` fills
+while a copy it would take is in use in its own namespace. After
+`unshare(CLONE_NEWNS)`, or once the mount a cwd is on was detached, the mount
+its path reaches counts as the one in use until the next `chdir`.
+`/proc/<pid>/mountinfo` prints the optional propagation fields and `statmount(2)` fills
 `mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
 `move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
 in the caller's mount namespace, and no detached source). An attach, a move or
