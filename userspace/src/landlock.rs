@@ -682,7 +682,7 @@ pub(crate) fn path_refer(
         old: (old_masks, request_old, old_child),
         new: (new_masks, request_new, new_child),
     };
-    if sides.allowed(&domain, old_dir.from_mount_root()) {
+    if sides.allowed(&domain, old_dir.mount_root_and_above()) {
         return Ok(());
     }
     let missing = sides.old.0.denies_more_than_refer(request_old)

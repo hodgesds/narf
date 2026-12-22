@@ -65,7 +65,7 @@ impl Directory {
     }
 
     /// The root of the mount and everything above it.
-    pub(super) fn from_mount_root(&self) -> &[Node] {
+    pub(super) fn mount_root_and_above(&self) -> &[Node] {
         &self.nodes[self.on_mount.saturating_sub(1)..]
     }
 
