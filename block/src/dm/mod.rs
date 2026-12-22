@@ -210,8 +210,6 @@ pub struct TargetType {
     pub name: &'static str,
     /// Version, as `dmsetup targets` lists it.
     pub version: [u32; 3],
-    /// Must be the table's only target (`DM_TARGET_SINGLETON`).
-    singleton: bool,
     ctr: Ctr,
 }
 
@@ -229,31 +227,26 @@ pub static TARGET_TYPES: &[TargetType] = &[
     TargetType {
         name: "crypt",
         version: [1, 17, 0],
-        singleton: false,
         ctr: crypt::ctr,
     },
     TargetType {
         name: "striped",
         version: [1, 6, 0],
-        singleton: false,
         ctr: striped::ctr,
     },
     TargetType {
         name: "linear",
         version: [1, 4, 0],
-        singleton: false,
         ctr: linear::ctr,
     },
     TargetType {
         name: "zero",
         version: [1, 2, 0],
-        singleton: false,
         ctr: zero::ctr,
     },
     TargetType {
         name: "error",
         version: [1, 7, 0],
-        singleton: false,
         ctr: error::ctr,
     },
 ];
@@ -322,7 +315,6 @@ pub struct TableBuilder<'a> {
     lookup: DeviceLookup<'a>,
     read_only: bool,
     slots: Vec<Slot>,
-    singleton: Option<&'static str>,
     devices: Vec<Arc<TableDevice>>,
     event: Arc<TableEvent>,
 }
@@ -345,7 +337,6 @@ impl<'a> TableBuilder<'a> {
             lookup,
             read_only,
             slots: Vec::new(),
-            singleton: None,
             devices: Vec::new(),
             event: Arc::new(TableEvent::default()),
         }
@@ -365,12 +356,6 @@ impl<'a> TableBuilder<'a> {
             message,
             errno: errno::EINVAL,
         };
-        if let Some(name) = self.singleton {
-            return Err(TableError {
-                target: Some(name.to_string()),
-                ..bare("target type must appear alone in table")
-            });
-        }
         if len == 0 {
             return Err(bare("zero-length target"));
         }
@@ -383,15 +368,6 @@ impl<'a> TableBuilder<'a> {
             errno,
         };
         let ty = target_type(kind).ok_or_else(|| of_type("unknown target type", errno::EINVAL))?;
-        if ty.singleton {
-            if !self.slots.is_empty() {
-                return Err(of_type(
-                    "singleton target type must appear alone in table",
-                    errno::EINVAL,
-                ));
-            }
-            self.singleton = Some(ty.name);
-        }
         if begin != self.sectors() {
             return Err(of_type("Gap in table", errno::EINVAL));
         }
