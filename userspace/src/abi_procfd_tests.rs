@@ -778,6 +778,59 @@ kernel_test_in!(
     smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access
 );
 
+/// `proc_pid_get_link` asks for ptrace access whatever the system call that
+/// follows the link does with the file, so a caller without it can neither
+/// change nor look at another process's file through its descriptors.
+fn smoke_abi_procfd_changes_through_a_link_need_ptrace_access() -> TestResult {
+    const R_OK: u64 = 4;
+    const AT_EACCESS: u64 = 0x200;
+    with_fs(|| {
+        // The caller owns the file, so nothing but the link is in the way.
+        let path = c"/pf/f".as_ptr() as u64;
+        let owned = call(Syscall::Fchownat.raw(), a4(AT_FDCWD, path, 957, 957, 0)) == Some(0);
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        fork_process(OTHER);
+        let link = alloc::format!("/proc/{OTHER}/fd/{fd}\0");
+        let link = link.as_ptr() as u64;
+        let mut sb = [0u8; 256];
+        let sb = sb.as_mut_ptr() as u64;
+        let mut all = || {
+            [
+                call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, link, 0o600)),
+                call(Syscall::Fchownat.raw(), a4(AT_FDCWD, link, 957, 957, 0)),
+                call(Syscall::Newfstatat.raw(), a3(AT_FDCWD, link, sb, 0)),
+                call(
+                    Syscall::Faccessat2.raw(),
+                    a3(AT_FDCWD, link, R_OK, AT_EACCESS),
+                ),
+            ]
+        };
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let by_name = call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, path, 0o640));
+        let refused = all();
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        let allowed = all();
+        reap_process(OTHER);
+        close(fd);
+        if !owned || by_name != Some(0) {
+            return Err("fixture: the caller does not own the file");
+        }
+        if refused != [Some(EACCES); 4] {
+            return Err("another user's /proc/<pid>/fd link was followed without ptrace access");
+        }
+        if allowed != [Some(0); 4] {
+            return Err("root could not follow another process's /proc/<pid>/fd link");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_changes_through_a_link_need_ptrace_access
+);
+
 // ─────────────────────── the name follows the file ───────────────────────
 
 /// `d_move`: after `rename(2)` of the file, of its directory, or into another

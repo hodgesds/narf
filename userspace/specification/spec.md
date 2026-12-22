@@ -1374,6 +1374,10 @@ names the descriptor of the task that `<pid>` is in the caller's PID namespace
 `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` unless it is the caller's own
 thread group. A `self/fd/` directory opened through a `/proc` fd records that
 own-namespace pid, which is how Chromium's sandbox walks it after chrooting.
+The check is the same for every call that follows the link (`open`, `stat`,
+`statx`, `access`, `chmod`, `chown`, `linkat`, the calls that go through
+`user_path_lookup`) and fails with `EACCES`; `access(2)` without `AT_EACCESS`
+asks for the real ids.
 Stdin is `O_RDONLY`, stdout/stderr are
 `O_WRONLY`, and sockets/socketpairs are `O_RDWR`; constructors do not rely on
 type-based access-mode exceptions. Sequential transfer syscalls pin these

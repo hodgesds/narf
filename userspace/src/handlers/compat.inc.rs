@@ -2966,6 +2966,7 @@ fn lookup_errno(
             // cycle stops the walk just as a missing component does, but
             // means something quite different.
             Err(error) if error.stops_lookup() => return copy_fs_errno(error),
+            Err(narf_filesystem::FsError::PermissionDenied) => return EACCES,
             Err(narf_filesystem::FsError::SymlinkLoop) => return ELOOP,
             Err(_) => return ENOENT,
         }
@@ -2990,9 +2991,26 @@ fn lookup_errno(
 /// or `/proc/<pid>/fd/N` jumps to: fd N's own file, when it has a filesystem
 /// path. `None` for anything else (the ordinary walk then applies), including
 /// a closed fd or a pathless one (memfd, socket, anon inode).
-fn proc_fd_magic_target(task: u64, user_path: &str) -> Option<alloc::string::String> {
-    let (owner, fd) = proc_fd_link_owner(task, user_path)?;
-    fd_path_for_task(owner, fd).filter(|p| p.starts_with('/'))
+///
+/// `Err(EACCES)` when `task` may not follow the link: see
+/// [`may_follow_proc_fd`].
+fn proc_fd_magic_target(
+    task: u64,
+    user_path: &str,
+) -> Result<Option<alloc::string::String>, i64> {
+    let Some((owner, fd)) = proc_fd_link_owner(task, user_path) else {
+        return Ok(None);
+    };
+    if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
+        return Err(EACCES);
+    }
+    Ok(fd_path_for_task(owner, fd).filter(|p| p.starts_with('/')))
+}
+
+/// `proc_pid_get_link`'s `proc_fd_access_allowed`: whether `task` may follow
+/// the links in the `fd` directory of `owner`.
+fn may_follow_proc_fd(task: u64, owner: u64, creds: PtraceCreds) -> bool {
+    owner == task || ptrace_may_access_mode(task, owner, creds)
 }
 
 /// The descriptor a `/proc/self/fd/N`, `/proc/thread-self/fd/N` or
@@ -3030,6 +3048,9 @@ pub(crate) enum ProcFdLanding {
     /// anonymous inode or memfd, or a file whose name was removed: the
     /// object itself.
     Object(alloc::sync::Arc<dyn narf_filesystem::FileOps>),
+    /// Another process's descriptor, which the caller may not reach
+    /// ([`may_follow_proc_fd`]): EACCES.
+    Refused,
 }
 
 /// `user_path` (caller view, absolute, normalised) followed as a proc-fd
@@ -3037,7 +3058,20 @@ pub(crate) enum ProcFdLanding {
 /// descriptor — that is a missing entry of the fd directory, which the
 /// ordinary walk reports as ENOENT just as Linux's lookup does.
 pub(crate) fn proc_fd_landing(task: u64, user_path: &str) -> Option<ProcFdLanding> {
+    proc_fd_landing_as(task, user_path, PtraceCreds::Fs)
+}
+
+/// [`proc_fd_landing`] by the ids that `creds` names: `access(2)` walks with
+/// the real ones.
+pub(crate) fn proc_fd_landing_as(
+    task: u64,
+    user_path: &str,
+    creds: PtraceCreds,
+) -> Option<ProcFdLanding> {
     let (owner, n) = proc_fd_link_owner(task, user_path)?;
+    if !may_follow_proc_fd(task, owner, creds) {
+        return Some(ProcFdLanding::Refused);
+    }
     let (ops, name) = crate::fd::with_table(owner, |table| {
         Some((
             table.get(n)?.ops.clone(),
@@ -3074,20 +3108,20 @@ enum SetattrTarget {
 /// Classify `user_path` (caller view, absolute) as a proc-fd magic link
 /// being followed. `None` for anything else, and for a descriptor the table
 /// does not hold — that is no entry of the directory, and the ordinary walk
-/// reports ENOENT for it as Linux's lookup does.
-fn proc_fd_jump(task: u64, user_path: &str) -> Option<SetattrTarget> {
+/// reports ENOENT for it as Linux's lookup does. `Err(EACCES)` when the caller
+/// may not follow the link.
+fn proc_fd_jump(task: u64, user_path: &str) -> Result<Option<SetattrTarget>, i64> {
     let own = user_path
         .strip_prefix("/proc/self/fd/")
         .or_else(|| user_path.strip_prefix("/proc/thread-self/fd/"));
     match own {
-        Some(n) => {
-            let n = n.parse::<u32>().ok()?;
-            fd::with_table(task, |t| t.get(n).is_some())
-                .unwrap_or(false)
-                .then_some(SetattrTarget::Own(n))
-        }
-        None => proc_fd_magic_target(task, user_path)
-            .map(|target| SetattrTarget::Path(resolve_from_pin(task, &target))),
+        Some(n) => Ok(n
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| fd::with_table(task, |t| t.get(n).is_some()).unwrap_or(false))
+            .map(SetattrTarget::Own)),
+        None => Ok(proc_fd_magic_target(task, user_path)?
+            .map(|target| SetattrTarget::Path(resolve_from_pin(task, &target)))),
     }
 }
 
@@ -3099,8 +3133,13 @@ fn resolve_setattr_at(
 ) -> Result<SetattrTarget, i64> {
     let effective = resolve_at_path(task, dirfd, raw)?;
     let path = resolve_from_pin(task, &effective);
+    // The errnos of this function are negative.
+    let jump = |path: &str| match visible_path_of(task, path) {
+        Some(visible) => proc_fd_jump(task, visible).map_err(|errno| -errno),
+        None => Ok(None),
+    };
     if follow_final {
-        if let Some(jump) = visible_path_of(task, &path).and_then(|p| proc_fd_jump(task, p)) {
+        if let Some(jump) = jump(&path)? {
             return Ok(jump);
         }
     }
@@ -3108,7 +3147,7 @@ fn resolve_setattr_at(
     // Expand it before inode lookup and the target mount's write check.
     let resolved = resolve_vfs_symlink_path_scoped(&path, follow_final)?;
     if follow_final && resolved != path {
-        if let Some(jump) = visible_path_of(task, &resolved).and_then(|p| proc_fd_jump(task, p)) {
+        if let Some(jump) = jump(&resolved)? {
             return Ok(jump);
         }
     }
@@ -3165,7 +3204,7 @@ pub(crate) fn user_path_lookup(
     // /proc/self/fd/N). Re-walking the text followed /etc/localtime to its
     // target, or failed with ENOENT, which systemd reports as EBADF.
     if follow_final {
-        if let Some(target) = proc_fd_magic_target(task, &user_path) {
+        if let Some(target) = proc_fd_magic_target(task, &user_path)? {
             path = resolve_from_pin(task, &target);
             user_path = target;
             follow_final = false;
@@ -3339,7 +3378,14 @@ fn path_walk_failure(path: &str) -> Option<narf_filesystem::FsError> {
             return None;
         }
         match poll_blocking(narf_filesystem::resolve_async_dentry_ext(root, rel, true)) {
-            Some(Err(error)) if error.stops_lookup() => Some(error),
+            // PermissionDenied: a `/proc/<pid>` link that the caller may not
+            // follow.
+            Some(Err(error))
+                if error.stops_lookup()
+                    || error == narf_filesystem::FsError::PermissionDenied =>
+            {
+                Some(error)
+            }
             _ => None,
         }
     })
@@ -3438,6 +3484,7 @@ fn stat_ino_path_dir_aware_depth(
                     stat_ino_path_dir_aware_depth(&host, false, depth + 1, retained_mount)
                 }
                 ProcFdLanding::Object(ops) => Ok(path_stat_of(&*ops)),
+                ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
     }

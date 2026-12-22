@@ -132,7 +132,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     if follow {
         // `/proc/<pid>/fd/N` is the pid's descriptor N, not the caller's.
         if let Some((owner, n)) = proc_fd_link_owner(task, &effective) {
-            if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+            if owner != task && !ptrace_may_access_mode(task, owner, access_creds(eaccess)) {
                 ctx.set_return(errno_ret(EACCES));
                 return;
             }
@@ -154,6 +154,15 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
         }
     };
     access_path(ctx, &path, mode, follow, eaccess);
+}
+
+/// `access_override_creds`: the walk goes by the real ids, but for AT_EACCESS.
+fn access_creds(eaccess: bool) -> PtraceCreds {
+    if eaccess {
+        PtraceCreds::Fs
+    } else {
+        PtraceCreds::Real
+    }
 }
 
 fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, eaccess: bool) {
@@ -181,7 +190,8 @@ fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, e
     let landed;
     let path = if follow {
         let task = current_task_id();
-        match visible_path_of(task, path).and_then(|visible| proc_fd_landing(task, visible)) {
+        let creds = access_creds(eaccess);
+        match visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds)) {
             Some(ProcFdLanding::Object(file)) => {
                 access_file(ctx, &file, mode, eaccess);
                 return;
@@ -189,6 +199,10 @@ fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, e
             Some(ProcFdLanding::Path(host)) => {
                 landed = host;
                 landed.as_str()
+            }
+            Some(ProcFdLanding::Refused) => {
+                ctx.set_return(errno_ret(EACCES));
+                return;
             }
             None => path,
         }
