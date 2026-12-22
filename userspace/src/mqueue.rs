@@ -882,7 +882,7 @@ pub(crate) fn register_fd_tmpfile(
     fd: u32,
     dir: &str,
     mount_id: Option<u64>,
-    parent: narf_filesystem::InodeKey,
+    parent: &Arc<dyn narf_filesystem::DirOps>,
 ) {
     let opened = crate::fd::with_table(task, |t| {
         t.get(fd).map(|e| e.ops.clone()).zip(t.description(fd))

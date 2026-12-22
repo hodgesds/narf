@@ -29,7 +29,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_filesystem::{DirOps, FileOps, FileType, InodeHold, InodeKey, SuperActive};
+use narf_filesystem::{DirOps, FileOps, FileType, InodeHold, InodeKey};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::errno::*;
@@ -101,7 +101,7 @@ struct Handled {
 /// What a file rule is about: one inode of one superblock.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
-    /// `superblock` is the address of its [`SuperActive`].
+    /// `superblock` is the address of its [`narf_filesystem::SuperActive`].
     Inode { superblock: usize, key: InodeKey },
     /// An inode of a filesystem that does not number them (the initramfs, some
     /// device directories): its path within the filesystem.
@@ -113,8 +113,8 @@ struct InodeRule {
     allowed: u32,
     /// `struct landlock_object`: keeps the [`Node`] naming the inode it was made
     /// for. An unmount goes ahead all the same, and the rule then matches
-    /// nothing.
-    _object: Arc<InodeHold>,
+    /// nothing. `None` for an inode whose key no other one ever gets.
+    _object: Option<Arc<InodeHold>>,
 }
 
 #[derive(Clone, Default)]
@@ -382,7 +382,8 @@ pub(crate) fn tmpfile_open(
 /// A file that was removed, or that never had a name, still has the directory it
 /// was in (`d_parent`), and the rights that come from there. Only files that are
 /// in no directory (`is_nouser_or_private`) are free: pipes, sockets, anonymous
-/// memory and namespaces.
+/// memory and namespaces. A file or directory that is none of these and does not
+/// say where it is gets no right that the domain handles.
 pub(crate) fn reopen(
     task: u64,
     description: &crate::fd::OpenFileDescription,
@@ -392,29 +393,34 @@ pub(crate) fn reopen(
     let Some(domain) = file_domain(task) else {
         return Ok(0);
     };
-    if description.name().is_none() || is_internal(ops) {
+    if is_internal(ops) {
         return Ok(0);
     }
-    open_rights(&domain, ops.stat().mode.file_type, open, || {
+    if ops.mount_object_id().is_some() {
+        return detached_open(task, ops);
+    }
+    let kind = ops.stat().mode.file_type;
+    // The console that the first process starts with.
+    if description.name().is_none() && !matches!(kind, FileType::File | FileType::Dir) {
+        return Ok(0);
+    }
+    open_rights(&domain, kind, open, || {
         path::nodes_of_deleted(description, ops)
     })
 }
 
-/// [`reopen`] for the descriptor `fd` of the calling `task`, to execute it.
-pub(crate) fn reopen_to_execute(task: u64, fd: u32) -> Result<(), i64> {
-    let opened = crate::fd::with_table(task, |table| {
-        let ops = table.get(fd)?.ops.clone();
-        Some((ops, table.description(fd)?))
-    });
-    let Some((ops, description)) = opened.flatten() else {
-        return Ok(());
-    };
+/// [`reopen`] by the calling `task` to execute the file.
+pub(crate) fn reopen_to_execute(
+    task: u64,
+    description: &crate::fd::OpenFileDescription,
+    ops: &dyn FileOps,
+) -> Result<(), i64> {
     let open = OpenFor {
         read: true,
         write: false,
         exec: true,
     };
-    reopen(task, &description, &*ops, open).map(|_| ())
+    reopen(task, description, ops, open).map(|_| ())
 }
 
 /// [`file_open`] to read the root of the mount that `mount` is a descriptor of
@@ -446,7 +452,22 @@ pub(crate) fn detached_open(task: u64, mount: &dyn FileOps) -> Result<u32, i64> 
 /// Whether an open file is on a mount that no path leads to, whatever name it
 /// was opened by.
 fn is_internal(file: &dyn FileOps) -> bool {
-    file.anon_name().is_some() || is_namespace(file)
+    use narf_filesystem::inode_id::PseudoFs;
+    if file.anon_name().is_some() || file.internal_name().is_some() || is_namespace(file) {
+        return true;
+    }
+    let dev = file.inode_attrs().dev;
+    let internal = [
+        PseudoFs::Pipe,
+        PseudoFs::Sock,
+        PseudoFs::AnonInode,
+        PseudoFs::Pid,
+        PseudoFs::Ns,
+        PseudoFs::DmaBuf,
+        PseudoFs::Shm,
+        PseudoFs::SecretMem,
+    ];
+    dev != 0 && internal.iter().any(|fs| fs.dev() == dev)
 }
 
 /// A namespace is on the internal mount of nsfs, though NARF opens it by a path

@@ -80,8 +80,8 @@ pub(crate) fn openat_path(
                     return;
                 }
             };
-            let status_flags =
-                (flags as u32) & (crate::fd::O_ACCMODE | crate::fd::O_SETFL_MASK);
+            let status_flags = (flags as u32)
+                & (crate::fd::O_ACCMODE | crate::fd::O_SETFL_MASK | crate::fd::O_PATH);
             let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
                 crate::fd::FD_CLOEXEC
             } else {

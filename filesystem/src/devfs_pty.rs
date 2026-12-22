@@ -3213,6 +3213,15 @@ impl FileOps for PtySlave {
         u64::from(self.pty.index) + 3
     }
 
+    /// The index goes to the next pty as soon as this one is closed.
+    fn inode_key(&self) -> crate::InodeKey {
+        crate::InodeKey {
+            dev: 0,
+            space: u64::from(self.pty.id) + 1,
+            ino: self.ino(),
+        }
+    }
+
     /// The opener of `/dev/ptmx` owns the slave — see [`Pty::uid`]. With the
     /// 0620 mode above, reporting root here instead denies the slave to every
     /// non-root session.

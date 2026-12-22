@@ -74,6 +74,16 @@ pub enum HeldInode {
     File(Arc<dyn FileOps>),
 }
 
+impl fmt::Debug for HeldInode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, key) = match self {
+            HeldInode::Dir(dir) => ("Dir", dir.inode_key()),
+            HeldInode::File(file) => ("File", file.inode_key()),
+        };
+        f.debug_tuple(name).field(&key).finish()
+    }
+}
+
 /// Keeps an inode of a superblock, and so its number, from being used for
 /// another one, until this is dropped or the superblock is shut down.
 ///
@@ -81,6 +91,7 @@ pub enum HeldInode {
 /// ahead and lets the inode go first, as `security_sb_delete` does for the ones
 /// Landlock's rules are about. It does keep the address of the [`SuperActive`]
 /// from being used for another superblock.
+#[derive(Debug)]
 pub struct InodeHold {
     superblock: Weak<SuperActive>,
     id: u64,

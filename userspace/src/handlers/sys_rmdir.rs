@@ -88,7 +88,7 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
             refused = Some(-EBUSY);
             return None;
         }
-        removed_from = Some(parent.inode_key());
+        removed_from = Some(alloc::sync::Arc::clone(&parent));
         match poll_blocking(parent.rmdir(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.
             Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
@@ -104,7 +104,7 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
             crate::mqueue::notify_delete(path, true);
             // `d_delete`: a directory still open reads `(deleted)`.
             let name = open_file_name(path);
-            crate::fd::names::unlinked(&name, removed_from);
+            crate::fd::names::unlinked(&name, removed_from.as_ref());
             crate::fd::names::directory_removed(&name);
             ctx.set_return(SyscallReturn::ok(0));
         }

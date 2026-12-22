@@ -542,8 +542,6 @@ fn smoke_abi_landlock_refer() -> TestResult {
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_refer);
 
-/// `TRUNCATE` is checked by path, by `O_TRUNC`, and for `ftruncate(2)` by the
-/// open that gave the descriptor.
 /// A file without a name is opened again through its descriptor with the rights
 /// of the directory it was in, wherever that is by then.
 fn smoke_abi_landlock_reopen_nameless() -> TestResult {
@@ -585,6 +583,68 @@ fn smoke_abi_landlock_reopen_nameless() -> TestResult {
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_reopen_nameless);
 
+/// Neither a file handle nor a detached mount gives a descriptor that can be
+/// opened again with more rights than the path would.
+fn smoke_abi_landlock_reopen_without_path() -> TestResult {
+    with_tree(|| {
+        const OPEN_TREE_CLONE: u64 = 1;
+        let by_handle = |path: &str| {
+            let name = c(path);
+            let mut handle = [0u8; 64];
+            handle[..4].copy_from_slice(&56u32.to_ne_bytes());
+            let mut mount = 0i32;
+            let mount = core::ptr::from_mut(&mut mount) as u64;
+            let (name, handle) = (name.as_ptr() as u64, handle.as_mut_ptr() as u64);
+            match sys(
+                Syscall::NameToHandleAt,
+                a4(AT_FDCWD, name, handle, mount, 0),
+            ) {
+                0 => sys(Syscall::OpenByHandleAt, a2(AT_FDCWD, handle, 0)),
+                errno => errno,
+            }
+        };
+        let clone = |path: &str| {
+            let path = c(path);
+            let args = a2(AT_FDCWD, path.as_ptr() as u64, OPEN_TREE_CLONE);
+            sys(Syscall::OpenTree, args)
+        };
+        let reopen = |fd: i64, flags: u64| open(&format!("/proc/self/fd/{fd}"), flags);
+        let mut buf = [0u8; 256];
+        let mut list = |fd: i64| {
+            let (buf, len) = (buf.as_mut_ptr() as u64, buf.len() as u64);
+            sys(Syscall::Getdents64, a2(fd as u64, buf, len))
+        };
+
+        let (shown, hidden) = (clone("/ll/a"), clone("/ll/b"));
+        if shown < 0 || hidden < 0 {
+            return Err("open_tree");
+        }
+        let rules = ruleset(fs::READ_FILE | fs::WRITE_FILE | fs::READ_DIR, 0, 0)?;
+        allow(rules, "/ll/a", fs::READ_FILE | fs::READ_DIR)?;
+        restrict(rules)?;
+
+        expect(by_handle("/ll/b/f"), EACCES, "a handle of a hidden file")?;
+        let file = by_handle("/ll/a/f");
+        if file < 0 {
+            return Err("a handle of a file that may be read");
+        }
+        expect(reopen(file, O_RDONLY), 0, "to read it again")?;
+        expect(reopen(file, O_RDWR), EACCES, "to write it")?;
+        expect(unlink("/ll/a/f", 0), 0, "unlink")?;
+        expect(reopen(file, O_RDONLY), 0, "to read it without a name")?;
+        expect(reopen(file, O_RDWR), EACCES, "to write it without a name")?;
+
+        // A detached mount is an `O_PATH` descriptor.
+        expect(list(shown), EBADF, "getdents64 of a detached mount")?;
+        expect(reopen(shown, O_RDONLY), 0, "an allowed directory")?;
+        expect(reopen(hidden, O_RDONLY), EACCES, "a hidden directory")
+    })
+}
+kernel_test_in!(
+    "syscall_abi/landlock",
+    smoke_abi_landlock_reopen_without_path
+);
+
 /// NARF's own `listdir` reads a directory without a descriptor.
 fn smoke_abi_landlock_listdir() -> TestResult {
     with_tree(|| {
@@ -605,6 +665,8 @@ fn smoke_abi_landlock_listdir() -> TestResult {
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_listdir);
 
+/// `TRUNCATE` is checked by path, by `O_TRUNC`, and for `ftruncate(2)` by the
+/// open that gave the descriptor.
 fn smoke_abi_landlock_truncate() -> TestResult {
     with_tree(|| {
         let before = open_with("/ll/b/f", O_RDWR);

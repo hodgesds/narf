@@ -34,10 +34,31 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Bound;
 
-use narf_filesystem::InodeKey;
+use narf_filesystem::{DirOps, HeldInode, InodeHold, InodeKey};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::OpenFileDescription;
+
+/// The directory that a file without a name is, or was, in (`d_parent`).
+#[derive(Clone, Debug)]
+pub(crate) struct Parent {
+    pub(crate) key: InodeKey,
+    /// Keeps the directory, or another one could get its key.
+    _hold: Option<Arc<InodeHold>>,
+}
+
+impl Parent {
+    /// `dir`, which `file` is on the same superblock as.
+    fn of(dir: &Arc<dyn DirOps>, file: &OpenFileDescription) -> Self {
+        let hold = file
+            .mount_reference()
+            .map(|active| Arc::new(active.hold_inode(HeldInode::Dir(Arc::clone(dir)))));
+        Self {
+            key: dir.inode_key(),
+            _hold: hold,
+        }
+    }
+}
 
 /// The name of an open file.
 #[derive(Clone, Debug)]
@@ -61,7 +82,7 @@ pub(crate) struct FileName {
     pub(crate) orphan: bool,
     /// The directory that a `deleted` file was in, if that is known. A move of
     /// it shows in `path` a moment later.
-    pub(crate) parent: Option<InodeKey>,
+    pub(crate) parent: Option<Parent>,
 }
 
 /// What the files that lost their name are listed under, so that they are not
@@ -167,9 +188,10 @@ pub(crate) fn bind_unlinked(
     file: &Arc<OpenFileDescription>,
     path: String,
     mount_id: Option<u64>,
-    parent: InodeKey,
+    parent: &Arc<dyn DirOps>,
 ) {
     let key = deleted_key(&path);
+    let parent = Parent::of(parent, file);
     *file.name.lock() = Some(FileName {
         path: Arc::from(path),
         mount_id,
@@ -283,8 +305,9 @@ fn move_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: 
     }
 }
 
-fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<InodeKey>) {
+fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&Arc<dyn DirOps>>) {
     for (_, file) in files {
+        let parent = parent.map(|dir| Parent::of(dir, file));
         let key = match file.name.lock().as_mut() {
             Some(name) if !name.deleted => {
                 name.deleted = true;
@@ -305,7 +328,7 @@ fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<I
 /// `tree` says `old` may be a directory; a plain file has nothing below it
 /// and skips the subtree scan.
 /// `new_parent` is the directory that `new` is in.
-pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: InodeKey) {
+pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &Arc<dyn DirOps>) {
     if old == new {
         return;
     }
@@ -344,7 +367,7 @@ pub(crate) fn exchanged(a: &str, b: &str) {
 /// `d_delete` after a successful `unlink` or `rmdir` of `path`: the files
 /// open there stay open and read `<path> (deleted)`. `parent` is the directory
 /// it was in.
-pub(crate) fn unlinked(path: &str, parent: Option<InodeKey>) {
+pub(crate) fn unlinked(path: &str, parent: Option<&Arc<dyn DirOps>>) {
     let mut gone = Vec::new();
     take_exact(path, &mut gone);
     mark_deleted(&gone, parent);

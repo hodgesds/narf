@@ -2383,7 +2383,7 @@ fn open_impl_reserved(
                             n,
                             path,
                             current_mount_id_at(path),
-                            dir.inode_key(),
+                            &dir,
                         );
                         ctx.set_return(SyscallReturn::ok(n as u64));
                     }
@@ -3712,6 +3712,9 @@ fn fanotify_read_to_user(
         let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
         return Err(EFAULT as u64);
     }
+    // LINUX-GAP: these descriptors do not say which file they are
+    // (`file->f_path`). With a name they would make events of their own, which
+    // `FMODE_NONOTIFY` prevents in Linux, so Landlock lets nobody open one again.
     Ok(staging.len())
 }
 
@@ -3797,7 +3800,9 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         flags: 0,
         status_flags: crate::fd::O_RDONLY,
     };
-    reservation.install(entry).ok_or(EMFILE)
+    let fd = reservation.install(entry).ok_or(EMFILE)?;
+    crate::mqueue::register_fd_path(task, fd, abs, current_mount_id_at(abs));
+    Ok(fd)
 }
 
 // ── File handles: name_to_handle_at / open_by_handle_at ─────────────
@@ -5741,6 +5746,17 @@ fn landlock_link_fd(
     // A pipe, a socket or a memfd is on another mount than any path.
     let old = crate::mqueue::fd_name(task, src_fd).ok_or(EXDEV)?;
     let old_dir = resolve_dir_absolute(parent_of_abs(&old.path)).ok_or(ENOENT)?;
+    if old.deleted {
+        // The directory may be another one than the file was in.
+        let is_there = !old.orphan
+            && old
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.key == old_dir.inode_key());
+        if !is_there {
+            return Err(EACCES);
+        }
+    }
     crate::landlock::path_refer(
         task,
         Name {

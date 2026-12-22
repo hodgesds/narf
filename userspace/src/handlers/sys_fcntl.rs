@@ -267,7 +267,11 @@ fn deliver_fasync(wake: &FasyncWake) {
     let Some(description) = wake.description.upgrade() else {
         return;
     };
-    let state = description.fasync_snapshot();
+    let (state, domain) = description.fasync_delivery();
+    let in_scope = |target: u64| {
+        (domain.as_deref())
+            .is_none_or(|domain| crate::landlock::signal_from(domain, target).is_ok())
+    };
     if !state.enabled || state.owner == crate::fd::FasyncOwner::None {
         return;
     }
@@ -328,7 +332,7 @@ fn deliver_fasync(wake: &FasyncWake) {
         }
     };
     for target in targets {
-        if sigio_permitted(target, state) && description.may_signal_owner(target) {
+        if sigio_permitted(target, state) && in_scope(target) {
             raise_sigio_pending(target, state.signal, poll_code, poll_band, state.fd, group);
         }
     }

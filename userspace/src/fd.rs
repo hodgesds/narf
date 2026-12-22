@@ -405,8 +405,16 @@ impl OpenFileDescription {
     }
 
     pub(crate) fn fasync_snapshot(&self) -> FasyncSnapshot {
-        let state = *self.fasync.lock();
-        FasyncSnapshot {
+        self.fasync_delivery().0
+    }
+
+    /// [`Self::fasync_snapshot`] and the Landlock domain that goes with that
+    /// owner, whom only that one may signal for this file
+    /// (`hook_file_send_sigiotask`).
+    pub(crate) fn fasync_delivery(&self) -> (FasyncSnapshot, Option<Arc<crate::landlock::Domain>>) {
+        let state = self.fasync.lock();
+        let domain = self.signal_domain.lock().clone();
+        let snapshot = FasyncSnapshot {
             owner: state.owner,
             owner_type: state.owner_type,
             signal: state.signal,
@@ -414,7 +422,8 @@ impl OpenFileDescription {
             owner_uid: state.owner_uid,
             owner_euid: state.owner_euid,
             enabled: state.enabled,
-        }
+        };
+        (snapshot, domain)
     }
 
     pub(crate) fn set_fasync_owner(
@@ -436,13 +445,6 @@ impl OpenFileDescription {
         };
         // Outside the locks: a domain holds files.
         drop(previous);
-    }
-
-    /// `hook_file_send_sigiotask`: whether Landlock lets `target` be signalled
-    /// for this file.
-    pub(crate) fn may_signal_owner(&self, target: u64) -> bool {
-        (self.signal_domain.lock().as_deref())
-            .is_none_or(|domain| crate::landlock::signal_from(domain, target).is_ok())
     }
 
     /// Whether the opener of this file lacked the Landlock right `right`.

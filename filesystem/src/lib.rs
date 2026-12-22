@@ -5125,7 +5125,7 @@ async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Op
 /// longer in this table (a namespace copy whose parent id named the source
 /// table): then the covering mount is derived from the path, as the string
 /// routing does.
-fn covering_mount(mounts: &dyn PinnedMountLookup, mount: &MountLink) -> Option<MountLink> {
+fn mount_above(mounts: &dyn PinnedMountLookup, mount: &MountLink) -> Option<MountLink> {
     mount
         .parent
         .and_then(|id| mounts.mount_by_id(id))
@@ -5159,8 +5159,7 @@ pub fn ancestors_async<'a>(
             ancestors.push((current.clone(), mount.clone()));
             while Arc::ptr_eq(&current, &mount.root) {
                 left.push(mount.id);
-                let above =
-                    covering_mount(mounts, &mount).filter(|above| !left.contains(&above.id));
+                let above = mount_above(mounts, &mount).filter(|above| !left.contains(&above.id));
                 let Some(above) = above else {
                     return Ok(ancestors);
                 };
@@ -5201,7 +5200,7 @@ async fn follow_up_mount(
     pinned_root: &PinnedStart,
     xdev: &XdevScope,
 ) -> Result<Option<FollowUpMount>, FsError> {
-    let Some(parent) = covering_mount(mounts, current_mount) else {
+    let Some(parent) = mount_above(mounts, current_mount) else {
         return Ok(None);
     };
     xdev.cross(current_mount.id, parent.id)?;

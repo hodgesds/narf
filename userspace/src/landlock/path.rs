@@ -257,8 +257,13 @@ pub(super) fn nodes_of_deleted(
         let name = description.name().filter(|name| !name.orphan)?;
         let walked = walk(parent_of(&name.path))?;
         let (dentry, mount) = walked.above.first()?;
-        // The directory may just have moved, and another be in its place.
-        if walked.file_mount || Some(dentry.directory()?.inode_key()) != name.parent {
+        // The directory may just have moved, and another be in its place, of this
+        // filesystem or of one that is mounted there.
+        let parent = name.parent?;
+        let is_same_mount = description
+            .mount_reference()
+            .is_none_or(|active| Arc::ptr_eq(&active, &mount.active));
+        if walked.file_mount || !is_same_mount || dentry.directory()?.inode_key() != parent.key {
             return None;
         }
         let mut nodes = directory_nodes(&walked.above);

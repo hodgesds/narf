@@ -244,8 +244,10 @@ fn add_path_rule(task: u64, ruleset: &Ruleset, attr: u64) -> Result<(), i64> {
     if !is_dir && allowed & !access_fs::FILE != 0 {
         return Err(EINVAL);
     }
-    let Some(object) = object else {
-        return Ok(());
+    let object = match object {
+        Object::Gone => return Ok(()),
+        Object::Unique => None,
+        Object::Held(hold) => Some(hold),
     };
     // A second rule for the same inode adds to the first. `object` outlives the
     // lock, so that no file is let go under it.
@@ -255,16 +257,23 @@ fn add_path_rule(task: u64, ruleset: &Ruleset, attr: u64) -> Result<(), i64> {
             .entry(node.clone())
             .or_insert_with(|| InodeRule {
                 allowed: 0,
-                _object: Arc::clone(&object),
+                _object: object.clone(),
             });
         rule.allowed |= allowed;
     });
     Ok(())
 }
 
-/// What keeps the inode of a rule: `None` for a device, pipe or socket whose
-/// name was removed. No path leads to one, so a rule for it is of no use.
-type Object = Option<Arc<InodeHold>>;
+/// What keeps the inode of a rule.
+enum Object {
+    /// A device, pipe or socket whose name was removed. No path leads to one, so
+    /// a rule for it is of no use.
+    Gone,
+    /// A pseudoterminal. To hold it would keep it open, and no other one ever
+    /// gets its key.
+    Unique,
+    Held(Arc<InodeHold>),
+}
 
 /// `get_path_from_fd` and `get_inode_object`: what the open file `fd` is, and
 /// whether that is a directory. An `O_PATH` descriptor will do.
@@ -295,7 +304,7 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
             }
         };
         let object = Arc::new(superblock.hold_inode(inode));
-        return Ok((node, Some(object), is_dir));
+        return Ok((node, Object::Held(object), is_dir));
     }
     let superblock = description.mount_reference().ok_or(EBADFD)?;
     let name = description.name().ok_or(EBADFD)?;
@@ -323,7 +332,11 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
             key,
         }
     };
-    let object = inode.map(|inode| Arc::new(superblock.hold_inode(inode)));
+    let object = match inode {
+        None => Object::Gone,
+        Some(HeldInode::File(file)) if file.tty_id().is_some() => Object::Unique,
+        Some(inode) => Object::Held(Arc::new(superblock.hold_inode(inode))),
+    };
     Ok((node, object, is_dir))
 }
 

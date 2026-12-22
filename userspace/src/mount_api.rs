@@ -768,6 +768,12 @@ impl FileOps for MountObjectFile {
 }
 
 fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
+    // `dentry_open(path, O_PATH, ..)` for a mount: whoever wants to list its
+    // root opens that first.
+    let status_flags = match file.mount_object_id() {
+        Some(_) => fd::O_PATH,
+        None => 0,
+    };
     let flags = if cloexec { fd::FD_CLOEXEC } else { 0 };
     let installed = fd::install(
         current_task_id(),
@@ -777,7 +783,7 @@ fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
             ops: file.clone(),
             offset: 0,
             flags,
-            status_flags: 0,
+            status_flags,
         },
     );
     drop(file);

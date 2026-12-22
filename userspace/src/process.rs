@@ -466,7 +466,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             };
             let file = crate::landlock::Found::File(&*opened.0);
             let task = crate::handlers::current_task_id();
-            if crate::landlock::file_open(task, &resolved, file, open).is_err() {
+            // With a root of its own it is a helper, which the kernel starts.
+            let is_own = root.is_none();
+            if is_own && crate::landlock::file_open(task, &resolved, file, open).is_err() {
                 interp_noexec = true;
                 return None;
             }

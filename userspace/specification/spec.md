@@ -2601,15 +2601,19 @@ renaming names, and connecting to a Unix socket by path. `TRUNCATE` and
 `IOCTL_DEV` are decided by the open and stay with the open file description.
 The path is walked again for the check and has to end at the inode that the
 call acts on; the rename and link that follow act on the directories that were
-checked. A file that lost its name, or never had one, keeps the directory it was
-in (`fd::names` follows that directory when it moves) and is opened again or
-executed through its descriptor with the rights from there; once the directory
-is removed no rule applies. A rule holds its inode, not the superblock. A domain with file rules may not mount, unmount, remount, move a mount
-or pivot the root (`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP
-sockets. The scopes keep signals, `SIGIO` included, and connections to abstract
-Unix sockets inside the domain, and a tracer has to be in the tracee's domain
-or an outer one. `LANDLOCK_RESTRICT_SELF_TSYNC` gives the domain to every thread
-of the process. Denials are not written to the audit log, and the `LOG_*` flags
+checked, and look the name up in them once more. A file that lost its name, or
+never had one, keeps the directory it was in (`fd::names` follows that
+directory when it moves) and is opened again or executed through its
+descriptor with the rights from there; once the directory is removed no rule
+applies. A file that does not say where it is, like the object of a fanotify
+event, cannot be opened again. What `fsmount` and `open_tree` return is an
+`O_PATH` descriptor. A rule holds its inode, not the superblock. A domain with
+file rules may not mount, unmount, remount, move a mount or pivot the root
+(`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP sockets. The
+scopes keep signals, `SIGIO` included, and connections to abstract Unix
+sockets inside the domain, and a tracer has to be in the tracee's domain or an
+outer one. `LANDLOCK_RESTRICT_SELF_TSYNC` gives the domain to every thread of
+the process. Denials are not written to the audit log, and the `LOG_*` flags
 change nothing.
 Exec honours file capabilities (`security/commoncap.c::get_file_caps`): the
 `security.capability` value of the file being mapped (v1/v2/v3; a v3 root id

@@ -69,16 +69,14 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
         // No filesystem path for the fd. For an AT_EMPTY_PATH fexecve this is the
         // memfd case (systemd seals its sd-executor into a memfd and fexecve's it):
         // read the ELF straight out of the fd's FileOps and exec those bytes.
-        if let Err(errno) = crate::landlock::reopen_to_execute(task, dirfd as u32) {
-            ctx.set_return(errno_ret(errno));
-            return;
+        match read_fd_image(task, dirfd as u32) {
+            Ok(Some(bytes)) => {
+                let label = alloc::format!("/proc/self/fd/{}", dirfd);
+                do_execve_resolved(ctx, label, a.arg2, a.arg3, Some(bytes));
+            }
+            Ok(None) => ctx.set_return(errno_ret(ENOENT)),
+            Err(errno) => ctx.set_return(errno_ret(errno)),
         }
-        if let Some(bytes) = read_fd_image(task, dirfd as u32) {
-            let label = alloc::format!("/proc/self/fd/{}", dirfd);
-            do_execve_resolved(ctx, label, a.arg2, a.arg3, Some(bytes));
-            return;
-        }
-        ctx.set_return(errno_ret(ENOENT));
         return;
     }
 

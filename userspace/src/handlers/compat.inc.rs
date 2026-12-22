@@ -3907,12 +3907,12 @@ fn do_execve_resolved(
             if let Some(real) = fs_path {
                 path_owned = real;
             } else {
-                if let Err(errno) = crate::landlock::reopen_to_execute(t, n) {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
-                if let Some(bytes) = read_fd_image(t, n) {
-                    image_override = Some(bytes);
+                match read_fd_image(t, n) {
+                    Ok(image) => image_override = image,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
                 }
             }
         }
@@ -5007,11 +5007,25 @@ pub(crate) fn proc_task_link_target(
 /// Read an entire open fd's contents into a Vec (for `execveat(fd,"",
 /// AT_EMPTY_PATH)` on a pathless fd such as a memfd). Returns None if the fd
 /// isn't open, isn't readable, or is empty.
-pub(crate) fn read_fd_image(task: u64, fd: u32) -> Option<ExecOverride> {
-    let (ops, description) = fd::with_table(task, |table| {
+///
+/// `Err` is the positive errno of a file that the calling `task` may not
+/// execute.
+pub(crate) fn read_fd_image(task: u64, fd: u32) -> Result<Option<ExecOverride>, i64> {
+    let opened = fd::with_table(task, |table| {
         Some((table.get(fd)?.ops.clone(), table.description(fd)?))
     })
-    .flatten()?;
+    .flatten();
+    let Some((ops, description)) = opened else {
+        return Ok(None);
+    };
+    crate::landlock::reopen_to_execute(task, &description, &*ops)?;
+    Ok(read_file_image(ops, &description))
+}
+
+fn read_file_image(
+    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    description: &crate::fd::OpenFileDescription,
+) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
     let name = description.name();

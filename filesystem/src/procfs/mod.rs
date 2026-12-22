@@ -2943,6 +2943,7 @@ impl DirOps for ProcAttrDir {
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         if ATTR_NAMES.contains(&name) {
             Some(Arc::new(ProcAttrFile {
+                task: self.pid,
                 ino: proc_pid_ino(self.ino, name),
             }))
         } else {
@@ -2964,6 +2965,7 @@ impl DirOps for ProcAttrDir {
 /// succeed as no-ops so a relabel attempt does not error.
 #[derive(Debug)]
 struct ProcAttrFile {
+    task: u64,
     ino: u64,
 }
 
@@ -2972,6 +2974,9 @@ struct ProcAttrFile {
 // write a security label. This is the sole `FILE_RW_ALL` user; everything
 // else writable takes the 0644 default.
 impl FileOps for ProcAttrFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -3478,6 +3483,9 @@ struct ProcPidNetDir {
 }
 
 impl DirOps for ProcPidNetDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.outer_id, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.outer_id)
     }

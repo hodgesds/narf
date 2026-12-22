@@ -125,7 +125,7 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             parent.ino(),
             leaf,
         );
-        removed_from = Some(parent.inode_key());
+        removed_from = Some(alloc::sync::Arc::clone(&parent));
         let outcome = match poll_blocking(parent.unlink(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.
             Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
@@ -141,7 +141,7 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
         Some((_, Some(Ok(())))) => {
             crate::mqueue::notify_delete(path, false);
             // `d_delete`: a file still open under this name reads `(deleted)`.
-            crate::fd::names::unlinked(&open_file_name(path), removed_from);
+            crate::fd::names::unlinked(&open_file_name(path), removed_from.as_ref());
             ctx.set_return(SyscallReturn::ok(0));
         }
         // The address was freed even if no filesystem node backed the path

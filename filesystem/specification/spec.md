@@ -942,8 +942,7 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   for one inode returns the same `InodeKey { dev, space, ino }`, and two
   inodes of one superblock never share one while an object for each exists.
   `space` is a btrfs subvolume, or what tells a file from an earlier one with
-  the same number (FAT, exFAT, minix, `/proc/<pid>`), and
-  `dev` tells the layers of an overlay apart. An `ino` of 0 says that the
+  the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells the layers of an overlay apart. An `ino` of 0 says that the
   filesystem cannot name its inodes. Landlock rules are kept by this key.
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
