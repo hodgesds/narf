@@ -115,12 +115,11 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
         quirk: Quirk::Intel,
     }, // BE200
     // The rest of Linux v6.18 `quirks_table[]`'s BTUSB_INTEL_COMBINED
-    // rows that the loader can serve: the TLV parts (0x0025 ThP,
-    // 0x0035, 0x0037–0x0039) and the legacy bootloader parts 0x0a2b
-    // (SfP / WsP) and 0x0aaa (JfP). The loader tells TLV from legacy
-    // by the Read Version reply, as Linux does, not by PID. Left out:
-    // the ROM-only legacy parts 0x07dc / 0x0a2a / 0x0aa7, which need
-    // the `.bseq` patch path (`btintel_legacy_rom_setup`) narf lacks.
+    // rows: the TLV parts (0x0025 ThP, 0x0035, 0x0037–0x0039), the
+    // legacy bootloader parts 0x0a2b (SfP / WsP) and 0x0aaa (JfP),
+    // and the legacy ROM parts 0x07dc / 0x0a2a / 0x0aa7 patched from
+    // `.bseq` files. The loader tells the families apart by the Read
+    // Version reply, as Linux does, not by PID.
     usb_id(0x8087, 0x0025, Quirk::Intel),
     usb_id(0x8087, 0x0035, Quirk::Intel),
     usb_id(0x8087, 0x0037, Quirk::Intel),
@@ -128,6 +127,9 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
     usb_id(0x8087, 0x0039, Quirk::Intel),
     usb_id(0x8087, 0x0a2b, Quirk::Intel),
     usb_id(0x8087, 0x0aaa, Quirk::Intel),
+    usb_id(0x8087, 0x07dc, Quirk::Intel),
+    usb_id(0x8087, 0x0a2a, Quirk::Intel),
+    usb_id(0x8087, 0x0aa7, Quirk::Intel),
     // Realtek RTL8761/RTL8821/RTL8852.
     QuirkMatch {
         vendor: 0x0bda,

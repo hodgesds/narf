@@ -1375,6 +1375,7 @@ dependencies = [
  "narf-console",
  "narf-driver-macros",
  "narf-drivers-usb",
+ "narf-efi",
  "narf-filesystem",
  "narf-firmware",
  "narf-init",
