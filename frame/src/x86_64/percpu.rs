@@ -88,20 +88,21 @@ const IA32_GS_BASE: u32 = 0xC0000101;
 const IA32_KERNEL_GS_BASE: u32 = 0xC0000102;
 
 /// Each CPU's kernel GS base, indexed by its logical id (IA32_TSC_AUX), for
-/// the NMI entry in `trap_entry.S` (Linux's FSGSBASE `paranoid_entry` reads
-/// `__per_cpu_offset` the same way).
+/// `paranoid_trap` in `trap_entry.S`, the entry of the NMI, the #MC and a #DB
+/// taken at CPL0 (Linux's FSGSBASE `paranoid_entry` reads `__per_cpu_offset`
+/// the same way). "NMI" in the names below stands for all three.
 ///
 /// An ordinary trap decides `swapgs` from the interrupted CS, which is wrong
-/// for an NMI in the windows where the CPU is at CPL0 with the user's GS
+/// for these in the windows where the CPU is at CPL0 with the user's GS
 /// base live: the first instruction of `syscall_entry_x86_64`, and the
 /// `swapgs; sysretq` / `swapgs; iretq` exit tails. The handler would then
 /// read per-CPU state through a base the user chose (with FSGSBASE enabled,
-/// any canonical value). The NMI entry instead saves `IA32_GS_BASE`, loads
+/// any canonical value). `paranoid_trap` instead saves `IA32_GS_BASE`, loads
 /// this CPU's entry from here and restores the saved base on exit, which is
-/// right wherever the NMI landed.
+/// right wherever the exception landed.
 ///
 /// An entry is published after its CPU's TSC_AUX and GS base are both set;
-/// a zero entry makes the NMI entry fall back to the CS rule.
+/// a zero entry makes `paranoid_trap` fall back to the CS rule.
 #[unsafe(no_mangle)]
 static NARF_X86_NMI_KERNEL_GS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];

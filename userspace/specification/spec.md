@@ -1906,8 +1906,8 @@ and DR5 read 0 and are `EIO` to write. A breakpoint is checked as
 length, one byte for an instruction breakpoint, no I/O type (`EINVAL`); a DR7
 write that fails is undone. The breakpoints are the thread's until exec or
 exit, tracer or no, and the scheduler arms them on the CPU that runs it and
-takes them off when it stops; an NMI runs with DR7 clear. A #DB from user mode
-reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
+takes them off when it stops; an NMI and a kernel-mode #DB run with DR7 clear.
+A #DB from user mode reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
 for a step, `TRAP_HWBKPT` for a breakpoint (its bit in the virtual DR6, RF set
 for an instruction breakpoint), `TRAP_BRKPT` for an icebp, `si_addr` the
 instruction pointer. A data breakpoint the kernel hits on a user address is

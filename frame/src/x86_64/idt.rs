@@ -80,7 +80,7 @@ const GATE_INT_KERNEL: u8 = 0x8E;
 /// interrupts (`int 0x80` from CPL=3) require DPL=3 or they #GP.
 const GATE_INT_USER: u8 = 0xEE;
 
-use super::gdt::{IST_DF, IST_MC, IST_NMI, IST_VC, KCODE_SEL};
+use super::gdt::{IST_DB, IST_DF, IST_MC, IST_NMI, IST_VC, KCODE_SEL};
 
 /// The IDT itself — 4 KiB.
 static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::NULL; IDT_ENTRIES];
@@ -380,7 +380,8 @@ pub unsafe fn init() {
     // unhandled external IRQs would cause a triple-fault, but Stage 1
     // leaves interrupts masked until `interrupts/` lands.
     install(0, int_0);
-    install(1, int_1);
+    // #DB can arrive before a kernel entry has switched stacks.
+    install_with_ist(1, int_1, IST_DB);
     install_with_ist(2, int_2, IST_NMI); // NMI runs on its own stack
                                          // #BP is a system gate on Linux (`arch/x86/kernel/idt.c`:
                                          // `SYSG(X86_TRAP_BP, asm_exc_int3)`): a user `int3` must raise #BP
@@ -714,3 +715,33 @@ fn smoke_x86_64_idt_user_gates_match_linux() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/x86_64", smoke_x86_64_idt_user_gates_match_linux);
+
+/// The exceptions that can arrive before a kernel entry has switched stacks,
+/// or on a stack that is itself at fault, have an IST stack each. Every CPU
+/// loads this one IDT. The vectors whose handlers sleep on the task's kernel
+/// stack have none.
+fn smoke_x86_64_idt_ist_slots() -> TestResult {
+    let ist = |vec: usize| {
+        // SAFETY: as `gate_attr`: the IDT is not written after bring-up.
+        let entry = unsafe { core::ptr::addr_of!(IDT).cast::<IdtEntry>().add(vec).read() };
+        entry.ist
+    };
+    for (vec, want) in [
+        (1usize, IST_DB),
+        (2, IST_NMI),
+        (8, IST_DF),
+        (18, IST_MC),
+        (29, IST_VC),
+    ] {
+        if ist(vec) != want {
+            return TestResult::Fail("an exception is not on its own IST stack");
+        }
+    }
+    for vec in [3usize, 13, 14, 32, 128] {
+        if ist(vec) != 0 {
+            return TestResult::Fail("a gate whose handler may sleep is on an IST stack");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("frame/x86_64", smoke_x86_64_idt_ist_slots);

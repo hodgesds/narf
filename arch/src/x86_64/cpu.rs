@@ -74,8 +74,8 @@ fn probe_cpu_id_reader() -> u8 {
 }
 
 /// Whether RDTSCP (and with it IA32_TSC_AUX) exists:
-/// CPUID.80000001h:EDX[27]. The NMI entry reads the CPU id with RDTSCP
-/// before it has a kernel GS base, and is only armed when this holds.
+/// CPUID.80000001h:EDX[27]. The NMI, #MC and #DB entries read the CPU id with
+/// RDTSCP before they have a kernel GS base, and only when this holds.
 pub fn rdtscp_supported() -> bool {
     // SAFETY: extended-leaf maximum query is always legal at CPL=0.
     let max_extended = unsafe { core::arch::x86_64::__cpuid(0x8000_0000) }.eax;

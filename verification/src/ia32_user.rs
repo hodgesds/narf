@@ -22,12 +22,12 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 use narf_userspace::{install_core_syscalls, install_global, SyscallTable, UserProcess};
 
-const CODE_VADDR: u64 = 0x0040_0000;
+pub(crate) const CODE_VADDR: u64 = 0x0040_0000;
 const STACK_VADDR: u64 = 0x0041_0000;
 pub(crate) const DATA_VADDR: u64 = 0x0042_0000;
 const PAGE_BYTES: u64 = 4096;
 /// Data-page offset where the inputs a test plants begin.
-const INPUT: usize = 0x100;
+pub(crate) const INPUT: usize = 0x100;
 
 /// One hand-built program, its address space, and the data page it
 /// reported through, as [`run`] copied it out.
@@ -136,7 +136,7 @@ impl Program {
         out
     }
 
-    fn u32_at(&self, off: usize) -> u32 {
+    pub(crate) fn u32_at(&self, off: usize) -> u32 {
         u32::from_le_bytes(self.bytes_at(off))
     }
 
@@ -203,6 +203,16 @@ fn reset_cpu_segments() {
 /// copy-on-write store. So the reference is taken before the run and the
 /// page is read through the mapping, then the reference is dropped.
 pub(crate) fn run(programs: &mut [Program], fast_timer: bool) -> Result<(), &'static str> {
+    run_with(programs, fast_timer, || {})
+}
+
+/// [`run`], with `prepare` called once the system calls and hooks are
+/// installed and before a program is spawned.
+pub(crate) fn run_with(
+    programs: &mut [Program],
+    fast_timer: bool,
+    prepare: impl FnOnce(),
+) -> Result<(), &'static str> {
     // SAFETY: privileged harness context; the root stays live throughout.
     let original_root = unsafe { narf_arch::x86_64::cr::read_cr3() };
     narf_userspace::syscall::__test_clear_global();
@@ -222,6 +232,7 @@ pub(crate) fn run(programs: &mut [Program], fast_timer: bool) -> Result<(), &'st
     narf_userspace::install_address_space_lookup(narf_scheduler::current_address_space);
     narf_userspace::install_task_id_lookup(|| narf_scheduler::current_task_id().raw());
     narf_userspace::install_user_task_hooks();
+    prepare();
 
     let mut pending = Vec::new();
     let mut ids = Vec::new();
@@ -1053,7 +1064,7 @@ kernel_test_in!(
     smoke_ia32_read_parks_on_an_empty_pipe_until_the_child_writes
 );
 
-const SA_RESTORER: u64 = 0x0400_0000;
+pub(crate) const SA_RESTORER: u64 = 0x0400_0000;
 const SA_RESTART: u64 = 0x1000_0000;
 const SIGUSR1: u32 = 10;
 

@@ -1136,6 +1136,22 @@ pub fn with_current_user_debug<R>(f: impl FnOnce(&UserDebug) -> R) -> Option<R> 
     })
 }
 
+/// Record in the current user task's virtual DR6 the breakpoints `bits` that a
+/// kernel-mode #DB reported (`ptrace_triggered`). Unlike
+/// [`with_current_user_debug`] it leaves the debug registers alone: that #DB
+/// is handled with DR7 clear.
+#[cfg(target_arch = "x86_64")]
+pub fn note_current_user_breakpoints(bits: u64) {
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if !task.is_null() {
+            // SAFETY: CURRENT names the in-flight task on this CPU.
+            let task = unsafe { &*task };
+            task.user_debug.note_triggered(bits);
+        }
+    })
+}
+
 /// Reset the current x86 user task's FP/SIMD state for a successful `execve`.
 ///
 /// Linux's `fpu_flush_thread()` makes every user xstate component architectural

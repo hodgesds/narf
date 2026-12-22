@@ -6,7 +6,8 @@
 //!
 //! Stage 1 Wave 2 per `frame/` spec §3–§5 and STAGE1.md Wave 2 item #7:
 //! every fault that could share a stack with a victim of the very fault
-//! it's handling (NMI, #DF, #MC, #VC) gets its own IST-backed stack.
+//! it's handling (NMI, #DF, #MC, #VC), or that can arrive before a kernel
+//! entry has loaded its stack (#DB), gets its own IST-backed stack.
 //!
 //! Every CPU's GDT has Linux's 64-bit layout (`arch/x86/include/asm/
 //! segment.h`, 16 descriptors) for every user-visible selector; the
@@ -103,6 +104,12 @@ pub const IST_NMI: u8 = 1;
 pub const IST_DF: u8 = 2;
 pub const IST_MC: u8 = 3;
 pub const IST_VC: u8 = 4;
+/// #DB. Only a kernel-mode one is handled on it: `debug_trap` in
+/// `trap_entry.S` moves one from user mode to the task's kernel stack.
+pub const IST_DB: u8 = 5;
+/// The slots above, IST1 to IST5, each with a stack of its own on every CPU.
+const IST_COUNT: usize = 5;
+const _: () = assert!(IST_DB as usize == IST_COUNT);
 
 /// Long-mode TSS (Intel SDM Vol 3 §7.7). Reserved / unused fields kept
 /// at the documented offsets. 104 bytes.
@@ -133,12 +140,8 @@ const IST_STACK_BYTES: usize = 16 * 1024;
 #[repr(C, align(16))]
 struct IstStack([u8; IST_STACK_BYTES]);
 
-static mut IST_STACKS: [IstStack; 4] = [
-    IstStack([0; IST_STACK_BYTES]),
-    IstStack([0; IST_STACK_BYTES]),
-    IstStack([0; IST_STACK_BYTES]),
-    IstStack([0; IST_STACK_BYTES]),
-];
+static mut IST_STACKS: [IstStack; IST_COUNT] =
+    [const { IstStack([0; IST_STACK_BYTES]) }; IST_COUNT];
 
 /// Kernel stack used by `TSS.rsp0`. On a user→kernel trap (CPL=3 →
 /// CPL=0) the CPU reads `TSS.rsp0` and atomically switches to it
@@ -235,7 +238,7 @@ pub unsafe fn init() {
     // SAFETY: Valid memory or trusted environment
     unsafe {
         let stacks_base = core::ptr::addr_of!(IST_STACKS) as *const u8;
-        for i in 0..4 {
+        for i in 0..IST_COUNT {
             let top = stacks_base.add((i + 1) * IST_STACK_BYTES) as u64;
             core::ptr::addr_of_mut!(TSS)
                 .cast::<u8>()
@@ -384,7 +387,25 @@ pub fn df_ist_top() -> u64 {
     }
 }
 
-/// Move this CPU's four IST stacks (NMI, #DF, #MC, #VC) onto guarded
+/// Top of `cpu`'s stack for IST slot `ist` (1..=7) as its TSS holds it; None
+/// for a CPU that has not installed its TSS.
+#[cfg(feature = "kernel-test")]
+pub(super) fn ist_top_of(cpu: usize, ist: u8) -> Option<u64> {
+    let tss = TSS_PTRS.get(cpu)?.load(Ordering::Acquire);
+    if tss.is_null() {
+        return None;
+    }
+    // SAFETY: a published TSS is never freed; `ist[n - 1]` is at byte offset
+    // 36 + 8 * (n - 1) of the 104, read unaligned as `Tss` is packed.
+    Some(unsafe {
+        tss.cast::<u8>()
+            .add(36 + (usize::from(ist) - 1) * 8)
+            .cast::<u64>()
+            .read_unaligned()
+    })
+}
+
+/// Move this CPU's IST stacks (NMI, #DF, #MC, #VC, #DB) onto guarded
 /// `KernelStack`s (Linux keeps them in `cpu_entry_area` with guard pages), so
 /// an IST handler that overflows faults instead of running into the next
 /// stack of the per-CPU block. The boot-time stacks stay in force until this
@@ -403,7 +424,7 @@ pub fn guard_ist_stacks() {
     if tss.is_null() {
         tss = core::ptr::addr_of_mut!(TSS);
     }
-    for i in 0..4 {
+    for i in 0..IST_COUNT {
         let Ok(stack) = narf_memory::kstack::KernelStack::alloc(IST_STACK_BYTES) else {
             return; // keep the remaining boot-time stacks
         };
@@ -510,7 +531,7 @@ struct ApCpuBlock {
     /// per-AP leaked block, never shared with another CPU). See the
     /// shared-TSS/IST corruption lesson that motivated per-CPU AP stacks.
     irq_stack: IrqStack,
-    ist_stacks: [IstStack; 4],
+    ist_stacks: [IstStack; IST_COUNT],
 }
 
 // Align the fields themselves: the packed 104-byte TSS leaves the next
@@ -523,7 +544,7 @@ const _: () = {
 
 /// Install a per-AP GDT + TSS on the calling CPU. Allocates this AP's
 /// own `ApCpuBlock` (leaked — lives forever), points `TSS.rsp0` and
-/// the four IST entries at this CPU's stacks, then `LGDT` + reloads
+/// the IST entries at this CPU's stacks, then `LGDT` + reloads
 /// the data segments + `LTR`. Returns the top of this CPU's `rsp0`
 /// stack so the caller can mirror it into `PerCpu.kernel_stack_top`
 /// for the SYSCALL entry path (which reads `gs:8`, not `TSS.rsp0`).
@@ -556,7 +577,7 @@ pub unsafe fn init_ap() -> (u64, u64) {
 
         // IST stack tops (highest address of each 16 KiB stack).
         let ist_base = core::ptr::addr_of_mut!((*block).ist_stacks).cast::<u8>();
-        for i in 0..4 {
+        for i in 0..IST_COUNT {
             let top = ist_base.add((i + 1) * IST_STACK_BYTES) as u64;
             tss_ptr
                 .add(36 /* offset of ist[] within Tss */ + i * 8)
@@ -748,3 +769,41 @@ fn smoke_ia32_gdt_matches_linux_layout() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/ia32-gdt", smoke_ia32_gdt_matches_linux_layout);
+
+/// Every CPU's TSS gives each IST slot a stack no other slot and no other CPU
+/// uses, and each of those stacks has an unmapped guard below it.
+#[cfg(feature = "kernel-test")]
+fn smoke_ist_stacks_are_distinct_and_guarded() -> TestResult {
+    use narf_memory::kstack;
+
+    let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for cpu in 0..narf_lib::percpu::MAX_CPUS {
+        for ist in 1..=IST_COUNT as u8 {
+            let Some(top) = ist_top_of(cpu, ist) else {
+                if cpu == 0 {
+                    return TestResult::Fail("the boot CPU has no TSS");
+                }
+                break; // not brought up
+            };
+            if top == 0 || top & 0xF != 0 {
+                return TestResult::Fail("an IST slot has no aligned stack");
+            }
+            if seen.contains(&top) {
+                return TestResult::Fail("two IST slots share a stack");
+            }
+            seen.push(top);
+            let Some((base, end)) = kstack::stack_containing(top - 8) else {
+                return TestResult::Fail("an IST stack is not a guarded kernel stack");
+            };
+            if end != top || end - base < IST_STACK_BYTES as u64 {
+                return TestResult::Fail("an IST slot does not name the top of its stack");
+            }
+            if kstack::guard_hit(base - 8).map(|hit| hit.stack_top) != Some(top) {
+                return TestResult::Fail("an IST stack has no guard below it");
+            }
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("frame/x86_64", smoke_ist_stacks_are_distinct_and_guarded);

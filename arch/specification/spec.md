@@ -800,10 +800,11 @@ pub mod debugreg {
     pub fn armed() -> u64;
     pub unsafe fn user_trap_cleared_btf();
     pub unsafe fn read_reset_dr6() -> u64;
-    /// A kernel-mode #DB of an armed user breakpoint: its trap bits.
-    pub unsafe fn kernel_trap() -> Option<u64>;
+    /// A kernel-mode #DB's reasons (DR6 read and reset), with the trap bits
+    /// of armed user breakpoints only.
+    pub unsafe fn kernel_trap() -> u64;
     pub const fn enabled(dr7: u64) -> u64;
-    /// DR7 clear for an NMI's duration when armed.
+    /// DR7 clear while an NMI or a kernel-mode #DB is handled, when armed.
     pub struct NmiGuard; // enter(), Drop
 }
 
