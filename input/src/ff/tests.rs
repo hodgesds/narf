@@ -376,7 +376,8 @@ fn smoke_ff_memless_timer_stops_effect() -> TestResult {
             narf_time::timer::run_timer_softirq();
             core::hint::spin_loop();
         }
-        check(*motors.0.lock() == [(7, 9), (0, 0)], "off by itself")
+        let stopped = *motors.0.lock() == [(7, 9), (0, 0)];
+        check(stopped, "off by itself")
     })
 }
 kernel_test_in!("input/ff", smoke_ff_memless_timer_stops_effect);
