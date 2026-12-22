@@ -124,7 +124,8 @@ All code is derived strictly from the references below.
   producer's own keycode. `set_keycode` moves the device's key bits with the
   table and releases a held key that no row produces any more, for the
   console as well; the physical release that follows reports `MSC_SCAN`
-  alone.
+  alone. A producer that looks the code up itself calls
+  `DeviceNode::settle_press` after a press, for a remap in between.
   `DeviceNode::current_caps`, and with it `Router::caps` and
   `snapshot_devices`, include those changes and the axis ranges
   `DeviceNode::set_abs` (`EVIOCSABS`) set; `DeviceNode::caps` stays as
@@ -138,13 +139,15 @@ All code is derived strictly from the references below.
   per-device LED state (`DeviceNode::led_state`, the bitmap
   `EVIOCGLED` returns, indexed by Linux `EV_LED` code):
   `DeviceNode::dispatch` sets/clears bits for `EV_LED` events and
-  toggles the matching bit on a lock-key (Caps/Num/Scroll) press.
+  toggles the matching bit on a lock-key (Caps/Num/Scroll) press, which
+  clients read as an `EV_LED` event after the key's. An `EV_LED` with the
+  state an LED already has is no event.
   On every change the core invokes the producer's registered LED
   sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
   producer polls `led_state` from its own pump (I2C-HID). evdev
   `write()` on a hardware device accepts *only* a buffer of `EV_LED`
   codes the device declares, with or without the `SYN_REPORT` that closes
-  them (validated whole before any dispatch) — the blanket denial of hardware writes otherwise
+  them, or that `SYN_REPORT` alone (validated whole before any dispatch) — the blanket denial of hardware writes otherwise
   stands, so arbitrary input injection stays impossible. Wire
   encodings are producer-local and differ from the core order:
   i8042's Set-LEDs data byte is Scroll/Num/Caps at bits 0/1/2;

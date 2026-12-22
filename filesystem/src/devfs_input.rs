@@ -494,8 +494,8 @@ impl FileOps for InputEventFile {
     /// all, a mixed buffer, an LED code the device does not declare,
     /// any record for a device with no LEDs, or a malformed length —
     /// is `PermissionDenied`, exactly as every hardware write was
-    /// before the LED path existed. A write is ignored while another
-    /// client holds the grab (`input_inject_event`). Accepted
+    /// before the LED path existed. Another client's grab does not
+    /// matter: the clients of a device are one `input_handle`. Accepted
     /// records flow through `ROUTER.dispatch`, which updates the
     /// core LED bitmap and fires the producer's output hook (the
     /// i8042 Set-LEDs exchange / I2C-HID Output report sync).
@@ -524,10 +524,8 @@ impl FileOps for InputEventFile {
             ev.time = narf_time::monotonic_ns();
             events.push(ev);
         }
-        if !self.reader()?.is_grabbed_by_another() {
-            for ev in events {
-                ROUTER.dispatch(self.device_id, ev);
-            }
+        for ev in events {
+            ROUTER.dispatch(self.device_id, ev);
         }
         Ok(buf.len())
     }

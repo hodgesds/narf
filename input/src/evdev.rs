@@ -1273,6 +1273,16 @@ impl DeviceNodeInner {
     }
 }
 
+/// The LED of a lock key.
+fn lock_key_led(code: u16) -> Option<u16> {
+    match code {
+        key::KEY_CAPSLOCK => Some(led::LED_CAPSL),
+        key::KEY_NUMLOCK => Some(led::LED_NUML),
+        key::KEY_SCROLLLOCK => Some(led::LED_SCROLLL),
+        _ => None,
+    }
+}
+
 /// A registered input device node. Shared between the Router (writer)
 /// and every Reader (readers).
 ///
@@ -1500,12 +1510,7 @@ impl DeviceNode {
                 (code, value != 0)
             }
             EventType::Key if value == 1 => {
-                let led_code = match code {
-                    key::KEY_CAPSLOCK => led::LED_CAPSL,
-                    key::KEY_NUMLOCK => led::LED_NUML,
-                    key::KEY_SCROLLLOCK => led::LED_SCROLLL,
-                    _ => return None,
-                };
+                let led_code = lock_key_led(code)?;
                 let cur = self.leds.load(Ordering::Acquire);
                 (led_code, cur & (1 << led_code) == 0)
             }
@@ -1551,6 +1556,18 @@ impl DeviceNode {
             // `input_get_disposition`: an LED that is so already is no event.
             return true;
         }
+        // A lock key turns its LED, which clients hear of as from Linux's
+        // keyboard handler.
+        let lock_led = led_change
+            .filter(|_| ev.type_ == EventType::Key)
+            .and_then(|bitmap| lock_key_led(ev.code).map(|code| (code, bitmap)))
+            .filter(|(code, _)| self.caps.ledbit.get(*code))
+            .map(|(code, bitmap)| EvdevEvent {
+                time: ev.time,
+                type_: EventType::Led,
+                code,
+                value: i32::from((bitmap >> code) & 1),
+            });
         {
             let mut g = self.inner.lock();
             g.state.note(ev);
@@ -1560,6 +1577,9 @@ impl DeviceNode {
                 .any(|c| c.alive && c.ring.len() >= RING_CAP)
                 || (g.clients.iter().all(|c| !c.alive) && g.backlog.len() >= RING_CAP);
             g.push(ev);
+            if let Some(led) = lock_led {
+                g.push(led);
+            }
             if full {
                 self.drop_count.fetch_add(1, Ordering::Relaxed);
             }
@@ -1906,16 +1926,6 @@ impl Reader {
         }
         g.grab = Some(self.slot);
         Ok(())
-    }
-
-    /// `input_inject_event`: events from a client are ignored while another
-    /// one holds the grab.
-    pub fn is_grabbed_by_another(&self) -> bool {
-        self.node
-            .inner
-            .lock()
-            .grab
-            .is_some_and(|holder| holder != self.slot)
     }
 
     /// `EVIOCGRAB(0)`.
