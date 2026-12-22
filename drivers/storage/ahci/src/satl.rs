@@ -16,7 +16,8 @@
 //!
 //! LINUX-GAPs: no zoned disks, command duration limits, NCQ or SECURITY
 //! PROTOCOL; the last is off in Linux too (`libata.allow_tpm`). No ATA
-//! PASS-THROUGH(16) to an ATAPI drive.
+//! PASS-THROUGH(16) to an ATAPI drive. A command moves 128 KiB at most, where
+//! Linux goes up to 32 MiB.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -26,9 +27,7 @@ use narf_block::scsi::{
     SENSE_KEY_ILLEGAL_REQUEST, SENSE_KEY_MEDIUM_ERROR, SENSE_KEY_NOT_READY,
     SENSE_KEY_RECOVERED_ERROR, SENSE_KEY_UNIT_ATTENTION, STATUS_CHECK_CONDITION,
 };
-use narf_block::scsi_device::{
-    command_size, host_status, ResetScope, ScsiData, ScsiResult, ScsiTransport,
-};
+use narf_block::scsi_device::{command_size, host_status, ScsiData, ScsiResult, ScsiTransport};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// An ATA command, or the registers after one, where `command` is the status
@@ -162,20 +161,15 @@ pub trait AtaPort: Send + Sync {
 
     /// What IDENTIFY DEVICE says has changed.
     fn identity_changed(&self, _id: &[u8; 512]) {}
-
-    /// COMRESET.
-    fn reset(&self) -> bool {
-        false
-    }
 }
 
-fn failure(why: AtaFailure, resid: u32) -> ScsiResult {
+fn failure(why: AtaFailure) -> ScsiResult {
     let host = match why {
         AtaFailure::Gone => host_status::DID_NO_CONNECT,
         AtaFailure::TimedOut => host_status::DID_TIME_OUT,
         AtaFailure::NotSent => host_status::DID_ERROR,
     };
-    ScsiResult::host(host, resid)
+    ScsiResult::host(host, 0)
 }
 
 /// The words of IDENTIFY DEVICE (`ata_id_*`).
@@ -206,6 +200,16 @@ impl Identify<'_> {
         self.word(83) & 0xc000 == 0x4000
             && self.word(83) & (1 << 10) != 0
             && (100..104).any(|i| self.word(i) != 0)
+    }
+
+    /// READ and WRITE MULTIPLE are set up (`dev->multi_count`).
+    fn has_multiple(&self) -> bool {
+        let (most, now) = (self.word(47), self.word(59));
+        most >> 8 == 0x80
+            && now & 0x100 != 0
+            && (most & 0xff).is_power_of_two()
+            && (now & 0xff).is_power_of_two()
+            && now & 0xff <= most & 0xff
     }
 
     fn sectors(&self) -> u64 {
@@ -378,14 +382,13 @@ impl<P: AtaPort> Satl<P> {
 
     /// Issue a command that is not a pass-through.
     fn issue(&self, tf: &Taskfile, data: ScsiData<'_>, timeout_ms: u32) -> ScsiResult {
-        let len = data.len();
         match self.port.issue(tf, data, timeout_ms) {
-            Err(why) => failure(why, len as u32),
+            Err(why) => failure(why),
             // `ata_gen_ata_sense`.
             Ok(AtaEnd {
                 after,
-                moved,
                 failed: true,
+                ..
             }) => {
                 if Identify(&self.id.lock()).is_locked() {
                     return self.check(SENSE_KEY_DATA_PROTECT, 0x74, 0x71);
@@ -393,10 +396,9 @@ impl<P: AtaPort> Satl<P> {
                 let (key, asc, ascq) = sense_of(&after);
                 let mut r = self.check(key, asc, ascq);
                 r.set_information(after.block());
-                r.resid = len.saturating_sub(moved) as u32;
                 r
             }
-            Ok(end) => ScsiResult::good(len.saturating_sub(end.moved) as u32),
+            Ok(_) => ScsiResult::good(0),
         }
     }
 
@@ -439,7 +441,7 @@ impl<P: AtaPort> Satl<P> {
             return Err(Bad::Field(0, None));
         }
         if count == 0 {
-            return Ok(ScsiResult::good(data.len() as u32));
+            return Ok(ScsiResult::good(0));
         }
         const OUT_OF_RANGE: Bad = Bad::Sense(SENSE_KEY_ILLEGAL_REQUEST, 0x21, 0);
         if block
@@ -466,15 +468,13 @@ impl<P: AtaPort> Satl<P> {
         };
         tf.set_range(block, count);
         // The data that is asked for, whatever room there is.
-        let (total, bytes) = (data.len(), bytes as usize);
+        let bytes = bytes as usize;
         let data = match data {
             ScsiData::In(data) if !write => ScsiData::In(&mut data[..bytes]),
             ScsiData::Out(data) if write => ScsiData::Out(&data[..bytes]),
             _ => return Err(Bad::Sense(SENSE_KEY_ABORTED_COMMAND, 0x4b, 0x0a)),
         };
-        let mut r = self.issue(&tf, data, timeout_ms);
-        r.resid += (total - bytes) as u32;
-        Ok(r)
+        Ok(self.issue(&tf, data, timeout_ms))
     }
 
     /// `ata_scsi_verify_xlat`.
@@ -560,6 +560,7 @@ impl<P: AtaPort> Satl<P> {
             4 | 5 => tf.pio = true,
             _ => return Err(Bad::Field(1, None)),
         }
+        let has_data = (cdb[1] >> 1) & 0xf != 3;
         // No length, but data.
         if cdb[2] & 3 == 0 && len != 0 {
             return Err(Bad::Field(2, None));
@@ -593,10 +594,14 @@ impl<P: AtaPort> Satl<P> {
         };
         // Device 0, whatever it says.
         tf.device &= !(1 << 4);
-        // The count of READ and WRITE MULTIPLE is not for others, and the
-        // transfer mode is the controller's as well. The TPM commands are
-        // off, as with `libata.allow_tpm=0`.
-        if cdb[1] & 0xe0 != 0 {
+        // The count is for READ and WRITE MULTIPLE, and then the one that is
+        // set counts. The transfer mode is the controller's. The TPM commands
+        // are off, as with `libata.allow_tpm=0`.
+        let multiple = matches!(tf.command, 0xc4 | 0xc5 | 0x29 | 0x39 | 0xce);
+        if multiple && !Identify(&self.id.lock()).has_multiple() {
+            return Err(Bad::Sense(SENSE_KEY_ABORTED_COMMAND, 0, 0));
+        }
+        if !multiple && cdb[1] & 0xe0 != 0 {
             return Err(Bad::Field(1, None));
         }
         if tf.command == ATA_CMD_SET_FEATURES && tf.feature == SETFEATURES_XFER {
@@ -606,13 +611,19 @@ impl<P: AtaPort> Satl<P> {
             return Err(Bad::Field(command_at, None));
         }
         let ck_cond = cdb[2] & 0x20 != 0;
-        let AtaEnd {
-            after,
-            moved,
-            failed,
-        } = match self.port.issue(&tf, data, timeout_ms) {
+        let answer = if has_data && len == 0 {
+            // A disk would wait for them. `ata_qc_issue` does not send it.
+            Ok(AtaEnd {
+                after: Taskfile::default(),
+                moved: 0,
+                failed: true,
+            })
+        } else {
+            self.port.issue(&tf, data, timeout_ms)
+        };
+        let AtaEnd { after, failed, .. } = match answer {
             Ok(end) => end,
-            Err(why) => return Ok(failure(why, len as u32)),
+            Err(why) => return Ok(failure(why)),
         };
         if tf.command == ATA_CMD_SET_FEATURES
             && !failed
@@ -644,7 +655,6 @@ impl<P: AtaPort> Satl<P> {
                 ]),
             );
         }
-        r.resid = len.saturating_sub(moved) as u32;
         Ok(r)
     }
 
@@ -708,7 +718,7 @@ impl<P: AtaPort> Satl<P> {
         }
         let before = (header + descriptors) as u16;
         let page = &list[header + descriptors..];
-        let good = Ok(ScsiResult::good((all.len() - len) as u32));
+        let good = Ok(ScsiResult::good(0));
         let Some(&first) = page.first() else {
             return good;
         };
@@ -749,11 +759,10 @@ impl<P: AtaPort> Satl<P> {
                     },
                     ..Default::default()
                 };
-                let mut r = self.issue(&tf, ScsiData::None, timeout_ms);
+                let r = self.issue(&tf, ScsiData::None, timeout_ms);
                 if r.is_good() {
                     self.identify_again();
                 }
-                r.resid = (all.len() - len) as u32;
                 Ok(r)
             }
             0x0a => {
@@ -856,7 +865,6 @@ impl<P: AtaPort> Satl<P> {
         data: ScsiData<'_>,
         timeout_ms: u32,
     ) -> Result<ScsiResult, Bad> {
-        let len = data.len() as u32;
         match cdb[0] {
             0x08 | 0x0a | 0x28 | 0x2a | 0x88 | 0x8a => self.read_write(cdb, data, timeout_ms),
             0x2f | 0x8f => self.verify(cdb, timeout_ms),
@@ -866,7 +874,7 @@ impl<P: AtaPort> Satl<P> {
             // SYNCHRONIZE CACHE(10, 16).
             0x35 | 0x91 => {
                 let Some(command) = Identify(&self.id.lock()).flush() else {
-                    return Ok(ScsiResult::good(len));
+                    return Ok(ScsiResult::good(0));
                 };
                 let tf = Taskfile {
                     command,
@@ -879,14 +887,14 @@ impl<P: AtaPort> Satl<P> {
             // REQUEST SENSE: there is none left to report.
             0x03 => Err(Bad::Sense(0, 0, 0)),
             // TEST UNIT READY, REZERO UNIT, SEEK(6, 10).
-            0x00 | 0x01 | 0x0b | 0x2b => Ok(ScsiResult::good(len)),
+            0x00 | 0x01 | 0x0b | 0x2b => Ok(ScsiResult::good(0)),
             // SEND DIAGNOSTIC: the default self-test.
             0x1d => {
                 let at = |i: usize| cdb.get(i).copied().unwrap_or(0);
                 if at(1) & !(1 << 3) != 0x4 || at(3) != 0 || at(4) != 0 {
                     return Err(Bad::Field(1, None));
                 }
-                Ok(ScsiResult::good(len))
+                Ok(ScsiResult::good(0))
             }
             _ => Err(Bad::Sense(SENSE_KEY_ILLEGAL_REQUEST, 0x20, 0)),
         }
@@ -897,25 +905,16 @@ impl<P: AtaPort> ScsiTransport for Satl<P> {
     fn execute(&self, cdb: &[u8], data: ScsiData<'_>, timeout_ms: u32) -> ScsiResult {
         // `dev->cdb_len`.
         if cdb.is_empty() || cdb.len() > 16 {
-            return ScsiResult::host(host_status::DID_ERROR, data.len() as u32);
+            return ScsiResult::host(host_status::DID_ERROR, 0);
         }
-        let len = data.len() as u32;
         match self.translate(cdb, data, timeout_ms) {
             Ok(r) => r,
-            Err(bad) => {
-                let mut r = self.refuse(bad);
-                r.resid = len;
-                r
-            }
+            Err(bad) => self.refuse(bad),
         }
     }
 
     fn max_transfer(&self) -> u32 {
         self.port.max_transfer()
-    }
-
-    fn reset(&self, _scope: ResetScope) -> bool {
-        self.port.reset()
     }
 }
 
@@ -1207,23 +1206,17 @@ impl<P: AtaPort> ScsiTransport for Atapi<P> {
         let len = data.len();
         let size = cdb.first().map_or(usize::MAX, |&op| command_size(op));
         if size > cdb.len() || size > self.cdb_len || cdb.len() > 16 {
-            return ScsiResult::host(host_status::DID_ERROR, len as u32);
+            return ScsiResult::host(host_status::DID_ERROR, 0);
         }
         let tf = packet_taskfile(cdb, len);
         let mut sense = [0u8; ATAPI_SENSE_SIZE];
-        let borrowed = match &mut data {
-            ScsiData::None => ScsiData::None,
-            ScsiData::In(to) => ScsiData::In(to),
-            ScsiData::Out(from) => ScsiData::Out(from),
-        };
         let (end, came) = match self
             .port
-            .issue_packet(&tf, borrowed, timeout_ms, &mut sense)
+            .issue_packet(&tf, data.reborrow(), timeout_ms, &mut sense)
         {
             Ok(end) => end,
-            Err(why) => return failure(why, len as u32),
+            Err(why) => return failure(why),
         };
-        let resid = len.saturating_sub(end.moved) as u32;
         if !end.failed {
             if let (INQUIRY, 0, ScsiData::In(to)) = (cdb[0], cdb[1] & 1, data) {
                 // `atapi_fixup_inquiry`: drives say that they know no
@@ -1233,7 +1226,7 @@ impl<P: AtaPort> ScsiTransport for Atapi<P> {
                     to[3] = 0x32;
                 }
             }
-            return ScsiResult::good(resid);
+            return ScsiResult::good(0);
         }
         if !came {
             // The sense key is in the error register too.
@@ -1241,14 +1234,10 @@ impl<P: AtaPort> ScsiTransport for Atapi<P> {
             sense[0] = 0x70;
             sense[2] = end.after.feature >> 4;
         }
-        ScsiResult::device(STATUS_CHECK_CONDITION, resid, &sense)
+        ScsiResult::device(STATUS_CHECK_CONDITION, 0, &sense)
     }
 
     fn max_transfer(&self) -> u32 {
         self.port.max_transfer()
-    }
-
-    fn reset(&self, _scope: ResetScope) -> bool {
-        self.port.reset()
     }
 }

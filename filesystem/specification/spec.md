@@ -2017,7 +2017,8 @@ through a translation like libata's), USB storage and virtio-scsi.
   writing. On top of that a disk that `narf.disks` protects takes no command
   that might change it, whoever asks: `EROFS`.
 - **Gaps.** No interrupted `SG_IO` and so no orphans, no `mmap(2)`, no
-  `SIGPOLL`, no `/proc/scsi/sg`, no `readv`/`writev`, no `HDIO_*` ioctls, no
+  `SIGPOLL`, a bad data pointer is `EFAULT` in the `write` also where Linux
+  finds it in the `read`, no `/proc/scsi/sg`, no `readv`/`writev`, no `HDIO_*` ioctls, no
   32-bit structures. The module heads have the whole list.
 
 ### 3.4 Directory operations

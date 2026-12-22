@@ -4374,6 +4374,8 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
 /// (from Linux's `PORT_IRQ_ERROR`).
 const PORT_IS_TFES: u32 = 1 << 30;
 const PORT_IS_ERRORS: u32 = PORT_IS_TFES | (1 << 29) | (1 << 28) | (1 << 27);
+/// PHYRDY change: here, that there is no device any more.
+const PORT_IS_GONE: u32 = 1 << 22;
 
 /// Offsets in the memory of one command, where the data are at
 /// [`SCRATCH_DATA_OFF`].
@@ -4396,6 +4398,8 @@ enum Guest {
     None,
     /// With the device.
     Running(Flight),
+    /// [`Guest::Running`], and who has the gate is looking how it goes.
+    LookedAt,
     /// Over, and for its sender to fetch. The port is free.
     Over(Landing),
 }
@@ -4409,6 +4413,8 @@ struct Flight {
     deadline: narf_time::Deadline,
     /// PORT_IE as it was.
     enabled: u32,
+    /// PORT_TFD had the error of an earlier command when this one started.
+    old_error: bool,
 }
 
 /// A command that is over.
@@ -4550,33 +4556,20 @@ impl AtaPort for AhciPort {
             disk.features = identify_ata_features(id);
         }
     }
-
-    /// A command that is under way ends without an answer.
-    fn reset(&self) -> bool {
-        loop {
-            if self.ahci.is_suspended() {
-                return false;
-            }
-            if let Some(_gate) = ReqGate::try_acquire(&self.ahci.req_gate) {
-                if self.ahci.is_suspended() {
-                    return false;
-                }
-                self.ahci.give_up_guest(self.port);
-                return self.ahci.port_restart(self.port).is_ok();
-            }
-            give_way();
-        }
-    }
 }
 
 /// What the port says of the command on it: whether it is over, and the
-/// [`PORT_IS_ERRORS`].
-fn command_progress(regs: &impl AhciRegs, off: u64) -> (bool, u32) {
+/// [`PORT_IS_ERRORS`] or [`PORT_IS_GONE`]. `old_error` is that of its
+/// [`Flight`].
+pub(crate) fn command_progress(regs: &impl AhciRegs, off: u64, old_error: bool) -> (bool, u32) {
     let done = regs.read32(off + PORT_CI) & 1 == 0;
     let mut errors = regs.read32(off + PORT_IS) & PORT_IS_ERRORS;
     // An interrupt of before the command may have cleared PORT_IS just now.
-    if regs.read32(off + PORT_TFD) & (ATA_BUSY | 1) == 1 {
+    if !old_error && regs.read32(off + PORT_TFD) & (ATA_BUSY | 1) == 1 {
         errors |= PORT_IS_TFES;
+    }
+    if regs.read32(off + PORT_SSTS) & 0xf != 3 {
+        errors |= PORT_IS_GONE;
     }
     (done || errors != 0, errors)
 }
@@ -4598,7 +4591,8 @@ impl Ahci {
     }
 
     /// The request gate once no port has a command on it. Those that have
-    /// one at `patience` are given up.
+    /// one at `patience` are given up. With a `patience` this is for suspend,
+    /// where no other task may run.
     fn quiet_gate(&self, patience: Option<narf_time::Deadline>) -> ReqGate<'_> {
         loop {
             let gate = ReqGate::acquire(&self.req_gate);
@@ -4613,14 +4607,19 @@ impl Ahci {
                 return gate;
             }
             drop(gate);
-            give_way();
+            if patience.is_some() {
+                let pause = narf_time::Deadline::after_ms(1);
+                narf_scheduler::responsive_spin_until(|| false, pause);
+            } else {
+                give_way();
+            }
         }
     }
 
     fn has_guest(&self, port: u8) -> bool {
         matches!(
             *self.guests[usize::from(port & 31)].lock(),
-            Guest::Running(_)
+            Guest::Running(_) | Guest::LookedAt
         )
     }
 
@@ -4636,10 +4635,11 @@ impl Ahci {
         self.has_guest(port)
     }
 
-    /// The command that is on the port, for who has the gate.
+    /// The command that is on the port, for who has the gate, and who says
+    /// what became of it.
     fn take_guest(&self, port: u8) -> Option<Flight> {
         let mut guest = self.guests[usize::from(port & 31)].lock();
-        match core::mem::replace(&mut *guest, Guest::None) {
+        match core::mem::replace(&mut *guest, Guest::LookedAt) {
             Guest::Running(flight) => Some(flight),
             other => {
                 *guest = other;
@@ -4655,7 +4655,7 @@ impl Ahci {
         };
         // In this order, so that one that ends right now has ended.
         let late = flight.deadline.expired();
-        let (over, _) = command_progress(&Abar(&self.mmio), port_off(port));
+        let (over, _) = command_progress(&Abar(&self.mmio), port_off(port), flight.old_error);
         let next = if over || late {
             Guest::Over(self.end_guest(port, flight, over))
         } else {
@@ -4757,7 +4757,7 @@ impl Ahci {
         let flight = self.start(port, tf, &data, 5_000)?;
         let regs = Abar(&self.mmio);
         let over = narf_scheduler::responsive_spin_until(
-            || command_progress(&regs, port_off(port)).0,
+            || command_progress(&regs, port_off(port), flight.old_error).0,
             flight.deadline,
         );
         let (end, page) = self.land(port, flight, over);
@@ -4873,6 +4873,7 @@ impl Ahci {
         regs.write32(off + PORT_IS, 0xffff_ffff);
         regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_FRE);
         regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_ST);
+        let old_error = regs.read32(off + PORT_TFD) & 1 != 0;
         compiler_fence(Ordering::SeqCst);
         regs.write32(off + PORT_CI, 1);
         let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
@@ -4883,6 +4884,7 @@ impl Ahci {
             len,
             deadline: narf_time::Deadline::after_ms(u64::from(timeout)),
             enabled,
+            old_error,
         })
     }
 
@@ -4903,11 +4905,12 @@ impl Ahci {
             to_host,
             len,
             enabled,
+            old_error,
             ..
         } = flight;
         compiler_fence(Ordering::SeqCst);
         // The last error may have come with the end.
-        let (_, errors) = command_progress(&regs, off);
+        let (_, errors) = command_progress(&regs, off, old_error);
         let registers = regs.read32(off + PORT_TFD);
         let mut stopped = port_idle(&regs, port_idx).is_ok();
         if !over || errors & !PORT_IS_TFES != 0 {
@@ -4920,6 +4923,9 @@ impl Ahci {
             // The engine may still write there.
             core::mem::forget(page);
             return (Err(AtaFailure::TimedOut), None);
+        }
+        if errors & PORT_IS_GONE != 0 {
+            return (Err(AtaFailure::Gone), Some(page));
         }
         if !over {
             return (Err(AtaFailure::TimedOut), Some(page));

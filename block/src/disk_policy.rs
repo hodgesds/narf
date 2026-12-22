@@ -1400,6 +1400,9 @@ impl BlockDeviceSync for PolicyGuard {
     fn held_back(&self) -> Option<crate::registry::HeldBack> {
         self.inner.held_back()
     }
+    fn is_suspended(&self) -> bool {
+        self.inner.is_suspended()
+    }
     fn is_ram_backed(&self) -> bool {
         self.inner.is_ram_backed()
     }

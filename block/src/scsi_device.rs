@@ -67,6 +67,15 @@ impl ScsiData<'_> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The same data, for one attempt of several.
+    pub fn reborrow(&mut self) -> ScsiData<'_> {
+        match self {
+            Self::None => ScsiData::None,
+            Self::In(data) => ScsiData::In(data),
+            Self::Out(data) => ScsiData::Out(data),
+        }
+    }
 }
 
 /// How a command ended.
@@ -474,12 +483,33 @@ impl ScsiDevice {
     }
 
     /// Send one command and wait for its end.
-    pub fn execute(&self, cdb: &[u8], data: ScsiData<'_>, timeout_ms: u32) -> ScsiResult {
-        let resid = data.len() as u32;
-        if self.is_gone() {
-            return ScsiResult::host(DID_NO_CONNECT, resid);
+    ///
+    /// While the device says BUSY or TASK SET FULL it is sent again, for as
+    /// long as the timeout (`ADD_TO_MLQUEUE`, `scsi_cmd_runtime_exceeced`).
+    pub fn execute(&self, cdb: &[u8], mut data: ScsiData<'_>, timeout_ms: u32) -> ScsiResult {
+        const STATUS_BUSY: u8 = 0x08;
+        const STATUS_TASK_SET_FULL: u8 = 0x28;
+        /// `SCSI_QUEUE_DELAY`.
+        const PAUSE_MS: u64 = 3;
+        let patience = narf_time::Deadline::after_ms(timeout_ms.into());
+        loop {
+            if self.is_gone() {
+                return ScsiResult::host(DID_NO_CONNECT, data.len() as u32);
+            }
+            let result = self.transport.execute(cdb, data.reborrow(), timeout_ms);
+            if result.host != DID_OK
+                || !matches!(result.status, STATUS_BUSY | STATUS_TASK_SET_FULL)
+                || patience.expired()
+            {
+                return result;
+            }
+            let pause = narf_time::Deadline::after_ms(PAUSE_MS);
+            while !pause.expired() {
+                if !narf_scheduler::cooperative_yield() {
+                    narf_scheduler::responsive_spin_until(|| false, pause);
+                }
+            }
         }
-        self.transport.execute(cdb, data, timeout_ms)
     }
 
     pub fn reset(&self, scope: ResetScope) -> bool {

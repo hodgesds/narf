@@ -189,8 +189,10 @@ fn smoke_scsi_command_lists() -> TestResult {
 }
 kernel_test_in!("block/scsi-device", smoke_scsi_command_lists);
 
-/// Answers INQUIRY after `attentions` UNIT ATTENTIONs.
+/// Answers INQUIRY after `attentions` UNIT ATTENTIONs, and every command after
+/// `busy` times BUSY.
 struct Unit {
+    busy: IrqSafeSpinLock<u8>,
     attentions: IrqSafeSpinLock<u8>,
     commands: IrqSafeSpinLock<Vec<u8>>,
 }
@@ -200,6 +202,11 @@ const INQUIRY: [u8; 36] = *b"\x05\x80\x06\x02\x1f\0\0\0VENDOR  PRODUCT ID      R
 impl ScsiTransport for Unit {
     fn execute(&self, cdb: &[u8], data: ScsiData<'_>, _: u32) -> ScsiResult {
         self.commands.lock().push(cdb[0]);
+        let mut busy = self.busy.lock();
+        if *busy != 0 {
+            *busy -= 1;
+            return ScsiResult::device(8, 0, &[]);
+        }
         let mut left = self.attentions.lock();
         if *left != 0 {
             *left -= 1;
@@ -218,6 +225,7 @@ impl ScsiTransport for Unit {
 
 fn unit(attentions: u8) -> Arc<Unit> {
     Arc::new(Unit {
+        busy: IrqSafeSpinLock::new(0),
         attentions: IrqSafeSpinLock::new(attentions),
         commands: IrqSafeSpinLock::new(Vec::new()),
     })
@@ -275,9 +283,21 @@ fn smoke_scsi_registry() -> TestResult {
     ];
     __set_policy_for_test(None);
 
+    // A busy device is asked again, for as long as the command may take.
+    *transport.busy.lock() = 2;
+    let patient = device.execute(&[0; 6], ScsiData::None, 10_000);
+    *transport.busy.lock() = 2;
+    let hurried = device.execute(&[0; 6], ScsiData::None, 0);
+    *transport.busy.lock() = 0;
+    transport.commands.lock().clear();
+
     scsi_device::remove(&device);
     let after = device.execute(&[0; 6], ScsiData::Out(&[0; 5]), 0);
     check!(known, "a device that was added");
+    check!(
+        patient.is_good() && (hurried.host, hurried.status) == (host_status::DID_OK, 8),
+        "a device that is busy"
+    );
     check!(
         open == [Ok(()), Err(Refusal::NotAllowed), Ok(())]
             && protected == [Err(Refusal::Protected), Err(Refusal::NotAllowed), Ok(())],

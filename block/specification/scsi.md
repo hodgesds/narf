@@ -46,9 +46,12 @@ A driver whose device takes SCSI commands registers a `ScsiDevice` with
 `scsi_device::add` beside its block device, if it has one, and takes it away
 with `remove`. Its `ScsiTransport::execute` sends one command, waits for its
 end and returns status, host status, residual and sense data (`ScsiResult`);
-it never retries. `/dev/sg*` and the `SG_IO` ioctls are its users
+it never retries. `ScsiDevice::execute` sends a command again while the device
+is busy (BUSY, TASK SET FULL), until its timeout has passed. `/dev/sg*` and the `SG_IO` ioctls are its users
 (`filesystem/specification/spec.md` §3.3.5). The block layer's own requests do
-not come this way, so they are not held up by a command that takes long.
+not come this way. Where the device takes one command at a time (SATA, USB
+bulk-only transport) they wait for the end of such a command, in
+`BlockDeviceSync::held_back` where the submitter is asynchronous.
 
 `ScsiDevice::check_command` says whether a user may send a command:
 `command_allowed` is Linux's list for those without `CAP_SYS_RAWIO`, and a

@@ -154,7 +154,7 @@ pub trait BlockDeviceSync: Send + Sync {
         None
     }
     /// While the device holds new requests back (a suspended device-mapper
-    /// device, or one mapped onto it): the wait until it may take them
+    /// device, one mapped onto it, or a disk with a command of `SG_IO`): the wait until it may take them
     /// again. `None` when a request would start now.
     ///
     /// The synchronous calls above sit such a time out themselves, with the
@@ -164,6 +164,12 @@ pub trait BlockDeviceSync: Send + Sync {
     /// Wrappers must forward it.
     fn held_back(&self) -> Option<HeldBack> {
         None
+    }
+    /// Whether what holds requests back is an administrator's doing, a
+    /// suspended device-mapper device, which may last: `sync(2)` leaves such
+    /// a device out. Wrappers must forward it.
+    fn is_suspended(&self) -> bool {
+        false
     }
     /// Whether [`Self::trim`] really deallocates on the device
     /// (NVMe Dataset Management / ATA DATA SET MANAGEMENT with the

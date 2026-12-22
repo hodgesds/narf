@@ -13,6 +13,7 @@ use narf_block::scsi_device::{host_status, ScsiData, ScsiResult, ScsiTransport};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::ahci::{command_progress, AhciRegs};
 use crate::satl::{AtaEnd, AtaFailure, AtaPort, Atapi, Satl, Taskfile};
 
 /// Status and error registers after a command that ended well.
@@ -198,7 +199,7 @@ fn smoke_satl_simulated_commands() -> TestResult {
     );
     let (r, _) = ask(&[0x12, 1, 0x42, 0, 64, 0], 64);
     check!(
-        key_of(&r) == Some((5, 0x24, 0)) && r.resid == 64,
+        key_of(&r) == Some((5, 0x24, 0)) && r.resid == 0,
         "a page there is not"
     );
     // The field pointer: byte 2 of the command.
@@ -251,7 +252,7 @@ fn smoke_satl_reads_and_writes() -> TestResult {
         "READ DMA"
     );
     check!(
-        r.is_good() && r.resid == 512 && data[..512] == [0xa5; 512] && data[512..] == [0; 512],
+        r.is_good() && r.resid == 0 && data[..512] == [0xa5; 512] && data[512..] == [0; 512],
         "data and residue of a read"
     );
     // The same past what 28 bits reach, and 256 sectors, which is a 0.
@@ -292,7 +293,7 @@ fn smoke_satl_reads_and_writes() -> TestResult {
         0,
     );
     check!(
-        key_of(&r) == Some((5, 0x21, 0)) && r.resid == 1024,
+        key_of(&r) == Some((5, 0x21, 0)) && r.resid == 0,
         "a read past the end"
     );
     let r = disk.execute(&[0x2a, 0, 0, 0, 0, 0, 0, 0, 3, 0], ScsiData::Out(&data), 0);
@@ -378,7 +379,7 @@ fn smoke_satl_ata_pass_through() -> TestResult {
     cdb[2] = 0x0e;
     let r = disk.execute(&cdb, ScsiData::In(&mut data), 0);
     check!(
-        r.status == 2 && key_of(&r).is_some_and(|s| s.0 == 0xb) && r.resid == 512,
+        r.status == 2 && key_of(&r).is_some_and(|s| s.0 == 0xb) && r.resid == 0,
         "a command that is aborted"
     );
     // The transfer mode is not the user's, and neither is a device reset.
@@ -393,10 +394,78 @@ fn smoke_satl_ata_pass_through() -> TestResult {
     set_mode[1] = 1 << 1;
     let r = disk.execute(&set_mode, ScsiData::None, 0);
     check!(key_of(&r) == Some((5, 0x24, 0)), "a reset protocol");
+    // A disk would wait for data that never come, and READ MULTIPLE was never
+    // set up.
+    cdb[14] = 0xec;
+    let r = disk.execute(&cdb, ScsiData::None, 0);
+    check!(
+        key_of(&r) == Some((0xb, 0, 0)),
+        "PIO data in without a buffer"
+    );
+    cdb[14] = 0xc4;
+    let r = disk.execute(&cdb, ScsiData::In(&mut data), 0);
+    check!(key_of(&r) == Some((0xb, 0, 0)), "READ MULTIPLE");
     check!(port.count() == count, "neither may get to the disk");
     TestResult::Pass
 }
 kernel_test_in!("drivers/ahci/satl", smoke_satl_ata_pass_through);
+
+/// The registers of a port: CI, IS, TFD and SSTS.
+struct Port {
+    ci: u32,
+    is: u32,
+    tfd: u32,
+    ssts: u32,
+}
+
+impl AhciRegs for Port {
+    fn read32(&self, off: u64) -> u32 {
+        match off {
+            0x38 => self.ci,
+            0x10 => self.is,
+            0x20 => self.tfd,
+            0x28 => self.ssts,
+            _ => 0,
+        }
+    }
+    fn write32(&self, _off: u64, _val: u32) {}
+}
+
+/// When a command of `SG_IO` on a port is over.
+fn smoke_ahci_command_progress() -> TestResult {
+    const TFES: u32 = 1 << 30;
+    let port = Port {
+        ci: 1,
+        is: 0,
+        tfd: 0x150,
+        ssts: 0x133,
+    };
+    check!(
+        command_progress(&port, 0, false) == (false, 0),
+        "still with the device"
+    );
+    let failed = Port { tfd: 0x451, ..port };
+    check!(
+        command_progress(&failed, 0, false) == (true, TFES),
+        "an error of this command"
+    );
+    check!(
+        command_progress(&failed, 0, true) == (false, 0),
+        "an error that was there before"
+    );
+    let again = Port { is: TFES, ..failed };
+    check!(
+        command_progress(&again, 0, true) == (true, TFES),
+        "another error after an earlier one"
+    );
+    let done = Port { ci: 0, ..port };
+    check!(command_progress(&done, 0, false) == (true, 0), "done");
+    let unplugged = Port { ssts: 0, ..port };
+    let (over, errors) = command_progress(&unplugged, 0, false);
+    check!(over && errors & !TFES != 0, "no device any more");
+    TestResult::Pass
+}
+kernel_test_in!("drivers/ahci/satl", smoke_ahci_command_progress);
 
 fn smoke_satl_mode_select() -> TestResult {
     let (disk, port) = fixture();

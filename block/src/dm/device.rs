@@ -176,6 +176,9 @@ impl BlockDeviceSync for TableDevice {
     fn held_back(&self) -> Option<crate::registry::HeldBack> {
         self.dev.held_back()
     }
+    fn is_suspended(&self) -> bool {
+        self.dev.is_suspended()
+    }
     fn capabilities(&self) -> BlockCaps {
         self.dev.capabilities()
     }
