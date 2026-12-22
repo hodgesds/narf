@@ -505,6 +505,12 @@ pub(super) fn session_to_parent(task: u64, cred: &Cred) -> Result<(), i64> {
     }
     let old = with_gifts(|gifts| gifts.insert(parent, ring));
     drop(old);
+    // A task that exits first gives its children away and then forgets its
+    // gifts. This one may have come after that.
+    if crate::handlers::parent_of_get(pid) != Some(parent) {
+        forget(parent);
+        return Err(EPERM);
+    }
     Ok(())
 }
 

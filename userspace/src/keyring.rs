@@ -364,8 +364,14 @@ fn keyctl(operation: u32, [a, b, c, d]: [u64; 4], compat: bool) -> Result<i64, i
         KEYCTL_READ => read(&caller, a as i32, b, c as usize),
         KEYCTL_INSTANTIATE => {
             let data = match b {
-                0 => Vec::new(),
-                b => alloc::vec![(b, c as usize)],
+                b if b != 0 && c != 0 => {
+                    // `import_ubuf`, which looks at no more than it would read.
+                    let len = (c as usize).min(MAX_PAYLOAD + 1);
+                    crate::handlers::validate_rw_user_range(b, len)
+                        .map_err(|errno| errno as i64)?;
+                    alloc::vec![(b, len)]
+                }
+                _ => Vec::new(),
             };
             instantiate(&caller, a as i32, &data, d as i32).map(done)
         }
@@ -427,7 +433,13 @@ fn join_session(caller: &Caller, name: u64) -> Result<i64, i64> {
     {
         return Err(EPERM);
     }
-    process::join_session(caller.task, &caller.cred, name.as_deref()).map(|ring| serial_of(&ring))
+    let ring = process::join_session(caller.task, &caller.cred, name.as_deref())?;
+    // Linux has no number for a caller who is in that session already.
+    let is_own = |own: &Arc<Key>| Arc::ptr_eq(own, &ring);
+    if name.is_some() && caller.cred.keys.session().is_some_and(is_own) {
+        return Ok(0);
+    }
+    Ok(serial_of(&ring))
 }
 
 /// `keyctl_update_key`.
@@ -470,18 +482,12 @@ fn chown(caller: &Caller, id: i32, uid: u32, gid: u32) -> Result<(), i64> {
     let cred = &caller.cred;
     let in_group =
         |gid: u32| gid == cred.ids.fsgid || cred.groups.as_ref().is_some_and(|g| g.contains(&gid));
-    let gives_away = uid.is_some_and(|uid| uid != key.uid())
-        || gid.is_some_and(|gid| gid != key.gid() && !in_group(gid));
-    if gives_away && !crate::handlers::capable(CAP_SYS_ADMIN) {
-        return Err(EACCES);
-    }
-    if let Some(uid) = uid {
-        key.change_owner(uid)?;
-    }
-    if let Some(gid) = gid {
-        key.set_gid(gid);
-    }
-    Ok(())
+    let is_admin = crate::handlers::capable(CAP_SYS_ADMIN);
+    key.chown(uid, gid, |key| {
+        let gives_away = uid.is_some_and(|uid| uid != key.uid())
+            || gid.is_some_and(|gid| gid != key.gid() && !in_group(gid));
+        is_admin || !gives_away
+    })
 }
 
 /// `keyctl_setperm_key`.
@@ -491,11 +497,8 @@ fn set_perm(caller: &Caller, id: i32, perm: u32) -> Result<(), i64> {
         return Err(EINVAL);
     }
     let key = lookup(id, true, true, Need::Rights(SETATTR))?.key;
-    if key.uid() != caller.cred.ids.fsuid && !crate::handlers::capable(CAP_SYS_ADMIN) {
-        return Err(EACCES);
-    }
-    key.set_perm(perm);
-    Ok(())
+    let is_admin = crate::handlers::capable(CAP_SYS_ADMIN);
+    key.set_perm(perm, caller.cred.ids.fsuid, is_admin)
 }
 
 /// The key `id`, with `need` or with the authority to make it.

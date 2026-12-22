@@ -134,10 +134,10 @@ fn describe(out: &mut Vec<u8>, key: &Key, state: State) {
 
 /// The thread that a key is being made for, as the calling task knows it.
 fn visible_pid(task: u64) -> u64 {
-    let tid = crate::handlers::task_to_linux_tid_raw(task).unwrap_or(0);
+    let tid = crate::handlers::task_to_linux_tid_raw(task);
     #[cfg(feature = "container")]
-    let tid = crate::pid_ns::ns_visible_inner(current_task_id(), tid).unwrap_or(0);
-    tid
+    let tid = tid.and_then(|tid| crate::pid_ns::ns_visible_inner(current_task_id(), tid));
+    tid.unwrap_or(0)
 }
 
 /// How long the key still lives.

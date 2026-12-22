@@ -8,7 +8,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
@@ -544,8 +544,13 @@ fn find_circle(ring: &Arc<Key>, below: &Arc<Key>) -> Result<(), i64> {
 /// by its name. Never drop a key with this held.
 static NAMES: IrqSafeSpinLock<BTreeMap<Name, Weak<Key>>> = IrqSafeSpinLock::new(BTreeMap::new());
 
-/// The namespace is [`super::process::ns_id`] of who made the keyring.
-type Name = (Arc<[u8]>, u64, i32);
+/// The name, the namespace ([`super::process::ns_id`]) of who made the keyring
+/// and its number in [`NAMED`]: of several, the oldest is found first, and
+/// nobody gets in front of a keyring that others join.
+type Name = (Arc<[u8]>, u64, u64);
+
+/// How many keyrings have been put on the list.
+static NAMED: AtomicU64 = AtomicU64::new(0);
 
 /// `keyring_publish_name`. The names that start with a dot are the kernel's.
 pub(super) fn publish_name(ring: &Arc<Key>, ns: u64) {
@@ -553,10 +558,12 @@ pub(super) fn publish_name(ring: &Arc<Key>, ns: u64) {
     if name.first() == Some(&b'.') {
         return;
     }
+    let at = NAMED.fetch_add(1, Ordering::Relaxed);
     ring.named_in.store(ns, Ordering::Relaxed);
+    ring.named_at.store(at, Ordering::Relaxed);
     NAMES
         .lock()
-        .insert((name.clone(), ns, ring.serial), Arc::downgrade(ring));
+        .insert((name.clone(), ns, at), Arc::downgrade(ring));
 }
 
 /// The keyring is gone.
@@ -564,7 +571,8 @@ pub(super) fn forget_name(ring: &Key) {
     let ns = ring.named_in.load(Ordering::Relaxed);
     if ns != NO_NAMESPACE {
         let name = ring.index.description.clone();
-        NAMES.lock().remove(&(name, ns, ring.serial));
+        let at = ring.named_at.load(Ordering::Relaxed);
+        NAMES.lock().remove(&(name, ns, at));
     }
 }
 
@@ -574,7 +582,7 @@ pub(super) fn find_named(name: &[u8], cred: &Cred) -> Result<Arc<Key>, i64> {
     let name: Arc<[u8]> = Arc::from(name);
     let named: Vec<Arc<Key>> = NAMES
         .lock()
-        .range((name.clone(), ns, i32::MIN)..=(name, ns, i32::MAX))
+        .range((name.clone(), ns, 0)..=(name, ns, u64::MAX))
         .filter_map(|(_, ring)| ring.upgrade())
         .collect();
     named

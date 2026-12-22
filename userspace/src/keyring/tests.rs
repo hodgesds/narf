@@ -50,6 +50,7 @@ fn with_keys(body: impl FnOnce() -> Outcome) -> TestResult {
 fn run_as(task: u64, uid: u32) {
     set_task(task);
     __test_set_fsids(task, uid, uid);
+    crate::cred::update(task, |cred| (cred.ids.suid, cred.ids.sgid) = (uid, uid));
     __test_set_caps(task, 0, 0);
 }
 
@@ -472,9 +473,22 @@ fn smoke_keyring_sessions() -> TestResult {
             ctl2(KEYCTL_SETPERM, named as i32, 0x3f1b_0000) == 0,
             "KEYCTL_SETPERM of the session",
         )?;
-        check(join(Some("t:shared")) == named, "joining it again")?;
+        // Which the maker is in already.
+        check(join(Some("t:shared")) == 0, "joining it again")?;
+        check(ring_id(SESSION, false) == named, "the same session")?;
         run_as(THIRD, 1000);
         check(join(Some("t:shared")) == named, "joining an open session")?;
+        // Of several with the name, the oldest is the one to join.
+        for _ in 0..8 {
+            let ring = new_ring("t:shared", THREAD)?;
+            check(
+                ctl2(KEYCTL_SETPERM, ring, 0x3f1b_0000) == 0,
+                "KEYCTL_SETPERM of another one",
+            )?;
+            check(join(None) > 0, "a session in between")?;
+            check(join(Some("t:shared")) == named, "a newer keyring won")?;
+            check(ctl2(KEYCTL_UNLINK, ring, THREAD) == 0, "KEYCTL_UNLINK")?;
+        }
 
         // KEYCTL_SESSION_TO_PARENT.
         let own = join(None);

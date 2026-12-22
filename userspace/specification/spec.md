@@ -4432,7 +4432,9 @@ all, and root the `root_` ones. A key counts its description, its contents and
 **Making a key on request.** `request_key(2)` with callout information starts
 `/sbin/request-key create KEY UID GID THREAD PROCESS SESSION` through
 `umh::run_helper` (`UMH_WAIT_PROC`) with the authority to make that one key in
-its session keyring, and waits for it. `KEYCTL_INSTANTIATE`,
+its session keyring, and waits for it. Any user can cause that, so a helper is
+looked up in the initial mount namespace and root (`umh::walks_as_kernel`), not
+in the caller's. The same goes for the `core_pattern` helper. `KEYCTL_INSTANTIATE`,
 `KEYCTL_INSTANTIATE_IOV`, `KEYCTL_NEGATE` and `KEYCTL_REJECT` use the authority
 up. Without an answer the key is a negative one for 60 seconds.
 

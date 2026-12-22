@@ -6,8 +6,7 @@
 //! The removal of links to dead keys. A key without links or other users goes
 //! by itself; a link in a keyring that nobody looks at would keep it.
 
-use core::sync::atomic::{AtomicI64, Ordering};
-
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
@@ -17,15 +16,19 @@ use super::ring;
 /// `key_gc_work` and `key_gc_timer`.
 static WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(run), false);
 
-/// `key_gc_next_run`: when the work is due, in wall-clock seconds.
-static NEXT: AtomicI64 = AtomicI64::new(NEVER);
+/// `key_gc_next_run`: when the work is due, in wall-clock seconds. The work is
+/// scheduled under this lock, or of two callers the one with the later time
+/// could have the last word on the timer.
+static NEXT: IrqSafeSpinLock<i64> = IrqSafeSpinLock::new(NEVER);
 
-/// `key_schedule_gc`: look for dead keys at `at`, or sooner. Nothing here takes
-/// a lock of the key service.
+/// `key_schedule_gc`: look for dead keys at `at`, or sooner. The caller may
+/// hold the lock of a key.
 pub(super) fn schedule(at: i64) {
-    if NEXT.fetch_min(at, Ordering::AcqRel) <= at {
+    let mut next = NEXT.lock();
+    if *next <= at {
         return;
     }
+    *next = at;
     let seconds = at.saturating_sub(key::now()).max(0) as u64;
     let delay = timer::ns_to_jiffies(seconds.saturating_mul(1_000_000_000));
     // SAFETY: the delayed work is a static.
@@ -35,7 +38,7 @@ pub(super) fn schedule(at: i64) {
 /// `key_garbage_collector`.
 fn run(_: WorkRef) {
     // Whoever schedules from here on finds nothing scheduled.
-    NEXT.store(NEVER, Ordering::Release);
+    *NEXT.lock() = NEVER;
     let next = collect(key::now());
     if next != NEVER {
         schedule(next);

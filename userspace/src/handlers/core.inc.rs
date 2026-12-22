@@ -6262,7 +6262,7 @@ unsafe fn write_pipe_user(
 /// against `ACCESS_OK_LIMIT`: null passes (a zero-length null range
 /// succeeds, a nonzero one faults at the copy), and a zero-length
 /// address above the limit still fails.
-fn validate_rw_user_range(ptr: u64, len: usize) -> Result<(), u64> {
+pub(crate) fn validate_rw_user_range(ptr: u64, len: usize) -> Result<(), u64> {
     let Some(end) = ptr.checked_add(len as u64) else {
         return Err(EFAULT as u64);
     };

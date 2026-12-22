@@ -219,6 +219,8 @@ pub(super) struct Key {
     pub(super) body: IrqSafeSpinLock<Body>,
     /// The user namespace whose list has the name of this keyring.
     pub(super) named_in: AtomicU64,
+    /// Its place among the keyrings of that name there, the oldest first.
+    pub(super) named_at: AtomicU64,
     /// Level 1 once the key is constructed. `None` if nobody was asked to.
     constructed: Option<Readiness>,
 }
@@ -323,6 +325,7 @@ impl Key {
                 sealed: false,
             }),
             named_in: AtomicU64::new(NO_NAMESPACE),
+            named_at: AtomicU64::new(0),
             constructed: spec.constructing.then(|| Readiness::new(0)),
         });
         INDEX.lock().insert(key.serial, Arc::downgrade(&key));
@@ -354,8 +357,16 @@ impl Key {
         self.perm.load(Ordering::Relaxed)
     }
 
-    pub(super) fn set_perm(&self, perm: u32) {
+    /// `keyctl_setperm_key` by the owner `uid`, or by whom `is_admin` says is
+    /// above that.
+    pub(super) fn set_perm(&self, perm: u32, uid: u32, is_admin: bool) -> Result<(), i64> {
+        // Nobody else gets the key in between.
+        let _body = self.body.lock();
+        if self.uid() != uid && !is_admin {
+            return Err(EACCES);
+        }
         self.perm.store(perm, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(super) fn expiry(&self) -> i64 {
@@ -545,13 +556,29 @@ impl Key {
         self.has(INVALIDATED) || self.expiry().saturating_add(gc_delay()) <= now
     }
 
-    /// The `chown` half of `keyctl_chown_key`: another owner, if there is room
-    /// for the key in that one's quota.
-    pub(super) fn change_owner(&self, uid: u32) -> Result<(), i64> {
+    /// The locked half of `keyctl_chown_key`: another owner, if there is room
+    /// for the key in that one's quota, and another group. `may` says whether
+    /// the caller may do that to the key as it is.
+    pub(super) fn chown(
+        &self,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        may: impl FnOnce(&Self) -> bool,
+    ) -> Result<(), i64> {
         let mut body = self.body.lock();
-        if self.uid() == uid {
-            return Ok(());
+        if !may(self) {
+            return Err(EACCES);
         }
+        if let Some(uid) = uid.filter(|&uid| uid != self.uid()) {
+            self.change_owner(&mut body, uid)?;
+        }
+        if let Some(gid) = gid {
+            self.set_gid(gid);
+        }
+        Ok(())
+    }
+
+    fn change_owner(&self, body: &mut Body, uid: u32) -> Result<(), i64> {
         let instantiated = usize::from(self.state() != State::Uninstantiated);
         let quota = body.quota;
         with_users(uid, |usage| {

@@ -443,7 +443,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .and_then(|name| {
             let resolved = match root {
                 Some(prefix) if prefix != "/" => alloc::format!("{}{}", prefix, name),
-                Some(_) => alloc::string::String::from(name),
+                // The initial root, for a program that the kernel starts.
+                Some(_) => crate::handlers::resolve_vfs_symlink_path(name, true)?,
                 None => crate::handlers::resolve_vfs_symlink_path(
                     &crate::handlers::resolve_from_pin(crate::handlers::current_task_id(), name),
                     true,
