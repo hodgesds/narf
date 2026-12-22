@@ -159,6 +159,9 @@ pub mod rel {
     pub const REL_DIAL: u16 = 0x07;
     pub const REL_WHEEL: u16 = 0x08;
     pub const REL_MISC: u16 = 0x09;
+    /// [`REL_WHEEL`] and [`REL_HWHEEL`] in 120ths of a detent.
+    pub const REL_WHEEL_HI_RES: u16 = 0x0b;
+    pub const REL_HWHEEL_HI_RES: u16 = 0x0c;
 }
 
 /// `EV_KEY` button codes for mouse buttons.
@@ -923,6 +926,13 @@ pub trait OutputSink: Send + Sync {
     /// An LED of the device changed, or a sound or force-feedback event was
     /// sent to it. May be called from an IRQ.
     fn output(&self, ev: EvdevEvent);
+
+    /// A client opened the device, from task context. The first of them is
+    /// Linux's `input_dev::open`.
+    fn client_opened(&self) {}
+
+    /// A client closed it; the last of them is `input_dev::close`.
+    fn client_closed(&self) {}
 }
 
 /// The driver's half of a device that takes more than it gives.
@@ -2224,6 +2234,9 @@ impl Drop for Reader {
         }
         self.node.release_client(self.slot);
         self.node.readers.fetch_sub(1, Ordering::AcqRel);
+        if let Some(output) = &self.node.outputs.event {
+            output.client_closed();
+        }
     }
 }
 
@@ -2348,10 +2361,16 @@ impl Router {
     /// device id is not found or is already dead.
     pub fn open_reader(&self, id: DeviceId) -> Option<Reader> {
         let g = self.inner.lock();
-        g.devices
+        let reader = g
+            .devices
             .iter()
             .find(|n| n.id == id && n.is_alive())
-            .map(|n| Reader::new(Arc::clone(n)))
+            .map(|n| Reader::new(Arc::clone(n)))?;
+        drop(g);
+        if let Some(output) = &reader.node.outputs.event {
+            output.client_opened();
+        }
+        Some(reader)
     }
 
     /// Dispatch one event to the node identified by `id`. Silently

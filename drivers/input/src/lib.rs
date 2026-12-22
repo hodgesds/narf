@@ -27,6 +27,7 @@ pub mod goodix_gt9xx_config;
 pub mod goodix_gt9xx_irq;
 pub mod hid_desc_validate;
 pub mod hid_elan;
+pub mod hid_generic;
 pub mod hid_goodix;
 pub mod hid_mt_apple_touchbar;
 pub mod hid_mt_btn_tool;
@@ -134,6 +135,10 @@ pub fn register_initcalls() {
     // logs the NSMU classification there, and the i2c-HID PM
     // hooks honour the 27c6:0d42 resume wakeup delay.
     hid_goodix::register_initcalls();
+
+    // hid-generic — takes the HID devices no driver above serves: those
+    // of `/dev/uhid`.
+    hid_generic::register_initcalls();
 
     // goodix-berlin — banner + GT9916 I2C client probe. The Berlin
     // core + I2C transport (issue #2811) probes `gt9916` clients,

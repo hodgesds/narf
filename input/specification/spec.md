@@ -149,13 +149,15 @@ All code is derived strictly from the references below.
   the device and each sound and force-feedback event sent to it as an
   `EvdevEvent` (Linux `input_dev::event`), beside the bitmap hook below. With
   it, `EV_FF` events do not reach `ff::FfDevice`, whose driver is then asked
-  for uploads and erases only, and to stop an effect being erased.
+  for uploads and erases only, and to stop an effect being erased. The same
+  sink hears of each reader that opens and closes the device
+  (`OutputSink::client_opened` / `client_closed`, Linux `input_dev::open`).
 - `evdev` input filter: `DeviceNode::dispatch_change` is `dispatch` with the
   rules of Linux `input_event`: a key, switch, LED or axis that already has
   the value reported is left out (an MT axis compared in its slot, and
   `ABS_MT_SLOT` sent only before an axis that goes out), as are
   a relative move of 0 and a `SYN_DROPPED`, and an axis is smoothed by its
-  fuzz. `/dev/uinput` and the gamepad driver report through it; other
+  fuzz. `/dev/uinput`, hid-generic and the gamepad driver report through it; other
   drivers use `dispatch`, which takes events as they are.
 - `evdev` LED output surface: `DeviceCaps::ledbit` (declared via
   `add_led`) advertises `EV_LED` codes. The input core owns the
@@ -272,6 +274,12 @@ All code is derived strictly from the references below.
   (`Err(Unsupported)` = no interrupt-OUT path, which makes hidraw fall
   back to SET_REPORT); `raw_request` is `hid_hw_raw_request` with
   `buf[0]` the report ID. `HidIoError` carries the transport errno.
+  `HidDevice::hw_open` / `hw_close` count users (`hid_hw_open`): the first
+  and the last call the transport's `open` / `close`, which default to
+  nothing. A transport without input processing of its own calls
+  `HidDevice::bind`, which offers the device to the driver installed with
+  `set_probe`; a bound `HidDriver` gets every report after the
+  subscribers and is dropped on `unregister`.
   The one change hook (`set_change_hook`, installed by the
   filesystem's hidraw publisher) sees `Added` / `Removed`, with
   devices registered before it replayed; it runs with no registry

@@ -233,6 +233,32 @@ impl ReportDescriptor {
         self.fields.iter().filter(move |f| f.report_id == id)
     }
 
+    /// Whether reports of `kind` start with an id
+    /// (`report_enum->numbered`).
+    pub fn is_numbered(&self, kind: FieldKind) -> bool {
+        self.fields
+            .iter()
+            .any(|f| f.kind == kind && f.report_id != 0)
+    }
+
+    /// The bounds Linux's `hid_open_report` puts on a field: elements of at
+    /// most 256 bits, at most `HID_MAX_USAGES` of them and of usages, and
+    /// reports of at most `HID_MAX_BUFFER_SIZE` bytes.
+    pub fn within_limits(&self) -> bool {
+        const MAX_USAGES: u32 = 12288;
+        const MAX_REPORT_BITS: u32 = (16384 - 1) * 8;
+        self.fields.iter().all(|f| {
+            let range = match (f.usage_min, f.usage_max) {
+                (Some((_, min)), Some((_, max))) => u32::from(max.saturating_sub(min)),
+                _ => 0,
+            };
+            f.report_size <= 256
+                && f.report_count <= MAX_USAGES
+                && range < MAX_USAGES
+                && f.bit_offset + f.report_size * f.report_count <= MAX_REPORT_BITS
+        })
+    }
+
     /// Total bit length of the body of the report with the given
     /// report id (excluding the 1-byte report-id prefix). Useful for
     /// validating that a runtime report has at least the right
