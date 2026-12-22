@@ -250,7 +250,7 @@ options, creator uid/gid and whether this is the initial mount namespace.
 in the initial user namespace (EACCES without it). The interface version is
 Linux v6.8's, 4.48.0; a status asked for as an IMA measurement is EINVAL. The
 targets are those of `narf_block::dm` (block spec §3.10): `linear`, `striped`,
-`zero`, `error` and `crypt`.
+`zero`, `error`, `crypt` and `verity`.
 
 All 18 commands are implemented (`drivers/md/dm-ioctl.c`):
 
@@ -373,6 +373,9 @@ away, where the next one of that name has them).
 LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
 `BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
 accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
+
+A target may announce a condition of its own in a CHANGE uevent of the mapping
+(`EventSink::uevent`): `verity` names a corrupt block.
 
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
@@ -1417,6 +1420,13 @@ text:
 The state is per thread: `ThreadStat` carries the same two fields, and
 `/proc/<pid>/task/<tid>/status` and `/proc/<tid>/status` report the
 thread's own.
+
+`procfs::install_time_ns_hooks` connects time namespaces (container builds).
+`/proc/<pid>/timens_offsets` (0644) shows and sets the offsets of the namespace
+that the process's children get, and `/proc/<pid>/ns/` has `time` and
+`time_for_children`. `/proc/uptime` and `btime` in `/proc/stat` are in the
+reader's CLOCK_BOOTTIME.
+
 `open_instance_checked` runs after open permission checks, accepts whether
 write access was requested, and can reject the open. It defaults to calling
 `open_instance`; `O_PATH` bypasses per-open setup. Procfs map nodes use it to

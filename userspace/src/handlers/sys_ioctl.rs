@@ -2056,10 +2056,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 // 5 = PID ns, 6 = PID-for-children: NARF tracks one
                 // per-task pid-ns, serve it for both.
                 5 | 6 => Some(NsFlavour::Pid),
+                7 => Some(NsFlavour::Time),
+                8 => Some(NsFlavour::TimeForChildren),
                 9 => Some(NsFlavour::User),
                 10 => Some(NsFlavour::Uts),
-                // 7/8 = time namespaces — not modelled; fall through to
-                // the generic ENOTTY arm below (Linux pre-6.13 shape).
                 _ => None,
             };
             let Some(target_task) = pidfd_task(&state) else {
