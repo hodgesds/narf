@@ -3704,9 +3704,14 @@ fn fanotify_resolve_object(abs: &str) -> Option<Arc<dyn narf_filesystem::FileOps
     poll_blocking(narf_filesystem::resolve_async(root, &rel))?.ok()
 }
 
-/// Resolve `abs` and install a fresh read fd for open_by_handle_at.
+/// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
+/// is looked up in the caller's mount namespace, where `name_to_handle_at`
+/// found it and where the descriptor's name is read.
 fn fanotify_open_object(task: u64, abs: &str) -> i32 {
-    let Some(ops) = fanotify_resolve_object(abs) else {
+    let Some(ops) = current_resolve_absolute(abs, |_fs, root, rel| {
+        poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
+    })
+    .flatten() else {
         return -1;
     };
     match fd::install(
@@ -3718,7 +3723,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> i32 {
             status_flags: crate::fd::O_RDONLY,
         },
     ) {
-        Some(n) => n as i32,
+        Some(n) => {
+            crate::mqueue::notify_open(abs);
+            crate::mqueue::register_fd_path(task, n, abs, current_mount_id_at(abs));
+            n as i32
+        }
         None => -1,
     }
 }

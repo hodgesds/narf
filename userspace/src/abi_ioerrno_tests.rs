@@ -3054,6 +3054,94 @@ kernel_test_in!(
     smoke_abi_ioerrno_linkat_across_filesystems_is_exdev
 );
 
+/// `open_by_handle_at` opens a file without the walk that would have checked
+/// search permission on the way to it, so `may_decode_fh` wants
+/// CAP_DAC_READ_SEARCH in the initial user namespace, before it decodes the
+/// handle and after `handle_to_path` has checked the header.
+fn smoke_abi_ioerrno_open_by_handle_at_needs_dac_read_search() -> TestResult {
+    const DAC_OVERRIDE: u64 = 1 << 1;
+    const DAC_READ_SEARCH: u64 = 1 << 2;
+    with_memfs("/abi-fhcap", "fhcap", &[("f", b"hi")], || {
+        let path = b"/abi-fhcap/f\0";
+        let mut handle = [0u8; 64];
+        handle[..4].copy_from_slice(&56u32.to_ne_bytes());
+        let mut mount_id = 0i32;
+        expect(
+            call(
+                Syscall::NameToHandleAt.raw(),
+                a4(
+                    AT_FDCWD,
+                    path.as_ptr() as u64,
+                    handle.as_mut_ptr() as u64,
+                    &mut mount_id as *mut i32 as u64,
+                    0,
+                ),
+            ),
+            0,
+            "name_to_handle_at setup failed",
+        )?;
+        let open = |handle: &[u8]| {
+            call(
+                Syscall::OpenByHandleAt.raw(),
+                a2(AT_FDCWD, handle.as_ptr() as u64, 0),
+            )
+        };
+        let task = crate::handlers::current_task_id();
+        // CAP_DAC_OVERRIDE is a different capability and does not stand in.
+        for caps in [0, DAC_OVERRIDE] {
+            crate::handlers::__test_set_caps(task, caps, caps);
+            expect(
+                open(&handle),
+                EPERM,
+                "open_by_handle_at without CAP_DAC_READ_SEARCH was not EPERM",
+            )?;
+        }
+        // A handle of an unknown type is not decoded to find that out, and a
+        // malformed header is still the first thing refused.
+        let mut other = handle;
+        other[4..8].copy_from_slice(&0x1234i32.to_ne_bytes());
+        expect(
+            open(&other),
+            EPERM,
+            "an unprivileged caller learned whether a handle decodes",
+        )?;
+        other[..4].copy_from_slice(&0u32.to_ne_bytes());
+        expect(
+            open(&other),
+            EINVAL,
+            "a zero-length handle was not EINVAL before the capability check",
+        )?;
+        crate::handlers::__test_set_caps(task, DAC_READ_SEARCH, DAC_READ_SEARCH);
+        match open(&handle) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("open_by_handle_at with CAP_DAC_READ_SEARCH failed"),
+        }
+        // The capability `unshare(CLONE_NEWUSER)` hands out is held over the
+        // new namespace only.
+        #[cfg(feature = "container")]
+        {
+            const CLONE_NEWUSER: u64 = 0x1000_0000;
+            expect(
+                call(Syscall::Unshare.raw(), a0(CLONE_NEWUSER)),
+                0,
+                "unshare(CLONE_NEWUSER) failed",
+            )?;
+            expect(
+                open(&handle),
+                EPERM,
+                "a user namespace's own capability opened a handle",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_open_by_handle_at_needs_dac_read_search
+);
+
 /// O_TMPFILE must mint the anonymous inode with the CREATING task's ownership
 /// (Linux `vfs_tmpfile` → `inode_init_owner`), not a hardcoded root:0600.
 ///

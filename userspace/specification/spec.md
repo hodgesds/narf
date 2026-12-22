@@ -2473,6 +2473,10 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
+`open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
+namespace, except for a namespace handle, which has nsfs's own rule. A file
+handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
+relaxation for a caller privileged over the mount is not offered.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
