@@ -49,6 +49,7 @@ use alloc::vec::Vec;
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::registry::BusLock;
 use crate::{SpiBus, SpiError, SpiMode};
 
 /// `of_match_table` row this driver claims.
@@ -248,6 +249,9 @@ pub struct BcmSpi<R: BcmRegs> {
     /// life of the bus; `None` when resolution deferred.
     clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<State>,
+    /// One transfer at a time. Interrupts stay on: a transfer lasts as
+    /// long as the bytes take on the wire.
+    engine: BusLock,
 }
 
 impl<R: BcmRegs> BcmSpi<R> {
@@ -258,6 +262,7 @@ impl<R: BcmRegs> BcmSpi<R> {
             num_cs,
             core_hz: None,
             clock: None,
+            engine: BusLock::default(),
             state: IrqSafeSpinLock::new(State {
                 mode: SpiMode::Mode0,
                 cs: 0,
@@ -342,9 +347,9 @@ impl<R: BcmRegs> SpiBus for BcmSpi<R> {
         if len > u16::MAX as usize {
             return Err(SpiError::BufferTooLarge);
         }
-        let state = self.state.lock();
+        let _engine = self.engine.lock();
+        let cs = self.cs_value(&self.state.lock());
         self.regs.write32(REG_DLEN, len as u32);
-        let cs = self.cs_value(&state);
         self.regs
             .write32(REG_CS, cs | CS_CLEAR_RX | CS_CLEAR_TX | CS_TA);
         let mut sent = 0;

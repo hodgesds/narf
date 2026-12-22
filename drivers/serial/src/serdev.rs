@@ -34,9 +34,14 @@
 //! The console UART never becomes a controller: its bytes belong to the
 //! console.
 //!
-//! LINUX-GAP: no `/sys/bus/serial`; no Apple `baud` property; PCI UARTs
-//! have no companion here, so devices behind them are not found; ports a
-//! loadable module publishes are not controllers.
+//! A probe that has to wait for a provider is retried by
+//! [`probe_deferred`], which every `narf_bus::probe_all_dt` walk runs.
+//!
+//! LINUX-GAP: no `/sys/bus/serial`; no DMI table of tablets whose UART
+//! devices are bogus (`acpi_quirk_skip_serdev_enumeration`); no Apple
+//! `baud` property; PCI UARTs have no companion here, so devices behind
+//! them are not found; ports a loadable module publishes are not
+//! controllers.
 
 use alloc::format;
 use alloc::string::String;
@@ -96,6 +101,11 @@ pub struct SerdevDevice {
     driver: IrqSafeSpinLock<Option<&'static str>>,
     /// A probe is running or a driver is bound.
     busy: AtomicBool,
+    /// A driver was turned away while `busy` was set: offer the device
+    /// again.
+    again: AtomicBool,
+    /// A probe is waiting for a provider ([`ProbeError::Other`]).
+    waiting: AtomicBool,
 }
 
 impl SerdevDevice {
@@ -264,6 +274,8 @@ fn device_add(nr: usize, firmware: SerdevFirmware) {
                 firmware,
                 driver: IrqSafeSpinLock::new(None),
                 busy: AtomicBool::new(false),
+                again: AtomicBool::new(false),
+                waiting: AtomicBool::new(false),
             });
             controller.device = Some(device.clone());
             Some(device)
@@ -294,6 +306,7 @@ fn device_add(nr: usize, firmware: SerdevFirmware) {
 /// driver and offer it the devices no driver has. Creates the devices if
 /// nothing has yet. Returns how many it bound.
 pub fn register_driver(driver: SerdevDriver) -> usize {
+    narf_bus::register_deferred_probe("serdev", probe_deferred);
     enumerate();
     {
         let mut drivers = DRIVERS.lock();
@@ -323,19 +336,46 @@ pub fn owns(uart: UartBase) -> bool {
         .any(|c| c.uart == uart && c.device.is_some())
 }
 
-/// Offer every unbound device to the registered drivers again
+/// Offer every device whose probe waits for a provider to the drivers again
 /// (`deferred_probe_work_func`). Returns how many bound.
 pub fn probe_deferred() -> usize {
     let drivers = DRIVERS.lock().clone();
-    devices().iter().filter(|d| attach(d, &drivers)).count()
+    devices()
+        .iter()
+        .filter(|d| d.waiting.swap(false, Ordering::AcqRel) && attach(d, &drivers))
+        .count()
 }
 
 /// Probe the drivers that match, in registration order, until one takes
-/// the device. No lock is held across a probe.
+/// the device. No lock is held across a probe; a driver that arrives during
+/// one is offered the device after it. A probe must not register drivers or
+/// retry deferred ones itself.
 fn attach(device: &Arc<SerdevDevice>, drivers: &[SerdevDriver]) -> bool {
-    if device.busy.swap(true, Ordering::AcqRel) {
-        return false;
+    let mut offer = drivers.to_vec();
+    loop {
+        if device.busy.swap(true, Ordering::SeqCst) {
+            // Someone else is probing or has bound the device. Leave word
+            // for them, then look again: a prober that gave up before it
+            // could see the word has cleared `busy` by now.
+            device.again.store(true, Ordering::SeqCst);
+            if device.busy.load(Ordering::SeqCst) {
+                return false;
+            }
+            continue;
+        }
+        if probe(device, &offer) {
+            return true;
+        }
+        device.busy.store(false, Ordering::SeqCst);
+        if !device.again.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        offer = DRIVERS.lock().clone();
     }
+}
+
+/// Try the drivers that match. The caller holds `busy`.
+fn probe(device: &Arc<SerdevDevice>, drivers: &[SerdevDriver]) -> bool {
     for driver in drivers.iter().filter(|d| (d.matches)(device)) {
         match (driver.probe)(device) {
             Ok(()) => {
@@ -344,6 +384,9 @@ fn attach(device: &Arc<SerdevDevice>, drivers: &[SerdevDriver]) -> bool {
             }
             Err(ProbeError::NotForThisDriver) => {}
             Err(e) => {
+                if matches!(e, ProbeError::Other(_)) {
+                    device.waiting.store(true, Ordering::Release);
+                }
                 let _ = writeln!(
                     narf_console::Writer,
                     "  {}: {}: probe failed ({:?})",
@@ -354,7 +397,6 @@ fn attach(device: &Arc<SerdevDevice>, drivers: &[SerdevDriver]) -> bool {
             }
         }
     }
-    device.busy.store(false, Ordering::Release);
     false
 }
 

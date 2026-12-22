@@ -33,6 +33,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use narf_aml::resource::ResourceItem;
 use narf_aml::serial_bus::resolve_resource_source;
@@ -41,7 +42,7 @@ use narf_drivers_gpio::{GpioController, GpioDirection, GpioError};
 use narf_drivers_serial::registry::UartInfo;
 use narf_drivers_serial::serdev::{self, SerdevDevice, SerdevDriver};
 
-use crate::h4_transport::{bind_entry, discovery_bind_baud, BindError};
+use crate::h4_transport::{bind_entry, discovery_bind_baud};
 
 /// `bcm_acpi_match`.
 const BCM_ACPI_IDS: &[&str] = &[
@@ -68,8 +69,9 @@ const BCM_ACPI_IDS: &[&str] = &[
     "BCM2EA6", "BCM2EA7", "BCM2EA8", "BCM2EA9", "BCM2EAA", "BCM2EAB", "BCM2EAC",
 ];
 
-/// `usleep_range(100000, 120000)`: the chip powers on and leaves reset.
-const BCM_POWER_ON_NS: u64 = 100_000_000;
+/// `usleep_range(100000, 120000)` after either change: the chip powers off,
+/// or powers on and leaves reset.
+const BCM_POWER_NS: u64 = 100_000_000;
 
 /// A Devicetree Bluetooth module on plain H4.
 pub const H4_DRIVER: SerdevDriver = SerdevDriver {
@@ -110,11 +112,14 @@ fn uart_of(dev: &SerdevDevice) -> Result<UartInfo, ProbeError> {
 fn bind(uart: &UartInfo, baud: u32) -> Result<(), ProbeError> {
     match bind_entry(uart, baud) {
         Ok(_) => Ok(()),
-        Err(BindError::UnsupportedFamily) => {
-            Err(ProbeError::Other("this UART has no H4 byte port"))
+        Err(e) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  bluetooth: no H4 on {} ({e:?})",
+                uart.name
+            );
+            Err(ProbeError::BadDevice)
         }
-        Err(BindError::AlreadyBound) => Err(ProbeError::Other("the UART has a transport already")),
-        Err(_) => Err(ProbeError::BadDevice),
     }
 }
 
@@ -215,10 +220,11 @@ fn power_on(lines: &[Line; 2]) -> Result<(), GpioError> {
         }
         controller.set_pin(*pin, false)?;
     }
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(BCM_POWER_NS));
     for (controller, pin) in lines.iter().flatten() {
         controller.set_pin(*pin, true)?;
     }
-    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(BCM_POWER_ON_NS));
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(BCM_POWER_NS));
     Ok(())
 }
 

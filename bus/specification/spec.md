@@ -373,7 +373,8 @@ pub fn register_dt_driver(m: DtMatch);        // replace by name
 pub fn unregister_dt_driver(name: &str);      // also drops its bindings
 pub fn registered_dt_drivers() -> Vec<DtMatch>;
 pub fn probe_dt_blob(blob: &'static [u8]) -> usize;   // nodes bound by this walk
-pub fn probe_all_dt() -> usize;                      // probe_dt_blob(boot_dtb)
+pub fn probe_all_dt() -> usize;                      // probe_dt_blob(boot_dtb) + deferred probes
+pub fn register_deferred_probe(name: &'static str, retry: fn() -> usize);
 pub fn bound_dt_nodes() -> Vec<(String /* path */, &'static str /* driver */)>;
 ```
 
@@ -381,7 +382,10 @@ A walk visits every enabled node (`status` absent / `okay` / `ok`), tries
 the node's `compatible` strings in order (most specific first) against
 every registered table and calls the first hit's probe with the full node
 path. A node binds once (recorded by path); a probe error leaves it unbound
-for a later walk. Walks are idempotent, so each DT driver's
+for a later walk. A bus core whose devices are not platform devices (SPI,
+serdev) registers a retry for its own deferred probes, which every
+`probe_all_dt` runs after the walk, also with no Devicetree. Walks are
+idempotent, so each DT driver's
 `Stage::Device` initcall may call `probe_all_dt` (the TCB boot path is not
 involved). No `Cap<BusDeviceCap>` is minted: DT nodes are not registry
 `BusDevice`s; the probe reads its resources from the blob.
@@ -1242,6 +1246,13 @@ MPIDR in `mpidr_aff` packing, `arch_match_cpu_phys_id`), `compact_hwid`
 (`of_find_next_cache_node`), `with_phandle` and `walk_cpu_map`
 (`parse_dt_topology`'s `cpu-map` order and validation). `FdtBuilder` writes
 small v17 blobs for fixtures.
+
+`bus::of_bus` is the child walk of a serial or SPI controller:
+`available_children(blob, parent)` returns each enabled direct child
+(`for_each_available_child_of_node`) as an `OfChild` with its `OfNode`
+(blob and full path), `compatible` strings and copied properties
+(`prop`, `flag`, `u32`, `u32s`, `alias`), so the bus core creates devices
+with no walk in progress.
 
 ### 3.20 PCI state behind the sysfs PCI files
 

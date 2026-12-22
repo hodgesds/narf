@@ -261,7 +261,15 @@ pub enum SerialBusKind {
     Uart,
 }
 
-static ENUMERATED: IrqSafeSpinLock<Vec<(String, SerialBusKind)>> = IrqSafeSpinLock::new(Vec::new());
+pub(crate) type Marks = Vec<(String, SerialBusKind)>;
+
+static ENUMERATED: IrqSafeSpinLock<Marks> = IrqSafeSpinLock::new(Vec::new());
+
+/// Test-only: replace the marks, returning the old ones.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __swap_marks_for_test(marks: Marks) -> Marks {
+    core::mem::replace(&mut *ENUMERATED.lock(), marks)
+}
 
 /// `acpi_device_set_enumerated`: `bus` creates the device of `handle`.
 /// `false`, changing nothing, when another device already did

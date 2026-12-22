@@ -141,8 +141,8 @@ pub use driver_match::{
 };
 pub use dt_match::{
     bound as bound_dt_nodes, probe_all as probe_all_dt, probe_blob as probe_dt_blob,
-    register as register_dt_driver, registered as registered_dt_drivers,
-    unregister as unregister_dt_driver, DtMatch, DtProbeFn,
+    register as register_dt_driver, register_deferred_probe, registered as registered_dt_drivers,
+    unregister as unregister_dt_driver, DeferredProbeFn, DtMatch, DtProbeFn,
 };
 pub use hotplug::{dispatch_event, register_listener, HotplugError, HotplugEvent, HotplugListener};
 pub use msix::{enable_msix, MsixError, MsixTable, MsixVector};

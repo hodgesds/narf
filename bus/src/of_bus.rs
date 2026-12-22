@@ -17,6 +17,8 @@ use alloc::vec::Vec;
 
 use narf_firmware_fdt as fdt;
 
+pub use crate::of_cpu::boot_blob;
+
 /// A node of a live Devicetree blob, as a device keeps it
 /// (`dev->of_node`).
 #[derive(Clone)]
@@ -135,14 +137,4 @@ pub fn available_children(blob: &'static [u8], parent: &str) -> Vec<OfChild> {
         });
     });
     out
-}
-
-/// The boot Devicetree, `None` without one (an ACPI boot).
-pub fn boot_blob() -> Option<&'static [u8]> {
-    const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
-    let phys = crate::boot_dtb()?;
-    // SAFETY: the boot path reserved the firmware DTB in RAM covered by
-    // the kernel direct map; `discover` validates the header and bounds
-    // the slice by the blob's own `totalsize` (capped here).
-    unsafe { fdt::discover(phys.raw() as usize, MAX_DTB_SIZE) }
 }

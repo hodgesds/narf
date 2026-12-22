@@ -188,9 +188,9 @@ pub fn register_initcalls() {
         6000,
     );
     // Stage: opt-in H4 boot bind (`bt-h4=<uart-name>`, #1556),
-    // mirroring bt-h5 above. No cmdline key means no bind — a UART
-    // is never stolen without the operator naming it, and COM1 is
-    // refused inside bind_uart. Runs before bluetooth-bringup so
+    // mirroring bt-h5 above. Without the key only a UART the firmware
+    // puts a Bluetooth chip behind binds, never a guessed one, and
+    // COM1 is refused inside bind_uart. Runs before bluetooth-bringup so
     // the transport is registered when bring-up runs.
     narf_init::register(Stage::Late, "bluetooth-h4-boot", || {
         use core::fmt::Write as _;

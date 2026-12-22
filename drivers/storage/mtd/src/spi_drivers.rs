@@ -32,11 +32,12 @@
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
+use core::fmt::Write as _;
 
 use narf_bus::ProbeError;
 use narf_drivers_spi::client::{self, SpiClient, SpiDriver};
 use narf_drivers_spi::SpiClaimError;
-use narf_regulator::RegulatorError;
+use narf_regulator::{Regulator, RegulatorError};
 
 use crate::partitions::{self, ParserData};
 use crate::spi_mem::{SpiDeviceMem, SpiMem};
@@ -108,16 +109,17 @@ pub fn register_spi_drivers() {
     client::register_driver(SPI_NAND);
 }
 
-/// `devm_regulator_get_enable(dev, "vcc")`: the rail stays on for good, as
-/// the flash is never unbound. No `vcc-supply` means the board has no
-/// switch for it.
-fn enable_vcc(client: &SpiClient) -> Result<(), ProbeError> {
+/// `devm_regulator_get_enable(dev, "vcc")`: the enabled rail, for the caller
+/// to disable when the probe fails; a bound flash keeps it on for good. No
+/// `vcc-supply` means the board has no switch for it.
+fn enable_vcc(client: &SpiClient) -> Result<Option<Regulator>, ProbeError> {
     let Some(node) = client.of_node() else {
-        return Ok(());
+        return Ok(None);
     };
+    narf_regulator::register_dt_fixed_regulators(node.blob);
     match narf_regulator::enable_dt_supply(node.blob, &node.path, "vcc") {
-        Ok(_) => Ok(()),
-        Err(RegulatorError::NotFound) => Ok(()),
+        Ok(rail) => Ok(Some(rail)),
+        Err(RegulatorError::NotFound) => Ok(None),
         Err(RegulatorError::Deferred) => {
             Err(ProbeError::Other("deferred, vcc supply not registered"))
         }
@@ -126,8 +128,12 @@ fn enable_vcc(client: &SpiClient) -> Result<(), ProbeError> {
 }
 
 fn probe_nor(client: &Arc<SpiClient>) -> Result<(), ProbeError> {
-    enable_vcc(client)?;
-    publish(client, spi_nor::new_device)
+    let vcc = enable_vcc(client)?;
+    publish(client, spi_nor::new_device).inspect_err(|_| {
+        if let Some(rail) = &vcc {
+            let _ = rail.disable();
+        }
+    })
 }
 
 fn probe_nand(client: &Arc<SpiClient>) -> Result<(), ProbeError> {
@@ -136,18 +142,25 @@ fn probe_nand(client: &Arc<SpiClient>) -> Result<(), ProbeError> {
 
 type Identify = fn(&str, Box<dyn SpiMem>) -> Result<Arc<MtdInfo>, MtdError>;
 
+/// Log why the device is left alone. Not [`ProbeError::Other`], which asks
+/// for another try.
+fn refuse(client: &SpiClient, why: &str) -> ProbeError {
+    let _ = writeln!(narf_console::Writer, "  {}: {why}", client.name());
+    ProbeError::BadDevice
+}
+
 /// Claim the device, let `identify` build the master, and register it with
 /// its partitions.
 fn publish(client: &Arc<SpiClient>, identify: Identify) -> Result<(), ProbeError> {
     let dev = client.claim().map_err(|e| match e {
         SpiClaimError::Unsupported => {
-            ProbeError::Other("the SPI controller cannot run flash operations")
+            refuse(client, "the SPI controller cannot run flash operations")
         }
-        _ => ProbeError::Other("the SPI device cannot be claimed"),
+        _ => refuse(client, "the SPI device cannot be claimed"),
     })?;
     let mem = SpiDeviceMem::new(dev, client.max_message_size());
     let master = identify(client.name(), Box::new(mem)).map_err(|e| match e {
-        MtdError::NoDevice => ProbeError::Other("no known flash chip answered"),
+        MtdError::NoDevice => refuse(client, "no known flash chip answered"),
         _ => ProbeError::BadDevice,
     })?;
     if let Some(path) = client.sysfs_path() {

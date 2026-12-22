@@ -36,12 +36,14 @@
 //!
 //! A probe that needs a provider which has not registered yet returns
 //! [`narf_bus::ProbeError::Other`]; the device stays unbound and is offered
-//! again by [`probe_deferred`].
+//! again by [`probe_deferred`], which every `narf_bus::probe_all_dt` walk
+//! runs.
 //!
-//! LINUX-GAP: one chip select per device; no dual, quad or octal lanes
-//! (dropped, as `spi_setup` drops modes a controller lacks); `cs-gpios`
-//! and the CS setup and hold delays are not driven; no `_DEP` wait; no
-//! Apple `_DSM` properties; bus numbers count up and ignore the `spi<N>`
+//! LINUX-GAP: one chip select per device; no controller here drives an
+//! active-high chip select, so such a device is refused; no dual, quad or
+//! octal lanes (dropped, as `spi_setup` drops modes a controller lacks);
+//! `cs-gpios` and the CS setup and hold delays are not driven; no `_DEP`
+//! wait; no Apple `_DSM` properties; bus numbers count up and ignore the `spi<N>`
 //! alias; devices are not removed again.
 
 use alloc::boxed::Box;
@@ -61,7 +63,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::registry::{self, BusLock};
 use crate::spidev::{mode, spi_mode_of};
-use crate::{SpiBus, SpiClaimError, SpiDevice, SpiDeviceConfig, SpiError, SpiWiring};
+use crate::{SpiBus, SpiClaimError, SpiDevice, SpiDeviceConfig, SpiError, SpiMode, SpiWiring};
 
 /// What the firmware says about one device (`struct spi_device` before
 /// `spi_add_device`).
@@ -109,6 +111,11 @@ pub struct SpiClient {
     driver: IrqSafeSpinLock<Option<&'static str>>,
     /// A probe is running or a driver is bound.
     busy: AtomicBool,
+    /// A driver was turned away while `busy` was set: offer the device
+    /// again.
+    again: AtomicBool,
+    /// A probe is waiting for a provider ([`ProbeError::Other`]).
+    waiting: AtomicBool,
     /// A [`SpiDevice`] session is open.
     claimed: Arc<AtomicBool>,
 }
@@ -180,12 +187,18 @@ impl SpiClient {
     /// while another session is open; `Unsupported` on a controller that
     /// cannot keep chip select low across a whole transaction.
     pub fn claim(&self) -> Result<Box<dyn SpiDevice>, SpiClaimError> {
+        self.claim_with_mode(spi_mode_of(self.info.mode))
+    }
+
+    /// [`Self::claim`] in `mode` instead of the firmware's, for a driver
+    /// that sets `spi->mode` before `spi_setup`.
+    pub fn claim_with_mode(&self, mode: SpiMode) -> Result<Box<dyn SpiDevice>, SpiClaimError> {
         if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(SpiClaimError::Busy);
         }
         let session = ClaimGuard(self.claimed.clone());
         let config = SpiDeviceConfig {
-            mode: spi_mode_of(self.info.mode),
+            mode,
             freq_hz: self.info.max_speed_hz,
             cs: self.info.cs,
             wiring: SpiWiring::SeparateData,
@@ -311,6 +324,7 @@ static CLIENTS: IrqSafeSpinLock<Vec<Arc<SpiClient>>> = IrqSafeSpinLock::new(Vec:
 /// `spi_register_driver`: register (or replace, keyed by name) a driver
 /// and offer it the devices no driver has.
 pub fn register_driver(driver: SpiDriver) {
+    narf_bus::register_deferred_probe("spi", probe_deferred);
     {
         let mut drivers = DRIVERS.lock();
         match drivers.iter_mut().find(|d| d.name == driver.name) {
@@ -337,19 +351,46 @@ pub fn find_client(bus: &str, cs: u8) -> Option<Arc<SpiClient>> {
         .cloned()
 }
 
-/// Offer every unbound device to the registered drivers again
+/// Offer every device whose probe waits for a provider to the drivers again
 /// (`deferred_probe_work_func`). Returns how many bound.
 pub fn probe_deferred() -> usize {
     let drivers = DRIVERS.lock().clone();
-    clients().iter().filter(|c| attach(c, &drivers)).count()
+    clients()
+        .iter()
+        .filter(|c| c.waiting.swap(false, Ordering::AcqRel) && attach(c, &drivers))
+        .count()
 }
 
 /// `device_attach`: probe the drivers that match, in registration order,
-/// until one takes the device. No lock is held across a probe.
+/// until one takes the device. No lock is held across a probe; a driver
+/// that arrives during one is offered the device after it. A probe must not
+/// register drivers or retry deferred ones itself.
 fn attach(client: &Arc<SpiClient>, drivers: &[SpiDriver]) -> bool {
-    if client.busy.swap(true, Ordering::AcqRel) {
-        return false;
+    let mut offer = drivers.to_vec();
+    loop {
+        if client.busy.swap(true, Ordering::SeqCst) {
+            // Someone else is probing or has bound the device. Leave word
+            // for them, then look again: a prober that gave up before it
+            // could see the word has cleared `busy` by now.
+            client.again.store(true, Ordering::SeqCst);
+            if client.busy.load(Ordering::SeqCst) {
+                return false;
+            }
+            continue;
+        }
+        if probe(client, &offer) {
+            return true;
+        }
+        client.busy.store(false, Ordering::SeqCst);
+        if !client.again.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        offer = DRIVERS.lock().clone();
     }
+}
+
+/// Try the drivers that match. The caller holds `busy`.
+fn probe(client: &Arc<SpiClient>, drivers: &[SpiDriver]) -> bool {
     for driver in drivers.iter().filter(|d| d.matches(&client.info)) {
         match (driver.probe)(client) {
             Ok(()) => {
@@ -358,6 +399,9 @@ fn attach(client: &Arc<SpiClient>, drivers: &[SpiDriver]) -> bool {
             }
             Err(ProbeError::NotForThisDriver) => {}
             Err(e) => {
+                if matches!(e, ProbeError::Other(_)) {
+                    client.waiting.store(true, Ordering::Release);
+                }
                 let _ = writeln!(
                     narf_console::Writer,
                     "  {}: {}: probe failed ({:?})",
@@ -368,7 +412,6 @@ fn attach(client: &Arc<SpiClient>, drivers: &[SpiDriver]) -> bool {
             }
         }
     }
-    client.busy.store(false, Ordering::Release);
     false
 }
 
@@ -428,6 +471,8 @@ pub fn add_device(
         info,
         driver: IrqSafeSpinLock::new(None),
         busy: AtomicBool::new(false),
+        again: AtomicBool::new(false),
+        waiting: AtomicBool::new(false),
         claimed: Arc::new(AtomicBool::new(false)),
     });
     {

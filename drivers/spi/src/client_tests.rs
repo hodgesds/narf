@@ -22,7 +22,6 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::*;
 use crate::amd_fch::{AmdFchSpi, AmdSpiVersion};
 use crate::intel_lpss::{IntelLpssSpi, LpssVariant};
-use crate::SpiMode;
 use narf_memory::PhysAddr;
 
 type Check = Result<(), &'static str>;

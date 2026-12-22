@@ -92,7 +92,7 @@ use narf_drivers_gpio::{
 };
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
 use narf_drivers_spi::client::{SpiClient, SpiDriver};
-use narf_drivers_spi::{SpiDevice, SpiError};
+use narf_drivers_spi::{SpiDevice, SpiError, SpiMode};
 use narf_input::evdev::{
     abs, bus, key, prop, DeviceCaps, DeviceId, DeviceNode, InputId, MtContactUpdate, MtEvdevState,
     ROUTER,
@@ -1890,7 +1890,10 @@ fn spi_probe(client: &Arc<SpiClient>) -> Result<(), narf_bus::ProbeError> {
     use narf_bus::ProbeError;
     let of_node = client.of_node().ok_or(ProbeError::NotForThisDriver)?;
     let (node, power, irq) = dt_resources(of_node.blob, &of_node.path)?;
-    let dev = client.claim().map_err(|_| ProbeError::BadDevice)?;
+    // Mode 0 whatever the node says, as Linux sets `spi->mode`.
+    let dev = client
+        .claim_with_mode(SpiMode::Mode0)
+        .map_err(|_| ProbeError::BadDevice)?;
     let max = client.max_message_size().min(BERLIN_SPI_MAX_TRANSFER);
     let bus = SpiBerlinBus::new(dev, node.ic_data, max);
     probe_core(bus, &node, power, irq, &of_node.path)
@@ -1943,9 +1946,7 @@ pub fn register_initcalls() {
         }
     });
     narf_init::register(Stage::Late, "goodix-berlin-dt-late", || {
-        // SPI devices whose driver waited for a provider, too.
-        let spi_bound = narf_drivers_spi::client::probe_deferred();
-        if narf_bus::probe_all_dt() == 0 && spi_bound == 0 {
+        if narf_bus::probe_all_dt() == 0 {
             InitResult::NotPresent
         } else {
             InitResult::Ok

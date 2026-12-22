@@ -72,6 +72,7 @@ use alloc::vec::Vec;
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::registry::BusLock;
 use crate::{SpiBus, SpiError, SpiMode};
 
 /// `of_match_table` row this driver claims.
@@ -314,6 +315,9 @@ pub struct AuxSpi<R: AuxRegs> {
     /// life of the bus; `None` only for fixture construction.
     clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<State>,
+    /// One transfer at a time. Interrupts stay on: a transfer lasts as
+    /// long as the bytes take on the wire.
+    engine: BusLock,
     /// AUX demux child bound (probe sets this once the
     /// child line is enabled); transfers then run
     /// interrupt-driven instead of polling.
@@ -329,6 +333,7 @@ impl<R: AuxRegs> AuxSpi<R> {
             regs,
             core_hz: None,
             clock: None,
+            engine: BusLock::default(),
             state: IrqSafeSpinLock::new(State {
                 mode: SpiMode::Mode0,
                 speed: CNTL0_SPEED_MAX,
@@ -476,10 +481,20 @@ impl<R: AuxRegs> AuxSpi<R> {
     fn transfer_irq(&self, tx: &[u8], rx: &mut [u8], len: usize) -> Result<(), SpiError> {
         self.begin_irq_transfer(tx, len);
         let mut budget = POLL_BUDGET;
+        let mut seen = 0;
         loop {
-            let done = self.xfer.lock().as_ref().is_some_and(|x| x.done);
+            let (done, received) = self
+                .xfer
+                .lock()
+                .as_ref()
+                .map_or((false, seen), |x| (x.done, x.received));
             if done {
                 break;
+            }
+            // The budget bounds a stall, not the whole transfer.
+            if received != seen {
+                seen = received;
+                budget = POLL_BUDGET;
             }
             budget -= 1;
             if budget == 0 {
@@ -504,12 +519,13 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
         if len == 0 {
             return Ok(());
         }
+        let _engine = self.engine.lock();
         if self.irq_bound() {
             return self.transfer_irq(tx, rx, len);
         }
-        let state = self.state.lock();
+        let cntl0 = self.cntl0_value(&self.state.lock());
         self.regs.write32(REG_CNTL1, CNTL1_MSBF_IN);
-        self.regs.write32(REG_CNTL0, self.cntl0_value(&state));
+        self.regs.write32(REG_CNTL0, cntl0);
         let mut sent = 0usize;
         let mut received = 0usize;
         let mut pending = 0usize;
@@ -549,7 +565,9 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
                 self.regs.write32(reg, data);
                 progressed = true;
             }
-            if !progressed {
+            if progressed {
+                budget = POLL_BUDGET;
+            } else {
                 budget -= 1;
                 if budget == 0 {
                     self.reset_hw();
@@ -620,6 +638,12 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
     /// [`SpiBus::transfer`].
     fn supports_messages(&self) -> bool {
         true
+    }
+
+    /// The hardware has no limit; this bounds one wait and its staging
+    /// buffers.
+    fn max_message_size(&self) -> usize {
+        usize::from(u16::MAX)
     }
 }
 
