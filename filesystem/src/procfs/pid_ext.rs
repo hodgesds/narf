@@ -222,10 +222,13 @@ pub(super) fn list_dir(thread: bool) -> impl Iterator<Item = DirEntry> {
     let others = OTHER_FILES.iter().map(|&name| (name, FileType::File));
     let dirs = DIRS.iter().map(|&name| (name, FileType::Dir));
     let task = (!thread).then_some(("task", FileType::Dir));
+    let time_ns = (!thread && super::TIME_NS_HOOKS.get().is_some())
+        .then_some(("timens_offsets", FileType::File));
     others
         .chain(ext)
         .chain(dirs)
         .chain(task)
+        .chain(time_ns)
         .map(|(name, file_type)| DirEntry {
             name: name.into(),
             file_type,

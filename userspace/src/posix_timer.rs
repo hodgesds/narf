@@ -258,6 +258,16 @@ impl Clock {
         }
     }
 
+    /// The absolute time `value` that a program set the timer to, in ns on this
+    /// clock as the kernel has it (`timens_ktime_to_host`). Never 0, which
+    /// would stop the timer.
+    fn from_program(&self, value: u64) -> u64 {
+        match self {
+            Self::Hrtimer(clock, _) => crate::time_ns::ktime_to_host(*clock, value).max(1),
+            Self::Cpu(_) => value,
+        }
+    }
+
     /// Run until `next_fire_ns`, or stop for 0, whatever the timer does now.
     fn program(&self, next_fire_ns: u64) {
         match self {
@@ -1556,7 +1566,7 @@ pub fn sys_timer_settime(ctx: &mut dyn TrapContext) {
             0 // disarm
         } else if flags & (TIMER_ABSTIME as i32) != 0 {
             entry.clock.set_absolute(true);
-            value_ns
+            entry.clock.from_program(value_ns)
         } else {
             entry.clock.set_absolute(false);
             let now = entry.clock.now().unwrap_or(now);
@@ -1940,7 +1950,7 @@ fn nanosleep_common(
         }
     };
     let expires = match (absolute, request.take_restart()) {
-        (true, _) => target_ns.max(1),
+        (true, _) => crate::time_ns::ktime_to_host(clock, target_ns).max(1),
         (false, Some(expires)) => expires,
         (false, None) => hrtimer::clock_now(clock).saturating_add(target_ns),
     };

@@ -109,14 +109,15 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // NARF has no time namespace. Linux built without CONFIG_TIME_NS
-    // answers exactly this: `check_unshare_flags` accepts CLONE_NEWTIME,
-    // `unshare_nsproxy_namespaces` applies the CAP_SYS_ADMIN gate, then
-    // `copy_time_ns` returns -EINVAL. Silently succeeding (the old
-    // behaviour) told a probing runtime the isolation existed. The check
-    // runs before CLONE_NEWUSER is applied so a refused call changes
-    // nothing, as Linux's uncommitted new_cred does; with CLONE_NEWUSER
-    // the capability gate passes by construction in the new namespace.
+    // A build without the namespace bundle has no time namespace, and answers
+    // as Linux without CONFIG_TIME_NS: `check_unshare_flags` accepts
+    // CLONE_NEWTIME, `unshare_nsproxy_namespaces` applies the CAP_SYS_ADMIN
+    // gate, then `copy_time_ns` returns -EINVAL. Success would tell a probing
+    // runtime that the isolation existed. The check runs before CLONE_NEWUSER
+    // is applied so a refused call changes nothing, as Linux's uncommitted
+    // new_cred does; with CLONE_NEWUSER the capability gate passes by
+    // construction in the new namespace.
+    #[cfg(not(feature = "container"))]
     if flags & CLONE_NEWTIME != 0 {
         if flags & CLONE_NEWUSER == 0 && !capable_in_own_ns(CAP_SYS_ADMIN) {
             ctx.set_return(errno_ret(EPERM));
@@ -176,9 +177,29 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
     // `if (!ns_capable(user_ns, CAP_SYS_ADMIN)) return -EPERM;` — against the
     // caller's user namespace, which the block above may just have replaced.
     if flags & NS_NEEDS_SYS_ADMIN != 0 && !capable_in_own_ns(CAP_SYS_ADMIN) {
+        // CLONE_NEWUSER cannot end up here, so nothing has been made.
+        #[cfg(feature = "container")]
+        crate::ns_ucount::release_for_flags(read_uidgid(current_task_id()).uid, flags);
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+
+    // `copy_time_ns`: the namespace for the children to come. The caller's own
+    // clocks stay as they are. It can fail, so it is made before anything else
+    // is changed.
+    #[cfg(feature = "container")]
+    let time_ns = if flags & CLONE_NEWTIME != 0 {
+        let task = current_task_id();
+        match crate::time_ns::unshared(task, read_uidgid(task).uid) {
+            Ok(ns) => Some(ns),
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // `unshare_fs`: CLONE_FS — and CLONE_NEWNS / CLONE_NEWUSER, which
     // `ksys_unshare` folds into it — gives a shared fs_struct a private copy,
@@ -224,6 +245,10 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         }
         if flags & crate::namespaces::CLONE_NEWIPC != 0 {
             crate::namespaces::unshare_ipc(task);
+            any = true;
+        }
+        if let Some(ns) = time_ns {
+            crate::time_ns::set_for_children(task, ns);
             any = true;
         }
     }

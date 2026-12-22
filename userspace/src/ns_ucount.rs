@@ -13,9 +13,7 @@
 //! sysctl names, per-(uid, kind) counts, and charge/release with
 //! the limit check at charge time. Both creation paths charge
 //! here: `unshare(2)` and `clone(2)`/`clone3(2)` via
-//! [`charge_for_flags`]. Time namespaces stay the honest
-//! CONFIG_TIME_NS=n `-EINVAL` (Linux parity for a kernel built
-//! without them; docker/podman do not create them by default).
+//! [`charge_for_flags`].
 
 use alloc::vec::Vec;
 
@@ -199,23 +197,26 @@ pub fn charge_global(uid: u32, kind: NsKind, limit: i64) -> bool {
     counts.charge(uid, kind)
 }
 
+/// The kinds of namespaces, by the `CLONE_NEW*` flag that makes one.
+const BY_FLAG: [(u64, NsKind); 8] = [
+    (0x1000_0000, NsKind::User),
+    (0x2000_0000, NsKind::Pid),
+    (0x4000_0000, NsKind::Net),
+    (0x0002_0000, NsKind::Mnt),
+    (0x0800_0000, NsKind::Ipc),
+    (0x0400_0000, NsKind::Uts),
+    (0x0200_0000, NsKind::Cgroup),
+    (0x0000_0080, NsKind::Time),
+];
+
 /// Charge every namespace kind named by `flags` (`CLONE_NEW*`)
 /// for real `uid` against the live `max_*_namespaces` sysctls,
 /// rolling back on the first refusal. `false` is `-ENOSPC`
 /// (Linux `inc_ucount` in `create_new_namespaces` /
 /// `unshare_nsproxy_namespaces`).
 pub fn charge_for_flags(uid: u32, flags: u64) -> bool {
-    const WANTED: [(u64, NsKind); 7] = [
-        (0x1000_0000, NsKind::User),
-        (0x2000_0000, NsKind::Pid),
-        (0x4000_0000, NsKind::Net),
-        (0x0002_0000, NsKind::Mnt),
-        (0x0800_0000, NsKind::Ipc),
-        (0x0400_0000, NsKind::Uts),
-        (0x0200_0000, NsKind::Cgroup),
-    ];
-    let mut charged: [Option<NsKind>; 7] = [None; 7];
-    for (i, (flag, kind)) in WANTED.into_iter().enumerate() {
+    let mut charged: [Option<NsKind>; 8] = [None; 8];
+    for (i, (flag, kind)) in BY_FLAG.into_iter().enumerate() {
         if flags & flag == 0 {
             continue;
         }
@@ -231,7 +232,17 @@ pub fn charge_for_flags(uid: u32, flags: u64) -> bool {
     true
 }
 
-/// Release a charge made by [`charge_global`] (rollback).
+/// Undo [`charge_for_flags`], for namespaces that are not made after all.
+pub fn release_for_flags(uid: u32, flags: u64) {
+    for (flag, kind) in BY_FLAG {
+        if flags & flag != 0 {
+            release_global(uid, kind);
+        }
+    }
+}
+
+/// Release a charge made by [`charge_global`]: rollback, or a time namespace
+/// that is gone.
 pub fn release_global(uid: u32, kind: NsKind) {
     if let Some(counts) = GLOBAL.lock().as_mut() {
         counts.release(uid, kind);

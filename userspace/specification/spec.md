@@ -2014,6 +2014,25 @@ in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
 republished on every NTP re-anchor and clock step
 (`steer::set_vsyscall_notifier`), and the
 vDSO reads the counter inside its seqlock section.
+Time namespaces (`CLONE_NEWTIME`, `time_ns.rs`, container builds) follow
+`kernel/time/namespace.c`. Each moves CLOCK_MONOTONIC, its `_RAW` and `_COARSE`
+forms, and CLOCK_BOOTTIME with its `_ALARM` form by a constant. The kernel keeps
+the host's clocks: `clock_gettime`, `sysinfo`, `/proc/uptime`, `btime` and
+process start times add the offset for the caller, and an absolute time that a
+program gives to `clock_nanosleep`, a timerfd, a POSIX timer or a futex has it
+taken off (`time_ns::ktime_to_host`). Relative times are left alone. A task has
+the namespace whose clocks it reads and one for its children, which
+`unshare(CLONE_NEWTIME)` replaces; `clone3` gives the child a new one
+(`clone` cannot, as the flag lies in `CSIGNAL`). A child without CLONE_VM, and a
+program started by `execve`, enter the one for children. `setns` changes both,
+and is `EUSERS` for a caller whose memory another task uses. The offsets are
+written to `/proc/<pid>/timens_offsets` with CAP_SYS_TIME over the namespace's
+owner, `EACCES` once a task has entered it, `ERANGE` if the clock would go below
+zero or above half of `KTIME_MAX`. For the vDSO, a namespace has a page of its
+own (`vdso::join_time_ns`): `seq` is 1 for good, a mark is at 72 and the offsets
+are at 80 (monotonic) and 88 (boottime). It is mapped where the vvar page
+otherwise is, and the vvar page then lies one page below. `mremap` of the vvar
+page beforehand keeps a program's vDSO on the clocks it had.
 A periodic timer's expiry does not restart it, so that a program asking for a
 period shorter than the interrupt takes cannot hold a CPU there. A timerfd
 restarts when it is read or queried (`timerfd_gettime`), a POSIX timer or

@@ -1910,6 +1910,8 @@ fn proc_namespace_fd_from_path(
         "mnt" => NsFlavour::Mnt,
         "cgroup" => NsFlavour::Cgroup,
         "user" => NsFlavour::User,
+        "time" => NsFlavour::Time,
+        "time_for_children" => NsFlavour::TimeForChildren,
         _ => return None,
     };
     if components.next().is_some() {
@@ -7312,11 +7314,13 @@ pub(crate) enum SetnsVerdict {
     Ok,
     Einval,
     Eperm,
+    Eusers,
 }
 
 /// The `install` preconditions for joining `held` — `kernel/nsproxy.c`'s
 /// `validate_ns` dispatching to `utsns_install`, `ipcns_install`,
-/// `netns_install`, `pidns_install`, `mntns_install` or `userns_install`.
+/// `netns_install`, `pidns_install`, `mntns_install`, `timens_install` or
+/// `userns_install`.
 ///
 /// Every flavour but user asks the SAME pair:
 ///
@@ -7331,8 +7335,11 @@ pub(crate) enum SetnsVerdict {
 /// unprivileged user namespace from using a namespace fd it still holds as a
 /// way back out.
 ///
-/// Two flavours differ, and both differences are load-bearing:
+/// Three flavours differ, and all differences are load-bearing:
 ///
+/// - time asks first that nobody else runs in the caller's memory, or
+///   -EUSERS: the vDSO reads the namespace's offsets from there, so the others
+///   would have their clocks jump.
 /// - mount adds `!ns_capable(user_ns, CAP_SYS_CHROOT)`. Joining a mount
 ///   namespace relocates the caller's root, so it demands the capability that
 ///   governs exactly that, not just CAP_SYS_ADMIN.
@@ -7352,6 +7359,10 @@ pub(crate) enum SetnsVerdict {
 #[cfg(feature = "container")]
 pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs) -> SetnsVerdict {
     use crate::namespaces::HeldNs;
+    // `timens_install`: `if (!current_is_single_threaded()) return -EUSERS;`
+    if matches!(held, HeldNs::Time(_)) && !crate::time_ns::single_threaded(caller) {
+        return SetnsVerdict::Eusers;
+    }
     // `ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)` — the caller's own.
     let own_admin = task_capable_in_own_ns(caller, CAP_SYS_ADMIN);
     // Authority over the namespace being joined. The `*Global` variants are
@@ -7371,6 +7382,7 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
             None => task_capable(caller, CAP_SYS_ADMIN),
         },
         HeldNs::User(ns) => task_ns_capable(caller, ns, CAP_SYS_ADMIN),
+        HeldNs::Time(ns) => task_ns_capable(caller, &ns.owner_user_ns(), CAP_SYS_ADMIN),
         #[cfg(feature = "cgroup")]
         HeldNs::Cgroup(ns) => match ns.owner().and_then(|owner| {
             owner
@@ -14065,10 +14077,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             ctx.set_return(errno_ret(EPERM));
             return;
         }
-        // No time namespace (see sys_unshare): after the CAP_SYS_ADMIN
-        // gate, `copy_time_ns` without CONFIG_TIME_NS is -EINVAL, and no
-        // child is created. Accepting CLONE_NEWTIME silently would tell
-        // a probing runtime the isolation existed.
+        // A build without the namespace bundle has no time namespace (see
+        // sys_unshare): after the CAP_SYS_ADMIN gate, `copy_time_ns` without
+        // CONFIG_TIME_NS is -EINVAL, and no child is created.
+        #[cfg(not(feature = "container"))]
         if flags & 0x0000_0080 != 0 {
             if let Some(fd) = reserved_pidfd {
                 let _ = crate::fd::with_table(parent_pid, |table| {
@@ -14115,6 +14127,31 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(28)); // ENOSPC
         return;
     }
+
+    // `copy_time_ns` and `timens_on_fork`: the time namespaces that the child
+    // starts with. Its memory has the clock page of the one its parent is in,
+    // and gets that of its own here, before anything runs there.
+    #[cfg(feature = "container")]
+    let child_time_ns = match crate::time_ns::prepare_child(
+        parent_pid,
+        flags,
+        prepared_user_ns
+            .clone()
+            .or_else(|| crate::namespaces::user_ns_of(parent_pid)),
+        read_uidgid(parent_pid).uid,
+        &child_as,
+    ) {
+        Ok(slots) => slots,
+        Err(errno) => {
+            if let Some(fd) = reserved_pidfd {
+                let _ = crate::fd::with_table(parent_pid, |table| {
+                    table.release_reserved(&[fd]);
+                });
+            }
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
 
     #[cfg(feature = "container")]
     let allocated_linux_id = pid_plan.outer();
@@ -14553,6 +14590,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
         if flags & crate::namespaces::CLONE_NEWIPC != 0 {
             crate::namespaces::unshare_ipc(child);
+        }
+        if let Some(slots) = child_time_ns {
+            crate::time_ns::install(child, slots);
         }
     }
 

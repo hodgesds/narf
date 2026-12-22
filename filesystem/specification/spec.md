@@ -1275,6 +1275,13 @@ text:
 The state is per thread: `ThreadStat` carries the same two fields, and
 `/proc/<pid>/task/<tid>/status` and `/proc/<tid>/status` report the
 thread's own.
+
+`procfs::install_time_ns_hooks` connects time namespaces (container builds).
+`/proc/<pid>/timens_offsets` (0644) shows and sets the offsets of the namespace
+that the process's children get, and `/proc/<pid>/ns/` has `time` and
+`time_for_children`. `/proc/uptime` and `btime` in `/proc/stat` are in the
+reader's CLOCK_BOOTTIME.
+
 `open_instance_checked` runs after open permission checks, accepts whether
 write access was requested, and can reject the open. It defaults to calling
 `open_instance`; `O_PATH` bypasses per-open setup. Procfs map nodes use it to
