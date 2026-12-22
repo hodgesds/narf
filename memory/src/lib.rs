@@ -56,6 +56,7 @@ pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
 pub mod migrate;
@@ -89,6 +90,7 @@ pub mod tlb_shootdown;
 pub mod vmalloc;
 pub mod wx;
 pub mod zpool;
+pub mod zram;
 pub mod zswap;
 
 mod device_revoke_tests;
@@ -104,6 +106,7 @@ mod remote_access_tests;
 // Drives the swap-out kernel-test seam, which exists only with this feature.
 #[cfg(feature = "kernel-test")]
 mod swap_order_tests;
+mod swap_vma_tests;
 mod tests;
 
 pub use address_space::{
@@ -259,12 +262,13 @@ pub use pager::{
     Pager, PagerAuthority, PagerError, SwapSlot, ZpoolPager, ZpoolPagerStats,
 };
 pub use swap::{
-    add_swap_area, add_swap_area_tiered, backend_name as swap_backend_name,
-    install_backend as install_swap_backend,
-    install_default_if_unset as install_default_swap_if_unset, set_swap_batch_pages,
-    swap_area_descs, swap_batch_pages, swap_discard, swap_discard_batch, swap_stats, SwapAreaDesc,
-    SwapBackend, SwapError, SwapPte, SwapStats, SwapTier, ZramBackend, MAX_SWAP_AREAS,
-    SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
+    activate_swap_area, add_swap_area, add_swap_area_tiered, backend_name as swap_backend_name,
+    flush_swap_discards, install_backend as install_swap_backend,
+    install_default_if_unset as install_default_swap_if_unset, remove_swap_area,
+    set_swap_area_writable, set_swap_batch_pages, swap_area_descs, swap_area_used,
+    swap_batch_pages, swap_discard, swap_discard_batch, swap_stats, ActivateSwapError,
+    RemoveSwapError, SwapAreaDesc, SwapAreaSpec, SwapBackend, SwapError, SwapPte, SwapStats,
+    SwapTier, ZramBackend, MAX_SWAP_AREAS, SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
 };
 #[cfg(target_arch = "x86_64")]
 pub use swap::{

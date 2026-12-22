@@ -39,5 +39,6 @@ pub(crate) fn sys_link(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    link_impl(ctx, &old_raw, &new_raw);
+    let from_cwd = WalkStart::default;
+    link_impl(ctx, &old_raw, from_cwd(), &new_raw, from_cwd());
 }

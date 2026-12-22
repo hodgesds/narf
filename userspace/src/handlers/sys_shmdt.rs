@@ -42,6 +42,7 @@ pub(crate) fn sys_shmdt(ctx: &mut dyn TrapContext) {
         return;
     };
     let as_key = shm_as_key(&as_ref);
+    let _quiesced = as_ref.quiesce_swap();
     let mapping_transaction = shm_mapping_transaction(as_key);
     let _mapping_guard = mapping_transaction.lock();
     let attachment = {

@@ -142,8 +142,7 @@ from that mask or any user signal frame.
 
 The bare `zram` kernel-command-line flag explicitly installs memory's built-in
 compressed-RAM swap backend during userspace bootstrap. Without it, NARF boots
-with no swap area, matching Linux until a future `swapon(2)` path configures
-one.
+with no swap area, as Linux does, until `swapon(2)` configures one.
 
 Cache-attribute setup is per CPU and part of bring-up. On x86_64 the BSP
 calls `narf_arch::x86_64::pat::bp_init()` after the IDT is live and before any

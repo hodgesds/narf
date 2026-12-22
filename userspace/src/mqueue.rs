@@ -855,6 +855,7 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
             None => (false, None),
         };
         description.hold_mount(active);
+        description.opened_by(task);
         crate::fd::names::bind(&description, path, mount_id, mount_root, is_dir);
     }
 }
@@ -885,7 +886,23 @@ pub(crate) fn register_fd_tmpfile(task: u64, fd: u32, dir: &str, mount_id: Optio
     if let Some((ops, description)) = opened {
         let path = alloc::format!("{}/#{}", dir.trim_end_matches('/'), ops.ino());
         description.hold_mount(mount_reference(task, dir, mount_id).map(|(_, active)| active));
+        description.opened_by(task);
         crate::fd::names::bind_unlinked(&description, path, mount_id);
+    }
+}
+
+/// `fd` was just opened through the `/proc/<pid>/fd` link of `source`, a file
+/// whose name is gone. `nd_jump_link` hands the open `source`'s own `f_path`,
+/// so the new file has the same name, still gone, on the same mount.
+pub(crate) fn register_fd_reopened(task: u64, fd: u32, source: &crate::fd::OpenFileDescription) {
+    let Some(name) = source.name().filter(|name| name.deleted) else {
+        return;
+    };
+    let opened = crate::fd::with_table(task, |t| t.description(fd)).flatten();
+    if let Some(description) = opened {
+        description.hold_mount(source.mount_reference());
+        description.opened_by(task);
+        crate::fd::names::bind_unlinked(&description, String::from(&*name.path), name.mount_id);
     }
 }
 
@@ -901,18 +918,6 @@ pub(crate) fn fd_name(task: u64, fd: u32) -> Option<crate::fd::names::FileName> 
 /// turn a `parent_fd` back into a path, and by the `*at` syscalls.
 pub(crate) fn fd_path(task: u64, fd: u32) -> Option<String> {
     fd_name(task, fd).map(|name| String::from(&*name.path))
-}
-
-/// Is any open file, in any task, at or under `prefix`?
-///
-/// This is NARF's stand-in for Linux's `mnt_get_count()`: the per-mount
-/// reference count a `struct file` on that mount holds, which is what makes
-/// `umount(2)` answer -EBUSY — see `sys_umount2`.
-///
-/// `prefix` is a host-absolute path with no trailing slash (`/` itself is
-/// passed as `/`, and then everything is under it).
-pub(crate) fn any_fd_path_under(prefix: &str) -> bool {
-    crate::fd::names::any_under(prefix)
 }
 
 /// Mount that was visible when `fd` was opened.

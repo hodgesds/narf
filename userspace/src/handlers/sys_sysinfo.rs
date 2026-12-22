@@ -6,8 +6,8 @@
 use super::*;
 
 /// `sysinfo(struct sysinfo*)` — fill the uptime (from the monotonic
-/// clock) and RAM totals (from the frame allocator). Swap, loads, and
-/// the high-memory fields stay zero; mem_unit is 1 (bytes).
+/// clock) and RAM totals (from the frame allocator) and swap totals.
+/// The high-memory fields stay zero; mem_unit is 1 (bytes).
 pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     let buf = ctx.args().arg0;
     if buf == 0 {
@@ -38,6 +38,9 @@ pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     }
     si[32..40].copy_from_slice(&total_bytes.to_ne_bytes());
     si[40..48].copy_from_slice(&free_bytes.to_ne_bytes());
+    let (total_swap, free_swap) = narf_filesystem::swapfile::totals();
+    si[64..72].copy_from_slice(&(total_swap * 4096).to_ne_bytes());
+    si[72..80].copy_from_slice(&(free_swap * 4096).to_ne_bytes());
     let procs = narf_scheduler::all_task_ids().len().min(u16::MAX as usize) as u16;
     si[80..82].copy_from_slice(&procs.to_ne_bytes()); // procs
     si[104..108].copy_from_slice(&1u32.to_ne_bytes()); // mem_unit = 1 byte

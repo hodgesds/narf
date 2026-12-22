@@ -189,6 +189,20 @@ pub trait BlockDeviceSync: Send + Sync {
         let _ = (lba, n_blocks);
         Err(BlockIoError::DriverError)
     }
+    /// The swap code no longer needs what it wrote to these blocks (Linux
+    /// `swap_slot_free_notify`). A device that pays for what it holds, as
+    /// zram does, drops it now. Called with interrupts off and under memory
+    /// pressure: do not sleep, allocate or start I/O. Guards must forward it.
+    fn swap_blocks_freed(&self, lba: u64, n_blocks: u64) {
+        let _ = (lba, n_blocks);
+    }
+    /// The device keeps its data in RAM only, so a write to it cannot change
+    /// what is on a disk: the write policy ([`crate::disk_policy`]) lets it
+    /// pass. Not to be claimed by a device that is backed by another one.
+    /// Guards must forward it.
+    fn is_ram_backed(&self) -> bool {
+        false
+    }
     /// The medium's topology (Linux `queue_limits` fields that userspace
     /// reads from `/sys/block/<disk>/queue/`): physical block size,
     /// minimum / optimal I/O, alignment, rotation, discard and write-zeroes
@@ -708,6 +722,18 @@ pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>> {
     find_block_device_indexed(name).map(|(_, dev)| dev)
 }
 
+/// Run `f` if nothing but the registry holds the device `name`: no mount, no
+/// swap area, no mapping, no snapshot. `f` runs under the registry lock, so
+/// nobody finds the device before it is done; it must not sleep or call into
+/// the registry. `None` when the device is held or not registered.
+pub fn with_idle_block_device<R>(name: &str, f: impl FnOnce() -> R) -> Option<R> {
+    let registry = REGISTRY.lock();
+    let idle = registry
+        .iter()
+        .any(|entry| entry.name == name && Arc::strong_count(&entry.dev) == 1);
+    idle.then(f)
+}
+
 /// Look up a device by name together with its registration-order index.
 ///
 /// The index is the Linux block-device minor used by `devfs`. Both values are
@@ -942,6 +968,9 @@ impl BlockDevice for SyncBlock {
     }
     fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
         self.0.crypto_profile()
+    }
+    fn sync_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+        Some(self.0.clone())
     }
     /// Performed synchronously through
     /// [`BlockDeviceSync::inline_crypt_io`].

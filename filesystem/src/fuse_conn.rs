@@ -1209,7 +1209,7 @@ const ENOTCONN: u32 = 107;
 /// ENOSYS stays `Unsupported`: Linux turns it into a per-operation answer
 /// (no FUSE_OPEN needed, EOPNOTSUPP for xattrs, success for flush), and the
 /// callers here that need one key on `Unsupported`.
-fn errno_to_fs_error(neg_errno: i32) -> FsError {
+pub(crate) fn errno_to_fs_error(neg_errno: i32) -> FsError {
     match -neg_errno {
         1 => FsError::OperationNotPermitted, // EPERM
         2 => FsError::NotFound,              // ENOENT
@@ -1460,6 +1460,8 @@ pub struct FuseFile {
     fh: IrqSafeSpinLock<Option<u64>>,
     /// The server answered FUSE_OPEN with [`FOPEN_NOFLUSH`].
     noflush: AtomicBool,
+    /// Opened `O_TMPFILE | O_EXCL`: never to be linked.
+    exclusive_tmpfile: AtomicBool,
     passthrough: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
     poll_kh: u64,
     poll_registered: Arc<AtomicBool>,
@@ -1523,6 +1525,10 @@ impl FuseFile {
 }
 
 impl FileOps for FuseFile {
+    fn forbid_first_link(&self) {
+        self.exclusive_tmpfile.store(true, Ordering::Relaxed);
+    }
+
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             if self.attr.stat().mode.file_type == FileType::Symlink {
@@ -2463,6 +2469,7 @@ impl FuseDir {
             noflush: AtomicBool::new(
                 open.is_some_and(|reply| reply.open_flags & FOPEN_NOFLUSH != 0),
             ),
+            exclusive_tmpfile: AtomicBool::new(false),
             passthrough: IrqSafeSpinLock::new(passthrough),
             poll_kh,
             poll_registered: Arc::new(AtomicBool::new(false)),
@@ -2551,6 +2558,7 @@ impl DirOps for FuseDir {
                 attr,
                 fh: IrqSafeSpinLock::new(None),
                 noflush: AtomicBool::new(false),
+                exclusive_tmpfile: AtomicBool::new(false),
                 passthrough: IrqSafeSpinLock::new(None),
                 poll_kh,
                 poll_registered: Arc::new(AtomicBool::new(false)),
@@ -2761,6 +2769,10 @@ impl DirOps for FuseDir {
         })
     }
 
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,
@@ -2854,6 +2866,9 @@ impl DirOps for FuseDir {
                 .ok_or(FsError::CrossDevice)?;
             if !Arc::ptr_eq(&self.conn, &source.conn) {
                 return Err(FsError::CrossDevice);
+            }
+            if source.exclusive_tmpfile.load(Ordering::Relaxed) {
+                return Err(FsError::NotFound);
             }
             let reply = self
                 .named_request(

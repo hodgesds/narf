@@ -233,6 +233,14 @@ pub struct Datapath {
     pub video_done: fn(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32,
     /// Deliver one whole frame to the node.
     pub video_frame: fn(owner: u64, token: u64, node: u32, data: &[u8]) -> i32,
+    /// Frame interval (100 ns) the latest start request on the node asks for.
+    pub video_interval: fn(owner: u64, token: u64, node: u32) -> Result<u32, i32>,
+    /// `[seq, bRequest, selector, unit, length, data]` of the control
+    /// request waiting on the node.
+    pub video_ctrl_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32>,
+    /// Answer control request `seq` on the node with `status` and the bytes read.
+    pub video_ctrl_done:
+        fn(owner: u64, token: u64, node: u32, seq: u32, status: i32, data: &[u8]) -> i32,
 }
 
 static DATAPATH: AtomicUsize = AtomicUsize::new(0);
@@ -382,7 +390,9 @@ pub fn set_interface(
 /// table from that interface's descriptors; `event` (required) runs, task
 /// context and module gate, whenever `VIDIOC_STREAMON`/`STREAMOFF` posts a
 /// request for the module (read it with [`video_request`], answer it with
-/// [`video_done`]). One node per device context (`-EBUSY`).
+/// [`video_done`]) and whenever a control request waits on the node (read it
+/// with [`video_ctrl_request`], answer it with [`video_ctrl_done`]). One
+/// node per device context (`-EBUSY`).
 pub fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32> {
     (datapath()?.video_register)(owner, token, vs_iface, event)
 }
@@ -398,6 +408,46 @@ pub fn video_request(owner: u64, token: u64, node: u32) -> Result<[u32; 5], i32>
 pub fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32 {
     match datapath() {
         Ok(d) => (d.video_done)(owner, token, node, seq, status),
+        Err(e) => e,
+    }
+}
+
+/// The frame interval, in 100 ns units, that the latest start request on a
+/// module video node asks for: what `VIDIOC_S_PARM` chose, snapped to the
+/// committed frame size (30 fps when the application set none); 0 before
+/// any start request.
+pub fn video_interval(owner: u64, token: u64, node: u32) -> Result<u32, i32> {
+    (datapath()?.video_interval)(owner, token, node)
+}
+
+/// Largest payload a video-node control request carries.
+pub const MAX_VIDEO_CTRL: usize = 8;
+
+/// The VideoControl class request waiting on a module video node, as
+/// `[seq, bRequest, selector, unit, length, data]`: SET_CUR (0x01) with
+/// `length` bytes of the little-endian `data`, or a GET_* (0x81..=0x87)
+/// reading `length` bytes. The module sends it to its VideoControl interface
+/// (`wValue = selector << 8`, `wIndex = unit << 8 | interface`) and answers
+/// with [`video_ctrl_done`]. `-EAGAIN` when none is waiting.
+pub fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
+    (datapath()?.video_ctrl_request)(owner, token, node)
+}
+
+/// Answer control request `seq`: 0 with the bytes a GET read (at most
+/// [`MAX_VIDEO_CTRL`]), or a negative errno.
+pub fn video_ctrl_done(
+    owner: u64,
+    token: u64,
+    node: u32,
+    seq: u32,
+    status: i32,
+    data: &[u8],
+) -> i32 {
+    if data.len() > MAX_VIDEO_CTRL {
+        return -22;
+    }
+    match datapath() {
+        Ok(d) => (d.video_ctrl_done)(owner, token, node, seq, status, data),
         Err(e) => e,
     }
 }

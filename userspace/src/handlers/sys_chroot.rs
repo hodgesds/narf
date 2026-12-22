@@ -50,18 +50,25 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
+    // L3 (Refs #3177): resolve the target to a dentry from the pins
+    // first. The pin installed as the new root is the directory the
+    // walk itself reached, so a racing rename between validation and
+    // install cannot move it. The errno order is unchanged: lookup,
+    // then permission, then capability.
+    // Every directory on the way has to be searchable, as for any walk.
+    let pinned = match resolve_dir_from_pin_searchable(task, &raw) {
+        Ok(pinned) => pinned,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // The walk is literal: `chroot("file/..")` is -ENOTDIR and
     // `chroot("missing/..")` -ENOENT, though both normalise to a valid dir.
     if let Err(errno) = literal_walk_check(task, &raw) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // L3 (Refs #3177): resolve the target to a dentry from the pins
-    // first. The pin installed as the new root is the directory the
-    // walk itself reached, so a racing rename between validation and
-    // install cannot move it. The errno order is unchanged: lookup,
-    // then permission, then capability.
-    let pinned = resolve_from_pin_dentry(task, &raw, true);
     if let Some(dir) = pinned.as_ref().and_then(|p| p.target_dentry()) {
         // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` runs
         // BEFORE the capability check in fs/open.c, so an unprivileged
@@ -131,7 +138,7 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
             // `path_lookup_errno` classifies the failure the way
             // `link_path_walk` does, so the caller learns whether the name is
             // missing, is not a directory, cannot be searched, or loops.
-            ctx.set_return(errno_ret(path_lookup_errno(&resolved, Some(error))));
+            ctx.set_return(errno_ret(searched_lookup_errno(&resolved, Some(error))));
             return;
         }
     }

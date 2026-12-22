@@ -14,7 +14,13 @@
 //! - Full pin programming (read_pin, set_pin).
 //! - Interrupt routing (register_irq). GSIs are routed via the IOAPIC
 //!   to a per-community handler that dispatches based on GPI_IS.
-//! - Support for Tiger Lake / Alder Lake / Raptor Lake register offsets.
+//! - Pins are community pad indices, registered as `<path>.C<n>`, so
+//!   firmware's ACPI GPIO numbers don't reach them.
+//!
+//! SoCs with a Linux pinctrl table (Sunrisepoint through Meteor Lake,
+//! including Alder Lake) go to [`crate::intel_pinctrl`] instead, which
+//! registers the device under its ACPI path in the ACPI GPIO number
+//! space; this driver remains for the HIDs without a table.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -31,21 +37,25 @@ use crate::{GpioController, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
 
+/// HIDs the per-community driver below probes. Those that Linux's
+/// `pinctrl-intel` tables cover ([`crate::intel_pinctrl_tables::BY_HID`])
+/// are probed by [`crate::intel_pinctrl`] instead, as one controller in
+/// the ACPI GPIO number space; the rest keep this driver. Names follow
+/// Linux's `acpi_device_id` tables where an entry exists there.
 pub const INTEL_PCH_GPIO_HIDS: &[&str] = &[
-    "INT344B", // Sunrise Point (Skylake / Kaby Lake)
-    "INT3437", // Cannon Lake H
-    "INT3450", // Comet Lake / Cannon Lake-LP
-    "INT3452", // Apollo Lake
-    "INT3454", // Cannon Lake LP
-    "INT3455", // Ice Lake LP
-    "INT345D", // Jasper Lake
-    "INT34BB", // Tiger Lake
-    "INT34C5", // Alder Lake-N
-    "INT34C8", // Raptor Lake-S
-    "INT34C9", // Raptor Lake-P / Alder Lake-P
-    "INT37FF", // Meteor Lake
+    "INT344B", // Sunrisepoint-LP (table)
+    "INT3437", // Lynxpoint-LP (different register layout; not tabled)
+    "INT3450", // Cannon Lake-H (table)
+    "INT3452", // Apollo Lake (one device per community; not tabled)
+    "INT3454", // not in Linux's pinctrl tables
+    "INT3455", // Ice Lake-LP (table)
+    "INT345D", // Sunrisepoint-H (table)
+    "INT34BB", // Cannon Lake-LP (table)
+    "INT34C5", // Tiger Lake-LP (table)
+    "INT34C8", // Jasper Lake (table)
+    "INT34C9", // not in Linux's pinctrl tables
+    "INT37FF", // not in Linux's pinctrl tables
 ];
-
 // ── Register offsets ───────────────────────────────────────────────
 
 const REG_REVID: u64 = 0x000;
@@ -56,7 +66,9 @@ const REG_PADBAR: u64 = 0x00C;
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const CAPLIST_ID_GPIO_HW_INFO: u32 = 1;
 
-const REVID_DEBOUNCE_THRESHOLD: u32 = 0x94;
+/// Linux `intel_pinctrl_probe`: `revision >= 0x092` adds the debounce
+/// registers, making each pad 16 bytes.
+const REVID_DEBOUNCE_THRESHOLD: u32 = 0x92;
 
 // ── PADCFG0 bit definitions ────────────────────────────────────────
 const PADCFG0_GPIOTXSTATE: u32 = 1 << 0;
@@ -426,19 +438,20 @@ impl GpioController for IntelPchGpio {
 // ── Discovery ──────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-struct CommunityRes {
-    mmio_base: u64,
-    mmio_len: u64,
+pub(crate) struct CommunityRes {
+    pub(crate) mmio_base: u64,
+    pub(crate) mmio_len: u64,
 }
 
 #[derive(Debug, Clone)]
-struct CtrlResources {
-    communities: alloc::vec::Vec<CommunityRes>,
-    gsi: Option<u32>,
-    irq_flags: u8,
+pub(crate) struct CtrlResources {
+    /// Memory resources in `_CRS` order (Linux `barno` indexes these).
+    pub(crate) communities: alloc::vec::Vec<CommunityRes>,
+    pub(crate) gsi: Option<u32>,
+    pub(crate) irq_flags: u8,
 }
 
-fn decode_ctrl_crs(path: &str) -> Option<CtrlResources> {
+pub(crate) fn decode_ctrl_crs(path: &str) -> Option<CtrlResources> {
     let items = narf_aml::prt_crs::evaluate_crs_for(path).ok()?;
     let mut communities: alloc::vec::Vec<CommunityRes> = alloc::vec::Vec::new();
     let mut gsi: Option<u32> = None;
@@ -559,7 +572,16 @@ unsafe fn probe_community(mmio_base: PhysAddr, mmio_len: u64) -> Option<(u16, u3
 
 pub fn probe_all() -> usize {
     let mut count = 0usize;
+    // Table-driven first: one controller per device, ACPI GPIO numbers.
+    for &(hid, soc) in crate::intel_pinctrl_tables::BY_HID {
+        for node in narf_aml::find_all_devices_by_hid(hid) {
+            count += crate::intel_pinctrl::probe(hid, &node.path, soc);
+        }
+    }
     for &hid in INTEL_PCH_GPIO_HIDS {
+        if crate::intel_pinctrl::IntelSocDesc::for_hid(hid).is_some() {
+            continue;
+        }
         for node in narf_aml::find_all_devices_by_hid(hid) {
             count += probe_one(hid, &node.path);
         }
@@ -625,16 +647,8 @@ fn try_route_gsi(gsi: u32, flags: u8, ctrls: alloc::vec::Vec<Arc<IntelPchGpio>>)
         Err(_) => return,
     };
 
-    let polarity = if flags & (1 << 1) != 0 {
-        narf_acpi::ioapic::POLARITY_LOW
-    } else {
-        narf_acpi::ioapic::POLARITY_HIGH
-    };
-    let trigger = if flags & (1 << 2) != 0 {
-        narf_acpi::ioapic::TRIGGER_LEVEL
-    } else {
-        narf_acpi::ioapic::TRIGGER_EDGE
-    };
+    // ACPI Extended Interrupt flags: bit 1 = edge, bit 2 = active-low.
+    let ioapic_flags = crate::intel_pinctrl::ioapic_flags(flags);
 
     // Leak the controller list for the static ISR.
     let ctrls_static: &'static [Arc<IntelPchGpio>] =
@@ -652,11 +666,13 @@ fn try_route_gsi(gsi: u32, flags: u8, ctrls: alloc::vec::Vec<Arc<IntelPchGpio>>)
     // allocator and its handler (`gpio_gsi_bridge`) was installed just
     // above, before the GSI is unmasked — so once the IOAPIC routes
     // `gsi` to `vector`, any delivered interrupt has a valid handler to
-    // run. `polarity | trigger` are the canonical IOAPIC flag constants
-    // for the decoded `_CRS` ExtendedIrq flags.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe {
-        narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, polarity | trigger);
+    // run. `ioapic_flags` are the canonical IOAPIC flag constants for
+    // the decoded `_CRS` ExtendedIrq flags.
+    let routed = unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags) };
+    if !routed {
+        let _ = narf_interrupts::remove_handler(vector, "intel-pch-gpio", vector as u64);
+        let _ = narf_interrupts::vector::free(vector);
+        GSI_MAPPING.lock().remove(&vector);
     }
 }
 
