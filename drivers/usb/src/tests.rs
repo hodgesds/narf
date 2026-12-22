@@ -473,15 +473,19 @@ async fn verify_live_keyboard_evdev(slot: u8, id: narf_input::evdev::DeviceId) -
         if file.poll_readiness() & 1 == 0 {
             return TestResult::Fail("live keyboard evdev file did not become readable");
         }
-        let mut bytes = [0u8; 4 * 24];
+        let mut bytes = [0u8; 6 * 24];
         if file.read(0, &mut bytes).await != Ok(bytes.len()) {
             return TestResult::Fail("live keyboard evdev read lost a Linux input_event frame");
         }
-        for (record, (kind, code, expected)) in
-            bytes
-                .chunks_exact(24)
-                .zip([(1u16, 42u16, value), (0, 0, 0), (1, 30, value), (0, 0, 0)])
-        {
+        // MSC_SCAN carries the HID usage ahead of each key.
+        for (record, (kind, code, expected)) in bytes.chunks_exact(24).zip([
+            (4u16, 4u16, 0x7_00E1),
+            (1, 42, value),
+            (0, 0, 0),
+            (4, 4, 0x7_0004),
+            (1, 30, value),
+            (0, 0, 0),
+        ]) {
             if u16::from_le_bytes([record[16], record[17]]) != kind
                 || u16::from_le_bytes([record[18], record[19]]) != code
                 || i32::from_le_bytes(record[20..24].try_into().unwrap()) != expected
@@ -489,7 +493,7 @@ async fn verify_live_keyboard_evdev(slot: u8, id: narf_input::evdev::DeviceId) -
                 return TestResult::Fail("live USB keyboard produced the wrong Linux evdev event");
             }
         }
-        if hid::feed_keyboard_report_for_test(slot, report) != 0 || file.poll_readiness() != 0 {
+        if hid::feed_keyboard_report_for_test(slot, report) != 0 || file.poll_readiness() & 1 != 0 {
             return TestResult::Fail("identical keyboard report repeated a key transition");
         }
     }

@@ -158,11 +158,18 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     let mut button1 = None;
     let mut button2 = None;
     let mut button3 = None;
+    let mut previous: &[(u16, u16)] = &[];
     for f in d
         .fields
         .iter()
         .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id && in_touchpad(f))
     {
+        // The second X and Y of a finger are the centre of its contact
+        // (`ABS_MT_TOOL_X`), not the next finger's.
+        if f.usages.len() == 1 && core::mem::replace(&mut previous, &f.usages) == f.usages {
+            continue;
+        }
+        previous = &f.usages;
         let members = [
             (digitizer::PAGE, digitizer::TIP_SWITCH),
             (digitizer::PAGE, digitizer::CONTACT_ID),
@@ -177,18 +184,18 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         .map(|(page, usage)| usage_field(f, page, usage));
         // Sibling Finger collections share a usage path in the parser. A
         // repeated contact member starts the next slot, even when Confidence
-        // precedes Tip Switch or both occupy the same packed Main item.
-        if members
+        // precedes Tip Switch or both occupy the same packed Main item. Until
+        // a contact has its id and position a repeat is ignored instead
+        // (`mt_store_field`).
+        let repeats = members
             .iter()
             .zip(&current)
-            .any(|(new, old)| new.is_some() && old.is_some())
-        {
-            if let Some(contact) = finish_contact(&mut current) {
-                contacts.push(contact);
-            }
+            .any(|(new, old)| new.is_some() && old.is_some());
+        if repeats && current[1..4].iter().all(Option::is_some) {
+            contacts.extend(finish_contact(&mut current));
         }
         for (slot, member) in current.iter_mut().zip(members) {
-            if member.is_some() {
+            if slot.is_none() {
                 *slot = member;
             }
         }

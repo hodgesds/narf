@@ -1401,8 +1401,10 @@ fn gen_consoles() -> Vec<u8> {
 fn gen_misc() -> Vec<u8> {
     let mut s = String::new();
     // Standard misc devices.
+    let _ = writeln!(s, "239 uhid");
     let _ = writeln!(s, "236 device-mapper");
     let _ = writeln!(s, "229 fuse");
+    let _ = writeln!(s, "223 uinput");
     let _ = writeln!(s, "200 tun");
     let _ = writeln!(s, "183 hw_random");
     let _ = writeln!(s, "135 watchdog");

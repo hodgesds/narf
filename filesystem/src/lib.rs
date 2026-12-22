@@ -99,6 +99,7 @@ pub mod devfs_misc;
 pub mod devfs_ptp;
 pub mod devfs_pty;
 pub mod devfs_rtc;
+pub mod devfs_uhid;
 pub(crate) mod devfs_vt;
 pub mod devfs_zram;
 pub mod device_mapper;
@@ -149,6 +150,7 @@ mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
 mod devfs_pty_tests;
+mod devfs_uhid_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
@@ -1021,6 +1023,9 @@ pub enum FsError {
     /// (`fscrypt_require_key`, `FS_IOC_REMOVE_ENCRYPTION_KEY`). Linux
     /// returns `-ENOKEY`. Maps to `ENOKEY`.
     NoKey,
+    /// What the request would start is there already: a second device on one
+    /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
+    AlreadyStarted,
 }
 
 impl FsError {
@@ -1824,6 +1829,22 @@ pub trait FileOps: Send + Sync {
     /// Write `buf` at `offset`. Returns `FsError::ReadOnly` for the
     /// initramfs and the virtiofs skeleton.
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize>;
+
+    /// More of a `write(2)` request that `buf` only points to: its address in
+    /// the caller's memory, and its size. `sys_write` fetches it and calls
+    /// [`Self::write_referring`] in place of [`Self::write`].
+    ///
+    /// Character devices with a structure for each write have this: uhid's
+    /// `UHID_CREATE` holds `__u8 __user *rd_data`.
+    fn write_refers_to(&self, _buf: &[u8]) -> Option<(u64, usize)> {
+        None
+    }
+
+    /// [`Self::write`] of a `buf` for which [`Self::write_refers_to`] named
+    /// `referred`. Returns how much of `buf` was taken.
+    fn write_referring<'a>(&'a self, buf: &'a [u8], _referred: &'a [u8]) -> FsFuture<'a, usize> {
+        self.write(0, buf)
+    }
 
     /// Whether this object takes a small read or write as a plain call:
     /// [`Self::read_now`] and [`Self::write_now`].

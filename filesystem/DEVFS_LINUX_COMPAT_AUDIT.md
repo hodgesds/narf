@@ -46,7 +46,7 @@ The audit followed both directions of the interface:
 | Unix98 PTY path | `/dev/ptmx` may link to `pts/ptmx`; opening the clone node creates a pair | Root `ptmx` is the relative `pts/ptmx` symlink. `DevPtsFs` exposes `ptmx` and live numeric slaves; each successful open clones a new master. |
 | FUSE clone device | Mount `fd=N` comes from an opened `/dev/fuse`; each open is a connection | Lookup/stat is side-effect free. `FileOps::open_instance` creates one connection only after open permissions pass, and separate opens are independent. Device ID is misc 10:229. |
 | Block aliases | `/dev/disk/by-*` entries are symlinks to device nodes | by-label and by-partuuid return `../../<device>` symlinks and enumerate as links. Registered devices enumerate as block nodes. |
-| Input | evdev nodes and `/dev/uinput` use char-device metadata | uinput is misc 10:223; event nodes expose stable per-device identities and stream size zero. |
+| Input | evdev nodes, `/dev/uinput` and `/dev/uhid` use char-device metadata | uinput is misc 10:223, uhid 10:239; event nodes expose stable per-device identities and stream size zero. |
 | Static aliases | Conventional fd and RTC links | `fd`, `stdin`, `stdout`, `stderr`, `rtc`, and `ptmx` stat as symlinks with target-sized `st_size`. |
 
 Clone-on-open is a VFS contract rather than a path-name special case.

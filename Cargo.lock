@@ -3739,6 +3739,7 @@ dependencies = [
  "narf-drivers-serial",
  "narf-efi",
  "narf-firmware-smbios",
+ "narf-hid",
  "narf-init",
  "narf-input",
  "narf-interrupts",

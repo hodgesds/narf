@@ -266,6 +266,16 @@ kernel_test_in!("drivers/usb/hid/e2e", smoke_e2e_kbd_registers_evdev_device);
 // Ref: Linux `evdev.c::evdev_read` for the read-from-ring pattern.
 // Ref: `input-event-codes.h` KEY_A = 30.
 
+/// The next event but the `MSC_SCAN` that precedes every key.
+fn next_after_scancode(
+    reader: &narf_input::evdev::Reader,
+) -> Option<narf_input::evdev::EvdevEvent> {
+    match reader.poll_event() {
+        Some(ev) if ev.type_ == EventType::Msc => reader.poll_event(),
+        ev => ev,
+    }
+}
+
 fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
     let mut bk = BridgedKbd::new();
     let id = bk.id;
@@ -281,8 +291,8 @@ fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
     let press: [u8; 8] = [0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00];
     bk.process(&press);
 
-    // Expect: EV_KEY KEY_A=30 value=1, then EV_SYN SYN_REPORT.
-    let ev = match reader.poll_event() {
+    // Expect, after the scancode: EV_KEY KEY_A=30 value=1, then EV_SYN SYN_REPORT.
+    let ev = match next_after_scancode(&reader) {
         Some(e) => e,
         None => {
             bk.unregister();
@@ -302,7 +312,7 @@ fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
         return TestResult::Fail("EV_KEY value != 1 for press");
     }
 
-    // Consume the SYN_REPORT emitted by dispatch_key_to_node.
+    // Consume the SYN_REPORT that closes the frame.
     if let Some(syn) = reader.poll_event() {
         if !(syn.type_ == EventType::Syn && syn.code == syn::SYN_REPORT) {
             bk.unregister();
@@ -314,7 +324,7 @@ fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
     let release = [0u8; 8];
     bk.process(&release);
 
-    let ev_rel = match reader.poll_event() {
+    let ev_rel = match next_after_scancode(&reader) {
         Some(e) => e,
         None => {
             bk.unregister();
@@ -896,16 +906,7 @@ kernel_test_in!("drivers/usb/hid/e2e", smoke_e2e_hw_device_write_rejected);
 // ── Smoke 10: many-readers fan-out ────────────────────────────────────────────
 //
 // Register one device, open 3 readers, dispatch one keypress, verify all 3
-// readers receive the event.
-//
-// NOTE: The current evdev ROUTER uses a *single shared ring* per DeviceNode
-// (not per-reader rings).  This means three readers attached to the same ring
-// share the events — a pop by one reader removes the event from the ring, so
-// only one reader can see it.  The architecture comment in `evdev.rs` ("full
-// fan-out with per-reader rings is left as a TODO") acknowledges this.
-//
-// This smoke documents the current behaviour: a single shared ring means at
-// least one reader sees the event.  Full per-reader fan-out is deferred.
+// readers receive the event: each has its own ring.
 //
 // Ref: Linux `evdev.c` per-client ring (`struct evdev_client::buffer`).
 
@@ -913,28 +914,19 @@ fn smoke_e2e_many_readers_fanout() -> TestResult {
     let mut bk = BridgedKbd::new();
     let id = bk.id;
 
-    // Open 3 readers.
-    let r1 = ROUTER.open_reader(id).expect("reader1");
-    let r2 = ROUTER.open_reader(id).expect("reader2");
-    let r3 = ROUTER.open_reader(id).expect("reader3");
+    let readers = [(); 3].map(|()| ROUTER.open_reader(id).expect("reader"));
 
     // Dispatch one key press.
     let press: [u8; 8] = [0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00];
     bk.process(&press);
-
-    // At least one reader must see the event (shared ring).
-    let ev1 = r1.poll_event();
-    let ev2 = r2.poll_event();
-    let ev3 = r3.poll_event();
-
     bk.unregister();
 
-    let any_saw_key = [&ev1, &ev2, &ev3].iter().any(|e| {
-        matches!(e, Some(ev) if ev.type_ == EventType::Key && ev.code == KEY_A_CODE && ev.value == 1)
+    let all_saw_key = readers.iter().all(|reader| {
+        next_after_scancode(reader)
+            .is_some_and(|ev| ev.type_ == EventType::Key && ev.code == KEY_A_CODE && ev.value == 1)
     });
-
-    if !any_saw_key {
-        return TestResult::Fail("no reader received KEY_A press event");
+    if !all_saw_key {
+        return TestResult::Fail("a reader missed the KEY_A press");
     }
 
     TestResult::Pass

@@ -3316,6 +3316,51 @@ fn fmt_cap_bitmap(words: &[u64]) -> alloc::string::String {
     s
 }
 
+/// udev's `input_id`: a sensor by its property, or by three axes and no key.
+fn is_accelerometer(caps: &narf_input::evdev::DeviceCaps) -> bool {
+    use narf_input::{abs, evdev::prop};
+    let has_keys = caps.evbit & (1 << (narf_input::evdev::EventType::Key as u16)) != 0;
+    let axes = [abs::ABS_X, abs::ABS_Y, abs::ABS_Z];
+    caps.has_prop(prop::ACCELEROMETER)
+        || (!has_keys && axes.iter().all(|axis| caps.absbit.get(*axis)))
+}
+
+/// udev's `input_id` on a device without mouse buttons: joystick or gamepad
+/// buttons and axes beyond X, Y and Z make a joystick (pedals have no
+/// button), unless there is but one of them, the device is a sensor, a
+/// tablet or a touch device, or it is a keyboard that declares every key
+/// there is.
+pub(crate) fn is_joystick(caps: &narf_input::evdev::DeviceCaps) -> bool {
+    use narf_input::{abs, btn, evdev::prop};
+    /// LEFTCTRL, CAPSLOCK, NUMLOCK, INSERT, MUTE, CALC, FILE, MAIL,
+    /// PLAYPAUSE and BRIGHTNESSDOWN.
+    const WELL_KNOWN_KEYBOARD_KEYS: [u16; 10] = [29, 58, 69, 110, 113, 140, 144, 155, 164, 224];
+    let keyboard_keys = WELL_KNOWN_KEYBOARD_KEYS
+        .iter()
+        .filter(|key| caps.keybit.get(**key))
+        .count();
+    // Joystick and gamepad buttons, BTN_DPAD_* and BTN_TRIGGER_HAPPY1 to 40.
+    let buttons = (btn::BTN_TRIGGER..btn::BTN_TOOL_PEN)
+        .chain(0x220..=0x223)
+        .chain(0x2c0..=0x2e7)
+        .filter(|button| caps.keybit.get(*button))
+        .count();
+    // ABS_RX to ABS_PRESSURE, that is beyond X, Y and Z.
+    let axes = (3..0x18).filter(|axis| caps.absbit.get(*axis)).count();
+    let pointer = caps.absbit.get(abs::ABS_X)
+        && caps.absbit.get(abs::ABS_Y)
+        && (caps.has_prop(prop::DIRECT)
+            || [
+                btn::BTN_STYLUS,
+                btn::BTN_TOOL_PEN,
+                btn::BTN_TOOL_FINGER,
+                btn::BTN_TOUCH,
+            ]
+            .iter()
+            .any(|tool| caps.keybit.get(*tool)));
+    !is_accelerometer(caps) && !pointer && keyboard_keys < 4 && buttons + axes >= 2
+}
+
 /// Build the `EV=`/`KEY=`/`REL=`/`ABS=` uevent lines a device's capability
 /// set contributes. udev (libudev/libudev-zero, replacing the kernel's
 /// `60-input-id` builtin) reads these to set `ID_INPUT*` — without them
@@ -3336,6 +3381,9 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
     if has_abs {
         s.push_str(&format!("ABS={}\n", fmt_cap_bitmap(&caps.absbit.words)));
     }
+    if caps.evbit & (1 << (EventType::Ff as u16)) != 0 {
+        s.push_str(&format!("FF={}\n", fmt_cap_bitmap(&caps.ffbit.words)));
+    }
     // ID_INPUT* properties. On real Linux these are added by udev's
     // `input_id` builtin (reading the same capability bitmaps) and are
     // what libinput keys on to accept + classify a device. NARF has no
@@ -3355,14 +3403,28 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
     // ABS axes (the heuristic below would call it a mouse or a
     // touchscreen); a DIRECT device with a tool key is a tablet, and
     // with BTN_TOUCH a touchscreen.
+    if is_accelerometer(caps) {
+        s.push_str("ID_INPUT_ACCELEROMETER=1\n");
+        return s;
+    }
     {
         use narf_input::evdev::{key, prop};
         if caps.has_prop(prop::BUTTONPAD) {
             s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
-        if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOOL_PEN) {
+        // udev's `input_id`: with X and Y, a pen or a stylus button makes a
+        // tablet and a finger off the screen a touchpad.
+        let has_position =
+            caps.absbit.get(narf_input::abs::ABS_X) && caps.absbit.get(narf_input::abs::ABS_Y);
+        let is_direct = caps.has_prop(prop::DIRECT);
+        let has_pen = caps.keybit.get(key::BTN_TOOL_PEN) || caps.keybit.get(key::BTN_STYLUS);
+        if has_pen && (has_position || is_direct) {
             s.push_str("ID_INPUT_TABLET=1\n");
+            return s;
+        }
+        if has_position && caps.keybit.get(key::BTN_TOOL_FINGER) && !is_direct {
+            s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
         if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOUCH) {
@@ -3382,6 +3444,8 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
         // position. Tagging it TOUCHSCREEN instead would route it through
         // touch handling and starve apps of pointer/click events.
         s.push_str("ID_INPUT_MOUSE=1\n");
+    } else if is_joystick(caps) {
+        s.push_str("ID_INPUT_JOYSTICK=1\n");
     } else if has_abs {
         s.push_str("ID_INPUT_TOUCHSCREEN=1\n");
     } else if has_key {

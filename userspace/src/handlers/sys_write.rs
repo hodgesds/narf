@@ -331,6 +331,23 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 }
                 Err(_) => break,
             };
+            // `uhid_dev_create`: the request holds a pointer to the rest of it.
+            if let Some((address, len)) = endpoint.ops.write_refers_to(&payload) {
+                // SAFETY: the copy validates the range and contains faults;
+                // nothing keeps the address.
+                let written = unsafe { copy_from_user_vec(address, len) }
+                    .map_err(|errno| errno as i64)
+                    .and_then(|referred| {
+                        poll_blocking(endpoint.ops.write_referring(&payload, &referred))
+                            .unwrap_or(Err(narf_filesystem::FsError::WouldBlock))
+                            .map_err(copy_fs_errno)
+                    });
+                ctx.set_return(match written {
+                    Ok(written) => SyscallReturn::ok(written as u64),
+                    Err(errno) => errno_ret(errno),
+                });
+                return;
+            }
             if endpoint.append() {
                 offset = endpoint.ops.stat().size;
             }

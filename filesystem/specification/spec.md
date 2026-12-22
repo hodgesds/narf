@@ -133,6 +133,55 @@ is installed before the boot snapshot. Late registrations emit parent then
 child ADD notifications after publication; removal emits child then parent
 REMOVE notifications and removes discovery links. Refresh preserves existing
 kobject identity and emits no duplicate ADD notifications.
+A lookup of `/dev/input/eventN` returns the node without an evdev client;
+`open(2)` creates one, so `stat` and `O_PATH` take no events and count as no
+reader. Reads return whole 24-byte `struct input_event` records: `EAGAIN` (or
+a wait on the client's readiness) while the client's queue is empty, `EINVAL`
+below one record, `ENODEV` once the device is gone or the client revoked. The
+`EVIOC*` ioctls follow `evdev_do_ioctl`, with `EINVAL` for an unknown request.
+`EVIOCSFF` and `EVIOCRMFF` wait for the device's driver. The last close of the
+open file erases the effects the client uploaded (`evdev_release`), in a task
+of its own where the driver has to be told, or before the device's next upload
+if that comes first. A write to a hardware `eventN` may
+hold `EV_LED`, `EV_SND` and `EV_FF` records the device declares and the
+`SYN_REPORT` behind them, nothing else.
+
+`/dev/uinput` follows `drivers/input/misc/uinput.c`. An open describes one
+device (`UI_SET_*BIT`, `UI_DEV_SETUP`, `UI_ABS_SETUP`, or a written `struct
+uinput_user_dev`), `UI_DEV_CREATE` registers it, and `UI_DEV_DESTROY` or the
+last close removes it. Writes are the device's events; those of a type or code
+it did not declare are dropped. Reads are what clients sent it: LED, sound and
+`EV_FF` play events, and `EV_UINPUT` for an effect upload or erase the process
+settles with `UI_BEGIN_FF_*` / `UI_END_FF_*` within 30 seconds. A read is
+`ENODEV` without a device and would-block, never 0 bytes, while nothing is
+queued.
+
+`/dev/uhid` (misc 10:239, mode 0600, `filesystem/src/devfs_uhid.rs`) follows
+`drivers/hid/uhid.c`: the process describes a HID device and plays its
+transport. Each write is one `struct uhid_event`, zero where it is cut short.
+`UHID_CREATE2` registers the device with `narf_input::hid_device` and binds a
+driver (`HidDevice::bind`), so it has a hidraw node and the evdev nodes its
+descriptor asks for; a second one is `EALREADY` (`FsError::AlreadyStarted`),
+an empty descriptor or one above 4096 bytes `EINVAL`. A descriptor that does
+not parse makes a device no driver takes. `UHID_INPUT2` and the older
+`UHID_INPUT` deliver a report, dropped when it is empty or its id is not an
+input report of the descriptor. `UHID_DESTROY` or the last close removes the
+device. Without one these are `EINVAL`, and an event that is not the
+process's to send is `EOPNOTSUPP`. A read is one event, zero-filled to 4376
+bytes and cut to the buffer (below 4 bytes `EINVAL`): `UHID_START` with which
+report types have ids, `UHID_OPEN` / `UHID_CLOSE` for the first and the last
+user, `UHID_OUTPUT`, `UHID_GET_REPORT` / `UHID_SET_REPORT`, `UHID_STOP`. The
+queue holds 31 and loses the newest. A report request is one at a time, waits
+at most 5 seconds for the `*_REPLY` with its id, and is `EIO` when that is
+late, holds an error, or the device goes away.
+
+`FileOps::write_refers_to(buf)` names memory of the caller that a `write(2)`
+request points to; `sys_write` copies it in and calls `write_referring` in
+place of `write`. The old `UHID_CREATE`, which holds its descriptor's address,
+is the one user. LINUX-GAP: through `writev(2)` and the other write calls it is
+`EFAULT`, Linux's `EACCES` for a writer whose credentials are not the opener's
+is not checked, and a `writev(2)` or `readv(2)` of several segments is one
+event, not one for each.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
@@ -1874,8 +1923,8 @@ replayed.
   the size checks (`EFAULT` beats `EINVAL` for an unreadable 1-byte
   write); an unknown `_IOW('H', nr > 0x0D)` with a bad pointer is
   `EFAULT` (the syscall relay copies it first); `HIDIOCREVOKE` wakes the
-  fd's waiters; no `SIGIO`, no `hid_hw_open`/`hid_hw_power` on first
-  open, no `DRIVER=`.
+  fd's waiters; no `SIGIO`, no `hid_hw_power` on first open, no
+  `DRIVER=`.
 
 ### 3.4 Directory operations
 
