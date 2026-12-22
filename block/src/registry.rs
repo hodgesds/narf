@@ -668,20 +668,6 @@ fn list_entry(
     None
 }
 
-/// Tell the policy layer of a new entry, outside the registry lock: its hook
-/// may read the device.
-fn note_listed(entry: &RegisteredBlockDevice, replaced: Option<DevId>) {
-    crate::disk_policy::note_registered(entry, replaced);
-    // Wave G: pair every registered device with a default
-    // `IoScheduler` slot (boxed `DeadlineScheduler`). Reservation is
-    // idempotent on `name` — a second `register_block_device` for
-    // the same name resets the policy to the default, matching the
-    // entry-replace semantics above. A driver that installed a
-    // non-default policy must re-`install_io_scheduler` after
-    // re-bring-up.
-    crate::io_scheduler::reserve_io_scheduler_slot(entry.name);
-}
-
 fn register_entry(
     name: &'static str,
     parent_name: Option<&str>,
@@ -704,7 +690,8 @@ fn register_entry(
         let replaced = list_entry(&mut g, entry.clone());
         (entry, replaced)
     };
-    note_listed(&entry, replaced);
+    // Outside the registry lock: the hook may read the device.
+    crate::disk_policy::note_registered(&entry, replaced);
     Ok(())
 }
 
@@ -848,7 +835,7 @@ fn finish_change(
         crate::disk_policy::note_unregistered(entry.dev_id);
     }
     for (entry, replaced) in &listed {
-        note_listed(entry, *replaced);
+        crate::disk_policy::note_registered(entry, *replaced);
     }
     PartitionChange {
         removed,

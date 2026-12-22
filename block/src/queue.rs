@@ -82,8 +82,8 @@ pub trait BlockQueue: Send + Sync {
     /// Drain the device's volatile write cache (Linux `REQ_PREFLUSH`).
     /// On the staged queued path the flush is sequenced behind the
     /// dispatch stage: it is issued to the driver only after every
-    /// request submitted before it that was still plugged or waiting on
-    /// a tag has been dispatched.
+    /// write submitted before it that was still queued has been
+    /// dispatched. It covers the writes completed before it.
     fn flush(&self) -> BoxedResult;
     /// Cancel the in-flight request carrying kernel tag `tag`.
     fn cancel(&self, tag: u64) -> BoxedCancel;
