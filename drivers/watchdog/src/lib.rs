@@ -2,16 +2,18 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Watchdog device class + Intel TCO (iTCO) driver.
+//! Watchdog device class and hardware watchdog drivers.
 //!
 //! This crate is the single registry point for watchdog devices on
 //! NARF. It owns:
 //!
 //! - The [`WatchdogDevice`] trait + global registry ([`register_watchdog`],
-//!   [`watchdog_devices`]) — the watchdog class surface. Linux
-//!   reference: `drivers/watchdog/watchdog_dev.c` (the class
-//!   registry shape only; NARF has no `/dev/watchdog` yet — see the
-//!   spec's open questions).
+//!   [`watchdog_devices`]) — the watchdog class surface — and what
+//!   userspace sees of it ([`dev`]): `/dev/watchdog`,
+//!   `/dev/watchdog<N>` and `/sys/class/watchdog`. Linux
+//!   reference: `drivers/watchdog/watchdog_dev.c`.
+//! - The Intel 6300ESB driver ([`i6300esb`]), which is also QEMU's
+//!   PCI watchdog.
 //! - The Intel TCO driver ([`itco`]): WDDT-driven probe, timer
 //!   programming, pet, halt, and status over the TCO register block.
 //!
@@ -32,10 +34,8 @@
 //!
 //! ## What is deliberately NOT here
 //!
-//! - NO_REBOOT control: the v6 TCO1_CNT bit position is not pinned
-//!   to a citable source (the LKML Cannon Lake note says only
-//!   "part of the TCO1_CNT register"), so the driver never touches
-//!   it and reports `no_reboot_control: false`. See the spec §8.
+//! - The Intel TCO timer of chipsets with TCO version 1 or 3 to 5,
+//!   whose NO_REBOOT bit the driver cannot reach. See the spec §8.
 //! - PCI TCOBASE probe route (SMBus device config offset 0x50):
 //!   the probe is WDDT-driven only in this lane. See the spec §8.
 //! - SBSA GWDT + SP805 register models live in [`sbsa`] and
@@ -52,16 +52,22 @@ extern crate alloc;
 
 pub mod bcm2835;
 pub mod class;
+pub mod dev;
+pub mod i6300esb;
 pub mod itco;
+#[cfg(target_arch = "x86_64")]
+mod itco_pci;
 pub mod sbsa;
 pub mod sp805;
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod dev_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
 pub use class::{
     register_watchdog, unregister_watchdog, watchdog_device, watchdog_devices, WatchdogDevice,
-    WatchdogError, WatchdogStatus,
+    WatchdogError, WatchdogInfo, WatchdogStatus,
 };
 
 /// Register all Stage::Device initcalls for the watchdog subsystem.
@@ -79,6 +85,10 @@ pub fn register_initcalls() {
         use narf_init::{InitResult, Stage};
         narf_init::register(Stage::Subsys, "watchdog-bcm2835", || {
             bcm2835::register_dt_driver();
+            InitResult::Ok
+        });
+        narf_init::register(Stage::Subsys, "watchdog-i6300esb", || {
+            i6300esb::register_pci_driver();
             InitResult::Ok
         });
     }

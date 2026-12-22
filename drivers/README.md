@@ -68,6 +68,7 @@ device to the highest-specificity matching probe.
 | `narf-drivers-net` (forcedeth)   | 0x10DE : MCP55..MCP77 family            | Nvidia nForce MAC — PHY init + EEPROM MAC decode + TX/RX descriptor rings |
 | `narf-drivers-net` (vmxnet3)     | 0x15AD : 0x07B0                         | VMware vmxnet3 paravirtual NIC — UPT init + shared-memory queue config + TX/RX rings |
 | `narf-drivers-platform` (smbus)  | PCI class 0x0C, subclass 0x05 (any vendor) | Intel ICH SMBus — IO BAR4 + read/write byte data + read word data via host-controller PIO transactions per ICH9 datasheet |
+| `narf-drivers-watchdog`          | 0x8086 : 0x25AB (i6300ESB), ACPI WDDT (iTCO), DT (BCM2835) | `/dev/watchdog[N]` + `/sys/class/watchdog`: start on open, magic close, `nowayout`, timeouts, keepalive before first open |
 | `narf-drivers-platform` (tpm)    | MMIO 0xFED40000 (locality 0)            | TPM 2.0 — CRB (PC Client PTP) + TIS (legacy) auto-detect + `submit(cmd)` + `tpm2_get_random` per TCG public spec |
 | `narf-drivers-hwmon`             | Dell SMBIOS vendor (`dell_smm`) / CPUID + MSR (`coretemp`, `k10temp`) / Super-I/O port (`nct6775`) | Hardware monitoring: `coretemp` (Intel DTS) and `k10temp` (AMD Zen) temperature sensors, `dell_smm` Dell SMM fan/temp control, and `nct6775` Super-I/O sensors. |
 | `narf-drivers-usb` (Hub class)   | xHCI hot-plug, USB class 0x09           | GET_DESCRIPTOR(Hub) + SET_FEATURE(PORT_POWER) + per-port reset + GET_STATUS for downstream device enumeration |

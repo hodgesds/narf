@@ -1,6 +1,6 @@
 [package]
 name         = "narf-drivers-watchdog"
-description  = "Watchdog device class + Intel TCO (iTCO) driver (WDDT-driven probe)."
+description  = "Watchdog device class, /dev/watchdog and hardware watchdog drivers."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -20,6 +20,12 @@ narf-memory      = { path = "../../memory" }
 narf-acpi        = { path = "../../acpi" }
 narf-arch        = { path = "../../arch" }
 narf-init        = { path = "../../init" }
+narf-capabilities = { path = "../../capabilities" }
+narf-drivers     = { path = ".." }
+narf-filesystem  = { path = "../../filesystem" }
+narf-power       = { path = "../../power" }
+narf-scheduler   = { path = "../../scheduler" }
+narf-time        = { path = "../../time" }
 narf-kernel-test = { path = "../../verification/kernel-test" }
 
 [features]

@@ -3,52 +3,99 @@
 ## 1. Purpose & scope
 
 The watchdog class owns the kernel side of hardware watchdogs:
-a device registry (`WatchdogDevice` trait + global registry) and
-one production driver, Intel TCO (iTCO), probed from the ACPI
-WDDT. In scope: timer programming, pet (keepalive), halt, and
-status. Out of scope: SMI routing, NO_REBOOT control, the PCI
-TCOBASE probe route, sysfs/`/dev/watchdog` publication, and
-SBSA/SP805 watchdogs (see §8).
+a device registry (`WatchdogDevice` trait + global registry), its
+userspace surface (`/dev/watchdog`, `/dev/watchdog<N>`,
+`/sys/class/watchdog`), and the drivers: Intel TCO (iTCO) probed
+from the ACPI WDDT, Intel 6300ESB (PCI), and the BCM2835 PM
+watchdog (devicetree). In scope: timer programming, pet
+(keepalive), halt, status, and the iTCO's NO_REBOOT flag. Out of
+scope: SMI routing, the PCI TCOBASE probe route, pretimeouts and
+their governors, and probing SBSA/SP805 watchdogs (see §8).
 
 ## 2. Assumptions
 
-- At most one watchdog block per machine; duplicate names
-  replace (backlight-registry idempotency).
+- A driver registers under a name of its own; duplicate names
+  replace (backlight-registry idempotency) and keep the node.
 - The WDDT Address field is the TCO register-block base in I/O
   space (WDDT 1.0). A base outside the 16-bit I/O-port space
   fails probe rather than being truncated.
 - The TCO timer ticks at ~0.6s (EDC TTMR description); the
   driver never assumes a WDDT `period_us` unit (unpinned).
-- Probe performs no register writes; arming is an explicit
-  `set_timeout` action.
+- `probe_from_info` performs no register writes. `probe_from_wddt`
+  then clears NO_REBOOT, to see that it can be cleared, and halts the
+  timer, as `iTCO_wdt_probe` does, before the device is registered.
+  Arming is an explicit `set_timeout` action.
 - The driver never programs registers whose semantics are not
-  pinned to a citable source (NO_REBOOT, TCO_DAT_IN/OUT, the
-  TCO message registers).
+  pinned to a citable source (TCO_DAT_IN/OUT, the TCO message
+  registers).
 
 ## 3. Public interface
 
 - `trait WatchdogDevice: Send + Sync + Debug` — `name()`,
   `set_timeout(secs) -> Result<(), WatchdogError>`, `pet()`,
-  `stop()`, `status() -> WatchdogStatus`.
+  `stop()`, `status() -> WatchdogStatus`, `info() ->
+  WatchdogInfo` (read once at registration), `lock()` (make a
+  running timer unstoppable in hardware, where possible) and
+  `resume()` (program again what a system sleep lost).
+- `WatchdogInfo { identity, min_timeout, max_timeout, timeout,
+  bootstatus, timeleft }`; `WatchdogInfo::new(identity)` has a 30 s
+  timeout and claims nothing else.
 - `register_watchdog(Arc<dyn WatchdogDevice>)`,
   `unregister_watchdog(name)`, `watchdog_devices()`,
-  `watchdog_device(name)`, `__reset_for_test()`.
+  `watchdog_device(name)`.
+- `i6300esb::register_pci_driver()`: 8086:25ab, name
+  `"i6300esb"`; `itco` registers as `"iTCO_wdt"`, `bcm2835` as
+  `"bcm2835-wdt"`.
 - `WatchdogStatus { armed, timed_out, second_timeout,
   timeleft_secs, no_reboot_control }`; `WatchdogError {
-  InvalidTimeout, NotPresent }`.
+  InvalidTimeout, NoReset, NotPresent }`; `NoReset`: hardware or
+  firmware keeps an expiry from resetting the machine.
 - `itco::PortIo` trait (`read_u8/write_u8/read_u16/write_u16`
   over I/O ports); `RealPortIo` (x86_64, via
   `narf_arch::x86_64::io_port`).
 - `itco::ItcoWatchdog<P: PortIo>` — `probe_from_info(WddtInfo,
-  P) -> Option<Arc<Self>>`, `probe_from_wddt()` (x86_64,
-  boot-parsed WDDT), `base()`, `tick_range()`.
+  P, NoReboot) -> Option<Arc<Self>>`, `probe_from_wddt()` (x86_64,
+  boot-parsed WDDT), `allow_reset(bool) -> bool`, `base()`,
+  `tick_range()`.
+- `itco::NoReboot { Control, Gcs(MmioRegion) }` — where the chipset
+  keeps the flag: TCO1_CNT bit 0 (TCO version 6, Cannon Lake on), or
+  GCS bit 5 at RCBA + 0x3410 (version 2, ICH6 to the 9 series). The
+  version follows from the LPC bridge's or SMBus function's PCI id.
 - `register_initcalls()` — Stage::Device `"watchdog/itco"`
   initcall on x86_64 (no-op elsewhere); `NotPresent` when no
   usable WDDT is present.
+- `register_initcalls()` also registers `"watchdog-bcm2835"` and
+  `"watchdog-i6300esb"` at Stage::Subsys.
 - Boot wiring (frame, TCB-touch — see the safety argument):
   `parse_wddt` runs best-effort alongside the other ACPI table
   parses, and the enumeration calls
   `narf_drivers_watchdog::register_initcalls()`.
+
+### Userspace surface (`dev`, Linux `watchdog_dev.c`)
+
+Registration takes the lowest free id `N` and publishes
+`/dev/watchdog<N>` (135:N, 0600) and `/sys/class/watchdog/watchdog<N>`;
+id 0 is also `/dev/watchdog` (misc 10:130).
+
+- Open starts the timer (`EBUSY` while another file is open). Every
+  non-empty write reloads it.
+- Close stops it only if the last write held a `V` and `nowayout` is
+  clear. Otherwise it is reloaded once, a line is logged, and the
+  machine resets unless the node is opened and pinged in time.
+- ioctls: `WDIOC_{GETSUPPORT, GETSTATUS, GETBOOTSTATUS, SETOPTIONS,
+  KEEPALIVE, SETTIMEOUT, GETTIMEOUT, GETTIMELEFT, GETPRETIMEOUT}`.
+  `SETTIMEOUT` outside the device's limits is `EINVAL`;
+  `GETTIMELEFT` without a counter to read and `SETPRETIMEOUT` are
+  `EOPNOTSUPP`.
+- sysfs: `identity`, `options`, `fw_version`, `min_timeout`,
+  `max_timeout`, `timeout`, `timeleft`, `bootstatus`, `state`,
+  `status`, `nowayout` (writable, one way: 1 cannot be cleared).
+- A timer that already ran at registration is reloaded by the kernel at
+  half its timeout until the node is first opened.
+- Suspend, reboot and power-off stop running timers; resume programs and
+  re-arms them.
+- After `unregister_watchdog` the nodes are gone and open files get
+  `ENODEV`.
 
 ### Pinned TCO register map (EDC ID 834819 + Linux iTCO_wdt)
 
@@ -72,33 +119,43 @@ TIMEOUT. `stop` sets halt only.
 
 ## 4. Invariants
 
-- A probe never writes a register; only `set_timeout`, `pet`,
-  and `stop` write, and only within the probed block.
+- `probe_from_info` never writes a register; only `set_timeout`,
+  `pet`, `stop` and `allow_reset` write, and only within the probed
+  block and GCS.
+- An iTCO device is registered, and starts, only with NO_REBOOT read
+  back as clear; `stop` sets it again.
+- One node has at most one opener, and `nowayout` never goes from
+  set to clear. Ioctls, writes, close, suspend and unregister of a
+  node are serialised by its state lock, so a device is never
+  re-armed after it was unregistered.
+- The i6300ESB timer registers are only written inside an unlock
+  sequence held together by the driver's lock.
 - STS1 writes carry exactly the TIMEOUT bit (RW/1C discipline);
   no blanket status clear can wipe unrelated sticky bits.
 - CNT1 writes are read-modify-write, preserving every bit
-  except TMR_HLT.
+  except TMR_HLT and, on version 6, NO_REBOOT.
 - A requested timeout is never silently replaced by a
   different one: out-of-range requests fail.
-- The driver never touches NO_REBOOT, SMI_EN/TCO_EN, or the
-  message registers; `status().no_reboot_control` is always
-  false until a later lane pins the control bit.
+- The driver never touches SMI_EN/TCO_EN or the message registers.
 - The registry holds at most one device per name; unregister
   removes exactly that name.
 
 ## 5. Architecture notes (x86_64, aarch64)
 
 - x86_64: full driver via I/O-port instructions. The TCO block
-  is I/O space; no MMIO mapping is involved.
-- aarch64: the crate compiles with the class + registry only;
-  no iTCO device registers (there is no iTCO block on ARM
-  platforms; SBSA/SP805 are a separate embedded lane).
+  is I/O space; only GCS, for NO_REBOOT on version 2, is mapped.
+- aarch64: no iTCO device registers (there is no iTCO block on ARM
+  platforms; SBSA/SP805 are a separate embedded lane). The i6300ESB
+  binds wherever PCI does.
 
 ## 6. Dependencies
 
 - `narf_acpi` (WDDT), `narf_arch` (I/O ports, x86_64),
   `narf_init` (Stage::Device), `narf_lib` (IrqSafeSpinLock),
-  `narf_kernel_test` (smokes). Frame wires the crate in
+  `narf_kernel_test` (smokes), `narf_bus` + `narf_capabilities`
+  (PCI), `narf_filesystem` (devfs, sysfs), `narf_power` (sleep,
+  shutdown hooks), `narf_scheduler` + `narf_time` (keepalive task),
+  `narf_drivers` (bound-driver list). Frame wires the crate in
   (dep + initcall enumeration + boot-time `parse_wddt`).
 
 ## 7. Stage assignment
@@ -109,16 +166,16 @@ tables like the other platform devices.
 
 ## 8. Open questions
 
-- NO_REBOOT bit position on TCO v6 (Cannon Lake+): the LKML
-  note says only "part of the TCO1_CNT register". A lane with
-  the Cannon Lake PCH datasheet (or a pinned header) should
-  add NO_REBOOT control + flip `no_reboot_control`.
+- TCO versions 1 and 3 to 5 (before ICH6; Atom; Skylake and Kaby
+  Lake): NO_REBOOT sits in PCI configuration space, the PMC or behind
+  the hidden P2SB bridge. No device is registered there until the
+  driver can reach it.
 - PCI TCOBASE probe route (SMBus device config offset 0x50,
   EDC): for machines whose firmware omits WDDT. WDDT-first
   keeps this lane minimal.
-- Sysfs bridge (`/sys/class/watchdog`) + `/dev/watchdog`
-  publication: the class exists; user visibility is a
-  follow-on.
+- Pretimeout notification and its governors.
+- AMD FCH (`sp5100_tco`): `narf_power::watchdog` has the register
+  codec; a probe and a `WatchdogDevice` over it are missing.
 - SBSA generic + SP805 watchdogs: embedded programme scope.
 - WDDT `period_us` semantics: if a citable source pins its
   unit, the tick conversion can consume it instead of the

@@ -563,6 +563,8 @@ pub fn capture() {
 // DELTA (2026-12-22, ata_piix): Subsys gains `ata_piix` (after `ahci`),
 // Late gains `scsi-media-monitor` (after `pvscsi-monitor`).
 // DELTA (2026-12-22, e100): Subsys gains `e100` (before `e1000`).
+// DELTA (2026-12-22, /dev/watchdog): Subsys gains `watchdog-i6300esb`
+// (after `watchdog-bcm2835`), Device drops `watchdog-bridge`.
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -759,6 +761,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-vendor-laptop",
         "hwmon-bcm-thermal",
         "watchdog-bcm2835",
+        "watchdog-i6300esb",
         "rng200-bcm2711",
         "amd-ccp",
         "leds/fw-dt",
@@ -794,7 +797,6 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "lps0",
         "s3-resume-hook",
         "cpu-pstate",
-        "watchdog-bridge",
         #[cfg(not(feature = "intel-npu-no-builtin"))]
         "intel-npu",
         "pwm-lpss",

@@ -3317,12 +3317,18 @@ dependencies = [
  "narf-acpi",
  "narf-arch",
  "narf-bus",
+ "narf-capabilities",
  "narf-console",
+ "narf-drivers",
+ "narf-filesystem",
  "narf-firmware-fdt",
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
+ "narf-scheduler",
+ "narf-time",
 ]
 
 [[package]]
