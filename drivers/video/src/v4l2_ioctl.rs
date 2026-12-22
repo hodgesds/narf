@@ -908,7 +908,7 @@ fn simplify_fraction(
         x = r;
     }
     if x == 0 {
-        // Degenerate (numerator 0): keep the exact gcd-reduced form.
+        // Degenerate (denominator 0): keep the exact gcd-reduced form.
         let g = gcd(numerator, denominator);
         return (numerator / g, denominator / g);
     }
@@ -1269,7 +1269,6 @@ fn is_control_request(nr: u32) -> bool {
             | VIDIOC_G_EXT_CTRLS
             | VIDIOC_S_EXT_CTRLS
             | VIDIOC_TRY_EXT_CTRLS
-            | VIDIOC_SUBSCRIBE_EVENT
     )
 }
 
@@ -1283,7 +1282,13 @@ const CONTROLS_WAIT_NS: u64 = 3_000_000_000;
 /// ([`crate::devfs_bridge::set_controls_pending`]).
 async fn wait_for_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
     let deadline = narf_time::Deadline::after_ns(CONTROLS_WAIT_NS);
-    while dev.lock().controls_pending && !deadline.expired() {
+    while !deadline.expired() {
+        {
+            let g = dev.lock();
+            if !g.controls_pending || g.disconnected {
+                return;
+            }
+        }
         narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
     }
 }

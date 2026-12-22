@@ -1227,14 +1227,14 @@ fn smoke_uvc_supported_controls_from_bitmaps() -> TestResult {
     }
     // The high bits: PU D8 backlight, D9 gain, D10 power line, D11
     // hue auto, D12 white-balance-temperature auto; CT D7 iris, D9
-    // zoom, D17 focus auto, D18 privacy.
+    // zoom, D17 focus auto, D18 privacy (listed in selector order).
     let ids = supported_controls(0x1F00, 1 << 7 | 1 << 9 | 1 << 17 | 1 << 18);
     let expect = [
         ControlId::Backlight,
         ControlId::Gain,
         ControlId::PowerLineFrequency,
-        ControlId::HueAuto,
         ControlId::WhiteBalanceAuto,
+        ControlId::HueAuto,
         ControlId::AutoFocus,
         ControlId::IrisAbsolute,
         ControlId::Zoom,

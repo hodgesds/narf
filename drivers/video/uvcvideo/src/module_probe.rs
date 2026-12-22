@@ -885,6 +885,20 @@ impl Device {
             // SAFETY: this module's own pending request on `token`.
             let _ = unsafe { narf_usb_cancel(self.token, state.ctrl_urb) };
             state.ctrl_urb = 0;
+            if let Some(node) = state.node {
+                // Fail the waiting control ioctl now rather than at its
+                // timeout. SAFETY: no data; a stale `seq` is refused.
+                let _ = unsafe {
+                    narf_usb_video_ctrl_done(
+                        self.token,
+                        node,
+                        state.ctrl_seq,
+                        EIO,
+                        core::ptr::null(),
+                        0,
+                    )
+                };
+            }
         }
         state.phase = Phase::Failed;
     }

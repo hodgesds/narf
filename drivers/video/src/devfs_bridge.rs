@@ -366,14 +366,17 @@ pub fn set_controls(index: usize, controls: Vec<crate::v4l2_ioctl::ControlState>
 }
 
 /// Mark a registered video device's control list as still being queried
-/// from the camera: until [`set_controls`] installs it, control ioctls wait
+/// from the camera: the list is emptied (never the synthetic default table)
+/// and, until [`set_controls`] installs the real one, control ioctls wait
 /// for it (bounded) instead of reporting no controls, because applications
 /// enumerate controls once, when they open the node. Returns `false` when
 /// no device with `index` is registered.
 pub fn set_controls_pending(index: usize) -> bool {
     match get_device(index) {
         Some(dev) => {
-            dev.lock().controls_pending = true;
+            let mut g = dev.lock();
+            g.controls = Vec::new();
+            g.controls_pending = true;
             true
         }
         None => false,

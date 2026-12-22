@@ -171,21 +171,25 @@ pub(crate) fn register(
     if formats.is_empty() {
         return Err(EINVAL);
     }
-    let node = devfs_bridge::register_video_with_formats("USB Video Device", formats);
-    // No synthetic default table: the controls the camera really has are
-    // queried through the relay once the module can answer.
-    devfs_bridge::set_controls(node, Vec::new());
-    devfs_bridge::set_stream_ops(node, MODULE_STREAM_OPS);
-    devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
     let (ct, pu) = crate::uvc::parse_vc_control_units(&probe.vc_cs_blob);
-    let node = node as u32;
-    push_port(node, owner, token, event);
     let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
     let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
-    if pu_bitmap != 0 || ct_bitmap != 0 {
-        // Control ioctls wait (bounded) for the list instead of seeing an
-        // empty one: applications enumerate controls once, at open.
-        devfs_bridge::set_controls_pending(node as usize);
+    let query = pu_bitmap != 0 || ct_bitmap != 0;
+    let node = devfs_bridge::register_video_with_formats("USB Video Device", formats);
+    // No synthetic default table: the controls the camera really has are
+    // queried through the relay once the module can answer, and control
+    // ioctls wait (bounded) for them, because applications enumerate
+    // controls once, at open.
+    if query {
+        devfs_bridge::set_controls_pending(node);
+    } else {
+        devfs_bridge::set_controls(node, Vec::new());
+    }
+    devfs_bridge::set_stream_ops(node, MODULE_STREAM_OPS);
+    devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
+    let node = node as u32;
+    push_port(node, owner, token, event);
+    if query {
         narf_scheduler::spawn(async move {
             install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
         });
@@ -357,9 +361,21 @@ pub(crate) fn ctrl_done(
     .unwrap_or(0)
 }
 
+/// Why a relayed control request failed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RelayError {
+    /// The relay itself failed: the node is gone, the module could not be
+    /// entered, or it never answered. Further requests would fail the same
+    /// way. Carries the positive errno.
+    Relay(i64),
+    /// The module answered with this (positive) errno: the camera refused
+    /// or timed out this one transfer.
+    Device(i64),
+}
+
 /// Relay one VideoControl class request to the module that owns `node`
-/// and wait for its answer: the bytes read (empty for SET_CUR), or the
-/// positive errno.
+/// and wait for its answer: the bytes read (empty for SET_CUR), or why it
+/// failed.
 async fn relay(
     node: u32,
     request: u8,
@@ -367,14 +383,15 @@ async fn relay(
     unit: u8,
     len: usize,
     data: u32,
-) -> Result<([u8; CTRL_MAX], usize), i64> {
+) -> Result<([u8; CTRL_MAX], usize), RelayError> {
+    let gone = RelayError::Relay(i64::from(-ENODEV));
     let deadline = narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS);
     // One request at a time per node: wait for the channel to be free.
     let (owner, event, seq) = loop {
         {
             let mut ports = PORTS.lock();
             let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
-                return Err(i64::from(-ENODEV));
+                return Err(gone);
             };
             // A request whose waiter gave up and that the module never
             // answered stops holding the channel once it expires.
@@ -395,35 +412,35 @@ async fn relay(
             }
         }
         if deadline.expired() {
-            return Err(i64::from(-ETIMEDOUT));
+            return Err(RelayError::Relay(i64::from(-ETIMEDOUT)));
         }
         narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
     };
     if let Some(callback) = event.callback {
         if module_usb::call_module_usb_callback(owner, callback, event.cookie) == ENODEV {
             abandon_ctrl(node, seq);
-            return Err(i64::from(-ENODEV));
+            return Err(gone);
         }
     }
     loop {
         let state = {
             let mut ports = PORTS.lock();
             match ports.iter_mut().find(|p| p.node == node) {
-                None => Some(Err(ENODEV)),
+                None => Some(Err(gone)),
                 Some(p) => {
                     let mine = p.ctrl.answers.iter().position(|a| a.0 == seq);
                     match mine.and_then(|i| p.ctrl.answers.remove(i)) {
                         Some((_, status, bytes, n)) => Some(if status == 0 {
                             Ok((bytes, n))
                         } else {
-                            Err(status)
+                            Err(RelayError::Device(i64::from(-status)))
                         }),
                         None if deadline.expired() => {
                             if p.ctrl.pending && p.ctrl.seq == seq {
                                 p.ctrl.pending = false;
                                 p.ctrl.expires = None;
                             }
-                            Some(Err(ETIMEDOUT))
+                            Some(Err(RelayError::Relay(i64::from(-ETIMEDOUT))))
                         }
                         None => None,
                     }
@@ -432,7 +449,7 @@ async fn relay(
         };
         match state {
             Some(Ok(answer)) => return Ok(answer),
-            Some(Err(status)) => return Err(i64::from(-status)),
+            Some(Err(error)) => return Err(error),
             None => narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await,
         }
     }
@@ -451,9 +468,10 @@ fn abandon_ctrl(node: u32, seq: u32) {
 /// The camera's VideoControl EP0 as seen through a module node's relay.
 struct RelayPipe {
     node: u32,
-    /// The module stopped answering (timeout) or the node is gone: fail
-    /// the rest of this pipe's requests at once instead of waiting out a
-    /// timeout for each.
+    /// The relay itself failed (the module stopped answering, or the node
+    /// is gone): fail the rest of this pipe's requests at once instead of
+    /// waiting out a timeout for each. A transfer the camera refuses does
+    /// not count: the next control may well work.
     dead: AtomicBool,
 }
 
@@ -479,7 +497,7 @@ impl RelayPipe {
         relay(self.node, request, selector, unit, len, data)
             .await
             .map_err(|e| {
-                if e == i64::from(-ENODEV) || e == i64::from(-ETIMEDOUT) {
+                if matches!(e, RelayError::Relay(_)) {
                     self.dead.store(true, Ordering::Relaxed);
                 }
             })

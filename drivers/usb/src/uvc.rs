@@ -1072,7 +1072,8 @@ pub fn find_video_streaming_interface(cfg: &[u8]) -> Option<u8> {
 // the camera's controls: the Camera Terminal (bmControls per UVC 1.5
 // §3.7.2.3 Table 3-6) and the Processing Unit (bmControls per §3.7.2.5
 // Table 3-8). Bind walks the blob, builds the V4L2 control list from
-// the bitmaps (`supported_controls`: bit N ↔ selector N+1), and reads
+// the bitmaps (`supported_controls`, with the spec's own bit for each
+// control, not selector - 1), and reads
 // each advertised control's range from the hardware (GET_LEN →
 // GET_MIN/GET_MAX/GET_RES/GET_DEF/GET_CUR) so the V4L2 surface
 // reports device values, never an invented table. A control whose
@@ -2501,10 +2502,11 @@ pub fn uvc_index_for_video_node(node: usize) -> Option<usize> {
 ///
 /// The V4L2 format is mapped back through the format table retained at
 /// bind (the advertised `FmtEntry` table has no UVC indices). The
-/// frame interval is the default one a node without `VIDIOC_S_PARM`
-/// uses (30 fps, snapped to what the frame supports); STREAMON uses
-/// [`desired_probe_commit_at`] with the node's own interval. The hint
-/// bit is set for `dwFrameInterval`.
+/// frame interval is `interval` (100 ns units, the node's
+/// `VIDIOC_S_PARM` choice; 30 fps when the application set none) snapped
+/// to the one the frame supports nearest it (Linux
+/// `uvc_try_frame_interval()`). The hint bit is set for
+/// `dwFrameInterval`.
 /// On UVC 1.1+ devices the 1.1+ fields are filled from the device
 /// record (VC-header clock; 1.0 payload-version declaration, retained
 /// as a #1225 design choice — see `VsProbeCommit::preferred_version`
@@ -2524,22 +2526,6 @@ pub fn uvc_index_for_video_node(node: usize) -> Option<usize> {
 /// directly (negotiation fixtures), not through this function.
 /// `pub(crate)` so the negotiation fixture drives the production
 /// desired-construction path instead of hand-building a payload.
-#[cfg(feature = "kernel-test")]
-pub(crate) fn desired_probe_commit(
-    device: &UvcDevice,
-    format: narf_drivers_video::v4l2_ioctl::PixFormat,
-) -> Option<VsProbeCommit> {
-    desired_probe_commit_at(
-        device,
-        format,
-        narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL,
-    )
-}
-
-/// The `desired_probe_commit` construction for a requested frame interval (100 ns
-/// units, the node's `VIDIOC_S_PARM` choice): `dwFrameInterval` is the
-/// interval the frame supports nearest it (Linux
-/// `uvc_try_frame_interval()`).
 pub(crate) fn desired_probe_commit_at(
     device: &UvcDevice,
     format: narf_drivers_video::v4l2_ioctl::PixFormat,

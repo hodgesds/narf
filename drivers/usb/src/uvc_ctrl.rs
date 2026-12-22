@@ -18,9 +18,10 @@
 //! * **integer**: GET_MIN, GET_MAX, GET_DEF, GET_CUR, and GET_RES for the
 //!   step (a device that cannot answer GET_RES gets step 1);
 //! * **boolean** (the `*_AUTO` controls, auto-exposure priority, privacy):
-//!   GET_CUR, and GET_DEF when the camera answers it (UVC makes GET_DEF
-//!   optional for auto-exposure priority and privacy; the current value
-//!   stands in). UVC defines no range for them, and a camera may stall
+//!   GET_CUR, and GET_DEF except for auto-exposure priority and privacy,
+//!   where UVC makes it optional and Linux never asks (their default is
+//!   0); a camera that stalls GET_DEF keeps its current value as the
+//!   default. UVC defines no range for them, and a camera may stall
 //!   GET_MIN, which used to drop these controls altogether;
 //! * **menu**: the range is the whole V4L2 menu, as Linux
 //!   `__uvc_query_v4l2_ctrl()` reports it, and the items the camera offers
@@ -185,9 +186,16 @@ async fn query_one<P: UvcControlPipe>(
         }
         ControlKind::Boolean => {
             let cur = query_value(pipe, GET_CUR, selector, unit, len).await?;
-            let def = query_value(pipe, GET_DEF, selector, unit, len)
-                .await
-                .unwrap_or(cur);
+            // Linux `uvc_ctrls[]` gives auto-exposure priority and privacy
+            // no GET_DEF (UVC makes it optional for them) and reports a
+            // default of 0; the other booleans answer it.
+            let def = if matches!(id, ControlId::AePriority | ControlId::Privacy) {
+                0
+            } else {
+                query_value(pipe, GET_DEF, selector, unit, len)
+                    .await
+                    .unwrap_or(cur)
+            };
             state.max = 1;
             state.default = i32::from(def != 0);
             state.value = i32::from(cur != 0);

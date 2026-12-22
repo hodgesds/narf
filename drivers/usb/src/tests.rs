@@ -3501,7 +3501,11 @@ fn smoke_uvc_streamon_v15_negotiation() -> TestResult {
             height: 480,
             fourcc: u32::from_le_bytes(*b"YUYV"),
         };
-        match crate::uvc::desired_probe_commit(device, format) {
+        match crate::uvc::desired_probe_commit_at(
+            device,
+            format,
+            narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL,
+        ) {
             Some(d) => d,
             None => return TestResult::Fail("desired_probe_commit failed"),
         }
@@ -3589,7 +3593,12 @@ fn uvc_negotiate_setup(
             height: 480,
             fourcc: u32::from_le_bytes(*b"YUYV"),
         };
-        crate::uvc::desired_probe_commit(device, format).ok_or("desired_probe_commit failed")?
+        crate::uvc::desired_probe_commit_at(
+            device,
+            format,
+            narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL,
+        )
+        .ok_or("desired_probe_commit failed")?
     };
     Ok((idx, desired))
 }
@@ -4345,7 +4354,13 @@ fn smoke_usb_uvc_desired_probe_commit_stream_based_unmapped() -> TestResult {
         height: 480,
         fourcc: u32::from_le_bytes(*b"MPEG"),
     };
-    if crate::uvc::desired_probe_commit(&device, mpeg).is_some() {
+    if crate::uvc::desired_probe_commit_at(
+        &device,
+        mpeg,
+        narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL,
+    )
+    .is_some()
+    {
         return TestResult::Fail("'MPEG' must not map to a stream-based format");
     }
     // Masking-defeating: a fourcc with no retained format maps to
@@ -4355,7 +4370,13 @@ fn smoke_usb_uvc_desired_probe_commit_stream_based_unmapped() -> TestResult {
         height: 480,
         fourcc: u32::from_le_bytes(*b"YUYV"),
     };
-    if crate::uvc::desired_probe_commit(&device, yuyv).is_some() {
+    if crate::uvc::desired_probe_commit_at(
+        &device,
+        yuyv,
+        narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL,
+    )
+    .is_some()
+    {
         return TestResult::Fail("YUYV must not map on a stream-based-only device");
     }
     TestResult::Pass
@@ -12220,7 +12241,12 @@ fn uvc_pm_streaming_setup() -> Result<(Arc<FixtureTransport>, usize), &'static s
             height: 480,
             fourcc: u32::from_le_bytes(*b"YUYV"),
         };
-        crate::uvc::desired_probe_commit(device, format).ok_or("desired_probe_commit failed")?
+        crate::uvc::desired_probe_commit_at(
+            device,
+            format,
+            narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL,
+        )
+        .ok_or("desired_probe_commit failed")?
     };
     narf_scheduler::block_on(crate::uvc::negotiate_and_activate_video_stream_with(
         &*transport,
