@@ -56,6 +56,7 @@ pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
 pub mod migrate;

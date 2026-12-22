@@ -10882,11 +10882,16 @@ impl AddressSpace {
     /// `out` after releasing it, so it never allocates while holding that lock.
     /// A per-address-space virtual cursor resumes after the last inspected page
     /// and wraps once, avoiding repeated scans of an already-swapped prefix.
+    ///
+    /// With `memcg` set only pages charged to that memory cgroup, or to one
+    /// below it, are looked at and aged. Pages of a cgroup that may take no
+    /// more swap (`memory.swap.max`) are always left alone.
     #[cfg(target_arch = "x86_64")]
-    pub fn collect_anon_reclaim_candidates(
+    pub fn collect_anon_reclaim_candidates_in(
         &self,
         out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
         max_pages: usize,
+        memcg: u32,
     ) {
         use crate::reclaim::ReclaimRangeCandidate;
         if max_pages == 0 {
@@ -10900,6 +10905,7 @@ impl AddressSpace {
         let mut scratch: [Option<ReclaimRangeCandidate>; MAX_RUNS] = [None; MAX_RUNS];
         let mut n = 0usize;
         let mut collected = 0usize;
+        let mut scope = crate::memcg::SwapScope::new(memcg);
         {
             let table = self.regions.lock();
             let start = table.anon_reclaim_cursor.get() & !0xFFF;
@@ -10943,6 +10949,7 @@ impl AddressSpace {
                         if region.phys[i].raw() == 0
                             || table.swap_pages.contains_key(&va)
                             || swap_must_keep(region.phys[i])
+                            || !scope.takes(region.phys[i])
                         {
                             i += 1;
                             continue;
@@ -10968,6 +10975,7 @@ impl AddressSpace {
                             if region.phys[i].raw() == 0
                                 || table.swap_pages.contains_key(&cva)
                                 || swap_must_keep(region.phys[i])
+                                || !scope.takes(region.phys[i])
                             {
                                 break;
                             }
@@ -11020,6 +11028,17 @@ impl AddressSpace {
             }
         }
         out.extend(scratch.iter().take(n).filter_map(|c| *c));
+    }
+
+    /// [`Self::collect_anon_reclaim_candidates_in`] for pages of any memory
+    /// cgroup.
+    #[cfg(target_arch = "x86_64")]
+    pub fn collect_anon_reclaim_candidates(
+        &self,
+        out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
+        max_pages: usize,
+    ) {
+        self.collect_anon_reclaim_candidates_in(out, max_pages, 0);
     }
 
     /// Whether `va` is swapped out or on its way to or from swap.

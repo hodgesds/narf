@@ -134,7 +134,8 @@ pub fn frame::charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(),
 pub fn frame::transfer_frame_memcg(old: PhysAddr, new: PhysAddr);
 /// (feature `cgroup`) Per-page charge seam installed by the cgroupfs memory
 /// controller: charge(pid, bytes, force) -> Result<MemcgId, MemcgId>,
-/// uncharge(MemcgId, bytes), memcg OOM(MemcgId, pid) run by the OOM reaper.
+/// uncharge(MemcgId, bytes), memcg OOM(MemcgId, pid) run by the OOM reaper
+/// once reclaim from the cgroup got nowhere.
 pub fn install_page_charge_hooks(
     charge: fn(u64, u64, bool) -> Result<MemcgId, MemcgId>,
     uncharge: fn(MemcgId, u64),
@@ -472,6 +473,8 @@ pub trait SwapBackend: Send + Sync {
     /// The storage of these free slots may be discarded.
     fn discard_range(&self, base: SwapSlot, slots: u64);
 }
+/// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
+pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
 /// Swap remains disabled until a backend is explicitly installed; pageout
 /// never creates an implicit area. This matches Linux's swapless boot state.
 pub fn install_swap_backend<B: SwapBackend>(backend: B);
@@ -2183,9 +2186,24 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   uncharges that cgroup. A frame on a buddy free list never carries a record.
   Page migration moves the record to the destination
   (`transfer_frame_memcg`, Linux `mem_cgroup_migrate`); migration destinations
-  are not charged themselves. A refused user charge queues a memcg OOM for the
-  OOM reaper and returns `ReservePressure`; a copy-on-write break is
-  force-charged.
+  are not charged themselves. A refused user charge leaves a request for
+  memory-cgroup reclaim (`memory/src/memcg.rs`) and returns `ReservePressure`;
+  a copy-on-write break is force-charged.
+- Memory-cgroup reclaim runs with no lock held: in the kswapd of the node, which
+  works off a node's requests (`memcg::take_request`) before it completes the
+  ticket of the refused charge, or in a task that writes a limit
+  (`memcg::ReclaimRounds`). It takes only pages whose recorded cgroup is the one
+  being reclaimed or below it: private anonymous pages through swap, clean
+  unmapped page cache through `memcg::register_file_reclaimer`. The memcg OOM is
+  queued only after several rounds in a row freed nothing, and does nothing when
+  there is room by then. A cgroup refused a page-cache page first drops clean
+  page cache of its own, without waiting, and is charged again.
+- Every used swap slot records the memory cgroup charged for it (Linux
+  `swap_cgroup`). The charge is made before the slot is allocated, against the
+  cgroup the frame is charged to, and given back by the one place that frees a
+  slot, `release_slots`; moving a page to another area moves the record. A page
+  read back is charged to the recorded cgroup, or to the current task's when
+  that one is offline.
 - Runtime memory online is transactional: overlapping/unmapped ranges are
   rejected before donation, and allocator metadata may not grow while the
   frame lock is held. The free-state words for the new range are installed

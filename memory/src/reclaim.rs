@@ -1532,6 +1532,8 @@ impl ReclaimFlags {
     pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
     /// `drop_caches`: shed everything reclaimable, not a target.
     pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
+    /// Nothing may be swapped out: only pages that need no swap space go.
+    pub const NO_SWAP: ReclaimFlags = ReclaimFlags(1 << 4);
 
     /// Empty flag set.
     #[inline]
@@ -1566,8 +1568,8 @@ impl ReclaimFlags {
 pub struct ReclaimCtx {
     /// NUMA node being reclaimed for; `None` = global (any node).
     pub node: Option<usize>,
-    /// Memcg being reclaimed for; 0 = root/global. Plumbed now,
-    /// always root until memcg charging lands.
+    /// Memory cgroup being reclaimed for, with those below it;
+    /// 0 = global.
     pub memcg: u64,
     /// Pages this pass should free at most.
     pub target_pages: usize,
@@ -1593,6 +1595,16 @@ impl ReclaimCtx {
             memcg: 0,
             target_pages,
             flags: ReclaimFlags::KSWAPD,
+        }
+    }
+
+    /// Reclaim from memory cgroup `memcg` and those below it.
+    pub const fn for_memcg(memcg: u32, target_pages: usize) -> Self {
+        Self {
+            node: None,
+            memcg: memcg as u64,
+            target_pages,
+            flags: ReclaimFlags::empty(),
         }
     }
 

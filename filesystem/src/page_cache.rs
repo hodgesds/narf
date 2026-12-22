@@ -296,7 +296,28 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
             count: page_cache_shrinker_count,
             scan: page_cache_shrinker_scan,
         });
+        narf_memory::memcg::register_file_reclaimer(page_cache_reclaim_memcg);
     }
+}
+
+/// The page cache's part of memory-cgroup reclaim: shed up to `nr` clean pages
+/// charged to cgroup `memcg` and below. Allocation-free, and does not wait.
+fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> usize {
+    let mut freed = 0;
+    let mut index = 0;
+    while freed < nr {
+        // One cache at a time, so that interrupts are not held off for all of
+        // them. A cache that comes or goes meanwhile may be missed.
+        let cache = match PAGE_CACHE_REGISTRY.lock().get(index) {
+            Some(cache) => cache.upgrade(),
+            None => break,
+        };
+        index += 1;
+        if let Some(cache) = cache {
+            freed += cache.shrink_memcg(memcg, nr - freed, priority);
+        }
+    }
+    freed
 }
 
 /// Shrinker `count`: total clean, evictable pages across all live caches.
@@ -2069,6 +2090,59 @@ impl PageCache {
             .filter(|slot| Self::evictable(slot, usize::MAX))
             .map(Slot::pages)
             .sum()
+    }
+
+    /// Evict up to `nr` clean pages charged to memory cgroup `memcg` or to one
+    /// below it, in CLOCK order, and return the number evicted.
+    ///
+    /// There is no list per cgroup, so the clock hand passes over the pages of
+    /// others, which it leaves as they are. It passes over a part of the cache
+    /// that grows as `priority` falls to 0, the whole of it, where recent use
+    /// no longer spares a page either. The lock is dropped now and then.
+    pub fn shrink_memcg(&self, memcg: u32, nr: usize, priority: u32) -> usize {
+        /// Entries looked at under one hold of the lock.
+        const CHUNK: usize = 512;
+        let mut freed = 0;
+        let mut left = None;
+        while freed < nr && left != Some(0) {
+            let Some(mut guard) = self.inner.try_lock() else {
+                break;
+            };
+            let g = &mut *guard;
+            let scan = left.get_or_insert_with(|| {
+                let len = g.clock.len();
+                (len >> (2 * priority).min(usize::BITS - 1)).max(len.min(8 * CHUNK))
+            });
+            for _ in 0..CHUNK.min(*scan) {
+                *scan -= 1;
+                let Some(key) = g.clock.pop_front() else {
+                    break;
+                };
+                let Some(slot) = g.folios.get_mut(&key) else {
+                    continue; // stale, as in `evict_one_cold_clean`
+                };
+                let SlotState::Resident { folio, .. } = &slot.state else {
+                    continue;
+                };
+                let takes = Self::evictable(slot, nr - freed)
+                    && narf_memory::memcg::frame_within(folio.frame.start_address(), memcg);
+                if takes && slot.referenced && priority != 0 {
+                    slot.referenced = false;
+                } else if takes {
+                    let pages = slot.pages();
+                    g.folios.remove(&key);
+                    g.resident_pages = g.resident_pages.saturating_sub(pages);
+                    Self::evicted(g, key, pages);
+                    freed += pages;
+                    if freed >= nr {
+                        break;
+                    }
+                    continue;
+                }
+                g.clock.push_back(key);
+            }
+        }
+        freed
     }
 
     /// Evict up to `nr` cold, clean pages in CLOCK order and return the

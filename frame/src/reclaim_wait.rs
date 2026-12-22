@@ -332,12 +332,27 @@ fn retry_after_pressure(
 /// retrying after completed reclaim cycles with Linux's bounded retry count.
 /// No-stackful/full-table paths terminate immediately; none busy-yield.
 pub(crate) fn demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
-    retry_after_pressure(
+    let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
         park_until_reclaim,
         narf_userspace::handlers::current_task_fatal_signal_pending,
         true,
-    )
+    );
+    if result.is_ok() {
+        throttle_over_high();
+    }
+    result
+}
+
+/// `mem_cgroup_handle_over_high`: memory this fault was given took a cgroup
+/// over its `memory.high`, so the task waits for one cycle of the reclaim that
+/// asked for. That slows down the task that allocates.
+fn throttle_over_high() {
+    if let Some(ticket) = narf_memory::memcg::take_high_wait() {
+        if !narf_userspace::handlers::current_task_fatal_signal_pending() {
+            let _ = park_until_reclaim(ticket);
+        }
+    }
 }
 
 /// Resolve one demand fault without entering the reclaim wait path.

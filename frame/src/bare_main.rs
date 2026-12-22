@@ -539,6 +539,14 @@ async fn kswapd_kthread(node: usize) {
         let request_ticket = request.ticket;
         let mut explicit_remaining = requested;
 
+        // Memory cgroups at a limit first: the ticket completed below tells
+        // the task whose charge was refused to try again.
+        while let Some(mut request) = narf_memory::memcg::take_request(node) {
+            while request.step() {
+                narf_scheduler::yield_now().await;
+            }
+        }
+
         // Batch floor scales with the online CPU count (concurrent allocators);
         // the low-watermark target also tracks the free-memory deficit.
         let cpu_floor =

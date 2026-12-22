@@ -59,7 +59,7 @@ pub fn __charge_pid_for_test() -> Option<u64> {
 }
 
 /// Resolve the PID to charge for the current allocation, if any.
-fn current_charge_pid() -> Option<u64> {
+pub(crate) fn current_charge_pid() -> Option<u64> {
     let ptr = PID_PROVIDER.load(Ordering::Acquire);
     if ptr == 0 {
         return None;
@@ -219,6 +219,17 @@ pub(crate) fn charge_current(bytes: u64, force: bool) -> Result<(MemcgId, u64), 
     }
 }
 
+/// Charge `bytes` of user memory to memory cgroup `id`, whatever task runs:
+/// a page read back from swap returns to the cgroup it was swapped out of.
+/// See [`crate::memcg::MemcgOps::charge`].
+pub(crate) fn charge_memcg(id: MemcgId, bytes: u64) -> Result<MemcgId, MemcgId> {
+    let charged = crate::memcg::charge(id, bytes);
+    if matches!(charged, Ok(id) if id != 0) {
+        USER_CHARGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+    charged
+}
+
 /// Uncharge `bytes` from memory cgroup `id` (and its ancestors). No-op for 0.
 /// Allocation-free; callable from any frame-free path.
 pub(crate) fn uncharge_memcg(id: MemcgId, bytes: u64) {
@@ -366,7 +377,8 @@ pub(crate) fn run_memcg_oom() -> usize {
             continue;
         }
         processed += 1;
-        if ptr == 0 {
+        // Room may have appeared since the request was made.
+        if ptr == 0 || !crate::memcg::is_at_limit((word >> 40) as MemcgId) {
             continue;
         }
         // SAFETY: stored only by `install_page_charge_hooks` from a
@@ -377,10 +389,12 @@ pub(crate) fn run_memcg_oom() -> usize {
     processed
 }
 
-/// Run queued memory-cgroup OOMs now. Kernel tests have no OOM reaper task;
-/// production runs them from the reaper.
+/// Reclaim for the queued charges, then run the memory-cgroup OOMs that this
+/// leads to. Kernel tests have neither kswapd nor OOM reaper; production does
+/// the one in the former and the other in the latter.
 #[doc(hidden)]
 pub fn __run_memcg_oom_for_test() -> usize {
+    crate::memcg::__run_requests_for_test();
     run_memcg_oom()
 }
 

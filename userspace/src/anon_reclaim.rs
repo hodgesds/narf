@@ -13,6 +13,8 @@
 //! toward a page target, and installs it with [`install`]. An out-of-tree crate
 //! could register a different policy the same way.
 
+#[cfg(target_arch = "x86_64")]
+use narf_memory::reclaim::ReclaimFlags;
 use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
 
 /// The default NARF anon-reclaim policy: walk resident user address spaces,
@@ -24,18 +26,32 @@ static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 #[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
-        // Node/memcg scope is plumbed but not yet applied: the scan
-        // still walks every aspace (tracker #3822 remainder).
-        self.reclaim_anon_partitioned(ctx.target_pages, None)
+        // The node scope is plumbed but not yet applied (tracker #3822
+        // remainder).
+        if ctx.memcg == 0 {
+            return self.reclaim_anon_partitioned(ctx, None, |_| true);
+        }
+        // The pages of a cgroup are mostly those of its own processes, but a
+        // process that moved away left its pages charged here.
+        let memcg = ctx.memcg as u32;
+        let member = |pid| narf_memory::memcg::is_member(pid, memcg);
+        let freed = self.reclaim_anon_partitioned(ctx, None, member);
+        let rest = ctx.target_pages.saturating_sub(freed);
+        if rest == 0 || ctx.flags.contains(ReclaimFlags::NO_SWAP) {
+            return freed;
+        }
+        freed + self.reclaim_anon_partitioned(&ctx.with_target(rest), None, |pid| !member(pid))
     }
 
     fn reclaim_anon_worker(&self, ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
-        self.reclaim_anon_partitioned(ctx.target_pages, Some((worker, workers)))
+        self.reclaim_anon_partitioned(ctx, Some((worker, workers)), |_| true)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 impl TaskAnonReclaimer {
+    /// Reclaim from the processes `whose` accepts, by pid.
+    ///
     /// `partition`: this kswapd worker's (index, count); candidate
     /// ranges are filtered to virtual addresses whose hash bucket
     /// the worker owns, so parallel workers swap disjoint ranges.
@@ -43,19 +59,22 @@ impl TaskAnonReclaimer {
     /// unpartitioned) — they are cheap and not range-partitioned.
     fn reclaim_anon_partitioned(
         &self,
-        target_pages: usize,
+        ctx: &ReclaimCtx,
         partition: Option<(usize, usize)>,
+        whose: impl Fn(u64) -> bool,
     ) -> usize {
         use narf_memory::reclaim::plan_reclaim_ranges;
         use narf_scheduler::TaskId;
 
+        let target_pages = ctx.target_pages;
+        let cheap_tiers = partition.is_none_or(|(worker, _)| worker == 0);
         let mut freed = 0usize;
         for (tid, pid) in crate::task::snapshot_identities() {
             if freed >= target_pages {
                 break;
             }
             // Never swap init (pid 1) or kernel identities (pid 0).
-            if pid <= 1 {
+            if pid <= 1 || !whose(pid) {
                 continue;
             }
             // Only user processes have an address space; a kernel task or an
@@ -68,11 +87,15 @@ impl TaskAnonReclaimer {
             else {
                 continue;
             };
+            // What a process outside the cgroup being reclaimed has unmapped or
+            // given up is not looked at.
+            let cheap_tiers = cheap_tiers
+                && (ctx.memcg == 0 || narf_memory::memcg::is_member(pid, ctx.memcg as u32));
             // Tier zero: drain this space's deferred-flush quarantine — the
             // parked frames are already unmapped and only await their batch
             // invalidation, so under pressure they are the cheapest memory
             // in the system.
-            if partition.is_none_or(|(worker, _)| worker == 0) {
+            if cheap_tiers {
                 aspace.flush_deferred();
             }
             let remaining = target_pages - freed;
@@ -80,11 +103,14 @@ impl TaskAnonReclaimer {
             // swap requirement, exactly the pages userspace already declared
             // disposable. Linux reclaims lazyfree pages before swapping for
             // the same reason.
-            if partition.is_none_or(|(worker, _)| worker == 0) {
+            if cheap_tiers {
                 freed = freed.saturating_add(aspace.discard_lazyfree_pages(remaining));
             }
             if freed >= target_pages {
                 break;
+            }
+            if ctx.flags.contains(ReclaimFlags::NO_SWAP) {
+                continue;
             }
             let remaining = target_pages - freed;
             // Collect this space's cold private-anon runs (bounded to what we
@@ -99,7 +125,7 @@ impl TaskAnonReclaimer {
                 Some((_, workers)) => remaining.saturating_mul(workers.max(1)),
                 None => remaining,
             };
-            aspace.collect_anon_reclaim_candidates(&mut candidates, collect);
+            aspace.collect_anon_reclaim_candidates_in(&mut candidates, collect, ctx.memcg as u32);
             if let Some((worker, workers)) = partition {
                 candidates.retain(|c| {
                     narf_memory::reclaim::kswapd_worker_owns_addr(c.base.as_u64(), worker, workers)

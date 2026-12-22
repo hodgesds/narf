@@ -1681,33 +1681,47 @@ final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory a
 cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
-offline but keeps its id and counters until `memory.current` reaches 0, so
+offline but keeps its id and counters until `memory.current` and
+`memory.swap.current` reach 0, so
 late uncharges reach it and its ancestors exactly as the charges did; the id
 is then released. (Linux reparents the dying cgroup's objcg; ancestor counters
 come out the same.) The older pid-keyed charge/uncharge pair remains for BPF
 maps and zswap payloads, which charge and uncharge from their owner's context.
 
 The memory-controller charge hook is nonblocking in every allocation
-context. Crossing `memory.high` commits the charge and publishes a capped,
-coalesced background-reclaim request. Breaching `memory.max` publishes the
-same non-OOM-authorized reclaim work, bumps the `max` event, and refuses the
-charge. A refused user-page charge queues a memory-cgroup OOM (Linux
-`mem_cgroup_out_of_memory`) that the OOM reaper runs with no allocator or
-address-space lock held: it kills one process of the cgroup's subtree chosen
-by the OOM policy, or, if none is eligible, the task whose charge was refused,
-and bumps `oom`/`oom_kill`. The refused allocation returns `ReservePressure`,
-so a faulting task waits for a reclaim cycle and retries instead of taking
-SIGSEGV; at worst it is the OOM victim. A copy-on-write break of a page the
-task already owns is force-charged past `memory.max` (Linux `__GFP_NOFAIL`).
-Page-cache and tmpfs allocations that are refused fail with `ENOMEM`. The hook
-never invokes shrinkers, waits, or selects an OOM victim inline because its
-caller may hold an IRQ-safe lock that those paths need. Hierarchical current
-counters use atomic reservation with rollback, so concurrent charges cannot
-individually pass a stale max check and overrun the limit. Background reclaim
-is global rather than cgroup-keyed, so a cgroup at `memory.max` is relieved by
-its OOM kill rather than by reclaiming its own pages; per-cgroup LRU reclaim
-and `memory.high` throttling remain follow-up work. `memory.stat` reports the
-whole of `memory.current` as `anon`; file, shmem and kernel are not split out.
+context: its caller may hold an IRQ-safe lock that reclaim or the OOM killer
+needs. Hierarchical counters use atomic reservation with rollback, so concurrent
+charges cannot individually pass a stale max check and overrun the limit.
+
+Breaching `memory.max` bumps the `max` event and refuses the charge. For a user
+page, kswapd then reclaims from the cgroup that refused it and those below it
+(`narf_memory::memcg`), while the faulting task waits and then retries
+(`ReservePressure`). When several rounds in a row free nothing, a memory-cgroup
+OOM (Linux `mem_cgroup_out_of_memory`) runs in the OOM reaper: it kills one
+process of the cgroup's subtree chosen by the OOM policy, or, if none is
+eligible, the task whose charge was refused, and bumps `oom`/`oom_kill`. A
+copy-on-write break of a page the task already owns is force-charged past
+`memory.max` (Linux `__GFP_NOFAIL`). A page-cache page that is refused has the
+cgroup drop clean page cache of its own and is charged again; if that fails, and
+for tmpfs pages, the operation fails with `ENOMEM`.
+
+Crossing `memory.high` commits the charge, bumps `high` and requests reclaim from
+the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
+`memory.high` below the usage reclaims before the write returns, and
+`memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
+optional `swappiness=`, and is `EAGAIN` when less could be reclaimed.
+
+Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
+by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
+mapped or dirty file pages stay. LINUX-GAP: there is no LRU list per cgroup, and
+no throttling beyond that one cycle.
+
+A swapped page counts in `memory.swap.current` of the cgroup its frame was
+charged to, and of the ancestors, until its slot is freed. `memory.swap.max`
+keeps what does not fit in memory and counts it as `max` and `fail` in
+`memory.swap.events`; going over `memory.swap.high` counts as `high`. A removed
+cgroup keeps its id until its swapped pages are gone too. zswap is not
+accounted. Limits take a `K`, `M`, `G` or `T` suffix.
 
 `/proc/numastat` exposes live per-node allocation events supplied by
 `memory/`: hit, miss, foreign, interleave-hit, local, and other counters.
