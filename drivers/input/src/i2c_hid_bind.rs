@@ -868,8 +868,8 @@ pub(crate) fn route_sensor_report(
 
 /// Linux `i2c_hid_open` / `i2c_hid_close` analogue (issue
 /// #2824, G39): an evdev node receives reports only while
-/// someone has it open, as `eventN`, `mouseN` or `mice`. Linux `i2c_hid_get_input`
-/// (`drivers/hid/i2c-hid/i2c-hid-core.c`, v7.4-rc5) delivers a
+/// someone has it open, as `eventN`, `mouseN`, `mice` or `jsN`. Linux
+/// `i2c_hid_get_input` (`drivers/hid/i2c-hid/i2c-hid-core.c`, v7.4-rc5) delivers a
 /// report to the HID core only while `I2C_HID_STARTED` is set,
 /// and that bit is set by `i2c_hid_open` — when a handle (input
 /// or hidraw) opens the device — and cleared by `i2c_hid_close`.
