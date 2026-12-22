@@ -247,7 +247,7 @@ fn input_string(b: &[u8], size: usize) -> Result<&str, FsError> {
 
 /// Mapped devices that may lie on one another above and below a table.
 /// Requests, and what is asked of a device, go through them by recursion.
-const MAX_STACK: usize = 16;
+pub(super) const MAX_STACK: usize = 16;
 
 /// The registry names of the devices in both of `map`'s tables.
 fn devices_below(map: &Mapping) -> Vec<&'static str> {
@@ -340,7 +340,7 @@ fn log_table_error(map: &Mapping, error: &dm::TableError) {
 /// `populate_table`: build the table a request describes. Each spec's
 /// `next` counts from the spec itself, and no spec may start inside the
 /// previous one's parameters.
-fn build_table(map: &Mapping, b: &[u8], size: usize) -> Result<Table, FsError> {
+pub(super) fn build_table(map: &Mapping, b: &[u8], size: usize) -> Result<Table, FsError> {
     let read_only = u32_at(b, 28) & READONLY != 0;
     let lookup = |path: &str| table_device(map, path, read_only);
     let refused = |error: dm::TableError| {
@@ -905,7 +905,10 @@ pub(super) fn dispatch(cmd: u8, b: &mut [u8], size: usize) -> Result<(), FsError
         DEV_CREATE => dev_create(b)?,
         DEV_REMOVE => dev_remove(b)?,
         DEV_RENAME => dev_rename(b, size)?,
-        DEV_STATUS => snapshot(&find(b)?, b),
+        DEV_STATUS => {
+            let map = find(b)?;
+            snapshot(&map, b);
+        }
         TABLE_LOAD => table_load(b, size)?,
         TABLE_CLEAR => {
             let map = find(b)?;
@@ -921,7 +924,10 @@ pub(super) fn dispatch(cmd: u8, b: &mut [u8], size: usize) -> Result<(), FsError
             }
         }
         // The wait is over (see `ControlFile`): report as TABLE_STATUS does.
-        TABLE_STATUS | DEV_WAIT => table_status(&find(b)?, b, size),
+        TABLE_STATUS | DEV_WAIT => {
+            let map = find(b)?;
+            table_status(&map, b, size);
+        }
         LIST_VERSIONS => list_versions(b, size, None)?,
         TARGET_VERSION => {
             let name = cstr(&b[NAME])?.to_string();
