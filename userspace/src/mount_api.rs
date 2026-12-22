@@ -563,21 +563,22 @@ pub fn build_fs_with_options(
     uid: u32,
     gid: u32,
 ) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
-    build_fs_from_source(fsname, "", options, uid, gid, false)
+    crate::handlers::mount_types::register_mount_types();
+    let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
+        return Ok(None);
+    };
+    build_fs_from_source(&fs_type, fsname, "", options, uid, gid, false).map(Some)
 }
 
 fn build_fs_from_source(
+    fs_type: &narf_filesystem::FileSystemType,
     fsname: &str,
     source: &str,
     options: &str,
     uid: u32,
     gid: u32,
     read_only: bool,
-) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
-    crate::handlers::mount_types::register_mount_types();
-    let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
-        return Ok(None);
-    };
+) -> Result<Arc<dyn FsInstance>, FsError> {
     let source = apply_chroot(source);
     fs_type
         .init(&narf_filesystem::MountRequest {
@@ -590,10 +591,7 @@ fn build_fs_from_source(
             initial_namespace: crate::handlers::current_mount_namespace().is_none(),
             read_only,
         })
-        .map(|fs| {
-            fs.set_user_ns(crate::handlers::ns_owner_for(current_task_id()));
-            Some(fs)
-        })
+        .inspect(|fs| fs.set_user_ns(crate::handlers::ns_owner_for(current_task_id())))
 }
 
 /// Errors from filesystem construction/attachment are independent of the ABI.
@@ -1432,6 +1430,21 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             // Materialize the filesystem named by fsopen. `vfs_cmd_create`:
             // `if (fc->phase != FS_CONTEXT_CREATE_PARAMS) return -EBUSY;`,
             // and a failed `vfs_get_tree` leaves the context FAILED.
+            //
+            // `if (!mount_capable(fc)) return -EPERM;` comes between the two,
+            // and leaves the context as it is. It reads the caller's
+            // namespaces, so not under the lock either. What it was asked
+            // about is what gets built, whatever takes the name meanwhile.
+            crate::handlers::mount_types::register_mount_types();
+            let name = with_contexts(|m| {
+                let c = m.get(&id)?;
+                (c.phase == CtxPhase::CreateParams).then(|| c.fsname.clone())
+            });
+            let fs_type = name.and_then(|name| narf_filesystem::lookup_fstype(&name));
+            if (fs_type.as_ref()).is_some_and(|fs_type| !crate::handlers::mount_capable(fs_type)) {
+                ctx.set_return(err(EPERM));
+                return;
+            }
             // Claim the context, then release its IRQ-safe lock before the
             // constructor can wait for I/O or consult task namespace state.
             let inputs = with_contexts(|m| {
@@ -1463,7 +1476,11 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            let built = build_fs_from_source(&name, &source, &options, uid, gid, read_only);
+            let built = fs_type
+                .map(|fs_type| {
+                    build_fs_from_source(&fs_type, &name, &source, &options, uid, gid, read_only)
+                })
+                .transpose();
             let r = with_contexts(|m| {
                 let c = m.get_mut(&id)?;
                 c.phase = if matches!(built, Ok(Some(_))) {

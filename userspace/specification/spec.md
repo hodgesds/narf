@@ -490,6 +490,11 @@ lock, invokes the constructor, then publishes success or failure. Competing
 configuration calls see EBUSY while construction is in progress. Both mount
 APIs attach instances through the caller's mount namespace and report shared
 construction errors (including ENOENT for a missing registered block source).
+Beside CAP_SYS_ADMIN over the caller's mount namespace, a new instance takes it
+over the owner that the type names (`FileSystemType::owner`, `mount_capable`):
+a type that is not made for user namespaces is EPERM for anyone but the host's
+administrator, before its constructor runs. A context that `fsconfig` refuses
+this way stays as it was.
 Bind, move, remount and propagation operate on existing mount objects.
 Filesystem-context and detached-mount state lives until the final shared
 file reference closes, including dup/fork aliases and process exit. Final

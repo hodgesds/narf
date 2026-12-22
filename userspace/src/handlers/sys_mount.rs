@@ -655,6 +655,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         ctx.set_return(enodev);
         return;
     };
+    // `do_new_mount`: `if (!err && !mount_capable(fc)) err = -EPERM;`.
+    if !mount_capable(&fs_type) {
+        ctx.set_return(errno_ret(EPERM));
+        return;
+    }
     if target_is_non_dir(&target) {
         ctx.set_return(errno_ret(ENOTDIR));
         return;

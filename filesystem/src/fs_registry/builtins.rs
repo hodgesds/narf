@@ -5,7 +5,7 @@
 //! Core filesystem constructors. Namespace-dependent backends register from
 //! userspace; storage backends register from their driver crates.
 
-use super::{FileSystemType, MountRequest};
+use super::{FileSystemType, MountOwner, MountRequest};
 use crate::{FsError, FsInstance};
 use alloc::{sync::Arc, vec::Vec};
 
@@ -53,20 +53,31 @@ fn cgroup(_r: &MountRequest<'_>) -> Built {
 
 pub(super) fn types() -> Vec<FileSystemType> {
     let mut types = alloc::vec![
-        FileSystemType::new("tmpfs", tmpfs),
-        FileSystemType::new("shmfs", tmpfs).alias(),
-        FileSystemType::new("shm", tmpfs).alias(),
-        FileSystemType::new("ramfs", ramfs),
-        FileSystemType::new("proc", |_| Ok(Arc::new(crate::procfs::ProcFs))),
-        FileSystemType::new("procfs", |_| Ok(Arc::new(crate::procfs::ProcFs))).alias(),
-        FileSystemType::new("sysfs", |_| Ok(Arc::new(crate::SysFs::new()))),
+        FileSystemType::new("tmpfs", tmpfs).owned_by(MountOwner::User),
+        FileSystemType::new("shmfs", tmpfs)
+            .owned_by(MountOwner::User)
+            .alias(),
+        FileSystemType::new("shm", tmpfs)
+            .owned_by(MountOwner::User)
+            .alias(),
+        FileSystemType::new("ramfs", ramfs).owned_by(MountOwner::User),
+        FileSystemType::new("proc", |_| Ok(Arc::new(crate::procfs::ProcFs)))
+            .owned_by(MountOwner::Pid),
+        FileSystemType::new("procfs", |_| Ok(Arc::new(crate::procfs::ProcFs)))
+            .owned_by(MountOwner::Pid)
+            .alias(),
+        FileSystemType::new("sysfs", |_| Ok(Arc::new(crate::SysFs::new())))
+            .owned_by(MountOwner::Net),
         FileSystemType::new("devtmpfs", |_| Ok(Arc::new(crate::DevFs::new()))),
         FileSystemType::new("devfs", |_| Ok(Arc::new(crate::DevFs::new()))).alias(),
-        FileSystemType::new("cgroup2", cgroup),
-        FileSystemType::new("cgroup", cgroup),
-        FileSystemType::new("bpf", |_| Ok(Arc::new(crate::bpffs::BpfFs::new()))),
-        FileSystemType::new("bpffs", |_| Ok(Arc::new(crate::bpffs::BpfFs::new()))).alias(),
-        FileSystemType::new("devpts", devpts),
+        FileSystemType::new("cgroup2", cgroup).owned_by(MountOwner::Cgroup),
+        FileSystemType::new("cgroup", cgroup).owned_by(MountOwner::Cgroup),
+        FileSystemType::new("bpf", |_| Ok(Arc::new(crate::bpffs::BpfFs::new())))
+            .owned_by(MountOwner::User),
+        FileSystemType::new("bpffs", |_| Ok(Arc::new(crate::bpffs::BpfFs::new())))
+            .owned_by(MountOwner::User)
+            .alias(),
+        FileSystemType::new("devpts", devpts).owned_by(MountOwner::User),
         FileSystemType::new("debugfs", |_| Ok(Arc::new(crate::debugfs::DebugFs::new()))),
         FileSystemType::new("efivarfs", efivarfs),
     ];
@@ -93,9 +104,12 @@ pub(super) fn types() -> Vec<FileSystemType> {
     types.push(FileSystemType::new("hugetlbfs", |_| {
         Ok(Arc::new(crate::MemFs::new("hugetlbfs")))
     }));
-    types.push(FileSystemType::new("binfmt_misc", |_| {
-        Ok(Arc::new(crate::MemFs::new("binfmt_misc")))
-    }));
+    types.push(
+        FileSystemType::new("binfmt_misc", |_| {
+            Ok(Arc::new(crate::MemFs::new("binfmt_misc")))
+        })
+        .owned_by(MountOwner::User),
+    );
     types.push(FileSystemType::new("autofs", |_| {
         Ok(Arc::new(crate::MemFs::new("autofs")))
     }));

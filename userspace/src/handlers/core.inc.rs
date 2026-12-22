@@ -7766,6 +7766,51 @@ pub(crate) fn mount_admin(task: u64) -> bool {
     }
 }
 
+/// `fs/super.c::mount_capable` — may the current task make a new instance of
+/// `fs_type`? Asked beside [`mount_admin`], which is about where the instance
+/// goes. A type that is not made for user namespaces takes the host's
+/// CAP_SYS_ADMIN, whoever owns the mount namespace.
+pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
+    #[cfg(feature = "container")]
+    {
+        use narf_filesystem::MountOwner;
+        let task = current_task_id();
+        let owner = match fs_type.owner {
+            MountOwner::Host => return capable(CAP_SYS_ADMIN),
+            MountOwner::User => crate::namespaces::current_user_ns(task),
+            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            // No network namespace of its own: the host's.
+            MountOwner::Net => match crate::namespaces::current_net_ns(task) {
+                Some(net_ns) => net_ns.owner_user_ns(),
+                None => return capable(CAP_SYS_ADMIN),
+            },
+            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            #[cfg(feature = "cgroup")]
+            MountOwner::Cgroup => {
+                let pid = task_to_pid_raw(task).unwrap_or(task);
+                let cgroup_ns = narf_filesystem::cgroupfs::cgroup_namespace_of(pid);
+                return match cgroup_ns.owner().and_then(|owner| {
+                    owner
+                        .as_any()
+                        .downcast_ref::<crate::namespaces::UserNamespace>()
+                }) {
+                    Some(user_ns) => task_ns_capable(task, user_ns, CAP_SYS_ADMIN),
+                    None => capable(CAP_SYS_ADMIN),
+                };
+            }
+            #[cfg(not(feature = "cgroup"))]
+            MountOwner::Cgroup => return capable(CAP_SYS_ADMIN),
+        };
+        task_ns_capable(task, &owner, CAP_SYS_ADMIN)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        // Every namespace is the host's.
+        let _ = fs_type;
+        capable(CAP_SYS_ADMIN)
+    }
+}
+
 /// `capable()` for an explicit task — authority over the HOST.
 ///
 /// `capable(cap)` is `ns_capable(&init_user_ns, cap)`, and `cap_capable`
