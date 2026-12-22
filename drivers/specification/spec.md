@@ -364,15 +364,16 @@ within `max_message_size()`. The BCM2835, BCM2835 AUX, AMD FCH and Intel
 LPSS controllers do. Each transaction programs the device's chip select,
 mode and clock under the controller's `registry::BusLock`, so devices share
 a bus; `/dev/spidev<B>.0` takes the same lock and is `EBUSY` while a driver
-has that chip select. The lock is a spin lock with interrupts on: never
-take it from an interrupt handler.
+has that chip select. The lock is a spin lock with interrupts on and
+preemption off: never take it from an interrupt handler.
 
 SPI NOR (`jedec,spi-nor` and Linux's `spi_nor_dev_ids`) and SPI NAND
 (`spi-nand`) bind this way (`narf_drivers_storage_mtd::spi_drivers`), as
 does the Goodix Berlin touchscreen.
 
-LINUX-GAP: one chip select per device, one data line, no `cs-gpios` or CS
-setup and hold delays, no `_DEP` wait, no Apple `_DSM`, no `spi<N>` alias
+LINUX-GAP: one chip select per device, active low only (a device with an
+active-high one is refused), one data line, no `cs-gpios` or CS setup and
+hold delays, no `_DEP` wait, no Apple `_DSM`, no `spi<N>` alias
 numbers, no device removal, no SPI drivers from loadable modules.
 
 #### Serial devices and drivers (`narf_drivers_serial::serdev`)
@@ -391,8 +392,10 @@ tells the tty layer to make no `/dev/ttyS<N>` for a port with a device.
 plain H4, and the Broadcom ACPI IDs of `hci_bcm` at the baud rate of their
 `UartSerialBus` after their shutdown and device-wakeup GPIOs are driven.
 
-LINUX-GAP: no `/sys/bus/serial`, no Apple `baud` property, no devices
-behind PCI UARTs or UARTs a loadable module publishes.
+LINUX-GAP: no `/sys/bus/serial`, no Apple `baud` property, no DMI table of
+tablets whose UART devices are bogus
+(`acpi_quirk_skip_serdev_enumeration`), no devices behind PCI UARTs or
+UARTs a loadable module publishes.
 
 ### 3.8 SMBus transactions, I2C clients and SPD sensors
 

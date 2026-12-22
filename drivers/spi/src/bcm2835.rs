@@ -450,9 +450,10 @@ impl<R: BcmRegs> SpiBus for BcmSpi<R> {
         true
     }
 
-    /// `DLEN` is 16 bits wide.
+    /// `DLEN` allows 65535; the bus stays locked, and its task on the CPU,
+    /// for a whole message, so keep it to a few milliseconds.
     fn max_message_size(&self) -> usize {
-        usize::from(u16::MAX)
+        4096
     }
 }
 

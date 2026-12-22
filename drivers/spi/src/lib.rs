@@ -315,16 +315,22 @@ pub mod registry {
     /// Serialises the devices of one bus (`ctlr->bus_lock_mutex`): held
     /// from selecting a device to the end of its transfer. A spin lock
     /// that leaves interrupts on, because a slow transfer takes
-    /// milliseconds. Never take it from an interrupt handler.
+    /// milliseconds, but not preemption: a task spinning in a system call
+    /// would keep a preempted holder off its CPU for good. Never take it
+    /// from an interrupt handler.
     #[derive(Debug, Default)]
     pub struct BusLock(AtomicBool);
 
     /// Holds a [`BusLock`].
     #[derive(Debug)]
-    pub struct BusGuard<'a>(&'a BusLock);
+    pub struct BusGuard<'a> {
+        lock: &'a BusLock,
+        _on_cpu: narf_scheduler::PreemptGuard,
+    }
 
     impl BusLock {
         pub fn lock(&self) -> BusGuard<'_> {
+            let on_cpu = narf_scheduler::preempt_disable();
             while self
                 .0
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -332,13 +338,16 @@ pub mod registry {
             {
                 core::hint::spin_loop();
             }
-            BusGuard(self)
+            BusGuard {
+                lock: self,
+                _on_cpu: on_cpu,
+            }
         }
     }
 
     impl Drop for BusGuard<'_> {
         fn drop(&mut self) {
-            self.0 .0.store(false, Ordering::Release);
+            self.lock.0.store(false, Ordering::Release);
         }
     }
 

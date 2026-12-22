@@ -498,8 +498,11 @@ impl<R: AuxRegs> AuxSpi<R> {
             }
             budget -= 1;
             if budget == 0 {
+                // Under the lock, so a handler on another CPU cannot arm the
+                // interrupts again after the reset.
+                let mut xfer = self.xfer.lock();
                 self.reset_hw();
-                *self.xfer.lock() = None;
+                *xfer = None;
                 return Err(SpiError::Timeout);
             }
             core::hint::spin_loop();
@@ -640,10 +643,10 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
         true
     }
 
-    /// The hardware has no limit; this bounds one wait and its staging
-    /// buffers.
+    /// The hardware has no limit; as for the main controller, this keeps the
+    /// time the bus is locked to a few milliseconds.
     fn max_message_size(&self) -> usize {
-        usize::from(u16::MAX)
+        4096
     }
 }
 

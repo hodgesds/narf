@@ -58,6 +58,7 @@ use narf_aml::acpi_scan::AcpiDevice;
 use narf_aml::resource::ResourceItem;
 use narf_aml::serial_bus::{self, AcpiIdentity, AcpiIrq, SerialBusKind};
 use narf_bus::of_bus::{OfChild, OfNode};
+use narf_bus::probe_slot::{self, Outcome, ProbeSlot};
 use narf_bus::ProbeError;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -109,13 +110,7 @@ pub struct SpiClient {
     info: SpiBoardInfo,
     /// The bound driver's name.
     driver: IrqSafeSpinLock<Option<&'static str>>,
-    /// A probe is running or a driver is bound.
-    busy: AtomicBool,
-    /// A driver was turned away while `busy` was set: offer the device
-    /// again.
-    again: AtomicBool,
-    /// A probe is waiting for a provider ([`ProbeError::Other`]).
-    waiting: AtomicBool,
+    probes: ProbeSlot,
     /// A [`SpiDevice`] session is open.
     claimed: Arc<AtomicBool>,
 }
@@ -354,65 +349,54 @@ pub fn find_client(bus: &str, cs: u8) -> Option<Arc<SpiClient>> {
 /// Offer every device whose probe waits for a provider to the drivers again
 /// (`deferred_probe_work_func`). Returns how many bound.
 pub fn probe_deferred() -> usize {
-    let drivers = DRIVERS.lock().clone();
+    probe_slot::trigger();
     clients()
         .iter()
-        .filter(|c| c.waiting.swap(false, Ordering::AcqRel) && attach(c, &drivers))
+        .filter(|c| c.probes.retry(drivers, |offer| probe(c, offer)))
         .count()
+}
+
+fn drivers() -> Vec<SpiDriver> {
+    DRIVERS.lock().clone()
 }
 
 /// `device_attach`: probe the drivers that match, in registration order,
 /// until one takes the device. No lock is held across a probe; a driver
 /// that arrives during one is offered the device after it. A probe must not
 /// register drivers or retry deferred ones itself.
-fn attach(client: &Arc<SpiClient>, drivers: &[SpiDriver]) -> bool {
-    let mut offer = drivers.to_vec();
-    loop {
-        if client.busy.swap(true, Ordering::SeqCst) {
-            // Someone else is probing or has bound the device. Leave word
-            // for them, then look again: a prober that gave up before it
-            // could see the word has cleared `busy` by now.
-            client.again.store(true, Ordering::SeqCst);
-            if client.busy.load(Ordering::SeqCst) {
-                return false;
-            }
-            continue;
-        }
-        if probe(client, &offer) {
-            return true;
-        }
-        client.busy.store(false, Ordering::SeqCst);
-        if !client.again.swap(false, Ordering::SeqCst) {
-            return false;
-        }
-        offer = DRIVERS.lock().clone();
-    }
+fn attach(client: &Arc<SpiClient>, offer: &[SpiDriver]) -> bool {
+    client
+        .probes
+        .attach(offer, drivers, |offer| probe(client, offer))
 }
 
-/// Try the drivers that match. The caller holds `busy`.
-fn probe(client: &Arc<SpiClient>, drivers: &[SpiDriver]) -> bool {
-    for driver in drivers.iter().filter(|d| d.matches(&client.info)) {
+/// Try the drivers of `offer` that match.
+fn probe(client: &Arc<SpiClient>, offer: &[SpiDriver]) -> Outcome {
+    let mut outcome = Outcome::Declined;
+    for driver in offer.iter().filter(|d| d.matches(&client.info)) {
         match (driver.probe)(client) {
             Ok(()) => {
                 *client.driver.lock() = Some(driver.name);
-                return true;
+                return Outcome::Bound;
             }
             Err(ProbeError::NotForThisDriver) => {}
             Err(e) => {
                 if matches!(e, ProbeError::Other(_)) {
-                    client.waiting.store(true, Ordering::Release);
+                    outcome = Outcome::Waiting;
                 }
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  {}: {}: probe failed ({:?})",
-                    driver.name,
-                    client.name,
-                    e
-                );
+                if client.probes.log_error(&e) {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  {}: {}: probe failed ({:?})",
+                        driver.name,
+                        client.name,
+                        e
+                    );
+                }
             }
         }
     }
-    false
+    outcome
 }
 
 // ── Adding devices ──────────────────────────────────────────────────
@@ -470,9 +454,7 @@ pub fn add_device(
         name,
         info,
         driver: IrqSafeSpinLock::new(None),
-        busy: AtomicBool::new(false),
-        again: AtomicBool::new(false),
-        waiting: AtomicBool::new(false),
+        probes: ProbeSlot::default(),
         claimed: Arc::new(AtomicBool::new(false)),
     });
     {
@@ -487,8 +469,7 @@ pub fn add_device(
         clients.push(client.clone());
     }
     crate::sysfs::device_added(&client);
-    let drivers = DRIVERS.lock().clone();
-    attach(&client, &drivers);
+    attach(&client, &drivers());
     Ok(client)
 }
 

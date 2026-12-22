@@ -92,6 +92,8 @@ pub mod pcie_dpc;
 pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
+/// Matching devices with drivers that turn up in any order.
+pub mod probe_slot;
 pub mod registry;
 pub mod smmu_dt;
 pub mod sriov;

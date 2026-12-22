@@ -116,7 +116,6 @@ fn enable_vcc(client: &SpiClient) -> Result<Option<Regulator>, ProbeError> {
     let Some(node) = client.of_node() else {
         return Ok(None);
     };
-    narf_regulator::register_dt_fixed_regulators(node.blob);
     match narf_regulator::enable_dt_supply(node.blob, &node.path, "vcc") {
         Ok(rail) => Ok(Some(rail)),
         Err(RegulatorError::NotFound) => Ok(None),
