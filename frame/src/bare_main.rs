@@ -3248,6 +3248,64 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                         prt_total
                                     );
                                 }
+                                // _OSC (Linux `negotiate_os_control`):
+                                // ask each PCI root's firmware which
+                                // PCIe features NARF may take over,
+                                // before `pcieport` probes at
+                                // Stage::Device. A refusal, an error or
+                                // no _OSC leaves AER, native hot-plug
+                                // and DPC with firmware on that root;
+                                // `pcie_ports=native` / `dpc-native`
+                                // override, as in Linux.
+                                let mut roots: alloc::vec::Vec<alloc::string::String> =
+                                    alloc::vec::Vec::new();
+                                narf_aml::for_each_device(|n| {
+                                    let hid = narf_aml::device_hid(&n.path).unwrap_or_default();
+                                    if hid == "PNP0A03" || hid == "PNP0A08" {
+                                        roots.push(n.path.clone());
+                                    }
+                                });
+                                let ports_override = narf_bus::pci_osc::PortsOverride::parse(
+                                    narf_boot::args().value("pcie_ports"),
+                                );
+                                narf_bus::pci_osc::set_override(ports_override);
+                                let override_note = match ports_override {
+                                    narf_bus::pci_osc::PortsOverride::Native => {
+                                        ", overridden by pcie_ports=native"
+                                    }
+                                    narf_bus::pci_osc::PortsOverride::DpcNative => {
+                                        ", except DPC (pcie_ports=dpc-native)"
+                                    }
+                                    narf_bus::pci_osc::PortsOverride::None => "",
+                                };
+                                for root in &roots {
+                                    let osc = narf_aml::pci_osc::negotiate_root(root);
+                                    narf_bus::pci_osc::record_root(narf_bus::pci_osc::RootGrant {
+                                        segment: osc.segment,
+                                        bus_start: osc.bus_start,
+                                        bus_end: osc.bus_end,
+                                        control: osc.outcome.control(),
+                                    });
+                                    let _ = match osc.outcome {
+                                        narf_aml::pci_osc::OscOutcome::Granted(mask) => writeln!(
+                                            console::Writer,
+                                            "  acpi: {} _OSC: OS controls {:#x} \
+                                             (buses {:02x}-{:02x})",
+                                            root,
+                                            mask,
+                                            osc.bus_start,
+                                            osc.bus_end
+                                        ),
+                                        other => writeln!(
+                                            console::Writer,
+                                            "  acpi: {} _OSC: platform retains control \
+                                             of PCIe features ({:?}){}",
+                                            root,
+                                            other,
+                                            override_note
+                                        ),
+                                    };
+                                }
                                 // Diagnostic 2: dump first few device
                                 // paths to see what we have.
                                 let mut shown = 0u32;
