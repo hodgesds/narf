@@ -82,9 +82,13 @@ fn open_area(name: u64) -> Result<(alloc::string::String, Arc<dyn FileOps>), i64
     if immutable_check(ops.inode_flags(), true, false).is_err() {
         return Err(EPERM);
     }
-    if crate::landlock::landlock_check_open(task, &path, true, true).is_err() {
-        return Err(EACCES);
-    }
+    // `security_file_open`.
+    let open = crate::landlock::OpenFor {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    crate::landlock::file_open(task, &path, crate::landlock::Found::File(&*ops), open)?;
     // `blkdev_open` of a write-protected device.
     if kind == FileType::Block
         && ops
