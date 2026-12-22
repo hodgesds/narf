@@ -11,10 +11,11 @@
 //! 0xFC6F, and the ROM applies each section to RAM. Only after the
 //! download does the controller answer normal HCI.
 //!
-//! Reference: Linux `drivers/bluetooth/btmtk.c`
-//! (`btmtk_setup_firmware_79xx`) and `drivers/bluetooth/btmtk.h`,
-//! ISC-licensed, plus `btmtk_usb_hci_wmt_sync` in
-//! `drivers/bluetooth/btusb.c` (GPL-2.0), consulted under NARF's
+//! Reference: Linux v6.18 `drivers/bluetooth/btmtk.c`
+//! (`btmtk_setup_firmware_79xx`, `btmtk_usb_setup`,
+//! `btmtk_setup_firmware`, `btmtk_usb_hci_wmt_sync`,
+//! `btmtk_usb_func_query`, `btmtk_usb_reg_read`) and
+//! `drivers/bluetooth/btmtk.h`, GPL-2.0 / ISC, consulted under NARF's
 //! GPL-2.0-or-later licensing.
 //!
 //! Image layout (all LE):
@@ -61,7 +62,8 @@
 //! 0x80000008, read before the chip-id register.
 //!
 //! The pure helpers (`parse_ram_code`, `section_chunks`,
-//! `wmt_params`, `parse_wmt_event`, `patch_action`) carry the
+//! `legacy_chunks`, `wmt_params`, `parse_wmt_event`, `patch_action`)
+//! carry the
 //! conversation fixtures; the async glue is a thin loop over them.
 
 extern crate alloc;
@@ -92,8 +94,11 @@ const LEGACY_PATCH_HEADER: usize = 30;
 const FUNC_ON_DONE: u16 = 0x404;
 /// FUNC_CTRL query status: the function is still starting.
 const FUNC_ON_PROGRESS: u16 = 0x420;
-/// FUNC_CTRL query polls while starting: every 2 ms for up to 5 s.
+/// FUNC_CTRL query polls while starting: every 2 ms for up to 5 s
+/// (Linux `readx_poll_timeout(..., 2000, 5000000)`). The count is a
+/// backstop for the deadline.
 const FUNC_QUERY_POLLS: usize = 2_500;
+const FUNC_QUERY_WAIT_MS: u64 = 5_000;
 /// HCI vendor command setting the legacy parts' low-power mode.
 const OP_TCI_SLEEP: u16 = 0xFC7A;
 /// `struct btmtk_tci_sleep`: mode 5, duration and host duration 0x640
@@ -129,7 +134,8 @@ pub(crate) enum MtkError {
     Transport(BtUsbError),
     /// USB product ID is not a MediaTek part this loader knows.
     UnsupportedDevice,
-    /// No provisioned RAM-code image for this controller.
+    /// No provisioned firmware image (RAM code or legacy patch) for
+    /// this controller.
     FirmwareUnavailable,
     /// The RAM-code image failed structural validation.
     FirmwareInvalid,
@@ -371,9 +377,10 @@ async fn wmt_sync(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<u8,
     Ok(params[4])
 }
 
-/// USB WMT replies arrive over EP0. Empty replies are normal while the ROM
-/// prepares an event; Linux waits 500us before resubmitting this request.
-/// Returns the WMT event's parameters, `[dir, op, dlen LE16, flag, ...]`.
+/// Send one WMT command and return its WMT event's parameters,
+/// `[dir, op, dlen LE16, flag, ...]`. USB WMT replies arrive over EP0.
+/// Empty replies are normal while the ROM prepares an event; Linux
+/// waits 500us before resubmitting this request.
 async fn wmt_event(io: &impl MtkUsb, op: u8, flag: u8, data: &[u8]) -> Result<Vec<u8>, MtkError> {
     if data.len() > CHUNK_MAX {
         return Err(MtkError::WmtEvent);
@@ -586,13 +593,14 @@ pub(crate) async fn legacy_setup(io: &impl MtkUsb, patch: Option<&[u8]>) -> Resu
     // already is. `struct btmtk_hci_wmt_evt_funcc` carries a BE16
     // status after the WMT header.
     let mut status = FUNC_ON_PROGRESS;
+    let deadline = narf_time::Deadline::after_ms(FUNC_QUERY_WAIT_MS);
     for poll in 0..FUNC_QUERY_POLLS {
         let event = wmt_event(io, WMT_FUNC_CTRL, 4, &[0]).await?;
         status = match event.get(5..7) {
             Some(bytes) => u16::from_be_bytes([bytes[0], bytes[1]]),
             None => 0,
         };
-        if status != FUNC_ON_PROGRESS {
+        if status != FUNC_ON_PROGRESS || deadline.expired() {
             break;
         }
         if poll + 1 < FUNC_QUERY_POLLS {
@@ -731,11 +739,13 @@ async fn setup_legacy(
     interface: u8,
     event_dci: u8,
 ) -> Result<(), MtkError> {
+    // The patch is only needed when the ROM has none, so a file that
+    // cannot be opened is reported only then (as `request_firmware`
+    // is only reached then in Linux).
     let cap = btusb::firmware_cap(name);
-    let view = match &cap {
-        Some(cap) => Some(narf_firmware::view_of(cap).map_err(|_| MtkError::FirmwareUnavailable)?),
-        None => None,
-    };
+    let view = cap
+        .as_ref()
+        .and_then(|cap| narf_firmware::view_of(cap).ok());
     legacy_setup(io, view.as_ref().map(|view| view.bytes))
         .await
         .inspect_err(|error| {
@@ -754,7 +764,14 @@ async fn setup_legacy(
         OP_TCI_SLEEP,
         &TCI_SLEEP_PARAMS,
     )
-    .await?;
+    .await
+    .inspect_err(|error| {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  btusb-mtk: low-power setting phase failed: {error:?}"
+        );
+    })?;
     Ok(())
 }
 

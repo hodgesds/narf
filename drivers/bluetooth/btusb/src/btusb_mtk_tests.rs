@@ -434,3 +434,42 @@ kernel_test_in!(
     "drivers/usb/btusb/mediatek",
     smoke_mtk_legacy_already_patched_and_on
 );
+
+/// Legacy patch edge cases: a body that is an exact multiple of the
+/// chunk size ends on a full last chunk, a header-only file goes
+/// straight to the reset, and a file shorter than its header is
+/// refused before any data RAM is powered on.
+fn smoke_mtk_legacy_patch_edges() -> TestResult {
+    let body = [0u8; 500];
+    let flags: Vec<(u8, usize)> = legacy_chunks(&body)
+        .iter()
+        .map(|(flag, chunk)| (*flag, chunk.len()))
+        .collect();
+    if flags != [(1, 250), (3, 250)] {
+        return TestResult::Fail("500-byte legacy body chunked wrong");
+    }
+
+    let header_only = [0u8; 30];
+    let io = Replay::new(vec![
+        response(0x17, 2),
+        response(6, 0),
+        response(7, 0),
+        func_status(0x404),
+    ]);
+    if narf_scheduler::block_on_spin(legacy_setup(&io, Some(&header_only))).is_err()
+        || io.writes.lock().len() != 4
+        || io.writes.lock()[2].1[4] != 7
+    {
+        return TestResult::Fail("header-only legacy patch did not go straight to the reset");
+    }
+
+    let io = Replay::new(vec![response(0x17, 2)]);
+    if narf_scheduler::block_on_spin(legacy_setup(&io, Some(&[0u8; 29])))
+        != Err(MtkError::FirmwareInvalid)
+        || io.writes.lock().len() != 1
+    {
+        return TestResult::Fail("legacy patch shorter than its header accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb/mediatek", smoke_mtk_legacy_patch_edges);
