@@ -36,6 +36,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::uaccess::{copy_in, copy_out};
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
 pub(crate) const KDGKBTYPE: u32 = 0x4B33;
@@ -71,46 +72,6 @@ const MAX_FONT_GLYPHS: u32 = 512;
 /// `vt_k_ioctl`'s `perm` — see the module LINUX-GAP.
 pub(crate) fn vt_perm() -> bool {
     crate::caller_capable(CAP_SYS_TTY_CONFIG)
-}
-
-unsafe fn copy_in(uptr: usize, out: &mut [u8]) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::BadAddress);
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: the ioctl syscall path validated `uptr` as a user address; the
-    // SMAP window makes the CPL=0 load legal and the copy is bounded by
-    // `out.len()`.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(uptr as *const u8, out.as_mut_ptr(), out.len());
-        });
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: as above, without SMAP.
-    unsafe {
-        core::ptr::copy_nonoverlapping(uptr as *const u8, out.as_mut_ptr(), out.len());
-    }
-    Ok(())
-}
-
-unsafe fn copy_out(uptr: usize, src: &[u8]) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::BadAddress);
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: see `copy_in`.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), uptr as *mut u8, src.len());
-        });
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: see `copy_in`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.as_ptr(), uptr as *mut u8, src.len());
-    }
-    Ok(())
 }
 
 /// `conv_8bit_to_uni` / `conv_uni_to_8bit` over the default (identity)
