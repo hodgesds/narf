@@ -1337,7 +1337,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             SyscallReturn::ok(0)
         } else if ops.tty_id().is_none() {
             errno_ret(ENOTTY)
-        } else if status_flags & crate::fd::O_ACCMODE == crate::fd::O_RDONLY {
+        } else if !crate::fd::opened_for_writing(status_flags) {
             errno_ret(EBADF)
         } else if narf_filesystem::console_tty::set_redirect(ops.clone()).is_err() {
             errno_ret(EBUSY)
@@ -1673,7 +1673,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                         ctx.set_return(errno_ret(EBADF));
                         return;
                     }
-                    let readable = status_flags & crate::fd::O_ACCMODE != crate::fd::O_WRONLY;
+                    let readable = crate::fd::opened_for_reading(status_flags);
                     let result = ops.tty_acquire_controlling(arg, readable);
                     let rc = match result {
                         Ok(true) => 0,
@@ -2192,7 +2192,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
 
     let ioctl_context = DeviceIoctlContext {
         nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
-        writable: status_flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY,
+        writable: crate::fd::opened_for_writing(status_flags),
         restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
         restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
     };
