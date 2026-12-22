@@ -215,6 +215,11 @@ async fn upload_effect(
         .upload(effect, reader.client_id())
         .await
         .map_err(ff_error)?;
+    if reader.is_revoked() {
+        // EVIOCREVOKE came while this waited, and has flushed already.
+        ff.flush(reader.client_id()).await;
+        return Err(FsError::NoDevice);
+    }
     let at = arg + FfEffect::ID_RANGE.start as u64;
     write(ctx, at, &id.to_ne_bytes()).map(|()| 0)
 }

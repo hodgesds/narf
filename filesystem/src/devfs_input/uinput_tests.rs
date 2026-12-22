@@ -547,8 +547,8 @@ fn smoke_uinput_force_feedback() -> TestResult {
         )?;
         check(daemon.read() == Ok(plays.to_vec()), "the daemon plays it")?;
         check(
-            read(&client.file) == Err(FsError::WouldBlock),
-            "clients are not woken by it",
+            read(&client.file) == Ok([&plays[..], &[(0, 0, 0)][..]].concat()),
+            "clients hear of it as well",
         )?;
 
         // The daemon's refusal is the client's errno.
@@ -712,14 +712,14 @@ fn smoke_evdev_force_feedback_ioctls() -> TestResult {
             "erasing it stops the motors",
         )?;
 
-        // While another client holds the grab, events sent are ignored.
+        // Another client's grab is no matter for events sent: evdev grabs
+        // for all its clients.
         check(other.ioctl(evdev::EVIOCGRAB, 1) == Ok(0), "grab")?;
-        check(client.write(&[(EV_FF, 1, 1)]) == Ok(24), "accepted")?;
-        check(motors.0.lock().len() == 2, "and ignored")?;
+        check(client.write(&[(EV_FF, 1, 1)]) == Ok(24), "play the sine")?;
+        check(motors.0.lock().len() == 3, "it plays")?;
         check(other.ioctl(evdev::EVIOCGRAB, 0) == Ok(0), "ungrab")?;
 
         // A revoked client loses its effects at once.
-        check(client.write(&[(EV_FF, 1, 1)]) == Ok(24), "play the sine")?;
         check(client.ioctl(evdev::EVIOCREVOKE, 0) == Ok(0), "revoke")?;
         let levels = motors.0.lock().clone();
         check(
