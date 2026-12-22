@@ -947,6 +947,83 @@ fn smoke_abi_procfd_unlink_reads_deleted() -> TestResult {
 }
 kernel_test_in!("syscall_abi/procfd", smoke_abi_procfd_unlink_reads_deleted);
 
+/// One path is two places once a mount namespace has a mount of its own there:
+/// what is renamed or removed on it says nothing about a file that was opened
+/// on the other mount. A mount that both namespaces have is one place.
+fn smoke_abi_procfd_name_is_of_the_mount_it_was_opened_on() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    with_fs(|| {
+        let file = open("/pf/f", O_RDONLY, "open failed")?;
+        let inner = open("/pf/d/f", O_RDONLY, "open(d/f) failed")?;
+        let dir = open("/pf/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let r = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+                return Err("fixture: unshare(CLONE_NEWNS) failed");
+            }
+            if !rename("/pf/f", "/pf/g") {
+                return Err("fixture: rename on the shared mount failed");
+            }
+            expect(
+                file,
+                "/pf/g",
+                "a rename in a copied namespace is not followed by the file",
+            )?;
+            let mounted = call(
+                Syscall::Mount.raw(),
+                a4(
+                    c"tmpfs".as_ptr() as u64,
+                    c"/pf".as_ptr() as u64,
+                    c"tmpfs".as_ptr() as u64,
+                    0,
+                    0,
+                ),
+            );
+            if mounted != Some(0) {
+                return Err("fixture: could not mount over /pf");
+            }
+            if !create("/pf/g") || !mkdir("/pf/d") || !create("/pf/d/f") {
+                return Err("fixture: could not fill the second tmpfs");
+            }
+            let own = open("/pf/g", O_RDONLY, "open on the second tmpfs failed")?;
+            let done = rename("/pf/d", "/pf/e") && unlink("/pf/e/f") && unlink("/pf/g");
+            let gone = expect(
+                own,
+                "/pf/g (deleted)",
+                "a file removed on its own mount does not read (deleted)",
+            );
+            close(own);
+            if !done {
+                return Err("fixture: changes on the second tmpfs failed");
+            }
+            gone?;
+            expect(
+                file,
+                "/pf/g",
+                "unlink on another mount renamed a file opened on this one",
+            )?;
+            expect(
+                dir,
+                "/pf/d",
+                "rename on another mount renamed a directory opened on this one",
+            )?;
+            expect(
+                inner,
+                "/pf/d/f",
+                "rename on another mount renamed a file below that directory",
+            )
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        for fd in [file, inner, dir] {
+            close(fd);
+        }
+        r
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_name_is_of_the_mount_it_was_opened_on
+);
+
 // ─────────────────────── files with no path ───────────────────────
 
 /// `pipefs_dname` / `sockfs_dname`: `pipe:[ino]` and `socket:[ino]`, with the

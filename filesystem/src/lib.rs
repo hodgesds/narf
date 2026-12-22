@@ -7745,6 +7745,52 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
         }
 }
 
+/// Where a mount stands in the tree and what it shows there: the half of
+/// `struct mount` by which a path in one mount namespace can be told from the
+/// same path in another. It keeps the mount from nothing.
+#[derive(Clone)]
+pub struct MountView {
+    root: Weak<Dentry>,
+    /// The length of the mountpoint's path.
+    at: usize,
+}
+
+impl core::fmt::Debug for MountView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MountView")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MountView {
+    fn of(mount: &MountLookup) -> Self {
+        Self {
+            root: Weak::clone(&mount.root),
+            at: mount.path.len(),
+        }
+    }
+
+    /// Whether a path that is on both mounts leads to one place: they are
+    /// mounted at the same depth of it and show the same directory there. A
+    /// copied namespace shares the root dentry; a propagated mount has its own
+    /// for the same directory.
+    ///
+    /// May drop the last reference to a dentry, so not under a spin lock.
+    pub fn same_place(&self, other: &Self) -> bool {
+        if self.at != other.at {
+            return false;
+        }
+        if Weak::ptr_eq(&self.root, &other.root) {
+            return true;
+        }
+        let shown = |view: &Self| view.root.upgrade()?.directory().map(HeldInode::Dir);
+        shown(self)
+            .zip(shown(other))
+            .is_some_and(|(one, two)| one.is(&two))
+    }
+}
+
 /// Immutable mount-routing state published to pathname readers with QSBR.
 ///
 /// The authoritative [`Mount`] keeps mutable flags, propagation state and the
@@ -10622,6 +10668,36 @@ impl VfsRegistry {
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
         self.mount_identity_at(abs).map(|identity| identity.0)
+    }
+
+    /// The view of the mount `id`, if the table has it.
+    pub fn mount_view(&self, id: u64) -> Option<MountView> {
+        let guard = narf_rcu::pin();
+        let table = self.lookup.load(&guard).as_ref()?;
+        table
+            .mounts
+            .iter()
+            .find(|mount| mount.id == id)
+            .map(MountView::of)
+    }
+
+    /// The views of the mount that covers `dir` and, with `tree`, of every
+    /// mount below that path.
+    pub fn mount_views(&self, dir: &str, tree: Option<&str>) -> Vec<MountView> {
+        let guard = narf_rcu::pin();
+        let Some(table) = self.lookup.load(&guard).as_ref() else {
+            return Vec::new();
+        };
+        let below = table.mounts.iter().filter(|mount| {
+            tree.is_some_and(|tree| {
+                mount.path.len() > tree.len() && mount_covers_path(tree, &mount.path)
+            })
+        });
+        covering_mount_lookup(&table.mounts, dir)
+            .into_iter()
+            .chain(below)
+            .map(MountView::of)
+            .collect()
     }
 
     /// Record that a task is in the namespace with this table.

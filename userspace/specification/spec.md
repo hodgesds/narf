@@ -1356,7 +1356,11 @@ per-descriptor-number record exists. `rename`, `renameat2(RENAME_EXCHANGE)`,
 `d_delete`), so a name follows a rename of the file or of a directory above
 it, and a removed or replaced name is marked deleted. `fd::names` keeps the
 reverse map those calls need, every named open file by path, which is also
-what answers `umount(2)`'s busy check.
+what answers `umount(2)`'s busy check. Each entry carries the mount it was
+opened on (`MountView`: the mount's root directory and the depth of its
+mountpoint), and those calls change the entries that are on the mount they
+changed. One path in two mount namespaces is one place when both show the same
+mount there, and two when they do not.
 
 `/proc/<pid>/fd/<n>` (and `/proc/<pid>/task/<tid>/fd/<n>`, so
 `/proc/thread-self/fd/<n>`) renders the name as `d_path` does: relative to the
