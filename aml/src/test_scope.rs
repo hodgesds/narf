@@ -3,20 +3,27 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Scoped namespace/register-table ownership for serialized kernel smokes.
+//!
+//! What was derived from the namespace goes with it: the recorded scan and
+//! the enumerated marks, so `acpi_bus_scan()` inside a scope scans the
+//! fixture and not the machine.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Namespace, NAMESPACE};
+use super::{acpi_scan, serial_bus, Namespace, NAMESPACE};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 pub struct TestNamespace {
     namespace: Namespace,
+    scanned: acpi_scan::Scanned,
+    marks: serial_bus::Marks,
     _regions: super::oregion::TestRegions,
 }
 
-/// Isolate a test's namespace and OpRegion tables; restore both at Drop.
+/// Isolate a test's namespace, its scan and enumerated marks, and OpRegion
+/// tables; restore them at Drop.
 ///
 /// # Safety
 /// The caller must serialize all namespace/OpRegion parsing and evaluation
@@ -37,6 +44,8 @@ pub unsafe fn __test_namespace_scope() -> TestNamespace {
     };
     TestNamespace {
         namespace,
+        scanned: acpi_scan::__swap_scanned_for_test(None),
+        marks: serial_bus::__swap_marks_for_test(serial_bus::Marks::new()),
         _regions: super::oregion::TestRegions::capture(),
     }
 }
@@ -44,6 +53,8 @@ pub unsafe fn __test_namespace_scope() -> TestNamespace {
 impl Drop for TestNamespace {
     fn drop(&mut self) {
         core::mem::swap(&mut *NAMESPACE.lock(), &mut self.namespace);
+        acpi_scan::__swap_scanned_for_test(self.scanned.take());
+        serial_bus::__swap_marks_for_test(core::mem::take(&mut self.marks));
         ACTIVE.store(false, Ordering::Release);
     }
 }

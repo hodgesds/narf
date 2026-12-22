@@ -219,8 +219,7 @@ pub fn register_card(info: SdCardInfo) {
 /// Called from the card-detect path when a ready card is removed.
 pub fn unregister_card(info: SdCardInfo) {
     // Withdraw the partition children first: they borrow the card's
-    // I/O path, and the registry has no cascade — MSC's unregister
-    // does the same snapshot-then-remove dance.
+    // I/O path.
     let children: Vec<&'static str> = narf_block::registry::block_devices()
         .iter()
         .filter(|e| e.parent == Some("mmcblk0"))

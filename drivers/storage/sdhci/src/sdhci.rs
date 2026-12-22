@@ -2930,9 +2930,7 @@ fn publish_card(capacity_blocks: u64) {
 
 /// Withdraw `sdhci0` and its `sdhci0p<N>` children from the block
 /// registry — the removal half of `publish_card`. Children first:
-/// they borrow the card's I/O path and the registry has no cascade
-/// (RTSX's `unregister_card` does the same snapshot-then-remove
-/// dance).
+/// they borrow the card's I/O path.
 fn unpublish_card() {
     let children: Vec<&'static str> = narf_block::registry::block_devices()
         .iter()

@@ -118,6 +118,7 @@ pub mod sud;
 pub mod syscall;
 pub mod sysvipc;
 pub mod task;
+pub mod time_ns;
 pub mod timer_slack;
 mod txq_files;
 mod vlan_files;
@@ -258,6 +259,8 @@ mod abi_tests;
 mod abi_thp_tests;
 mod abi_tid_lookup_tests;
 mod abi_time_tests;
+#[cfg(feature = "container")]
+mod abi_timens_tests;
 mod abi_timer_signal_tests;
 mod abi_truncate_unmap_tests;
 mod abi_tstamp_tests;

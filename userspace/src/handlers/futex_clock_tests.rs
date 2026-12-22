@@ -317,6 +317,42 @@ kernel_test_in!(
     smoke_abi_futex_relative_timeout_ignores_clock_step
 );
 
+/// `futex_init_timeout`: an absolute CLOCK_MONOTONIC timeout is in the caller's
+/// time namespace. A time on the wall clock is not moved, nor is a relative one.
+#[cfg(feature = "container")]
+fn smoke_abi_futex_absolute_timeout_in_time_namespace() -> TestResult {
+    with_setup(|| {
+        crate::time_ns::__test_enter(current_task_id(), 1000 * SECOND, 0)
+            .map_err(|_| "no namespace")?;
+        let time = [5000i64, 7];
+        let end = |absolute, realtime| {
+            futex_timeout_deadline(time.as_ptr() as u64, absolute, realtime, false)
+                .ok()
+                .flatten()
+                .map(|target| target.expires())
+        };
+        check(
+            end(true, false) == Some(4000 * SECOND as u64 + 7),
+            "a CLOCK_MONOTONIC timeout is not on the namespace's clock",
+        )?;
+        check(
+            end(true, true) == Some(5000 * SECOND as u64 + 7),
+            "a CLOCK_REALTIME timeout was moved",
+        )?;
+        let now = narf_time::monotonic_ns();
+        let relative = end(false, false).ok_or("a relative timeout was refused")?;
+        check(
+            relative >= now + 5000 * SECOND as u64,
+            "a relative timeout was moved",
+        )
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/futex",
+    smoke_abi_futex_absolute_timeout_in_time_namespace
+);
+
 /// `futex_wait_restart`: a signal without a handler interrupts a timed wait. It
 /// goes on to the same time on the same clock, and does not read the time again.
 fn smoke_abi_futex_restarted_wait_keeps_deadline() -> TestResult {

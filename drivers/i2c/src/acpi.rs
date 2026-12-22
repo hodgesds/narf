@@ -33,23 +33,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_aml::acpi_scan::{AcpiDevice, BusType};
+use narf_aml::acpi_scan::AcpiDevice;
 use narf_aml::resource::ResourceItem;
+use narf_aml::serial_bus::{self, enumerated_by_parent, SerialBusKind};
+pub use narf_aml::serial_bus::{irq_from_resources, resolve_resource_source};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::client::{AcpiBoardInfo, AcpiIrq};
+use crate::client::AcpiBoardInfo;
 use crate::registry::I2cAdapter;
-
-/// `ignore_serial_bus_ids` (`acpi_device_enumeration_by_parent`): devices
-/// with `SerialBus` resources that a platform driver enumerates instead
-/// (serial-multi-instantiate and the like).
-const IGNORE_SERIAL_BUS_IDS: [&str; 16] = [
-    "AWDZ8399", "BSG1160", "BSG2150", "CSC3551", "CSC3554", "CSC3556", "CSC3557", "INT33FE",
-    "INT3515", "TXNW2781", "CLSA0100", "CLSA0101", "CLSA0102", "MSHW0028", "BCM4752", "LNV4752",
-];
-
-/// `ACPI_VIDEO_HID` (`acpi_dev_is_video_device`).
-const ACPI_VIDEO_HID: &str = "LNXVIDEO";
 
 /// One ACPI device `i2c_acpi_do_lookup` accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,81 +59,6 @@ pub struct AcpiI2cDevice {
 }
 
 static DEVICES: IrqSafeSpinLock<Option<Arc<Vec<AcpiI2cDevice>>>> = IrqSafeSpinLock::new(None);
-
-/// A NameSeg as the namespace stores it: trailing `_` padding dropped.
-fn seg(s: &str) -> &str {
-    let t = s.trim_end_matches('_');
-    if t.is_empty() {
-        &s[..1.min(s.len())]
-    } else {
-        t
-    }
-}
-
-/// `acpi_get_handle(scope, path)` as a namespace path: `path` absolute or
-/// relative to `scope` (`^` climbs, no search up the tree), `None` when no
-/// such object exists.
-pub fn resolve_resource_source(scope: &str, path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    let rest = match path.strip_prefix('\\') {
-        Some(abs) => abs,
-        None => {
-            parts.extend(
-                scope
-                    .trim_start_matches('\\')
-                    .split('.')
-                    .filter(|s| !s.is_empty()),
-            );
-            let mut rel = path;
-            while let Some(up) = rel.strip_prefix('^') {
-                parts.pop()?;
-                rel = up;
-            }
-            rel
-        }
-    };
-    parts.extend(rest.split('.').filter(|s| !s.is_empty()).map(seg));
-    if parts.is_empty() {
-        return None;
-    }
-    let mut out = String::from("\\");
-    out.push_str(&parts.join("."));
-    narf_aml::find_node(&out).map(|_| out)
-}
-
-/// `i2c_acpi_add_irq_resource`, then `acpi_dev_gpio_irq_wake_get(adev, 0)`.
-pub fn irq_from_resources(items: &[ResourceItem]) -> Option<AcpiIrq> {
-    let first_interrupt = items.iter().find_map(|item| match item {
-        ResourceItem::Irq { mask, flags } if *mask != 0 => Some(AcpiIrq::Gsi {
-            gsi: mask.trailing_zeros(),
-            // IRQ descriptor information byte, bit 5: Wake Capability.
-            wake_capable: flags.is_some_and(|f| f & 0x20 != 0),
-        }),
-        // Extended Interrupt flags: bit 0 consumer, bit 4 Wake Capability.
-        ResourceItem::ExtendedIrq { flags, gsis } if flags & 0x01 != 0 => {
-            gsis.first().map(|&gsi| AcpiIrq::Gsi {
-                gsi,
-                wake_capable: flags & 0x10 != 0,
-            })
-        }
-        _ => None,
-    });
-    first_interrupt.or_else(|| {
-        items.iter().find_map(|item| match item {
-            ResourceItem::GpioInt {
-                pins,
-                resource_source,
-                wake,
-                ..
-            } => pins.first().map(|&pin| AcpiIrq::Gpio {
-                controller: resource_source.clone(),
-                pin,
-                wake_capable: *wake,
-            }),
-            _ => None,
-        })
-    })
-}
 
 /// `i2c_acpi_do_lookup` for `dev` with its `_CRS` decoded as `items`, and
 /// `resolve` standing in for `acpi_get_handle`: the device's first
@@ -185,13 +101,7 @@ pub fn lookup(
 /// (`acpi_dev_ready_for_enumeration`), not `LNXVIDEO`, not left to a
 /// platform driver (`ignore_serial_bus_ids`).
 fn enumerable(dev: &AcpiDevice) -> bool {
-    dev.bus_type == BusType::Device
-        && dev.handle.is_some()
-        && dev.status & 0x9 != 0
-        && !dev
-            .ids
-            .iter()
-            .any(|id| id == ACPI_VIDEO_HID || IGNORE_SERIAL_BUS_IDS.contains(&id.as_str()))
+    enumerated_by_parent(dev) && dev.present()
 }
 
 /// Every ACPI device with a usable `I2cSerialBus`, from the namespace
@@ -220,8 +130,11 @@ pub fn register_devices_from(adapter: &Arc<I2cAdapter>, devices: &[AcpiI2cDevice
         return;
     };
     for dev in devices.iter().filter(|d| d.adapter == companion) {
-        // acpi_device_enumerated: one client per ACPI device.
-        if crate::client::find_acpi_client(&dev.info.handle).is_some() {
+        // acpi_device_enumerated: one device per ACPI node, whichever bus
+        // core created it.
+        if crate::client::find_acpi_client(&dev.info.handle).is_some()
+            || serial_bus::enumerated(&dev.info.handle).is_some()
+        {
             continue;
         }
         let addr = match u8::try_from(dev.addr) {
@@ -239,16 +152,20 @@ pub fn register_devices_from(adapter: &Arc<I2cAdapter>, devices: &[AcpiI2cDevice
         };
         // i2c_new_client_device failing (-EINVAL, -EBUSY) leaves the
         // device without a client.
-        if let Err(e) = crate::client::new_acpi_client_device(adapter.bus(), addr, dev.info.clone())
-        {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i2c-{}: {}: no client at {:#04x} ({:?})",
-                adapter.nr(),
-                dev.info.handle,
-                addr,
-                e
-            );
+        match crate::client::new_acpi_client_device(adapter.bus(), addr, dev.info.clone()) {
+            Ok(_) => {
+                serial_bus::set_enumerated(&dev.info.handle, SerialBusKind::I2c);
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  i2c-{}: {}: no client at {:#04x} ({:?})",
+                    adapter.nr(),
+                    dev.info.handle,
+                    addr,
+                    e
+                );
+            }
         }
     }
 }

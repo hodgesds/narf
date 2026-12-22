@@ -16,12 +16,13 @@
 //!   GPT header (mirror of primary, swapped current/backup LBAs).
 //!
 //! Legacy BIOS disks carry just the classic MBR at LBA 0 with up
-//! to four primary partitions (and chained logicals via the
-//! extended-partition mechanism — not handled here).
+//! to four primary partitions, and logical ones chained inside an
+//! extended partition ([`msdos`]).
 //!
-//! This module ships pure-parse functions. Block-layer wire-up
-//! (read LBA 1, parse, register sub-devices) lives in the
-//! storage driver glue that owns the parent block device.
+//! A storage driver has [`scan_and_register_partitions`] read the table
+//! of a disk it brought up; [`rescan`], [`add_partition`],
+//! [`delete_partition`] and [`resize_partition`] change the partitions of a
+//! registered disk on behalf of userspace (`BLKRRPART`, `BLKPG`).
 
 extern crate alloc;
 
@@ -30,9 +31,17 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::registry::{register_partition_device, BlockDeviceSync, PartitionMetadata};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::registry::{
+    self, BlockDeviceSync, NewPartition, PartitionChange, PartitionMetadata, RegisteredBlockDevice,
+};
 use crate::BlockIoError;
+
+mod msdos;
+mod tests;
 
 /// Best-effort volume UUID discovery used for `/dev/disk/by-uuid`.
 ///
@@ -204,20 +213,14 @@ pub fn parse_mbr(sector0: &[u8]) -> Result<[MbrPartition; 4], MbrError> {
     Ok(out)
 }
 
-/// Inspect an MBR for the GPT-protective signature: bytes 510..=511
-/// match MBR_BOOT_SIGNATURE *and* exactly one entry of type 0xEE
-/// covering most of the disk. Returns `true` iff the disk should be
-/// re-read as GPT rather than treated as legacy MBR.
+/// Whether the disk should be read as GPT rather than as legacy MBR: an
+/// entry of type 0xEE starts at the GPT header's block (`is_pmbr_valid`).
+/// Other entries beside it make a hybrid MBR, of which Linux takes the GPT
+/// as well.
 pub fn is_gpt_protective(mbr: &[MbrPartition; 4]) -> bool {
-    let proto_count = mbr
-        .iter()
-        .filter(|p| p.kind == MBR_TYPE_GPT_PROTECTIVE)
-        .count();
-    let other_count = mbr
-        .iter()
-        .filter(|p| p.kind != 0 && p.kind != MBR_TYPE_GPT_PROTECTIVE)
-        .count();
-    proto_count == 1 && other_count == 0
+    mbr.iter().any(|p| {
+        p.kind == MBR_TYPE_GPT_PROTECTIVE && u64::from(p.start_lba) == GPT_PRIMARY_HEADER_LBA
+    })
 }
 
 // ── GPT ────────────────────────────────────────────────────────────
@@ -423,8 +426,12 @@ pub struct PartitionBlockDevice {
     parent: Arc<dyn BlockDeviceSync>,
     /// Start LBA on the parent device.
     start_lba: u64,
-    /// Length of the partition in LBAs.
-    sector_count: u64,
+    /// Length of the partition in LBAs, which `BLKPG` may change while the
+    /// partition is in use. Shared with its queues.
+    sector_count: Arc<AtomicU64>,
+    /// The window is one that `BLKPG` asked for, not one that a table on the
+    /// disk gives.
+    unread: AtomicBool,
 }
 
 impl PartitionBlockDevice {
@@ -434,8 +441,43 @@ impl PartitionBlockDevice {
         Self {
             parent,
             start_lba,
-            sector_count,
+            sector_count: Arc::new(AtomicU64::new(sector_count)),
+            unread: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn mark_unread(&self) {
+        self.unread.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_unread(&self) -> bool {
+        self.unread.load(Ordering::SeqCst)
+    }
+
+    /// First block on the parent device.
+    pub fn start(&self) -> u64 {
+        self.start_lba
+    }
+
+    /// Length in blocks.
+    pub fn blocks(&self) -> u64 {
+        self.sector_count.load(Ordering::Acquire)
+    }
+
+    /// Set the length (`bdev_set_nr_sectors`).
+    pub(crate) fn resize(&self, blocks: u64) {
+        self.sector_count.store(blocks, Ordering::Release);
+    }
+
+    /// The parent's block for `n_blocks` ones at `lba` of the window.
+    fn translate(&self, lba: u64, n_blocks: u64) -> Result<u64, BlockIoError> {
+        let end = lba.checked_add(n_blocks).ok_or(BlockIoError::OutOfRange)?;
+        if end > self.blocks() {
+            return Err(BlockIoError::OutOfRange);
+        }
+        self.start_lba
+            .checked_add(lba)
+            .ok_or(BlockIoError::OutOfRange)
     }
 }
 
@@ -443,7 +485,7 @@ impl core::fmt::Debug for PartitionBlockDevice {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PartitionBlockDevice")
             .field("start_lba", &self.start_lba)
-            .field("sector_count", &self.sector_count)
+            .field("sector_count", &self.blocks())
             .finish_non_exhaustive()
     }
 }
@@ -461,15 +503,11 @@ impl BlockDeviceSync for PartitionBlockDevice {
         self.parent.lba_size()
     }
     fn capacity(&self) -> u64 {
-        self.sector_count
+        self.blocks()
     }
     fn read(&self, lba: u64, n_blocks: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
-        let n = n_blocks as u64;
-        if lba.checked_add(n).is_none_or(|end| end > self.sector_count) {
-            return Err(BlockIoError::OutOfRange);
-        }
-        let abs = self.start_lba + lba;
-        self.parent.read(abs, n_blocks, out)
+        let at = self.translate(lba, n_blocks.into())?;
+        self.parent.read(at, n_blocks, out)
     }
     fn flush(&self) -> Result<(), BlockIoError> {
         self.parent.flush()
@@ -488,11 +526,7 @@ impl BlockDeviceSync for PartitionBlockDevice {
         self.parent.supports_trim()
     }
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), BlockIoError> {
-        let end = lba.checked_add(n_blocks);
-        if end.is_none_or(|end| end > self.sector_count) {
-            return Err(BlockIoError::OutOfRange);
-        }
-        self.parent.trim(self.start_lba + lba, n_blocks)
+        self.parent.trim(self.translate(lba, n_blocks)?, n_blocks)
     }
     fn capabilities(&self) -> crate::registry::BlockCaps {
         self.parent.capabilities()
@@ -504,19 +538,12 @@ impl BlockDeviceSync for PartitionBlockDevice {
             .windowed(self.start_lba, self.parent.lba_size())
     }
     fn write_fua(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
-        let n = n_blocks as u64;
-        if lba.checked_add(n).is_none_or(|end| end > self.sector_count) {
-            return Err(BlockIoError::OutOfRange);
-        }
-        self.parent.write_fua(self.start_lba + lba, n_blocks, data)
+        let at = self.translate(lba, n_blocks.into())?;
+        self.parent.write_fua(at, n_blocks, data)
     }
     fn write(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
-        let n = n_blocks as u64;
-        if lba.checked_add(n).is_none_or(|end| end > self.sector_count) {
-            return Err(BlockIoError::OutOfRange);
-        }
-        let abs = self.start_lba + lba;
-        self.parent.write(abs, n_blocks, data)
+        let at = self.translate(lba, n_blocks.into())?;
+        self.parent.write(at, n_blocks, data)
     }
     fn is_read_only(&self) -> bool {
         self.parent.is_read_only()
@@ -533,20 +560,17 @@ impl BlockDeviceSync for PartitionBlockDevice {
         data: &mut [u8],
         crypt: &crate::blk_crypto::InlineCrypt,
     ) -> Result<(), BlockIoError> {
-        let n = n_blocks as u64;
-        if lba.checked_add(n).is_none_or(|end| end > self.sector_count) {
-            return Err(BlockIoError::OutOfRange);
-        }
+        let at = self.translate(lba, n_blocks.into())?;
         self.parent
-            .inline_crypt_io(write, self.start_lba + lba, n_blocks, data, crypt)
+            .inline_crypt_io(write, at, n_blocks, data, crypt)
     }
     /// The parent's queue, windowed to this partition.
     fn queue(&self) -> Option<Arc<dyn crate::BlockQueue>> {
         let inner = self.parent.queue()?;
-        Some(crate::OffsetQueue::new(
+        Some(crate::OffsetQueue::resizable(
             inner,
             self.start_lba,
-            self.sector_count,
+            self.sector_count.clone(),
         ))
     }
 }
@@ -647,97 +671,267 @@ pub fn read_gpt_entry_array(
     Ok((array, array_bytes))
 }
 
+// ── finding and registering partitions ─────────────────────────────
+
+/// `DISK_MAX_PARTS`: partition numbers stay below it.
+const MAX_PARTITIONS: u32 = 256;
+
+/// A partition a table describes.
+struct Found {
+    partno: u32,
+    start: u64,
+    blocks: u64,
+    /// All but the filesystem UUID, which is read from the partition.
+    metadata: PartitionMetadata,
+}
+
+/// The partitions a disk's table describes (`check_partition`).
+struct PartitionTable {
+    partitions: Vec<Found>,
+    is_gpt: bool,
+    /// Something Linux has a parser for, if maybe without a partition.
+    known: bool,
+}
+
+fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
+    let lba_bytes = disk.lba_size() as usize;
+    let mut sector0 = alloc::vec![0u8; lba_bytes];
+    disk.read(0, 1, &mut sector0).map_err(ScanError::Mbr)?;
+    let mbr = parse_mbr(&sector0).map_err(ScanError::MbrSignature)?;
+    if !is_gpt_protective(&mbr) {
+        let found = msdos::partitions(disk, &sector0, &mbr);
+        return Ok(PartitionTable {
+            known: found.is_some(),
+            partitions: found.unwrap_or_default(),
+            is_gpt: false,
+        });
+    }
+
+    let mut sector1 = alloc::vec![0u8; lba_bytes];
+    disk.read(GPT_PRIMARY_HEADER_LBA, 1, &mut sector1)
+        .map_err(ScanError::Gpt)?;
+    let header = parse_gpt_header(&sector1).map_err(ScanError::GptHeader)?;
+    let (array, array_bytes) = read_gpt_entry_array(disk, &header)?;
+    let entries = parse_gpt_partitions(
+        &array[..array_bytes],
+        header.partition_entry_size as usize,
+        header.num_partition_entries as usize,
+    );
+    let capacity = disk.capacity();
+    // Linux `is_pte_valid`: an entry reaching past the last LBA (or ending
+    // before it starts) is not a partition. Skipped only when the device
+    // reports a capacity.
+    let partitions = (1..MAX_PARTITIONS)
+        .zip(&entries)
+        .filter(|(_, p)| !p.is_empty())
+        .filter(|(_, p)| p.end_lba >= p.start_lba && (capacity == 0 || p.end_lba < capacity))
+        .map(|(partno, p)| Found {
+            partno,
+            start: p.start_lba,
+            blocks: p.sector_count(),
+            // For root=PARTLABEL=… and root=PARTUUID=….
+            metadata: PartitionMetadata {
+                gpt_type_guid: format_guid(&p.type_guid),
+                partlabel: p.name.clone(),
+                partuuid: format_guid(&p.partition_guid),
+                fs_uuid: String::new(),
+            },
+        })
+        .collect();
+    Ok(PartitionTable {
+        partitions,
+        is_gpt: true,
+        known: true,
+    })
+}
+
+/// The registry's `&'static` copy of a partition name. A disk's table is
+/// read any number of times, so each name is kept once and for good: at most
+/// [`MAX_PARTITIONS`] of them for each disk name.
+fn interned(name: String) -> &'static str {
+    static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+    let mut names = NAMES.lock();
+    if let Some(known) = names.iter().copied().find(|known| *known == name) {
+        return known;
+    }
+    let name: &'static str = Box::leak(name.into_boxed_str());
+    names.push(name);
+    name
+}
+
+/// `found` as a partition of `disk`, called `{disk_name}p{partno}`.
+fn window(parent: &Arc<dyn BlockDeviceSync>, disk_name: &str, found: Found) -> NewPartition {
+    let Found {
+        partno,
+        start,
+        blocks,
+        mut metadata,
+    } = found;
+    let window = PartitionBlockDevice::new(parent.clone(), start, blocks);
+    metadata.fs_uuid = discover_volume_uuid(&window).unwrap_or_default();
+    NewPartition {
+        name: interned(format!("{disk_name}p{partno}")),
+        partno,
+        window: Arc::new(window),
+        metadata,
+    }
+}
+
+/// [`window`]s for the partitions of a table (`blk_add_partition`): one that
+/// starts past the end of the disk is left out, and one that ends there is
+/// cut.
+fn windows(
+    parent: &Arc<dyn BlockDeviceSync>,
+    disk_name: &str,
+    table: Vec<Found>,
+) -> Vec<NewPartition> {
+    let capacity = parent.capacity();
+    let mut out = Vec::with_capacity(table.len());
+    for mut found in table {
+        if capacity != 0 {
+            if found.start >= capacity {
+                continue;
+            }
+            found.blocks = found.blocks.min(capacity - found.start);
+        }
+        out.push(window(parent, disk_name, found));
+    }
+    out
+}
+
 /// Scan a parent block device for partitions and register each
 /// as a child device under the registry, naming them
-/// `{parent_name}p{n}` (1-indexed, matching Linux convention).
-///
-/// The names are heap-allocated then `Box::leak`'d so they
-/// satisfy the registry's `&'static str` interface. Partitions
-/// live for the kernel's lifetime; the leak is bounded by the
-/// 128-entry GPT cap.
+/// `{parent_name}p{n}` (1-indexed, matching Linux convention), in place of
+/// those it had. Nothing changes when the table cannot be read.
 pub fn scan_and_register_partitions(
     parent: Arc<dyn BlockDeviceSync>,
     parent_name: &str,
 ) -> Result<ScanReport, ScanError> {
-    let lba_bytes = parent.lba_size() as usize;
-    // Read LBA 0.
-    let mut sector0 = alloc::vec![0u8; lba_bytes];
-    parent.read(0, 1, &mut sector0).map_err(ScanError::Mbr)?;
-    let mbr = parse_mbr(&sector0).map_err(ScanError::MbrSignature)?;
-    let mut registered = Vec::new();
+    let PartitionTable {
+        partitions, is_gpt, ..
+    } = read_table(&*parent)?;
+    let new = windows(&parent, parent_name, partitions);
+    // By force: never refused.
+    let change = registry::replace_partitions(parent_name, new, None).unwrap_or_default();
+    log_partitions(parent_name, &change);
+    Ok(ScanReport {
+        registered: change.added.iter().map(|e| String::from(e.name)).collect(),
+        is_gpt,
+    })
+}
 
-    if is_gpt_protective(&mbr) {
-        // GPT path: read LBA 1 (primary header), parse, then read
-        // entries array starting at header.partition_entries_lba.
-        let mut sector1 = alloc::vec![0u8; lba_bytes];
-        parent.read(1, 1, &mut sector1).map_err(ScanError::Gpt)?;
-        let header = parse_gpt_header(&sector1).map_err(ScanError::GptHeader)?;
-
-        let (array, array_bytes) = read_gpt_entry_array(parent.as_ref(), &header)?;
-        let entries = parse_gpt_partitions(
-            &array[..array_bytes],
-            header.partition_entry_size as usize,
-            header.num_partition_entries as usize,
-        );
-        let capacity = parent.capacity();
-        for (idx, p) in entries.iter().enumerate() {
-            if p.is_empty() {
-                continue;
-            }
-            // Linux `is_pte_valid`: an entry reaching past the last LBA
-            // (or ending before it starts) is not a partition. Skipped
-            // only when the device reports a capacity.
-            if p.end_lba < p.start_lba || (capacity != 0 && p.end_lba >= capacity) {
-                continue;
-            }
-            let name = format!("{}p{}", parent_name, idx + 1);
-            let static_name: &'static str = Box::leak(name.clone().into_boxed_str());
-            let sub = Arc::new(PartitionBlockDevice::new(
-                parent.clone(),
-                p.start_lba,
-                p.sector_count(),
-            )) as Arc<dyn BlockDeviceSync>;
-            // Attach GPT metadata so root=PARTLABEL=… /
-            // root=PARTUUID=… selectors match here.
-            let meta = PartitionMetadata {
-                gpt_type_guid: format_guid(&p.type_guid),
-                partlabel: p.name.clone(),
-                partuuid: format_guid(&p.partition_guid),
-                fs_uuid: discover_volume_uuid(sub.as_ref()).unwrap_or_default(),
-            };
-            register_partition_device(static_name, parent_name, sub, Some(meta));
-            log_partition(parent_name, &name, p.start_lba, p.sector_count());
-            registered.push(name);
-        }
-        Ok(ScanReport {
-            registered,
-            is_gpt: true,
-        })
-    } else {
-        // Legacy MBR path.
-        for (idx, p) in mbr.iter().enumerate() {
-            if p.kind == 0 || p.sector_count == 0 {
-                continue;
-            }
-            let name = format!("{}p{}", parent_name, idx + 1);
-            let static_name: &'static str = Box::leak(name.clone().into_boxed_str());
-            let sub = Arc::new(PartitionBlockDevice::new(
-                parent.clone(),
-                p.start_lba as u64,
-                p.sector_count as u64,
-            )) as Arc<dyn BlockDeviceSync>;
-            register_partition_device(static_name, parent_name, sub, None);
-            log_partition(
-                parent_name,
-                &name,
-                p.start_lba as u64,
-                p.sector_count as u64,
-            );
-            registered.push(name);
-        }
-        Ok(ScanReport {
-            registered,
-            is_gpt: false,
-        })
+fn log_partitions(disk: &str, change: &PartitionChange) {
+    for added in &change.added {
+        log_partition(disk, added.name, added.start, added.blocks);
     }
+}
+
+// ── changes on behalf of userspace ─────────────────────────────────
+
+/// Why the partitions of a disk were not changed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PartitionError {
+    /// No such disk or partition (ENXIO).
+    NoDevice,
+    /// A bad range or number (EINVAL).
+    Invalid,
+    /// A partition is in use, the ranges overlap, or the number is taken
+    /// (EBUSY).
+    Busy,
+    /// `narf.disks` lets the partition be written for what it is, not what it
+    /// would grow over (EPERM).
+    Protected,
+}
+
+/// Read the partition table of the disk `entry` again and register
+/// what it describes now (`BLKRRPART`, `bdev_disk_changed`). Refused while a
+/// partition is in use. A disk without a table loses its partitions; so does
+/// one whose first block cannot be read, and the error is in the result.
+pub fn rescan(
+    entry: &RegisteredBlockDevice,
+) -> Result<(PartitionChange, Option<BlockIoError>), PartitionError> {
+    let (disk, raw) = (entry.name, entry.raw_disk()?);
+    registry::check_unheld(disk)?;
+    // `bdev_disk_changed` reads nothing from a disk of no size.
+    let read = (raw.capacity() != 0)
+        .then(|| read_table(raw.as_ref()))
+        .transpose();
+    let (table, error) = match read {
+        Ok(table) => (table, None),
+        Err(ScanError::Mbr(error)) => (None, Some(error)),
+        // `efi_partition` takes a GPT it cannot read for none.
+        Err(_) => (None, None),
+    };
+    let known = table.as_ref().is_some_and(|table| table.known);
+    let found = table.map_or_else(Vec::new, |table| table.partitions);
+    let new = windows(raw, disk, found);
+    let mut change = registry::replace_partitions(disk, new, Some(entry.dev_id))?;
+    change.table = known;
+    log_partitions(disk, &change);
+    Ok((change, error))
+}
+
+/// Unregister the partitions of `disk`, whoever holds them: the disk is going
+/// away.
+pub fn drop_partitions(disk: &str) -> PartitionChange {
+    registry::replace_partitions(disk, Vec::new(), None).unwrap_or_default()
+}
+
+/// `end` of `blocks` ones at `start`, which must lie on the disk.
+fn on_disk(raw: &dyn BlockDeviceSync, start: u64, blocks: u64) -> Result<(), PartitionError> {
+    match start.checked_add(blocks) {
+        Some(end) if blocks != 0 && end <= raw.capacity() => Ok(()),
+        _ => Err(PartitionError::Invalid),
+    }
+}
+
+/// `BLKPG_ADD_PARTITION`: register partition `partno` of the disk `entry`, `blocks`
+/// logical blocks from `start`. The table on the disk is not looked at.
+pub fn add_partition(
+    entry: &RegisteredBlockDevice,
+    partno: u32,
+    start: u64,
+    blocks: u64,
+) -> Result<PartitionChange, PartitionError> {
+    let (disk, raw) = (entry.name, entry.raw_disk()?);
+    on_disk(raw.as_ref(), start, blocks)?;
+    if registry::partitions_overlap(disk, start, blocks) {
+        return Err(PartitionError::Busy);
+    }
+    if !(1..MAX_PARTITIONS).contains(&partno) {
+        return Err(PartitionError::Invalid);
+    }
+    let found = Found {
+        partno,
+        start,
+        blocks,
+        metadata: PartitionMetadata::default(),
+    };
+    let new = window(raw, disk, found);
+    new.window.mark_unread();
+    let change = registry::add_partition(disk, new, entry.dev_id)?;
+    log_partitions(disk, &change);
+    Ok(change)
+}
+
+/// `BLKPG_DEL_PARTITION`: unregister partition `partno` of the disk `entry`. Refused
+/// while it is in use.
+pub fn delete_partition(
+    entry: &RegisteredBlockDevice,
+    partno: u32,
+) -> Result<PartitionChange, PartitionError> {
+    registry::delete_partition(entry, partno)
+}
+
+/// `BLKPG_RESIZE_PARTITION`: give partition `partno` of the disk `entry`, which must
+/// start at `start`, `blocks` logical blocks. It may be in use, as for
+/// growing a mounted filesystem. One that is writable only because
+/// [`crate::disk_policy`] singled it out does not grow.
+pub fn resize_partition(
+    entry: &RegisteredBlockDevice,
+    partno: u32,
+    start: u64,
+    blocks: u64,
+) -> Result<(), PartitionError> {
+    registry::resize_partition(entry, partno, start, blocks)
 }

@@ -189,8 +189,8 @@ pub fn registry_name(alias: &str) -> Option<&'static str> {
         .find(|m| m.metadata.lock().name == alias)
         .map(|m| m.registry_name)
 }
-fn number(name: &str, index: usize) -> u64 {
-    let (major, minor) = crate::devfs_block::device_number(name, index);
+fn number(name: &str, minor: u32) -> u64 {
+    let (major, minor) = crate::devfs_block::device_number(name, minor);
     crate::devfs::linux_makedev(major, minor)
 }
 fn backing(spec: &str) -> Result<(narf_block::RegisteredBlockDevice, u64), FsError> {
@@ -206,9 +206,8 @@ fn backing(spec: &str) -> Result<(narf_block::RegisteredBlockDevice, u64), FsErr
     let alias = requested.strip_prefix("mapper/").and_then(registry_name);
     narf_block::block_devices()
         .into_iter()
-        .enumerate()
-        .find_map(|(index, d)| {
-            let dev = number(d.name, index);
+        .find_map(|d| {
+            let dev = number(d.name, d.minor);
             (devnum == Some(dev) || d.name == requested || alias == Some(d.name))
                 .then_some((d, dev))
         })
@@ -265,6 +264,7 @@ fn publish(
         return Err(FsError::AlreadyExists);
     }
     register(registry_name, live.clone())?;
+    live.set_name(registry_name);
     let guarded = narf_block::find_block_device(registry_name).ok_or(FsError::NoDevice)?;
     let map = Arc::new(Mapping {
         registry_name,

@@ -211,10 +211,11 @@ All driver code is derived strictly from the references below.
   program and erase is WREN, the operation and a 40 s WIP poll, and a
   whole-chip erase is the die erase. Operations go through a
   `SpiMem` (`spi-mem` ops in the 1-1-1 protocol); `SpiDeviceMem`
-  runs them over a `narf-drivers-spi` device lease. No bus driver
-  creates SPI child devices from DT or ACPI yet, so nothing binds a
-  flash automatically: a controller driver calls
-  `spi_nor::new_device()` and registers the result. Erases must be
+  runs them over a `narf-drivers-spi` device lease. The SPI drivers in
+  `spi_drivers` (`spi-nor`, `spi-nand`) bind the flash devices the SPI
+  core creates from the Devicetree or ACPI and register the master
+  with its partitions; a controller with its own flash interface
+  calls `spi_nor::new_device()` itself. Erases must be
   aligned to the erase size at both ends (Linux checks only the
   length). Parts that describe security registers (the Winbond
   `w25q32dw`, `w25q32jwm`, `w25q512nwq` and `w25q512nwm`) get the

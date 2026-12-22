@@ -135,6 +135,9 @@ const AMD_SPI_SPD7_MASK: u32 = 0x3F << AMD_SPI_SPD7_SHIFT;
 //
 // AMD_SPI_MAX_DATA from Linux spi-amd.c.
 pub const AMD_SPI_FIFO_DEPTH: usize = 64;
+/// `AMD_SPI_FIFO_SIZE`: the FIFO window, which the bytes after the opcode
+/// and the bytes read share.
+pub const AMD_SPI_FIFO_SIZE: usize = 70;
 
 // ── Busy-wait budget ───────────────────────────────────────────────
 const BUSY_WAIT_POLLS: u32 = 100_000;
@@ -355,12 +358,12 @@ impl AmdFchSpi {
     ///
     /// `tx_chunk` is clocked out (opcode = tx_chunk[0], body = rest).
     /// `rx_buf` receives the response bytes (may be empty for TX-only).
-    /// Both must be ≤ `AMD_SPI_FIFO_DEPTH` bytes.
+    /// The body and the response share the `AMD_SPI_FIFO_SIZE` window.
     ///
     /// Adapted from Linux amd_spi_fifo_xfer().
     fn fifo_xfer(&self, tx_chunk: &[u8], rx_buf: &mut [u8]) -> Result<(), SpiError> {
-        debug_assert!(tx_chunk.len() <= AMD_SPI_FIFO_DEPTH);
-        debug_assert!(rx_buf.len() <= AMD_SPI_FIFO_DEPTH);
+        debug_assert!(tx_chunk.len() <= AMD_SPI_FIFO_SIZE + 1);
+        debug_assert!(rx_buf.len() <= AMD_SPI_FIFO_SIZE);
 
         if tx_chunk.is_empty() && rx_buf.is_empty() {
             return Ok(());
@@ -482,6 +485,44 @@ impl SpiBus for AmdFchSpi {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Named after its ACPI node.
+    fn acpi_companion(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn num_chipselect(&self) -> u8 {
+        AMD_SPI_ALT_CS_MASK + 1
+    }
+
+    /// No mode bits: the controller clocks mode 0 only.
+    fn mode_bits(&self) -> u32 {
+        0
+    }
+
+    fn max_speed_hz(&self) -> u32 {
+        AMD_SPI_MAX_HZ
+    }
+
+    fn supports_messages(&self) -> bool {
+        true
+    }
+
+    /// `amd_spi_max_transfer_size`.
+    fn max_message_size(&self) -> usize {
+        AMD_SPI_FIFO_SIZE
+    }
+
+    /// `amd_spi_fifo_xfer`: one half-duplex command. The first byte is the
+    /// opcode and has its own register; the rest and the response go
+    /// through the FIFO, and the controller drives chip select around the
+    /// whole of it.
+    fn write_then_read(&self, write: &[u8], read: &mut [u8]) -> Result<(), SpiError> {
+        if write.is_empty() || write.len() + read.len() > AMD_SPI_FIFO_SIZE {
+            return Err(SpiError::BufferTooLarge);
+        }
+        self.fifo_xfer(write, read)
     }
 }
 

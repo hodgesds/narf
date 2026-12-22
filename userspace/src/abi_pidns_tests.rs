@@ -1558,6 +1558,7 @@ fn smoke_abi_ns_initial_ids_are_reserved() -> TestResult {
             (init_ns_id::UTS, ns_type::UTS, "uts"),
             (init_ns_id::USER, ns_type::USER, "user"),
             (init_ns_id::PID, ns_type::PID, "pid"),
+            (init_ns_id::TIME, ns_type::TIME, "time"),
             (init_ns_id::NET, ns_type::NET, "net"),
             (init_ns_id::MNT, ns_type::MNT, "mnt"),
         ] {

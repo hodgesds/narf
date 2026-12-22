@@ -4,7 +4,13 @@
 // - drivers/spi/spi-intel-pci.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/spi/spi-intel-pci.c
 //   Original authors: Intel Corporation
-// Modified for NARF. Attribution updated 2026-12-04.
+// - drivers/spi/spi-pxa2xx.c (GPL-2.0-or-later): lpss_platforms,
+//   lpss_ssp_setup, lpss_ssp_select_cs, lpss_ssp_cs_control,
+//   ssp_get_clk_div, pxa2xx_spi_fw_translate_cs.
+//   Copyright (C) 2005 Stephen Street / StreetFire Sound Labs
+//   Copyright (C) 2013, 2021 Intel Corporation
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/spi/spi-pxa2xx.c
+// Modified for NARF. Attribution updated 2026-12-22.
 
 //! Intel LPSS SPI controller — SSP / DW APB SSI core.
 //!
@@ -54,11 +60,12 @@
 //! 0x48  SSIRF  — RX FIFO level (LPSS only)
 //! ```
 //!
-//! LPSS private registers (at BAR0 + LPSS_PRIV_OFFSET per chip variant):
+//! LPSS private registers (at the offset of [`LpssVariant::priv_offset`]):
 //!
 //! ```text
 //! LPSS_PRIV_CLOCK_GATE  0x38  — clock gate control [1:0]: 0x3=force-on, 0x0=off
-//! LPSS_CS_CONTROL       0x18  — chip select control [0]=state, [1]=mode, [8]=sel
+//! LPSS_CS_CONTROL       0x18  — chip select control: SW_MODE [0], CS_HIGH [1],
+//!                               output select [2] (Braswell)
 //! ```
 //!
 //! # Stage-1 Status
@@ -113,15 +120,59 @@ const SSSR: u64 = 0x08;
 const SSDR: u64 = 0x10;
 
 // ── LPSS Private Registers ─────────────────────────────────────────
-const LPSS_PRIV_OFFSET: u64 = 0x800;
-const LPSS_PRIV_CLOCK_GATE: u64 = LPSS_PRIV_OFFSET + 0x38;
-const LPSS_CS_CONTROL: u64 = LPSS_PRIV_OFFSET + 0x18;
+//
+// Offsets from the variant's private register block (`lpss_platforms`).
+const LPSS_PRIV_CLOCK_GATE: u64 = 0x38;
+const LPSS_CS_CONTROL: u64 = 0x18;
+
+/// `enum pxa_ssp_type`, for the variants ACPI describes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LpssVariant {
+    /// `LPSS_LPT_SSP`: Lynx Point and Wildcat Point.
+    Lpt,
+    /// `LPSS_BYT_SSP`: Bay Trail.
+    Byt,
+    /// `LPSS_BSW_SSP`: Braswell and Cherry Trail.
+    Bsw,
+}
+
+impl LpssVariant {
+    /// `pxa2xx_spi_acpi_match`.
+    pub fn from_hid(hid: &str) -> Option<Self> {
+        match hid {
+            "INT33C0" | "INT33C1" | "INT3430" | "INT3431" => Some(Self::Lpt),
+            "80860F0E" => Some(Self::Byt),
+            "8086228E" => Some(Self::Bsw),
+            _ => None,
+        }
+    }
+
+    /// `lpss_config.offset`.
+    fn priv_offset(self) -> u64 {
+        match self {
+            Self::Lpt => 0x800,
+            Self::Byt | Self::Bsw => 0x400,
+        }
+    }
+
+    /// `(cs_sel_mask, cs_sel_shift)`: only Braswell selects an output.
+    fn cs_select(self) -> (u32, u32) {
+        match self {
+            Self::Bsw => (1 << 2, 2),
+            Self::Lpt | Self::Byt => (0, 0),
+        }
+    }
+}
 
 // ── SSCR0 bit definitions ──────────────────────────────────────────
 const SSCR0_SSE: u32 = 1 << 7; // SSP enable
 const SSCR0_FRF_SPI: u32 = 0b00 << 4; // Motorola SPI frame format
 const SSCR0_DSS_8BIT: u32 = 0b0111; // Data size select: 8 bits
-const SSCR0_SCR_MASK: u32 = 0xFF00; // Serial Clock Rate
+const SSCR0_SCR_MASK: u32 = 0x000F_FF00; // Serial Clock Rate, 12 bits
+
+/// The SSP input clock, assumed: no clock provider describes it. Also the
+/// fastest bit rate.
+const LPSS_CLK: u32 = 100_000_000;
 
 // ── SSCR1 bit definitions ──────────────────────────────────────────
 const SSCR1_SPO: u32 = 1 << 3; // Clock polarity
@@ -133,9 +184,8 @@ const SSSR_RNE: u32 = 1 << 3; // RX FIFO not empty
 const SSSR_BSY: u32 = 1 << 4; // SSP busy
 
 // ── CS_CONTROL bit definitions ─────────────────────────────────────
-const CS_CONTROL_STATE: u32 = 1 << 0;
-const CS_CONTROL_MODE_SW: u32 = 0 << 1;
-const CS_CONTROL_SEL_SHIFT: u32 = 8;
+const CS_CONTROL_SW_MODE: u32 = 1 << 0;
+const CS_CONTROL_CS_HIGH: u32 = 1 << 1;
 
 // ── FIFO parameters ────────────────────────────────────────────────
 pub const INTEL_SSP_FIFO_DEPTH: usize = 16;
@@ -150,6 +200,7 @@ pub struct IntelLpssSpi {
     name: String,
     mmio_base: PhysAddr,
     mmio_len: u64,
+    variant: LpssVariant,
     mode: AtomicU32,
     cs: AtomicU32,
     speed_hz: AtomicU32,
@@ -165,11 +216,12 @@ impl core::fmt::Debug for IntelLpssSpi {
 }
 
 impl IntelLpssSpi {
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64) -> Self {
+    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, variant: LpssVariant) -> Self {
         Self {
             name,
             mmio_base,
             mmio_len,
+            variant,
             mode: AtomicU32::new(SpiMode::Mode0 as u32),
             cs: AtomicU32::new(0),
             speed_hz: AtomicU32::new(50_000_000),
@@ -226,9 +278,12 @@ impl IntelLpssSpi {
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
             // Force-on LPSS clock gate
-            if self.mmio_len > LPSS_PRIV_CLOCK_GATE {
-                self.write32(LPSS_PRIV_CLOCK_GATE, 0x3);
+            if self.variant == LpssVariant::Lpt {
+                self.write_priv(LPSS_PRIV_CLOCK_GATE, 0x3);
             }
+            // lpss_ssp_setup(): software drives chip select, high.
+            let value = CS_CONTROL_SW_MODE | CS_CONTROL_CS_HIGH;
+            self.update_priv(LPSS_CS_CONTROL, value, value);
 
             self.disable_ssp();
             self.write32(SSCR0, SSCR0_FRF_SPI | SSCR0_DSS_8BIT);
@@ -236,6 +291,88 @@ impl IntelLpssSpi {
             self.enable_ssp();
         }
         Ok(())
+    }
+
+    /// Write a private register, if the window reaches it.
+    ///
+    /// # Safety
+    /// As [`Self::write32`].
+    unsafe fn write_priv(&self, reg: u64, val: u32) {
+        let off = self.variant.priv_offset() + reg;
+        if self.mmio_len >= off + 4 {
+            // SAFETY: bounds checked above; the caller serialises.
+            unsafe { self.write32(off, val) };
+        }
+    }
+
+    /// `__lpss_ssp_update_priv`. Returns whether the register changed.
+    ///
+    /// # Safety
+    /// As [`Self::write32`].
+    unsafe fn update_priv(&self, reg: u64, mask: u32, val: u32) -> bool {
+        let off = self.variant.priv_offset() + reg;
+        if self.mmio_len < off + 4 {
+            return false;
+        }
+        // SAFETY: bounds checked above; the caller serialises.
+        unsafe {
+            let old = self.read32(off);
+            let new = (old & !mask) | (val & mask);
+            if new != old {
+                self.write32(off, new);
+            }
+            new != old
+        }
+    }
+
+    /// `lpss_ssp_cs_control`: drive chip select low (`assert`) or high.
+    fn cs_control(&self, assert: bool) {
+        // SAFETY: the caller holds the bus.
+        unsafe {
+            if assert {
+                let (mask, shift) = self.variant.cs_select();
+                let cs = self.cs.load(Ordering::Relaxed);
+                if mask != 0 && self.update_priv(LPSS_CS_CONTROL, mask, cs << shift) {
+                    // The output select latches after two clocks; changing
+                    // the level sooner glitches the previous output.
+                    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(
+                        1_000_000_000 / u64::from(LPSS_CLK / 2),
+                    ));
+                }
+            }
+            let level = if assert { 0 } else { CS_CONTROL_CS_HIGH };
+            self.update_priv(LPSS_CS_CONTROL, CS_CONTROL_CS_HIGH, level);
+        }
+    }
+
+    /// Clock `len` bytes with chip select low throughout.
+    fn message(&self, tx: &[u8], rx: &mut [u8], len: usize) -> Result<(), SpiError> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.cs_control(true);
+        let done = self.clock_bytes(tx, rx, len);
+        self.cs_control(false);
+        done
+    }
+
+    fn clock_bytes(&self, tx: &[u8], rx: &mut [u8], len: usize) -> Result<(), SpiError> {
+        for i in 0..len {
+            // TX
+            self.busy_wait_status(SSSR_TNF, SSSR_TNF)?;
+            let b = tx.get(i).copied().unwrap_or(0);
+            // SAFETY: Valid MMIO bounds or trusted driver environment
+            unsafe { self.write32(SSDR, b as u32) };
+
+            // RX
+            self.busy_wait_status(SSSR_RNE, SSSR_RNE)?;
+            // SAFETY: Valid MMIO bounds or trusted driver environment
+            let b = unsafe { self.read32(SSDR) } as u8;
+            if let Some(slot) = rx.get_mut(i) {
+                *slot = b;
+            }
+        }
+        self.busy_wait_not_busy()
     }
 
     fn busy_wait_status(&self, mask: u32, want: u32) -> Result<(), SpiError> {
@@ -256,40 +393,12 @@ impl IntelLpssSpi {
 impl SpiBus for IntelLpssSpi {
     fn transfer(&self, tx: &[u8], rx: &mut [u8]) -> Result<(), SpiError> {
         let len = tx.len().max(rx.len());
-        for i in 0..len {
-            // TX
-            self.busy_wait_status(SSSR_TNF, SSSR_TNF)?;
-            let b = if i < tx.len() { tx[i] } else { 0 };
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            unsafe { self.write32(SSDR, b as u32) };
-
-            // RX
-            self.busy_wait_status(SSSR_RNE, SSSR_RNE)?;
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            let b = unsafe { self.read32(SSDR) } as u8;
-            if i < rx.len() {
-                rx[i] = b;
-            }
-        }
-        self.busy_wait_not_busy()
+        self.message(tx, rx, len)
     }
 
     fn transfer_full_duplex(&self, tx: &mut [u8], rx: &mut [u8]) -> Result<(), SpiError> {
         let len = tx.len().max(rx.len());
-        for i in 0..len {
-            self.busy_wait_status(SSSR_TNF, SSSR_TNF)?;
-            let b = if i < tx.len() { tx[i] } else { 0 };
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            unsafe { self.write32(SSDR, b as u32) };
-
-            self.busy_wait_status(SSSR_RNE, SSSR_RNE)?;
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            let b = unsafe { self.read32(SSDR) } as u8;
-            if i < rx.len() {
-                rx[i] = b;
-            }
-        }
-        self.busy_wait_not_busy()
+        self.message(tx, rx, len)
     }
 
     fn set_mode(&self, mode: SpiMode) -> Result<(), SpiError> {
@@ -307,12 +416,11 @@ impl SpiBus for IntelLpssSpi {
         if hz == 0 {
             return Err(SpiError::FrequencyOutOfRange);
         }
-        // Simplified divider logic: SCR = (Clock / Freq) - 1.
-        // Assuming 100MHz input clock (typical for LPSS).
-        const LPSS_CLK: u32 = 100_000_000;
-        let mut scr = (LPSS_CLK / hz).saturating_sub(1);
-        if scr > 0xFF {
-            scr = 0xFF;
+        // ssp_get_clk_div(): round the divider up, so the bit rate never
+        // exceeds `hz`. A rate below what 12 bits divide down to is refused.
+        let scr = LPSS_CLK.div_ceil(hz.min(LPSS_CLK)) - 1;
+        if scr > SSCR0_SCR_MASK >> 8 {
+            return Err(SpiError::FrequencyOutOfRange);
         }
         self.speed_hz.store(hz, Ordering::Relaxed);
         // SAFETY: Valid MMIO bounds or trusted driver environment
@@ -325,23 +433,46 @@ impl SpiBus for IntelLpssSpi {
         Ok(())
     }
 
+    /// Chosen here, driven by the next transfer.
     fn set_cs(&self, cs: u8) -> Result<(), SpiError> {
         if cs > 3 {
             return Err(SpiError::InvalidCs);
         }
         self.cs.store(cs as u32, Ordering::Relaxed);
-
-        // Apply to LPSS private CS control
-        if self.mmio_len > LPSS_CS_CONTROL {
-            let val = CS_CONTROL_MODE_SW | ((cs as u32) << CS_CONTROL_SEL_SHIFT) | CS_CONTROL_STATE; // De-asserted (active-low default)
-                                                                                                     // SAFETY: Valid MMIO bounds or trusted driver environment
-            unsafe { self.write32(LPSS_CS_CONTROL, val) };
-        }
         Ok(())
     }
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Named after its ACPI node.
+    fn acpi_companion(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn max_speed_hz(&self) -> u32 {
+        LPSS_CLK
+    }
+
+    /// `pxa2xx_spi_fw_translate_cs`: Bay Trail and Braswell firmware counts
+    /// `DeviceSelection` from 1.
+    fn translate_acpi_cs(&self, device_selection: u16) -> Option<u8> {
+        let cs = match self.variant {
+            LpssVariant::Lpt => device_selection,
+            LpssVariant::Byt | LpssVariant::Bsw => device_selection.checked_sub(1)?,
+        };
+        u8::try_from(cs).ok()
+    }
+
+    fn supports_messages(&self) -> bool {
+        true
+    }
+
+    /// The hardware has no limit; the polled FIFO holds the bus, and its
+    /// task on the CPU, for a whole message, so keep that short.
+    fn max_message_size(&self) -> usize {
+        4096
     }
 }
 
@@ -351,6 +482,9 @@ pub fn probe_all() -> usize {
     use core::fmt::Write;
     let mut count = 0usize;
     for &hid in INTEL_LPSS_SPI_ACPI_HIDS {
+        let Some(variant) = LpssVariant::from_hid(hid) else {
+            continue;
+        };
         for node in narf_aml::find_all_devices_by_hid(hid) {
             let _ = writeln!(
                 narf_console::Writer,
@@ -358,7 +492,7 @@ pub fn probe_all() -> usize {
                 node.path,
                 hid
             );
-            if let Some(()) = probe_one(&node.path) {
+            if let Some(()) = probe_one(&node.path, variant) {
                 count += 1;
             }
         }
@@ -366,7 +500,7 @@ pub fn probe_all() -> usize {
     count
 }
 
-fn probe_one(path: &str) -> Option<()> {
+fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
     use core::fmt::Write;
     use narf_aml::resource::ResourceItem;
 
@@ -399,6 +533,7 @@ fn probe_one(path: &str) -> Option<()> {
         path.to_string(),
         PhysAddr::new(base),
         len,
+        variant,
     ));
     if drv.init().is_err() {
         return None;
@@ -426,5 +561,5 @@ pub fn recognised_pci_ids() -> &'static [(u16, &'static str)] {
 
 #[doc(hidden)]
 pub fn __new_for_test(name: String, mmio_base: PhysAddr, mmio_len: u64) -> IntelLpssSpi {
-    IntelLpssSpi::new(name, mmio_base, mmio_len)
+    IntelLpssSpi::new(name, mmio_base, mmio_len, LpssVariant::Lpt)
 }

@@ -251,9 +251,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   queue behind events. This does not implement LE Audio profiles or LC3.
   `h4_transport::bind_uart(name, baud)` looks a port up in the serial
   registry, programs it, and registers the transport, so the Stage::Late
-  `bluetooth-bringup` initcall picks it up via `bring_up_all`. No
-  auto-bind: nothing in the tree says which UART (if any) has a Bluetooth
-  module attached, and binding the console port (`COM1`) is refused.
+  `bluetooth-bringup` initcall picks it up via `bring_up_all`. Binding
+  the console port (`COM1`) is refused. Without `bt-h4=`, the serdev
+  drivers of `serdev_driver` bind the UART that the Devicetree or ACPI
+  puts a Bluetooth chip behind (`drivers/specification/spec.md` §3.7);
+  no other UART is ever bound by itself.
 - `controller::register_ready_transport(transport, info)` adopts a controller
   whose late-discovered driver completed that same sequence on a native async
   transport path. Registration is idempotent by transport identity and returns

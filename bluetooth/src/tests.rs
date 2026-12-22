@@ -175,6 +175,12 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         0x00,
         &[0x04, 0x0C, 0x02],
     ));
+    // LE features (§7.8.3), the last bring-up read.
+    lt.enqueue_event(make_command_complete(
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        0x00,
+        &[0; 8],
+    ));
 
     let controller = Controller::new(lt.clone());
     let cap = bootstrap_bluetooth_authority();
@@ -219,6 +225,7 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         op::HCI_SET_EVENT_MASK,
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
     ];
     if sent.len() != want.len() {
         return TestResult::Fail("wrong number of commands emitted");
@@ -5657,6 +5664,12 @@ fn seed_bringup_sequence(lt: &LoopbackTransport, bd_addr: [u8; 6]) {
         op::HCI_READ_CLASS_OF_DEVICE,
         0x00,
         &[0x04, 0x0C, 0x02],
+    ));
+    // LE features (§7.8.3), the last bring-up read.
+    lt.enqueue_event(make_command_complete(
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        0x00,
+        &[0; 8],
     ));
 }
 

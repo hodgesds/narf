@@ -2452,10 +2452,7 @@ impl ScsiTransport for UsbMscBlockDevice {
 
 /// Withdraw MSC_DEVICES[idx]'s block-layer publication: unregister
 /// the partition children first, then the disk itself.
-/// `narf_block::unregister_block_device` removes a single entry and
-/// has no cascade, so the children are snapshotted from the
-/// registry (entries whose `parent` is this disk) before the disk
-/// entry goes. Safe to call for an index that was never registered.
+/// Safe to call for an index that was never registered.
 pub fn unregister_msc_block_device(idx: usize) {
     unregister_scsi_device(idx);
     let name = msc_block_name(idx);

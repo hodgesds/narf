@@ -32,6 +32,9 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::disk_policy::DevId;
+use crate::partition::PartitionError;
+
 /// GPT type GUID assigned by the UEFI specification to an EFI System
 /// Partition (ESP).  Kept in canonical on-disk GUID display order, matching
 /// [`crate::partition::format_guid`].
@@ -253,15 +256,16 @@ pub trait BlockDeviceSync: Send + Sync {
 #[derive(Clone, Debug, Default)]
 pub struct PartitionMetadata {
     /// GPT partition-type GUID in canonical 8-4-4-4-12 hex. Empty for MBR
-    /// partitions and whole-disk entries.  Consumers use this semantic type
+    /// partitions, those `BLKPG` added and whole-disk entries.  Consumers use this semantic type
     /// rather than a device name or partition label to identify an ESP.
     pub gpt_type_guid: alloc::string::String,
     /// UTF-8 partition name decoded from the GPT entry's UTF-16LE
     /// `partition_name` field. Empty for MBR partitions (which have
     /// no name slot) and for whole-disk entries.
     pub partlabel: alloc::string::String,
-    /// Per-partition GUID in canonical 8-4-4-4-12 hex. Empty for
-    /// MBR partitions (which have no GUID).
+    /// Per-partition GUID in canonical 8-4-4-4-12 hex, or for an MBR
+    /// partition the disk signature and partition number (`1234abcd-05`).
+    /// Empty for one `BLKPG` added.
     pub partuuid: alloc::string::String,
     /// Filesystem volume UUID discovered from the partition's on-disk
     /// superblock or boot record. Empty when the format is unknown or does
@@ -435,19 +439,26 @@ pub struct RegisteredBlockDevice {
     pub dev: Arc<dyn BlockDeviceSync>,
     /// Block-layer counters for this registration.
     pub stats: Arc<crate::stats::DiskStats>,
-    raw_device_id: usize,
+    /// The driver's device under the guard. Only the partition code opens a
+    /// window on it, which it registers behind a guard of its own.
+    raw: Arc<dyn BlockDeviceSync>,
+    /// Minor number under the extended block major, kept while the device is
+    /// registered (`blk_alloc_ext_minor`).
+    pub minor: u32,
+    /// The window of a partition the partition code made.
+    pub(crate) window: Option<Arc<crate::partition::PartitionBlockDevice>>,
     /// Physical-disk identity shared by a disk and its partitions; the unit
     /// [`crate::disk_policy::trust_boot_medium`] trusts.
     pub disk: crate::disk_policy::DiskId,
     /// Identity of this registration (its guard), never reused: the unit
     /// [`crate::disk_policy::designate_root`] designates. A device
     /// re-registered under the same name gets a new one.
-    pub dev_id: crate::disk_policy::DevId,
+    pub dev_id: DevId,
     /// Authenticated encrypted view: retain only the backing registration's
     /// write authority. Ordinary devices have no delegated authority.
-    pub(crate) write_parent: Option<crate::disk_policy::DevId>,
-    /// GPT metadata, if this entry is a partition. `None` for
-    /// whole-disk parents and for legacy-MBR partitions.
+    pub(crate) write_parent: Option<DevId>,
+    /// Identity of the partition, if this entry is one. `None` for
+    /// whole-disk parents.
     pub partition: Option<PartitionMetadata>,
     /// The request-queue knobs (`/sys/block/<disk>/queue/`) the guard
     /// applies. A partition window on its disk shares the disk's; every
@@ -459,6 +470,7 @@ impl core::fmt::Debug for RegisteredBlockDevice {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RegisteredBlockDevice")
             .field("name", &self.name)
+            .field("minor", &self.minor)
             .field("disk", &self.disk)
             .field("dev_id", &self.dev_id)
             .field("parent", &self.parent)
@@ -553,100 +565,428 @@ fn partno_from_name(name: &str, parent: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
+/// `blk_alloc_ext_minor`: the lowest minor no registered device has.
+fn free_minor(registered: &[RegisteredBlockDevice]) -> u32 {
+    let mut used: Vec<u32> = registered.iter().map(|e| e.minor).collect();
+    used.sort_unstable();
+    used.dedup();
+    used.iter()
+        .zip(0..)
+        .find(|(used, want)| **used != *want)
+        .map_or(used.len() as u32, |(_, free)| free)
+}
+
+/// The entry for `dev` under `name`, guarded and tied to its parent among
+/// the devices `registered`.
+fn build_entry(
+    registered: &[RegisteredBlockDevice],
+    name: &'static str,
+    parent_name: Option<&str>,
+    dev: Arc<dyn BlockDeviceSync>,
+    partition: Option<PartitionMetadata>,
+    identity: Option<Arc<DiskIdentity>>,
+    write_parent: Option<DevId>,
+) -> Result<RegisteredBlockDevice, BlockIoError> {
+    let g = registered;
+    let backing_id = dev.partition_backing_id();
+    let raw = dev.clone();
+    let minor = g
+        .iter()
+        .find(|e| e.name == name)
+        .map_or_else(|| free_minor(g), |e| e.minor);
+    let parent_entry = parent_name.and_then(|parent| g.iter().find(|e| e.name == parent));
+    if let Some(id) = write_parent {
+        if g.iter().any(|e| e.name == name) || parent_entry.is_none_or(|p| p.dev_id != id) {
+            return Err(BlockIoError::DeviceRemoved);
+        }
+    }
+    let disk = parent_entry
+        .map(|e| e.disk)
+        .unwrap_or_else(crate::disk_policy::new_disk_id);
+    let parent = parent_entry.map(|e| e.name);
+    let identity = identity.or_else(|| parent_entry.and_then(|e| e.identity.clone()));
+    let partno = parent_name.and_then(|p| partno_from_name(name, p));
+    // Every entry — disk or partition, any transport — is wrapped in the
+    // `narf.disks` guard; nothing in the registry is reachable unguarded.
+    let mut guard = crate::disk_policy::PolicyGuard::new(name, disk, dev);
+    // A window on a raw driver bypasses the parent guard. A window
+    // on a guarded disk already accounts there when it submits.
+    guard.accounting.raw_parent = parent_entry
+        .filter(|p| Some(p.raw_id()) == backing_id)
+        .map(|p| p.stats.clone());
+    // A partition window (on the raw disk or on its guard) submits
+    // through the disk's request queue, so it shares the disk's
+    // knobs; a window on the raw driver applies them itself, one on
+    // the guard leaves that to the guard. An encrypted view, or a
+    // child registered as a device of its own, has its own queue.
+    let window_of = parent_entry.filter(|p| {
+        write_parent.is_none()
+            && backing_id
+                .is_some_and(|b| b == p.raw_id() || b == Arc::as_ptr(&p.dev).cast::<()>() as usize)
+    });
+    let knobs = window_of.map_or_else(
+        || Arc::new(crate::knobs::QueueKnobs::new(disk)),
+        |p| p.knobs.clone(),
+    );
+    guard.staged = window_of.is_none_or(|p| Some(p.raw_id()) == backing_id);
+    // The cgroup `io` controller charges whole disks: a window on the
+    // raw driver to its disk, a window on the guarded disk not at all
+    // (the disk's guard charges it), anything else to itself.
+    #[cfg(feature = "cgroup")]
+    {
+        guard.cgroup_unit = guard.staged.then(|| window_of.map_or(name, |p| p.name));
+    }
+    guard.knobs = Some(knobs.clone());
+    guard.accounting.knobs = Some(knobs.clone());
+    // Only register_encrypted_root can request delegation; tie it to the
+    // same parent snapshot under the registry lock, never a reused name.
+    let write_parent = write_parent.filter(|id| parent_entry.is_some_and(|p| p.dev_id == *id));
+    guard.write_parent = write_parent;
+    let dev_id = guard.dev_id();
+    Ok(RegisteredBlockDevice {
+        name,
+        parent,
+        partno,
+        identity,
+        stats: guard.accounting.local.clone(),
+        raw,
+        minor,
+        window: None,
+        dev: Arc::new(guard) as Arc<dyn BlockDeviceSync>,
+        disk,
+        dev_id,
+        write_parent,
+        partition,
+        knobs,
+    })
+}
+
+/// List `entry`, in place of one of the same name. Returns that one's
+/// identity.
+fn list_entry(
+    registered: &mut Vec<RegisteredBlockDevice>,
+    entry: RegisteredBlockDevice,
+) -> Option<DevId> {
+    if let Some(present) = registered.iter_mut().find(|e| e.name == entry.name) {
+        return Some(core::mem::replace(present, entry).dev_id);
+    }
+    registered.push(entry);
+    None
+}
+
 fn register_entry(
     name: &'static str,
     parent_name: Option<&str>,
     dev: Arc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
     identity: Option<Arc<DiskIdentity>>,
-    write_parent: Option<crate::disk_policy::DevId>,
+    write_parent: Option<DevId>,
 ) -> Result<(), BlockIoError> {
-    let backing_id = dev.partition_backing_id();
-    let raw_device_id = Arc::as_ptr(&dev).cast::<()>() as usize;
     let (entry, replaced) = {
         let mut g = REGISTRY.lock();
-        let parent_entry = parent_name.and_then(|parent| g.iter().find(|e| e.name == parent));
-        if let Some(id) = write_parent {
-            if g.iter().any(|e| e.name == name) || parent_entry.is_none_or(|p| p.dev_id != id) {
-                return Err(BlockIoError::DeviceRemoved);
-            }
-        }
-        let disk = parent_entry
-            .map(|e| e.disk)
-            .unwrap_or_else(crate::disk_policy::new_disk_id);
-        let parent = parent_entry.map(|e| e.name);
-        let identity = identity.or_else(|| parent_entry.and_then(|e| e.identity.clone()));
-        let partno = parent_name.and_then(|p| partno_from_name(name, p));
-        // Every entry — disk or partition, any transport — is wrapped in the
-        // `narf.disks` guard; nothing in the registry is reachable unguarded.
-        let mut guard = crate::disk_policy::PolicyGuard::new(name, disk, dev);
-        // A window on a raw driver bypasses the parent guard. A window
-        // on a guarded disk already accounts there when it submits.
-        guard.accounting.raw_parent = parent_entry
-            .filter(|p| Some(p.raw_device_id) == backing_id)
-            .map(|p| p.stats.clone());
-        // A partition window (on the raw disk or on its guard) submits
-        // through the disk's request queue, so it shares the disk's
-        // knobs; a window on the raw driver applies them itself, one on
-        // the guard leaves that to the guard. An encrypted view, or a
-        // child registered as a device of its own, has its own queue.
-        let window_of = parent_entry.filter(|p| {
-            write_parent.is_none()
-                && backing_id.is_some_and(|b| {
-                    b == p.raw_device_id || b == Arc::as_ptr(&p.dev).cast::<()>() as usize
-                })
-        });
-        let knobs = window_of.map_or_else(
-            || Arc::new(crate::knobs::QueueKnobs::new(disk)),
-            |p| p.knobs.clone(),
-        );
-        guard.staged = window_of.is_none_or(|p| Some(p.raw_device_id) == backing_id);
-        // The cgroup `io` controller charges whole disks: a window on the
-        // raw driver to its disk, a window on the guarded disk not at all
-        // (the disk's guard charges it), anything else to itself.
-        #[cfg(feature = "cgroup")]
-        {
-            guard.cgroup_unit = guard.staged.then(|| window_of.map_or(name, |p| p.name));
-        }
-        guard.knobs = Some(knobs.clone());
-        guard.accounting.knobs = Some(knobs.clone());
-        // Only register_encrypted_root can request delegation; tie it to the
-        // same parent snapshot under the registry lock, never a reused name.
-        let write_parent = write_parent.filter(|id| parent_entry.is_some_and(|p| p.dev_id == *id));
-        guard.write_parent = write_parent;
-        let dev_id = guard.dev_id();
-        let entry = RegisteredBlockDevice {
+        let entry = build_entry(
+            &g,
             name,
-            parent,
-            partno,
-            identity,
-            stats: guard.accounting.local.clone(),
-            raw_device_id,
-            dev: Arc::new(guard) as Arc<dyn BlockDeviceSync>,
-            disk,
-            dev_id,
-            write_parent,
+            parent_name,
+            dev,
             partition,
-            knobs,
-        };
-        let replaced = if let Some(pos) = g.iter().position(|e| e.name == name) {
-            Some(core::mem::replace(&mut g[pos], entry.clone()).dev_id)
-        } else {
-            g.push(entry.clone());
-            None
-        };
+            identity,
+            write_parent,
+        )?;
+        let replaced = list_entry(&mut g, entry.clone());
         (entry, replaced)
     };
     // Outside the registry lock: the hook may read the device.
     crate::disk_policy::note_registered(&entry, replaced);
-    // Wave G: pair every registered device with a default
-    // `IoScheduler` slot (boxed `DeadlineScheduler`). Reservation is
-    // idempotent on `name` — a second `register_block_device` for
-    // the same name resets the policy to the default, matching the
-    // entry-replace semantics above. A driver that installed a
-    // non-default policy must re-`install_io_scheduler` after
-    // re-bring-up.
-    crate::io_scheduler::reserve_io_scheduler_slot(name);
+    Ok(())
+}
+
+// ── partitions of a registered disk ─────────────────────────────────
+
+/// A partition to register.
+pub(crate) struct NewPartition {
+    pub(crate) name: &'static str,
+    pub(crate) partno: u32,
+    pub(crate) window: Arc<crate::partition::PartitionBlockDevice>,
+    pub(crate) metadata: PartitionMetadata,
+}
+
+/// What a change of a disk's partitions did.
+#[derive(Clone, Debug, Default)]
+pub struct PartitionChange {
+    /// Entries that are no longer registered.
+    pub removed: Vec<RegisteredBlockDevice>,
+    /// Partitions registered.
+    pub added: Vec<AddedPartition>,
+    /// The disk was read again and has a table.
+    pub table: bool,
+}
+
+/// A partition registered by a [`PartitionChange`]. Not its device: whoever
+/// has that keeps the partition in use.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AddedPartition {
+    pub name: &'static str,
+    /// First block on the disk, and length.
+    pub start: u64,
+    pub blocks: u64,
+}
+
+impl RegisteredBlockDevice {
+    /// What a window's [`BlockDeviceSync::partition_backing_id`] calls the
+    /// driver's device.
+    fn raw_id(&self) -> usize {
+        Arc::as_ptr(&self.raw).cast::<()>() as usize
+    }
+
+    /// The driver's device, for a window on it. A partition has none.
+    pub(crate) fn raw_disk(&self) -> Result<&Arc<dyn BlockDeviceSync>, PartitionError> {
+        match self.partno {
+            None => Ok(&self.raw),
+            Some(_) => Err(PartitionError::NoDevice),
+        }
+    }
+
+    fn is_partition_of(&self, disk: &str) -> bool {
+        self.partno.is_some() && self.parent == Some(disk)
+    }
+
+    /// Someone other than the registry holds the device: an open file, a
+    /// mount, a device stacked on it (`bd_openers`). Asked of an entry still
+    /// in the registry, under its lock. A look at the registry
+    /// ([`block_devices`]) holds every device while it lasts.
+    fn is_held(&self) -> bool {
+        Arc::strong_count(&self.dev) > 1
+    }
+}
+
+/// Try `change` on the registry until it does not find a partition held, but
+/// only for a moment: someone who looks at the registry holds every device
+/// too, and lets go soon.
+fn unless_held<T>(
+    mut change: impl FnMut(&mut Vec<RegisteredBlockDevice>) -> Result<T, PartitionError>,
+) -> Result<T, PartitionError> {
+    for _ in 0..256 {
+        let result = change(&mut REGISTRY.lock());
+        if !matches!(result, Err(PartitionError::Busy)) {
+            return result;
+        }
+        for _ in 0..256 {
+            core::hint::spin_loop();
+        }
+    }
+    Err(PartitionError::Busy)
+}
+
+/// A partition of `disk` is held (`disk->open_partitions`).
+fn any_held(registered: &[RegisteredBlockDevice], disk: &str) -> bool {
+    registered
+        .iter()
+        .any(|e| e.is_partition_of(disk) && e.is_held())
+}
+
+/// Refuse a change of `disk`'s partitions while one is held.
+pub(crate) fn check_unheld(disk: &str) -> Result<(), PartitionError> {
+    unless_held(|g| {
+        if any_held(g, disk) {
+            Err(PartitionError::Busy)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Whether `len` blocks at `start` meet a partition of `disk`.
+pub(crate) fn partitions_overlap(disk: &str, start: u64, len: u64) -> bool {
+    overlaps(&REGISTRY.lock(), disk, None, start, len)
+}
+
+/// `disk` is still the registration `id`.
+fn is_disk(registered: &[RegisteredBlockDevice], disk: &str, id: DevId) -> bool {
+    registered.iter().any(|e| e.name == disk && e.dev_id == id)
+}
+
+fn list_partitions(
+    registered: &mut Vec<RegisteredBlockDevice>,
+    disk: &str,
+    new: Vec<NewPartition>,
+) -> Vec<(RegisteredBlockDevice, Option<DevId>)> {
+    let mut listed = Vec::with_capacity(new.len());
+    for partition in new {
+        let dev = partition.window.clone() as Arc<dyn BlockDeviceSync>;
+        // Only a write parent, which there is none of, can fail this.
+        let Ok(mut entry) = build_entry(
+            registered,
+            partition.name,
+            Some(disk),
+            dev,
+            Some(partition.metadata),
+            None,
+            None,
+        ) else {
+            continue;
+        };
+        entry.window = Some(partition.window);
+        let replaced = list_entry(registered, entry.clone());
+        listed.push((entry, replaced));
+    }
+    listed
+}
+
+fn finish_change(
+    removed: Vec<RegisteredBlockDevice>,
+    listed: Vec<(RegisteredBlockDevice, Option<DevId>)>,
+) -> PartitionChange {
+    for entry in &removed {
+        crate::disk_policy::note_unregistered(entry.dev_id);
+    }
+    for (entry, replaced) in &listed {
+        crate::disk_policy::note_registered(entry, *replaced);
+    }
+    PartitionChange {
+        removed,
+        added: listed
+            .iter()
+            .filter_map(|(entry, _)| {
+                let window = entry.window.as_ref()?;
+                Some(AddedPartition {
+                    name: entry.name,
+                    start: window.start(),
+                    blocks: window.blocks(),
+                })
+            })
+            .collect(),
+        table: false,
+    }
+}
+
+/// Register `new` as the partitions of `disk` in place of those it has, in
+/// one step. With `id`, the registration of the disk `new` was read from,
+/// refused while one of these is held or if the disk is another by now.
+/// Without, never refused: a driver that brings a disk up again takes its old
+/// partitions back whoever holds them.
+pub(crate) fn replace_partitions(
+    disk: &str,
+    new: Vec<NewPartition>,
+    id: Option<DevId>,
+) -> Result<PartitionChange, PartitionError> {
+    let mut new = Some(new);
+    let (removed, listed) = unless_held(|g| {
+        if let Some(id) = id {
+            if !is_disk(g, disk, id) {
+                return Err(PartitionError::NoDevice);
+            }
+            if any_held(g, disk) {
+                return Err(PartitionError::Busy);
+            }
+        }
+        let removed: Vec<_> = g
+            .iter()
+            .filter(|e| e.is_partition_of(disk))
+            .cloned()
+            .collect();
+        g.retain(|e| !e.is_partition_of(disk));
+        let new = new.take().unwrap_or_default();
+        Ok((removed, list_partitions(g, disk, new)))
+    })?;
+    Ok(finish_change(removed, listed))
+}
+
+/// Whether a partition of `disk` other than `except` shares blocks with
+/// `len` ones at `start` (`partition_overlaps`).
+fn overlaps(
+    registered: &[RegisteredBlockDevice],
+    disk: &str,
+    except: Option<u32>,
+    start: u64,
+    len: u64,
+) -> bool {
+    registered
+        .iter()
+        .filter(|e| e.is_partition_of(disk) && e.partno != except)
+        .filter_map(|e| e.window.as_ref())
+        .any(|w| start < w.start().saturating_add(w.blocks()) && start + len > w.start())
+}
+
+/// `bdev_add_partition`: register `new`, a window on the registration `id` of
+/// `disk`, beside the disk's other partitions.
+pub(crate) fn add_partition(
+    disk: &str,
+    new: NewPartition,
+    id: DevId,
+) -> Result<PartitionChange, PartitionError> {
+    let listed = {
+        let mut g = REGISTRY.lock();
+        if !is_disk(&g, disk, id) {
+            return Err(PartitionError::NoDevice);
+        }
+        let (start, len) = (new.window.start(), new.window.blocks());
+        let taken = |e: &RegisteredBlockDevice| {
+            e.name == new.name || (e.is_partition_of(disk) && e.partno == Some(new.partno))
+        };
+        if overlaps(&g, disk, None, start, len) || g.iter().any(taken) {
+            return Err(PartitionError::Busy);
+        }
+        list_partitions(&mut g, disk, alloc::vec![new])
+    };
+    Ok(finish_change(Vec::new(), listed))
+}
+
+/// `bdev_del_partition`.
+pub(crate) fn delete_partition(
+    disk: &RegisteredBlockDevice,
+    partno: u32,
+) -> Result<PartitionChange, PartitionError> {
+    let removed = unless_held(|g| {
+        if !is_disk(g, disk.name, disk.dev_id) {
+            return Err(PartitionError::NoDevice);
+        }
+        let at = g
+            .iter()
+            .position(|e| e.is_partition_of(disk.name) && e.partno == Some(partno))
+            .ok_or(PartitionError::NoDevice)?;
+        if g[at].is_held() {
+            return Err(PartitionError::Busy);
+        }
+        Ok(g.remove(at))
+    })?;
+    Ok(finish_change(alloc::vec![removed], Vec::new()))
+}
+
+/// `bdev_resize_partition`: give partition `partno`, which starts at `start`,
+/// `len` blocks. Its holders see the new size at once.
+pub(crate) fn resize_partition(
+    disk: &RegisteredBlockDevice,
+    partno: u32,
+    start: u64,
+    len: u64,
+) -> Result<(), PartitionError> {
+    let capacity = disk.raw_disk()?.capacity();
+    let g = REGISTRY.lock();
+    if !is_disk(&g, disk.name, disk.dev_id) {
+        return Err(PartitionError::NoDevice);
+    }
+    let disk = disk.name;
+    let (entry, window) = g
+        .iter()
+        .find(|e| e.is_partition_of(disk) && e.partno == Some(partno))
+        .and_then(|e| Some((e, e.window.as_ref()?)))
+        .ok_or(PartitionError::NoDevice)?;
+    let fits = start.checked_add(len).is_some_and(|end| end <= capacity);
+    if window.start() != start || len == 0 || !fits {
+        return Err(PartitionError::Invalid);
+    }
+    if overlaps(&g, disk, Some(partno), start, len) {
+        return Err(PartitionError::Busy);
+    }
+    if len > window.blocks() {
+        // The boot-log stick is chosen late, and then not a window like this.
+        window.mark_unread();
+        if crate::disk_policy::singled_out(entry.dev_id) {
+            return Err(PartitionError::Protected);
+        }
+    }
+    window.resize(len);
     Ok(())
 }
 
@@ -687,7 +1027,7 @@ pub fn find_by_fs_uuid(uuid: &str) -> Option<RegisteredBlockDevice> {
     })
 }
 
-/// The registered partition whose GPT PARTUUID is `partuuid`
+/// The registered partition whose PARTUUID is `partuuid`
 /// (case-insensitive). `None` when absent or ambiguous.
 pub fn find_by_partuuid(partuuid: &str) -> Option<RegisteredBlockDevice> {
     unique_match(|e| {
@@ -740,20 +1080,14 @@ pub fn with_idle_block_device<R>(name: &str, f: impl FnOnce() -> R) -> Option<R>
     idle.then(f)
 }
 
-/// Look up a device by name together with its registration-order index.
-///
-/// The index is the Linux block-device minor used by `devfs`. Both values are
-/// captured under one registry lock, so a concurrent hot-unplug cannot pair a
-/// device with an index from a different registry state. Unlike
-/// [`block_devices`], this targeted lookup does not allocate or clone an owned
-/// registry snapshot; it clones only the matched device's [`Arc`].
-pub fn find_block_device_indexed(name: &str) -> Option<(usize, Arc<dyn BlockDeviceSync>)> {
+/// Look up a device by name together with its minor number under the
+/// extended block major.
+pub fn find_block_device_indexed(name: &str) -> Option<(u32, Arc<dyn BlockDeviceSync>)> {
     REGISTRY
         .lock()
         .iter()
-        .enumerate()
-        .find(|(_, entry)| entry.name == name)
-        .map(|(index, entry)| (index, entry.dev.clone()))
+        .find(|entry| entry.name == name)
+        .map(|entry| (entry.minor, entry.dev.clone()))
 }
 
 /// The queue knobs of registered device `name` and the guard to take their
@@ -768,17 +1102,19 @@ pub(crate) fn knobs_by_name(
         .map(|entry| (entry.knobs.clone(), entry.dev.clone()))
 }
 
-/// Unregister a block device by name.  No-op if the name is not
-/// present.  Used by hot-unplug paths and by test teardown.
+/// Unregister a block device by name, and with a disk its partitions, which
+/// userspace may have added behind the driver's back (`BLKPG`). No-op if the
+/// name is not present. Used by hot-unplug paths and by test teardown.
 pub fn unregister_block_device(name: &str) {
-    let removed = {
+    let removed: Vec<_> = {
         let mut g = REGISTRY.lock();
-        g.iter()
-            .position(|e| e.name == name)
-            .map(|pos| g.swap_remove(pos).dev_id)
+        let gone = |e: &RegisteredBlockDevice| e.name == name || e.is_partition_of(name);
+        let removed = g.iter().filter(|e| gone(e)).cloned().collect();
+        g.retain(|e| !gone(e));
+        removed
     };
-    if let Some(dev_id) = removed {
-        crate::disk_policy::note_unregistered(dev_id);
+    for entry in &removed {
+        crate::disk_policy::note_unregistered(entry.dev_id);
     }
 }
 

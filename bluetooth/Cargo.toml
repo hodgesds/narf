@@ -24,6 +24,9 @@ narf-efi          = { path = "../efi" }
 narf-console      = { path = "../console" }
 narf-drivers      = { path = "../drivers" }
 narf-drivers-serial = { path = "../drivers/serial" }
+# The ACPI IDs, resources and power lines of UART-attached chips.
+narf-aml          = { path = "../aml" }
+narf-drivers-gpio = { path = "../drivers/gpio" }
 narf-filesystem   = { path = "../filesystem" }
 narf-net          = { path = "../net" }
 narf-scheduler    = { path = "../scheduler" }
@@ -37,7 +40,8 @@ narf-power        = { path = "../power" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 
 [features]
-kernel-test = []
+# The serdev driver smokes use the scoped-namespace fixture.
+kernel-test = ["narf-aml/kernel-test"]
 
 [lints]
 workspace = true

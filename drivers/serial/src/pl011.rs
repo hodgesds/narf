@@ -398,6 +398,14 @@ fn register_pl011s() {
                 registered += 1;
                 bind_pl011_irq(blob, node.base, Some(node.base) == console);
             }
+            if Some(node.base) != console {
+                if let Some(path) = pl011_path(blob, node.base) {
+                    crate::serdev::controller_add(
+                        UartBase::Mmio(PhysAddr::new(node.base)),
+                        crate::serdev::ControllerNode::Of(narf_bus::of_bus::OfNode { blob, path }),
+                    );
+                }
+            }
         }
     }
     if registered == 0 {
@@ -491,16 +499,10 @@ fn pl011_console_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
-/// Resolve the PL011 at `base` in `blob` through its
-/// interrupt-parent chain and bind its GIC SPI (Linux
-/// `irq_of_parse_and_map` + `request_irq`). `IMSC` is masked
-/// first, so unmasking the GIC line cannot storm before a handler
-/// exists. The console port then arms RX/RT in `IMSC`
-/// ([`Pl011::arm_rx_irq`]); other ports stay masked (see the module
-/// notes). Failure is logged, not fatal: the console keeps its
-/// polled refill path, just without IRQ delivery.
+/// The full path of the enabled PL011 node whose translated `reg` is
+/// `base`.
 #[cfg(target_arch = "aarch64")]
-fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
+fn pl011_path(blob: &[u8], base: u64) -> Option<alloc::string::String> {
     let mut path = None;
     narf_firmware_fdt::walk_with_translation(blob, |node_path, props, cells, tr| {
         if path.is_some()
@@ -531,7 +533,22 @@ fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
             path = Some(full);
         }
     });
-    let Some(path) = path else { return };
+    path
+}
+
+/// Resolve the PL011 at `base` in `blob` through its
+/// interrupt-parent chain and bind its GIC SPI (Linux
+/// `irq_of_parse_and_map` + `request_irq`). `IMSC` is masked
+/// first, so unmasking the GIC line cannot storm before a handler
+/// exists. The console port then arms RX/RT in `IMSC`
+/// ([`Pl011::arm_rx_irq`]); other ports stay masked (see the module
+/// notes). Failure is logged, not fatal: the console keeps its
+/// polled refill path, just without IRQ delivery.
+#[cfg(target_arch = "aarch64")]
+fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
+    let Some(path) = pl011_path(blob, base) else {
+        return;
+    };
     let Some(va) = crate::registry::uarts()
         .into_iter()
         .find(|u| u.base == crate::uart_8250::UartBase::Mmio(PhysAddr::new(base)))

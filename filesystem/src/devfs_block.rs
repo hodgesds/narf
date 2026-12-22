@@ -41,7 +41,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_block::{registry::BlockDeviceSync, BlockError};
+use narf_block::{partition, registry::BlockDeviceSync, BlockError};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -110,6 +110,11 @@ fn block_attr_set_perms(name: &str, perms: u16) {
     entry.perms = perms & 0o7777;
 }
 
+/// The node `name` is gone: one that comes later starts anew.
+pub(crate) fn forget_block_attrs(name: &str) {
+    BLOCK_NODE_ATTRS.lock().remove(name);
+}
+
 /// Drop all persisted block-node attributes (test isolation).
 #[doc(hidden)]
 pub fn __reset_block_attrs_for_test() {
@@ -136,7 +141,7 @@ pub struct BlockFile {
     /// Low-9-bit POSIX permission word.  Default: 0o660 (root:disk).
     pub perms: u16,
     /// Linux device number (`st_rdev`). Registry-backed disks use block
-    /// extended major 259 and a stable enumeration minor.
+    /// extended major 259 and the minor they were registered with.
     pub rdev: u64,
     /// Block-registry name (e.g. `"sata0"`, `"vblk0p2"`), the key under which
     /// chown/chmod persist in `BLOCK_NODE_ATTRS`. `None` for directly-
@@ -194,6 +199,20 @@ fn blk_crypto_errno(error: narf_block::blk_crypto::BlkCryptoError) -> Result<u64
         E::Io => FsError::Io(BlockError::IOError),
         E::NoPackage => return Ok((-i64::from(error.errno())) as u64),
     })
+}
+
+/// `BLKRRPART`, `_IO(0x12, 95)`.
+pub(crate) const BLKRRPART: u32 = 0x125f;
+/// `BLKPG`, `_IO(0x12, 105)`.
+const BLKPG: u32 = 0x1269;
+
+fn map_partition(error: partition::PartitionError) -> FsError {
+    match error {
+        partition::PartitionError::NoDevice => FsError::NoDeviceAddress,
+        partition::PartitionError::Invalid => FsError::InvalidData,
+        partition::PartitionError::Busy => FsError::Busy,
+        partition::PartitionError::Protected => FsError::OperationNotPermitted,
+    }
 }
 
 impl BlockFile {
@@ -336,6 +355,7 @@ impl BlockFile {
                     .map_err(Self::map_io)?;
                 Ok(0)
             }
+            BLKRRPART | BLKPG => self.partition_ioctl(cmd, arg, ctx),
             HDIO_GETGEO => {
                 // `dm_blk_getgeo`; no other device here reports a geometry.
                 let geometry = self
@@ -367,6 +387,90 @@ impl BlockFile {
                 }
             }
         }
+    }
+
+    /// `BLKRRPART` and `BLKPG` (`blkpg_do_ioctl`, `disk_scan_partitions`):
+    /// read the disk's partition table again, or add, remove or resize one
+    /// partition without looking at the table.
+    fn partition_ioctl(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, FsError> {
+        const CAP_SYS_ADMIN: u32 = 21;
+        // `struct blkpg_ioctl_arg`: op, flags, datalen, data.
+        const ARG_DATA: usize = 16;
+        const ADD: u32 = 1;
+        const DELETE: u32 = 2;
+        const RESIZE: u32 = 3;
+
+        let disk = self.name.as_deref().ok_or(FsError::NotATty)?;
+        let mut request = [0u8; ARG_DATA + 8];
+        if cmd == BLKPG {
+            ctx.read(arg, &mut request)?;
+        }
+        if !crate::caller_capable(CAP_SYS_ADMIN) {
+            return Err(FsError::PermissionDenied);
+        }
+        // `struct blkpg_partition`: start, length, number and two unused
+        // names, padded to 152 bytes.
+        let mut partition = [0u8; 152];
+        if cmd == BLKPG {
+            let data = u64::from_le_bytes(request[ARG_DATA..].try_into().unwrap());
+            ctx.read(data, &mut partition)?;
+        }
+        let registered = narf_block::block_devices()
+            .into_iter()
+            .find(|entry| entry.name == disk)
+            // Another disk may have the name by now.
+            .filter(|entry| Arc::ptr_eq(&entry.dev, &self.dev))
+            .ok_or(FsError::NoDeviceAddress)?;
+        if registered.partno.is_some() {
+            return Err(FsError::InvalidData);
+        }
+        // `GENHD_FL_NO_PART`: a mapped device has no partitions of its own, and
+        // neither has a zram disk.
+        let takes_partitions = crate::device_mapper::device_number(disk).is_none()
+            && crate::devfs_zram::device_number(disk).is_none();
+        let nodes = crate::sysfs::partition_nodes(disk);
+        if cmd == BLKRRPART {
+            if !takes_partitions {
+                return Err(FsError::InvalidData);
+            }
+            let (change, error) = partition::rescan(&registered).map_err(map_partition)?;
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
+            return error.map_or(Ok(0), |_| Err(FsError::Io(BlockError::IOError)));
+        }
+
+        let field = |at: usize| i64::from_le_bytes(partition[at..at + 8].try_into().unwrap());
+        let number = i32::from_le_bytes(partition[16..20].try_into().unwrap());
+        let number = u32::try_from(number)
+            .ok()
+            .filter(|n| *n != 0)
+            .ok_or(FsError::InvalidData)?;
+        let op = u32::from_le_bytes(request[..4].try_into().unwrap());
+        if op == DELETE {
+            let change = partition::delete_partition(&registered, number).map_err(map_partition)?;
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
+            return Ok(0);
+        }
+        let (start, length) = (field(0), field(8));
+        if start < 0 || length <= 0 || start.checked_add(length).is_none() {
+            return Err(FsError::InvalidData);
+        }
+        let (start, length) = (start as u64, length as u64);
+        let block = u64::from(self.logical_block_size().max(1));
+        if start % block != 0 || length % block != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let (start, blocks) = (start / block, length / block);
+        match op {
+            ADD if takes_partitions => {
+                let change = partition::add_partition(&registered, number, start, blocks)
+                    .map_err(map_partition)?;
+                crate::sysfs::partitions_changed(disk, &nodes, &change);
+            }
+            RESIZE => partition::resize_partition(&registered, number, start, blocks)
+                .map_err(map_partition)?,
+            _ => return Err(FsError::InvalidData),
+        }
+        Ok(0)
     }
 
     /// Map `BlockIoError` → `FsError`.
@@ -625,13 +729,13 @@ impl FileOps for BlockFile {
 
 // ── lookup helper ─────────────────────────────────────────────────────
 
-/// `(major, minor)` of the registered block device `name`, entry `index` of the
-/// registry. Every place that shows a device number asks here.
-pub(crate) fn device_number(name: &str, index: usize) -> (u32, u32) {
+/// `(major, minor)` of the registered block device `name`, whose registry minor
+/// is `minor`. Every place that shows a device number asks here.
+pub(crate) fn device_number(name: &str, minor: u32) -> (u32, u32) {
     crate::device_mapper::device_number(name)
         .or_else(|| crate::devfs_loop::device_number(name))
         .or_else(|| crate::devfs_zram::device_number(name))
-        .unwrap_or((BLOCK_EXT_MAJOR, index as u32))
+        .unwrap_or((BLOCK_EXT_MAJOR, minor))
 }
 
 /// Attempt to resolve `name` as a registered block device, returning
