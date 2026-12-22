@@ -2818,8 +2818,12 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.ensure_copied_up().await?.remove_xattr(name).await })
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.active().access(mask).await })
+    fn access_acl_present(&self) -> Option<bool> {
+        self.active().access_acl_present()
+    }
+
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().access(mask, real_ids).await })
     }
 
     fn get_lock<'a>(&'a self, owner: u64, lock: FileLock) -> FsFuture<'a, FileLock> {

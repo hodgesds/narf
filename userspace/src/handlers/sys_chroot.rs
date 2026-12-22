@@ -78,11 +78,10 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         // string check on the rendered path.
         let permitted = match dir.directory() {
             Some(ops) => dir_enter_permission(&*ops, task),
-            None => pinned
-                .as_ref()
-                .is_some_and(|p| dir_search_permitted(&p.host_path, task))
-                .then_some(())
-                .ok_or(EACCES),
+            None => match &pinned {
+                Some(p) => dir_search_permitted(&p.host_path, task).map_err(copy_fs_errno),
+                None => Err(EACCES),
+            },
         };
         if let Err(errno) = permitted {
             ctx.set_return(errno_ret(errno));
@@ -153,8 +152,8 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
     // the top of the handler would leak less information than Linux does,
     // but it would also diverge from it, and a program that distinguishes
     // "no such directory" from "not allowed" would misreport.
-    if !dir_search_permitted(&resolved, task) {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(error) = dir_search_permitted(&resolved, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
         return;
     }
     // `fs/open.c::SYSCALL_DEFINE1(chroot)`:

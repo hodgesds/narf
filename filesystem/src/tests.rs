@@ -5452,7 +5452,7 @@ fn smoke_fs_fuse_mutations() -> TestResult {
             || file.get_xattr("user.foo").await != Ok(b"bar".to_vec())
             || file.list_xattr().await != Ok(b"user.foo\0".to_vec())
             || file.remove_xattr("user.foo").await.is_err()
-            || file.access(6).await.is_err()
+            || file.access(6, false).await != Err(crate::FsError::Unsupported)
             || file
                 .set_lock(
                     7,
@@ -6416,10 +6416,12 @@ kernel_test_in!(
 );
 
 /// `fuse_permission`: whose check it is with and without
-/// `default_permissions`, and `fuse_show_options`.
+/// `default_permissions`, what a directory's attributes are then, and
+/// `fuse_show_options`.
 fn smoke_fs_fuse_default_permissions() -> TestResult {
     use crate::fuse::{
-        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode, S_IFDIR,
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode,
+        FuseSetattrIn, FATTR_GID, FATTR_MODE, FATTR_UID, S_IFDIR,
     };
     use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
     use crate::{FsError, FsInstance, ModeCheck};
@@ -6429,22 +6431,35 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
 
     /// The root is 1000:100's with mode 1770, for as long as anybody may care,
-    /// and there is no FUSE_ACCESS.
+    /// but for what a FUSE_SETATTR changes. There is no FUSE_ACCESS.
     fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         let header: FuseInHeader = pod_from_bytes(request)?;
-        if header.opcode != FuseOpcode::Getattr as u32 {
+        let mut attr = FuseAttr {
+            ino: 1,
+            mode: S_IFDIR | 0o1770,
+            nlink: 2,
+            uid: 1000,
+            gid: 100,
+            ..Default::default()
+        };
+        if header.opcode == FuseOpcode::Setattr as u32 {
+            let body = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+            let change: FuseSetattrIn = pod_from_bytes(body)?;
+            if change.valid & FATTR_MODE != 0 {
+                attr.mode = change.mode;
+            }
+            if change.valid & FATTR_UID != 0 {
+                attr.uid = change.uid;
+            }
+            if change.valid & FATTR_GID != 0 {
+                attr.gid = change.gid;
+            }
+        } else if header.opcode != FuseOpcode::Getattr as u32 {
             return Some(fuse_reply(header.unique, -38, &[]));
         }
         let out = FuseAttrOut {
             attr_valid: u64::MAX,
-            attr: FuseAttr {
-                ino: 1,
-                mode: S_IFDIR | 0o1770,
-                nlink: 2,
-                uid: 1000,
-                gid: 100,
-                ..Default::default()
-            },
+            attr,
             ..Default::default()
         };
         Some(fuse_reply(header.unique, 0, &pod_as_bytes(&out)))
@@ -6494,14 +6509,17 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
     let dir = Arc::clone(&root);
     narf_scheduler::spawn(async move {
-        let allowed = dir.dir_access(2).await == Ok(());
+        let allowed = dir.dir_access(2, true).await == Ok(());
         OUTCOME.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
     });
     narf_scheduler::run_until_empty();
     if OUTCOME.load(Ordering::Relaxed) != 1 {
         return TestResult::Fail("a server without FUSE_ACCESS refused an access");
     }
-    if !matches!(crate::procfs::poll_once(root.dir_access(2)), Some(Ok(()))) {
+    if !matches!(
+        crate::procfs::poll_once(root.dir_access(2, true)),
+        Some(Ok(()))
+    ) {
         return TestResult::Fail("FUSE_ACCESS was sent again to a server without it");
     }
 
@@ -6520,23 +6538,38 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     if root.mode_check() != ModeCheck::Refresh {
         return TestResult::Fail("default_permissions goes by attributes that nobody fetched");
     }
+    if !matches!(
+        crate::procfs::poll_once(root.dir_access(2, true)),
+        Some(Err(FsError::Unsupported))
+    ) {
+        return TestResult::Fail("the server was to be asked for access with default_permissions");
+    }
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
     let dir = Arc::clone(&root);
     narf_scheduler::spawn(async move {
-        let fetched = dir.refresh_mode().await == Ok(());
-        OUTCOME.store(if fetched { 1 } else { 2 }, Ordering::Relaxed);
+        let fetched = dir.refresh_mode().await == Ok(())
+            && dir.mode_check() == ModeCheck::Cached
+            && dir.dir_mode() == 0o1770
+            && dir.dir_owners() == (1000, 100);
+        // chmod and chown go to the server, and what it answers is shown.
+        let changed = dir.set_dir_mode_async(0o700).await == Ok(())
+            && dir.dir_mode() == 0o700
+            && dir.set_dir_owners_async(5, 6).await == Ok(())
+            && dir.dir_owners() == (5, 6);
+        let outcome = match (fetched, changed) {
+            (true, true) => 1,
+            (true, false) => 3,
+            (false, _) => 2,
+        };
+        OUTCOME.store(outcome, Ordering::Relaxed);
     });
     narf_scheduler::run_until_empty();
-    if OUTCOME.load(Ordering::Relaxed) != 1 {
-        return TestResult::Fail("the root's attributes could not be fetched");
-    }
-    if root.mode_check() != ModeCheck::Vfs
-        || root.dir_mode() != 0o1770
-        || root.dir_owners() != (1000, 100)
-    {
-        return TestResult::Fail("default_permissions does not go by the server's attributes");
+    match OUTCOME.load(Ordering::Relaxed) {
+        1 => {}
+        3 => return TestResult::Fail("a change of the root's owner or mode was not the server's"),
+        _ => return TestResult::Fail("default_permissions does not go by the server's attributes"),
     }
     // Without a server there is nothing to go by.
     conn.disconnect();

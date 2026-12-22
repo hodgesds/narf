@@ -2470,20 +2470,18 @@ fn open_impl_reserved(
                 };
                 let node = match poll_blocking(dir.tmpfile(tmp_mode)) {
                     Some(Ok(node)) => node,
-                    Some(Err(narf_filesystem::FsError::Unsupported)) => {
-                        // memfs predates the generic tmpfile hook and can
-                        // safely accept the anonymous in-memory node.
-                        narf_filesystem::new_anon_memfile()
-                    }
-                    // `may_o_create`'s answers.
+                    // `may_o_create`'s answers, and a server's that is gone.
                     Some(Err(
                         error @ (narf_filesystem::FsError::PermissionDenied
                         | narf_filesystem::FsError::OperationNotPermitted
-                        | narf_filesystem::FsError::Overflow),
+                        | narf_filesystem::FsError::Overflow
+                        | narf_filesystem::FsError::NotConnected),
                     )) => {
                         ctx.set_return(errno_ret(copy_fs_errno(error)));
                         return;
                     }
+                    // The filesystem has no such operation after all, as a
+                    // server that answers `ENOSYS` to FUSE_TMPFILE.
                     _ => {
                         ctx.set_return(errno_ret(EOPNOTSUPP));
                         return;
@@ -2724,8 +2722,8 @@ fn open_impl_reserved(
             // An `O_PATH` open has neither `may_open`'s permission check nor
             // `security_file_open`.
             if flags & O_PATH == 0 {
-                if !dir_read_permitted(&*dirops, task) {
-                    ctx.set_return(errno_ret(EACCES));
+                if let Err(error) = dir_read_permitted(&*dirops, task) {
+                    ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
                 let dir = crate::landlock::Found::Dir(&*dirops);
@@ -3410,16 +3408,31 @@ fn open_impl_reserved(
 /// `may_open`'s `inode_permission(idmap, inode, acc_mode)`: the mode bits,
 /// the ACCESS ACL and the capabilities that override them. Errors are
 /// POSITIVE errnos.
-fn may_open_inode(
+pub(crate) fn may_open_inode(
     task: u64,
     ops: &dyn narf_filesystem::FileOps,
     want_r: bool,
     may_write: bool,
 ) -> Result<(), i64> {
-    let answer = file_permission_op(ops);
-    if answer == Some(false) {
+    if !ops.admits_caller() {
         return Err(EACCES);
     }
+    match served_dir(ops) {
+        Some(dir) => dir_inode_permission(&*dir, || {
+            mode_permits_open(task, ops, want_r, may_write).is_ok()
+        })
+        .map_err(copy_fs_errno),
+        None => mode_permits_open(task, ops, want_r, may_write),
+    }
+}
+
+/// [`may_open_inode`] by what `ops` shows as its owners, mode and ACL.
+fn mode_permits_open(
+    task: u64,
+    ops: &dyn narf_filesystem::FileOps,
+    want_r: bool,
+    may_write: bool,
+) -> Result<(), i64> {
     let stat = ops.stat();
     let (file_uid, file_gid) = ops.owners();
     let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
@@ -3432,13 +3445,6 @@ fn may_open_inode(
     let unmapped = narf_filesystem::has_unmapped_id((file_uid, file_gid));
     if owner && !unmapped && ((stat.mode.perms >> 6) & wanted) == wanted {
         return Ok(());
-    }
-    if answer == Some(true) {
-        return if may_write && unmapped {
-            Err(EACCES)
-        } else {
-            Ok(())
-        };
     }
     // `may_open` reaches `check_acl` only after the owner branch. A
     // non-owner must still consult the ACCESS ACL; an owner denied by
@@ -4507,8 +4513,8 @@ pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64>
             let _ = dirsync_parent(path_ref, &*parent);
             crate::mqueue::notify_create(&abs, false);
         }
-    } else if !path_ancestors_searchable(path_ref, current_task_id()) {
-        return Err(EACCES);
+    } else {
+        path_ancestors_searchable(path_ref, current_task_id()).map_err(copy_fs_errno)?;
     }
     Ok(())
 }
@@ -4902,8 +4908,8 @@ fn stat_linux_ops(
     out_ptr: *mut linux_compat::Stat,
 ) {
     // `fuse_getattr`.
-    if !ops.admits_caller() {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(errno) = attr_permission(&**ops) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     let (s, (uid, gid), rdev, ino, attrs) = (
@@ -9812,13 +9818,15 @@ fn inode_owner_or_capable(task: u64, file_uid: u32, file_gid: u32) -> bool {
 /// ```
 ///
 /// Returns a positive errno. Without the owner test any task that could
-/// name a file could re-permission it (Linux: EPERM for a non-owner).
+/// name a file could re-permission it (Linux: EPERM for a non-owner). It is
+/// the server's where `forced` ([`setattr_forced`]).
 fn chmod_setattr_check(
     task: u64,
     iflags: u32,
     is_symlink: bool,
     uid: u32,
     gid: u32,
+    forced: bool,
 ) -> Result<(), i64> {
     if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
         return Err(EPERM);
@@ -9831,7 +9839,7 @@ fn chmod_setattr_check(
     if narf_filesystem::has_unmapped_id((uid, gid)) {
         return Err(EOVERFLOW);
     }
-    if !inode_owner_or_capable(task, uid, gid) {
+    if !forced && !inode_owner_or_capable(task, uid, gid) {
         return Err(EPERM);
     }
     Ok(())
@@ -9847,14 +9855,15 @@ fn chmod_setattr_check(
 /// chgrp_ok: (owner && (gid unchanged || in_group_p(gid))) || capable_wrt_inode_uidgid(CAP_CHOWN)
 /// ```
 ///
-/// both -EPERM. Returns a positive errno.
+/// both -EPERM, and the server's to ask where `forced` ([`setattr_forced`]).
+/// Returns a positive errno.
 fn chown_setattr_check(
     task: u64,
     iflags: u32,
-    file_uid: u32,
-    file_gid: u32,
+    (file_uid, file_gid): (u32, u32),
     new_uid: u32,
     new_gid: u32,
+    forced: bool,
 ) -> Result<(), i64> {
     let set_uid = new_uid != u32::MAX;
     let set_gid = new_gid != u32::MAX;
@@ -9869,7 +9878,7 @@ fn chown_setattr_check(
     if (!set_uid && file_uid == u32::MAX) || (!set_gid && file_gid == u32::MAX) {
         return Err(EOVERFLOW);
     }
-    if capable_wrt_inode(task, file_uid, file_gid, CAP_CHOWN) {
+    if forced || capable_wrt_inode(task, file_uid, file_gid, CAP_CHOWN) {
         return Ok(());
     }
     // `chown_ok` and `chgrp_ok`: an id the mount does not map can be replaced
@@ -9907,11 +9916,20 @@ impl XattrTarget {
         }
     }
 
-    /// [`dir_permission_op`] for either.
-    fn permission_op(&self) -> Option<bool> {
+    /// [`fresh_attr_permission`] for either, with a negative errno.
+    fn attr_permission(&self) -> Result<(), i64> {
         match self {
-            Self::File(file) => file_permission_op(&**file),
-            Self::Dir(dir) => dir_permission_op(&**dir),
+            Self::File(file) => fresh_attr_permission(&**file),
+            Self::Dir(dir) => dir_fresh_attr_permission(&**dir),
+        }
+        .map_err(|errno| -errno)
+    }
+
+    /// [`setattr_forced`] for either.
+    fn setattr_forced(&self) -> bool {
+        match self {
+            Self::File(file) => setattr_forced(&**file),
+            Self::Dir(dir) => dir_setattr_forced(&**dir),
         }
     }
 
@@ -10132,7 +10150,7 @@ fn xattr_permission_check(
                 return Err(if write { XE_PERM } else { XE_NODATA });
             }
         } else if let Some(target) = target {
-            let answer = target.permission_op();
+            let admitted = target.attr_permission();
             let (uid, gid, perms, is_dir) = target.meta();
             if name.starts_with("user.") {
                 // "In the user.* namespace, only regular files and
@@ -10150,23 +10168,24 @@ fn xattr_permission_check(
             }
             // ...ending at `inode_permission(idmap, inode, mask)`: setting
             // an attribute needs WRITE on the inode, reading one needs READ.
-            let permitted = answer.unwrap_or_else(|| {
-                narf_filesystem::posix_access_ok_with_acl(
-                    narf_filesystem::FileOwner {
-                        uid,
-                        gid,
-                        perms,
-                        is_dir,
-                    },
-                    &accessor_for_inode(task, uid, gid),
-                    narf_filesystem::AccessRequest {
-                        read: !write,
-                        write,
-                        exec: false,
-                    },
-                    target.access_acl().as_ref(),
-                )
-            });
+            // The VFS keeps the attributes of a directory that its filesystem
+            // has no store for, so it is the one to check, whoever else does.
+            admitted?;
+            let permitted = narf_filesystem::posix_access_ok_with_acl(
+                narf_filesystem::FileOwner {
+                    uid,
+                    gid,
+                    perms,
+                    is_dir,
+                },
+                &accessor_for_inode(task, uid, gid),
+                narf_filesystem::AccessRequest {
+                    read: !write,
+                    write,
+                    exec: false,
+                },
+                target.access_acl().as_ref(),
+            );
             if !permitted {
                 return Err(XE_ACCES);
             }
@@ -10676,13 +10695,14 @@ fn utimes_request(times: UtimesSpec) -> Result<(Option<u64>, Option<u64>, bool),
 /// explicit time (probed on Linux 6.18). NARF checked neither, so any task
 /// could back-date any file it could name. Returns a negative errno.
 fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(), i64> {
-    // `fuse_setattr`, ahead of `setattr_prepare`. Where the server decides it
-    // sets `ATTR_FORCE`, and `setattr_prepare` checks nothing.
-    let answer = target.permission_op();
-    if answer == Some(false) {
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    let forced = target.setattr_forced();
+    if !target.admits_caller() {
         return Err(-EACCES);
     }
-    let forced = answer == Some(true);
+    if !forced {
+        target.attr_permission()?;
+    }
     let iflags = match target {
         XattrTarget::File(file) => file.inode_flags(),
         XattrTarget::Dir(_) => 0,
@@ -20741,49 +20761,140 @@ pub fn __test_accessor_for_inode(
 /// the file".
 pub(crate) const CAP_FOWNER: u32 = 3;
 
-/// What the filesystem has to say to a caller ahead of the check of the mode
-/// (`inode->i_op->permission`): `None` leaves it at that check, for which the
-/// owners and the mode are up to date afterwards.
-pub(crate) fn dir_permission_op(dir: &dyn narf_filesystem::DirOps) -> Option<bool> {
+/// `inode_permission` on a directory. `permitted` is what the VFS makes of the
+/// owners, the mode and the ACL that the directory shows when it is called
+/// (`generic_permission`).
+///
+/// ```text
+/// fuse_permission:
+///     if (!fuse_allow_current_process(fc))       return -EACCES;
+///     if (default_permissions && expired)        refreshed = !fuse_perm_getattr();
+///     if (default_permissions) {
+///             err = generic_permission();
+///             if (err == -EACCES && !refreshed)  fuse_perm_getattr(), again;
+///     }
+/// ```
+fn dir_inode_permission(
+    dir: &dyn narf_filesystem::DirOps,
+    permitted: impl Fn() -> bool,
+) -> Result<(), narf_filesystem::FsError> {
     use narf_filesystem::ModeCheck;
     if !dir.admits_caller() {
-        return Some(false);
+        return Err(narf_filesystem::FsError::PermissionDenied);
     }
-    match dir.mode_check() {
-        ModeCheck::Vfs => None,
-        ModeCheck::Refresh => match poll_blocking(dir.refresh_mode()) {
-            Some(Ok(())) => None,
-            _ => Some(false),
-        },
-        ModeCheck::Server => Some(true),
+    let check = dir.mode_check();
+    if check == ModeCheck::Refresh {
+        refresh_dir_mode(dir)?;
+    }
+    if check == ModeCheck::Server || permitted() {
+        return Ok(());
+    }
+    if check == ModeCheck::Cached {
+        refresh_dir_mode(dir)?;
+        if permitted() {
+            return Ok(());
+        }
+    }
+    Err(narf_filesystem::FsError::PermissionDenied)
+}
+
+/// Have the server say again what the owners and the mode of `dir` are.
+fn refresh_dir_mode(dir: &dyn narf_filesystem::DirOps) -> Result<(), narf_filesystem::FsError> {
+    poll_blocking(dir.refresh_mode()).unwrap_or(Err(narf_filesystem::FsError::Io(
+        narf_block::BlockError::IOError,
+    )))
+}
+
+/// The directory that `file` is, where more than its mode has a say in what a
+/// caller may do.
+fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<Arc<dyn narf_filesystem::DirOps>> {
+    file.as_dir()
+        .filter(|dir| dir.mode_check() != narf_filesystem::ModeCheck::Vfs)
+}
+
+/// `fuse_update_get_attr` ahead of a look at the attributes of a directory: the
+/// ones that it shows may have expired.
+fn update_dir_attributes(
+    dir: &dyn narf_filesystem::DirOps,
+) -> Result<(), narf_filesystem::FsError> {
+    if dir.mode_check() == narf_filesystem::ModeCheck::Refresh {
+        refresh_dir_mode(dir)
+    } else {
+        Ok(())
     }
 }
 
-/// [`dir_permission_op`] for a node that need not be a directory. The execute
-/// bits of a regular file are the caller's to check.
-fn file_permission_op(file: &dyn narf_filesystem::FileOps) -> Option<bool> {
-    use narf_filesystem::ModeCheck;
-    if !file.admits_caller() {
-        return Some(false);
+/// `vfs_getattr` and `notify_change` as far as the filesystem has its own say:
+/// `fuse_getattr` and `fuse_setattr` refuse a caller that they do not admit,
+/// even on an open file. The owners and the mode that `file` shows are up to
+/// date afterwards. The error is a positive errno.
+fn attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    match file.as_dir() {
+        Some(dir) => dir_attr_permission(&*dir),
+        None if file.admits_caller() => Ok(()),
+        None => Err(EACCES),
     }
-    match file.mode_check() {
-        ModeCheck::Vfs => None,
-        ModeCheck::Refresh => file.as_dir().and_then(|dir| dir_permission_op(&*dir)),
-        ModeCheck::Server => Some(true),
+}
+
+/// [`attr_permission`] for a directory.
+fn dir_attr_permission(dir: &dyn narf_filesystem::DirOps) -> Result<(), i64> {
+    if !dir.admits_caller() {
+        return Err(EACCES);
     }
+    update_dir_attributes(dir).map_err(copy_fs_errno)
+}
+
+/// [`attr_permission`] where the attributes are more than shown: a chown puts
+/// them in the place of an id that it leaves alone, and the VFS checks extended
+/// attributes and timestamps by them. A server is asked for a directory's then,
+/// whoever checks its mode.
+fn fresh_attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    match file.as_dir() {
+        Some(dir) => dir_fresh_attr_permission(&*dir),
+        None => attr_permission(file),
+    }
+}
+
+/// [`fresh_attr_permission`] for a directory.
+fn dir_fresh_attr_permission(dir: &dyn narf_filesystem::DirOps) -> Result<(), i64> {
+    if !dir.admits_caller() {
+        return Err(EACCES);
+    }
+    if dir.mode_check() == narf_filesystem::ModeCheck::Vfs {
+        return Ok(());
+    }
+    refresh_dir_mode(dir).map_err(copy_fs_errno)
+}
+
+/// Whether the filesystem's server decides on a change of the attributes, so
+/// that `setattr_prepare` checks nothing (`ATTR_FORCE`).
+fn setattr_forced(file: &dyn narf_filesystem::FileOps) -> bool {
+    match file.as_dir() {
+        Some(dir) => dir_setattr_forced(&*dir),
+        None => file.setattr_forced(),
+    }
+}
+
+/// [`setattr_forced`] for a directory.
+fn dir_setattr_forced(dir: &dyn narf_filesystem::DirOps) -> bool {
+    dir.mode_check() == narf_filesystem::ModeCheck::Server
 }
 
 /// `fuse_access`: `MAY_ACCESS` and `MAY_CHDIR` are for the server to answer,
 /// where it is the one that decides. `mask` is of `MAY_READ`, `MAY_WRITE` and
-/// `MAY_EXEC`; the error is a positive errno.
-fn dir_server_access(dir: &dyn narf_filesystem::DirOps, mask: u32) -> Option<Result<(), i64>> {
+/// `MAY_EXEC`; for `real_ids` see [`narf_filesystem::FileOps::access`].
+fn dir_server_access(
+    dir: &dyn narf_filesystem::DirOps,
+    mask: u32,
+    real_ids: bool,
+) -> Option<Result<(), narf_filesystem::FsError>> {
     if !dir.admits_caller() || dir.mode_check() != narf_filesystem::ModeCheck::Server {
         return None;
     }
-    Some(match poll_blocking(dir.dir_access(mask)) {
-        Some(answer) => answer.map_err(copy_fs_errno),
-        None => Err(EIO),
-    })
+    let answer = poll_blocking(dir.dir_access(mask, real_ids));
+    Some(answer.unwrap_or(Err(narf_filesystem::FsError::Io(
+        narf_block::BlockError::IOError,
+    ))))
 }
 
 /// `path_permission(&path, MAY_EXEC | MAY_CHDIR)`, for a directory about to be
@@ -20793,26 +20904,15 @@ pub(crate) fn dir_enter_permission(
     task: u64,
 ) -> Result<(), i64> {
     const MAY_EXEC: u32 = 1;
-    dir_server_access(dir, MAY_EXEC).unwrap_or_else(|| {
-        if dir_search_permitted_resolved(dir, task) {
-            Ok(())
-        } else {
-            Err(EACCES)
-        }
-    })
+    dir_server_access(dir, MAY_EXEC, false)
+        .unwrap_or_else(|| dir_search_permitted_resolved(dir, task))
+        .map_err(copy_fs_errno)
 }
 
-/// `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)` on a parent
-/// directory, ACL included.
-fn dir_write_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
-    let answer = dir_permission_op(dir);
+/// Whether the mode and the ACL of a parent directory allow `MAY_WRITE |
+/// MAY_EXEC`.
+fn dir_mode_permits_write(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
     let (uid, gid) = dir.dir_owners();
-    if narf_filesystem::has_unmapped_id((uid, gid)) {
-        return false;
-    }
-    if let Some(answer) = answer {
-        return answer;
-    }
     // Mode-only fast path, for the same reason `open` has
     // `current_host_fsuid`: this now runs on every create and every
     // delete, and the full decision materialises a supplementary-group
@@ -20879,11 +20979,7 @@ fn dir_write_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
 /// return inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC);
 /// ```
 pub(crate) fn may_create_in(dir: &dyn narf_filesystem::DirOps, task: u64) -> Result<(), i64> {
-    let ids = read_uidgid(task);
-    if !dir.can_own(ids.fsuid, ids.fsgid) {
-        return Err(-EOVERFLOW);
-    }
-    dir_write_access(dir, task)
+    may_open_create(dir, task).map_err(|error| -copy_fs_errno(error))
 }
 
 /// [`may_create_in`] for an open that creates the file (`may_o_create`).
@@ -20891,19 +20987,26 @@ fn may_open_create(
     dir: &dyn narf_filesystem::DirOps,
     task: u64,
 ) -> Result<(), narf_filesystem::FsError> {
-    may_create_in(dir, task).map_err(|errno| match errno {
-        errno if errno == -EOVERFLOW => narf_filesystem::FsError::Overflow,
-        _ => narf_filesystem::FsError::PermissionDenied,
-    })
+    let ids = read_uidgid(task);
+    if !dir.can_own(ids.fsuid, ids.fsgid) {
+        return Err(narf_filesystem::FsError::Overflow);
+    }
+    dir_write_access(dir, task)
 }
 
-/// [`dir_write_permitted`], -EACCES when it is not.
-fn dir_write_access(dir: &dyn narf_filesystem::DirOps, task: u64) -> Result<(), i64> {
-    if dir_write_permitted(dir, task) {
-        Ok(())
-    } else {
-        Err(-13) // -EACCES
+/// `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)` on a parent
+/// directory, ACL included.
+fn dir_write_access(
+    dir: &dyn narf_filesystem::DirOps,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
+    dir_inode_permission(dir, || dir_mode_permits_write(dir, task))?;
+    // Whoever decides, nobody writes to a directory with an owner that the
+    // mount does not map (`HAS_UNMAPPED_ID`).
+    if narf_filesystem::has_unmapped_id(dir.dir_owners()) {
+        return Err(narf_filesystem::FsError::PermissionDenied);
     }
+    Ok(())
 }
 
 /// `capable_wrt_inode_uidgid(idmap, inode, cap)` — the capability must be
@@ -20975,7 +21078,7 @@ pub(crate) fn may_delete_in(
     if narf_filesystem::has_unmapped_id((victim_uid, victim_gid)) {
         return Err(-EOVERFLOW);
     }
-    dir_write_access(dir, task)?;
+    dir_write_access(dir, task).map_err(|error| -copy_fs_errno(error))?;
     let (dir_uid, _) = dir.dir_owners();
     // Where a server decides there is no sticky bit
     // (`fuse_change_attributes_common`).
@@ -21036,10 +21139,10 @@ pub(crate) fn check_may_create(path: &str) -> Result<(), i64> {
         .unwrap_or(Ok(()))
 }
 
-fn dir_search_permitted(path: &str, task: u64) -> bool {
+fn dir_search_permitted(path: &str, task: u64) -> Result<(), narf_filesystem::FsError> {
     let Some(dir) = resolve_dir_absolute(path) else {
         // Nothing to search; the caller reports ENOENT/ENOTDIR itself.
-        return true;
+        return Ok(());
     };
     dir_search_permitted_resolved(&*dir, task)
 }
@@ -21048,7 +21151,10 @@ fn dir_search_permitted(path: &str, task: u64) -> bool {
 /// chdir/fchdir resolve the target to reject non-directories and then
 /// check search permission; re-resolving the same path for the second
 /// question doubled their path-walk cost.
-fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
+fn dir_search_permitted_resolved(
+    dir: &dyn narf_filesystem::DirOps,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
     let search = narf_filesystem::AccessRequest {
         read: false,
         write: false,
@@ -21059,7 +21165,10 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
 
 /// `inode_permission(idmap, dir, MAY_READ)`: may `task` open the directory to
 /// list it?
-fn dir_read_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
+fn dir_read_permitted(
+    dir: &dyn narf_filesystem::DirOps,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
     let read = narf_filesystem::AccessRequest {
         read: true,
         write: false,
@@ -21073,14 +21182,20 @@ fn dir_permitted(
     dir: &dyn narf_filesystem::DirOps,
     task: u64,
     request: narf_filesystem::AccessRequest,
+) -> Result<(), narf_filesystem::FsError> {
+    dir_inode_permission(dir, || dir_mode_permits(dir, task, request))
+}
+
+/// Whether the mode and the ACL of `dir` allow `request`.
+fn dir_mode_permits(
+    dir: &dyn narf_filesystem::DirOps,
+    task: u64,
+    request: narf_filesystem::AccessRequest,
 ) -> bool {
-    if let Some(answer) = dir_permission_op(dir) {
-        return answer;
-    }
     let (uid, gid) = dir.dir_owners();
     let mode = dir.dir_mode();
     // Every open asks this of every directory on its way, so where the mode
-    // alone decides it does so here: see [`dir_write_permitted`]. The owner is
+    // alone decides it does so here: see [`dir_mode_permits_write`]. The owner is
     // never subject to an ACL.
     let wanted = u16::from(request.read) * 0o4 + u16::from(request.exec);
     let others = wanted * 0o11;
@@ -21142,26 +21257,30 @@ fn dir_permitted(
 /// classifies failed walks, so without this a file inside a 0700 directory
 /// was reachable by anyone who could name it. The root itself is not
 /// checked, matching the `path_lookup_errno` walk.
-fn path_ancestors_searchable(path: &str, task: u64) -> bool {
+fn path_ancestors_searchable(path: &str, task: u64) -> Result<(), narf_filesystem::FsError> {
     path_searchable_below(path, 0, task)
 }
 
 /// [`path_ancestors_searchable`] for a walk that starts `skip` components
 /// into `path`: that directory is searched, and none above it.
-fn path_searchable_below(path: &str, skip: usize, task: u64) -> bool {
+fn path_searchable_below(
+    path: &str,
+    skip: usize,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
     let trimmed = path.trim_end_matches('/');
     let Some((parent, _leaf)) = trimmed.rsplit_once('/') else {
-        return true;
+        return Ok(());
     };
     let mut prefix = alloc::string::String::new();
     for (above, comp) in parent.split('/').filter(|c| !c.is_empty()).enumerate() {
         prefix.push('/');
         prefix.push_str(comp);
-        if above + 1 >= skip && !dir_search_permitted(&prefix, task) {
-            return false;
+        if above + 1 >= skip {
+            dir_search_permitted(&prefix, task)?;
         }
     }
-    true
+    Ok(())
 }
 
 /// `inode_permission(idmap, inode, mask)` for a node already looked up by
@@ -21180,17 +21299,8 @@ fn node_permission(
     is_dir: bool,
     request: narf_filesystem::AccessRequest,
 ) -> Result<(), i64> {
-    if let Some((file, granted)) = file.and_then(|file| Some((file, file_permission_op(file)?))) {
-        let unmapped = request.write && narf_filesystem::has_unmapped_id((uid, gid));
-        // `fuse_permission` keeps the execute bits of a regular file to itself.
-        let no_exec = request.exec
-            && perms & 0o111 == 0
-            && file.stat().mode.file_type == narf_filesystem::FileType::File;
-        return if granted && !unmapped && !no_exec {
-            Ok(())
-        } else {
-            Err(EACCES)
-        };
+    if file.is_some_and(|file| !file.admits_caller()) {
+        return Err(EACCES);
     }
     let acl = match file {
         Some(file) if !is_dir => match poll_blocking(narf_filesystem::acl_of_file(

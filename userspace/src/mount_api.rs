@@ -914,11 +914,13 @@ impl FileOps for MountObjectFile {
         }
     }
 
-    fn mode_check(&self) -> narf_filesystem::ModeCheck {
-        match self.root() {
-            MountRoot::Directory(dir) => dir.mode_check(),
-            MountRoot::File(file) => file.mode_check(),
-        }
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async move {
+            match self.root() {
+                MountRoot::Directory(dir) => dir.dir_access(mask, real_ids).await,
+                MountRoot::File(file) => file.access(mask, real_ids).await,
+            }
+        })
     }
 
     fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {

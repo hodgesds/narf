@@ -16,6 +16,9 @@ fn chown_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
         narf_filesystem::FsError::ArgumentListTooLong => E2BIG,
         narf_filesystem::FsError::Overflow => EOVERFLOW,
+        // A server's own answer, or none.
+        narf_filesystem::FsError::OperationNotPermitted => EPERM,
+        error if error.is_unanswered() => copy_fs_errno(error),
         _ => EIO,
     }
 }
@@ -92,8 +95,8 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
-        if !file.admits_caller() {
-            ctx.set_return(errno_ret(EACCES));
+        if let Err(errno) = fresh_attr_permission(&*file) {
+            ctx.set_return(errno_ret(errno));
             return;
         }
         let (old_uid, old_gid) = file.owners();
@@ -102,10 +105,10 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
         if let Err(errno) = chown_setattr_check(
             task,
             file.inode_flags(),
-            old_uid,
-            old_gid,
+            (old_uid, old_gid),
             requested_uid,
             requested_gid,
+            setattr_forced(&*file),
         ) {
             ctx.set_return(errno_ret(errno));
             return;
@@ -153,18 +156,18 @@ fn chown_dir(
         return;
     }
     // `fuse_setattr`, ahead of `setattr_prepare`.
-    if !dir.admits_caller() {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(errno) = dir_fresh_attr_permission(&*dir) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     let (old_uid, old_gid) = dir.dir_owners();
     if let Err(errno) = chown_setattr_check(
         task,
         path_inode_flags(path),
-        old_uid,
-        old_gid,
+        (old_uid, old_gid),
         requested_uid,
         requested_gid,
+        dir_setattr_forced(&*dir),
     ) {
         ctx.set_return(errno_ret(errno));
         return;

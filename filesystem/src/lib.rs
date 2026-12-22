@@ -730,11 +730,15 @@ pub fn has_unmapped_id((uid, gid): (u32, u32)) -> bool {
 /// This is a different failure from [`AclDecision::Malformed`], which is
 /// an ACL that DECODED but whose entry sequence is corrupt (`-EIO`).
 pub async fn acl_of_file(file: &dyn FileOps, ty: AclType) -> Result<Option<PosixAcl>, FsError> {
+    // See [`FileOps::access_acl_present`].
+    if ty == AclType::Access && file.access_acl_present() == Some(false) {
+        return Ok(None);
+    }
     match file.get_xattr(ty.xattr_name()).await {
         Ok(raw) => PosixAcl::from_xattr(&raw),
-        // No such attribute, or a filesystem with no xattr store: both are
-        // "no ACL on this inode".
-        Err(FsError::NotFound) | Err(FsError::Unsupported) => Ok(None),
+        // No such attribute (a server's word for it is `ENODATA`), or a
+        // filesystem with no xattr store: both are "no ACL on this inode".
+        Err(FsError::NotFound | FsError::NoData | FsError::Unsupported) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -753,7 +757,7 @@ pub async fn acl_of_dir(dir: &dyn DirOps, ty: AclType) -> Result<Option<PosixAcl
     }
     match dir.get_xattr(ty.xattr_name()).await {
         Ok(raw) => PosixAcl::from_xattr(&raw),
-        Err(FsError::NotFound) | Err(FsError::Unsupported) => Ok(None),
+        Err(FsError::NotFound | FsError::NoData | FsError::Unsupported) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1865,10 +1869,17 @@ pub trait FileOps: Send + Sync {
         true
     }
 
-    /// [`DirOps::mode_check`] for a file. A regular one without any execute bit
-    /// may not be executed, whoever decides.
-    fn mode_check(&self) -> ModeCheck {
-        ModeCheck::Vfs
+    /// Whether a change of the owner or the mode is for the filesystem's server
+    /// to allow, which gets it with the caller's ids, and not for the VFS
+    /// (`ATTR_FORCE` in `fuse_setattr`). For a directory [`DirOps::mode_check`]
+    /// says so.
+    fn setattr_forced(&self) -> bool {
+        false
+    }
+
+    /// [`DirOps::access_acl_present`] for a file.
+    fn access_acl_present(&self) -> Option<bool> {
+        None
     }
 
     /// Signal an eventfd from a kernel producer, including the overflow
@@ -2201,8 +2212,11 @@ pub trait FileOps: Send + Sync {
         InodeAttrs::default()
     }
 
-    /// Ask the backing filesystem to authorize Linux R_OK/W_OK/X_OK bits.
-    fn access<'a>(&'a self, _mask: u32) -> FsFuture<'a, ()> {
+    /// Ask the backing filesystem to authorize Linux R_OK/W_OK/X_OK bits, on top
+    /// of the VFS's check of the mode. `real_ids` is access(2) without
+    /// `AT_EACCESS`, which asks for the caller's real ids
+    /// (`access_override_creds`).
+    fn access<'a>(&'a self, _mask: u32, _real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
@@ -3284,12 +3298,15 @@ pub struct InodeKey {
     pub ino: u64,
 }
 
-/// Who says what an inode's mode allows a caller that the filesystem admits
+/// Who says what a directory's mode allows a caller that the filesystem admits
 /// ([`DirOps::admits_caller`]). Only FUSE leaves the default (`fuse_permission`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ModeCheck {
     /// The VFS, by the owners, the mode and the ACL (`generic_permission`).
     Vfs,
+    /// The VFS, by what a server said they are, which still holds. It refuses
+    /// nobody before [`DirOps::refresh_mode`] has fetched them again.
+    Cached,
     /// The VFS, once [`DirOps::refresh_mode`] has fetched them.
     Refresh,
     /// The filesystem's server, for each request it gets. The VFS lets
@@ -3323,8 +3340,9 @@ pub trait DirOps: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// [`FileOps::access`] for a directory.
-    fn dir_access<'a>(&'a self, _mask: u32) -> FsFuture<'a, ()> {
+    /// [`FileOps::access`] for a directory, `Unsupported` unless
+    /// [`Self::mode_check`] is [`ModeCheck::Server`].
+    fn dir_access<'a>(&'a self, _mask: u32, _real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
@@ -3757,6 +3775,18 @@ pub trait DirOps: Send + Sync {
     /// Create a new empty subdirectory named `name`.
     fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::mkdir`] where it is a server that gives the new directory its
+    /// owner and mode (`fuse_mkdir`): `mode` is the one asked for, less `umask`.
+    /// `None` leaves both to be set after a [`Self::mkdir`].
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        _name: &'a str,
+        _mode: u16,
+        _umask: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        None
     }
 
     /// Remove the empty subdirectory named `name`.

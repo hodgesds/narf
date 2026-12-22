@@ -133,6 +133,12 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             return;
         };
         refused = !ops.admits_caller();
+        if !refused {
+            if let Err(errno) = attr_permission(&*ops) {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
         let st = {
             let (uid, gid) = ops.owners();
             (

@@ -338,8 +338,8 @@ impl DirOps for IdmappedDir {
         self.inner.refresh_mode()
     }
 
-    fn dir_access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        self.inner.dir_access(mask)
+    fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        self.inner.dir_access(mask, real_ids)
     }
 
     fn ino(&self) -> u64 {
@@ -563,6 +563,16 @@ impl DirOps for IdmappedDir {
         Box::pin(async move { Ok(self.dir(self.inner.mkdir(name).await?)) })
     }
 
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        name: &'a str,
+        mode: u16,
+        umask: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        let made = self.inner.mkdir_with_mode(name, mode, umask)?;
+        Some(Box::pin(async move { Ok(self.dir(made.await?)) }))
+    }
+
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         self.inner.rmdir(name)
     }
@@ -679,8 +689,12 @@ impl FileOps for IdmappedFile {
         self.inner.admits_caller()
     }
 
-    fn mode_check(&self) -> ModeCheck {
-        self.inner.mode_check()
+    fn setattr_forced(&self) -> bool {
+        self.inner.setattr_forced()
+    }
+
+    fn access_acl_present(&self) -> Option<bool> {
+        self.inner.access_acl_present()
     }
 
     fn signal_eventfd(&self) -> bool {
@@ -886,8 +900,8 @@ impl FileOps for IdmappedFile {
         self.inner.inode_attrs()
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        self.inner.access(mask)
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        self.inner.access(mask, real_ids)
     }
 
     fn forbid_first_link(&self) {

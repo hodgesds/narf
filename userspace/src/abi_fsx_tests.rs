@@ -3789,11 +3789,12 @@ kernel_test_in!(
 );
 
 /// Look `name` up in `dir` of the filesystem behind `conn`, whose server says
-/// that it is a regular file of uid 1000.
+/// that it is a regular file of uid 1000 with the mode `perms`.
 fn fuse_lookup(
     conn: &narf_filesystem::fuse_conn::FuseConnection,
     dir: &dyn narf_filesystem::DirOps,
     name: &str,
+    perms: u32,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
     use core::task::{Context, Poll, Waker};
     use narf_filesystem::fuse::{
@@ -3816,7 +3817,7 @@ fn fuse_lookup(
         nodeid: 2,
         attr: FuseAttr {
             ino: 2,
-            mode: S_IFREG | 0o644,
+            mode: S_IFREG | perms,
             nlink: 1,
             uid: 1000,
             gid: 1000,
@@ -3951,7 +3952,7 @@ fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
             return Err("the mount options are not fuse_show_options'");
         }
 
-        let ops = fuse_lookup(conn, &*dir, "file").ok_or("could not look a file up")?;
+        let ops = fuse_lookup(conn, &*dir, "file", 0o644).ok_or("could not look a file up")?;
         let fd = crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
@@ -3999,6 +4000,10 @@ fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
             (
                 call(Syscall::Chdir.raw(), a0(root)),
                 "chdir by the mounting user did not get to the server",
+            ),
+            (
+                call_chmod(root, 0o700),
+                "chmod by the mounting user did not get to the server",
             ),
         ] {
             if result != Some(ENOTCONN) {
@@ -4055,6 +4060,139 @@ fn smoke_abi_fsx_fuse_allow_other_admits_everybody() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_fsx_fuse_allow_other_admits_everybody
+);
+
+/// Whoever `allow_other` admits, a file of the mount is opened as its mode
+/// allows, and access(2) says the same.
+fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
+    use crate::handlers::may_open_inode;
+    use narf_filesystem::fuse::{pod_from_bytes, FuseInHeader};
+    use narf_filesystem::fuse_conn::{DevFuse, FuseConnection};
+
+    const FUSE_INIT: u32 = 26;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const W_OK: u64 = 2;
+
+    fn run(conn: &FuseConnection) -> Result<(), &'static str> {
+        let dir = crate::handlers::current_resolve_absolute("/abi-fuse-files", |_, root, _| {
+            root.directory()
+        })
+        .flatten()
+        .ok_or("the fuse filesystem has no root directory")?;
+        let shared = fuse_lookup(conn, &*dir, "shared", 0o644).ok_or("could not look a file up")?;
+        let private =
+            fuse_lookup(conn, &*dir, "private", 0o600).ok_or("could not look a file up")?;
+
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
+        if may_open_inode(FAKE_TASK, &*shared, true, false).is_err() {
+            return Err("another user may not read a file with mode 0644");
+        }
+        if may_open_inode(FAKE_TASK, &*shared, false, true) != Err(-EACCES) {
+            return Err("another user may write to a file with mode 0644");
+        }
+        if may_open_inode(FAKE_TASK, &*private, true, false) != Err(-EACCES) {
+            return Err("another user may read a file with mode 0600");
+        }
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops: alloc::sync::Arc::clone(&shared),
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            },
+        )
+        .ok_or("could not install the file")?;
+        let empty = b"\0".as_ptr() as u64;
+        let args = a3(u64::from(fd), empty, W_OK, AT_EMPTY_PATH);
+        if call(Syscall::Faccessat2.raw(), args) != Some(EACCES) {
+            return Err("access(W_OK) by another user is not EACCES for a file with mode 0644");
+        }
+        while let Some(request) = conn.dequeue_request() {
+            let header: FuseInHeader =
+                pod_from_bytes(&request).ok_or("the server got a malformed request")?;
+            // The mount's own FUSE_INIT is sent in the background.
+            if header.opcode != FUSE_INIT {
+                return Err("the server was asked about what the mode forbids");
+            }
+        }
+
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
+        if may_open_inode(FAKE_TASK, &*private, true, true).is_err() {
+            return Err("the owner may not open a file with mode 0600");
+        }
+        Ok(())
+    }
+
+    with_setup(|| {
+        let root = b"/abi-fuse-files\0";
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
+        if mount_fuse_on(dev, root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        let outcome = run(&conn);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_files_go_by_their_mode);
+
+/// With `default_permissions` the VFS needs the server's word on the owner and
+/// the mode of the root. A server that is gone is ENOTCONN, and no refusal.
+fn smoke_abi_fsx_fuse_default_permissions_without_a_server() -> TestResult {
+    use narf_filesystem::fuse_conn::DevFuse;
+
+    with_setup(|| {
+        let root = b"/abi-fuse-gone\0";
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let options = ",rootmode=40000,user_id=0,group_id=0,default_permissions";
+        if mount_fuse_on(dev, root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        conn.disconnect();
+        let outcome = (|| {
+            if fuse_root_calls(root) != [Some(ENOTCONN); 2] {
+                return Err("stat or open of the root without a server is not ENOTCONN");
+            }
+            let child = b"/abi-fuse-gone/new\0".as_ptr() as u64;
+            let root = root.as_ptr() as u64;
+            for (result, why) in [
+                (
+                    call_mkdir(child, 0o755),
+                    "mkdir without a server is not ENOTCONN",
+                ),
+                (
+                    call_access(root, 2),
+                    "access(W_OK) without a server is not ENOTCONN",
+                ),
+                (
+                    call(Syscall::Chdir.raw(), a0(root)),
+                    "chdir without a server is not ENOTCONN",
+                ),
+                (
+                    call_chmod(root, 0o700),
+                    "chmod without a server is not ENOTCONN",
+                ),
+            ] {
+                if result != Some(ENOTCONN) {
+                    return Err(why);
+                }
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_default_permissions_without_a_server
 );
 
 // ── umount2 ───────────────────────────────────────────────────────────

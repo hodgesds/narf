@@ -420,12 +420,6 @@ impl FuseConnection {
         (self.access.get()).is_some_and(|access| !access.options.default_permissions)
     }
 
-    /// `default_permissions`: the VFS goes by what the server says the owner
-    /// and the mode are.
-    fn default_permissions(&self) -> bool {
-        (self.access.get()).is_some_and(|access| access.options.default_permissions)
-    }
-
     /// True until the daemon closes its `/dev/fuse` fd.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
@@ -673,9 +667,19 @@ impl FuseConnection {
     /// Encode `fuse_in_header` + `body` for `opcode`/`nodeid`, enqueue it,
     /// and register an empty reply slot. Returns the request's `unique`.
     fn submit(&self, opcode: FuseOpcode, nodeid: u64, body: &[u8]) -> u64 {
+        self.submit_as(request_context(), opcode, nodeid, body)
+    }
+
+    /// [`Self::submit`] for a caller that `context` describes.
+    fn submit_as(
+        &self,
+        context: FuseRequestContext,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: &[u8],
+    ) -> u64 {
         let unique = self.alloc_unique();
         let total = core::mem::size_of::<FuseInHeader>() + body.len();
-        let context = request_context();
         let hdr = FuseInHeader {
             len: total as u32,
             opcode: opcode as u32,
@@ -1235,6 +1239,7 @@ impl FuseConnection {
     /// connection, which `missing` (`fc->no_flush`, `fc->no_syncfs`) records.
     async fn request_optional(
         self: &Arc<Self>,
+        context: FuseRequestContext,
         missing: &AtomicBool,
         opcode: FuseOpcode,
         nodeid: u64,
@@ -1246,7 +1251,7 @@ impl FuseConnection {
         if !self.is_connected() {
             return Err(FsError::NotConnected);
         }
-        let unique = self.submit(opcode, nodeid, &body);
+        let unique = self.submit_as(context, opcode, nodeid, &body);
         let reply = self.await_reply(opcode, unique).await?;
         match reply.error {
             0 => Ok(()),
@@ -1258,17 +1263,39 @@ impl FuseConnection {
         }
     }
 
-    /// `fuse_access`.
-    async fn request_access(self: &Arc<Self>, nodeid: u64, mask: u32) -> Result<(), FsError> {
+    /// `fuse_access`, which `fuse_permission` leaves out with
+    /// `default_permissions`. With `real_ids` the server is asked about the
+    /// caller's real ids (`access_override_creds`).
+    async fn request_access(
+        self: &Arc<Self>,
+        nodeid: u64,
+        mask: u32,
+        real_ids: bool,
+    ) -> Result<(), FsError> {
+        if !self.server_decides() {
+            return Err(FsError::Unsupported);
+        }
+        let mut context = request_context();
+        if let Some(provider) = caller_provider().filter(|_| real_ids) {
+            let caller = (provider.ids)();
+            context.uid = caller.uids[0];
+            context.gid = caller.gids[0];
+        }
         let body = pod_as_bytes(&FuseAccessIn { mask, padding: 0 });
-        self.request_optional(&self.no_access, FuseOpcode::Access, nodeid, body)
+        self.request_optional(context, &self.no_access, FuseOpcode::Access, nodeid, body)
             .await
     }
 
     pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
         let body = pod_as_bytes(&FuseSyncfsIn::default());
-        self.request_optional(&self.no_syncfs, FuseOpcode::Syncfs, FUSE_ROOT_ID, body)
-            .await
+        self.request_optional(
+            request_context(),
+            &self.no_syncfs,
+            FuseOpcode::Syncfs,
+            FUSE_ROOT_ID,
+            body,
+        )
+        .await
     }
 
     async fn await_reply(
@@ -1741,12 +1768,14 @@ impl FileOps for FuseFile {
         self.conn.admits_caller()
     }
 
-    fn mode_check(&self) -> ModeCheck {
-        if self.conn.server_decides() {
-            ModeCheck::Server
-        } else {
-            ModeCheck::Vfs
-        }
+    fn setattr_forced(&self) -> bool {
+        self.conn.server_decides()
+    }
+
+    /// Without FUSE_POSIX_ACL the server is not asked for one
+    /// (`fuse_get_inode_acl`).
+    fn access_acl_present(&self) -> Option<bool> {
+        Some(false)
     }
 
     fn forbid_first_link(&self) {
@@ -1999,6 +2028,7 @@ impl FileOps for FuseFile {
             });
             self.conn
                 .request_optional(
+                    request_context(),
                     &self.conn.no_flush,
                     FuseOpcode::Flush,
                     self.attr.nodeid,
@@ -2103,22 +2133,11 @@ impl FileOps for FuseFile {
         })
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            if self.conn.default_permissions() {
-                return Err(FsError::Unsupported);
-            }
-            if self.conn.server_decides() {
-                return self.conn.request_access(self.attr.nodeid, mask).await;
-            }
             self.conn
-                .request(
-                    FuseOpcode::Access,
-                    self.attr.nodeid,
-                    pod_as_bytes(&FuseAccessIn { mask, padding: 0 }),
-                )
+                .request_access(self.attr.nodeid, mask, real_ids)
                 .await
-                .map(|_| ())
         })
     }
 
@@ -2487,7 +2506,7 @@ pub struct FuseDir {
     attr: IrqSafeSpinLock<Option<DirAttr>>,
 }
 
-/// The attributes that the check of a directory's mode reads.
+/// The attributes that a directory shows and that the check of its mode reads.
 #[derive(Copy, Clone, Debug)]
 struct DirAttr {
     mode: u32,
@@ -2741,14 +2760,52 @@ impl FuseDir {
         }) as Arc<dyn DirOps>
     }
 
-    /// The attributes for `default_permissions`. Without it nothing in the VFS
-    /// goes by them.
-    fn checked_attr(&self) -> Option<DirAttr> {
-        if self.conn.default_permissions() {
-            *self.attr.lock()
-        } else {
-            None
+    /// The attributes, for a filesystem that has a [`FuseAccess`].
+    fn shown_attr(&self) -> Option<DirAttr> {
+        self.conn.access.get()?;
+        *self.attr.lock()
+    }
+
+    /// Take over what the server says the directory is: the reply to
+    /// FUSE_GETATTR and FUSE_SETATTR (`fuse_change_attributes`).
+    fn attr_from_reply(&self, reply: &[u8]) -> Result<(), FsError> {
+        let out: FuseAttrOut = pod_from_bytes(reply).ok_or(FsError::InvalidData)?;
+        if out.attr.mode & S_IFMT != S_IFDIR {
+            return Err(FsError::InvalidData);
         }
+        let attr = DirAttr::new(&out.attr, out.attr_valid, out.attr_valid_nsec);
+        *self.attr.lock() = Some(attr);
+        Ok(())
+    }
+
+    /// `fuse_do_setattr`.
+    async fn setattr(&self, input: FuseSetattrIn) -> Result<(), FsError> {
+        let reply = self
+            .conn
+            .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
+            .await?;
+        self.attr_from_reply(&reply)
+    }
+
+    /// `fuse_mkdir`.
+    async fn make_dir(
+        &self,
+        name: &str,
+        mode: u16,
+        umask: u16,
+    ) -> Result<Arc<dyn DirOps>, FsError> {
+        let prefix = pod_as_bytes(&FuseMkdirIn {
+            mode: S_IFDIR | u32::from(mode),
+            umask: u32::from(umask),
+        });
+        let reply = self
+            .named_request(FuseOpcode::Mkdir, &prefix, &[name])
+            .await?;
+        let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
+        if entry.attr.mode & S_IFMT != S_IFDIR {
+            return Err(FsError::InvalidData);
+        }
+        Ok(self.dir_from_entry(entry))
     }
 
     async fn named_request(
@@ -2802,14 +2859,14 @@ impl DirOps for FuseDir {
     }
 
     fn mode_check(&self) -> ModeCheck {
-        if self.conn.server_decides() {
+        if self.conn.access.get().is_none() {
+            ModeCheck::Vfs
+        } else if self.conn.server_decides() {
             ModeCheck::Server
-        } else if self.conn.default_permissions()
-            && self.attr.lock().is_none_or(|attr| attr.valid.expired())
-        {
+        } else if self.attr.lock().is_none_or(|attr| attr.valid.expired()) {
             ModeCheck::Refresh
         } else {
-            ModeCheck::Vfs
+            ModeCheck::Cached
         }
     }
 
@@ -2821,28 +2878,50 @@ impl DirOps for FuseDir {
                 .conn
                 .request(FuseOpcode::Getattr, self.nodeid, body)
                 .await?;
-            let out: FuseAttrOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-            if out.attr.mode & S_IFMT != S_IFDIR {
-                return Err(FsError::InvalidData);
-            }
-            let attr = DirAttr::new(&out.attr, out.attr_valid, out.attr_valid_nsec);
-            *self.attr.lock() = Some(attr);
-            Ok(())
+            self.attr_from_reply(&reply)
         })
     }
 
-    fn dir_access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.conn.request_access(self.nodeid, mask).await })
+    fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.conn.request_access(self.nodeid, mask, real_ids).await })
+    }
+
+    /// As for a file: no FUSE_POSIX_ACL.
+    fn access_acl_present(&self) -> Option<bool> {
+        Some(false)
     }
 
     fn dir_mode(&self) -> u16 {
-        self.checked_attr()
+        self.shown_attr()
             .map_or(0o755, |attr| (attr.mode & 0o7777) as u16)
     }
 
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.setattr(FuseSetattrIn {
+                valid: FATTR_MODE,
+                mode: S_IFDIR | u32::from(perms),
+                ..Default::default()
+            })
+            .await
+        })
+    }
+
     fn dir_owners(&self) -> (u32, u32) {
-        self.checked_attr()
+        self.shown_attr()
             .map_or((0, 0), |attr| (attr.uid, attr.gid))
+    }
+
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.setattr(FuseSetattrIn {
+                valid: FATTR_UID | FATTR_GID,
+                uid,
+                gid,
+                ..Default::default()
+            })
+            .await
+        })
     }
 
     fn ino(&self) -> u64 {
@@ -3012,20 +3091,18 @@ impl DirOps for FuseDir {
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        Box::pin(async move {
-            let prefix = pod_as_bytes(&FuseMkdirIn {
-                mode: S_IFDIR | 0o755,
-                umask: 0,
-            });
-            let reply = self
-                .named_request(FuseOpcode::Mkdir, &prefix, &[name])
-                .await?;
-            let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-            if entry.attr.mode & S_IFMT != S_IFDIR {
-                return Err(FsError::InvalidData);
-            }
-            Ok(self.dir_from_entry(entry))
-        })
+        Box::pin(async move { self.make_dir(name, 0o755, 0).await })
+    }
+
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        name: &'a str,
+        mode: u16,
+        umask: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        Some(Box::pin(
+            async move { self.make_dir(name, mode, umask).await },
+        ))
     }
 
     fn mknod<'a>(

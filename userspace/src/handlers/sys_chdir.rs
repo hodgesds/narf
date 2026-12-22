@@ -82,11 +82,10 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         // handle falls back to the string check on the rendered path.
         let permitted = match dir.directory() {
             Some(ops) => dir_enter_permission(&*ops, task),
-            None => pinned
-                .as_ref()
-                .is_some_and(|p| dir_search_permitted(&p.host_path, task))
-                .then_some(())
-                .ok_or(EACCES),
+            None => match &pinned {
+                Some(p) => dir_search_permitted(&p.host_path, task).map_err(copy_fs_errno),
+                None => Err(EACCES),
+            },
         };
         if let Err(errno) = permitted {
             ctx.set_return(errno_ret(errno));

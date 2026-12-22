@@ -130,23 +130,28 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
     // instead of the umask, and a new DIRECTORY also keeps a copy so
     // inheritance continues below it.
     let inherited = inherit_acls_from_parent(&*parent, (mode & 0o1777) as u16, true);
-    match poll_blocking(parent.mkdir(&leaf)) {
+    // `fuse_mkdir`: the server gets the mode and the umask, and it is the one
+    // to give the directory its owner.
+    let umask = current_umask() as u16;
+    let served = parent.mkdir_with_mode(&leaf, (mode & 0o1777) as u16 & !umask, umask);
+    let made_whole = served.is_some().then_some(Ok(()));
+    match poll_blocking(served.unwrap_or_else(|| parent.mkdir(&leaf))) {
         Some(Ok(directory)) => {
             {
                 // `inode_init_owner`: a setgid parent hands its group to the
                 // new directory AND makes the new directory setgid too, which
                 // is what keeps a shared group tree shared all the way down.
-                let owner_result =
-                    poll_blocking(directory.set_dir_owners_async(inherited.uid, inherited.gid));
-                let mode_result = poll_blocking(
-                    // `vfs_prepare_mode(.., S_IRWXUGO | S_ISVTX, 0)` masks
-                    // the CALLER's mode to rwx + sticky, so a caller cannot
-                    // ask for setgid — the `& 0o1777` above. S_ISGID on a
-                    // new directory comes only from `inode_init_owner`
-                    // inheriting it from a setgid parent, which
-                    // `inherited.mode` already carries.
-                    directory.set_dir_mode_async(inherited.mode),
-                );
+                let owner_result = made_whole.or_else(|| {
+                    poll_blocking(directory.set_dir_owners_async(inherited.uid, inherited.gid))
+                });
+                // `vfs_prepare_mode(.., S_IRWXUGO | S_ISVTX, 0)` masks
+                // the CALLER's mode to rwx + sticky, so a caller cannot
+                // ask for setgid — the `& 0o1777` above. S_ISGID on a
+                // new directory comes only from `inode_init_owner`
+                // inheriting it from a setgid parent, which
+                // `inherited.mode` already carries.
+                let mode_result = made_whole
+                    .or_else(|| poll_blocking(directory.set_dir_mode_async(inherited.mode)));
                 // Install the inherited ACLs before anything can observe
                 // the directory: an inode that is briefly visible without
                 // the ACL it should have been born with is a permission

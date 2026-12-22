@@ -33,6 +33,9 @@ fn fd_metadata_errno(error: narf_filesystem::FsError, chown: bool) -> i64 {
         narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
         narf_filesystem::FsError::ArgumentListTooLong => E2BIG,
         narf_filesystem::FsError::Overflow => EOVERFLOW,
+        // A server's own answer, or none.
+        narf_filesystem::FsError::OperationNotPermitted => EPERM,
+        error if error.is_unanswered() => copy_fs_errno(error),
         _ => EIO,
     }
 }
@@ -51,13 +54,14 @@ pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_pat
         return;
     };
     // `fuse_setattr`, ahead of `setattr_prepare`.
-    if !ops.admits_caller() {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(errno) = attr_permission(&*ops) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     let (uid, gid) = ops.owners();
     let is_symlink = ops.stat().mode.file_type == narf_filesystem::FileType::Symlink;
-    if let Err(errno) = chmod_setattr_check(task, ops.inode_flags(), is_symlink, uid, gid) {
+    let (iflags, forced) = (ops.inode_flags(), setattr_forced(&*ops));
+    if let Err(errno) = chmod_setattr_check(task, iflags, is_symlink, uid, gid, forced) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -99,18 +103,18 @@ pub(crate) fn fchown_fd(
         return;
     };
     // `fuse_setattr`, ahead of `setattr_prepare`.
-    if !ops.admits_caller() {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(errno) = fresh_attr_permission(&*ops) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     let (old_uid, old_gid) = ops.owners();
     if let Err(errno) = chown_setattr_check(
         task,
         ops.inode_flags(),
-        old_uid,
-        old_gid,
+        (old_uid, old_gid),
         requested_uid,
         requested_gid,
+        setattr_forced(&*ops),
     ) {
         ctx.set_return(errno_ret(errno));
         return;

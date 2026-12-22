@@ -228,28 +228,35 @@ fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, e
     // every directory (especially a mount root) as ENOENT makes systemd undo
     // the successful mount and abort PID 1.
     if let Some(dir) = resolve_dir_absolute(path) {
-        if let Some(answer) = dir_server_access(&*dir, mode) {
-            ctx.set_return(match answer {
-                Ok(()) => SyscallReturn::ok(0),
-                Err(errno) => errno_ret(errno),
-            });
-            return;
-        }
-        if dir_permission_op(&*dir) == Some(false) {
-            ctx.set_return(errno_ret(EACCES));
-            return;
-        }
-        let (uid, gid) = dir.dir_owners();
-        // `DirOps` has no xattr surface, so a directory's ACL is not
-        // reachable from here — see the LINUX-GAP note on `acl_of_file`
-        // consumers in `filesystem/src/posix_acl.rs`.
-        set_access_result(ctx, mode, dir.dir_mode(), uid, gid, true, None, eaccess);
+        access_dir(ctx, &*dir, mode, eaccess);
     } else {
         // `user_path_at` failing: -ENOTDIR for a non-directory ancestor,
         // -ELOOP, -EACCES for an unsearchable ancestor, -ENAMETOOLONG —
         // not only -ENOENT, which is all this used to report.
         ctx.set_return(errno_ret(path_lookup_errno(path, None)));
     }
+}
+
+/// [`access_file`] on a directory: `fuse_permission` asks the server where it
+/// is the one that decides.
+fn access_dir(
+    ctx: &mut dyn TrapContext,
+    dir: &dyn narf_filesystem::DirOps,
+    mode: u32,
+    eaccess: bool,
+) {
+    let answer = dir_server_access(dir, mode, !eaccess).unwrap_or_else(|| {
+        // `DirOps` has no xattr surface, so a directory's ACL is not
+        // reachable from here — see the LINUX-GAP note on `acl_of_file`
+        // consumers in `filesystem/src/posix_acl.rs`.
+        dir_inode_permission(dir, || {
+            access_permitted(mode, dir.dir_mode(), dir.dir_owners(), true, None, eaccess)
+        })
+    });
+    ctx.set_return(match answer {
+        Ok(()) => SyscallReturn::ok(0),
+        Err(error) => errno_ret(copy_fs_errno(error)),
+    });
 }
 
 /// `inode_permission(inode, mode | MAY_ACCESS)` on a resolved node.
@@ -261,58 +268,58 @@ fn access_file(
 ) {
     // `fuse_permission` asks this even for F_OK, and of the caller's own
     // credential: the ids that access(2) puts in its place are not looked at.
-    if file_permission_op(&**file) == Some(false) {
+    if !file.admits_caller() {
         ctx.set_return(errno_ret(EACCES));
         return;
     }
-    match poll_blocking(file.access(mode)) {
-        Some(Ok(())) => ctx.set_return(SyscallReturn::ok(0)),
-        Some(Err(narf_filesystem::FsError::PermissionDenied)) => ctx.set_return(errno_ret(EACCES)),
-        Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
-            let st = file.stat();
-            let (uid, gid) = file.owners();
-            // `fs/namei.c::acl_permission_check` consults the inode's
-            // ACCESS ACL between the owner test and the group/other
-            // mode bits. Fetch it here so `access(2)` answers the same
-            // question the ACL'd inode would: without this the check
-            // silently degrades to mode bits and reports EACCES for a
-            // path a `setfacl -m u:$uid:rwx` grants.
-            let acl = match poll_blocking(narf_filesystem::acl_of_file(
-                file.as_ref(),
-                narf_filesystem::AclType::Access,
-            )) {
-                Some(Ok(acl)) => acl,
-                // A stored ACL that does not decode is NOT a fallback
-                // to the mode bits: `check_acl` returns the decode
-                // error and `generic_permission` passes anything that
-                // is not -EACCES straight out to the caller.
-                Some(Err(narf_filesystem::FsError::Unsupported)) => {
-                    ctx.set_return(errno_ret(EOPNOTSUPP));
-                    return;
-                }
-                Some(Err(_)) => {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
-                }
-                // `poll_blocking` gave up — the park failed or the
-                // fallback poll budget ran out. Fall back to the mode
-                // bits, which is what the sibling `file.access(mode)`
-                // arm above already does for its own `None`.
-                None => None,
-            };
-            set_access_result(
-                ctx,
-                mode,
-                st.mode.perms,
-                uid,
-                gid,
-                st.mode.file_type == narf_filesystem::FileType::Dir,
-                acl.as_ref(),
-                eaccess,
-            );
-        }
-        Some(Err(error)) => ctx.set_return(errno_ret(copy_fs_errno(error))),
+    if let Some(dir) = served_dir(&**file) {
+        access_dir(ctx, &*dir, mode, eaccess);
+        return;
     }
+    let st = file.stat();
+    // `fs/namei.c::acl_permission_check` consults the inode's
+    // ACCESS ACL between the owner test and the group/other
+    // mode bits. Fetch it here so `access(2)` answers the same
+    // question the ACL'd inode would: without this the check
+    // silently degrades to mode bits and reports EACCES for a
+    // path a `setfacl -m u:$uid:rwx` grants.
+    let acl = match poll_blocking(narf_filesystem::acl_of_file(
+        file.as_ref(),
+        narf_filesystem::AclType::Access,
+    )) {
+        Some(Ok(acl)) => acl,
+        // A stored ACL that does not decode is NOT a fallback
+        // to the mode bits: `check_acl` returns the decode
+        // error and `generic_permission` passes anything that
+        // is not -EACCES straight out to the caller.
+        Some(Err(narf_filesystem::FsError::Unsupported)) => {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
+            return;
+        }
+        Some(Err(_)) => {
+            ctx.set_return(errno_ret(EINVAL));
+            return;
+        }
+        // `poll_blocking` gave up — the park failed or the
+        // fallback poll budget ran out. Fall back to the mode
+        // bits, which is what the sibling `file.access(mode)`
+        // below does for its own `None`.
+        None => None,
+    };
+    let is_dir = st.mode.file_type == narf_filesystem::FileType::Dir;
+    let owners = file.owners();
+    if !access_permitted(mode, st.mode.perms, owners, is_dir, acl.as_ref(), eaccess) {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
+    // A filesystem with a check of its own (`fuse_access`, and `ovl_permission`
+    // of the real inode) can refuse what the mode allows, not the reverse.
+    ctx.set_return(match poll_blocking(file.access(mode, !eaccess)) {
+        Some(Ok(())) | Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
+            SyscallReturn::ok(0)
+        }
+        Some(Err(error)) => errno_ret(copy_fs_errno(error)),
+    });
 }
 
 /// `fs/open.c::access_override_creds` — unless `AT_EACCESS`, access(2)
@@ -374,23 +381,20 @@ fn access_accessor(
 /// `is_dir` selects Linux's directory override rules: CAP_DAC_READ_SEARCH
 /// grants search on a directory but never write, while on a regular file
 /// CAP_DAC_OVERRIDE cannot grant execute unless some execute bit is set.
-#[allow(clippy::too_many_arguments)]
-fn set_access_result(
-    ctx: &mut dyn TrapContext,
+fn access_permitted(
     mode: u32,
     perms: u16,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     is_dir: bool,
     acl: Option<&narf_filesystem::PosixAcl>,
     eaccess: bool,
-) {
+) -> bool {
     let request = narf_filesystem::AccessRequest {
         read: mode & 4 != 0,
         write: mode & 2 != 0,
         exec: mode & 1 != 0,
     };
-    let allowed = narf_filesystem::posix_access_ok_with_acl(
+    narf_filesystem::posix_access_ok_with_acl(
         narf_filesystem::FileOwner {
             uid,
             gid,
@@ -400,12 +404,7 @@ fn set_access_result(
         &access_accessor(current_task_id(), uid, gid, eaccess),
         request,
         acl,
-    );
-    ctx.set_return(if allowed {
-        SyscallReturn::ok(0)
-    } else {
-        errno_ret(EACCES)
-    });
+    )
 }
 
 pub(crate) fn sys_chown(ctx: &mut dyn TrapContext) {

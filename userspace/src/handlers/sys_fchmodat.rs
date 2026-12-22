@@ -29,6 +29,9 @@ fn metadata_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
         narf_filesystem::FsError::ArgumentListTooLong => E2BIG,
         narf_filesystem::FsError::Overflow => EOVERFLOW,
+        // A server's own answer, or none.
+        narf_filesystem::FsError::OperationNotPermitted => EPERM,
+        error if error.is_unanswered() => copy_fs_errno(error),
         _ => EIO,
     }
 }
@@ -106,13 +109,14 @@ fn fchmodat_common(ctx: &mut dyn TrapContext, flags: u64) {
         // or the restriction could be lifted by re-permissioning it), then
         // fchmodat2's AT_SYMLINK_NOFOLLOW landing on a symlink (EOPNOTSUPP),
         // then the owner test.
-        if !file.admits_caller() {
-            ctx.set_return(errno_ret(EACCES));
+        if let Err(errno) = attr_permission(&*file) {
+            ctx.set_return(errno_ret(errno));
             return;
         }
         let (uid, gid) = file.owners();
         let is_symlink = file.stat().mode.file_type == narf_filesystem::FileType::Symlink;
-        if let Err(errno) = chmod_setattr_check(task, file.inode_flags(), is_symlink, uid, gid) {
+        let (iflags, forced) = (file.inode_flags(), setattr_forced(&*file));
+        if let Err(errno) = chmod_setattr_check(task, iflags, is_symlink, uid, gid, forced) {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -152,12 +156,13 @@ fn chmod_dir(
         return;
     }
     // `fuse_setattr`, ahead of `setattr_prepare`.
-    if !dir.admits_caller() {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(errno) = dir_attr_permission(&*dir) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     let (uid, gid) = dir.dir_owners();
-    if let Err(errno) = chmod_setattr_check(task, path_inode_flags(path), false, uid, gid) {
+    let (iflags, forced) = (path_inode_flags(path), dir_setattr_forced(&*dir));
+    if let Err(errno) = chmod_setattr_check(task, iflags, false, uid, gid, forced) {
         ctx.set_return(errno_ret(errno));
         return;
     }

@@ -615,15 +615,25 @@ attribute changes, ioctl, directory changes, listxattr, and reading or writing
 `STATX_ALL` succeeds and tells only `st_dev` and what the mount knows
 (`fuse_getattr`), an `O_PATH` open through `/proc/<pid>/fd` is not refused,
 statfs succeeds with zeroes and FUSE_SUPER_MAGIC, and reads and writes of a
-file already open go on. For an admitted caller the VFS checks no modes unless
-the mount has `default_permissions` (`fuse_permission`): the daemon decides,
-and gets FUSE_ACCESS for access(2), chdir(2) and chroot(2); only a regular
-file without any execute bit stays not executable. With `default_permissions`
-the VFS goes by the owner and mode that the daemon reports, which it asks for
-again with FUSE_GETATTR when a directory's have expired. The mount listings
-show `user_id`, `group_id`, `default_permissions`, `allow_other` and
-`max_read` as given (`fuse_show_options`). The overlay adapter looks its layers
-up as the caller (EACCES below a directory that may not be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
+file already open go on. An admitted caller opens, truncates and executes a
+file as the owner and mode that the daemon reports for it allow. In a directory
+the daemon decides (`fuse_permission`), unless the mount has
+`default_permissions`: the VFS then checks no mode for searching, listing or
+changing it, chdir(2), chroot(2) and access(2) ask with FUSE_ACCESS, and a
+daemon without that request allows everything. access(2) of a file takes both,
+the mode and FUSE_ACCESS, which carries the caller's real ids but for
+`AT_EACCESS`. chmod and chown are the daemon's to allow too: FUSE_SETATTR goes
+out without an owner check (`ATTR_FORCE`), and mkdir(2) hands FUSE_MKDIR the
+mode and the umask. `user.*` xattrs are always checked by the mode. With
+`default_permissions` the VFS goes by the owner and mode for directories as
+well, and checks the owner for a chmod or chown. It asks for a directory's with
+FUSE_GETATTR when they have expired, and once more before it refuses by ones
+that have not; a daemon that is gone is ENOTCONN. Without FUSE_POSIX_ACL no ACL
+is asked for, and `O_TMPFILE` on a daemon without FUSE_TMPFILE is EOPNOTSUPP.
+The mount listings show `user_id`, `group_id`, `default_permissions`,
+`allow_other` and `max_read` as given (`fuse_show_options`). The overlay
+adapter looks its layers up as the caller (EACCES below a directory that may not
+be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
 a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),
 and hands the caller's credentials to the overlay. Names
 without a usable constructor, including XFS and the unconnected 9p/virtiofs

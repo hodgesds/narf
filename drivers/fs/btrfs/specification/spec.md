@@ -1168,7 +1168,7 @@ limits; registration does not add support for further on-disk features.
 A btrfs directory's access ACL is read from the xattr tree on every
 create and delete in it (`acl_of_dir`): there is no per-inode ACL cache like
 Linux's `i_acl`, and `DirOps::access_acl_present` stays "unknown", so the
-mode-only fast path of `dir_write_permitted` is never taken on btrfs.
+mode-only fast path of `dir_mode_permits_write` is never taken on btrfs.
 
 The create paths install an inherited access ACL through `set_xattr`, so it
 passes `posix_acl_update_mode`; Linux's `btrfs_init_inode_security` stores it

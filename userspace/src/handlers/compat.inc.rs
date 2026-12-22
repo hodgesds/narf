@@ -1613,8 +1613,9 @@ fn search_host_path(
     );
     if walked.is_some() {
         may_search_all(task, &mut search)?;
-    } else if !path_searchable_below(&host, path_components(&resolve_cwd_path(task, "/")), task) {
-        return Err(-EACCES);
+    } else {
+        let skip = path_components(&resolve_cwd_path(task, "/"));
+        path_searchable_below(&host, skip, task).map_err(|error| -copy_fs_errno(error))?;
     }
     Ok((host, new_search(0, None)))
 }
@@ -1626,9 +1627,7 @@ fn may_search_all(task: u64, search: &mut narf_filesystem::PinnedSearch) -> Resu
     for dentry in &search.dirs {
         // A mountpoint that exists in the mount table alone has no inode.
         if let Some(dir) = dentry.directory() {
-            if !dir_search_permitted_resolved(&*dir, task) {
-                return Err(-EACCES);
-            }
+            dir_search_permitted_resolved(&*dir, task).map_err(|error| -copy_fs_errno(error))?;
         }
     }
     if search.refused {
@@ -2969,8 +2968,10 @@ fn lookup_errno(
                 //
                 // It runs AFTER the type check, so a non-directory
                 // component is still -ENOTDIR rather than -EACCES.
-                if check_search && !dir_search_permitted(&prefix, task) {
-                    return EACCES;
+                if check_search {
+                    if let Err(error) = dir_search_permitted(&prefix, task) {
+                        return copy_fs_errno(error);
+                    }
                 }
             }
             // This ancestor did not resolve: its lookup's own error. A
@@ -3237,9 +3238,7 @@ pub(crate) fn user_path_lookup(
             Ok(found) => found,
             Err(error) => return Err(path_lookup_errno(&path, Some(error))),
         };
-    if !path_ancestors_searchable(&path, task) {
-        return Err(EACCES);
-    }
+    path_ancestors_searchable(&path, task).map_err(copy_fs_errno)?;
     if (directory || trailing_slash) && stat.mode.file_type != narf_filesystem::FileType::Dir {
         return Err(ENOTDIR);
     }
@@ -3261,20 +3260,20 @@ pub(crate) fn looked_up_permission(
     request: narf_filesystem::AccessRequest,
 ) -> Result<(), i64> {
     let is_dir = found.stat.mode.file_type == narf_filesystem::FileType::Dir;
-    let (mut perms, mut uid, mut gid) = (found.stat.mode.perms, found.uid, found.gid);
+    let check = |file: Option<&dyn narf_filesystem::FileOps>, perms, (uid, gid)| {
+        node_permission(task, file, perms, uid, gid, is_dir, request)
+    };
     let file = if is_dir {
         if let Some(dir) = resolve_dir_absolute(&found.path) {
-            if let Some(granted) = dir_permission_op(&*dir) {
-                return if granted { Ok(()) } else { Err(EACCES) };
-            }
-            perms = dir.dir_mode();
-            (uid, gid) = dir.dir_owners();
+            let permitted = || check(None, dir.dir_mode(), dir.dir_owners()).is_ok();
+            return dir_inode_permission(&*dir, permitted).map_err(copy_fs_errno);
         }
         None
     } else {
         resolve_file_absolute_ext(&found.path, follow)
     };
-    node_permission(task, file.as_deref(), perms, uid, gid, is_dir, request)
+    let owners = (found.uid, found.gid);
+    check(file.as_deref(), found.stat.mode.perms, owners)
 }
 
 /// Linux's `NAME_MAX` — the longest single pathname component.
@@ -3456,6 +3455,9 @@ type RetainedMountIdentity = (Option<u64>, bool);
 /// What a path stat learns of the object it lands on besides the metadata.
 #[derive(Default)]
 struct StatLanding {
+    /// The metadata is for a caller of stat(2), so what a directory shows is
+    /// brought up to date first ([`update_dir_attributes`]).
+    getattr: bool,
     mount: Option<RetainedMountIdentity>,
     /// The filesystem does not admit the caller. The object is there all the
     /// same: only `vfs_getattr` asks this, not the lookup.
@@ -3480,7 +3482,10 @@ fn stat_path_landing(
     path: &str,
     follow_final: bool,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
-    let mut landing = StatLanding::default();
+    let mut landing = StatLanding {
+        getattr: true,
+        ..Default::default()
+    };
     let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
     Ok((stat, landing))
 }
@@ -3516,6 +3521,11 @@ fn stat_ino_path_dir_aware_depth(
                 }
                 ProcFdLanding::Object(ops) => {
                     found.refused = !ops.admits_caller();
+                    if found.getattr && !found.refused {
+                        if let Some(dir) = ops.as_dir() {
+                            update_dir_attributes(&*dir)?;
+                        }
+                    }
                     Ok(path_stat_of(&*ops))
                 }
                 ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
@@ -3641,6 +3651,9 @@ fn stat_ino_path_dir_aware_depth(
     }
     if let Some(dir) = resolve_dir_absolute(path) {
         found.refused = !dir.admits_caller();
+        if found.getattr && !found.refused {
+            update_dir_attributes(&*dir)?;
+        }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();
         // A directory has a real mtime on any filesystem that tracks one;
@@ -3753,14 +3766,6 @@ struct DirFdFile {
 impl narf_filesystem::FileOps for DirFdFile {
     fn admits_caller(&self) -> bool {
         self.dir.admits_caller()
-    }
-
-    fn mode_check(&self) -> narf_filesystem::ModeCheck {
-        self.dir.mode_check()
-    }
-
-    fn access<'a>(&'a self, mask: u32) -> narf_filesystem::FsFuture<'a, ()> {
-        self.dir.dir_access(mask)
     }
 
     fn ino(&self) -> u64 {
