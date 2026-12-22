@@ -2689,8 +2689,13 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(EISDIR)); // -EISDIR
                 return;
             }
-            // An `O_PATH` open has no `security_file_open`.
+            // An `O_PATH` open has neither `may_open`'s permission check nor
+            // `security_file_open`.
             if flags & O_PATH == 0 {
+                if !dir_read_permitted(&*dirops, task) {
+                    ctx.set_return(errno_ret(EACCES));
+                    return;
+                }
                 let dir = crate::landlock::Found::Dir(&*dirops);
                 match crate::landlock::file_open(task, path, dir, landlock_open) {
                     Ok(denied) => reservation.deny_landlock(denied),
@@ -20720,16 +20725,43 @@ fn dir_search_permitted(path: &str, task: u64) -> bool {
 /// check search permission; re-resolving the same path for the second
 /// question doubled their path-walk cost.
 fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
+    let search = narf_filesystem::AccessRequest {
+        read: false,
+        write: false,
+        exec: true,
+    };
+    dir_permitted(dir, task, search)
+}
+
+/// `inode_permission(idmap, dir, MAY_READ)`: may `task` open the directory to
+/// list it?
+fn dir_read_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
+    let read = narf_filesystem::AccessRequest {
+        read: true,
+        write: false,
+        exec: false,
+    };
+    dir_permitted(dir, task, read)
+}
+
+/// [`dir_search_permitted_resolved`] or [`dir_read_permitted`].
+fn dir_permitted(
+    dir: &dyn narf_filesystem::DirOps,
+    task: u64,
+    request: narf_filesystem::AccessRequest,
+) -> bool {
     let (uid, gid) = dir.dir_owners();
     let mode = dir.dir_mode();
     // Every open asks this of every directory on its way, so where the mode
     // alone decides it does so here: see [`dir_write_permitted`]. The owner is
     // never subject to an ACL.
+    let wanted = u16::from(request.read) * 0o4 + u16::from(request.exec);
+    let others = wanted * 0o11;
     if current_host_fsuid(task) == uid {
-        if mode & 0o100 != 0 {
+        if mode & (wanted << 6) == wanted << 6 {
             return true;
         }
-    } else if mode & 0o011 == 0o011 && dir.access_acl_present() == Some(false) {
+    } else if mode & others == others && dir.access_acl_present() == Some(false) {
         return true;
     }
     let acl = match poll_blocking(narf_filesystem::acl_of_dir(
@@ -20750,16 +20782,12 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
             is_dir: true,
         },
         &accessor_for_inode(task, uid, gid),
-        narf_filesystem::AccessRequest {
-            read: false,
-            write: false,
-            exec: true,
-        },
+        request,
         acl.as_ref(),
     ) {
         return true;
     }
-    // `proc_fd_permission`: a process may always search its own `fd`
+    // `proc_fd_permission`: a process may always search and list its own `fd`
     // directory, whoever that belongs to.
     dir.as_any()
         .and_then(|any| any.downcast_ref::<narf_filesystem::procfs::pid_ext::ProcFdDir>())
