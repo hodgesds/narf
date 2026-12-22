@@ -2974,7 +2974,7 @@ fn open_impl_reserved(
                 &accessor_for_inode(task, file_uid, file_gid),
                 narf_filesystem::AccessRequest {
                     read: want_r,
-                    write: want_w,
+                    write: may_write,
                     exec: false,
                 },
                 acl.as_ref(),
