@@ -165,14 +165,11 @@ pub fn scan_group(d: &ReportDescriptor, vendor: u16, _product: u16) -> HidGroup 
                 }
             }
             FieldKind::Feature => {
-                for &(p, u) in &f.usages {
-                    if (p, u) == WIN8_FEATURE_USAGE_C5
-                        && f.report_count == 256
-                        && f.report_size == 8
-                    {
-                        mt_win8 = true;
-                    }
-                    if (p, u) == WIN8_FEATURE_USAGE_C6 && f.report_count == 1 && f.report_size == 8
+                for &(p, first, last) in &f.as_linux.usage_ranges {
+                    let has = |(page, u): (u16, u16)| p == page && (first..=last).contains(&u);
+                    if f.report_size == 8
+                        && ((has(WIN8_FEATURE_USAGE_C5) && f.report_count == 256)
+                            || (has(WIN8_FEATURE_USAGE_C6) && f.report_count == 1))
                     {
                         mt_win8 = true;
                     }

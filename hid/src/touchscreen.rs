@@ -45,7 +45,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
-use crate::descriptor::{Field, FieldKind, ReportDescriptor};
+use crate::descriptor::{Field, FieldFlags, FieldKind, ReportDescriptor};
 use crate::report::{extract, ReportError};
 use crate::usage::{digitizer, generic_desktop};
 
@@ -124,7 +124,8 @@ pub fn detect(d: &ReportDescriptor) -> Option<TouchscreenProfile> {
 
     // Walk the input fields in declaration order. As in the PTP probe in
     // `ptp.rs`, a member that a contact already has starts the next contact,
-    // whichever comes first in a finger.
+    // whichever comes first in a finger, once this one has its id and
+    // position; until then it is ignored (`mt_store_field`).
     let mut contacts: Vec<ContactFields> = Vec::new();
     let mut current: [Option<Field>; MEMBERS.len()] = core::array::from_fn(|_| None);
     let mut contact_count: Option<Field> = None;
@@ -135,8 +136,10 @@ pub fn detect(d: &ReportDescriptor) -> Option<TouchscreenProfile> {
         .iter()
         .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id)
     {
+        // Constant padding may name a usage, and is no data all the same.
         let usage = [digitizer::PAGE, generic_desktop::PAGE]
             .into_iter()
+            .filter(|_| !f.flags.contains(FieldFlags::CONSTANT))
             .find_map(|page| first_usage_on_page(f, page).map(|id| (page, id)));
         // Declared twice in a row, X and Y are the touch point and then the
         // centre of the contact (`ABS_MT_TOOL_X`), and anything else is
@@ -154,6 +157,9 @@ pub fn detect(d: &ReportDescriptor) -> Option<TouchscreenProfile> {
             continue;
         };
         if current[member].is_some() {
+            if !is_complete(&current) {
+                continue;
+            }
             contacts.extend(finish_contact(&mut current));
         }
         current[member] = Some(f.clone());
@@ -314,6 +320,11 @@ const MEMBERS: [(u16, u16); 9] = [
     (digitizer::PAGE, digitizer::WIDTH),
     (digitizer::PAGE, digitizer::HEIGHT),
 ];
+
+/// Whether a contact has its id, X and Y.
+fn is_complete(fields: &[Option<Field>; MEMBERS.len()]) -> bool {
+    fields[1..4].iter().all(Option::is_some)
+}
 
 /// The contact `fields` make up, if there is a Tip Switch among them.
 fn finish_contact(fields: &mut [Option<Field>; MEMBERS.len()]) -> Option<ContactFields> {

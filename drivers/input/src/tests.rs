@@ -12761,6 +12761,18 @@ fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
     if pop_touch().is_some() {
         return TestResult::Fail("duplicate must not emit a second event");
     }
+    // Nor does one that says the finger is up.
+    let f = __build_ptp_decoded_full_for_test(
+        &[(5, true, 110, 200), (5, false, 110, 200)],
+        false,
+        110,
+        2,
+    );
+    let emitted = dev.pump_ptp(&f);
+    let moved = pop_touch().is_some_and(|t| t.state == TouchState::Move);
+    if emitted != 1 || !moved || pop_touch().is_some() {
+        return TestResult::Fail("a lifted duplicate must not lift the finger");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
