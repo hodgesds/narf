@@ -22,6 +22,7 @@
 //! | `zero` ([`zero`]) | none | reads as zeroes, drops writes |
 //! | `error` ([`error`]) | none, or `<dev> <start>` | fails every request |
 //! | `crypt` ([`crypt`]) | [`crate::dm_crypt`] | encrypts onto a device |
+//! | `verity` ([`verity`]) | a hash tree and its root | checks what it reads |
 //!
 //! All sector numbers are 512-byte sectors, as in Linux. I/O is synchronous
 //! ([`crate::BlockDeviceSync`]): a request is cut at target and chunk
@@ -46,6 +47,7 @@ mod limits;
 pub mod linear;
 pub mod striped;
 mod tests;
+pub mod verity;
 pub mod zero;
 
 pub use device::{devt_text, TableDevice};
@@ -114,6 +116,9 @@ pub trait Target: Send + Sync {
     }
     /// Adjust the limits stacked from its devices (`io_hints`).
     fn io_hints(&self, _limits: &mut Limits) {}
+    /// The device was suspended: nothing is in the target now
+    /// (`postsuspend`).
+    fn postsuspend(&self) {}
     /// Handle a message (`dmsetup message`): the reply, if it has one. The
     /// error is a positive errno.
     fn message(&self, _argv: &[String]) -> Result<Option<String>, i32> {
@@ -129,6 +134,8 @@ pub trait Target: Send + Sync {
 pub trait EventSink: Send + Sync {
     /// A target reported a change of state worth waking waiters for.
     fn table_event(&self);
+    /// A target announces `key=value` in a CHANGE uevent of the device.
+    fn uevent(&self, _key: &str, _value: &str) {}
 }
 
 /// Where a table's targets report events (`dm_table_event`). Events of a
@@ -148,11 +155,21 @@ impl Default for TableEvent {
 }
 
 impl TableEvent {
+    fn sink(&self) -> Option<Arc<dyn EventSink>> {
+        self.0.lock().as_ref().and_then(Weak::upgrade)
+    }
+
     /// Report an event.
     pub fn trigger(&self) {
-        let sink = self.0.lock().as_ref().and_then(Weak::upgrade);
-        if let Some(sink) = sink {
+        if let Some(sink) = self.sink() {
             sink.table_event();
+        }
+    }
+
+    /// Announce `key=value` in a CHANGE uevent of the device.
+    pub fn uevent(&self, key: &str, value: &str) {
+        if let Some(sink) = self.sink() {
+            sink.uevent(key, value);
         }
     }
 }
@@ -210,6 +227,11 @@ pub struct TargetType {
     pub name: &'static str,
     /// Version, as `dmsetup targets` lists it.
     pub version: [u32; 3],
+    /// May not be mixed with other types, nor replaced by another
+    /// (`DM_TARGET_IMMUTABLE`).
+    immutable: bool,
+    /// May stand in for any type (`DM_TARGET_WILDCARD`).
+    wildcard: bool,
     ctr: Ctr,
 }
 
@@ -224,30 +246,48 @@ impl core::fmt::Debug for TargetType {
 
 /// Every target type.
 pub static TARGET_TYPES: &[TargetType] = &[
+    // First: what `Table::from_crypt` refers to.
     TargetType {
         name: "crypt",
         version: [1, 17, 0],
+        immutable: false,
+        wildcard: false,
         ctr: crypt::ctr,
     },
     TargetType {
         name: "striped",
         version: [1, 6, 0],
+        immutable: false,
+        wildcard: false,
         ctr: striped::ctr,
     },
     TargetType {
         name: "linear",
         version: [1, 4, 0],
+        immutable: false,
+        wildcard: false,
         ctr: linear::ctr,
     },
     TargetType {
         name: "zero",
         version: [1, 2, 0],
+        immutable: false,
+        wildcard: false,
         ctr: zero::ctr,
     },
     TargetType {
         name: "error",
         version: [1, 7, 0],
+        immutable: false,
+        wildcard: true,
         ctr: error::ctr,
+    },
+    TargetType {
+        name: "verity",
+        version: [1, 10, 0],
+        immutable: true,
+        wildcard: false,
+        ctr: verity::ctr,
     },
 ];
 
@@ -307,6 +347,7 @@ pub(crate) fn parse_sector(s: &str) -> Option<u64> {
 struct Slot {
     begin: u64,
     len: u64,
+    ty: &'static TargetType,
     target: Box<dyn Target>,
 }
 
@@ -368,6 +409,15 @@ impl<'a> TableBuilder<'a> {
             errno,
         };
         let ty = target_type(kind).ok_or_else(|| of_type("unknown target type", errno::EINVAL))?;
+        // The table's immutable type, or this one, mixed with another.
+        if let Some(first) = self.slots.first() {
+            if (first.ty.immutable || ty.immutable) && first.ty.name != ty.name {
+                return Err(of_type(
+                    "immutable target type cannot be mixed with other target types",
+                    errno::EINVAL,
+                ));
+            }
+        }
         if begin != self.sectors() {
             return Err(of_type("Gap in table", errno::EINVAL));
         }
@@ -379,7 +429,12 @@ impl<'a> TableBuilder<'a> {
             lookup: self.lookup,
         };
         let target = (ty.ctr)(&mut context, params).map_err(|e| of_type(e.message, e.errno))?;
-        self.slots.push(Slot { begin, len, target });
+        self.slots.push(Slot {
+            begin,
+            len,
+            ty,
+            target,
+        });
         Ok(())
     }
 
@@ -447,6 +502,7 @@ impl Table {
             slots: alloc::vec![Slot {
                 begin: 0,
                 len: target.sectors(),
+                ty: &TARGET_TYPES[0],
                 target: Box::new(target),
             }],
             devices: alloc::vec![device],
@@ -480,6 +536,26 @@ impl Table {
         match self.slots.as_slice() {
             [slot] => slot.target.as_crypt(),
             _ => None,
+        }
+    }
+
+    /// The immutable type the table is made of
+    /// (`dm_table_get_immutable_target_type`).
+    pub fn immutable_type(&self) -> Option<&'static str> {
+        let ty = self.slots.first()?.ty;
+        ty.immutable.then_some(ty.name)
+    }
+
+    /// Whether the table may replace one of the immutable type `ty`:
+    /// it is of that type, or has a target that stands in for any.
+    pub fn may_replace(&self, ty: &str) -> bool {
+        self.immutable_type() == Some(ty) || self.slots.iter().any(|s| s.ty.wildcard)
+    }
+
+    /// The device holding the table was suspended.
+    pub fn postsuspend(&self) {
+        for slot in &self.slots {
+            slot.target.postsuspend();
         }
     }
 

@@ -747,7 +747,7 @@ pub struct Table;  // sectors, devices, status(StatusType), message(sector, argv
                    // read / write / discard / flush, set_event_sink
 pub trait Target { name, read, write, discard, status, spans, discards, flushes,
                    io_hints, message, as_crypt }
-pub static TARGET_TYPES: &[TargetType];          // crypt, striped, linear, zero, error
+pub static TARGET_TYPES: &[TargetType]; // crypt, striped, linear, zero, error, verity
 pub struct TableDevice;                          // a registered device, once per table
 pub struct Limits;                               // blk_stack_limits
 ```
@@ -765,6 +765,21 @@ every device once. FUA is passed to the devices. Discards need every target to
 take them and, but for `zero` and `error`, every device below. `striped`
 counts I/O errors per stripe, marks a stripe failed in its status and raises a
 table event for the first errors.
+
+`verity` (`dm/verity/`, read-only tables) checks every data block against a
+hash tree, formats 1 and 0, with any hash of the crypto API. Verified hash
+blocks are kept (2 MiB, dropped on suspension). A corrupt block fails the read
+with an I/O error, sets the status to `C`, is logged and is announced in a
+CHANGE uevent (`DM_VERITY_ERR_BLOCK_NR=<0 data|1 hash>,<block>`), the last two
+for the first 100. `ignore_corruption`, `restart_on_corruption` (through
+`verity::install_restart`), `panic_on_corruption`, `ignore_zero_blocks`,
+`check_at_most_once` and `try_verify_in_tasklet` (no effect: reads verify where
+they are issued) are taken, and so are the four FEC options: a block that is
+corrupt or unreadable is rebuilt from Reed-Solomon parity, first by the code
+alone, then with the hashes naming the bad blocks. Root hash signatures
+(`root_hash_sig_key_desc`) are refused as unrecognized, as by a kernel built
+without them: there is no PKCS#7 verification. A table holding `verity` is not
+replaced by one of another type, except `error`'s.
 
 `QueueKnobs::restack(dev)` takes over the limits of a stacked device whose
 table changed.

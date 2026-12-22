@@ -52,6 +52,8 @@ struct State {
 /// See the module docs.
 pub(super) struct LiveDevice {
     state: IrqSafeSpinLock<State>,
+    /// `dm-<minor>`, once it is registered.
+    name: IrqSafeSpinLock<Option<&'static str>>,
     removed: AtomicBool,
     /// Woken when I/O may enter again and when the last request leaves a
     /// suspended device (`md->wait`).
@@ -64,6 +66,7 @@ impl Default for LiveDevice {
     fn default() -> Self {
         Self {
             state: IrqSafeSpinLock::new(State::default()),
+            name: IrqSafeSpinLock::new(None),
             removed: AtomicBool::new(false),
             gate: WaitQueue::new(),
             event_nr: AtomicU32::new(0),
@@ -104,6 +107,11 @@ fn waiter_id() -> u64 {
 }
 
 impl LiveDevice {
+    /// Tell the device its registered name, which its uevents need.
+    pub(super) fn set_name(&self, name: &'static str) {
+        *self.name.lock() = Some(name);
+    }
+
     /// The table in use (`dm_get_live_table`).
     pub(super) fn table(&self) -> Option<Arc<Table>> {
         self.state.lock().bound.as_ref().map(|b| b.table.clone())
@@ -159,6 +167,9 @@ impl LiveDevice {
     pub(super) fn suspend(&self) {
         self.state.lock().blocked = true;
         self.sleep_until(|live| live.state.lock().in_flight == 0);
+        if let Some(table) = self.table() {
+            table.postsuspend();
+        }
     }
 
     /// Let requests in again (`__dm_resume`). Refused without a table.
@@ -263,6 +274,12 @@ impl EventSink for LiveDevice {
         self.event_nr.fetch_add(1, Ordering::AcqRel);
         self.events.wake(crate::POLL_IN);
         issue_global_event();
+    }
+    fn uevent(&self, key: &str, value: &str) {
+        let name = *self.name.lock();
+        if let Some(name) = name {
+            crate::sysfs::block_uevent(name, crate::uevent::UeventAction::Change, &[(key, value)]);
+        }
     }
 }
 

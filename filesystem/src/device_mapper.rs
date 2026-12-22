@@ -263,6 +263,7 @@ fn publish(
         return Err(FsError::AlreadyExists);
     }
     register(registry_name, live.clone())?;
+    live.set_name(registry_name);
     let guarded = narf_block::find_block_device(registry_name).ok_or(FsError::NoDevice)?;
     let map = Arc::new(Mapping {
         registry_name,

@@ -119,6 +119,7 @@ const UUID: core::ops::Range<usize> = 176..176 + MAX_UUID;
 fn errno_error(errno: i32) -> FsError {
     match errno {
         errno::ENOENT => FsError::NotFound,
+        errno::E2BIG => FsError::ArgumentListTooLong,
         errno::ENOMEM => FsError::OutOfMemory,
         errno::ENODEV => FsError::NoDevice,
         errno::EROFS => FsError::ReadOnly,
@@ -351,8 +352,15 @@ fn table_load(b: &mut [u8], size: usize) -> Result<(), FsError> {
     b[FIXED..].zeroize();
     // Status never shows a volume key, so a crypt table read back and loaded
     // again carries a zero key: refuse to replace a live one's.
-    if table.has_crypt() && map.live.table().is_some_and(|live| live.has_crypt()) {
+    if table.has_crypt() && map.live.table().is_some_and(|t| t.has_crypt()) {
         return Err(FsError::Busy);
+    }
+    let live = map.live.table();
+    if let Some(ty) = live.as_ref().and_then(|t| t.immutable_type()) {
+        // "can't replace immutable target type"
+        if !table.may_replace(ty) {
+            return Err(FsError::InvalidData);
+        }
     }
     // `dm_setup_md_queue`: the first table is also checked against its
     // devices here; a later one when it is bound.
