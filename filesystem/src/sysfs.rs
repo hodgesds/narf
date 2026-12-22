@@ -2323,14 +2323,10 @@ fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobjec
 }
 
 /// The partitions of `disk` changed: REMOVE for those that went, CHANGE for
-/// the disk when its table was read, ADD for those that came
+/// the disk when it was read again and has a table, ADD for those that came
 /// (`bdev_disk_changed`). Before boot queues the block ADD events only the
 /// tree is brought up to date, and theirs go out with the others.
-pub(crate) fn partitions_changed(
-    disk: &str,
-    change: &narf_block::registry::PartitionChange,
-    table: bool,
-) {
+pub(crate) fn partitions_changed(disk: &str, change: &narf_block::registry::PartitionChange) {
     let announce = BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire);
     if announce {
         // Their directories are there until the refresh.
@@ -2344,7 +2340,7 @@ pub(crate) fn partitions_changed(
     if !announce {
         return;
     }
-    if table {
+    if change.table {
         let registered = narf_block::block_devices();
         let node = registered
             .iter()

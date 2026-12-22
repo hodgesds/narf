@@ -97,6 +97,9 @@ const LOOP_CTL_REMOVE: u32 = 0x4c81;
 /// `LOOP_CTL_GET_FREE`.
 const LOOP_CTL_GET_FREE: u32 = 0x4c82;
 
+/// `CAP_SYS_ADMIN`.
+const CAP_SYS_ADMIN: u32 = 21;
+
 /// `LO_FLAGS_READ_ONLY`.
 const LO_FLAGS_READ_ONLY: u32 = 1;
 /// `LO_FLAGS_AUTOCLEAR`.
@@ -397,7 +400,7 @@ fn publish(device: &Arc<LoopDevice>) {
 /// valid partition table) registers nothing, as on Linux.
 fn scan_partitions(device: &Arc<LoopDevice>) {
     match narf_block::partition::rescan(device.name) {
-        Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &change, true),
+        Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &change),
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -411,7 +414,7 @@ fn scan_partitions(device: &Arc<LoopDevice>) {
 /// Withdraw a device from the block registry, partitions first.
 fn unpublish(device: &LoopDevice) {
     let change = narf_block::partition::drop_partitions(device.name);
-    crate::sysfs::partitions_changed(device.name, &change, false);
+    crate::sysfs::partitions_changed(device.name, &change);
     drop(change);
     narf_block::unregister_block_device(device.name);
     crate::sysfs::refresh_block_devices();
@@ -1003,10 +1006,11 @@ impl FileOps for LoopFile {
             let result = loop_ioctl(&self.device, cmd, arg, context);
             return Box::pin(async move { result });
         }
-        // `GD_SUPPRESS_PART_SCAN` until `LO_FLAGS_PARTSCAN` is given.
-        // `BLKPG` works either way.
+        // `GD_SUPPRESS_PART_SCAN` until `LO_FLAGS_PARTSCAN` is given, for
+        // who may ask at all. `BLKPG` works either way.
         if cmd == crate::devfs_block::BLKRRPART
             && self.device.state.lock().flags & LO_FLAGS_PARTSCAN == 0
+            && crate::caller_capable(CAP_SYS_ADMIN)
         {
             return Box::pin(async { Err(FsError::InvalidData) });
         }

@@ -385,7 +385,7 @@ fn partition_ioctls() -> Result<(), &'static str> {
     if !matches!(pg(1, 1, 65536, 32768), Err(FsError::PermissionDenied))
         || !matches!(
             crate::wait_sync(node.ioctl_user(BLKRRPART, 0, &ctx)),
-            Err(FsError::PermissionDenied | FsError::InvalidData)
+            Err(FsError::PermissionDenied)
         )
     {
         return Err("partitions changed without CAP_SYS_ADMIN");

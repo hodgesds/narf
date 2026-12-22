@@ -695,6 +695,8 @@ pub struct PartitionChange {
     pub removed: Vec<RegisteredBlockDevice>,
     /// Partitions registered.
     pub added: Vec<RegisteredBlockDevice>,
+    /// The disk was read again and has a table.
+    pub table: bool,
 }
 
 impl RegisteredBlockDevice {
@@ -710,7 +712,8 @@ impl RegisteredBlockDevice {
 
     /// Someone other than the registry holds the device: an open file, a
     /// mount, a device stacked on it (`bd_openers`). Asked of an entry still
-    /// in the registry, under its lock.
+    /// in the registry, under its lock. A look at the registry
+    /// ([`block_devices`]) holds every device while it lasts.
     fn is_held(&self) -> bool {
         Arc::strong_count(&self.dev) > 1
     }
@@ -726,12 +729,39 @@ pub(crate) fn raw_disk(name: &str) -> Option<Arc<dyn BlockDeviceSync>> {
         .map(|e| e.raw.clone())
 }
 
-/// Some partition of `disk` is held (`disk->open_partitions`).
-pub(crate) fn partitions_held(disk: &str) -> bool {
-    REGISTRY
-        .lock()
+/// Some partition of `disk`, or partition `partno`, is held
+/// (`disk->open_partitions`), and not just by someone looking at the
+/// registry, who is waited for a moment.
+pub(crate) fn partitions_held(disk: &str, partno: Option<u32>) -> bool {
+    for _ in 0..256 {
+        let held = REGISTRY.lock().iter().any(|e| {
+            e.is_partition_of(disk) && (partno.is_none() || e.partno == partno) && e.is_held()
+        });
+        if !held {
+            return false;
+        }
+        for _ in 0..256 {
+            core::hint::spin_loop();
+        }
+    }
+    true
+}
+
+/// Whether `len` blocks at `start` meet a partition of `disk`.
+pub(crate) fn partitions_overlap(disk: &str, start: u64, len: u64) -> bool {
+    overlaps(&REGISTRY.lock(), disk, None, start, len)
+}
+
+/// `disk` is registered, and `raw` is still its driver's device.
+fn is_disk(
+    registered: &[RegisteredBlockDevice],
+    disk: &str,
+    raw: &Arc<dyn BlockDeviceSync>,
+) -> bool {
+    let id = Arc::as_ptr(raw).cast::<()>() as usize;
+    registered
         .iter()
-        .any(|e| e.is_partition_of(disk) && e.is_held())
+        .any(|e| e.name == disk && e.raw_id() == id)
 }
 
 fn list_partitions(
@@ -774,22 +804,29 @@ fn finish_change(
     PartitionChange {
         removed,
         added: listed.into_iter().map(|(entry, _)| entry).collect(),
+        table: false,
     }
 }
 
 /// Register `new` as the partitions of `disk` in place of those it has, in
-/// one step. Refused while one of these is held, unless `force`: a driver
-/// that brings a disk up again takes its old partitions back whoever holds
-/// them.
+/// one step. With `raw`, the driver's device `new` was read from, refused
+/// while one of these is held or if the disk is another by now. Without, never
+/// refused: a driver that brings a disk up again takes its old partitions back
+/// whoever holds them.
 pub(crate) fn replace_partitions(
     disk: &str,
     new: Vec<NewPartition>,
-    force: bool,
+    raw: Option<&Arc<dyn BlockDeviceSync>>,
 ) -> Result<PartitionChange, PartitionError> {
     let (removed, listed) = {
         let mut g = REGISTRY.lock();
-        if !force && g.iter().any(|e| e.is_partition_of(disk) && e.is_held()) {
-            return Err(PartitionError::Busy);
+        if let Some(raw) = raw {
+            if !is_disk(&g, disk, raw) {
+                return Err(PartitionError::NoDevice);
+            }
+            if g.iter().any(|e| e.is_partition_of(disk) && e.is_held()) {
+                return Err(PartitionError::Busy);
+            }
         }
         let removed: Vec<_> = g
             .iter()
@@ -818,14 +855,16 @@ fn overlaps(
         .any(|w| start < w.start().saturating_add(w.blocks()) && start + len > w.start())
 }
 
-/// `bdev_add_partition`: register `new` beside the partitions of `disk`.
+/// `bdev_add_partition`: register `new`, a window on `raw`, beside the
+/// partitions of `disk`.
 pub(crate) fn add_partition(
     disk: &str,
     new: NewPartition,
+    raw: &Arc<dyn BlockDeviceSync>,
 ) -> Result<PartitionChange, PartitionError> {
     let listed = {
         let mut g = REGISTRY.lock();
-        if !g.iter().any(|e| e.name == disk) {
+        if !is_disk(&g, disk, raw) {
             return Err(PartitionError::NoDevice);
         }
         let (start, len) = (new.window.start(), new.window.blocks());
@@ -857,24 +896,30 @@ pub(crate) fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChang
 }
 
 /// `bdev_resize_partition`: give partition `partno`, which starts at `start`,
-/// `len` blocks. Its holders see the new size at once.
+/// `len` blocks of the disk's `capacity`. Its holders see the new size at
+/// once.
 pub(crate) fn resize_partition(
     disk: &str,
     partno: u32,
     start: u64,
     len: u64,
+    capacity: u64,
 ) -> Result<(), PartitionError> {
     let g = REGISTRY.lock();
-    let window = g
+    let (entry, window) = g
         .iter()
         .find(|e| e.is_partition_of(disk) && e.partno == Some(partno))
-        .and_then(|e| e.window.as_ref())
+        .and_then(|e| Some((e, e.window.as_ref()?)))
         .ok_or(PartitionError::NoDevice)?;
-    if window.start() != start {
+    let fits = start.checked_add(len).is_some_and(|end| end <= capacity);
+    if window.start() != start || len == 0 || !fits {
         return Err(PartitionError::Invalid);
     }
     if overlaps(&g, disk, Some(partno), start, len) {
         return Err(PartitionError::Busy);
+    }
+    if len > window.blocks() && crate::disk_policy::singled_out(entry.dev_id) {
+        return Err(PartitionError::Protected);
     }
     window.resize(len);
     Ok(())
@@ -980,16 +1025,18 @@ pub(crate) fn knobs_by_name(
         .map(|entry| (entry.knobs.clone(), entry.dev.clone()))
 }
 
-/// Unregister a block device by name.  No-op if the name is not
-/// present.  Used by hot-unplug paths and by test teardown.
+/// Unregister a block device by name, and with a disk its partitions, which
+/// userspace may have added behind the driver's back (`BLKPG`). No-op if the
+/// name is not present. Used by hot-unplug paths and by test teardown.
 pub fn unregister_block_device(name: &str) {
-    let removed = {
+    let removed: Vec<_> = {
         let mut g = REGISTRY.lock();
-        g.iter()
-            .position(|e| e.name == name)
-            .map(|pos| g.remove(pos))
+        let gone = |e: &RegisteredBlockDevice| e.name == name || e.is_partition_of(name);
+        let removed = g.iter().filter(|e| gone(e)).cloned().collect();
+        g.retain(|e| !gone(e));
+        removed
     };
-    if let Some(entry) = removed {
+    for entry in &removed {
         crate::disk_policy::note_unregistered(entry.dev_id);
     }
 }

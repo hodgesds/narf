@@ -921,6 +921,25 @@ fn dev_writable(dev: DevId) -> bool {
     dev != 0 && !REVOKED.load(Ordering::Acquire) && DESIGNATED_DEV.load(Ordering::Acquire) == dev
 }
 
+/// Designate `dev` without the checks of [`designate_root`].
+#[doc(hidden)]
+pub fn __designate_for_test(dev: DevId) {
+    DESIGNATED_DEV.store(dev, Ordering::Release);
+}
+
+/// Whether the active policy lets `dev` be written for being that very
+/// registration, and not for the medium it is on. What it covers must not
+/// grow then.
+pub(crate) fn singled_out(dev: DevId) -> bool {
+    match policy() {
+        DiskPolicy::All => false,
+        DiskPolicy::BootOnly => esp::writable(dev),
+        DiskPolicy::RootRo | DiskPolicy::RootRw => {
+            dev_writable(dev) || esp::writable(dev) || log_stick_writable(dev)
+        }
+    }
+}
+
 // ── The guard ───────────────────────────────────────────────────────
 
 /// Number of writes refused by the policy since boot (all devices).

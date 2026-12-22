@@ -668,6 +668,8 @@ struct Found {
 struct PartitionTable {
     partitions: Vec<Found>,
     is_gpt: bool,
+    /// Something Linux has a parser for, if maybe without a partition.
+    known: bool,
 }
 
 fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
@@ -676,8 +678,10 @@ fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
     disk.read(0, 1, &mut sector0).map_err(ScanError::Mbr)?;
     let mbr = parse_mbr(&sector0).map_err(ScanError::MbrSignature)?;
     if !is_gpt_protective(&mbr) {
+        let found = msdos::partitions(disk, &sector0, &mbr);
         return Ok(PartitionTable {
-            partitions: msdos::partitions(disk, &sector0, &mbr),
+            known: found.is_some(),
+            partitions: found.unwrap_or_default(),
             is_gpt: false,
         });
     }
@@ -716,6 +720,7 @@ fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
     Ok(PartitionTable {
         partitions,
         is_gpt: true,
+        known: true,
     })
 }
 
@@ -725,8 +730,8 @@ fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
 fn interned(name: String) -> &'static str {
     static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
     let mut names = NAMES.lock();
-    if let Some(known) = names.iter().find(|known| **known == name) {
-        return *known;
+    if let Some(known) = names.iter().copied().find(|known| *known == name) {
+        return known;
     }
     let name: &'static str = Box::leak(name.into_boxed_str());
     names.push(name);
@@ -781,10 +786,12 @@ pub fn scan_and_register_partitions(
     parent: Arc<dyn BlockDeviceSync>,
     parent_name: &str,
 ) -> Result<ScanReport, ScanError> {
-    let PartitionTable { partitions, is_gpt } = read_table(&*parent)?;
+    let PartitionTable {
+        partitions, is_gpt, ..
+    } = read_table(&*parent)?;
     let new = windows(&parent, parent_name, partitions);
     // By force: never refused.
-    let change = registry::replace_partitions(parent_name, new, true).unwrap_or_default();
+    let change = registry::replace_partitions(parent_name, new, None).unwrap_or_default();
     log_partitions(parent_name, &change);
     Ok(ScanReport {
         registered: change.added.iter().map(|e| String::from(e.name)).collect(),
@@ -812,27 +819,35 @@ pub enum PartitionError {
     /// A partition is in use, the ranges overlap, or the number is taken
     /// (EBUSY).
     Busy,
+    /// `narf.disks` lets the partition be written for what it is, not what it
+    /// would grow over (EPERM).
+    Protected,
 }
 
 /// Read the partition table of the registered disk `disk` again and register
 /// what it describes now (`BLKRRPART`, `bdev_disk_changed`). Refused while a
 /// partition is in use. A disk without a table loses its partitions; so does
-/// one whose table cannot be read, and the error is in the result.
+/// one whose first block cannot be read, and the error is in the result.
 pub fn rescan(disk: &str) -> Result<(PartitionChange, Option<BlockIoError>), PartitionError> {
     let raw = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
-    if registry::partitions_held(disk) {
+    if registry::partitions_held(disk, None) {
         return Err(PartitionError::Busy);
     }
-    let (found, error) = match read_table(&*raw) {
-        Ok(table) => (table.partitions, None),
-        Err(ScanError::Mbr(e) | ScanError::Gpt(e) | ScanError::EntriesRead(e)) => {
-            (Vec::new(), Some(e))
-        }
-        Err(ScanError::MbrSignature(_) | ScanError::GptHeader(_) | ScanError::EntriesTooLarge) => {
-            (Vec::new(), None)
-        }
+    // `bdev_disk_changed` reads nothing from a disk of no size.
+    let read = (raw.capacity() != 0).then(|| read_table(&*raw)).transpose();
+    let (table, error) = match read {
+        Ok(table) => (table, None),
+        Err(ScanError::Mbr(error)) => (None, Some(error)),
+        // `efi_partition` takes a GPT it cannot read for none.
+        Err(_) => (None, None),
     };
-    let change = registry::replace_partitions(disk, windows(&raw, disk, found), false)?;
+    let known = table.as_ref().is_some_and(|table| table.known);
+    let found = table.map_or_else(Vec::new, |table| table.partitions);
+    let new = windows(&raw, disk, found);
+    // Whoever looked at a partition while the table was read is done soon.
+    let _ = registry::partitions_held(disk, None);
+    let mut change = registry::replace_partitions(disk, new, Some(&raw))?;
+    change.table = known;
     log_partitions(disk, &change);
     Ok((change, error))
 }
@@ -840,7 +855,7 @@ pub fn rescan(disk: &str) -> Result<(PartitionChange, Option<BlockIoError>), Par
 /// Unregister the partitions of `disk`, whoever holds them: the disk is going
 /// away.
 pub fn drop_partitions(disk: &str) -> PartitionChange {
-    registry::replace_partitions(disk, Vec::new(), true).unwrap_or_default()
+    registry::replace_partitions(disk, Vec::new(), None).unwrap_or_default()
 }
 
 /// `end` of `blocks` ones at `start`, which must lie on the disk.
@@ -861,6 +876,9 @@ pub fn add_partition(
 ) -> Result<PartitionChange, PartitionError> {
     let raw = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
     on_disk(&*raw, start, blocks)?;
+    if registry::partitions_overlap(disk, start, blocks) {
+        return Err(PartitionError::Busy);
+    }
     if !(1..MAX_PARTITIONS).contains(&partno) {
         return Err(PartitionError::Invalid);
     }
@@ -870,7 +888,7 @@ pub fn add_partition(
         blocks,
         metadata: PartitionMetadata::default(),
     };
-    let change = registry::add_partition(disk, window(&raw, disk, found))?;
+    let change = registry::add_partition(disk, window(&raw, disk, found), &raw)?;
     log_partitions(disk, &change);
     Ok(change)
 }
@@ -878,12 +896,14 @@ pub fn add_partition(
 /// `BLKPG_DEL_PARTITION`: unregister partition `partno` of `disk`. Refused
 /// while it is in use.
 pub fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChange, PartitionError> {
+    let _ = registry::partitions_held(disk, Some(partno));
     registry::delete_partition(disk, partno)
 }
 
 /// `BLKPG_RESIZE_PARTITION`: give partition `partno` of `disk`, which must
 /// start at `start`, `blocks` logical blocks. It may be in use, as for
-/// growing a mounted filesystem.
+/// growing a mounted filesystem. One that is writable only because
+/// [`crate::disk_policy`] singled it out does not grow.
 pub fn resize_partition(
     disk: &str,
     partno: u32,
@@ -891,6 +911,5 @@ pub fn resize_partition(
     blocks: u64,
 ) -> Result<(), PartitionError> {
     let raw = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
-    on_disk(&*raw, start, blocks)?;
-    registry::resize_partition(disk, partno, start, blocks)
+    registry::resize_partition(disk, partno, start, blocks, raw.capacity())
 }

@@ -74,9 +74,9 @@ These are real differences, not hidden behind a blanket “compatible” claim.
 ### Medium priority
 
 1. **Block device allocation authority.** Registered block devices currently
-   receive extended major 259 and an enumeration-order minor. Drivers do not
-   publish an authoritative Linux major/minor pair, so identities may change
-   if registration order changes.
+   receive extended major 259 and the lowest free minor, which they keep while
+   registered. Drivers do not publish an authoritative Linux major/minor pair,
+   so identities may change if registration order changes.
 2. **Filesystem UUID aliases.** Partition labels and GPT PARTUUIDs are known;
    filesystem UUIDs are not scanned, leaving `/dev/disk/by-uuid` empty.
 3. **Dynamic node backing.** A userspace-created mknod without a registered

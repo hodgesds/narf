@@ -256,14 +256,15 @@ resizes one partition without looking at the table (block §3.5). Both need
 partition to be removed must not be in use, and one to be added must not take
 blocks or a number of another (`EBUSY`); a range that is empty, unaligned to
 the logical block or past the end of the disk is `EINVAL`, and a partition
-that does not exist `ENXIO`. `BLKRRPART` is `EINVAL` on a device-mapper disk,
+that does not exist `ENXIO`. A partition that is writable only by a
+`narf.disks` designation cannot grow (`EPERM`). `BLKRRPART` is `EINVAL` on a device-mapper disk,
 and on a loop device without `LO_FLAGS_PARTSCAN`, which `BLKPG` does not need.
 `sysfs::partitions_changed` then brings the tree up to date and emits `remove`
-for the partitions that went, `change` for the disk when its table was read,
-and `add` for those that came.
+for the partitions that went, `change` for the disk when it was read again and
+has a table, and `add` for those that came.
 LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
-and `BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
-accepts it.
+`BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
+accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
 
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`

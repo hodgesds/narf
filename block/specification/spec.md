@@ -301,7 +301,7 @@ is registered as its first 1 KiB. A sector whose boot indicators are neither
 0x00 nor 0x80 is a boot sector and no table. A partition of either kind that
 starts past the end of the disk is left out, and one that ends there is cut.
 LINUX-GAP: BSD, Solaris x86, Minix and Unixware labels inside a primary
-partition are not looked for.
+partition are not looked for, nor is the label of AIX.
 
 ```rust
 pub fn rescan(disk: &str)
@@ -318,11 +318,16 @@ pub fn resize_partition(disk: &str, partno: u32, start: u64, blocks: u64)
 These change the partitions of a registered disk (`BLKRRPART`, `BLKPG`). The
 registry swaps the entries in one step under its lock. `rescan` and
 `delete_partition` answer `Busy` while a partition they would remove is in use,
-that is while anyone but the registry holds its guard; `add_partition` and
+that is while anyone but the registry holds its guard (someone who only looks
+at the registry is waited for a moment); `add_partition` and
 `resize_partition` answer it for blocks or a number another partition has.
 `rescan` drops the partitions of a disk whose table is gone or cannot be read,
-and reports the read error. `resize_partition` changes the length in place, so
-a mounted partition's holders and queues see it at once. A partition keeps one
+reports an error reading the first block, and tells in `PartitionChange::table`
+whether there is a table. `resize_partition` changes the length in place, so
+a mounted partition's holders and queues see it at once. A partition that
+`narf.disks` or `narf.esp_rw` singles out for writing may shrink but not grow
+(`Protected`), or it would take in blocks the policy keeps read-only.
+Unregistering a disk unregisters its partitions. A partition keeps one
 interned name for each number, however often its disk is read.
 
 Targeted lookups clone only the matched device `Arc`; they do not allocate an

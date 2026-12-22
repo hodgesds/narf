@@ -232,8 +232,18 @@ fn block_sizes_and_signatures() -> Result<(), &'static str> {
     );
     // A boot sector has the signature as well, but no boot indicators.
     disk.bytes.lock()[446] = 0x20;
-    rescan(DISK).map_err(|_| "rescan of a boot sector")?;
-    check!(partitions().is_empty(), "a boot sector taken for a table");
+    let (change, _) = rescan(DISK).map_err(|_| "rescan of a boot sector")?;
+    check!(
+        partitions().is_empty() && !change.table,
+        "a boot sector taken for a table"
+    );
+    // Linux knows that of a FAT filesystem.
+    disk.bytes.lock()[14..22].copy_from_slice(&[1, 0, 2, 0, 2, 0, 0, 0xf8]);
+    let (change, _) = rescan(DISK).map_err(|_| "rescan of a FAT boot sector")?;
+    check!(
+        partitions().is_empty() && change.table,
+        "a FAT boot sector not recognized"
+    );
     // Neither is a protective MBR whose GPT is not where it says.
     disk.put_table(0, &[(0xee, 2, 100), (0x83, 16, 8)]);
     rescan(DISK).map_err(|_| "rescan of a protective MBR")?;
@@ -277,6 +287,7 @@ fn table_reread() -> Result<(), &'static str> {
         change.removed.len() == 2 && change.added.len() == 1 && error.is_none(),
         "what the rescan did"
     );
+    check!(change.table, "a table that was read");
     drop(change);
     check!(
         listed(&[("ptdisk0p1", 64, 50, "1234abcd-01")]),
@@ -295,9 +306,9 @@ fn table_reread() -> Result<(), &'static str> {
 
     // Unreadable: the partitions go and the error is told.
     disk.failing.store(true, Ordering::Relaxed);
-    let (_, error) = rescan(DISK).map_err(|_| "rescan of a failing disk")?;
+    let (change, error) = rescan(DISK).map_err(|_| "rescan of a failing disk")?;
     check!(
-        error == Some(BlockIoError::DriverError) && partitions().is_empty(),
+        error == Some(BlockIoError::DriverError) && !change.table && partitions().is_empty(),
         "a table that cannot be read"
     );
     disk.failing.store(false, Ordering::Relaxed);
@@ -316,6 +327,10 @@ fn table_reread() -> Result<(), &'static str> {
         change.removed.len() == 1 && partitions().is_empty() && held.capacity() == 50,
         "partitions of a disk that goes away"
     );
+    rescan(DISK).map_err(|_| "rescan before the disk goes")?;
+    check!(partitions().len() == 1, "partitions of the disk");
+    crate::unregister_block_device(DISK);
+    check!(partitions().is_empty(), "a partition outlived its disk");
     Ok(())
 }
 fn smoke_partition_table_reread() -> TestResult {
@@ -382,3 +397,45 @@ fn smoke_partition_single_changes() -> TestResult {
     with_registry(single_partitions)
 }
 kernel_test_in!("block/partition", smoke_partition_single_changes);
+
+/// A partition that alone may be written cannot take in what is beside it.
+fn protected_growth() -> Result<(), &'static str> {
+    use crate::disk_policy::{
+        DiskPolicy, __designate_for_test, __reset_root_for_test, __set_policy_for_test,
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            __reset_root_for_test();
+            __set_policy_for_test(None);
+        }
+    }
+
+    let _reset = Reset;
+    __reset_root_for_test();
+    __set_policy_for_test(Some(DiskPolicy::RootRw));
+    register_block_device(DISK, Disk::new(1024, 512));
+    let change = add_partition(DISK, 1, 100, 100).map_err(|_| "add")?;
+    let root = change.added.first().ok_or("partition 1")?;
+    __designate_for_test(root.dev_id);
+    check!(
+        root.dev.write(99, 1, &[0; 512]).is_ok(),
+        "write to the root partition"
+    );
+    check!(
+        resize_partition(DISK, 1, 100, 101) == Err(PartitionError::Protected)
+            && resize_partition(DISK, 1, 100, 50).is_ok()
+            && resize_partition(DISK, 1, 100, 100) == Err(PartitionError::Protected),
+        "growth of the root partition"
+    );
+    add_partition(DISK, 2, 300, 100).map_err(|_| "add another")?;
+    check!(
+        resize_partition(DISK, 2, 300, 200).is_ok(),
+        "growth of a partition that is read-only"
+    );
+    Ok(())
+}
+fn smoke_partition_protected_growth() -> TestResult {
+    with_registry(protected_growth)
+}
+kernel_test_in!("block/partition", smoke_partition_protected_growth);
