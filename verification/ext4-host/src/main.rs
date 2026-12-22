@@ -156,6 +156,7 @@ fn baseline(o: &Opts, seed: u64) -> Result<String, String> {
     })?;
     host::block_on(fs.root().syncfs()).map_err(|e| format!("final syncfs: {e:?}"))?;
     check_statfs(&fx.image, &fs).map_err(|e| format!("after the workload: {e}"))?;
+    check_links(&fx.image, &fs.root(), &w.model)?;
     // The workload's directory handles hold the volume: let go of them too,
     // so the last unmount marks the filesystem clean.
     let (model, counts) = (w.model.clone(), format!("{:?}", w.counts));
@@ -210,6 +211,59 @@ fn check_statfs(image: &Path, fs: &Arc<dyn narf_filesystem::FsInstance>) -> Resu
     };
     if st != want {
         return Err(format!("statfs {st:?}, Linux reports {want:?}"));
+    }
+    Ok(())
+}
+
+/// `st_nlink` of a sample of directories (2 + subdirectories) and files
+/// against the on-disk `i_links_count` (`ext4_iget` → `set_nlink`).
+fn check_links(
+    image: &Path,
+    root: &Arc<dyn narf_filesystem::DirOps>,
+    model: &Model,
+) -> Result<(), String> {
+    let mut dirs = vec!["/".to_string()];
+    dirs.extend(
+        model
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, model::Node::Dir))
+            .map(|(p, _)| p.clone())
+            .take(24),
+    );
+    let files = model
+        .nodes
+        .iter()
+        .filter(|(_, n)| matches!(n, model::Node::File(_)))
+        .map(|(p, _)| p.clone())
+        .take(8);
+    for (path, is_dir) in dirs
+        .into_iter()
+        .map(|p| (p, true))
+        .chain(files.map(|p| (p, false)))
+    {
+        let attrs = host::block_on(async {
+            if is_dir {
+                Ok(narf::dir_at(root, &path).await?.inode_attrs())
+            } else {
+                let (dir, name) = path.rsplit_once('/').expect("absolute path");
+                Ok::<_, narf_filesystem::FsError>(
+                    narf::dir_at(root, dir)
+                        .await?
+                        .lookup_async(name)
+                        .await?
+                        .inode_attrs(),
+                )
+            }
+        })
+        .map_err(|e| format!("lookup {path}: {e:?}"))?;
+        let want = check::links(image, &path).ok_or_else(|| format!("debugfs stat {path}"))?;
+        if !attrs.tracked || attrs.nlink != want {
+            return Err(format!(
+                "{path}: st_nlink {} (tracked {}), on disk {want}",
+                attrs.nlink, attrs.tracked
+            ));
+        }
     }
     Ok(())
 }

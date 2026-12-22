@@ -278,7 +278,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             atime_ns: inode.map_or(0, |i| i.atime_ns()),
             ctime_ns: inode.map_or(0, |i| i.ctime_ns()),
             mtime_ns: inode.map_or(0, |i| i.mtime_ns()),
-            ..Default::default()
+            // `ext4_iget` → `set_nlink(i_links_count)`: 0 for an unlinked
+            // file still open, 1 for a directory past `dir_nlink`'s limit.
+            nlink: inode.map_or(0, |i| u32::from(i.links_count)),
+            tracked: inode.is_some(),
         }
     }
 

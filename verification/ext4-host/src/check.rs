@@ -102,3 +102,18 @@ pub fn extent_depth(image: &Path, file: &str) -> Option<u32> {
         depth.split_whitespace().next()?.parse().ok()
     })
 }
+
+/// `debugfs stat <path>`: the inode's `i_links_count`.
+pub fn links(image: &Path, path: &str) -> Option<u32> {
+    let out = Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("stat {path}"))
+        .arg(image)
+        .output()
+        .expect("run debugfs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().find_map(|l| {
+        let rest = l.trim().strip_prefix("Links:")?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
