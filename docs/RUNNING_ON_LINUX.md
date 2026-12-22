@@ -597,7 +597,9 @@ handlers in `build/cargo-narf/src/main.rs`:
 | `XTASK_QEMU_LEGACY_TAP` | dedicated e1000 TAP in any hardware profile | unset (SLIRP) |
 | `XTASK_QEMU_APPEND` | kernel cmdline via multiboot2 `-append` | unset |
 | `XTASK_QEMU_TIMEOUT_SECS` | `run` / kernel-test overall cap | `2400` |
-| `XTASK_QEMU_IDLE_SECS` | kernel-test phase: fail after this long with no serial output (`0` disables) | `300` |
+| `XTASK_QEMU_IDLE_SECS` | kernel-test phase: fail after this long with no serial output and an idle QEMU (`0` disables) | `300` |
+| `XTASK_QEMU_FIRST_OUTPUT_SECS` | kernel-test phase: fail when the guest has printed nothing at all this long after launch, however busy QEMU is (`0` disables) | `120` |
+| `XTASK_QEMU_SILENCE_SECS` | kernel-test phase: fail after this long with no serial output, however busy QEMU is (`0` disables) | `0` |
 | `XTASK_BOOT_SMOKE_TIMEOUT_SECS` | `boot-smoke` timeout | `300` |
 | `XTASK_RI_PROMPT_TIMEOUT_SECS` | `run-interactive` prompt wait | `120` |
 | `XTASK_RI_ECHO_TIMEOUT_SECS` | `run-interactive` per-command wait | `120` |
@@ -671,10 +673,13 @@ CPU model that exposes x2APIC.
 
 **Boot hangs.** `run` kills a hung QEMU after `XTASK_QEMU_TIMEOUT_SECS`
 (default 2400 seconds). The kernel-test phase of `cargo narf test test` also stops a
-guest that prints nothing for `XTASK_QEMU_IDLE_SECS` (default 300 seconds),
+guest that prints nothing for `XTASK_QEMU_IDLE_SECS` (default 300 seconds)
+while QEMU is idle, one that has not printed its first byte within
+`XTASK_QEMU_FIRST_OUTPUT_SECS` (default 120 seconds),
 or that reports a kernel panic/fault and does not exit within 10 seconds,
 and names the last serial line, which is the last smoke that finished. For a live debug session, attach gdb with
-`NARF_QEMU_EXTRA="-gdb tcp::1234 -S"`.
+`NARF_QEMU_EXTRA="-gdb tcp::1234 -S"`; under `cargo narf test test`, also set
+`XTASK_QEMU_FIRST_OUTPUT_SECS=0` so the paused guest is not taken for a hung one.
 
 ---
 
