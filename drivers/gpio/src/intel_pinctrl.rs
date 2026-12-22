@@ -616,7 +616,12 @@ const MAX_ROUTED: usize = 4;
 struct RoutedSlot {
     /// Leaked `Arc<IntelPinctrl>` (`Arc::into_raw`), null = free.
     ctrl: AtomicPtr<IntelPinctrl>,
+    /// Vector the slot answers on; 0 when the slot is free (slots are
+    /// only filled on x86_64, where allocated vectors start at 48).
     vector: AtomicU8,
+    /// Only read when routing (x86_64) to refuse a second device on the
+    /// same GSI.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     gsi: AtomicU32,
 }
 
@@ -767,8 +772,8 @@ fn route_gsi(path: &str, gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
         );
         return;
     };
-    // The handler isn't installed yet, so nothing can match this slot
-    // before its vector and GSI are set.
+    // A free slot's vector is 0, below every allocatable vector, so
+    // nothing matches this slot until its vector is stored here.
     slot.vector.store(vector, Ordering::Release);
     slot.gsi.store(gsi, Ordering::Release);
     narf_interrupts::install_handler_named(vector, "intel-pinctrl", u64::from(vector), on_vector);
@@ -777,6 +782,7 @@ fn route_gsi(path: &str, gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
     let routed =
         unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags(flags)) };
     if !routed {
+        slot.vector.store(0, Ordering::Release);
         slot.ctrl.store(core::ptr::null_mut(), Ordering::Release);
         let _ = narf_interrupts::remove_handler(vector, "intel-pinctrl", u64::from(vector));
         let _ = narf_interrupts::vector::free(vector);
@@ -802,8 +808,10 @@ fn on_vector(cookie: u64) -> IrqStatus {
         if ctrl.is_null() || u64::from(slot.vector.load(Ordering::Acquire)) != cookie {
             continue;
         }
-        // SAFETY: a non-null slot holds a leaked `Arc` that is never
-        // released while the slot is reachable.
+        // SAFETY: a non-null slot holds a leaked `Arc`. The only path that
+        // releases it (a failed route) does so after clearing the slot, and
+        // the controller registry keeps its own strong reference for the
+        // kernel's lifetime, so the pointee outlives any racing reader.
         if unsafe { &*ctrl }.dispatch_irq() == IrqStatus::Handled {
             handled = IrqStatus::Handled;
         }
