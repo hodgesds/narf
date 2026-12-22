@@ -1030,6 +1030,16 @@ impl FsError {
             FsError::Io(_) | FsError::Interrupted | FsError::OutOfMemory
         )
     }
+
+    /// Whether a lookup that failed with this error says nothing about the
+    /// name: a walk failure, or a directory entry the filesystem refuses to
+    /// use (an overlay redirect the mount does not follow is `EPERM`, an
+    /// invalid one or a corrupt directory `EINVAL`). The system call returns
+    /// it, rather than `ENOENT` for a name that is not free.
+    pub fn stops_lookup(self) -> bool {
+        self.is_walk_failure()
+            || matches!(self, FsError::OperationNotPermitted | FsError::InvalidData)
+    }
 }
 
 /// Type-erased owner retained for the lifetime of a shared device mapping.
@@ -3608,6 +3618,13 @@ pub trait DirOps: Send + Sync {
     /// tmpfs/memfs overrides to `true`.
     fn supports_tmpfile(&self) -> bool {
         false
+    }
+
+    /// Whether [`DirOps::rename_to`] here can take `RENAME_EXCHANGE`. An
+    /// overlay asks its upper before it copies anything up for an exchange. A
+    /// filesystem whose rename refuses the flag overrides this.
+    fn supports_exchange(&self) -> bool {
+        true
     }
 
     /// Cheap answer to "does this directory carry a `system.posix_acl_access`

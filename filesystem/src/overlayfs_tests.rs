@@ -113,7 +113,7 @@ macro_rules! check {
 fn smoke_overlay_rename_lower_dir_same_parent() -> TestResult {
     let (lower, upper) = (layer("ovr-lower"), layer("ovr-upper"));
     seed(&lower, &["old/", "old/a", "old/sub/", "old/sub/b"]);
-    let root = overlay(&upper, &[lower.clone()], "redirect_dir=on");
+    let root = overlay(&upper, core::slice::from_ref(&lower), "redirect_dir=on");
 
     let before = dir_at(&root, "old").expect("lower directory");
     let sub = dir_at(&root, "old/sub").expect("lower subdirectory");
@@ -152,7 +152,7 @@ fn smoke_overlay_rename_lower_dir_same_parent() -> TestResult {
             && now(root.rename("newer", "old")).is_ok(),
         "a second rename failed"
     );
-    let remounted = overlay(&upper, &[lower.clone()], "");
+    let remounted = overlay(&upper, core::slice::from_ref(&lower), "");
     check!(
         listing(&remounted, "").as_deref() == Ok("old")
             && listing(&remounted, "old").as_deref() == Ok("a,c,sub")
@@ -173,7 +173,7 @@ fn smoke_overlay_rename_lower_dir_across_parents() -> TestResult {
         &["from/", "from/dir/", "from/dir/a", "from/dir/deep/", "to/"],
     );
     seed(&lower, &["from/dir/deep/b"]);
-    let root = overlay(&upper, &[lower.clone()], "redirect_dir=on");
+    let root = overlay(&upper, core::slice::from_ref(&lower), "redirect_dir=on");
     seed(&root, &["fresh/"]);
 
     let (from, to) = (dir_at(&root, "from"), dir_at(&root, "to"));
@@ -211,7 +211,7 @@ fn smoke_overlay_rename_lower_dir_across_parents() -> TestResult {
         now(to.rename_to("moved", moved.as_ref(), "x", 0)) == Err(FsError::InvalidPath),
         "a directory was moved into itself"
     );
-    let remounted = overlay(&upper, &[lower.clone()], "");
+    let remounted = overlay(&upper, core::slice::from_ref(&lower), "");
     check!(
         listing(&remounted, "to/moved").as_deref() == Ok("a")
             && listing(&remounted, "fresh/d").as_deref() == Ok("b"),
@@ -230,7 +230,7 @@ fn smoke_overlay_exchange_lower_entries() -> TestResult {
         &["x/", "x/dir/", "x/dir/in", "y/", "y/file", "one/", "two/"],
     );
     seed(&lower, &["one/1", "two/2"]);
-    let root = overlay(&upper, &[lower.clone()], "redirect_dir=on");
+    let root = overlay(&upper, core::slice::from_ref(&lower), "redirect_dir=on");
     let x = dir_at(&root, "x").expect("x");
     let y = dir_at(&root, "y").expect("y");
     check!(
@@ -249,7 +249,7 @@ fn smoke_overlay_exchange_lower_entries() -> TestResult {
             && listing(&root, "two").as_deref() == Ok("1"),
         "exchanging two lower directories did not swap their contents"
     );
-    let remounted = overlay(&upper, &[lower.clone()], "");
+    let remounted = overlay(&upper, core::slice::from_ref(&lower), "");
     check!(
         listing(&remounted, "one").as_deref() == Ok("2")
             && listing(&remounted, "two").as_deref() == Ok("1")
@@ -261,7 +261,7 @@ fn smoke_overlay_exchange_lower_entries() -> TestResult {
             == Err(FsError::NotFound),
         "an exchange with a missing name succeeded"
     );
-    let plain = overlay(&layer("ove-upper2"), &[lower.clone()], "");
+    let plain = overlay(&layer("ove-upper2"), core::slice::from_ref(&lower), "");
     check!(
         now(plain.rename_to("one", plain.as_ref(), "two", RENAME_EXCHANGE))
             == Err(FsError::CrossDevice),
@@ -276,7 +276,7 @@ kernel_test_in!("filesystem", smoke_overlay_exchange_lower_entries);
 fn smoke_overlay_new_dir_over_deleted_lower_is_opaque() -> TestResult {
     let (lower, upper) = (layer("ovq-lower"), layer("ovq-upper"));
     seed(&lower, &["a/", "a/secret", "b/", "b/secret"]);
-    let root = overlay(&upper, &[lower.clone()], "");
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
     for name in ["a", "b"] {
         let dir = dir_at(&root, name).expect("lower directory");
         check!(
@@ -298,7 +298,7 @@ fn smoke_overlay_new_dir_over_deleted_lower_is_opaque() -> TestResult {
     // Replacing an emptied merged directory is the same case.
     let (lower, upper) = (layer("ovq-lower2"), layer("ovq-upper2"));
     seed(&lower, &["c/", "c/secret"]);
-    let root = overlay(&upper, &[lower.clone()], "");
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
     seed(&root, &["fresh/", "fresh/mine"]);
     check!(
         now(root.rename("fresh", "c")) == Err(FsError::Busy),
@@ -329,7 +329,7 @@ kernel_test_in!(
 fn smoke_overlay_redirect_in_lower_layers() -> TestResult {
     let (bottom, middle, upper) = (layer("ovl-bottom"), layer("ovl-middle"), layer("ovl-upper"));
     seed(&bottom, &["p/", "p/dir/", "p/dir/base", "q/", "q/other"]);
-    let first = overlay(&middle, &[bottom.clone()], "redirect_dir=on");
+    let first = overlay(&middle, core::slice::from_ref(&bottom), "redirect_dir=on");
     let p = dir_at(&first, "p").expect("p");
     check!(
         now(p.rename_to("dir", first.as_ref(), "one", 0)).is_ok()
@@ -366,7 +366,7 @@ fn smoke_overlay_redirect_refusals() -> TestResult {
     let (lower, upper) = (layer("ovf-lower"), layer("ovf-upper"));
     seed(&lower, &["dir/", "dir/a", "to/"]);
     for text in ["", "redirect_dir=off", "redirect_dir=nofollow"] {
-        let root = overlay(&upper, &[lower.clone()], text);
+        let root = overlay(&upper, core::slice::from_ref(&lower), text);
         check!(
             now(root.rename("dir", "new")) == Err(FsError::CrossDevice)
                 && listing(&root, "dir").as_deref() == Ok("a"),
@@ -381,7 +381,7 @@ fn smoke_overlay_redirect_refusals() -> TestResult {
         path.push('/');
         seed(&lower, &[path.as_str()]);
     }
-    let root = overlay(&upper, &[lower.clone()], "redirect_dir=on");
+    let root = overlay(&upper, core::slice::from_ref(&lower), "redirect_dir=on");
     let parent = dir_at(&root, &long).expect("long directory");
     let to = dir_at(&root, "to").expect("to");
     check!(
@@ -399,7 +399,11 @@ fn smoke_overlay_redirect_refusals() -> TestResult {
         now(root.rename("dir", "new")).is_ok(),
         "renaming a lower directory failed"
     );
-    let nofollow = overlay(&upper, &[lower.clone()], "redirect_dir=nofollow");
+    let nofollow = overlay(
+        &upper,
+        core::slice::from_ref(&lower),
+        "redirect_dir=nofollow",
+    );
     check!(
         dir_at(&nofollow, "new").err() == Some(FsError::OperationNotPermitted)
             && nofollow.try_lookup_dir("new").err() == Some(FsError::OperationNotPermitted),
@@ -409,7 +413,7 @@ fn smoke_overlay_redirect_refusals() -> TestResult {
     for bad in [&b""[..], b"a/b", b"/a//b"] {
         check!(
             now(raw.set_xattr(REDIRECT, bad, 0)).is_ok()
-                && dir_at(&overlay(&upper, &[lower.clone()], ""), "new").err()
+                && dir_at(&overlay(&upper, core::slice::from_ref(&lower), ""), "new").err()
                     == Some(FsError::InvalidData),
             "an invalid redirect was accepted"
         );
@@ -417,3 +421,131 @@ fn smoke_overlay_redirect_refusals() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_overlay_redirect_refusals);
+
+/// Handles opened before a rename write to the file they opened, wherever
+/// that one is now, and all of them see one copy.
+fn smoke_overlay_open_file_follows_rename() -> TestResult {
+    let (lower, upper) = (layer("ovo-lower"), layer("ovo-upper"));
+    seed(&lower, &["one", "two", "gone"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    let held = |name: &str| now(root.lookup_async(name));
+    let (Ok(one), Ok(again), Ok(two), Ok(gone)) =
+        (held("one"), held("one"), held("two"), held("gone"))
+    else {
+        return TestResult::Fail("a lower file is missing");
+    };
+
+    check!(
+        now(root.rename_to("one", root.as_ref(), "two", RENAME_EXCHANGE)).is_ok(),
+        "exchanging two lower files failed"
+    );
+    check!(
+        now(one.write(0, b"ONE")).is_ok() && now(two.write(0, b"TWO")).is_ok(),
+        "writing through handles from before the exchange failed"
+    );
+    check!(
+        contents(&root, "two").as_deref() == Ok("ONE")
+            && contents(&root, "one").as_deref() == Ok("TWO"),
+        "a handle wrote to the file that took its name"
+    );
+    let mut bytes = [0u8; 3];
+    check!(
+        now(again.read(0, &mut bytes)) == Ok(3) && &bytes == b"ONE",
+        "two handles to one file see different copies"
+    );
+
+    // A plain rename, then one that replaces the target of an open handle.
+    check!(
+        now(root.rename("two", "moved")).is_ok()
+            && now(one.write(0, b"one")).is_ok()
+            && listing(&root, "").as_deref() == Ok("gone,moved,one")
+            && contents(&root, "moved").as_deref() == Ok("one"),
+        "a handle brought back the name its file was renamed from"
+    );
+    check!(
+        now(root.rename("moved", "gone")).is_ok()
+            && now(gone.write(0, b"old")).is_ok()
+            && contents(&root, "gone").as_deref() == Ok("one"),
+        "a handle to a replaced file wrote to the one in its place"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_open_file_follows_rename);
+
+/// A deleted lower file stays writable through a handle, and stays deleted.
+fn smoke_overlay_open_file_survives_unlink() -> TestResult {
+    let (lower, upper) = (layer("ovu-lower"), layer("ovu-upper"));
+    seed(&lower, &["file", "dir/", "dir/in"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    let dir = dir_at(&root, "dir").expect("lower directory");
+    let (Ok(file), Ok(inner)) = (now(root.lookup_async("file")), now(dir.lookup_async("in")))
+    else {
+        return TestResult::Fail("a lower file is missing");
+    };
+    check!(
+        now(root.unlink("file")).is_ok()
+            && now(dir.unlink("in")).is_ok()
+            && now(root.rmdir("dir")).is_ok(),
+        "deleting lower entries failed"
+    );
+    let mut bytes = [0u8; 8];
+    check!(
+        now(file.write(0, b"FI")).is_ok()
+            && now(inner.write(0, b"DI")).is_ok()
+            && now(file.read(0, &mut bytes)) == Ok(4)
+            && &bytes[..4] == b"FIle",
+        "a deleted file could not be written through its handle"
+    );
+    check!(
+        listing(&root, "").as_deref() == Ok("")
+            && now(root.lookup_async("file")).is_err()
+            && listing(&dir, "").as_deref() == Ok(""),
+        "a write through a handle brought a deleted name back"
+    );
+    let names = now(upper.enumerate_async(0, usize::MAX)).unwrap_or_default();
+    check!(
+        names.iter().all(|(name, _)| !name.contains(".copy.")),
+        "the copy of a deleted file kept a name"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_open_file_survives_unlink);
+
+/// An upper-only directory exchanged into a place where a lower one is does
+/// not show the lower one's contents, and a name whose redirect is refused is
+/// not free.
+fn smoke_overlay_exchange_upper_dir_and_refused_name() -> TestResult {
+    let (lower, upper) = (layer("ovz-lower"), layer("ovz-upper"));
+    seed(&lower, &["low/", "low/a", "low/b"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "redirect_dir=on");
+    seed(&root, &["mine/", "mine/m"]);
+    check!(
+        now(root.rename_to("mine", root.as_ref(), "low", RENAME_EXCHANGE)).is_ok()
+            && listing(&root, "low").as_deref() == Ok("m")
+            && listing(&root, "mine").as_deref() == Ok("a,b"),
+        "the exchange mixed the two directories' contents"
+    );
+    let remounted = overlay(&upper, core::slice::from_ref(&lower), "");
+    check!(
+        listing(&remounted, "low").as_deref() == Ok("m")
+            && listing(&remounted, "mine").as_deref() == Ok("a,b"),
+        "a later mount mixes the two directories' contents"
+    );
+
+    let nofollow = overlay(
+        &upper,
+        core::slice::from_ref(&lower),
+        "redirect_dir=nofollow",
+    );
+    check!(
+        now(nofollow.mkdir("mine")).err() == Some(FsError::OperationNotPermitted)
+            && now(nofollow.create("mine")).err() == Some(FsError::OperationNotPermitted)
+            && now(nofollow.rmdir("mine")).err() == Some(FsError::OperationNotPermitted),
+        "a directory whose redirect is refused was taken for a free name"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_overlay_exchange_upper_dir_and_refused_name
+);

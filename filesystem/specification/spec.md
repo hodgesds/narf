@@ -764,6 +764,9 @@ pub trait DirOps {
 
 impl FsError {
     pub fn is_walk_failure(self) -> bool; // Io | Interrupted | OutOfMemory
+    // A walk failure, or an entry the filesystem refuses to use
+    // (OperationNotPermitted | InvalidData): the syscall's answer, never ENOENT.
+    pub fn stops_lookup(self) -> bool;
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
@@ -919,9 +922,9 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   failure into `None` and are not used by the walk. A directory with no
   synchronous answer (FAT, exFAT, MINIX, UDF, SquashFS, ISO 9660, 9p, FUSE)
   returns `Err(Unsupported)` from the `try_*` forms rather than a miss.
-  Overlay lookups fail with a layer's walk failure (`is_walk_failure`)
+  Overlay lookups fail with such an error of a layer (`stops_lookup`)
   instead of treating it as absence in that layer (`ovl_lookup_single`). The
-  syscall layer maps a walk failure on the path to its errno before any
+  syscall layer maps one on the path to its errno before any
   ENOENT/ENOTDIR classification, and `open` does not fall through to its
   directory or `O_CREAT` handling on one. That errno is the failing walk's
   own: the stat helpers (`stat_ino_path_dir_aware_ext` and its callers)
@@ -4068,7 +4071,21 @@ invalid redirect fails with `EINVAL`. `follow` is the default and `off` means
 
 All lookups of one directory share its upper-layer state (`UpperDir`) while
 any of them is held, so a directory handle opened before a rename follows the
-directory, and later copy-ups below it land under the new name.
+directory, and later copy-ups below it land under the new name. All lookups of
+one lower file share an `OverlayFile` the same way, so a handle from before a
+rename, an exchange or an unlink sees and makes the one copy: a copy-up after
+its name is gone is a file without a name. Renames, removals and `mkdir` are
+serialised across the mount, and a lookup that overlaps one is done again.
+
+`DirOps::supports_exchange` says whether a filesystem's `rename_to` takes
+`RENAME_EXCHANGE` (default `true`; ext2/ext4, btrfs and JFFS2 say `false`). An
+overlay on an upper that does not returns `Unsupported` (EINVAL) for an
+exchange before it copies anything up.
+
+LINUX-GAP: an upper filesystem without xattrs is found out by the first rename
+that needs one, not at mount: lookup keeps following the lower layers'
+redirects there, where Linux falls back to `redirect_dir=nofollow`. A directory
+copied up keeps its owner and mode; its xattrs and times are not copied.
 
 NARF backing filesystems encode a whiteout as a hidden zero-length
 `.wh.<name>` file and opacity as `.wh..wh..opq`; these are internal storage

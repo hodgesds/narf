@@ -61,8 +61,8 @@ impl Redirect {
 /// Parse a redirect xattr value. `None` is an invalid one, for which lookup
 /// fails with `EINVAL` (`ovl_get_redirect_xattr`): an empty value, a relative
 /// value with a `/` in it, or a path with an empty component. `.` and `..`
-/// are refused too: they never name a directory entry, so Linux's
-/// component-by-component lookup finds nothing under them.
+/// are refused too; Linux takes them here, and its lookup of the component
+/// then fails with `EACCES` (`lookup_one_common`).
 pub fn parse_redirect(value: &[u8]) -> Option<Redirect> {
     let text = core::str::from_utf8(value).ok()?;
     if text.contains('\0') {

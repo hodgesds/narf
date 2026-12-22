@@ -2315,6 +2315,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         })
     }
 
+    /// [`Self::rename_to`] refuses `RENAME_EXCHANGE`.
+    fn supports_exchange(&self) -> bool {
+        false
+    }
+
     /// `ext4_rename` across directories of this volume. The VFS has already
     /// done `do_renameat2`'s checks (same mount, types, permissions,
     /// ancestry); `dir_rename` moves the dirent, replaces a victim (an empty

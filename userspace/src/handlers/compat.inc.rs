@@ -2537,7 +2537,7 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
         // A proc magic-link access refusal is already the walk's answer
         // (proc_fd_access_allowed -> -EACCES), not an ENOENT to reclassify.
         Some(narf_filesystem::FsError::PermissionDenied) => return EACCES,
-        Some(error) if error.is_walk_failure() => return copy_fs_errno(error),
+        Some(error) if error.stops_lookup() => return copy_fs_errno(error),
         Some(_) => {}
         None => {
             if let Some(error) = path_walk_failure(path) {
@@ -2583,7 +2583,7 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
             // This ancestor did not resolve: its lookup's own error. A
             // cycle stops the walk just as a missing component does, but
             // means something quite different.
-            Err(error) if error.is_walk_failure() => return copy_fs_errno(error),
+            Err(error) if error.stops_lookup() => return copy_fs_errno(error),
             Err(narf_filesystem::FsError::SymlinkLoop) => return ELOOP,
             Err(_) => return ENOENT,
         }
@@ -2947,7 +2947,7 @@ fn literal_prefix_is_dir(task: u64, prefix: &str) -> Result<alloc::string::Strin
 /// hop count here: a second implementation of the walk would be free to
 /// disagree with the first about what counts as a hop, and then the errno
 /// would depend on which one ran.
-/// The walk failure (see [`narf_filesystem::FsError::is_walk_failure`]) that
+/// The failure (see [`narf_filesystem::FsError::stops_lookup`]) that
 /// stops resolving `path`, if that is why it fails. Runs only from the
 /// failure classifier, like [`path_symlink_loop`]; nothing a failed lookup
 /// returned was cached, so this walk asks the filesystem again.
@@ -2957,7 +2957,7 @@ fn path_walk_failure(path: &str) -> Option<narf_filesystem::FsError> {
             return None;
         }
         match poll_blocking(narf_filesystem::resolve_async_dentry_ext(root, rel, true)) {
-            Some(Err(error)) if error.is_walk_failure() => Some(error),
+            Some(Err(error)) if error.stops_lookup() => Some(error),
             _ => None,
         }
     })
@@ -3135,7 +3135,7 @@ fn stat_ino_path_dir_aware_depth(
     // turn it into a wrong ENOENT.
     if let Some(error) = first.filter(|error| {
         refused_link
-            || error.is_walk_failure()
+            || error.stops_lookup()
             || *error == narf_filesystem::FsError::PermissionDenied
     }) {
         return Err(error);
@@ -3144,7 +3144,7 @@ fn stat_ino_path_dir_aware_depth(
     // error stands.
     let retried = |result: Result<PathStat, narf_filesystem::FsError>| {
         result.map_err(|error| match first {
-            Some(first) if !error.is_walk_failure() => first,
+            Some(first) if !error.stops_lookup() => first,
             _ => error,
         })
     };

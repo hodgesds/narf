@@ -65,7 +65,7 @@ audited baseline; the tests in this change pin the replacement behavior.
 | Lower regular-file hard link | Implemented after copy-up | hard-link test |
 | Cross-parent rename/link inside one overlay | Implemented through `rename_to`/`link_to` | mount identity checked |
 | `RENAME_NOREPLACE` | Checked against the merged destination, then delegated | cross-parent rename test |
-| `RENAME_EXCHANGE` involving lower objects | Implemented: both copied up, then exchanged in the upper filesystem | `overlayfs_tests.rs` |
+| `RENAME_EXCHANGE` involving lower objects | Implemented: both copied up, then exchanged in the upper filesystem; EINVAL on an ext2/ext4, btrfs or JFFS2 upper, whose rename has no exchange | `overlayfs_tests.rs` |
 | Linux mount data argument | Implemented; legacy source fallback retained | `sys_mount` |
 | Escaped colons in legacy `lowerdir=` | Implemented | `parse_overlay_lowerdirs` |
 | `upperdir`/`workdir` pairing and empty workdir | Validated | `sys_mount` |
@@ -120,9 +120,8 @@ These are explicit gaps, not silently accepted features.
   of the same name: its own metadata, a redirect on it, and copy-up of it are
   not handled, and NARF never creates one.
 - **Directory metadata copy-up:** owner and mode are copied when a missing
-  upper parent is created. `DirOps` has no directory xattr/time API, and its
-  chmod/chown setters are synchronous, so a metadata-only mutation cannot
-  asynchronously materialize a lower-only directory.
+  upper parent is created. Its xattrs and times are not, though `DirOps` can
+  read and set a directory's xattrs.
 - **Synchronous file timestamps:** `FileOps::set_times` is synchronous while
   copy-up is asynchronous. A timestamp-only mutation on a lower-only file
   cannot initiate copy-up through that hook.
@@ -132,9 +131,10 @@ These are explicit gaps, not silently accepted features.
 - **Readdir lifetime:** `enumerate` rebuilds a deterministic merged snapshot
   per call. Linux caches one merged name list per open directory description,
   so changes during a partially consumed readdir are isolated differently.
-- **Open-handle copy-up races:** NARF lacks a shared overlay inode/dentry cache.
-  Concurrent handles can race copy-up by name; a winner is reused, but this is
-  not Linux's workdir-backed atomic copy-up protocol.
+- **Copy-up in place:** all handles to a lower file share one copy-up
+  (`OverlayFile`), but it writes at the file's final name. A lookup that starts
+  while the data is being copied finds the unfinished upper file, where Linux
+  prepares it in the workdir and renames it into place.
 - **Copy-file-range and mmap write faults:** the current VFS does not tell the
   overlay wrapper whether a mapping is writable, and optimized
   `copy_file_range_to` cannot safely downcast arbitrary overlay endpoints.
