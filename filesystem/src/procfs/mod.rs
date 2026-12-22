@@ -3935,12 +3935,13 @@ pub(crate) fn ns_mounts_for(pid: u64) -> Vec<(String, String, String)> {
 fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
     if let Some(rows) = hook_ns_mountinfo(pid) {
         // Hook rows are "id\tparent\tpath\tfsname\tmount-options\t
-        // show-options\tsuper-options\tsource\troot" — NINE fields; the last
-        // five are optional (older rows stop after fsname, or after the super
-        // options). Splitting fewer than nine leaves the tail in one field,
-        // which put a tab and extra columns into every /proc/mounts line. A
-        // row with no source is a mount made without one, which reports its
-        // filesystem's name.
+        // show-options\tsuper-options\tsource\troot\tpropagation" — TEN
+        // fields; the last six are optional (older rows stop after fsname, or
+        // after the super options), and the last two, split off together
+        // here, are not in /proc/mounts. Splitting fewer than nine leaves the
+        // tail in one field, which put a tab and extra columns into every
+        // /proc/mounts line. A row with no source is a mount made without
+        // one, which reports its filesystem's name.
         let parsed: Vec<(String, String, String, String)> = rows
             .lines()
             .filter_map(|line| {
@@ -3969,7 +3970,7 @@ fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
         .list_mountinfo_from("/")
         .into_iter()
         .map(
-            |(_, _, path, fs_name, mnt_opts, show_options, super_opts, source, _)| {
+            |(_, _, path, fs_name, mnt_opts, show_options, super_opts, source, ..)| {
                 let options = vfsmnt_options(&mnt_opts, &show_options, &super_opts);
                 (path, fs_name, options, source)
             },

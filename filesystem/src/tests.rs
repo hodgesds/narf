@@ -8260,7 +8260,7 @@ kernel_test_in!(
 // `Mount` at attach time, and the `mount_at_dentry` / `mount_by_id`
 // lookups the pinned walk uses for follow-down / follow-up.
 //
-// The fixture is a fresh, empty mount namespace (`from_mounts(&[], None)`)
+// The fixture is a fresh, empty mount namespace (`from_mounts(&[], None, None)`)
 // so no boot-time mount can cover the test paths: the first attach in it
 // is a genuine root attach (no mountpoint, no parent), and a second
 // attach at the same path stacks exactly on the first — its mountpoint is
@@ -8286,7 +8286,7 @@ type StackedMounts = (
 fn l1b_stacked_mounts() -> Option<StackedMounts> {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
     use alloc::sync::Arc;
-    let ns = MountNamespace::from_mounts(&[], None);
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let parent_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-parent", &[]));
     ns.mount_arc(&auth, "/l1b-a", parent_fs).ok()?;
@@ -8336,7 +8336,7 @@ kernel_test_in!("filesystem", smoke_mount_records_mountpoint_and_parent);
 fn smoke_mount_initial_root_has_no_mountpoint_or_parent() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
     use alloc::sync::Arc;
-    let ns = MountNamespace::from_mounts(&[], None);
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-root", &[]));
     if ns.mount_arc(&auth, "/", fs).is_err() {
@@ -8424,7 +8424,7 @@ fn pinned_walk_ns(
 ) -> Option<(alloc::sync::Arc<crate::MountNamespace>, crate::MountLink)> {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
     use alloc::sync::Arc;
-    let ns = MountNamespace::from_mounts(&[], None);
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let root_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds(name, &[("marker", b"")]));
     poll_once_resolve(root_fs.root().mkdir("dir"))?.ok()?;
@@ -9195,7 +9195,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
     use alloc::sync::Arc;
     // Boot assembly order: /dev before /, so the /dev mount records
     // no parent and no mountpoint.
-    let ns = MountNamespace::from_mounts(&[], None);
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let dev: Arc<dyn FsInstance> =
         Arc::new(MemFs::with_seeds("fresh-orphan-dev", &[("file", b"")]));

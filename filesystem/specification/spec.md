@@ -2191,6 +2191,48 @@ the initramfs at `/` after `/dev`, `/proc` and `/sys`, the installed root at
 moving those mounts onto the new root. A mountinfo parent is the mount
 attached at or above the mountpoint just before it.
 
+`propagation` is mount propagation (`fs/pnode.c`) over every mount table: the
+registry's and each live namespace's. `MountPropagation` is a mount's state:
+shared (a member of a peer group), slave (it receives from a master group),
+both, private, or unbindable; a clone of it is what `clone_mnt` gives a copy.
+`change_propagation_at(path, type, recursive)` is `do_change_type`, `false`
+where nothing is mounted. `share_group(from, to)` is `do_set_group`.
+
+- Attaching a tree on a shared mount makes each of its mounts shared and puts
+  a copy at the same place in every mount that receives from that one: a peer
+  in peers, a slave in slaves, a slave with a group of its own in shared
+  slaves. A mount already at that place in a receiver stays on top of the
+  copy. A receiver whose root does not contain the mountpoint gets none.
+  `NoSpace` where a table would hold more than `fs.mount-max` mounts
+  (`count_mounts`), `InvalidData` for a tree holding an unbindable mount.
+- `unmount` and `unmount_tree` (`MNT_DETACH`: with every mount below) take the
+  copies too, except one that something else is mounted on;
+  `propagated_unmounts` lists the ones a plain unmount would take.
+- `clone_mount_tree` (`__do_loopback`) is `InvalidData` for an unbindable
+  source and leaves unbindable mounts below it out, as `copied_mounts` picks
+  them; `CloneFor` says what the copy is for. `mount_tree_on_top` attaches the
+  result as one tree.
+- `move_mount` is `InvalidData` for a mount whose parent is shared, and for a
+  tree holding an unbindable mount onto a shared one. `pivot_would_propagate`
+  says whether `pivot_root` must refuse for the same reason.
+- A namespace snapshot for another user namespace holds slaves of the shared
+  mounts it copies (`CL_SHARED_TO_SLAVE`); one for the same user namespace
+  holds peers.
+
+A `MountInfoRow` ends with the mount's `PropagationInfo`, whose `Display` is
+mountinfo's `shared:N master:N propagate_from:N unbindable` fields.
+LINUX-GAP: `MNT_LOCKED` is not modelled, so a mount propagated into a less
+privileged user namespace can be unmounted there. A copy that would go on a
+mount whose root is the root of its namespace or of a task there
+(`install_task_root_hook`) is not made: on Linux it hides nothing from that
+task, here it would hide every path. A task whose root is a directory below the
+mountpoint does lose sight of it. Nor is a copy made on a mount's root in a
+namespace that no task has entered yet, as the one it is made for may have its
+root there. Whatever is mounted where a copy was made is unmounted with the
+original, but what is mounted where a copy was left out stays. A mountpoint is matched by its path inside the
+filesystem when it is attached, so renaming the root directory of a bind mount
+leaves that bind receiving under the old name.
+
 Persistent-format drivers may expose a typed assembly entry point in addition
 to the generic mount registry. Btrfs provides
 `BtrfsVolume::mount_devices(Vec<Arc<B>>, DomainId)` and the corresponding

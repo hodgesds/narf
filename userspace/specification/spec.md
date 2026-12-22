@@ -508,6 +508,26 @@ or below its mountpoint and covers it until it is unmounted, as Linux's
 `graft_tree` does: after a tmpfs is mounted on a directory, the mounts made
 below that directory earlier are unreachable (`mkdir` of their mountpoint
 names creates in the tmpfs) and appear again once the tmpfs goes.
+Mounts and unmounts propagate between peer groups and to slaves as
+`Documentation/filesystems/sharedsubtree.rst` specifies (narf-filesystem §3,
+`propagation`). `mount(2)` with one of `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE`,
+`MS_UNBINDABLE` is `EINVAL` where nothing is mounted at the target; so are a
+bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
+shared mount, a move of a tree holding an unbindable mount onto a shared one,
+and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
+A detached mount keeps the group, the `MNT_*` flags and the source of the mount
+it was cloned from, and `mount_setattr` changes them at once, with
+`AT_RECURSIVE` on every mount of the tree. `umount2` is `EBUSY` while a cwd, a
+root or an open file is on the mount itself, whatever has the same path, or
+while a copy it would take is in use in its own namespace. After
+`unshare(CLONE_NEWNS)`, or once the mount a cwd is on was detached, the mount
+its path reaches counts as the one in use until the next `chdir`.
+`/proc/<pid>/mountinfo` prints the optional propagation fields and `statmount(2)` fills
+`mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
+`move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
+in the caller's mount namespace, and no detached source). An attach, a move or
+a bind that would leave a namespace with more than `fs.mount-max` mounts,
+propagated copies included, is `ENOSPC`.
 `mount(MS_MOVE)` and `move_mount(2)` of an attached mount take it with every
 mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
