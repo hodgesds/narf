@@ -1,14 +1,17 @@
 # Worst direct-call path ceiling per arch, in summed frame bytes
 # (build/cargo-narf/src/dev/frame_budget.rs, exact-symbol call graph).
-# Format: <arch> <bytes> # <reason>. This is the one frame list that
+# Format: <arch> [<variant>] <bytes> # <reason>. This is the one frame list that
 # records a size: the ceiling is the ratchet. It may only shrink — a
 # path over the ceiling fails as a regression, a path under it fails
 # until the ceiling is lowered to match. The target is the 64 KiB
 # task stack (16 KiB IRQ); the census path is the ath11k bring-up
-# chain (Pin poll -> wlfw_bring_up -> pci_start closure ->
+# chain (Pin poll / mhi_task -> HeapFuture poll -> register_pci ->
 # register_pci_netdev -> netdev unregister -> scheduler wake ->
 # address-space teardown -> printk/panic tail), dominated by the
-# pci_start async closure frame. Census: kernel-test images at
-# 662b5dbd (#4035).
-x86_64 91800 # census ceiling; shrink the ath11k pci_start closure frame to lower it
-aarch64 83648 # census ceiling; shrink the ath11k pci_start closure frame to lower it
+# ath11k bring-up closure frames. Census: kernel-test images at
+# 662b5dbd (#4035); lowered after boxing the pci_start core/hooks
+# and heap-building its sub-futures (ci 50838322944).
+x86_64 87344 # census ceiling; shrink the ath11k bring-up closure frames to lower it
+aarch64 79008 # census ceiling; shrink the ath11k bring-up closure frames to lower it
+x86_64 native-ring 87328 # native-ring inlining of the same ath11k bring-up path (ci 50850961030); shrink the closure frames to lower it
+aarch64 native-ring 79040 # native-ring inlining of the same ath11k bring-up path (ci 50850961030); shrink the closure frames to lower it

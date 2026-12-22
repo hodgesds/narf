@@ -1,6 +1,7 @@
 # Directly self-recursive function groups allowed in the kernel image
 # (build/cargo-narf/src/dev/frame_budget.rs, exact-symbol call graph).
-# Format: [<arch> ]<function> # <bounded-depth reason>. A group is
+# Format: [<arch> ][<variant> ]<function> # <bounded-depth reason>,
+# variant in {default, native-ring, user-mode-e2e}. A group is
 # listed only when at least one monomorphization truly calls itself;
 # generic instantiations calling each other do not count. Arch-scoped
 # entries recurse only on that arch. This list may only shrink: remove
@@ -10,7 +11,7 @@
 <$u5b$A$u5d$ as core::slice::cmp::SlicePartialEq<B>>::equal # nested slice comparison; depth is slice nesting in the element type
 <alloc::collections::btree::map::BTreeMap<K,V,A> as core::clone::Clone>::clone::clone_subtree # B-tree structure recursion; depth is tree height, O(log n) in entry count
 <alloc::collections::btree::map::BTreeMap<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count
-x86_64 <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count
+aarch64 <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count (aarch64 instantiation only)
 <alloc::vec::Vec<T,A> as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
 <core::pin::Pin<P> as core::future::future::Future>::poll # pinned future combinator nesting fixed by the future type; depth is compile-time combinator depth
 <narf_aml::NameValue as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
@@ -101,3 +102,8 @@ narf_wifi_fixtures::ap_rsn::SaeAp::step # SAE fixture state-machine step re-entr
 narf_wireless::association::JoinPlan::cancel # join-plan tree cancellation; depth is plan nesting
 serde_json::value::de::<impl serde_core::de::Deserializer for serde_json::map::Map<alloc::string::String,serde_json::value::Value>>::deserialize_any # serde_json value nesting under its default recursion limit
 serde_json::value::de::visit_array # serde_json value nesting under its default recursion limit
+x86_64 native-ring <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count (x86_64 native-ring instantiation only, ci 50850961030)
+x86_64 native-ring core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::cbor::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type (x86_64 native-ring instantiation only, ci 50850961030)
+x86_64 native-ring core::ptr::drop_in_place<alloc::vec::Vec<serde_json::value::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type (x86_64 native-ring instantiation only, ci 50850961030)
+x86_64 native-ring core::ptr::drop_in_place<serde_json::value::Value> # drop glue for nested owned values; depth is the nesting depth of the contained type (x86_64 native-ring instantiation only, ci 50850961030)
+aarch64 native-ring core::ptr::drop_in_place<narf_drivers_wireless_rtw::rtw88::station::State::send_inner<narf_drivers_wireless_rtw::rtw88::usb_firmware::Backend<narf_drivers_wireless_rtl_usb::UsbControl,narf_drivers_wireless_rtl_usb::UsbIo>>::{{closure}}> # drop glue for nested owned values; depth is the nesting depth of the contained type (aarch64 native-ring instantiation only, ci 50850961030)

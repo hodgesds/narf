@@ -27,7 +27,13 @@
 //! in the list is exactly the churn this design removes. An entry may
 //! be scoped to one arch (`aarch64 <function> # <reason>`): a frame
 //! that only exceeds the budget on one arch must not be listed for
-//! the other, where it fits and the entry would be stale. The list
+//! the other, where it fits and the entry would be stale. It may
+//! likewise be scoped to one feature variant (`aarch64 native-ring
+//! <function> # <reason>`, `default` for the canonical kernel-test
+//! feature set): the native-ring / user-mode-e2e shard builds inline
+//! differently, so a frame can fit in one variant and exceed the
+//! budget in another (ci 50850961030), and no single unscoped entry
+//! can satisfy both builds' stale-entry checks. The list
 //! may only shrink: an unlisted function over the budget, or a listed
 //! one that now fits, fails the build (see [`check`]). A listed
 //! function absent from this build (arch/feature variance) is a
@@ -471,13 +477,46 @@ impl ArchScope {
     }
 }
 
+/// Feature variant an allowlist entry applies to. The kernel-test
+/// image is built in three feature variants in CI (canonical,
+/// `native-ring`, `user-mode-e2e`); inlining differs enough between
+/// them that frames and recursion groups cross the budget in one
+/// variant only. An unscoped entry applies to every variant and
+/// must be over budget (or recursive) in each; a scoped entry
+/// (`native-ring <function>`, `default <function>` for the
+/// canonical feature set) is judged only in that variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VariantScope {
+    All,
+    Default,
+    NativeRing,
+    UserModeE2e,
+}
+
+impl VariantScope {
+    fn applies_to(self, variant: Option<&str>) -> bool {
+        match self {
+            VariantScope::All => true,
+            VariantScope::Default => variant.is_none(),
+            VariantScope::NativeRing => variant == Some("native-ring"),
+            VariantScope::UserModeE2e => variant == Some("user-mode-e2e"),
+        }
+    }
+    fn overlaps(self, other: VariantScope) -> bool {
+        self == VariantScope::All || other == VariantScope::All || self == other
+    }
+}
+
 struct AllowEntry {
     name: String,
     reason: String,
     scope: ArchScope,
+    variant: VariantScope,
 }
 
-/// Parse an allowlist: `[<arch> ]<function> # <reason>` per line. A
+/// Parse an allowlist: `[<arch> ][<variant> ]<function> # <reason>`
+/// per line, where `<variant>` is `default`, `native-ring`, or
+/// `user-mode-e2e`. A
 /// reason is mandatory and a leading size is rejected — the list
 /// records *why* a frame may exceed the budget (or why recursion
 /// depth is bounded), never how big it currently is. `file` names
@@ -499,18 +538,27 @@ fn parse_allowlist(text: &str, file: &str) -> Result<Vec<AllowEntry>> {
         } else {
             (ArchScope::Both, name)
         };
+        let (variant, name) = if let Some(rest) = name.strip_prefix("default ") {
+            (VariantScope::Default, rest.trim())
+        } else if let Some(rest) = name.strip_prefix("native-ring ") {
+            (VariantScope::NativeRing, rest.trim())
+        } else if let Some(rest) = name.strip_prefix("user-mode-e2e ") {
+            (VariantScope::UserModeE2e, rest.trim())
+        } else {
+            (VariantScope::All, name)
+        };
         if name.is_empty() || reason.is_empty() {
             bail!("{file}: malformed line {line:?}");
         }
         if name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             bail!(
                 "{file}: {line:?} starts with a size; entries are \
-                 `[<arch> ]<function> # <reason>` — sizes come from the compiler"
+                 `[<arch> ][<variant> ]<function> # <reason>` — sizes come from the compiler"
             );
         }
         if allowed
             .iter()
-            .any(|e| e.name == name && e.scope.overlaps(scope))
+            .any(|e| e.name == name && e.scope.overlaps(scope) && e.variant.overlaps(variant))
         {
             bail!("{file}: duplicate or overlapping entry for {name}");
         }
@@ -518,27 +566,39 @@ fn parse_allowlist(text: &str, file: &str) -> Result<Vec<AllowEntry>> {
             name: name.to_string(),
             reason: reason.to_string(),
             scope,
+            variant,
         });
     }
     Ok(allowed)
 }
 
-/// Entries from `allowed` that apply to this arch, by name.
-fn applicable(allowed: &[AllowEntry], machine: u16) -> BTreeMap<&str, &AllowEntry> {
+/// Entries from `allowed` that apply to this arch and feature
+/// variant (`None` = the canonical kernel-test feature set), by name.
+fn applicable<'a>(
+    allowed: &'a [AllowEntry],
+    machine: u16,
+    variant: Option<&str>,
+) -> BTreeMap<&'a str, &'a AllowEntry> {
     allowed
         .iter()
-        .filter(|e| e.scope.applies_to(machine))
+        .filter(|e| e.scope.applies_to(machine) && e.variant.applies_to(variant))
         .map(|e| (e.name.as_str(), e))
         .collect()
 }
 
-/// Parse the worst-path ceiling file: `<arch> <bytes> # <reason>`
-/// per line, one entry per arch. Unlike the allowlists this list
+/// Parse the worst-path ceiling file:
+/// `<arch> [<variant>] <bytes> # <reason>` per line, one entry per
+/// arch and feature variant (`default` when no variant is named).
+/// The variant builds' worst paths differ from the canonical one by
+/// inlining alone (ci 50850961030: aarch64 native-ring 79040 vs
+/// canonical 79008), so each variant ratchets against its own
+/// ceiling; a variant with no entry of its own falls back to the
+/// arch's default ceiling. Unlike the allowlists this list
 /// does record a size — the ceiling is the ratchet itself — and it
 /// may only shrink: a path under the ceiling fails until the
 /// ceiling is lowered to match, a path over it fails as a
 /// regression.
-fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<String, u64>> {
+fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<(String, Option<String>), u64>> {
     let mut ceilings = BTreeMap::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -548,10 +608,16 @@ fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<String, u64>> {
             .split_once('#')
             .with_context(|| format!("frame-worst-path.txt: no `# <reason>` in {line:?}"))?;
         let mut fields = head.split_whitespace();
-        let (arch, bytes) = match (fields.next(), fields.next(), fields.next()) {
-            (Some(arch), Some(bytes), None) => (arch, bytes),
-            _ => bail!("frame-worst-path.txt: malformed line {line:?}"),
-        };
+        let (arch, variant, bytes) =
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(arch), Some(bytes), None, None) => (arch, None, bytes),
+                (Some(arch), Some(variant), Some(bytes), None)
+                    if matches!(variant, "native-ring" | "user-mode-e2e") =>
+                {
+                    (arch, Some(variant.to_string()), bytes)
+                }
+                _ => bail!("frame-worst-path.txt: malformed line {line:?}"),
+            };
         if arch != "x86_64" && arch != "aarch64" {
             bail!("frame-worst-path.txt: unknown arch {arch:?} in {line:?}");
         }
@@ -564,8 +630,14 @@ fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<String, u64>> {
         if bytes == 0 {
             bail!("frame-worst-path.txt: zero ceiling in {line:?}");
         }
-        if ceilings.insert(arch.to_string(), bytes).is_some() {
-            bail!("frame-worst-path.txt: duplicate entry for {arch}");
+        if ceilings
+            .insert((arch.to_string(), variant.clone()), bytes)
+            .is_some()
+        {
+            bail!(
+                "frame-worst-path.txt: duplicate entry for {arch} {}",
+                variant.as_deref().unwrap_or("default")
+            );
         }
     }
     Ok(ceilings)
@@ -677,7 +749,7 @@ fn recursion_problems(
 /// the lists only shrink). Without it the same findings print as a
 /// report. Either way an `alloca` symbol fails. Both arches enforce
 /// since the #4035 census; `enforce` remains for report-only runs.
-pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
+pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> Result<()> {
     let image = read_image(elf)?;
     let arch = arch_name(image.machine);
 
@@ -726,7 +798,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
 
     let text = std::fs::read_to_string(list).unwrap_or_default();
     let allowed_entries = parse_allowlist(&text, "frame-budget.txt")?;
-    let allowed = applicable(&allowed_entries, image.machine);
+    let allowed = applicable(&allowed_entries, image.machine, variant);
     let mut problems = Vec::new();
     let mut notes = Vec::new();
     for (name, size) in &over {
@@ -817,7 +889,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
     let recursion_list = list.with_file_name("frame-recursion.txt");
     if let Ok(text) = std::fs::read_to_string(&recursion_list) {
         let entries = parse_allowlist(&text, "frame-recursion.txt")?;
-        let allowed_recursion = applicable(&entries, image.machine);
+        let allowed_recursion = applicable(&entries, image.machine, variant);
         problems.extend(recursion_problems(
             &recursive_groups,
             &allowed_recursion,
@@ -829,7 +901,10 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
     let ceiling_list = list.with_file_name("frame-worst-path.txt");
     if let Ok(text) = std::fs::read_to_string(&ceiling_list) {
         let ceilings = parse_worst_path_ceilings(&text)?;
-        match ceilings.get(arch) {
+        let ceiling = ceilings
+            .get(&(arch.to_string(), variant.map(str::to_string)))
+            .or_else(|| ceilings.get(&(arch.to_string(), None)));
+        match ceiling {
             None => problems.push(format!(
                 "  worst direct-call path {path_bytes} bytes has no {arch} \
                  ceiling in frame-worst-path.txt"
@@ -896,7 +971,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool) -> Result<()> {
 mod tests {
     use super::{
         applicable, parse_allowlist, parse_stack_sizes, parse_worst_path_ceilings,
-        recursion_problems, worst_path, ArchScope,
+        recursion_problems, worst_path, ArchScope, VariantScope,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -930,6 +1005,7 @@ mod tests {
         assert_eq!(ok[0].name, "a::b");
         assert_eq!(ok[0].reason, "cold bring-up path");
         assert_eq!(ok[0].scope, ArchScope::Both);
+        assert_eq!(ok[0].variant, VariantScope::All);
         assert!(parse_allowlist("a::b\n", "f.txt").is_err());
         assert!(parse_allowlist("a::b #\n", "f.txt").is_err());
         assert!(parse_allowlist("29816 a::b # old registry form\n", "f.txt").is_err());
@@ -948,11 +1024,38 @@ mod tests {
         // unscoped entry overlapping a scoped one is ambiguous.
         assert_eq!(entries.len(), 3);
         assert!(parse_allowlist("a::b # both\naarch64 a::b # arm\n", "f.txt").is_err());
-        let arm = applicable(&entries, 183);
+        let arm = applicable(&entries, 183, None);
         assert!(arm.contains_key("a::both") && arm.contains_key("a::arm"));
         assert_eq!(arm["a::arm"].reason, "over only on aarch64");
-        let x86 = applicable(&entries, 62);
+        let x86 = applicable(&entries, 62, None);
         assert_eq!(x86["a::arm"].reason, "recurses only on x86_64");
+    }
+
+    #[test]
+    fn allowlist_variant_scope() {
+        // The native-ring shard inlines differently: a frame can fit
+        // in the canonical build and exceed the budget there (and
+        // vice versa), so entries scope to one variant and the same
+        // name in disjoint variants is two entries.
+        let entries = parse_allowlist(
+            "aarch64 native-ring a::ring # over only in native-ring\n\
+             aarch64 default a::ring # over only in the canonical build\n\
+             aarch64 user-mode-e2e a::ring # over only in user-mode-e2e\n",
+            "f.txt",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(
+            parse_allowlist("a::b # all variants\nnative-ring a::b # ring\n", "f.txt").is_err()
+        );
+        let ring = applicable(&entries, 183, Some("native-ring"));
+        assert_eq!(ring["a::ring"].reason, "over only in native-ring");
+        let canonical = applicable(&entries, 183, None);
+        assert_eq!(
+            canonical["a::ring"].reason,
+            "over only in the canonical build"
+        );
+        assert!(applicable(&entries, 62, Some("native-ring")).is_empty());
     }
 
     #[test]
@@ -966,17 +1069,17 @@ mod tests {
         assert_eq!(recursion_problems(&recursive, &none, &present).len(), 1);
         // Listed with a bounded-depth reason: clean.
         let listed = parse_allowlist("a::rec # depth bounded by tree height\n", "f.txt").unwrap();
-        let listed = applicable(&listed, 62);
+        let listed = applicable(&listed, 62, None);
         assert!(recursion_problems(&recursive, &listed, &present).is_empty());
         // Listed but no longer recursive (and present): remove it.
         let stale = parse_allowlist("b::flat # was recursive\n", "f.txt").unwrap();
-        let stale = applicable(&stale, 62);
+        let stale = applicable(&stale, 62, None);
         let problems = recursion_problems(&recursive, &stale, &present);
         assert_eq!(problems.len(), 2);
         // Listed but absent from this build: arch variance, clean
         // apart from the unlisted recursion itself.
         let absent = parse_allowlist("c::other_arch # bounded\n", "f.txt").unwrap();
-        let absent = applicable(&absent, 62);
+        let absent = applicable(&absent, 62, None);
         assert_eq!(recursion_problems(&recursive, &absent, &present).len(), 1);
     }
 
@@ -987,8 +1090,18 @@ mod tests {
                                        aarch64 83648 # same path, arm frames\n",
         )
         .unwrap();
-        assert_eq!(ceilings["x86_64"], 91800);
-        assert_eq!(ceilings["aarch64"], 83648);
+        assert_eq!(ceilings[&("x86_64".to_string(), None)], 91800);
+        assert_eq!(ceilings[&("aarch64".to_string(), None)], 83648);
+        // A variant ceiling is its own ratchet beside the default.
+        let ceilings = parse_worst_path_ceilings(
+            "aarch64 79008 # canonical\naarch64 native-ring 79040 # ring inlining\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ceilings[&("aarch64".to_string(), Some("native-ring".to_string()))],
+            79040
+        );
+        assert!(parse_worst_path_ceilings("aarch64 bogus 1 # nope\n").is_err());
         assert!(parse_worst_path_ceilings("x86_64 1\n").is_err());
         assert!(parse_worst_path_ceilings("riscv64 1 # nope\n").is_err());
         assert!(parse_worst_path_ceilings("x86_64 0 # zero\n").is_err());
