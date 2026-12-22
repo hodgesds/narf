@@ -104,6 +104,7 @@ mod remote_access_tests;
 // Drives the swap-out kernel-test seam, which exists only with this feature.
 #[cfg(feature = "kernel-test")]
 mod swap_order_tests;
+mod swap_vma_tests;
 mod tests;
 
 pub use address_space::{

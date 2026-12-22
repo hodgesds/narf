@@ -507,6 +507,10 @@ pub unsafe fn swap_out_batch(victims: &[SwapVictim]) -> Result<usize, SwapError>
 pub unsafe fn swap_out_plan(plan: &ReclaimBatchPlan) -> SwapBatchReport;
 #[cfg(target_arch = "x86_64")]
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError>;
+/// A slot counts the swap entries that name it: fork gives the child its
+/// own entries for the parent's swapped-out pages, and the slot and its
+/// backend copy are released with the last one. A batch may swap out fewer
+/// pages than asked when an area has no contiguous run for all of them.
 /// Bulk is the default unit: a folio is an order-aligned run swapped,
 /// faulted in, or tier-moved whole (chunked only by the batch knob).
 /// Single-page fault-in (`swap_in_pte`) is preserved.
@@ -1433,7 +1437,12 @@ impl AddressSpace {
         limit_bytes: u64, bypass_limit: bool,
     ) -> Result<(), AddressSpaceError>;
     /// Run a VMA/external-owner transaction in VMA -> owner lock order.
+    /// Waits for the swap batches in flight, through the hook installed with
+    /// `install_vma_wait_hook`, and keeps new ones from starting while `op`
+    /// runs: munmap, mprotect, mremap and fork never meet a page in transit.
     pub fn with_vma_transaction<R>(&self, op: impl FnOnce() -> R) -> R;
+    /// `va` is swapped out, or on its way to or from swap.
+    pub fn is_page_swapping(&self, va: VirtAddr) -> bool;
     /// Serialize ordinary shared-alias publication and retirement for one
     /// address-space incarnation against cross-address-space migration.
     pub fn with_address_space_shared_mapping_transaction<R>(

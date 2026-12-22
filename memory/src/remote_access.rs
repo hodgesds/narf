@@ -304,7 +304,11 @@ impl AddressSpace {
                     // A PROT_NONE page has no leaf to repoint.
                     // SAFETY: forwarded caller contract.
                     if !prot_none && unsafe { self.remap_page(VirtAddr::new(page)) }.is_err() {
-                        return false;
+                        // Reclaim may already have taken the private copy;
+                        // the next pass faults it back in.
+                        if !self.is_page_swapping(VirtAddr::new(page)) {
+                            return false;
+                        }
                     }
                 }
                 PageStep::ExpandStack => {

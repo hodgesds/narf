@@ -2501,6 +2501,12 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     // so it definitely exists.
                     // SAFETY: Valid memory or trusted environment
                     let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
+                    // Reclaim can take the page between this fault and the
+                    // remap. Its leaf is then a swap entry: the retried
+                    // access faults again and pages it back in.
+                    if !remap_ok && as_arc.is_page_swapping(v) {
+                        return;
+                    }
                     if remap_ok {
                         // A COW split heals without I/O: a minor fault.
                         narf_lib::kstat::account_fault(

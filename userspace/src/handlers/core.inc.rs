@@ -1599,6 +1599,7 @@ fn proc_net_namespace(
 pub fn init_per_task_state() {
     bootstrap_init();
     narf_memory::address_space::install_demand_page_wait_hook(wait_for_demand_owner);
+    narf_memory::address_space::install_vma_wait_hook(cond_resched);
     // Publish the descriptor-allocation bound to the fd table. Until this is
     // installed every table is unbounded, which is what the boot path needs
     // while it seeds stdio into tables whose tasks do not exist yet.
