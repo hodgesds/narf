@@ -7856,6 +7856,36 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     dedupe_superblocks(all)
 }
 
+/// The filesystems mounted, in any mount namespace, from the block device the
+/// registry calls `name`, each once (`bdev_freeze`'s superblock).
+pub fn filesystems_on_block_device(name: &str) -> Vec<Arc<dyn FsInstance>> {
+    let mut stores = Vec::new();
+    {
+        let mut g = PRIVATE_MOUNT_NS.lock();
+        g.retain(|w| w.strong_count() > 0);
+        stores.extend(g.iter().filter_map(|w| w.upgrade()));
+    }
+    let mut mounts: Vec<(String, Arc<dyn FsInstance>)> = REGISTRY
+        .inner
+        .lock()
+        .iter()
+        .map(|m| (m.source(), m.fs.clone()))
+        .collect();
+    for ns in stores {
+        mounts.extend(
+            ns.store()
+                .inner
+                .lock()
+                .iter()
+                .map(|m| (m.source(), m.fs.clone())),
+        );
+    }
+    // Resolved without a mount table locked: a name may need the block and
+    // device-mapper registries.
+    mounts.retain(|(source, _)| fs_registry::block_source_name(source) == Some(name));
+    dedupe_superblocks(mounts.into_iter().map(|(_, fs)| fs).collect())
+}
+
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
 pub fn dedupe_superblocks(all: Vec<Arc<dyn FsInstance>>) -> Vec<Arc<dyn FsInstance>> {
     let (mut dirs, files): (Vec<_>, Vec<_>) =
