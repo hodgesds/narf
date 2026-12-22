@@ -4345,6 +4345,34 @@ a lower object would otherwise reappear. A directory created or moved to where
 a lower one was deleted is marked opaque, so it starts without the lower one's
 contents.
 
+**The mounter's credentials** (`overlay_access.rs`). The VFS checks the caller
+against the overlay's inode. What the overlay then does in a layer is checked
+against the credentials it was mounted with (Linux `ofs->creator_cred`), which
+`OverlayFs::mounted_by` takes as an `OverlayMounter`; `None` checks nothing and
+is for the kernel's own mounts and for a mounter with every capability in the
+initial user namespace. With a mounter:
+
+- a lookup in a layer needs search permission on that layer's directory, and a
+  listing read permission on every one (EACCES);
+- making, renaming or removing a name needs write and search permission on the
+  upper directory (EACCES), and in a sticky one what is replaced or removed has
+  to be the mounter's (EPERM);
+- a copy-up needs a mapping of the lower object's owners in the mounter's user
+  namespace (EOVERFLOW) and the right to give them away, read permission on
+  the file, and the host's CAP_MKNOD for a device (EPERM);
+- a copy has the lower file's xattrs as if the mounter had read and set them:
+  `security.capability` is that of the mounter's root, `trusted.*` is left
+  out, and any other `security.*` refuses the copy (EPERM) unless the mounter
+  has the host's CAP_SYS_ADMIN;
+- `DirOps::can_own` says whether both ids have a mapping there.
+
+The overlay's own xattrs (`trusted.overlay.*`, or `user.overlay.*` with
+`userxattr`) are never copied. A name that turns up in the upper layer without
+the overlay having made it, where a held handle still shows the lower one, is
+used only if it is the mounter's to change, and keeps its owners and mode.
+LINUX-GAP: opening a file asks for the caller alone, and opaque marks and
+redirects are read without asking.
+
 **Directory redirects** (`overlay_redirect.rs`) follow Linux's
 `redirect_dir=` modes. With `on`, renaming a lower or merged directory copies
 up the directory alone and stores where its lower part is in the upper

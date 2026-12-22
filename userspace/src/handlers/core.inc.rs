@@ -8651,24 +8651,29 @@ fn exec_file_caps_xattr(
 fn rootid_owns_currentns(task: u64, kroot: u32) -> bool {
     #[cfg(feature = "container")]
     {
-        let mut ns = crate::namespaces::current_user_ns(task);
-        loop {
-            if ns.is_initial() {
-                return kroot == 0;
-            }
-            if ns.translate_uid_from_host(kroot) == Some(0) {
-                return true;
-            }
-            let Some(parent) = ns.parent().cloned() else {
-                return kroot == 0;
-            };
-            ns = parent;
-        }
+        rootid_owns_ns(crate::namespaces::current_user_ns(task), kroot)
     }
     #[cfg(not(feature = "container"))]
     {
         let _ = task;
         kroot == 0
+    }
+}
+
+/// [`rootid_owns_currentns`] for `ns`.
+#[cfg(feature = "container")]
+fn rootid_owns_ns(mut ns: Arc<crate::namespaces::UserNamespace>, kroot: u32) -> bool {
+    loop {
+        if ns.is_initial() {
+            return kroot == 0;
+        }
+        if ns.translate_uid_from_host(kroot) == Some(0) {
+            return true;
+        }
+        let Some(parent) = ns.parent().cloned() else {
+            return kroot == 0;
+        };
+        ns = parent;
     }
 }
 
