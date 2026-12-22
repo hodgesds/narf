@@ -2195,12 +2195,15 @@ where nothing is mounted. `share_group(from, to)` is `do_set_group`.
   in peers, a slave in slaves, a slave with a group of its own in shared
   slaves. A mount already at that place in a receiver stays on top of the
   copy. A receiver whose root does not contain the mountpoint gets none.
+  `NoSpace` where a table would hold more than `fs.mount-max` mounts
+  (`count_mounts`), `InvalidData` for a tree holding an unbindable mount.
 - `unmount` and `unmount_tree` (`MNT_DETACH`: with every mount below) take the
   copies too, except one that something else is mounted on;
   `propagated_unmounts` lists the ones a plain unmount would take.
 - `clone_mount_tree` (`__do_loopback`) is `InvalidData` for an unbindable
-  source and leaves unbindable mounts below it out; `mount_tree_on_top`
-  attaches the result as one tree.
+  source and leaves unbindable mounts below it out, as `copied_mounts` picks
+  them; `CloneFor` says what the copy is for. `mount_tree_on_top` attaches the
+  result as one tree.
 - `move_mount` is `InvalidData` for a mount whose parent is shared, and for a
   tree holding an unbindable mount onto a shared one. `pivot_would_propagate`
   says whether `pivot_root` must refuse for the same reason.
@@ -2211,7 +2214,11 @@ where nothing is mounted. `share_group(from, to)` is `do_set_group`.
 A `MountInfoRow` ends with the mount's `PropagationInfo`, whose `Display` is
 mountinfo's `shared:N master:N propagate_from:N unbindable` fields.
 LINUX-GAP: `MNT_LOCKED` is not modelled, so a mount propagated into a less
-privileged user namespace can be unmounted there.
+privileged user namespace can be unmounted there. A copy that would go on the
+root of a namespace is not made: on Linux it hides nothing, here it would hide
+every path. A mountpoint is matched by its path inside the filesystem when it
+is attached, so renaming the root directory of a bind mount leaves that bind
+receiving under the old name.
 
 Persistent-format drivers may expose a typed assembly entry point in addition
 to the generic mount registry. Btrfs provides

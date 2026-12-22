@@ -317,7 +317,8 @@ kernel_test_in!(
 /// namespace is using is -EBUSY.
 fn smoke_abi_propagation_unmount_sees_busy_copies() -> TestResult {
     with_setup(|| {
-        const OTHER_TASK: u64 = 0x5052_4f50;
+        const OTHER_TASK: u64 = 0x5050;
+        const SHARER: u64 = 0x5051;
         make_targets(&["/abi-busy", "/abi-busy-other"]);
         let auth = narf_filesystem::bootstrap_mount_authority();
         let result = (|| {
@@ -334,8 +335,13 @@ fn smoke_abi_propagation_unmount_sees_busy_copies() -> TestResult {
                 return Err("binding the shared mount in the other namespace failed");
             }
             attach(None, "/abi-busy/x")?;
+            for task in [OTHER_TASK, SHARER] {
+                crate::task::release_task(task);
+                let _ = crate::task::Task::new_registered(task, task);
+                crate::handlers::install_mount_namespace(task, other.clone());
+            }
+            crate::handlers::fs_fork(OTHER_TASK, SHARER, true);
             set_task(OTHER_TASK);
-            crate::handlers::install_mount_namespace(OTHER_TASK, other.clone());
             let entered = call(
                 Syscall::Chdir.raw(),
                 a0(c"/abi-busy-other/x".as_ptr() as u64),
@@ -347,20 +353,34 @@ fn smoke_abi_propagation_unmount_sees_busy_copies() -> TestResult {
             if umount(c"/abi-busy/x") != Some(EBUSY) {
                 return Err("unmounting a mount with a copy in use must be -EBUSY");
             }
+            // The task that shares its fs_struct (CLONE_FS) stays there.
             set_task(OTHER_TASK);
+            crate::handlers::clear_current_mount_namespace_for_test();
+            set_task(FAKE_TASK);
+            crate::handlers::__test_fs_release(OTHER_TASK);
+            crate::task::release_task(OTHER_TASK);
+            if umount(c"/abi-busy/x") != Some(EBUSY) {
+                return Err("a cwd held through a shared fs_struct must be -EBUSY too");
+            }
+            set_task(SHARER);
             let left = call(Syscall::Chdir.raw(), a0(c"/".as_ptr() as u64));
             set_task(FAKE_TASK);
             if left != Some(0) || umount(c"/abi-busy/x") != Some(0) {
                 return Err("the unmount failed once the copy was no longer in use");
             }
-            if other.list().iter().any(|path| path.ends_with("/x")) {
+            if (other.list().iter())
+                .any(|path| path == "/abi-busy/x" || path == "/abi-busy-other/x")
+            {
                 return Err("the unmount left copies in the other namespace");
             }
             Ok(())
         })();
-        set_task(OTHER_TASK);
-        let _ = call(Syscall::Chdir.raw(), a0(c"/".as_ptr() as u64));
-        crate::handlers::clear_current_mount_namespace_for_test();
+        for task in [OTHER_TASK, SHARER] {
+            set_task(task);
+            crate::handlers::clear_current_mount_namespace_for_test();
+            crate::handlers::__test_fs_release(task);
+            crate::task::release_task(task);
+        }
         set_task(FAKE_TASK);
         let _ = narf_filesystem::registry().unmount_tree("/abi-busy");
         result

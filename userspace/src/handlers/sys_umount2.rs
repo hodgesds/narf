@@ -234,10 +234,11 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // recursively-bound new root, then lazily detaches the top mount. Entries
     // that predate that stack operation belong to the new root and must
     // survive, including its recursively cloned `/run` mount.
-    let topmost = mount_list
-        .iter()
-        .rposition(|mount| mount == &target)
-        .expect("mounted target must have a topmost attachment");
+    let Some(topmost) = mount_list.iter().rposition(|mount| mount == &target) else {
+        // Unmounted since `mounted` was read.
+        ctx.set_return(fail(EINVAL));
+        return;
+    };
     let submounts: alloc::vec::Vec<alloc::string::String> = mount_list
         .into_iter()
         .skip(topmost + 1)

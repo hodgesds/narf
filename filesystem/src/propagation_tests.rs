@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::propagation::PropagationInfo;
+use crate::propagation::{CloneFor, MountPropagation, PropagationInfo};
 use crate::{
     bootstrap_mount_authority, FsError, FsInstance, MemFs, MntPropagation, MountNamespace, NsOwner,
 };
@@ -204,7 +204,7 @@ fn unbindable_is_not_bound() -> Outcome {
         return Err("an unbindable mount was bound");
     }
     let tree = ns
-        .clone_mount_tree("/tree", true, false)
+        .clone_mount_tree("/tree", true, CloneFor::Bind)
         .map_err(|_| "a tree with an unbindable mount below its root was refused")?;
     let mut paths = tree.iter().map(|mount| mount.path.as_str());
     if paths.next() != Some("") || paths.next() != Some("/kept") || paths.next().is_some() {
@@ -380,7 +380,7 @@ fn bind_joins_the_group() -> Outcome {
     // A recursive bind attaches as one tree: its own mounts are not
     // propagated back to where they came from.
     let tree = ns
-        .clone_mount_tree("/s", true, false)
+        .clone_mount_tree("/s", true, CloneFor::Bind)
         .map_err(|_| "cloning a shared tree failed")?;
     let mounts = tree.len();
     let before = ns.list().len();
@@ -503,4 +503,132 @@ fn smoke_propagation_info_renders_like_mountinfo() -> TestResult {
 kernel_test_in!(
     "filesystem/propagation",
     smoke_propagation_info_renders_like_mountinfo
+);
+
+/// A mount at the root of a namespace covers every path, so a copy never goes
+/// there: `mount --make-rshared /; mount --bind / /b; mount -t tmpfs t /b`
+/// leaves `/` as it was.
+fn root_is_not_covered() -> Outcome {
+    let ns = MountNamespace::from_mounts(&[], None, None);
+    let auth = bootstrap_mount_authority();
+    mount(&ns, "/", "prop-root")?;
+    ns.change_propagation_at("/", MntPropagation::Shared, false);
+    let other = ns.snapshot();
+    if ns.bind_mount_on_top(&auth, "/", "/b").is_err() {
+        return Err("binding the root failed");
+    }
+    mount(&ns, "/b", "prop-over")?;
+    if reached(&ns, "/b").as_deref() != Some("prop-over")
+        || reached(&ns, "/").as_deref() != Some("prop-root")
+        || reached(&ns, "/dir").as_deref() != Some("prop-root")
+        || reached(&other, "/").as_deref() != Some("prop-root")
+    {
+        return Err("a mount on a bind of the root covered the root");
+    }
+    // Below the root it propagates as everywhere else.
+    if ns.unmount("/b").is_err() {
+        return Err("the mount on the bind could not be unmounted");
+    }
+    mount(&ns, "/b/x", "prop-x")?;
+    if !has(&ns, "/x") || !has(&other, "/x") {
+        return Err("a mount below a bind of the root did not reach the root");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_root_is_not_covered() -> TestResult {
+    report(root_is_not_covered())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_root_is_not_covered
+);
+
+/// `tree_contains_unbindable` holds for a detached tree as for a moved one.
+fn detached_unbindable_tree() -> Outcome {
+    let ns = shared_ns()?;
+    let auth = bootstrap_mount_authority();
+    mount(&ns, "/from", "prop-from")?;
+    mount(&ns, "/from/child", "prop-child")?;
+    let mut tree = ns
+        .clone_mount_tree("/from", true, CloneFor::Detached)
+        .map_err(|_| "cloning a private tree failed")?;
+    if let Some(child) = tree.last_mut() {
+        child.propagation.change(MntPropagation::Unbindable);
+    }
+    let before = ns.list().len();
+    if !matches!(
+        ns.mount_tree_on_top(&auth, "/s/to", tree.clone()),
+        Err(FsError::InvalidData)
+    ) || ns.list().len() != before
+    {
+        return Err("a detached tree with an unbindable mount was attached to a shared mount");
+    }
+    if ns.mount_tree_on_top(&auth, "/to", tree).is_err() || !has(&ns, "/to/child") {
+        return Err("a detached tree with an unbindable mount belongs on a private mount");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_detached_unbindable_tree() -> TestResult {
+    report(detached_unbindable_tree())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_detached_unbindable_tree
+);
+
+/// A mount a later one hides is not at its path for anyone.
+fn hidden_mount_is_not_found() -> Outcome {
+    let ns = shared_ns()?;
+    mount(&ns, "/a", "prop-a")?;
+    mount(&ns, "/a/b", "prop-b")?;
+    mount(&ns, "/a", "prop-cover")?;
+    if ns.change_propagation_at("/a/b", MntPropagation::Shared, false)
+        || !matches!(ns.move_mount("/a/b", "/z"), Err(FsError::NotFound))
+        || ns.share_group("/s", "/a/b").is_ok()
+    {
+        return Err("an operation reached a mount that another one hides");
+    }
+    let tree = ns
+        .clone_mount_tree("/a", true, CloneFor::Bind)
+        .map_err(|_| "cloning the covering mount failed")?;
+    if tree.len() != 1 {
+        return Err("a recursive clone brought back a mount that its source hides");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_hidden_mount_is_not_found() -> TestResult {
+    report(hidden_mount_is_not_found())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_hidden_mount_is_not_found
+);
+
+/// A mount can leave as many empty groups behind as a caller likes. They must
+/// neither pile up nor take a stack frame each when they are dropped.
+fn long_chain_of_empty_groups() -> Outcome {
+    let mut state = MountPropagation::default();
+    state.change(MntPropagation::Shared);
+    for _ in 0..50_000 {
+        let mut next = state.clone();
+        next.change(MntPropagation::Slave);
+        next.change(MntPropagation::Shared);
+        state = next;
+    }
+    if !state.is_shared() {
+        return Err("a slave made shared is not shared");
+    }
+    drop(state);
+    Ok(())
+}
+
+fn smoke_propagation_long_chain_of_empty_groups() -> TestResult {
+    report(long_chain_of_empty_groups())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_long_chain_of_empty_groups
 );

@@ -32,7 +32,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_filesystem::propagation::{MountPropagation, TreeMount};
+use narf_filesystem::propagation::{copied_mounts, CloneFor, MountPropagation, TreeMount};
 use narf_filesystem::{FileOps, FsError, FsFuture, FsInstance, MntPropagation, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -290,7 +290,8 @@ impl MountObject {
             // descendant mounts even for a nonrecursive result: the walk
             // must still cross those mounts before selecting its final node.
             let path = apply_chroot("/");
-            let tree = current_clone_mount_tree(&path, true, true).map_err(mount_error_errno)?;
+            let tree =
+                current_clone_mount_tree(&path, true, CloneFor::Walk).map_err(mount_error_errno)?;
             Self::from_tree(tree).ok_or(ENOENT)
         })
     }
@@ -375,30 +376,27 @@ impl MountObject {
             return Err(ENOTDIR);
         }
         let selected_path = alloc::format!("/{}", parts.join("/"));
-        // `__do_loopback`: an unbindable mount is no source, and below one it
-        // is left out with whatever is on it.
         let propagation = base.propagation_at(&selected_path).clone();
-        if propagation.is_unbindable() {
-            return Err(EINVAL);
-        }
         let descendants = if recursive && fs.root_file().is_none() {
-            let left_out: alloc::vec::Vec<&str> = base
-                .descendants
-                .iter()
-                .filter(|(_, _, propagation)| propagation.is_unbindable())
-                .map(|(path, ..)| path.as_str())
+            let root = ("", base.propagation.is_unbindable());
+            let mounts: alloc::vec::Vec<(&str, bool)> = core::iter::once(root)
+                .chain(
+                    (base.descendants.iter())
+                        .map(|(path, _, propagation)| (path.as_str(), propagation.is_unbindable())),
+                )
                 .collect();
-            base.descendants
+            let source = mounts
                 .iter()
-                .filter(|(path, ..)| !left_out.iter().any(|top| path_at_or_under(path, top)))
-                .filter_map(|(path, fs, propagation)| {
-                    let relative = if selected_path == "/" {
-                        path.as_str()
-                    } else {
-                        path.strip_prefix(selected_path.as_str())?
-                    };
-                    (!relative.is_empty() && relative.starts_with('/'))
-                        .then(|| (String::from(relative), fs.clone(), propagation.clone()))
+                .rposition(|(path, _)| path.is_empty() || path_at_or_under(&selected_path, path))
+                .unwrap_or(0);
+            copied_mounts(&mounts, source, &selected_path)
+                .into_iter()
+                .skip(1)
+                .map(|index| {
+                    let (path, fs, propagation) = &base.descendants[index - 1];
+                    let relative = path.strip_prefix(selected_path.trim_end_matches('/'));
+                    let relative = String::from(relative.unwrap_or(path));
+                    (relative, fs.clone(), propagation.clone())
                 })
                 .collect()
         } else {
@@ -1612,8 +1610,10 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     let from_fd = a.arg0 as u32;
     if flags & MOVE_MOUNT_SET_GROUP != 0 {
         // `do_set_group`: nothing moves; the target joins the source's peer
-        // group. NARF has no peer to offer through a detached mount's fd, so
-        // both ends are paths.
+        // group.
+        // LINUX-GAP: both ends are looked up in the caller's mount namespace.
+        // Linux takes them from any namespace the caller may administer, and
+        // the source from a detached mount's fd as well.
         if mount_of(task, from_fd).is_some() && !from_path.starts_with('/') {
             ctx.set_return(err(EINVAL));
             return;
@@ -1650,6 +1650,7 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
                     Ok(()) => ok(0),
                     Err(FsError::Busy) => err(EBUSY),
                     Err(FsError::SymlinkLoop) => err(ELOOP),
+                    Err(FsError::NoSpace) => err(ENOSPC),
                     Err(_) => err(EINVAL),
                 },
             );
@@ -1682,6 +1683,11 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
         // `tree_contains_unbindable`: refused on a shared destination.
         Err(FsError::InvalidData) => {
             ctx.set_return(err(EINVAL));
+            return;
+        }
+        // `count_mounts`.
+        Err(FsError::NoSpace) => {
+            ctx.set_return(err(ENOSPC));
             return;
         }
         Err(_) => {
@@ -1745,6 +1751,11 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
+            // `__do_loopback`: an unbindable mount is not cloned.
+            if a.arg2 & OPEN_TREE_CLONE != 0 && selected.propagation.is_unbindable() {
+                ctx.set_return(err(EINVAL));
+                return;
+            }
             let root = MountRoot::of(&selected.fs);
             let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             with_mounts(|m| m.insert(mid, selected));
@@ -1822,7 +1833,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
         })
     };
     let mount = if a.arg2 & OPEN_TREE_CLONE != 0 {
-        match current_clone_mount_tree(&path, a.arg2 & AT_RECURSIVE != 0, true) {
+        match current_clone_mount_tree(&path, a.arg2 & AT_RECURSIVE != 0, CloneFor::Detached) {
             Ok(tree) => MountObject::from_tree(tree),
             // `__do_loopback`: the source is unbindable.
             Err(FsError::InvalidData) => {

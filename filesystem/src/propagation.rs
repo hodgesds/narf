@@ -29,8 +29,12 @@
 //!
 //! LINUX-GAP: `MNT_LOCKED` is not modelled, so a mount propagated into a
 //! namespace of a less privileged user namespace can be unmounted there.
+//!
+//! LINUX-GAP: two mounts of a filesystem show the same directory where their
+//! `show_root` strings say so. Linux compares dentries, so there a bind still
+//! receives after its root directory is renamed; here it does not.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -64,33 +68,73 @@ const SURVEYS: usize = 16;
 #[derive(Debug)]
 struct PeerGroup {
     id: u64,
-    /// The group this one receives from (`mnt_master` of its members).
-    master: Option<Arc<PeerGroup>>,
+    /// The group this one receives from (`mnt_master` of its members). Read
+    /// it with [`PeerGroup::master`], which skips groups that emptied.
+    master: IrqSafeSpinLock<Option<Arc<PeerGroup>>>,
     /// Mounts in the group, detached ones included.
     members: AtomicUsize,
 }
 
 impl PeerGroup {
     fn new(master: Option<Arc<PeerGroup>>) -> Arc<Self> {
+        // Let go of the empty groups above the master now, or a mount made
+        // slave and shared again and again keeps each group it ever had.
+        if let Some(master) = &master {
+            master.master();
+        }
         Arc::new(Self {
             id: NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed),
-            master,
+            master: IrqSafeSpinLock::new(master),
             members: AtomicUsize::new(0),
         })
+    }
+
+    /// Whether a mount is in the group. One that empties stays empty: a
+    /// membership is only ever copied from another one.
+    fn has_members(&self) -> bool {
+        self.members.load(Ordering::Acquire) != 0
+    }
+
+    /// The nearest group above this one that has a member. The empty ones
+    /// passed on the way are unlinked, so that a chain is never longer than
+    /// the groups that emptied since it was last read.
+    fn master(&self) -> Option<Arc<PeerGroup>> {
+        let mut next = self.master.lock().clone()?;
+        if next.has_members() {
+            return Some(next);
+        }
+        let above = loop {
+            let master = next.master.lock().clone();
+            match master {
+                Some(group) if !group.has_members() => next = group,
+                above => break above,
+            }
+        };
+        let passed = core::mem::replace(&mut *self.master.lock(), above.clone());
+        drop(passed);
+        above
+    }
+}
+
+/// Dropping a group can drop its master, and so on up: taken one at a time,
+/// since the chain is as long as userspace made it.
+impl Drop for PeerGroup {
+    fn drop(&mut self) {
+        let mut next = self.master.lock().take();
+        while let Some(group) = next.and_then(Arc::into_inner) {
+            next = group.master.lock().take();
+        }
     }
 }
 
 /// `group`, or the nearest group above it that still has a member. A group
 /// without members propagates nothing, and its slaves belong to its master.
 fn live(group: Option<&Arc<PeerGroup>>) -> Option<Arc<PeerGroup>> {
-    let mut next = group;
-    while let Some(group) = next {
-        if group.members.load(Ordering::Acquire) != 0 {
-            return Some(Arc::clone(group));
-        }
-        next = group.master.as_ref();
+    let group = group?;
+    if group.has_members() {
+        return Some(Arc::clone(group));
     }
-    None
+    group.master()
 }
 
 /// One mount's place in a peer group.
@@ -149,7 +193,7 @@ impl MountPropagation {
     /// `mnt_master`.
     fn master(&self) -> Option<Arc<PeerGroup>> {
         match &self.peer {
-            Some(peer) => live(peer.0.master.as_ref()),
+            Some(peer) => peer.0.master(),
             None => live(self.master.as_ref()),
         }
     }
@@ -164,7 +208,7 @@ impl MountPropagation {
         };
         while let Some(group) = next {
             ids.push(group.id);
-            next = live(group.master.as_ref());
+            next = group.master();
         }
         ids
     }
@@ -242,19 +286,18 @@ pub struct PropagationInfo {
 }
 
 impl PropagationInfo {
-    /// `mount`'s, to a reader whose root is `root` and whose namespace shows
-    /// it `mounts`.
-    pub(crate) fn of(mount: &Mount, mounts: &[&Mount], root: &str) -> Self {
+    /// `mount`'s, to a reader who can see mounts of the groups `visible`
+    /// ([`visible_groups`]).
+    pub(crate) fn of(mount: &Mount, visible: &BTreeSet<u64>) -> Self {
         let state = &mount.propagation;
         let shared = state.group_id();
         let groups = state.receives_from();
         let masters = &groups[usize::from(shared != 0)..];
         let master = masters.first().copied().unwrap_or(0);
-        let dominating = masters.iter().copied().find(|group| {
-            mounts
-                .iter()
-                .any(|peer| peer.group_id() == *group && mount_covers_path(root, &peer.path))
-        });
+        let dominating = masters
+            .iter()
+            .copied()
+            .find(|group| visible.contains(group));
         Self {
             shared,
             master,
@@ -262,6 +305,16 @@ impl PropagationInfo {
             unbindable: state.unbindable,
         }
     }
+}
+
+/// The peer groups with a mount among `mounts` that a reader whose root is
+/// `root` can reach (`get_peer_under_root`).
+pub(crate) fn visible_groups(mounts: &[&Mount], root: &str) -> BTreeSet<u64> {
+    mounts
+        .iter()
+        .filter(|mount| mount.is_shared() && mount_covers_path(root, &mount.path))
+        .map(|mount| mount.group_id())
+        .collect()
 }
 
 /// The optional fields of a mountinfo row (`show_mountinfo`), separated by
@@ -316,6 +369,20 @@ impl fmt::Debug for TreeMount {
     }
 }
 
+/// What [`VfsRegistry::clone_mount_tree`] copies a mount for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneFor {
+    /// A bind mount: the source directory is asked of its filesystem, whose
+    /// error is reported.
+    Bind,
+    /// `open_tree(OPEN_TREE_CLONE)`: the source is taken from the dentry
+    /// cache.
+    Detached,
+    /// A walk that leaves a detached mount through an absolute symbolic link.
+    /// Nothing is mounted from it, so unbindable mounts are there as well.
+    Walk,
+}
+
 /// A mount an unmount would take from a mount table other than, or elsewhere
 /// in, the one it is asked of.
 #[derive(Clone, Debug)]
@@ -339,11 +406,40 @@ fn parent_index(mounts: &[Mount], index: usize) -> Option<usize> {
         .rposition(|candidate| mount_covers_path(&candidate.path, path))
 }
 
+/// [`parent_index`] of every entry of a tree or table whose mounts are at
+/// `paths`, in attachment order. The root of a detached tree is at `""`.
+fn parents<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<Option<usize>> {
+    let mut latest: BTreeMap<&str, usize> = BTreeMap::new();
+    paths
+        .enumerate()
+        .map(|(index, path)| {
+            let above = path.match_indices('/').map(|(end, _)| &path[..end]);
+            let parent = (above.chain(["/", path]))
+                .filter_map(|covering| latest.get(covering).copied())
+                .max();
+            latest.insert(path, index);
+            parent
+        })
+        .collect()
+}
+
+/// [`parents`] of a mount table.
+fn table_parents(mounts: &[Mount]) -> Vec<Option<usize>> {
+    parents(mounts.iter().map(|mount| mount.path.as_str()))
+}
+
+/// The mount a walk reaches at `path`, if `path` is its root: `None` also for
+/// a mount that a later one over an ancestor hides.
+fn mounted_at(mounts: &[Mount], path: &str) -> Option<usize> {
+    covering_index(mounts, path).filter(|&index| mounts[index].path == path)
+}
+
 /// The entry at `root` and every mount below it, in table order.
 fn subtree(mounts: &[Mount], root: usize) -> Vec<usize> {
+    let parents = table_parents(mounts);
     let mut inside = alloc::vec![root];
-    for index in root + 1..mounts.len() {
-        if parent_index(mounts, index).is_some_and(|parent| inside.binary_search(&parent).is_ok()) {
+    for (index, parent) in parents.iter().enumerate().skip(root + 1) {
+        if parent.is_some_and(|parent| inside.binary_search(&parent).is_ok()) {
             inside.push(index);
         }
     }
@@ -361,6 +457,35 @@ fn below<'a>(path: &'a str, base: &str) -> Option<&'a str> {
     }
 }
 
+/// `path` without the slashes a caller may leave at its end: the tables hold
+/// none, and `/mnt/` would not be found at `/mnt`.
+fn trim_path(path: &str) -> &str {
+    match path.trim_end_matches('/') {
+        "" if path.starts_with('/') => "/",
+        trimmed => trimmed,
+    }
+}
+
+/// The mounts a recursive clone rooted at `path` copies (`copy_tree`), as
+/// indices into `mounts`, a tree's or table's mounts in attachment order:
+/// each one's path and whether it is unbindable. `source` is the mount `path`
+/// is on. An unbindable mount below it is left out with whatever is on it,
+/// and so is a mount another one hides from `path`.
+pub fn copied_mounts(mounts: &[(&str, bool)], source: usize, path: &str) -> Vec<usize> {
+    let mut copied = alloc::vec![source];
+    let parents = parents(mounts.iter().map(|(at, _)| *at));
+    for (index, parent) in parents.into_iter().enumerate().skip(source + 1) {
+        let (at, unbindable) = mounts[index];
+        if !unbindable
+            && parent.is_some_and(|parent| copied.binary_search(&parent).is_ok())
+            && below(at, path).is_some()
+        {
+            copied.push(index);
+        }
+    }
+    copied
+}
+
 /// `base` with the relative path `rel` (see [`below`]) under it.
 fn join(base: &str, rel: &str) -> String {
     if rel.is_empty() {
@@ -370,17 +495,6 @@ fn join(base: &str, rel: &str) -> String {
     } else {
         alloc::format!("{base}{rel}")
     }
-}
-
-/// For each entry of a detached tree, the entry it is attached on.
-fn tree_parents(paths: &[String]) -> Vec<Option<usize>> {
-    (0..paths.len())
-        .map(|index| {
-            paths[..index].iter().rposition(|candidate| {
-                candidate.is_empty() || mount_covers_path(candidate, &paths[index])
-            })
-        })
-        .collect()
 }
 
 /// The dentry at `rel` below `root`, where `fs` is to be attached: `None`
@@ -467,7 +581,13 @@ fn tables(own: &VfsRegistry) -> Vec<Table> {
 /// Where a tree is going.
 #[derive(Clone, Copy)]
 enum Graft<'a> {
-    New(Placement),
+    /// A tree of `mounts` mounts that is not attached anywhere.
+    New {
+        placement: Placement,
+        mounts: usize,
+        /// Whether one of them is unbindable.
+        unbindable: bool,
+    },
     /// The tree at this path of the same table.
     Move(&'a str),
 }
@@ -496,6 +616,9 @@ struct Survey {
     /// A move's mounts, root first: their ids, and a copy of each with its
     /// path made relative to the root.
     moving: Vec<(u64, Mount)>,
+    /// Whether a table would hold more than `fs.mount-max` mounts
+    /// (`count_mounts`).
+    full: bool,
 }
 
 impl Survey {
@@ -540,7 +663,7 @@ impl Survey {
         let Some(site) = &self.site else {
             return copies;
         };
-        let parents = tree_parents(paths);
+        let parents = parents(paths.iter().map(String::as_str));
         // A group's copies form the group its slaves' copies are slaves of,
         // so the groups nearest the source go first, and a group's members
         // before the slaves it has outside any group.
@@ -639,8 +762,8 @@ fn insert_copy(
     let path = join(&mounts[at].path, &receiver.rel);
     let mut hidden: Vec<usize> = Vec::new();
     let mut cover = None;
-    for index in at + 1..mounts.len() {
-        let Some(parent) = parent_index(mounts, index) else {
+    for (index, parent) in table_parents(mounts).into_iter().enumerate().skip(at + 1) {
+        let Some(parent) = parent else {
             continue;
         };
         if parent == at && mounts[index].path == path {
@@ -675,9 +798,7 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[Site]) -> Vec<us
     if sites.is_empty() {
         return victims.to_vec();
     }
-    let parents: Vec<Option<usize>> = (0..mounts.len())
-        .map(|index| parent_index(mounts, index))
-        .collect();
+    let parents = table_parents(mounts);
     let receivers: Vec<Option<(Vec<u64>, String)>> = mounts
         .iter()
         .map(|mount| {
@@ -706,19 +827,15 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[Site]) -> Vec<us
                 .any(|site| site.at == at && groups.contains(&site.group))
         })
         .collect();
-    loop {
-        let held = (0..mounts.len()).find(|&index| {
-            cut[index]
-                && !is_victim(index)
-                && (index + 1..mounts.len()).any(|child| {
-                    parents[child] == Some(index)
-                        && !cut[child]
-                        && mounts[child].path != mounts[index].path
-                })
-        });
-        match held {
-            Some(index) => cut[index] = false,
-            None => break,
+    // Children come after their parents, so going backwards each mount's are
+    // settled before it is.
+    let mut held = alloc::vec![false; mounts.len()];
+    for index in (0..mounts.len()).rev() {
+        if held[index] && !is_victim(index) {
+            cut[index] = false;
+        }
+        if let (false, Some(parent)) = (cut[index], parents[index]) {
+            held[parent] |= mounts[parent].path != mounts[index].path;
         }
     }
     (0..mounts.len()).filter(|&index| cut[index]).collect()
@@ -762,29 +879,39 @@ impl VfsRegistry {
             let mounts = self.inner.lock();
             let covers = |mount: &Mount| mount_covers_path(&mount.path, path);
             let parent = match graft {
-                Graft::New(placement) => {
+                Graft::New {
+                    placement,
+                    unbindable,
+                    ..
+                } => {
                     let slot = attach_index(&mounts, path, placement);
-                    mounts[..slot].iter().rposition(covers)
+                    let parent = mounts[..slot].iter().rposition(covers);
+                    if unbindable && parent.is_some_and(|parent| mounts[parent].is_shared()) {
+                        return Err(FsError::InvalidData);
+                    }
+                    parent
                 }
                 Graft::Move(source) => {
-                    let top = mounts
-                        .iter()
-                        .rposition(|m| m.path == source)
-                        .ok_or(FsError::NotFound)?;
+                    let top = mounted_at(&mounts, source).ok_or(FsError::NotFound)?;
                     // "Don't move a mount residing in a shared parent."
                     if parent_index(&mounts, top).is_some_and(|parent| mounts[parent].is_shared()) {
                         return Err(FsError::InvalidData);
                     }
                     let tree = subtree(&mounts, top);
-                    let parent = (0..mounts.len())
-                        .rev()
-                        .find(|i| tree.binary_search(i).is_err() && covers(&mounts[*i]));
+                    let inside = path == source || path_is_proper_descendant(path, source);
+                    let parent = (0..mounts.len()).rev().find(|i| {
+                        (inside || tree.binary_search(i).is_err()) && covers(&mounts[*i])
+                    });
                     // "Don't move a mount tree containing unbindable mounts
                     // to a destination mount which is shared."
                     if parent.is_some_and(|parent| mounts[parent].is_shared())
                         && tree.iter().any(|&i| mounts[i].propagation.is_unbindable())
                     {
                         return Err(FsError::InvalidData);
+                    }
+                    // The target may not lie in the tree being moved.
+                    if inside {
+                        return Err(FsError::SymlinkLoop);
                     }
                     for index in tree {
                         let mount = &mounts[index];
@@ -806,13 +933,23 @@ impl VfsRegistry {
             site,
             receivers: Vec::new(),
             moving,
+            full: false,
         };
+        // A moved mount is already counted in its own table.
+        let (size, attached) = match graft {
+            Graft::New { mounts, .. } => (mounts, mounts),
+            Graft::Move(_) => (survey.moving.len(), 0),
+        };
+        let max = usize::try_from(crate::procfs::sys_fs::mount_max()).unwrap_or(usize::MAX);
         let Some(site) = &survey.site else {
+            survey.full = attached != 0 && self.inner.lock().len().saturating_add(attached) > max;
             return Ok(survey);
         };
         survey.tables = tables(self);
         for (table, entry) in survey.tables.iter().enumerate() {
-            for mount in entry.registry(self).inner.lock().iter() {
+            let mounts = entry.registry(self).inner.lock();
+            let mut added = if table == 0 { attached } else { 0 };
+            for mount in mounts.iter() {
                 if Some(mount.id) == parent {
                     continue;
                 }
@@ -825,6 +962,14 @@ impl VfsRegistry {
                 let Some(rel) = below(&site.at, &root) else {
                     continue;
                 };
+                // LINUX-GAP: Linux mounts a copy on the root of a namespace
+                // as well. No walk starts above that root, so the copy shows
+                // in mountinfo and hides nothing. A table looks a path up by
+                // name, where a mount at `/` covers every other one.
+                if rel.is_empty() && mount.path == "/" {
+                    continue;
+                }
+                added += size;
                 survey.receivers.push(Receiver {
                     table,
                     mount: mount.id,
@@ -834,6 +979,7 @@ impl VfsRegistry {
                     root: Arc::clone(&mount.root),
                 });
             }
+            survey.full |= added != 0 && mounts.len().saturating_add(added) > max;
         }
         Ok(survey)
     }
@@ -847,8 +993,19 @@ impl VfsRegistry {
         tree: Vec<TreeMount>,
         placement: Placement,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
+        let path = trim_path(path);
+        let graft = Graft::New {
+            placement,
+            mounts: tree.len(),
+            unbindable: tree.iter().any(|mount| mount.propagation.is_unbindable()),
+        };
+        // Before the mountpoint is made: a refused attach leaves nothing.
+        let mut plan = {
+            let _topology = TOPOLOGY.lock();
+            self.survey(path, graft)?
+        };
         let paths: Vec<String> = tree.iter().map(|mount| mount.path.clone()).collect();
-        let parents = tree_parents(&paths);
+        let parents = parents(paths.iter().map(String::as_str));
         let mut source: Vec<Mount> = Vec::with_capacity(tree.len());
         for (index, node) in tree.into_iter().enumerate() {
             let flags = if node.fs.always_read_only() {
@@ -860,10 +1017,10 @@ impl VfsRegistry {
             // is introduced with the module registry.
             let module_pins = mount_module_pins(&node.fs, node.devname.as_deref())?;
             let active = super_active::activate(&node.fs, module_pins.clone());
-            // The root's mountpoint is resolved in the table it goes into;
-            // the others are attached inside the tree.
+            // The root's mountpoint is resolved below, in the table it goes
+            // into; the others are attached inside the tree.
             let (mountpoint, parent) = match parents[index] {
-                None => self.mountpoint_for_attach(path, node.fs.as_ref()),
+                None => (None, None),
                 Some(parent) => {
                     let on = &source[parent];
                     let rel = &paths[index][paths[parent].len()..];
@@ -887,18 +1044,19 @@ impl VfsRegistry {
             });
         }
         let handle = source.first().ok_or(FsError::InvalidData)?.handle;
-        let graft = Graft::New(placement);
-        let mut plan = {
-            let _topology = TOPOLOGY.lock();
-            self.survey(path, graft)?
-        };
         let mut displaced = Vec::new();
         for surveys in 1.. {
+            if plan.full {
+                return Err(FsError::NoSpace);
+            }
+            if let Some(root) = source.first_mut() {
+                (root.mountpoint, root.parent) = self.mountpoint_for_attach(path, root.fs.as_ref());
+            }
             let states = plan.states(source.iter().map(|mount| &mount.propagation));
             let mut copies = plan.copies(&source.iter().collect::<Vec<_>>(), &paths, &states);
             let topology = TOPOLOGY.lock();
             let now = self.survey(path, graft)?;
-            if surveys < SURVEYS && !now.matches(&plan) {
+            if now.full || (surveys < SURVEYS && !now.matches(&plan)) {
                 drop(topology);
                 plan = now;
                 continue;
@@ -929,11 +1087,7 @@ impl VfsRegistry {
     /// `source`, with the mounts below it, on top at `target`, and give every
     /// mount that receives from the one there a copy.
     pub(crate) fn move_tree(&self, source: &str, target: &str) -> Result<(), FsError> {
-        if target == source || path_is_proper_descendant(target, source) {
-            return Err(FsError::SymlinkLoop);
-        }
-        let (fs, _) = self.lookup_exact_mount(source).ok_or(FsError::NotFound)?;
-        let (target_mountpoint, target_parent) = self.mountpoint_for_attach(target, fs.as_ref());
+        let target = trim_path(target);
         let graft = Graft::Move(source);
         let mut plan = {
             let _topology = TOPOLOGY.lock();
@@ -942,13 +1096,20 @@ impl VfsRegistry {
         let mut displaced: Vec<Arc<Dentry>> = Vec::new();
         let mut vacated = None;
         for surveys in 1.. {
+            if plan.full {
+                return Err(FsError::NoSpace);
+            }
+            let (target_mountpoint, target_parent) = match plan.moving.first() {
+                Some((_, root)) => self.mountpoint_for_attach(target, root.fs.as_ref()),
+                None => (None, None),
+            };
             let paths: Vec<String> = plan.moving.iter().map(|(_, m)| m.path.clone()).collect();
             let states = plan.states(plan.moving.iter().map(|(_, m)| &m.propagation));
             let tree: Vec<&Mount> = plan.moving.iter().map(|(_, mount)| mount).collect();
             let mut copies = plan.copies(&tree, &paths, &states);
             let topology = TOPOLOGY.lock();
             let now = self.survey(target, graft)?;
-            if surveys < SURVEYS && !now.matches(&plan) {
+            if now.full || (surveys < SURVEYS && !now.matches(&plan)) {
                 drop(topology);
                 plan = now;
                 continue;
@@ -1048,8 +1209,11 @@ impl VfsRegistry {
             }
             let registry = table.registry(self);
             let mut mounts = registry.inner.lock();
-            let removed = remove_cut(&mut mounts, cut, &mut displaced);
-            for mount in &removed {
+            let mut removed = remove_cut(&mut mounts, cut, &mut displaced);
+            for mount in &mut removed {
+                // `umount_tree` makes them private: a group must not reach
+                // through a mount that is no longer anywhere.
+                mount.propagation = MountPropagation::default();
                 // A synthesised placeholder must not outlive the last mount
                 // at its name in this table: the name is absent from the
                 // covering filesystem again. Other namespaces sharing the
@@ -1126,7 +1290,7 @@ impl VfsRegistry {
     pub fn change_propagation_at(&self, path: &str, prop: MntPropagation, recursive: bool) -> bool {
         let topology = TOPOLOGY.lock();
         let mut mounts = self.inner.lock();
-        let Some(top) = mounts.iter().rposition(|m| m.path == path) else {
+        let Some(top) = mounted_at(&mounts, path) else {
             return false;
         };
         let affected = if recursive {
@@ -1151,12 +1315,7 @@ impl VfsRegistry {
     pub fn share_group(&self, from: &str, to: &str) -> Result<(), FsError> {
         let topology = TOPOLOGY.lock();
         let mut mounts = self.inner.lock();
-        let at = |path: &str| {
-            mounts
-                .iter()
-                .rposition(|m| m.path == path)
-                .ok_or(FsError::InvalidData)
-        };
+        let at = |path: &str| mounted_at(&mounts, path).ok_or(FsError::InvalidData);
         let (from, to) = (at(from)?, at(to)?);
         let state = mounts[from].propagation.clone();
         if mounts[from].fs.backing_identity() != mounts[to].fs.backing_identity()
@@ -1182,36 +1341,28 @@ impl VfsRegistry {
     /// there and, when `recursive`, with every mount below it, root first.
     /// An unbindable mount is refused as the source, and below it is left
     /// out with whatever is on it.
-    ///
-    /// `detached` selects how the root is resolved: `open_tree`'s takes a
-    /// directory from the dentry cache, a bind asks the filesystem and
-    /// reports its error.
     pub fn clone_mount_tree(
         &self,
         path: &str,
         recursive: bool,
-        detached: bool,
+        purpose: CloneFor,
     ) -> Result<Vec<TreeMount>, FsError> {
         let topology = TOPOLOGY.lock();
         let mounts = self.inner.lock();
         let source = covering_index(&mounts, path).ok_or(FsError::NotFound)?;
-        if mounts[source].propagation.is_unbindable() {
+        let refused =
+            |mount: &Mount| purpose != CloneFor::Walk && mount.propagation.is_unbindable();
+        if refused(&mounts[source]) {
             return Err(FsError::InvalidData);
         }
-        let mut copied = alloc::vec![source];
-        if recursive {
-            for index in source + 1..mounts.len() {
-                let Some(parent) = parent_index(&mounts, index) else {
-                    continue;
-                };
-                if copied.binary_search(&parent).is_ok()
-                    && below(&mounts[index].path, path).is_some()
-                    && !mounts[index].propagation.is_unbindable()
-                {
-                    copied.push(index);
-                }
-            }
-        }
+        let copied = if recursive {
+            let table: Vec<(&str, bool)> = (mounts.iter())
+                .map(|mount| (mount.path.as_str(), refused(mount)))
+                .collect();
+            copied_mounts(&table, source, path)
+        } else {
+            alloc::vec![source]
+        };
         let mut tree: Vec<TreeMount> = copied
             .iter()
             .map(|&index| {
@@ -1231,10 +1382,9 @@ impl VfsRegistry {
         drop(topology);
         let rel = rel.trim_start_matches('/');
         if let Some(top) = tree.first_mut() {
-            top.fs = if detached {
-                build_clone_fs(&top.fs, root, rel)?
-            } else {
-                build_bind_fs(&top.fs, root, rel)?
+            top.fs = match purpose {
+                CloneFor::Bind => build_bind_fs(&top.fs, root, rel)?,
+                CloneFor::Detached | CloneFor::Walk => build_clone_fs(&top.fs, root, rel)?,
             };
         }
         Ok(tree)

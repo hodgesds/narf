@@ -7076,6 +7076,7 @@ fn mountinfo_rows(mounts: &[Mount]) -> Vec<MountInfoRow> {
 /// order, for a reader whose root is `root`; parents are found among the same
 /// subset.
 fn mountinfo_rows_of(mounts: &[&Mount], root: &str) -> Vec<MountInfoRow> {
+    let visible = propagation::visible_groups(mounts, root);
     mounts
         .iter()
         .copied()
@@ -7104,7 +7105,7 @@ fn mountinfo_rows_of(mounts: &[&Mount], root: &str) -> Vec<MountInfoRow> {
                 sb_flags::render(sb_flags::of(&mount.fs)),
                 mount.source(),
                 mount.fs.show_root(),
-                propagation::PropagationInfo::of(mount, mounts, root),
+                propagation::PropagationInfo::of(mount, &visible),
             )
         })
         .collect()
@@ -8467,9 +8468,9 @@ impl MountNamespace {
         &self,
         path: &str,
         recursive: bool,
-        detached: bool,
+        purpose: propagation::CloneFor,
     ) -> Result<Vec<propagation::TreeMount>, FsError> {
-        self.store().clone_mount_tree(path, recursive, detached)
+        self.store().clone_mount_tree(path, recursive, purpose)
     }
 
     /// [`VfsRegistry::mount_tree_on_top`] in this namespace's table.
@@ -9434,7 +9435,7 @@ impl VfsRegistry {
         // subtree; a FILE source binds as a single file (mount --bind of a
         // file). The bind joins the source mount's peer group, or its
         // master's slaves (`clone_mnt`).
-        let mut tree = self.clone_mount_tree(source, false, false)?;
+        let mut tree = self.clone_mount_tree(source, false, propagation::CloneFor::Bind)?;
         for mount in &mut tree {
             mount.flags = 0;
         }

@@ -794,13 +794,14 @@ fn any_task_cwd_under(target: &str) -> bool {
             .map
             .lock()
             .as_ref()
-            .is_some_and(|m| m.iter().any(|(&task, cwd)| cwd_under(task, cwd, target)))
+            .is_some_and(|m| m.iter().any(|(&key, cwd)| cwd_under(key, cwd, target)))
     })
 }
 
-/// Is `cwd`, in `task`'s own view, at or under the host-absolute `target`?
-fn cwd_under(task: u64, cwd: &str, target: &str) -> bool {
-    let visible = match root_dir_prefix(task) {
+/// Is `cwd`, in the view of the fs_struct `key`, at or under the
+/// host-absolute `target`?
+fn cwd_under(key: u64, cwd: &str, target: &str) -> bool {
+    let visible = match root_dir_key_prefix(key) {
         Some(prefix) if prefix != "/" => match target.strip_prefix(prefix.as_str()) {
             Some("") => "/",
             Some(rest) => rest,
@@ -818,31 +819,17 @@ fn any_task_dir_under_in(
     ns: Option<&alloc::sync::Arc<narf_filesystem::MountNamespace>>,
     target: &str,
 ) -> bool {
-    let mut tasks: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    for shard in &CWD_TABLE {
-        if let Some(m) = shard.map.lock().as_ref() {
-            tasks.extend(
-                m.iter()
-                    .filter_map(|(&task, cwd)| cwd_under(task, cwd, target).then_some(task)),
-            );
-        }
-    }
-    for shard in &ROOT_DIR_TABLE {
-        if let Some(m) = shard.map.lock().as_ref() {
-            tasks.extend(
-                m.iter()
-                    .filter_map(|(&task, root)| path_at_or_under(root, target).then_some(task)),
-            );
-        }
-    }
-    // Outside the shard locks: this may drop a namespace's last reference.
-    tasks
-        .into_iter()
-        .any(|task| match (mount_namespace_of(task), ns) {
-            (Some(task_ns), Some(ns)) => alloc::sync::Arc::ptr_eq(&task_ns, ns),
+    crate::task::task_ids().into_iter().any(|task| {
+        let same_ns = match (mount_namespace_of(task), ns) {
+            (Some(theirs), Some(ns)) => alloc::sync::Arc::ptr_eq(&theirs, ns),
             (None, None) => true,
             _ => false,
-        })
+        };
+        let key = fs_key(task);
+        same_ns
+            && (task_map_get(&CWD_TABLE, key).is_some_and(|cwd| cwd_under(key, &cwd, target))
+                || root_dir_key_prefix(key).is_some_and(|root| path_at_or_under(&root, target)))
+    })
 }
 
 /// Is any task's root directory at or under the host-absolute `target`?
@@ -6242,7 +6229,7 @@ pub(crate) fn current_mount_list() -> alloc::vec::Vec<alloc::string::String> {
 pub(crate) fn current_clone_mount_tree(
     path: &str,
     recursive: bool,
-    detached: bool,
+    purpose: narf_filesystem::propagation::CloneFor,
 ) -> Result<alloc::vec::Vec<narf_filesystem::propagation::TreeMount>, narf_filesystem::FsError> {
     let path = if path == "/" {
         path
@@ -6250,9 +6237,9 @@ pub(crate) fn current_clone_mount_tree(
         path.trim_end_matches('/')
     };
     if let Some(ns) = current_mount_namespace() {
-        ns.clone_mount_tree(path, recursive, detached)
+        ns.clone_mount_tree(path, recursive, purpose)
     } else {
-        narf_filesystem::registry().clone_mount_tree(path, recursive, detached)
+        narf_filesystem::registry().clone_mount_tree(path, recursive, purpose)
     }
 }
 
@@ -6589,7 +6576,8 @@ fn current_bind_mount(
     recursive: bool,
     child_flags: u64,
 ) -> Result<(), narf_filesystem::FsError> {
-    let mut tree = current_clone_mount_tree(source, recursive, false)?;
+    let purpose = narf_filesystem::propagation::CloneFor::Bind;
+    let mut tree = current_clone_mount_tree(source, recursive, purpose)?;
     for (index, mount) in tree.iter_mut().enumerate() {
         mount.flags = if index == 0 { 0 } else { child_flags };
     }

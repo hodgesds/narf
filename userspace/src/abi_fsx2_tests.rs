@@ -3022,11 +3022,11 @@ kernel_test_in!(
     smoke_abi_fsx2_securityfs_lsm_lists_active_modules
 );
 
-// ── mount: propagation-only change is an accepted no-op ────────────────
+// ── mount: a propagation-only change mounts nothing ────────────────────
 //
 // systemd marks the mount tree private/slave with
-// mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL). NARF's flat mount model
-// has no propagation state, so this succeeds without touching the registry.
+// mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL), which changes the mounts
+// that are there. What the types do is in `abi_propagation_tests`.
 
 fn smoke_abi_fsx2_mount_propagation_noop_pos() -> TestResult {
     with_setup(|| {

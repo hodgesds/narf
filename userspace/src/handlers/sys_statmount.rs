@@ -231,7 +231,7 @@ fn mnt_id_req_from_user(req: u64, by_fd: bool) -> Result<(u32, u64, u64, u64), i
 }
 
 /// `(unique_id, unique_parent_id, old_id, path, fstype, mnt_opts, sb_opts,
-/// super_flags, source, root)`.
+/// super_flags, source, root, propagation)`.
 type VisibleMount = (
     u64,
     u64,

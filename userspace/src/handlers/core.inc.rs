@@ -4877,6 +4877,8 @@ fn bind_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::ReadOnly => -EROFS,
         FsError::Busy => -EBUSY,
         FsError::ArgumentListTooLong => -E2BIG,
+        // `count_mounts`: the mount namespace is at `fs.mount-max`.
+        FsError::NoSpace => -ENOSPC,
         // do_loopback's `err = -EINVAL` default: a source that resolves but
         // may not be bound.
         _ => -EINVAL,

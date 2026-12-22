@@ -520,7 +520,10 @@ A detached mount keeps the group of the mount it was cloned from, and
 copy it would take is in use in its own namespace. `/proc/<pid>/mountinfo`
 prints the optional propagation fields and `statmount(2)` fills
 `mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
-`move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths.
+`move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
+in the caller's mount namespace, and no detached source). An attach, a move or
+a bind that would leave a namespace with more than `fs.mount-max` mounts,
+propagated copies included, is `ENOSPC`.
 `mount(MS_MOVE)` and `move_mount(2)` of an attached mount take it with every
 mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
