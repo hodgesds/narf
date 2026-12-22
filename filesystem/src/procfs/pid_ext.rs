@@ -253,6 +253,11 @@ pub struct PidExtFile {
 }
 
 impl PidExtFile {
+    /// The thread that the directory names, by its outer tid.
+    pub(crate) fn thread(&self) -> u64 {
+        self.task
+    }
+
     pub fn new(pid: u64, field: PidExtField) -> Self {
         Self::of_task(pid, pid, field, 0)
     }
@@ -1222,6 +1227,13 @@ pub struct ProcFdDir {
     pub(super) ino: u64,
 }
 
+impl ProcFdDir {
+    /// The thread whose descriptors these are, by its outer tid.
+    pub fn thread(&self) -> u64 {
+        self.task
+    }
+}
+
 /// Single fd pseudo-symlink file — returns the fd backing path as
 /// its read content.  Linux: these are actual symlinks; NARF models
 /// them as readable files for now.
@@ -1296,6 +1308,9 @@ fn readdir_fds(pid: u64, file_type: FileType, pos: u64, max: usize) -> Vec<crate
 }
 
 impl DirOps for ProcFdDir {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }

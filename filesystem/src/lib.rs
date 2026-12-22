@@ -2079,6 +2079,13 @@ pub trait FileOps: Send + Sync {
         0
     }
 
+    /// This `O_TMPFILE` inode was opened with `O_EXCL`, which "prevents a
+    /// temporary file from being linked into the filesystem" (open(2)): the
+    /// filesystem must refuse to give it a name with
+    /// [`DirOps::link_node`]. Linux's `vfs_tmpfile` then leaves `I_LINKABLE`
+    /// clear. The default does nothing.
+    fn forbid_first_link(&self) {}
+
     /// Replace the inode's `FS_*_FL` flag word (`FS_IOC_SETFLAGS`).
     ///
     /// `Unsupported` by default, which the ioctl reports as ENOTTY: a
@@ -4764,6 +4771,158 @@ pub struct PinnedScope {
     pub stop_at_exe: bool,
 }
 
+/// A directory or file that a walk is meant to reach. It is kept, so that
+/// nothing else can take its address for as long as it is compared.
+#[derive(Clone)]
+pub enum HeldInode {
+    Dir(Arc<dyn DirOps>),
+    File(Arc<dyn FileOps>),
+}
+
+impl core::fmt::Debug for HeldInode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Dir(dir) => write!(f, "HeldInode::Dir({})", dir.ino()),
+            Self::File(file) => write!(f, "HeldInode::File({})", file.ino()),
+        }
+    }
+}
+
+impl HeldInode {
+    pub fn of_file(file: Arc<dyn FileOps>) -> Self {
+        match file.as_dir() {
+            Some(dir) => Self::Dir(dir),
+            None => Self::File(file),
+        }
+    }
+
+    /// Whether both are one inode. `false` where the filesystem gives no way
+    /// to tell.
+    pub fn is(&self, other: &Self) -> bool {
+        // 0 stands for a number that the filesystem does not have.
+        let known = |(dev, ino): (u64, u64)| dev != 0 && ino != 0;
+        match (self, other) {
+            (Self::Dir(a), Self::Dir(b)) => {
+                let (id_a, id_b) = (a.dcache_identity(), b.dcache_identity());
+                // The default identity is the address of a handle, and one
+                // directory may have two; one a filesystem supplies is final.
+                let address = |id: (usize, u64, u64)| (id.1, id.2) == (0, 0);
+                let (a, b) = (
+                    (a.inode_attrs().dev, a.ino()),
+                    (b.inode_attrs().dev, b.ino()),
+                );
+                id_a == id_b || (address(id_a) && address(id_b) && known(a) && a == b)
+            }
+            (Self::File(a), Self::File(b)) => {
+                let numbers_a = (a.inode_attrs().dev, a.ino());
+                let numbers_b = (b.inode_attrs().dev, b.ino());
+                if known(numbers_a) && known(numbers_b) {
+                    numbers_a == numbers_b
+                } else {
+                    a.mmap_backing_identity() == b.mmap_backing_identity()
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The directories a pinned walk looked a name up in, for the caller's
+/// `may_lookup` (`fs/namei.c`): `link_path_walk` needs MAY_EXEC on the
+/// directory it stands in before every component, `.` and `..` included,
+/// and before it knows whether the component is there.
+///
+/// The walk records and the caller decides, so that the check can read ACLs
+/// and credentials outside the walk's future. A directory that is refused
+/// hides everything the walk found after it, its error included.
+///
+/// Linux starts some walks at an object it holds: a `dirfd`, or the file a
+/// magic link jumps to. Here such a walk goes to that object by name, and
+/// [`PinnedSearch::start_at`] keeps the way there out of the check. It is
+/// kept out only when the name does lead to the object held.
+#[derive(Debug, Default)]
+pub struct PinnedSearch {
+    /// The directories to check, in the order they were searched.
+    pub dirs: alloc::vec::Vec<Arc<Dentry>>,
+    /// A magic link on the way may not be followed by this caller.
+    pub refused: bool,
+    jump: Option<ProcJump>,
+    /// How many of the components still ahead spell the way to `held`.
+    exempt: usize,
+    held: Option<HeldInode>,
+    /// The directories of that way so far.
+    skipped: alloc::vec::Vec<Arc<Dentry>>,
+}
+
+/// What the `/proc/<tid>/{root,cwd,exe}` link of a thread, by its outer tid,
+/// leads to.
+pub type ProcJump = fn(u64, procfs::pid_ext::PidExtField) -> Option<HeldInode>;
+
+impl PinnedSearch {
+    pub fn new(jump: ProcJump) -> Self {
+        Self {
+            jump: Some(jump),
+            ..Self::default()
+        }
+    }
+
+    /// The next `components` spell the way to `held`.
+    pub fn start_at(&mut self, components: usize, held: HeldInode) {
+        self.end_skip(None);
+        self.exempt = components;
+        self.held = Some(held);
+    }
+
+    /// The first `components` ahead are not walked after all: the walk starts
+    /// below them.
+    pub fn walk_starts_below(&mut self, components: usize) {
+        self.exempt = self.exempt.saturating_sub(components);
+    }
+
+    /// Whether the walk has gone all the way to what is held without having
+    /// said what it found there.
+    pub fn arrived(&self) -> bool {
+        self.exempt == 0 && !self.skipped.is_empty()
+    }
+
+    /// The way to `held` ended at `reached`. Anywhere else, it was a walk like
+    /// any other.
+    pub fn end_skip(&mut self, reached: Option<HeldInode>) {
+        let held = self.held.take();
+        self.exempt = 0;
+        if held
+            .zip(reached)
+            .is_some_and(|(held, reached)| held.is(&reached))
+        {
+            self.skipped.clear();
+        } else {
+            self.dirs.append(&mut self.skipped);
+        }
+    }
+
+    /// The walk is about to look a component up in `dir`.
+    fn note(&mut self, dir: &Arc<Dentry>) -> Result<(), FsError> {
+        if self.exempt > 0 {
+            self.exempt -= 1;
+            // `end_skip` may move these over, and cannot fail.
+            self.dirs
+                .try_reserve(self.skipped.len() + 1)
+                .map_err(|_| FsError::OutOfMemory)?;
+            self.skipped
+                .try_reserve(1)
+                .map_err(|_| FsError::OutOfMemory)?;
+            self.skipped.push(Arc::clone(dir));
+            return Ok(());
+        }
+        if self.arrived() {
+            self.end_skip(dir.directory().map(HeldInode::Dir));
+        }
+        self.dirs.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
+        self.dirs.push(Arc::clone(dir));
+        Ok(())
+    }
+}
+
 /// What the final component of a fully-resolved pinned walk is.
 #[derive(Clone, Debug)]
 pub enum PinnedTarget {
@@ -5199,6 +5358,8 @@ fn seed_parent_chain(from: &Dentry, bound: &Dentry) -> alloc::vec::Vec<Arc<Dentr
 /// The walk reports partial progress: a missing component stops it at
 /// the longest resolved prefix with the rest in [`PinnedWalk::remaining`],
 /// so creating a new leaf still names the full path.
+///
+/// `search`, if given, collects the directories the walk searched.
 pub fn resolve_pinned_async<'a>(
     start: PinnedStart,
     pinned_root: PinnedStart,
@@ -5206,6 +5367,7 @@ pub fn resolve_pinned_async<'a>(
     follow_final: bool,
     scope: PinnedScope,
     mounts: &'a dyn PinnedMountLookup,
+    mut search: Option<&'a mut PinnedSearch>,
 ) -> FsFuture<'a, PinnedWalk> {
     Box::pin(async move {
         fn outcome(
@@ -5291,6 +5453,12 @@ pub fn resolve_pinned_async<'a>(
         );
 
         while let Some(seg) = remaining.pop_front() {
+            if let Some(search) = search.as_deref_mut() {
+                if let Err(error) = search.note(&current) {
+                    remaining.push_front(seg);
+                    return outcome(current, current_mount, remaining, Some(error), None);
+                }
+            }
             if seg == "." {
                 continue;
             }
@@ -6350,6 +6518,18 @@ pub fn resolve_pinned_async<'a>(
                 // Push in reverse so the first target component pops
                 // off the queue next.
                 let target_component_count = target.split('/').filter(|s| !s.is_empty()).count();
+                // `/proc/<pid>/{root,cwd,exe}` jump to what they name
+                // (`nd_jump_link`). It is walked to by name here, which
+                // Linux does not do, so the way there is not checked.
+                if let Some(search) = search.as_deref_mut() {
+                    let held = f
+                        .as_any()
+                        .and_then(|node| node.downcast_ref::<procfs::pid_ext::PidExtFile>())
+                        .and_then(|link| (search.jump?)(link.thread(), link.field));
+                    if let Some(held) = held {
+                        search.start_at(target_component_count, held);
+                    }
+                }
                 if remaining.try_reserve(target_component_count).is_err() {
                     remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
                     return outcome(
