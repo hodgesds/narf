@@ -2662,6 +2662,7 @@ fn smoke_dev_input_dispatch_wakes_only_its_durable_poller() -> TestResult {
                 code: 30,
                 value: 1,
             });
+            node.dispatch(EvdevEvent::syn_report(1));
             if DEV_INPUT_READINESS_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) == 0 {
                 Some("evdev dispatch did not wake its armed poller")
             } else if file.poll_readiness() & POLL_IN == 0 {
@@ -2672,9 +2673,9 @@ fn smoke_dev_input_dispatch_wakes_only_its_durable_poller() -> TestResult {
             ) {
                 Some("armed evdev poller did not observe the dispatched event")
             } else {
-                let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE];
+                let mut buf = [0u8; 2 * LINUX_INPUT_EVENT_SIZE];
                 match poll_once_devfs_input(file.read(0, &mut buf)) {
-                    Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE => {
+                    Some(Ok(n)) if n == buf.len() => {
                         match file.arm_readiness(0xE0D1, POLL_IN, &waker) {
                             Some(core::task::Poll::Pending) => {
                                 file.disarm_readiness(0xE0D1);
@@ -2805,6 +2806,7 @@ fn smoke_dev_input_read_one_event_correct_layout() -> TestResult {
         return TestResult::Fail("EVIOCSCLOCKID refused CLOCK_MONOTONIC");
     }
     node.dispatch(sent);
+    node.dispatch(EvdevEvent::syn_report(now));
 
     let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE];
     let result = poll_once_devfs_input(file.read(0, &mut buf));
@@ -2866,6 +2868,8 @@ fn smoke_dev_input_read_five_events_in_one_call() -> TestResult {
             value: v,
         });
     }
+    // Nothing is readable until the frame is closed.
+    node.dispatch(EvdevEvent::syn_report(now));
 
     let file = match InputEventFile::open(id, DeviceKind::Hardware) {
         Some(f) => f,
@@ -3093,7 +3097,7 @@ fn devfs_recording_led_sink(bitmap: u16) {
     DEVFS_LED_SINK_CALLS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
 }
 
-/// 8. Keyboard LED path (issue #768): a `write()` of an EV_LED
+/// 8b. Keyboard LED path (issue #768): a `write()` of an EV_LED
 ///     record on a HARDWARE device file is accepted (Linux evdev
 ///     injection), updates the core LED state, fires the producer
 ///     sink, and is reported back truthfully by EVIOCGLED;

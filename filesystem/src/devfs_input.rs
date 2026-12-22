@@ -352,7 +352,7 @@ impl InputEventFile {
         }
         let mut read = 0;
         for record in buf.chunks_exact_mut(LINUX_INPUT_EVENT_SIZE) {
-            let Some(event) = reader.poll_event() else {
+            let Some(event) = reader.read_event() else {
                 break;
             };
             record.copy_from_slice(&pack_linux_event(&event));
@@ -414,7 +414,10 @@ impl FileOps for InputEventFile {
             let count = buf.len() / LINUX_INPUT_EVENT_SIZE;
             for i in 0..count {
                 let src = &buf[i * LINUX_INPUT_EVENT_SIZE..(i + 1) * LINUX_INPUT_EVENT_SIZE];
-                if let Some(ev) = unpack_linux_event(src) {
+                if let Some(mut ev) = unpack_linux_event(src) {
+                    // `input_event` stamps it; the writer's clock may be
+                    // any.
+                    ev.time = narf_time::monotonic_ns();
                     ROUTER.dispatch(self.device_id, ev);
                 }
                 consumed += LINUX_INPUT_EVENT_SIZE;
@@ -790,7 +793,7 @@ impl DirOps for DevInputDir {
         // Accept "eventN" where N is the 0-based device index.
         let n_str = name.strip_prefix("event")?;
         let n: u32 = n_str.parse().ok()?;
-        let device_id = DeviceId(n + 1);
+        let device_id = DeviceId(n.checked_add(1)?);
         let file = InputEventFile::prototype(device_id, DeviceKind::Hardware)?;
         Some(Arc::new(file) as Arc<dyn FileOps>)
     }

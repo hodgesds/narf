@@ -293,7 +293,7 @@ fn smoke_i8042_keymap_matches_atkbd() -> TestResult {
     if rows.len() != 512 {
         return TestResult::Fail("atkbd's table has 512 rows");
     }
-    let expected: [(usize, u16); 16] = [
+    let expected: [(usize, u16); 17] = [
         (0x01, key::KEY_ESC),
         (0x1D, key::KEY_LEFTCTRL),
         (0x1E, key::KEY_A),
@@ -308,6 +308,7 @@ fn smoke_i8042_keymap_matches_atkbd() -> TestResult {
         (0xDD, key::KEY_COMPOSE),
         (0xB0, key::KEY_VOLUMEUP),
         (0xDE, key::KEY_POWER),
+        (0xEF, 112),               // KEY_MACRO
         (0xAA, key::KEY_RESERVED), // the fake shift is no key
         (0x1FF, key::KEY_RESERVED),
     ];
@@ -318,6 +319,17 @@ fn smoke_i8042_keymap_matches_atkbd() -> TestResult {
         if rows[index].keycode != code {
             return TestResult::Fail("a scancode maps to the wrong key");
         }
+    }
+    // Keycodes 96 and up are not their own scancodes: with a second row,
+    // remapping Right Ctrl would leave the key half there.
+    if rows
+        .iter()
+        .filter(|row| row.keycode == key::KEY_RIGHTCTRL)
+        .count()
+        != 1
+        || (0x60..=0x6F).any(|index| rows[index].keycode != key::KEY_RESERVED)
+    {
+        return TestResult::Fail("a make code past F12 has a key");
     }
     TestResult::Pass
 }

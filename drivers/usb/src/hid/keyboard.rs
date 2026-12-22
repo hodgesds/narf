@@ -450,7 +450,7 @@ pub fn keyboard_evdev_caps() -> DeviceCaps {
     let mut keymap = Keymap::new();
     for usage in FIRST_KEY_USAGE..=LAST_MODIFIER_USAGE {
         let code = match usage_to_keycode(usage) {
-            KeyCode::Unknown => key::KEY_RESERVED,
+            KeyCode::Unknown => key::KEY_UNKNOWN,
             code => code as u16,
         };
         keymap.push(hid_scancode(u32::from(usage)), code);

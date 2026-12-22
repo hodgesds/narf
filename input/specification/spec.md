@@ -97,13 +97,15 @@ All code is derived strictly from the references below.
 - `evdev` clients: each `Router::open_reader` is one client (Linux
   `struct evdev_client`) with its own event ring, clock, event masks,
   readiness cell and revoked state. `Reader::readiness` is readable while
-  that ring holds an event, writable while the device exists, and hung up
-  once the device is gone or the client revoked; one client's events never
-  wake another. The grab (`Reader::grab` / `ungrab`) is the device's: while
+  that ring holds a frame its `SYN_REPORT` has closed, writable while the
+  device exists, and hung up once the device is gone or the client revoked;
+  one client's events never wake another. `Reader::read_event` (files) takes
+  events of closed frames only, `poll_event` (in-kernel readers) any. A full
+  ring is emptied to `SYN_DROPPED` and the newest event. The grab (`Reader::grab` / `ungrab`) is the device's: while
   held, only the holder receives events, a second grab is refused even from
   the holder, and it ends with the holder's `Reader`. Masks
   (`set_mask`, `EVIOCSMASK`) drop event types or codes before they are
-  queued, and the `SYN_REPORT` of a frame they emptied. `set_clock`
+  queued; the `SYN_REPORT` of an empty frame is not queued either. `set_clock`
   (`EVIOCSCLOCKID`) restamps later events, and empties a non-empty ring to
   one `SYN_DROPPED`. `sync_state` returns a state bitmap and removes the
   queued events it already covers. In-kernel readers start on
@@ -118,14 +120,17 @@ All code is derived strictly from the references below.
   in-kernel console too (`console_key_for`). A scancode mapped to
   `KEY_RESERVED` reports `MSC_SCAN` alone; one without a row keeps the
   producer's own keycode. `set_keycode` moves the device's key bits with the
-  table and releases a held key that no row produces any more.
+  table and releases a held key that no row produces any more, for the
+  console as well; the physical release that follows reports `MSC_SCAN`
+  alone.
   `DeviceNode::current_caps`, and with it `Router::caps` and
   `snapshot_devices`, include those changes and the axis ranges
   `DeviceNode::set_abs` (`EVIOCSABS`) set; `DeviceNode::caps` stays as
   registered. Scancodes are Linux's: for i8042 the set-1 make code, `| 0x80`
   behind an `0xE0` prefix, in a dense 512-entry table (atkbd); for HID
   keyboards over USB and I2C `usage page << 16 | usage`, one row per key
-  usage, unmapped ones included.
+  usage, those without a keycode as `KEY_UNKNOWN`, up to
+  `Keymap::MAX_ROWS`.
 - `ff` force feedback: `ff::FfDevice` holds a device's effect slots (Linux
   `struct ff_device`), given to `Router::register_device_with` in
   `DeviceOutputs`. A slot belongs to the client that uploaded it

@@ -297,6 +297,9 @@ fn sized_ioctl(
         b if b == eviocgsnd(0) => return state_bits(reader, EventType::Snd, size, arg, ctx),
         b if b == eviocgsw(0) => return state_bits(reader, EventType::Sw, size, arg, ctx),
         b if b == eviocgname(0) => return text(&caps.name, "narf-input"),
+        // `str_to_user`: `-ENOENT` for a string the device does not have.
+        b if b == eviocgphys(0) && caps.phys.is_empty() => return Err(FsError::NotFound),
+        b if b == eviocguniq(0) && caps.uniq.is_empty() => return Err(FsError::NotFound),
         b if b == eviocgphys(0) => return text(&caps.phys, ""),
         b if b == eviocguniq(0) => return text(&caps.uniq, ""),
         _ => {}
@@ -345,7 +348,7 @@ fn autorepeat(reader: &Reader, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Re
         return Err(FsError::NotImplemented);
     }
     if cmd == EVIOCGREP {
-        let [delay, period] = node.device_state().rep;
+        let [delay, period] = node.rep();
         write(ctx, arg, &delay.to_ne_bytes())?;
         write(ctx, arg + 4, &period.to_ne_bytes())?;
     } else {
@@ -525,10 +528,11 @@ fn mt_slots(
         .abs_info(abs::ABS_MT_SLOT)
         .map(|info| info.max.saturating_add(1).max(0) as usize)
         .ok_or(FsError::InvalidData)?;
+    // `input_is_mt_value`: the slot number itself is not one.
     let values = reader
         .node()
-        .device_state()
         .mt_slot_values(code, slots)
+        .filter(|_| code != abs::ABS_MT_SLOT)
         .ok_or(FsError::InvalidData)?;
     let room = size.saturating_sub(4) / 4;
     let bytes: Vec<u8> = values
@@ -543,13 +547,8 @@ fn mt_slots(
 /// device does not have.
 fn absinfo(reader: &Reader, axis: u16) -> [u8; ABSINFO_SIZE] {
     let node = reader.node();
-    let info = node.current_caps().abs_info(axis).unwrap_or_default();
-    let value = node
-        .device_state()
-        .abs
-        .get(usize::from(axis))
-        .copied()
-        .unwrap_or(0);
+    let info = node.axis_info(axis).unwrap_or_default();
+    let value = node.abs_value(axis);
     let mut bytes = [0u8; ABSINFO_SIZE];
     for (field, value) in bytes
         .chunks_exact_mut(4)
