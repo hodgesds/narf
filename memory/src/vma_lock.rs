@@ -14,14 +14,15 @@
 //! - a swap-out or swap-in batch registers itself with
 //!   [`VmaLock::begin_swap_transition`] before it marks its first page and
 //!   stays registered until every page has settled;
-//! - [`VmaLock::quiesce_swap`] announces a writer and waits for the
-//!   registered batches to finish. While a writer is announced no new batch
+//! - [`VmaLock::quiesce_swap`] announces a quiescer and waits for the
+//!   registered batches to finish. While one is announced no new batch
 //!   starts: a fault waits, and reclaim leaves the pages for its next pass.
-//!   Batches are bounded, so the writer always gets in;
-//! - [`VmaLock::lock`] announces a writer too, but never waits for a batch,
-//!   because its callers may hold other spinlocks. An operation that was not
-//!   preceded by `quiesce_swap` can therefore find pages in transit, and
-//!   refuses the range.
+//!   Batches are bounded, so the quiescer always gets in; and it first gives
+//!   way for a while to a fault that has been kept waiting for long, so that
+//!   threads which keep changing mappings do not starve one that only reads;
+//! - [`VmaLock::lock`] neither waits nor announces anything, because its
+//!   callers may hold other spinlocks. An operation that was not preceded by
+//!   `quiesce_swap` can find pages in transit, and refuses the range.
 //!
 //! The announcement and the registration are a store-then-load on each side
 //! (both sequentially consistent), so at least one of the two sees the other.
@@ -48,6 +49,13 @@ pub fn install_vma_wait_hook(hook: VmaWaitHook) {
 /// refuses the pages still in transit.
 const NO_TASK_SPINS: u32 = 1 << 14;
 
+/// Attempts after which a waiting fault counts as starved.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const STARVED_AFTER: u32 = 32;
+/// Attempts a quiescer gives way to starved faults for. By then the hook has
+/// both sleeping, and a starved fault looks several times in between.
+const GIVE_WAY: u32 = 24;
+
 /// Let the owner of a swap transition run, for the `attempt`th time in this
 /// wait. Returns whether the caller is a task, and so may wait for as long as
 /// it takes. The caller holds no spinlock.
@@ -70,8 +78,10 @@ pub(super) fn pause(attempt: u32) -> bool {
 #[derive(Debug)]
 pub(super) struct VmaLock {
     lock: IrqSafeSpinLock<()>,
-    /// VMA operations holding the lock or waiting for it.
-    writers: AtomicU32,
+    /// Holders of a [`SwapQuiesced`], and callers waiting for one.
+    quiescers: AtomicU32,
+    /// Faults that have waited for long; see [`GIVE_WAY`].
+    starved: AtomicU32,
     /// Swap batches with pages in transit.
     transitions: AtomicU32,
 }
@@ -80,7 +90,8 @@ impl VmaLock {
     pub(super) const fn new() -> Self {
         Self {
             lock: IrqSafeSpinLock::new(()),
-            writers: AtomicU32::new(0),
+            quiescers: AtomicU32::new(0),
+            starved: AtomicU32::new(0),
             transitions: AtomicU32::new(0),
         }
     }
@@ -88,7 +99,11 @@ impl VmaLock {
     /// Keep swap batches out until the guard is dropped, and wait for those
     /// in flight, or, if the caller is not a task, for [`NO_TASK_SPINS`].
     pub(super) fn quiesce_swap(&self) -> SwapQuiesced<'_> {
-        self.writers.fetch_add(1, Ordering::SeqCst);
+        let mut attempt = 0;
+        while attempt < GIVE_WAY && self.starved.load(Ordering::Relaxed) != 0 && pause(attempt) {
+            attempt += 1;
+        }
+        self.quiescers.fetch_add(1, Ordering::SeqCst);
         let quiesced = SwapQuiesced { owner: self };
         let mut attempt = 0;
         while self.transitions.load(Ordering::SeqCst) != 0 {
@@ -101,21 +116,16 @@ impl VmaLock {
     }
 
     /// Begin a VMA operation.
-    pub(super) fn lock(&self) -> VmaLockGuard<'_> {
-        self.writers.fetch_add(1, Ordering::SeqCst);
-        VmaLockGuard {
-            owner: self,
-            _guard: self.lock.lock(),
-        }
+    pub(super) fn lock(&self) -> IrqSafeSpinLockGuard<'_, ()> {
+        self.lock.lock()
     }
 
-    /// Whether a VMA operation runs or waits, so that no batch may start.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    pub(super) fn excludes_swap(&self) -> bool {
-        self.writers.load(Ordering::SeqCst) != 0
+    fn excludes_swap(&self) -> bool {
+        self.quiescers.load(Ordering::SeqCst) != 0
     }
 
-    /// Register a swap batch, or `None` while a VMA operation runs or waits.
+    /// Register a swap batch, or `None` while swap is quiesced.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn begin_swap_transition(&self) -> Option<SwapTransition<'_>> {
         if self.excludes_swap() {
@@ -125,21 +135,6 @@ impl VmaLock {
         // Deregisters again if it is dropped below.
         let transition = SwapTransition { owner: self };
         (!self.excludes_swap()).then_some(transition)
-    }
-}
-
-/// A running VMA operation.
-#[derive(Debug)]
-pub(super) struct VmaLockGuard<'a> {
-    owner: &'a VmaLock,
-    _guard: IrqSafeSpinLockGuard<'a, ()>,
-}
-
-impl Drop for VmaLockGuard<'_> {
-    fn drop(&mut self) {
-        // The operation's changes are published, so a batch may start now,
-        // before the spinlock itself is released just after this.
-        self.owner.writers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -153,7 +148,43 @@ pub struct SwapQuiesced<'a> {
 
 impl Drop for SwapQuiesced<'_> {
     fn drop(&mut self) {
-        self.owner.writers.fetch_sub(1, Ordering::SeqCst);
+        self.owner.quiescers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A fault that waits for a page in transit, or for a quiescer.
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug)]
+pub(super) struct SwapWait<'a> {
+    owner: &'a VmaLock,
+    attempt: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<'a> SwapWait<'a> {
+    pub(super) fn new(owner: &'a VmaLock) -> Self {
+        Self { owner, attempt: 0 }
+    }
+
+    /// [`pause`] once. The caller holds no spinlock.
+    pub(super) fn pause(&mut self) -> bool {
+        let paused = pause(self.attempt);
+        if self.attempt < STARVED_AFTER {
+            self.attempt += 1;
+            if self.attempt == STARVED_AFTER {
+                self.owner.starved.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        paused
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for SwapWait<'_> {
+    fn drop(&mut self) {
+        if self.attempt == STARVED_AFTER {
+            self.owner.starved.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -174,40 +205,50 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    /// A batch and a VMA operation exclude each other in both orders, and
-    /// neither the lock nor a caller that cannot sleep waits for ever.
+    /// Batches and a quiescer exclude each other in both orders, the lock
+    /// itself excludes neither, and a caller that cannot sleep does not wait
+    /// for ever.
     fn smoke_vma_lock_excludes_swap_batches() -> TestResult {
         let vma = VmaLock::new();
         let Some(batch) = vma.begin_swap_transition() else {
             return TestResult::Fail("an idle address space refused a batch");
         };
-        // Batches do not exclude one another.
-        match vma.begin_swap_transition() {
-            Some(second) => drop(second),
-            None => return TestResult::Fail("two batches excluded each other"),
+        // Batches do not exclude one another, nor does the lock exclude one.
+        let second = {
+            let _guard = vma.lock();
+            vma.begin_swap_transition()
+        };
+        if second.is_none() {
+            return TestResult::Fail("a batch was refused with nothing quiesced");
         }
-        // Both return although the batch is still in flight.
-        drop(vma.lock());
+        drop(second);
+        // Returns although the first batch is still in flight.
         drop(vma.quiesce_swap());
         drop(batch);
         {
-            let _guard = vma.lock();
+            let _quiesced = vma.quiesce_swap();
             if vma.begin_swap_transition().is_some() {
-                return TestResult::Fail("a batch started inside a VMA operation");
+                return TestResult::Fail("a batch started while swap was quiesced");
             }
             if vma.transitions.load(Ordering::SeqCst) != 0 {
                 return TestResult::Fail("a refused batch stayed registered");
             }
         }
+        #[cfg(target_arch = "x86_64")]
         {
-            let _quiesced = vma.quiesce_swap();
-            drop(vma.lock());
-            if vma.begin_swap_transition().is_some() {
-                return TestResult::Fail("a batch started while swap was quiesced");
+            let mut wait = SwapWait::new(&vma);
+            for _ in 0..STARVED_AFTER + 1 {
+                wait.pause();
+            }
+            if vma.starved.load(Ordering::Relaxed) != 1 {
+                return TestResult::Fail("a long wait is not counted once");
             }
         }
-        if vma.writers.load(Ordering::SeqCst) != 0 || vma.begin_swap_transition().is_none() {
-            return TestResult::Fail("a finished VMA operation still blocks batches");
+        if vma.quiescers.load(Ordering::SeqCst) != 0
+            || vma.starved.load(Ordering::Relaxed) != 0
+            || vma.begin_swap_transition().is_none()
+        {
+            return TestResult::Fail("something still blocks batches");
         }
         TestResult::Pass
     }

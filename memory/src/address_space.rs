@@ -2343,6 +2343,9 @@ enum DemandPageClaim {
     /// The page's SHARED backing frame is in a live device revocation: the
     /// caller waits for the driver's refault with no lock held, then retries.
     Revoked(PhysAddr),
+    /// Reclaim took the page after the caller had looked: its leaf is a swap
+    /// entry, or about to become one. Look again.
+    InSwap,
     /// This caller owns the slow path and may leave the region lock.
     Owner {
         ticket: u64,
@@ -3082,7 +3085,7 @@ pub struct AddressSpace {
     /// equivalent lock per AS (rather than global) lets unrelated processes
     /// mutate their VMAs concurrently while making limit admission +
     /// MAP_FIXED replacement + publication indivisible to CLONE_VM peers.
-    /// While it is held no swap batch starts; see `vma_lock`.
+    /// It does not keep swap batches out; see `vma_lock`.
     vma_transaction: vma_lock::VmaLock,
     /// Deferred remote-TLB-flush quarantine — the mmu_gather-across-
     /// operations batching Linux uses for unmap storms. An eligible unmap
@@ -10047,8 +10050,8 @@ impl AddressSpace {
     /// authoritative, the PTE can lag it. `cow_split_on_write` repoints
     /// `region.phys[i]` to the fresh private frame, but the PTE is only
     /// rewritten by the SEPARATE `remap_page` (the #PF handler calls both;
-    /// any caller that splits without remapping leaves the PTE pointing at
-    /// the OLD, already-freed frame). Freeing the PTE target there would
+    /// on aarch64 a caller that splits without remapping leaves the PTE
+    /// pointing at the OLD, already-freed frame). Freeing the PTE target there would
     /// double-free the old frame — the root of the "marginal-buddy"
     /// corruption. Freeing `region.phys[i]` frees exactly the frame this
     /// region owns, regardless of PTE drift.
@@ -10679,6 +10682,11 @@ impl AddressSpace {
             let phys = region.phys.get(index).copied().unwrap_or(PhysAddr::new(0));
             (index, phys, region.perms)
         };
+        // Neither repairing the leaf from `phys` nor filling the page as a
+        // new one may overwrite a swap entry.
+        if regions.swap_pages.contains_key(&(v & !0xFFF)) {
+            return Ok(DemandPageClaim::InSwap);
+        }
         if phys.raw() != 0 {
             // xe_bo_cpu_fault: a revoked device page is mapped again only
             // through its driver, which resumes the device first.
@@ -11012,10 +11020,7 @@ impl AddressSpace {
         out.extend(scratch.iter().take(n).filter_map(|c| *c));
     }
 
-    /// Whether `va` is swapped out or on its way to or from swap. A write
-    /// fault that found the page's read-only leaf can reach
-    /// [`Self::remap_page`] after reclaim took the page, and is then resolved
-    /// by the not-present fault its retried access raises.
+    /// Whether `va` is swapped out or on its way to or from swap.
     pub fn is_page_swapping(&self, va: VirtAddr) -> bool {
         self.regions
             .lock()
@@ -11037,7 +11042,7 @@ impl AddressSpace {
     /// atomically under the region lock; a failed write restores every leaf
     /// and the records are dropped. Shared, file-backed, locked, lazy, and
     /// already-transitioning pages are rejected, and nothing is swapped out
-    /// (`Ok(0)`) while a VMA operation runs or waits (see `vma_lock`).
+    /// (`Ok(0)`) while swap is quiesced for a VMA operation (see `vma_lock`).
     ///
     /// Some pages of the run are skipped and stay resident with their leaves;
     /// the count returned excludes them:
@@ -11403,112 +11408,117 @@ impl AddressSpace {
         use crate::x86_64::paging::{map_4kb_demand, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
         // Swap faults are resolved before anonymous/file demand allocation.
-        let mut attempt = 0;
-        loop {
-            match self.claim_swap_in(v)? {
-                SwapInClaim::Resident => break,
-                // Wait here rather than by retrying the access: a fault of
-                // the kernel's own access has interrupts masked, and the
-                // batch or VMA operation it waits for may need this CPU.
-                SwapInClaim::Busy if vma_lock::pause(attempt) => {
-                    attempt = attempt.saturating_add(1);
+        let mut wait = vma_lock::SwapWait::new(&self.vma_transaction);
+        let claim = loop {
+            loop {
+                match self.claim_swap_in(v)? {
+                    SwapInClaim::Resident => break,
+                    // Wait here rather than by retrying the access: a fault of
+                    // the kernel's own access has interrupts masked, and the
+                    // batch or VMA operation it waits for may need this CPU.
+                    SwapInClaim::Busy if wait.pause() => {}
+                    // Not a task. Returning Ok retries the access.
+                    SwapInClaim::Busy => return Ok(()),
+                    SwapInClaim::Batch(batch) => {
+                        self.load_swapped_pages(&batch)
+                            .map_err(|error| match error {
+                                crate::swap::SwapError::ReclaimPressure(ticket) => {
+                                    AddressSpaceError::ReclaimPressure(ticket)
+                                }
+                                _ => AddressSpaceError::OutOfRange,
+                            })?;
+                        // A swap-in resolves the fault with I/O: a major fault.
+                        // The batch may have read ahead, but this counts the one
+                        // faulting page only.
+                        Self::note_fault(fault_task, true);
+                        return Ok(());
+                    }
                 }
-                // Not a task. Returning Ok retries the access.
-                SwapInClaim::Busy => return Ok(()),
-                SwapInClaim::Batch(batch) => {
-                    self.load_swapped_pages(&batch)
-                        .map_err(|error| match error {
-                            crate::swap::SwapError::ReclaimPressure(ticket) => {
-                                AddressSpaceError::ReclaimPressure(ticket)
-                            }
-                            _ => AddressSpaceError::OutOfRange,
-                        })?;
-                    // A swap-in resolves the fault with I/O: a major fault.
-                    // The batch may have read ahead, but this counts the one
-                    // faulting page only.
-                    Self::note_fault(fault_task, true);
+            }
+            let claim = self.claim_demand_page_mode(v, force, |phys, perms| {
+                // A forced remote access to a backed PROT_NONE page needs the
+                // frame, never a leaf (see `demand_page_in`).
+                if perms.prot_only().0 == 0 {
                     return Ok(());
                 }
-            }
-        }
-        let claim = self.claim_demand_page_mode(v, force, |phys, perms| {
-            // A forced remote access to a backed PROT_NONE page needs the
-            // frame, never a leaf (see `demand_page_in`).
-            if perms.prot_only().0 == 0 {
-                return Ok(());
-            }
-            // Already backed, yet this CPU took a not-present #PF for it.
-            // There are two causes, distinguished by `map_4kb_demand`'s result
-            // in a single root-locked walk:
-            //
-            // (a) AlreadyMapped — a peer CPU demand-faulted this page
-            //     and, installing its leaf, allocated a fresh
-            //     intermediate page-table page; THIS CPU's paging-
-            //     structure cache still holds the pre-fault "not
-            //     present" intermediate entry (x86 issues no shootdown
-            //     for a not-present→present transition). INVLPG flushes
-            //     this CPU's TLB + walk caches; the retry re-walks and
-            //     observes the present PTE. (Before this branch existed
-            //     the spurious fault fell through to try_grow_stack →
-            //     fatal — the SMP-only mallocng heap crash.)
-            //
-            // (b) Ok — the bookkeeping says "backed" but the
-            //     page table genuinely has no entry. Reachable when a
-            //     racing VMA op strips the leaf after this region (or a
-            //     replacement mapping) was registered — e.g. the
-            //     map_region→materialize gap in sys_mmap, or a sibling
-            //     thread's munmap/MAP_FIXED overlapping teardown.
-            //     Blindly returning Ok here (the old shape) made the
-            //     faulting instruction retry against a still-absent PTE
-            //     forever: an unkillable, silent infinite-#PF loop —
-            //     the stress-ng --vma SMP wedge. Self-heal instead:
-            //     install the leaf for the frame the region owns.
-            let va = VirtAddr::new(v);
-            // HUNT: the self-heal is about to install a leaf + rmap owner for
-            // region.phys[idx]. If that frame has already been returned to the
-            // buddy, this is the stale-backing use-after-free. Panic and name
-            // the op that leaked it (freed the frame without clearing phys[idx]).
-            #[cfg(feature = "frame-alloc-audit")]
-            if let Some((allocated, (pf, pl), (af, al))) = crate::buddy::frame_audit_state(phys) {
-                if !allocated {
-                    panic!(
-                        "demand self-heal about to re-map FREED phys {:?} at va={:#x} \
+                // Already backed, yet this CPU took a not-present #PF for it.
+                // There are two causes, distinguished by `map_4kb_demand`'s result
+                // in a single root-locked walk:
+                //
+                // (a) AlreadyMapped — a peer CPU demand-faulted this page
+                //     and, installing its leaf, allocated a fresh
+                //     intermediate page-table page; THIS CPU's paging-
+                //     structure cache still holds the pre-fault "not
+                //     present" intermediate entry (x86 issues no shootdown
+                //     for a not-present→present transition). INVLPG flushes
+                //     this CPU's TLB + walk caches; the retry re-walks and
+                //     observes the present PTE. (Before this branch existed
+                //     the spurious fault fell through to try_grow_stack →
+                //     fatal — the SMP-only mallocng heap crash.)
+                //
+                // (b) Ok — the bookkeeping says "backed" but the
+                //     page table genuinely has no entry. Reachable when a
+                //     racing VMA op strips the leaf after this region (or a
+                //     replacement mapping) was registered — e.g. the
+                //     map_region→materialize gap in sys_mmap, or a sibling
+                //     thread's munmap/MAP_FIXED overlapping teardown.
+                //     Blindly returning Ok here (the old shape) made the
+                //     faulting instruction retry against a still-absent PTE
+                //     forever: an unkillable, silent infinite-#PF loop —
+                //     the stress-ng --vma SMP wedge. Self-heal instead:
+                //     install the leaf for the frame the region owns.
+                let va = VirtAddr::new(v);
+                // HUNT: the self-heal is about to install a leaf + rmap owner for
+                // region.phys[idx]. If that frame has already been returned to the
+                // buddy, this is the stale-backing use-after-free. Panic and name
+                // the op that leaked it (freed the frame without clearing phys[idx]).
+                #[cfg(feature = "frame-alloc-audit")]
+                if let Some((allocated, (pf, pl), (af, al))) = crate::buddy::frame_audit_state(phys)
+                {
+                    if !allocated {
+                        panic!(
+                            "demand self-heal about to re-map FREED phys {:?} at va={:#x} \
                          (root={:#x}): stale phys[idx]. leaked-free @ {}:{}; last-alloc @ {}:{}",
-                        phys,
-                        v,
-                        self.root.raw(),
-                        pf,
-                        pl,
-                        af,
-                        al
-                    );
-                }
-            }
-            let flags = user_leaf_flags(perms, user_page_writable(perms, phys), phys);
-            // SAFETY: identity map + AS live (active CR3's #PF handler);
-            // `phys` is the frame this region owns for the page, and this is
-            // the repair-capable user not-present fault path required by
-            // `map_4kb_demand`.
-            match unsafe { map_4kb_demand(self.root, va, phys, flags) } {
-                Ok(()) => {
-                    // A leaf a PROT_NONE re-protect or a device revocation
-                    // left absent may still have its owner: add it once.
-                    if !crate::rmap::contains_owner(phys, self.root, va) {
-                        crate::rmap::add(phys, self.root, va);
+                            phys,
+                            v,
+                            self.root.raw(),
+                            pf,
+                            pl,
+                            af,
+                            al
+                        );
                     }
-                    Ok(())
                 }
-                Err(MapError::AlreadyMapped) => {
-                    // SAFETY: INVLPG is always safe; `v` is the page-aligned
-                    // faulting VA whose leaf PTE this AS owns.
-                    unsafe {
-                        crate::x86_64::paging::invlpg(va);
+                let flags = user_leaf_flags(perms, user_page_writable(perms, phys), phys);
+                // SAFETY: identity map + AS live (active CR3's #PF handler);
+                // `phys` is the frame this region owns for the page, and this is
+                // the repair-capable user not-present fault path required by
+                // `map_4kb_demand`.
+                match unsafe { map_4kb_demand(self.root, va, phys, flags) } {
+                    Ok(()) => {
+                        // A leaf a PROT_NONE re-protect or a device revocation
+                        // left absent may still have its owner: add it once.
+                        if !crate::rmap::contains_owner(phys, self.root, va) {
+                            crate::rmap::add(phys, self.root, va);
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    Err(MapError::AlreadyMapped) => {
+                        // SAFETY: INVLPG is always safe; `v` is the page-aligned
+                        // faulting VA whose leaf PTE this AS owns.
+                        unsafe {
+                            crate::x86_64::paging::invlpg(va);
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(demand_map_error(error)),
                 }
-                Err(error) => Err(demand_map_error(error)),
+            })?;
+            if claim != DemandPageClaim::InSwap {
+                break claim;
             }
-        })?;
+        };
+        drop(wait);
         if let DemandPageClaim::Revoked(phys) = claim {
             // A device-revoked page refaults without I/O: a minor fault.
             let result = device_revoke::await_refault(phys);
@@ -12749,6 +12759,8 @@ impl AddressSpace {
         bypass_limit: bool,
         mut should_abort: impl FnMut() -> bool,
     ) -> Result<(), AddressSpaceError> {
+        // Not held for the population below, which pages in.
+        let quiesced = self.quiesce_swap();
         let vma_guard = self.vma_transaction.lock();
         {
             let huge = self.huge_regions.lock();
@@ -12794,6 +12806,7 @@ impl AddressSpace {
             drop(huge);
         }
         drop(vma_guard);
+        drop(quiesced);
         if current == Some(FutureLockPolicy::Eager)
             && !self.populate_locked_range_until(0, Self::USER_HALF_END, &mut should_abort)
         {
@@ -12960,8 +12973,8 @@ impl AddressSpace {
             // same allocator/MMU prerequisites as a user page fault.
             unsafe { self.demand_alloc_page(VirtAddr::new(va)) }.map_err(mlock_population_error)?;
             // `demand_alloc_page` returns Ok when a peer owns this page's
-            // ticket or a swap transition is in progress. mlock cannot claim
-            // eager population completed until backing is visible.
+            // ticket. mlock cannot claim eager population completed until
+            // backing is visible.
             let backed = {
                 let regions = self.regions.lock();
                 let Some(region) = regions.containing(va) else {
@@ -12999,6 +13012,8 @@ impl AddressSpace {
         if lo == hi {
             return Ok(());
         }
+        // A page on its way out would leave although it is locked.
+        let _quiesced = self.quiesce_swap();
         let _vma_guard = self.vma_transaction.lock();
         let huge = self.huge_regions.lock();
         let mut regions = self.regions.lock();
@@ -15433,7 +15448,8 @@ impl AddressSpace {
     /// Find the region containing `vaddr`, allocate a fresh frame,
     /// memcpy the old shared frame's contents into it, replace the
     /// region's per-page phys entry with the new frame,
-    /// `dec_ref` the old frame. The caller is responsible for re-materialising
+    /// `dec_ref` the old frame. On x86_64 a leaf that still maps the old
+    /// frame is removed first. The caller is responsible for re-materialising
     /// the affected page in the live page-table tree (a real
     /// page-fault handler would do that on the way back out of
     /// the trap).
@@ -15603,6 +15619,22 @@ impl AddressSpace {
                 crate::rmap::remove(old_phys, self.root, VirtAddr::new(v));
                 crate::rmap::add(new_phys, self.root, VirtAddr::new(v));
                 regions.cow_pages.remove(&v);
+                // wp_page_copy's ptep_clear_flush: once this owner's
+                // reference is gone the other may be reclaimed or unmapped,
+                // so no translation of `old_phys` may survive here. The
+                // caller's `remap_page`, or a fault, maps the copy.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let page_va = VirtAddr::new(v);
+                    // SAFETY: live root (caller contract) under its region
+                    // lock; the flush below precedes the frame's release.
+                    unsafe {
+                        if crate::x86_64::paging::translate(self.root, page_va) == Some(old_phys) {
+                            let _ = crate::x86_64::paging::unmap_4kb_local(self.root, page_va);
+                            self.flush_region_broadcast(page_va, 1);
+                        }
+                    }
+                }
                 true
             } else {
                 if owns_ticket {
@@ -16504,7 +16536,8 @@ impl AddressSpace {
         // SAFETY: root is a valid PML4; the page we're touching
         // sits inside `region` per the lookup above.
         // SAFETY: Valid memory or trusted environment
-        let _ = unsafe { crate::x86_64::paging::unmap_4kb_local(self.root, page_va) };
+        let replaced =
+            unsafe { crate::x86_64::paging::unmap_4kb_local(self.root, page_va) }.is_ok();
         // SAFETY: `self.root` is this AS's live PML4 (same root just
         // passed to `unmap_4kb`); `page_va` is the page-aligned VA of a
         // page that belongs to `region` (the lookup above resolved it),
@@ -16516,7 +16549,14 @@ impl AddressSpace {
             Ok(()) | Err(MapError::AlreadyMapped) => Ok(()),
             Err(_) => Err(AddressSpaceError::NotImplemented),
         };
-        self.flush_region_broadcast(page_va, 1);
+        if replaced {
+            self.flush_region_broadcast(page_va, 1);
+        } else {
+            // Whoever removed the leaf flushed it (`cow_split_mode`). Only
+            // this CPU's walk caches may remember its absence.
+            // SAFETY: INVLPG is always safe at CPL=0.
+            unsafe { crate::x86_64::paging::invlpg(page_va) };
+        }
         result
     }
 
@@ -18481,6 +18521,40 @@ fn smoke_memory_demand_tickets_are_page_scoped() -> TestResult {
     }
 }
 kernel_test_in!("memory", smoke_memory_demand_tickets_are_page_scoped);
+
+/// Reclaim may take a page between a fault's look at its swap state and its
+/// demand claim. The claim must not then treat the page as a new one, or
+/// repair its leaf: either would overwrite the swap entry.
+fn smoke_memory_demand_claim_leaves_swap_entries() -> TestResult {
+    let a = AddressSpace::empty();
+    let base = 0x0000_0080_0008_0000u64;
+    let lazy = Region {
+        base: VirtAddr::new(base),
+        len: 0x2000,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0); 2].into(),
+    };
+    if a.map_region(lazy).is_err() {
+        return TestResult::Fail("failed to install the lazy region");
+    }
+    for state in [SwapPageState::Swapped, SwapPageState::Loading] {
+        // Metadata only, and taken out again below: there is no slot to free.
+        a.regions.lock().swap_pages.insert(base, state);
+        let claim = a.claim_demand_page(base, |_, _| Err(AddressSpaceError::NotImplemented));
+        a.regions.lock().swap_pages.remove(&base);
+        if claim != Ok(DemandPageClaim::InSwap) {
+            return TestResult::Fail("a page in swap was claimed as a new one");
+        }
+    }
+    match a.claim_demand_page(base, |_, _| Ok(())) {
+        Ok(DemandPageClaim::Owner { ticket, .. }) => {
+            a.cancel_demand_page(base, ticket);
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("a page that is not in swap was refused"),
+    }
+}
+kernel_test_in!("memory", smoke_memory_demand_claim_leaves_swap_entries);
 
 /// A leaf-install failure must not publish backing metadata or consume the
 /// page's ability to be claimed again. The fault path still owns and releases

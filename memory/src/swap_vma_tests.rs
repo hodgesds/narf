@@ -396,15 +396,16 @@ mod x86_64 {
 
     // ── VMA operations exclude swap I/O ──────────────────────────────────
 
-    /// While a VMA operation runs, reclaim takes nothing from the address
-    /// space and a swap fault is retried instead of started.
+    /// While swap is quiesced for a VMA operation, reclaim takes nothing from
+    /// the address space and a swap fault is retried instead of started.
     fn smoke_swap_waits_for_vma_operation() -> TestResult {
         const BASE: u64 = 0x0000_0080_33F0_0000;
         run(|| {
             let space = space()?;
             map(&space, BASE, &[0xA1, 0xA2])?;
             swap_out(&space, BASE, 0, 1)?;
-            space.with_vma_transaction(|| {
+            {
+                let _quiesced = space.quiesce_swap();
                 // SAFETY: the fixture's live root and private resident page.
                 let done = unsafe { space.swap_out_private_batch(va(BASE, 1), 1) };
                 check(done == Ok(0), "reclaim ran inside a VMA operation")?;
@@ -413,8 +414,8 @@ mod x86_64 {
                 check(
                     fault.is_ok() && swapped(&space, va(BASE, 0)),
                     "a swap-in started inside a VMA operation",
-                )
-            })?;
+                )?;
+            }
             check(reads(&space, va(BASE, 0), 0xA1), "contents afterwards")?;
             check(reads(&space, va(BASE, 1), 0xA2), "resident page afterwards")
         })

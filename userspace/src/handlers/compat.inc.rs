@@ -20685,6 +20685,7 @@ mod aio {
             let removed = with_task_ctxs(tid, |m| m.remove(&id));
             if let (Some(removed), Some(as_ref)) = (removed, current_address_space()) {
                 if let Some(page) = removed.libaio_guard_page {
+                    let _quiesced = as_ref.quiesce_swap();
                     let _ = as_ref.unmap_region(narf_memory::VirtAddr::new(page));
                 }
             }
@@ -20702,6 +20703,7 @@ mod aio {
         let removed = with_task_ctxs(tid, |m| m.remove(&ctx_id));
         if let Some(gone) = removed {
             if let (Some(page), Some(as_ref)) = (gone.libaio_guard_page, current_address_space()) {
+                let _quiesced = as_ref.quiesce_swap();
                 let _ = as_ref.unmap_region(narf_memory::VirtAddr::new(page));
             }
             aio_refund(gone.nr_events);

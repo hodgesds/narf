@@ -1522,6 +1522,13 @@ impl narf_filesystem::procfs::ProcFile for NarfMmOrphansFile {
 /// lower real-time priority than this one, needs this task to sleep.
 fn wait_for_swap_batch(attempt: u32) -> bool {
     const YIELDS: u32 = 16;
+    // A BPF program's load of a demand-paged buffer, for one, faults here.
+    if narf_scheduler::stackful::preempt_count() != 0
+        || narf_rcu::reader_nesting() != 0
+        || narf_lib::context::in_irq()
+    {
+        return false;
+    }
     if attempt < YIELDS || narf_scheduler::stackful::current_stackful_waker().is_none() {
         return cond_resched();
     }

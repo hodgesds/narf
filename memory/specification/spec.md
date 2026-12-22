@@ -1437,13 +1437,13 @@ impl AddressSpace {
         limit_bytes: u64, bypass_limit: bool,
     ) -> Result<(), AddressSpaceError>;
     /// Run a VMA/external-owner transaction in VMA -> owner lock order.
-    /// No swap batch starts while `op` runs. It does not wait for one in
-    /// flight: `op` refuses a range with such a page.
+    /// It neither waits for swap batches nor keeps them out: without
+    /// `quiesce_swap`, `op` may find a page in transit and refuse the range.
     pub fn with_vma_transaction<R>(&self, op: impl FnOnce() -> R) -> R;
     /// Waits for the swap batches in flight, sleeping through the hook
     /// installed with `install_vma_wait_hook`, and keeps new ones out until
     /// the guard is dropped. System calls take it before the first spinlock
-    /// of munmap, mprotect, mremap and a destructive MAP_FIXED; fork, mlock
+    /// of munmap, mprotect, mremap and a destructive MAP_FIXED; fork, mlock*
     /// and MADV_DONTNEED take it themselves. The holder must not page in.
     pub fn quiesce_swap(&self) -> SwapQuiesced<'_>;
     /// `va` is swapped out, or on its way to or from swap.
