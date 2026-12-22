@@ -4004,6 +4004,65 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
     /// transaction. `f_bavail` holds back `s_r_blocks_count` and, on an
     /// extent-mapped filesystem, `ext4_calculate_resv_clusters`' 2% (at
     /// most 4096 clusters), as Linux reports it.
+    fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
+        alloc::boxed::Box::pin(async move {
+            let mut sb = [0u8; 1024];
+            self.read_byte_range(1024, &mut sb).await?;
+            let le32 = |off: usize| {
+                u64::from(u32::from_le_bytes(
+                    sb[off..off + 4].try_into().expect("four-byte field"),
+                ))
+            };
+            let sb_info = &self.superblock;
+            let bigalloc = sb_info.feature_ro_compat & super::superblock::ro_compat::BIGALLOC != 0;
+            // `EXT4_C2B`: the free and reserved counts are in clusters.
+            let cluster_bits = if bigalloc {
+                le32(0x1c).saturating_sub(u64::from(sb_info.log_block_size)) as u32
+            } else {
+                0
+            };
+            let c2b = |clusters: u64| clusters.checked_shl(cluster_bits).unwrap_or(u64::MAX);
+            let total = sb_info.total_blocks();
+            let overhead = if bigalloc {
+                // Recomputed only without bigalloc; with it Linux trusts
+                // `s_overhead_clusters` unless it is past the block count.
+                let stored = c2b(le32(0x248));
+                if stored > total {
+                    0
+                } else {
+                    stored
+                }
+            } else {
+                u64::from(sb_info.first_data_block)
+                    + self
+                        .system_zone
+                        .lock()
+                        .iter()
+                        .map(|range| range.count)
+                        .sum::<u64>()
+            };
+            let free = c2b((le32(0x158) << 32) | le32(0x0c));
+            let reserved = (le32(0x154) << 32) | le32(0x08);
+            let resv = if sb_info.uses_extents() {
+                c2b(((total >> cluster_bits) / 50).min(4096))
+            } else {
+                0
+            };
+            Ok(narf_filesystem::FsStat {
+                blocks: total.saturating_sub(overhead),
+                blocks_free: free,
+                blocks_available: free.saturating_sub(reserved.saturating_add(resv)),
+                files: le32(0x00),
+                files_free: le32(0x10),
+                block_size: sb_info.block_size(),
+                name_len: 255,
+                fragment_size: sb_info.block_size(),
+            })
+        })
+    }
+
+    /// `ext2_statfs`: `buf->f_fsid = uuid_to_fsid(es->s_uuid)`, the two
+    /// little-endian halves of the UUID XORed.
     fn statfs_fsid(&self) -> Option<u64> {
         let uuid = self.superblock.uuid;
         let lo = u64::from_le_bytes(uuid[..8].try_into().ok()?);

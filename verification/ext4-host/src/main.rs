@@ -146,7 +146,8 @@ fn baseline(o: &Opts, seed: u64) -> Result<String, String> {
     let model = Model::load_host(&fx.tree);
     let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
-    let mut w = Workload::new(seed, model, fs.root());
+    check_statfs(&fx.image, &fs).map_err(|e| format!("at mount: {e}"))?;
+    let mut w = Workload::new(seed, model, &fs);
     w.run(&Params {
         ops: o.ops,
         roots: vec!["/work".into()],
@@ -154,6 +155,7 @@ fn baseline(o: &Opts, seed: u64) -> Result<String, String> {
         max_file: 256 * 1024,
     })?;
     host::block_on(fs.root().syncfs()).map_err(|e| format!("final syncfs: {e:?}"))?;
+    check_statfs(&fx.image, &fs).map_err(|e| format!("after the workload: {e}"))?;
     // The workload's directory handles hold the volume: let go of them too,
     // so the last unmount marks the filesystem clean.
     let (model, counts) = (w.model.clone(), format!("{:?}", w.counts));
@@ -179,6 +181,37 @@ fn sb_field(image: &Path, name: &str) -> String {
         .get(name)
         .cloned()
         .unwrap_or_default()
+}
+
+/// `statfs` against what Linux's `ext4_statfs` reports for the same
+/// on-disk state, from `dumpe2fs -h`: the block count less mke2fs's
+/// recorded overhead (which Linux recomputes to the same value), the
+/// superblock's free counts, and `f_bavail` less the root reserve and
+/// `ext4_calculate_resv_clusters`' min(2%, 4096) blocks.
+fn check_statfs(image: &Path, fs: &Arc<dyn narf_filesystem::FsInstance>) -> Result<(), String> {
+    let st = host::block_on(fs.statfs()).map_err(|e| format!("statfs: {e:?}"))?;
+    let field = |name: &str| -> Result<u64, String> {
+        sb_field(image, name)
+            .parse()
+            .map_err(|_| format!("dumpe2fs has no numeric {name:?}"))
+    };
+    let total = field("Block count")?;
+    let free = field("Free blocks")?;
+    let want = narf_filesystem::FsStat {
+        blocks: total - field("Overhead clusters")?,
+        blocks_free: free,
+        blocks_available: free
+            .saturating_sub(field("Reserved block count")? + (total / 50).min(4096)),
+        files: field("Inode count")?,
+        files_free: field("Free inodes")?,
+        block_size: field("Block size")? as u32,
+        name_len: 255,
+        fragment_size: field("Block size")? as u32,
+    };
+    if st != want {
+        return Err(format!("statfs {st:?}, Linux reports {want:?}"));
+    }
+    Ok(())
 }
 
 fn debugfs_w(image: &Path, cmd: &str) {
@@ -242,7 +275,7 @@ fn lifecycle(o: &Opts, seed: u64) -> Result<String, String> {
                 "mounted: needs_recovery/orphan_present not set: {features}"
             ));
         }
-        let mut w = Workload::new(seed, model, fs.root());
+        let mut w = Workload::new(seed, model, &fs);
         w.run(&Params {
             ops: o.ops / 4,
             roots: vec!["/work".into()],
@@ -461,7 +494,8 @@ fn htree(o: &Opts, seed: u64) -> Result<String, String> {
     let model = Model::load_host(&fx.tree);
     let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
-    let mut w = Workload::new(seed, model, fs.root());
+    check_statfs(&fx.image, &fs).map_err(|e| format!("1 KiB blocks at mount: {e}"))?;
+    let mut w = Workload::new(seed, model, &fs);
     // Mostly creates into the indexed /usr/lib, with the usual mix around.
     w.run(&Params {
         ops: o.ops * 3,
@@ -856,7 +890,7 @@ fn crash_one(
         hot_dirs: Vec::new(),
         max_file: 64 * 1024,
     };
-    let mut w = Workload::new(seed, model, fs.root());
+    let mut w = Workload::new(seed, model, &fs);
     w.run(&params)?;
     let mut rng = rng::Rng::new(seed ^ 0x5eed);
     let marker: Vec<u8> = (0..20_000).map(|_| rng.next() as u8).collect();
