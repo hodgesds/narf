@@ -153,6 +153,7 @@ jobs:
       run_user_mode: ${{ steps.affected.outputs.run_user_mode }}
       run_boot_smoke: ${{ steps.affected.outputs.run_boot_smoke }}
       run_firmware_boot: ${{ steps.affected.outputs.run_firmware_boot }}
+      run_raspi4b: ${{ steps.affected.outputs.run_raspi4b }}
       run_encrypted_root: ${{ steps.affected.outputs.run_encrypted_root }}
       run_absent_nvme: ${{ steps.affected.outputs.run_absent_nvme }}
       run_release_smoke: ${{ steps.affected.outputs.run_release_smoke }}
@@ -239,6 +240,7 @@ jobs:
           RUN_MUSL: ${{ steps.affected.outputs.run_musl_demo }}
           RUN_NET: ${{ steps.affected.outputs.run_net_smoke }}
           RUN_FIRMWARE_BOOT: ${{ steps.affected.outputs.run_firmware_boot }}
+          RUN_RASPI4B: ${{ steps.affected.outputs.run_raspi4b }}
           RUN_ENCRYPTED_ROOT: ${{ steps.affected.outputs.run_encrypted_root }}
           RUN_ABSENT_NVME: ${{ steps.affected.outputs.run_absent_nvme }}
           RUN_BTRFS_HOST: ${{ steps.affected.outputs.run_btrfs_host }}
@@ -281,6 +283,7 @@ jobs:
             gate "build-module" "$RUN_BUILD_MODULE"
             gate "boot-smoke" "$RUN_BOOT_SMOKE"
             gate "boot-smoke firmware/packaging legs" "$RUN_FIRMWARE_BOOT"
+            gate "boot-smoke Raspberry Pi 4 (aarch64)" "$RUN_RASPI4B"
             gate "boot-smoke encrypted root" "$RUN_ENCRYPTED_ROOT"
             gate "boot-smoke without an NVMe controller" "$RUN_ABSENT_NVME"
             gate "release-config boot-smoke" "$RUN_RELEASE_SMOKE"
@@ -831,8 +834,8 @@ jobs:
       # linked, loaded and packaged, and most of them rebuild the kernel in
       # another configuration (this leg measured 85-88 min, 20 of them the
       # plain boot). A PR runs them when it touches the boot path,
-      # or packaging (the no-NVMe and
-      # encrypted-root boots also follow those drivers); main and the scheduled runs always do.
+      # or packaging (the no-NVMe, Pi 4
+      # and encrypted-root boots also follow their own drivers); main and the scheduled runs always do.
       #
       # Keep the debug link gate separate from which packages need linting.
       - name: cargo narf build build (debug / ${{ matrix.arch }})
@@ -849,11 +852,11 @@ jobs:
       # has no PSCI power-off to exit through. See
       # build/cargo-narf/src/dev/raspi4b.rs (tracker #3565).
       - name: Set up Raspberry Pi 4 DTB
-        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_firmware_boot == 'true'
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_raspi4b == 'true'
         uses: ./.github/actions/setup-raspi-dtb
 
       - name: cargo narf test boot-smoke (raspi4b)
-        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_firmware_boot == 'true'
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_raspi4b == 'true'
         run: cargo narf test boot-smoke --arch=aarch64 --board=raspi4b
 
       - name: cargo narf build iso-boot (firmware UEFI)
@@ -2078,9 +2081,9 @@ jobs:
   # Gated on the affected plan's `run_gpu_tests`: the GPU crate or one
   # of its non-hub inputs changed, the cmdline-parsing boot crate
   # changed, a frame/verification change re-linked the test harness, or
-  # the run is full (infra / hub / nightly / manual). Infra forcing
-  # full is deliberate: `.github/` and `build/cargo-narf/` are infra paths,
-  # so a change to this split itself exercises this job.
+  # the run is full (infra / hub / nightly / manual). A change to this
+  # workflow or to the QEMU harness in `build/cargo-narf/` is infra, so
+  # it exercises this job.
   #
   # `--kernel-tests-only`: phase 2 + postflight live in the
   # kernel-test aggregate / standalone boot-smoke job.

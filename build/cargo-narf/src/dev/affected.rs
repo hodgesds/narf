@@ -179,11 +179,29 @@ const BOTH_ARCH_CRATES: &[&str] = &[
 
 /// Words in a path that mark code for an Arm platform. Such a file is
 /// compiled on both architectures often enough, but only an aarch64 boot
-/// (devicetree, GIC, PSCI, the Pi 4 board leg) really runs it.
+/// (devicetree, GIC, PSCI) really runs it.
 const ARM_PATH_WORDS: &[&str] = &[
-    "aarch64", "arm64", "bcm2711", "bcm2835", "brcmstb", "dt", "fdt", "gic", "pl011", "pl031",
-    "psci", "raspi4b", "smccc", "smmu", "smmuv3",
+    "aarch64", "arm64", "dt", "fdt", "gic", "pl011", "pl022", "pl031", "psci", "scmi", "smccc",
+    "smmu", "smmuv3",
 ];
+
+/// The same for Raspberry Pi 4 hardware, which only `boot-smoke`'s raspi4b
+/// leg has.
+const RASPI4B_PATH_WORDS: &[&str] = &[
+    "bcm",
+    "bcm2711",
+    "bcm2835",
+    "bcm2835aux",
+    "brcmstb",
+    "genet",
+    "raspi4b",
+];
+
+/// Whether a path holds one of `words`, split at the usual separators.
+fn names_any(rel: &str, words: &[&str]) -> bool {
+    rel.split(['/', '.', '_', '-'])
+        .any(|word| words.contains(&word))
+}
 
 /// The boot against real cryptsetup images. The device-mapper glue in
 /// `narf-filesystem` is matched by file name ([`touches_encrypted_root`]).
@@ -447,6 +465,8 @@ pub struct Plan {
     pub test_arches: Vec<String>,
     /// `boot-smoke`'s firmware, board, debug-link and packaging legs.
     pub run_firmware_boot: bool,
+    /// `boot-smoke`'s Raspberry Pi 4 board leg (aarch64).
+    pub run_raspi4b: bool,
     /// `boot-smoke`'s LUKS leg, against images made by real cryptsetup.
     pub run_encrypted_root: bool,
     /// `boot-smoke`'s boot without an NVMe controller.
@@ -616,14 +636,10 @@ fn test_arches(
             return vec![only.to_string()];
         }
     }
-    let names_arm = |f: &str| {
-        f.split(['/', '.', '_', '-'])
-            .any(|word| ARM_PATH_WORDS.contains(&word))
-    };
     let aarch64 = both
         || files
             .iter()
-            .any(|f| names_arm(f) || facts.arch_conditional_files.contains(*f))
+            .any(|f| names_any(f, ARM_PATH_WORDS) || facts.arch_conditional_files.contains(*f))
         || changed
             .iter()
             .any(|c| BOTH_ARCH_CRATES.contains(&c.as_str()));
@@ -1670,6 +1686,9 @@ pub fn plan_with_modules(
     if lint_kernel {
         lint.insert(KERNEL_BIN.into());
     }
+    // A shared file can be clean in its own crate and warn in another that
+    // compiles it.
+    lint.extend(facts.including_crates.iter().cloned());
     // The boot protocol kit is consumed by host tools and the isolated EFI
     // loader, so it has no frame unit-graph entry. Lint its host-safe API here;
     // the dedicated EFI gates compile its target use. Unlinked driver/module
@@ -1699,13 +1718,34 @@ pub fn plan_with_modules(
     p.run_uefi |= lint_all;
     let packaging = code_files.iter().any(|f| is_packaging_path(f));
     p.run_firmware_boot = p.full || p.run_uefi || packaging || changed_any(FIRMWARE_BOOT_CRATES);
+    // The Pi's console and interrupt controller live in the aarch64 half of
+    // shared crates.
+    p.run_raspi4b = p.run_firmware_boot
+        || code_files.iter().any(|f| {
+            names_any(f, RASPI4B_PATH_WORDS)
+                || (path_arch(f) == Some("aarch64")
+                    && ["console/", "interrupts/"].iter().any(|d| f.starts_with(d)))
+        });
+    // Judged by the changed crates: `seeds` also names `narf-verification`
+    // for the embedded userspace images, which this shard does not test.
+    let virtio_mmio = VIRTIO_MMIO_CRATES
+        .iter()
+        .any(|c| p.changed_crates.contains(*c));
     p.test_arches = if p.full || build_tools {
         p.clippy_arches.clone()
     } else {
-        // The firmware legs and the virtio-mmio shard have parts that only
-        // run on aarch64.
-        let both = p.run_firmware_boot || changed_any(VIRTIO_MMIO_CRATES);
-        test_arches(&code_files, &seeds, facts, both)
+        // The firmware and board legs and the virtio-mmio shard have parts
+        // that only run on aarch64.
+        let both = p.run_firmware_boot || p.run_raspi4b || virtio_mmio;
+        // Files that reach no kernel image say nothing about its arches.
+        let image_files: Vec<&String> = code_files
+            .iter()
+            .filter(|f| {
+                !is_ci_selection_path(f) && !is_other_workflow_path(f) && **f != "Cargo.lock"
+            })
+            .copied()
+            .collect();
+        test_arches(&image_files, &seeds, facts, both)
     };
     p.run_encrypted_root = p.run_firmware_boot
         || changed_any(ENCRYPTED_ROOT_CRATES)
@@ -1713,8 +1753,7 @@ pub fn plan_with_modules(
     p.run_absent_nvme = p.run_firmware_boot || seeds.contains("narf-drivers-nvme");
     p.run_large_memory = p.full || changed_any(LARGE_MEMORY_CRATES);
     p.run_xapic = p.full || changed_any(APIC_CRATES);
-    p.run_virtio_mmio =
-        p.full || (changed_any(VIRTIO_MMIO_CRATES) && p.test_arches.iter().any(|a| a == "aarch64"));
+    p.run_virtio_mmio = p.full || (virtio_mmio && p.test_arches.iter().any(|a| a == "aarch64"));
     p.run_second_nic = p.full || changed_any(SECOND_NIC_CRATES);
     p.run_user_mode = p.full || changed_any(USER_MODE_CRATES);
     p.run_native_ring = p.full
@@ -1840,6 +1879,7 @@ pub fn plan_with_modules(
         p.run_release_smoke = false;
         p.run_native_ring = false;
         p.run_firmware_boot = false;
+        p.run_raspi4b = false;
         p.run_encrypted_root = false;
         p.run_absent_nvme = false;
         p.run_packaging = false;
@@ -1979,6 +2019,9 @@ pub fn plan_with_modules(
                 leaf_tags.iter().cloned().collect::<Vec<_>>().join(", ")
             ));
             tags = leaf_tags;
+            for c in &facts.including_crates {
+                tags.extend(tag_map.get(c).into_iter().flatten().cloned());
+            }
         } else {
             for c in &near {
                 if c == KERNEL_BIN && !p.changed_crates.contains(c) {
@@ -2425,6 +2468,8 @@ fn aarch64_gated_mods(tokens: proc_macro2::TokenStream, out: &mut Vec<GatedMod>)
                         source_file_refs(whole, &mut paths);
                     }
                     if paths.is_empty() {
+                        let name = name.to_string();
+                        let name = name.strip_prefix("r#").unwrap_or(&name);
                         out.push(GatedMod::Named(name.to_string()));
                     }
                     out.extend(paths.into_iter().map(GatedMod::At));
@@ -2615,6 +2660,7 @@ fn plan_value(p: &Plan) -> serde_json::Value {
         "run_second_nic": p.run_second_nic,
         "run_user_mode": p.run_user_mode, "run_gpu_tests": p.run_gpu_tests,
         "test_arches": p.test_arches, "run_firmware_boot": p.run_firmware_boot,
+        "run_raspi4b": p.run_raspi4b,
         "run_encrypted_root": p.run_encrypted_root,
         "run_absent_nvme": p.run_absent_nvme,
         "run_release_smoke": p.run_release_smoke,
@@ -3831,6 +3877,17 @@ mod tests {
         // Platform names in a path count, whole words only.
         assert_eq!(run(&["net/src/psci_idle.rs"]).test_arches.len(), 2);
         assert_eq!(run(&["net/src/logic.rs"]).test_arches, ["x86_64"]);
+        // Pi 4 hardware needs the board leg, not just an aarch64 boot.
+        let p = run(&["net/src/genet.rs"]);
+        assert!(p.run_raspi4b && !p.run_firmware_boot && p.test_arches.len() == 2);
+        assert!(!run(&["net/src/psci_idle.rs"]).run_raspi4b);
+        // A file no image contains does not widen a one-arch diff.
+        let p = run(&["frame/src/x86_64/trap.rs", ".github/workflows/release.yml"]);
+        assert_eq!(p.test_arches, ["x86_64"]);
+        // An embedded userspace program is not virtio-mmio code.
+        let p = run(&["userspace/shell/src/main.rs"]);
+        assert!(!p.full && !p.run_virtio_mmio);
+        assert_eq!(p.test_arches, ["x86_64"]);
         let p = run(&["filesystem/src/device_mapper.rs"]);
         assert!(p.run_encrypted_root && !p.run_firmware_boot);
     }
@@ -3873,7 +3930,35 @@ mod tests {
         let p = facts_plan(&["drivers/gpu/src/ids.rs"], &facts, &map);
         assert_eq!(p.module_crates, strings(&["narf-drivers-net"]));
         assert!(p.run_build_module && p.run_release_smoke);
-        assert_eq!(p.clippy_crates, strings(&["narf-drivers-gpu"]));
+        assert_eq!(
+            p.clippy_crates,
+            strings(&["narf-drivers-gpu", "narf-drivers-net"])
+        );
+
+        // The leaf rule narrows to the changed driver's tests; those of a
+        // crate that compiles the changed file still ride along.
+        let leaf = LeafDriverMap {
+            entries: vec![LeafDriverEntry {
+                path: "drivers/gpu".into(),
+                tags: strings(&["drivers/gpu"]),
+            }],
+        };
+        let mut tags = tags();
+        tags.insert("narf-drivers-net".into(), strings(&["pump"]));
+        let p = plan_with_modules(
+            &["drivers/gpu/src/ids.rs".to_string()],
+            &fixture(),
+            &tags,
+            &BTreeMap::new(),
+            &leaf,
+            &map,
+            &facts,
+            "pull_request",
+            false,
+        );
+        assert!(p.subsystems.contains("pump"), "{:?}", p.subsystems);
+        // (`drivers/gpu` is the only `drivers` test here, so it compacts.)
+        assert!(p.subsystems.contains("drivers"), "{:?}", p.subsystems);
     }
 
     #[test]
@@ -3894,6 +3979,9 @@ mod tests {
         // The condition is on the `mod` line in the parent.
         let file = "power/src/psci_idle.rs";
         assert!(facts_for(file).arch_conditional_files.contains(file));
+        // A test elsewhere reads this driver's source text.
+        let read = facts_for("drivers/net/realtek/src/r8169.rs").including_crates;
+        assert!(read.contains("narf-drivers-net"), "{read:?}");
         let plain = facts_for("lib/src/lib.rs");
         assert!(plain.including_crates.is_empty());
     }

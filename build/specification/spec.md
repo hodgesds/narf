@@ -320,8 +320,8 @@ kernel IPC. CI checks both native-ring feature configurations.
   paging package, or when a selected job has legs only aarch64 runs; a diff
   confined to one architecture's directories boots that one. A file that another
   package compiles through `#[path]` or `include*!` counts as a change to that
-  package too. A driver with a `.ko` fixture runs its `modules/e2e` tests
-  whenever its module build changes. Changes to the frame ratchet or `configs/`
+  package too. A driver with a `.ko` fixture runs its `modules/e2e` tests when it
+  or a package it depends on directly changes. Changes to the frame ratchet or `configs/`
   run the build gates on both architectures and the `frame` tests; changes to
   this planner or the clippy driver run the host tests and lints. A `Cargo.lock` change that
   leaves every external package alone adds nothing to the plan; any other one

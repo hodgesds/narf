@@ -6051,11 +6051,11 @@ pub(crate) fn driver_module_fixture_tests(package: &str) -> &'static [&'static s
         .map_or(&[MODULE_E2E_SUBSYSTEM], |(_, tests)| tests)
 }
 
-/// CI's module-only filter for `build build-module`: `CI_BUILD_MODULE_CRATES`
-/// is `cargo narf ci affected`'s `module_crates` output, a JSON array of
-/// the crates a module-only diff changed, or empty on every other run. The
-/// `build-module` job builds a fixed list of `.ko`s; with the filter set it
-/// builds only the ones the diff touched. Unset, empty or `[]` builds
+/// CI's filter for `build build-module`: `CI_BUILD_MODULE_CRATES` is
+/// `cargo narf ci affected`'s `module_crates` output, a JSON array of the
+/// crates whose `.ko` compiles something the diff changed. The
+/// `build-module` job walks a fixed list of `.ko`s; with the filter set it
+/// builds only the ones named. Unset, empty or `[]` builds
 /// everything, so a missing output can only over-build.
 fn ci_build_module_selected(package: &str, filter: Option<&str>) -> Result<bool> {
     let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty()) else {
@@ -9079,9 +9079,16 @@ mod kernel_test_split_tests {
         assert!(groups.is_empty());
         // A parent of the exclusion is kept; the exclusion still
         // applies inside its boot.
+        // It spans several fixed groups, so it runs as those.
         let groups = ci_kernel_test_groups(Some("drivers"), Some("drivers/gpu")).unwrap();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].exclude, "drivers/gpu");
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        for want in ["btrfs", "drivers-rest", "drivers-wireless"] {
+            assert!(labels.contains(&want), "{labels:?}");
+        }
+        assert!(!labels.contains(&"core") && !labels.contains(&"bpf"));
+        assert!(groups
+            .iter()
+            .all(|g| g.exclude.split(',').any(|e| e == "drivers/gpu")));
     }
 
     #[test]
@@ -9636,7 +9643,16 @@ fn ci_kernel_test_groups(
                     .any(|excluded| subsystem_prefix_selected(entry, excluded))
             })
             .collect();
-        if kept.len() <= CI_KERNEL_TEST_TAG_MODE_MAX {
+        // A tag above a fixed group (`drivers`) holds several groups' worth of
+        // tests, more than one boot's time limit is sized for.
+        let spans_groups = kept.iter().any(|tag| {
+            FULL_SUITE_GROUPS.iter().any(|(_, include, _)| {
+                include
+                    .iter()
+                    .any(|w| *w != tag.as_str() && subsystem_prefix_selected(w, tag))
+            })
+        });
+        if kept.len() <= CI_KERNEL_TEST_TAG_MODE_MAX && !spans_groups {
             // The btrfs postflight checks the disk image its job's last boot
             // left behind, so btrfs tests get a job to themselves.
             let (btrfs, rest): (Vec<String>, Vec<String>) = kept.into_iter().partition(|tag| {
