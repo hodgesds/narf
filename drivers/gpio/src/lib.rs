@@ -34,6 +34,8 @@ pub mod bitbang;
 pub mod chardev;
 pub mod gpiochip_dev;
 pub mod intel_pch;
+pub mod intel_pinctrl;
+pub mod intel_pinctrl_tables;
 pub mod registry;
 
 use alloc::vec::Vec;

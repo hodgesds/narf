@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Intel PCH GPIO controllers in the ACPI GPIO number space (Linux
+//! `drivers/pinctrl/intel/pinctrl-intel.c` with the per-SoC tables in
+//! [`crate::intel_pinctrl_tables`]).
+//!
+//! Firmware names an Intel GPIO in `_AEI`, `_CRS` `GpioInt` / `GpioIo`
+//! and GPIO OpRegions by its number in the controller's GPIO space, not
+//! by community and pad. That space is made of pad groups, each starting
+//! at a fixed `gpio_base` that usually leaves gaps (Tiger Lake-LP's
+//! 26-pad GPP_B is GPIOs 0-25, and GPP_T starts at 32). Linux registers
+//! one gpiochip per ACPI device and translates with `intel_gpio_to_pin`.
+//!
+//! This module does the same: one controller per ACPI device, named by
+//! its ACPI path so `_AEI` events, `GpioInt` consumers and GPIO OpRegions
+//! find it, with every pin argument an ACPI GPIO number:
+//!
+//! - GPIO number → community, pad group and pad (`intel_gpio_to_pin`);
+//! - pad config at `PADBAR + pad * stride`, the stride 16 bytes from
+//!   REVID 0x92 on (`PINCTRL_FEATURE_DEBOUNCE`), else 8;
+//! - interrupt status and enable at `GPI_IS` / `GPI_IE` plus the pad
+//!   group's register number (`intel_gpio_irq_ack`, `_mask_unmask`),
+//!   with the bit the pad's offset inside its group;
+//! - a pad left in ACPI mode (`HOSTSW_OWN` clear) can't interrupt the
+//!   OS, so requesting its interrupt fails (`intel_gpio_irq_type`);
+//! - trigger programming as `intel_gpio_irq_type`: falling edge is the
+//!   edge setting plus `RXINV`, both edges its own setting;
+//! - level pins are masked when they fire and unmasked by `rearm_irq`
+//!   after the consumer has run (`handle_level_irq`), edge pins are
+//!   acknowledged before their handler runs (`handle_edge_irq`).
+//!
+//! SoCs without a table keep the per-community driver in
+//! [`crate::intel_pch`].
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use narf_interrupts::IrqStatus;
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::{GpioController, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
+
+/// One pad group (Linux `struct intel_padgroup`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IntelPadGroup {
+    /// Index of the group's `GPI_IS` / `GPI_IE` / `HOSTSW_OWN` register.
+    pub reg_num: u8,
+    /// First pin of the group, in the SoC's pin numbering.
+    pub base: u16,
+    /// Pads in the group, at most 32.
+    pub size: u8,
+    /// First ACPI GPIO number of the group; `None` = not a GPIO.
+    pub gpio_base: Option<u16>,
+}
+
+/// One community (Linux `struct intel_community`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IntelCommunityDesc {
+    /// Index of the community's memory resource in `_CRS`.
+    pub barno: u8,
+    pub pin_base: u16,
+    pub npins: u16,
+    /// `HOSTSW_OWN` offset; 0 = no host-ownership registers.
+    pub hostown_offset: u16,
+    pub is_offset: u16,
+    pub ie_offset: u16,
+    pub groups: &'static [IntelPadGroup],
+}
+
+/// One SoC's pin controller (Linux `struct intel_pinctrl_soc_data`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IntelSocDesc {
+    pub name: &'static str,
+    pub communities: &'static [IntelCommunityDesc],
+}
+
+/// Where an ACPI GPIO number lives.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PadRef {
+    /// Index into [`IntelSocDesc::communities`].
+    pub community: usize,
+    /// Index into that community's groups.
+    pub group: usize,
+    /// SoC pin number.
+    pub pin: u16,
+    /// Pad index inside the community (`pin_to_padno`).
+    pub padno: u16,
+    /// Bit in the group's interrupt and ownership registers.
+    pub bit: u8,
+}
+
+impl IntelSocDesc {
+    /// Linux `intel_gpio_to_pin`: the pad behind ACPI GPIO `gpio`.
+    pub fn gpio_to_pad(&self, gpio: u16) -> Option<PadRef> {
+        for (ci, c) in self.communities.iter().enumerate() {
+            for (gi, g) in c.groups.iter().enumerate() {
+                let Some(gpio_base) = g.gpio_base else {
+                    continue;
+                };
+                if gpio >= gpio_base && gpio < gpio_base + u16::from(g.size) {
+                    let bit = gpio - gpio_base;
+                    let pin = g.base + bit;
+                    return Some(PadRef {
+                        community: ci,
+                        group: gi,
+                        pin,
+                        padno: pin - c.pin_base,
+                        bit: bit as u8,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Size of the GPIO number space: one past the highest GPIO.
+    pub fn gpio_count(&self) -> u16 {
+        self.communities
+            .iter()
+            .flat_map(|c| c.groups.iter())
+            .filter_map(|g| g.gpio_base.map(|b| b + u16::from(g.size)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The table for an ACPI `_HID`, if NARF has one.
+    pub fn for_hid(hid: &str) -> Option<&'static IntelSocDesc> {
+        crate::intel_pinctrl_tables::BY_HID
+            .iter()
+            .find(|(h, _)| *h == hid)
+            .map(|(_, soc)| *soc)
+    }
+}
+
+// ── Registers ──────────────────────────────────────────────────────
+
+const REG_REVID: u64 = 0x000;
+const REG_PADBAR: u64 = 0x00c;
+/// Linux: `revision >= 0x092` adds `PINCTRL_FEATURE_DEBOUNCE`, which
+/// makes each pad four registers instead of two.
+const REVID_DEBOUNCE: u16 = 0x92;
+
+const PADCFG0_GPIOTXSTATE: u32 = 1 << 0;
+const PADCFG0_GPIORXSTATE: u32 = 1 << 1;
+const PADCFG0_GPIOTXDIS: u32 = 1 << 8;
+const PADCFG0_GPIORXDIS: u32 = 1 << 9;
+const PADCFG0_PMODE_MASK: u32 = 0xf << 10;
+const PADCFG0_GPIROUTNMI: u32 = 1 << 17;
+const PADCFG0_GPIROUTSMI: u32 = 1 << 18;
+const PADCFG0_GPIROUTSCI: u32 = 1 << 19;
+const PADCFG0_GPIROUTIOXAPIC: u32 = 1 << 20;
+const PADCFG0_RXINV: u32 = 1 << 23;
+const PADCFG0_RXEVCFG_MASK: u32 = 0x3 << 25;
+const PADCFG0_RXEVCFG_LEVEL: u32 = 0 << 25;
+const PADCFG0_RXEVCFG_EDGE: u32 = 1 << 25;
+const PADCFG0_RXEVCFG_EDGE_BOTH: u32 = 3 << 25;
+
+const PADCFG1_TERM_MASK: u32 = 0xf << 10;
+const PADCFG1_TERM_UP_20K: u32 = (1 << 13) | (0b100 << 10);
+const PADCFG1_TERM_DOWN_20K: u32 = 0b100 << 10;
+
+/// `PADCFG0` for an interrupt input, as `intel_gpio_set_gpio_mode`
+/// followed by `intel_gpio_irq_type`: GPIO mode, RX on and TX off, no
+/// SCI/SMI/NMI/IOxAPIC routing, then the trigger. Polarity follows
+/// [`GpioIrqConfig`]: 0 high/rising, 1 low/falling, 2 both edges.
+pub fn padcfg0_for_irq(old: u32, irq: GpioIrqConfig) -> Option<u32> {
+    let mut v = old & !PADCFG0_PMODE_MASK;
+    v = (v & !PADCFG0_GPIORXDIS) | PADCFG0_GPIOTXDIS;
+    v &= !(PADCFG0_GPIROUTIOXAPIC | PADCFG0_GPIROUTSCI | PADCFG0_GPIROUTSMI | PADCFG0_GPIROUTNMI);
+    let (rxevcfg, rxinv) = match (irq.level_triggered, irq.polarity) {
+        (true, 0) => (PADCFG0_RXEVCFG_LEVEL, false),
+        (true, 1) => (PADCFG0_RXEVCFG_LEVEL, true),
+        (false, 0) => (PADCFG0_RXEVCFG_EDGE, false),
+        (false, 1) => (PADCFG0_RXEVCFG_EDGE, true),
+        (false, 2) => (PADCFG0_RXEVCFG_EDGE_BOTH, false),
+        _ => return None,
+    };
+    v = (v & !PADCFG0_RXEVCFG_MASK) | rxevcfg;
+    v = if rxinv {
+        v | PADCFG0_RXINV
+    } else {
+        v & !PADCFG0_RXINV
+    };
+    Some(v)
+}
+
+/// A community's mapped register window.
+#[derive(Copy, Clone, Debug)]
+pub struct CommunityRegs {
+    /// Virtual address of the window (an `ioremap` mapping).
+    pub base: u64,
+    pub mmio_len: u64,
+    pub padbar: u32,
+    /// Pad register stride: 16 with debounce registers, else 8.
+    pub stride: u64,
+}
+
+/// Probe a community window: REVID and PADBAR (Linux
+/// `intel_pinctrl_probe`). `None` when the window is too small, reads
+/// back all ones (absent), or PADBAR points outside it.
+///
+/// # Safety
+/// `base .. base + mmio_len` must be mapped, readable MMIO (or memory
+/// standing in for it).
+pub unsafe fn probe_regs(base: u64, mmio_len: u64) -> Option<CommunityRegs> {
+    if mmio_len < 0x10 {
+        return None;
+    }
+    // SAFETY: REVID at 0x0, inside the window (len >= 0x10).
+    let revid = unsafe { narf_arch::mmio::read32(base + REG_REVID) };
+    if revid == u32::MAX {
+        return None;
+    }
+    // SAFETY: PADBAR at 0xc, inside the window.
+    let padbar = unsafe { narf_arch::mmio::read32(base + REG_PADBAR) };
+    if padbar < 0x10 || u64::from(padbar) >= mmio_len {
+        return None;
+    }
+    let stride = if (revid >> 16) as u16 >= REVID_DEBOUNCE {
+        16
+    } else {
+        8
+    };
+    Some(CommunityRegs {
+        base,
+        mmio_len,
+        padbar,
+        stride,
+    })
+}
+
+#[derive(Copy, Clone)]
+struct Handler {
+    handler: GpioIrqHandler,
+    level: bool,
+}
+
+/// One Intel GPIO controller (all communities of one ACPI device).
+pub struct IntelPinctrl {
+    name: String,
+    soc: &'static IntelSocDesc,
+    /// Per community, `None` when its window could not be probed.
+    regs: Vec<Option<CommunityRegs>>,
+    handlers: IrqSafeSpinLock<BTreeMap<u16, Handler>>,
+    /// Serializes read-modify-write of shared group registers.
+    lock: IrqSafeSpinLock<()>,
+}
+
+impl core::fmt::Debug for IntelPinctrl {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IntelPinctrl")
+            .field("name", &self.name)
+            .field("soc", &self.soc.name)
+            .finish()
+    }
+}
+
+impl IntelPinctrl {
+    /// A controller over already probed community windows, one entry
+    /// per [`IntelSocDesc::communities`] entry.
+    pub fn new(name: String, soc: &'static IntelSocDesc, regs: Vec<Option<CommunityRegs>>) -> Self {
+        Self {
+            name,
+            soc,
+            regs,
+            handlers: IrqSafeSpinLock::new(BTreeMap::new()),
+            lock: IrqSafeSpinLock::new(()),
+        }
+    }
+
+    pub fn soc(&self) -> &'static IntelSocDesc {
+        self.soc
+    }
+
+    fn community_regs(&self, community: usize) -> Option<CommunityRegs> {
+        self.regs.get(community).copied().flatten()
+    }
+
+    /// Absolute address of a 32-bit register at `off` in `community`,
+    /// if the whole dword lies inside the window.
+    fn reg(&self, community: usize, off: u64) -> Option<u64> {
+        let r = self.community_regs(community)?;
+        (off + 4 <= r.mmio_len).then(|| r.base + off)
+    }
+
+    fn padcfg(&self, pad: PadRef, which: u64) -> Option<u64> {
+        let r = self.community_regs(pad.community)?;
+        let off = u64::from(r.padbar) + u64::from(pad.padno) * r.stride + which * 4;
+        self.reg(pad.community, off)
+    }
+
+    fn group_reg(&self, pad: PadRef, base: u16) -> Option<u64> {
+        let g = self.soc.communities[pad.community].groups[pad.group];
+        self.reg(pad.community, u64::from(base) + u64::from(g.reg_num) * 4)
+    }
+
+    fn ie_reg(&self, pad: PadRef) -> Option<u64> {
+        self.group_reg(pad, self.soc.communities[pad.community].ie_offset)
+    }
+
+    fn is_reg(&self, pad: PadRef) -> Option<u64> {
+        self.group_reg(pad, self.soc.communities[pad.community].is_offset)
+    }
+
+    /// Linux `intel_pad_acpi_mode`: the pad's interrupt goes to the
+    /// ACPI GPE path, not to `GPI_IS`.
+    fn acpi_mode(&self, pad: PadRef) -> bool {
+        let hostown = self.soc.communities[pad.community].hostown_offset;
+        if hostown == 0 {
+            return false;
+        }
+        let Some(addr) = self.group_reg(pad, hostown) else {
+            return true;
+        };
+        // SAFETY: `reg` bounded the dword to the community window.
+        let v = unsafe { narf_arch::mmio::read32(addr) };
+        v & (1 << pad.bit) == 0
+    }
+
+    fn pad(&self, gpio: u16) -> Result<PadRef, GpioError> {
+        let pad = self.soc.gpio_to_pad(gpio).ok_or(GpioError::InvalidPin)?;
+        if self.community_regs(pad.community).is_none() {
+            return Err(GpioError::InvalidPin);
+        }
+        Ok(pad)
+    }
+
+    fn set_ie(&self, pad: PadRef, enable: bool) {
+        let (Some(ie), Some(is)) = (self.ie_reg(pad), self.is_reg(pad)) else {
+            return;
+        };
+        let _g = self.lock.lock();
+        // SAFETY: both dwords bounded to the community window by `reg`.
+        unsafe {
+            // Clear status first to avoid a stale interrupt
+            // (`intel_gpio_irq_mask_unmask`).
+            narf_arch::mmio::write32(is, 1 << pad.bit);
+            let v = narf_arch::mmio::read32(ie);
+            let v = if enable {
+                v | (1 << pad.bit)
+            } else {
+                v & !(1 << pad.bit)
+            };
+            narf_arch::mmio::write32(ie, v);
+        }
+    }
+
+    /// Mask and clear every group's interrupts (Linux
+    /// `intel_gpio_irq_init`), before any handler is installed.
+    pub fn mask_all(&self) {
+        let _g = self.lock.lock();
+        for (ci, c) in self.soc.communities.iter().enumerate() {
+            for g in c.groups {
+                let ie = self.reg(ci, u64::from(c.ie_offset) + u64::from(g.reg_num) * 4);
+                let is = self.reg(ci, u64::from(c.is_offset) + u64::from(g.reg_num) * 4);
+                if let (Some(ie), Some(is)) = (ie, is) {
+                    // SAFETY: both dwords bounded to the window by `reg`.
+                    unsafe {
+                        narf_arch::mmio::write32(ie, 0);
+                        narf_arch::mmio::write32(is, u32::MAX);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Interrupt dispatch for the controller's shared line (Linux
+    /// `intel_gpio_irq` plus `handle_edge_irq` / `handle_level_irq`).
+    pub fn dispatch_irq(&self) -> IrqStatus {
+        let mut handled = IrqStatus::None;
+        for (ci, c) in self.soc.communities.iter().enumerate() {
+            for g in c.groups {
+                let Some(gpio_base) = g.gpio_base else {
+                    continue;
+                };
+                let ie = self.reg(ci, u64::from(c.ie_offset) + u64::from(g.reg_num) * 4);
+                let is = self.reg(ci, u64::from(c.is_offset) + u64::from(g.reg_num) * 4);
+                let (Some(ie), Some(is)) = (ie, is) else {
+                    continue;
+                };
+                // SAFETY: both dwords bounded to the window by `reg`.
+                let pending = unsafe { narf_arch::mmio::read32(is) & narf_arch::mmio::read32(ie) };
+                let mask = if g.size >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << g.size) - 1
+                };
+                let mut pending = pending & mask;
+                while pending != 0 {
+                    let bit = pending.trailing_zeros();
+                    pending &= pending - 1;
+                    let gpio = gpio_base + bit as u16;
+                    let entry = self.handlers.lock().get(&gpio).copied();
+                    {
+                        let _g = self.lock.lock();
+                        // SAFETY: as above.
+                        unsafe {
+                            if entry.is_none_or(|h| h.level) {
+                                // Level (or unclaimed): mask until rearmed.
+                                let v = narf_arch::mmio::read32(ie);
+                                narf_arch::mmio::write32(ie, v & !(1 << bit));
+                            }
+                            narf_arch::mmio::write32(is, 1 << bit);
+                        }
+                    }
+                    if let Some(h) = entry {
+                        (h.handler)(gpio);
+                        handled = IrqStatus::Handled;
+                    }
+                }
+            }
+        }
+        handled
+    }
+}
+
+impl GpioController for IntelPinctrl {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn pin_count(&self) -> u16 {
+        self.soc.gpio_count()
+    }
+
+    fn read_pin(&self, gpio: u16) -> Result<bool, GpioError> {
+        let pad = self.pad(gpio)?;
+        let addr = self.padcfg(pad, 0).ok_or(GpioError::InvalidPin)?;
+        // SAFETY: PADCFG0 bounded to the community window by `reg`.
+        let v = unsafe { narf_arch::mmio::read32(addr) };
+        Ok(v & PADCFG0_GPIORXSTATE != 0)
+    }
+
+    fn set_pin(&self, gpio: u16, value: bool) -> Result<(), GpioError> {
+        let pad = self.pad(gpio)?;
+        let addr = self.padcfg(pad, 0).ok_or(GpioError::InvalidPin)?;
+        let _g = self.lock.lock();
+        // SAFETY: PADCFG0 bounded to the community window by `reg`.
+        unsafe {
+            let v = narf_arch::mmio::read32(addr);
+            let v = if value {
+                v | PADCFG0_GPIOTXSTATE
+            } else {
+                v & !PADCFG0_GPIOTXSTATE
+            };
+            // Drive the output, as the per-community driver does.
+            narf_arch::mmio::write32(addr, v & !PADCFG0_GPIOTXDIS);
+        }
+        Ok(())
+    }
+
+    fn register_irq(
+        &self,
+        gpio: u16,
+        pull: GpioPull,
+        irq: GpioIrqConfig,
+        handler: GpioIrqHandler,
+    ) -> Result<(), GpioError> {
+        let pad = self.pad(gpio)?;
+        if let Some(existing) = self.handlers.lock().get(&gpio) {
+            return if core::ptr::fn_addr_eq(existing.handler, handler) {
+                Ok(())
+            } else {
+                Err(GpioError::AlreadyRegistered)
+            };
+        }
+        if self.acpi_mode(pad) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  intel-pinctrl: {} GPIO {gpio} is in ACPI mode and can't interrupt",
+                self.name
+            );
+            return Err(GpioError::Unsupported);
+        }
+        let cfg0 = self.padcfg(pad, 0).ok_or(GpioError::InvalidPin)?;
+        let cfg1 = self.padcfg(pad, 1).ok_or(GpioError::InvalidPin)?;
+        {
+            let _g = self.lock.lock();
+            // SAFETY: PADCFG0/1 bounded to the community window by `reg`.
+            unsafe {
+                let old = narf_arch::mmio::read32(cfg0);
+                let new = padcfg0_for_irq(old, irq).ok_or(GpioError::Unsupported)?;
+                narf_arch::mmio::write32(cfg0, new);
+                let term = match pull {
+                    GpioPull::Up => Some(PADCFG1_TERM_UP_20K),
+                    GpioPull::Down => Some(PADCFG1_TERM_DOWN_20K),
+                    GpioPull::None => Some(0),
+                    GpioPull::Default => None,
+                };
+                if let Some(term) = term {
+                    let v = narf_arch::mmio::read32(cfg1);
+                    narf_arch::mmio::write32(cfg1, (v & !PADCFG1_TERM_MASK) | term);
+                }
+            }
+        }
+        self.handlers.lock().insert(
+            gpio,
+            Handler {
+                handler,
+                level: irq.level_triggered,
+            },
+        );
+        self.set_ie(pad, true);
+        Ok(())
+    }
+
+    fn rearm_irq(&self, gpio: u16) -> Result<(), GpioError> {
+        let pad = self.pad(gpio)?;
+        if !self.handlers.lock().contains_key(&gpio) {
+            return Err(GpioError::InvalidPin);
+        }
+        self.set_ie(pad, true);
+        Ok(())
+    }
+
+    fn irq_vector(&self) -> Option<u8> {
+        let me = self as *const IntelPinctrl;
+        VECTORS
+            .lock()
+            .iter()
+            .find_map(|(vector, ctrl)| core::ptr::eq(Arc::as_ptr(ctrl), me).then_some(*vector))
+    }
+
+    fn unregister_irq(&self, gpio: u16) {
+        if let Ok(pad) = self.pad(gpio) {
+            self.set_ie(pad, false);
+        }
+        self.handlers.lock().remove(&gpio);
+    }
+}
+
+// ── Probe ──────────────────────────────────────────────────────────
+
+/// Controllers by the interrupt vector their shared line is routed to.
+static VECTORS: IrqSafeSpinLock<Vec<(u8, Arc<IntelPinctrl>)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Probe the Intel GPIO device at `path` with the SoC table `soc`:
+/// map each community from its `_CRS` memory resource, register one
+/// controller under the ACPI path and route its interrupt. Returns 1
+/// when a controller was registered.
+pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
+    let Some(res) = crate::intel_pch::decode_ctrl_crs(path) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-pinctrl: {path} ({hid}): _CRS missing or empty"
+        );
+        return 0;
+    };
+    let mut regs = Vec::with_capacity(soc.communities.len());
+    for c in soc.communities {
+        let Some(w) = res.communities.get(usize::from(c.barno)) else {
+            regs.push(None);
+            continue;
+        };
+        // SAFETY: firmware-declared MMIO for this GPIO community from the
+        // device's `_CRS`, owned by this serialized probe. Device mappings
+        // persist for the controller's lifetime.
+        let mapping = match unsafe {
+            narf_memory::ioremap::ioremap(
+                w.mmio_base,
+                w.mmio_len,
+                narf_memory::ioremap::MmioAttrs::Device,
+            )
+        } {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-pinctrl: {path} community {} mapping failed: {error:?}",
+                    c.barno
+                );
+                regs.push(None);
+                continue;
+            }
+        };
+        // SAFETY: `mapping` covers `mmio_len` bytes of device memory.
+        regs.push(unsafe { probe_regs(mapping.va(), w.mmio_len) });
+    }
+    let live = regs.iter().filter(|r| r.is_some()).count();
+    if live == 0 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-pinctrl: {path} ({hid}): no community answered"
+        );
+        return 0;
+    }
+    let ctrl = Arc::new(IntelPinctrl::new(String::from(path), soc, regs));
+    ctrl.mask_all();
+    crate::registry::register_unique(ctrl.clone());
+    let _ = writeln!(
+        narf_console::Writer,
+        "  intel-pinctrl: {path} ({hid}, {}): {live}/{} communities, {} GPIOs",
+        soc.name,
+        soc.communities.len(),
+        soc.gpio_count()
+    );
+    if let Some(gsi) = res.gsi {
+        route_gsi(gsi, res.irq_flags, ctrl);
+    }
+    1
+}
+
+#[cfg(target_arch = "x86_64")]
+fn route_gsi(gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
+    let Ok(vector) = narf_interrupts::vector::alloc() else {
+        return;
+    };
+    let polarity = if flags & (1 << 1) != 0 {
+        narf_acpi::ioapic::POLARITY_LOW
+    } else {
+        narf_acpi::ioapic::POLARITY_HIGH
+    };
+    let trigger = if flags & (1 << 2) != 0 {
+        narf_acpi::ioapic::TRIGGER_LEVEL
+    } else {
+        narf_acpi::ioapic::TRIGGER_EDGE
+    };
+    VECTORS.lock().push((vector, ctrl));
+    narf_interrupts::install_handler_named(vector, "intel-pinctrl", u64::from(vector), on_vector);
+    // SAFETY: `vector` is freshly allocated and its handler installed
+    // above, before the GSI is routed and unmasked.
+    unsafe {
+        narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, polarity | trigger);
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn route_gsi(_gsi: u32, _flags: u8, _ctrl: Arc<IntelPinctrl>) {}
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn on_vector(cookie: u64) -> IrqStatus {
+    // IRQ context: no allocation. The lock is IRQ-safe and only taken
+    // briefly from task context (probe, `irq_vector`).
+    let mut handled = IrqStatus::None;
+    for (vector, ctrl) in VECTORS.lock().iter() {
+        if u64::from(*vector) == cookie && ctrl.dispatch_irq() == IrqStatus::Handled {
+            handled = IrqStatus::Handled;
+        }
+    }
+    handled
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "intel_pinctrl_tests.rs"]
+mod tests;
