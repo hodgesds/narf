@@ -45,11 +45,17 @@ pub(crate) fn sys_symlink(ctx: &mut dyn TrapContext) {
     // Resolve the link location against the cwd (the symlink *target*
     // stays verbatim — symlink targets may legitimately be relative).
     let last = LastComponent::of(&link_path);
-    let link_path = resolve_from_pin(current_task_id(), &link_path);
+    let link_path = match walk_path(current_task_id(), &link_path, WalkStart::default()) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     symlink_absolute(ctx, &target_str, &link_path, last);
 }
 
-/// Create a symlink whose LINK PATH is already absolute.
+/// Create a symlink whose LINK PATH is already absolute, by [`walk_path`].
 ///
 /// Split out so `sys_symlinkat` can join its relative linkpath against
 /// `newdirfd` and share this body. The target string stays verbatim —

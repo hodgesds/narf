@@ -1998,7 +1998,7 @@ fn open_build_flags(flags: u64) -> Result<u64, i64> {
     Ok(flags)
 }
 
-/// `start` is where the walk starts: see [`resolve_from_pin_searchable`].
+/// `start` is where the walk starts: see [`walk_path`].
 fn open_impl(
     ctx: &mut dyn TrapContext,
     path_owned_raw: alloc::string::String,
@@ -2137,16 +2137,16 @@ fn open_impl_reserved(
     //
     // `link_path_walk` asks for search permission on every directory on the
     // way, so a file is out of reach behind a directory that is.
-    let (path_owned, search) = if mnt_len == 0 {
-        match resolve_from_pin_searchable(task, &path_owned_raw, start) {
-            Ok(found) => found,
+    let path_owned = if mnt_len == 0 {
+        match walk_path(task, &path_owned_raw, start) {
+            Ok(walked) => walked,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
         }
     } else {
-        (path_owned_raw, new_search(0, None))
+        CheckedPath::unwalked(path_owned_raw.clone())
     };
     // Filesystem-local resolution restarts an absolute symlink at the root of
     // the filesystem containing that link. Linux instead restarts at the
@@ -2182,21 +2182,22 @@ fn open_impl_reserved(
     let path_owned = if fast_create.is_some() {
         path_owned
     } else if mnt_len == 0 && !proc_magic_path {
-        // Under an `openat2` scope a refusal is the ANSWER, not a reason to
-        // fall back: `unwrap_or(path_owned)` would hand the caller the very
-        // path it asked the kernel to refuse. Outside one, an unresolvable
-        // path keeps the long-standing "use it as written and let the
-        // lookup fail" behaviour, which is what the other callers rely on.
-        // A directory on the link's way that may not be searched is an answer
-        // either way.
-        match resolve_vfs_symlink_path_searchable(&path_owned, follow_final, search) {
+        // Under an `openat2` scope the second walk is the one that enforces
+        // it, and it is made for a final link that is not followed as well.
+        let expanded = if current_resolve_scope().is_some() {
+            path_owned.expand(follow_final)
+        } else if follow_final {
+            path_owned.follow()
+        } else {
+            Ok(path_owned)
+        };
+        match expanded {
             Ok(resolved) => resolved,
-            Err(errno) if errno == -EACCES || current_resolve_scope().is_some() => {
-                pressure_ns_diag::report("open-scope", errno, &path_owned, flags, None);
+            Err(errno) => {
+                pressure_ns_diag::report("open-scope", errno, &path_owned_raw, flags, None);
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
-            Err(_) => path_owned,
         }
     } else {
         path_owned
@@ -2350,15 +2351,10 @@ fn open_impl_reserved(
     // directory. A parent that does not resolve fails its walk first
     // (ENOENT / ENOTDIR). Checked before anything below can create `x`.
     if trailing_slash && flags & O_CREAT != 0 {
-        let parent = match path.rsplit_once('/') {
-            Some(("", _)) => "/",
-            Some((parent, _)) => parent,
-            None => "/",
-        };
-        let errno = if resolve_dir_absolute(parent).is_some() {
+        let errno = if resolve_parent_dir_async(path).is_some() {
             EISDIR
         } else {
-            searched_lookup_errno(path, None)
+            path_lookup_errno(path, None)
         };
         ctx.set_return(errno_ret(errno));
         return;
@@ -2498,7 +2494,7 @@ fn open_impl_reserved(
                 let errno = if stat_path_dir_aware(path).is_some() {
                     ENOTDIR
                 } else {
-                    searched_lookup_errno(path, None)
+                    path_lookup_errno(path, None)
                 };
                 ctx.set_return(errno_ret(errno));
             }
@@ -2617,6 +2613,8 @@ fn open_impl_reserved(
         } else if fast_create.is_some() {
             None
         } else if mnt_len == 0 {
+            // The walk above followed the links there were, across mounts.
+            let follow = path_owned.follows(follow_final);
             current_resolve_absolute(path, |fs, root, rel| {
                 if rel.is_empty() {
                     // A file-rooted mount (mount --bind of a file) resolves to the
@@ -2624,7 +2622,19 @@ fn open_impl_reserved(
                     // here and is handled by the directory branch below.
                     fs.root_file()
                 } else {
-                    match poll_blocking(narf_filesystem::resolve_async_dentry_parent(root, rel))? {
+                    let found = if follow {
+                        narf_filesystem::resolve_async_dentry_parent(root, rel)
+                    } else {
+                        narf_filesystem::resolve_async_dentry_parent_nofollow(root, rel)
+                    };
+                    match poll_blocking(found)? {
+                        // `may_open`: a symlink is -ELOOP.
+                        Ok((file, _))
+                            if file.stat().mode.file_type == narf_filesystem::FileType::Symlink =>
+                        {
+                            walk_failure = Some(narf_filesystem::FsError::SymlinkLoop);
+                            None
+                        }
                         Ok((file, parent)) => {
                             open_parent = parent;
                             Some(file)
@@ -2941,7 +2951,7 @@ fn open_impl_reserved(
                 // a device error for a caller that merely named a missing
                 // directory.
                 None => {
-                    ctx.set_return(errno_ret(searched_lookup_errno(path, None)));
+                    ctx.set_return(errno_ret(path_lookup_errno(path, None)));
                     return;
                 }
                 Some(None) => {
@@ -2958,7 +2968,7 @@ fn open_impl_reserved(
             // as a fatal EPERM. A non-directory prefix component is
             // -ENOTDIR (`open("/etc/passwd/x")`), as for stat — see
             // `path_lookup_errno`.
-            let errno = searched_lookup_errno(path, None);
+            let errno = path_lookup_errno(path, None);
             pressure_ns_diag::report("open-lookup", errno, path, flags, None);
             ctx.set_return(errno_ret(errno));
             return;
@@ -3299,8 +3309,12 @@ fn open_impl_reserved(
             let deadline = narf_time::wall::monotonic_ns().saturating_add(AGAIN_NS);
             if has_interrupting_signal(task) {
                 ctx.set_return(errno_ret(EINTR));
-            } else if !park_reexecute_on_io_until(ctx, deadline, false) {
-                ctx.set_return(errno_ret(EAGAIN));
+            } else {
+                // The call may be made again from the start.
+                drop(path_owned);
+                if !park_reexecute_on_io_until(ctx, deadline, false) {
+                    ctx.set_return(errno_ret(EAGAIN));
+                }
             }
             return;
         }
@@ -3332,6 +3346,9 @@ fn open_impl_reserved(
         let node_ino = ops.ino();
         let perms = ops.stat().mode.perms;
         let (fifo_uid, fifo_gid) = ops.owners();
+        // A park that runs the call again never comes back here.
+        let path = alloc::string::String::from(path);
+        drop(path_owned);
         open_fifo(
             ctx,
             shared,
@@ -3342,7 +3359,7 @@ fn open_impl_reserved(
             fifo_gid,
             open_status_flags,
             open_fd_flags,
-            path,
+            &path,
             reservation,
         );
         return;
@@ -4147,7 +4164,8 @@ pub(crate) const AT_REMOVEDIR: u64 = 0x200;
 /// — the udev-coldplug `/dev/<name>` path), falling back to a regular file on
 /// filesystems without device-node support; everything else is a regular file
 /// (see `sys_mknodat` docs). Never returns a bare -1 for a supported node type.
-fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
+/// `start` is where the walk of `raw_path` starts: see [`walk_path`].
+fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> SyscallReturn {
     const S_IFMT: u64 = 0o170000;
     const S_IFCHR: u64 = 0o020000;
     const S_IFBLK: u64 = 0o060000;
@@ -4166,7 +4184,10 @@ fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
     // The last-component shape is read off the RAW string first, since
     // normalising erases a trailing slash and a final `.`.
     let last = LastComponent::of(raw_path);
-    let path = resolve_from_pin(current_task_id(), raw_path);
+    let path = match walk_path(current_task_id(), raw_path, start) {
+        Ok(path) => path,
+        Err(errno) => return SyscallReturn::ok(errno as u64),
+    };
     let fmt = mode & S_IFMT;
     // `filename_create`: walk errors, then EEXIST for an existing name (or
     // `.`/`..`/`/`), then ENOENT for a trailing slash — all BEFORE the
@@ -4188,7 +4209,7 @@ fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
                     }) => {}
         Err(errno) => return SyscallReturn::ok(errno as u64),
     }
-    let path_ref = path.as_str();
+    let path_ref: &str = &path;
     let (parent, leaf) = match resolve_parent_dir_async(path_ref) {
         Some(p) => p,
         None => {
@@ -4389,10 +4410,12 @@ fn mknod_create(
 /// `unlink`/`chmod` on the bound path behave like Linux — wayland, dbus,
 /// and shells all probe the socket path this way.
 ///
-/// `Err` (a positive errno) when the mount is read-only (`filename_create`'s
-/// EROFS), a Landlock domain forbids the node, or the caller may not make it
-/// in that directory (`vfs_mknod`'s `may_create`: EACCES, or EOVERFLOW for ids
-/// that the mount does not map): the bind then has to fail.
+/// `Err` (a positive errno) when there is no such directory or it may not be
+/// reached (`filename_create`'s walk), something has the name already
+/// (EADDRINUSE), the mount is read-only (EROFS), a Landlock domain forbids the
+/// node, or the caller may not make it in that directory (`vfs_mknod`'s
+/// `may_create`: EACCES, or EOVERFLOW for ids that the mount does not map): the
+/// bind then has to fail.
 ///
 /// Without `make` the checks alone are done.
 pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64> {
@@ -4400,19 +4423,33 @@ pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64>
     if path.is_empty() || path.starts_with('\0') {
         return Ok(());
     }
+    let task = current_task_id();
+    let walked = walk_path(task, path, WalkStart::default()).map_err(|errno| -errno)?;
+    if unix_path_final_node_exists(path) {
+        return Err(EADDRINUSE);
+    }
     // Symlinks on the way may lead to another mount than the one spelled, and
-    // that is the one the node goes on.
-    let abs = unix_expand_parent_symlinks(resolve_from_pin(current_task_id(), path));
-    let path_ref = abs.trim_end_matches('/');
+    // that is the one the node goes on. The walk has followed them, if there
+    // was a root for it to start at.
+    let expanded;
+    let path_ref = if is_walked(&walked) {
+        walked.trim_end_matches('/')
+    } else {
+        expanded = unix_expand_parent_symlinks(alloc::string::String::from(&*walked));
+        expanded.trim_end_matches('/')
+    };
     if path_ref.is_empty() {
         return Ok(());
     }
-    if let Some((parent, leaf)) = resolve_parent_dir_async(path_ref) {
+    let directory = resolve_parent_dir_async(path_ref);
+    if directory.is_none() && root_pin(task).or_else(|| initial_fs_path(task)).is_some() {
+        return Err(path_lookup_errno(path_ref, None));
+    }
+    if let Some((parent, leaf)) = directory {
         // Linux unix_bind_bsd applies umask to the socket's 0777 mode before
         // vfs_mknod; inode_init_owner supplies fsuid and either the parent's
         // setgid group or fsgid. A root-owned marker makes an unprivileged
         // creator's later chmod fail with EPERM (e.g. Codex daemon startup).
-        let task = current_task_id();
         mnt_want_write(path_ref).map_err(|errno| -errno)?;
         let kind = narf_filesystem::FileType::Socket;
         crate::landlock::path_make(task, path_ref, &*parent, kind)?;
@@ -4436,7 +4473,7 @@ pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64>
             }
             // `IS_DIRSYNC(dir)`, best-effort like the node itself.
             let _ = dirsync_parent(path_ref, &*parent);
-            crate::mqueue::notify_create(&abs, false);
+            crate::mqueue::notify_create(path_ref, false);
         }
     }
     Ok(())
@@ -4801,12 +4838,9 @@ fn stat_linux_common(ctx: &mut dyn TrapContext, path_ptr: u64, out_arg: u64, fol
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    stat_linux_path(ctx, &raw, out_arg, follow_final);
+    stat_linux_path(ctx, &raw, WalkStart::default(), out_arg, follow_final);
 }
 
-/// Write a Linux `struct stat` for a path in the caller's visible namespace.
-/// `raw` may be absolute or relative to the caller's cwd; callers of
-/// `newfstatat(2)` first join its relative pathname to the supplied dirfd.
 /// `fstat`-shaped stat of a descriptor's node, used when a `/proc/self/fd/N`
 /// magic symlink names a pathless/anonymous object (memfd, socket, O_TMPFILE).
 /// Mirrors the `AT_EMPTY_PATH` branch of `sys_newfstatat`.
@@ -4850,8 +4884,17 @@ fn stat_linux_ops(
     ctx.set_return(SyscallReturn::ok(0));
 }
 
-fn stat_linux_path(ctx: &mut dyn TrapContext, raw: &str, out_arg: u64, follow_final: bool) {
-    let mut follow_final = follow_final;
+/// Write a Linux `struct stat` for a path in the caller's visible namespace.
+/// `raw` may be absolute or relative to the caller's cwd; callers of
+/// `newfstatat(2)` first join its relative pathname to the supplied dirfd, which
+/// `start` is then.
+fn stat_linux_path(
+    ctx: &mut dyn TrapContext,
+    raw: &str,
+    mut start: WalkStart,
+    out_arg: u64,
+    mut follow_final: bool,
+) {
     let out_ptr = out_arg as *mut linux_compat::Stat;
     let task = current_task_id();
     // `/proc/self/fd/N` (and `/proc/<pid>/fd/N`) is a magic symlink: `stat(2)`
@@ -4906,6 +4949,7 @@ fn stat_linux_path(ctx: &mut dyn TrapContext, raw: &str, out_arg: u64, follow_fi
                 // path is the fd's view (chroot-stripped), so it goes back through
                 // resolve_cwd_path below to re-root under the task's chroot.
                 Some(real) => {
+                    start = WalkStart::at(&real, fd_inode(task, n));
                     magic_owned = real;
                     follow_final = false;
                     &magic_owned
@@ -4925,21 +4969,18 @@ fn stat_linux_path(ctx: &mut dyn TrapContext, raw: &str, out_arg: u64, follow_fi
     // `file/../x` are -ENOTDIR, which the normalised path below cannot
     // tell. A name ending in a slash is also followed even for lstat, so the
     // proven directory (link-expanded) is what gets described.
-    let dir_named = match literal_walk_check(task, raw) {
-        Ok(dir) => dir,
-        Err(errno) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
     // Resolve relative paths (e.g. `ls`'s `lstat(".")`) against the
     // caller's cwd before chroot, so the stat family works from any
     // working directory — not just absolute paths.
     // resolve_cwd_path already re-roots under the task's chroot — do
     // not apply_chroot again or the prefix is composed twice.
-    let path_owned = dir_named.unwrap_or_else(|| resolve_from_pin(task, raw));
-    let _ = (); // silence unused-binding lint when both arms drop the value
-    let path: &str = &path_owned;
+    let (walked, dir_named) = match walk_literal_path(task, raw, start, PtraceCreds::Fs) {
+        Ok(walked) => walked,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // A FOLLOWED `/proc/<pid>/ns/<flavour>` magic link lands on the nsfs
     // inode, whose st_ino is the namespace's inum (`proc_ns_get_link` ->
     // `ns_get_path`). systemd's `namespace_is_init` compares exactly that
@@ -4949,12 +4990,25 @@ fn stat_linux_path(ctx: &mut dyn TrapContext, raw: &str, out_arg: u64, follow_fi
     #[cfg(feature = "container")]
     if follow_final {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, path, &proc_prefix) {
+        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
             let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
             stat_linux_ops(ctx, &ops, out_ptr);
             return;
         }
     }
+    let walked = if follow_final && !dir_named {
+        match walked.follow_for_stat() {
+            Ok(walked) => walked,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
+    } else {
+        walked
+    };
+    let path: &str = &walked;
+    let follow_final = walked.follows(follow_final);
     // `resolve_absolute` splits an absolute path into (mount, rel).
     // For a path that IS the mount point itself (`/bin`, `/dev`,
     // `/tmp`, …) rel is empty and `resolve(_, "")` rejects with
@@ -5347,6 +5401,9 @@ fn parentat_dir(path: &str, last: LastComponent) -> Result<alloc::string::String
         LastComponent::Dot | LastComponent::DotDot => path,
         _ => parent_of_abs(path),
     };
+    if last.is_norm() && resolve_parent_dir_async(path).is_some() {
+        return Ok(alloc::string::String::from(dir));
+    }
     // The dir-aware stat covers real directories, mount roots, synthetic
     // mount ancestors and — since intermediate components are followed —
     // a symlink to a directory (`/proc/self/…`).
@@ -5417,6 +5474,10 @@ pub(crate) fn resolve_parent_dir_async(
     alloc::sync::Arc<dyn narf_filesystem::DirOps>,
     alloc::string::String,
 )> {
+    if let Some(place) = checked_path::parent_place_of(abs) {
+        let (dir, leaf) = place.parent()?;
+        return Some((dir, alloc::string::String::from(leaf)));
+    }
     let last = abs.rfind('/')?;
     let leaf = &abs[last + 1..];
     if leaf.is_empty() {
@@ -5553,6 +5614,57 @@ fn unix_socket_path_key_depth(
             return unix_socket_path_key_depth(&target_abs, true, depth + 1);
         }
     }
+    unix_node_key(path_ref)
+}
+
+/// `unix_find_bsd`: the walk to the socket at `path`, which is a pathname to
+/// connect or send to. The caller needs search permission on the way and
+/// MAY_WRITE on what is there, whatever it turns out to be:
+///
+/// ```text
+/// err = kern_path(sunaddr->sun_path, LOOKUP_FOLLOW, &path);
+/// err = path_permission(&path, MAY_WRITE);
+/// if (!S_ISSOCK(inode->i_mode)) err = -ECONNREFUSED;
+/// ```
+///
+/// That nothing is there is for the caller to find out. Errors are positive
+/// errnos.
+pub(crate) fn unix_find_path(path: &str) -> Result<CheckedPath, i64> {
+    let task = current_task_id();
+    let walked = walk_path(task, path, WalkStart::default())
+        .and_then(CheckedPath::follow)
+        .map_err(|errno| -errno)?;
+    if let Some(node) = resolve_file_absolute_ext(&walked, walked.follows(true)) {
+        let stat = node.stat();
+        let (uid, gid) = node.owners();
+        node_permission(
+            task,
+            Some(node.as_ref()),
+            stat.mode.perms,
+            uid,
+            gid,
+            stat.mode.file_type == narf_filesystem::FileType::Dir,
+            narf_filesystem::AccessRequest {
+                read: false,
+                write: true,
+                exec: false,
+            },
+        )?;
+    }
+    Ok(walked)
+}
+
+/// [`unix_socket_path_key`] of the node at `path_ref`, in host coordinates,
+/// whose symlinks have been followed as far as they are to be.
+pub(crate) fn unix_node_key(
+    path_ref: &str,
+) -> Option<(
+    usize,
+    u64,
+    Option<alloc::string::String>,
+    alloc::string::String,
+)> {
+    let path_ref = path_ref.trim_end_matches('/');
     // Linux pathname AF_UNIX sockets are named by their dentry/inode.  This
     // also covers a `mount --bind <socket-file> <target-file>`: the target is
     // a file-rooted mount (`rel` is empty) whose `root_file()` is the original
@@ -5778,7 +5890,7 @@ fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &Rename
 /// caller's libc expects.
 ///
 /// `old_start` and `new_start` are where the walks start: see
-/// [`resolve_from_pin_searchable`].
+/// [`walk_path`].
 fn link_impl(
     ctx: &mut dyn TrapContext,
     old_raw: &str,
@@ -5793,8 +5905,8 @@ fn link_impl(
     let task = current_task_id();
     let old_last = LastComponent::of(old_raw);
     let new_last = LastComponent::of(new_raw);
-    let old_path = match resolve_from_pin_searchable(task, old_raw, old_start) {
-        Ok((path, _)) => path,
+    let old_path = match walk_path(task, old_raw, old_start) {
+        Ok(path) => path,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
@@ -5807,7 +5919,7 @@ fn link_impl(
     let old_is_dir = match namespace_node_kind(&old_path) {
         Ok(is_dir) => is_dir,
         Err(error) => {
-            ctx.set_return(errno_ret(searched_lookup_errno(&old_path, Some(error))));
+            ctx.set_return(errno_ret(path_lookup_errno(&old_path, Some(error))));
             return;
         }
     };
@@ -5815,8 +5927,8 @@ fn link_impl(
         ctx.set_return(errno_ret(ENOTDIR));
         return;
     }
-    let new_path = match resolve_from_pin_searchable(task, new_raw, new_start) {
-        Ok((path, _)) => path,
+    let new_path = match walk_path(task, new_raw, new_start) {
+        Ok(path) => path,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
@@ -5852,8 +5964,7 @@ fn link_impl(
         ctx.set_return(errno_ret(EOVERFLOW));
         return;
     }
-    // From here on the two directories are the ones found now, so that what is
-    // linked is what was checked. `/` has none, and is refused as a directory.
+    // `/` is in no directory, and is refused as one.
     let sides = probe_rename_side(&old_path).zip(probe_rename_side(&new_path));
     // `security_path_link`, before `vfs_link`.
     if let Some((old_side, new_side)) = &sides {
@@ -5872,7 +5983,11 @@ fn link_impl(
     // `vfs_link` -> `may_create(new_dir, ..)`. The OLD name is only read, so
     // it needs no directory write permission — only the directory gaining a
     // name does.
-    if let Err(errno) = check_may_create(&new_path) {
+    let may_create = match &sides {
+        Some((_, new_side)) => may_create_in(&*new_side.parent, task),
+        None => check_may_create(&new_path),
+    };
+    if let Err(errno) = may_create {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
@@ -6093,17 +6208,15 @@ fn link_fd_node_impl(
     let Some(split) = new_path.rfind('/') else {
         return -22; // -EINVAL: newpath has no directory component
     };
-    let new_leaf = alloc::string::String::from(&new_path[split + 1..]);
-    if new_leaf.is_empty() {
+    if new_path[split + 1..].is_empty() {
         // Only `/` normalises to an empty leaf: `filename_create` answers
         // LAST_ROOT with -EEXIST.
         return -EEXIST;
     }
-    let dir_path = if split == 0 { "/" } else { &new_path[..split] };
-    let Some(dir) = resolve_dir_absolute(dir_path) else {
+    let Some((dir, new_leaf)) = resolve_parent_dir_async(new_path) else {
         // The walk to the target directory failed; say why (ENOENT, or
         // ENOTDIR for a file component) as `link_path_walk` does.
-        return -searched_lookup_errno(new_path, None);
+        return -path_lookup_errno(new_path, None);
     };
     // `may_linkat`.
     if narf_filesystem::has_unmapped_id(node.owners()) {
@@ -6176,10 +6289,11 @@ fn link_fd_node_impl(
 /// Shared readlink path. Split out of `sys_readlink` so `sys_readlinkat` can
 /// prepend a directory-fd's path: sd-device's `chase_symlinks` readlinkat()s
 /// a symlink relative to its parent-directory fd, so ignoring the dirfd made
-/// the symlink chase fail.
+/// the symlink chase fail. `start` is where the walk of `raw` starts.
 fn readlink_impl(
     ctx: &mut dyn TrapContext,
     raw: alloc::string::String,
+    start: WalkStart,
     buf_ptr: *mut u8,
     buf_len: i64,
 ) {
@@ -6200,20 +6314,19 @@ fn readlink_impl(
     // `file/../x` are -ENOTDIR. A name ending in `/`, `/.` or `/..` is
     // resolved FOLLOWING its final link, so what it names is a directory
     // and never a symlink: -EINVAL (`readlink("dirlink/")` on 6.18).
-    match literal_walk_check(current_task_id(), &raw) {
-        Ok(None) => {}
-        Ok(Some(_dir)) => {
+    // resolve_cwd_path already re-roots under the task's chroot — do
+    // not apply_chroot again or the prefix is composed twice.
+    let path = match walk_literal_path(current_task_id(), &raw, start, PtraceCreds::Fs) {
+        Ok((path, false)) => path,
+        Ok((_, true)) => {
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
         Err(errno) => {
-            ctx.set_return(errno_ret(errno));
+            ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
-    }
-    // resolve_cwd_path already re-roots under the task's chroot — do
-    // not apply_chroot again or the prefix is composed twice.
-    let path = resolve_from_pin(current_task_id(), &raw);
+    };
     // Resolve the leaf via the ASYNC path in NoFollow mode. The sync
     // `DirOps::lookup` returns None for ext2 (lookups are async there),
     // so the old resolve_parent_absolute(lookup) path reported EINVAL for
@@ -9348,7 +9461,7 @@ fn xattr_at_path(
     path_ptr: u64,
     at_flags: u32,
     cwd_ok: bool,
-) -> Result<(alloc::string::String, bool), i64> {
+) -> Result<(CheckedPath, bool), i64> {
     // The caller (`xattr_*_at`) has already run the `at_flags` check and
     // imported the name/value: `path_*xattrat` does both BEFORE it touches
     // the pathname, so a bad name is -ERANGE even when the path or the
@@ -9385,7 +9498,7 @@ fn xattr_at_path(
         // `fremovexattr` / `flistxattr` / `listxattrat(AT_FDCWD, "",
         // AT_EMPTY_PATH)` are EBADF. `cwd_ok` selects the former.
         if cwd_ok && dfd == XATTR_AT_FDCWD {
-            return xattr_lookup(task, dfd, ".", follow);
+            return xattr_lookup(task, ".", WalkStart::cwd(task), follow);
         }
         if dfd < 0 {
             return Err(XE_BADF);
@@ -9401,37 +9514,34 @@ fn xattr_at_path(
         // attributes. (Both are separate from the path-keyed family — see
         // `xattr_fd_key`.)
         return xattr_fd_key(dfd as u32)
-            .map(|key| (key, follow))
+            .map(|key| (CheckedPath::unwalked(key), follow))
             .ok_or(XE_BADF);
     }
-    xattr_lookup(task, dfd, &raw, follow)
+    // A RELATIVE name has to be joined onto the cwd or the directory of `dfd`
+    // before anything can resolve it.
+    let (path, start) = resolve_at_path_from(task, dfd, &raw)?;
+    xattr_lookup(task, &path, start, follow)
 }
 
 /// The `filename_lookup` half of [`xattr_at_path`].
 fn xattr_lookup(
     task: u64,
-    dfd: i64,
-    raw: &str,
+    path: &str,
+    start: WalkStart,
     follow: bool,
-) -> Result<(alloc::string::String, bool), i64> {
-    // `resolve_cwd_path`, not a bare `apply_chroot`: a RELATIVE name has to
-    // be joined onto the cwd before anything can resolve it (`apply_chroot`
-    // passes relative paths through untouched).
-    let anchored = resolve_from_pin(task, &resolve_at_path(task, dfd, raw)?);
-    // The VFS-level symlink walk, exactly as `open` runs it:
-    //
-    //   resolve_vfs_symlink_path(&path_owned, flags & O_NOFOLLOW == 0)
-    //
-    // This is where LOOKUP_FOLLOW actually lives. It has the mount
+) -> Result<(CheckedPath, bool), i64> {
+    // The VFS-level symlink walk, exactly as `open` runs it. This is where
+    // LOOKUP_FOLLOW actually lives. It has the mount
     // table, so it can follow an ABSOLUTE symlink target out of the
     // filesystem the link sits on — which the in-filesystem resolver
     // cannot, since it restarts such a target at its own mount root.
     // Every absolute target (`/usr/bin/awk` -> `/etc/alternatives/awk`,
     // and every `/lib` -> `/usr/lib` merge) depends on that.
     //
-    // `unwrap_or` keeps a path the walk could not resolve, so the check
-    // below can classify WHY it did not resolve.
-    let resolved = resolve_vfs_symlink_path(&anchored, follow).unwrap_or(anchored);
+    // A path with something missing passes, so that the check below can
+    // classify WHY it did not resolve.
+    let walked = walk_path(task, path, start)?;
+    let resolved = if follow { walked.follow()? } else { walked };
     // `filename_lookup` fails before any xattr code runs: a name that is
     // not there is -ENOENT (-ENOTDIR / -ELOOP / -EACCES from the walk),
     // never a silent store into the path-keyed side table. A node the
@@ -9440,7 +9550,7 @@ fn xattr_lookup(
     // With LOOKUP_FOLLOW a dangling final symlink is -ENOENT too: the walk
     // above left it unexpanded, and the xattr resolver (which never follows)
     // would otherwise find the link itself.
-    let found = stat_ino_path_dir_aware_ext(&resolved, follow);
+    let found = stat_ino_path_dir_aware_ext(&resolved, resolved.follows(follow));
     let exists = found.is_ok()
         || match xattr_target(&resolved) {
             Some(XattrTarget::File(file)) => {
@@ -10114,7 +10224,7 @@ fn xattr_set_copy(ctx: &mut dyn TrapContext) -> Result<XattrSetArgs, i64> {
     Ok(XattrSetArgs { name, value, flags })
 }
 
-fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn TrapContext) {
+fn xattr_set_core(path: CheckedPath, args: XattrSetArgs, ctx: &mut dyn TrapContext) {
     let XattrSetArgs {
         name,
         mut value,
@@ -10198,7 +10308,7 @@ fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn
         }
         None => {}
     }
-    let key = (path, name);
+    let key = (path.into_path(), name);
     let mut g = XATTR_TABLE.lock();
     let m = g.get_or_insert_with(alloc::collections::BTreeMap::new);
     let exists = m.contains_key(&key);
@@ -10216,11 +10326,7 @@ fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn
 
 /// `getxattr` / `lgetxattr` / `fgetxattr` core (name at arg1, value at
 /// arg2, size at arg3).
-fn xattr_get_core(
-    path: alloc::string::String,
-    name: alloc::string::String,
-    ctx: &mut dyn TrapContext,
-) {
+fn xattr_get_core(path: CheckedPath, name: alloc::string::String, ctx: &mut dyn TrapContext) {
     let target = xattr_target(&path);
     // `vfs_getxattr`: `xattr_permission(MAY_READ)`, then the handler lookup.
     if let Err(errno) = xattr_permission_check(target.as_ref(), &name, false, current_task_id())
@@ -10292,7 +10398,7 @@ fn xattr_copy_value(ctx: &mut dyn TrapContext, ptr: u64, size: usize, value: &[u
 }
 
 /// `listxattr` / `llistxattr` / `flistxattr` core (list at arg1, size at arg2).
-fn xattr_list_core(path: alloc::string::String, ctx: &mut dyn TrapContext) {
+fn xattr_list_core(path: CheckedPath, ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let size = a.arg2 as usize;
     // `vfs_listxattr` makes no permission check at all: only
@@ -10334,7 +10440,7 @@ fn xattr_list_core(path: alloc::string::String, ctx: &mut dyn TrapContext) {
         let g = XATTR_TABLE.lock();
         if let Some(m) = g.as_ref() {
             for (p, n) in m.keys() {
-                if *p == path {
+                if **p == *path {
                     names.extend_from_slice(n.as_bytes());
                     names.push(0);
                 }
@@ -10358,11 +10464,7 @@ fn xattr_list_core(path: alloc::string::String, ctx: &mut dyn TrapContext) {
 }
 
 /// `removexattr` / `lremovexattr` / `fremovexattr` core (name at arg1).
-fn xattr_remove_core(
-    path: alloc::string::String,
-    name: alloc::string::String,
-    ctx: &mut dyn TrapContext,
-) {
+fn xattr_remove_core(path: CheckedPath, name: alloc::string::String, ctx: &mut dyn TrapContext) {
     let task = current_task_id();
     if let Err(errno) = mnt_want_write(&path) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -10410,9 +10512,10 @@ fn xattr_remove_core(
         }
         None => {}
     }
+    let key = (path.into_path(), name);
     let removed = {
         let mut g = XATTR_TABLE.lock();
-        g.as_mut().map(|m| m.remove(&(path, name)).is_some())
+        g.as_mut().map(|m| m.remove(&key).is_some())
     };
     if removed == Some(true) {
         ctx.set_return(SyscallReturn::ok(0));
@@ -10595,7 +10698,8 @@ pub(crate) fn do_utimes(
             return;
         }
     };
-    let raw: &str = if raw.is_empty() {
+    let empty = raw.is_empty();
+    let raw: &str = if empty {
         if flags & AT_EMPTY_PATH == 0 {
             ctx.set_return(errno_ret(ENOENT));
             return;
@@ -10618,15 +10722,21 @@ pub(crate) fn do_utimes(
     } else {
         &raw
     };
-    let effective = match resolve_at_path(task, dfd, raw) {
-        Ok(p) => p,
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let walked = if empty {
+        walk_path(task, raw, WalkStart::cwd(task))
+    } else {
+        walk_path_at(task, dfd, raw)
+    }
+    .and_then(|path| if follow { path.follow() } else { Ok(path) });
+    let path = match walked {
+        Ok(path) => path,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    let path = resolve_from_pin(task, &effective);
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let follow = path.follows(follow);
     let target = resolve_file_absolute_ext(&path, follow)
         .map(XattrTarget::File)
         .or_else(|| resolve_dir_absolute(&path).map(XattrTarget::Dir));
@@ -17646,6 +17756,7 @@ fn release_task_tables(tid: u64) {
 
     // Filesystem view.
     fs_release(tid);
+    checked_path::forget_task(tid);
     task_map_remove(&PERSONALITY_TABLE, tid);
     remove_mount_namespace(tid);
 
@@ -20456,6 +20567,62 @@ pub(crate) fn accessor_for_inode(
     acc
 }
 
+/// `fs/open.c::access_override_creds` — unless `AT_EACCESS`, access(2)
+/// answers for the REAL ids, not the effective/fs ones:
+///
+/// ```text
+///     override_cred->fsuid = override_cred->uid;
+///     override_cred->fsgid = override_cred->gid;
+///     if (!issecure(SECURE_NO_SETUID_FIXUP)) {
+///             if (!uid_eq(override_cred->uid, root_uid))
+///                     cap_clear(override_cred->cap_effective);
+///             else
+///                     override_cred->cap_effective = override_cred->cap_permitted;
+///     }
+/// ```
+///
+/// That is the whole point of access(2) for a set-uid program: "could the
+/// user who ran me open this?" Using the fs ids answered for the program's
+/// owner instead.
+fn access_accessor(
+    task: u64,
+    file_uid: u32,
+    file_gid: u32,
+    eaccess: bool,
+) -> narf_filesystem::Accessor {
+    let mut acc = accessor_for_inode(task, file_uid, file_gid);
+    if eaccess {
+        return acc;
+    }
+    let ids = read_uidgid(task);
+    #[cfg(feature = "container")]
+    let initial_ns = {
+        let uns = crate::namespaces::current_user_ns(task);
+        acc.uid = ids.uid;
+        acc.gid = ids.gid;
+        uns.is_initial()
+    };
+    #[cfg(not(feature = "container"))]
+    let initial_ns = {
+        acc.uid = ids.uid;
+        acc.gid = ids.gid;
+        true
+    };
+    if !issecure(task, SECURE_NO_SETUID_FIXUP) {
+        if ids.uid != 0 {
+            acc.dac_override = false;
+            acc.dac_read_search = false;
+        } else if initial_ns && !narf_filesystem::has_unmapped_id((file_uid, file_gid)) {
+            // A non-initial user namespace never holds DAC authority over
+            // host inodes (see `current_accessor`); that stays withheld.
+            let permitted = read_caps(task).permitted;
+            acc.dac_override = permitted & (1u64 << CAP_DAC_OVERRIDE) != 0;
+            acc.dac_read_search = permitted & (1u64 << CAP_DAC_READ_SEARCH) != 0;
+        }
+    }
+    acc
+}
+
 /// Test hook for [`accessor_for_inode`] — the per-inode form is the only
 /// safe one, so tests must exercise it rather than pairing a bare
 /// `current_accessor` with an arbitrary file.
@@ -20723,13 +20890,15 @@ fn dir_search_permitted(path: &str, task: u64) -> bool {
 /// check search permission; re-resolving the same path for the second
 /// question doubled their path-walk cost.
 fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
-    let search = narf_filesystem::AccessRequest {
-        read: false,
-        write: false,
-        exec: true,
-    };
-    dir_permitted(dir, task, search)
+    dir_permitted(dir, task, MAY_SEARCH, PtraceCreds::Fs)
 }
+
+/// MAY_EXEC, which on a directory is the right to look a name up in it.
+const MAY_SEARCH: narf_filesystem::AccessRequest = narf_filesystem::AccessRequest {
+    read: false,
+    write: false,
+    exec: true,
+};
 
 /// `inode_permission(idmap, dir, MAY_READ)`: may `task` open the directory to
 /// list it?
@@ -20739,14 +20908,16 @@ fn dir_read_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
         write: false,
         exec: false,
     };
-    dir_permitted(dir, task, read)
+    dir_permitted(dir, task, read, PtraceCreds::Fs)
 }
 
-/// [`dir_search_permitted_resolved`] or [`dir_read_permitted`].
+/// [`dir_search_permitted_resolved`] or [`dir_read_permitted`]. With
+/// [`PtraceCreds::Access`] the real ids and what goes with them decide.
 fn dir_permitted(
     dir: &dyn narf_filesystem::DirOps,
     task: u64,
     request: narf_filesystem::AccessRequest,
+    creds: PtraceCreds,
 ) -> bool {
     let (uid, gid) = dir.dir_owners();
     let mode = dir.dir_mode();
@@ -20755,7 +20926,13 @@ fn dir_permitted(
     // never subject to an ACL.
     let wanted = u16::from(request.read) * 0o4 + u16::from(request.exec);
     let others = wanted * 0o11;
-    if current_host_fsuid(task) == uid {
+    let real_ids = creds == PtraceCreds::Access;
+    let caller = if real_ids {
+        read_uidgid(task).uid
+    } else {
+        current_host_fsuid(task)
+    };
+    if caller == uid {
         if mode & (wanted << 6) == wanted << 6 {
             return true;
         }
@@ -20773,7 +20950,7 @@ fn dir_permitted(
         None => None,
     };
     #[allow(unused_mut)]
-    let mut accessor = accessor_for_inode(task, uid, gid);
+    let mut accessor = access_accessor(task, uid, gid, !real_ids);
     // `capable_wrt_inode_uidgid`: in a user namespace of its own, a task's
     // capabilities reach the directories whose owners that namespace maps.
     #[cfg(feature = "container")]
@@ -20783,6 +20960,10 @@ fn dir_permitted(
             && !narf_filesystem::has_unmapped_id((uid, gid))
             && ns.translate_uid_from_host(uid).is_some()
             && ns.translate_gid_from_host(gid).is_some()
+            // `access_override_creds`: no capabilities but for a real root.
+            && (!real_ids
+                || issecure(task, SECURE_NO_SETUID_FIXUP)
+                || ns.translate_uid_from_host(caller) == Some(0))
         {
             accessor.dac_override = task_capable_in_own_ns(task, CAP_DAC_OVERRIDE);
             accessor.dac_read_search = task_capable_in_own_ns(task, CAP_DAC_READ_SEARCH);
@@ -20808,18 +20989,11 @@ fn dir_permitted(
         .is_some_and(|fds| same_thread_group(task, proc_pid_to_tid(fds.thread())))
 }
 
-/// `link_path_walk`'s `may_lookup` (MAY_EXEC) on every directory a walk to
-/// `path` traverses, for a path that DID resolve. [`path_lookup_errno`] only
-/// classifies failed walks, so without this a file inside a 0700 directory
-/// was reachable by anyone who could name it. The root itself is not
-/// checked, matching the `path_lookup_errno` walk.
-fn path_ancestors_searchable(path: &str, task: u64) -> bool {
-    path_searchable_below(path, 0, task)
-}
-
-/// [`path_ancestors_searchable`] for a walk that starts `skip` components
-/// into `path`: that directory is searched, and none above it.
-fn path_searchable_below(path: &str, skip: usize, task: u64) -> bool {
+/// `link_path_walk`'s `may_lookup` (MAY_EXEC) on every directory `path` spells,
+/// for a path that no dentry walk could take. The walk starts `skip`
+/// components into `path`: that directory is searched, and none above it. The
+/// root itself is not checked.
+fn path_searchable_below(path: &str, skip: usize, task: u64, creds: PtraceCreds) -> bool {
     let trimmed = path.trim_end_matches('/');
     let Some((parent, _leaf)) = trimmed.rsplit_once('/') else {
         return true;
@@ -20828,7 +21002,11 @@ fn path_searchable_below(path: &str, skip: usize, task: u64) -> bool {
     for (above, comp) in parent.split('/').filter(|c| !c.is_empty()).enumerate() {
         prefix.push('/');
         prefix.push_str(comp);
-        if above + 1 >= skip && !dir_search_permitted(&prefix, task) {
+        // Where there is nothing to search, the caller reports why itself.
+        if above + 1 >= skip
+            && resolve_dir_absolute(&prefix)
+                .is_some_and(|dir| !dir_permitted(&*dir, task, MAY_SEARCH, creds))
+        {
             return false;
         }
     }

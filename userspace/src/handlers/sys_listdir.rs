@@ -61,7 +61,7 @@ fn listdir_entry(
     path: &str,
     cursor: usize,
 ) -> Option<alloc::vec::Vec<(alloc::string::String, narf_filesystem::FileType)>> {
-    let mounts = narf_filesystem::registry().child_mounts(path);
+    let mounts = current_child_mounts(path);
     // The filesystem's entry at `cursor`, if any.
     let entry = enumerate_with_fallback(dir, cursor, 1)?;
     if let Some((name, ftype)) = entry.into_iter().next() {
@@ -133,7 +133,7 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
     // Path first, buffer second — `iterate_dir` runs before `filldir64`.
     // An empty pathname names nothing (Linux `user_path_at(AT_FDCWD, "")`
     // is -ENOENT), an over-long one is -ENAMETOOLONG, and only an actual
-    // copy fault is -EFAULT. `copy_user_path` folds all three into `None`,
+    // copy fault is -EFAULT. `copy_user_path_raw` folds all three into `None`,
     // so the two argument cases are split out ahead of it.
     if path_len == 0 {
         ctx.set_return(fail(ENOENT));
@@ -143,34 +143,30 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
         ctx.set_return(fail(ENAMETOOLONG));
         return;
     }
-    let path = match copy_user_path(path_ptr, path_len) {
+    let path = match copy_user_path_raw(path_ptr, path_len) {
         Some(s) => s,
         None => {
             ctx.set_return(fail(EFAULT));
             return;
         }
     };
+    // No file has a NUL in its name, and the walk gives one a meaning of its
+    // own.
+    if path.contains('\0') {
+        ctx.set_return(fail(ENOENT));
+        return;
+    }
 
-    // Resolve to a DirOps. Empty path or root → use the FS root
-    // directly; otherwise descend through `lookup_dir_async` so
-    // disk-backed FSes (FAT, ext2) that only implement the async side
-    // can serve subdirectory walks.
-    let dir = narf_filesystem::registry()
-        .resolve_absolute(&path, |fs, rel| {
-            let dir: alloc::sync::Arc<dyn narf_filesystem::DirOps> = if rel.is_empty() {
-                fs.root()
-            } else {
-                // Walk segment by segment via the async lookup so
-                // disk-backed FSes (FAT, ext2) resolve correctly.
-                let mut cur = fs.root();
-                for seg in rel.split('/').filter(|s| !s.is_empty()) {
-                    cur = poll_blocking(cur.lookup_dir_async(seg)).and_then(|r| r.ok())?;
-                }
-                cur
-            };
-            Some(dir)
-        })
-        .flatten();
+    // `user_path_at`, in the caller's mounts and below its root.
+    let walked = walk_path(current_task_id(), &path, WalkStart::default());
+    let path = match walked.and_then(CheckedPath::follow) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
+    let dir = resolve_dir_absolute(&path);
     // Listing a directory takes the right to open it.
     if let Some(dir) = &dir {
         if !dir_read_permitted(&**dir, current_task_id()) {
@@ -195,7 +191,7 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
     let entries = match entries {
         Some(v) => v,
         None => {
-            // Linux splits this: the lookup itself fails with -ENOENT when
+            // Linux splits this: the lookup itself fails, with -ENOENT when
             // nothing of that name exists, while a name that DOES resolve
             // but has no `iterate_shared` is -ENOTDIR from `iterate_dir`.
             // A caller descending a tree branches on exactly this — ENOENT
@@ -204,7 +200,7 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
             let errno = if stat_path_dir_aware(&path).is_some() {
                 ENOTDIR
             } else {
-                ENOENT
+                path_lookup_errno(&path, None)
             };
             ctx.set_return(fail(errno));
             return;

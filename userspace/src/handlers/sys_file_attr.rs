@@ -70,7 +70,7 @@ fn file_attr_target(
     dfd: i64,
     path_ptr: u64,
     at_flags: u32,
-) -> Result<(XattrTarget, Option<alloc::string::String>), i64> {
+) -> Result<(XattrTarget, Option<CheckedPath>), i64> {
     const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const AT_EMPTY_PATH: u32 = 0x1000;
     const AT_FDCWD: i64 = -100;
@@ -90,7 +90,8 @@ fn file_attr_target(
         }
         raw
     };
-    let raw: &str = if raw.is_empty() {
+    let empty = raw.is_empty();
+    let raw: &str = if empty {
         if dfd == AT_FDCWD {
             "."
         } else if dfd < 0 {
@@ -110,14 +111,16 @@ fn file_attr_target(
     } else {
         &raw
     };
-    // `resolve_cwd_path`, not a bare `apply_chroot`: a RELATIVE name must be
-    // joined onto the cwd before anything can resolve it.
-    let anchored = resolve_from_pin(task, &resolve_at_path(task, dfd, raw)?);
+    let walked = if empty {
+        walk_path(task, raw, WalkStart::cwd(task))?
+    } else {
+        walk_path_at(task, dfd, raw)?
+    };
     // The VFS-level symlink walk, as `open` runs it — only this can follow
     // an ABSOLUTE target out of the filesystem the link lives on, which the
     // in-filesystem resolver cannot.
-    let resolved = resolve_vfs_symlink_path(&anchored, follow).unwrap_or(anchored);
-    let target = resolve_file_absolute_ext(&resolved, follow)
+    let resolved = if follow { walked.follow()? } else { walked };
+    let target = resolve_file_absolute_ext(&resolved, resolved.follows(follow))
         .map(XattrTarget::File)
         .or_else(|| resolve_dir_absolute(&resolved).map(XattrTarget::Dir));
     match target {

@@ -114,6 +114,29 @@ fn target_is_non_dir(path: &str) -> bool {
     resolve_dir_absolute(path).is_none() && current_file_exists(path)
 }
 
+/// `user_path_at(AT_FDCWD, name, LOOKUP_FOLLOW)` of a mount's source or target,
+/// in host coordinates. Errors are negative errnos.
+///
+/// `mount(2)` resolves symlinks in both. Fedora's `/var/mail -> spool/mail` is
+/// one ordinary example: binding the link inode as a file mount makes later
+/// namespace remounts fail instead of binding the directory it names. A
+/// `/proc/self/fd/N` magic link leads to its descriptor's file; other procfs
+/// magic links are left to the procfs-specific resolver.
+///
+/// The path is all that is returned: a walk holds on to the mount it ended in,
+/// which the mount table would count as a use.
+fn walk_mount_path(name: &str) -> Result<alloc::string::String, i64> {
+    let task = current_task_id();
+    if let Some(landed) = walk_fd_link(task, name)? {
+        return Ok(landed.into_path());
+    }
+    let walked = walk_path(task, name, WalkStart::default())?;
+    if walked.starts_with("/proc/") {
+        return Ok(walked.into_path());
+    }
+    Ok(walked.follow()?.into_path())
+}
+
 /// `graft_tree`'s `d_is_dir(mountpoint) != d_is_dir(mnt_root)` for a bind,
 /// answered only when both ends resolve (an unresolvable end is `false`).
 fn mount_type_mismatch(source: &str, target: &str) -> bool {
@@ -210,9 +233,8 @@ const MS_NOUSER: u64 = 1 << 31;
 ///     `mount_type_mismatch` / `target_is_non_dir`); overlay, FUSE and
 ///     block-device mounts do not yet make it.
 ///   * -ENOTBLK (a block-device fstype whose `source` names a non-block file)
-///     and -EACCES (an unsearchable target directory) have no NARF analogue:
-///     the block layer here is a flat name→device registry with no file
-///     identity, and there is no directory permission walk on the mount path.
+///     has no NARF analogue: the block layer here is a flat name→device
+///     registry with no file identity.
 ///   * MS_RELATIME is accepted and then ignored: NARF has no per-inode atime
 ///     policy to relax. MS_RDONLY / MS_NOSUID / MS_NODEV / MS_NOEXEC are
 ///     translated into the mount's `MNT_*` set and enforced.
@@ -317,32 +339,19 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // those checks is what keeps "mkdir the target first" distinguishable
     // from "you may not mount" — the collapse this handler's header comment
     // is about.
-    let target_path = match proc_fd_magic_target(current_task_id(), &target_raw) {
-        Ok(target) => target.unwrap_or(target_raw),
-        Err(errno) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
+    //
     // Resolve target under the calling task's chroot. `user_path_at(AT_FDCWD,
     // dir_name, ...)` is an ordinary lookup: a relative `dir_name` starts at
     // the caller's working directory. bubblewrap builds its root that way —
     // `chdir("/tmp"); mkdir("newroot"); mount("newroot", "newroot", NULL,
     // MS_BIND | MS_REC, NULL)` — and treating "newroot" as "/newroot" made
     // that -ENOENT.
-    // `resolve_from_pin` starts an absolute path at the root pin and a
-    // relative one at the pwd pin, so there is no branch to take here.
-    let target = resolve_from_pin(current_task_id(), target_path.as_str());
-    // `mount(2)` resolves symlinks in the target before attaching. Fedora's
-    // `/var/mail -> spool/mail` is one ordinary example: binding the link
-    // inode as a file mount makes later namespace remounts fail instead of
-    // binding the directory it names. `/proc/self/fd/N` magic links were
-    // expanded above from their descriptor's backing path; leave other
-    // procfs magic links to the procfs-specific resolver.
-    let target = if target.starts_with("/proc/") {
-        target
-    } else {
-        resolve_vfs_symlink_path(target.as_str(), true).unwrap_or(target)
+    let target = match walk_mount_path(&target_raw) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
     };
     // The -ENOENT `user_path_at` would have produced. Without it NARF's flat
     // mount table registered a mount at a path with no node: the call
@@ -355,7 +364,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
             ENOENT,
             &target,
             args.arg3,
-            Some(&target_path),
+            Some(&target_raw),
         );
         ctx.set_return(errno_ret(ENOENT));
         return;
@@ -415,37 +424,27 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // Resolve source under chroot too when it's a path (bind / tmpfs
     // source-as-label is harmless to pass through; block-device names
     // don't start with `/` so apply_chroot is a no-op).
-    let source_path = match proc_fd_magic_target(current_task_id(), &source) {
-        Ok(target) => target.unwrap_or_else(|| source.clone()),
-        Err(errno) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
     // A bind or move source is a path (`kern_path(dev_name, LOOKUP_FOLLOW)`
     // in `do_loopback` / `do_move_mount_old`), so a relative one is relative
     // to the working directory. For every other mount the source is a device
-    // or a label and is left as given.
+    // or a label and is left as given. A remount and a change of propagation
+    // look at none.
     const SOURCE_IS_PATH: u64 = (1 << 12) | (1 << 13); // MS_BIND | MS_MOVE
-    let source_resolved = if source_path.starts_with('/')
-        || (!source_path.is_empty() && args.arg3 & SOURCE_IS_PATH != 0)
+    let source_unused = flags & MS_REMOUNT != 0
+        || (flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_REMOUNT) == 0);
+    let source_resolved = if !source_unused
+        && (source.starts_with('/') || (!source.is_empty() && flags & SOURCE_IS_PATH != 0))
     {
-        resolve_from_pin(current_task_id(), source_path.as_str())
+        match walk_mount_path(&source) {
+            Ok(source) => source,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
     } else {
-        source_path.clone()
+        source.clone()
     };
-    // `mount(2)` resolves symlinks in both source and target before doing a
-    // bind. Fedora's `/var/mail -> spool/mail` is one ordinary example:
-    // binding the link inode as a file mount makes later namespace remounts
-    // fail instead of binding the directory it names. `/proc/self/fd/N` magic
-    // links were expanded above from their descriptor's backing path; leave
-    // other procfs magic links to the procfs-specific resolver.
-    let source_resolved =
-        if !source_resolved.starts_with('/') || source_resolved.starts_with("/proc/") {
-            source_resolved
-        } else {
-            resolve_vfs_symlink_path(source_resolved.as_str(), true).unwrap_or(source_resolved)
-        };
     // `path_mount` translates the restriction flags into the `MNT_*` set
     // the mount carries, which the VFS then enforces per mount. MS_REC is
     // honoured for bind mounts (the bind branch replicates the source's
@@ -516,7 +515,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
                     errno,
                     &target,
                     flags,
-                    Some(&target_path),
+                    Some(&target_raw),
                 );
                 errno_ret(errno)
             }

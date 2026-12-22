@@ -21,6 +21,7 @@
 
 use alloc::sync::Arc;
 
+use crate::handlers::CheckedPath;
 use narf_memory::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
 use crate::{
@@ -168,7 +169,8 @@ pub enum ProcessLoadError {
     InterpUnavailable,
     /// The `PT_INTERP` interpreter lives on a `noexec` mount: `open_exec`'s
     /// `do_open_execat` refuses it with -EACCES (`path_noexec`), as it
-    /// refuses an image there.
+    /// refuses an image there. Also one in a directory that the caller may not
+    /// search.
     InterpNoExec,
     StackAllocFailed,
     StackMapFailed,
@@ -426,6 +428,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // does would restart the link at the root of the filesystem holding it.
     // The image itself and `#!` interpreters already resolve this way
     // (`do_execve_resolved`'s `read_exec`).
+    // It is on a noexec mount, or behind a directory that may not be searched.
     let mut interp_noexec = false;
     // Filesystem-backed interpreter, resolved but NOT read here: the
     // file is handed to the loader as `ExecSource::File` and
@@ -442,13 +445,26 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .filter(|name| interp::lookup_interpreter(name).is_none())
         .and_then(|name| {
             let resolved = match root {
-                Some(prefix) if prefix != "/" => alloc::format!("{}{}", prefix, name),
+                Some(prefix) if prefix != "/" => {
+                    CheckedPath::unwalked(alloc::format!("{}{}", prefix, name))
+                }
                 // The initial root, for a program that the kernel starts.
-                Some(_) => crate::handlers::resolve_vfs_symlink_path(name, true)?,
-                None => crate::handlers::resolve_vfs_symlink_path(
-                    &crate::handlers::resolve_from_pin(crate::handlers::current_task_id(), name),
-                    true,
-                )?,
+                Some(_) => {
+                    CheckedPath::unwalked(crate::handlers::resolve_vfs_symlink_path(name, true)?)
+                }
+                None => {
+                    let task = crate::handlers::current_task_id();
+                    let start = crate::handlers::WalkStart::default();
+                    let walked =
+                        crate::handlers::walk_path(task, name, start).and_then(CheckedPath::follow);
+                    match walked {
+                        Ok(walked) => walked,
+                        Err(errno) => {
+                            interp_noexec = errno == -crate::handlers::EACCES;
+                            return None;
+                        }
+                    }
+                }
             };
             // `do_open_execat`: `if (path_noexec(&file->f_path)) goto exit;`
             // with -EACCES, on the mount the interpreter was opened from.
@@ -1657,9 +1673,14 @@ pub fn resolve_exec_file(
 ) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
+    let walked = crate::handlers::is_walked(abs_path);
     let (file, parent) = crate::handlers::current_resolve_absolute(abs_path, |_fs, root, rel| {
-        poll_io_to_completion(narf_filesystem::resolve_async_dentry_parent(root, rel))
-            .and_then(|r| r.ok())
+        let found = if walked {
+            narf_filesystem::resolve_async_dentry_parent_nofollow(root, rel)
+        } else {
+            narf_filesystem::resolve_async_dentry_parent(root, rel)
+        };
+        poll_io_to_completion(found).and_then(|r| r.ok())
     })
     .flatten()?;
     // `open_exec` goes through `->open`: the directory the file was found

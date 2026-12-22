@@ -823,14 +823,32 @@ impl UnixPathKey {
         Self::compute(path, true)
     }
 
+    /// `unix_find_bsd`: [`Self::for_connect_path`] of a path that the calling
+    /// task asks to connect or send to, which it must be allowed to reach and
+    /// to write to.
+    fn find(path: &str) -> Result<Self, SockError> {
+        // Kept until the key is there: it is that of the node that was checked.
+        let found = crate::handlers::unix_find_path(path).map_err(|errno| match errno {
+            errno::EACCES => SockError::Access,
+            errno => SockError::Stack(errno as i32),
+        })?;
+        Ok(Self::from_parts(
+            crate::handlers::unix_node_key(&found),
+            path,
+        ))
+    }
+
     fn compute(path: &str, follow_final: bool) -> Self {
+        Self::from_parts(
+            crate::handlers::unix_socket_path_key(path, follow_final),
+            path,
+        )
+    }
+
+    /// `parts` is `None` for a path in no directory that there is.
+    fn from_parts(parts: Option<(usize, u64, Option<String>, String)>, path: &str) -> Self {
         let (filesystem, parent_ino, fallback_parent_path, name) =
-            crate::handlers::unix_socket_path_key(path, follow_final).unwrap_or((
-                0,
-                0,
-                None,
-                String::from(path),
-            ));
+            parts.unwrap_or_else(|| (0, 0, None, String::from(path)));
         Self {
             filesystem,
             parent_ino,
@@ -11111,7 +11129,10 @@ impl SocketFile {
                 };
                 let listener = match &uaddr {
                     UnixAddr::Path(p) => {
-                        let key = UnixPathKey::for_connect_path(p);
+                        let key = match UnixPathKey::find(p) {
+                            Ok(key) => key,
+                            Err(error) => return SocketOpResult::Err(error),
+                        };
                         let found = LISTENERS.lock().as_ref().and_then(|m| m.get(&key).cloned());
                         if let Some(Err(error)) = found
                             .as_ref()
@@ -12719,7 +12740,10 @@ impl SocketFile {
                 // -ECONNREFUSED. Abstract names resolve only in ABSTRACT_DGRAM.
                 let (target, path) = match &uaddr {
                     UnixAddr::Path(p) => {
-                        let key = UnixPathKey::for_connect_path(p);
+                        let key = match UnixPathKey::find(p) {
+                            Ok(key) => key,
+                            Err(error) => return SocketOpResult::Err(error),
+                        };
                         let target = UNIX_DGRAM_BOUND
                             .lock()
                             .as_ref()
@@ -12847,8 +12871,12 @@ impl SocketFile {
                         // /run/systemd/journal/dev-log, so keying the sendto by
                         // the /dev/log symlink inode found no bound receiver and
                         // dropped every syslog/pam_syslog message (ECONNREFUSED).
+                        // One that the socket is connected to was found then.
                         let key = if explicit_dest {
-                            UnixPathKey::for_connect_path(p)
+                            match UnixPathKey::find(p) {
+                                Ok(key) => key,
+                                Err(error) => return SocketOpResult::Err(error),
+                            }
                         } else {
                             connected_path.unwrap_or_else(|| UnixPathKey::for_connect_path(p))
                         };

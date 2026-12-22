@@ -1561,7 +1561,7 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
     // watching `/run` inside a chroot receives changes published as
     // `<root>/run/...`. Relative and absolute spellings still collapse to the
     // same key through `user_path_lookup`.
-    let mut path = found.path;
+    let mut path = found.path.into_path();
     while path.len() > 1 && path.ends_with('/') {
         path.pop();
     }

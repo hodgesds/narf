@@ -43,16 +43,14 @@ pub(crate) fn sys_unlinkat(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
-    let joined = match resolve_at_path(task, dirfd, &path_str) {
-        Ok(p) => p,
-        Err(e) => {
-            ctx.set_return(SyscallReturn::ok(e as u64));
+    let last = LastComponent::of(&path_str);
+    let path = match walk_path_at(task, dirfd, &path_str) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    // Re-apply the caller's chroot exactly as the cwd form does.
-    let last = LastComponent::of(&path_str);
-    let path = resolve_from_pin(task, &joined);
     if (flags & AT_REMOVEDIR) != 0 {
         rmdir_absolute(ctx, &path, last);
     } else {

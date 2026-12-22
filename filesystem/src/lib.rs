@@ -4592,6 +4592,16 @@ pub fn resolve_async_dentry_parent<'a>(
     Box::pin(walk_file(root, path, true, true))
 }
 
+/// [`resolve_async_dentry_parent`] with a final symlink returned as it is: for
+/// a path whose links have been followed already, where one that is there now
+/// was put there since.
+pub fn resolve_async_dentry_parent_nofollow<'a>(
+    root: Arc<Dentry>,
+    path: &'a str,
+) -> FsFuture<'a, OpenTarget> {
+    Box::pin(walk_file(root, path, false, true))
+}
+
 /// [`resolve_async_dentry_parent`] from a directory.
 pub fn resolve_async_parent<'a>(root: Arc<dyn DirOps>, path: &'a str) -> FsFuture<'a, OpenTarget> {
     resolve_async_dentry_parent(pathwalk::Dentry::detached_root(root), path)
@@ -4998,6 +5008,18 @@ impl HeldInode {
             }
             _ => false,
         }
+    }
+
+    /// Whether the two, of one superblock, are known to be different inodes.
+    /// `false` where the filesystem gives no way to tell, so this is not the
+    /// opposite of [`Self::is`].
+    pub fn is_another(&self, other: &Self) -> bool {
+        let key = |inode: &Self| match inode {
+            Self::Dir(dir) => dir.inode_key(),
+            Self::File(file) => file.inode_key(),
+        };
+        let (a, b) = (key(self), key(other));
+        a.ino != 0 && b.ino != 0 && a != b
     }
 }
 

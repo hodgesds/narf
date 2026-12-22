@@ -75,29 +75,15 @@ pub(crate) fn sys_renameat2(ctx: &mut dyn TrapContext) {
     // glibc implements plain `rename(2)` on top of renameat2, so this is
     // the path a distro's libc actually takes — it has to resolve
     // relative paths against the cwd exactly like `sys_rename` does.
-    let task = current_task_id();
-    let old_last = LastComponent::of(&old_path);
-    let new_last = LastComponent::of(&new_path);
-    let old_path = match resolve_at_path(task, args.arg0 as i64, &old_path) {
-        Ok(p) => p,
-        Err(e) => {
-            ctx.set_return(SyscallReturn::ok(e as u64));
-            return;
-        }
-    };
-    let new_path = match resolve_at_path(task, args.arg2 as i64, &new_path) {
-        Ok(p) => p,
-        Err(e) => {
-            ctx.set_return(SyscallReturn::ok(e as u64));
-            return;
-        }
-    };
-    let old_path = resolve_from_pin(task, &old_path);
-    let new_path = resolve_from_pin(task, &new_path);
     // One body for rename/renameat/renameat2: the errno ORDER of
     // `do_renameat2` lives in `rename_impl`. This handler used to carry its
     // own copy with its own FsError table (a non-empty destination came back
     // EBUSY here and EEXIST from rename(2)), and decided RENAME_NOREPLACE's
     // EEXIST before checking that the source existed.
-    rename_absolute(ctx, &old_path, &new_path, old_last, new_last, flags);
+    rename_at(
+        ctx,
+        (args.arg0 as i64, &old_path),
+        (args.arg2 as i64, &new_path),
+        flags,
+    );
 }

@@ -68,6 +68,18 @@ fn parse_overlay_lowerdirs(value: &str) -> Option<alloc::vec::Vec<alloc::string:
     Some(layers)
 }
 
+/// The walk to a layer: `ovl_mount_dir_noesc`'s `kern_path(name,
+/// LOOKUP_FOLLOW, path)`.
+fn walk_layer(name: &str) -> Result<CheckedPath, FsError> {
+    walk_path(current_task_id(), name, WalkStart::default())
+        .and_then(CheckedPath::follow)
+        .map_err(|errno| match -errno {
+            EACCES => FsError::PermissionDenied,
+            ELOOP => FsError::SymlinkLoop,
+            _ => FsError::NotFound,
+        })
+}
+
 fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     let opts = if r.options.is_empty() {
         r.source
@@ -199,8 +211,8 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
         alloc::vec::Vec::new();
     let mut resolved_lower_paths = alloc::vec::Vec::new();
     for lp in &lowerdirs {
-        let abs = resolve_from_pin(current_task_id(), lp.as_str());
-        match resolve_dir_absolute(abs.as_str()) {
+        let abs = walk_layer(lp)?;
+        match resolve_dir_absolute(&abs) {
             Some(d) => {
                 resolved_lower_paths.push(abs);
                 lowers.push(d);
@@ -212,25 +224,25 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     }
     let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = match (upperdir, workdir) {
         (Some(upper_path), Some(work_path)) => {
-            let upper_path = resolve_from_pin(current_task_id(), upper_path);
-            let work_path = resolve_from_pin(current_task_id(), work_path);
+            let upper_path = walk_layer(upper_path)?;
+            let work_path = walk_layer(work_path)?;
             // Linux requires separate work/upper subtrees. NARF does not
             // yet expose a filesystem identity through DirOps, so the
             // stronger same-superblock check remains an audited gap.
-            if upper_path == work_path
+            if *upper_path == *work_path
                 || resolved_lower_paths
                     .iter()
-                    .any(|lower| lower == &upper_path || lower == &work_path)
+                    .any(|lower| **lower == *upper_path || **lower == *work_path)
             {
                 return Err(FsError::InvalidData);
             }
-            let upper = match resolve_dir_absolute(upper_path.as_str()) {
+            let upper = match resolve_dir_absolute(&upper_path) {
                 Some(dir) => dir,
                 None => {
                     return Err(FsError::NotFound);
                 }
             };
-            let work = match resolve_dir_absolute(work_path.as_str()) {
+            let work = match resolve_dir_absolute(&work_path) {
                 Some(dir) => dir,
                 None => {
                     return Err(FsError::NotFound);

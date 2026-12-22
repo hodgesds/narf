@@ -65,12 +65,12 @@ pub(crate) fn sys_readlinkat(ctx: &mut dyn TrapContext) {
         }
         return;
     }
-    let effective = match resolve_at_path(task, dirfd, &path_str) {
+    let (effective, start) = match resolve_at_path_from(task, dirfd, &path_str) {
         Ok(p) => p,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    readlink_impl(ctx, effective, buf_ptr, buf_len);
+    readlink_impl(ctx, effective, start, buf_ptr, buf_len);
 }

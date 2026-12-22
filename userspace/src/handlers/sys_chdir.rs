@@ -144,7 +144,7 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
             // `path_lookup_errno` also reports -EACCES when an ANCESTOR is
             // not searchable, which is what Linux's walk would have failed
             // with before it ever reached the final component.
-            found => searched_lookup_errno(&resolved, found.err()),
+            found => path_lookup_errno(&resolved, found.err()),
         };
         ctx.set_return(errno_ret(errno));
         return;

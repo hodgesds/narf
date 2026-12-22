@@ -30,11 +30,15 @@ pub(crate) fn sys_statfs(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    if let Err(errno) = user_path_lookup(current_task_id(), -100, &path, true, false) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
-    match fill_statfs_for_path(&path, args.arg1, true) {
+    // LOOKUP_FOLLOW: a final symlink answers for its target's filesystem.
+    let found = match user_path_lookup(current_task_id(), -100, &path, true, false) {
+        Ok(found) => found,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+    match fill_statfs_for_path(&found.path, args.arg1) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
