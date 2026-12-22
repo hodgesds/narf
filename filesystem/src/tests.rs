@@ -6903,6 +6903,51 @@ fn smoke_overlay_whiteout_unlink() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_whiteout_unlink);
 
+/// A refused `link_node` leaves a removed lower file removed, and an accepted
+/// one takes its name.
+fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
+    use crate::{DirOps, FsInstance, MemFs, OverlayFs};
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    let lower = Arc::new(MemFs::with_seeds("ov-link-lower", &[("gone", b"g")]));
+    let upper = Arc::new(MemFs::new("ov-link-upper"));
+    let ov = OverlayFs::new(
+        "ov-link",
+        upper.root(),
+        vec![lower.root() as Arc<dyn DirOps>],
+    );
+    let root = ov.root();
+    if !matches!(poll_once_overlay(root.unlink("gone")), Some(Ok(()))) {
+        return TestResult::Fail("overlay unlink(gone) failed");
+    }
+    let Some(Ok(exclusive)) = poll_once_overlay(root.tmpfile(0o600)) else {
+        return TestResult::Fail("overlay tmpfile failed");
+    };
+    exclusive.forbid_first_link();
+    if !matches!(
+        poll_once_overlay(root.link_node("gone", exclusive)),
+        Some(Err(crate::FsError::NotFound))
+    ) {
+        return TestResult::Fail("an O_EXCL tmpfile was not refused with NotFound");
+    }
+    if root.lookup("gone").is_some() {
+        return TestResult::Fail("a refused link brought a removed lower file back");
+    }
+    let Some(Ok(node)) = poll_once_overlay(root.tmpfile(0o600)) else {
+        return TestResult::Fail("overlay tmpfile failed");
+    };
+    if !matches!(
+        poll_once_overlay(root.link_node("gone", node)),
+        Some(Ok(()))
+    ) || root.lookup("gone").is_none()
+    {
+        return TestResult::Fail("a tmpfile could not take a removed file's name");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_refused_link_keeps_whiteout);
+
 /// Copy-up on write: writing to a lower-only file copies it into upper
 /// and directs the write there; the lower stays unmodified.
 fn smoke_overlay_copy_up_on_write() -> TestResult {
@@ -8430,6 +8475,7 @@ fn pinned_walk_scoped(
         true,
         scope,
         ns,
+        None,
     ))?
     .ok()
 }

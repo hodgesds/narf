@@ -850,6 +850,10 @@ impl FileOps for IdmappedFile {
         self.inner.access(mask)
     }
 
+    fn forbid_first_link(&self) {
+        self.inner.forbid_first_link()
+    }
+
     fn get_lock<'a>(&'a self, owner: u64, lock: FileLock) -> FsFuture<'a, FileLock> {
         self.inner.get_lock(owner, lock)
     }

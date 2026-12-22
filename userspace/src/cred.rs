@@ -188,6 +188,36 @@ pub(crate) fn snapshot(task: u64) -> Arc<Cred> {
     get(task).unwrap_or_else(|| Arc::new(INIT_CRED.clone()))
 }
 
+/// The credential a file was opened with (`file::f_cred`).
+#[derive(Clone)]
+pub(crate) struct FileCred(Option<Arc<Cred>>);
+
+impl FileCred {
+    /// `get_cred(current_cred())`, for a file that `task` is opening.
+    pub(crate) fn of(task: u64) -> Self {
+        Self(get(task))
+    }
+
+    /// `file->f_cred == current_cred()`: the same object, not equal values. A
+    /// task that has changed its credential since is no longer the opener,
+    /// and nor is another process that was handed the descriptor. A forked
+    /// child still counts while it shares its parent's credential, which
+    /// Linux copies at fork: the two are equal, so nothing is gained by it.
+    pub(crate) fn is_current(&self, task: u64) -> bool {
+        match (&self.0, &get(task)) {
+            (None, None) => true,
+            (Some(opener), Some(current)) => Arc::ptr_eq(opener, current),
+            _ => false,
+        }
+    }
+
+    /// `file->f_cred->user_ns`; `None` for the initial user namespace.
+    #[cfg(feature = "container")]
+    pub(crate) fn user_ns(&self) -> Option<&Arc<crate::namespaces::UserNamespace>> {
+        self.0.as_ref()?.user_ns.as_ref()
+    }
+}
+
 /// Read `task`'s credential. `read` runs with a spin lock held, so it should
 /// only copy something small out; [`groups`] is for the list. That spares the
 /// threads of a process a shared reference count.

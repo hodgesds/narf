@@ -2502,6 +2502,33 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
+`open(2)`, `openat(2)`, `openat2(2)`, `link(2)`, `linkat(2)`, `chdir(2)` and
+`chroot(2)` need search permission on every directory their walk looks a name
+up in, symlinks included, and answer `EACCES`
+(`resolve_from_pin_searchable`). The walk records the directories
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. Nothing
+above the directory of `dirfd`, the working directory or the target of a
+`/proc` magic link is checked, since Linux does not walk there; NARF reaches a
+`dirfd` and a magic link's target by name, and leaves the way unchecked only
+when the name leads to the object held. The check is on the walk; `open` and
+`link` then look the resolved path up again.
+`linkat(2)` checks the directory that gains the name alike for a source named
+by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
+name, a read-only mount, a source on another mount, write and search
+permission on the directory itself, then an immutable, append-only or
+directory source. Both link in the caller's mount namespace. A descriptor
+source must still have a name, or be an `O_TMPFILE` file that never had one
+and was not opened with `O_EXCL` (`FileOps::forbid_first_link`); on FUSE the
+daemon decides about a file whose names are gone. With `AT_EMPTY_PATH` the
+caller must also be the file's opener (`OpenFileDescription::opener`, Linux's
+`f_cred`) or hold `CAP_DAC_READ_SEARCH` in the opener's user namespace. A
+directory named by `newdirfd` is looked up again by path, so two descriptors
+kept from a mount namespace the caller has left are `EXDEV`; Linux links them. `open(O_TMPFILE)` needs write and search permission on
+its directory and a writable mount.
+`open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
+namespace, except for a namespace handle, which has nsfs's own rule. A file
+handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
+relaxation for a caller privileged over the mount is not offered.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal

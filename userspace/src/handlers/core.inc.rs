@@ -1961,9 +1961,11 @@ fn open_build_flags(flags: u64) -> Result<u64, i64> {
     Ok(flags)
 }
 
+/// `start` is where the walk starts: see [`resolve_from_pin_searchable`].
 fn open_impl(
     ctx: &mut dyn TrapContext,
     path_owned_raw: alloc::string::String,
+    start: WalkStart,
     flags: u64,
     mnt_ptr: u64,
     mnt_len: usize,
@@ -2021,6 +2023,7 @@ fn open_impl(
     open_impl_reserved(
         ctx,
         path_owned_raw,
+        start,
         flags,
         mnt_ptr,
         mnt_len,
@@ -2033,9 +2036,11 @@ fn open_impl(
 /// reserved. A proc-fd magic link may re-enter this path with its target;
 /// carrying the reservation prevents a concurrent `CLONE_FILES` sibling from
 /// taking the descriptor number Linux allocated before pathname resolution.
+#[allow(clippy::too_many_arguments)]
 fn open_impl_reserved(
     ctx: &mut dyn TrapContext,
     path_owned_raw: alloc::string::String,
+    start: WalkStart,
     flags: u64,
     mnt_ptr: u64,
     mnt_len: usize,
@@ -2065,10 +2070,14 @@ fn open_impl_reserved(
     } else {
         0
     };
-    // O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2. Bits 0..1 of flags.
+    // O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2. Bits 0..1 of flags. What is
+    // asked of the inode is `ACC_MODE`, "\004\002\006\006"[mode]: mode 3 asks
+    // for reading and writing, though the file it opens does neither.
     let access_mode = flags & 0o3;
-    let want_r = access_mode == 0 || access_mode == 2;
-    let want_w = access_mode == 1 || access_mode == 2;
+    let want_r = access_mode != 1;
+    let want_w = access_mode != 0;
+    let opens_r = crate::fd::opened_for_reading(access_mode as u32);
+    let opens_w = crate::fd::opened_for_writing(access_mode as u32);
     let task = current_task_id();
     // `build_open_flags`: `if (flags & O_EXCL) { ... flags |= O_NOFOLLOW; }`
     // under O_CREAT — an exclusive create never follows a final symlink, so a
@@ -2083,10 +2092,19 @@ fn open_impl_reserved(
     // `.`/`..` (absolute-mount form only; the explicit-mount form below
     // keeps its already-relative-to-the-mount path). This is what makes
     // `ls` (which opens ".") and any relative open work from a shell.
-    let path_owned = if mnt_len == 0 {
-        resolve_from_pin(task, &path_owned_raw)
+    //
+    // `link_path_walk` asks for search permission on every directory on the
+    // way, so a file is out of reach behind a directory that is.
+    let (path_owned, search) = if mnt_len == 0 {
+        match resolve_from_pin_searchable(task, &path_owned_raw, start) {
+            Ok(found) => found,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
     } else {
-        path_owned_raw
+        (path_owned_raw, new_search(0, None))
     };
     // Filesystem-local resolution restarts an absolute symlink at the root of
     // the filesystem containing that link. Linux instead restarts at the
@@ -2127,9 +2145,11 @@ fn open_impl_reserved(
         // path it asked the kernel to refuse. Outside one, an unresolvable
         // path keeps the long-standing "use it as written and let the
         // lookup fail" behaviour, which is what the other callers rely on.
-        match resolve_vfs_symlink_path_scoped(&path_owned, follow_final) {
+        // A directory on the link's way that may not be searched is an answer
+        // either way.
+        match resolve_vfs_symlink_path_searchable(&path_owned, follow_final, search) {
             Ok(resolved) => resolved,
-            Err(errno) if current_resolve_scope().is_some() => {
+            Err(errno) if errno == -EACCES || current_resolve_scope().is_some() => {
                 pressure_ns_diag::report("open-scope", errno, &path_owned, flags, None);
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
@@ -2172,7 +2192,9 @@ fn open_impl_reserved(
             return;
         }
         if let Some(target) = fd_path_for_task(owner, n).filter(|p| p.starts_with('/')) {
-            open_impl_reserved(ctx, target, flags, 0, 0, create_mode, reservation);
+            // `nd_jump_link` lands on the file: there is no way to it.
+            let start = WalkStart::at(&target, fd_inode(owner, n));
+            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
             return;
         }
 
@@ -2180,14 +2202,35 @@ fn open_impl_reserved(
         // filesystem pathname to walk. The proc magic link therefore obtains
         // another reference to the same object, with a fresh per-open
         // description and the caller's requested status/fd flags.
-        let ops =
-            fd::with_table(owner, |table| table.get(n).map(|entry| entry.ops.clone())).flatten();
-        let Some(ops) = ops else {
+        let source = fd::with_table(owner, |table| {
+            Some((table.get(n)?.ops.clone(), table.description(n)?))
+        })
+        .flatten();
+        let Some((ops, source)) = source else {
             // A stale proc fd link is a dangling link, not EBADF from an
             // operation on a caller-supplied descriptor.
             ctx.set_return(errno_ret(ENOENT));
             return;
         };
+        // A file whose name is gone is still an inode with a mode, on a
+        // mount: `may_open` and `mnt_want_write` ask about it as about any
+        // other, and holding it open for reading is not leave to write it.
+        if let Some(name) = source.name() {
+            if name.deleted && flags & u64::from(crate::fd::O_PATH) == 0 {
+                let may_write = want_w || flags & 0o1000 != 0;
+                let mut allowed = may_open_inode(task, &*ops, want_r, may_write);
+                if allowed.is_ok() && (opens_w || flags & 0o1000 != 0) {
+                    allowed = mnt_want_write(&name.path).map_err(|errno| -errno);
+                }
+                if allowed.is_ok() && inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
+                    allowed = Err(EPERM);
+                }
+                if let Err(errno) = allowed {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
+        }
         let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
             crate::fd::FD_CLOEXEC
         } else {
@@ -2200,7 +2243,10 @@ fn open_impl_reserved(
             status_flags: open_status_flags,
         });
         match new_fd {
-            Some(fd) => ctx.set_return(SyscallReturn::ok(fd as u64)),
+            Some(fd) => {
+                crate::mqueue::register_fd_reopened(task, fd, &source);
+                ctx.set_return(SyscallReturn::ok(fd as u64));
+            }
             None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
         }
         return;
@@ -2240,7 +2286,8 @@ fn open_impl_reserved(
             } else {
                 target
             };
-            open_impl_reserved(ctx, target, flags, 0, 0, create_mode, reservation);
+            let start = WalkStart::at(&target, proc_task_link_inode(task, probe));
+            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
             return;
         }
     }
@@ -2259,7 +2306,7 @@ fn open_impl_reserved(
         let errno = if resolve_dir_absolute(parent).is_some() {
             EISDIR
         } else {
-            path_lookup_errno(path, None)
+            searched_lookup_errno(path, None)
         };
         ctx.set_return(errno_ret(errno));
         return;
@@ -2312,14 +2359,18 @@ fn open_impl_reserved(
     // `O_TMPFILE` value; the directory arg is not itself opened.
     const O_TMPFILE_BIT: u64 = 0o20_000_000; // __O_TMPFILE (x86_64)
     if flags & O_TMPFILE_BIT != 0 && mnt_len == 0 {
-        match resolve_dir_absolute(path) {
+        let dir = resolve_dir_absolute(path);
+        // `do_tmpfile` takes `mnt_want_write`, then `vfs_tmpfile` asks for
+        // `fsuidgid_has_mapping` and `inode_permission(idmap, dir, MAY_WRITE |
+        // MAY_EXEC)`, all before it looks whether the filesystem has a tmpfile operation.
+        if let Some(dir) = &dir {
+            if let Err(errno) = mnt_want_write(path).and_then(|()| may_create_in(&**dir, task)) {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
+        match dir {
             Some(dir) if dir.supports_tmpfile() => {
-                // `vfs_tmpfile` -> `fsuidgid_has_mapping`.
-                let ids = read_uidgid(task);
-                if !dir.can_own(ids.fsuid, ids.fsgid) {
-                    ctx.set_return(errno_ret(EOVERFLOW));
-                    return;
-                }
                 // Linux `vfs_tmpfile`: the anonymous inode is born with the
                 // CALLER's requested mode (& ~umask) and `inode_init_owner`
                 // ownership — the creating task's fsuid/fsgid — NOT a hardcoded
@@ -2350,6 +2401,10 @@ fn open_impl_reserved(
                 // later `linkat` materialises a file the creator actually owns.
                 let accessor = current_accessor(task);
                 let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
+                // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
+                if flags & O_EXCL != 0 {
+                    node.forbid_first_link();
+                }
                 let new_fd = reservation.install(crate::fd::FdEntry {
                     ops: node,
                     offset: 0,
@@ -2382,7 +2437,7 @@ fn open_impl_reserved(
                 let errno = if stat_path_dir_aware(path).is_some() {
                     ENOTDIR
                 } else {
-                    path_lookup_errno(path, None)
+                    searched_lookup_errno(path, None)
                 };
                 ctx.set_return(errno_ret(errno));
             }
@@ -2603,7 +2658,7 @@ fn open_impl_reserved(
             // Linux checks path-based LSM policy before publishing a new
             // inode. The old order created the file and only then let
             // Landlock reject the open, leaving a forbidden side effect.
-            if let Err(denied) = crate::landlock::landlock_check_open(task, path, want_r, want_w) {
+            if let Err(denied) = crate::landlock::landlock_check_open(task, path, opens_r, opens_w) {
                 ctx.set_return(denied);
                 return;
             }
@@ -2791,7 +2846,7 @@ fn open_impl_reserved(
                 // a device error for a caller that merely named a missing
                 // directory.
                 None => {
-                    ctx.set_return(errno_ret(path_lookup_errno(path, None)));
+                    ctx.set_return(errno_ret(searched_lookup_errno(path, None)));
                     return;
                 }
                 Some(None) => {
@@ -2808,7 +2863,7 @@ fn open_impl_reserved(
             // as a fatal EPERM. A non-directory prefix component is
             // -ENOTDIR (`open("/etc/passwd/x")`), as for stat — see
             // `path_lookup_errno`.
-            let errno = path_lookup_errno(path, None);
+            let errno = searched_lookup_errno(path, None);
             pressure_ns_diag::report("open-lookup", errno, path, flags, None);
             ctx.set_return(errno_ret(errno));
             return;
@@ -2914,76 +2969,14 @@ fn open_impl_reserved(
     // permission, a writable mount and a mutable inode. `do_open` drops
     // O_TRUNC (and the whole acc_mode) for a file it just created.
     let may_write = want_w || (flags & 0o1000 != 0 && !created);
-    let (stat, file_uid, file_gid) = if created {
-        // Linux's may_open() permission check applies to an existing inode.
-        // A newly created file is already open under the creation intent;
-        // checking its just-created mode could reject `open(O_CREAT, 000)`
-        // after the pathname had become visible.
-        (None, 0, 0)
-    } else {
-        let stat = ops.stat();
-        let (file_uid, file_gid) = ops.owners();
-        (Some(stat), file_uid, file_gid)
-    };
-    if let Some(stat) = stat {
-        let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
-        let owner = current_host_fsuid(task) == file_uid;
-        // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
-        // already mirrored into the mode's owner triplet, and no named ACL
-        // entry may override it. The overwhelmingly common open-by-owner can
-        // therefore finish from lock-free inode metadata without allocating
-        // an xattr future or reading groups/capabilities.
-        let unmapped = narf_filesystem::has_unmapped_id((file_uid, file_gid));
-        let owner_mode_grants =
-            owner && !unmapped && ((stat.mode.perms >> 6) & wanted) == wanted;
-        if !owner_mode_grants {
-            // `may_open` reaches `check_acl` only after the owner branch. A
-            // non-owner must still consult the ACCESS ACL; an owner denied by
-            // its mode skips it but may receive a capability override below.
-            let acl = if owner {
-                None
-            } else {
-                match poll_blocking(narf_filesystem::acl_of_file(
-                    ops.as_ref(),
-                    narf_filesystem::AclType::Access,
-                )) {
-                    Some(Ok(acl)) => acl,
-                    // A stored ACL that does not decode is NOT a fallback to
-                    // mode bits: check_acl returns the decode error unchanged.
-                    Some(Err(narf_filesystem::FsError::Unsupported)) => {
-                        ctx.set_return(errno_ret(EOPNOTSUPP));
-                        return;
-                    }
-                    Some(Err(_)) => {
-                        ctx.set_return(errno_ret(EINVAL));
-                        return;
-                    }
-                    None => None,
-                }
-            };
-            // SECURITY: build the Accessor through the single translation
-            // funnel so user-namespace ids and inode-scoped capability
-            // overrides retain their existing host-id semantics.
-            if !narf_filesystem::posix_access_ok_with_acl(
-                narf_filesystem::FileOwner {
-                    uid: file_uid,
-                    gid: file_gid,
-                    perms: stat.mode.perms,
-                    is_dir: stat.mode.file_type == narf_filesystem::FileType::Dir,
-                },
-                &accessor_for_inode(task, file_uid, file_gid),
-                narf_filesystem::AccessRequest {
-                    read: want_r,
-                    write: may_write,
-                    exec: false,
-                },
-                acl.as_ref(),
-            ) {
-                // -EACCES, not the generic `fail` (-1/-EPERM). Linux open(2)
-                // reserves EPERM for a different class of failure.
-                ctx.set_return(errno_ret(EACCES));
-                return;
-            }
+    // Linux's may_open() permission check applies to an existing inode.
+    // A newly created file is already open under the creation intent;
+    // checking its just-created mode could reject `open(O_CREAT, 000)`
+    // after the pathname had become visible.
+    if !created {
+        if let Err(errno) = may_open_inode(task, &*ops, want_r, may_write) {
+            ctx.set_return(errno_ret(errno));
+            return;
         }
     }
 
@@ -3007,7 +3000,12 @@ fn open_impl_reserved(
     // (like any sandboxed `open("/dev/null", O_RDWR)`) must still work.
     if narf_filesystem::any_restricted_mounts() {
         let mnt = current_mount_flags_at(path);
-        if may_write && mnt & narf_filesystem::mnt_flags::READONLY != 0 {
+        // `do_dentry_open` wants the mount writable for a file that writes,
+        // and `do_open` for O_TRUNC. Mode 3 does neither, though Linux still
+        // refuses it on a read-only superblock (`sb_permission`), which is
+        // not told apart here.
+        let writes = opens_w || (flags & 0o1000 != 0 && !created);
+        if writes && mnt & narf_filesystem::mnt_flags::READONLY != 0 {
             let special = matches!(
                 ops.stat().mode.file_type,
                 narf_filesystem::FileType::Special
@@ -3035,8 +3033,7 @@ fn open_impl_reserved(
 
     // `devcgroup_inode_permission`: opening a device node needs the device
     // controller's (the caller's cgroup `BPF_CGROUP_DEVICE` programs') leave
-    // for the read/write access the open asks for. An open that asks for
-    // neither (`O_ACCMODE == 3`) is not checked, as in Linux.
+    // for the read/write access the open asks for.
     #[cfg(feature = "cgroup")]
     {
         let kind = ops.stat().mode.file_type;
@@ -3062,35 +3059,15 @@ fn open_impl_reserved(
         }
     }
 
-    // `inode_permission`'s "Nobody gets write access to an immutable
-    // file", plus `may_open`'s append-only arm:
-    //
-    //     if (IS_APPEND(inode)) {
-    //             if ((flag & O_ACCMODE) != O_RDONLY && !(flag & O_APPEND))
-    //                     return -EPERM;
-    //             if (flag & O_TRUNC)
-    //                     return -EPERM;
-    //     }
-    {
-        const O_APPEND: u64 = 0o2000;
-        const O_TRUNC: u64 = 0o1000;
-        let iflags = ops.inode_flags();
-        if may_write && iflags & narf_filesystem::FS_IMMUTABLE_FL != 0 {
-            ctx.set_return(errno_ret(EPERM)); // -EPERM
-            return;
-        }
-        if iflags & narf_filesystem::FS_APPEND_FL != 0
-            && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0)
-        {
-            ctx.set_return(errno_ret(EPERM)); // -EPERM
-            return;
-        }
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
+        ctx.set_return(errno_ret(EPERM)); // -EPERM
+        return;
     }
 
     // Landlock: a self-restricted task's open must be permitted by its
     // active rulesets, else EACCES.
     if !created {
-        if let Err(denied) = crate::landlock::landlock_check_open(task, path, want_r, want_w) {
+        if let Err(denied) = crate::landlock::landlock_check_open(task, path, opens_r, opens_w) {
             ctx.set_return(denied);
             return;
         }
@@ -3261,6 +3238,97 @@ fn open_impl_reserved(
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
 }
 
+/// `may_open`'s `inode_permission(idmap, inode, acc_mode)`: the mode bits,
+/// the ACCESS ACL and the capabilities that override them. Errors are
+/// POSITIVE errnos.
+fn may_open_inode(
+    task: u64,
+    ops: &dyn narf_filesystem::FileOps,
+    want_r: bool,
+    may_write: bool,
+) -> Result<(), i64> {
+    let stat = ops.stat();
+    let (file_uid, file_gid) = ops.owners();
+    let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
+    let owner = current_host_fsuid(task) == file_uid;
+    // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
+    // already mirrored into the mode's owner triplet, and no named ACL
+    // entry may override it. The overwhelmingly common open-by-owner can
+    // therefore finish from lock-free inode metadata without allocating
+    // an xattr future or reading groups/capabilities.
+    let unmapped = narf_filesystem::has_unmapped_id((file_uid, file_gid));
+    if owner && !unmapped && ((stat.mode.perms >> 6) & wanted) == wanted {
+        return Ok(());
+    }
+    // `may_open` reaches `check_acl` only after the owner branch. A
+    // non-owner must still consult the ACCESS ACL; an owner denied by
+    // its mode skips it but may receive a capability override below.
+    let acl = if owner {
+        None
+    } else {
+        match poll_blocking(narf_filesystem::acl_of_file(
+            ops,
+            narf_filesystem::AclType::Access,
+        )) {
+            Some(Ok(acl)) => acl,
+            // A stored ACL that does not decode is NOT a fallback to
+            // mode bits: check_acl returns the decode error unchanged.
+            Some(Err(narf_filesystem::FsError::Unsupported)) => return Err(EOPNOTSUPP),
+            Some(Err(_)) => return Err(EINVAL),
+            None => None,
+        }
+    };
+    // SECURITY: build the Accessor through the single translation
+    // funnel so user-namespace ids and inode-scoped capability
+    // overrides retain their existing host-id semantics.
+    if narf_filesystem::posix_access_ok_with_acl(
+        narf_filesystem::FileOwner {
+            uid: file_uid,
+            gid: file_gid,
+            perms: stat.mode.perms,
+            is_dir: stat.mode.file_type == narf_filesystem::FileType::Dir,
+        },
+        &accessor_for_inode(task, file_uid, file_gid),
+        narf_filesystem::AccessRequest {
+            read: want_r,
+            write: may_write,
+            exec: false,
+        },
+        acl.as_ref(),
+    ) {
+        Ok(())
+    } else {
+        // -EACCES, not the generic `fail` (-1/-EPERM). Linux open(2)
+        // reserves EPERM for a different class of failure.
+        Err(EACCES)
+    }
+}
+
+/// `may_open`'s refusals by inode flag, EPERM for each: "Nobody gets write
+/// access to an immutable file" (`inode_permission`), and
+///
+/// ```text
+/// if (IS_APPEND(inode)) {
+///         if ((flag & O_ACCMODE) != O_RDONLY && !(flag & O_APPEND))
+///                 return -EPERM;
+///         if (flag & O_TRUNC)
+///                 return -EPERM;
+/// }
+/// ```
+fn inode_flags_refuse_open(
+    ops: &dyn narf_filesystem::FileOps,
+    flags: u64,
+    want_w: bool,
+    may_write: bool,
+) -> bool {
+    const O_APPEND: u64 = 0o2000;
+    const O_TRUNC: u64 = 0o1000;
+    let iflags = ops.inode_flags();
+    (may_write && iflags & narf_filesystem::FS_IMMUTABLE_FL != 0)
+        || (iflags & narf_filesystem::FS_APPEND_FL != 0
+            && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
+}
+
 /// Open a named pipe (FIFO), applying the fifo(7) peer-rendezvous rules.
 ///
 /// `access_mode` is the low-2-bit O_RDONLY/O_WRONLY/O_RDWR selector; `shared`
@@ -3299,6 +3367,11 @@ fn open_fifo(
     let task = current_task_id();
     let can_read = access_mode == 0 || access_mode == 2; // O_RDONLY | O_RDWR
     let can_write = access_mode == 1 || access_mode == 2; // O_WRONLY | O_RDWR
+    // `fifo_open`: `default: ret = -EINVAL;` for a file that is neither.
+    if !can_read && !can_write {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     let rdwr = access_mode == 2;
 
     // O_WRONLY | O_NONBLOCK with no reader present is -ENXIO (fifo(7)) — and
@@ -3712,9 +3785,14 @@ fn fanotify_resolve_object(abs: &str) -> Option<Arc<dyn narf_filesystem::FileOps
     poll_blocking(narf_filesystem::resolve_async(root, &rel))?.ok()
 }
 
-/// Resolve `abs` and install a fresh read fd for open_by_handle_at.
+/// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
+/// is looked up in the caller's mount namespace, where `name_to_handle_at`
+/// found it and where the descriptor's name is read.
 fn fanotify_open_object(task: u64, abs: &str) -> i32 {
-    let Some(ops) = fanotify_resolve_object(abs) else {
+    let Some(ops) = current_resolve_absolute(abs, |_fs, root, rel| {
+        poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
+    })
+    .flatten() else {
         return -1;
     };
     match fd::install(
@@ -3726,7 +3804,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> i32 {
             status_flags: crate::fd::O_RDONLY,
         },
     ) {
-        Some(n) => n as i32,
+        Some(n) => {
+            crate::mqueue::notify_open(abs);
+            crate::mqueue::register_fd_path(task, n, abs, current_mount_id_at(abs));
+            n as i32
+        }
         None => -1,
     }
 }
@@ -5490,7 +5572,16 @@ fn cross_dir_rename(old_abs: &str, new_abs: &str) -> u64 {
 /// (cwd-relative allowed). Resolves, enforces same-parent, calls the
 /// parent's `DirOps::link`, and maps `FsError` to the Linux errno the
 /// caller's libc expects.
-fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
+///
+/// `old_start` and `new_start` are where the walks start: see
+/// [`resolve_from_pin_searchable`].
+fn link_impl(
+    ctx: &mut dyn TrapContext,
+    old_raw: &str,
+    old_start: WalkStart,
+    new_raw: &str,
+    new_start: WalkStart,
+) {
     if old_raw.is_empty() || new_raw.is_empty() {
         ctx.set_return(errno_ret(ENOENT)); // -ENOENT
         return;
@@ -5498,8 +5589,13 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     let task = current_task_id();
     let old_last = LastComponent::of(old_raw);
     let new_last = LastComponent::of(new_raw);
-    let old_path = resolve_from_pin(task, old_raw);
-    let new_path = resolve_from_pin(task, new_raw);
+    let old_path = match resolve_from_pin_searchable(task, old_raw, old_start) {
+        Ok((path, _)) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // `do_linkat` resolves the OLD name first (`filename_lookup`, no
     // LOOKUP_FOLLOW), so a missing source is -ENOENT (or the walk's
     // -ENOTDIR) whatever is wrong with the new name. A trailing slash makes
@@ -5507,7 +5603,7 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     let old_is_dir = match namespace_node_kind(&old_path) {
         Ok(is_dir) => is_dir,
         Err(error) => {
-            ctx.set_return(errno_ret(path_lookup_errno(&old_path, Some(error))));
+            ctx.set_return(errno_ret(searched_lookup_errno(&old_path, Some(error))));
             return;
         }
     };
@@ -5515,6 +5611,13 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         ctx.set_return(errno_ret(ENOTDIR));
         return;
     }
+    let new_path = match resolve_from_pin_searchable(task, new_raw, new_start) {
+        Ok((path, _)) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // Then `filename_create(newdfd, new, ..)`: walk errors, EEXIST for an
     // existing name — the backend used to decide that AFTER the read-only
     // and permission checks, and before noticing a missing source — and
@@ -5570,7 +5673,8 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         return;
     };
     if old_path[..old_split] != new_path[..new_split] {
-        let outcome = narf_filesystem::registry().resolve_two_parents_absolute(
+        // In the caller's mount namespace, where every check above looked.
+        let outcome = current_resolve_two_parents_absolute(
             &old_path,
             &new_path,
             |_fs, old_dir, old_leaf, new_dir, new_leaf| {
@@ -5618,14 +5722,13 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         return;
     }
     let new_leaf = alloc::string::String::from(&new_path[new_split + 1..]);
-    let outcome =
-        narf_filesystem::registry().resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
-            match poll_blocking(parent.link(old_leaf, &new_leaf)) {
-                // `IS_DIRSYNC(dir)`: the new name commits before returning.
-                Some(Ok(())) => Some(dirsync_parent(&new_path, &*parent)),
-                other => other,
-            }
-        });
+    let outcome = current_resolve_parent_absolute(&old_path, |_fs, parent, old_leaf| {
+        match poll_blocking(parent.link(old_leaf, &new_leaf)) {
+            // `IS_DIRSYNC(dir)`: the new name commits before returning.
+            Some(Ok(())) => Some(dirsync_parent(&new_path, &*parent)),
+            other => other,
+        }
+    });
     match outcome {
         Some(Some(Ok(()))) => {
             crate::mqueue::notify_create(&new_path, false);
@@ -5652,6 +5755,42 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     }
 }
 
+/// `path_init` under `LOOKUP_LINKAT_EMPTY`, which `linkat` sets for
+/// AT_EMPTY_PATH:
+///
+/// ```text
+/// if (fd_file(f)->f_cred != current_cred() &&
+///     !ns_capable(fd_file(f)->f_cred->user_ns, CAP_DAC_READ_SEARCH))
+///         return ERR_PTR(-ENOENT);
+/// ```
+///
+/// Being handed a descriptor is not leave to give the file another name. A
+/// file with no recorded opener was not opened by path (a memfd, a pipe): it is
+/// on no mount, and [`link_fd_node_impl`] refuses it for that.
+pub(crate) fn may_link_from_fd(task: u64, src_fd: u32) -> Result<(), i64> {
+    let description = fd::with_table(task, |t| t.description(src_fd))
+        .flatten()
+        .ok_or(-EBADF)?;
+    let Some(opener) = description.opener() else {
+        return Ok(());
+    };
+    if opener.is_current(task) {
+        return Ok(());
+    }
+    #[cfg(feature = "container")]
+    let capable = match opener.user_ns() {
+        Some(ns) => task_ns_capable(task, ns, CAP_DAC_READ_SEARCH),
+        None => task_capable(task, CAP_DAC_READ_SEARCH),
+    };
+    #[cfg(not(feature = "container"))]
+    let capable = task_capable(task, CAP_DAC_READ_SEARCH);
+    if capable {
+        Ok(())
+    } else {
+        Err(-ENOENT)
+    }
+}
+
 /// Materialise the anonymous inode held by `src_fd` at the absolute path
 /// `new_path`, i.e. give an `O_TMPFILE` inode its first name. The fd keeps
 /// its own reference; the new name aliases the same inode via the target
@@ -5659,12 +5798,45 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
 /// should hand back. Used for both `linkat(fd,"",…,AT_EMPTY_PATH)` and the
 /// `linkat(AT_FDCWD,"/proc/self/fd/N",…,AT_SYMLINK_FOLLOW)` form systemd
 /// uses to publish its O_TMPFILE-staged files.
-fn link_fd_node_impl(task: u64, src_fd: u32, new_path: &str) -> i64 {
-    // Pull the fd's backing node out of the table (keeping its Arc alive).
-    let node = fd::with_table(task, |t| t.get(src_fd).map(|e| e.ops.clone())).flatten();
-    let Some(node) = node else {
-        return -9; // -EBADF: no such fd
+///
+/// Checked in the order `filename_linkat` and `vfs_link` check, as
+/// [`link_impl`] does for a source named by path: naming the source by
+/// descriptor changes nothing about the directory that gains the name.
+///
+/// `owner` is the task whose table holds `src_fd`: the caller, or the process
+/// a `/proc/<pid>/fd/N` link belongs to.
+fn link_fd_node_impl(
+    task: u64,
+    owner: u64,
+    src_fd: u32,
+    new_path: &str,
+    new_last: LastComponent,
+) -> i64 {
+    // Pull the fd's backing node out of the table (keeping its Arc alive),
+    // with the description that says which mount it was opened through.
+    let source = fd::with_table(owner, |t| {
+        Some((t.get(src_fd)?.ops.clone(), t.description(src_fd)?))
+    })
+    .flatten();
+    let Some((node, description)) = source else {
+        return -EBADF;
     };
+    if let Err(errno) = filename_create_check(new_path, new_last) {
+        return errno;
+    }
+    if let Err(errno) = mnt_want_write(new_path) {
+        return errno;
+    }
+    // `if (old_path.mnt != new_path.mnt) goto out_dput (-EXDEV)`. A file
+    // with no name here (a memfd, a pipe) is on one of Linux's internal
+    // mounts, which no path is on either. NARF looks the new directory up by
+    // path even when `newdirfd` names it, so two descriptors kept from a
+    // mount namespace the caller has since left are -EXDEV too.
+    if description.name().and_then(|name| name.mount_id)
+        != current_mount_id_at(parent_of_abs(new_path))
+    {
+        return -EXDEV;
+    }
     let Some(split) = new_path.rfind('/') else {
         return -22; // -EINVAL: newpath has no directory component
     };
@@ -5678,25 +5850,21 @@ fn link_fd_node_impl(task: u64, src_fd: u32, new_path: &str) -> i64 {
     let Some(dir) = resolve_dir_absolute(dir_path) else {
         // The walk to the target directory failed; say why (ENOENT, or
         // ENOTDIR for a file component) as `link_path_walk` does.
-        return -path_lookup_errno(new_path, None);
+        return -searched_lookup_errno(new_path, None);
     };
-    // `filename_create` reports a name that exists before all of these.
-    if namespace_node_kind(new_path).is_ok() {
-        return -EEXIST;
-    }
-    // `do_linkat`: `if (old_path.mnt != path.mnt) return -EXDEV;`. Two mounts
-    // of a filesystem may differ in their ID mapping.
-    if crate::mqueue::fd_mount_id(task, src_fd)
-        .is_some_and(|mount| current_mount_id_at(dir_path) != Some(mount))
-    {
-        return -EXDEV;
-    }
     // `may_linkat`, then `may_create`.
     if narf_filesystem::has_unmapped_id(node.owners()) {
         return -EOVERFLOW;
     }
     if let Err(errno) = may_create_in(&*dir, task) {
         return errno;
+    }
+    // `if (IS_APPEND(inode) || IS_IMMUTABLE(inode)) return -EPERM;` and
+    // `if (S_ISDIR(inode->i_mode)) return -EPERM;`.
+    if node.inode_flags() & narf_filesystem::FS_PRIVILEGED_FL != 0
+        || node.stat().mode.file_type == narf_filesystem::FileType::Dir
+    {
+        return -EPERM;
     }
     match poll_blocking(dir.link_node(&new_leaf, node)) {
         Some(Ok(())) => {
@@ -6032,13 +6200,11 @@ struct CopyFdEndpoint {
 
 impl CopyFdEndpoint {
     fn readable(&self) -> bool {
-        self.status_flags & crate::fd::O_PATH == 0
-            && self.status_flags & crate::fd::O_ACCMODE != crate::fd::O_WRONLY
+        crate::fd::opened_for_reading(self.status_flags)
     }
 
     fn writable(&self) -> bool {
-        self.status_flags & crate::fd::O_PATH == 0
-            && self.status_flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY
+        crate::fd::opened_for_writing(self.status_flags)
     }
 
     fn nonblocking(&self) -> bool {
@@ -20136,11 +20302,32 @@ fn dir_search_permitted(path: &str, task: u64) -> bool {
 /// question doubled their path-walk cost.
 fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
     let (uid, gid) = dir.dir_owners();
-    narf_filesystem::posix_access_ok(
+    let mode = dir.dir_mode();
+    // Every open asks this of every directory on its way, so where the mode
+    // alone decides it does so here: see [`dir_write_permitted`]. The owner is
+    // never subject to an ACL.
+    if current_host_fsuid(task) == uid {
+        if mode & 0o100 != 0 {
+            return true;
+        }
+    } else if mode & 0o011 == 0o011 && dir.access_acl_present() == Some(false) {
+        return true;
+    }
+    let acl = match poll_blocking(narf_filesystem::acl_of_dir(
+        dir,
+        narf_filesystem::AclType::Access,
+    )) {
+        Some(Ok(acl)) => acl,
+        // `check_acl` propagates a decode failure; refusing is the safe
+        // reading of the same rule.
+        Some(Err(_)) => return false,
+        None => None,
+    };
+    if narf_filesystem::posix_access_ok_with_acl(
         narf_filesystem::FileOwner {
             uid,
             gid,
-            perms: dir.dir_mode(),
+            perms: mode,
             is_dir: true,
         },
         &accessor_for_inode(task, uid, gid),
@@ -20149,7 +20336,15 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
             write: false,
             exec: true,
         },
-    )
+        acl.as_ref(),
+    ) {
+        return true;
+    }
+    // `proc_fd_permission`: a process may always search its own `fd`
+    // directory, whoever that belongs to.
+    dir.as_any()
+        .and_then(|any| any.downcast_ref::<narf_filesystem::procfs::pid_ext::ProcFdDir>())
+        .is_some_and(|fds| same_thread_group(task, proc_pid_to_tid(fds.thread())))
 }
 
 /// `link_path_walk`'s `may_lookup` (MAY_EXEC) on every directory a walk to
@@ -20158,15 +20353,21 @@ fn dir_search_permitted_resolved(dir: &dyn narf_filesystem::DirOps, task: u64) -
 /// was reachable by anyone who could name it. The root itself is not
 /// checked, matching the `path_lookup_errno` walk.
 fn path_ancestors_searchable(path: &str, task: u64) -> bool {
+    path_searchable_below(path, 0, task)
+}
+
+/// [`path_ancestors_searchable`] for a walk that starts `skip` components
+/// into `path`: that directory is searched, and none above it.
+fn path_searchable_below(path: &str, skip: usize, task: u64) -> bool {
     let trimmed = path.trim_end_matches('/');
     let Some((parent, _leaf)) = trimmed.rsplit_once('/') else {
         return true;
     };
     let mut prefix = alloc::string::String::new();
-    for comp in parent.split('/').filter(|c| !c.is_empty()) {
+    for (above, comp) in parent.split('/').filter(|c| !c.is_empty()).enumerate() {
         prefix.push('/');
         prefix.push_str(comp);
-        if !dir_search_permitted(&prefix, task) {
+        if above + 1 >= skip && !dir_search_permitted(&prefix, task) {
             return false;
         }
     }

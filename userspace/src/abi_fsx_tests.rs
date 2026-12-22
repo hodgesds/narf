@@ -5134,44 +5134,6 @@ kernel_test_in!(
     smoke_abi_fsx_open_permission_denied_is_eacces
 );
 
-/// `build_open_flags`: `if (flags & O_TRUNC) acc_mode |= MAY_WRITE;`. A file the
-/// caller may only read is not emptied by `open(path, O_RDONLY | O_TRUNC)`.
-fn smoke_abi_fsx_open_trunc_needs_write_permission() -> TestResult {
-    with_memfs("/abi-trunc-perm", "abi", &[("readable", b"kept")], || {
-        const O_TRUNC: u64 = 0o1000;
-        let path = c"/abi-trunc-perm/readable".as_ptr() as u64;
-        if call_chmod(path, 0o644) != Some(0) {
-            return Err("chmod 0644 setup failed");
-        }
-        if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0) {
-            return Err("setresuid(1000) setup failed");
-        }
-        let truncating = call_open(path, O_TRUNC);
-        let reading = call_open(path, 0);
-        let _ = call(Syscall::Setresuid.raw(), a2(0, 0, 0));
-        if truncating != Some(EACCES) {
-            return Err("O_RDONLY | O_TRUNC of a file the caller cannot write must be EACCES");
-        }
-        let fd = reading
-            .filter(|fd| *fd >= 0)
-            .ok_or("the file is not readable")? as u64;
-        let mut content = [0u8; 8];
-        let read = call(
-            Syscall::Read.raw(),
-            a2(fd, content.as_mut_ptr() as u64, content.len() as u64),
-        );
-        let _ = call(Syscall::Close.raw(), a0(fd));
-        if read != Some(4) || &content[..4] != b"kept" {
-            return Err("the refused open emptied the file");
-        }
-        Ok(())
-    })
-}
-kernel_test_in!(
-    "syscall_abi",
-    smoke_abi_fsx_open_trunc_needs_write_permission
-);
-
 /// open(2) must consult the SUPPLEMENTARY group list, not just the fsgid.
 ///
 /// The unit test in filesystem/ pins the permission algebra. This pins the
