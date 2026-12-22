@@ -6950,9 +6950,8 @@ fn copy_fd_to_fd(
 // ── capget / capset ──────────────────────────────────────────────────
 //
 // Linux capability sets, stored per-task as three 64-bit masks
-// (effective / permitted / inheritable). NARF does not *enforce*
-// capabilities — there is no privilege separation in the microkernel
-// yet — but it round-trips them faithfully so libcap-style code works.
+// (effective / permitted / inheritable) in its credential. `capable()` and
+// its relatives read the effective set.
 //
 //   struct __user_cap_header_struct { __u32 version; int pid; };
 //   struct __user_cap_data_struct   { __u32 effective, permitted, inheritable; };
@@ -7625,7 +7624,8 @@ pub(crate) fn capable_in_own_ns(cap: u32) -> bool {
 
 /// `CAP_SETPCAP` — "modify the capability sets". The gate on
 /// `PR_SET_SECUREBITS`, because changing a securebit changes how every
-/// later capability decision is made.
+/// later capability decision is made, on `PR_CAPBSET_DROP`, and on raising
+/// the inheritable set past the permitted one.
 pub(crate) const CAP_SETPCAP: u32 = 8;
 
 pub(crate) const SECURE_NOROOT: u32 = 0;
@@ -7635,17 +7635,26 @@ pub(crate) const SECURE_KEEP_CAPS: u32 = 4;
 /// makes the bit immutable, which is what makes a securebit one-way.
 pub(crate) const SECURE_KEEP_CAPS_LOCKED: u32 = 5;
 pub(crate) const SECURE_NO_CAP_AMBIENT_RAISE: u32 = 6;
+/// Two bits that a script interpreter reads about itself
+/// (`Documentation/userspace-api/check_exec.rst`). The kernel stores them and
+/// enforces nothing.
+const SECURE_EXEC_RESTRICT_FILE: u32 = 8;
+const SECURE_EXEC_DENY_INTERACTIVE: u32 = 10;
 
 const fn issecure_mask(bit: u32) -> u64 {
     1u64 << bit
 }
 
-/// `SECURE_ALL_BITS` — the four settable bits. Each has a LOCK one
+/// `SECURE_ALL_UNPRIVILEGED`: the bits that need no CAP_SETPCAP.
+const SECURE_ALL_UNPRIVILEGED: u64 =
+    issecure_mask(SECURE_EXEC_RESTRICT_FILE) | issecure_mask(SECURE_EXEC_DENY_INTERACTIVE);
+/// `SECURE_ALL_BITS` — the settable bits. Each has a LOCK one
 /// position higher, hence `<< 1`.
 const SECURE_ALL_BITS: u64 = issecure_mask(SECURE_NOROOT)
     | issecure_mask(SECURE_NO_SETUID_FIXUP)
     | issecure_mask(SECURE_KEEP_CAPS)
-    | issecure_mask(SECURE_NO_CAP_AMBIENT_RAISE);
+    | issecure_mask(SECURE_NO_CAP_AMBIENT_RAISE)
+    | SECURE_ALL_UNPRIVILEGED;
 /// `SECURE_ALL_LOCKS`.
 const SECURE_ALL_LOCKS: u64 = SECURE_ALL_BITS << 1;
 
@@ -7668,8 +7677,10 @@ pub(crate) fn set_task_securebits(task: u64, bits: u64) {
 /// if ((((old->securebits & SECURE_ALL_LOCKS) >> 1)
 ///      & (old->securebits ^ arg2))                        /*[1]*/
 ///     || ((old->securebits & SECURE_ALL_LOCKS & ~arg2))   /*[2]*/
-///     || (arg2 & ~(SECURE_ALL_LOCKS | SECURE_ALL_BITS))   /*[3]*/
-///     || (cap_capable(...CAP_SETPCAP...) != 0))           /*[4]*/
+///     || (arg2 & ~(SECURE_ALL_LOCKS | SECURE_ALL_BITS)))  /*[3]*/
+///         return -EPERM;
+/// if (securebits_need_setpcap(old->securebits, arg2) &&
+///     !ns_capable(current_user_ns(), CAP_SETPCAP))        /*[4]*/
 ///         return -EPERM;
 /// ```
 ///
@@ -7692,7 +7703,53 @@ pub(crate) fn securebits_change_permitted(task: u64, want: u64) -> bool {
     if want & !(SECURE_ALL_LOCKS | SECURE_ALL_BITS) != 0 {
         return false;
     }
-    task_capable(task, CAP_SETPCAP)
+    // `securebits_need_setpcap`: a change of the unprivileged bits and their
+    // locks alone needs nothing. No change at all does, "for legacy reasons".
+    let changed = old ^ want;
+    let unprivileged = SECURE_ALL_UNPRIVILEGED | (SECURE_ALL_UNPRIVILEGED << 1);
+    if changed != 0 && changed & !unprivileged == 0 {
+        return true;
+    }
+    // `ns_capable(current_user_ns(), CAP_SETPCAP)`: securebits belong to the
+    // caller's credential, so its own user namespace governs them.
+    task_capable_in_own_ns(task, CAP_SETPCAP)
+}
+
+/// The bounding set of `task` (`cred->cap_bset`).
+pub(crate) fn task_bounding(task: u64) -> u64 {
+    read_caps(task).bounding
+}
+
+/// `security/commoncap.c::cap_prctl_drop`:
+///
+/// ```text
+/// if (!ns_capable(current_user_ns(), CAP_SETPCAP))
+///         return -EPERM;
+/// if (!cap_valid(cap))
+///         return -EINVAL;
+/// cap_lower(new->cap_bset, cap);
+/// ```
+///
+/// The privilege check comes first. Only the bounding set changes: the
+/// capability stays in the sets that already hold it, and the next execve
+/// (`cap_bprm_creds_from_file`) or a raise of the inheritable set
+/// ([`cap_capset`]) can no longer grant it. There is no way to put it back.
+pub(crate) fn cap_prctl_drop(task: u64, cap: u64) -> Result<(), i64> {
+    if !task_capable_in_own_ns(task, CAP_SETPCAP) {
+        return Err(EPERM);
+    }
+    if cap > CAP_LAST_CAP {
+        return Err(EINVAL);
+    }
+    let caps = read_caps(task);
+    write_caps(
+        task,
+        Caps {
+            bounding: caps.bounding & !(1u64 << cap),
+            ..caps
+        },
+    );
+    Ok(())
 }
 
 /// Seed the inheritable set — the precondition `PR_CAP_AMBIENT_RAISE`
@@ -8752,12 +8809,20 @@ pub(crate) fn cred_fork(parent: u64, child: u64) {
 /// `capset` first — enforcement that looks real and is not, which is
 /// strictly worse than an honest unenforced note.
 ///
+/// `inh_is_capped` is `cap_inh_is_capped()`: whether the caller lacks
+/// CAP_SETPCAP in its own user namespace. A holder may make inheritable any
+/// capability its bounding set still has, permitted or not.
+///
 /// Returns the new credential, or `Err(EPERM)`.
-fn cap_capset(old: Caps, effective: u64, permitted: u64, inheritable: u64) -> Result<Caps, i64> {
+fn cap_capset(
+    old: Caps,
+    effective: u64,
+    permitted: u64,
+    inheritable: u64,
+    inh_is_capped: bool,
+) -> Result<Caps, i64> {
     let subset = |a: u64, b: u64| a & !b == 0;
-    // `cap_inh_is_capped()` is 1 on any kernel without SECURE_NO_CAP_AMBIENT
-    // relaxation, which is the configuration NARF models.
-    if !subset(inheritable, old.inheritable | old.permitted) {
+    if inh_is_capped && !subset(inheritable, old.inheritable | old.permitted) {
         return Err(EPERM);
     }
     if !subset(inheritable, old.inheritable | old.bounding) {
@@ -8867,6 +8932,9 @@ pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespa
         cred.caps = Caps::boot();
         cred.keys.enter_user_ns();
     });
+    // `SECUREBITS_DEFAULT`. A lock taken outside says nothing about the new
+    // namespace: its root would otherwise exec without any capability.
+    set_task_securebits(task, 0);
 }
 
 /// Test-only: install an explicit credential for `task`, so a case can
@@ -21325,16 +21393,13 @@ const PR_SET_CHILD_SUBREAPER: u64 = 36;
 const PR_GET_CHILD_SUBREAPER: u64 = 37;
 // PR_CAP_AMBIENT reads/mutates the per-task ambient capability set. The
 // operation is selected by arg_a; arg_b names the capability (0..=63)
-// for RAISE/LOWER/IS_SET. NARF's authority is capability-object based,
-// so the ambient set is POSIX surface state (like the uid/gid table):
-// tracked so a libc consumer round-trips, not consulted for enforcement.
+// for RAISE/LOWER/IS_SET. execve adds the set to the new permitted and
+// effective sets (`cap_bprm_creds_from_file`).
 const PR_CAP_AMBIENT: u64 = 47;
-/// PR_CAPBSET_READ / PR_CAPBSET_DROP — capability bounding set probes.
-/// NARF doesn't model a bounding set (privilege = uid/gid), so READ
-/// reports every valid capability as present and DROP accepts-and-
-/// ignores. systemd's `capability_bounding_set_drop()` iterates all caps
-/// with these; a bare -1 made every service with CapabilityBoundingSet=
-/// exit 218/EXIT_CAPABILITIES.
+/// PR_CAPBSET_READ / PR_CAPBSET_DROP — the calling thread's capability
+/// bounding set, [`Caps::bounding`]. systemd's
+/// `capability_bounding_set_drop()` walks every capability with these for
+/// `CapabilityBoundingSet=`.
 const PR_CAPBSET_READ: u64 = 23;
 const PR_CAPBSET_DROP: u64 = 24;
 /// PR_GET/SET_SECUREBITS — see `PrctlState::securebits`.
