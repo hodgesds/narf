@@ -109,6 +109,10 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
     // `walked_path` carries the resolved pathname out of the branch so the
     // failure arm can re-classify the walk (ENOENT vs ENOTDIR). The fd
     // branch has no pathname and never reaches that arm.
+    // `fuse_getattr`: a caller that the filesystem does not admit is refused,
+    // unless it asks for nothing (`request_mask` is `mask & STATX_ALL`).
+    const STATX_ALL: u32 = 0xfff;
+    let mut refused = false;
     let (fs_stat, mnt_id, is_mount_root, walked_path) = if empty && dirfd >= 0 {
         let task = current_task_id();
         // Clone the FileOps out from under the fd-table lock before querying.
@@ -128,11 +132,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
-        // `fuse_getattr`.
-        if !ops.admits_caller() {
-            ctx.set_return(errno_ret(EACCES));
-            return;
-        }
+        refused = !ops.admits_caller();
         let st = {
             let (uid, gid) = ops.owners();
             (
@@ -274,8 +274,11 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         let ns_stat = None;
         let (st, executable_mount) = match ns_stat {
             Some(st) => (Ok(st), None),
-            None => match getattr_path_with_mount(&path_owned, follow_final) {
-                Ok((st, mount)) => (Ok(st), mount),
+            None => match stat_path_landing(&path_owned, follow_final) {
+                Ok((st, landing)) => {
+                    refused = landing.refused;
+                    (Ok(st), landing.mount)
+                }
                 Err(error) => (Err(error), None),
             },
         };
@@ -310,6 +313,10 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    if refused && mask & STATX_ALL != 0 {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     // dev_t (Linux `new_encode_dev`: minor bits 8+ live at bit 20) →
     // statx major/minor (`new_decode_dev`). Minors above 255 are real:
     // usbfs's `(bus - 1) * 128 + dev - 1` passes 255 from bus 3 on.
@@ -431,6 +438,21 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             })
             | mnt_id_mask,
         ..Default::default()
+    };
+    // `fuse_getattr` gives the refused caller `st_dev` and a `result_mask` of
+    // 0, and `vfs_statx_path` adds what the mount knows.
+    let out = if refused {
+        Statx {
+            stx_mask: mnt_id_mask,
+            stx_attributes: out.stx_attributes,
+            stx_attributes_mask: out.stx_attributes_mask,
+            stx_dev_major: out.stx_dev_major,
+            stx_dev_minor: out.stx_dev_minor,
+            stx_mnt_id: out.stx_mnt_id,
+            ..Default::default()
+        }
+    } else {
+        out
     };
 
     // cp_statx's arm: the destination is inspected only now, after the mask,

@@ -3211,23 +3211,20 @@ pub(crate) fn looked_up_permission(
     request: narf_filesystem::AccessRequest,
 ) -> Result<(), i64> {
     let is_dir = found.stat.mode.file_type == narf_filesystem::FileType::Dir;
+    let (mut perms, mut uid, mut gid) = (found.stat.mode.perms, found.uid, found.gid);
     let file = if is_dir {
-        if resolve_dir_absolute(&found.path).is_some_and(|dir| !dir.admits_caller()) {
-            return Err(EACCES);
+        if let Some(dir) = resolve_dir_absolute(&found.path) {
+            if let Some(granted) = dir_permission_op(&*dir) {
+                return if granted { Ok(()) } else { Err(EACCES) };
+            }
+            perms = dir.dir_mode();
+            (uid, gid) = dir.dir_owners();
         }
         None
     } else {
         resolve_file_absolute_ext(&found.path, follow)
     };
-    node_permission(
-        task,
-        file.as_deref(),
-        found.stat.mode.perms,
-        found.uid,
-        found.gid,
-        is_dir,
-        request,
-    )
+    node_permission(task, file.as_deref(), perms, uid, gid, is_dir, request)
 }
 
 /// Linux's `NAME_MAX` — the longest single pathname component.
@@ -3408,9 +3405,6 @@ struct StatLanding {
     refused: bool,
 }
 
-/// Metadata and, when a magic link changed the landed-on object, its mount.
-type PathStatWithMount = (PathStat, Option<RetainedMountIdentity>);
-
 /// On failure, the error the path's lookup failed with (Linux
 /// `filename_lookup`'s): a walk that could not be carried out (EIO, EINTR,
 /// ENOMEM) is returned as soon as it happens, without trying the path's
@@ -3423,18 +3417,15 @@ fn stat_ino_path_dir_aware_ext(
     stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut StatLanding::default())
 }
 
-/// The path half of `vfs_statx`: [`stat_ino_path_dir_aware_ext`], then the part
-/// of `vfs_getattr` that can refuse (`fuse_getattr`), as `PermissionDenied`.
-fn getattr_path_with_mount(
+/// The lookup of `vfs_statx`: [`stat_ino_path_dir_aware_ext`], with what
+/// `vfs_getattr` and `vfs_statx_path` then need to know.
+fn stat_path_landing(
     path: &str,
     follow_final: bool,
-) -> Result<PathStatWithMount, narf_filesystem::FsError> {
+) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let mut landing = StatLanding::default();
     let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
-    if landing.refused {
-        return Err(narf_filesystem::FsError::PermissionDenied);
-    }
-    Ok((stat, landing.mount))
+    Ok((stat, landing))
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -3699,6 +3690,14 @@ struct DirFdFile {
 impl narf_filesystem::FileOps for DirFdFile {
     fn admits_caller(&self) -> bool {
         self.dir.admits_caller()
+    }
+
+    fn mode_check(&self) -> narf_filesystem::ModeCheck {
+        self.dir.mode_check()
+    }
+
+    fn access<'a>(&'a self, mask: u32) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.dir_access(mask)
     }
 
     fn ino(&self) -> u64 {

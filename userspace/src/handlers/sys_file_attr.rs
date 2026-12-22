@@ -191,6 +191,11 @@ pub(crate) fn sys_file_getattr(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
+    // `fuse_priv_ioctl_prepare`.
+    if !target.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     // `fileattr_to_file_attr`: the inode's FS_*_FL word, reported as the
     // xfs-style xflags this ABI uses. NARF models the two the VFS enforces.
     let flags = file_attr_flags(&target);
@@ -308,6 +313,12 @@ pub(crate) fn sys_file_setattr(ctx: &mut dyn TrapContext) {
     let (uid, gid, ..) = target.meta();
     if !inode_owner_or_capable(task, uid, gid) {
         ctx.set_return(errno_ret(EPERM));
+        return;
+    }
+    // Then `vfs_fileattr_get` of the old flags, and with it
+    // `fuse_priv_ioctl_prepare`.
+    if !target.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
         return;
     }
     let current = file_attr_flags(&target);

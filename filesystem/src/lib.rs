@@ -1861,6 +1861,12 @@ pub trait FileOps: Send + Sync {
         true
     }
 
+    /// [`DirOps::mode_check`] for a file. A regular one without any execute bit
+    /// may not be executed, whoever decides.
+    fn mode_check(&self) -> ModeCheck {
+        ModeCheck::Vfs
+    }
+
     /// Signal an eventfd from a kernel producer, including the overflow
     /// sentinel reserved to kernel signals. Other file types return false.
     fn signal_eventfd(&self) -> bool {
@@ -3264,6 +3270,19 @@ pub struct InodeKey {
     pub ino: u64,
 }
 
+/// Who says what an inode's mode allows a caller that the filesystem admits
+/// ([`DirOps::admits_caller`]). Only FUSE leaves the default (`fuse_permission`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ModeCheck {
+    /// The VFS, by the owners, the mode and the ACL (`generic_permission`).
+    Vfs,
+    /// The VFS, once [`DirOps::refresh_mode`] has fetched them.
+    Refresh,
+    /// The filesystem's server, for each request it gets. The VFS lets
+    /// everything through.
+    Server,
+}
+
 /// Per-directory async op surface. `lookup` is synchronous because
 /// the only Stage-3 directory implementation (initramfs) is a flat
 /// in-memory map; Stage 4 backing-store directories will need an
@@ -3277,6 +3296,22 @@ pub trait DirOps: Send + Sync {
     /// A directory or file that shows another one's inode has to forward it.
     fn admits_caller(&self) -> bool {
         true
+    }
+
+    /// Who checks the mode. To be forwarded like [`Self::admits_caller`].
+    fn mode_check(&self) -> ModeCheck {
+        ModeCheck::Vfs
+    }
+
+    /// Bring [`Self::dir_owners`] and [`Self::dir_mode`] up to date, where
+    /// [`Self::mode_check`] asks for it.
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// [`FileOps::access`] for a directory.
+    fn dir_access<'a>(&'a self, _mask: u32) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     /// Whether something can be made here that `uid` and `gid` own
@@ -5798,8 +5833,15 @@ pub fn resolve_pinned_async<'a>(
             // fall through to the reference walk, which misses in
             // the covering filesystem and reports NotFound without
             // publishing a negative over the placeholder.
-            if pathwalk::cached_child(&current, &seg)
-                .is_some_and(|cached| cached.is_mountpoint_placeholder())
+            //
+            // The same table is all there is to ask on the way to an object
+            // the caller holds, where the way leads through a filesystem that
+            // does not admit it.
+            let table_only = search.as_deref().is_some_and(PinnedSearch::on_exempt_way)
+                && (current.directory()).is_some_and(|dir| !dir.admits_caller());
+            if table_only
+                || pathwalk::cached_child(&current, &seg)
+                    .is_some_and(|cached| cached.is_mountpoint_placeholder())
             {
                 match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
                     Some(Ok(MountChildCross::Directory(root, link))) => {
@@ -6312,9 +6354,7 @@ pub fn resolve_pinned_async<'a>(
                     None,
                 );
             };
-            // The way to an object that the caller holds is not searched.
-            let exempt = search.as_deref().is_some_and(PinnedSearch::on_exempt_way);
-            if !exempt && !current_dir.admits_caller() {
+            if !current_dir.admits_caller() {
                 remaining.push_front(seg);
                 let error = Some(FsError::PermissionDenied);
                 return outcome(current, current_mount, remaining, error, None);

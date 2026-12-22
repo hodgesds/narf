@@ -604,8 +604,19 @@ Without `allow_other` only a task whose real, effective and saved ids are all
 mounter's user namespace (`fuse_allow_current_process`). Anybody else, root
 included, gets EACCES ahead of every other permission check and without a
 request to the daemon: from path walks through the mount, open, access, stat,
-attribute, xattr, ioctl and directory changes. statfs succeeds with zeroes and
-FUSE_SUPER_MAGIC, and reads and writes of a file already open go on. Names
+attribute changes, ioctl, directory changes, listxattr, and reading or writing
+`user.*` xattrs, by path and by descriptor. A statx whose mask names none of
+`STATX_ALL` succeeds and tells only `st_dev` and what the mount knows
+(`fuse_getattr`), an `O_PATH` open through `/proc/<pid>/fd` is not refused,
+statfs succeeds with zeroes and FUSE_SUPER_MAGIC, and reads and writes of a
+file already open go on. For an admitted caller the VFS checks no modes unless
+the mount has `default_permissions` (`fuse_permission`): the daemon decides,
+and gets FUSE_ACCESS for access(2), chdir(2) and chroot(2); only a regular
+file without any execute bit stays not executable. With `default_permissions`
+the VFS goes by the owner and mode that the daemon reports, which it asks for
+again with FUSE_GETATTR when a directory's have expired. The mount listings
+show `user_id`, `group_id`, `default_permissions`, `allow_other` and
+`max_read` as given (`fuse_show_options`). Names
 without a usable constructor, including XFS and the unconnected 9p/virtiofs
 transports, return ENODEV and are absent from `/proc/filesystems`.
 

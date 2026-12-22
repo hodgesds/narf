@@ -40,8 +40,8 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind,
-    ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NsOwner, PrivatePfnMap,
+    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -328,6 +328,18 @@ impl DirOps for IdmappedDir {
 
     fn admits_caller(&self) -> bool {
         self.inner.admits_caller()
+    }
+
+    fn mode_check(&self) -> ModeCheck {
+        self.inner.mode_check()
+    }
+
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.inner.refresh_mode()
+    }
+
+    fn dir_access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
+        self.inner.dir_access(mask)
     }
 
     fn ino(&self) -> u64 {
@@ -665,6 +677,10 @@ impl FileOps for IdmappedFile {
 
     fn admits_caller(&self) -> bool {
         self.inner.admits_caller()
+    }
+
+    fn mode_check(&self) -> ModeCheck {
+        self.inner.mode_check()
     }
 
     fn signal_eventfd(&self) -> bool {

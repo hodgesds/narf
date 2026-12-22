@@ -81,13 +81,15 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         // question directly — no second walk. A dentry with no `DirOps`
         // handle falls back to the string check on the rendered path.
         let permitted = match dir.directory() {
-            Some(ops) => dir_search_permitted_resolved(&*ops, task),
+            Some(ops) => dir_enter_permission(&*ops, task),
             None => pinned
                 .as_ref()
-                .is_some_and(|p| dir_search_permitted(&p.host_path, task)),
+                .is_some_and(|p| dir_search_permitted(&p.host_path, task))
+                .then_some(())
+                .ok_or(EACCES),
         };
-        if !permitted {
-            ctx.set_return(errno_ret(EACCES));
+        if let Err(errno) = permitted {
+            ctx.set_return(errno_ret(errno));
             return;
         }
         // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is
@@ -149,8 +151,8 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    if resolved_dir.is_some_and(|dir| !dir_search_permitted_resolved(&*dir, task)) {
-        ctx.set_return(errno_ret(EACCES));
+    if let Some(Err(errno)) = resolved_dir.map(|dir| dir_enter_permission(&*dir, task)) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is on.

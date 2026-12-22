@@ -3611,10 +3611,20 @@ kernel_test_in!(
 /// Mount a fresh `/dev/fuse` connection at `target` (NUL-terminated) with
 /// `options` after `fd=`. Nobody answers its requests.
 fn mount_fuse(target: &[u8], options: &str) -> Option<i64> {
+    let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+    mount_fuse_on(dev, target, options)
+}
+
+/// [`mount_fuse`] on the connection of `dev`.
+fn mount_fuse_on(
+    dev: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    target: &[u8],
+    options: &str,
+) -> Option<i64> {
     let fd = crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: narf_filesystem::fuse_conn::DevFuse::open_new(),
+            ops: dev,
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -3762,9 +3772,6 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
             if fuse_root_calls(root) != [Some(0); 2] {
                 return Err("the mounting user cannot use the mount");
             }
-            if call_access(root.as_ptr() as u64, 0) != Some(0) {
-                return Err("access(F_OK) by the mounting user failed");
-            }
             Ok(())
         })();
         crate::handlers::__test_uidgid_reset();
@@ -3779,6 +3786,250 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_fsx_fuse_without_allow_other_is_the_mounters
+);
+
+/// Look `name` up in `dir` of the filesystem behind `conn`, whose server says
+/// that it is a regular file of uid 1000.
+fn fuse_lookup(
+    conn: &narf_filesystem::fuse_conn::FuseConnection,
+    dir: &dyn narf_filesystem::DirOps,
+    name: &str,
+) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+    use core::task::{Context, Poll, Waker};
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseOutHeader, S_IFREG,
+    };
+
+    const FUSE_LOOKUP: u32 = 1;
+    let mut lookup = dir.lookup_async(name);
+    let mut cx = Context::from_waker(Waker::noop());
+    if core::future::Future::poll(lookup.as_mut(), &mut cx).is_ready() {
+        return None;
+    }
+    let unique = loop {
+        let header: FuseInHeader = pod_from_bytes(&conn.dequeue_request()?)?;
+        if header.opcode == FUSE_LOOKUP {
+            break header.unique;
+        }
+    };
+    let entry = pod_as_bytes(&FuseEntryOut {
+        nodeid: 2,
+        attr: FuseAttr {
+            ino: 2,
+            mode: S_IFREG | 0o644,
+            nlink: 1,
+            uid: 1000,
+            gid: 1000,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut reply = pod_as_bytes(&FuseOutHeader {
+        len: (core::mem::size_of::<FuseOutHeader>() + entry.len()) as u32,
+        error: 0,
+        unique,
+    });
+    reply.extend_from_slice(&entry);
+    conn.complete_reply(&reply).ok()?;
+    match core::future::Future::poll(lookup.as_mut(), &mut cx) {
+        Poll::Ready(file) => file.ok(),
+        Poll::Pending => None,
+    }
+}
+
+/// Without `default_permissions` the server decides what the mounting user may
+/// do (`fuse_permission`), whatever the mode. A refused caller gets nothing
+/// from an inherited descriptor either.
+fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
+    use narf_filesystem::fuse::{pod_from_bytes, FuseInHeader};
+    use narf_filesystem::fuse_conn::{DevFuse, FuseConnection};
+
+    const FUSE_INIT: u32 = 26;
+    const O_PATH: u64 = 0o10_000_000;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const STATX_ALL: u32 = 0xfff;
+    const STATX_MODE: u64 = 2;
+    const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
+    const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
+
+    // Root, with a descriptor that the mounting user opened.
+    fn refused_by_descriptor(root: &[u8], fd: u64) -> Result<(), &'static str> {
+        let name = b"user.narf\0".as_ptr() as u64;
+        let value = [1u8; 1];
+        let mut flags = [0u8; 4];
+        let flags = flags.as_mut_ptr() as u64;
+        let mut stx = [0u8; 256];
+        let empty = b"\0".as_ptr() as u64;
+        for (result, why) in [
+            (
+                call(
+                    Syscall::Fsetxattr.raw(),
+                    a4(fd, name, value.as_ptr() as u64, 1, 0),
+                ),
+                "fsetxattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Fgetxattr.raw(), a3(fd, name, 0, 0)),
+                "fgetxattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Fremovexattr.raw(), a1(fd, name)),
+                "fremovexattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Flistxattr.raw(), a2(fd, 0, 0)),
+                "flistxattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Ioctl.raw(), a2(fd, FS_IOC_GETFLAGS, flags)),
+                "FS_IOC_GETFLAGS by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Ioctl.raw(), a2(fd, FS_IOC_SETFLAGS, flags)),
+                "FS_IOC_SETFLAGS by a stranger is not EACCES",
+            ),
+            (
+                call(
+                    Syscall::Statx.raw(),
+                    a4(
+                        fd,
+                        empty,
+                        AT_EMPTY_PATH,
+                        STATX_MODE,
+                        stx.as_mut_ptr() as u64,
+                    ),
+                ),
+                "statx for the mode by a stranger is not EACCES",
+            ),
+        ] {
+            if result != Some(EACCES) {
+                return Err(why);
+            }
+        }
+        // `fuse_getattr` lets a statx that asks for nothing through.
+        for (dirfd, path, flags) in [
+            (fd, empty, AT_EMPTY_PATH),
+            (AT_FDCWD, root.as_ptr() as u64, 0),
+        ] {
+            stx.fill(0xff);
+            let args = a4(dirfd, path, flags, 0, stx.as_mut_ptr() as u64);
+            if call(Syscall::Statx.raw(), args) != Some(0) {
+                return Err("statx with an empty mask by a stranger failed");
+            }
+            let mask = u32::from_ne_bytes([stx[0], stx[1], stx[2], stx[3]]);
+            // `stx_mode` and `stx_ino`.
+            if mask & STATX_ALL != 0 || stx[28..30] != [0; 2] || stx[32..40] != [0; 8] {
+                return Err("statx with an empty mask told a stranger about the inode");
+            }
+        }
+        // `nd_jump_link` and an `O_PATH` open ask no permission.
+        let link = alloc::format!("/proc/self/fd/{fd}\0");
+        match call_open(link.as_ptr() as u64, O_PATH) {
+            Some(again) if again >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(again as u64));
+            }
+            _ => return Err("an O_PATH open of an inherited descriptor's link failed"),
+        }
+        if call_open(link.as_ptr() as u64, 0) != Some(EACCES) {
+            return Err("reopening an inherited descriptor by a stranger is not EACCES");
+        }
+        if crate::handlers::create_unix_socket_node("/abi-fuse-mine/sock") != Err(-EACCES) {
+            return Err("binding a socket in the mount by a stranger is not EACCES");
+        }
+        Ok(())
+    }
+
+    fn run(root: &[u8], conn: &FuseConnection) -> Result<(), &'static str> {
+        let (shown, dir) =
+            crate::handlers::current_resolve_absolute("/abi-fuse-mine", |fs, root, _| {
+                (fs.show_options(), root.directory())
+            })
+            .ok_or("the fuse filesystem is not mounted")?;
+        let dir = dir.ok_or("the fuse filesystem has no root directory")?;
+        if shown != ",user_id=1000,group_id=1000,max_read=131072" {
+            return Err("the mount options are not fuse_show_options'");
+        }
+
+        let ops = fuse_lookup(conn, &*dir, "file").ok_or("could not look a file up")?;
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops,
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            },
+        )
+        .ok_or("could not install the file")?;
+        crate::mqueue::register_fd_path(FAKE_TASK, fd, "/abi-fuse-mine/file", None);
+        refused_by_descriptor(root, u64::from(fd))?;
+        while let Some(request) = conn.dequeue_request() {
+            let header: FuseInHeader =
+                pod_from_bytes(&request).ok_or("the server got a malformed request")?;
+            // The mount's own FUSE_INIT is sent in the background.
+            if header.opcode != FUSE_INIT {
+                return Err("a refused call reached the server");
+            }
+        }
+
+        // The mounting user, without a capability. The root is root's, with
+        // mode 0755, as far as the VFS knows.
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
+        if crate::handlers::may_create_in(&*dir, FAKE_TASK).is_err()
+            || crate::handlers::may_delete_in(&*dir, 2000, 2000, FAKE_TASK).is_err()
+        {
+            return Err("the mounting user may not change the mount's root");
+        }
+        // With the server gone, a call that gets as far as asking it is
+        // ENOTCONN.
+        conn.disconnect();
+        let child = b"/abi-fuse-mine/new\0".as_ptr() as u64;
+        let root = root.as_ptr() as u64;
+        for (result, why) in [
+            (
+                call_mkdir(child, 0o755),
+                "mkdir by the mounting user did not get to the server",
+            ),
+            (
+                call_access(root, 2),
+                "access(W_OK) by the mounting user did not get to the server",
+            ),
+            (
+                call(Syscall::Chdir.raw(), a0(root)),
+                "chdir by the mounting user did not get to the server",
+            ),
+        ] {
+            if result != Some(ENOTCONN) {
+                return Err(why);
+            }
+        }
+        crate::handlers::__test_uidgid_reset();
+        if call_mkdir(child, 0o755) != Some(EACCES) {
+            return Err("mkdir by a stranger is not EACCES once the server is gone");
+        }
+        Ok(())
+    }
+
+    with_setup(|| {
+        let root = b"/abi-fuse-mine\0";
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let options = ",rootmode=40000,user_id=1000,group_id=1000,max_read=131072";
+        if mount_fuse_on(dev, root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        let outcome = run(root, &conn);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_server_decides_for_the_mounter
 );
 
 /// `allow_other` opens the mount to everybody in the mounter's user namespace.

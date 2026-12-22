@@ -239,6 +239,9 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
         Some(Err(narf_filesystem::FsError::BadChecksum)) => {
             ctx.set_return(errno_ret(EBADMSG))
         }
+        Some(Err(error @ narf_filesystem::FsError::NotConnected)) => {
+            ctx.set_return(errno_ret(copy_fs_errno(error)))
+        }
         _ => ctx.set_return(errno_ret(EPERM)),
     }
 }

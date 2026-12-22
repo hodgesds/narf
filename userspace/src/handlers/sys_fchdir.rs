@@ -85,8 +85,8 @@ pub(crate) fn sys_fchdir(ctx: &mut dyn TrapContext) {
     // permissions can have changed since the open, and Linux re-checks
     // here rather than trusting the fd. The fd's own directory answers
     // with its LIVE owners/mode, so a chmod after the open is honoured.
-    if !dir_search_permitted_resolved(&*dir, task) {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(errno) = dir_enter_permission(&*dir, task) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     // `set_fs_pwd(current->fs, &fd_file(f)->f_path)`: the cwd takes a

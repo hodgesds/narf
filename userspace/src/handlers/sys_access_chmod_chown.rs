@@ -214,7 +214,14 @@ fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, e
     // every directory (especially a mount root) as ENOENT makes systemd undo
     // the successful mount and abort PID 1.
     if let Some(dir) = resolve_dir_absolute(path) {
-        if !dir.admits_caller() {
+        if let Some(answer) = dir_server_access(&*dir, mode) {
+            ctx.set_return(match answer {
+                Ok(()) => SyscallReturn::ok(0),
+                Err(errno) => errno_ret(errno),
+            });
+            return;
+        }
+        if dir_permission_op(&*dir) == Some(false) {
             ctx.set_return(errno_ret(EACCES));
             return;
         }
@@ -240,7 +247,7 @@ fn access_file(
 ) {
     // `fuse_permission` asks this even for F_OK, and of the caller's own
     // credential: the ids that access(2) puts in its place are not looked at.
-    if !file.admits_caller() {
+    if file_permission_op(&**file) == Some(false) {
         ctx.set_return(errno_ret(EACCES));
         return;
     }
@@ -290,7 +297,7 @@ fn access_file(
                 eaccess,
             );
         }
-        _ => ctx.set_return(errno_ret(EIO)),
+        Some(Err(error)) => ctx.set_return(errno_ret(copy_fs_errno(error))),
     }
 }
 

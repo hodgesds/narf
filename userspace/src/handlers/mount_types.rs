@@ -288,7 +288,7 @@ fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
             narf_filesystem::fuse_conn::FuseAccess {
                 user_id,
                 group_id,
-                allow_other: options.allow_other,
+                options,
                 user_ns: ns_owner_for(task),
             },
         ),

@@ -6230,7 +6230,9 @@ fn smoke_fs_fuse_mount_options() -> TestResult {
         fd: 7,
         user_id: 1000,
         group_id: 100,
+        default_permissions: false,
         allow_other: false,
+        max_read: Some(131_072),
     };
     if FuseMountOptions::parse(all) != Ok(expected) {
         return TestResult::Fail("the options of an ordinary mount were misread");
@@ -6239,6 +6241,7 @@ fn smoke_fs_fuse_mount_options() -> TestResult {
     if FuseMountOptions::parse(&shared)
         != Ok(FuseMountOptions {
             user_id: 5,
+            default_permissions: true,
             allow_other: true,
             ..expected
         })
@@ -6259,6 +6262,7 @@ fn smoke_fs_fuse_mount_options() -> TestResult {
         "fd=7,rootmode=40000,user_id=0,group_id=0,max_read=lots",
         "fd=7,rootmode=40000,user_id=0,group_id=0,blksize=512",
         "fd=7,rootmode=40000,user_id=0,group_id=0,allow_other=1",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,default_permissions=1",
     ] {
         if FuseMountOptions::parse(bad) != Err(FsError::InvalidData) {
             return TestResult::Fail("a missing or malformed option was accepted");
@@ -6272,7 +6276,8 @@ kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_mount_options);
 /// caller, and that a refused walk does not reach the daemon.
 fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
     use crate::fuse_conn::{
-        FuseAccess, FuseCaller, FuseConnection, FuseFs, __test_swap_caller_provider,
+        FuseAccess, FuseCaller, FuseCallerProvider, FuseConnection, FuseFs, FuseMountOptions,
+        __test_swap_caller_provider,
     };
     use crate::{FsError, FsInstance, FsStat, NsOwner};
     use alloc::sync::Arc;
@@ -6284,13 +6289,17 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
     static IN_USER_NS: AtomicU8 = AtomicU8::new(1);
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
 
-    fn caller(_: Option<&dyn NsOwner>) -> FuseCaller {
+    static CALLER: FuseCallerProvider = FuseCallerProvider { ids, in_user_ns };
+
+    fn ids() -> FuseCaller {
         let uid = UID.load(Ordering::Relaxed);
         FuseCaller {
             uids: [uid, uid, SUID.load(Ordering::Relaxed)],
             gids: [GID.load(Ordering::Relaxed); 3],
-            in_user_ns: IN_USER_NS.load(Ordering::Relaxed) != 0,
         }
+    }
+    fn in_user_ns(_: Option<&dyn NsOwner>) -> bool {
+        IN_USER_NS.load(Ordering::Relaxed) != 0
     }
     fn become_ids(uid: u32, suid: u32, gid: u32) {
         UID.store(uid, Ordering::Relaxed);
@@ -6302,7 +6311,14 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         let fs = FuseFs::new("fuse-access", Arc::clone(&conn)).with_access(FuseAccess {
             user_id: 1000,
             group_id: 100,
-            allow_other,
+            options: FuseMountOptions {
+                fd: 7,
+                user_id: 1000,
+                group_id: 100,
+                default_permissions: false,
+                allow_other,
+                max_read: None,
+            },
             user_ns: None,
         });
         (conn, Arc::new(fs))
@@ -6386,7 +6402,7 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         }
         Ok(())
     };
-    let saved = __test_swap_caller_provider(Some(caller));
+    let saved = __test_swap_caller_provider(Some(&CALLER));
     let outcome = run();
     __test_swap_caller_provider(saved);
     match outcome {
@@ -6398,6 +6414,138 @@ kernel_test_in!(
     "filesystem/fuse-portal",
     smoke_fs_fuse_admits_the_mounter_or_allow_other
 );
+
+/// `fuse_permission`: whose check it is with and without
+/// `default_permissions`, and `fuse_show_options`.
+fn smoke_fs_fuse_default_permissions() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode, S_IFDIR,
+    };
+    use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
+    use crate::{FsError, FsInstance, ModeCheck};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    /// The root is 1000:100's with mode 1770, for as long as anybody may care,
+    /// and there is no FUSE_ACCESS.
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode != FuseOpcode::Getattr as u32 {
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let out = FuseAttrOut {
+            attr_valid: u64::MAX,
+            attr: FuseAttr {
+                ino: 1,
+                mode: S_IFDIR | 0o1770,
+                nlink: 2,
+                uid: 1000,
+                gid: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Some(fuse_reply(header.unique, 0, &pod_as_bytes(&out)))
+    }
+    let mounted = |options: FuseMountOptions| {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-modes", Arc::clone(&conn)).with_access(FuseAccess {
+            user_id: 1000,
+            group_id: 100,
+            options,
+            user_ns: None,
+        });
+        (conn, fs)
+    };
+
+    let plain = FuseMountOptions {
+        fd: 7,
+        user_id: 1000,
+        group_id: 100,
+        default_permissions: false,
+        allow_other: false,
+        max_read: None,
+    };
+    let bare = FuseFs::new("fuse-modes", Arc::new(FuseConnection::new()));
+    if bare.root().mode_check() != ModeCheck::Vfs || !bare.show_options().is_empty() {
+        return TestResult::Fail("a filesystem that nobody mounted has the options of one");
+    }
+
+    let (conn, fs) = mounted(plain);
+    if fs.show_options() != ",user_id=1000,group_id=100" {
+        return TestResult::Fail("the options of a plain mount are not fuse_show_options'");
+    }
+    let root = fs.root();
+    if root.mode_check() != ModeCheck::Server {
+        return TestResult::Fail("the VFS checks modes without default_permissions");
+    }
+    // Shown through an ID mapping, it is the same server that decides.
+    let fs: Arc<dyn FsInstance> = Arc::new(fs);
+    let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let mapped = crate::idmap::IdmappedFs::mapped(&fs, map);
+    if mapped.root().mode_check() != ModeCheck::Server {
+        return TestResult::Fail("the VFS checks modes on an ID-mapped mount");
+    }
+    // A server without FUSE_ACCESS allows everything, and is asked once.
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let dir = Arc::clone(&root);
+    narf_scheduler::spawn(async move {
+        let allowed = dir.dir_access(2).await == Ok(());
+        OUTCOME.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a server without FUSE_ACCESS refused an access");
+    }
+    if !matches!(crate::procfs::poll_once(root.dir_access(2)), Some(Ok(()))) {
+        return TestResult::Fail("FUSE_ACCESS was sent again to a server without it");
+    }
+
+    let (conn, fs) = mounted(FuseMountOptions {
+        default_permissions: true,
+        allow_other: true,
+        max_read: Some(512),
+        ..plain
+    });
+    if fs.show_options()
+        != ",user_id=1000,group_id=100,default_permissions,allow_other,max_read=4096"
+    {
+        return TestResult::Fail("the options shown are not fuse_show_options'");
+    }
+    let root = fs.root();
+    if root.mode_check() != ModeCheck::Refresh {
+        return TestResult::Fail("default_permissions goes by attributes that nobody fetched");
+    }
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let dir = Arc::clone(&root);
+    narf_scheduler::spawn(async move {
+        let fetched = dir.refresh_mode().await == Ok(());
+        OUTCOME.store(if fetched { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("the root's attributes could not be fetched");
+    }
+    if root.mode_check() != ModeCheck::Vfs
+        || root.dir_mode() != 0o1770
+        || root.dir_owners() != (1000, 100)
+    {
+        return TestResult::Fail("default_permissions does not go by the server's attributes");
+    }
+    // Without a server there is nothing to go by.
+    conn.disconnect();
+    match crate::procfs::poll_once(root.refresh_mode()) {
+        Some(Err(FsError::NotConnected)) => TestResult::Pass,
+        _ => TestResult::Fail("the attributes of a disconnected filesystem were fetched"),
+    }
+}
+kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_default_permissions);
 
 fn smoke_fs_fuse_sysfs_connection_controls() -> TestResult {
     use crate::fuse_conn::DevFuse;

@@ -195,7 +195,8 @@ struct OverlayMount {
     root_lowers: Vec<Layer>,
     /// Whether every layer admits the mounter ([`DirOps::admits_caller`]).
     /// Whoever uses the overlay, its layers are used with the mounter's
-    /// credential (`ovl_permission`, `ovl_override_creds`).
+    /// credential (`ovl_permission`, `ovl_override_creds`). The overlay's own
+    /// mode check is the VFS's, whatever a layer's [`DirOps::mode_check`] is.
     admitted: bool,
     /// Held while a directory is copied up or a name is created, renamed or
     /// removed, so none of them sees a name, or an [`UpperDir`]'s place in the

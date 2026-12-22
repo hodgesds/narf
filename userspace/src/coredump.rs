@@ -1364,6 +1364,14 @@ fn dump_to_file(
         return;
     }
 
+    // `may_lookup`, which comes ahead of any lookup in the directory.
+    if !parent.admits_caller() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} may not create core file in target directory; skipping core dump"
+        );
+        return;
+    }
     // `filename_unlinkat` and `filp_open(O_CREAT | O_EXCL, 0600)` run with
     // the crashing task's credentials: without write permission on the
     // directory there is no core, and nothing of anyone else's is removed

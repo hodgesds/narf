@@ -77,11 +77,15 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         // has. A dentry with no `DirOps` handle falls back to the
         // string check on the rendered path.
         let permitted = match dir.directory() {
-            Some(ops) => dir_search_permitted_resolved(&*ops, task),
-            None => pinned.as_ref().is_some_and(|p| dir_search_permitted(&p.host_path, task)),
+            Some(ops) => dir_enter_permission(&*ops, task),
+            None => pinned
+                .as_ref()
+                .is_some_and(|p| dir_search_permitted(&p.host_path, task))
+                .then_some(())
+                .ok_or(EACCES),
         };
-        if !permitted {
-            ctx.set_return(errno_ret(EACCES));
+        if let Err(errno) = permitted {
+            ctx.set_return(errno_ret(errno));
             return;
         }
         // `fs/open.c::SYSCALL_DEFINE1(chroot)`:
