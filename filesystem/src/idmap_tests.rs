@@ -55,9 +55,12 @@ fn container_map() -> Arc<IdMap> {
     IdMap::new(ids(), ids())
 }
 
+/// A filesystem as itself, and as it looks through an ID-mapped mount.
+type Mounts = (Arc<dyn FsInstance>, Arc<dyn FsInstance>);
+
 /// A filesystem with the files `f` (owned by 5:6) and `d/g` (7:7), and `x`,
 /// whose owner 5000 the map leaves out; as itself, and ID-mapped.
-fn fixture() -> Result<(Arc<dyn FsInstance>, Arc<dyn FsInstance>), &'static str> {
+fn fixture() -> Result<Mounts, &'static str> {
     let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("idmap-src"));
     let root = fs.root();
     let make = |dir: &Arc<dyn DirOps>, name: &str, uid, gid| {
