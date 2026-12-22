@@ -230,6 +230,12 @@ options, creator uid/gid and whether this is the initial mount namespace.
   callback; `register_block_fstype` also records the block-device requirement.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
+- `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
+  CAP_SYS_ADMIN a new instance takes, as Linux's `FS_USERNS_MOUNT` and
+  `fc->user_ns` do: `Host` unless the type says otherwise, `User` (tmpfs, ramfs,
+  devpts, bpf, binfmt_misc, overlay, fuse), `Pid` (proc), `Net` (sysfs), `Ipc`
+  (mqueue) or `Cgroup` (cgroup, cgroup2). An alias has its type's. The mount
+  system calls ask it; `init` does not, so a kernel caller may build any type.
 - `registered_fstypes()` snapshots this same catalog for `/proc/filesystems`,
   including unmounted types and the correct `nodev` classification.
 - Registration and lookup never probe devices or construct instances. Callback

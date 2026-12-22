@@ -88,6 +88,24 @@ enum Constructor {
     Context(FsInit),
 }
 
+/// Whose CAP_SYS_ADMIN it takes to make a new instance of a type, beside the
+/// one over the mount namespace it goes into (`mount_capable`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountOwner {
+    /// The host's: a type without `FS_USERNS_MOUNT`.
+    Host,
+    /// That of the mounter's user namespace.
+    User,
+    /// That of the user namespace owning the mounter's PID namespace.
+    Pid,
+    /// That of the user namespace owning the mounter's network namespace.
+    Net,
+    /// That of the user namespace owning the mounter's IPC namespace.
+    Ipc,
+    /// That of the user namespace owning the mounter's cgroup namespace.
+    Cgroup,
+}
+
 /// Registered type, separate from a mounted `FsInstance`.
 #[derive(Clone, Copy, Debug)]
 pub struct FileSystemType {
@@ -99,6 +117,9 @@ pub struct FileSystemType {
     /// `mount(2)` accepts for a Linux type (`shm`, `procfs`, `fat32`, ...) is
     /// not a registered Linux type, so it is left out (see [`Self::alias`]).
     pub listed: bool,
+    /// Who may make an instance of it. The mount system calls ask; `init`
+    /// does not.
+    pub owner: MountOwner,
     constructor: Constructor,
 }
 
@@ -109,8 +130,16 @@ impl FileSystemType {
             requires_device: false,
             subtypes: false,
             listed: true,
+            owner: MountOwner::Host,
             constructor: Constructor::Context(init),
         }
+    }
+
+    /// This descriptor for a type that Linux gives `FS_USERNS_MOUNT`. `owner`
+    /// is the namespace its `init_fs_context` puts in `fc->user_ns`.
+    pub const fn owned_by(mut self, owner: MountOwner) -> Self {
+        self.owner = owner;
+        self
     }
 
     /// This descriptor as an alias: mountable by name, not listed in
@@ -217,6 +246,7 @@ pub fn register_fstype(name: &'static str, builder: FsBuilder) {
         requires_device: false,
         subtypes: false,
         listed: true,
+        owner: MountOwner::Host,
         constructor: Constructor::Simple(builder),
     });
 }
@@ -236,6 +266,7 @@ pub fn register_block_fstype_ctx(name: &'static str, init: FsInit) {
         requires_device: true,
         subtypes: false,
         listed: true,
+        owner: MountOwner::Host,
         constructor: Constructor::Context(init),
     });
 }
@@ -249,6 +280,7 @@ pub fn register_block_fstype_alias_ctx(name: &'static str, init: FsInit) {
             requires_device: true,
             subtypes: false,
             listed: true,
+            owner: MountOwner::Host,
             constructor: Constructor::Context(init),
         }
         .alias(),
@@ -261,6 +293,7 @@ pub fn register_block_fstype(name: &'static str, builder: FsBuilder) {
         requires_device: true,
         subtypes: false,
         listed: true,
+        owner: MountOwner::Host,
         constructor: Constructor::Simple(builder),
     });
 }

@@ -7840,6 +7840,51 @@ pub(crate) fn mount_admin(task: u64) -> bool {
     }
 }
 
+/// `fs/super.c::mount_capable` — may the current task make a new instance of
+/// `fs_type`? Asked beside [`mount_admin`], which is about where the instance
+/// goes. A type that is not made for user namespaces takes the host's
+/// CAP_SYS_ADMIN, whoever owns the mount namespace.
+pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
+    #[cfg(feature = "container")]
+    {
+        use narf_filesystem::MountOwner;
+        let task = current_task_id();
+        let owner = match fs_type.owner {
+            MountOwner::Host => return capable(CAP_SYS_ADMIN),
+            MountOwner::User => crate::namespaces::current_user_ns(task),
+            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            // No network namespace of its own: the host's.
+            MountOwner::Net => match crate::namespaces::current_net_ns(task) {
+                Some(net_ns) => net_ns.owner_user_ns(),
+                None => return capable(CAP_SYS_ADMIN),
+            },
+            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            #[cfg(feature = "cgroup")]
+            MountOwner::Cgroup => {
+                let pid = task_to_pid_raw(task).unwrap_or(task);
+                let cgroup_ns = narf_filesystem::cgroupfs::cgroup_namespace_of(pid);
+                return match cgroup_ns.owner().and_then(|owner| {
+                    owner
+                        .as_any()
+                        .downcast_ref::<crate::namespaces::UserNamespace>()
+                }) {
+                    Some(user_ns) => task_ns_capable(task, user_ns, CAP_SYS_ADMIN),
+                    None => capable(CAP_SYS_ADMIN),
+                };
+            }
+            #[cfg(not(feature = "cgroup"))]
+            MountOwner::Cgroup => return capable(CAP_SYS_ADMIN),
+        };
+        task_ns_capable(task, &owner, CAP_SYS_ADMIN)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        // Every namespace is the host's.
+        let _ = fs_type;
+        capable(CAP_SYS_ADMIN)
+    }
+}
+
 /// `capable()` for an explicit task — authority over the HOST.
 ///
 /// `capable(cap)` is `ns_capable(&init_user_ns, cap)`, and `cap_capable`
@@ -14988,12 +15033,16 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 child_visible_pid,
             );
         }
-        // cgroup-namespace inheritance, and CLONE_NEWCGROUP → the child
-        // gets a fresh cgroup-ns rooted at its current cgroup.
+        // cgroup-namespace inheritance (by ProcessId too), and
+        // CLONE_NEWCGROUP → the child gets a fresh cgroup-ns rooted at its
+        // current cgroup.
         #[cfg(all(feature = "cgroup", feature = "container"))]
         {
             const CLONE_NEWCGROUP: u64 = 0x0200_0000;
-            narf_filesystem::cgroupfs::fork_inherit_ns(parent_pid, child_visible_pid);
+            narf_filesystem::cgroupfs::fork_inherit_ns(
+                task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+                child_visible_pid,
+            );
             if flags & CLONE_NEWCGROUP != 0 {
                 // `copy_cgroup_ns(flags, user_ns, ...)` gets the same
                 // `user_ns` as every other constructor in
