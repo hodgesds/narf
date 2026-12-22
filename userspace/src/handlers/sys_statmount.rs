@@ -32,6 +32,7 @@ const STATMOUNT_BY_FD: u64 = 1;
 // the RETURNED mask says what was actually written.
 const STATMOUNT_SB_BASIC: u64 = 0x0000_0001;
 const STATMOUNT_MNT_BASIC: u64 = 0x0000_0002;
+const STATMOUNT_PROPAGATE_FROM: u64 = 0x0000_0004;
 const STATMOUNT_MNT_ROOT: u64 = 0x0000_0008;
 const STATMOUNT_MNT_POINT: u64 = 0x0000_0010;
 const STATMOUNT_FS_TYPE: u64 = 0x0000_0020;
@@ -47,12 +48,13 @@ const STATMOUNT_SUPPORTED_MASK: u64 = 0x0000_1000;
 /// This is the honest half of the design and the reason no field has to be
 /// faked: Linux's own contract is that `sm.mask` reports what was WRITTEN,
 /// not what was asked for, because filesystems vary in what they can supply.
-/// A caller that asks for `STATMOUNT_PROPAGATE_FROM` here gets a successful
+/// A caller that asks for `STATMOUNT_OPT_ARRAY` here gets a successful
 /// statmount with that bit CLEAR, which is the same answer it would get from
-/// a Linux mount that has no propagation — and it can learn the whole set up
-/// front by asking for `STATMOUNT_SUPPORTED_MASK`.
+/// a Linux mount whose filesystem has no options — and it can learn the whole
+/// set up front by asking for `STATMOUNT_SUPPORTED_MASK`.
 const STATMOUNT_SUPPORTED: u64 = STATMOUNT_SB_BASIC
     | STATMOUNT_MNT_BASIC
+    | STATMOUNT_PROPAGATE_FROM
     | STATMOUNT_MNT_ROOT
     | STATMOUNT_MNT_POINT
     | STATMOUNT_FS_TYPE
@@ -229,7 +231,7 @@ fn mnt_id_req_from_user(req: u64, by_fd: bool) -> Result<(u32, u64, u64, u64), i
 }
 
 /// `(unique_id, unique_parent_id, old_id, path, fstype, mnt_opts, sb_opts,
-/// super_flags, source, root)`.
+/// super_flags, source, root, propagation)`.
 type VisibleMount = (
     u64,
     u64,
@@ -241,6 +243,7 @@ type VisibleMount = (
     alloc::string::String,
     alloc::string::String,
     alloc::string::String,
+    narf_filesystem::propagation::PropagationInfo,
 );
 
 /// The caller's mounts as `do_listmount` / `do_statmount` see them: those its
@@ -249,7 +252,9 @@ type VisibleMount = (
 fn visible_mounts() -> alloc::vec::Vec<VisibleMount> {
     mountinfo_rows_seen_by(current_task_id())
         .into_iter()
-        .map(|(id, parent, path, fstype, mnt_opts, sb_opts, super_flags, source, root)| {
+        .map(|row| {
+            let (id, parent, path, fstype, mnt_opts, sb_opts, super_flags, source, root, info) =
+                row;
             // `struct statmount`: "mnt_parent_id — Unique ID of parent (for
             // root == mnt_id)". Linux's root mount has `mnt_parent` pointing
             // at itself, so `do_statmount` reports its own id.
@@ -271,6 +276,7 @@ fn visible_mounts() -> alloc::vec::Vec<VisibleMount> {
                 super_flags,
                 source,
                 root,
+                info,
             )
         })
         .collect()
@@ -416,7 +422,7 @@ pub(crate) fn sys_statmount(ctx: &mut dyn TrapContext) {
     };
     let (unique, parent_unique, old_id, path, fstype, mnt_opts, sb_opts, super_flags) =
         (m.0, m.1, m.2, &m.3, &m.4, &m.5, &m.6, &m.7);
-    let (source, root) = (&m.8, &m.9);
+    let (source, root, propagation) = (&m.8, &m.9, m.10);
 
     // Build the string area first: each `[str]` field is a u32 OFFSET into
     // it, so the offsets are only knowable once the area exists.
@@ -496,9 +502,31 @@ pub(crate) fn sys_statmount(ctx: &mut dyn TrapContext) {
             MOUNT_ATTR_STRICTATIME
         };
         sm.mnt_attr = attr;
-        // mnt_propagation stays 0 (MS_PRIVATE), and peer_group/master with
-        // it: NARF has no propagation, which is exactly what a private
-        // mount reports in Linux.
+        // `mnt_to_propagation_flags`.
+        const MS_UNBINDABLE: u64 = 1 << 17;
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SLAVE: u64 = 1 << 19;
+        const MS_SHARED: u64 = 1 << 20;
+        for (set, bit) in [
+            (propagation.shared != 0, MS_SHARED),
+            (propagation.master != 0, MS_SLAVE),
+            (propagation.unbindable, MS_UNBINDABLE),
+        ] {
+            if set {
+                sm.mnt_propagation |= bit;
+            }
+        }
+        if sm.mnt_propagation == 0 {
+            sm.mnt_propagation = MS_PRIVATE;
+        }
+        sm.mnt_peer_group = propagation.shared;
+        sm.mnt_master = propagation.master;
+    }
+    if mask & STATMOUNT_PROPAGATE_FROM != 0 {
+        got |= STATMOUNT_PROPAGATE_FROM;
+        // `statmount_propagate_from`: the dominating group of a slave, which
+        // is its master when that one is visible to the reader.
+        sm.propagate_from = propagation.dominating;
     }
     if mask & STATMOUNT_MNT_NS_ID != 0 {
         got |= STATMOUNT_MNT_NS_ID;

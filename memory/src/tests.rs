@@ -8749,6 +8749,28 @@ fn smoke_memory_anon_reclaim_cursor_rotates() -> TestResult {
         {
             return TestResult::Fail("reclaim cursor did not wrap to the first VMA");
         }
+
+        // A walk in small steps, begun in the middle, sees every page once.
+        use crate::reclaim::{AnonScan, AnonWalk};
+        let scan = AnonScan {
+            max_pages: 4,
+            ..AnonScan::ALL
+        };
+        let mut walk = AnonWalk::default();
+        let mut seen = [0usize; N];
+        for _ in 0..N {
+            let mut out = alloc::vec::Vec::new();
+            aspace.collect_anon_reclaim_candidates_in(&mut out, 64, scan, &mut walk);
+            for run in out {
+                let first = ((run.base.as_u64() - base.as_u64()) / 4096) as usize;
+                seen[first..first + run.pages]
+                    .iter_mut()
+                    .for_each(|n| *n += 1);
+            }
+        }
+        if !walk.done || seen != [1; N] {
+            return TestResult::Fail("a walk did not see every page once");
+        }
         TestResult::Pass
     })();
 

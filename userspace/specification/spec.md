@@ -508,6 +508,26 @@ or below its mountpoint and covers it until it is unmounted, as Linux's
 `graft_tree` does: after a tmpfs is mounted on a directory, the mounts made
 below that directory earlier are unreachable (`mkdir` of their mountpoint
 names creates in the tmpfs) and appear again once the tmpfs goes.
+Mounts and unmounts propagate between peer groups and to slaves as
+`Documentation/filesystems/sharedsubtree.rst` specifies (narf-filesystem §3,
+`propagation`). `mount(2)` with one of `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE`,
+`MS_UNBINDABLE` is `EINVAL` where nothing is mounted at the target; so are a
+bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
+shared mount, a move of a tree holding an unbindable mount onto a shared one,
+and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
+A detached mount keeps the group, the `MNT_*` flags and the source of the mount
+it was cloned from, and `mount_setattr` changes them at once, with
+`AT_RECURSIVE` on every mount of the tree. `umount2` is `EBUSY` while a cwd, a
+root or an open file is on the mount itself, whatever has the same path, or
+while a copy it would take is in use in its own namespace. After
+`unshare(CLONE_NEWNS)`, or once the mount a cwd is on was detached, the mount
+its path reaches counts as the one in use until the next `chdir`.
+`/proc/<pid>/mountinfo` prints the optional propagation fields and `statmount(2)` fills
+`mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
+`move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
+in the caller's mount namespace, and no detached source). An attach, a move or
+a bind that would leave a namespace with more than `fs.mount-max` mounts,
+propagated copies included, is `ENOSPC`.
 `mount(MS_MOVE)` and `move_mount(2)` of an attached mount take it with every
 mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
@@ -2473,6 +2493,33 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
+`open(2)`, `openat(2)`, `openat2(2)`, `link(2)`, `linkat(2)`, `chdir(2)` and
+`chroot(2)` need search permission on every directory their walk looks a name
+up in, symlinks included, and answer `EACCES`
+(`resolve_from_pin_searchable`). The walk records the directories
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. Nothing
+above the directory of `dirfd`, the working directory or the target of a
+`/proc` magic link is checked, since Linux does not walk there; NARF reaches a
+`dirfd` and a magic link's target by name, and leaves the way unchecked only
+when the name leads to the object held. The check is on the walk; `open` and
+`link` then look the resolved path up again.
+`linkat(2)` checks the directory that gains the name alike for a source named
+by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
+name, a read-only mount, a source on another mount, write and search
+permission on the directory itself, then an immutable, append-only or
+directory source. Both link in the caller's mount namespace. A descriptor
+source must still have a name, or be an `O_TMPFILE` file that never had one
+and was not opened with `O_EXCL` (`FileOps::forbid_first_link`); on FUSE the
+daemon decides about a file whose names are gone. With `AT_EMPTY_PATH` the
+caller must also be the file's opener (`OpenFileDescription::opener`, Linux's
+`f_cred`) or hold `CAP_DAC_READ_SEARCH` in the opener's user namespace. A
+directory named by `newdirfd` is looked up again by path, so two descriptors
+kept from a mount namespace the caller has left are `EXDEV`; Linux links them. `open(O_TMPFILE)` needs write and search permission on
+its directory and a writable mount.
+`open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
+namespace, except for a namespace handle, which has nsfs's own rule. A file
+handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
+relaxation for a caller privileged over the mount is not offered.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
@@ -4399,7 +4446,25 @@ kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
 sockets cannot be added, and a socket leaves its maps on close rather
 than when its connection ends.
 
-### 3.11 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
+### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
+
+x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
+yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+
+`swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
+`CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
+then the open of the path for reading and writing. The default priority is -1
+for every area, as in current Linux (older releases count down from -2), and
+areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
+once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
+
+`swapoff(path)` stops new pages, then reads every page back into the address
+spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
+(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
+Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
+dropped with it.
+
+### 3.12 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
 
 `crate::keyring` is the key retention service of `security/keys`. A `Key` has
 a type (`keyring`, `user`, `logon`, and `.request_key_auth` for the kernel's

@@ -92,6 +92,7 @@ pub mod nr {
     pub const SELECT: u32 = 82;
     pub const SYMLINK: u32 = 83;
     pub const READLINK: u32 = 85;
+    pub const SWAPON: u32 = 87;
     pub const REBOOT: u32 = 88;
     pub const MMAP: u32 = 90;
     pub const MUNMAP: u32 = 91;
@@ -107,6 +108,7 @@ pub mod nr {
     pub const SYSLOG: u32 = 103;
     pub const VHANGUP: u32 = 111;
     pub const WAIT4: u32 = 114;
+    pub const SWAPOFF: u32 = 115;
     pub const SYSINFO: u32 = 116;
     pub const IPC: u32 = 117;
     pub const FSYNC: u32 = 118;
@@ -648,6 +650,8 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         SETSID => forward(ctx, Syscall::Setsid),
         SETHOSTNAME => forward_sx(ctx, Syscall::SetHostname, 0b10),
         SYMLINK => forward(ctx, Syscall::Symlink),
+        SWAPON => forward_sx(ctx, Syscall::Swapon, 0b10),
+        SWAPOFF => forward(ctx, Syscall::Swapoff),
         REBOOT => forward_sx(ctx, Syscall::Reboot, 0b11),
         FCHMOD => forward(ctx, Syscall::Fchmod),
         GETPRIORITY => forward_sx(ctx, Syscall::Getpriority, 0b11),

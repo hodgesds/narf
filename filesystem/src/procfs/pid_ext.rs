@@ -253,6 +253,11 @@ pub struct PidExtFile {
 }
 
 impl PidExtFile {
+    /// The thread that the directory names, by its outer tid.
+    pub(crate) fn thread(&self) -> u64 {
+        self.task
+    }
+
     pub fn new(pid: u64, field: PidExtField) -> Self {
         Self::of_task(pid, pid, field, 0)
     }
@@ -1016,7 +1021,7 @@ fn render_mountinfo(pid: u64) -> String {
     if let Some(rows) = super::hook_ns_mountinfo(pid) {
         let mut s = String::new();
         for line in rows.lines() {
-            let mut it = line.splitn(9, '\t');
+            let mut it = line.splitn(10, '\t');
             let id = it.next().unwrap_or("1");
             let parent = it.next().unwrap_or("0");
             let path = it.next().unwrap_or("/");
@@ -1033,6 +1038,7 @@ fn render_mountinfo(pid: u64) -> String {
             // own root.
             let source = it.next().unwrap_or(fs_name);
             let root = it.next().unwrap_or("/");
+            let propagation = it.next().unwrap_or("");
             push_mountinfo_row(
                 &mut s,
                 MountinfoRow {
@@ -1045,6 +1051,7 @@ fn render_mountinfo(pid: u64) -> String {
                     source,
                     super_flags,
                     sb_opts,
+                    propagation,
                 },
             );
         }
@@ -1054,7 +1061,7 @@ fn render_mountinfo(pid: u64) -> String {
         return s;
     }
     let mut s = String::new();
-    for (id, parent, path, fs_name, mnt_opts, sb_opts, super_flags, source, root) in
+    for (id, parent, path, fs_name, mnt_opts, sb_opts, super_flags, source, root, propagation) in
         crate::registry().list_mountinfo_from("/")
     {
         push_mountinfo_row(
@@ -1069,6 +1076,7 @@ fn render_mountinfo(pid: u64) -> String {
                 source: &source,
                 super_flags: &super_flags,
                 sb_opts: &sb_opts,
+                propagation: &propagation.to_string(),
             },
         );
     }
@@ -1092,6 +1100,9 @@ struct MountinfoRow<'a> {
     source: &'a str,
     super_flags: &'a str,
     sb_opts: &'a str,
+    /// The optional fields before the `-`
+    /// ([`crate::propagation::PropagationInfo`]).
+    propagation: &'a str,
 }
 
 /// One `show_mountinfo` row. The root and the mount point are escaped with
@@ -1105,7 +1116,11 @@ fn push_mountinfo_row(s: &mut String, row: MountinfoRow<'_>) {
     mangle_into(s, row.root, MANGLE_PATH);
     s.push(' ');
     mangle_into(s, row.path, MANGLE_PATH);
-    let _ = write!(s, " {} - ", row.mnt_opts);
+    let _ = write!(s, " {} ", row.mnt_opts);
+    if !row.propagation.is_empty() {
+        let _ = write!(s, "{} ", row.propagation);
+    }
+    s.push_str("- ");
     mangle_into(s, row.fs_name, MANGLE_NAME);
     s.push(' ');
     mangle_into(s, row.source, MANGLE_NAME);
@@ -1222,6 +1237,13 @@ pub struct ProcFdDir {
     pub(super) ino: u64,
 }
 
+impl ProcFdDir {
+    /// The thread whose descriptors these are, by its outer tid.
+    pub fn thread(&self) -> u64 {
+        self.task
+    }
+}
+
 /// Single fd pseudo-symlink file — returns the fd backing path as
 /// its read content.  Linux: these are actual symlinks; NARF models
 /// them as readable files for now.
@@ -1296,6 +1318,9 @@ fn readdir_fds(pid: u64, file_type: FileType, pos: u64, max: usize) -> Vec<crate
 }
 
 impl DirOps for ProcFdDir {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }

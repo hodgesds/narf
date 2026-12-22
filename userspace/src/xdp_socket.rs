@@ -284,6 +284,7 @@ fn try_remap_user_umem(
     let futex_identity = owner
         .as_ref()
         .map(|ops| crate::mapped_file::SharedFutexIdentity::of(ops.as_ref()));
+    let _quiesced = as_ref.quiesce_swap();
     as_ref
         .with_vma_transaction(|| {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {

@@ -213,8 +213,7 @@ const MS_NOUSER: u64 = 1 << 31;
 ///     and -EACCES (an unsearchable target directory) have no NARF analogue:
 ///     the block layer here is a flat name→device registry with no file
 ///     identity, and there is no directory permission walk on the mount path.
-///   * MS_REC / MS_RELATIME are accepted and then ignored: NARF has no
-///     mount propagation (every mount is private) and no per-inode atime
+///   * MS_RELATIME is accepted and then ignored: NARF has no per-inode atime
 ///     policy to relax. MS_RDONLY / MS_NOSUID / MS_NODEV / MS_NOEXEC are
 ///     translated into the mount's `MNT_*` set and enforced.
 pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
@@ -474,17 +473,21 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
             return;
         };
         let recursive = (flags & MS_REC) != 0;
-        // `change_propagation_at` re-types the mount at `target` and returns
-        // whether it found one. LINUX-GAP: `do_change_type` answers -EINVAL when
-        // the path is not a mountpoint, but NARF's flat, string-prefix mount
-        // table registers a mount only where one was explicitly attached (see
-        // the target-existence LINUX-GAP in this handler's doc), so a make-shared
-        // on a path with no registered mount has no propagation state to change.
-        // Reporting EINVAL there would break systemd's `make-rshared /` and
-        // per-service `make-*` on the many paths NARF does not track as mounts;
-        // a path with nothing to re-type is a no-op success, which is also the
-        // behaviour this branch had before propagation existed.
-        let _ = current_change_propagation(target.as_str(), prop, recursive);
+        // `do_change_type`: `if (!path_mounted(path)) return -EINVAL;`. A
+        // runtime that wants the mount its root is on made private asks for
+        // each directory above it in turn until one succeeds, so an answer of
+        // 0 for a directory nothing is mounted at would leave that mount
+        // shared. The path of a chrooted "/" keeps its trailing slash (see
+        // `sys_umount2`), and the table's paths have none.
+        let mountpoint = if target.len() > 1 {
+            target.trim_end_matches('/')
+        } else {
+            target.as_str()
+        };
+        if !current_change_propagation(mountpoint, prop, recursive) {
+            ctx.set_return(einval);
+            return;
+        }
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -550,6 +553,8 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
             Err(narf_filesystem::FsError::Busy) => ctx.set_return(ebusy),
             // `do_move_mount`: the target is inside the tree being moved.
             Err(narf_filesystem::FsError::SymlinkLoop) => ctx.set_return(errno_ret(ELOOP)),
+            // `count_mounts`, for the copies a shared target makes.
+            Err(narf_filesystem::FsError::NoSpace) => ctx.set_return(errno_ret(ENOSPC)),
             Err(_) => ctx.set_return(einval),
         };
     }
@@ -582,14 +587,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         // `__do_loopback`: a recursive bind is `copy_tree` of the source mount
         // and every mount below it, grafted at the target — a self-bind
         // (`mount --rbind /x /x`) included, which stacks a copy of `/x` and of
-        // each submount, exactly as mountinfo shows on Linux.
-        let descendants = if flags & MS_REC != 0 {
-            current_clone_mount_subtree(source_base, true)
-                .map(|(_, descendants)| descendants)
-                .unwrap_or_default()
-        } else {
-            alloc::vec::Vec::new()
-        };
+        // each submount, exactly as mountinfo shows on Linux. An unbindable
+        // source is -EINVAL, and an unbindable mount below it is left out.
+        let recursive = flags & MS_REC != 0;
         // systemd protects procfs control files (ProtectHostname=,
         // ProtectKernelTunables=) by bind-mounting a file over itself before a
         // read-only remount. That must create a REAL mount entry — even for a
@@ -623,19 +623,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         // binds as a FileMount, and overmounting is explicitly supported
         // (see `VfsRegistry::mount`'s doc), so a self-bind succeeds and never
         // reaches this arm at all.
-        return match current_bind_mount(&auth, source_resolved.as_str(), target.as_str()) {
-            Ok(_h) => {
-                for (relative, fs) in descendants {
-                    let child_target = if target == "/" {
-                        alloc::format!("/{}", relative.trim_start_matches('/'))
-                    } else {
-                        alloc::format!("{}{}", target.trim_end_matches('/'), relative)
-                    };
-                    let _ =
-                        current_mount_arc_with_flags(&auth, child_target.as_str(), fs, mnt_flags);
-                }
-                ctx.set_return(SyscallReturn::ok(0));
-            }
+        let bound = current_bind_mount(&auth, source_base, target.as_str(), recursive, mnt_flags);
+        return match bound {
+            Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
             Err(e) => {
                 let result = bind_errno(e);
                 pressure_ns_diag::report(

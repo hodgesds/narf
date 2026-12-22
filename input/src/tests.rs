@@ -2289,7 +2289,20 @@ fn smoke_input_evdev_lock_keys_toggle_leds() -> TestResult {
 
     // Press toggles on; release does not; autorepeat does not;
     // a second press toggles off.
+    let Some(reader) = ROUTER.open_reader(id) else {
+        return TestResult::Fail("the device does not open");
+    };
     node.dispatch(key_ev(key::KEY_CAPSLOCK, 1));
+    let told = [reader.poll_event(), reader.poll_event()]
+        .map(|ev| ev.map(|ev| (ev.type_, ev.code, ev.value)));
+    if told
+        != [
+            Some((EventType::Key, key::KEY_CAPSLOCK, 1)),
+            Some((EventType::Led, led::LED_CAPSL, 1)),
+        ]
+    {
+        return TestResult::Fail("clients are told of the key and its LED");
+    }
     if node.led_state() != (1 << led::LED_CAPSL) {
         return TestResult::Fail("CapsLock press did not light LED_CAPSL");
     }
