@@ -106,6 +106,10 @@ fn fchmodat_common(ctx: &mut dyn TrapContext, flags: u64) {
         // or the restriction could be lifted by re-permissioning it), then
         // fchmodat2's AT_SYMLINK_NOFOLLOW landing on a symlink (EOPNOTSUPP),
         // then the owner test.
+        if !file.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let (uid, gid) = file.owners();
         let is_symlink = file.stat().mode.file_type == narf_filesystem::FileType::Symlink;
         if let Err(errno) = chmod_setattr_check(task, file.inode_flags(), is_symlink, uid, gid) {
@@ -145,6 +149,11 @@ fn chmod_dir(
 ) {
     if let Err(errno) = mnt_want_write(path) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
+    }
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if !dir.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
         return;
     }
     let (uid, gid) = dir.dir_owners();

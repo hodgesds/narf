@@ -193,6 +193,10 @@ struct OverlayMount {
     upper: Option<Arc<dyn DirOps>>,
     /// The lower layers' roots, where a [`Redirect::FromRoot`] starts.
     root_lowers: Vec<Layer>,
+    /// Whether every layer admits the mounter ([`DirOps::admits_caller`]).
+    /// Whoever uses the overlay, its layers are used with the mounter's
+    /// credential (`ovl_permission`, `ovl_override_creds`).
+    admitted: bool,
     /// Held while a directory is copied up or a name is created, renamed or
     /// removed, so none of them sees a name, or an [`UpperDir`]'s place in the
     /// tree, change under it.
@@ -794,8 +798,12 @@ impl OverlayFs {
         root_lowers: Vec<Layer>,
         opts: OverlayOpts,
     ) -> (Arc<OverlayMount>, Arc<UpperDir>) {
+        let admitted = (upper.iter())
+            .chain(root_lowers.iter().map(|lower| &lower.dir))
+            .all(|dir| dir.admits_caller());
         let mount = Arc::new(OverlayMount {
             opts,
+            admitted,
             upper: upper.clone(),
             root_lowers,
             layout: Mutex::new(()),
@@ -1765,6 +1773,10 @@ impl DirOps for OverlayDir {
         (self.mount.upper.as_ref()).is_none_or(|upper| upper.can_own(uid, gid))
     }
 
+    fn admits_caller(&self) -> bool {
+        self.mount.admitted
+    }
+
     fn ino(&self) -> u64 {
         self.upper_dir().map_or_else(
             || self.lowers.first().map_or(0, |lower| lower.dir.ino()),
@@ -2425,6 +2437,10 @@ impl OverlayFile {
 }
 
 impl FileOps for OverlayFile {
+    fn admits_caller(&self) -> bool {
+        self.mount.admitted
+    }
+
     /// `ovl_file_operations` sets no `.poll`, so an overlaid regular file is
     /// not pollable — the overlay does not change what the inode is. Decided
     /// per inode, so a special file showing through stays pollable.

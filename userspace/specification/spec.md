@@ -596,7 +596,16 @@ The Linux ABI installation registers the linked FAT aliases, ext2/3/4,
 btrfs, SquashFS, exFAT, MINIX, ISO9660 and UDF constructors. Filesystem-owned
 constructors parse their options; overlay, FUSE and mqueue adapters retain
 access to the calling task's namespace or descriptors. FUSE subtype lookup is
-registry metadata and its INIT exchange still runs asynchronously. Names
+registry metadata and its INIT exchange still runs asynchronously. A FUSE
+mount needs `fd`, `rootmode`, `user_id` and `group_id` (`fuse_fill_super`,
+EINVAL otherwise); the ids are translated through the mounter's user namespace.
+Without `allow_other` only a task whose real, effective and saved ids are all
+`user_id` and `group_id` may use the mount, and with it every task in the
+mounter's user namespace (`fuse_allow_current_process`). Anybody else, root
+included, gets EACCES ahead of every other permission check and without a
+request to the daemon: from path walks through the mount, open, access, stat,
+attribute, xattr, ioctl and directory changes. statfs succeeds with zeroes and
+FUSE_SUPER_MAGIC, and reads and writes of a file already open go on. Names
 without a usable constructor, including XFS and the unconnected 9p/virtiofs
 transports, return ENODEV and are absent from `/proc/filesystems`.
 

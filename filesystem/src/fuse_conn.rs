@@ -36,12 +36,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::fuse::*;
 use crate::{
     DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, Mode, Stat, POLL_IN, POLL_OUT,
+    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, Mode, NsOwner, Stat, POLL_IN, POLL_OUT,
 };
 
 /// A completed reply from the daemon: the `error` field of the
@@ -102,6 +102,167 @@ pub fn __test_reset_request_context_provider() {
     REQUEST_CONTEXT_PROVIDER.store(0, Ordering::Release);
 }
 
+/// What `fuse_allow_current_process` reads of the calling task's credential.
+/// Ids are kernel-global.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FuseCaller {
+    /// `uid`, `euid` and `suid`.
+    pub uids: [u32; 3],
+    /// `gid`, `egid` and `sgid`.
+    pub gids: [u32; 3],
+    /// `current_in_userns(fc->user_ns)`.
+    pub in_user_ns: bool,
+}
+
+/// The calling task, as the owner of a connection's user namespace sees it
+/// (`None` for the initial one).
+pub type FuseCallerProvider = fn(Option<&dyn NsOwner>) -> FuseCaller;
+
+static CALLER_PROVIDER: AtomicUsize = AtomicUsize::new(0);
+
+pub fn install_caller_provider(provider: FuseCallerProvider) {
+    CALLER_PROVIDER.store(provider as usize, Ordering::Release);
+}
+
+fn caller_provider() -> Option<FuseCallerProvider> {
+    let raw = CALLER_PROVIDER.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: the slot is only ever written from a FuseCallerProvider, and is
+    // never interpreted as another function-pointer type.
+    Some(unsafe { core::mem::transmute::<usize, FuseCallerProvider>(raw) })
+}
+
+/// Without a provider there are no user tasks: the caller is the kernel, whose
+/// credential is root's in the initial user namespace.
+fn current_caller(owner: Option<&dyn NsOwner>) -> FuseCaller {
+    match caller_provider() {
+        Some(provider) => provider(owner),
+        None => FuseCaller {
+            in_user_ns: owner.is_none(),
+            ..FuseCaller::default()
+        },
+    }
+}
+
+/// Install `provider`, or none, and return the one it replaces.
+#[doc(hidden)]
+pub fn __test_swap_caller_provider(
+    provider: Option<FuseCallerProvider>,
+) -> Option<FuseCallerProvider> {
+    let old = caller_provider();
+    CALLER_PROVIDER.store(
+        provider.map_or(0, |provider| provider as usize),
+        Ordering::Release,
+    );
+    old
+}
+
+/// Who may use a mounted filesystem: `fuse_conn`'s `user_id`, `group_id`,
+/// `allow_other` and `user_ns`. The ids are kernel-global.
+#[derive(Clone, Debug)]
+pub struct FuseAccess {
+    pub user_id: u32,
+    pub group_id: u32,
+    pub allow_other: bool,
+    /// The mounter's user namespace; `None` for the initial one.
+    pub user_ns: Option<Arc<dyn NsOwner>>,
+}
+
+impl FuseAccess {
+    /// `fuse_allow_current_process`: with `allow_other` everybody in the
+    /// mounter's user namespace, else (`fuse_permissible_uidgid`) only a task
+    /// that is the mounter in its real, effective and saved ids. No capability
+    /// makes up for that, so root is refused like anybody else: the server
+    /// sees, and can hold up, whatever the caller does in the filesystem.
+    fn admits(&self, caller: &FuseCaller) -> bool {
+        if self.allow_other {
+            return caller.in_user_ns;
+        }
+        caller.uids.iter().all(|&uid| uid == self.user_id)
+            && caller.gids.iter().all(|&gid| gid == self.group_id)
+    }
+}
+
+/// The mount options of `fuse_parse_param` that a mount needs or acts on. The
+/// ids are the mounter's, not translated yet.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FuseMountOptions {
+    /// The `/dev/fuse` descriptor.
+    pub fd: u32,
+    pub user_id: u32,
+    pub group_id: u32,
+    pub allow_other: bool,
+}
+
+impl FuseMountOptions {
+    /// Read a comma-separated option string. As in `fuse_fill_super`, `fd`,
+    /// `rootmode`, `user_id` and `group_id` have to be there; a value that
+    /// does not parse is `EINVAL` too. The last of a repeated option counts.
+    /// Options that say nothing about access are left to the caller.
+    pub fn parse(options: &str) -> Result<Self, FsError> {
+        let (mut fd, mut rootmode, mut user_id, mut group_id) = (None, None, None, None);
+        let mut allow_other = false;
+        for option in options.split(',').map(str::trim) {
+            let (key, value) = match option.split_once('=') {
+                Some((key, value)) => (key, Some(value.trim())),
+                None => (option, None),
+            };
+            match key {
+                "fd" => fd = Some(param_u32(value, 0)?),
+                "rootmode" => rootmode = Some(param_u32(value, 8)?),
+                "user_id" => user_id = Some(param_u32(value, 0)?),
+                "group_id" => group_id = Some(param_u32(value, 0)?),
+                "max_read" => {
+                    param_u32(value, 0)?;
+                }
+                "allow_other" | "default_permissions" if value.is_some() => {
+                    return Err(FsError::InvalidData);
+                }
+                "allow_other" => allow_other = true,
+                // Only for `fuseblk`.
+                "blksize" => return Err(FsError::InvalidData),
+                _ => {}
+            }
+        }
+        // `fuse_valid_type`.
+        let valid = |mode: u32| {
+            [
+                S_IFREG, S_IFDIR, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK,
+            ]
+            .contains(&(mode & S_IFMT))
+        };
+        match (fd, rootmode, user_id, group_id) {
+            (Some(fd), Some(rootmode), Some(user_id), Some(group_id)) if valid(rootmode) => {
+                Ok(Self {
+                    fd,
+                    user_id,
+                    group_id,
+                    allow_other,
+                })
+            }
+            _ => Err(FsError::InvalidData),
+        }
+    }
+}
+
+/// `fs_param_is_u32`: `kstrtouint` of an option's value. Base 0 takes the base
+/// from the prefix (`0x`, `0`, or none for decimal).
+fn param_u32(value: Option<&str>, base: u32) -> Result<u32, FsError> {
+    let value = value.ok_or(FsError::InvalidData)?;
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"));
+    let (digits, base) = match (base, hex) {
+        (0, Some(hex)) => (hex, 16),
+        (0, None) if value.starts_with('0') => (value, 8),
+        (0, None) => (value, 10),
+        _ => (value, base),
+    };
+    u32::from_str_radix(digits, base).map_err(|_| FsError::InvalidData)
+}
+
 /// Shared queue object connecting the kernel VFS to a userspace FUSE
 /// daemon. One is minted per `open("/dev/fuse")`.
 ///
@@ -114,6 +275,9 @@ pub fn __test_reset_request_context_provider() {
 ///   callers can fail with `ENOTCONN`/`Unsupported` instead of hanging.
 pub struct FuseConnection {
     connection_id: u64,
+    /// Set by the mount that takes the connection into use. A filesystem that
+    /// has none admits everybody.
+    access: OnceLock<FuseAccess>,
     sysfs_registered: AtomicBool,
     pending: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// Requests that the daemon has and whose callers got a signal, to tell it
@@ -181,6 +345,7 @@ impl FuseConnection {
     pub fn new() -> Self {
         FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            access: OnceLock::new(),
             sysfs_registered: AtomicBool::new(false),
             pending: IrqSafeSpinLock::new(VecDeque::new()),
             interrupts: IrqSafeSpinLock::new(VecDeque::new()),
@@ -219,6 +384,14 @@ impl FuseConnection {
     fn alloc_unique(&self) -> u64 {
         self.next_unique
             .fetch_add(FUSE_REQ_ID_STEP, Ordering::Relaxed)
+    }
+
+    /// `fuse_allow_current_process`: whether the calling task may use the
+    /// filesystem ([`FuseAccess`]).
+    pub fn admits_caller(&self) -> bool {
+        self.access
+            .get()
+            .is_none_or(|access| access.admits(&current_caller(access.user_ns.as_deref())))
     }
 
     /// True until the daemon closes its `/dev/fuse` fd.
@@ -1525,6 +1698,10 @@ impl FuseFile {
 }
 
 impl FileOps for FuseFile {
+    fn admits_caller(&self) -> bool {
+        self.conn.admits_caller()
+    }
+
     fn forbid_first_link(&self) {
         self.exclusive_tmpfile.store(true, Ordering::Relaxed);
     }
@@ -2526,6 +2703,10 @@ impl FuseDir {
 }
 
 impl DirOps for FuseDir {
+    fn admits_caller(&self) -> bool {
+        self.conn.admits_caller()
+    }
+
     fn ino(&self) -> u64 {
         self.nodeid
     }
@@ -2968,6 +3149,15 @@ impl FuseFs {
         }
     }
 
+    /// Restrict who may use the filesystem, as a mount from user space does.
+    /// One the kernel sets up itself is open to all, as
+    /// `virtio_fs_ctx_set_defaults` sets `allow_other`. A connection keeps
+    /// what its first mount gave it.
+    pub fn with_access(self, access: FuseAccess) -> Self {
+        let _ = self.conn.access.set(access);
+        self
+    }
+
     /// The shared connection, e.g. so a caller can drive the daemon side.
     pub fn connection(&self) -> Arc<FuseConnection> {
         Arc::clone(&self.conn)
@@ -3103,8 +3293,13 @@ impl FsInstance for FuseFs {
         crate::super_magic::FUSE_SUPER_MAGIC
     }
 
+    /// `fuse_statfs`: a caller that may not use the filesystem gets the magic
+    /// number and zeroes, and the server is not asked.
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         Box::pin(async move {
+            if !self.conn.admits_caller() {
+                return Ok(FsStat::default());
+            }
             let reply = self
                 .conn
                 .request(FuseOpcode::Statfs, FUSE_ROOT_ID, Vec::new())

@@ -253,19 +253,13 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
 }
 
 fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
-    let fd_opt = r
-        .options
-        .split(',')
-        .find_map(|kv| kv.trim().strip_prefix("fd="))
-        .and_then(|v| v.trim().parse::<u32>().ok());
-    let fd = match fd_opt {
-        Some(fd) => fd,
-        None => {
-            return Err(FsError::InvalidData);
-        }
-    };
+    let options = narf_filesystem::fuse_conn::FuseMountOptions::parse(r.options)?;
     let task = current_task_id();
-    let ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone()));
+    // `make_kuid`/`make_kgid`: `fuse_parse_param` refuses an id that the
+    // mounter's user namespace does not map.
+    let user_id = uid_from_user(task, options.user_id).ok_or(FsError::InvalidData)?;
+    let group_id = gid_from_user(task, options.group_id).ok_or(FsError::InvalidData)?;
+    let ops = fd::with_table(task, |t| t.get(options.fd).map(|e| e.ops.clone()));
     let conn = match ops {
         Some(Some(o)) => match narf_filesystem::fuse_conn::DevFuse::connection_of(&o) {
             Some(c) => c,
@@ -289,7 +283,16 @@ fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
         })
         .filter(|subtype| !subtype.is_empty())
         .unwrap_or("fuse");
-    let fs = alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn));
+    let fs = alloc::sync::Arc::new(
+        narf_filesystem::fuse_conn::FuseFs::new(subtype, conn).with_access(
+            narf_filesystem::fuse_conn::FuseAccess {
+                user_id,
+                group_id,
+                allow_other: options.allow_other,
+                user_ns: ns_owner_for(task),
+            },
+        ),
+    );
     // FUSE_INIT is driven in the BACKGROUND, and the mount is published
     // without waiting for it — this is what Linux does.
     // `fuse_fill_super` calls `fuse_send_init()`, which submits INIT via

@@ -6221,6 +6221,184 @@ kernel_test_in!(
     smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn
 );
 
+fn smoke_fs_fuse_mount_options() -> TestResult {
+    use crate::fuse_conn::FuseMountOptions;
+    use crate::FsError;
+
+    let all = "rw,fd=7,rootmode=40000,user_id=1000,group_id=0x64,max_read=131072";
+    let expected = FuseMountOptions {
+        fd: 7,
+        user_id: 1000,
+        group_id: 100,
+        allow_other: false,
+    };
+    if FuseMountOptions::parse(all) != Ok(expected) {
+        return TestResult::Fail("the options of an ordinary mount were misread");
+    }
+    let shared = alloc::format!("{all},default_permissions,allow_other,user_id=5");
+    if FuseMountOptions::parse(&shared)
+        != Ok(FuseMountOptions {
+            user_id: 5,
+            allow_other: true,
+            ..expected
+        })
+    {
+        return TestResult::Fail("allow_other or a repeated option was misread");
+    }
+    for bad in [
+        "",
+        "rootmode=40000,user_id=0,group_id=0",
+        "fd=7,user_id=0,group_id=0",
+        "fd=7,rootmode=40000,group_id=0",
+        "fd=7,rootmode=40000,user_id=0",
+        // Not octal, and not a file type.
+        "fd=7,rootmode=48000,user_id=0,group_id=0",
+        "fd=7,rootmode=755,user_id=0,group_id=0",
+        "fd=7,rootmode=40000,user_id=-1,group_id=0",
+        "fd=7,rootmode=40000,user_id,group_id=0",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,max_read=lots",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,blksize=512",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,allow_other=1",
+    ] {
+        if FuseMountOptions::parse(bad) != Err(FsError::InvalidData) {
+            return TestResult::Fail("a missing or malformed option was accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_mount_options);
+
+/// `fuse_allow_current_process`, by the ids and the user namespace of the
+/// caller, and that a refused walk does not reach the daemon.
+fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
+    use crate::fuse_conn::{
+        FuseAccess, FuseCaller, FuseConnection, FuseFs, __test_swap_caller_provider,
+    };
+    use crate::{FsError, FsInstance, FsStat, NsOwner};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+    static UID: AtomicU32 = AtomicU32::new(0);
+    static SUID: AtomicU32 = AtomicU32::new(0);
+    static GID: AtomicU32 = AtomicU32::new(0);
+    static IN_USER_NS: AtomicU8 = AtomicU8::new(1);
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    fn caller(_: Option<&dyn NsOwner>) -> FuseCaller {
+        let uid = UID.load(Ordering::Relaxed);
+        FuseCaller {
+            uids: [uid, uid, SUID.load(Ordering::Relaxed)],
+            gids: [GID.load(Ordering::Relaxed); 3],
+            in_user_ns: IN_USER_NS.load(Ordering::Relaxed) != 0,
+        }
+    }
+    fn become_ids(uid: u32, suid: u32, gid: u32) {
+        UID.store(uid, Ordering::Relaxed);
+        SUID.store(suid, Ordering::Relaxed);
+        GID.store(gid, Ordering::Relaxed);
+    }
+    let mounted = |allow_other| {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-access", Arc::clone(&conn)).with_access(FuseAccess {
+            user_id: 1000,
+            group_id: 100,
+            allow_other,
+            user_ns: None,
+        });
+        (conn, Arc::new(fs))
+    };
+    let run = || -> Result<(), &'static str> {
+        IN_USER_NS.store(1, Ordering::Relaxed);
+        OUTCOME.store(0, Ordering::Relaxed);
+        let (conn, fs) = mounted(false);
+        for (uid, suid, gid, admitted) in [
+            (0, 0, 0, false),
+            (2000, 2000, 100, false),
+            (1000, 0, 100, false),
+            (1000, 1000, 0, false),
+            (1000, 1000, 100, true),
+        ] {
+            become_ids(uid, suid, gid);
+            if fs.root().admits_caller() != admitted {
+                return Err("the wrong caller was admitted without allow_other");
+            }
+        }
+
+        // Root, refused: a walk does not ask the daemon, nor does statfs.
+        become_ids(0, 0, 0);
+        if !matches!(
+            crate::procfs::poll_once(crate::resolve_async(fs.root(), "hello")),
+            Some(Err(FsError::PermissionDenied))
+        ) || !matches!(
+            crate::resolve(fs.root(), "hello"),
+            Err(FsError::PermissionDenied)
+        ) {
+            return Err("a walk into the filesystem was not refused");
+        }
+        if !matches!(
+            crate::procfs::poll_once(fs.statfs()),
+            Some(Ok(stat)) if stat == FsStat::default()
+        ) {
+            return Err("statfs by a stranger does not succeed with zeroes");
+        }
+        if conn.dequeue_request().is_some() {
+            return Err("a refused call reached the daemon");
+        }
+
+        // The mounter gets through.
+        become_ids(1000, 1000, 100);
+        narf_scheduler::__reset_queues_for_test();
+        spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+        let client = Arc::clone(&fs);
+        narf_scheduler::spawn(async move {
+            let found = client.init().await.is_ok()
+                && matches!(
+                    crate::resolve_async(client.root(), "hello").await,
+                    Ok(file) if file.admits_caller()
+                );
+            OUTCOME.store(if found { 1 } else { 2 }, Ordering::Relaxed);
+        });
+        narf_scheduler::run_until_empty();
+        if OUTCOME.load(Ordering::Relaxed) != 1 {
+            return Err("the mounter's walk failed");
+        }
+
+        // An ID-mapped mount shows the same filesystem.
+        let fs_dyn: Arc<dyn FsInstance> = fs;
+        let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
+        let mapped = crate::idmap::IdmappedFs::mapped(&fs_dyn, map);
+        if !mapped.root().admits_caller() {
+            return Err("an ID-mapped mount refused the mounter");
+        }
+        become_ids(0, 0, 0);
+        if mapped.root().admits_caller() {
+            return Err("an ID-mapped mount admitted a stranger");
+        }
+
+        let (_conn, fs) = mounted(true);
+        if !fs.root().admits_caller() {
+            return Err("allow_other refused somebody in the mounter's user namespace");
+        }
+        IN_USER_NS.store(0, Ordering::Relaxed);
+        become_ids(1000, 1000, 100);
+        if fs.root().admits_caller() {
+            return Err("allow_other admitted a caller from outside the user namespace");
+        }
+        Ok(())
+    };
+    let saved = __test_swap_caller_provider(Some(caller));
+    let outcome = run();
+    __test_swap_caller_provider(saved);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/fuse-portal",
+    smoke_fs_fuse_admits_the_mounter_or_allow_other
+);
+
 fn smoke_fs_fuse_sysfs_connection_controls() -> TestResult {
     use crate::fuse_conn::DevFuse;
 

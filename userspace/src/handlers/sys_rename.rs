@@ -152,6 +152,16 @@ pub(super) fn probe_rename_side(path: &str) -> Option<RenameSide> {
         // the async form covers block-backed filesystems whose sync
         // lookup is stubbed. Mirrors `entry_owner`'s probe order.
         let mut failed = None;
+        // `may_lookup`: a parent that may not be searched is asked nothing.
+        if !parent.admits_caller() {
+            return RenameSide {
+                leaf: alloc::string::String::from(leaf),
+                parent,
+                node: None,
+                subdir: None,
+                failed: Some(narf_filesystem::FsError::PermissionDenied),
+            };
+        }
         let node = parent
             .lookup(leaf)
             .or_else(|| probed(poll_blocking(parent.lookup_async(leaf)), &mut failed));
@@ -219,6 +229,7 @@ fn rename_walk_parent(
         _ => {
             let dir = parent_of_abs(path);
             match probe_rename_side(path) {
+                Some(side) if !side.parent.admits_caller() => Err(-EACCES),
                 Some(side) => Ok((alloc::string::String::from(dir), Some(side))),
                 None => Err(-path_lookup_errno(&alloc::format!("{dir}/."), None)),
             }

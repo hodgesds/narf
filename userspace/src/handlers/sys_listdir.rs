@@ -155,6 +155,7 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
     // directly; otherwise descend through `lookup_dir_async` so
     // disk-backed FSes (FAT, ext2) that only implement the async side
     // can serve subdirectory walks.
+    let mut refused = false;
     let dir = narf_filesystem::registry()
         .resolve_absolute(&path, |fs, rel| {
             let dir: alloc::sync::Arc<dyn narf_filesystem::DirOps> = if rel.is_empty() {
@@ -164,13 +165,21 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
                 // disk-backed FSes (FAT, ext2) resolve correctly.
                 let mut cur = fs.root();
                 for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                    if !cur.admits_caller() {
+                        break;
+                    }
                     cur = poll_blocking(cur.lookup_dir_async(seg)).and_then(|r| r.ok())?;
                 }
                 cur
             };
+            refused = !dir.admits_caller();
             Some(dir)
         })
         .flatten();
+    if refused {
+        ctx.set_return(fail(EACCES));
+        return;
+    }
     // Listing a directory takes the right to open it.
     if let Some(dir) = &dir {
         let open = crate::landlock::OpenFor {

@@ -50,6 +50,11 @@ pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_pat
         ctx.set_return(errno_ret(EBADF));
         return;
     };
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if !ops.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     let (uid, gid) = ops.owners();
     let is_symlink = ops.stat().mode.file_type == narf_filesystem::FileType::Symlink;
     if let Err(errno) = chmod_setattr_check(task, ops.inode_flags(), is_symlink, uid, gid) {
@@ -93,6 +98,11 @@ pub(crate) fn fchown_fd(
         ctx.set_return(errno_ret(EBADF));
         return;
     };
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if !ops.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     let (old_uid, old_gid) = ops.owners();
     if let Err(errno) = chown_setattr_check(
         task,

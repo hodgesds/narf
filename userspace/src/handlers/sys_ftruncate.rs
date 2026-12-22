@@ -60,6 +60,12 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `do_truncate` -> `notify_change` -> `fuse_setattr`.
+    if !endpoint.ops.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
+
     // `do_truncate` -> `notify_change` -> `inode_newsize_ok`: RLIMIT_FSIZE
     // bounds a truncate that GROWS the file. Shrinking is always allowed,
     // including from above the limit — that is how a process gets back under

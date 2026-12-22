@@ -3608,6 +3608,204 @@ kernel_test_in!(
     smoke_abi_fsx_mount_fuse_publishes_without_init_reply
 );
 
+/// Mount a fresh `/dev/fuse` connection at `target` (NUL-terminated) with
+/// `options` after `fd=`. Nobody answers its requests.
+fn mount_fuse(target: &[u8], options: &str) -> Option<i64> {
+    let fd = crate::fd::install(
+        FAKE_TASK,
+        crate::fd::FdEntry {
+            ops: narf_filesystem::fuse_conn::DevFuse::open_new(),
+            offset: 0,
+            flags: 0,
+            status_flags: 0,
+        },
+    )?;
+    let data = alloc::format!("fd={fd}{options}\0");
+    call(
+        Syscall::Mount.raw(),
+        SyscallArgs {
+            arg0: b"/dev/fuse\0".as_ptr() as u64,
+            arg1: target.as_ptr() as u64,
+            arg2: b"fuse\0".as_ptr() as u64,
+            arg3: 0,
+            arg4: data.as_ptr() as u64,
+            ..Default::default()
+        },
+    )
+}
+
+/// `fuse_fill_super` needs all of `fd`, `rootmode`, `user_id` and `group_id`,
+/// and `fuse_parse_param` a value that parses.
+fn smoke_abi_fsx_mount_fuse_mandatory_options() -> TestResult {
+    with_setup(|| {
+        for options in [
+            "",
+            ",user_id=0,group_id=0",
+            ",rootmode=40000,group_id=0",
+            ",rootmode=40000,user_id=0",
+            ",rootmode=40000,user_id=me,group_id=0",
+            ",rootmode=49000,user_id=0,group_id=0",
+            ",rootmode=40000,user_id=0,group_id=0,allow_other=1",
+        ] {
+            if mount_fuse(b"/abi-fuse-options\0", options) != Some(EINVAL) {
+                return Err("a fuse mount with an option missing or malformed is not EINVAL");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_mount_fuse_mandatory_options);
+
+/// stat(2) and an `O_RDONLY` open of the directory `path`.
+fn fuse_root_calls(path: &[u8]) -> [Option<i64>; 2] {
+    let mut sb = [0u8; 256];
+    let stat = call_stat(path.as_ptr() as u64, sb.as_mut_ptr() as u64);
+    let open = call_open(path.as_ptr() as u64, 0).map(|fd| {
+        if fd >= 0 {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        fd.min(0)
+    });
+    [stat, open]
+}
+
+/// `fuse_allow_current_process`: without `allow_other` nobody but the mounting
+/// user gets into the filesystem, and root is no exception. The daemon behind
+/// the mount answers nothing, so a refused call that asked it would hang.
+fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
+    const O_CREAT_WRONLY: u64 = 0o101;
+    const O_PATH: u64 = 0o10_000_000;
+    let refused_everywhere = |root: &[u8], child: &[u8]| -> Result<(), &'static str> {
+        if fuse_root_calls(root) != [Some(EACCES); 2] {
+            return Err("stat or open of the mount's root by a stranger is not EACCES");
+        }
+        let (root, child) = (root.as_ptr() as u64, child.as_ptr() as u64);
+        let mut sb = [0u8; 256];
+        for (result, why) in [
+            (
+                call_stat(child, sb.as_mut_ptr() as u64),
+                "stat of a name in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_open(child, 0),
+                "open of a name in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_open(child, O_CREAT_WRONLY),
+                "creating a file in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_access(root, 0),
+                "access(F_OK) on the mount's root by a stranger is not EACCES",
+            ),
+            (
+                call_chmod(root, 0o777),
+                "chmod of the mount's root by a stranger is not EACCES",
+            ),
+            (
+                call_mkdir(child, 0o755),
+                "mkdir in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_unlink(child),
+                "unlink in the mount by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Chdir.raw(), a0(root)),
+                "chdir into the mount by a stranger is not EACCES",
+            ),
+        ] {
+            if result != Some(EACCES) {
+                return Err(why);
+            }
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        let root = b"/abi-fuse-owner\0";
+        let child = b"/abi-fuse-owner/file\0";
+        if mount_fuse(root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        let outcome = (|| {
+            // Root, with every capability.
+            refused_everywhere(root, child)?;
+
+            // `fuse_statfs` succeeds, with nothing but the magic number.
+            let mut statfs = [0u64; 32];
+            let args = a1(root.as_ptr() as u64, statfs.as_mut_ptr() as u64);
+            if call(Syscall::Statfs.raw(), args) != Some(0) || statfs[0] != 0x6573_5546 {
+                return Err("statfs by a stranger does not give FUSE_SUPER_MAGIC");
+            }
+
+            // An `O_PATH` open asks no permission of the inode, but
+            // `fuse_getattr` does.
+            let fd = match call_open(root.as_ptr() as u64, O_PATH) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("an O_PATH open of the mount's root failed"),
+            };
+            let mut sb = [0u8; 256];
+            let fstat = call(Syscall::Fstat.raw(), a1(fd, sb.as_mut_ptr() as u64));
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if fstat != Some(EACCES) {
+                return Err("fstat of the mount's root by a stranger is not EACCES");
+            }
+
+            // Another user, and one with the mounter's effective ids alone.
+            crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
+            refused_everywhere(root, child)?;
+            crate::handlers::__test_uidgid_reset();
+            crate::handlers::__test_set_fsids(FAKE_TASK, 1000, 1000);
+            refused_everywhere(root, child)?;
+
+            crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
+            if fuse_root_calls(root) != [Some(0); 2] {
+                return Err("the mounting user cannot use the mount");
+            }
+            if call_access(root.as_ptr() as u64, 0) != Some(0) {
+                return Err("access(F_OK) by the mounting user failed");
+            }
+            Ok(())
+        })();
+        crate::handlers::__test_uidgid_reset();
+        let umount = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome?;
+        if umount != Some(0) {
+            return Err("root could not unmount another user's fuse filesystem");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_without_allow_other_is_the_mounters
+);
+
+/// `allow_other` opens the mount to everybody in the mounter's user namespace.
+fn smoke_abi_fsx_fuse_allow_other_admits_everybody() -> TestResult {
+    with_setup(|| {
+        let root = b"/abi-fuse-other\0";
+        let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
+        if mount_fuse(root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem with allow_other");
+        }
+        let mut outcome = Ok(());
+        for id in [0, 1000, 2000] {
+            crate::handlers::__test_set_all_ids(FAKE_TASK, id, id);
+            if fuse_root_calls(root) != [Some(0); 2] {
+                outcome = Err("a mount with allow_other refused somebody");
+            }
+        }
+        crate::handlers::__test_uidgid_reset();
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_allow_other_admits_everybody
+);
+
 // ── umount2 ───────────────────────────────────────────────────────────
 //
 // Linux umount2(2): arg0 = NUL-terminated target, arg1 = MNT_* flags. The

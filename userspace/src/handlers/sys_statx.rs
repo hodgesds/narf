@@ -128,6 +128,11 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
+        // `fuse_getattr`.
+        if !ops.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let st = {
             let (uid, gid) = ops.owners();
             (
@@ -269,7 +274,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         let ns_stat = None;
         let (st, executable_mount) = match ns_stat {
             Some(st) => (Ok(st), None),
-            None => match stat_ino_path_dir_aware_with_mount(&path_owned, follow_final) {
+            None => match getattr_path_with_mount(&path_owned, follow_final) {
                 Ok((st, mount)) => (Ok(st), mount),
                 Err(error) => (Err(error), None),
             },

@@ -2501,6 +2501,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EPERM));
                 return;
             }
+            // `fuse_ioctl_common`.
+            if !ops.admits_caller() {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             match poll_blocking(ops.ioctl_async(cmd, arg as u64, &input, out_size)) {
                 Some(Ok(reply)) => {
                     if !reply.output.is_empty() {

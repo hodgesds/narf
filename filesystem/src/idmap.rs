@@ -326,6 +326,10 @@ impl DirOps for IdmappedDir {
             .is_ok_and(|(uid, gid)| self.inner.can_own(uid, gid))
     }
 
+    fn admits_caller(&self) -> bool {
+        self.inner.admits_caller()
+    }
+
     fn ino(&self) -> u64 {
         self.inner.ino()
     }
@@ -657,6 +661,10 @@ impl DirOps for IdmappedDir {
 impl FileOps for IdmappedFile {
     fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
         Some(Arc::clone(&self.inner))
+    }
+
+    fn admits_caller(&self) -> bool {
+        self.inner.admits_caller()
     }
 
     fn signal_eventfd(&self) -> bool {

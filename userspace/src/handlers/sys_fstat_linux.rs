@@ -36,6 +36,11 @@ pub(crate) fn sys_fstat_linux(ctx: &mut dyn TrapContext) {
     // IF=0) on any `fstat` of a `/proc/self` fd. The read-only queries below
     // do not need the table lock; the cloned Arc keeps the node alive.
     let ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone()));
+    // `vfs_getattr`: `fuse_getattr` can refuse even on an open file.
+    if matches!(&ops, Some(Some(ops)) if !ops.admits_caller()) {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     let (s, (uid, gid), rdev, ino, attrs) = match ops {
         Some(Some(ops)) => (
             ops.stat(),

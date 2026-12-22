@@ -908,6 +908,13 @@ impl FileOps for MountObjectFile {
         }
     }
 
+    fn admits_caller(&self) -> bool {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.admits_caller(),
+            MountRoot::File(file) => file.admits_caller(),
+        }
+    }
+
     fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {
         match self.root() {
             MountRoot::Directory(dir) => Some(dir),

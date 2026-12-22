@@ -89,6 +89,11 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
             return;
         }
     };
+    // `link_path_walk`'s `may_lookup` on the parent, ahead of the lookup.
+    if !parent.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     // FsError has no AlreadyExists variant (ext2 maps conflicts to
     // InvalidPath), so detect an existing leaf explicitly for EEXIST.
     let exists = poll_blocking(parent.lookup_async(&leaf))

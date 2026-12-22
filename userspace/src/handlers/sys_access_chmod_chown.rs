@@ -214,6 +214,10 @@ fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, e
     // every directory (especially a mount root) as ENOENT makes systemd undo
     // the successful mount and abort PID 1.
     if let Some(dir) = resolve_dir_absolute(path) {
+        if !dir.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let (uid, gid) = dir.dir_owners();
         // `DirOps` has no xattr surface, so a directory's ACL is not
         // reachable from here — see the LINUX-GAP note on `acl_of_file`
@@ -234,6 +238,12 @@ fn access_file(
     mode: u32,
     eaccess: bool,
 ) {
+    // `fuse_permission` asks this even for F_OK, and of the caller's own
+    // credential: the ids that access(2) puts in its place are not looked at.
+    if !file.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     match poll_blocking(file.access(mode)) {
         Some(Ok(())) => ctx.set_return(SyscallReturn::ok(0)),
         Some(Err(narf_filesystem::FsError::PermissionDenied)) => ctx.set_return(errno_ret(EACCES)),

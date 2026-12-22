@@ -91,6 +91,11 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
     let mut refused = None;
     let mut removed_from = None;
     let outcome = current_resolve_parent_absolute(path, |fs, parent, leaf| {
+        // `may_lookup`, ahead of the victim's lookup.
+        if !parent.admits_caller() {
+            refused = Some(-EACCES);
+            return (false, None);
+        }
         if let Some((victim_uid, victim_gid, victim_flags)) = entry_owner(&*parent, leaf) {
             // `may_delete`: `if (check_sticky(..) || IS_APPEND(inode) ||
             // IS_IMMUTABLE(inode) || ...) return -EPERM;` — an immutable

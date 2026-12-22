@@ -92,6 +92,10 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
+        if !file.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let (old_uid, old_gid) = file.owners();
         // `may_setattr` (immutable / append-only), then `chown_ok` /
         // `chgrp_ok`: EPERM for a caller who may not make this change.
@@ -146,6 +150,11 @@ fn chown_dir(
 ) {
     if let Err(errno) = mnt_want_write(path) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
+    }
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if !dir.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
         return;
     }
     let (old_uid, old_gid) = dir.dir_owners();

@@ -1856,6 +1856,11 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// [`DirOps::admits_caller`] for a file.
+    fn admits_caller(&self) -> bool {
+        true
+    }
+
     /// Signal an eventfd from a kernel producer, including the overflow
     /// sentinel reserved to kernel signals. Other file types return false.
     fn signal_eventfd(&self) -> bool {
@@ -3264,6 +3269,16 @@ pub struct InodeKey {
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// Whether the filesystem lets the calling task use it at all, whatever
+    /// the mode and the capabilities say (`fuse_allow_current_process`; only
+    /// FUSE has such a rule). The VFS asks ahead of every other permission
+    /// check, for searching a directory and for reading or changing an inode's
+    /// attributes, and a `false` is `EACCES`. I/O on an open file does not ask.
+    /// A directory or file that shows another one's inode has to forward it.
+    fn admits_caller(&self) -> bool {
+        true
+    }
+
     /// Whether something can be made here that `uid` and `gid` own
     /// (`fsuidgid_has_mapping`). Only an ID-mapped mount ([`idmap`]) has ids
     /// it cannot store.
@@ -4181,6 +4196,16 @@ pub struct FsDqInfo {
 
 // ── Path resolution ────────────────────────────────────────────────
 
+/// The part of `may_lookup` that a walk has to ask itself: a filesystem that
+/// does not admit the caller is not asked for a name either.
+fn may_search(dir: &dyn DirOps) -> Result<(), FsError> {
+    if dir.admits_caller() {
+        Ok(())
+    } else {
+        Err(FsError::PermissionDenied)
+    }
+}
+
 /// Resolve a slash-separated relative path against `root`. Stage-3
 /// rules (per spec §4):
 ///
@@ -4251,6 +4276,7 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
                 pathwalk::FastDirectory::Retry => {}
             }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*current_dir)?;
             let token = pathwalk::lookup_token(&current, prev);
             match current_dir.try_lookup_dir(prev) {
                 Ok(d) => {
@@ -4296,6 +4322,7 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
         pathwalk::FastFile::Retry => {}
     }
     let current_dir = current.directory().ok_or(FsError::NotFound)?;
+    may_search(&*current_dir)?;
     let token = pathwalk::lookup_token(&current, leaf);
     let file = match current_dir.try_lookup(leaf) {
         Ok(file) => file,
@@ -4378,6 +4405,7 @@ fn resolve_directory_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<Dentry>
             pathwalk::FastDirectory::Retry => {}
         }
         let directory = current.directory().ok_or(FsError::NotFound)?;
+        may_search(&*directory)?;
         let token = pathwalk::lookup_token(&current, component);
         let next = match directory.try_lookup_dir(component) {
             Ok(next) => next,
@@ -4452,6 +4480,7 @@ pub fn resolve_directory_dentry_async<'a>(
                 pathwalk::FastDirectory::Retry => {}
             }
             let directory = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*directory)?;
             let token = pathwalk::lookup_token(&current, component);
             let next = match directory.lookup_dir_async(component).await {
                 Ok(directory) => directory,
@@ -4719,6 +4748,7 @@ async fn walk_file<'a>(
                 }
             }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*current_dir)?;
             let file_token = pathwalk::lookup_token(&current, &seg);
             let f_result = current_dir.lookup_async(&seg).await;
             let f = match f_result {
@@ -5072,6 +5102,11 @@ impl PinnedSearch {
         } else {
             self.dirs.append(&mut self.skipped);
         }
+    }
+
+    /// Whether the component noted last is on the way to what is held.
+    fn on_exempt_way(&self) -> bool {
+        self.exempt > 0 || self.arrived()
     }
 
     /// The walk is about to look a component up in `dir`.
@@ -6277,6 +6312,13 @@ pub fn resolve_pinned_async<'a>(
                     None,
                 );
             };
+            // The way to an object that the caller holds is not searched.
+            let exempt = search.as_deref().is_some_and(PinnedSearch::on_exempt_way);
+            if !exempt && !current_dir.admits_caller() {
+                remaining.push_front(seg);
+                let error = Some(FsError::PermissionDenied);
+                return outcome(current, current_mount, remaining, error, None);
+            }
             let file_token = pathwalk::lookup_token(&current, &seg);
             let f_result = current_dir.lookup_async(&seg).await;
             let f = match f_result {

@@ -75,6 +75,11 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
         // `newfstatat(fd,"",AT_EMPTY_PATH)` of a `/proc/self` fd (which is how
         // modern glibc implements `fstat`). See sys_fstat_linux.
         let ops = fd::with_table(task, |t| t.get(dirfd as u32).map(|e| e.ops.clone()));
+        // As in `sys_fstat_linux`.
+        if matches!(&ops, Some(Some(ops)) if !ops.admits_caller()) {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let (s, (uid, gid), rdev, ino, attrs) = match ops {
             Some(Some(ops)) => (
                 ops.stat(),
