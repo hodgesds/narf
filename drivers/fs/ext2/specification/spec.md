@@ -220,9 +220,20 @@ A device without `BlockFeature::Discard` fails the ioctl with
   - A metadata write lands in the running transaction (whole blocks, the
     latest copy of each), which every read consults first. The device keeps
     the committed state until the commit.
-  - File data and the zero-fill of freshly allocated blocks go to the
-    device directly, inside the operation that writes them, so they are on
-    the device before the commit that references them.
+  - The zero-fill of freshly allocated blocks goes to the device inside
+    the operation that allocates them. File data is buffered: a write that
+    allocates blocks, or makes an unwritten extent written, adds its byte
+    range to the running transaction's ordered-data list
+    (`ext4_jbd2_inode_add_write`), and the commit writes those pages and
+    waits for them before its commit block. An overwrite of blocks already
+    mapped orders nothing, as in Linux: another file's commit never writes
+    its pages.
+  - Whoever commits a full or aged transaction (the first writer to find
+    it so, `fsync`, `syncfs`, the 5 s timer) first writes its ordered data
+    with `inode_update_lock` released, as kjournald2 commits without
+    holding up new handles; other writers go on meanwhile and do not
+    commit, unless the transaction reaches twice its limit. The commit
+    under the lock then writes only what was dirtied since.
   - Each metadata operation holds `inode_update_lock`, which is the jbd2
     handle: a commit runs only between operations. Writeback data I/O
     is not a metadata operation: a folio's blocks are resolved under

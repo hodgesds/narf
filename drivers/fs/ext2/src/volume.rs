@@ -438,6 +438,21 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// cleared when the last-unmount teardown has finished, so no other
     /// volume is built over the device before then (`registry.rs`).
     registration: IrqSafeSpinLock<Option<super::registry::Registration>>,
+    /// Tasks writing ordered data ahead of a commit
+    /// ([`Self::prewrite_ordered`]). Their writeback takes
+    /// `inode_update_lock` per folio; it must not run the commit they are
+    /// preparing under the lock (see `lock_inode_updates_locked`).
+    prewriting: core::sync::atomic::AtomicUsize,
+}
+
+/// Counts a task in [`Ext2Volume::prewrite_ordered`], also when its future
+/// is dropped part-way.
+struct Prewriting<'a>(&'a core::sync::atomic::AtomicUsize);
+
+impl Drop for Prewriting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// One filesystem block retained either directly from the unified folio cache
@@ -1043,6 +1058,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             fscrypt: narf_filesystem::fscrypt::Keyring::new(),
             dummy_encryption,
             registration: IrqSafeSpinLock::new(None),
+            prewriting: core::sync::atomic::AtomicUsize::new(0),
         });
         // `ext4_setup_system_zone`, before the root inode is read.
         volume.setup_system_zone().await?;
@@ -1953,8 +1969,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// `ext4_jbd2_inode_add_write`: `node`'s buffered data must be on the
-    /// device before the running transaction commits. The caller has the
-    /// node's queued flag ([`super::node::Ext2Node::queue_ordered`]).
+    /// device before the running transaction commits. The caller has just
+    /// started the node's ordered range
+    /// ([`super::node::Ext2Node::queue_ordered_range`]).
     pub(crate) fn ordered_add(&self, node: Weak<super::node::Ext2Node<B>>) {
         self.ordered.lock().push(node);
     }
@@ -1978,6 +1995,49 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         }
         result
+    }
+
+    /// Write the ordered data queued so far, before taking
+    /// `inode_update_lock` for a commit: kjournald2 commits without holding
+    /// up new handles, and the data is the bulk of a commit's I/O. The
+    /// commit's own pass under the lock then writes only what was dirtied
+    /// meanwhile. Writing ordered data early is always safe: it lands in
+    /// blocks only the uncommitted transaction references.
+    pub(crate) async fn prewrite_ordered(&self) {
+        let _counted = self.claim_prewrite();
+        self.prewrite_ordered_nodes().await;
+    }
+
+    /// Count the caller as writing ordered data ahead of a commit, until
+    /// the guard drops.
+    fn claim_prewrite(&self) -> Prewriting<'_> {
+        self.prewriting
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        Prewriting(&self.prewriting)
+    }
+
+    /// Whether a task is writing ordered data ahead of a commit: the
+    /// commit is that task's to make once the data is on the device.
+    pub(crate) fn prewriting(&self) -> bool {
+        self.prewriting.load(core::sync::atomic::Ordering::SeqCst) != 0
+    }
+
+    /// [`Self::prewrite_ordered`] for a caller that has claimed it.
+    async fn prewrite_ordered_nodes(&self) {
+        let nodes: Vec<_> = self
+            .ordered
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for node in nodes {
+            node.prewrite_ordered().await;
+        }
+    }
+
+    /// Whether the running transaction has ordered data queued.
+    fn has_ordered(&self) -> bool {
+        !self.ordered.lock().is_empty()
     }
 
     /// Whether a live node holds an inode whose last link is gone (Linux's
@@ -2036,6 +2096,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.is_read_only() {
             return Ok(());
         }
+        self.prewrite_ordered().await;
         let _update = self.inode_update_lock.lock().await;
         self.drain_orphans_locked().await?;
         // `ext4_sync_file` / `ext4_sync_fs` on a journaled filesystem:
@@ -2073,17 +2134,40 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) async fn lock_inode_updates(
         &self,
     ) -> Result<narf_lib::mutex::MutexGuard<'_, ()>, FsError> {
-        let guard = self.inode_update_lock.lock().await;
-        // The freeze check is after the lock, not before it: a writer
-        // that queued here before a remount read-only froze the volume
-        // must still be refused, or it would start a transaction after
-        // `mark_clean` cleared `RECOVER` and strand it. A writer that
-        // already holds the lock when the freeze lands is waited out by
-        // the remount's sync, which takes the raw lock below.
-        if self.is_frozen() {
-            return Err(FsError::ReadOnly);
+        let mut prewritten = false;
+        loop {
+            let guard = self.inode_update_lock.lock().await;
+            // The freeze check is after the lock, not before it: a writer
+            // that queued here before a remount read-only froze the volume
+            // must still be refused, or it would start a transaction after
+            // `mark_clean` cleared `RECOVER` and strand it. A writer that
+            // already holds the lock when the freeze lands is waited out by
+            // the remount's sync, which takes the raw lock below.
+            if self.is_frozen() {
+                return Err(FsError::ReadOnly);
+            }
+            // A full or aged transaction is committed below before this
+            // operation starts. Its ordered data goes first, with the lock
+            // let go, so the writers queued behind this one wait for the
+            // commit's metadata only. One writer does it, claimed under the
+            // lock; the others go on meanwhile without committing (see
+            // `lock_inode_updates_locked`). Once per call: the lock is
+            // retaken and the freeze checked again, and what was dirtied
+            // meanwhile is the commit's to write.
+            if !prewritten
+                && !self.prewriting()
+                && (self.journal_due() || self.journal_aged())
+                && self.has_ordered()
+            {
+                let claim = self.claim_prewrite();
+                drop(guard);
+                self.prewrite_ordered_nodes().await;
+                drop(claim);
+                prewritten = true;
+                continue;
+            }
+            return Ok(self.lock_inode_updates_locked(guard).await);
         }
-        Ok(self.lock_inode_updates_locked(guard).await)
     }
 
     /// [`Self::lock_inode_updates`] for writeback and the commit timer:
@@ -2113,13 +2197,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // and every block it freed — for the whole delete.
         // A failed commit aborts the journal and makes the volume
         // read-only; the operation then fails with EROFS.
-        if self.journal_due() || self.journal_aged() {
+        // While a task writes ordered data ahead of a commit, its own
+        // writeback takes this lock per folio: committing here would write
+        // that very data under the lock, which the early write is there to
+        // avoid. The task commits once it is done; meanwhile only a
+        // transaction at twice its limit commits, so the log still cannot
+        // be outgrown.
+        let prewriting = self.prewriting();
+        if (!prewriting && (self.journal_due() || self.journal_aged())) || self.journal_overfull() {
             let _ = self.journal_commit().await;
         }
         // An unrelated mutation can proceed if orphan cleanup fails. Sync
         // instead calls the fallible drain directly and reports the failure.
         let _ = self.drain_orphans_locked().await;
-        if self.journal_due() {
+        if (!prewriting && self.journal_due()) || self.journal_overfull() {
             let _ = self.journal_commit().await;
         }
         guard

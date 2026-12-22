@@ -92,15 +92,19 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// place on the superblock's dirty-inode lists). `mapping` is built over
     /// it, so dirtying a page dirties the inode.
     wb: Arc<WbInode>,
-    /// On the running transaction's ordered-data list
-    /// (`Ext2Volume::ordered_add`).
-    ordered: core::sync::atomic::AtomicBool,
+    /// The bytes of this inode the running transaction's ordered-data list
+    /// holds (`jbd2_inode`'s `i_dirty_start..=i_dirty_end`), or `None`
+    /// while it is not on the list (`Ext2Volume::ordered_add`).
+    ordered: IrqSafeSpinLock<Option<(u64, u64)>>,
     /// The last journal transaction that changed this inode (`i_sync_tid`),
     /// and the last that changed what its data reads back as: size, block
     /// map, an extent's written state (`i_datasync_tid`). `fsync` and
     /// `fdatasync` wait for that one transaction only.
     sync_tid: core::sync::atomic::AtomicU32,
     datasync_tid: core::sync::atomic::AtomicU32,
+    /// Block-map changes recorded against this inode
+    /// ([`Self::note_transaction`] with `datasync`).
+    remaps: core::sync::atomic::AtomicU64,
     /// Its last link went while this node was live (Linux: `i_nlink == 0`
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
@@ -152,9 +156,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 self_weak: self_weak.clone(),
                 mapping: FileMapping::with_host(wb.clone()),
                 wb,
-                ordered: core::sync::atomic::AtomicBool::new(false),
+                ordered: IrqSafeSpinLock::new(None),
                 sync_tid: core::sync::atomic::AtomicU32::new(tid),
                 datasync_tid: core::sync::atomic::AtomicU32::new(tid),
+                remaps: core::sync::atomic::AtomicU64::new(0),
                 orphaned: core::sync::atomic::AtomicBool::new(false),
                 swapfile: core::sync::atomic::AtomicBool::new(false),
                 crypt: IrqSafeSpinLock::new(None),
@@ -182,7 +187,13 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         raise(&self.sync_tid);
         if datasync {
             raise(&self.datasync_tid);
+            self.remaps.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// How many block-map changes have been recorded against this inode.
+    pub(crate) fn remaps(&self) -> u64 {
+        self.remaps.load(core::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the inode's release waits for this node's drop.
@@ -860,15 +871,58 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Some((start, end))
     }
 
-    /// `ext4_jbd2_inode_add_write`: blocks were allocated, or an unwritten
-    /// extent converted, under data this inode only has in its page
-    /// cache. On a journaled volume the running transaction now
-    /// references them, so the data must reach the device before it
-    /// commits.
+    /// `ext4_jbd2_inode_add_write` over the whole file.
     pub(crate) fn queue_ordered(&self) {
-        use core::sync::atomic::Ordering;
-        if self.volume.journaling() && !self.ordered.swap(true, Ordering::AcqRel) {
+        self.queue_ordered_range(0, u64::MAX);
+    }
+
+    /// `ext4_jbd2_inode_add_write(handle, inode, start, len)`: blocks were
+    /// allocated, or an unwritten extent converted, under bytes
+    /// `start..=end` that this inode only has in its page cache. On a
+    /// journaled volume the running transaction now references them, so
+    /// that data must reach the device before it commits. The inode's
+    /// range grows to cover every such write of the transaction.
+    pub(crate) fn queue_ordered_range(&self, start: u64, end: u64) {
+        if !self.volume.journaling() {
+            return;
+        }
+        let first = {
+            let mut range = self.ordered.lock();
+            let first = range.is_none();
+            *range = Some(range.map_or((start, end), |(lo, hi)| (lo.min(start), hi.max(end))));
+            first
+        };
+        if first {
             self.volume.ordered_add(self.self_weak.clone());
+        }
+    }
+
+    /// The ordered-data range, for writing it ahead of the commit.
+    fn ordered_range(&self) -> Option<(u64, u64)> {
+        *self.ordered.lock()
+    }
+
+    /// `journal_submit_data_buffers` started early, without
+    /// `inode_update_lock`: write this inode's ordered range through
+    /// ordinary writeback and wait for it, so the commit's own pass under
+    /// the lock finds it clean. A failed page stays recorded on the
+    /// mapping, for that pass and for `fsync`.
+    pub(crate) async fn prewrite_ordered(&self) {
+        let Some((start, end)) = self.ordered_range() else {
+            return;
+        };
+        if self
+            .cached_inode()
+            .is_some_and(|inode| inode.links_count == 0)
+        {
+            return;
+        }
+        let page = PAGE_SIZE as u64;
+        let result = writeback::filemap_fdatawrite_range(&self.wb, start, end).await;
+        if !matches!(result, Err(FsError::Io(_))) {
+            self.mapping
+                .wait_writeback_range(start / page, (end / page).saturating_add(1))
+                .await;
         }
     }
 
@@ -877,8 +931,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// write is recorded on the mapping for `fsync` and also returned, so
     /// the commit can honour `data_err=abort`.
     pub(crate) async fn write_ordered_data(&self) -> Result<(), FsError> {
-        self.ordered
-            .store(false, core::sync::atomic::Ordering::Release);
+        let Some((start, end)) = self.ordered.lock().take() else {
+            return Ok(());
+        };
+        let page = PAGE_SIZE as u64;
+        let (first_page, end_page) = (start / page, (end / page).saturating_add(1));
         // An inode whose last link is gone needs no ordered data:
         // the transaction being committed either deletes it or
         // records it as an orphan, and a crash leaves orphan
@@ -898,10 +955,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .cached_inode()
             .is_some_and(|inode| inode.links_count == 0)
         {
-            self.mapping.wait_writeback_range(0, u64::MAX).await;
+            self.mapping
+                .wait_writeback_range(first_page, end_page)
+                .await;
             return Ok(());
         }
-        let mut wbc = WritebackControl::sync_range(0, u64::MAX);
+        let mut wbc = WritebackControl::sync_range(start, end);
         // A failed page is recorded on the mapping for `fsync` to report.
         let written = self.writepages_locked(&mut wbc).await;
         // `journal_finish_inode_data_buffers` (`filemap_fdatawait`): a
@@ -915,7 +974,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // would leave the committed file pointing at stale bytes.
         // The in-flight writer needs no volume lock to finish, so
         // waiting here under `inode_update_lock` cannot deadlock it.
-        self.mapping.wait_writeback_range(0, u64::MAX).await;
+        self.mapping
+            .wait_writeback_range(first_page, end_page)
+            .await;
         // A folio that was already in flight when the commit started
         // reports only through the mapping; surface that too, then put
         // it back so the next `fsync` still reports it once.
@@ -1107,6 +1168,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             return Err(FsError::InvalidPath);
         }
         let before = inode;
+        let remaps = self.remaps();
         let result = self.write_file(&mut inode, offset, buf).await;
         // A modifying write updates mtime and ctime (Linux `file_modified`
         // -> `file_update_time`): even an in-place overwrite over blocks
@@ -1127,19 +1189,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             || inode.size != before.size
             || inode.ctime != before.ctime
             || inode.mtime != before.mtime;
-        if wrote > 0 {
-            // `data=ordered` at inode granularity: queue on every buffered
-            // write, not only an allocating one. Converting an unwritten
-            // extent in an external leaf block changes neither `i_blocks`
-            // nor the inode's root, so `allocated` misses it, yet the
-            // running transaction now makes the block's contents file
-            // data — committing it before the dirty page is written
-            // exposes the zero-fill (or stale bytes) after a crash,
-            // where Linux's `ext4_jbd2_inode_add_write` orders the data
-            // of every buffer the write allocated or converted. The
-            // queue is deduplicated per transaction, and the commit
-            // writes this inode's dirty pages either way once queued.
-            self.queue_ordered();
+        // `data=ordered` for what this write allocated or converted
+        // (`ext4_map_blocks` adds a new mapping's range to the
+        // transaction): the running transaction now makes those blocks
+        // file data, so committing it before the dirty pages are written
+        // would expose the zero-fill (or stale bytes) after a crash. An
+        // unwritten extent converted in an external leaf changes neither
+        // `i_blocks` nor the inode's root; the leaf write records it in
+        // `remaps`. A plain overwrite of written blocks orders nothing:
+        // the committed block map already names them, so a commit — say,
+        // another file's `fsync` — has no reason to write those pages.
+        if wrote > 0 && (allocated || self.remaps() != remaps) {
+            self.queue_ordered_range(offset, offset + wrote as u64 - 1);
         }
         // On a journaled volume the inode goes to the journal with the
         // write, so the metadata is ordered against the data. On a

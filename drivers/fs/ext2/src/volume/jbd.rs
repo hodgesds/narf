@@ -375,6 +375,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .is_some_and(|j| j.running.lock().len() >= j.limit.load(Ordering::Relaxed))
     }
 
+    /// The running transaction holds twice its limit: it commits even
+    /// while ordered data is being written ahead of a commit.
+    pub(crate) fn journal_overfull(&self) -> bool {
+        self.jbd.as_ref().is_some_and(|j| {
+            j.running.lock().len() >= j.limit.load(Ordering::Relaxed).saturating_mul(2)
+        })
+    }
+
     /// The running transaction's block limit (a quarter of the
     /// log, capped), or `None` without a journal. The truncate
     /// chunk planner sizes its chunks against this (#3587).
@@ -609,6 +617,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return self.sync_metadata().await;
         };
         if !Self::journal_committed(jbd, tid) {
+            self.prewrite_ordered().await;
             let _update = self.inode_update_lock.lock().await;
             if !Self::journal_committed(jbd, tid) {
                 self.journal_commit().await?;
@@ -729,8 +738,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     // read-only (a remount in progress) still commits
                     // work already started.
                     if vol.journaling() && !vol.is_read_only() && vol.journal_aged() {
+                        vol.prewrite_ordered().await;
                         let _update = vol.lock_inode_updates_writeback().await;
-                        let _ = vol.journal_commit().await;
+                        // A task pre-writing since commits once it is done.
+                        if !vol.prewriting() {
+                            let _ = vol.journal_commit().await;
+                        }
                     }
                 }
             }),
