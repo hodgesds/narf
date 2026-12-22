@@ -806,6 +806,7 @@ pub trait DirOps {
     fn dcache_identity(&self) -> (usize, u64, u64); // superblock, inode namespace, inode
     fn rcu_walkable(&self) -> bool;
     fn dcache_case_insensitive(&self) -> bool;
+    fn inode_key(&self) -> InodeKey; // default: (0, dcache_identity().1, ino())
 
     // Name lookup. Ok(node) = positive; Err(NotFound) = the name is absent;
     // any other Err = the lookup failed (Linux `->lookup` returning ERR_PTR).
@@ -1002,6 +1003,18 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   inode identity)` triple instead, so mutation through any wrapper unhashes
   every cached alias. The namespace is zero for ordinary filesystems and
   distinguishes inode-number domains such as btrfs subvolumes.
+- `DirOps::inode_key` and `FileOps::inode_key` name the inode within its
+  superblock, as the address of a `struct inode` does in Linux: every object
+  for one inode returns the same `InodeKey { dev, space, ino }`, and two
+  inodes of one superblock never share one while an object for each exists.
+  `space` is a btrfs subvolume, or what tells a file from an earlier one with
+  the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
+  the layers of an overlay apart. An `ino` of 0 says that the filesystem
+  cannot name its inodes. Landlock rules are kept by this key.
+- `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
+  another, until the `InodeHold` is dropped. It does not keep the superblock
+  active: the shutdown lets every held inode go before its final sync, as
+  Linux's `security_sb_delete` does.
 - `dcache_case_insensitive` declares that a directory's names are
   case-insensitive: names differing only in letter case denote one entry.
   It defaults to `false` (byte-exact dcache keys) and must be wait-free.
@@ -2143,7 +2156,17 @@ impl MountNamespace {
     // The attachment with mount id `id` (parent-chain walk, Linux follow_up).
     pub fn mount_by_id(&self, id: u64) -> Option<MountLink>;
 }
+
+// `dir` and every directory above it, up to the root of the mount tree.
+pub fn ancestors_async<'a>(dir: Arc<Dentry>, mount: MountLink, mounts: &'a dyn PinnedMountLookup)
+    -> FsFuture<'a, Vec<(Arc<Dentry>, MountLink)>>;
 ```
+
+`ancestors_async` is the upward walk of Landlock's
+`is_access_to_paths_allowed`: it steps from the root of a mount to the parent
+of its mountpoint, leaves the hidden mountpoint out, and reports `NotFound`
+when a directory on the way was renamed or removed, on which the caller walks
+its path again.
 
 `Mount` records `mountpoint` (the dentry the attachment is grafted at)
 and `parent` (the covering mount's id) at attach time, in `attach_arc` /

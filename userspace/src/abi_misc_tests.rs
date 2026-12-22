@@ -656,10 +656,10 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_keyctl_set_timeout);
 
 fn smoke_abi_misc_landlock_create_ruleset_pos() -> TestResult {
     with_setup(|| {
-        // LANDLOCK_CREATE_RULESET_VERSION (flags bit 0) → the ABI version (1).
+        // LANDLOCK_CREATE_RULESET_VERSION (flags bit 0) → the ABI version (9).
         match call(Syscall::LandlockCreateRuleset.raw(), a2(0, 0, 1)) {
-            Some(1) => Ok(()),
-            _ => Err("landlock_create_ruleset version query should return 1"),
+            Some(9) => Ok(()),
+            _ => Err("landlock_create_ruleset version query should return 9"),
         }
     })
 }
@@ -667,10 +667,10 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_landlock_create_ruleset_pos);
 
 fn smoke_abi_misc_landlock_create_ruleset_neg() -> TestResult {
     with_setup(|| {
-        // attr == 0 with flags == 0 → -EINVAL.
+        // `copy_min_struct_from_user`: attr == 0 with flags == 0 → -EFAULT.
         match call(Syscall::LandlockCreateRuleset.raw(), a2(0, 8, 0)) {
-            Some(v) if v == EINVAL => Ok(()),
-            _ => Err("landlock_create_ruleset with a null attr should return -EINVAL"),
+            Some(v) if v == EFAULT => Ok(()),
+            _ => Err("landlock_create_ruleset with a null attr should return -EFAULT"),
         }
     })
 }
@@ -692,7 +692,8 @@ fn smoke_abi_misc_landlock_restrict_self_pos() -> TestResult {
     with_setup(|| {
         // Build a real ruleset (8-byte attr = handled_access_fs), get its fd,
         // then stack it onto the task: restrict_self(fd, 0) → 0.
-        let attr = [0u8; 8];
+        const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1;
+        let attr = LANDLOCK_ACCESS_FS_EXECUTE.to_ne_bytes();
         let fd = match call(
             Syscall::LandlockCreateRuleset.raw(),
             a2(attr.as_ptr() as u64, 8, 0),

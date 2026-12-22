@@ -155,7 +155,7 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
     // directly; otherwise descend through `lookup_dir_async` so
     // disk-backed FSes (FAT, ext2) that only implement the async side
     // can serve subdirectory walks.
-    let entries = narf_filesystem::registry()
+    let dir = narf_filesystem::registry()
         .resolve_absolute(&path, |fs, rel| {
             let dir: alloc::sync::Arc<dyn narf_filesystem::DirOps> = if rel.is_empty() {
                 fs.root()
@@ -168,12 +168,25 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
                 }
                 cur
             };
-            // One entry at `cursor` from the merged stream: the
-            // filesystem's own entries first, then the immediate child
-            // mounts of `path` (see `listdir_entry`).
-            listdir_entry(&dir, &path, cursor)
+            Some(dir)
         })
         .flatten();
+    // Listing a directory takes the right to open it.
+    if let Some(dir) = &dir {
+        let open = crate::landlock::OpenFor {
+            read: true,
+            ..Default::default()
+        };
+        let found = crate::landlock::Found::Dir(&**dir);
+        if let Err(errno) = crate::landlock::file_open(current_task_id(), &path, found, open) {
+            ctx.set_return(fail(errno));
+            return;
+        }
+    }
+    // One entry at `cursor` from the merged stream: the filesystem's own
+    // entries first, then the immediate child mounts of `path` (see
+    // `listdir_entry`).
+    let entries = dir.and_then(|dir| listdir_entry(&dir, &path, cursor));
 
     let entries = match entries {
         Some(v) => v,

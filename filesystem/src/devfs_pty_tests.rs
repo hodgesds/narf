@@ -253,6 +253,26 @@ fn smoke_pty_pts_disappears_after_master_drop() -> TestResult {
 }
 kernel_test_in!("filesystem/pty", smoke_pty_pts_disappears_after_master_drop);
 
+/// The next pty gets the name and number of a closed one, and is another inode.
+fn smoke_pty_pts_inode_key_is_not_reused() -> TestResult {
+    __reset_for_test();
+    let slave_of_a_new_pty = || {
+        let master = open_ptmx();
+        let index = master.index();
+        let key = pts_lookup(index).map(|pty| PtySlave::new(pty).inode_key());
+        (index, key)
+    };
+    let (first, second) = (slave_of_a_new_pty(), slave_of_a_new_pty());
+    if first.1.is_none() || first.0 != second.0 {
+        return TestResult::Fail("two ptys one after the other did not get one name");
+    }
+    if first.1 == second.1 {
+        return TestResult::Fail("a pty has the inode key of a closed one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_pts_inode_key_is_not_reused);
+
 // ── Test 6: slave read with ICANON blocks until newline ───────────────────────
 //
 // In NARF's non-blocking model "blocks" means returns 0 bytes when no
