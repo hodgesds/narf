@@ -367,6 +367,9 @@ enum HealOutcome {
     /// The address is mapped but its backing file refused the page
     /// (`VM_FAULT_SIGBUS`): SIGBUS/BUS_ADRERR.
     Bus,
+    /// A signal ended the wait for memory at a cgroup's limit: deliver it, and
+    /// re-execute the instruction. Only for an abort from EL0.
+    Interrupted,
 }
 
 /// Whether an abort taken from EL0 with this exception class is one
@@ -497,8 +500,15 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // Demand paging / stack grow / COW split for the EL0 fault. On
         // success we `eret` back to the faulting user instruction — or, for an
         // instruction abort, to the instruction that could not be fetched.
-        match try_heal_user_abort(esr, far, false) {
+        match try_heal_user_abort(esr, far, true) {
             HealOutcome::Healed => return,
+            HealOutcome::Interrupted => {
+                let mut ctx = Aarch64TrapContext::from_svc(frame);
+                if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+                    hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+                }
+                return;
+            }
             outcome => {
                 // A fatal signal can wake a task parked in demand-fault
                 // reclaim. Consume it before routing the allocation failure as
@@ -586,8 +596,8 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         let suspended = narf_arch::aarch64::uaccess::suspend_guarded_copy();
         // A Bus outcome is not healed: the guarded copy's fixup below turns
         // it into -EFAULT, as Linux's copy_*_user does over a SIGBUS page.
-        let healed = in_user_half(far)
-            && try_heal_user_abort(esr, far, suspended.is_some()) == HealOutcome::Healed;
+        let healed =
+            in_user_half(far) && try_heal_user_abort(esr, far, false) == HealOutcome::Healed;
         if let Some(s) = suspended {
             narf_arch::aarch64::uaccess::resume_guarded_copy(s);
         }
@@ -654,9 +664,8 @@ fn in_user_half(a: u64) -> bool {
 /// take the COW arm — matching Linux, which sets `vm_flags = VM_EXEC` without
 /// `FAULT_FLAG_WRITE` for `ESR_ELx_EC_IABT_LOW`.
 ///
-/// `for_copy`: a guarded copy's recovery is suspended for this (see
-/// `uaccess::suspend_guarded_copy`).
-fn try_heal_user_abort(esr: u64, far: u64, for_copy: bool) -> HealOutcome {
+/// `from_el0`: the abort was taken from user mode.
+fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
     // ISS field for a Data Abort (Arm ARM DDI0487 D5.4):
     //   bit  6  (WnR)  : 0 = read, 1 = write
     //   bits [5:0] DFSC: fault status code. Top 4 bits 0b0011 indicate a
@@ -684,13 +693,12 @@ fn try_heal_user_abort(esr: u64, far: u64, for_copy: bool) -> HealOutcome {
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            let r = if for_copy {
-                crate::bare::reclaim_wait::demand_page_for_copy(&as_arc, v)
-            } else {
-                crate::bare::reclaim_wait::demand_page(&as_arc, v)
-            };
+            let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0);
             if r.is_ok() {
                 return HealOutcome::Healed;
+            }
+            if from_el0 && crate::bare::reclaim_wait::signal_ended_wait(r) {
+                return HealOutcome::Interrupted;
             }
             // The file refused a mapped page: SIGBUS, never a stack grow.
             bus = r == Err(narf_memory::AddressSpaceError::Bus);
@@ -741,7 +749,7 @@ fn try_heal_user_abort(esr: u64, far: u64, for_copy: bool) -> HealOutcome {
                         narf_userspace::handlers::current_task_id(),
                         false,
                     );
-                    if !for_copy {
+                    if from_el0 {
                         drop(as_arc);
                         crate::bare::reclaim_wait::throttle_over_high();
                     }

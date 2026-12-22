@@ -286,13 +286,15 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
-                    // SAFETY: forwarded caller contract; the demand path is
-                    // the one a hardware fault on this page would take.
-                    // A remote access is not a fault: fault_task 0, so the
-                    // fill counts nothing.
-                    match unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) } {
-                        Ok(()) => {}
-                        Err(_) => return false,
+                    let filled = crate::reclaim::retry_at_limit(|| {
+                        // SAFETY: forwarded caller contract; the demand path is
+                        // the one a hardware fault on this page would take.
+                        // A remote access is not a fault: fault_task 0, so the
+                        // fill counts nothing.
+                        unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) }
+                    });
+                    if filled.is_err() {
+                        return false;
                     }
                 }
                 PageStep::BreakCow { prot_none } => {

@@ -238,6 +238,10 @@ const BACKGROUND_RECLAIM_MAX_PAGES: usize = 4096;
 /// whether the process it had killed has gone.
 const OOM_LOOKS: usize = 100;
 const OOM_PAUSE_MS: u64 = 10;
+/// How long a cgroup's OOM killer waits for its victim to exit before it takes
+/// another process. Linux gives up on a victim after the OOM reaper has tried
+/// for a second (`MAX_OOM_REAP_RETRIES`); here nothing is freed before the exit.
+const OOM_VICTIM_NS: u64 = 2_000_000_000;
 
 pub(super) struct ChargeBypassGuard {
     cpu: usize,
@@ -621,10 +625,9 @@ fn charge_page_hook(
             continue;
         };
         match m.try_reserve_charge(bytes) {
-            Ok(now) => over_high(m, pid, m.finish_reserved_charge(now)),
+            Ok(_) => {}
             Err(_) if force => {
-                let now = m.current.fetch_add(bytes, Ordering::AcqRel) + bytes;
-                m.peak.fetch_max(now, Ordering::AcqRel);
+                m.current.fetch_add(bytes, Ordering::AcqRel);
                 m.note_max_event();
                 narf_memory::memcg::request_overrun_reclaim(m.memcg_id());
             }
@@ -646,7 +649,19 @@ fn charge_page_hook(
         // A breach at a level with no id (table full) is scoped to the leaf.
         return Err(if breach == 0 { leaf } else { breach });
     }
+    for state in levels {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            finish_charge(m, pid);
+        }
+    }
     Ok(leaf)
+}
+
+/// A charge for `pid` that every level took: the peak, and what going over
+/// `memory.high` leads to. Not before, or a charge that an ancestor refuses would
+/// count.
+fn finish_charge(m: &MemoryState, pid: u64) {
+    over_high(m, pid, m.finish_reserved_charge(m.current_bytes()));
 }
 
 /// A charge for `pid` left `m` `deficit` bytes over what `memory.high` lets it
@@ -708,6 +723,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     member: memcg_has_member,
     usage: memcg_usage,
     charge: charge_memcg,
+    full: full_memcg,
     swap_charge: charge_swap,
     swap_uncharge: uncharge_swap,
     swap_room,
@@ -760,8 +776,7 @@ fn charge_memcg(id: u32, bytes: u64, pid: u64) -> Result<u32, u32> {
     let mut charged = 0usize;
     let mut breach = None;
     walk_levels(id, |m| match m.try_reserve_charge(bytes) {
-        Ok(now) => {
-            over_high(m, pid, m.finish_reserved_charge(now));
+        Ok(_) => {
             charged += 1;
             true
         }
@@ -771,11 +786,34 @@ fn charge_memcg(id: u32, bytes: u64, pid: u64) -> Result<u32, u32> {
             false
         }
     });
-    let Some(breach) = breach else {
-        return Ok(if charged == 0 { 0 } else { id });
-    };
-    undo_levels(id, charged, |m| m.uncharge(bytes));
-    Err(breach)
+    if let Some(breach) = breach {
+        undo_levels(id, charged, |m| m.uncharge(bytes));
+        return Err(breach);
+    }
+    if charged == 0 {
+        return Ok(0);
+    }
+    walk_levels(id, |m| {
+        finish_charge(m, pid);
+        true
+    });
+    Ok(id)
+}
+
+/// The cgroup of `pid`, or above it, that has no room for another page.
+fn full_memcg(pid: u64) -> u32 {
+    let mut full = 0;
+    super::with_existing_chain_states(pid, "memory", |state| {
+        let Some(m) = state.as_any().downcast_ref::<MemoryState>() else {
+            return;
+        };
+        let max = *m.max.lock();
+        let then = m.current_bytes().saturating_add(narf_memory::PAGE_SIZE);
+        if full == 0 && max.is_some_and(|max| then > max) {
+            full = m.memcg_id();
+        }
+    });
+    full
 }
 
 /// Undo a charge on the first `levels` levels from `id` up.
@@ -880,6 +918,20 @@ fn uncharge_page_hook(id: narf_memory::MemcgId, bytes: u64) {
 fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
     let state = memcg_by_id(id).map(|(state, _)| state);
     let members = state.as_ref().and_then(super::memcg_member_pids);
+    if let (Some(m), Some(pids)) = (
+        state
+            .as_ref()
+            .and_then(|s| s.as_any().downcast_ref::<MemoryState>()),
+        members.as_deref(),
+    ) {
+        // Its memory is about to be free: `oom_evaluate_task` ends the selection.
+        let victim = *m.oom_victim.lock();
+        if victim.is_some_and(|(victim, until)| {
+            narf_time::monotonic_ns() < until && pids.contains(&victim)
+        }) {
+            return true;
+        }
+    }
     if let Some(m) = state
         .as_ref()
         .and_then(|s| s.as_any().downcast_ref::<MemoryState>())
@@ -936,7 +988,11 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
         // every ancestor up through the one that ran out). A victim that has
         // already left every cgroup is counted where the OOM ran.
         let mut victim_state = None;
+        let until = narf_time::monotonic_ns().saturating_add(OOM_VICTIM_NS);
         super::with_existing_chain_states(victim, "memory", |s| {
+            if let Some(m) = s.as_any().downcast_ref::<MemoryState>() {
+                *m.oom_victim.lock() = Some((victim, until));
+            }
             if victim_state.is_none() {
                 victim_state = Some(s.clone());
             }
@@ -1005,6 +1061,7 @@ impl Controller for MemoryController {
             events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
             pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
             oom_group: AtomicBool::new(false),
+            oom_victim: IrqSafeSpinLock::new(None),
             zswap_writeback: AtomicBool::new(true),
         });
         register_memcg(&state, parent.as_ref());
@@ -1054,6 +1111,9 @@ pub struct MemoryState {
     /// [`memcg_oom_hook`]: every member is queued for the OOM
     /// reaper and `oom_group_kill` counts the group kill.
     oom_group: AtomicBool,
+    /// The last process killed here or below for lack of memory, and until when
+    /// (`CLOCK_MONOTONIC`, ns) its exit is waited for before another is.
+    oom_victim: IrqSafeSpinLock<Option<(u64, u64)>>,
 }
 
 /// Linux `enum memcg_memory_event`.

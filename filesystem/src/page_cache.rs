@@ -108,6 +108,7 @@ use crate::writeback::{
     self, BackingDevInfo, NodeStat, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
 };
 use crate::FsError;
+use narf_memory::memcg::FileReclaimed;
 
 // Allocation under `Inner` (see the module docs) is only deadlock-free while
 // the global allocator never runs a shrinker inline. This is a cross-crate
@@ -302,10 +303,10 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
 
 /// The page cache's part of memory-cgroup reclaim: shed up to `nr` clean pages
 /// charged to cgroup `memcg` and below. Allocation-free, and does not wait.
-fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> usize {
-    let mut freed = 0;
+fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
+    let mut total = FileReclaimed::default();
     let mut index = 0;
-    while freed < nr {
+    while total.freed < nr {
         // One cache at a time, so that interrupts are not held off for all of
         // them. A cache that comes or goes meanwhile may be missed.
         let cache = match PAGE_CACHE_REGISTRY.lock().get(index) {
@@ -314,10 +315,12 @@ fn page_cache_reclaim_memcg(memcg: u32, nr: usize, priority: u32) -> usize {
         };
         index += 1;
         if let Some(cache) = cache {
-            freed += cache.shrink_memcg(memcg, nr - freed, priority);
+            let from_cache = cache.shrink_memcg(memcg, nr - total.freed, priority);
+            total.freed += from_cache.freed;
+            total.dirty |= from_cache.dirty;
         }
     }
-    freed
+    total
 }
 
 /// Shrinker `count`: total clean, evictable pages across all live caches.
@@ -2093,16 +2096,18 @@ impl PageCache {
     }
 
     /// Evict up to `nr` clean pages charged to memory cgroup `memcg` or to one
-    /// below it, in CLOCK order, and return the number evicted.
+    /// below it, in CLOCK order, and return the number evicted and whether there
+    /// were dirty ones.
     ///
     /// There is no list per cgroup, so the clock hand passes over the pages of
     /// others, which it leaves as they are. It passes over a part of the cache
     /// that grows as `priority` falls to 0, the whole of it, where recent use
     /// no longer spares a page either. The lock is dropped now and then.
-    pub fn shrink_memcg(&self, memcg: u32, nr: usize, priority: u32) -> usize {
+    pub fn shrink_memcg(&self, memcg: u32, nr: usize, priority: u32) -> FileReclaimed {
         /// Entries looked at under one hold of the lock.
         const CHUNK: usize = 512;
         let mut freed = 0;
+        let mut dirty = false;
         let mut left = None;
         while freed < nr && left != Some(0) {
             let Some(mut guard) = self.inner.try_lock() else {
@@ -2121,11 +2126,22 @@ impl PageCache {
                 let Some(slot) = g.folios.get_mut(&key) else {
                     continue; // stale, as in `evict_one_cold_clean`
                 };
-                let SlotState::Resident { folio, .. } = &slot.state else {
+                let SlotState::Resident {
+                    folio,
+                    dirty: to_write,
+                    writeback,
+                    ..
+                } = &slot.state
+                else {
                     continue;
                 };
-                let takes = Self::evictable(slot, nr - freed)
-                    && narf_memory::memcg::frame_within(folio.frame.start_address(), memcg);
+                let within = |folio: &CacheFolio| {
+                    narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
+                };
+                if !dirty && (*to_write || *writeback) {
+                    dirty = within(folio);
+                }
+                let takes = Self::evictable(slot, nr - freed) && within(folio);
                 if takes && slot.referenced && priority != 0 {
                     slot.referenced = false;
                 } else if takes {
@@ -2142,7 +2158,7 @@ impl PageCache {
                 g.clock.push_back(key);
             }
         }
-        freed
+        FileReclaimed { freed, dirty }
     }
 
     /// Evict up to `nr` cold, clean pages in CLOCK order and return the

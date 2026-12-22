@@ -15,7 +15,7 @@
 
 use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
 #[cfg(target_arch = "x86_64")]
-use narf_memory::reclaim::{AnonScan, ReclaimFlags};
+use narf_memory::reclaim::{AnonScan, AnonWalk, ReclaimFlags};
 
 /// The default NARF anon-reclaim policy: walk resident user address spaces,
 /// swap out their coldest private-anonymous ranges until the target is met.
@@ -96,22 +96,13 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
                 aspace.flush_deferred();
                 freed = freed.saturating_add(aspace.discard_lazyfree_pages(target - freed));
             }
-            // A part at a time, and all of it if need be. The scan goes on where
-            // the last one ended.
-            let mut left = if swap {
-                aspace.memory_stats().resident_pages as usize
-            } else {
-                0
-            };
-            while freed < target && left != 0 {
+            // A part at a time, and all of it once if need be: a second look at
+            // a page would find it unused only because the first one was just now.
+            let mut walk = AnonWalk::default();
+            while swap && freed < target && !walk.done {
                 let wanted = target - freed;
                 let mut candidates = alloc::vec::Vec::new();
-                let looked =
-                    aspace.collect_anon_reclaim_candidates_in(&mut candidates, wanted, scan);
-                if looked == 0 {
-                    break;
-                }
-                left = left.saturating_sub(looked);
+                aspace.collect_anon_reclaim_candidates_in(&mut candidates, wanted, scan, &mut walk);
                 let plan = plan_reclaim_ranges(&candidates, wanted, wanted);
                 if plan.ranges.is_empty() {
                     continue;

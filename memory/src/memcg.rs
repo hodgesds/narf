@@ -54,6 +54,9 @@ pub struct MemcgOps {
     /// `Ok(id)`, `Ok(0)` when the cgroup is offline and nothing was charged, or
     /// `Err` with the cgroup whose `memory.max` refused it.
     pub charge: fn(id: u32, bytes: u64, pid: u64) -> Result<u32, u32>,
+    /// The cgroup that would refuse process `pid` one more page, being at its
+    /// `memory.max`; 0 for none.
+    pub full: fn(pid: u64) -> u32,
     /// Charge up to `pages` of swap to `id`; returns how many fit under
     /// `memory.swap.max` there and above.
     pub swap_charge: fn(id: u32, pages: u64) -> u64,
@@ -181,9 +184,18 @@ impl SwapScope {
 
 // ── Reclaim ────────────────────────────────────────────────────────
 
-/// `fn(id, pages, priority) -> freed`: drop up to `pages` clean page-cache
-/// pages charged to cgroup `id` and below. See [`reclaim`] for `priority`.
-pub type FileReclaimer = fn(id: u32, pages: usize, priority: u32) -> usize;
+/// What a pass over the page cache came to.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileReclaimed {
+    /// Pages freed.
+    pub freed: usize,
+    /// It met pages of the cgroup that are dirty or being written back.
+    pub dirty: bool,
+}
+
+/// `fn(id, pages, priority)`: drop up to `pages` clean page-cache pages charged
+/// to cgroup `id` and below. See [`reclaim`] for `priority`.
+pub type FileReclaimer = fn(id: u32, pages: usize, priority: u32) -> FileReclaimed;
 
 static FILE_RECLAIMER: AtomicUsize = AtomicUsize::new(0);
 
@@ -198,10 +210,10 @@ fn has_file(id: u32) -> bool {
         .is_some_and(|usage| usage.file != 0)
 }
 
-fn reclaim_file(id: u32, pages: usize, priority: u32) -> usize {
+fn reclaim_file(id: u32, pages: usize, priority: u32) -> FileReclaimed {
     let reclaimer = FILE_RECLAIMER.load(Ordering::Acquire);
     if reclaimer == 0 || pages == 0 || !has_file(id) {
-        return 0;
+        return FileReclaimed::default();
     }
     // SAFETY: stored only by `register_file_reclaimer`, from a
     // `FileReclaimer`; the round trip through `usize` keeps the pointer.
@@ -215,6 +227,11 @@ fn reclaim_file(id: u32, pages: usize, priority: u32) -> usize {
 const RECLAIM_RETRIES: u32 = 12;
 /// The same for reclaim that may as well free nothing.
 const BRIEF_RETRIES: u32 = 2;
+/// Rounds that may pass in addition while dirty pages are written back, and the
+/// milliseconds between them (Linux `VMSCAN_THROTTLE_WRITEBACK` waits up to
+/// 100 ms at a time).
+const WRITEBACK_RETRIES: u32 = 40;
+const WRITEBACK_PAUSE_MS: u64 = 10;
 /// Pages a round tries to free at least (Linux `MEMCG_CHARGE_BATCH`), so that a
 /// cgroup at its limit does not reclaim for every page.
 const RECLAIM_BATCH: usize = 64;
@@ -224,19 +241,27 @@ const RECLAIM_ROUND_MAX: usize = 1024;
 const FIRST_PRIORITY: u32 = 4;
 
 /// One pass of `try_to_free_mem_cgroup_pages`: take up to `pages` pages back
-/// from cgroup `id` and those below it, and return how many went. `swappiness`
-/// is the global one unless given. The lower `priority`, the more of the page
-/// cache is looked at; 0 looks at all of it and spares nothing that was used
-/// lately. `last` does so for anonymous memory.
+/// from cgroup `id` and those below it. Returns how many went, and whether dirty
+/// pages are left, which are being written then. `swappiness` is the global one
+/// unless given. The lower `priority`, the more of the page cache is looked at; 0
+/// looks at all of it and spares nothing that was used lately. `last` does so for
+/// anonymous memory.
 ///
 /// Does I/O and may sleep: call it with no lock held.
-fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, priority: u32, last: bool) -> usize {
+fn reclaim(
+    id: u32,
+    pages: usize,
+    swappiness: Option<u64>,
+    priority: u32,
+    last: bool,
+) -> FileReclaimed {
     if id == 0 || pages == 0 {
-        return 0;
+        return FileReclaimed::default();
     }
     let swappiness = swappiness.unwrap_or_else(crate::reclaim::swappiness);
     let (_, file_share) = crate::reclaim::split_reclaim_target(pages, swappiness);
-    let mut freed = reclaim_file(id, file_share, priority);
+    let file = reclaim_file(id, file_share, priority);
+    let mut freed = file.freed;
     let mut ctx = ReclaimCtx::for_memcg(id, pages.saturating_sub(freed));
     if swappiness == 0 || swap_room(id) == 0 || !crate::swap::has_free_slots() {
         // Pages userspace gave up with MADV_FREE still go.
@@ -246,12 +271,13 @@ fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, priority: u32, last: 
         ctx.flags = ctx.flags.union(ReclaimFlags::LAST_TRY);
     }
     freed += crate::reclaim::reclaim_anon_pages_ctx(&ctx);
-    freed += reclaim_file(id, pages.saturating_sub(freed), priority);
-    if freed < pages && priority < FIRST_PRIORITY && has_file(id) {
-        // What is left may be dirty. A later round finds it written.
+    let more = reclaim_file(id, pages.saturating_sub(freed), priority);
+    freed += more.freed;
+    let dirty = freed < pages && (file.dirty || more.dirty);
+    if dirty {
         crate::reclaim::wake_flushers();
     }
-    freed
+    FileReclaimed { freed, dirty }
 }
 
 /// Reclaim from one cgroup, round by round, until it gets nowhere.
@@ -262,6 +288,11 @@ pub struct ReclaimRounds {
     /// Rounds without progress that are left, and how many there were.
     left: u32,
     retries: u32,
+    /// Rounds that may still pass while pages are written back, however much is
+    /// freed in between.
+    writeback: u32,
+    /// See [`Self::pause_ms`].
+    pause: u64,
 }
 
 impl ReclaimRounds {
@@ -272,6 +303,8 @@ impl ReclaimRounds {
             swappiness,
             left: RECLAIM_RETRIES,
             retries: RECLAIM_RETRIES,
+            writeback: WRITEBACK_RETRIES,
+            pause: 0,
         }
     }
 
@@ -280,6 +313,7 @@ impl ReclaimRounds {
         Self {
             left: BRIEF_RETRIES,
             retries: BRIEF_RETRIES,
+            writeback: 0,
             ..Self::new(id, None)
         }
     }
@@ -295,36 +329,38 @@ impl ReclaimRounds {
         let pages = pages.min(RECLAIM_ROUND_MAX);
         let priority = (self.left * FIRST_PRIORITY).div_ceil(self.retries);
         let last = self.left == 0 && self.retries == RECLAIM_RETRIES;
-        let freed = reclaim(self.id, pages, self.swappiness, priority, last);
+        let FileReclaimed { freed, dirty } =
+            reclaim(self.id, pages, self.swappiness, priority, last);
         if freed != 0 {
             self.left = self.retries;
+            self.pause = 0;
+        } else if dirty && self.writeback != 0 {
+            self.writeback -= 1;
+            self.pause = WRITEBACK_PAUSE_MS;
         } else if self.left == 0 {
             return None;
         } else {
             self.left -= 1;
+            self.pause = if 2 * self.left >= self.retries { 1 } else { 5 };
         }
         Some(freed)
     }
 
-    /// Milliseconds to wait after a round that freed nothing: short at first,
-    /// then long enough for a disk to write some pages.
+    /// Milliseconds to wait after the round just made, 0 if it freed something:
+    /// short at first, then long enough for a disk to write some pages.
     pub fn pause_ms(&self) -> u64 {
-        if 2 * self.left >= self.retries {
-            1
-        } else {
-            5
-        }
+        self.pause
     }
 }
 
-/// Drop some clean page cache of the cgroup that refused a page-cache page of
-/// the current task: a task that reads files at its limit reuses its own
-/// pages. Neither sleeps nor allocates.
+/// Drop some clean page cache of the cgroup that refused a page-cache or tmpfs
+/// page of the current task: a task that reads files at its limit reuses its own
+/// pages. Neither sleeps nor allocates, and looks at a part of the cache only.
 #[cfg(feature = "cgroup")]
 pub(crate) fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {
     let mut freed = 0;
-    for priority in (0..=FIRST_PRIORITY).rev().step_by(2) {
-        freed += reclaim_file(id, pages.max(RECLAIM_BATCH).saturating_sub(freed), priority);
+    for priority in [FIRST_PRIORITY, FIRST_PRIORITY / 2] {
+        freed += reclaim_file(id, pages.max(RECLAIM_BATCH).saturating_sub(freed), priority).freed;
         if freed >= pages {
             break;
         }
@@ -395,11 +431,25 @@ pub(crate) fn request_limit_reclaim(
     let node = crate::frame::reclaim_node(node);
     // Before the ticket, whose kswapd cycle works off the request.
     queue(node, id, pid, pages, LIMIT | OOM);
-    let ticket = crate::reclaim::request_reclaim_ticket(node, 1, false)?;
+    let ticket = crate::reclaim::request_cycle_ticket(node)?;
     Some(ReclaimTicket {
         memcg: true,
         ..ticket
     })
+}
+
+/// [`request_limit_reclaim`] for the current task, if its cgroup is at the limit
+/// now: a page of a file or of shared memory was refused, and the error has come
+/// through a filesystem, which does not say why.
+pub(crate) fn request_reclaim_if_full() -> Option<ReclaimTicket> {
+    #[cfg(feature = "cgroup")]
+    {
+        let pid = crate::cgroup_charge::current_charge_pid()?;
+        let id = ops().map(|ops| (ops.full)(pid)).filter(|id| *id != 0)?;
+        request_limit_reclaim(crate::frame::local_node(), id, pid, 1)
+    }
+    #[cfg(not(feature = "cgroup"))]
+    None
 }
 
 /// A charge that must not fail took cgroup `id` over its `memory.max`: bring it
@@ -407,7 +457,7 @@ pub(crate) fn request_limit_reclaim(
 pub fn request_overrun_reclaim(id: u32) {
     let node = crate::frame::reclaim_node(crate::frame::local_node());
     queue(node, id, 0, 1, LIMIT);
-    crate::reclaim::request_reclaim(node, 1);
+    let _ = crate::reclaim::request_cycle_ticket(node);
 }
 
 /// The ticket of the reclaim that a charge over `memory.high` asked for, by the
@@ -423,7 +473,7 @@ const WAIT_PID_SHIFT: u32 = 36;
 pub fn request_high_reclaim(id: u32, pid: u64, pages: u64) {
     let node = crate::frame::reclaim_node(crate::frame::local_node());
     queue(node, id, pid, pages, 0);
-    let ticket = crate::reclaim::request_reclaim_ticket(node, 1, false);
+    let ticket = crate::reclaim::request_cycle_ticket(node);
     if let Some(ticket) = ticket.filter(|_| pid != 0) {
         let wait = (pid << WAIT_PID_SHIFT)
             | ((ticket.node as u64) << WAIT_NODE_SHIFT)
@@ -463,8 +513,9 @@ pub fn take_high_wait() -> Option<ReclaimTicket> {
 }
 
 /// Rounds one request may take. kswapd has other work, and a cgroup whose tasks
-/// use up what is freed asks again. More than [`RECLAIM_RETRIES`].
-const REQUEST_ROUNDS: u32 = 32;
+/// use up what is freed asks again. More than [`RECLAIM_RETRIES`] and
+/// [`WRITEBACK_RETRIES`] together.
+const REQUEST_ROUNDS: u32 = 64;
 /// Pages one round for a request tries to free at most: requests are worked off
 /// side by side, and tasks wait for all of them.
 const REQUEST_ROUND_MAX: usize = 256;
@@ -613,7 +664,7 @@ pub fn __run_requests_for_test() {
 pub(crate) fn is_at_limit(id: u32) -> bool {
     ops()
         .and_then(|ops| (ops.usage)(id))
-        .is_none_or(|usage| usage.current.saturating_add(PAGE_SIZE) > usage.max)
+        .is_some_and(|usage| usage.current.saturating_add(PAGE_SIZE) > usage.max)
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

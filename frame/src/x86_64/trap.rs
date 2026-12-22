@@ -2393,11 +2393,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // finds nothing armed on the new CPU and panics, and this
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
-                let r = if suspended.is_some() {
-                    crate::bare::reclaim_wait::demand_page_for_copy(&as_arc, v)
-                } else {
-                    crate::bare::reclaim_wait::demand_page(&as_arc, v)
-                };
+                let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user);
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
                 }
@@ -2416,17 +2412,22 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // whole address space outlived it (a kill storm's ~14 page
                 // tables and the pages of every such child). Should the hook
                 // return, take a fresh reference for the stack-grow attempt.
-                let as_arc =
-                    if from_user && narf_userspace::handlers::current_task_fatal_signal_pending() {
-                        drop(as_arc);
-                        let mut ctx = X86TrapContext::from_int80(frame);
-                        if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
-                            hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
-                        }
-                        narf_userspace::active_user_as()
-                    } else {
-                        Some(as_arc)
-                    };
+                let interrupted = from_user && crate::bare::reclaim_wait::signal_ended_wait(r);
+                let as_arc = if interrupted
+                    || (from_user && narf_userspace::handlers::current_task_fatal_signal_pending())
+                {
+                    drop(as_arc);
+                    let mut ctx = X86TrapContext::from_int80(frame);
+                    if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+                        hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+                    }
+                    if interrupted {
+                        return;
+                    }
+                    narf_userspace::active_user_as()
+                } else {
+                    Some(as_arc)
+                };
                 file_fault_bus = r == Err(narf_memory::AddressSpaceError::Bus);
                 // A guard marker is a final SIGSEGV, never a stack grow.
                 let guard_fault = r == Err(narf_memory::AddressSpaceError::GuardPage);

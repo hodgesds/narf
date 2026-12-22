@@ -10004,6 +10004,12 @@ pub fn current_task_fatal_signal_pending() -> bool {
     task_fatal_signal_pending(current_task_id())
 }
 
+/// Whether a signal waits that the current task would take on its way to user
+/// mode (Linux `signal_pending`, without the ignored ones).
+pub fn current_task_signal_pending() -> bool {
+    has_interrupting_signal(current_task_id())
+}
+
 /// [`current_task_fatal_signal_pending`] for an explicit task. The pending
 /// mask keeps signal N at bit N-1 (`sig_bit`), so SIGKILL is bit 8; testing
 /// bit 9 asked about SIGUSR1 instead — every task with a SIGUSR1 queued looked

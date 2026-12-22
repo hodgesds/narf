@@ -243,9 +243,20 @@ pub(crate) fn notify_reclaim_progress(ticket: ReclaimTicket) {
     }
 }
 
+/// Whether the caller may sleep. A BPF program's load from a user buffer and an
+/// interrupt that looks at the user stack fault where they may not.
+fn may_sleep() -> bool {
+    narf_scheduler::stackful::preempt_count() == 0
+        && narf_rcu::reader_nesting() == 0
+        && !narf_lib::context::in_irq()
+}
+
 /// Park the current stackful task until reclaim advances. `false` is the safe
-/// fallback outside stackful execution.
+/// fallback outside stackful execution, and where the caller may not sleep.
 fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
+    if !may_sleep() {
+        return false;
+    }
     let Some(waker) = narf_scheduler::stackful::current_stackful_waker() else {
         return false;
     };
@@ -302,14 +313,9 @@ fn try_demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), Address
 fn retry_after_pressure(
     mut attempt: impl FnMut() -> Result<(), AddressSpaceError>,
     mut wait: impl FnMut(ReclaimTicket) -> bool,
-    mut fatal_signal_pending: impl FnMut() -> bool,
-    may_wait: bool,
+    mut signalled: impl FnMut(ReclaimTicket) -> bool,
 ) -> Result<(), AddressSpaceError> {
     let mut result = attempt();
-    if !may_wait {
-        return result;
-    }
-
     let mut retries = 0;
     while retries < MAX_RECLAIM_RETRIES {
         let Err(AddressSpaceError::ReclaimPressure(ticket)) = result else {
@@ -328,7 +334,7 @@ fn retry_after_pressure(
         // standard signal is coalesced and therefore provides only that ONE
         // wake. Retrying and parking on a fresh ticket here strands the task
         // until kswapd happens to complete every remaining retry.
-        if fatal_signal_pending() || !wait(ticket) || fatal_signal_pending() {
+        if signalled(ticket) || !wait(ticket) || signalled(ticket) {
             return result;
         }
         result = attempt();
@@ -340,17 +346,41 @@ fn retry_after_pressure(
 /// retrying after completed reclaim cycles with Linux's bounded retry count (at
 /// a memory cgroup's limit, until there is room or the task is killed).
 /// No-stackful/full-table paths terminate immediately; none busy-yield.
-pub(crate) fn demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
+///
+/// The access can be a system call's copy: its buffer may have been swapped out
+/// to get a cgroup under its limit, and `EFAULT` for a valid buffer would be
+/// wrong. The trap suspends the copy's per-CPU recovery first
+/// (`suspend_guarded_copy`). Where the access may not sleep, the pressure is
+/// returned and the copy fails.
+///
+/// `user`: the access was made in user mode, so that any signal ends the wait at
+/// a cgroup's limit; see [`signal_ended_wait`].
+pub(crate) fn demand_page(
+    aspace: &AddressSpace,
+    vaddr: VirtAddr,
+    user: bool,
+) -> Result<(), AddressSpaceError> {
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
         park_until_reclaim,
-        narf_userspace::handlers::current_task_fatal_signal_pending,
-        true,
+        |ticket| {
+            narf_userspace::handlers::current_task_fatal_signal_pending()
+                || (user && ticket.memcg && narf_userspace::handlers::current_task_signal_pending())
+        },
     );
     if result.is_ok() {
         throttle_over_high();
     }
     result
+}
+
+/// Whether [`demand_page`] for a user access gave up its wait at a cgroup's limit
+/// for a signal. The trap delivers it and has the access made again, as Linux
+/// goes back to user mode between two tries: without room, and without a process
+/// to kill, a task must still be open to Ctrl-C.
+pub(crate) fn signal_ended_wait(result: Result<(), AddressSpaceError>) -> bool {
+    matches!(result, Err(AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg)
+        && narf_userspace::handlers::current_task_signal_pending()
 }
 
 /// `mem_cgroup_handle_over_high`: memory this fault was given took a cgroup
@@ -365,34 +395,12 @@ pub(crate) fn throttle_over_high() {
     }
 }
 
-/// Resolve the demand fault of a guarded kernel uaccess, whose per-CPU recovery
-/// state the trap has suspended (`suspend_guarded_copy`).
-///
-/// A system call's copy waits for reclaim like the task itself: its buffer may
-/// have been swapped out to get a cgroup under its limit, and `EFAULT` for a
-/// valid buffer would be wrong. An interrupt that looks at user memory cannot
-/// wait and gets `EFAULT`.
-pub(crate) fn demand_page_for_copy(
-    aspace: &AddressSpace,
-    vaddr: VirtAddr,
-) -> Result<(), AddressSpaceError> {
-    if narf_lib::context::in_irq() {
-        demand_page_no_wait(aspace, vaddr)
-    } else {
-        demand_page(aspace, vaddr)
-    }
-}
-
-/// Resolve one demand fault without entering the reclaim wait path. A
-/// successful allocation still heals the fault; `ReclaimPressure` is returned
-/// unchanged so the trap can consume the probe and surface `EFAULT`.
-fn demand_page_no_wait(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
-    retry_after_pressure(
-        || try_demand_page(aspace, vaddr),
-        |_| unreachable!("no-wait demand fault entered reclaim parking"),
-        || false,
-        false,
-    )
+/// `narf_memory`'s wait for a cgroup below its limit, for memory the kernel
+/// touches on a task's behalf without a page fault. Returns whether to try
+/// again.
+pub(crate) fn wait_at_limit(ticket: ReclaimTicket) -> bool {
+    let killed = narf_userspace::handlers::current_task_fatal_signal_pending;
+    !killed() && park_until_reclaim(ticket) && !killed()
 }
 
 #[cfg(feature = "kernel-test")]
@@ -544,8 +552,7 @@ mod tests {
                 waits += 1;
                 true
             },
-            || false,
-            true,
+            |_| false,
         );
         if result != Err(AddressSpaceError::ReclaimPressure(ticket))
             || attempts != MAX_RECLAIM_RETRIES + 1
@@ -569,8 +576,7 @@ mod tests {
                 }
             },
             |_| true,
-            || false,
-            true,
+            |_| false,
         );
         if result.is_err() {
             return TestResult::Fail("a fault gave up at a cgroup's limit");
@@ -587,8 +593,7 @@ mod tests {
                 waited = true;
                 true
             },
-            || false,
-            true,
+            |_| false,
         );
         if result != Err(AddressSpaceError::Unmapped) || nonpressure_attempts != 1 || waited {
             return TestResult::Fail("a genuine unmapped fault entered reclaim backpressure");
@@ -617,8 +622,7 @@ mod tests {
                 fatal.set(true);
                 true
             },
-            || fatal.get(),
-            true,
+            |_| fatal.get(),
         );
         if result == Err(AddressSpaceError::ReclaimPressure(ticket)) && attempts == 1 && waits == 1
         {
@@ -639,23 +643,24 @@ mod tests {
             memcg: false,
         };
         let mut attempts = 0usize;
-        let mut waited = false;
+        let mut waits = 0usize;
         let result = retry_after_pressure(
             || {
                 attempts += 1;
                 Err(AddressSpaceError::ReclaimPressure(ticket))
             },
+            // As `park_until_reclaim` where the fault may not sleep.
             |_| {
-                waited = true;
-                true
+                waits += 1;
+                false
             },
-            || false,
-            false,
+            |_| false,
         );
-        if result == Err(AddressSpaceError::ReclaimPressure(ticket)) && attempts == 1 && !waited {
+        if result == Err(AddressSpaceError::ReclaimPressure(ticket)) && attempts == 1 && waits == 1
+        {
             TestResult::Pass
         } else {
-            TestResult::Fail("guarded-uaccess pressure waited or retried")
+            TestResult::Fail("a fault that may not sleep was retried")
         }
     }
     kernel_test_in!("frame", smoke_reclaim_no_wait_never_parks_or_retries);

@@ -2409,10 +2409,11 @@ pub(crate) fn alloc_swapped_in(id: u32, needed: bool) -> Result<PhysFrame, Frame
     let node = current_cpu_node();
     #[cfg(feature = "cgroup")]
     let charge = {
+        let pid = crate::cgroup_charge::current_charge_pid().unwrap_or(0);
         let charged = match crate::cgroup_charge::charge_memcg(id, PAGE_SIZE) {
             Ok(0) => crate::cgroup_charge::charge_current(PAGE_SIZE, false),
-            Ok(id) => Ok((id, 0)),
-            Err(id) => Err((id, 0)),
+            Ok(id) => Ok((id, pid)),
+            Err(id) => Err((id, pid)),
         };
         match charged {
             Ok((id, _)) => UserCharge(id),
@@ -2495,7 +2496,7 @@ fn charge_frame_to_current_as(
             MemcgPageKind::File
         };
         let mut charged = crate::cgroup_charge::charge_current(bytes, false);
-        if let (Err((id, _)), MemcgPageKind::File) = (charged, kind) {
+        if let Err((id, _)) = charged {
             if crate::memcg::reclaim_file_at_limit(id, 1 << order) != 0 {
                 charged = crate::cgroup_charge::charge_current(bytes, false);
             }

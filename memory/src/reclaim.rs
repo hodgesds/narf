@@ -959,13 +959,14 @@ pub fn zone_user_alloc_would_breach_reserve(zone: Zone) -> bool {
 static KSWAPD_WAKE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// One atomic request word keeps the target, completion sequence, and OOM
-/// authorization at one linearization point. 32 target bits cover 16 TiB of
-/// base pages; the 30-bit sequence is ample because fewer than 2^29 requests
-/// can be outstanding while wrap ordering remains unambiguous. One bit marks
-/// OOM authority that remains valid only while a fault waiter owns a consumed
+/// authorization at one linearization point. 31 target bits cover 8 TiB of
+/// base pages, and the bit above them asks for a cycle without a target; the
+/// 30-bit sequence is ample because fewer than 2^29 requests can be outstanding
+/// while wrap ordering remains unambiguous. One bit marks OOM authority that remains valid only while a fault waiter owns a consumed
 /// ticket, preventing a handled/retired allocation failure from killing a
 /// later unrelated process.
-const RECLAIM_PAGE_MASK: u64 = u32::MAX as u64;
+const RECLAIM_PAGE_MASK: u64 = (1 << 31) - 1;
+const RECLAIM_CYCLE_BIT: u64 = 1 << 31;
 const RECLAIM_SEQUENCE_SHIFT: u32 = 32;
 const RECLAIM_SEQUENCE_MAX: u64 = 0x3fff_ffff;
 const RECLAIM_SEQUENCE_MASK: u64 = RECLAIM_SEQUENCE_MAX << RECLAIM_SEQUENCE_SHIFT;
@@ -1022,12 +1023,30 @@ fn publish_reclaim_request(
     if pages == 0 {
         return None;
     }
-    let request = RECLAIM_REQUESTS.get(node)?;
     let pages = (pages as u64).min(RECLAIM_PAGE_MASK);
+    publish_reclaim_work(node, pages, authorize_oom, oom_requires_waiter)
+}
+
+/// Ask for one cycle of the kswapd of `node` that frees nothing by itself: it
+/// works off the requests of memory cgroups ([`crate::memcg`]), which must not
+/// cost other cgroups any memory.
+pub(crate) fn request_cycle_ticket(node: usize) -> Option<ReclaimTicket> {
+    publish_reclaim_work(node, RECLAIM_CYCLE_BIT, false, false)
+}
+
+/// `work` is a target in pages, or [`RECLAIM_CYCLE_BIT`].
+fn publish_reclaim_work(
+    node: usize,
+    work: u64,
+    authorize_oom: bool,
+    oom_requires_waiter: bool,
+) -> Option<ReclaimTicket> {
+    let request = RECLAIM_REQUESTS.get(node)?;
     let oom = if authorize_oom { RECLAIM_OOM_BIT } else { 0 };
     let previous = request
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            let target = (current & RECLAIM_PAGE_MASK).max(pages);
+            let target = (current & RECLAIM_PAGE_MASK).max(work & RECLAIM_PAGE_MASK);
+            let cycle = (current | work) & RECLAIM_CYCLE_BIT;
             let sequence = (current & RECLAIM_SEQUENCE_MASK) >> RECLAIM_SEQUENCE_SHIFT;
             let next = if sequence == RECLAIM_SEQUENCE_MAX {
                 1
@@ -1047,6 +1066,7 @@ fn publish_reclaim_request(
                 oom | (current & RECLAIM_OOM_BIT)
                     | waiter_bit
                     | (next << RECLAIM_SEQUENCE_SHIFT)
+                    | cycle
                     | target,
             )
         })
@@ -1092,6 +1112,41 @@ pub(crate) fn request_reclaim_ticket(
     publish_reclaim_request(node, pages, authorize_oom, authorize_oom)
 }
 
+/// `fn(ticket) -> again`: wait for the cycle of `ticket` to complete. `false`
+/// when the caller cannot wait, or is being killed.
+pub type LimitWaitHook = fn(ReclaimTicket) -> bool;
+
+static LIMIT_WAIT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the hook that waits at a memory cgroup's limit.
+pub fn set_limit_wait_hook(hook: LimitWaitHook) {
+    LIMIT_WAIT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Bring in a user page for the kernel itself, outside a page fault. While a
+/// memory cgroup's limit refuses it, wait for reclaim there and try again, as
+/// the charge does in Linux. Call it with no lock held.
+pub(crate) fn retry_at_limit(
+    mut attempt: impl FnMut() -> Result<(), crate::AddressSpaceError>,
+) -> Result<(), crate::AddressSpaceError> {
+    loop {
+        let result = attempt();
+        let ticket = match result {
+            Err(crate::AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg => ticket,
+            _ => return result,
+        };
+        let hook = LIMIT_WAIT_HOOK.load(Ordering::Acquire);
+        if hook == 0 {
+            return result;
+        }
+        // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
+        let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
+        if !hook(ticket) {
+            return result;
+        }
+    }
+}
+
 /// Consume the coalesced target and its OOM authorization for `node` in one
 /// atomic operation. Only that node's kswapd should call this.
 pub fn take_reclaim_request(node: usize) -> ReclaimRequest {
@@ -1111,7 +1166,7 @@ pub fn take_reclaim_request(node: usize) -> ReclaimRequest {
         target_pages,
         oom_authorized: packed & RECLAIM_OOM_BIT != 0,
         oom_requires_waiter: packed & RECLAIM_OOM_WAITER_BIT != 0,
-        ticket: (target_pages != 0).then_some(ReclaimTicket {
+        ticket: (target_pages != 0 || packed & RECLAIM_CYCLE_BIT != 0).then_some(ReclaimTicket {
             node,
             sequence,
             memcg: false,
@@ -1123,8 +1178,8 @@ mod reclaim_request_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use super::{
-        request_reclaim, request_reclaim_ticket, request_reclaim_with_oom, take_reclaim_request,
-        ReclaimRequest,
+        request_cycle_ticket, request_reclaim, request_reclaim_ticket, request_reclaim_with_oom,
+        take_reclaim_request, ReclaimRequest,
     };
 
     fn smoke_reclaim_requests_coalesce_and_consume() -> TestResult {
@@ -1147,6 +1202,12 @@ mod reclaim_request_tests {
         }
         if take_reclaim_request(NODE) != ReclaimRequest::NONE {
             return TestResult::Fail("reclaim request was not consumed exactly once");
+        }
+
+        let ticket = request_cycle_ticket(NODE);
+        let cycle = take_reclaim_request(NODE);
+        if ticket.is_none() || cycle.ticket != ticket || cycle.target_pages != 0 {
+            return TestResult::Fail("a cycle without a target was not requested as one");
         }
 
         let Some(fault_ticket) = request_reclaim_ticket(NODE, 5, true) else {
@@ -1633,6 +1694,20 @@ impl ReclaimCtx {
     pub const fn is_global(self) -> bool {
         self.node.is_none()
     }
+}
+
+/// Once around an address space in several scans, from where the last reclaim
+/// scan ended.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnonWalk {
+    /// Where the walk began, and where it goes on; `None` before the first scan.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) at: Option<(u64, u64)>,
+    /// It passed the top of the address space and comes from below.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) wrapped: bool,
+    /// It is back where it began: everything was looked at.
+    pub done: bool,
 }
 
 /// Which pages of an address space a scan for reclaim candidates takes, and how

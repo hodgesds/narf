@@ -550,6 +550,10 @@ fn file_fault_error(error: FileFaultError) -> AddressSpaceError {
         FileFaultError::NoOwner => AddressSpaceError::Unmapped,
         FileFaultError::Bus => AddressSpaceError::Bus,
         FileFaultError::NoMemory => {
+            // A page of shared memory that the task's cgroup refused.
+            if let Some(ticket) = crate::memcg::request_reclaim_if_full() {
+                return AddressSpaceError::ReclaimPressure(ticket);
+            }
             let node = crate::frame::local_node();
             crate::reclaim::request_reclaim_ticket(
                 node,
@@ -10856,8 +10860,7 @@ impl AddressSpace {
 
     /// Append cold private-anonymous reclaim candidates from this address
     /// space to `out`, stopping once the emitted runs cover at least
-    /// `max_pages` resident pages (or a fixed per-call run cap is hit). Returns
-    /// how many pages it looked at.
+    /// `max_pages` resident pages (or a fixed per-call run cap is hit).
     ///
     /// Emits page-aligned contiguous runs of resident (`phys != 0`),
     /// non-transitioning pages drawn only from regions the swap executor
@@ -10884,19 +10887,21 @@ impl AddressSpace {
     /// A per-address-space virtual cursor resumes after the last inspected page
     /// and wraps once, avoiding repeated scans of an already-swapped prefix.
     ///
-    /// `scan` narrows the pages down and bounds the walk, which goes on where
-    /// this one ended when it is called again. Pages of a cgroup that may take
-    /// no more swap (`memory.swap.max`) are always left alone.
+    /// `scan` narrows the pages down and bounds this call; `walk` goes on where
+    /// the call before ended, and says when it has been everywhere. Pages of a
+    /// cgroup that may take no more swap (`memory.swap.max`) are always left
+    /// alone.
     #[cfg(target_arch = "x86_64")]
     pub fn collect_anon_reclaim_candidates_in(
         &self,
         out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
         max_pages: usize,
         scan: crate::reclaim::AnonScan,
-    ) -> usize {
+        walk: &mut crate::reclaim::AnonWalk,
+    ) {
         use crate::reclaim::ReclaimRangeCandidate;
-        if max_pages == 0 {
-            return 0;
+        if max_pages == 0 || walk.done {
+            return;
         }
         // Per-call cap on distinct runs. Anonymous regions are usually
         // contiguous so a handful of runs cover them; a heavily fragmented
@@ -10910,8 +10915,9 @@ impl AddressSpace {
         let mut scope = crate::memcg::SwapScope::new(scan.memcg);
         {
             let table = self.regions.lock();
-            let start = table.anon_reclaim_cursor.get() & !0xFFF;
-            let mut next_cursor = start;
+            let cursor = table.anon_reclaim_cursor.get() & !0xFFF;
+            let (first, start) = walk.at.unwrap_or((cursor, cursor));
+            let next_cursor = core::cell::Cell::new(start);
             let mut scan_interval = |lo: u64, hi: u64| {
                 let first_base = table
                     .by_base
@@ -10948,7 +10954,7 @@ impl AddressSpace {
                         looked += 1;
                         i = next;
                         let va = rb + (i as u64) * 4096;
-                        next_cursor = va.saturating_add(4096);
+                        next_cursor.set(va.saturating_add(4096));
                         // Skip holes (unbacked) and pages mid-swap-transition — no
                         // agable PTE there — and the pages the swap executor
                         // keeps resident.
@@ -10986,7 +10992,7 @@ impl AddressSpace {
                                 break;
                             }
                             looked += 1;
-                            next_cursor = cva.saturating_add(4096);
+                            next_cursor.set(cva.saturating_add(4096));
                             // SAFETY: `root` is this space's live identity-reachable root.
                             let cold = unsafe {
                                 crate::x86_64::paging::test_and_clear_accessed(
@@ -11023,19 +11029,24 @@ impl AddressSpace {
                 false
             };
 
-            let stopped = scan_interval(start, u64::MAX) || (start != 0 && scan_interval(0, start));
-            if stopped {
-                table
-                    .anon_reclaim_cursor
-                    .set(if next_cursor < Self::USER_HALF_END {
-                        next_cursor
-                    } else {
-                        0
-                    });
+            let mut stopped = !walk.wrapped && scan_interval(start, u64::MAX);
+            if !stopped {
+                let from = if walk.wrapped { start } else { 0 };
+                walk.wrapped = true;
+                next_cursor.set(from);
+                stopped = from < first && scan_interval(from, first);
             }
+            if stopped {
+                if next_cursor.get() >= Self::USER_HALF_END {
+                    next_cursor.set(0);
+                    walk.wrapped = true;
+                }
+                table.anon_reclaim_cursor.set(next_cursor.get());
+            }
+            walk.at = Some((first, next_cursor.get()));
+            walk.done = !stopped;
         }
         out.extend(scratch.iter().take(n).filter_map(|c| *c));
-        looked
     }
 
     /// [`Self::collect_anon_reclaim_candidates_in`] for pages of any memory
@@ -11046,7 +11057,12 @@ impl AddressSpace {
         out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
         max_pages: usize,
     ) {
-        self.collect_anon_reclaim_candidates_in(out, max_pages, crate::reclaim::AnonScan::ALL);
+        self.collect_anon_reclaim_candidates_in(
+            out,
+            max_pages,
+            crate::reclaim::AnonScan::ALL,
+            &mut crate::reclaim::AnonWalk::default(),
+        );
     }
 
     /// Whether `va` is swapped out or on its way to or from swap.
@@ -13001,9 +13017,12 @@ impl AddressSpace {
             let Some(va) = candidate else {
                 break;
             };
-            // SAFETY: mlock operates on this live address-space root and the
-            // same allocator/MMU prerequisites as a user page fault.
-            unsafe { self.demand_alloc_page(VirtAddr::new(va)) }.map_err(mlock_population_error)?;
+            crate::reclaim::retry_at_limit(|| {
+                // SAFETY: mlock operates on this live address-space root and the
+                // same allocator/MMU prerequisites as a user page fault.
+                unsafe { self.demand_alloc_page(VirtAddr::new(va)) }
+            })
+            .map_err(mlock_population_error)?;
             // `demand_alloc_page` returns Ok when a peer owns this page's
             // ticket. mlock cannot claim eager population completed until
             // backing is visible.

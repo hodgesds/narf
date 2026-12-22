@@ -2199,7 +2199,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   nothing, and does nothing when there is room by then. The last of these rounds
   also takes pages in active use, and those of processes that left the cgroup.
   A fault retries at a cgroup's limit (`ReclaimTicket::memcg`) until there is
-  room or its task is killed. A cgroup refused a page-cache page first drops
+  room or its task is killed; `reclaim::retry_at_limit` does the same for pages
+  that the kernel brings in without a fault. Such a wait asks the kswapd for a
+  cycle without a page target, so that it costs other cgroups nothing. A cgroup refused a page-cache page first drops
   clean page cache of its own, without waiting, and is charged again.
 - Every used swap slot records the memory cgroup charged for it (Linux
   `swap_cgroup`). The charge is made before the slot is allocated, against the

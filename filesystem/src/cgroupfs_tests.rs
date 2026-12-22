@@ -4450,6 +4450,89 @@ kernel_test_in!(
     smoke_memcg_reclaim_at_the_limit
 );
 
+/// How many processes [`PickingOomKiller`] took.
+#[cfg(feature = "cgroup-memory")]
+static OOM_PICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Takes the first process it is offered.
+#[cfg(feature = "cgroup-memory")]
+struct PickingOomKiller;
+
+#[cfg(feature = "cgroup-memory")]
+impl narf_memory::oom::OomKiller for PickingOomKiller {
+    fn select_victim(&self) -> Option<narf_memory::oom::OomVictim> {
+        None
+    }
+    fn select_victim_in(&self, pids: &[u64]) -> Option<narf_memory::oom::OomVictim> {
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { narf_memory::AddressSpace::new_for_user() }.ok()?;
+        let pid = *pids.first()?;
+        OOM_PICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(narf_memory::oom::OomVictim {
+            pid,
+            tid: pid,
+            rss_pages: 1,
+            address_space: Arc::new(space),
+            retries_left: 0,
+        })
+    }
+}
+
+/// While the process that the OOM killer took is still exiting, no other one is
+/// killed for the same shortage.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_oom_waits_for_its_victim() -> TestResult {
+    use core::sync::atomic::Ordering;
+    static KILLER: PickingOomKiller = PickingOomKiller;
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::oom::register_oom_killer(&KILLER);
+    OOM_PICKS.store(0, Ordering::Relaxed);
+    let result = with_root_controller("memory", "t_memcg_victim", |cg| {
+        let pids = [4_200_000_125u64, 4_200_000_126];
+        if pids.iter().any(|pid| attach_pid(cg, *pid).is_err())
+            || write_attr(cg, "memory.max", b"0").is_err()
+        {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let short_of_memory = |pid: u64| {
+            set_test_pid(pid);
+            let refused = narf_memory::frame::alloc_user_frame().is_err();
+            let _ = narf_memory::cgroup_charge::__run_memcg_oom_for_test();
+            refused
+        };
+        let picks = with_test_pid_provider(|| {
+            let first = short_of_memory(pids[0]) && OOM_PICKS.load(Ordering::Relaxed) == 1;
+            let waited = short_of_memory(pids[1]) && OOM_PICKS.load(Ordering::Relaxed) == 1;
+            // Whichever of the two it was.
+            for pid in pids {
+                task_exited(pid);
+            }
+            let other = 4_200_000_127;
+            let again = attach_pid(cg, other).is_ok()
+                && short_of_memory(other)
+                && OOM_PICKS.load(Ordering::Relaxed) == 2;
+            task_exited(other);
+            (first, waited, again)
+        });
+        match picks {
+            (true, true, true) => TestResult::Pass,
+            (false, ..) => TestResult::Fail("no process was killed at the limit"),
+            (_, false, _) => TestResult::Fail("a second process was killed too early"),
+            _ => TestResult::Fail("no process was killed after the first had exited"),
+        }
+    });
+    let _ = narf_memory::oom::reap_all();
+    narf_memory::oom::__reset_oom_killer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_oom_waits_for_its_victim
+);
+
 /// A task that reads files at its cgroup's limit reuses its own page cache, and
 /// leaves that of others alone.
 #[cfg(feature = "cgroup-memory")]

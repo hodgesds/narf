@@ -544,7 +544,14 @@ async fn kswapd_kthread(node: usize) {
         // the task whose charge was refused to try again.
         let mut requests = narf_memory::memcg::take_requests(node);
         loop {
-            match requests.step() {
+            let step = requests.step();
+            // The node's own shortage does not wait for them.
+            if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
+                let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
+                kswapd_reclaim_chunk(node, 0, 1, goal);
+                narf_scheduler::yield_now().await;
+            }
+            match step {
                 MemcgStep::Done => break,
                 MemcgStep::Freed => narf_scheduler::yield_now().await,
                 MemcgStep::Wait(ms) => narf_time::sleep_ms(ms).await,
@@ -2406,6 +2413,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // is SPAWNED later (in `run_async_demo`), once the scheduler's ready
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
+            narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
 
             // The image's placement is NOT printed here.
             //
