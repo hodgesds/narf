@@ -399,8 +399,9 @@ fn publish(device: &Arc<LoopDevice>) {
 /// has, unless one is in use (`loop_reread_partitions`). A scan failure (no
 /// valid partition table) registers nothing, as on Linux.
 fn scan_partitions(device: &Arc<LoopDevice>) {
+    let nodes = crate::sysfs::partition_nodes(device.name);
     match narf_block::partition::rescan(device.name) {
-        Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &change),
+        Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &nodes, &change),
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -413,8 +414,9 @@ fn scan_partitions(device: &Arc<LoopDevice>) {
 
 /// Withdraw a device from the block registry, partitions first.
 fn unpublish(device: &LoopDevice) {
+    let nodes = crate::sysfs::partition_nodes(device.name);
     let change = narf_block::partition::drop_partitions(device.name);
-    crate::sysfs::partitions_changed(device.name, &change);
+    crate::sysfs::partitions_changed(device.name, &nodes, &change);
     drop(change);
     narf_block::unregister_block_device(device.name);
     crate::sysfs::refresh_block_devices();

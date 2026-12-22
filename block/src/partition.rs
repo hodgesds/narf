@@ -31,7 +31,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -427,6 +427,9 @@ pub struct PartitionBlockDevice {
     /// Length of the partition in LBAs, which `BLKPG` may change while the
     /// partition is in use. Shared with its queues.
     sector_count: Arc<AtomicU64>,
+    /// The window is one that `BLKPG` asked for, not one that a table on the
+    /// disk gives.
+    unread: AtomicBool,
 }
 
 impl PartitionBlockDevice {
@@ -437,7 +440,16 @@ impl PartitionBlockDevice {
             parent,
             start_lba,
             sector_count: Arc::new(AtomicU64::new(sector_count)),
+            unread: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn mark_unread(&self) {
+        self.unread.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_unread(&self) -> bool {
+        self.unread.load(Ordering::SeqCst)
     }
 
     /// First block on the parent device.
@@ -800,10 +812,8 @@ pub fn scan_and_register_partitions(
 }
 
 fn log_partitions(disk: &str, change: &PartitionChange) {
-    for entry in &change.added {
-        if let Some(window) = &entry.window {
-            log_partition(disk, entry.name, window.start(), window.blocks());
-        }
+    for added in &change.added {
+        log_partition(disk, added.name, added.start, added.blocks);
     }
 }
 
@@ -829,10 +839,8 @@ pub enum PartitionError {
 /// partition is in use. A disk without a table loses its partitions; so does
 /// one whose first block cannot be read, and the error is in the result.
 pub fn rescan(disk: &str) -> Result<(PartitionChange, Option<BlockIoError>), PartitionError> {
-    let raw = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
-    if registry::partitions_held(disk, None) {
-        return Err(PartitionError::Busy);
-    }
+    let (id, raw) = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
+    registry::check_unheld(disk)?;
     // `bdev_disk_changed` reads nothing from a disk of no size.
     let read = (raw.capacity() != 0).then(|| read_table(&*raw)).transpose();
     let (table, error) = match read {
@@ -844,9 +852,7 @@ pub fn rescan(disk: &str) -> Result<(PartitionChange, Option<BlockIoError>), Par
     let known = table.as_ref().is_some_and(|table| table.known);
     let found = table.map_or_else(Vec::new, |table| table.partitions);
     let new = windows(&raw, disk, found);
-    // Whoever looked at a partition while the table was read is done soon.
-    let _ = registry::partitions_held(disk, None);
-    let mut change = registry::replace_partitions(disk, new, Some(&raw))?;
+    let mut change = registry::replace_partitions(disk, new, Some(id))?;
     change.table = known;
     log_partitions(disk, &change);
     Ok((change, error))
@@ -874,7 +880,7 @@ pub fn add_partition(
     start: u64,
     blocks: u64,
 ) -> Result<PartitionChange, PartitionError> {
-    let raw = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
+    let (id, raw) = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
     on_disk(&*raw, start, blocks)?;
     if registry::partitions_overlap(disk, start, blocks) {
         return Err(PartitionError::Busy);
@@ -888,7 +894,9 @@ pub fn add_partition(
         blocks,
         metadata: PartitionMetadata::default(),
     };
-    let change = registry::add_partition(disk, window(&raw, disk, found), &raw)?;
+    let new = window(&raw, disk, found);
+    new.window.mark_unread();
+    let change = registry::add_partition(disk, new, id)?;
     log_partitions(disk, &change);
     Ok(change)
 }
@@ -896,7 +904,6 @@ pub fn add_partition(
 /// `BLKPG_DEL_PARTITION`: unregister partition `partno` of `disk`. Refused
 /// while it is in use.
 pub fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChange, PartitionError> {
-    let _ = registry::partitions_held(disk, Some(partno));
     registry::delete_partition(disk, partno)
 }
 
@@ -910,6 +917,6 @@ pub fn resize_partition(
     start: u64,
     blocks: u64,
 ) -> Result<(), PartitionError> {
-    let raw = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
+    let (_, raw) = registry::raw_disk(disk).ok_or(PartitionError::NoDevice)?;
     registry::resize_partition(disk, partno, start, blocks, raw.capacity())
 }

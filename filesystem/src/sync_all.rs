@@ -87,15 +87,20 @@ pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, us
 /// never received a write from this kernel, so there is nothing of ours in
 /// its cache and it is left alone. Returns `(flushed, failed)`.
 pub fn flush_block_devices() -> (usize, usize) {
-    let devices = narf_block::block_devices();
-    let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();
+    // Only these stay held while the disks flush, a partition only where its
+    // disk is read-only: a partition that is held counts as in use.
+    let mut devices: Vec<narf_block::RegisteredBlockDevice> = Vec::new();
+    let (disks, partitions): (Vec<_>, Vec<_>) = narf_block::block_devices()
+        .into_iter()
+        .partition(|entry| entry.partno.is_none());
+    for entry in disks.into_iter().chain(partitions) {
+        if !entry.dev.is_read_only() && devices.iter().all(|d| d.disk != entry.disk) {
+            devices.push(entry);
+        }
+    }
     let mut flushed = 0;
     let mut failed = 0;
     for entry in &devices {
-        if done.contains(&entry.disk) || entry.dev.is_read_only() {
-            continue;
-        }
-        done.push(entry.disk);
         flushed += 1;
         if entry.dev.flush().is_err() {
             failed += 1;

@@ -110,6 +110,11 @@ fn block_attr_set_perms(name: &str, perms: u16) {
     entry.perms = perms & 0o7777;
 }
 
+/// The node `name` is gone: one that comes later starts anew.
+pub(crate) fn forget_block_attrs(name: &str) {
+    BLOCK_NODE_ATTRS.lock().remove(name);
+}
+
 /// Drop all persisted block-node attributes (test isolation).
 #[doc(hidden)]
 pub fn __reset_block_attrs_for_test() {
@@ -391,18 +396,21 @@ impl BlockFile {
         let registered = narf_block::block_devices()
             .into_iter()
             .find(|entry| entry.name == disk)
+            // Another disk may have the name by now.
+            .filter(|entry| Arc::ptr_eq(&entry.dev, &self.dev))
             .ok_or(FsError::NoDeviceAddress)?;
         if registered.partno.is_some() {
             return Err(FsError::InvalidData);
         }
         // `GENHD_FL_NO_PART`: a mapped device has no partitions of its own.
         let takes_partitions = crate::device_mapper::device_number(disk).is_none();
+        let nodes = crate::sysfs::partition_nodes(disk);
         if cmd == BLKRRPART {
             if !takes_partitions {
                 return Err(FsError::InvalidData);
             }
             let (change, error) = partition::rescan(disk).map_err(map_partition)?;
-            crate::sysfs::partitions_changed(disk, &change);
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
             return error.map_or(Ok(0), |_| Err(FsError::Io(BlockError::IOError)));
         }
 
@@ -415,7 +423,7 @@ impl BlockFile {
         let op = u32::from_le_bytes(request[..4].try_into().unwrap());
         if op == DELETE {
             let change = partition::delete_partition(disk, number).map_err(map_partition)?;
-            crate::sysfs::partitions_changed(disk, &change);
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
             return Ok(0);
         }
         let (start, length) = (field(0), field(8));
@@ -432,7 +440,7 @@ impl BlockFile {
             ADD if takes_partitions => {
                 let change =
                     partition::add_partition(disk, number, start, blocks).map_err(map_partition)?;
-                crate::sysfs::partitions_changed(disk, &change);
+                crate::sysfs::partitions_changed(disk, &nodes, &change);
             }
             RESIZE => {
                 partition::resize_partition(disk, number, start, blocks).map_err(map_partition)?

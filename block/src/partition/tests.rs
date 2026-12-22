@@ -416,7 +416,12 @@ fn protected_growth() -> Result<(), &'static str> {
     __set_policy_for_test(Some(DiskPolicy::RootRw));
     register_block_device(DISK, Disk::new(1024, 512));
     let change = add_partition(DISK, 1, 100, 100).map_err(|_| "add")?;
-    let root = change.added.first().ok_or("partition 1")?;
+    check!(change.added.len() == 1, "partition 1");
+    let devices = crate::registry::block_devices();
+    let root = devices
+        .iter()
+        .find(|e| e.name == change.added[0].name)
+        .ok_or("partition 1")?;
     __designate_for_test(root.dev_id);
     check!(
         root.dev.write(99, 1, &[0; 512]).is_ok(),
@@ -435,6 +440,36 @@ fn protected_growth() -> Result<(), &'static str> {
     );
     Ok(())
 }
+
+/// A partition that `BLKPG` made does not become the writable boot-log stick,
+/// which is looked for when userspace runs already.
+fn log_stick_not_from_blkpg() -> Result<(), &'static str> {
+    use crate::disk_policy::{
+        trust_boot_medium, write_allowed, DiskPolicy, __reset_root_for_test, __set_policy_for_test,
+    };
+    const STICK: &str = "usb-msc90";
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            __set_policy_for_test(None);
+        }
+    }
+
+    let _reset = Reset;
+    __reset_root_for_test();
+    __set_policy_for_test(Some(DiskPolicy::RootRw));
+    register_block_device(STICK, Disk::new(1024, 512));
+    add_partition(STICK, 1, 100, 100).map_err(|_| "add")?;
+    let disk = crate::registry::disk_of("usb-msc90p1").ok_or("the partition")?;
+    trust_boot_medium("usb-msc90p1", disk);
+    check!(!write_allowed("usb-msc90p1"), "a window of the user's");
+    Ok(())
+}
+fn smoke_partition_log_stick_not_from_blkpg() -> TestResult {
+    with_registry(log_stick_not_from_blkpg)
+}
+kernel_test_in!("block/partition", smoke_partition_log_stick_not_from_blkpg);
+
 fn smoke_partition_protected_growth() -> TestResult {
     with_registry(protected_growth)
 }

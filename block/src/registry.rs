@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::disk_policy::DevId;
 use crate::partition::PartitionError;
 
 /// GPT type GUID assigned by the UEFI specification to an EFI System
@@ -417,10 +418,10 @@ pub struct RegisteredBlockDevice {
     /// Identity of this registration (its guard), never reused: the unit
     /// [`crate::disk_policy::designate_root`] designates. A device
     /// re-registered under the same name gets a new one.
-    pub dev_id: crate::disk_policy::DevId,
+    pub dev_id: DevId,
     /// Authenticated encrypted view: retain only the backing registration's
     /// write authority. Ordinary devices have no delegated authority.
-    pub(crate) write_parent: Option<crate::disk_policy::DevId>,
+    pub(crate) write_parent: Option<DevId>,
     /// Identity of the partition, if this entry is one. `None` for
     /// whole-disk parents.
     pub partition: Option<PartitionMetadata>,
@@ -549,7 +550,7 @@ fn build_entry(
     dev: Arc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
     identity: Option<Arc<DiskIdentity>>,
-    write_parent: Option<crate::disk_policy::DevId>,
+    write_parent: Option<DevId>,
 ) -> Result<RegisteredBlockDevice, BlockIoError> {
     let g = registered;
     let backing_id = dev.partition_backing_id();
@@ -630,7 +631,7 @@ fn build_entry(
 fn list_entry(
     registered: &mut Vec<RegisteredBlockDevice>,
     entry: RegisteredBlockDevice,
-) -> Option<crate::disk_policy::DevId> {
+) -> Option<DevId> {
     if let Some(present) = registered.iter_mut().find(|e| e.name == entry.name) {
         return Some(core::mem::replace(present, entry).dev_id);
     }
@@ -640,7 +641,7 @@ fn list_entry(
 
 /// Tell the policy layer of a new entry, outside the registry lock: its hook
 /// may read the device.
-fn note_listed(entry: &RegisteredBlockDevice, replaced: Option<crate::disk_policy::DevId>) {
+fn note_listed(entry: &RegisteredBlockDevice, replaced: Option<DevId>) {
     crate::disk_policy::note_registered(entry, replaced);
     // Wave G: pair every registered device with a default
     // `IoScheduler` slot (boxed `DeadlineScheduler`). Reservation is
@@ -658,7 +659,7 @@ fn register_entry(
     dev: Arc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
     identity: Option<Arc<DiskIdentity>>,
-    write_parent: Option<crate::disk_policy::DevId>,
+    write_parent: Option<DevId>,
 ) -> Result<(), BlockIoError> {
     let (entry, replaced) = {
         let mut g = REGISTRY.lock();
@@ -694,9 +695,19 @@ pub struct PartitionChange {
     /// Entries that are no longer registered.
     pub removed: Vec<RegisteredBlockDevice>,
     /// Partitions registered.
-    pub added: Vec<RegisteredBlockDevice>,
+    pub added: Vec<AddedPartition>,
     /// The disk was read again and has a table.
     pub table: bool,
+}
+
+/// A partition registered by a [`PartitionChange`]. Not its device: whoever
+/// has that keeps the partition in use.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AddedPartition {
+    pub name: &'static str,
+    /// First block on the disk, and length.
+    pub start: u64,
+    pub blocks: u64,
 }
 
 impl RegisteredBlockDevice {
@@ -719,32 +730,51 @@ impl RegisteredBlockDevice {
     }
 }
 
-/// The driver's device of the registered disk `name`, for a window on it.
-/// `None` for a partition or a name not registered.
-pub(crate) fn raw_disk(name: &str) -> Option<Arc<dyn BlockDeviceSync>> {
+/// The driver's device of the registered disk `name`, for a window on it, and
+/// the registration it is of. `None` for a partition or a name not
+/// registered.
+pub(crate) fn raw_disk(name: &str) -> Option<(DevId, Arc<dyn BlockDeviceSync>)> {
     REGISTRY
         .lock()
         .iter()
         .find(|e| e.name == name && e.partno.is_none())
-        .map(|e| e.raw.clone())
+        .map(|e| (e.dev_id, e.raw.clone()))
 }
 
-/// Some partition of `disk`, or partition `partno`, is held
-/// (`disk->open_partitions`), and not just by someone looking at the
-/// registry, who is waited for a moment.
-pub(crate) fn partitions_held(disk: &str, partno: Option<u32>) -> bool {
+/// Try `change` on the registry until it does not find a partition held, but
+/// only for a moment: someone who looks at the registry holds every device
+/// too, and lets go soon.
+fn unless_held<T>(
+    mut change: impl FnMut(&mut Vec<RegisteredBlockDevice>) -> Result<T, PartitionError>,
+) -> Result<T, PartitionError> {
     for _ in 0..256 {
-        let held = REGISTRY.lock().iter().any(|e| {
-            e.is_partition_of(disk) && (partno.is_none() || e.partno == partno) && e.is_held()
-        });
-        if !held {
-            return false;
+        let result = change(&mut REGISTRY.lock());
+        if !matches!(result, Err(PartitionError::Busy)) {
+            return result;
         }
         for _ in 0..256 {
             core::hint::spin_loop();
         }
     }
-    true
+    Err(PartitionError::Busy)
+}
+
+/// A partition of `disk` is held (`disk->open_partitions`).
+fn any_held(registered: &[RegisteredBlockDevice], disk: &str) -> bool {
+    registered
+        .iter()
+        .any(|e| e.is_partition_of(disk) && e.is_held())
+}
+
+/// Refuse a change of `disk`'s partitions while one is held.
+pub(crate) fn check_unheld(disk: &str) -> Result<(), PartitionError> {
+    unless_held(|g| {
+        if any_held(g, disk) {
+            Err(PartitionError::Busy)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 /// Whether `len` blocks at `start` meet a partition of `disk`.
@@ -752,23 +782,16 @@ pub(crate) fn partitions_overlap(disk: &str, start: u64, len: u64) -> bool {
     overlaps(&REGISTRY.lock(), disk, None, start, len)
 }
 
-/// `disk` is registered, and `raw` is still its driver's device.
-fn is_disk(
-    registered: &[RegisteredBlockDevice],
-    disk: &str,
-    raw: &Arc<dyn BlockDeviceSync>,
-) -> bool {
-    let id = Arc::as_ptr(raw).cast::<()>() as usize;
-    registered
-        .iter()
-        .any(|e| e.name == disk && e.raw_id() == id)
+/// `disk` is still the registration `id`.
+fn is_disk(registered: &[RegisteredBlockDevice], disk: &str, id: DevId) -> bool {
+    registered.iter().any(|e| e.name == disk && e.dev_id == id)
 }
 
 fn list_partitions(
     registered: &mut Vec<RegisteredBlockDevice>,
     disk: &str,
     new: Vec<NewPartition>,
-) -> Vec<(RegisteredBlockDevice, Option<crate::disk_policy::DevId>)> {
+) -> Vec<(RegisteredBlockDevice, Option<DevId>)> {
     let mut listed = Vec::with_capacity(new.len());
     for partition in new {
         let dev = partition.window.clone() as Arc<dyn BlockDeviceSync>;
@@ -793,7 +816,7 @@ fn list_partitions(
 
 fn finish_change(
     removed: Vec<RegisteredBlockDevice>,
-    listed: Vec<(RegisteredBlockDevice, Option<crate::disk_policy::DevId>)>,
+    listed: Vec<(RegisteredBlockDevice, Option<DevId>)>,
 ) -> PartitionChange {
     for entry in &removed {
         crate::disk_policy::note_unregistered(entry.dev_id);
@@ -803,28 +826,38 @@ fn finish_change(
     }
     PartitionChange {
         removed,
-        added: listed.into_iter().map(|(entry, _)| entry).collect(),
+        added: listed
+            .iter()
+            .filter_map(|(entry, _)| {
+                let window = entry.window.as_ref()?;
+                Some(AddedPartition {
+                    name: entry.name,
+                    start: window.start(),
+                    blocks: window.blocks(),
+                })
+            })
+            .collect(),
         table: false,
     }
 }
 
 /// Register `new` as the partitions of `disk` in place of those it has, in
-/// one step. With `raw`, the driver's device `new` was read from, refused
-/// while one of these is held or if the disk is another by now. Without, never
-/// refused: a driver that brings a disk up again takes its old partitions back
-/// whoever holds them.
+/// one step. With `id`, the registration of the disk `new` was read from,
+/// refused while one of these is held or if the disk is another by now.
+/// Without, never refused: a driver that brings a disk up again takes its old
+/// partitions back whoever holds them.
 pub(crate) fn replace_partitions(
     disk: &str,
     new: Vec<NewPartition>,
-    raw: Option<&Arc<dyn BlockDeviceSync>>,
+    id: Option<DevId>,
 ) -> Result<PartitionChange, PartitionError> {
-    let (removed, listed) = {
-        let mut g = REGISTRY.lock();
-        if let Some(raw) = raw {
-            if !is_disk(&g, disk, raw) {
+    let mut new = Some(new);
+    let (removed, listed) = unless_held(|g| {
+        if let Some(id) = id {
+            if !is_disk(g, disk, id) {
                 return Err(PartitionError::NoDevice);
             }
-            if g.iter().any(|e| e.is_partition_of(disk) && e.is_held()) {
+            if any_held(g, disk) {
                 return Err(PartitionError::Busy);
             }
         }
@@ -834,8 +867,9 @@ pub(crate) fn replace_partitions(
             .cloned()
             .collect();
         g.retain(|e| !e.is_partition_of(disk));
-        (removed, list_partitions(&mut g, disk, new))
-    };
+        let new = new.take().unwrap_or_default();
+        Ok((removed, list_partitions(g, disk, new)))
+    })?;
     Ok(finish_change(removed, listed))
 }
 
@@ -855,16 +889,16 @@ fn overlaps(
         .any(|w| start < w.start().saturating_add(w.blocks()) && start + len > w.start())
 }
 
-/// `bdev_add_partition`: register `new`, a window on `raw`, beside the
-/// partitions of `disk`.
+/// `bdev_add_partition`: register `new`, a window on the registration `id` of
+/// `disk`, beside the disk's other partitions.
 pub(crate) fn add_partition(
     disk: &str,
     new: NewPartition,
-    raw: &Arc<dyn BlockDeviceSync>,
+    id: DevId,
 ) -> Result<PartitionChange, PartitionError> {
     let listed = {
         let mut g = REGISTRY.lock();
-        if !is_disk(&g, disk, raw) {
+        if !is_disk(&g, disk, id) {
             return Err(PartitionError::NoDevice);
         }
         let (start, len) = (new.window.start(), new.window.blocks());
@@ -881,8 +915,7 @@ pub(crate) fn add_partition(
 
 /// `bdev_del_partition`.
 pub(crate) fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChange, PartitionError> {
-    let removed = {
-        let mut g = REGISTRY.lock();
+    let removed = unless_held(|g| {
         let at = g
             .iter()
             .position(|e| e.is_partition_of(disk) && e.partno == Some(partno))
@@ -890,8 +923,8 @@ pub(crate) fn delete_partition(disk: &str, partno: u32) -> Result<PartitionChang
         if g[at].is_held() {
             return Err(PartitionError::Busy);
         }
-        g.remove(at)
-    };
+        Ok(g.remove(at))
+    })?;
     Ok(finish_change(alloc::vec![removed], Vec::new()))
 }
 
@@ -918,8 +951,12 @@ pub(crate) fn resize_partition(
     if overlaps(&g, disk, Some(partno), start, len) {
         return Err(PartitionError::Busy);
     }
-    if len > window.blocks() && crate::disk_policy::singled_out(entry.dev_id) {
-        return Err(PartitionError::Protected);
+    if len > window.blocks() {
+        // The boot-log stick is chosen late, and then not a window like this.
+        window.mark_unread();
+        if crate::disk_policy::singled_out(entry.dev_id) {
+            return Err(PartitionError::Protected);
+        }
     }
     window.resize(len);
     Ok(())

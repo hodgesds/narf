@@ -326,7 +326,9 @@ reports an error reading the first block, and tells in `PartitionChange::table`
 whether there is a table. `resize_partition` changes the length in place, so
 a mounted partition's holders and queues see it at once. A partition that
 `narf.disks` or `narf.esp_rw` singles out for writing may shrink but not grow
-(`Protected`), or it would take in blocks the policy keeps read-only.
+(`Protected`), or it would take in blocks the policy keeps read-only. For the
+same reason one that `BLKPG` made or widened is never taken for the boot-log
+stick, which is looked for when userspace runs already.
 Unregistering a disk unregisters its partitions. A partition keeps one
 interned name for each number, however often its disk is read.
 
