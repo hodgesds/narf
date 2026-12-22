@@ -21,8 +21,9 @@
 //!   `ENOEXEC` for one that is not a loadable executable, `EAGAIN` with no
 //!   free pid.
 //!
-//! The only user is `narf_power`'s orderly power-off (`run_cmd`), installed
-//! by [`crate::handlers::wait_init`].
+//! The users are `narf_power`'s orderly power-off (`run_cmd`), installed by
+//! [`crate::handlers::wait_init`], the core dumper, and `request_key(2)`, which
+//! waits for its program to end (`UMH_WAIT_PROC`, [`run_helper`]).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -96,7 +97,6 @@ impl PreparedHelper {
         self.pid.expect("prepared helper")
     }
 
-    #[cfg(feature = "kernel-test")]
     pub(crate) fn task_id(&self) -> narf_scheduler::TaskId {
         self.pending.as_ref().expect("prepared helper").task_id()
     }
@@ -140,18 +140,26 @@ pub(crate) fn prepare_helper(
     limit_core: bool,
 ) -> Result<PreparedHelper, i32> {
     use core::fmt::Write as _;
+    prepare_quietly(argv, envp, stdin, pidfd, limit_core).inspect_err(|e| {
+        let _ = writeln!(
+            narf_console::Writer,
+            "umh: could not start {}: errno {e}",
+            argv.first().copied().unwrap_or("")
+        );
+    })
+}
+
+/// [`prepare_helper`] without a line on the console when there is no such
+/// program, for a helper that any user can ask for.
+fn prepare_quietly(
+    argv: &[&str],
+    envp: &[&str],
+    stdin: Option<Arc<dyn narf_filesystem::FileOps>>,
+    pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
+    limit_core: bool,
+) -> Result<PreparedHelper, i32> {
     let root = init_root();
-    let process = match load_helper(argv, envp, root.as_deref()) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "umh: could not start {}: errno {e}",
-                argv.first().copied().unwrap_or("")
-            );
-            return Err(e);
-        }
-    };
+    let process = load_helper(argv, envp, root.as_deref())?;
     let pid = process.pid;
     let pending = crate::user_task::prepare_user_process_initial(
         process,
@@ -230,6 +238,34 @@ pub(crate) fn spawn_helper_with_stdio(
     let helper = prepare_helper(argv, envp, stdin, pidfd, true)?;
     helper.spawn();
     Ok(())
+}
+
+/// `call_usermodehelper_exec(.., UMH_WAIT_PROC)`: run the helper and return
+/// when it has ended, however it did. `init` gets its task before that runs.
+/// Nothing interrupts the wait, as in Linux.
+pub(crate) fn run_helper(argv: &[&str], envp: &[&str], init: impl FnOnce(u64)) -> Result<(), i32> {
+    let helper = prepare_quietly(argv, envp, None, None, false)?;
+    let pid = helper.pid().raw();
+    let task = helper.task_id().raw();
+    init(task);
+    // Before the helper runs: afterwards its pid could be another's already.
+    let ended = crate::pidfd::mint_for(pid, task, true);
+    let waiter = crate::handlers::current_task_id();
+    helper.spawn();
+    let waited = crate::user_task::own_stack_wait(
+        true,
+        || ended.exited.load(core::sync::atomic::Ordering::Acquire),
+        |waker| {
+            let _ = ended.readiness.arm(waiter, narf_filesystem::POLL_IN, waker);
+        },
+    );
+    ended.readiness.disarm(waiter);
+    // Only a system-call test has no stack to sleep on.
+    if waited {
+        Ok(())
+    } else {
+        Err(EAGAIN)
+    }
 }
 
 pub fn call_usermodehelper_exec(argv: &[&str], envp: &[&str]) -> Result<(), i32> {

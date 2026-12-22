@@ -86,6 +86,7 @@ pub mod aggregate;
 pub mod bus;
 pub mod irq;
 pub mod kallsyms;
+pub mod keys;
 pub mod mem;
 pub use mem::{install_proc_mem_hook, ProcMemAccess, ProcMemOpenFn};
 pub mod net;

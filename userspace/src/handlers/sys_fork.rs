@@ -387,7 +387,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // Record the explicit ProcessId ↔ TaskId binding.  Must happen
     // before any code that crosses the ID-space boundary.
     register_pid_task_mapping(child_pid.raw(), child_tid.raw());
+    crate::keyring::settle(parent_pid);
     cred_fork(parent_pid, child_tid.raw());
+    crate::keyring::fork(child_tid.raw(), false);
     // comm, exe, image mappings, argv, environ and auxv: the same identity
     // the clone path inherits. A fork(2) child (musl issues SYS_fork) used to
     // read an empty /proc/self/{comm,exe,cmdline,environ,auxv}.

@@ -712,11 +712,13 @@ fn smoke_af_alg_hmac_keys() -> TestResult {
         let payload = b"Jefe";
         let serial = call(
             Syscall::AddKey.raw(),
-            a3(
+            a4(
                 ktype.as_ptr() as u64,
                 desc.as_ptr() as u64,
                 payload.as_ptr() as u64,
                 payload.len() as u64,
+                // KEY_SPEC_SESSION_KEYRING.
+                -3i64 as u64,
             ),
         )
         .ok_or("add_key status")?;

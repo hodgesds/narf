@@ -648,6 +648,7 @@ pub fn install_task_id_lookup(lookup: TaskIdLookupFn) {
     // dm-crypt table keys given as `:<size>:logon:<desc>` (cryptsetup's
     // default for LUKS2) come from the keyring `add_key` fills.
     narf_block::dm_crypt::install_keyring_lookup(Some(crate::keyring::kernel_key_payload));
+    crate::keyring::init();
 }
 
 static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =
@@ -6407,6 +6408,17 @@ fn import_rw_iovecs_abi(
     Ok(out)
 }
 
+/// The memory that an iovec array names, for a call that reads it all into one
+/// buffer (`import_iovec`).
+pub(crate) fn import_iovec_ranges(
+    iov_ptr: u64,
+    count: usize,
+    compat: bool,
+) -> Result<alloc::vec::Vec<(u64, usize)>, i64> {
+    let iovecs = import_rw_iovecs_abi(iov_ptr, count, compat).map_err(|errno| errno as i64)?;
+    Ok(iovecs.into_iter().map(|iov| (iov.base, iov.len)).collect())
+}
+
 fn copy_fd_endpoint(task: u64, fd_num: u32) -> Option<CopyFdEndpoint> {
     let file = fd::lookup(task, fd_num)?;
     let status_flags = file.description.status_flags();
@@ -8233,6 +8245,7 @@ pub(crate) fn exec_commit_credentials(task: u64, cred: &ExecCred) {
     crate::cred::update(task, |committed| {
         committed.ids = new;
         committed.caps = cred.caps;
+        committed.keys.leave_program();
     });
     crate::proc_task::set_dumpable_of_image(task, dumpable);
     modify_prctl(task, |s| {
@@ -8579,6 +8592,7 @@ pub(crate) fn set_cred_user_ns(task: u64, ns: Arc<crate::namespaces::UserNamespa
     crate::cred::commit(task, |cred| {
         cred.user_ns = Some(ns);
         cred.caps = Caps::boot();
+        cred.keys.enter_user_ns();
     });
 }
 
@@ -14243,8 +14257,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     }
 
-    // A thread and a process alike start with the parent's credential.
+    // A thread and a process alike start with the parent's credential, but
+    // for the keyrings of the thread and the process.
+    crate::keyring::settle(parent_pid);
     cred_fork(parent_pid, child_tid.raw());
+    crate::keyring::fork(child_tid.raw(), share_thread);
     // Linux copy_io(): CLONE_IO shares the caller's existing io_context;
     // otherwise a present context is copied. This includes ioprio state.
     const CLONE_IO: u64 = 0x8000_0000;
@@ -17486,6 +17503,7 @@ fn task_tables_exit_observer(_pid: u64, tid: u64) {
     // were already gone: SIGCHLD then took the SIG_DFL generation-time
     // discard and never reached the surviving threads.
     orphanize_children_of(tid);
+    crate::keyring::forget(tid);
     release_task_tables(tid);
 }
 
@@ -19121,7 +19139,7 @@ pub(crate) fn uid_from_user(task: u64, uid: u32) -> Option<u32> {
     }
 }
 
-fn gid_from_user(task: u64, gid: u32) -> Option<u32> {
+pub(crate) fn gid_from_user(task: u64, gid: u32) -> Option<u32> {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task).translate_gid_range_to_host(gid, 1)
