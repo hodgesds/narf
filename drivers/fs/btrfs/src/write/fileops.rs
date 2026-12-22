@@ -575,7 +575,7 @@ async fn stage_fill<B: BlockDevice + 'static>(
 }
 
 /// Explicit hole items (`^no-holes` only) for the gaps of `[a, b)`.
-fn hole_edits(items: &[FileItem], a: u64, b: u64, ino: u64, gen: u64) -> Vec<Edit> {
+pub(super) fn hole_edits(items: &[FileItem], a: u64, b: u64, ino: u64, gen: u64) -> Vec<Edit> {
     gaps(items, a, b, true)
         .into_iter()
         .filter(|&(s, e)| e > s)

@@ -1870,6 +1870,9 @@ pub struct VolCore<B: BlockDevice> {
     /// invariant is load-bearing.
     #[cfg(feature = "kernel-test")]
     crash_before_super: core::sync::atomic::AtomicBool,
+    /// Test-only: that crash happened; nothing more reaches the superblock.
+    #[cfg(feature = "kernel-test")]
+    crashed: core::sync::atomic::AtomicBool,
     /// Extents freed by the in-flight transaction, withheld from allocation
     /// until a superblock that no longer references them is durable.
     ///
@@ -2413,6 +2416,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// in-memory abort still holds for this mount.
     pub(crate) async fn persist_super_error_flag(&self) {
         if self.core_read_only() || self.degraded {
+            return;
+        }
+        // A machine that crashed records no error.
+        #[cfg(feature = "kernel-test")]
+        if self.crashed.load(core::sync::atomic::Ordering::Acquire) {
             return;
         }
         // Read the on-disk image directly, never the staged one: a staged
@@ -4146,6 +4154,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             commit_holds: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "kernel-test")]
             crash_before_super: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "kernel-test")]
+            crashed: core::sync::atomic::AtomicBool::new(false),
             pinned: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             data_inflight: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             reader_roots: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -5592,8 +5602,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Consume the armed crash, if any.
     #[cfg(feature = "kernel-test")]
     pub(crate) fn take_crash_before_super(&self) -> bool {
-        self.crash_before_super
-            .swap(false, core::sync::atomic::Ordering::AcqRel)
+        let crash = self
+            .crash_before_super
+            .swap(false, core::sync::atomic::Ordering::AcqRel);
+        if crash {
+            self.crashed
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        crash
     }
 
     /// Withhold `[start, start + len)`, freed by the transaction of

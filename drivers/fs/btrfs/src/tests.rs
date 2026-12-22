@@ -3319,6 +3319,10 @@ fn smoke_btrfs_alternate_checksum_mounts() -> TestResult {
         };
         const LOG_MARK: u64 = 0x0000_2233_4455_6677;
         inode[136..144].copy_from_slice(&LOG_MARK.to_le_bytes());
+        // The fixture's inodes have generation 0, which in a log says that
+        // the inode exists and nothing more (`LOG_INODE_EXISTS`): replay
+        // keeps the tree's times then.
+        inode[0..8].copy_from_slice(&vol2.superblock().generation.to_le_bytes());
         if !matches!(
             poll_once(crate::write::write_log(&vol2, &[(key, inode)])),
             Some(Ok(()))
@@ -4054,6 +4058,11 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     drop(still_open);
     if !matches!(poll_once(root.unlink("gen-while-open.dat")), Some(Ok(()))) {
         return TestResult::Fail("unlink higher-numbered test inode failed");
+    }
+    // The victim's last handle went after its unlink, so its number is free
+    // once the delayed iputs have evicted it.
+    if poll_once(vol.run_delayed_iputs()).is_none() {
+        return TestResult::Fail("the delayed iputs did not finish");
     }
     let recycled = match poll_once(root.create("gen-recycled.dat")) {
         Some(Ok(f)) => f,
@@ -8821,7 +8830,7 @@ fn smoke_btrfs_subvolume_create_ioctl() -> TestResult {
     }
     if !matches!(
         poll_once(root.ioctl_async(crate::node::BTRFS_IOC_SUBVOL_CREATE_V2, 0, &fresh_args, 0,)),
-        Some(Err(FsError::InvalidData))
+        Some(Err(FsError::AlreadyExists))
     ) {
         return TestResult::Fail("SUBVOL_CREATE_V2 accepted a duplicate name");
     }
@@ -9074,7 +9083,7 @@ fn smoke_btrfs_snapshot_create_and_isolate() -> TestResult {
         }
         if !matches!(
             poll_once(root.snapshot_async(root.clone(), "snap", false)),
-            Some(Err(FsError::InvalidData))
+            Some(Err(FsError::AlreadyExists))
         ) {
             return TestResult::Fail("duplicate snapshot name was accepted");
         }

@@ -936,7 +936,9 @@ pub(crate) async fn flush_if_due<B: BlockDevice + 'static>(
 /// reaches. PREALLOC items are returned but not absorbed: the write carves
 /// its sectors out of them (write-to-convert, Linux
 /// `btrfs_mark_extent_written`), leaving the rest preallocated, so a small
-/// write into a large preallocation costs only its own sectors.
+/// write into a large preallocation costs only its own sectors. Explicit hole
+/// items (`^no-holes`) are carved the same way: absorbed whole, a sector
+/// written into a sparse file would allocate all of the hole around it.
 #[allow(clippy::type_complexity)]
 async fn window_extents<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
@@ -974,7 +976,9 @@ async fn window_extents<B: BlockDevice + 'static>(
         if body.len() < 21 {
             return Err(FsError::InvalidData);
         }
-        let (file_len, prealloc) = match body[20] {
+        // Whether the write carves its sectors out of the item (a hole or a
+        // preallocation) or absorbs it.
+        let (file_len, carved) = match body[20] {
             format::FILE_EXTENT_INLINE => (le64(body, 8)?, false),
             kind @ (format::FILE_EXTENT_REG | format::FILE_EXTENT_PREALLOC) => {
                 if body.len() < 53 {
@@ -982,19 +986,19 @@ async fn window_extents<B: BlockDevice + 'static>(
                 }
                 (
                     le64(body, 45)?,
-                    kind == format::FILE_EXTENT_PREALLOC && le64(body, 21)? != 0,
+                    kind == format::FILE_EXTENT_PREALLOC || le64(body, 21)? == 0,
                 )
             }
             _ => return Err(FsError::InvalidData),
         };
         let finish = key.offset.saturating_add(file_len);
         if finish > *start {
-            if !prealloc {
+            if !carved {
                 *start = (*start).min(key.offset & !(sectorsize - 1));
                 *end = (*end).max(align_up(finish, sectorsize));
             }
             extents.push((key, body.to_vec()));
-            affected.push(!prealloc);
+            affected.push(!carved);
         }
         cursor.advance().await?;
     }
@@ -1082,9 +1086,6 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
             return Err(FsError::Unsupported);
         }
         let disk_bytenr = le64(body, 21)?;
-        if disk_bytenr == 0 {
-            continue; // a hole: no disk extent
-        }
         saw_zlib |= compression == format::COMPRESS_ZLIB;
         zlib_only &= compression == format::COMPRESS_ZLIB;
         let disk_num = le64(body, 29)?;
@@ -1138,9 +1139,26 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
         rewrite_end,
         vol.fs_tree_id(),
         ino,
-        |i| matches!(i.kind, fileops::Kind::Disk { prealloc: true }),
+        |i| {
+            matches!(
+                i.kind,
+                fileops::Kind::Hole | fileops::Kind::Disk { prealloc: true }
+            )
+        },
     )?;
-    let displaced = affected.iter().filter(|hit| **hit).count() + converted.edits.len();
+    // `btrfs_cont_expand`: without `no-holes`, the gap a write past EOF opens
+    // is recorded as a hole item; `btrfs check` counts a file with a range no
+    // item covers as damaged.
+    let old_end = align_up(old_size, sectorsize);
+    let expands = old_end < rewrite_start && !fileops::no_holes(vol);
+    let past_eof = if expands {
+        fileops::file_items_in(vol, fs_root, ino, old_end, rewrite_start).await?
+    } else {
+        Vec::new()
+    };
+    let displaced = affected.iter().filter(|hit| **hit).count()
+        + converted.edits.len()
+        + if expands { past_eof.len() + 1 } else { 0 };
 
     // ── Write the data, holding no transaction lock (Linux: the buffered
     // write's delalloc range becomes an ordered extent — `cow_file_range`
@@ -1318,6 +1336,15 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
         if affected[i] && !new_eds.iter().any(|(new, _)| new == key) {
             edits.push(Edit::Delete(*key));
         }
+    }
+    if expands {
+        edits.extend(fileops::hole_edits(
+            &past_eof,
+            old_end,
+            rewrite_start,
+            ino,
+            gen,
+        ));
     }
     dropped_data.extend(converted.dropped);
     let removed_nbytes = removed_nbytes + converted.removed_nbytes;

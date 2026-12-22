@@ -168,32 +168,40 @@ kernel_test_in!(
 );
 
 /// A compressed (zstd) file's extents are freed whole: the disk length of
-/// each compressed extent comes back, not its file length.
+/// each compressed extent comes back, not its file length. The file is the
+/// fixture's (12 000 bytes, `mkfs.btrfs --compress zstd`): the driver itself
+/// writes no zstd.
 fn compressed_extents_freed() -> Result<(), &'static str> {
-    const SIZE: usize = 1024 * KIB;
-    let vol = fresh()?;
-    vol.set_mount_options(
-        crate::mount_opts::parse("compress=zstd:1").map_err(|_| "options did not parse")?,
-    );
+    let vol = mount_writable(writable_sparse(FIXTURE_LAPTOP_SPARSE))
+        .map_err(|_| "fixture did not mount")?;
     let root = vol.root();
-    sync(&vol)?;
+    let file = poll_once(root.lookup_async("big.dat"))
+        .and_then(|r| r.ok())
+        .ok_or("lookup failed")?;
+    let mut stored = 0;
+    for (_, body) in poll_once(btree::collect_for(
+        &*vol,
+        vol.fs_tree_root().0,
+        file.ino(),
+        format::EXTENT_DATA_KEY,
+    ))
+    .and_then(|r| r.ok())
+    .ok_or("extents did not read")?
+    {
+        if body[16] != format::COMPRESS_ZSTD || body[20] != format::FILE_EXTENT_REG {
+            return Err("the fixture's file is not stored compressed");
+        }
+        stored += format::le64(&body, 29).map_err(|_| "bad file extent")?;
+    }
+    if stored == 0 || stored >= file.stat().size {
+        return Err("the fixture's file does not take less space than its size");
+    }
+    drop(file);
     let base_used = data_used(&vol)?;
-    let text: Vec<u8> = (0..SIZE)
-        .map(|i| b"the quick brown fox jumps over the lazy dog\n"[i % 44])
-        .collect();
-    put(&root, "text.log", &text)?;
+    unlink(&root, "big.dat")?;
     sync(&vol)?;
-    let stored = data_used(&vol)?.saturating_sub(base_used);
-    if stored == 0 {
-        return Err("the compressed file's extents are not counted as used");
-    }
-    if stored >= SIZE as u64 / 2 {
-        return Err("the file was not stored compressed");
-    }
-    unlink(&root, "text.log")?;
-    sync(&vol)?;
-    if data_used(&vol)? != base_used {
-        return Err("the compressed extents are still counted as used");
+    if data_used(&vol)? != base_used - stored {
+        return Err("the compressed extents did not come back at their disk length");
     }
     table_matches_disk(&vol)
 }
@@ -501,57 +509,57 @@ fn smoke_btrfs_space_sysfs_layout() -> TestResult {
 }
 kernel_test_in!("drivers/fs/btrfs/space", smoke_btrfs_space_sysfs_layout);
 
-/// Fill free data space with two files written a sector at a time, turn about,
-/// and delete one: a hole of a sector between every two of the other's.
-/// `grow`: until the filesystem cannot grow any more, else until its data
-/// block groups are full.
-fn fragment(vol: &Vol, grow: bool) -> Result<(), &'static str> {
+/// Write `data` at `at` without growing the filesystem; `split`: in pieces
+/// when no free run holds an extent whole.
+fn write_as_is(
+    vol: &Vol,
+    file: &Arc<dyn narf_filesystem::FileOps>,
+    at: u64,
+    data: &[u8],
+    split: bool,
+) -> Option<Result<usize, FsError>> {
+    poll_once(async {
+        let _op = vol.begin_data_op().await?;
+        let inode = vol.load_inode(file.ino()).await?;
+        crate::write::cow_write_file(vol, file.ino(), &inode, at, data, split).await
+    })
+}
+
+fn create(vol: &Vol, name: &str) -> Result<Arc<dyn narf_filesystem::FileOps>, &'static str> {
+    poll_once(vol.root().create(name))
+        .and_then(|r| r.ok())
+        .ok_or("create failed")
+}
+
+/// Fill the filesystem, without growing it, with two files written a sector
+/// at a time, turn about, and delete one while it is open: a hole of a sector
+/// lies between every two of the other's, free as soon as somebody evicts the
+/// deleted inode, which nobody has yet.
+fn fragment(vol: &Vol) -> Result<(), &'static str> {
     const PAGE: usize = 4096;
-    let root = vol.root();
-    let create = |name: &str| {
-        poll_once(root.create(name))
-            .and_then(|r| r.ok())
-            .ok_or("create failed")
-    };
-    let (keep, drop) = if grow {
-        ("keep-2", "drop-2")
-    } else {
-        ("keep-1", "drop-1")
-    };
-    let files = [create(keep)?, create(drop)?];
+    let files = [create(vol, "keep")?, create(vol, "drop")?];
     let page = noise(7, PAGE);
     'fill: for i in 0u64.. {
         for file in &files {
-            let at = i * PAGE as u64;
-            let wrote = if grow {
-                poll_once(file.write(at, &page))
-            } else {
-                poll_once(async {
-                    let _op = vol.begin_data_op().await?;
-                    let inode = vol.load_inode(file.ino()).await?;
-                    crate::write::cow_write_file(vol, file.ino(), &inode, at, &page, false).await
-                })
-            };
-            match wrote {
+            match write_as_is(vol, file, i * PAGE as u64, &page, false) {
                 Some(Ok(PAGE)) => {}
                 Some(Err(FsError::NoSpace)) => break 'fill,
                 _ => return Err("filling the disk failed other than with ENOSPC"),
             }
         }
     }
-    unlink(&root, drop)?;
+    unlink(&vol.root(), "drop")?;
     sync(vol)
 }
 
-/// Write `body` as file `name`, read it back, and count its extents.
-fn extents_of_new_file(vol: &Vol, name: &str, body: &[u8]) -> Result<usize, &'static str> {
-    let root = vol.root();
-    put(&root, name, body)?;
+/// How many extents hold `file`, whose bytes must be `body`.
+fn extents_of(
+    vol: &Vol,
+    file: &Arc<dyn narf_filesystem::FileOps>,
+    body: &[u8],
+) -> Result<usize, &'static str> {
     sync(vol)?;
-    let file = poll_once(root.lookup_async(name))
-        .and_then(|r| r.ok())
-        .ok_or("lookup failed")?;
-    if read_all(&file, body.len() + 4096).as_deref() != Some(body) {
+    if read_all(file, body.len() + 4096).as_deref() != Some(body) {
         return Err("a write into fragmented space reads back wrong");
     }
     poll_once(btree::collect_for(
@@ -565,26 +573,40 @@ fn extents_of_new_file(vol: &Vol, name: &str, body: &[u8]) -> Result<usize, &'st
     .ok_or("extents did not read")
 }
 
-/// A write larger than any free run grows the filesystem while the device has
-/// room (`find_free_extent` allocates a chunk before it answers -ENOSPC), and
-/// is laid out in the runs there are once it has none
-/// (`btrfs_reserve_extent` halves the size it asks for down to a sector):
-/// neither cut to pieces for nothing nor refused with ENOSPC on a filesystem
-/// that is half empty.
+/// A write larger than any free run can be laid out in the runs there are
+/// (`btrfs_reserve_extent` halves the size it asks for down to a sector), but
+/// is not cut to pieces while the device has room for another chunk
+/// (`find_free_extent` allocates one before it answers -ENOSPC).
 fn fragmented_write() -> Result<(), &'static str> {
-    const LEN: usize = 256 * KIB;
-    const WHOLE: usize = LEN / (128 * KIB);
-    let vol =
-        mount_writable(writable_sparse(FIXTURE_FST_SPARSE)).map_err(|_| "fixture did not mount")?;
-    fragment(&vol, false)?;
-    if extents_of_new_file(&vol, "large-1", &noise(8, LEN))? != WHOLE {
-        return Err("a write was cut to pieces although the device has room for a chunk");
+    const EXTENT: usize = 128 * KIB;
+    let body = noise(8, 2 * EXTENT);
+    let vol = fresh()?;
+    fragment(&vol)?;
+    if !matches!(poll_once(vol.reap_orphans()), Some(Ok(()))) {
+        return Err("evicting the deleted file failed");
     }
-    fragment(&vol, true)?;
-    if extents_of_new_file(&vol, "large-2", &noise(9, LEN))? <= WHOLE {
+    sync(&vol)?;
+    let pieces = create(&vol, "pieces")?;
+    if !matches!(
+        write_as_is(&vol, &pieces, 0, &body, false),
+        Some(Err(FsError::NoSpace))
+    ) {
         return Err("the free space was not fragmented, so nothing was tested");
     }
-    Ok(())
+    if !matches!(write_as_is(&vol, &pieces, 0, &body, true), Some(Ok(n)) if n == body.len()) {
+        return Err("a write did not fit into free space that is in pieces");
+    }
+    if extents_of(&vol, &pieces, &body)? <= 2 {
+        return Err("a write into single free sectors has long extents");
+    }
+    put(&vol.root(), "whole", &body)?;
+    let whole = poll_once(vol.root().lookup_async("whole"))
+        .and_then(|r| r.ok())
+        .ok_or("lookup failed")?;
+    if extents_of(&vol, &whole, &body)? != 2 {
+        return Err("a write was cut to pieces although the device has room for a chunk");
+    }
+    table_matches_disk(&vol)
 }
 
 fn smoke_btrfs_space_write_into_fragmented_space() -> TestResult {
@@ -594,4 +616,39 @@ fn smoke_btrfs_space_write_into_fragmented_space() -> TestResult {
 kernel_test_in!(
     "drivers/fs/btrfs/space",
     smoke_btrfs_space_write_into_fragmented_space
+);
+
+/// On a full device the space of an unlinked file nobody has evicted yet is
+/// there for the next write: the filesystem cannot grow, which is no reason
+/// to answer -ENOSPC before the evictions have run (`flush_space` runs the
+/// delayed iputs). The fixture's data and metadata share their block groups,
+/// which this driver never grows.
+fn full_device_write() -> Result<(), &'static str> {
+    let vol =
+        mount_writable(writable_sparse(FIXTURE_FST_SPARSE)).map_err(|_| "fixture did not mount")?;
+    fragment(&vol)?;
+    let body = noise(9, 256 * KIB);
+    let probe = create(&vol, "probe")?;
+    if vol.orphan_stats().pending == 0
+        || !matches!(
+            write_as_is(&vol, &probe, 0, &body, true),
+            Some(Err(FsError::NoSpace))
+        )
+    {
+        return Err("the write fits without an eviction, so nothing was tested");
+    }
+    put(&vol.root(), "large", &body)?;
+    let large = poll_once(vol.root().lookup_async("large"))
+        .and_then(|r| r.ok())
+        .ok_or("lookup failed")?;
+    extents_of(&vol, &large, &body)?;
+    table_matches_disk(&vol)
+}
+
+fn smoke_btrfs_space_full_device_write_evicts() -> TestResult {
+    result(full_device_write())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/space",
+    smoke_btrfs_space_full_device_write_evicts
 );

@@ -163,12 +163,19 @@ macro_rules! autogrow {
         // ENOSPC.
         let root_rw = crate::rw_gate::active_profile() == crate::rw_gate::Profile::RootRw;
         while tries < 4 && matches!(r, Err(FsError::NoSpace)) {
-            if root_rw {
-                crate::write::root_rw_grow(&$vol).await?;
+            let grown = if root_rw {
+                crate::write::root_rw_grow(&$vol).await
             } else {
-                crate::write::grow_add_chunk(&$vol).await?;
-            }
+                crate::write::grow_add_chunk(&$vol).await
+            };
             tries += 1;
+            match grown {
+                Ok(()) => {}
+                // The device is full: what unlinked files still hold is all
+                // there is left to have.
+                Err(FsError::NoSpace) if $vol.orphan_count() > 0 => tries = 4,
+                Err(error) => return Err(error),
+            }
             // Out of space: evicted orphans give their space back (Linux
             // `flush_space` waits for the delayed iputs before it grows).
             r = match $vol.reap_orphans().await {

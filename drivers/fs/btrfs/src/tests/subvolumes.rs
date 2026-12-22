@@ -203,6 +203,8 @@ fn default_subvolume_is_not_deleted() -> Result<(), &'static str> {
         )),
         "the top-level subvolume did not mount",
     )?;
+    // Not refused for being mounted.
+    drop(vol);
     if !matches!(
         poll_once(crate::write::destroy_subvolume(
             &top,
@@ -214,7 +216,7 @@ fn default_subvolume_is_not_deleted() -> Result<(), &'static str> {
     ) {
         return Err("deleting the default subvolume is not OperationNotPermitted");
     }
-    sync(&vol)?;
+    sync(&top)?;
     mount_writable(device)
         .map(drop)
         .map_err(|_| "the default subvolume no longer mounts")

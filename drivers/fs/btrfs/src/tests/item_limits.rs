@@ -131,6 +131,71 @@ fn blocks_count_allocation() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Without `no-holes` every sector below EOF is covered by an item
+/// (`btrfs check`: "file extent discount"): a write into a hole splits the
+/// hole's item, and one past EOF records the gap it opens
+/// (`btrfs_cont_expand`).
+fn hole_items_cover_the_file() -> Result<(), &'static str> {
+    let vol = mount_sparse(FIXTURE_FST_SPARSE).map_err(|_| "fixture did not mount")?;
+    if vol.superblock().incompat_flags & format::INCOMPAT_NO_HOLES != 0 {
+        return Err("the fixture has no-holes: nothing to test");
+    }
+    let file = done(poll_once(vol.root().create("sparse")), "create failed")?;
+    done(poll_once(file.truncate(100_000)), "truncate failed")?;
+    let mut model = alloc::vec![0u8; 100_000];
+    // The middle, the start and the end of a hole, the seam between a hole
+    // and data, past EOF, and past EOF again.
+    for (at, len) in [
+        (40_000usize, 5_000usize),
+        (0, 4096),
+        (99_000, 500),
+        (44_000, 9_000),
+        (150_000, 10),
+        (200_704, 4096),
+    ] {
+        let data: Vec<u8> = (0..len).map(|i| (i * 13 + at) as u8 | 1).collect();
+        done(poll_once(file.write(at as u64, &data)), "write failed")?;
+        model.resize(model.len().max(at + len), 0);
+        model[at..at + len].copy_from_slice(&data);
+    }
+    done(poll_once(vol.sync_to_disk()), "sync failed")?;
+    if read_all(&file, model.len() + 4096) != Some(model) {
+        return Err("a sparse file reads back wrong");
+    }
+    let mut covered = 0;
+    let mut allocated = 0;
+    for (key, body) in done(
+        poll_once(btree::collect_for(
+            &*vol,
+            vol.fs_tree_root().0,
+            file.ino(),
+            format::EXTENT_DATA_KEY,
+        )),
+        "extents did not read",
+    )? {
+        if key.offset != covered {
+            return Err("the file's items leave a gap or overlap");
+        }
+        let len = format::le64(&body, 45).map_err(|_| "bad file extent")?;
+        covered += len;
+        if format::le64(&body, 21).map_err(|_| "bad file extent")? != 0 {
+            allocated += len;
+        }
+    }
+    if covered != 204_800 {
+        return Err("the items do not reach the end of the file");
+    }
+    if allocated > 13 * 4096 || file.stat().blocks != allocated / 512 {
+        return Err("writes into holes allocated more than their own sectors");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_hole_items_cover_the_file() -> TestResult {
+    result(hole_items_cover_the_file())
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_hole_items_cover_the_file);
+
 fn smoke_btrfs_blocks_count_allocation() -> TestResult {
     result(blocks_count_allocation())
 }
