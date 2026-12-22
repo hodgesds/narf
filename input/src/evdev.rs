@@ -12,7 +12,8 @@
 //!        │  calls dispatch(DeviceId, EvdevEvent)
 //!        ▼
 //!   Router (global)
-//!        │  fan-out to every Reader attached to that DeviceId
+//!        │  fan-out to every Reader attached to that DeviceId, and to the
+//!        │  device's `joydev` and `mousedev` side
 //!        ▼
 //!   one bounded ring per Reader (Linux `struct evdev_client`)
 //!        │  Reader::poll_event() / wait_event_async()
@@ -37,6 +38,8 @@ use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::ff::FfDevice;
+use crate::joydev::Joydev;
+use crate::mousedev::{self, Mousedev};
 
 // ── Wire-format event type ────────────────────────────────────────────────────
 
@@ -971,11 +974,11 @@ const POLL_HUP: u32 = 0x0010;
 const POLL_RDNORM: u32 = 0x0040;
 const POLL_WRNORM: u32 = 0x0100;
 /// `evdev_poll`: an event is queued.
-const READABLE: u32 = POLL_IN | POLL_RDNORM;
+pub(crate) const READABLE: u32 = POLL_IN | POLL_RDNORM;
 /// `evdev_poll`: the device exists and the client is not revoked.
-const WRITABLE: u32 = POLL_OUT | POLL_WRNORM;
+pub(crate) const WRITABLE: u32 = POLL_OUT | POLL_WRNORM;
 /// `evdev_poll`: the device is gone or the client revoked.
-const HUNG_UP: u32 = POLL_HUP | POLL_ERR;
+pub(crate) const HUNG_UP: u32 = POLL_HUP | POLL_ERR;
 
 /// Most slots a device can have: what `/dev/uinput` allows. (NARF's own
 /// drivers advertise at most 32 contacts, see tracker #3723.)
@@ -1290,6 +1293,10 @@ struct DeviceNodeInner {
     keybit: CapBitmap,
     /// `dev->absinfo[]`, rewritten by `EVIOCSABS`.
     abs_info: Vec<(u16, crate::AxisInfo)>,
+    /// The frame has something in it for the handlers beside evdev.
+    frame_has_news: bool,
+    /// Opens of those handlers.
+    handler_opens: u32,
 }
 
 impl DeviceNodeInner {
@@ -1302,6 +1309,8 @@ impl DeviceNodeInner {
             keymap: core::mem::take(&mut caps.keymap),
             keybit: caps.keybit.clone(),
             abs_info: caps.abs_info.clone(),
+            frame_has_news: false,
+            handler_opens: 0,
         }
     }
 
@@ -1338,7 +1347,8 @@ impl DeviceNodeInner {
             }
             client.pass(ev);
         }
-        if !open {
+        // What someone has read as a mouse is no news to the next reader.
+        if !open && self.handler_opens == 0 {
             Self::push_ring(&mut self.backlog, ev);
         }
     }
@@ -1346,6 +1356,38 @@ impl DeviceNodeInner {
     /// The live client in `slot`.
     fn client(&mut self, slot: usize) -> Option<&mut ClientRing> {
         self.clients.get_mut(slot).filter(|c| c.alive)
+    }
+}
+
+/// The device as the handlers beside evdev see it, taken with its lock held.
+pub(crate) struct HandlerView<'a> {
+    inner: &'a DeviceNodeInner,
+}
+
+impl HandlerView<'_> {
+    /// `test_bit(code, dev->keybit)`.
+    pub(crate) fn has_key(&self, code: u16) -> bool {
+        self.inner.keybit.get(code)
+    }
+
+    /// `test_bit(code, dev->key)`.
+    pub(crate) fn is_down(&self, code: u16) -> bool {
+        self.inner.state.key.get(code)
+    }
+
+    /// `input_abs_get_val`.
+    pub(crate) fn axis_value(&self, axis: u16) -> i32 {
+        let value = self.inner.state.abs.get(usize::from(axis));
+        value.copied().unwrap_or(0)
+    }
+
+    /// `input_abs_get_min` and the like, all 0 for an axis without.
+    pub(crate) fn axis_range(&self, axis: u16) -> crate::AxisInfo {
+        let mut ranges = self.inner.abs_info.iter();
+        ranges
+            .find(|(code, _)| *code == axis)
+            .map(|(_, info)| *info)
+            .unwrap_or_default()
     }
 }
 
@@ -1395,6 +1437,9 @@ pub struct DeviceNode {
     /// instead poll [`DeviceNode::led_state`] from their pump.
     led_sink: IrqSafeSpinLock<Option<fn(u16)>>,
     outputs: DeviceOutputs,
+    /// `/dev/input/jsN` and `/dev/input/mouseN`, for a device that has them.
+    joystick: Option<Arc<Joydev>>,
+    mouse: Option<Arc<Mousedev>>,
 }
 
 impl core::fmt::Debug for DeviceNode {
@@ -1502,6 +1547,8 @@ fn defuzzed(value: i32, last: i32, fuzz: i32) -> i32 {
 impl DeviceNode {
     fn new(id: DeviceId, mut caps: DeviceCaps, outputs: DeviceOutputs) -> Self {
         let inner = DeviceNodeInner::new(&mut caps);
+        let joystick = Joydev::connect(&caps);
+        let mouse = Mousedev::connect(&caps);
         Self {
             id,
             caps,
@@ -1514,6 +1561,77 @@ impl DeviceNode {
             leds: AtomicU16::new(0),
             led_sink: IrqSafeSpinLock::new(None),
             outputs,
+            joystick,
+            mouse,
+        }
+    }
+
+    /// The device as a joystick, if it is one.
+    pub fn joystick(&self) -> Option<&Arc<Joydev>> {
+        self.joystick.as_ref()
+    }
+
+    /// The device as a PS/2 mouse, if it can be one.
+    pub fn mouse(&self) -> Option<&Arc<Mousedev>> {
+        self.mouse.as_ref()
+    }
+
+    pub(crate) fn with_view<R>(&self, f: impl FnOnce(&HandlerView<'_>) -> R) -> R {
+        f(&HandlerView {
+            inner: &self.inner.lock(),
+        })
+    }
+
+    /// `input_open_device` and `input_close_device`, for the handlers beside
+    /// evdev.
+    pub(crate) fn handler_opened(&self) {
+        self.inner.lock().handler_opens += 1;
+        if let Some(output) = &self.outputs.event {
+            output.client_opened();
+        }
+    }
+
+    pub(crate) fn handler_closed(&self) {
+        self.inner.lock().handler_opens -= 1;
+        if let Some(output) = &self.outputs.event {
+            output.client_closed();
+        }
+    }
+
+    /// `input_get_disposition`, as far as those handlers rely on it: is this
+    /// an event the device declares, and one that changes something? A
+    /// `SYN_REPORT` is one after any other. evdev clients get what the driver
+    /// sends.
+    fn is_news(&self, inner: &mut DeviceNodeInner, ev: EvdevEvent) -> bool {
+        if ev.is_report() {
+            return core::mem::take(&mut inner.frame_has_news);
+        }
+        let is_news = match ev.type_ {
+            EventType::Key => {
+                let down = inner.state.key.get(ev.code);
+                inner.keybit.get(ev.code) && (ev.value == 2 || down != (ev.value != 0))
+            }
+            EventType::Rel => ev.value != 0 && self.caps.relbit.get(ev.code),
+            EventType::Abs => {
+                let last = inner.state.last_abs(ev.code);
+                self.caps.absbit.get(ev.code) && last != Some(ev.value)
+            }
+            _ => true,
+        };
+        inner.frame_has_news |= is_news;
+        is_news
+    }
+
+    /// Pass `ev` to the handlers beside evdev. A grab keeps it from them.
+    fn tell_handlers(&self, inner: &DeviceNodeInner, ev: EvdevEvent) {
+        if inner.grab.is_some() {
+            return;
+        }
+        if let Some(joystick) = &self.joystick {
+            joystick.event(ev);
+        }
+        if let Some(mouse) = &self.mouse {
+            mouse.event(&HandlerView { inner }, ev);
         }
     }
 
@@ -1703,6 +1821,7 @@ impl DeviceNode {
             });
         {
             let mut g = self.inner.lock();
+            let is_news = self.is_news(&mut g, ev);
             g.state.note(ev);
             let full = g
                 .clients
@@ -1712,6 +1831,9 @@ impl DeviceNode {
             g.push(ev);
             if let Some(led) = lock_led {
                 g.push(led);
+            }
+            if is_news {
+                self.tell_handlers(&g, ev);
             }
             if full {
                 self.drop_count.fetch_add(1, Ordering::Relaxed);
@@ -1819,6 +1941,13 @@ impl DeviceNode {
                 narf_lib::deferred_wake::push_pending(core::iter::once(Some(w)));
             }
         }
+        drop(g);
+        if let Some(joystick) = &self.joystick {
+            joystick.hang_up();
+        }
+        if let Some(mouse) = &self.mouse {
+            mouse.hang_up();
+        }
     }
 
     /// `true` while the device is registered.
@@ -1830,6 +1959,12 @@ impl DeviceNode {
     /// `evdev->client_list` length).
     pub fn reader_count(&self) -> u32 {
         self.readers.load(Ordering::Acquire)
+    }
+
+    /// Whether anyone at all follows the device: a [`Reader`], or an open
+    /// `jsN`, `mouseN` or `mice` (`dev->users`).
+    pub fn is_open(&self) -> bool {
+        self.reader_count() != 0 || self.inner.lock().handler_opens != 0
     }
 
     /// Allocate a client ring for a new Reader and return its
@@ -1937,7 +2072,7 @@ impl DeviceNode {
             g.keybit.set(keycode);
             // "Make sure KEY_RESERVED did not get enabled."
             g.keybit.clear(key::KEY_RESERVED);
-            Self::release_unmapped(&mut g, old).then_some(old)
+            self.release_unmapped(&mut g, old).then_some(old)
         };
         if let Some(old) = released {
             self.console_released(old);
@@ -1952,7 +2087,7 @@ impl DeviceNode {
         if self.keycode_for(scancode, fallback) == code {
             return;
         }
-        let released = Self::release_unmapped(&mut self.inner.lock(), code);
+        let released = self.release_unmapped(&mut self.inner.lock(), code);
         if released {
             self.console_released(code);
         }
@@ -1960,7 +2095,7 @@ impl DeviceNode {
 
     /// "Simulate keyup event if keycode is not present in the keymap
     /// anymore" and `code` is down. Returns whether it did.
-    fn release_unmapped(inner: &mut DeviceNodeInner, code: u16) -> bool {
+    fn release_unmapped(&self, inner: &mut DeviceNodeInner, code: u16) -> bool {
         if inner.keybit.get(code) || !inner.state.key.get(code) {
             return false;
         }
@@ -1973,12 +2108,15 @@ impl DeviceNode {
             code,
             value: 0,
         };
-        inner.state.note(up);
-        inner.push(up);
-        inner.push(EvdevEvent {
+        let report = EvdevEvent {
             value: 1,
             ..EvdevEvent::syn_report(now)
-        });
+        };
+        inner.state.note(up);
+        for ev in [up, report] {
+            inner.push(ev);
+            self.tell_handlers(inner, ev);
+        }
         true
     }
 
@@ -2368,6 +2506,7 @@ impl Router {
             g.devices.push(Arc::clone(&node));
             (id, node)
         };
+        mousedev::joined(&node);
         self.notify_device_change(id, DeviceChange::Added);
         (id, node)
     }
@@ -2384,7 +2523,16 @@ impl Router {
         };
         if let Some(node) = removed {
             node.remove();
+            mousedev::left(&node);
             self.notify_device_change(id, DeviceChange::Removed);
+            // Only now, or the next device's nodes could get the names of
+            // ones that are still published.
+            if let Some(joystick) = &node.joystick {
+                joystick.release_number();
+            }
+            if let Some(mouse) = &node.mouse {
+                mouse.release_number();
+            }
         }
     }
 
@@ -2434,6 +2582,19 @@ impl Router {
             .filter(|n| n.is_alive())
             .map(|n| n.id)
             .collect()
+    }
+
+    /// The registered device `id` names.
+    pub fn node(&self, id: DeviceId) -> Option<Arc<DeviceNode>> {
+        let g = self.inner.lock();
+        let mut devices = g.devices.iter().filter(|n| n.is_alive());
+        devices.find(|n| n.id == id).cloned()
+    }
+
+    /// Every registered device, for finding one by another of its names.
+    pub fn nodes(&self) -> Vec<Arc<DeviceNode>> {
+        let g = self.inner.lock();
+        g.devices.iter().filter(|n| n.is_alive()).cloned().collect()
     }
 
     /// Clone the capability set of a registered device, or `None` if the
@@ -2600,40 +2761,6 @@ pub fn dispatch_abs_to_node(node: &DeviceNode, code: u16, value: i32) {
 
 pub fn dispatch_syn_report_to_node(node: &DeviceNode) {
     node.dispatch(EvdevEvent::syn_report(narf_time::monotonic_ns()));
-}
-
-// ── Procfs snapshot API ───────────────────────────────────────────────────────
-
-/// A point-in-time snapshot of one registered input device, suitable for
-/// rendering into `/proc/bus/input/devices`.  Cloned out of the router's
-/// lock so the caller holds no lock while formatting text.
-///
-/// Linux ref: `drivers/input/input.c::input_proc_devices_show`.
-#[derive(Clone, Debug)]
-pub struct DeviceSnapshot {
-    /// Router-assigned device id.
-    pub id: DeviceId,
-    /// `true` while the device is still registered.
-    pub alive: bool,
-    /// Capability bitmaps cloned from the `DeviceNode`.
-    pub caps: DeviceCaps,
-}
-
-/// Return a point-in-time snapshot of every live registered device.
-///
-/// Called by `/proc/bus/input/devices` on every read.  Acquires the
-/// router lock once, clones the necessary data, then releases it.
-pub fn snapshot_devices() -> Vec<DeviceSnapshot> {
-    let g = ROUTER.inner.lock();
-    g.devices
-        .iter()
-        .filter(|n| n.is_alive())
-        .map(|n| DeviceSnapshot {
-            id: n.id,
-            alive: true,
-            caps: n.current_caps(),
-        })
-        .collect()
 }
 
 /// Convenience helper for mouse drivers: dispatch `EV_REL REL_X` / `REL_Y`

@@ -136,7 +136,7 @@ fn read<const N: usize>(ctx: &dyn IoctlContext, address: u64) -> Result<[u8; N],
     Ok(bytes)
 }
 
-fn write(ctx: &dyn IoctlContext, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+pub(super) fn write(ctx: &dyn IoctlContext, address: u64, bytes: &[u8]) -> Result<(), FsError> {
     if bytes.is_empty() {
         return Ok(());
     }

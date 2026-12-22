@@ -261,8 +261,8 @@ nothing. Stick motion also rides the legacy global ring and a
 separate trackpoint delta accumulator, and a re-probe drops
 the trackpoint node together with the mouse node.
 
-Delivery gating (issue #2824): a report reaches an evdev node only while a
-reader has that node open — the NARF analogue of Linux `i2c_hid_open` /
+Delivery gating (issue #2824): a report reaches an evdev node only while
+someone has it open, as `eventN`, `mouseN` or `mice` — the NARF analogue of Linux `i2c_hid_open` /
 `i2c_hid_close` setting `I2C_HID_STARTED` (`drivers/hid/i2c-hid/i2c-hid-core.c`,
 v7.4-rc5). The transport-level STARTED gate on bus I/O (issue #2814) is
 separate; this gates delivery. The gate is per node and covers only the

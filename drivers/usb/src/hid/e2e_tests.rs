@@ -244,7 +244,7 @@ fn smoke_e2e_kbd_registers_evdev_device() -> TestResult {
     // Verify enumerate shows the device.
     let dir = narf_filesystem::devfs_input::DevInputDir;
     use narf_filesystem::DirOps;
-    let entries = dir.enumerate(0, 64);
+    let entries = dir.enumerate(0, usize::MAX);
     let event_num = id.0.saturating_sub(1);
     let expected_name = alloc::format!("event{}", event_num);
     if !entries.iter().any(|(name, _)| *name == expected_name) {
@@ -964,7 +964,7 @@ fn smoke_e2e_usb_kbd_plug_unplug_lifecycle() -> TestResult {
     let dir = narf_filesystem::devfs_input::DevInputDir;
     let event_num = id.0.saturating_sub(1);
     let expected_name = alloc::format!("event{}", event_num);
-    let entries = dir.enumerate(0, 64);
+    let entries = dir.enumerate(0, usize::MAX);
     if !entries.iter().any(|(name, _)| *name == expected_name) {
         ROUTER.unregister_device(id);
         return TestResult::Fail("DevInputDir did not list device before unplug");

@@ -97,13 +97,13 @@ pub(crate) fn ioctl_into(file: &dyn FileOps, cmd: u32, buf: &mut [u8]) -> Result
 }
 
 /// A registered device, gone again when the test is over.
-struct Device {
-    id: DeviceId,
-    node: Arc<DeviceNode>,
+pub(super) struct Device {
+    pub(super) id: DeviceId,
+    pub(super) node: Arc<DeviceNode>,
 }
 
 impl Device {
-    fn new(caps: DeviceCaps) -> Self {
+    pub(super) fn new(caps: DeviceCaps) -> Self {
         let (id, node) = ROUTER.register_device(caps);
         Self { id, node }
     }
@@ -117,7 +117,7 @@ impl Device {
             .ok_or("a registered device must open")
     }
 
-    fn emit(&self, type_: EventType, code: u16, value: i32) {
+    pub(super) fn emit(&self, type_: EventType, code: u16, value: i32) {
         self.node.dispatch(EvdevEvent {
             time: narf_time::monotonic_ns(),
             type_,
@@ -126,7 +126,7 @@ impl Device {
         });
     }
 
-    fn sync(&self) {
+    pub(super) fn sync(&self) {
         self.node
             .dispatch(EvdevEvent::syn_report(narf_time::monotonic_ns()));
     }

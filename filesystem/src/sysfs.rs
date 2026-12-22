@@ -3460,6 +3460,7 @@ static INPUT_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 pub fn populate_input_class() {
     class_register("input");
+    publish_mice();
     narf_input::evdev::ROUTER.set_device_change_hook(input_device_changed);
     for id in narf_input::evdev::ROUTER.device_ids() {
         publish_input_device(id, false);
@@ -3477,11 +3478,57 @@ fn input_device_changed(
     }
 }
 
+/// A `/dev/input` node beside `eventN` as a device of its own under
+/// `parent`, `devpath` being where that is below `/sys/devices`.
+fn publish_legacy_input_node(
+    parent: &Arc<Kobject>,
+    devpath: &str,
+    node: crate::devfs_input::legacy::LegacyNode,
+) -> Arc<Kobject> {
+    let (name, minor) = (node.name(), node.minor());
+    let kobj = Kobject::new_child(parent.clone(), name.clone());
+    kobject_add_attr(&kobj, "dev", move || format!("13:{minor}\n"));
+    let uevent = format!("MAJOR=13\nMINOR={minor}\nDEVNAME=input/{name}\n");
+    let weak = alloc::sync::Arc::downgrade(&kobj);
+    kobject_add_writable_attr(
+        &kobj,
+        "uevent",
+        move || uevent.clone(),
+        move |data: &[u8]| {
+            if let Some(k) = weak.upgrade() {
+                kobject_emit_uevent_from_write(&k, data);
+            }
+            Ok(())
+        },
+    );
+    // From /sys/devices/<devpath>/<name>.
+    let up = "../".repeat(devpath.split('/').count() + 2);
+    kobj.add_symlink("subsystem", format!("{up}class/input"));
+    class_register("input").add_symlink(name.clone(), format!("../../devices/{devpath}/{name}"));
+    let dev_dir = get_or_create_child(&get_root(), "dev");
+    get_or_create_child(&dev_dir, "char").add_symlink(
+        format!("13:{minor}"),
+        format!("../../devices/{devpath}/{name}"),
+    );
+    kobj
+}
+
+/// `/sys/devices/virtual/input/mice`, which is there without any device.
+fn publish_mice() {
+    let devices = get_or_create_child(&get_root(), "devices");
+    let virtual_devices = get_or_create_child(&devices, "virtual");
+    let input = get_or_create_child(&virtual_devices, "input");
+    let mice = crate::devfs_input::legacy::LegacyNode::Mice;
+    if input.get_child(&mice.name()).is_none() {
+        publish_legacy_input_node(&input, "virtual/input", mice);
+    }
+}
+
 fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
     let _publication = INPUT_PUBLICATION.lock();
-    if narf_input::evdev::ROUTER.caps(id).is_none() {
+    let Some(device) = narf_input::evdev::ROUTER.node(id) else {
         return;
-    }
+    };
     let class_input = class_register("input");
     let root = get_root();
     // Mirror Linux's /sys/devices/.../inputN/eventN topology. This is
@@ -3720,9 +3767,23 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         format!("13:{}", minor),
         format!("../../devices/platform/narf-input/input{}/event{}", n, n),
     );
+
+    // ── …/inputN/{mouseN,jsN}, for a device that has them ──
+    let devpath = format!("platform/narf-input/input{n}");
+    let legacy: Vec<_> = crate::devfs_input::legacy::LegacyNode::of(&device)
+        .map(|node| {
+            let kobj = publish_legacy_input_node(&inputn, &devpath, node);
+            // `device_add_class_symlinks`.
+            kobj.add_symlink("device", format!("../../input{n}"));
+            kobj
+        })
+        .collect();
     if emit {
         kobject_emit_uevent(&inputn, UeventAction::Add);
         kobject_emit_uevent(&eventn, UeventAction::Add);
+        for node in &legacy {
+            kobject_emit_uevent(node, UeventAction::Add);
+        }
     }
 }
 
@@ -3740,6 +3801,26 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
     let Some(inputn) = parent.get_child(&format!("input{}", n)) else {
         return;
     };
+    let class = root
+        .get_child("class")
+        .and_then(|class| class.get_child("input"));
+    let chars = root.get_child("dev").and_then(|dev| dev.get_child("char"));
+    // The names are still the device's: they are freed after this.
+    for name in inputn.child_names() {
+        let Some(node) = crate::devfs_input::legacy::LegacyNode::parse(&name) else {
+            continue;
+        };
+        if let Some(kobj) = inputn.get_child(&name) {
+            kobject_emit_uevent(&kobj, UeventAction::Remove);
+        }
+        inputn.remove_child(&name);
+        if let Some(class) = &class {
+            class.remove_symlink(&name);
+        }
+        if let Some(chars) = &chars {
+            chars.remove_symlink(&format!("13:{}", node.minor()));
+        }
+    }
     if let Some(eventn) = inputn.get_child(&format!("event{}", n)) {
         kobject_emit_uevent(&eventn, UeventAction::Remove);
     }
@@ -3747,14 +3828,11 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
     // Children retain their parent. Break the reverse edge so detached
     // devices are reclaimed after their last open sysfs reference closes.
     inputn.remove_child(&format!("event{}", n));
-    if let Some(class) = root
-        .get_child("class")
-        .and_then(|class| class.get_child("input"))
-    {
+    if let Some(class) = &class {
         class.remove_symlink(&format!("event{}", n));
         class.remove_symlink(&format!("input{}", n));
     }
-    if let Some(chars) = root.get_child("dev").and_then(|dev| dev.get_child("char")) {
+    if let Some(chars) = &chars {
         chars.remove_symlink(&format!("13:{}", 64 + n));
     }
     parent.remove_child(&format!("input{}", n));
