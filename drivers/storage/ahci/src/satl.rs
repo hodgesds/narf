@@ -594,6 +594,10 @@ impl<P: AtaPort> Satl<P> {
         };
         // Device 0, whatever it says.
         tf.device &= !(1 << 4);
+        // READ and WRITE LONG have sectors of another size.
+        if matches!(tf.command, 0x22 | 0x23 | 0x32 | 0x33) && (!tf.pio || tf.nsect != 1) {
+            return Err(Bad::Field(1, None));
+        }
         // The count is for READ and WRITE MULTIPLE, and then the one that is
         // set counts. The transfer mode is the controller's. The TPM commands
         // are off, as with `libata.allow_tpm=0`.
@@ -625,13 +629,16 @@ impl<P: AtaPort> Satl<P> {
             Ok(end) => end,
             Err(why) => return Ok(failure(why)),
         };
-        if tf.command == ATA_CMD_SET_FEATURES
-            && !failed
-            && matches!(
+        let changes_identity = match tf.command {
+            ATA_CMD_SET_FEATURES => matches!(
                 tf.feature,
                 SETFEATURES_WC_ON | SETFEATURES_WC_OFF | SETFEATURES_RA_ON | SETFEATURES_RA_OFF
-            )
-        {
+            ),
+            // INITIALIZE DEVICE PARAMETERS, SET MULTIPLE MODE.
+            0x91 | 0xc6 => true,
+            _ => false,
+        };
+        if changes_identity && !failed {
             self.identify_again();
         }
         let mut r = if failed {

@@ -241,6 +241,10 @@ impl Bus for Xhci {
         }
         Ok(())
     }
+    fn not_sent(&self, error: &XhciError) -> bool {
+        // Of `submit_command_record`; waiting for the answer gives neither.
+        matches!(error, XhciError::NotReady | XhciError::CmdRingFull)
+    }
     fn release(&self, plan: &Plan) {
         let mut devices = self.devices.lock();
         let Some(d) = devices

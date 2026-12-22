@@ -523,6 +523,8 @@ pub struct Ahci {
     guests: [IrqSafeSpinLock<Guest>; 32],
     /// The ports whose device was sent to sleep (`ATA_DFLAG_SLEEPING`).
     asleep: AtomicU32,
+    /// How many block requests wait for each port while a [`Guest`] has it.
+    waiting: [AtomicU32; 32],
     /// MSI/MSI-X/INTx vector this controller's ISR is installed on,
     /// 0 when no IRQ path was negotiated for it (#979: one vector
     /// per controller; each HBA's handler is keyed by its own ABAR
@@ -1131,6 +1133,7 @@ impl Ahci {
             suspended: AtomicBool::new(false),
             guests: core::array::from_fn(|_| IrqSafeSpinLock::new(Guest::None)),
             asleep: AtomicU32::new(0),
+            waiting: [const { AtomicU32::new(0) }; 32],
             irq_vector: 0,
             msix: None,
         };
@@ -4148,7 +4151,9 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         if !ahci.guest_is_running(port) {
             return None;
         }
+        let waiting = Waiting::new(ahci, port);
         Some(alloc::boxed::Box::pin(async move {
+            let _waiting = waiting;
             while ahci.guest_is_running(port) {
                 narf_time::sleep_ms(1).await;
             }
@@ -4443,6 +4448,23 @@ impl Landing {
     }
 }
 
+/// One of [`Ahci`]'s `waiting`.
+struct Waiting<'a>(&'a AtomicU32);
+
+impl<'a> Waiting<'a> {
+    fn new(ahci: &'a Ahci, port: u8) -> Self {
+        let count = &ahci.waiting[usize::from(port & 31)];
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Let others run while waiting for what somebody else has.
 fn give_way() {
     if !narf_scheduler::cooperative_yield() {
@@ -4478,7 +4500,8 @@ impl AhciPort {
         (!end.failed && end.moved == 512).then_some(id)
     }
 
-    /// Start a command as soon as the port is free, and wait for its end.
+    /// Start a command as soon as the port is free, and wait for its end. Block
+    /// requests that wait for the port get a moment to take it first.
     fn send(
         &self,
         tf: &Taskfile,
@@ -4486,6 +4509,9 @@ impl AhciPort {
         timeout_ms: u32,
     ) -> Result<Landing, AtaFailure> {
         let guest = &self.ahci.guests[usize::from(self.port & 31)];
+        let waiting = &self.ahci.waiting[usize::from(self.port & 31)];
+        let moment = || narf_time::Deadline::after_ms(5);
+        let mut theirs = moment();
         loop {
             if self.ahci.is_suspended() {
                 return Err(AtaFailure::Gone);
@@ -4495,7 +4521,11 @@ impl AhciPort {
                     return Err(AtaFailure::Gone);
                 }
                 self.ahci.look_at_guest(self.port);
-                if matches!(*guest.lock(), Guest::None) {
+                let free = matches!(*guest.lock(), Guest::None);
+                if !free {
+                    theirs = moment();
+                }
+                if free && (waiting.load(Ordering::Acquire) == 0 || theirs.expired()) {
                     self.ahci.wake_port(self.port);
                     let flight = self.ahci.start(self.port, tf, data, timeout_ms)?;
                     *guest.lock() = Guest::Running(flight);
@@ -4578,6 +4608,7 @@ impl Ahci {
     /// The request gate for a block request to `port`, once no command of
     /// someone else's is on it.
     fn port_gate(&self, port: u8) -> ReqGate<'_> {
+        let mut waiting = None;
         loop {
             let gate = ReqGate::acquire(&self.req_gate);
             self.look_at_guest(port);
@@ -4585,6 +4616,7 @@ impl Ahci {
                 self.wake_port(port);
                 return gate;
             }
+            waiting.get_or_insert_with(|| Waiting::new(self, port));
             drop(gate);
             give_way();
         }

@@ -109,6 +109,10 @@ pub(super) trait Bus: Sync {
     fn context(&self, plan: &Plan) -> Result<Context, Self::Error>;
     fn purge_events(&self, plan: &Plan) -> Result<(), Self::Error>;
     fn commit(&self, plan: Plan) -> Result<(), Self::Error>;
+    /// Whether `error` says that a command was never queued.
+    fn not_sent(&self, _error: &Self::Error) -> bool {
+        false
+    }
     /// Give the claim back: no command took effect, and the endpoint still
     /// holds its TD.
     fn release(&self, _plan: &Plan) {}
@@ -124,8 +128,8 @@ pub(super) async fn run<B: Bus>(bus: &B, token: &Token) -> Result<(), B::Error> 
         return Err(Error::State.into());
     }
     if let Err(error) = bus.command(plan.command(15, 0)).await {
-        if bus.context(&plan).is_ok_and(|now| now.state == 2) {
-            // It halted before the command got there, which is then refused.
+        if bus.not_sent(&error) || bus.context(&plan).is_ok_and(|now| now.state == 2) {
+            // Or it halted before the command got there, which is then refused.
             bus.release(&plan);
         }
         return Err(error);

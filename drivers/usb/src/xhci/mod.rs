@@ -4158,8 +4158,9 @@ impl Xhci {
         )
         .await;
         if let Err(error) = reset {
-            // Context State Error: it was not halted, and nothing was done.
-            if matches!(error, XhciError::CmdFailed(19)) {
+            // It was not halted (Context State Error), or the command could
+            // not be queued. Either way nothing was done.
+            if matches!(error, XhciError::CmdFailed(19)) || bulk_stop::Bus::not_sent(self, &error) {
                 let mut devices = self.devices.lock();
                 if let Some(device) = devices
                     .get_mut(usize::from(slot_id))
@@ -7327,7 +7328,8 @@ impl Xhci {
                     if !patience.expired()
                         && (matches!(error, XhciError::NotReady)
                             || self.endpoint_halted(slot, generation, dci) != halted
-                            || (!starting.expired()
+                            || (matches!(error, XhciError::CmdFailed(0xFB))
+                                && !starting.expired()
                                 && self.endpoint_state(slot, generation, dci)
                                     == Some(STOPPED))) =>
                 {

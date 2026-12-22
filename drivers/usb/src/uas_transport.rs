@@ -107,9 +107,8 @@ pub struct UasTransport {
     state: TransportState,
     depth_cap: u32,
     outstanding: [Option<Outstanding>; MAX_TAGS as usize],
-    /// The reset that a drain is for is done: the last command the
-    /// device was sent before it ends the drain when it goes.
-    reset_done: bool,
+    /// The resets that the drain is for and that are not over.
+    drains: u32,
 }
 
 impl UasTransport {
@@ -125,7 +124,7 @@ impl UasTransport {
             state: TransportState::Running,
             depth_cap: streams.min(MAX_TAGS),
             outstanding: [None; MAX_TAGS as usize],
-            reset_done: false,
+            drains: 0,
         })
     }
 
@@ -234,7 +233,6 @@ impl UasTransport {
             return Completion::UnknownTag { tag };
         };
         let cmd = self.outstanding[index].take().expect("position found");
-        self.settle();
         if status == STATUS_GOOD {
             Completion::Good {
                 tag,
@@ -274,7 +272,6 @@ impl UasTransport {
             return Completion::UnknownTag { tag };
         };
         let cmd = self.outstanding[index].take().expect("position found");
-        self.settle();
         Completion::TaskManaged { tag, lun: cmd.lun }
     }
 
@@ -282,21 +279,20 @@ impl UasTransport {
     /// new admissions until every outstanding command has
     /// completed or the caller declares the transport dead.
     pub fn begin_drain(&mut self) {
-        self.reset_done = false;
+        self.drains += 1;
         if self.state == TransportState::Running {
             self.state = TransportState::Draining;
         }
     }
 
     /// The device has confirmed the reset of `lun` that the drain is
-    /// for: its tasks are gone, and the transport runs again as
-    /// soon as no command that was sent is outstanding.
+    /// for: its tasks are gone, and the transport runs again. They
+    /// keep their tags until those who sent them have seen it.
     pub fn finish_reset(&mut self, lun: u8) {
         for cmd in self.outstanding.iter_mut().flatten() {
             cmd.reset |= cmd.sent && cmd.lun == lun;
         }
-        self.reset_done = true;
-        self.settle();
+        self.cancel_drain();
     }
 
     /// Whether a reset has ended the task of `tag`.
@@ -307,10 +303,11 @@ impl UasTransport {
             .any(|cmd| cmd.tag == tag && cmd.reset)
     }
 
-    /// The device refused what the drain is for, and nothing has
-    /// changed there.
+    /// What the drain is for is over. When the device refused it,
+    /// nothing has changed there.
     pub fn cancel_drain(&mut self) {
-        if self.state == TransportState::Draining {
+        self.drains = self.drains.saturating_sub(1);
+        if self.state == TransportState::Draining && self.drains == 0 {
             self.state = TransportState::Running;
         }
     }
@@ -328,16 +325,6 @@ impl UasTransport {
         true
     }
 
-    fn settle(&mut self) {
-        if self.reset_done
-            && self.state == TransportState::Draining
-            && !self.outstanding.iter().flatten().any(|cmd| cmd.sent)
-        {
-            self.state = TransportState::Running;
-            self.reset_done = false;
-        }
-    }
-
     /// End a drain once the queue is empty; returns whether
     /// the transport is running again. Ending a drain with
     /// commands still outstanding is refused — those tags
@@ -345,6 +332,7 @@ impl UasTransport {
     pub fn end_drain(&mut self) -> bool {
         if self.state == TransportState::Draining && self.outstanding_count() == 0 {
             self.state = TransportState::Running;
+            self.drains = 0;
             true
         } else {
             false
@@ -534,6 +522,17 @@ pub trait UasPipes {
     fn note_hub_activity(&self, _hub_port: Option<(u8, u8)>) {}
 }
 
+/// While another stream's trouble is being cleared from the endpoint, a
+/// transfer on it is neither over nor lost.
+fn unless_quarantined(
+    polled: Result<Option<usize>, xhci::XhciError>,
+) -> Result<Option<usize>, MscError> {
+    match polled {
+        Err(xhci::XhciError::NotReady) => Ok(None),
+        polled => polled.map_err(MscError::Xhci),
+    }
+}
+
 impl UasPipes for Xhci {
     type Token = BulkToken;
 
@@ -573,10 +572,10 @@ impl UasPipes for Xhci {
             .map_err(MscError::Xhci)
     }
     fn poll_in(&self, token: &BulkToken, out: &mut [u8]) -> Result<Option<usize>, MscError> {
-        self.poll_bulk_in(token, out).map_err(MscError::Xhci)
+        unless_quarantined(self.poll_bulk_in(token, out))
     }
     fn poll_out(&self, token: &BulkToken) -> Result<Option<usize>, MscError> {
-        self.poll_bulk_out(token).map_err(MscError::Xhci)
+        unless_quarantined(self.poll_bulk_out(token))
     }
     async fn command_out(
         &self,
@@ -591,6 +590,15 @@ impl UasPipes for Xhci {
                 Err(xhci::XhciError::NotReady) if !deadline.expired() => {
                     narf_scheduler::yield_now().await;
                 }
+                Err(xhci::XhciError::CmdFailed(code))
+                    if self.device_generation(slot_id).is_some_and(|generation| {
+                        self.endpoint_halted(slot_id, generation, dci)
+                    }) =>
+                {
+                    // For the next one, which may be to abort this.
+                    let _ = self.reset_pipe(slot_id, dci).await;
+                    return Err(MscError::Xhci(xhci::XhciError::CmdFailed(code)));
+                }
                 result => return result.map_err(MscError::Xhci),
             }
         }
@@ -602,9 +610,16 @@ impl UasPipes for Xhci {
         let generation = self
             .device_generation(slot_id)
             .ok_or(MscError::Xhci(xhci::XhciError::CmdFailed(0xFD)))?;
-        self.reset_endpoint(slot_id, generation, dci)
-            .await
-            .map_err(MscError::Xhci)?;
+        // Others' commands about the slot's endpoints go first.
+        let patience = narf_time::Deadline::after_ms(2_000);
+        loop {
+            match self.reset_endpoint(slot_id, generation, dci).await {
+                Err(xhci::XhciError::NotReady) if !patience.expired() => {
+                    narf_scheduler::yield_now().await;
+                }
+                result => break result.map_err(MscError::Xhci)?,
+            }
+        }
         // Device half: CLEAR_FEATURE(ENDPOINT_HALT) with the
         // endpoint address recovered from the DCI (IN: 2n+1,
         // OUT: 2n).
@@ -613,17 +628,24 @@ impl UasPipes for Xhci {
         } else {
             dci / 2
         };
-        self.control_out(
-            slot_id,
-            crate::control::RT_RECIP_ENDPOINT,
-            crate::control::REQ_CLEAR_FEATURE,
-            crate::control::FEATURE_ENDPOINT_HALT,
-            u16::from(ep_addr),
-            &[],
-        )
-        .await
-        .map_err(MscError::Xhci)?;
-        Ok(())
+        loop {
+            let cleared = self
+                .control_out(
+                    slot_id,
+                    crate::control::RT_RECIP_ENDPOINT,
+                    crate::control::REQ_CLEAR_FEATURE,
+                    crate::control::FEATURE_ENDPOINT_HALT,
+                    u16::from(ep_addr),
+                    &[],
+                )
+                .await;
+            match cleared {
+                Err(xhci::XhciError::NotReady) if !patience.expired() => {
+                    narf_scheduler::yield_now().await;
+                }
+                result => return result.map(|_| ()).map_err(MscError::Xhci),
+            }
+        }
     }
     async fn resume_hub_port(&self, hub_port: Option<(u8, u8)>) {
         if let Some((hub_slot, port)) = hub_port {
@@ -1802,8 +1824,7 @@ mod tests {
     }
 
     /// A reset with a command outstanding on each of two units: the one of
-    /// the unit that was reset is over, and the transport runs again when
-    /// both are gone.
+    /// the unit that was reset is over, and the transport runs again at once.
     fn reset_with_commands_outstanding() -> Result<(), &'static str> {
         let mut uas = UasTransport::new(8).ok_or("eight streams")?;
         let ours = uas.admit(0, DataDirection::In, 512).map_err(|_| "admit")?;
@@ -1820,19 +1841,22 @@ mod tests {
         if !uas.was_reset(ours) || uas.was_reset(other) || uas.was_reset(late) {
             return Err("a reset ends the tasks of its unit");
         }
-        uas.complete_response(ours);
-        if uas.state() != TransportState::Draining {
-            return Err("a command is still outstanding");
-        }
-        uas.complete_sense(other, STATUS_GOOD);
         if uas.state() != TransportState::Running {
-            return Err("the last command that was sent must end the drain");
+            return Err("the end of the reset must end the drain");
+        }
+        if uas.admit(0, DataDirection::In, 512) == Ok(ours) {
+            return Err("the tag of a command that was reset is still taken");
         }
         if !uas.send(late) {
             return Err("a command that was held back goes out after the drain");
         }
-        // A refused reset changes nothing.
+        // A refused reset changes nothing, and the last of two ends the drain.
         uas.begin_drain();
+        uas.begin_drain();
+        uas.cancel_drain();
+        if uas.state() != TransportState::Draining {
+            return Err("another reset is still under way");
+        }
         uas.cancel_drain();
         if uas.was_reset(late) || uas.state() != TransportState::Running {
             return Err("a refused reset");

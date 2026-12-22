@@ -707,7 +707,6 @@ pub(crate) fn is_stall(err: &MscError) -> bool {
     )
 }
 
-/// `scsi_host_status` for an exchange that came to no status.
 /// The device sent more than it was asked for (Babble Detected Error).
 fn is_babble(err: &MscError) -> bool {
     matches!(err, MscError::Xhci(xhci::XhciError::CmdFailed(3)))
@@ -718,6 +717,7 @@ fn is_gone(err: &MscError) -> bool {
     matches!(err, MscError::Xhci(xhci::XhciError::CmdFailed(0xFD)))
 }
 
+/// `scsi_host_status` for an exchange that came to no status.
 fn host_status_of(err: &MscError) -> u8 {
     match err {
         MscError::Xhci(xhci::XhciError::CmdTimeout) => host_status::DID_TIME_OUT,
@@ -1115,7 +1115,11 @@ impl MscDevice {
             }
             MscError::CswStatus(1) => match self.request_sense_raw(t).await {
                 Ok(sense) => {
-                    if sense_is_retryable(&sense) {
+                    // A UAS command can end without a word from the device,
+                    // when the transfers of others are dropped with one that
+                    // failed; it is sent again.
+                    let no_word = self.uas.is_some() && sense.sense_key == 0;
+                    if no_word || sense_is_retryable(&sense) {
                         Ok(())
                     } else {
                         Err(MscError::Sense(sense))
@@ -2373,10 +2377,8 @@ impl ScsiTransport for UsbMscBlockDevice {
         let claim = match dev.uas {
             Some(_) => None,
             None => {
-                // Block requests that wait get their turn between two of these.
-                let_waiters_in(dev.controller, dev.slot_id);
                 let patience = MSC_IO_CLAIM_MS.max(timeout_ms.into());
-                let claim = MscIoClaim::acquire(dev.controller, dev.slot_id, patience);
+                let claim = MscIoClaim::acquire(dev.controller, dev.slot_id, patience, true);
                 if claim.is_none() {
                     return ScsiResult::host(host_status::DID_BUS_BUSY, len);
                 }
@@ -2384,6 +2386,9 @@ impl ScsiTransport for UsbMscBlockDevice {
             }
         };
         let mut told = narf_time::Deadline::after_ms(0);
+        // Longer than any of them takes, unless something is stuck.
+        let brief = || narf_time::Deadline::after_ms(3_000);
+        let mut taken = brief();
         patient_bridge(
             dev.scsi_command(&*xhci, cdb, data, timeout_ms, &self.ways),
             || {
@@ -2398,8 +2403,13 @@ impl ScsiTransport for UsbMscBlockDevice {
                 }
                 // Others on this CPU may be waiting for one of these without
                 // letting go of it.
-                !xhci.slot_is_changing(dev.slot_id)
+                if !xhci.slot_is_changing(dev.slot_id)
                     && !dev.uas.as_ref().is_some_and(|shared| shared.pipes_taken())
+                {
+                    taken = brief();
+                    return true;
+                }
+                taken.expired()
             },
         )
     }
@@ -3102,8 +3112,8 @@ static MSC_IO_LONG: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MS
 /// commands.
 static MSC_IO_WAITING: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MSC_IO_SLOTS];
 /// A holder can be preempted mid-exchange; each of its xHCI waits is bounded
-/// at 250 ms (a recovery takes longer, and marks itself in [`MSC_IO_LONG`]), so
-/// a claim that takes longer than this is a dead holder.
+/// at 250 ms, so a claim that takes longer than this is a dead holder, or one
+/// that has to recover a device that does not answer.
 const MSC_IO_CLAIM_MS: u64 = 2_000;
 
 struct MscIoClaim(Option<usize>);
@@ -3137,33 +3147,28 @@ impl Drop for Waiting {
     }
 }
 
-/// Give those who wait for the interface a moment to take it.
-fn let_waiters_in(controller: u8, slot_id: u8) {
-    let idx = usize::from(controller) * 256 + usize::from(slot_id);
-    let Some(waiting) = MSC_IO_WAITING.get(idx) else {
-        return;
-    };
-    let moment = narf_time::Deadline::after_ms(5);
-    while waiting.load(Ordering::Acquire) != 0 && !moment.expired() {
-        if !narf_scheduler::cooperative_yield() {
-            core::hint::spin_loop();
-        }
-    }
-}
-
 impl MscIoClaim {
     /// Wait for the interface, `patience_ms` at most from when nobody has it
-    /// for a user's command.
-    fn acquire(controller: u8, slot_id: u8, patience_ms: u64) -> Option<Self> {
+    /// for a user's command. The senders of those (`yields`) leave it to the
+    /// others for a moment each time it is free.
+    fn acquire(controller: u8, slot_id: u8, patience_ms: u64, yields: bool) -> Option<Self> {
         let idx = usize::from(controller) * 256 + usize::from(slot_id);
         let Some(busy) = MSC_IO_BUSY.get(idx) else {
             return Some(Self(None));
         };
         let mut deadline = narf_time::Deadline::after_ms(patience_ms);
+        let moment = || narf_time::Deadline::after_ms(5);
+        let mut theirs = moment();
         loop {
-            if busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            if busy.load(Ordering::Relaxed) {
+                theirs = moment();
+            }
+            let leave =
+                yields && MSC_IO_WAITING[idx].load(Ordering::Acquire) != 0 && !theirs.expired();
+            if !leave
+                && busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
                 return Some(Self(Some(idx)));
             }
@@ -3209,7 +3214,7 @@ fn io_claim(dev: &MscDevice) -> Option<Option<MscIoClaim>> {
         Some(None)
     } else {
         let _waiting = Waiting::new(dev.controller, dev.slot_id);
-        MscIoClaim::acquire(dev.controller, dev.slot_id, MSC_IO_CLAIM_MS).map(Some)
+        MscIoClaim::acquire(dev.controller, dev.slot_id, MSC_IO_CLAIM_MS, false).map(Some)
     }
 }
 
