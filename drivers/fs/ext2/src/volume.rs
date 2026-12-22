@@ -434,6 +434,10 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// `test_dummy_encryption`: the policy new files in unencrypted
     /// directories inherit.
     pub(crate) dummy_encryption: Option<narf_filesystem::fscrypt::DummyPolicy>,
+    /// Set by the device registry once this volume is the device's mount;
+    /// cleared when the last-unmount teardown has finished, so no other
+    /// volume is built over the device before then (`registry.rs`).
+    registration: IrqSafeSpinLock<Option<super::registry::Registration>>,
 }
 
 /// One filesystem block retained either directly from the unified folio cache
@@ -1038,6 +1042,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             dev,
             fscrypt: narf_filesystem::fscrypt::Keyring::new(),
             dummy_encryption,
+            registration: IrqSafeSpinLock::new(None),
         });
         // `ext4_setup_system_zone`, before the root inode is read.
         volume.setup_system_zone().await?;
@@ -3990,8 +3995,15 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         "ext2"
     }
 
-    /// `ext2_statfs`: `buf->f_fsid = uuid_to_fsid(es->s_uuid)`, the two
-    /// little-endian halves of the UUID XORed.
+    /// `ext4_statfs`. `f_blocks` leaves out the overhead
+    /// (`ext4_calculate_overhead`: everything before `s_first_data_block`,
+    /// each group's superblock backup, descriptor and reserved-GDT blocks,
+    /// bitmaps and inode table, and the internal journal), which is the
+    /// mount's system zone. The free counts are the superblock's, which
+    /// every allocation and free keeps current through the running
+    /// transaction. `f_bavail` holds back `s_r_blocks_count` and, on an
+    /// extent-mapped filesystem, `ext4_calculate_resv_clusters`' 2% (at
+    /// most 4096 clusters), as Linux reports it.
     fn statfs_fsid(&self) -> Option<u64> {
         let uuid = self.superblock.uuid;
         let lo = u64::from_le_bytes(uuid[..8].try_into().ok()?);
@@ -4071,6 +4083,27 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
     }
 }
 
+impl<B: BlockDevice + 'static> Ext2Volume<B> {
+    /// Record that the device registry published this volume. Its
+    /// teardown then runs under [`super::registry::MOUNT_LOCK`] and clears
+    /// `registered` when done.
+    pub(crate) fn register(&self, registered: super::registry::Registration) {
+        *self.registration.lock() = Some(registered);
+    }
+}
+
+/// Clears a volume's registration when dropped: after its teardown, or on
+/// a path that writes nothing.
+struct Deregister(Option<super::registry::Registration>);
+
+impl Drop for Deregister {
+    fn drop(&mut self) {
+        if let Some(registered) = self.0.take() {
+            registered.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
     /// The last reference went away: `ext4_put_super` marks the
     /// filesystem clean after everything is on the device. The VFS
@@ -4095,6 +4128,9 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
     /// read-only before this, so that path does not rely on Drop.
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
+        // Every return below deregisters; the teardown that writes does so
+        // only once its writes are done, under the registry's lock.
+        let deregister = Deregister(self.registration.lock().take());
         // `fscrypt_destroy_keyring`: every master key and key derived from
         // it is wiped with the superblock.
         self.fscrypt.clear();
@@ -4116,8 +4152,17 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
         }
         let this: &Self = self;
         let marked = narf_filesystem::wait_sync(async move {
+            // `generic_shutdown_super` runs under `s_umount`: no new mount
+            // of the device is built until this volume's final superblock
+            // write is on the device.
+            let _serial = match deregister.0 {
+                Some(_) => Some(super::registry::MOUNT_LOCK.lock().await),
+                None => None,
+            };
             let _ = this.device.flush_result().await;
-            this.mark_clean().await
+            let marked = this.mark_clean().await;
+            drop(deregister);
+            marked
         });
         if marked.is_err() {
             use core::fmt::Write as _;

@@ -12,6 +12,7 @@
 //! ext4-host-rw` is the usual entry point; see `--help`.
 
 mod check;
+mod concurrency;
 mod dev;
 mod fixture;
 mod host;
@@ -36,7 +37,7 @@ USAGE: narf-ext4-host [OPTIONS]
   --seeds N         seeds per scenario (default 2)
   --ops N           operations per run (default 1500)
   --scenario LIST   comma-separated subset of: baseline,lifecycle,gate,uninit,
-                    htree,extents,replay,crash,reuse,abort,orphan
+                    htree,extents,replay,crash,reuse,abort,orphan,concurrency
                     (default all)
   --workdir DIR     scratch directory (default target/ext4-host)
   --keep            keep the images of passing runs
@@ -1709,7 +1710,7 @@ fn main() {
     host::init();
     std::fs::create_dir_all(&o.workdir).unwrap();
     type Scenario = fn(&Opts, u64) -> Result<String, String>;
-    let all: [(&str, Scenario); 11] = [
+    let all: [(&str, Scenario); 12] = [
         ("baseline", baseline),
         ("lifecycle", lifecycle),
         ("gate", gate),
@@ -1721,6 +1722,7 @@ fn main() {
         ("reuse", reuse),
         ("abort", abort),
         ("orphan", orphan),
+        ("concurrency", concurrency::run),
     ];
     let mut failed = 0;
     for (name, run) in all {

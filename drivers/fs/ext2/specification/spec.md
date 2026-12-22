@@ -40,7 +40,13 @@ registered constructor with a block source and options, then attach its returned
 The constructor takes the whole `MountRequest`:
 - **One volume per device** (`registry::mount`, Linux `get_tree_bdev`). A
   second mount of the same device shares the first one's volume; one that
-  would change its read-only state fails with EBUSY.
+  would change its read-only state fails with EBUSY. Lookup-or-create runs
+  under `registry::MOUNT_LOCK` (Linux `sget_fc` + `grab_super`): concurrent
+  first mounts build one volume, and a mount that finds the device's last
+  volume dropped but still tearing down waits for that teardown, which runs
+  under the same lock, before building a new one. `registry::mount_async`
+  and `mount_with_options_async` are the awaitable forms of `mount` and
+  `mount_with_options`.
 - **A read-only request** (`MS_RDONLY`, or `ro` in the data) mounts without
   writing a byte.
 - **A read-write request the volume cannot honour** fails as Linux's does:
