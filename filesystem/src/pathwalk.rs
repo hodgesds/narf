@@ -183,6 +183,19 @@ impl Dentry {
         self.live_sequence_valid(sequence).then_some(parent)
     }
 
+    /// The directory this dentry was looked up in and the name it has there, or
+    /// had last if it was dropped since. `None` for a tree root.
+    ///
+    /// For an operation on the name, which looks it up again in that directory
+    /// (Linux: `LOOKUP_PARENT` keeps the parent and `nd->last`). A dentry that
+    /// the cache let go of for want of room is still there by that name.
+    pub fn looked_up_in(&self) -> Option<(Arc<Dentry>, String)> {
+        let parent = self.parent.clone()?;
+        let guard = narf_rcu::pin();
+        let name = self.name_under(&guard)?.to_string();
+        Some((parent, name))
+    }
+
     fn directory_ref(&self) -> Option<&dyn DirOps> {
         match &self.target {
             DentryTarget::Positive { directory, .. } => directory.as_deref(),

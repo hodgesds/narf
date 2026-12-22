@@ -124,13 +124,12 @@ fn overlay_layer_at(path: &str) -> Option<OverlayLayer> {
 /// no other: what a path leads to can change between two walks.
 fn overlay_layer(path: &str, checked: bool) -> Result<OverlayLayer, FsError> {
     let task = current_task_id();
-    let pinned = resolve_dir_from_pin_searchable(task, path).map_err(|errno| {
-        if errno == -EACCES {
-            FsError::PermissionDenied
-        } else {
-            FsError::NotFound
-        }
-    })?;
+    let walk_error = |errno: i64| match -errno {
+        EACCES => FsError::PermissionDenied,
+        ELOOP => FsError::SymlinkLoop,
+        _ => FsError::NotFound,
+    };
+    let pinned = resolve_dir_from_pin_searchable(task, path).map_err(walk_error)?;
     if let Some(resolved) = pinned {
         if let Some(dir) = (resolved.target_dentry()).and_then(|dentry| dentry.directory()) {
             return Ok(OverlayLayer::new(resolved.host_path, dir, &resolved.mount));
@@ -140,17 +139,10 @@ fn overlay_layer(path: &str, checked: bool) -> Result<OverlayLayer, FsError> {
     if checked && (root_pin(task).is_some() || initial_fs_path(task).is_some()) {
         return Err(FsError::NotFound);
     }
-    let (path, search) = resolve_from_pin_searchable(task, path, WalkStart::default())
-        .map_err(|_| FsError::PermissionDenied)?;
-    // Where the last component is a link, the way it leads is walked too.
-    let followed = match resolve_vfs_symlink_path_searchable(&path, true, search) {
-        Ok(followed) => followed,
-        Err(errno) if errno == -EACCES => return Err(FsError::PermissionDenied),
-        Err(_) => path.clone(),
-    };
-    overlay_layer_at(&followed)
-        .or_else(|| overlay_layer_at(&path))
-        .ok_or(FsError::NotFound)
+    let walked = walk_path(task, path, WalkStart::default())
+        .and_then(CheckedPath::follow)
+        .map_err(walk_error)?;
+    overlay_layer_at(&walked).ok_or(FsError::NotFound)
 }
 
 fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {

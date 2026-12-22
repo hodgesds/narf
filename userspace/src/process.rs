@@ -21,6 +21,7 @@
 
 use alloc::sync::Arc;
 
+use crate::handlers::CheckedPath;
 use narf_memory::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
 use crate::{
@@ -166,10 +167,11 @@ pub enum ProcessLoadError {
     /// and the process dies at rip=0 before its first instruction of
     /// real code. execve maps this to -ENOENT (Linux semantics).
     InterpUnavailable,
-    /// The `PT_INTERP` interpreter lives on a `noexec` mount: `open_exec`'s
-    /// `do_open_execat` refuses it with -EACCES (`path_noexec`), as it
-    /// refuses an image there.
-    InterpNoExec,
+    /// `open_exec` of the `PT_INTERP` interpreter failed with this (positive)
+    /// errno, which is execve's: EACCES on a `noexec` mount (`path_noexec`) or
+    /// behind a directory that the caller may not search, and that of a walk
+    /// which could not be carried out.
+    InterpRefused(i64),
     StackAllocFailed,
     StackMapFailed,
     StackMaterializeFailed,
@@ -426,7 +428,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // does would restart the link at the root of the filesystem holding it.
     // The image itself and `#!` interpreters already resolve this way
     // (`do_execve_resolved`'s `read_exec`).
-    let mut interp_noexec = false;
+    // Why `open_exec` failed, where that is not for want of the file.
+    let mut interp_refused = None;
     // Filesystem-backed interpreter, resolved but NOT read here: the
     // file is handed to the loader as `ExecSource::File` and
     // demand-paged like the program, so execve reads only its headers
@@ -442,13 +445,26 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .filter(|name| interp::lookup_interpreter(name).is_none())
         .and_then(|name| {
             let resolved = match root {
-                Some(prefix) if prefix != "/" => alloc::format!("{}{}", prefix, name),
+                Some(prefix) if prefix != "/" => {
+                    CheckedPath::unwalked(alloc::format!("{}{}", prefix, name))
+                }
                 // The initial root, for a program that the kernel starts.
-                Some(_) => crate::handlers::resolve_vfs_symlink_path(name, true)?,
-                None => crate::handlers::resolve_vfs_symlink_path(
-                    &crate::handlers::resolve_from_pin(crate::handlers::current_task_id(), name),
-                    true,
-                )?,
+                Some(_) => {
+                    CheckedPath::unwalked(crate::handlers::resolve_vfs_symlink_path(name, true)?)
+                }
+                None => {
+                    let task = crate::handlers::current_task_id();
+                    let start = crate::handlers::WalkStart::default();
+                    let walked =
+                        crate::handlers::walk_path(task, name, start).and_then(CheckedPath::follow);
+                    match walked {
+                        Ok(walked) => walked,
+                        Err(errno) => {
+                            interp_refused = Some(-errno);
+                            return None;
+                        }
+                    }
+                }
             };
             // `do_open_execat`: `if (path_noexec(&file->f_path)) goto exit;`
             // with -EACCES, on the mount the interpreter was opened from.
@@ -456,7 +472,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             if narf_filesystem::any_restricted_mounts()
                 && crate::handlers::current_mount_flags_at(&resolved) & noexec != 0
             {
-                interp_noexec = true;
+                interp_refused = Some(crate::handlers::EACCES);
                 return None;
             }
             let opened = resolve_exec_file(&resolved)?;
@@ -469,16 +485,18 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             let task = crate::handlers::current_task_id();
             // With a root given it is a helper, which the kernel starts.
             let is_own = root.is_none();
-            if is_own && crate::landlock::file_open(task, &resolved, file, open).is_err() {
-                interp_noexec = true;
-                return None;
+            if is_own {
+                if let Err(errno) = crate::landlock::file_open(task, &resolved, file, open) {
+                    interp_refused = Some(errno);
+                    return None;
+                }
             }
             interp_mount =
                 crate::handlers::mount_active_at(crate::handlers::current_task_id(), &resolved);
             Some(opened)
         });
-    if interp_noexec {
-        return Err(ProcessLoadError::InterpNoExec);
+    if let Some(errno) = interp_refused {
+        return Err(ProcessLoadError::InterpRefused(errno));
     }
 
     if let Some(name) = image.interp.as_deref() {
@@ -1655,9 +1673,14 @@ pub fn resolve_exec_file(
 ) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
+    let walked = crate::handlers::is_walked(abs_path);
     let (file, parent) = crate::handlers::current_resolve_absolute(abs_path, |_fs, root, rel| {
-        poll_io_to_completion(narf_filesystem::resolve_async_dentry_parent(root, rel))
-            .and_then(|r| r.ok())
+        let found = if walked {
+            narf_filesystem::resolve_async_dentry_parent_nofollow(root, rel)
+        } else {
+            narf_filesystem::resolve_async_dentry_parent(root, rel)
+        };
+        poll_io_to_completion(found).and_then(|r| r.ok())
     })
     .flatten()?;
     if !file.admits_caller() {

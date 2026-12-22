@@ -38,5 +38,5 @@ pub(crate) fn sys_execve(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    do_execve_resolved(ctx, path_owned, argv_uptr, envp_uptr, None);
+    do_execve_resolved(ctx, path_owned, WalkStart::default(), argv_uptr, envp_uptr, None);
 }

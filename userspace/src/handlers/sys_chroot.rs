@@ -140,8 +140,9 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
             //
             // `path_lookup_errno` classifies the failure the way
             // `link_path_walk` does, so the caller learns whether the name is
-            // missing, is not a directory, cannot be searched, or loops.
-            ctx.set_return(errno_ret(searched_lookup_errno(&resolved, Some(error))));
+            // missing, is not a directory, or loops. That it cannot be
+            // searched `resolve_dir_from_pin_searchable` said already.
+            ctx.set_return(errno_ret(path_lookup_errno(&resolved, Some(error))));
             return;
         }
     }

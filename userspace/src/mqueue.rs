@@ -869,10 +869,7 @@ pub(crate) fn mount_reference(
     path: &str,
     mount_id: Option<u64>,
 ) -> Option<(bool, Arc<narf_filesystem::SuperActive>)> {
-    let (id, root, active) = crate::handlers::mount_namespace_of(task).map_or_else(
-        || narf_filesystem::registry().mount_reference_at(path),
-        |ns| ns.mount_reference_at(path),
-    )?;
+    let (id, root, active) = crate::handlers::mount_reference_at(task, path)?;
     (Some(id) == mount_id).then_some((root, active))
 }
 
@@ -1561,7 +1558,7 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
     // watching `/run` inside a chroot receives changes published as
     // `<root>/run/...`. Relative and absolute spellings still collapse to the
     // same key through `user_path_lookup`.
-    let mut path = found.path;
+    let mut path = found.path.into_path();
     while path.len() > 1 && path.ends_with('/') {
         path.pop();
     }

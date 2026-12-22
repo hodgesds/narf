@@ -25,11 +25,17 @@ pub(crate) fn sys_unlink(ctx: &mut dyn TrapContext) {
         return;
     }
     let last = LastComponent::of(&path);
-    let path = resolve_from_pin(current_task_id(), &path);
+    let path = match walk_path(current_task_id(), &path, WalkStart::default()) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     unlink_absolute(ctx, &path, last);
 }
 
-/// Unlink a path that is ALREADY resolved to absolute.
+/// Unlink a path that is ALREADY resolved to absolute, by [`walk_path`].
 ///
 /// Split out so `sys_unlinkat` can join a relative path against its dirfd
 /// and share this body. It previously proxied here with the raw user

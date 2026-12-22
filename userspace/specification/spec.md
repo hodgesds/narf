@@ -2041,7 +2041,8 @@ caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
 root and reaches a separately mounted `/usr`. An interpreter that cannot be
 resolved fails the `execve` with `ENOENT`; one on a `noexec` mount fails it
-with `EACCES` (`do_open_execat`'s `path_noexec`).
+with `EACCES` (`do_open_execat`'s `path_noexec`), and a walk to it that is refused
+or cannot be carried out with its own errno (`EACCES`, `ELOOP`, `EIO`, `ENOTCONN`).
 The chmod/chown syscall families resolve relative `*at` paths through a real
 directory fd, reject invalid flags and dirfd shapes with Linux errnos, and
 follow the final symlink unless `AT_SYMLINK_NOFOLLOW` selects the link inode.
@@ -2584,16 +2585,44 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
-`open(2)`, `openat(2)`, `openat2(2)`, `link(2)`, `linkat(2)`, `chdir(2)` and
-`chroot(2)` need search permission on every directory their walk looks a name
-up in, symlinks included, and answer `EACCES`
-(`resolve_from_pin_searchable`). The walk records the directories
-(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. Nothing
-above the directory of `dirfd`, the working directory or the target of a
-`/proc` magic link is checked, since Linux does not walk there; NARF reaches a
-`dirfd` and a magic link's target by name, and leaves the way unchecked only
-when the name leads to the object held. The check is on the walk; `open` and
-`link` then look the resolved path up again.
+Every system call that takes a path needs search permission on every directory
+its walk looks a name up in, symlinks included, and answers `EACCES`, for a name
+that is not there too (`walk_path`, `walk_path_at`; `resolve_dir_from_pin_searchable`
+for `chdir(2)` and `chroot(2)`). The walk records the directories
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities
+(`dir_permitted`). A FUSE directory is searched by the rules of its mount: the
+walk ends with `EACCES` at one that does not admit the caller, without a request
+to the daemon, also where it goes on from a `CheckedPath`; and where the daemon
+is gone, the walk fails with `ENOTCONN` and not with `EACCES`. `access(2)`
+without `AT_EACCESS` searches with the caller's real ids and what capabilities go
+with them, and follows another process's `/proc/<pid>/fd/N` by them, at the end of
+a symlink as well. A name that ends in `/`, `/.` or `/..` is followed first and
+then has to be a directory, so that `ENOTDIR` or `ENOENT` is told only to a caller
+who may go where a symlink leads. `execve(2)` checks the way to a `#!` interpreter
+and to a `PT_INTERP` one alike. Nothing above the directory of `dirfd`, the working directory or the
+target of a `/proc` magic link is checked, since Linux does not walk there; NARF
+reaches a `dirfd` and a magic link's target by name, and a working directory too
+once the dcache has let go of its dentry or one above it (`search_by_name`), and
+leaves the way unchecked only when the name leads to the object held. A copied
+mount namespace takes the root and the working directory of the task that made it
+along to the copies of their mounts (`move_fs_paths_into_copy`), so that its walks
+start there. Walks that the kernel makes for itself (usermode helpers, the program started at boot, core files) are not
+checked here.
+The result is a `CheckedPath`: the path, and the directory and last component
+the walk ended at, listed under the task while the value lives. Lookups by name
+(`current_resolve_absolute`, `current_resolve_parent_absolute`,
+`resolve_parent_dir_async`, `resolve_dir_absolute`) find it there and go on from
+that directory, so that a directory or symlink that is put in the way after the
+check is not used; a path whose middle was missing stays missing, and a directory
+found in the place of the one walked to is refused (`HeldInode::is_another`).
+The flags, id, filesystem and superblock reference of the mount
+(`current_mount_flags_at`, `current_mount_identity_at`, `current_fs_arc_at`,
+`mount_reference_at`) are those of the one the walk ended on, with the flags it
+has now; whether something is mounted on a last component that is no directory
+only the mount table says. Landlock finds the directories above by a walk of its
+own, which has to end at the inode that the call uses. The calls that change the
+mount table, which is keyed by path, keep the path alone: the value holds a
+reference on the superblock, whose shutdown would wait for it.
 `linkat(2)` checks the directory that gains the name alike for a source named
 by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
 name, a read-only mount, a source on another mount, write and search
@@ -2612,10 +2641,15 @@ Opening a directory other than with `O_PATH` needs read permission on it
 caller's own `/proc/<pid>/fd`. `O_CREAT` of a name that is not there is `EROFS`
 on a read-only mount, before write permission on the directory is asked, and
 an existing file still opens there for reading. `bind(2)` of a pathname
-`AF_UNIX` address asks for its node what `mknod(2)` does: `EROFS` on a
-read-only mount, then Landlock, then write and search permission on the
-directory (`EACCES`), all before the socket's own `EINVAL` for one that is
-bound already. A core file is not written to a read-only mount.
+`AF_UNIX` address asks for its node what `mknod(2)` does: the walk to the
+directory (`ENOENT`, `ENOTDIR`, `EACCES`), `EADDRINUSE` for a name that is taken,
+`EROFS` on a read-only mount, then Landlock, then write and search permission on
+the directory (`EACCES`), all before the socket's own `EINVAL` for one that is
+bound already. The socket is registered under the node that was made there,
+whatever its pathname leads to by then. `connect(2)` and `sendto(2)` to a pathname need write permission
+on what is there as well (`EACCES`), ahead of `ECONNREFUSED` and `EPROTOTYPE`; a
+send to the connected peer looks nothing up. A core file is not written to a
+read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
@@ -2656,9 +2690,8 @@ outside the caller's root comes back marked host-anchored instead.
 `openat2`'s `RESOLVE_*` scope checks are dentry / mount-id comparisons against the scope root pin (`ResolveScope.root_pin`):
 BENEATH / IN_ROOT is dentry ancestry, NO_XDEV is the mount id unchanged
 from the dirfd's mount. A pin whose mount was unmounted falls back to
-the legacy string funnel (`resolve_cwd_path`), and downstream VFS calls
-still take host strings and re-resolve them — a remaining TOCTOU window
-a follow-up lane closes by threading the dentry through.
+the legacy string funnel (`resolve_cwd_path`). Downstream VFS calls take host
+strings; for a `CheckedPath` they start where its walk ended (see above).
 Executable magic-link stat follows Linux's retained `mm->exe_file` object
 (`kernel/fork.c::get_task_exe_file`, `fs/proc/base.c::proc_exe_link` and
 `proc_pid_get_link`, `fs/namei.c::nd_jump_link`; reference HEAD

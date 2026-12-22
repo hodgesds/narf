@@ -29,12 +29,12 @@ pub(crate) fn sys_mkdirat(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
-    let effective = match resolve_at_path(task, dirfd, &path_str) {
+    let (effective, start) = match resolve_at_path_from(task, dirfd, &path_str) {
         Ok(p) => p,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    crate::handlers::handler_sys_mkdir::mkdir_path(ctx, &effective, mode);
+    crate::handlers::handler_sys_mkdir::mkdir_path(ctx, &effective, start, mode);
 }

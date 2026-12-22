@@ -3935,7 +3935,8 @@ fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
         if call_open(link.as_ptr() as u64, 0) != Some(EACCES) {
             return Err("reopening an inherited descriptor by a stranger is not EACCES");
         }
-        if crate::handlers::create_unix_socket_node("/abi-fuse-mine/sock", true) != Err(-EACCES) {
+        let bound = crate::handlers::create_unix_socket_node("/abi-fuse-mine/sock", true);
+        if bound.err() != Some(-EACCES) {
             return Err("binding a socket in the mount by a stranger is not EACCES");
         }
         Ok(())

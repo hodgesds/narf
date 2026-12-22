@@ -24,6 +24,6 @@ pub(crate) fn sys_mknod(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let ret = mknod_common(&raw, args.arg1, args.arg2);
+    let ret = mknod_common(&raw, WalkStart::default(), args.arg1, args.arg2);
     ctx.set_return(ret);
 }

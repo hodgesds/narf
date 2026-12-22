@@ -88,16 +88,26 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             }
             return;
         } else if dirfd == -100 {
-            let path = resolve_from_pin(task, ".");
-            access_path(ctx, &path, mode, false, eaccess);
+            let path = CheckedPath::unwalked(resolve_from_pin(task, "."));
+            access_path(ctx, path, mode, false, eaccess);
             return;
         } else {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
     }
-    let effective = match resolve_at_path(task, dirfd, &raw) {
+    let (effective, start) = match resolve_at_path_from(task, dirfd, &raw) {
         Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
+    // `file/`, `file/.` and `file/../x` are -ENOTDIR in the literal walk;
+    // a trailing slash also forces the final link to be followed.
+    let walked = walk_literal_path(task, &effective, start, access_creds(eaccess));
+    let (walked, dir_named) = match walked {
+        Ok(walked) => walked,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
@@ -117,9 +127,8 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     // cross this final magic link.
     #[cfg(feature = "container")]
     if follow {
-        let path = resolve_from_pin(task, &effective);
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, &path, &proc_prefix) {
+        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
             let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> = nsfd;
             access_file(ctx, &file, mode, eaccess);
             return;
@@ -143,17 +152,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             }
         }
     }
-    // `file/`, `file/.` and `file/../x` are -ENOTDIR in the literal walk;
-    // a trailing slash also forces the final link to be followed.
-    let path = match literal_walk_check(task, &effective) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => resolve_from_pin(task, &effective),
-        Err(errno) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
-    access_path(ctx, &path, mode, follow, eaccess);
+    access_path(ctx, walked, mode, follow && !dir_named, eaccess);
 }
 
 /// `access_override_creds`: the walk goes by the real ids, but for AT_EACCESS.
@@ -165,30 +164,32 @@ fn access_creds(eaccess: bool) -> PtraceCreds {
     }
 }
 
-fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, eaccess: bool) {
-    // LOOKUP_FOLLOW: expand the final link the way chdir does before the
-    // node-level lookups below, which do not follow a final symlink. A
-    // resolver that gives up is out of link budget: -ELOOP.
-    let followed;
-    let path = if follow {
-        match resolve_vfs_symlink_path(path, true) {
-            Some(p) => {
-                followed = p;
-                followed.as_str()
-            }
-            None => {
-                ctx.set_return(errno_ret(ELOOP));
+fn access_path(
+    ctx: &mut dyn TrapContext,
+    path: CheckedPath,
+    mode: u32,
+    follow: bool,
+    eaccess: bool,
+) {
+    // LOOKUP_FOLLOW: go on along the final link before the node-level
+    // lookups below, which do not follow a final symlink.
+    let walked = if follow {
+        match path.follow() {
+            Ok(walked) => walked,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
         }
     } else {
         path
     };
+    let path: &str = &walked;
     // The expansion stops AT a proc-fd magic link (`/dev/stdin` ->
     // `/proc/self/fd/0`); following it lands on the descriptor's own file,
     // which is what is checked — a pipe's or socket's inode included.
     let landed;
-    let path = if follow {
+    let path = if walked.follows(follow) {
         let task = current_task_id();
         let creds = access_creds(eaccess);
         match visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds)) {
@@ -320,62 +321,6 @@ fn access_file(
         }
         Some(Err(error)) => errno_ret(copy_fs_errno(error)),
     });
-}
-
-/// `fs/open.c::access_override_creds` — unless `AT_EACCESS`, access(2)
-/// answers for the REAL ids, not the effective/fs ones:
-///
-/// ```text
-///     override_cred->fsuid = override_cred->uid;
-///     override_cred->fsgid = override_cred->gid;
-///     if (!issecure(SECURE_NO_SETUID_FIXUP)) {
-///             if (!uid_eq(override_cred->uid, root_uid))
-///                     cap_clear(override_cred->cap_effective);
-///             else
-///                     override_cred->cap_effective = override_cred->cap_permitted;
-///     }
-/// ```
-///
-/// That is the whole point of access(2) for a set-uid program: "could the
-/// user who ran me open this?" Using the fs ids answered for the program's
-/// owner instead.
-fn access_accessor(
-    task: u64,
-    file_uid: u32,
-    file_gid: u32,
-    eaccess: bool,
-) -> narf_filesystem::Accessor {
-    let mut acc = accessor_for_inode(task, file_uid, file_gid);
-    if eaccess {
-        return acc;
-    }
-    let ids = read_uidgid(task);
-    #[cfg(feature = "container")]
-    let initial_ns = {
-        let uns = crate::namespaces::current_user_ns(task);
-        acc.uid = ids.uid;
-        acc.gid = ids.gid;
-        uns.is_initial()
-    };
-    #[cfg(not(feature = "container"))]
-    let initial_ns = {
-        acc.uid = ids.uid;
-        acc.gid = ids.gid;
-        true
-    };
-    if !issecure(task, SECURE_NO_SETUID_FIXUP) {
-        if ids.uid != 0 {
-            acc.dac_override = false;
-            acc.dac_read_search = false;
-        } else if initial_ns && !narf_filesystem::has_unmapped_id((file_uid, file_gid)) {
-            // A non-initial user namespace never holds DAC authority over
-            // host inodes (see `current_accessor`); that stays withheld.
-            let permitted = read_caps(task).permitted;
-            acc.dac_override = permitted & (1u64 << CAP_DAC_OVERRIDE) != 0;
-            acc.dac_read_search = permitted & (1u64 << CAP_DAC_READ_SEARCH) != 0;
-        }
-    }
-    acc
 }
 
 /// `is_dir` selects Linux's directory override rules: CAP_DAC_READ_SEARCH

@@ -234,6 +234,7 @@ mod abi_orphan_tests;
 mod abi_overlay_tests;
 mod abi_packet_tests;
 mod abi_pacman_tests;
+mod abi_path_search_tests;
 mod abi_path_tests;
 mod abi_pathx_tests;
 mod abi_perf_tests;

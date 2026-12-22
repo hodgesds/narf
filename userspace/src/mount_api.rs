@@ -42,8 +42,8 @@ use crate::handlers::{
     current_clone_mount_tree, current_clone_tree_at, current_fs_arc_at, current_mount_devname_at,
     current_mount_flags_exact, current_mount_list, current_mount_tree_on_top,
     current_set_mount_flags, current_share_mount_group, current_task_id, fd_path_for_task,
-    mount_admin, path_at_or_under, proc_fd_magic_target, resolve_at_path, resolve_from_pin,
-    stat_path_dir_aware,
+    mount_admin, path_at_or_under, stat_path_dir_aware, walk_empty_path, walk_fd_link,
+    walk_path_at, CheckedPath,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -171,24 +171,24 @@ fn strndup_errno(errno: i64) -> i64 {
 /// the caller has already allowed (`AT_EMPTY_PATH` and friends); AT_FDCWD
 /// then names the cwd. Errors are positive errno values.
 fn resolve_at_mount_path(task: u64, dfd: u64, raw: &str) -> Result<String, i64> {
-    let joined = if raw.is_empty() {
-        if dfd as i32 == AT_FDCWD {
-            String::from(".")
-        } else {
-            u32::try_from(dfd as i32)
-                .ok()
-                .and_then(|fd| fd_path_for_task(task, fd))
-                .ok_or(EBADF)?
-        }
+    let walked = if raw.is_empty() {
+        walk_empty_path(task, dfd as i64)
     } else {
-        resolve_at_path(task, dfd as i64, raw).map_err(|e| -e)?
+        walk_path_at(task, dfd as i64, raw)
     };
-    let resolved = resolve_from_pin(task, &joined);
-    Ok(if resolved.len() > 1 {
-        String::from(resolved.trim_end_matches('/'))
+    walked.map(mount_table_path).map_err(|errno| -errno)
+}
+
+/// The path of `walked` as the mount table spells it. The walk itself is let go
+/// of: it holds a reference on the superblock it ended in, which would put off
+/// the shutdown of that.
+fn mount_table_path(walked: CheckedPath) -> String {
+    let path = walked.into_path();
+    if path.len() > 1 {
+        String::from(path.trim_end_matches('/'))
     } else {
-        resolved
-    })
+        path
+    }
 }
 
 /// `path_mounted()` after a successful lookup: Ok when `path` is the root
@@ -1838,15 +1838,13 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     // attaching it literally below procfs makes the syscall report success
     // while systemd's subsequent /proc/self/mountinfo scan cannot find its
     // `Where=` path.
-    let target_path = match proc_fd_magic_target(task, &to_path) {
-        Ok(target) => target.unwrap_or(to_path),
-        Err(errno) => {
-            ctx.set_return(err(errno));
-            return;
-        }
+    let target = match walk_fd_link(task, &to_path) {
+        Ok(Some(landed)) => Ok(mount_table_path(landed)),
+        // A relative target resolves against `to_dfd`, as for any *at call.
+        Ok(None) => resolve_at_mount_path(task, a.arg2, &to_path),
+        Err(errno) => Err(-errno),
     };
-    // A relative target resolves against `to_dfd`, as for any *at call.
-    let target = match resolve_at_mount_path(task, a.arg2, &target_path) {
+    let target = match target {
         Ok(target) => target,
         Err(errno) => {
             ctx.set_return(err(errno));
@@ -2054,9 +2052,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     // caller supplies the fd-addressed form, and a relative path is resolved
     // below dfd. systemd uses this to clone the private root it has just
     // bind-mounted without reopening it by pathname.
-    let visible_path = if raw_path.starts_with('/') {
-        raw_path.clone()
-    } else {
+    let path = if raw_path.is_empty() {
         let base = match u32::try_from(a.arg0)
             .ok()
             .and_then(|fd| fd_path_for_task(current_task_id(), fd))
@@ -2068,18 +2064,26 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-        if raw_path.is_empty() || raw_path == "." {
-            base
-        } else if base == "/" {
-            alloc::format!("/{raw_path}")
-        } else {
-            alloc::format!("{}/{raw_path}", base.trim_end_matches('/'))
+        // fd_path_of() deliberately strips the task's chroot prefix. Resolve
+        // it back to the backing mount-table path before cloning the tree.
+        apply_chroot(&base)
+    } else {
+        // `user_path_at(dfd, filename, lookup_flags)`.
+        let walked = walk_path_at(task, a.arg0 as i64, &raw_path).and_then(|path| {
+            if a.arg2 & AT_SYMLINK_NOFOLLOW == 0 {
+                path.follow()
+            } else {
+                Ok(path)
+            }
+        });
+        match walked {
+            Ok(walked) => mount_table_path(walked),
+            Err(errno) => {
+                ctx.set_return(err(-errno));
+                return;
+            }
         }
     };
-    // Both pathname forms above are in the caller's visible namespace:
-    // fd_path_of() deliberately strips the task's chroot prefix. Resolve
-    // them back to the backing mount-table path before cloning the tree.
-    let path = apply_chroot(&visible_path);
     // `clone_mnt`: the copy keeps the source mount's `mnt_devname` and flags.
     // LINUX-GAP: when the directory is gone the copy is private, and is
     // read-only for good if the superblock is now.

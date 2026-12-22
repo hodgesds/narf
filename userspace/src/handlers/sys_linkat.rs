@@ -79,21 +79,15 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
-        let (new_eff, new_start) = match resolve_at_path_from(task, args.arg2 as i64, &new_raw) {
-            Ok(p) => p,
+        let new_abs = match walk_path_at(task, args.arg2 as i64, &new_raw) {
+            Ok(path) => path,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
         };
-        let new_abs = match resolve_from_pin_searchable(task, &new_eff, new_start) {
-            Ok((path, _)) => path,
-            Err(errno) => {
-                ctx.set_return(SyscallReturn::ok(errno as u64));
-                return;
-            }
-        };
-        let r = link_fd_node_impl(task, task, src_fd as u32, &new_abs, LastComponent::of(&new_eff));
+        let last = LastComponent::of(&new_raw);
+        let r = link_fd_node_impl(task, task, src_fd as u32, &new_abs, last);
         ctx.set_return(SyscallReturn::ok(r as u64));
         return;
     }
@@ -116,8 +110,8 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         }
     };
     let proc_fd = if flags & AT_SYMLINK_FOLLOW != 0 {
-        match resolve_from_pin_searchable(task, &old_eff, old_start.clone()) {
-            Ok((path, _)) => parse_proc_fd_magic_link(task, &path),
+        match walk_path(task, &old_eff, old_start.clone()) {
+            Ok(path) => parse_proc_fd_magic_link(task, &path),
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
@@ -163,8 +157,8 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         // back to the ordinary path-based link only if this filesystem
         // can't adopt a foreign node (-EOPNOTSUPP from `link_node`).
         if fd::with_table(owner, |t| t.get(src_fd).is_some()).unwrap_or(false) {
-            let new_abs = match resolve_from_pin_searchable(task, &new_eff, new_start.clone()) {
-                Ok((path, _)) => path,
+            let new_abs = match walk_path(task, &new_eff, new_start.clone()) {
+                Ok(path) => path,
                 Err(errno) => {
                     ctx.set_return(SyscallReturn::ok(errno as u64));
                     return;

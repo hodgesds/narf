@@ -165,7 +165,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             Ok(st),
             name.as_ref().and_then(|name| name.mount_id),
             name.is_some_and(|name| name.mount_root),
-            alloc::string::String::new(),
+            CheckedPath::unwalked(alloc::string::String::new()),
         )
     } else {
         // vfs_statx's flag gate. It precedes filename_lookup, so an unknown
@@ -215,7 +215,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         // CWD-relative lookup whenever the descriptor had no directory path,
         // so a closed or regular-file dirfd silently statted some other file.
         let task = current_task_id();
-        let effective = match resolve_at_path(task, dirfd as i64, &raw) {
+        let (effective, start) = match resolve_at_path_from(task, dirfd as i64, &raw) {
             Ok(path) => path,
             Err(errno) => {
                 // resolve_at_path reports a negative errno.
@@ -223,26 +223,26 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
+        let start = if empty { WalkStart::cwd(task) } else { start };
         // `link_path_walk` sees `file/`, `file/.` and `file/../x` as written
         // (-ENOTDIR); a trailing slash also forces the final link to be
         // followed, so the proven directory is what gets described.
-        let dir_named = match literal_walk_check(task, &effective) {
-            Ok(dir) => dir,
+        // The walk goes from the cwd and re-roots under the task's chroot.
+        let walked = walk_literal_path(task, &effective, start, PtraceCreds::Fs);
+        let (mut walked, dir_named) = match walked {
+            Ok(walked) => walked,
             Err(errno) => {
                 pressure_ns_diag::report(
                     "statx-components",
-                    errno,
+                    -errno,
                     &effective,
                     u64::from(flags),
                     None,
                 );
-                ctx.set_return(errno_ret(errno));
+                ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
         };
-        // resolve_cwd_path resolves against the cwd AND re-roots under
-        // the task's chroot — applying apply_chroot again double-composes.
-        let mut path_owned = dir_named.unwrap_or_else(|| resolve_from_pin(task, &effective));
         // AT_SYMLINK_NOFOLLOW → describe the symlink itself (S_IFLNK),
         // not its target; otherwise follow like plain stat.
         let mut follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
@@ -250,14 +250,14 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         // and stops there (`nd_jump_link`), so an O_PATH|O_NOFOLLOW fd on a
         // symlink describes that symlink. See `proc_fd_magic_target`.
         if follow_final {
-            match proc_fd_magic_target(task, &resolve_from_pin_user(task, &effective)) {
+            match walk_fd_link(task, &resolve_from_pin_user(task, &effective)) {
                 Ok(Some(target)) => {
-                    path_owned = resolve_from_pin(task, &target);
+                    walked = target;
                     follow_final = false;
                 }
                 Ok(None) => {}
                 Err(errno) => {
-                    ctx.set_return(errno_ret(errno));
+                    ctx.set_return(SyscallReturn::ok(errno as u64));
                     return;
                 }
             }
@@ -267,7 +267,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         #[cfg(feature = "container")]
         let ns_stat = if follow_final {
             let proc_prefix = apply_chroot("/proc");
-            proc_namespace_fd_from_path(task, &path_owned, &proc_prefix).map(|nsfd| {
+            proc_namespace_fd_from_path(task, &walked, &proc_prefix).map(|nsfd| {
                 let (uid, gid) = narf_filesystem::FileOps::owners(&*nsfd);
                 (
                     narf_filesystem::FileOps::stat(&*nsfd),
@@ -283,9 +283,19 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         #[cfg(not(feature = "container"))]
         let ns_stat = None;
+        if ns_stat.is_none() && follow_final && !dir_named {
+            walked = match walked.follow_for_stat() {
+                Ok(walked) => walked,
+                Err(errno) => {
+                    ctx.set_return(SyscallReturn::ok(errno as u64));
+                    return;
+                }
+            };
+        }
+        let follow_final = walked.follows(follow_final);
         let (st, executable_mount) = match ns_stat {
             Some(st) => (Ok(st), None),
-            None => match stat_path_landing(&path_owned, follow_final) {
+            None => match stat_path_landing(&walked, follow_final) {
                 Ok((st, landing)) => {
                     refused = landing.refused;
                     (Ok(st), landing.mount)
@@ -300,11 +310,11 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             // One covering-mount lookup returns both facts (#2901 D4b).
             // The old form paid two scans, one of which rebuilt the
             // whole mount list as a fresh Vec<String> on every statx.
-            current_mount_identity_at(&path_owned)
+            current_mount_identity_at(&walked)
                 .map(|(id, root)| (Some(id), root))
                 .unwrap_or((None, false))
         });
-        (st, mnt, is_mount_root, path_owned)
+        (st, mnt, is_mount_root, walked)
     };
 
     let (s, ino, rdev, uid, gid, attrs) = match fs_stat {

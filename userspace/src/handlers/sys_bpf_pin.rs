@@ -64,7 +64,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-use alloc::string::String;
 use alloc::sync::Arc;
 
 use narf_bpf::link::LinkFile;
@@ -137,7 +136,11 @@ fn check_attr_tail(attr: &[u8; ATTR_BUF], size: usize) -> Result<(), i64> {
 ///
 /// `extra_flag_mask` is the set of flags the command tolerates at all
 /// (`CHECK_ATTR`'s `~mask` test); everything outside it is `EINVAL`.
-fn common_path(attr: &[u8; ATTR_BUF], size: usize, allowed_flags: u32) -> Result<String, i64> {
+fn common_path(
+    attr: &[u8; ATTR_BUF],
+    size: usize,
+    allowed_flags: u32,
+) -> Result<CheckedPath, i64> {
     check_attr_tail(attr, size)?;
 
     let file_flags = u32_at(attr, OB_FILE_FLAGS);
@@ -157,7 +160,7 @@ fn common_path(attr: &[u8; ATTR_BUF], size: usize, allowed_flags: u32) -> Result
     // `path_fd` is signed in the UAPI. With the flag clear Linux substitutes
     // AT_FDCWD; with it set, ordinary openat(2) rules apply. In particular an
     // absolute path ignores even an invalid fd, while a relative path returns
-    // EBADF or ENOTDIR before filesystem lookup. `resolve_at_path` is shared
+    // EBADF or ENOTDIR before filesystem lookup. `walk_path_at` is shared
     // with the other *at handlers, so this cannot drift into a BPF-only path
     // interpretation.
     const AT_FDCWD: i64 = -100;
@@ -166,11 +169,7 @@ fn common_path(attr: &[u8; ATTR_BUF], size: usize, allowed_flags: u32) -> Result
     } else {
         AT_FDCWD
     };
-    let anchored = resolve_at_path(current_task_id(), path_fd, &raw)?;
-    // `resolve_cwd_path`, never `apply_chroot` directly: the latter skips both
-    // the cwd join and `//` normalisation, which is how `pivot_root(".", ".")`
-    // and systemd's `/run//systemd` paths broke before.
-    Ok(resolve_from_pin(current_task_id(), &anchored))
+    walk_path_at(current_task_id(), path_fd, &raw)
 }
 
 /// Which BPF object class an fd holds, if any.
@@ -195,12 +194,11 @@ fn is_pinnable(ops: &Arc<dyn narf_filesystem::FileOps>) -> bool {
 /// it resolves to a directory that is not bpffs — Linux's
 /// `dir->i_op != &bpf_dir_iops` arm.
 fn with_bpf_parent<R>(path: &str, f: impl FnOnce(&BpfDir, &str) -> R) -> Result<R, i64> {
-    // The GLOBAL registry, matching `sys_unlink`: NARF's per-task mount
-    // namespaces are applied by `resolve_cwd_path`'s chroot re-rooting, and the
-    // unlink that drops a pin goes through this same table — a pin created
+    // The caller's mount namespace, matching `sys_unlink`: a pin created
     // against one view and dropped against another would leak.
-    let outcome = narf_filesystem::registry()
-        .resolve_parent_absolute(path, |_fs, dir, leaf| as_bpf_dir(&*dir).map(|d| f(d, leaf)));
+    let outcome = current_resolve_parent_absolute(path, |_fs, dir, leaf| {
+        as_bpf_dir(&*dir).map(|d| f(d, leaf))
+    });
     match outcome {
         Some(Some(r)) => Ok(r),
         Some(None) => Err(-EPERM),
@@ -280,7 +278,10 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
         Ok(a) => a,
         Err(e) => return e,
     };
-    let path = match common_path(&attr, size, BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_PATH_FD) {
+    // `bpf_obj_do_get`: `user_path_at(.., LOOKUP_FOLLOW, ..)`.
+    let path = common_path(&attr, size, BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_PATH_FD)
+        .and_then(CheckedPath::follow);
+    let path = match path {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -340,16 +341,15 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
 /// Only reached for a path whose parent is *not* bpffs, to tell Linux's
 /// `EACCES` ("that exists, and is not a BPF object") from `ENOENT`.
 fn path_exists(path: &str) -> bool {
-    narf_filesystem::registry()
-        .resolve_parent_absolute(path, |_fs, dir, leaf| {
-            // The walk itself is `EACCES` there.
-            !dir.admits_caller()
-                || poll_blocking(dir.lookup_async(leaf))
-                    .map(|r| r.is_ok())
-                    .unwrap_or(false)
-                || poll_blocking(dir.lookup_dir_async(leaf))
-                    .map(|r| r.is_ok())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false)
+    current_resolve_parent_absolute(path, |_fs, dir, leaf| {
+        // Opening what is there is `EACCES` then, as anything behind it is.
+        !dir.admits_caller()
+            || poll_blocking(dir.lookup_async(leaf))
+                .map(|r| r.is_ok())
+                .unwrap_or(false)
+            || poll_blocking(dir.lookup_dir_async(leaf))
+                .map(|r| r.is_ok())
+                .unwrap_or(false)
+    })
+    .unwrap_or(false)
 }

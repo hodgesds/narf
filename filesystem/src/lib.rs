@@ -4700,6 +4700,16 @@ pub fn resolve_async_dentry_parent<'a>(
     Box::pin(walk_file(root, path, true, true))
 }
 
+/// [`resolve_async_dentry_parent`] with a final symlink returned as it is: for
+/// a path whose links have been followed already, where one that is there now
+/// was put there since.
+pub fn resolve_async_dentry_parent_nofollow<'a>(
+    root: Arc<Dentry>,
+    path: &'a str,
+) -> FsFuture<'a, OpenTarget> {
+    Box::pin(walk_file(root, path, false, true))
+}
+
 /// [`resolve_async_dentry_parent`] from a directory.
 pub fn resolve_async_parent<'a>(root: Arc<dyn DirOps>, path: &'a str) -> FsFuture<'a, OpenTarget> {
     resolve_async_dentry_parent(pathwalk::Dentry::detached_root(root), path)
@@ -5108,6 +5118,18 @@ impl HeldInode {
             _ => false,
         }
     }
+
+    /// Whether the two, of one superblock, are known to be different inodes.
+    /// `false` where the filesystem gives no way to tell, so this is not the
+    /// opposite of [`Self::is`].
+    pub fn is_another(&self, other: &Self) -> bool {
+        let key = |inode: &Self| match inode {
+            Self::Dir(dir) => dir.inode_key(),
+            Self::File(file) => file.inode_key(),
+        };
+        let (a, b) = (key(self), key(other));
+        a.ino != 0 && b.ino != 0 && a != b
+    }
 }
 
 /// The directories a pinned walk looked a name up in, for the caller's
@@ -5217,8 +5239,12 @@ pub enum PinnedTarget {
     /// A directory: [`PinnedWalk::dir`] is the directory itself.
     Directory,
     /// A non-directory leaf: [`PinnedWalk::dir`] is its parent, `name`
-    /// the leaf spelling the caller asked for.
-    Leaf { name: alloc::string::String },
+    /// the leaf spelling the caller asked for. `symlink` says that it is a
+    /// symlink, which the walk was not to follow.
+    Leaf {
+        name: alloc::string::String,
+        symlink: bool,
+    },
     /// A proc-style magic link (`/proc/self/fd/N`, `/dev/fd/N`) whose
     /// readlink text is not a pathname (`pipe:[12345]`): the walk stops
     /// at the link so the caller can jump to the fd's own file instead
@@ -5923,6 +5949,7 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                                 Some(PinnedTarget::Leaf {
                                     name: seg.clone().into_owned(),
+                                    symlink: false,
                                 }),
                             );
                         }
@@ -6158,6 +6185,7 @@ pub fn resolve_pinned_async<'a>(
                                             None,
                                             Some(PinnedTarget::Leaf {
                                                 name: seg.clone().into_owned(),
+                                                symlink: false,
                                             }),
                                         );
                                     }
@@ -6273,6 +6301,7 @@ pub fn resolve_pinned_async<'a>(
                                     None,
                                     Some(PinnedTarget::Leaf {
                                         name: seg.clone().into_owned(),
+                                        symlink: false,
                                     }),
                                 );
                             }
@@ -6318,6 +6347,7 @@ pub fn resolve_pinned_async<'a>(
                             None,
                             Some(PinnedTarget::Leaf {
                                 name: seg.clone().into_owned(),
+                                symlink: kind == FileType::Symlink,
                             }),
                         );
                     }
@@ -6341,6 +6371,7 @@ pub fn resolve_pinned_async<'a>(
                                     None,
                                     Some(PinnedTarget::Leaf {
                                         name: seg.clone().into_owned(),
+                                        symlink: false,
                                     }),
                                 );
                             }
@@ -6619,6 +6650,7 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                                 Some(PinnedTarget::Leaf {
                                     name: seg.clone().into_owned(),
+                                    symlink: false,
                                 }),
                             );
                         }
@@ -6654,6 +6686,7 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                                 Some(PinnedTarget::Leaf {
                                     name: seg.clone().into_owned(),
+                                    symlink: false,
                                 }),
                             );
                         }
@@ -6715,6 +6748,7 @@ pub fn resolve_pinned_async<'a>(
                     None,
                     Some(PinnedTarget::Leaf {
                         name: seg.clone().into_owned(),
+                        symlink: true,
                     }),
                 );
             }
@@ -6920,6 +6954,7 @@ pub fn resolve_pinned_async<'a>(
                     None,
                     Some(PinnedTarget::Leaf {
                         name: seg.clone().into_owned(),
+                        symlink: false,
                     }),
                 );
             }
@@ -8437,6 +8472,8 @@ pub struct MountNamespace {
     /// namespace. `None` is the initial user namespace — every mount
     /// namespace built before any `unshare(CLONE_NEWUSER)`.
     owner: Option<Arc<dyn NsOwner>>,
+    /// The mounts copied from another namespace: theirs, and the copy's id.
+    copied: alloc::collections::BTreeMap<u64, u64>,
     store: MountStore,
 }
 
@@ -8590,6 +8627,7 @@ pub fn initial_mount_ns() -> Arc<MountNamespace> {
     let ns = Arc::new(MountNamespace {
         id: NS_INIT_ID_MNT,
         owner: None,
+        copied: alloc::collections::BTreeMap::new(),
         store: MountStore::Registry,
     });
     ns_tree_add(
@@ -8678,6 +8716,7 @@ impl MountNamespace {
         let ns = Arc::new(Self {
             id,
             owner,
+            copied: new_ids,
             store: MountStore::Owned(VfsRegistry {
                 inner: IrqSafeSpinLock::new(copied),
                 lookup,
@@ -8738,6 +8777,13 @@ impl MountNamespace {
         let _topology = propagation::TOPOLOGY.lock();
         let g = self.store().inner.lock();
         Self::from_mounts(&g, self.owner.as_ref(), owner)
+    }
+
+    /// The copy that this namespace was made with of the mount `id`, of the
+    /// namespace it is a copy of. The root and the working directory of the task
+    /// that made it go there (`copy_mnt_ns`).
+    pub fn copy_of(&self, id: u64) -> Option<u64> {
+        self.copied.get(&id).copied()
     }
 
     /// Stable namespace id (nsfs inode in Linux).
@@ -10167,6 +10213,13 @@ impl VfsRegistry {
     pub fn flags_at(&self, abs: &str) -> Option<u64> {
         let q = self.inner.lock();
         mount_flags_for(&q, abs)
+    }
+
+    /// [`Self::flags_at`] for the attachment with mount id `id`, if it is still
+    /// mounted.
+    pub fn flags_of(&self, id: u64) -> Option<u64> {
+        let q = self.inner.lock();
+        q.iter().find(|m| m.id == id).map(Mount::effective_flags)
     }
 
     /// The propagation peer-group id of the mount covering `abs` (`0` =

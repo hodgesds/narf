@@ -35,38 +35,40 @@ pub(crate) fn sys_rename(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
+    rename_at(ctx, (-100, &old_path), (-100, &new_path), 0);
+}
+
+/// Shared by `rename`, `renameat` and `renameat2` (which has validated `flags`
+/// already): two names, each with its dirfd. As in `do_renameat2` the walk of the
+/// old one is done, down to its parent, before that of the new one starts.
+pub(crate) fn rename_at(
+    ctx: &mut dyn TrapContext,
+    (old_dirfd, old_raw): (i64, &str),
+    (new_dirfd, new_raw): (i64, &str),
+    flags: u32,
+) {
     let task = current_task_id();
-    let old_last = LastComponent::of(&old_path);
-    let new_last = LastComponent::of(&new_path);
-    let old_path = resolve_from_pin(task, &old_path);
-    let new_path = resolve_from_pin(task, &new_path);
-    rename_absolute(ctx, &old_path, &new_path, old_last, new_last, 0);
+    let old_last = LastComponent::of(old_raw);
+    let new_last = LastComponent::of(new_raw);
+    let walked = walk_path_at(task, old_dirfd, old_raw).and_then(|old_path| {
+        parentat_dir(&old_path, old_last)?;
+        let new_path = walk_path_at(task, new_dirfd, new_raw)?;
+        Ok((old_path, new_path))
+    });
+    let (old_path, new_path) = match walked {
+        Ok(paths) => paths,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
+    let ret = rename_impl(&old_path, &new_path, old_last, new_last, flags);
+    ctx.set_return(SyscallReturn::ok(ret as u64));
 }
 
 /// `RENAME_NOREPLACE` / `RENAME_EXCHANGE` (include/uapi/linux/fs.h).
 const RENAME_NOREPLACE: u32 = 1;
 const RENAME_EXCHANGE: u32 = 2;
-
-/// Rename with both paths ALREADY resolved to absolute.
-///
-/// Shared by `rename`, `renameat` and `renameat2` (which has validated
-/// `flags` already). `old_last` / `new_last` describe the caller's RAW last
-/// components, which the normalised paths no longer show.
-///
-/// `sys_renameat` previously proxied to `sys_rename` by handing over the raw
-/// user pointers, which forced the paths through `resolve_cwd_path` and
-/// silently discarded the dirfds — see `smoke_abi_fsx_renameat_honours_dirfd`.
-pub(crate) fn rename_absolute(
-    ctx: &mut dyn TrapContext,
-    old_path: &str,
-    new_path: &str,
-    old_last: LastComponent,
-    new_last: LastComponent,
-    flags: u32,
-) {
-    let ret = rename_impl(old_path, new_path, old_last, new_last, flags);
-    ctx.set_return(SyscallReturn::ok(ret as u64));
-}
 
 /// `fs/namei.c::do_renameat2` + `vfs_rename`, in their order. Returns 0 or a
 /// negative errno.
@@ -251,11 +253,10 @@ fn rename_side_kind(path: &str, side: &RenameSide) -> Option<bool> {
     None
 }
 
-/// `path_inode_flags` from the probe. A symlink's flags come from its
-/// TARGET (the file resolver follows the final link) and a directory
-/// answered through the file-shaped resolver — both keep the original
-/// helper; the overwhelmingly common regular-file leaf answers from the
-/// probed node directly.
+/// `path_inode_flags` from the probe. A symlink and a directory are asked
+/// through the file-shaped resolver, which finds the link itself for a path
+/// whose walk is checked; the overwhelmingly common regular-file leaf answers
+/// from the probed node directly.
 fn rename_side_inode_flags(path: &str, side: &RenameSide) -> u32 {
     match &side.node {
         Some(node) if node.stat().mode.file_type != narf_filesystem::FileType::Symlink => {
@@ -284,7 +285,15 @@ fn rename_impl(
         Ok(walked) => walked,
         Err(errno) => return errno,
     };
-    if current_mount_id_at(&old_dir) != current_mount_id_at(&new_dir) {
+    // The directory that a name is in is on the mount its walk ended on.
+    let mount_of = |path: &str, last: LastComponent, dir: &str| {
+        if last.is_norm() {
+            current_parent_mount_id_at(path)
+        } else {
+            current_mount_id_at(dir)
+        }
+    };
+    if mount_of(old_path, old_last, &old_dir) != mount_of(new_path, new_last, &new_dir) {
         return -EXDEV;
     }
     // `.`, `..` or `/` as either last component. Lexical normalisation used

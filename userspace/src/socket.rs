@@ -823,20 +823,44 @@ impl UnixPathKey {
         Self::compute(path, true)
     }
 
+    /// `unix_find_bsd`: [`Self::for_connect_path`] of a path that the calling
+    /// task asks to connect or send to, which it must be allowed to reach and
+    /// to write to.
+    fn find(path: &str) -> Result<Self, SockError> {
+        // Kept until the key is there: it is that of the node that was checked.
+        let found = crate::handlers::unix_find_path(path).map_err(|errno| match errno {
+            errno::EACCES => SockError::Access,
+            errno => SockError::Stack(errno as i32),
+        })?;
+        Ok(Self::from_parts(
+            crate::handlers::unix_node_key(&found),
+            path,
+        ))
+    }
+
     fn compute(path: &str, follow_final: bool) -> Self {
+        Self::from_parts(
+            crate::handlers::unix_socket_path_key(path, follow_final),
+            path,
+        )
+    }
+
+    /// `parts` is `None` for a path in no directory that there is.
+    fn from_parts(parts: Option<(usize, u64, Option<String>, String)>, path: &str) -> Self {
         let (filesystem, parent_ino, fallback_parent_path, name) =
-            crate::handlers::unix_socket_path_key(path, follow_final).unwrap_or((
-                0,
-                0,
-                None,
-                String::from(path),
-            ));
+            parts.unwrap_or_else(|| (0, 0, None, String::from(path)));
         Self {
             filesystem,
             parent_ino,
             fallback_parent_path,
             name,
         }
+    }
+
+    /// Whether there was a file when the key was made, so that it is that of an
+    /// inode and not of a name in a directory.
+    fn is_of_node(&self) -> bool {
+        self.name.is_empty()
     }
 }
 
@@ -10900,71 +10924,157 @@ impl SocketFile {
         listener.unregister();
     }
 
+    /// [`SocketOp::Bind`] of an AF_UNIX socket to a pathname, whose node was
+    /// made where the walk `node` ended.
+    pub(crate) fn bind_unix_node(
+        self: &Arc<Self>,
+        addr: &SockAddr,
+        node: &crate::handlers::CheckedPath,
+    ) -> SocketOpResult {
+        let key = UnixPathKey::from_parts(crate::handlers::unix_node_key(node), node);
+        if self.kind == SOCK_DGRAM {
+            self.bind_unix_dgram(addr, Some(key))
+        } else {
+            self.bind_unix_stream(addr, Some(key))
+        }
+    }
+
+    /// `made` is the key of the node of a pathname, if the caller has it.
+    fn bind_unix_stream(
+        self: &Arc<Self>,
+        addr: &SockAddr,
+        made: Option<UnixPathKey>,
+    ) -> SocketOpResult {
+        if addr.family != AF_UNIX {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // Autobind (`Unnamed`) mints a fresh abstract name; a leading
+        // NUL selects the abstract namespace; otherwise it's a path.
+        let uaddr = match UnixAddr::parse(&addr.body) {
+            Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
+            Some(a) => a,
+            None => return SocketOpResult::Err(SockError::InvalidArg),
+        };
+        // The path walk can sleep, so it comes before any lock.
+        let key = match &uaddr {
+            UnixAddr::Path(p) => Some(made.unwrap_or_else(|| UnixPathKey::for_current_path(p))),
+            _ => None,
+        };
+        let mut state = self.state.lock();
+        if !matches!(&*state, SocketState::Fresh) {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // Linux has ONE unix table: a name in use is EADDRINUSE
+        // whatever type holds it, so each bind checks the other
+        // type's registry too. The check and (for abstract) the
+        // insert run under both registry locks — dropping the lock
+        // between them let two binds of one name both pass, the
+        // second overwriting the first's registration. Lock order
+        // is ABSTRACT_STREAM -> ABSTRACT_DGRAM and LISTENERS ->
+        // UNIX_DGRAM_BOUND everywhere both are taken.
+        match (&uaddr, &key) {
+            (UnixAddr::Abstract(n), _) => {
+                let name = (self.net_ns_id(), n.clone());
+                let mut stream_reg = ABSTRACT_STREAM.lock();
+                let dgram_reg = ABSTRACT_DGRAM.lock();
+                let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&name))
+                    || dgram_reg.as_ref().is_some_and(|m| m.contains_key(&name));
+                if in_use {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                // Abstract binds are complete at bind() (no separate
+                // listen insert needed): register the socket now.
+                stream_reg
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(name, self.clone());
+            }
+            (UnixAddr::Path(_), Some(key)) => {
+                // Pathname binds keep the historical
+                // bind-records-path / listen-inserts sequence; the
+                // filesystem node created by the syscall layer is
+                // what excludes a second pathname binder.
+                let listeners = LISTENERS.lock();
+                let dgram_bound = UNIX_DGRAM_BOUND.lock();
+                let in_use = listeners.as_ref().is_some_and(|m| m.contains_key(key))
+                    || dgram_bound.as_ref().is_some_and(|m| m.contains_key(key));
+                if in_use {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                *self.bound_unix_path.lock() = Some(key.clone());
+            }
+            _ => return SocketOpResult::Err(SockError::InvalidArg),
+        }
+        *state = SocketState::UnixBound { addr: uaddr };
+        SocketOpResult::Ok(0)
+    }
+
+    /// See [`Self::bind_unix_stream`].
+    fn bind_unix_dgram(
+        self: &Arc<Self>,
+        addr: &SockAddr,
+        made: Option<UnixPathKey>,
+    ) -> SocketOpResult {
+        if addr.family != AF_UNIX {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        let uaddr = match UnixAddr::parse(&addr.body) {
+            Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
+            Some(a) => a,
+            None => return SocketOpResult::Err(SockError::InvalidArg),
+        };
+        // The path walk can sleep, so it comes before any lock.
+        let key = match &uaddr {
+            UnixAddr::Path(p) => Some(made.unwrap_or_else(|| UnixPathKey::for_current_path(p))),
+            _ => None,
+        };
+        let mut state = self.state.lock();
+        if !matches!(&*state, SocketState::Fresh) {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // One unix table in Linux: check the stream registry as
+        // well as the datagram one, under both locks (order
+        // LISTENERS -> UNIX_DGRAM_BOUND, ABSTRACT_STREAM ->
+        // ABSTRACT_DGRAM, as in the stream bind).
+        match (&uaddr, key) {
+            (UnixAddr::Path(_), Some(key)) => {
+                let listeners = LISTENERS.lock();
+                let mut bound = UNIX_DGRAM_BOUND.lock();
+                let in_use = listeners.as_ref().is_some_and(|m| m.contains_key(&key))
+                    || bound.as_ref().is_some_and(|m| m.contains_key(&key));
+                if in_use {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                *self.bound_unix_path.lock() = Some(key.clone());
+                bound
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(key, self.clone());
+            }
+            (UnixAddr::Abstract(n), _) => {
+                let stream_reg = ABSTRACT_STREAM.lock();
+                let mut bound = ABSTRACT_DGRAM.lock();
+                let key = (self.net_ns_id(), n.clone());
+                let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&key))
+                    || bound.as_ref().is_some_and(|m| m.contains_key(&key));
+                if in_use {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                bound
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(key, self.clone());
+            }
+            _ => return SocketOpResult::Err(SockError::InvalidArg),
+        }
+        *state = SocketState::UnixDgram {
+            addr: Some(uaddr),
+            inbox: VecDeque::new(),
+            peer: None,
+        };
+        SocketOpResult::Ok(0)
+    }
+
     fn dispatch_unix_stream(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
-            SocketOp::Bind { addr } => {
-                if addr.family != AF_UNIX {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                // Autobind (`Unnamed`) mints a fresh abstract name; a leading
-                // NUL selects the abstract namespace; otherwise it's a path.
-                let uaddr = match UnixAddr::parse(&addr.body) {
-                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
-                    Some(a) => a,
-                    None => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                // The path walk can sleep, so it comes before any lock.
-                let key = match &uaddr {
-                    UnixAddr::Path(p) => Some(UnixPathKey::for_current_path(p)),
-                    _ => None,
-                };
-                let mut state = self.state.lock();
-                if !matches!(&*state, SocketState::Fresh) {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                // Linux has ONE unix table: a name in use is EADDRINUSE
-                // whatever type holds it, so each bind checks the other
-                // type's registry too. The check and (for abstract) the
-                // insert run under both registry locks — dropping the lock
-                // between them let two binds of one name both pass, the
-                // second overwriting the first's registration. Lock order
-                // is ABSTRACT_STREAM -> ABSTRACT_DGRAM and LISTENERS ->
-                // UNIX_DGRAM_BOUND everywhere both are taken.
-                match (&uaddr, &key) {
-                    (UnixAddr::Abstract(n), _) => {
-                        let name = (self.net_ns_id(), n.clone());
-                        let mut stream_reg = ABSTRACT_STREAM.lock();
-                        let dgram_reg = ABSTRACT_DGRAM.lock();
-                        let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&name))
-                            || dgram_reg.as_ref().is_some_and(|m| m.contains_key(&name));
-                        if in_use {
-                            return SocketOpResult::Err(SockError::AddrInUse);
-                        }
-                        // Abstract binds are complete at bind() (no separate
-                        // listen insert needed): register the socket now.
-                        stream_reg
-                            .get_or_insert_with(BTreeMap::new)
-                            .insert(name, self.clone());
-                    }
-                    (UnixAddr::Path(_), Some(key)) => {
-                        // Pathname binds keep the historical
-                        // bind-records-path / listen-inserts sequence; the
-                        // filesystem node created by the syscall layer is
-                        // what excludes a second pathname binder.
-                        let listeners = LISTENERS.lock();
-                        let dgram_bound = UNIX_DGRAM_BOUND.lock();
-                        let in_use = listeners.as_ref().is_some_and(|m| m.contains_key(key))
-                            || dgram_bound.as_ref().is_some_and(|m| m.contains_key(key));
-                        if in_use {
-                            return SocketOpResult::Err(SockError::AddrInUse);
-                        }
-                        *self.bound_unix_path.lock() = Some(key.clone());
-                    }
-                    _ => return SocketOpResult::Err(SockError::InvalidArg),
-                }
-                *state = SocketState::UnixBound { addr: uaddr };
-                SocketOpResult::Ok(0)
-            }
+            SocketOp::Bind { addr } => self.bind_unix_stream(&addr, None),
             SocketOp::Listen { backlog } => {
                 // SO_PEERCRED on clients of a listening Unix socket reflects
                 // the credentials in effect when listen() established the
@@ -11109,9 +11219,13 @@ impl SocketFile {
                     Some(a @ (UnixAddr::Path(_) | UnixAddr::Abstract(_))) => a,
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
+                let mut path_key = None;
                 let listener = match &uaddr {
                     UnixAddr::Path(p) => {
-                        let key = UnixPathKey::for_connect_path(p);
+                        let key = match UnixPathKey::find(p) {
+                            Ok(key) => key,
+                            Err(error) => return SocketOpResult::Err(error),
+                        };
                         let found = LISTENERS.lock().as_ref().and_then(|m| m.get(&key).cloned());
                         if let Some(Err(error)) = found
                             .as_ref()
@@ -11119,6 +11233,7 @@ impl SocketFile {
                         {
                             return SocketOpResult::Err(error);
                         }
+                        path_key = Some(key);
                         found
                     }
                     UnixAddr::Abstract(n) => ABSTRACT_STREAM
@@ -11137,13 +11252,11 @@ impl SocketFile {
                     // no live stream listener is -ECONNREFUSED. Abstract names have
                     // no filesystem node, so a miss is always -ECONNREFUSED.
                     None => {
-                        return match &uaddr {
-                            UnixAddr::Path(p)
-                                if !crate::handlers::unix_path_final_node_exists(p) =>
-                            {
+                        return match &path_key {
+                            Some(key) if !key.is_of_node() => {
                                 SocketOpResult::Err(SockError::NoEntry)
                             }
-                            UnixAddr::Path(p) if unix_dgram_bound_at_path(p) => {
+                            Some(key) if unix_dgram_bound_at(key) => {
                                 SocketOpResult::Err(SockError::ProtoType)
                             }
                             _ => SocketOpResult::Err(SockError::ConnectionRefused),
@@ -12628,64 +12741,7 @@ impl SocketFile {
         explicit_cred: Option<Ucred>,
     ) -> SocketOpResult {
         match op {
-            SocketOp::Bind { addr } => {
-                if addr.family != AF_UNIX {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                let uaddr = match UnixAddr::parse(&addr.body) {
-                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
-                    Some(a) => a,
-                    None => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                // The path walk can sleep, so it comes before any lock.
-                let key = match &uaddr {
-                    UnixAddr::Path(p) => Some(UnixPathKey::for_current_path(p)),
-                    _ => None,
-                };
-                let mut state = self.state.lock();
-                if !matches!(&*state, SocketState::Fresh) {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                // One unix table in Linux: check the stream registry as
-                // well as the datagram one, under both locks (order
-                // LISTENERS -> UNIX_DGRAM_BOUND, ABSTRACT_STREAM ->
-                // ABSTRACT_DGRAM, as in the stream bind).
-                match (&uaddr, key) {
-                    (UnixAddr::Path(_), Some(key)) => {
-                        let listeners = LISTENERS.lock();
-                        let mut bound = UNIX_DGRAM_BOUND.lock();
-                        let in_use = listeners.as_ref().is_some_and(|m| m.contains_key(&key))
-                            || bound.as_ref().is_some_and(|m| m.contains_key(&key));
-                        if in_use {
-                            return SocketOpResult::Err(SockError::AddrInUse);
-                        }
-                        *self.bound_unix_path.lock() = Some(key.clone());
-                        bound
-                            .get_or_insert_with(BTreeMap::new)
-                            .insert(key, self.clone());
-                    }
-                    (UnixAddr::Abstract(n), _) => {
-                        let stream_reg = ABSTRACT_STREAM.lock();
-                        let mut bound = ABSTRACT_DGRAM.lock();
-                        let key = (self.net_ns_id(), n.clone());
-                        let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&key))
-                            || bound.as_ref().is_some_and(|m| m.contains_key(&key));
-                        if in_use {
-                            return SocketOpResult::Err(SockError::AddrInUse);
-                        }
-                        bound
-                            .get_or_insert_with(BTreeMap::new)
-                            .insert(key, self.clone());
-                    }
-                    _ => return SocketOpResult::Err(SockError::InvalidArg),
-                }
-                *state = SocketState::UnixDgram {
-                    addr: Some(uaddr),
-                    inbox: VecDeque::new(),
-                    peer: None,
-                };
-                SocketOpResult::Ok(0)
-            }
+            SocketOp::Bind { addr } => self.bind_unix_dgram(&addr, None),
             SocketOp::Connect { addr } => {
                 // `unix_dgram_connect`: AF_UNSPEC breaks the association
                 // ("1003.1g breaking connected state with AF_UNSPEC") and
@@ -12719,16 +12775,19 @@ impl SocketFile {
                 // -ECONNREFUSED. Abstract names resolve only in ABSTRACT_DGRAM.
                 let (target, path) = match &uaddr {
                     UnixAddr::Path(p) => {
-                        let key = UnixPathKey::for_connect_path(p);
+                        let key = match UnixPathKey::find(p) {
+                            Ok(key) => key,
+                            Err(error) => return SocketOpResult::Err(error),
+                        };
                         let target = UNIX_DGRAM_BOUND
                             .lock()
                             .as_ref()
                             .and_then(|m| m.get(&key).cloned());
                         if target.is_none() {
-                            if !crate::handlers::unix_path_final_node_exists(p) {
+                            if !key.is_of_node() {
                                 return SocketOpResult::Err(SockError::NoEntry);
                             }
-                            if unix_stream_listener_at_path(p) {
+                            if unix_stream_listener_at(&key) {
                                 return SocketOpResult::Err(SockError::ProtoType);
                             }
                         }
@@ -12840,6 +12899,7 @@ impl SocketFile {
                     _ => return SocketOpResult::Err(SockError::NotConnected),
                 };
                 drop(state);
+                let mut path_key = None;
                 let dest_sock = match &dest_addr {
                     UnixAddr::Path(p) => {
                         // A datagram destination follows a final symlink, same
@@ -12847,8 +12907,12 @@ impl SocketFile {
                         // /run/systemd/journal/dev-log, so keying the sendto by
                         // the /dev/log symlink inode found no bound receiver and
                         // dropped every syslog/pam_syslog message (ECONNREFUSED).
+                        // One that the socket is connected to was found then.
                         let key = if explicit_dest {
-                            UnixPathKey::for_connect_path(p)
+                            match UnixPathKey::find(p) {
+                                Ok(key) => key,
+                                Err(error) => return SocketOpResult::Err(error),
+                            }
                         } else {
                             connected_path.unwrap_or_else(|| UnixPathKey::for_connect_path(p))
                         };
@@ -12864,6 +12928,7 @@ impl SocketFile {
                         {
                             return SocketOpResult::Err(error);
                         }
+                        path_key = Some(key);
                         found
                     }
                     UnixAddr::Abstract(n) => ABSTRACT_DGRAM
@@ -12880,15 +12945,13 @@ impl SocketFile {
                     // -ECONNREFUSED. Abstract names have no filesystem node → a
                     // miss is always -ECONNREFUSED.
                     None => {
-                        return match &dest_addr {
-                            UnixAddr::Path(p)
-                                if !crate::handlers::unix_path_final_node_exists(p) =>
-                            {
+                        return match &path_key {
+                            Some(key) if !key.is_of_node() => {
                                 SocketOpResult::Err(SockError::NoEntry)
                             }
                             // A STREAM listener occupies the path a datagram send
                             // targeted → wrong type → -EPROTOTYPE (unix_find_bsd).
-                            UnixAddr::Path(p) if unix_stream_listener_at_path(p) => {
+                            Some(key) if unix_stream_listener_at(key) => {
                                 SocketOpResult::Err(SockError::ProtoType)
                             }
                             _ => SocketOpResult::Err(SockError::ConnectionRefused),
@@ -15498,26 +15561,24 @@ static INET6_TCP_BINDS: IrqSafeSpinLock<Vec<Inet6TcpBind>> = IrqSafeSpinLock::ne
 static UNIX_DGRAM_BOUND: IrqSafeSpinLock<Option<BTreeMap<UnixPathKey, Arc<SocketFile>>>> =
     IrqSafeSpinLock::new(None);
 
-/// Whether a DATAGRAM socket is bound at pathname `p` (connect-key resolution).
+/// Whether a DATAGRAM socket is bound to the pathname found as `key`.
 /// Used to report -EPROTOTYPE when a STREAM connect misses the stream listener
 /// registry but a datagram of the wrong type occupies the path (Linux
 /// `unix_find_bsd`: `sk->sk_type != type`).
-fn unix_dgram_bound_at_path(p: &str) -> bool {
-    let key = UnixPathKey::for_connect_path(p);
+fn unix_dgram_bound_at(key: &UnixPathKey) -> bool {
     UNIX_DGRAM_BOUND
         .lock()
         .as_ref()
-        .is_some_and(|m| m.contains_key(&key))
+        .is_some_and(|m| m.contains_key(key))
 }
 
-/// Whether a STREAM listener is bound at pathname `p` (connect-key resolution).
-/// The datagram-send mirror of [`unix_dgram_bound_at_path`].
-fn unix_stream_listener_at_path(p: &str) -> bool {
-    let key = UnixPathKey::for_connect_path(p);
+/// Whether a STREAM listener is bound to the pathname found as `key`.
+/// The datagram-send mirror of [`unix_dgram_bound_at`].
+fn unix_stream_listener_at(key: &UnixPathKey) -> bool {
     LISTENERS
         .lock()
         .as_ref()
-        .is_some_and(|m| m.contains_key(&key))
+        .is_some_and(|m| m.contains_key(key))
 }
 
 // ── Abstract-namespace registries (sun_path[0] == '\0') ─────────

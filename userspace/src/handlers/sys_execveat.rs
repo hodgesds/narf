@@ -65,7 +65,8 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
         // The name of a file that no path leads to does not start with a slash.
         let path = fd_path_for_task(task, dirfd as u32).filter(|path| path.starts_with('/'));
         if let Some(p) = path {
-            do_execve_resolved(ctx, p, a.arg2, a.arg3, None);
+            let start = WalkStart::at(&p, fd_inode(task, dirfd as u32));
+            do_execve_resolved(ctx, p, start, a.arg2, a.arg3, None);
             return;
         }
         // No filesystem path for the fd. For an AT_EMPTY_PATH fexecve this is the
@@ -74,7 +75,7 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
         match read_fd_image(task, task, dirfd as u32) {
             Ok(Some(bytes)) => {
                 let label = alloc::format!("/proc/self/fd/{}", dirfd);
-                do_execve_resolved(ctx, label, a.arg2, a.arg3, Some(bytes));
+                do_execve_resolved(ctx, label, WalkStart::default(), a.arg2, a.arg3, Some(bytes));
             }
             Ok(None) => ctx.set_return(errno_ret(ENOENT)),
             Err(errno) => ctx.set_return(errno_ret(errno)),
@@ -82,12 +83,12 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    let resolved = match resolve_at_path(task, dirfd as i64, &path_str) {
+    let (resolved, start) = match resolve_at_path_from(task, dirfd as i64, &path_str) {
         Ok(p) => p,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    do_execve_resolved(ctx, resolved, a.arg2, a.arg3, None);
+    do_execve_resolved(ctx, resolved, start, a.arg2, a.arg3, None);
 }
