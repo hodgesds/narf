@@ -1927,11 +1927,6 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         })
     }
 
-    /// [`Self::rename_to`] refuses `RENAME_EXCHANGE`.
-    fn supports_exchange(&self) -> bool {
-        false
-    }
-
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,

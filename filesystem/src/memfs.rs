@@ -3960,6 +3960,10 @@ impl DirOps for MemDir {
         Box::pin(async move { self.rename_entry(old_name, self, new_name, 0) })
     }
 
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,

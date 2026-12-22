@@ -1034,11 +1034,18 @@ impl FsError {
     /// Whether a lookup that failed with this error says nothing about the
     /// name: a walk failure, or a directory entry the filesystem refuses to
     /// use (an overlay redirect the mount does not follow is `EPERM`, an
-    /// invalid one or a corrupt directory `EINVAL`). The system call returns
-    /// it, rather than `ENOENT` for a name that is not free.
+    /// invalid one `EINVAL`) or cannot make out (a corrupt directory is
+    /// `EUCLEAN` or `EBADMSG`). The system call returns it, rather than
+    /// `ENOENT` for a name that is not free.
     pub fn stops_lookup(self) -> bool {
         self.is_walk_failure()
-            || matches!(self, FsError::OperationNotPermitted | FsError::InvalidData)
+            || matches!(
+                self,
+                FsError::OperationNotPermitted
+                    | FsError::InvalidData
+                    | FsError::Corrupted
+                    | FsError::BadChecksum
+            )
     }
 }
 
@@ -3620,11 +3627,10 @@ pub trait DirOps: Send + Sync {
         false
     }
 
-    /// Whether [`DirOps::rename_to`] here can take `RENAME_EXCHANGE`. An
-    /// overlay asks its upper before it copies anything up for an exchange. A
-    /// filesystem whose rename refuses the flag overrides this.
+    /// Whether [`DirOps::rename_to`] here takes `RENAME_EXCHANGE`. An overlay
+    /// asks its upper before it copies anything up for an exchange.
     fn supports_exchange(&self) -> bool {
-        true
+        false
     }
 
     /// Cheap answer to "does this directory carry a `system.posix_acl_access`

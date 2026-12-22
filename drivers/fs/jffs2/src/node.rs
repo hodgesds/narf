@@ -562,11 +562,6 @@ impl DirOps for Jffs2Node {
         })
     }
 
-    /// [`Self::rename_to`] refuses `RENAME_EXCHANGE`.
-    fn supports_exchange(&self) -> bool {
-        false
-    }
-
     /// `jffs2_rename`; of the flags only `RENAME_NOREPLACE` is supported,
     /// as on Linux.
     fn rename_to<'a>(

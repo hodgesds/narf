@@ -765,7 +765,8 @@ pub trait DirOps {
 impl FsError {
     pub fn is_walk_failure(self) -> bool; // Io | Interrupted | OutOfMemory
     // A walk failure, or an entry the filesystem refuses to use
-    // (OperationNotPermitted | InvalidData): the syscall's answer, never ENOENT.
+    // or cannot make out (OperationNotPermitted | InvalidData | Corrupted |
+    // BadChecksum): the syscall's answer, never ENOENT.
     pub fn stops_lookup(self) -> bool;
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
@@ -4078,14 +4079,16 @@ its name is gone is a file without a name. Renames, removals and `mkdir` are
 serialised across the mount, and a lookup that overlaps one is done again.
 
 `DirOps::supports_exchange` says whether a filesystem's `rename_to` takes
-`RENAME_EXCHANGE` (default `true`; ext2/ext4, btrfs and JFFS2 say `false`). An
-overlay on an upper that does not returns `Unsupported` (EINVAL) for an
-exchange before it copies anything up.
+`RENAME_EXCHANGE` (default `false`; memfs, exFAT, MINIX and FUSE say `true`, an
+overlay what its upper says). An overlay on an upper that does not returns
+`Unsupported` (EINVAL) for an exchange before it copies anything up.
 
 LINUX-GAP: an upper filesystem without xattrs is found out by the first rename
 that needs one, not at mount: lookup keeps following the lower layers'
 redirects there, where Linux falls back to `redirect_dir=nofollow`. A directory
-copied up keeps its owner and mode; its xattrs and times are not copied.
+copied up keeps its owner and mode; its xattrs and times are not copied. With
+`metacopy=on`, renaming or linking a file whose upper part is metadata alone is
+`CrossDevice`, as NARF writes no redirect on files.
 
 NARF backing filesystems encode a whiteout as a hidden zero-length
 `.wh.<name>` file and opacity as `.wh..wh..opq`; these are internal storage

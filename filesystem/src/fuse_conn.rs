@@ -2761,6 +2761,10 @@ impl DirOps for FuseDir {
         })
     }
 
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,

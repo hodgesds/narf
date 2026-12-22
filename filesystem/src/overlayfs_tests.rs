@@ -8,16 +8,21 @@
 
 #![cfg(any(test, feature = "kernel-test"))]
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::overlayfs::{OverlayOpts, OverlayRequest};
-use crate::{DirOps, FsError, FsInstance, MemFs, OverlayFs};
+use crate::overlayfs::{OverlayOpts, OverlayRequest, WHITEOUT_PREFIX};
+use crate::{
+    BlockError, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, MemFs,
+    OverlayFs,
+};
 
 const REDIRECT: &str = "trusted.overlay.redirect";
 const RENAME_EXCHANGE: u32 = 2;
@@ -312,7 +317,11 @@ fn smoke_overlay_new_dir_over_deleted_lower_is_opaque() -> TestResult {
             && listing(&root, "c").as_deref() == Ok("mine"),
         "replacing an emptied merged directory brought its contents back"
     );
-    let _ = now(c.create("late"));
+    check!(
+        now(c.create("late")).err() == Some(FsError::NotFound)
+            && now(c.mkdir("late")).err() == Some(FsError::NotFound),
+        "a replaced directory could still be created in"
+    );
     check!(
         listing(&root, "c").as_deref() == Ok("mine"),
         "a handle to the replaced directory reached the new one"
@@ -549,3 +558,146 @@ kernel_test_in!(
     "filesystem",
     smoke_overlay_exchange_upper_dir_and_refused_name
 );
+
+/// An in-memory layer whose directory can be told to fail.
+struct Faulty {
+    inner: Arc<dyn DirOps>,
+    /// Creating a visible name is `NoSpace`.
+    full: AtomicBool,
+    /// Every lookup is an I/O error.
+    broken: AtomicBool,
+    created: AtomicUsize,
+}
+
+impl Faulty {
+    fn new(inner: Arc<dyn DirOps>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            full: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+            created: AtomicUsize::new(0),
+        })
+    }
+
+    fn check(&self) -> Result<(), FsError> {
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(FsError::Io(BlockError::IOError));
+        }
+        Ok(())
+    }
+}
+
+impl DirOps for Faulty {
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        self.try_lookup(name).ok()
+    }
+
+    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+        self.check()?;
+        self.inner.try_lookup(name)
+    }
+
+    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+        self.check()?;
+        self.inner.try_lookup_dir(name)
+    }
+
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { self.try_lookup(name) })
+    }
+
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move { self.try_lookup_dir(name) })
+    }
+
+    fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+        Box::new(core::iter::empty())
+    }
+
+    fn enumerate_async<'a>(
+        &'a self,
+        cursor: usize,
+        max: usize,
+    ) -> FsFuture<'a, Vec<(String, FileType)>> {
+        self.inner.enumerate_async(cursor, max)
+    }
+
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            if self.full.load(Ordering::Relaxed) && !name.starts_with(WHITEOUT_PREFIX) {
+                return Err(FsError::NoSpace);
+            }
+            self.created.fetch_add(1, Ordering::Relaxed);
+            self.inner.create(name).await
+        })
+    }
+
+    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        self.inner.unlink(name)
+    }
+}
+
+/// What was deleted stays deleted when the operation after it fails, or when a
+/// lower layer cannot be asked whether it has the name.
+fn smoke_overlay_deleted_names_stay_deleted_on_error() -> TestResult {
+    let (lower_dir, upper_dir) = (layer("ovw-lower"), layer("ovw-upper"));
+    seed(&lower_dir, &["f", "g"]);
+    let (lower, upper) = (Faulty::new(lower_dir), Faulty::new(upper_dir));
+    let (lower_layer, upper_layer): (Arc<dyn DirOps>, Arc<dyn DirOps>) =
+        (lower.clone(), upper.clone());
+    let root = overlay(&upper_layer, core::slice::from_ref(&lower_layer), "");
+    check!(
+        now(root.unlink("f")).is_ok() && listing(&root, "").as_deref() == Ok("g"),
+        "deleting a lower file failed"
+    );
+    upper.full.store(true, Ordering::Relaxed);
+    check!(
+        now(root.create("f")).err() == Some(FsError::NoSpace)
+            && listing(&root, "").as_deref() == Ok("g")
+            && now(root.lookup_async("f")).err() == Some(FsError::NotFound),
+        "a failed create brought the deleted file back"
+    );
+    upper.full.store(false, Ordering::Relaxed);
+    check!(
+        now(root.create("f")).is_ok() && contents(&root, "f").as_deref() == Ok(""),
+        "a create over a whiteout failed"
+    );
+
+    // Both layers have "f" now. The lower one cannot be asked about it.
+    lower.broken.store(true, Ordering::Relaxed);
+    let removed = now(root.unlink("f"));
+    lower.broken.store(false, Ordering::Relaxed);
+    check!(
+        removed.is_err() || now(root.lookup_async("f")).err() == Some(FsError::NotFound),
+        "deleting over an unreadable lower layer uncovered the lower file"
+    );
+
+    // This upper cannot exchange, and is asked before anything is copied.
+    let before = upper.created.load(Ordering::Relaxed);
+    seed(&root, &["h"]);
+    check!(
+        now(root.rename_to("g", root.as_ref(), "h", RENAME_EXCHANGE)) == Err(FsError::Unsupported)
+            && upper.created.load(Ordering::Relaxed) == before + 1,
+        "an exchange the upper refuses copied a file up"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_overlay_deleted_names_stay_deleted_on_error
+);
+
+/// A directory made over a deleted lower one, cut short before it was marked
+/// opaque: the whiteout is still beside it, and nothing lower shows.
+fn smoke_overlay_whiteout_beside_dir_is_opaque() -> TestResult {
+    let (lower, upper) = (layer("ovb-lower"), layer("ovb-upper"));
+    seed(&lower, &["d/", "d/secret"]);
+    seed(&upper, &["d/", ".wh.d"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    check!(
+        listing(&root, "").as_deref() == Ok("d") && listing(&root, "d").as_deref() == Ok(""),
+        "a half-made directory shows what was deleted"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_whiteout_beside_dir_is_opaque);
