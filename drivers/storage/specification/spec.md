@@ -368,6 +368,14 @@ All driver code is derived strictly from the references below.
   design); later HBAs poll. An HBA without CAP.S64A gets its DMA
   buffers below 4 GiB via the masked allocator. New
   `AhciError::AhciEnableFailed`.
+  Every ATA disk and every ATAPI drive is also a SCSI logical unit
+  (`narf_block::scsi_device`), for `/dev/sg*` and `SG_IO`: an ATA disk through
+  `satl`, which is libata's SCSI translation (INQUIRY with its pages, MODE
+  SENSE/SELECT, READ/WRITE/VERIFY, SYNCHRONIZE CACHE, START STOP UNIT, ATA
+  PASS-THROUGH 12 and 16), an ATAPI drive by PACKET. Their commands take the port as the
+  block layer's do, in turn. Not translated: zoned disks, command duration
+  limits, NCQ, SECURITY PROTOCOL IN/OUT; WRITE SAME is refused to `SG_IO`, as
+  in Linux.
 - **SDHCI** (`sdhci`): full controller bring-up — software reset,
   power on at 3.3 V, supply 400 kHz init clock, run the SD
   identification sequence (CMD0 / CMD8 / ACMD41 / CMD2 / CMD3 / CMD7

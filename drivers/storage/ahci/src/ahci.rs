@@ -73,7 +73,9 @@
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 
 use crate::req_gate::ReqGate;
+use crate::satl::{self, AtaFailure, AtaPort, Taskfile};
 
+use narf_block::scsi_device::{ScsiData, ScsiInfo};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
 use narf_io::{alloc_coherent, DmaBuffer};
@@ -4348,6 +4350,337 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
     }
 }
 
+// ── Commands of others (`SG_IO`) ──────────────────────────────────
+
+/// PORT_IS bits of a command that did not end well: TFES, HBFS, HBDS, IFS,
+/// INFS, OFS (Linux `PORT_IRQ_FATAL` with `PORT_IRQ_TF_ERR` and
+/// `PORT_IRQ_OVERFLOW`).
+const PORT_IS_TFES: u32 = 1 << 30;
+const PORT_IS_ERRORS: u32 =
+    PORT_IS_TFES | (1 << 29) | (1 << 28) | (1 << 27) | (1 << 26) | (1 << 24);
+
+/// A port of an installed controller, for [`crate::satl`].
+#[derive(Clone, Copy, Debug)]
+pub struct AhciPort {
+    ahci: &'static Ahci,
+    port: u8,
+}
+
+impl AhciPort {
+    pub fn new(ahci: &'static Ahci, port: u8) -> Self {
+        Self { ahci, port }
+    }
+
+    /// The answer to IDENTIFY (PACKET) DEVICE.
+    fn identify(&self, command: u8) -> Option<[u8; 512]> {
+        let mut id = [0u8; 512];
+        let tf = Taskfile {
+            command,
+            pio: true,
+            ..Default::default()
+        };
+        match self.issue(&tf, ScsiData::In(&mut id), 5_000) {
+            Ok((after, 512)) if after.command & 0x01 == 0 => Some(id),
+            _ => None,
+        }
+    }
+}
+
+impl AtaPort for AhciPort {
+    fn issue(
+        &self,
+        tf: &Taskfile,
+        data: ScsiData<'_>,
+        timeout_ms: u32,
+    ) -> Result<(Taskfile, usize), AtaFailure> {
+        if self.ahci.is_suspended() {
+            return Err(AtaFailure::Gone);
+        }
+        let _gate = ReqGate::acquire(&self.ahci.req_gate);
+        if self.ahci.is_suspended() {
+            return Err(AtaFailure::Gone);
+        }
+        let end = self.ahci.issue_taskfile(self.port, tf, data, timeout_ms)?;
+        if end.0.command & 0x01 != 0 && tf.packet.is_none() {
+            // PORT_TFD keeps the error until a command ends well, and the
+            // block path looks there. (After a packet REQUEST SENSE is next.)
+            let mut id = [0u8; 512];
+            let identify = Taskfile {
+                command: satl::ATA_CMD_ID_ATA,
+                pio: true,
+                ..Default::default()
+            };
+            let done = self
+                .ahci
+                .issue_taskfile(self.port, &identify, ScsiData::In(&mut id), 5_000);
+            if !matches!(done, Ok((after, _)) if after.command & 0x01 == 0) {
+                // SAFETY: the request gate is held.
+                let _ = unsafe { self.ahci.port_reset(self.port) };
+            }
+        }
+        Ok(end)
+    }
+
+    fn max_transfer(&self) -> u32 {
+        AHCI_XFER_BYTES as u32
+    }
+
+    fn identity_changed(&self, id: &[u8; 512]) {
+        let mut disks = self.ahci.disks.lock();
+        if let Some(disk) = disks.iter_mut().find(|d| d.port == self.port) {
+            disk.features = identify_ata_features(id);
+        }
+    }
+
+    fn reset(&self) -> bool {
+        if self.ahci.is_suspended() {
+            return false;
+        }
+        let _gate = ReqGate::acquire(&self.ahci.req_gate);
+        // SAFETY: the request gate is held.
+        unsafe { self.ahci.port_reset(self.port) }.is_ok()
+    }
+}
+
+impl Ahci {
+    /// Issue one command and wait for its end (`ahci_qc_prep`,
+    /// `ahci_qc_issue`, `ahci_qc_fill_rtf`). The caller holds the request
+    /// gate.
+    fn issue_taskfile(
+        &self,
+        port_idx: u8,
+        tf: &Taskfile,
+        data: ScsiData<'_>,
+        timeout_ms: u32,
+    ) -> Result<(Taskfile, usize), AtaFailure> {
+        const OFF_FIS_RECV: u64 = 0x400;
+        const OFF_CMD_TBL: u64 = 0x500;
+        const OFF_DATA: u64 = SCRATCH_DATA_OFF as u64;
+        const OFF_PRDT: u64 = OFF_CMD_TBL + 0x80;
+
+        let regs = Abar(&self.mmio);
+        let off = port_off(port_idx);
+        let len = data.len();
+        if len > AHCI_XFER_BYTES {
+            return Err(AtaFailure::NotSent);
+        }
+        // The engine takes whole words.
+        let room = len.next_multiple_of(2);
+        port_idle(&regs, port_idx).map_err(|_| AtaFailure::NotSent)?;
+        let mask = if self.cap & CAP_S64A != 0 {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        let page =
+            narf_io::alloc_coherent_masked(SCRATCH_DATA_OFF + room, DomainId::DRIVER_0, mask)
+                .map_err(|_| AtaFailure::NotSent)?;
+
+        let mut header = 5u32;
+        if tf.packet.is_some() {
+            header |= 1 << 5;
+        }
+        if matches!(data, ScsiData::Out(_)) {
+            header |= 1 << 6;
+        }
+        if len != 0 {
+            header |= 1 << 16;
+        }
+        let fis = [
+            0x27,
+            0x80,
+            tf.command,
+            tf.feature,
+            tf.lbal,
+            tf.lbam,
+            tf.lbah,
+            tf.device,
+            tf.hob_lbal,
+            tf.hob_lbam,
+            tf.hob_lbah,
+            tf.hob_feature,
+            tf.nsect,
+            tf.hob_nsect,
+        ];
+        // SAFETY: a new coherent buffer of `SCRATCH_DATA_OFF + room` bytes,
+        // which no engine has been given yet; every write is inside it.
+        unsafe {
+            core::ptr::write_bytes(page.cpu_mut_ptr::<u8>(), 0, SCRATCH_DATA_OFF + room);
+            page.cpu_mut_ptr_at::<u32>(0).write_volatile(header);
+            page.cpu_mut_ptr_at::<u64>(8)
+                .write_volatile(page.dma_addr_at(OFF_CMD_TBL).raw());
+            core::ptr::copy_nonoverlapping(
+                fis.as_ptr(),
+                page.cpu_mut_ptr_at::<u8>(OFF_CMD_TBL),
+                fis.len(),
+            );
+            if let Some(packet) = &tf.packet {
+                core::ptr::copy_nonoverlapping(
+                    packet.as_ptr(),
+                    page.cpu_mut_ptr_at::<u8>(OFF_CMD_TBL + 0x40),
+                    packet.len(),
+                );
+            }
+            if len != 0 {
+                page.cpu_mut_ptr_at::<u64>(OFF_PRDT)
+                    .write_volatile(page.dma_addr_at(OFF_DATA).raw());
+                page.cpu_mut_ptr_at::<u32>(OFF_PRDT + 12)
+                    .write_volatile(room as u32 - 1);
+            }
+            if let ScsiData::Out(bytes) = &data {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    page.cpu_mut_ptr_at::<u8>(OFF_DATA),
+                    len,
+                );
+            }
+        }
+
+        let (list, received) = (page.dma_addr().raw(), page.dma_addr_at(OFF_FIS_RECV).raw());
+        regs.write32(off, list as u32);
+        regs.write32(off + 0x04, (list >> 32) as u32);
+        regs.write32(off + 0x08, received as u32);
+        regs.write32(off + 0x0c, (received >> 32) as u32);
+        // The end is looked for in PORT_IS, which the interrupt would clear.
+        let enabled = regs.read32(off + PORT_IE);
+        regs.write32(off + PORT_IE, 0);
+        regs.write32(off + PORT_SERR, regs.read32(off + PORT_SERR));
+        regs.write32(off + PORT_IS, 0xffff_ffff);
+        regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_FRE);
+        regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_ST);
+        compiler_fence(Ordering::SeqCst);
+        regs.write32(off + PORT_CI, 1);
+
+        let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
+        let mut errors = 0;
+        let ended = narf_scheduler::responsive_spin_until(
+            || {
+                errors = regs.read32(off + PORT_IS) & PORT_IS_ERRORS;
+                errors != 0 || regs.read32(off + PORT_CI) & 1 == 0
+            },
+            narf_time::Deadline::after_ms(u64::from(timeout)),
+        );
+        compiler_fence(Ordering::SeqCst);
+        // The last error may have come with the end.
+        errors |= regs.read32(off + PORT_IS) & PORT_IS_ERRORS;
+        let registers = regs.read32(off + PORT_TFD);
+        let mut stopped = port_idle(&regs, port_idx).is_ok();
+        if !ended || errors & !PORT_IS_TFES != 0 {
+            // SAFETY: the caller owns the port.
+            stopped =
+                unsafe { self.port_reset(port_idx) }.is_ok() && port_idle(&regs, port_idx).is_ok();
+        }
+        regs.write32(off + PORT_IS, 0xffff_ffff);
+        regs.write32(off + PORT_IE, enabled);
+        if !stopped {
+            // The engine may still write there.
+            core::mem::forget(page);
+            return Err(AtaFailure::TimedOut);
+        }
+        if !ended {
+            return Err(AtaFailure::TimedOut);
+        }
+
+        // PIO data to the host is followed by no register FIS: the last PIO
+        // Setup FIS says how it ended.
+        let failed = errors != 0;
+        let by_pio_setup = tf.pio && !failed && matches!(data, ScsiData::In(_));
+        let mut after = [0u8; 16];
+        let from = OFF_FIS_RECV + if by_pio_setup { 0x20 } else { 0x40 };
+        // SAFETY: the engine is stopped, and this is inside the buffer.
+        let moved = unsafe {
+            core::ptr::copy_nonoverlapping(
+                page.cpu_ptr::<u8>().add(from as usize),
+                after.as_mut_ptr(),
+                after.len(),
+            );
+            page.cpu_ptr::<u32>().add(1).read_volatile() as usize
+        };
+        if by_pio_setup {
+            after[2] = after[15];
+        }
+        if after[0] == 0 {
+            // None came.
+            after[2] = registers as u8;
+            after[3] = (registers >> 8) as u8;
+        }
+        if failed && errors & PORT_IS_TFES == 0 {
+            // It was the link or the bus, not the device.
+            after[2] |= 0x01;
+        }
+        let moved = moved.min(len);
+        if let ScsiData::In(bytes) = data {
+            // SAFETY: as above; `moved` is no more than either buffer has.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    page.cpu_ptr::<u8>().add(SCRATCH_DATA_OFF),
+                    bytes.as_mut_ptr(),
+                    moved,
+                );
+            }
+        }
+        let after = Taskfile {
+            command: after[2],
+            feature: after[3],
+            lbal: after[4],
+            lbam: after[5],
+            lbah: after[6],
+            device: after[7],
+            hob_lbal: after[8],
+            hob_lbam: after[9],
+            hob_lbah: after[10],
+            nsect: after[12],
+            hob_nsect: after[13],
+            lba48: tf.lba48,
+            ..Default::default()
+        };
+        Ok((after, moved))
+    }
+}
+
+/// The SCSI host of port `port`, as libata makes one for each.
+fn scsi_host_of(ctrl: &Ahci, first_host_no: u32, first_print_id: u32, port: u8) -> ScsiInfo {
+    use narf_filesystem::sysfs::block_host::publish_ata_port;
+    let port = u32::from(port);
+    let sysfs_parent = match ctrl.addr {
+        narf_bus::BusAddr::Pcie(pci) => publish_ata_port(pci, first_print_id + port, port + 1),
+        _ => alloc::string::String::new(),
+    };
+    ScsiInfo {
+        host_no: first_host_no + port,
+        host_name: "ahci",
+        proc_name: "ahci",
+        emulated: true,
+        unique_id: first_print_id + port,
+        sysfs_parent,
+        bus_name: bus_path_of(ctrl.addr),
+        cmd_per_lun: 1,
+        queue_depth: 1,
+        // One entry for each page of a transfer.
+        sg_tablesize: (AHCI_XFER_BYTES / 4096) as u16,
+        ..Default::default()
+    }
+}
+
+/// Register the ATAPI drives of a controller: there is no block device for
+/// them, but `/dev/sg*` is.
+fn publish_atapi(ctrl: &'static Ahci, first_host_no: u32, first_print_id: u32) {
+    use narf_block::scsi_device;
+    for p in ctrl.ports.iter().filter(|p| p.kind == PortKind::Atapi) {
+        let port = AhciPort::new(ctrl, p.index);
+        let Some(id) = port.identify(satl::ATA_CMD_ID_ATAPI) else {
+            continue;
+        };
+        let drive = satl::Atapi::new(port, &id);
+        let Some(inquiry) = scsi_device::inquire(&*drive) else {
+            continue;
+        };
+        let mut info = scsi_host_of(ctrl, first_host_no, first_print_id, p.index);
+        info.set_inquiry(&inquiry);
+        scsi_device::add(info, drive);
+    }
+}
+
 // ── Driver-match registration ────────────────────────────────────────
 
 /// Registry of the live HBAs produced by `probe` (#931: every
@@ -4961,6 +5294,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // empty ports) publishes nothing. Linux's libata likewise
     // creates no `ata_device` (so no `sd`) for a port whose link
     // is down.
+    publish_atapi(ctrl, first_host_no, first_print_id);
     let disks = ctrl.disks();
     if disks.is_empty() {
         use core::fmt::Write as _;
@@ -5000,6 +5334,16 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         let surface = alloc::sync::Arc::new(AhciBlockSync::new(ctrl, planned.port))
             as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
         narf_block::register_block_device_with_identity(name, surface.clone(), planned.identity);
+        let port = AhciPort::new(ctrl, planned.port);
+        if let Some(id) = port.identify(satl::ATA_CMD_ID_ATA) {
+            let disk = satl::Satl::new(port, id);
+            let mut info = scsi_host_of(ctrl, first_host_no, first_print_id, planned.port);
+            if let Some(inquiry) = narf_block::scsi_device::inquire(&*disk) {
+                info.set_inquiry(&inquiry);
+            }
+            info.disk = Some(alloc::string::String::from(name));
+            narf_block::scsi_device::add(info, disk);
+        }
         // Register `<name>p<n>` for each MBR / GPT partition.
         // Reads only; an unpartitioned disk just keeps the
         // whole-disk entry. Every partition goes through the
