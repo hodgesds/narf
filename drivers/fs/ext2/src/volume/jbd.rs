@@ -20,11 +20,20 @@
 //! the committed state, and its frees are held (below).
 //!
 //! An operation is a jbd2 handle: every mutation holds the volume's
-//! `inode_update_lock`, and a commit runs only between operations, so one
-//! operation's writes never straddle two transactions.
+//! `inode_update_lock`, and a commit takes its snapshot only between
+//! operations, so one operation's writes never straddle two transactions.
 //!
-//! A commit (`jbd2_journal_commit_transaction`), with every step's
-//! durability before the next:
+//! A commit (`jbd2_journal_commit_transaction`) starts under that lock: the
+//! ordered data goes to the device, then the running transaction becomes
+//! the committing one (`j_committing_transaction`) and an empty one starts.
+//! The rest is the commit's I/O, which needs the lock no longer: callers
+//! that can let it go ([`Ext2Volume::journal_commit_released`]: the commit
+//! before an operation, the timer, `fsync`, `syncfs`) do, so operations run
+//! in the next transaction meanwhile, as they do beside kjournald2. Every
+//! read and every metadata write consults the running copy of a block, then
+//! the committing one, then the device, until the checkpoint has put the
+//! committing copies home. One transaction commits at a time (the journal's
+//! own lock), with every step's durability before the next:
 //! 1. After the log was marked empty, the journal superblock's tail is set
 //!    to this transaction (FUA).
 //! 2. The descriptors and copies are written to the log, then flushed.
@@ -35,24 +44,37 @@
 //!    again.
 //!
 //! A crash before step 3 loses the transaction and leaves the old metadata
-//! intact; after it, recovery replays it. Every commit is checkpointed at
-//! once, so the log never holds a block older than the running transaction
-//! and no revoke record is ever needed.
+//! intact; after it, recovery replays it. Every commit is checkpointed
+//! before the next one starts, so the log never holds a block older than the
+//! committing transaction and no revoke record is ever needed: a block
+//! freed in the running transaction is not reused before that transaction
+//! has committed and left the log empty again (below).
 //!
-//! Blocks freed in the running transaction stay allocated to the allocator
-//! until it commits (`ext4_free_blocks` with `EXT4_FREE_BLOCKS_METADATA`,
+//! Blocks freed in a transaction stay allocated to the allocator until that
+//! transaction commits (`ext4_free_blocks` with `EXT4_FREE_BLOCKS_METADATA`,
 //! released by `ext4_journal_commit_callback`): reused as file data before
 //! the commit, a crash would hand the old file the new file's bytes.
+//!
+//! The superblock is also written past the journal, with FUA
+//! ([`Ext2Volume::sb_update`]: mount state, error records). Such an update
+//! waits for a commit's I/O to finish (`sb_lock`), and patches the journal's
+//! copies, so a commit neither writes an older superblock home over it nor
+//! logs one that recovery would replay over it.
 //!
 //! Commits happen when an operation starts and the transaction has reached
 //! its limit, on `fsync`/`syncfs`, on a timer (Linux's default 5 s commit
 //! interval), and at remount read-only and unmount.
 //!
-//! LINUX-GAPs: one transaction at a time, committed and checkpointed in one
-//! go (no overlap of a committing and a running transaction, no lazy
-//! checkpointing); `commit=` is accepted but the interval stays 5 s; fast
-//! commits are not written; an operation larger than the log fails (Linux
-//! splits a large truncate across transactions with the orphan list).
+//! LINUX-GAPs: a commit is checkpointed in the same go (no lazy
+//! checkpointing, so no more than one transaction in the log); a commit
+//! made in the middle of an operation (a long truncate or orphan cleanup
+//! split across transactions, `jbd2_journal_restart`) and the commits of
+//! unmount and remount keep the lock for their I/O; while one transaction
+//! commits, the next is committed early only once it holds twice its limit,
+//! and that waits for the first with the lock held; `commit=` is accepted
+//! but the interval stays 5 s; fast commits are not written; an operation
+//! larger than the log fails (Linux splits a large truncate across
+//! transactions with the orphan list).
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -84,17 +106,25 @@ pub(crate) struct Jbd {
     active: AtomicBool,
     /// A commit failed: nothing more is written (`jbd2_journal_abort`).
     aborted: AtomicBool,
-    /// The running transaction: filesystem block → its latest contents.
-    running: IrqSafeSpinLock<BTreeMap<u64, Arc<[u8]>>>,
+    /// The running and committing transactions' blocks. One lock, so a
+    /// block moving from one to the other at a commit is never in neither.
+    blocks: IrqSafeSpinLock<Transactions>,
     /// Serializes `journal_write`'s read-modify-write per
     /// metadata block (issue #3276): without it two concurrent
     /// writers to the same block clone the same running copy
-    /// and one update is lost. Not held across commit I/O —
-    /// a write landing during a commit is retained by the
-    /// commit's snapshot-identity removal below.
+    /// and one update is lost. Not held across commit I/O: a
+    /// write landing during a commit goes into the running
+    /// transaction, patching the committing copy's bytes into a
+    /// copy of its own.
     write_lock: Mutex<()>,
-    /// Blocks freed in the running transaction: start → end (exclusive).
-    held: IrqSafeSpinLock<BTreeMap<u64, u64>>,
+    /// Blocks freed in the running and committing transactions. Taken
+    /// inside `blocks` when both are held.
+    held: IrqSafeSpinLock<Held>,
+    /// Held by a commit's log and checkpoint I/O, and by
+    /// [`Ext2Volume::sb_update`]'s write of the superblock past the journal:
+    /// the commit never logs or checkpoints a superblock older than one
+    /// written meanwhile. Nothing is taken under it.
+    sb_lock: Mutex<()>,
     /// Blocks the running transaction may hold before a commit is due.
     limit: AtomicUsize,
     /// When the running transaction got its first block (ns), or 0.
@@ -114,12 +144,87 @@ pub(crate) struct Jbd {
     committed_tid: AtomicU32,
 }
 
+/// The blocks of the running transaction and of the committing one.
+#[derive(Default)]
+struct Transactions {
+    /// The running transaction (`j_running_transaction`): filesystem block
+    /// → its latest contents.
+    running: BTreeMap<u64, Arc<[u8]>>,
+    /// The committing transaction (`j_committing_transaction`), from the
+    /// commit's snapshot until its checkpoint is on the device: the device
+    /// does not have these yet. After a failed commit they stay, readable
+    /// and never written.
+    committing: BTreeMap<u64, Arc<[u8]>>,
+}
+
+impl Transactions {
+    /// The journal's latest copy of `block`.
+    fn latest(&self, block: u64) -> Option<&Arc<[u8]>> {
+        self.running
+            .get(&block)
+            .or_else(|| self.committing.get(&block))
+    }
+}
+
+/// Blocks freed in a transaction, start → end (exclusive), disjoint: the
+/// allocator leaves them alone until the transaction that freed them has
+/// committed.
+#[derive(Default)]
+struct Held {
+    running: BTreeMap<u64, u64>,
+    committing: BTreeMap<u64, u64>,
+}
+
+/// Whether `block` is in one of `ranges` (disjoint, start → end).
+fn in_ranges(ranges: &BTreeMap<u64, u64>, block: u64) -> bool {
+    ranges
+        .range(..=block)
+        .next_back()
+        .is_some_and(|(_, &end)| block < end)
+}
+
+/// A commit whose snapshot is taken ([`Ext2Volume::journal_commit_begin`]):
+/// it holds the journal until [`Ext2Volume::journal_commit_finish`] has
+/// written it, and needs `inode_update_lock` no longer.
+///
+/// Dropped before that finished (its future cancelled), the journal is
+/// aborted, as for a failed commit: the committing transaction may be half
+/// in the log, or committed and half checkpointed, and only recovery at the
+/// next mount knows which. The kernel runs filesystem futures to completion
+/// (a killed `fsync` finishes detached), so this is a backstop.
+pub(crate) struct CommitTicket<'a> {
+    journal: narf_lib::mutex::MutexGuard<'a, Journal>,
+    tid: u32,
+    jbd: &'a Jbd,
+    read_only: &'a AtomicBool,
+    finished: bool,
+}
+
+impl Drop for CommitTicket<'_> {
+    fn drop(&mut self) {
+        if !self.finished && !self.jbd.aborted.swap(true, Ordering::AcqRel) {
+            use core::fmt::Write as _;
+            self.read_only.store(true, Ordering::Release);
+            let _ = writeln!(
+                narf_console::Writer,
+                "ext4: journal commit {} abandoned; journal aborted, filesystem READ-ONLY",
+                self.tid
+            );
+        }
+    }
+}
+
 impl core::fmt::Debug for Jbd {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (running, committing) = {
+            let blocks = self.blocks.lock();
+            (blocks.running.len(), blocks.committing.len())
+        };
         f.debug_struct("Jbd")
             .field("active", &self.active.load(Ordering::Relaxed))
             .field("aborted", &self.aborted.load(Ordering::Relaxed))
-            .field("running_blocks", &self.running.lock().len())
+            .field("running_blocks", &running)
+            .field("committing_blocks", &committing)
             .field("limit", &self.limit.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -139,9 +244,10 @@ impl Jbd {
             journal: Mutex::new(journal),
             active: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
-            running: IrqSafeSpinLock::new(BTreeMap::new()),
+            blocks: IrqSafeSpinLock::new(Transactions::default()),
             write_lock: Mutex::new(()),
-            held: IrqSafeSpinLock::new(BTreeMap::new()),
+            held: IrqSafeSpinLock::new(Held::default()),
+            sb_lock: Mutex::new(()),
             limit: AtomicUsize::new(limit),
             started_ns: AtomicU64::new(0),
             last_commit_sec: AtomicU64::new(0),
@@ -160,15 +266,46 @@ impl Jbd {
 struct LiveIo<'a, B: BlockDevice + 'static> {
     vol: &'a Ext2Volume<B>,
     inode: &'a Inode,
+    /// Log blocks mapped ahead ([`Self::premap`]).
+    mapped: BTreeMap<u32, u64>,
 }
 
-impl<B: BlockDevice + 'static> LiveIo<'_, B> {
+impl<'a, B: BlockDevice + 'static> LiveIo<'a, B> {
+    fn new(vol: &'a Ext2Volume<B>, inode: &'a Inode) -> Self {
+        Self {
+            vol,
+            inode,
+            mapped: BTreeMap::new(),
+        }
+    }
+
     /// `jbd2_journal_bmap`: a log block that does not map is EFSCORRUPTED.
     async fn map(&self, block: u32) -> Result<u64, JournalError> {
+        if let Some(&physical) = self.mapped.get(&block) {
+            return Ok(physical);
+        }
         match self.vol.map_block(self.inode, u64::from(block)).await {
             Ok(0) | Err(_) => Err(JournalError::Corrupted),
             Ok(physical) => Ok(physical),
         }
+    }
+
+    /// Map `blocks` now, so writing them later maps nothing: a journal
+    /// inode whose map is damaged records a filesystem error, and that
+    /// takes `sb_lock`, which the commit's writes hold.
+    async fn premap(&mut self, blocks: impl Iterator<Item = u32>) -> Result<(), JournalError> {
+        for block in blocks {
+            if !self.mapped.contains_key(&block) {
+                let physical = self.map(block).await?;
+                self.mapped.insert(block, physical);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `block` was mapped ahead.
+    fn premapped(&self, block: u32) -> bool {
+        self.mapped.contains_key(&block)
     }
 
     /// One log block, plain (descriptors, copies, revokes).
@@ -238,17 +375,35 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .is_some_and(|j| j.active.load(Ordering::Acquire) && !j.aborted.load(Ordering::Acquire))
     }
 
-    /// The running transaction's copy of `block`, if it has one.
+    /// The journal's latest copy of `block`: the running transaction's, else
+    /// the committing one's (not on the device yet), if either has one.
     pub(crate) fn running_block(&self, block: u64) -> Option<Arc<[u8]>> {
         let jbd = self.jbd.as_ref()?;
-        jbd.running.lock().get(&block).cloned()
+        jbd.blocks.lock().latest(block).cloned()
     }
 
     /// Whether the running transaction holds any block.
     pub(crate) fn has_running_blocks(&self) -> bool {
         self.jbd
             .as_ref()
-            .is_some_and(|j| !j.running.lock().is_empty())
+            .is_some_and(|j| !j.blocks.lock().running.is_empty())
+    }
+
+    /// Whether the running or the committing transaction holds any block:
+    /// a read must then look there before the device.
+    pub(crate) fn has_journaled_blocks(&self) -> bool {
+        self.jbd.as_ref().is_some_and(|j| {
+            let blocks = j.blocks.lock();
+            !blocks.running.is_empty() || !blocks.committing.is_empty()
+        })
+    }
+
+    /// Whether a transaction is committing: its snapshot is taken and its
+    /// checkpoint not yet on the device (or its commit failed).
+    pub(crate) fn journal_committing(&self) -> bool {
+        self.jbd
+            .as_ref()
+            .is_some_and(|j| !j.blocks.lock().committing.is_empty())
     }
 
     /// A metadata write into the running transaction: each filesystem block
@@ -279,11 +434,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             };
             bytes[in_block..in_block + take].copy_from_slice(&src[cursor..cursor + take]);
             {
-                let mut running = jbd.running.lock();
-                if running.is_empty() {
+                let mut blocks = jbd.blocks.lock();
+                if blocks.running.is_empty() {
                     jbd.started_ns.store(now_ns().max(1), Ordering::Relaxed);
                 }
-                running.insert(block, Arc::from(bytes));
+                blocks.running.insert(block, Arc::from(bytes));
             }
             cursor += take;
         }
@@ -292,12 +447,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// Apply a superblock update that has just been written to the device
-    /// with FUA ([`super::sb_state`]) to the running transaction's copy of
-    /// the superblock block, if it has one: the same edit `f`, the same
-    /// `s_wtime`, a fresh `s_checksum` — but the transaction's own
-    /// counters, `s_last_orphan` and feature bits stay, so its checkpoint
-    /// neither puts back the state the FUA write replaced nor loses the
-    /// accounting it has not committed yet.
+    /// with FUA ([`super::sb_state`]) to the running and committing
+    /// transactions' copies of the superblock block, where they have one:
+    /// the same edit `f`, the same `s_wtime`, a fresh `s_checksum` — but
+    /// each transaction's own counters, `s_last_orphan` and feature bits
+    /// stay, so its commit neither puts back the state the FUA write
+    /// replaced nor loses the accounting it has not committed yet. The
+    /// caller holds `sb_lock`, so no commit is writing the committing copy.
     pub(crate) fn patch_running_sb(&self, f: &mut impl FnMut(&mut [u8]), now: u64) {
         let Some(jbd) = self.jbd.as_ref() else {
             return;
@@ -305,19 +461,38 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let bs = self.block_size() as u64;
         let block = 1024 / bs;
         let at = (1024 % bs) as usize;
-        let mut running = jbd.running.lock();
-        let Some(copy) = running.get_mut(&block) else {
-            return;
-        };
-        let mut bytes = copy.to_vec();
-        f(&mut bytes[at..at + 1024]);
-        bytes[at + 0x30..at + 0x34].copy_from_slice(&(now as u32).to_le_bytes());
-        bytes[at + 0x274] = (now >> 32) as u8;
-        let _ = super::metadata_csum::write_superblock_checksum(
-            &self.superblock,
-            &mut bytes[at..at + 1024],
-        );
-        *copy = Arc::from(bytes);
+        let mut blocks = jbd.blocks.lock();
+        let Transactions {
+            running,
+            committing,
+        } = &mut *blocks;
+        for copy in [running.get_mut(&block), committing.get_mut(&block)]
+            .into_iter()
+            .flatten()
+        {
+            let mut bytes = copy.to_vec();
+            f(&mut bytes[at..at + 1024]);
+            bytes[at + 0x30..at + 0x34].copy_from_slice(&(now as u32).to_le_bytes());
+            bytes[at + 0x274] = (now >> 32) as u8;
+            let _ = super::metadata_csum::write_superblock_checksum(
+                &self.superblock,
+                &mut bytes[at..at + 1024],
+            );
+            *copy = Arc::from(bytes);
+        }
+    }
+
+    /// Hold off a commit's log and checkpoint I/O while the superblock is
+    /// written past the journal ([`Self::sb_update`]); without a journal,
+    /// nothing. Not to be taken under `allocation_lock`, whose holders a
+    /// commit never waits for, nor while mapping a journal block.
+    pub(crate) async fn lock_sb_against_commit(
+        &self,
+    ) -> Option<narf_lib::mutex::MutexGuard<'_, ()>> {
+        match self.jbd.as_ref() {
+            Some(jbd) => Some(jbd.sb_lock.lock().await),
+            None => None,
+        }
     }
 
     /// Blocks `start..start + len` were freed in the running transaction:
@@ -334,7 +509,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // inside a truncate's range, say) would shadow the wider
             // range's tail and let the allocator reuse a block the
             // committed state still references.
-            let mut held = jbd.held.lock();
+            let mut guard = jbd.held.lock();
+            let held = &mut guard.running;
             let (mut lo, mut hi) = (start, start + len);
             // Only ranges neighbouring the new one can overlap or touch
             // it (the map is disjoint and sorted), so merge those and
@@ -357,29 +533,28 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
-    /// Whether `block` was freed in the running transaction.
+    /// Whether `block` was freed in a transaction that has not committed.
     pub(crate) fn block_held(&self, block: u64) -> bool {
         let Some(jbd) = self.jbd.as_ref() else {
             return false;
         };
         let held = jbd.held.lock();
-        held.range(..=block)
-            .next_back()
-            .is_some_and(|(_, &end)| block < end)
+        in_ranges(&held.running, block) || in_ranges(&held.committing, block)
     }
 
     /// The running transaction has reached its limit.
     pub(crate) fn journal_due(&self) -> bool {
         self.jbd
             .as_ref()
-            .is_some_and(|j| j.running.lock().len() >= j.limit.load(Ordering::Relaxed))
+            .is_some_and(|j| j.blocks.lock().running.len() >= j.limit.load(Ordering::Relaxed))
     }
 
     /// The running transaction holds twice its limit: it commits even
-    /// while ordered data is being written ahead of a commit.
+    /// while ordered data is being written ahead of a commit, or another
+    /// transaction is committing.
     pub(crate) fn journal_overfull(&self) -> bool {
         self.jbd.as_ref().is_some_and(|j| {
-            j.running.lock().len() >= j.limit.load(Ordering::Relaxed).saturating_mul(2)
+            j.blocks.lock().running.len() >= j.limit.load(Ordering::Relaxed).saturating_mul(2)
         })
     }
 
@@ -430,16 +605,45 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         started != 0 && now_ns().saturating_sub(started) >= COMMIT_INTERVAL_SECS * 1_000_000_000
     }
 
-    /// Commit and checkpoint the running transaction. The caller holds
-    /// `inode_update_lock` (or is the last user, at unmount). On failure the
-    /// journal is aborted and the volume goes read-only; the running copies
-    /// stay readable and are never written.
+    /// Commit and checkpoint the running transaction, all of it with the
+    /// caller's `inode_update_lock` held (or as the last user, at unmount):
+    /// [`Self::journal_commit_begin`], then [`Self::journal_commit_finish`].
+    /// On failure the journal is aborted and the volume goes read-only; the
+    /// copies stay readable and are never written.
     pub(crate) async fn journal_commit(&self) -> Result<(), FsError> {
+        match self.journal_commit_begin().await? {
+            Some(ticket) => self.journal_commit_finish(ticket).await,
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::journal_commit`] that lets the caller's `inode_update_lock`
+    /// (`guard`) go once the snapshot is taken, as kjournald2 commits
+    /// without holding up new handles: operations run in the next
+    /// transaction while this one's log and checkpoint are written.
+    pub(crate) async fn journal_commit_released(
+        &self,
+        guard: narf_lib::mutex::MutexGuard<'_, ()>,
+    ) -> Result<(), FsError> {
+        let ticket = self.journal_commit_begin().await;
+        drop(guard);
+        match ticket? {
+            Some(ticket) => self.journal_commit_finish(ticket).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The start of a commit, with the caller holding `inode_update_lock`,
+    /// between operations: the ordered data goes to the device, then the
+    /// running transaction becomes the committing one and an empty one
+    /// starts (`jbd2_journal_commit_transaction` up to `T_FLUSH`). Waits for
+    /// a commit already writing. `None` when there is nothing to commit.
+    pub(crate) async fn journal_commit_begin(&self) -> Result<Option<CommitTicket<'_>>, FsError> {
         let Some(jbd) = self.jbd.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         if !jbd.active.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(None);
         }
         // After a remount read-only landed (frozen and read-only),
         // `mark_clean` has flushed the log and cleared `RECOVER`:
@@ -474,47 +678,72 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 return Err(error);
             }
         }
-        let mut journal = jbd.journal.lock().await;
-        let (blocks, tid) = {
-            let running = jbd.running.lock();
-            // A change landing from here on is the next transaction's
-            // (`jbd2_journal_commit_transaction` retiring
-            // `j_running_transaction`): its writer, which records the tid
-            // after its block is in the map, records the next one, so an
-            // `fsync` of it never takes this commit for its own.
-            let tid = if running.is_empty() {
-                journal.transaction_sequence
+        // One transaction commits at a time: this waits for the one
+        // writing, if any.
+        let journal = jbd.journal.lock().await;
+        if jbd.aborted.load(Ordering::Acquire) {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
+        let tid = {
+            let mut blocks = jbd.blocks.lock();
+            // The next transaction's age starts with its first block, which
+            // `journal_write` records under this lock: cleared in here, a
+            // block landing right after is not left without one. With
+            // nothing to commit, nothing to age either: an operation that
+            // came to commit an aged transaction must not find it aged again
+            // and come back.
+            jbd.started_ns.store(0, Ordering::Relaxed);
+            if blocks.running.is_empty() {
+                None
             } else {
-                jbd.running_tid.fetch_add(1, Ordering::SeqCst)
-            };
-            let blocks: Vec<(u64, Arc<[u8]>)> =
-                running.iter().map(|(&b, d)| (b, d.clone())).collect();
-            (blocks, tid)
+                // The commit before this one has checkpointed its blocks.
+                debug_assert!(blocks.committing.is_empty());
+                // A change landing from here on is the next transaction's
+                // (`jbd2_journal_commit_transaction` retiring
+                // `j_running_transaction`): its writer, which records the
+                // tid after its block is in the map, records the next one,
+                // so an `fsync` of it never takes this commit for its own.
+                let tid = jbd.running_tid.fetch_add(1, Ordering::SeqCst);
+                blocks.committing = core::mem::take(&mut blocks.running);
+                // Its frees with it, in the same step: a block freed from
+                // here on waits for the next commit.
+                let mut held = jbd.held.lock();
+                held.committing = core::mem::take(&mut held.running);
+                Some(tid)
+            }
+        };
+        let Some(tid) = tid else {
+            jbd.held.lock().running.clear();
+            return Ok(None);
         };
         debug_assert_eq!(tid, journal.transaction_sequence);
-        if blocks.is_empty() {
-            jbd.held.lock().clear();
-            return Ok(());
-        }
-        let result = self.commit_blocks(jbd, &mut journal, &blocks).await;
+        Ok(Some(CommitTicket {
+            journal,
+            tid,
+            jbd,
+            read_only: &self.read_only,
+            finished: false,
+        }))
+    }
+
+    /// The rest of a commit: the committing transaction's log, commit
+    /// block and checkpoint. Needs no `inode_update_lock`. On failure the
+    /// journal is aborted and the volume goes read-only.
+    pub(crate) async fn journal_commit_finish(
+        &self,
+        mut ticket: CommitTicket<'_>,
+    ) -> Result<(), FsError> {
+        let (jbd, tid) = (ticket.jbd, ticket.tid);
+        let result = self.commit_blocks(jbd, &mut ticket.journal).await;
+        ticket.finished = true;
         match result {
             Ok(()) => {
                 jbd.committed_tid.store(tid, Ordering::SeqCst);
-                // Remove only the snapshot this commit
-                // checkpointed (issue #3276): a newer copy a
-                // writer landed during the commit I/O starts
-                // the next transaction and must not be cleared
-                // with the old one.
-                let mut running = jbd.running.lock();
-                running.retain(|block, data| {
-                    !blocks
-                        .iter()
-                        .any(|(b, d)| b == block && Arc::ptr_eq(d, data))
-                });
-                if running.is_empty() {
-                    jbd.held.lock().clear();
-                    jbd.started_ns.store(0, Ordering::Relaxed);
-                }
+                // Checkpointed: the device has these now. The frees are
+                // committed, and the log is empty again.
+                let mut blocks = jbd.blocks.lock();
+                blocks.committing.clear();
+                jbd.held.lock().committing.clear();
                 Ok(())
             }
             Err(error) => {
@@ -531,36 +760,41 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
-    async fn commit_blocks(
-        &self,
-        jbd: &Jbd,
-        journal: &mut Journal,
-        blocks: &[(u64, Arc<[u8]>)],
-    ) -> Result<(), FsError> {
-        // Serialize against `sb_update`'s direct FUA superblock write
-        // (which takes `allocation_lock`): without this, an `fs_error`
-        // record could read the pre-checkpoint superblock and write
-        // it back over the checkpoint with stale free counts, or be
-        // overwritten by the checkpoint and lost. Lock order is the
-        // operations' own: `inode_update_lock` (held by the caller),
-        // then `allocation_lock`.
-        let _allocation = self.allocation_lock.lock().await;
+    async fn commit_blocks(&self, jbd: &Jbd, journal: &mut Journal) -> Result<(), FsError> {
         let jerr = |e: JournalError| match e {
             JournalError::NoMemory => FsError::OutOfMemory,
             JournalError::Corrupted => FsError::Corrupted,
             _ => FsError::Io(narf_block::BlockError::IOError),
         };
         let bs = self.block_size() as u64;
-        let mut io = LiveIo {
-            vol: self,
-            inode: &jbd.inode,
-        };
+        let mut io = LiveIo::new(self, &jbd.inode);
+        // The committing set only has its superblock copy patched from
+        // here on, never a block added or removed.
+        let count = jbd.blocks.lock().committing.len();
+        let log_blocks = journal.transaction_blocks(count, 0);
         // An operation larger than the whole log cannot commit atomically.
-        if journal.transaction_blocks(blocks.len(), 0) as u64 > u64::from(journal.log_len()) {
+        if log_blocks as u64 > u64::from(journal.log_len()) {
             return Err(FsError::NoSpace);
         }
         let tid = journal.transaction_sequence;
         let head = journal.head;
+        // Every log block this commit writes, the journal superblock first,
+        // mapped before `sb_lock` is taken: see `LiveIo::premap`.
+        io.premap(core::iter::once(0).chain(journal.log_blocks(head, log_blocks)))
+            .await
+            .map_err(jerr)?;
+        // A superblock update past the journal (`sb_update`) waits from
+        // here to the tail update. One that ran before patched the
+        // committing copy, read below: the log and the checkpoint both
+        // carry it.
+        let _sb = jbd.sb_lock.lock().await;
+        let blocks: Vec<(u64, Arc<[u8]>)> = jbd
+            .blocks
+            .lock()
+            .committing
+            .iter()
+            .map(|(&b, d)| (b, d.clone()))
+            .collect();
         if journal.flushed {
             journal
                 .update_sb_log_tail(&mut io, tid, head)
@@ -572,6 +806,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         jbd.last_commit_sec.store(sec, Ordering::Relaxed);
         let refs: Vec<(u64, &[u8])> = blocks.iter().map(|(b, d)| (*b, &d[..])).collect();
         let encoded = journal.encode_transaction(tid, head, &refs, &[], sec, wall.nanos);
+        debug_assert!(
+            encoded.body.iter().all(|w| io.premapped(w.block))
+                && io.premapped(encoded.commit.block),
+            "a commit writes a log block it did not map ahead"
+        );
         for w in &encoded.body {
             io.write_log(w.block, &w.data).await.map_err(jerr)?;
         }
@@ -580,7 +819,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .await
             .map_err(jerr)?;
         // Checkpoint.
-        for (block, data) in blocks {
+        for (block, data) in &blocks {
             self.write_direct(block * bs, data, false).await?;
         }
         io.flush().await.map_err(jerr)?;
@@ -612,8 +851,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `ext4_fsync_journal` for a regular file: make transaction `tid` (the
     /// inode's `i_sync_tid` or `i_datasync_tid`) durable, and with it the
     /// data the caller has already written and waited for. A transaction
-    /// still running is committed (`jbd2_complete_transaction`); its commit
-    /// flushes the device before the commit block, which covers that data.
+    /// still running is committed (`jbd2_complete_transaction`), with
+    /// `inode_update_lock` let go for the commit's I/O; one committing is
+    /// waited for (`jbd2_log_wait_commit`). A commit made for the caller
+    /// flushes the device before its commit block, which covers that data.
     /// One already committed needs no commit, only the flush
     /// (`jbd2_trans_will_send_data_barrier` is false for it, so
     /// `needs_barrier`). Unlike `sync_metadata` this neither commits other
@@ -625,14 +866,40 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let Some(jbd) = self.jbd.as_ref() else {
             return self.sync_metadata().await;
         };
-        if !Self::journal_committed(jbd, tid) {
-            self.prewrite_ordered().await;
-            let _update = self.inode_update_lock.lock().await;
-            if !Self::journal_committed(jbd, tid) {
-                self.journal_commit().await?;
-                if Self::journal_committed(jbd, tid) {
-                    return Ok(());
+        let mut prewritten = false;
+        while !Self::journal_committed(jbd, tid) {
+            if jbd.aborted.load(Ordering::Acquire) {
+                // `jbd2_log_wait_commit` on an aborted journal.
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+            if tid != self.journal_running_tid() || self.journal_committing() {
+                // `tid` is committing, or another transaction is and `tid`
+                // is next: wait for that commit to let the journal go, with
+                // no lock held (only an aborted commit leaves its blocks
+                // behind, and that ends the loop above).
+                drop(jbd.journal.lock().await);
+                continue;
+            }
+            if !prewritten {
+                self.prewrite_ordered().await;
+                prewritten = true;
+            }
+            let update = self.inode_update_lock.lock().await;
+            if Self::journal_committed(jbd, tid) || tid != self.journal_running_tid() {
+                continue;
+            }
+            let ticket = self.journal_commit_begin().await;
+            drop(update);
+            match ticket? {
+                Some(ticket) => {
+                    self.journal_commit_finish(ticket).await?;
+                    if Self::journal_committed(jbd, tid) {
+                        return Ok(());
+                    }
                 }
+                // Nothing in the running transaction: whatever `tid`
+                // covered is on the device already.
+                None => break,
             }
         }
         // Committed by somebody else's commit, whose flush may have run
@@ -649,10 +916,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Ok(());
         };
         let mut journal = jbd.journal.lock().await;
-        let mut io = LiveIo {
-            vol: self,
-            inode: &jbd.inode,
-        };
+        let mut io = LiveIo::new(self, &jbd.inode);
         journal.mark_empty(&mut io).await;
         Ok(())
     }
@@ -748,10 +1012,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     // work already started.
                     if vol.journaling() && !vol.is_read_only() && vol.journal_aged() {
                         vol.prewrite_ordered().await;
-                        let _update = vol.lock_inode_updates_writeback().await;
-                        // A task pre-writing since commits once it is done.
-                        if !vol.prewriting() {
-                            let _ = vol.journal_commit().await;
+                        // An aged transaction is committed in there, the
+                        // lock let go for its I/O.
+                        let update = vol.lock_inode_updates_writeback().await;
+                        // A task pre-writing since commits once it is
+                        // done; one committing already is waited out by
+                        // the next tick.
+                        if !vol.prewriting() && !vol.journal_committing() && vol.journal_aged() {
+                            let _ = vol.journal_commit_released(update).await;
                         }
                     }
                 }

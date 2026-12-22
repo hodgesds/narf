@@ -1449,10 +1449,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `byte_off`. Internally serialises on the volume's scratch
     /// buffer + cap.
     ///
-    /// A filesystem block the running journal transaction holds is read from
-    /// its copy there (`jbd.rs`): the device has the committed state.
+    /// A filesystem block the running or committing journal transaction
+    /// holds is read from its copy there (`jbd.rs`): the device has the
+    /// checkpointed state.
     pub async fn read_byte_range(&self, byte_off: u64, dst: &mut [u8]) -> Result<(), FsError> {
-        if !self.has_running_blocks() {
+        if !self.has_journaled_blocks() {
             return self.read_device(byte_off, dst).await;
         }
         let bs = self.block_size() as u64;
@@ -2097,12 +2098,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Ok(());
         }
         self.prewrite_ordered().await;
-        let _update = self.inode_update_lock.lock().await;
+        let update = self.inode_update_lock.lock().await;
         self.drain_orphans_locked().await?;
         // `ext4_sync_file` / `ext4_sync_fs` on a journaled filesystem:
         // commit the running transaction (its commit flushes everything
-        // before it), then flush the device.
-        self.journal_commit().await?;
+        // before it; one committing already is waited for), then flush the
+        // device. Other operations go on during the commit's I/O.
+        self.journal_commit_released(update).await?;
         self.device.flush_result().await.map_err(FsError::Io)
     }
 
@@ -2156,6 +2158,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // meanwhile is the commit's to write.
             if !prewritten
                 && !self.prewriting()
+                && !self.journal_committing()
                 && (self.journal_due() || self.journal_aged())
                 && self.has_ordered()
             {
@@ -2166,7 +2169,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 prewritten = true;
                 continue;
             }
-            return Ok(self.lock_inode_updates_locked(guard).await);
+            // A commit made with the lock let go: take it again, and check
+            // the freeze again.
+            if let Some(guard) = self.lock_inode_updates_locked(guard).await {
+                return Ok(guard);
+            }
         }
     }
 
@@ -2177,14 +2184,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// freeze. It still refuses nothing on a read-only mount either;
     /// the writes themselves fail there, as before.
     pub(crate) async fn lock_inode_updates_writeback(&self) -> narf_lib::mutex::MutexGuard<'_, ()> {
-        let guard = self.inode_update_lock.lock().await;
-        self.lock_inode_updates_locked(guard).await
+        loop {
+            let guard = self.inode_update_lock.lock().await;
+            if let Some(guard) = self.lock_inode_updates_locked(guard).await {
+                return guard;
+            }
+        }
     }
 
+    /// Whether the next operation commits the running transaction before
+    /// it starts: full or aged, unless a task is writing ordered data
+    /// ahead of a commit or another transaction is committing (the commit
+    /// is theirs to make or to wait for); held twice its limit, always.
+    fn commit_before_operation(&self, aged: bool) -> bool {
+        if !self.journaling() {
+            return false;
+        }
+        let wanted = self.journal_due() || (aged && self.journal_aged());
+        (wanted && !self.prewriting() && !self.journal_committing()) || self.journal_overfull()
+    }
+
+    /// Under `guard`: commit a full or aged transaction, release queued
+    /// orphans, commit again if that filled it. `None` when a commit let
+    /// the lock go for its I/O: the caller takes it again and comes back.
     async fn lock_inode_updates_locked<'a>(
         &'a self,
         guard: narf_lib::mutex::MutexGuard<'a, ()>,
-    ) -> narf_lib::mutex::MutexGuard<'a, ()> {
+    ) -> Option<narf_lib::mutex::MutexGuard<'a, ()>> {
         // Commit a full or aged transaction before draining orphans
         // into it, not only after: the drain is unbounded work (every
         // unlinked node a dcache sweep just dropped), and starting it
@@ -2202,18 +2228,35 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // that very data under the lock, which the early write is there to
         // avoid. The task commits once it is done; meanwhile only a
         // transaction at twice its limit commits, so the log still cannot
-        // be outgrown.
-        let prewriting = self.prewriting();
-        if (!prewriting && (self.journal_due() || self.journal_aged())) || self.journal_overfull() {
-            let _ = self.journal_commit().await;
+        // be outgrown. The same while another transaction commits: this
+        // one is not committed early behind it, unless it is that full.
+        // The commit lets the lock go for its I/O, so the writers queued
+        // behind this one run in the next transaction meanwhile; this one
+        // comes back for the lock. A failed commit does not: it takes the
+        // lock and goes on, and its writes fail.
+        if self.commit_before_operation(true) {
+            return self.commit_released_or_relock(guard).await;
         }
         // An unrelated mutation can proceed if orphan cleanup fails. Sync
         // instead calls the fallible drain directly and reports the failure.
         let _ = self.drain_orphans_locked().await;
-        if (!prewriting && self.journal_due()) || self.journal_overfull() {
-            let _ = self.journal_commit().await;
+        if self.commit_before_operation(false) {
+            return self.commit_released_or_relock(guard).await;
         }
-        guard
+        Some(guard)
+    }
+
+    /// [`Self::journal_commit_released`] for `lock_inode_updates_locked`:
+    /// `None` once it committed, the lock retaken by the caller; after a
+    /// failure, the lock retaken here, so the caller does not try again.
+    async fn commit_released_or_relock<'a>(
+        &'a self,
+        guard: narf_lib::mutex::MutexGuard<'a, ()>,
+    ) -> Option<narf_lib::mutex::MutexGuard<'a, ()>> {
+        match self.journal_commit_released(guard).await {
+            Ok(()) => None,
+            Err(_) => Some(self.inode_update_lock.lock().await),
+        }
     }
 
     /// Whether an unlinked inode is queued for release (its last node

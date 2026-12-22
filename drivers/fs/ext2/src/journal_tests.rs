@@ -1880,6 +1880,112 @@ kernel_test_in!(
     smoke_ext4_ordered_commit_waits_inflight_data
 );
 
+/// `jbd2_journal_commit_transaction` beside new handles: a commit takes its
+/// snapshot under `inode_update_lock`, then writes the log and checkpoint
+/// with the lock let go. Operations meanwhile go into the next transaction,
+/// and read the committing copies, which the device does not have yet.
+fn smoke_ext4_commit_io_lets_operations_run() -> TestResult {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    let ram = RamBlockDevice::from_image(512, image);
+    let device = Arc::new(GatedDataRam {
+        inner: ram.clone(),
+        hold_from: AtomicU64::new(u64::MAX),
+        held: AtomicBool::new(false),
+    });
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    if !volume.journaling() {
+        return TestResult::Fail("a read-write mount must journal");
+    }
+    let block = |byte: u8| vec![byte; FS_BS];
+    let on_device = |n: usize| ram.snapshot()[n * FS_BS..(n + 1) * FS_BS].to_vec();
+    if run(volume.write_block(60, &block(0x5A))).is_err()
+        || run(volume.write_block(61, &block(0x5C))).is_err()
+    {
+        return TestResult::Fail("journaled write failed");
+    }
+    // Hold every write from the log on (the journal superblock, its first
+    // block, comes first), then commit as an operation does before it
+    // starts: the commit parks on its first log write.
+    device
+        .hold_from
+        .store((JOURNAL_AT * FS_BS) as u64, Ordering::Release);
+    let mut commit = alloc::boxed::Box::pin(async {
+        let update = volume.lock_inode_updates_writeback().await;
+        volume.journal_commit_released(update).await
+    });
+    if poll_once(&mut commit).is_some() || !device.held.load(Ordering::Acquire) {
+        return TestResult::Fail("the commit must be held at its log write");
+    }
+    if !volume.journal_committing() || volume.has_running_blocks() {
+        return TestResult::Fail("the snapshot must have made the transaction the committing one");
+    }
+    {
+        let mut next = alloc::boxed::Box::pin(volume.lock_inode_updates_writeback());
+        let Some(_update) = poll_once(&mut next) else {
+            return TestResult::Fail("an operation waited for another commit's log write");
+        };
+        if run(volume.write_block(60, &block(0x6B))).is_err() {
+            return TestResult::Fail("a write during the commit failed");
+        }
+        let mut read = vec![0u8; FS_BS];
+        if run(volume.read_block(61, &mut read)).is_err() || read != block(0x5C) {
+            return TestResult::Fail(
+                "a block the commit has not checkpointed must read its committing copy",
+            );
+        }
+        if run(volume.read_block(60, &mut read)).is_err() || read != block(0x6B) {
+            return TestResult::Fail("a block written during the commit must read its new copy");
+        }
+        if on_device(60) != vec![0u8; FS_BS] || on_device(61) != vec![0u8; FS_BS] {
+            return TestResult::Fail("nothing may reach home while the log write is held");
+        }
+    }
+    device.hold_from.store(u64::MAX, Ordering::Release);
+    let mut committed = None;
+    for _ in 0..1_000_000 {
+        committed = poll_once(&mut commit);
+        if committed.is_some() {
+            break;
+        }
+    }
+    match committed {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return TestResult::Fail("the commit failed after the gate opened"),
+        None => return TestResult::Fail("the commit never finished after the gate opened"),
+    }
+    if volume.journal_committing() || on_device(61) != block(0x5C) || on_device(60) != block(0x5A) {
+        return TestResult::Fail("the commit must checkpoint its own copies");
+    }
+    // The write made during the commit is the next transaction's.
+    if !volume.has_running_blocks() {
+        return TestResult::Fail(
+            "the write made during the commit must stay in the running transaction",
+        );
+    }
+    let mut read = vec![0u8; FS_BS];
+    if run(volume.read_block(60, &mut read)).is_err() || read != block(0x6B) {
+        return TestResult::Fail("the commit must not undo a write made during it");
+    }
+    {
+        let _update = run(volume.lock_inode_updates_writeback());
+        if run(volume.journal_commit()).is_err() {
+            return TestResult::Fail("the next commit failed");
+        }
+    }
+    if on_device(60) != block(0x6B) {
+        return TestResult::Fail("the next commit must checkpoint the write made during the first");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_commit_io_lets_operations_run
+);
+
 /// A mass delete must not drain every queued orphan into one
 /// transaction: a transaction already at its limit commits before
 /// the drain, releases commit between themselves when they refill

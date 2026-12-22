@@ -220,8 +220,9 @@ A device without `BlockFeature::Discard` fails the ioctl with
 - **Metadata goes through the journal** on a journaled read-write mount
   (`volume/jbd.rs`; `fs/jbd2/commit.c`, `checkpoint.c`, `data=ordered`):
   - A metadata write lands in the running transaction (whole blocks, the
-    latest copy of each), which every read consults first. The device keeps
-    the committed state until the commit.
+    latest copy of each). Every read consults it first, then the
+    committing transaction's copies, then the device, which keeps the
+    checkpointed state until a commit's checkpoint.
   - The zero-fill of freshly allocated blocks goes to the device inside
     the operation that allocates them. File data is buffered: a write that
     allocates blocks, or makes an unwritten extent written, adds its byte
@@ -237,7 +238,14 @@ A device without `BlockFeature::Discard` fails the ioctl with
     commit, unless the transaction reaches twice its limit. The commit
     under the lock then writes only what was dirtied since.
   - Each metadata operation holds `inode_update_lock`, which is the jbd2
-    handle: a commit runs only between operations. Writeback data I/O
+    handle: a commit takes its snapshot only between operations (the
+    ordered data, then the running transaction becomes the committing one
+    and an empty one starts). The commit's log and checkpoint I/O runs with
+    the lock let go, when committed before an operation, by `fsync`,
+    `syncfs` or the timer: operations go on in the next transaction
+    meanwhile, as beside kjournald2. One transaction commits at a time;
+    the next is committed early behind it only at twice its limit, and that
+    waits for it. Writeback data I/O
     is not a metadata operation: a folio's blocks are resolved under
     the lock, then written to the device with no volume lock held
     (Linux `->writepages` locking), so data I/O never stalls metadata.
@@ -263,6 +271,11 @@ A device without `BlockFeature::Discard` fails the ioctl with
     filesystem). A v1 journal superblock cannot carry them: EINVAL.
   - Blocks freed in a transaction are not allocated again before it
     commits, and `fitrim` skips them.
+  - A superblock write past the journal (mount state, error records)
+    waits for a commit's log and checkpoint I/O and patches the running and
+    committing copies, so no commit logs or checkpoints an older superblock
+    over it. A commit maps its log blocks before that I/O, so a damaged
+    journal map records its error without waiting on the commit itself.
   - A failed commit write aborts the journal (`jbd2_journal_abort`): the
     volume goes read-only, `RECOVER` stays set, and nothing more is
     written; the next mount recovers the last committed state. So does a
@@ -271,9 +284,11 @@ A device without `BlockFeature::Discard` fails the ioctl with
     is recorded, so the failed operation's partial changes never commit.
   - Whole device sectors go out several per request, so a journal block
     (a commit block above all) is one write, as Linux submits it.
-  - LINUX-GAPs: one transaction at a time, committed and checkpointed in
-    one go (no committing/running overlap, no lazy checkpoint, so no
-    revoke records are ever needed); `commit=` is accepted but the interval
+  - LINUX-GAPs: a commit is checkpointed before the next starts (no lazy
+    checkpoint, so no revoke records are ever needed); a commit in the
+    middle of an operation (a truncate or orphan cleanup split across
+    transactions) and those of remount and unmount keep the lock for their
+    I/O; `commit=` is accepted but the interval
     stays 5 s; an operation larger than the whole log fails with ENOSPC
     (Linux splits large truncates across transactions, an orphan record
     holding the inode in between); fast commits are not written.

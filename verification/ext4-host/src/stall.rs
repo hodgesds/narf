@@ -4,7 +4,9 @@
 // fs/jbd2/journal.c:jbd2_complete_transaction and
 // jbd2_trans_will_send_data_barrier, fs/ext4/inode.c:ext4_map_blocks
 // (ordered data for newly allocated blocks only) and ext4_setattr (no
-// commit on a shrinking truncate), at b90c984d615e; see
+// commit on a shrinking truncate), fs/jbd2/commit.c:
+// jbd2_journal_commit_transaction (a committing transaction beside a
+// running one), at b90c984d615e; see
 // LICENSES.md#linux-kernel-credits.
 // NARF source: drivers/fs/ext2/src/volume/jbd.rs at 84787f2e98da,
 // https://github.com/hodgesds/narf (the journal commit).
@@ -21,6 +23,11 @@
 //!   and write on another thread still complete: the commit's data phase
 //!   does not hold the volume's update lock.
 //! - Shrinking a file writes no commit block of its own.
+//! - While a commit's log write is held at the device, a create, write and
+//!   chown on another thread still complete: the commit's log and
+//!   checkpoint I/O does not hold the update lock either, and the
+//!   operations read the committing transaction's copies of the blocks it
+//!   has not checkpointed yet.
 //!
 //! After every phase the image is unmounted and checked with `e2fsck`, and
 //! the files read back with `debugfs`.
@@ -371,6 +378,39 @@ fn truncate_does_not_commit(m: &Mounted) -> Result<(), String> {
     Ok(())
 }
 
+/// A commit's log and checkpoint I/O does not hold up other operations,
+/// which read and update the blocks it is writing through its copies.
+fn commit_io_does_not_block_writers(m: &Mounted) -> Result<(), String> {
+    let f = m.create("f")?;
+    write_all(&f, 0, &fill(0xE1, 4096))?;
+    run_io("fsync f", f.fsync(false))?;
+    // Metadata only, and no other file's data queued: the commit's first
+    // write is to the log. The chown changes `f`'s inode-table block,
+    // which the peer's new inode below most likely shares.
+    run_io("chown f", f.set_owners(1000, 1000))?;
+    m.dev.arm();
+    let committer = {
+        let f = f.clone();
+        std::thread::spawn(move || run_io("fsync f", f.fsync(false)))
+    };
+    if !m.dev.wait_held() {
+        return Err("the commit wrote nothing".into());
+    }
+    let peer = m.create("peer").and_then(|p| {
+        write_all(&p, 0, &fill(0xE2, 4096))?;
+        run_io("chown peer", p.set_owners(1001, 1001))
+    });
+    m.dev.release();
+    committer.join().expect("committer thread")?;
+    peer?;
+    if m.dev.timed_out() {
+        return Err(
+            "a create, write and chown waited for another file's commit to write its log".into(),
+        );
+    }
+    Ok(())
+}
+
 fn small_spec() -> fixture::Spec {
     fixture::Spec {
         size_mib: 64,
@@ -388,6 +428,23 @@ fn cat(image: &std::path::Path, path: &str) -> Vec<u8> {
         .output()
         .expect("run debugfs")
         .stdout
+}
+
+/// `debugfs stat`'s owner of `path`.
+fn owner(image: &std::path::Path, path: &str) -> Option<(u32, u32)> {
+    let out = std::process::Command::new("debugfs")
+        .args(["-R", &format!("stat {path}")])
+        .arg(image)
+        .output()
+        .expect("run debugfs")
+        .stdout;
+    let text = String::from_utf8_lossy(&out);
+    let mut words = text.split_whitespace();
+    let mut field = |name: &str| {
+        words.by_ref().find(|w| *w == name)?;
+        words.next()?.parse().ok()
+    };
+    Some((field("User:")?, field("Group:")?))
 }
 
 /// What each phase leaves on disk.
@@ -415,6 +472,16 @@ fn expect_files(image: &std::path::Path, phase: &str) -> Result<(), String> {
             want.push(("peer", fill(0xC3, 4096)));
         }
         "truncate" => want.push(("t", fill(0xD1, 10_000))),
+        "commit" => {
+            want.push(("f", fill(0xE1, 4096)));
+            want.push(("peer", fill(0xE2, 4096)));
+            for (name, ids) in [("f", (1000, 1000)), ("peer", (1001, 1001))] {
+                let got = owner(image, &format!("/stall/{name}"));
+                if got != Some(ids) {
+                    return Err(format!("/stall/{name} is owned by {got:?}, not {ids:?}"));
+                }
+            }
+        }
         _ => return Err(format!("no files known for phase {phase}")),
     }
     for (name, data) in want {
@@ -427,7 +494,7 @@ fn expect_files(image: &std::path::Path, phase: &str) -> Result<(), String> {
 
 pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     type Phase = fn(&Mounted) -> Result<(), String>;
-    let phases: [(&str, &str, Phase); 4] = [
+    let phases: [(&str, &str, Phase); 5] = [
         (
             "skip",
             "committed inode skips the commit",
@@ -447,6 +514,11 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
             "truncate",
             "truncate does not commit",
             truncate_does_not_commit,
+        ),
+        (
+            "commit",
+            "commit I/O does not block writers",
+            commit_io_does_not_block_writers,
         ),
     ];
     let mut failed = Vec::new();
@@ -477,7 +549,7 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     }
     if failed.is_empty() {
         Ok(
-            "commits only for uncommitted inodes; data phase lock-free; truncate in-transaction"
+            "commits only for uncommitted inodes; data and log I/O lock-free; truncate in-transaction"
                 .into(),
         )
     } else {
