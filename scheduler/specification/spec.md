@@ -232,6 +232,10 @@ pub fn stackful::handle_user_fpu_unavailable() -> bool;
 pub type stackful::UserDebug;
 pub fn stackful::with_current_user_debug<R>(f: impl FnOnce(&UserDebug) -> R)
     -> Option<R>;
+/// Kernel-mode #DB: record the hit breakpoints in the current task's virtual
+/// DR6 without touching the debug registers.
+#[cfg(target_arch = "x86_64")]
+pub fn stackful::note_current_user_breakpoints(bits: u64);
 /// Guarded kernel stacks: every stackful task runs on a `narf_memory::kstack::
 /// KernelStack` (≤ 128 KiB; `StackfulOptions::stack_bytes` above that panics).
 pub fn stackful::KernelTask::stack_bounds(&self) -> (u64, u64);

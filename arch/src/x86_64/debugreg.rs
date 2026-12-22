@@ -10,16 +10,17 @@
 //! out when it stops, and switches `DEBUGCTL.BTF` with `TIF_BLOCKSTEP`
 //! (`__switch_to_xtra`). [`TaskDebug::switch_in`] and [`switch_out`] are that
 //! for the scheduler. A #DB reads DR6 and resets it
-//! (`debug_read_reset_dr6`). While a CPU has breakpoints armed, an NMI runs
-//! with DR7 clear ([`NmiGuard`], `local_db_save`/`local_db_restore`): a data
-//! breakpoint the NMI hit would raise a #DB whose IRET unmasks NMIs on the
-//! NMI stack.
+//! (`debug_read_reset_dr6`). While a CPU has breakpoints armed, an NMI and a
+//! kernel-mode #DB run with DR7 clear ([`NmiGuard`],
+//! `local_db_save`/`local_db_restore`): a data breakpoint the NMI hit would
+//! raise a #DB whose IRET unmasks NMIs on the NMI stack, and one the #DB
+//! handler hit would reuse the stack it runs on.
 //!
 //! Breakpoints only cover user addresses (ptrace's are `exclude_kernel`), so
-//! the kernel takes a #DB only when it touches a watched user address itself
-//! ([`kernel_trap`]), which Linux records in the task's virtual DR6 and
-//! otherwise ignores. Every DR and MSR access is bracketed by
-//! `compiler_fence(SeqCst)`.
+//! the kernel takes a #DB ([`kernel_trap`]) only when it touches a watched
+//! user address itself, or when user code did just before it entered the
+//! kernel. It is recorded in the task's virtual DR6 and otherwise ignored.
+//! Every DR and MSR access is bracketed by `compiler_fence(SeqCst)`.
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
@@ -242,22 +243,24 @@ pub unsafe fn read_reset_dr6() -> u64 {
     dr6 ^ DR6_RESERVED
 }
 
-/// A #DB the kernel took: the `DR_TRAPn` bits of the user breakpoints armed
-/// on this CPU that it reports, or None when it is not theirs, and nothing is
-/// done. A data breakpoint traps after the access, so the kernel carries on
-/// (`exc_debug_kernel` → `hw_breakpoint_handler`).
+/// A #DB the kernel took: its reasons, DR6 read and reset, with only the
+/// `DR_TRAPn` bits of user breakpoints armed on this CPU. A data breakpoint
+/// traps after the access, so the kernel carries on (`exc_debug_kernel` →
+/// `hw_breakpoint_handler`).
 ///
 /// # Safety
 /// CPL0, from the #DB handler of a kernel-mode trap.
-pub unsafe fn kernel_trap() -> Option<u64> {
-    let dr7 = armed();
-    if dr7 == 0 {
-        return None;
-    }
+pub unsafe fn kernel_trap() -> u64 {
     // SAFETY: the caller's contract.
     let dr6 = unsafe { read_reset_dr6() };
-    let bits = dr6 & enabled(dr7);
-    (bits != 0).then_some(bits)
+    // "The SDM says ... the processor clears the BTF flag when it generates a
+    // debug exception": `exc_debug_kernel` sets it again for TIF_BLOCKSTEP.
+    let cpu = narf_lib::percpu::current_cpu();
+    if BLOCKSTEP[cpu].load(Ordering::Relaxed) {
+        // SAFETY: the caller's contract; the #DB gate masks interrupts.
+        unsafe { set_btf(cpu, true) };
+    }
+    dr6 & (!DR_TRAP_BITS | enabled(armed()))
 }
 
 /// The `DR_TRAPn` bits of the breakpoints `dr7` enables.
@@ -273,9 +276,9 @@ pub const fn enabled(dr7: u64) -> u64 {
     bits
 }
 
-/// DR7 clear for an NMI while this CPU has user breakpoints armed, and put
-/// back when it drops (`local_db_save` / `local_db_restore`). Costs one
-/// per-CPU load when none are.
+/// DR7 clear for an NMI or a kernel-mode #DB while this CPU has user
+/// breakpoints armed, and put back when it drops (`local_db_save` /
+/// `local_db_restore`). Costs one per-CPU load when none are.
 #[derive(Debug)]
 pub struct NmiGuard(u64);
 
@@ -287,7 +290,7 @@ impl NmiGuard {
         }
         let dr7: u64;
         compiler_fence(Ordering::SeqCst);
-        // SAFETY: NMI context runs at CPL0.
+        // SAFETY: the NMI and #DB handlers run at CPL0.
         unsafe {
             core::arch::asm!("mov {v}, dr7", v = out(reg) dr7,
                 options(nomem, nostack, preserves_flags));
@@ -306,7 +309,7 @@ impl Drop for NmiGuard {
     #[inline]
     fn drop(&mut self) {
         if self.0 != 0 {
-            // SAFETY: the NMI handler that made the guard, at CPL0.
+            // SAFETY: the handler that made the guard, at CPL0.
             unsafe { write_dr(7, self.0) };
         }
     }
