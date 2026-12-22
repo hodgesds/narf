@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Linux syscall ABI conformance — mount propagation.
+//!
+//! `mount(2)` with `MS_SHARED` / `MS_SLAVE` / `MS_PRIVATE` / `MS_UNBINDABLE`
+//! and `mount_setattr(2)`'s `propagation`, as `/proc/self/mountinfo` and
+//! `statmount(2)` report them and as binds, detached mounts and unmounts obey
+//! them. The rules between peer groups themselves are tested in
+//! `narf-filesystem` (`propagation_tests`).
+
+use alloc::string::String;
+use alloc::sync::Arc;
+
+use narf_filesystem::{FsInstance, MountNamespace};
+
+use crate::abi_test_support::*;
+
+const CLONE_NEWNS: u64 = 0x0002_0000;
+const MS_BIND: u64 = 1 << 12;
+const MS_REC: u64 = 1 << 14;
+const MS_UNBINDABLE: u64 = 1 << 17;
+const MS_PRIVATE: u64 = 1 << 18;
+const MS_SLAVE: u64 = 1 << 19;
+const MS_SHARED: u64 = 1 << 20;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_RECURSIVE: u64 = 0x8000;
+const OPEN_TREE_CLONE: u64 = 1;
+const MOVE_MOUNT_F_EMPTY_PATH: u64 = 4;
+
+fn mount(source: &core::ffi::CStr, target: &core::ffi::CStr, flags: u64) -> Option<i64> {
+    call(
+        Syscall::Mount.raw(),
+        a4(
+            source.as_ptr() as u64,
+            target.as_ptr() as u64,
+            c"tmpfs".as_ptr() as u64,
+            flags,
+            0,
+        ),
+    )
+}
+
+/// `mount(NULL, target, NULL, flags, NULL)`.
+fn change_type(target: &core::ffi::CStr, flags: u64) -> Option<i64> {
+    call(
+        Syscall::Mount.raw(),
+        a4(0, target.as_ptr() as u64, 0, flags, 0),
+    )
+}
+
+fn umount(target: &core::ffi::CStr) -> Option<i64> {
+    call(Syscall::Umount2.raw(), a1(target.as_ptr() as u64, 0))
+}
+
+/// Make each of `targets` a directory of the initial namespace.
+fn make_targets(targets: &[&str]) {
+    for target in targets {
+        narf_filesystem::__test_ensure_mount_target(target);
+    }
+}
+
+/// The calling task's mountinfo row for `path`: its mount id and the optional
+/// fields before the ` - `, as `/proc/self/mountinfo` prints them.
+fn mountinfo_fields(path: &str) -> Option<(u64, String)> {
+    let _hook =
+        narf_filesystem::procfs::MountinfoHookGuard::install(crate::handlers::proc_ns_mountinfo);
+    let fd = call(
+        Syscall::Openat.raw(),
+        a3(AT_FDCWD, c"/proc/self/mountinfo".as_ptr() as u64, 0, 0),
+    )?;
+    if fd < 0 {
+        return None;
+    }
+    let mut body = alloc::vec::Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match call(
+            Syscall::Read.raw(),
+            a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
+        ) {
+            Some(n) if n > 0 => body.extend_from_slice(&buf[..n as usize]),
+            _ => break,
+        }
+    }
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+    let text = core::str::from_utf8(&body).ok()?;
+    let line = text
+        .lines()
+        .rfind(|line| line.split(' ').nth(4) == Some(path))?;
+    let (head, _) = line.split_once(" - ")?;
+    let id = head.split(' ').next()?.parse().ok()?;
+    let fields: alloc::vec::Vec<&str> = head.split(' ').skip(6).collect();
+    Some((id, fields.join(" ")))
+}
+
+/// `(mnt_propagation, mnt_peer_group, mnt_master)` from `statmount(2)`.
+fn statmount_propagation(id: u64) -> Option<(u64, u64, u64)> {
+    const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
+    const STATMOUNT_MNT_BASIC: u64 = 2;
+    let req: [u64; 4] = [32, id + MNT_UNIQUE_ID_OFFSET, STATMOUNT_MNT_BASIC, 0];
+    // `struct statmount`: mnt_propagation, mnt_peer_group and mnt_master are
+    // the 64-bit fields at 0x48, 0x50 and 0x58.
+    let mut sm = [0u64; 64];
+    let ret = call(
+        Syscall::Statmount.raw(),
+        a3(req.as_ptr() as u64, sm.as_mut_ptr() as u64, 512, 0),
+    );
+    (ret == Some(0)).then_some((sm[9], sm[10], sm[11]))
+}
+
+/// Attach an in-memory filesystem at `path` in `ns`, or in the initial
+/// namespace.
+fn attach(ns: Option<&MountNamespace>, path: &str) -> Result<(), &'static str> {
+    let auth = narf_filesystem::bootstrap_mount_authority();
+    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("abi-prop"));
+    match ns {
+        Some(ns) => ns.mount_arc_on_top(&auth, path, fs, 0, None),
+        None => narf_filesystem::registry().mount_arc_on_top(&auth, path, fs, 0, None),
+    }
+    .map(|_| ())
+    .map_err(|_| "attaching an in-memory filesystem failed")
+}
+
+fn smoke_abi_propagation_slave_after_unshare() -> TestResult {
+    with_setup(|| {
+        make_targets(&["/abi-prop"]);
+        let result = (|| {
+            if mount(c"none", c"/abi-prop", 0) != Some(0)
+                || change_type(c"/abi-prop", MS_SHARED) != Some(0)
+            {
+                return Err("could not set up a shared mount");
+            }
+            let (_, shared) = mountinfo_fields("/abi-prop").ok_or("no mountinfo row")?;
+            let group: u64 = shared
+                .strip_prefix("shared:")
+                .and_then(|group| group.parse().ok())
+                .ok_or("mountinfo does not show the peer group of a shared mount")?;
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+                return Err("unshare(CLONE_NEWNS) failed");
+            }
+            // What systemd and bubblewrap do right after it.
+            if change_type(c"/", MS_REC | MS_SLAVE) != Some(0) {
+                return Err("mount(NULL, /, MS_REC|MS_SLAVE) failed");
+            }
+            let (id, fields) = mountinfo_fields("/abi-prop").ok_or("no mountinfo row")?;
+            if fields != alloc::format!("master:{group}") {
+                return Err("mountinfo does not show the slave's master and nothing else");
+            }
+            if statmount_propagation(id) != Some((MS_SLAVE, 0, group)) {
+                return Err("statmount does not report the mount as a slave of that group");
+            }
+            attach(None, "/abi-prop/host")?;
+            if mountinfo_fields("/abi-prop/host").is_none() {
+                return Err("a host mount under the shared one did not reach the slave");
+            }
+            if narf_filesystem::registry()
+                .unmount_tree("/abi-prop/host")
+                .is_err()
+                || mountinfo_fields("/abi-prop/host").is_some()
+            {
+                return Err("the host's unmount did not reach the slave");
+            }
+            // Back to shared: a group of its own under the same master.
+            if change_type(c"/abi-prop", MS_SHARED) != Some(0) {
+                return Err("making a slave shared failed");
+            }
+            let (id, fields) = mountinfo_fields("/abi-prop").ok_or("no mountinfo row")?;
+            let own = fields
+                .strip_prefix("shared:")
+                .and_then(|rest| rest.strip_suffix(&alloc::format!(" master:{group}")))
+                .and_then(|own| own.parse::<u64>().ok());
+            match own {
+                Some(own)
+                    if own != group
+                        && statmount_propagation(id)
+                            == Some((MS_SHARED | MS_SLAVE, own, group)) => {}
+                _ => return Err("a shared slave does not show both of its groups"),
+            }
+            Ok(())
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        let _ = narf_filesystem::registry().unmount_tree("/abi-prop");
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_slave_after_unshare
+);
+
+fn smoke_abi_propagation_unbindable_and_mountpoint_rules() -> TestResult {
+    with_setup(|| {
+        make_targets(&["/abi-unb", "/abi-unb-to", "/abi-unb-dir"]);
+        let bind = |source, target| mount(source, target, MS_BIND);
+        let open_tree = || {
+            call(
+                Syscall::OpenTree.raw(),
+                a2(AT_FDCWD, c"/abi-unb".as_ptr() as u64, OPEN_TREE_CLONE),
+            )
+        };
+        let result = (|| {
+            if mount(c"none", c"/abi-unb", 0) != Some(0)
+                || change_type(c"/abi-unb", MS_UNBINDABLE) != Some(0)
+            {
+                return Err("could not set up an unbindable mount");
+            }
+            let (id, fields) = mountinfo_fields("/abi-unb").ok_or("no mountinfo row")?;
+            if fields != "unbindable" || statmount_propagation(id) != Some((MS_UNBINDABLE, 0, 0)) {
+                return Err("the mount is not reported as unbindable");
+            }
+            if bind(c"/abi-unb", c"/abi-unb-to") != Some(EINVAL) {
+                return Err("binding an unbindable mount must be -EINVAL");
+            }
+            if open_tree() != Some(EINVAL) {
+                return Err("open_tree(OPEN_TREE_CLONE) of an unbindable mount must be -EINVAL");
+            }
+            if change_type(c"/abi-unb", MS_PRIVATE) != Some(0)
+                || bind(c"/abi-unb", c"/abi-unb-to") != Some(0)
+            {
+                return Err("a mount made private again could not be bound");
+            }
+            // `do_change_type`: `if (!path_mounted(path)) return -EINVAL;`.
+            // runc walks up from its rootfs until this succeeds.
+            if change_type(c"/abi-unb-dir", MS_PRIVATE) != Some(EINVAL) {
+                return Err("changing the type of a plain directory must be -EINVAL");
+            }
+            Ok(())
+        })();
+        for path in ["/abi-unb-to", "/abi-unb"] {
+            let _ = narf_filesystem::registry().unmount_tree(path);
+        }
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_unbindable_and_mountpoint_rules
+);
+
+fn smoke_abi_propagation_detached_mount_keeps_its_group() -> TestResult {
+    with_setup(|| {
+        make_targets(&["/abi-det", "/abi-det-peer", "/abi-det-own"]);
+        let clone_to = |target: &core::ffi::CStr, propagation: u64| {
+            let fd = call(
+                Syscall::OpenTree.raw(),
+                a2(AT_FDCWD, c"/abi-det".as_ptr() as u64, OPEN_TREE_CLONE),
+            )
+            .filter(|fd| *fd >= 0)
+            .ok_or("open_tree(OPEN_TREE_CLONE) failed")? as u64;
+            // struct mount_attr { attr_set, attr_clr, propagation, userns_fd }
+            let attr: [u64; 4] = [0, 0, propagation, 0];
+            let set = propagation == 0
+                || call(
+                    Syscall::MountSetattr.raw(),
+                    a4(
+                        fd,
+                        c"".as_ptr() as u64,
+                        AT_EMPTY_PATH | AT_RECURSIVE,
+                        attr.as_ptr() as u64,
+                        32,
+                    ),
+                ) == Some(0);
+            let moved = call(
+                Syscall::MoveMount.raw(),
+                a4(
+                    fd,
+                    c"".as_ptr() as u64,
+                    AT_FDCWD,
+                    target.as_ptr() as u64,
+                    MOVE_MOUNT_F_EMPTY_PATH,
+                ),
+            );
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if set && moved == Some(0) {
+                Ok(())
+            } else {
+                Err("changing or attaching a detached mount failed")
+            }
+        };
+        let result = (|| {
+            if mount(c"none", c"/abi-det", 0) != Some(0)
+                || change_type(c"/abi-det", MS_SHARED) != Some(0)
+            {
+                return Err("could not set up a shared mount");
+            }
+            let (_, group) = mountinfo_fields("/abi-det").ok_or("no mountinfo row")?;
+            clone_to(c"/abi-det-peer", 0)?;
+            clone_to(c"/abi-det-own", MS_PRIVATE)?;
+            if mountinfo_fields("/abi-det-peer").map(|row| row.1) != Some(group) {
+                return Err("a clone of a shared mount did not stay in its peer group");
+            }
+            if mountinfo_fields("/abi-det-own").map(|row| row.1) != Some(String::new()) {
+                return Err("mount_setattr did not make the detached mount private");
+            }
+            attach(None, "/abi-det/sub")?;
+            if mountinfo_fields("/abi-det-peer/sub").is_none()
+                || mountinfo_fields("/abi-det-own/sub").is_some()
+            {
+                return Err("a mount must reach the clone in the group, and only that one");
+            }
+            Ok(())
+        })();
+        for path in ["/abi-det-own", "/abi-det-peer", "/abi-det"] {
+            let _ = narf_filesystem::registry().unmount_tree(path);
+        }
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_detached_mount_keeps_its_group
+);
+
+/// `propagate_mount_busy`: an unmount that would take a copy another
+/// namespace is using is -EBUSY.
+fn smoke_abi_propagation_unmount_sees_busy_copies() -> TestResult {
+    with_setup(|| {
+        const OTHER_TASK: u64 = 0x5052_4f50;
+        make_targets(&["/abi-busy", "/abi-busy-other"]);
+        let auth = narf_filesystem::bootstrap_mount_authority();
+        let result = (|| {
+            if mount(c"none", c"/abi-busy", 0) != Some(0)
+                || change_type(c"/abi-busy", MS_SHARED) != Some(0)
+            {
+                return Err("could not set up a shared mount");
+            }
+            let other = MountNamespace::snapshot_global();
+            if other
+                .bind_mount_on_top(&auth, "/abi-busy", "/abi-busy-other")
+                .is_err()
+            {
+                return Err("binding the shared mount in the other namespace failed");
+            }
+            attach(None, "/abi-busy/x")?;
+            set_task(OTHER_TASK);
+            crate::handlers::install_mount_namespace(OTHER_TASK, other.clone());
+            let entered = call(
+                Syscall::Chdir.raw(),
+                a0(c"/abi-busy-other/x".as_ptr() as u64),
+            );
+            set_task(FAKE_TASK);
+            if entered != Some(0) {
+                return Err("chdir into the propagated copy failed");
+            }
+            if umount(c"/abi-busy/x") != Some(EBUSY) {
+                return Err("unmounting a mount with a copy in use must be -EBUSY");
+            }
+            set_task(OTHER_TASK);
+            let left = call(Syscall::Chdir.raw(), a0(c"/".as_ptr() as u64));
+            set_task(FAKE_TASK);
+            if left != Some(0) || umount(c"/abi-busy/x") != Some(0) {
+                return Err("the unmount failed once the copy was no longer in use");
+            }
+            if other.list().iter().any(|path| path.ends_with("/x")) {
+                return Err("the unmount left copies in the other namespace");
+            }
+            Ok(())
+        })();
+        set_task(OTHER_TASK);
+        let _ = call(Syscall::Chdir.raw(), a0(c"/".as_ptr() as u64));
+        crate::handlers::clear_current_mount_namespace_for_test();
+        set_task(FAKE_TASK);
+        let _ = narf_filesystem::registry().unmount_tree("/abi-busy");
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_unmount_sees_busy_copies
+);

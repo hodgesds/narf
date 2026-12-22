@@ -265,6 +265,8 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
             || any_task_cwd_under(target.as_str())
             || any_task_root_under(target.as_str())
             || crate::mqueue::any_fd_path_under(target.as_str())
+            // `propagate_mount_busy`: the copies that would go with it.
+            || propagated_unmount_busy(target.as_str())
             // A shared mapping of one of its files holds the mount, as
             // `vma->vm_file` does on Linux.
             || device.is_some_and(crate::mapped_file::device_mapped))
@@ -288,22 +290,16 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap(
         );
     let _ = auth;
-    let unmount_one = |path: &str| {
-        if let Some(ns) = private_ns.as_ref() {
-            ns.unmount(path)
-        } else {
-            narf_filesystem::registry().unmount(&handle, path)
-        }
+    // `umount_tree(mnt, UMOUNT_PROPAGATE)`: a lazy unmount takes every mount
+    // below the target too, and either takes the copies on the mounts its
+    // parent propagates to.
+    let result = if lazy {
+        current_unmount_tree(target.as_str())
+    } else if let Some(ns) = private_ns.as_ref() {
+        ns.unmount(target.as_str())
+    } else {
+        narf_filesystem::registry().unmount(&handle, target.as_str())
     };
-    if lazy {
-        // Deepest first, so no entry is left parented on a popped mount.
-        let mut nested = submounts;
-        nested.sort_by_key(|path| core::cmp::Reverse(path.len()));
-        for path in &nested {
-            let _ = unmount_one(path.as_str());
-        }
-    }
-    let result = unmount_one(target.as_str());
     // A real mount (including the old root systemd detaches after pivot_root)
     // unmounts and returns 0. A racing unmount that emptied the slot between
     // the check above and here lands on `NotFound` → -EINVAL, Linux's answer

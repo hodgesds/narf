@@ -790,20 +790,59 @@ pub(crate) fn path_at_or_under(path: &str, prefix: &str) -> bool {
 /// root cannot be its cwd at all.
 fn any_task_cwd_under(target: &str) -> bool {
     CWD_TABLE.iter().any(|shard| {
-        shard.map.lock().as_ref().is_some_and(|m| {
-            m.iter().any(|(&task, cwd)| {
-                let visible = match root_dir_prefix(task) {
-                    Some(prefix) if prefix != "/" => match target.strip_prefix(prefix.as_str()) {
-                        Some("") => "/",
-                        Some(rest) => rest,
-                        None => return false,
-                    },
-                    _ => target,
-                };
-                path_at_or_under(cwd, visible)
-            })
-        })
+        shard
+            .map
+            .lock()
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|(&task, cwd)| cwd_under(task, cwd, target)))
     })
+}
+
+/// Is `cwd`, in `task`'s own view, at or under the host-absolute `target`?
+fn cwd_under(task: u64, cwd: &str, target: &str) -> bool {
+    let visible = match root_dir_prefix(task) {
+        Some(prefix) if prefix != "/" => match target.strip_prefix(prefix.as_str()) {
+            Some("") => "/",
+            Some(rest) => rest,
+            None => return false,
+        },
+        _ => target,
+    };
+    path_at_or_under(cwd, visible)
+}
+
+/// Does a task in the mount namespace `ns` — `None` is the initial one — have
+/// its cwd or root at or under `target`? [`any_task_cwd_under`] and
+/// [`any_task_root_under`] for a mount another namespace holds.
+fn any_task_dir_under_in(
+    ns: Option<&alloc::sync::Arc<narf_filesystem::MountNamespace>>,
+    target: &str,
+) -> bool {
+    let mut tasks: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for shard in &CWD_TABLE {
+        if let Some(m) = shard.map.lock().as_ref() {
+            tasks.extend(
+                m.iter()
+                    .filter_map(|(&task, cwd)| cwd_under(task, cwd, target).then_some(task)),
+            );
+        }
+    }
+    for shard in &ROOT_DIR_TABLE {
+        if let Some(m) = shard.map.lock().as_ref() {
+            tasks.extend(
+                m.iter()
+                    .filter_map(|(&task, root)| path_at_or_under(root, target).then_some(task)),
+            );
+        }
+    }
+    // Outside the shard locks: this may drop a namespace's last reference.
+    tasks
+        .into_iter()
+        .any(|task| match (mount_namespace_of(task), ns) {
+            (Some(task_ns), Some(ns)) => alloc::sync::Arc::ptr_eq(&task_ns, ns),
+            (None, None) => true,
+            _ => false,
+        })
 }
 
 /// Is any task's root directory at or under the host-absolute `target`?
@@ -5849,12 +5888,7 @@ const MS_MOVE: u64 = 1 << 13;
 const MS_REC: u64 = 1 << 14;
 // Mount-propagation flags. When any of these is set, Linux `mount(2)` ONLY
 // changes the propagation type of the mount already at `target` — source,
-// fstype and data are ignored and nothing new is mounted. NARF does not model
-// propagation (all mounts are effectively private), so honouring these as a
-// no-op success is the correct behaviour. systemd's generator/service sandbox
-// does `mount(NULL, "/", NULL, MS_SLAVE|MS_REC, NULL)` right after
-// `clone(CLONE_NEWNS)`; failing it aborted the sandbox fork ("Protocol error")
-// and left an empty generator dir that tripped systemd's rm_rf root-guard.
+// fstype and data are ignored and nothing new is mounted (`do_change_type`).
 const MS_UNBINDABLE: u64 = 1 << 17;
 const MS_PRIVATE: u64 = 1 << 18;
 const MS_SLAVE: u64 = 1 << 19;
@@ -6203,60 +6237,83 @@ pub(crate) fn current_mount_list() -> alloc::vec::Vec<alloc::string::String> {
         .unwrap_or_else(|| narf_filesystem::registry().list())
 }
 
-type DetachedMountSubtree = (
-    alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
-    alloc::vec::Vec<(
-        alloc::string::String,
-        alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
-    )>,
-);
-
-pub(crate) fn current_clone_mount_subtree(
+/// `__do_loopback` in the caller's mount namespace — see
+/// [`narf_filesystem::VfsRegistry::clone_mount_tree`].
+pub(crate) fn current_clone_mount_tree(
     path: &str,
     recursive: bool,
-) -> Option<DetachedMountSubtree> {
-    let base = if path == "/" {
-        "/"
+    detached: bool,
+) -> Result<alloc::vec::Vec<narf_filesystem::propagation::TreeMount>, narf_filesystem::FsError> {
+    let path = if path == "/" {
+        path
     } else {
         path.trim_end_matches('/')
     };
-    let root = current_clone_tree_at(base)?;
-    if !recursive {
-        return Some((root, alloc::vec::Vec::new()));
+    if let Some(ns) = current_mount_namespace() {
+        ns.clone_mount_tree(path, recursive, detached)
+    } else {
+        narf_filesystem::registry().clone_mount_tree(path, recursive, detached)
     }
-    let paths = current_mount_namespace()
-        .map(|ns| ns.list())
-        .unwrap_or_else(|| narf_filesystem::registry().list());
-    let mut seen = alloc::collections::BTreeSet::new();
-    let mut descendants = alloc::vec::Vec::new();
-    for mount_path in paths {
-        if mount_path.len() <= base.len()
-            || !mount_path.starts_with(base)
-            || (base != "/" && mount_path.as_bytes().get(base.len()) != Some(&b'/'))
-        {
-            continue;
-        }
-        let relative = if base == "/" {
-            alloc::format!("/{}", mount_path.trim_start_matches('/'))
+}
+
+/// Attach a tree of mounts, root first, on top at `path` (`graft_tree`).
+pub(crate) fn current_mount_tree_on_top(
+    authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
+    path: &str,
+    tree: alloc::vec::Vec<narf_filesystem::propagation::TreeMount>,
+) -> Result<(), narf_filesystem::FsError> {
+    if let Some(ns) = current_mount_namespace() {
+        ns.mount_tree_on_top(authority, path, tree)
+    } else {
+        narf_filesystem::registry().mount_tree_on_top(authority, path, tree)
+    }
+    .map(|_| ())
+}
+
+/// `do_set_group` in the caller's mount namespace.
+pub(crate) fn current_share_mount_group(
+    from: &str,
+    to: &str,
+) -> Result<(), narf_filesystem::FsError> {
+    if let Some(ns) = current_mount_namespace() {
+        ns.share_group(from, to)
+    } else {
+        narf_filesystem::registry().share_group(from, to)
+    }
+}
+
+/// `MNT_DETACH`: detach the topmost mount at `path` with every mount below
+/// it.
+fn current_unmount_tree(path: &str) -> Result<(), narf_filesystem::FsError> {
+    if let Some(ns) = current_mount_namespace() {
+        ns.unmount_tree(path)
+    } else {
+        narf_filesystem::registry().unmount_tree(path)
+    }
+}
+
+/// `propagate_mount_busy`: whether unmounting the mount at `target` would
+/// take a copy of it, on a mount its parent propagates to, that is in use — a
+/// task of that namespace has its cwd or root there, or a file was opened
+/// through it.
+fn propagated_unmount_busy(target: &str) -> bool {
+    let own = current_mount_namespace();
+    let copies = match own.as_ref() {
+        Some(ns) => ns.propagated_unmounts(target),
+        None => narf_filesystem::registry().propagated_unmounts(target),
+    };
+    if copies.is_empty() {
+        return false;
+    }
+    let ids: alloc::vec::Vec<u64> = copies.iter().map(|copy| copy.id).collect();
+    copies.iter().any(|copy| {
+        let ns = if copy.own {
+            own.as_ref()
         } else {
-            alloc::string::String::from(&mount_path[base.len()..])
+            copy.namespace.as_ref()
         };
-        if !seen.insert(relative.clone()) {
-            continue;
-        }
-        // A mount covered by a later one over a directory above it is out of
-        // reach from the source, and `current_fs_arc_at` would answer for
-        // its path with the covering filesystem instead.
-        let covering = current_covering_mount_info(&mount_path);
-        if covering.is_none_or(|(path, _)| path != mount_path) {
-            continue;
-        }
-        if let Some(fs) = current_fs_arc_at(&mount_path) {
-            descendants.push((relative, fs));
-        }
-    }
-    descendants.sort_by_key(|(relative, _)| relative.len());
-    Some((root, descendants))
+        any_task_dir_under_in(ns, &copy.path)
+    }) || crate::fd::names::any_on_mounts(&ids)
 }
 
 fn current_mount_list_with_names() -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
@@ -6337,21 +6394,13 @@ pub(crate) fn current_mount_arc_with_source(
     narf_filesystem::FsError,
 > {
     // `graft_tree`: a mount a task makes goes on top of whatever is mounted
-    // at or below `path`, and covers it.
-    let r = if let Some(ns) = current_mount_namespace() {
+    // at or below `path`, and covers it. Under a shared mount it is copied to
+    // every mount that receives from that one (`propagate_mnt`).
+    if let Some(ns) = current_mount_namespace() {
         ns.mount_arc_on_top(authority, path, fs, flags, devname)
     } else {
         narf_filesystem::registry().mount_arc_on_top(authority, path, fs, flags, devname)
-    };
-    // Mount propagation: a filesystem mount attached under a shared mount is
-    // mirrored into every peer namespace (Linux `propagate_mnt`). No-op unless
-    // the parent mount is shared. Propagated copies are attached through the raw
-    // namespace/registry methods (this wrapper's callees), never back through
-    // this wrapper, so there is no re-entrancy.
-    if r.is_ok() {
-        propagate_new_mount(path);
     }
-    r
 }
 
 /// `fs/namespace.c::path_mount` — the `MS_*` bits a caller passes to
@@ -6531,142 +6580,34 @@ fn current_child_mounts(
     }
 }
 
-/// Every DISTINCT private mount namespace currently installed, deduplicated by
-/// `Arc` pointer identity (tasks that share a namespace via fork/plain-clone map
-/// to the same Arc). Keyed on the pointer, NOT `ns.id()`: the id allocator
-/// returns 0 until the ns-id hook is installed (e.g. in kernel tests), so ids
-/// are not unique keys. The global registry (the initial namespace) is visited
-/// separately by callers through `narf_filesystem::registry()`.
-fn unique_private_mount_namespaces(
-) -> alloc::vec::Vec<alloc::sync::Arc<narf_filesystem::MountNamespace>> {
-    if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return alloc::vec::Vec::new();
-    }
-    let g = TASK_MOUNT_NS.lock();
-    let mut by_ptr: alloc::collections::BTreeMap<
-        usize,
-        alloc::sync::Arc<narf_filesystem::MountNamespace>,
-    > = alloc::collections::BTreeMap::new();
-    if let Some(map) = g.as_ref() {
-        for ns in map.values() {
-            let key = alloc::sync::Arc::as_ptr(ns) as *const () as usize;
-            by_ptr.entry(key).or_insert_with(|| ns.clone());
-        }
-    }
-    drop(g);
-    by_ptr.into_values().collect()
-}
-
-/// `fs/pnode.c::propagate_mnt` (peer-only first cut). After a mount is attached
-/// at `new_path` in the caller's current namespace, if the mount it was attached
-/// UNDER is shared (peer-group id != 0), replicate the new mount into every peer
-/// namespace at the corresponding path so the sub-mount is visible there too.
-///
-/// The copy SHARES the new mount's `Arc<dyn FsInstance>`, so every peer's copy
-/// points at the same underlying directory/superblock — this is what makes a
-/// file written through one peer's `/run/systemd/seats` visible through every
-/// other peer's, which is the whole point for logind's seat/session state.
-///
-/// Copies are attached through the RAW namespace/registry methods (not the
-/// `current_*` wrappers), so a propagated copy never re-propagates and this does
-/// not recurse. LINUX-GAP: copies are left private (group 0), so a further mount
-/// UNDER a propagated mount does not propagate on again, and one-way slave
-/// propagation is not modelled — sufficient for the shared-/run runtime state.
-fn propagate_new_mount(new_path: &str) {
-    // The parent mount is the mount covering the new mount's PARENT directory.
-    let parent_dir = match new_path.rfind('/') {
-        None => return,
-        Some(0) => "/",
-        Some(i) => &new_path[..i],
-    };
-    let Some((parent_path, parent_gid)) = current_covering_mount_info(parent_dir) else {
-        return;
-    };
-    if parent_gid == 0 {
-        // Parent is private — nothing propagates. This is the overwhelmingly
-        // common case, so it stays a single covering-mount lookup.
-        return;
-    }
-    // Relative path of the new mount beneath its parent mount, normalised to
-    // start with '/' for both the root-mount ("/") and nested-mount cases.
-    let parent_trim = if parent_path == "/" {
-        ""
-    } else {
-        parent_path.trim_end_matches('/')
-    };
-    if !new_path.starts_with(parent_trim) {
-        return;
-    }
-    let rel = &new_path[parent_trim.len()..];
-    if rel.is_empty() {
-        return;
-    }
-    // The just-attached mount's fs (shared into peers) and its per-mount flags.
-    let Some(fs) = current_fs_arc_at(new_path) else {
-        return;
-    };
-    let flags = current_mount_flags_at(new_path);
-    let auth = narf_filesystem::bootstrap_mount_authority();
-    // The origin namespace as an Arc (None = caller is in the global registry).
-    // Compared by pointer identity below, since ns ids are not reliably unique.
-    let origin_ns = current_mount_namespace();
-
-    let join = |peer: &str| -> alloc::string::String {
-        let peer_trim = if peer == "/" { "" } else { peer.trim_end_matches('/') };
-        alloc::format!("{peer_trim}{rel}")
-    };
-
-    // Peers in the global registry (the initial namespace). The origin is the
-    // global registry exactly when the caller has no private namespace.
-    for peer_path in narf_filesystem::registry().mount_paths_with_group(parent_gid) {
-        if origin_ns.is_none() && peer_path == parent_path {
-            continue;
-        }
-        let child = join(&peer_path);
-        let _ = narf_filesystem::registry().mount_arc_on_top(
-            &auth,
-            &child,
-            fs.clone(),
-            flags,
-            None,
-        );
-    }
-    // Peers in every distinct private namespace.
-    for ns in unique_private_mount_namespaces() {
-        let same_ns = origin_ns
-            .as_ref()
-            .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, &ns));
-        for peer_path in ns.mount_paths_with_group(parent_gid) {
-            if same_ns && peer_path == parent_path {
-                continue;
-            }
-            let child = join(&peer_path);
-            let _ = ns.mount_arc_on_top(&auth, &child, fs.clone(), flags, None);
-        }
-    }
-}
-
+/// `do_loopback`: bind the tree at `source` at `target`, on top, with the
+/// mounts below it when `recursive`. Those get the flags `child_flags`.
 fn current_bind_mount(
     authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
     source: &str,
     target: &str,
-) -> Result<
-    narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write>,
-    narf_filesystem::FsError,
-> {
-    // On top, as `do_loopback` grafts it (see `current_mount_arc_with_source`).
-    let r = if let Some(ns) = current_mount_namespace() {
-        ns.bind_mount_on_top(authority, source, target)
-    } else {
-        narf_filesystem::registry().bind_mount_on_top(authority, source, target)
-    };
-    // Mount propagation: a bind attached under a shared mount is mirrored into
-    // every peer namespace (Linux `propagate_mnt`). Only fires when the parent
-    // mount is shared, so a private-parent bind pays a single lookup.
-    if r.is_ok() {
-        propagate_new_mount(target);
+    recursive: bool,
+    child_flags: u64,
+) -> Result<(), narf_filesystem::FsError> {
+    let mut tree = current_clone_mount_tree(source, recursive, false)?;
+    for (index, mount) in tree.iter_mut().enumerate() {
+        mount.flags = if index == 0 { 0 } else { child_flags };
     }
-    r
+    current_mount_tree_on_top(authority, target, tree)
+}
+
+/// Whether `path_pivot_root` refuses this pivot because one of the mounts it
+/// would detach from or attach to is shared.
+pub(crate) fn current_pivot_would_propagate(
+    old_root: &str,
+    new_root: &str,
+    put_old: &str,
+) -> bool {
+    if let Some(ns) = current_mount_namespace() {
+        ns.pivot_would_propagate(old_root, new_root, put_old)
+    } else {
+        narf_filesystem::registry().pivot_would_propagate(old_root, new_root, put_old)
+    }
 }
 
 /// `pivot_root`'s reattachment of the old root — with every mount below it
@@ -6908,18 +6849,38 @@ pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
     let task = proc_pid_to_tid(pid);
     let mut s = alloc::string::String::new();
     use core::fmt::Write as _;
-    for (id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root) in
-        mountinfo_rows_seen_by(task)
+    for (
+        id,
+        parent,
+        visible,
+        name,
+        mnt_opts,
+        sb_opts,
+        super_flags,
+        source,
+        root,
+        propagation,
+    ) in mountinfo_rows_seen_by(task)
     {
         // Then the option halves: this attachment's MNT_* flags, the
         // filesystem's `show_options` text, and the superblock's `rw`/`ro` +
         // `show_sb_opts` (procfs renders the first before mountinfo's `-`
         // and the other two after it); then the source (`show_devname`, else
-        // `mnt_devname`) and the mount root's path inside its filesystem.
+        // `mnt_devname`), the mount root's path inside its filesystem and the
+        // propagation fields that go before the `-`.
         let _ = writeln!(
             s,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            id,
+            parent,
+            visible,
+            name,
+            mnt_opts,
+            sb_opts,
+            super_flags,
+            source,
+            root,
+            propagation
         );
     }
     Some(s)
@@ -6938,19 +6899,19 @@ pub(crate) fn mountinfo_rows_seen_by(task: u64) -> alloc::vec::Vec<narf_filesyst
         .map(|ns| ns.list_mountinfo_from(&process_root))
         .unwrap_or_else(|| narf_filesystem::registry().list_mountinfo_from(&process_root));
     rows.into_iter()
-        .filter_map(|(id, parent, path, name, mnt_opts, sb_opts, super_flags, source, root)| {
-            let visible = if process_root == "/" {
-                path
-            } else if path == process_root {
-                alloc::string::String::from("/")
-            } else if path.starts_with(process_root.as_str())
-                && path.as_bytes().get(process_root.len()) == Some(&b'/')
-            {
-                alloc::string::String::from(&path[process_root.len()..])
-            } else {
-                return None;
-            };
-            Some((id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root))
+        .filter_map(|mut row| {
+            if process_root != "/" {
+                row.2 = if row.2 == process_root {
+                    alloc::string::String::from("/")
+                } else {
+                    let rel = row.2.strip_prefix(process_root.as_str())?;
+                    if !rel.starts_with('/') {
+                        return None;
+                    }
+                    alloc::string::String::from(rel)
+                };
+            }
+            Some(row)
         })
         .collect()
 }

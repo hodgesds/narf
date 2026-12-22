@@ -58,6 +58,15 @@ fn pivot_lookup_dir(raw: &str, resolved: &str) -> Result<(), i64> {
     })
 }
 
+/// `path` as the mount table spells it: no trailing slash, but for `/`.
+fn host_path(path: &str) -> &str {
+    if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    }
+}
+
 pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let task = current_task_id();
@@ -121,6 +130,17 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
     // updated so it uses the old chroot prefix.
     let cwd_host = resolve_cwd_path(task, ".");
     let prior_root = root_dir_of(task).unwrap_or_else(|| alloc::string::String::from("/"));
+    // `path_pivot_root` moves mounts, which a shared parent would have to
+    // propagate: `if (IS_MNT_SHARED(old_mnt) || IS_MNT_SHARED(ex_parent) ||
+    // IS_MNT_SHARED(root_parent)) return -EINVAL;`, ahead of the -EBUSY below.
+    if current_pivot_would_propagate(
+        host_path(&prior_root),
+        host_path(&new_root_resolved),
+        host_path(&put_old_resolved),
+    ) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     // `new_mnt == root_mnt` → -EBUSY ("loop, on the same file system"): the
     // new root may not be the root the caller is already standing on, or the
     // swap would have nothing to move the old root onto. NARF compares the

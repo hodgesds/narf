@@ -297,3 +297,23 @@ pub(crate) fn any_under(prefix: &str) -> bool {
             .any(|(_, files)| live(files))
     })
 }
+
+/// Whether a live open file was opened through one of the mounts `ids`.
+pub(crate) fn any_on_mounts(ids: &[u64]) -> bool {
+    INDEX.iter().any(|shard| {
+        // A description may be closed by the time it is looked at, and this
+        // reference its last; its drop takes the shard lock.
+        let files: Vec<Arc<OpenFileDescription>> = shard
+            .names
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect();
+        files.iter().any(|file| {
+            file.name()
+                .and_then(|name| name.mount_id)
+                .is_some_and(|id| ids.contains(&id))
+        })
+    })
+}

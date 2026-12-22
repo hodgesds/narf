@@ -232,6 +232,7 @@ mod abi_populate_tests;
 mod abi_proc2_tests;
 mod abi_proc_tests;
 mod abi_procfd_tests;
+mod abi_propagation_tests;
 mod abi_ptrace_seize_tests;
 mod abi_pty_tests;
 mod abi_readahead_tests;

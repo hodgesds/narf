@@ -128,6 +128,7 @@ pub mod pipe_buffer;
 pub mod pipe_queue;
 pub mod posix_acl;
 pub mod procfs;
+pub mod propagation;
 pub mod root_bootlog;
 pub mod root_mount;
 pub mod root_selector;
@@ -154,6 +155,7 @@ mod mqueuefs_tests;
 mod page_cache_tests;
 mod posix_acl_tests;
 mod procsys_e2e_tests;
+mod propagation_tests;
 mod random_e2e_tests;
 mod securityfs_tests;
 mod sysfs_dmi_tests;
@@ -6456,12 +6458,10 @@ pub enum MntPropagation {
     Shared,
     /// `MS_PRIVATE` — leave any peer group; no propagation (the default).
     Private,
-    /// `MS_SLAVE` — receive propagation from the master peer group but do not
-    /// send. LINUX-GAP: NARF has no slave state yet, so this drops the mount to
-    /// private (the safe subset) rather than wiring a one-way master link.
+    /// `MS_SLAVE` — receive propagation from the peer group it was in, and
+    /// send none.
     Slave,
-    /// `MS_UNBINDABLE` — private and additionally not bind-mountable. LINUX-GAP:
-    /// the unbindable restriction is not tracked yet, so this behaves as private.
+    /// `MS_UNBINDABLE` — private and additionally not bind-mountable.
     Unbindable,
 }
 
@@ -6617,13 +6617,10 @@ pub struct Mount {
     /// `path_mount` derives from the caller's `MS_*`. An atomic because
     /// `mount -o remount` changes them in place on a live mount.
     flags: core::sync::atomic::AtomicU64,
-    /// Mount-propagation peer group — Linux's `struct mount.mnt_group_id`.
-    /// `0` means "private" (no propagation, the default). A non-zero value
-    /// is a peer-group id: every mount across every namespace that carries
-    /// the SAME non-zero group id is a peer, and a mount/unmount under any
-    /// one of them propagates to all the others (`MS_SHARED`). Atomic because
-    /// `mount --make-shared`/`--make-private` flip it on a live mount.
-    group_id: core::sync::atomic::AtomicU64,
+    /// Peer group, master and `MNT_UNBINDABLE` — Linux's `mnt_group_id`,
+    /// `mnt_share`, `mnt_master` and `mnt_slave` (see [`propagation`]).
+    /// Changed under the table's lock, through `&mut`.
+    propagation: propagation::MountPropagation,
     /// The source string the mount was made with — Linux's `mnt_devname`
     /// (`fc->source`, `"none"` for a `mount(2)` with no source), copied to
     /// a bind mount and to a namespace's copy of the mount. `None` for a
@@ -6911,7 +6908,7 @@ impl Mount {
             handle: Cap::<MountPoint, Write>::bootstrap(),
             id: alloc_mount_id(),
             flags: core::sync::atomic::AtomicU64::new(self.flags()),
-            group_id: core::sync::atomic::AtomicU64::new(self.group_id()),
+            propagation: self.propagation.clone(),
             devname: self.devname.clone(),
             // A reattachment shares the source mount's hold on its
             // owning module(s): the pin is per attachment, and this
@@ -6926,17 +6923,16 @@ impl Mount {
         self.flags.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// This mount's propagation peer-group id (`0` = private). See the
-    /// `group_id` field and [`alloc_mount_group_id`].
+    /// This mount's propagation peer-group id, `mnt_group_id`; `0` when it is
+    /// not shared.
     pub fn group_id(&self) -> u64 {
-        self.group_id.load(core::sync::atomic::Ordering::Acquire)
+        self.propagation.group_id()
     }
 
     /// Whether this mount is shared (a member of a peer group). Mirrors
-    /// Linux `IS_MNT_SHARED` (`fs/pnode.h`), which is exactly `mnt_group_id`
-    /// being non-zero after `set_mnt_shared`.
+    /// Linux `IS_MNT_SHARED` (`fs/pnode.h`).
     pub fn is_shared(&self) -> bool {
-        self.group_id() != 0
+        self.propagation.is_shared()
     }
 
     /// The dentry this attachment is grafted at (`mnt_mountpoint`),
@@ -6951,13 +6947,6 @@ impl Mount {
     /// `None` for the initial/root mount.
     pub fn parent(&self) -> Option<u64> {
         self.parent
-    }
-
-    /// Set (or clear, with `0`) this mount's peer-group id in place — Linux's
-    /// `set_mnt_shared` / `change_mnt_propagation` on a live mount.
-    pub fn set_group_id(&self, gid: u64) {
-        self.group_id
-            .store(gid, core::sync::atomic::Ordering::Release);
     }
 
     /// The source field `/proc/mounts` and `/proc/<pid>/mountinfo` print
@@ -7036,7 +7025,7 @@ impl MountLink {
 }
 
 /// One `/proc/<pid>/mountinfo` row: `(id, parent, path, fstype, mount
-/// options, show options, super flags, source, root)`.
+/// options, show options, super flags, source, root, propagation)`.
 ///
 /// The option fields are the halves Linux keeps apart and prints in
 /// different columns: `mount options` is this ATTACHMENT's `MNT_*` set
@@ -7076,15 +7065,17 @@ pub type MountInfoRow = (
     String,
     String,
     String,
+    propagation::PropagationInfo,
 );
 
 fn mountinfo_rows(mounts: &[Mount]) -> Vec<MountInfoRow> {
-    mountinfo_rows_of(&mounts.iter().collect::<Vec<_>>())
+    mountinfo_rows_of(&mounts.iter().collect::<Vec<_>>(), "/")
 }
 
 /// [`mountinfo_rows`] over a chosen subset of a table, still in attachment
-/// order; parents are found among the same subset.
-fn mountinfo_rows_of(mounts: &[&Mount]) -> Vec<MountInfoRow> {
+/// order, for a reader whose root is `root`; parents are found among the same
+/// subset.
+fn mountinfo_rows_of(mounts: &[&Mount], root: &str) -> Vec<MountInfoRow> {
     mounts
         .iter()
         .copied()
@@ -7113,6 +7104,7 @@ fn mountinfo_rows_of(mounts: &[&Mount]) -> Vec<MountInfoRow> {
                 sb_flags::render(sb_flags::of(&mount.fs)),
                 mount.source(),
                 mount.fs.show_root(),
+                propagation::PropagationInfo::of(mount, mounts, root),
             )
         })
         .collect()
@@ -7137,10 +7129,14 @@ fn mount_flags_for(mounts: &[Mount], abs: &str) -> Option<u64> {
 /// that directory before it. Shared by `mount_flags_for` /
 /// `mount_group_id_for`.
 fn covering_mount<'a>(mounts: &'a [Mount], abs: &str) -> Option<&'a Mount> {
+    covering_index(mounts, abs).map(|index| &mounts[index])
+}
+
+/// [`covering_mount`]'s place in the table.
+fn covering_index(mounts: &[Mount], abs: &str) -> Option<usize> {
     mounts
         .iter()
-        .rev()
-        .find(|mount| mount_covers_path(&mount.path, abs))
+        .rposition(|mount| mount_covers_path(&mount.path, abs))
 }
 
 fn mount_group_id_for(mounts: &[Mount], abs: &str) -> Option<u64> {
@@ -7261,23 +7257,21 @@ enum Placement {
     Beneath,
 }
 
-/// Put `mount` into `mounts` per `placement`. [`Placement::Beneath`] goes
-/// after the mounts already at its path (it is still stacked on them) and
-/// before the first later one below its path.
-fn attach_mount(mounts: &mut Vec<Mount>, mount: Mount, placement: Placement) {
+/// Where in `mounts` an attachment at `path` goes per `placement`.
+/// [`Placement::Beneath`] is after the mounts already at that path (it is
+/// still stacked on them) and before the first later one below it.
+fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
     if placement == Placement::OnTop {
-        mounts.push(mount);
-        return;
+        return mounts.len();
     }
     let stacked = mounts
         .iter()
-        .rposition(|m| m.path == mount.path)
+        .rposition(|m| m.path == path)
         .map_or(0, |index| index + 1);
-    let below = mounts[stacked..]
+    mounts[stacked..]
         .iter()
-        .position(|m| path_is_proper_descendant(&m.path, &mount.path))
-        .map_or(mounts.len(), |offset| stacked + offset);
-    mounts.insert(below, mount);
+        .position(|m| path_is_proper_descendant(&m.path, path))
+        .map_or(mounts.len(), |offset| stacked + offset)
 }
 
 #[inline]
@@ -7461,17 +7455,6 @@ fn notify_mount_change() {
 
 fn alloc_mount_id() -> u64 {
     NEXT_MOUNT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-}
-
-/// Peer-group ids start at 1 so `0` can mean "private" on every mount — the
-/// same convention Linux uses (`mnt_group_id == 0` is "no group").
-static NEXT_MOUNT_GROUP_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
-/// Allocate a fresh, never-zero mount-propagation peer-group id — Linux's
-/// `mnt_alloc_group_id`. `mount --make-shared` on a private mount calls this
-/// to mint the group the mount (and its future ns-clones) will share.
-pub fn alloc_mount_group_id() -> u64 {
-    NEXT_MOUNT_GROUP_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Reference the global VFS registry.
@@ -7946,7 +7929,15 @@ impl MountNamespace {
         }
     }
 
-    fn from_mounts(mounts: &[Mount], owner: Option<Arc<dyn NsOwner>>) -> Arc<Self> {
+    /// `copy_mnt_ns`: a namespace owned by `owner` holding a copy of each of
+    /// `mounts`, the table of one owned by `source_owner`.
+    fn from_mounts(
+        mounts: &[Mount],
+        source_owner: Option<&Arc<dyn NsOwner>>,
+        owner: Option<Arc<dyn NsOwner>>,
+    ) -> Arc<Self> {
+        let user_ns = |owner: Option<&Arc<dyn NsOwner>>| owner.map_or(0, |owner| owner.ns_id());
+        let same_user_ns = user_ns(source_owner) == user_ns(owner.as_ref());
         // Fresh ids for every copy, allocated first so parent ids can
         // be remapped old -> new: a copy's `parent` names the covering
         // mount's copy in THIS namespace, as `copy_mnt_ns` rewires
@@ -7975,19 +7966,18 @@ impl MountNamespace {
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
                 flags: core::sync::atomic::AtomicU64::new(m.flags()),
-                // Propagation: the clone INHERITS the source mount's peer-group
-                // id, so a shared mount's copy is a genuine PEER of the source
-                // across the two namespaces — Linux `clone_mnt` for a same-
-                // user_ns clone (`mnt_group_id = old->mnt_group_id`, then spliced
-                // into the peer ring; fs/namespace.c). This is exactly what makes
-                // a service sandbox's /run a peer of the host /run so mounts
-                // under it propagate both ways. LINUX-GAP: a clone into a
-                // DIFFERENT user namespace should instead become a SLAVE
-                // (group_id 0, one-way host->child); NARF has no slave state yet,
-                // so cross-user_ns clones are treated as peers. Service sandboxes
-                // are mount namespaces in the same user namespace, so the peer
-                // path is the one that matters here.
-                group_id: core::sync::atomic::AtomicU64::new(m.group_id()),
+                // Propagation: a copy in the same user namespace is a peer of
+                // a shared mount, and a slave of the same master as a slave
+                // (`clone_mnt`). This is what makes a service sandbox's /run
+                // a peer of the host's, so mounts under it propagate both
+                // ways. A copy in another user namespace only receives
+                // (`CL_SHARED_TO_SLAVE`): what is mounted there must not
+                // reach the host.
+                propagation: if same_user_ns {
+                    m.propagation.clone()
+                } else {
+                    m.propagation.for_other_user_ns()
+                },
                 // `clone_mnt`: `mnt->mnt_devname = old->mnt_devname`.
                 devname: m.devname.clone(),
                 // A namespace clone is a new attachment over the same
@@ -8035,8 +8025,11 @@ impl MountNamespace {
     /// [`Self::snapshot_global`] recording the creating task's user
     /// namespace, per `copy_mnt_ns`'s `new_ns->user_ns = get_user_ns(user_ns)`.
     pub fn snapshot_global_owned_by(owner: Option<Arc<dyn NsOwner>>) -> Arc<Self> {
+        // `copy_mnt_ns` copies under namespace_sem: a mount being attached
+        // reaches the copy, one way or the other.
+        let _topology = propagation::TOPOLOGY.lock();
         let g = REGISTRY.inner.lock();
-        Self::from_mounts(&g, owner)
+        Self::from_mounts(&g, None, owner)
     }
 
     /// The user namespace this mount namespace belongs to, if it is not the
@@ -8058,8 +8051,9 @@ impl MountNamespace {
     /// that unshares a user namespace and then a mount namespace owns the
     /// result even though it copied a table it did not own.
     pub fn snapshot_owned_by(&self, owner: Option<Arc<dyn NsOwner>>) -> Arc<Self> {
+        let _topology = propagation::TOPOLOGY.lock();
         let g = self.store().inner.lock();
-        Self::from_mounts(&g, owner)
+        Self::from_mounts(&g, self.owner.as_ref(), owner)
     }
 
     /// Stable namespace id (nsfs inode in Linux).
@@ -8308,24 +8302,8 @@ impl MountNamespace {
         mount_group_id_for(&q, abs)
     }
 
-    /// Paths of every mount in this namespace whose peer-group id is exactly
-    /// `gid` (which must be non-zero). These are the local members of a peer
-    /// group — mount propagation attaches a copy of a new child mount at each.
-    pub fn mount_paths_with_group(&self, gid: u64) -> Vec<String> {
-        if gid == 0 {
-            return Vec::new();
-        }
-        let q = self.store().inner.lock();
-        q.iter()
-            .filter(|m| m.group_id() == gid)
-            .map(|m| m.path.clone())
-            .collect()
-    }
-
     /// `(path, group_id)` of the mount covering `abs` in this namespace, by the
-    /// rule resolution uses (`covering_mount`). Used to find a just-attached mount's
-    /// PARENT mount (call with the new mount's parent directory) to decide
-    /// whether propagation applies.
+    /// rule resolution uses (`covering_mount`).
     pub fn covering_mount_info(&self, abs: &str) -> Option<(String, u64)> {
         let q = self.store().inner.lock();
         covering_mount(&q, abs).map(|m| (m.path.clone(), m.group_id()))
@@ -8468,40 +8446,51 @@ impl MountNamespace {
             .attach_bind(authority, source, target, Placement::OnTop)
     }
 
-    /// Detach the topmost mount at `path` from this private namespace.
+    /// Detach the topmost mount at `path` from this private namespace, and
+    /// from every mount its parent propagates to.
     pub fn unmount(&self, path: &str) -> Result<(), FsError> {
-        let store = self.store();
-        let mut q = store.inner.lock();
-        let index = q
-            .iter()
-            .rposition(|m| m.path == path)
-            .ok_or(FsError::NotFound)?;
-        let mount = q.remove(index);
-        let last_at_path = !q.iter().any(|m| m.path == path);
-        store.publish_lookup_locked(&q);
-        store
-            .mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        if last_at_path {
-            if let Some(mountpoint) = &mount.mountpoint {
-                // A synthesised placeholder must not outlive the
-                // last mount at its name in this table: the name is
-                // absent from the covering filesystem again. Other
-                // namespaces sharing the placeholder cross by their
-                // own table consult.
-                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
-            }
-        }
-        // Linux removes the attachment under namespace_lock, then releases
-        // mount references after namespace_unlock for the same reason: final
-        // filesystem/dentry destructors may take unrelated locks or wake work.
-        // The last mount of the superblock shuts it down before returning
-        // (`cleanup_mnt` → `deactivate_super`).
-        let Mount { active, .. } = mount;
-        super_active::deactivate(active);
-        notify_mount_change();
-        Ok(())
+        self.store().detach(path, false)
+    }
+
+    /// [`VfsRegistry::unmount_tree`] in this namespace's table.
+    pub fn unmount_tree(&self, path: &str) -> Result<(), FsError> {
+        self.store().unmount_tree(path)
+    }
+
+    /// [`VfsRegistry::propagated_unmounts`] in this namespace's table.
+    pub fn propagated_unmounts(&self, path: &str) -> Vec<propagation::PropagatedMount> {
+        self.store().propagated_unmounts(path)
+    }
+
+    /// [`VfsRegistry::clone_mount_tree`] in this namespace's table.
+    pub fn clone_mount_tree(
+        &self,
+        path: &str,
+        recursive: bool,
+        detached: bool,
+    ) -> Result<Vec<propagation::TreeMount>, FsError> {
+        self.store().clone_mount_tree(path, recursive, detached)
+    }
+
+    /// [`VfsRegistry::mount_tree_on_top`] in this namespace's table.
+    pub fn mount_tree_on_top(
+        &self,
+        authority: &Cap<MountPoint, Grant>,
+        path: &str,
+        tree: Vec<propagation::TreeMount>,
+    ) -> Result<Cap<MountPoint, Write>, FsError> {
+        self.store().mount_tree_on_top(authority, path, tree)
+    }
+
+    /// [`VfsRegistry::share_group`] in this namespace's table.
+    pub fn share_group(&self, from: &str, to: &str) -> Result<(), FsError> {
+        self.store().share_group(from, to)
+    }
+
+    /// [`VfsRegistry::pivot_would_propagate`] in this namespace's table.
+    pub fn pivot_would_propagate(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
+        self.store()
+            .pivot_would_propagate(old_root, new_root, put_old)
     }
 
     /// [`VfsRegistry::attach_old_root`] in this namespace's table.
@@ -8522,7 +8511,7 @@ impl MountNamespace {
     /// Move the topmost mount at `source`, with the mounts below it, to
     /// `target` (see `move_mount_tree`).
     pub fn move_mount(&self, source: &str, target: &str) -> Result<(), FsError> {
-        self.store().move_mount_internal(source, target)
+        self.store().move_tree(source, target)
     }
 }
 
@@ -9188,22 +9177,8 @@ impl VfsRegistry {
             return (None, None);
         };
         let rel = &path[covering.rel_start..];
-        let mut components = rel.split('/').filter(|c| !c.is_empty()).peekable();
-        if components.peek().is_none() {
-            return (Some(covering.root), Some(covering.id));
-        }
-        let mut current = covering.root;
-        while let Some(component) = components.next() {
-            let leaf = components.peek().is_none();
-            let Some(child) = attach_child_dentry(&current, component, leaf.then_some(fs)) else {
-                return (None, Some(covering.id));
-            };
-            if !leaf && child.directory().is_none() {
-                return (None, Some(covering.id));
-            }
-            current = child;
-        }
-        (Some(current), Some(covering.id))
+        let mountpoint = propagation::graft_dentry(covering.root, rel, fs);
+        (mountpoint, Some(covering.id))
     }
 
     /// Pin the covering mount from one immutable table version. The returned
@@ -9306,52 +9281,14 @@ impl VfsRegistry {
         fs: F,
         flags: u64,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
-        authority.check_live()?;
-        let handle: Cap<MountPoint, Write> = Cap::<MountPoint, Write>::bootstrap();
-        let arc: Arc<dyn FsInstance> = Arc::new(fs);
-        let flags = if arc.always_read_only() {
-            flags | mnt_flags::READONLY
-        } else {
-            flags
-        };
-        let root = pathwalk::Dentry::root(arc.root());
-        // Pins are taken before the mount-table lock, so no lock order
-        // is introduced with the module registry.
-        let module_pins = mount_module_pins(&arc, None)?;
-        let active = super_active::activate(&arc, module_pins.clone());
-        // The mountpoint/parent are resolved against the pre-attach table,
-        // before the writer lock (see `mountpoint_for_attach`).
-        let (mountpoint, parent) = self.mountpoint_for_attach(path, arc.as_ref());
-        let mut q = self.inner.lock();
-        attach_mount(
-            &mut q,
-            Mount {
-                path: alloc::string::String::from(path),
-                fs: arc,
-                root,
-                mountpoint,
-                parent,
-                handle,
-                id: alloc_mount_id(),
-                flags: core::sync::atomic::AtomicU64::new(flags),
-                // A freshly created mount is PRIVATE (no peer group) until
-                // `mount --make-shared` marks it, exactly as Linux mounts start
-                // with `mnt_group_id == 0`. Propagation of a new mount UNDER an
-                // already-shared parent is handled by the attach path, not here.
-                group_id: core::sync::atomic::AtomicU64::new(0),
-                devname: None,
-                module_pins,
-                active,
-            },
+        self.attach_arc(
+            authority,
+            path,
+            Arc::new(fs),
+            flags,
+            None,
             Placement::Beneath,
-        );
-        self.publish_lookup_locked(&q);
-        note_mnt_flags(flags);
-        self.mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        notify_mount_change();
-        Ok(handle)
+        )
     }
 
     /// Mount with a pre-built `Arc<dyn FsInstance>`. Used by the
@@ -9424,52 +9361,30 @@ impl VfsRegistry {
         placement: Placement,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         authority.check_live()?;
-        let flags = if fs.always_read_only() {
-            flags | mnt_flags::READONLY
-        } else {
-            flags
+        // A freshly created mount is PRIVATE, exactly as Linux mounts start
+        // with `mnt_group_id == 0`; under a shared mount it becomes shared
+        // and its copies go to the mounts that receive from that one.
+        let mount = propagation::TreeMount {
+            path: String::new(),
+            fs,
+            flags,
+            devname: devname.map(Arc::from),
+            propagation: propagation::MountPropagation::default(),
         };
-        let handle: Cap<MountPoint, Write> = Cap::<MountPoint, Write>::bootstrap();
-        let root = pathwalk::Dentry::root(fs.root());
-        // Pins are taken before the mount-table lock, so no lock order
-        // is introduced with the module registry.
-        let module_pins = mount_module_pins(&fs, devname)?;
-        let active = super_active::activate(&fs, module_pins.clone());
-        // The mountpoint/parent are resolved against the pre-attach table,
-        // before the writer lock (see `mountpoint_for_attach`). `attach_bind`
-        // funnels through here, so a bind records the mountpoint of its
-        // target the same way a fresh mount does.
-        let (mountpoint, parent) = self.mountpoint_for_attach(path, fs.as_ref());
-        let mut q = self.inner.lock();
-        attach_mount(
-            &mut q,
-            Mount {
-                path: alloc::string::String::from(path),
-                fs,
-                root,
-                mountpoint,
-                parent,
-                handle,
-                id: alloc_mount_id(),
-                flags: core::sync::atomic::AtomicU64::new(flags),
-                // A freshly created mount is PRIVATE (no peer group) until
-                // `mount --make-shared` marks it, exactly as Linux mounts start
-                // with `mnt_group_id == 0`. Propagation of a new mount UNDER an
-                // already-shared parent is handled by the attach path, not here.
-                group_id: core::sync::atomic::AtomicU64::new(0),
-                devname: devname.map(Arc::from),
-                module_pins,
-                active,
-            },
-            placement,
-        );
-        self.publish_lookup_locked(&q);
-        note_mnt_flags(flags);
-        self.mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        notify_mount_change();
-        Ok(handle)
+        self.attach_new_tree(path, alloc::vec![mount], placement)
+    }
+
+    /// Attach a tree a task built — a recursive bind or a detached mount
+    /// object, root first (`graft_tree` -> `attach_recursive_mnt`) — on top
+    /// of whatever is mounted at or below `path`.
+    pub fn mount_tree_on_top(
+        &self,
+        authority: &Cap<MountPoint, Grant>,
+        path: &str,
+        tree: Vec<propagation::TreeMount>,
+    ) -> Result<Cap<MountPoint, Write>, FsError> {
+        authority.check_live()?;
+        self.attach_new_tree(path, tree, Placement::OnTop)
     }
 
     /// POSIX-2017 bind mount: register `target` as a synthetic mount
@@ -9515,16 +9430,15 @@ impl VfsRegistry {
         // Resolve the covering mount first, then walk the remaining
         // directory components. Linux permits binding any directory, not only
         // a filesystem root; systemd relies on that while constructing a
-        // service's private mount namespace.
-        let source_mount = self
-            .lookup_covering_mount(source)
-            .ok_or(FsError::NotFound)?;
-        let rel = String::from(&source[source_mount.rel_start..]);
-        // A directory source binds as a subtree; a FILE source binds as a
-        // single file (mount --bind of a file).
-        let bind = build_bind_fs(&source_mount.fs, source_mount.root, &rel)?;
-        let devname = source_mount.devname.as_deref();
-        self.attach_arc(authority, target, bind, 0, devname, placement)
+        // service's private mount namespace. A directory source binds as a
+        // subtree; a FILE source binds as a single file (mount --bind of a
+        // file). The bind joins the source mount's peer group, or its
+        // master's slaves (`clone_mnt`).
+        let mut tree = self.clone_mount_tree(source, false, false)?;
+        for mount in &mut tree {
+            mount.flags = 0;
+        }
+        self.attach_new_tree(target, tree, placement)
     }
 
     /// Mount a writable overlay at `path`: the directory currently visible at
@@ -9593,19 +9507,6 @@ impl VfsRegistry {
         mount_group_id_for(&q, abs)
     }
 
-    /// Paths of every mount in this registry whose peer-group id is exactly
-    /// `gid` (non-zero). See [`MountNamespace::mount_paths_with_group`].
-    pub fn mount_paths_with_group(&self, gid: u64) -> Vec<String> {
-        if gid == 0 {
-            return Vec::new();
-        }
-        let q = self.inner.lock();
-        q.iter()
-            .filter(|m| m.group_id() == gid)
-            .map(|m| m.path.clone())
-            .collect()
-    }
-
     /// `(path, group_id)` of the mount covering `abs` — see
     /// [`MountNamespace::covering_mount_info`].
     pub fn covering_mount_info(&self, abs: &str) -> Option<(String, u64)> {
@@ -9641,46 +9542,6 @@ impl VfsRegistry {
         drop(q);
         notify_mount_change();
         true
-    }
-
-    /// `fs/namespace.c::do_change_type` — change the propagation type of the
-    /// mount at `path` (and, when `recursive`, every mount beneath it). Returns
-    /// `false` when no mount exists at `path` (the caller maps that to ENOENT,
-    /// as `do_change_type` does when `path_mounted` fails).
-    ///
-    /// `MS_SHARED` mints a fresh peer-group id for any affected mount that is
-    /// still private (Linux `invent_group_ids` + `set_mnt_shared`, distinct id
-    /// per mount so each mountpoint propagates independently). The other types
-    /// drop the mount out of its peer group — full one-way slave and unbindable
-    /// semantics are the LINUX-GAP noted on [`MntPropagation`].
-    pub fn change_propagation_at(&self, path: &str, prop: MntPropagation, recursive: bool) -> bool {
-        let q = self.inner.lock();
-        let mut found = false;
-        for m in q.iter() {
-            let affected =
-                m.path == path || (recursive && path_is_proper_descendant(&m.path, path));
-            if !affected {
-                continue;
-            }
-            found = true;
-            match prop {
-                MntPropagation::Shared => {
-                    if m.group_id() == 0 {
-                        m.set_group_id(alloc_mount_group_id());
-                    }
-                }
-                MntPropagation::Private | MntPropagation::Slave | MntPropagation::Unbindable => {
-                    m.set_group_id(0)
-                }
-            }
-        }
-        drop(q);
-        if found {
-            self.mountinfo_generation
-                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-            notify_mount_change();
-        }
-        found
     }
 
     /// Mount identity and hierarchy in attachment order.
@@ -9744,7 +9605,7 @@ impl VfsRegistry {
         }
         drop(pivots);
         let visible: Vec<&Mount> = q.iter().filter(|m| !hidden.contains(&m.id)).collect();
-        mountinfo_rows_of(&visible)
+        mountinfo_rows_of(&visible, root)
     }
 
     /// `pivot_root`'s `attach_mnt(root_mnt, old_mnt, old_mp)`: attach the old
@@ -9811,6 +9672,7 @@ impl VfsRegistry {
             Some(fs) => self.mountpoint_for_attach(put_old, fs.as_ref()),
             None => (None, None),
         };
+        let topology = propagation::TOPOLOGY.lock();
         let mut q = self.inner.lock();
         let new_top = q.iter().rposition(|m| m.path == new_root);
         let in_new_root = |index: usize, mount: &Mount| {
@@ -9834,7 +9696,7 @@ impl VfsRegistry {
                 flags: core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root).map_or(0, Mount::flags),
                 ),
-                group_id: core::sync::atomic::AtomicU64::new(0),
+                propagation: propagation::MountPropagation::default(),
                 devname,
                 // The reattached old root shares the covering mount's
                 // hold on its owning module(s).
@@ -9892,6 +9754,12 @@ impl VfsRegistry {
         let mut copies = alloc::vec![root_id];
         copies.extend(below.iter().map(|mount| mount.id));
         let new_root_mount = new_top.map(|top| q[top].id);
+        // Each copy and the entry it was made from are one mount, and the
+        // copy is it now: the entry left at the old path takes no part in
+        // propagation, or what the copy receives would appear there again.
+        for mount in q.iter_mut().filter(|mount| originals.contains(&mount.id)) {
+            mount.propagation = propagation::MountPropagation::default();
+        }
         q.push(root_copy);
         q.extend(below);
         {
@@ -9915,6 +9783,7 @@ impl VfsRegistry {
         self.mountinfo_generation
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         drop(q);
+        drop(topology);
         notify_mount_change();
         Ok(root_id)
     }
@@ -10277,35 +10146,10 @@ impl VfsRegistry {
     pub fn unmount(&self, handle: &Cap<MountPoint, Write>, path: &str) -> Result<(), FsError> {
         handle.check_live()?;
 
-        let mut q = self.inner.lock();
-        // Pop the TOPMOST mount at `path` (last pushed) and preserve the order
-        // of the rest: with stacking, `rposition` + `remove` reveal the mount
-        // directly below, matching Linux umount. `swap_remove` would reorder the
-        // vec and corrupt which stacked mount resolves as visible.
-        let pos = q
-            .iter()
-            .rposition(|m| m.path == path)
-            .ok_or(FsError::NotFound)?;
-        let m = q.remove(pos);
-        let last_at_path = !q.iter().any(|mount| mount.path == path);
-        self.publish_lookup_locked(&q);
-        self.mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        if last_at_path {
-            if let Some(mountpoint) = &m.mountpoint {
-                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
-            }
-        }
-        // Linux removes the attachment under namespace_lock, then releases
-        // mount references after namespace_unlock. Keep arbitrary filesystem
-        // and dentry destructors out of this IRQ-safe writer critical section.
-        // The last mount of the superblock shuts it down before returning
-        // (`cleanup_mnt` → `deactivate_super`).
-        let Mount { active, .. } = m;
-        super_active::deactivate(active);
-        notify_mount_change();
-        Ok(())
+        // The TOPMOST mount at `path` (last attached) goes and the order of
+        // the rest is preserved: with stacking, that reveals the mount
+        // directly below, matching Linux umount.
+        self.detach(path, false)
     }
 
     /// Move a mounted filesystem from `source`, with the mounts below it, to
@@ -10317,48 +10161,7 @@ impl VfsRegistry {
         target: &str,
     ) -> Result<(), FsError> {
         authority.check_live()?;
-        self.move_mount_internal(source, target)
-    }
-
-    /// [`Self::move_mount`] without the authority check, for the
-    /// namespace wrapper. The moved root is re-grafted at `target`:
-    /// its mountpoint and parent are resolved (synthesising a
-    /// placeholder when `target` is a fresh name) before the move,
-    /// and a synthesised placeholder at `source` is invalidated when
-    /// no mount remains there. Descendants keep their internal
-    /// mountpoints and parents — the same `Mount` objects move.
-    fn move_mount_internal(&self, source: &str, target: &str) -> Result<(), FsError> {
-        if target == source || path_is_proper_descendant(target, source) {
-            return Err(FsError::SymlinkLoop);
-        }
-        let (fs, _) = self.lookup_exact_mount(source).ok_or(FsError::NotFound)?;
-        let (target_mountpoint, target_parent) = self.mountpoint_for_attach(target, fs.as_ref());
-        let mut q = self.inner.lock();
-        let source_mountpoint = q
-            .iter()
-            .rev()
-            .find(|m| m.path == source)
-            .and_then(|m| m.mountpoint.clone());
-        // Overmount is allowed: moving onto an occupied path stacks (see `mount`).
-        move_mount_tree(&mut q, source, target)?;
-        if target_parent.is_some() {
-            if let Some(moved) = q.iter_mut().rev().find(|m| m.path == target) {
-                moved.mountpoint = target_mountpoint;
-                moved.parent = target_parent;
-            }
-        }
-        let source_vacated = !q.iter().any(|m| m.path == source);
-        self.publish_lookup_locked(&q);
-        self.mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        if source_vacated {
-            if let Some(mountpoint) = &source_mountpoint {
-                pathwalk::invalidate_mountpoint_placeholder(mountpoint);
-            }
-        }
-        notify_mount_change();
-        Ok(())
+        self.move_tree(source, target)
     }
 
     /// Run `f` against the named mount's `FsInstance`. Returns `None`

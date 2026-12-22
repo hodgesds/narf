@@ -134,8 +134,10 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
                 descendants: alloc::vec![(
                     String::from("/child"),
                     Arc::new(ReleaseProbe(child_released.clone())),
+                    MountPropagation::default(),
                 )],
                 devname: None,
+                propagation: MountPropagation::default(),
             },
         )
     });
@@ -216,6 +218,7 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
                 fs,
                 descendants: alloc::vec::Vec::new(),
                 devname: None,
+                propagation: MountPropagation::default(),
             },
         )
     });

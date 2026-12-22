@@ -43,10 +43,19 @@ fn fixture() -> Result<(MountObject, u64), &'static str> {
         MountObject {
             fs,
             descendants: alloc::vec![
-                (String::from("/sub/mounted"), mounted),
-                (String::from("/sibling"), unrelated)
+                (
+                    String::from("/sub/mounted"),
+                    mounted,
+                    MountPropagation::default()
+                ),
+                (
+                    String::from("/sibling"),
+                    unrelated,
+                    MountPropagation::default()
+                )
             ],
             devname: Some(String::from("source-device")),
+            propagation: MountPropagation::default(),
         },
         sub.ino(),
     ))
@@ -158,6 +167,7 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
                     fs: host.clone(),
                     descendants: alloc::vec::Vec::new(),
                     devname: Some(String::from("caller-device")),
+                    propagation: MountPropagation::default(),
                 })
             })
             .map_err(|_| "absolute link lookup failed")?;
