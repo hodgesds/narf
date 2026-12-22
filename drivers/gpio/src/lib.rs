@@ -13,12 +13,13 @@
 //!   enable / level / polarity all in that single dword. The whole
 //!   block shares one GSI; the ISR scans pin status registers and
 //!   dispatches.
-//! - `intel_pch` — Intel PCH GPIO Stage-0 scaffold (Tiger Lake +
-//!   Alder Lake + Raptor Lake + Meteor Lake). Discovery only:
-//!   decodes `_CRS` `Memory32Fixed` per community, reads `REVID` /
-//!   `PADBAR`, registers the controller into the shared registry
-//!   so i2c-hid-bind can resolve a `GpioInt::resource_source`
-//!   referring to a PCH GPIO block. Pin programming is Stage-1.
+//! - `intel_pinctrl` — Intel PCH GPIO for the SoCs Linux has pinctrl
+//!   tables for (`intel_pinctrl_tables`, Sunrisepoint through Meteor
+//!   Lake): one controller per ACPI device, named by its path, with
+//!   pins in the ACPI GPIO number space, so `_AEI`, `GpioInt` and GPIO
+//!   OpRegions reach the right pads.
+//! - `intel_pch` — the older per-community Intel driver, kept for the
+//!   Intel HIDs without a table (registered as `<path>.C<n>`).
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -34,6 +35,8 @@ pub mod bitbang;
 pub mod chardev;
 pub mod gpiochip_dev;
 pub mod intel_pch;
+pub mod intel_pinctrl;
+pub mod intel_pinctrl_tables;
 pub mod registry;
 
 use alloc::vec::Vec;

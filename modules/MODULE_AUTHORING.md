@@ -375,10 +375,13 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_serial_tx` | `(u64, u32, *mut u8, usize, *mut usize) -> i32` | take bytes writers queued on the node |
 | `narf_usb_serial_rx` | `(u64, u32, *const u8, usize) -> i32` | deliver received bytes to readers; returns bytes accepted |
 | `narf_usb_set_interface` | `(u64, u8, u8, usize, u64, *mut u64) -> i32` | select an alternate setting: reconfigure its endpoints (isochronous IN included) and send `SET_INTERFACE`; `-16` while a transfer is pending on the old endpoints; returns a request id |
-| `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats come from its descriptors; the event callback runs on each STREAMON / STREAMOFF |
+| `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats and controls come from its descriptors; the event callback runs on each STREAMON / STREAMOFF and each relayed control request |
 | `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as five `u32`s `[seq, op (1 start, 2 stop), fourcc, width, height]`; `-11` when none waits |
 | `narf_usb_video_done` | `(u64, u32, u32, i32) -> i32` | answer request `seq` with 0 or a negative errno (which fails the ioctl) |
 | `narf_usb_video_frame` | `(u64, u32, *const u8, usize) -> i32` | deliver one whole frame (at most 32 MiB) to the node's readers |
+| `narf_usb_video_interval` | `(u64, u32, *mut u32) -> i32` | the frame interval (100 ns units) the latest start request asks for: the `VIDIOC_S_PARM` choice snapped to the frame size, 30 fps by default |
+| `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, SET_CUR data]`, for the camera's VideoControl interface; `-11` when none waits |
+| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 8), or a negative errno |
 | `narf_blk_register` | `(u64, *const u8, usize, *const u64, usize, u64) -> i32` | publish a disk: name, geometry `[block size, capacity, max blocks, flags]`, request callback, cookie |
 | `narf_blk_copy_in` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a write request: copy request bytes into one of the module's DMA buffers |
 | `narf_blk_copy_out` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a read request: copy DMA buffer bytes into the request |

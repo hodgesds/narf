@@ -2547,10 +2547,10 @@ fn smoke_umount_keeps_sole_global_proc_mount() -> TestResult {
 }
 kernel_test_in!("userspace/mount", smoke_umount_keeps_sole_global_proc_mount);
 
-// ── Smoke 15: propagation-only mount is a no-op success ────────────
+// ── Smoke 15: a propagation-only mount call mounts nothing ─────────
 // mount(NULL, target, NULL, MS_SLAVE|MS_REC) / MS_PRIVATE changes only the
-// propagation type of an existing mount. NARF has no propagation model, so
-// it returns success and creates NO new mount at the target.
+// propagation type of the mount at the target, and is -EINVAL where there is
+// none. Either way there is no new mount.
 // systemd does `mount(NULL, "/", NULL, MS_SLAVE|MS_REC, NULL)` right after
 // clone(CLONE_NEWNS); failing it aborts the sandbox ("Protocol error").
 // Linux ref: fs/namespace.c:do_change_type.
@@ -2569,8 +2569,9 @@ fn smoke_propagation_only_noop() -> TestResult {
     ensure_writable_root();
     let before = narf_filesystem::registry().list().len();
     let slave_ok = mount_ok(b"\0", b"/\0", b"\0", MS_SLAVE | MS_REC);
-    // MS_PRIVATE|MS_REC on an unmounted path also succeeds without creating it.
-    let priv_ok = mount_ok(b"\0", b"/prop_none\0", b"\0", MS_PRIVATE | MS_REC);
+    // Nothing is mounted at a plain directory, so its type cannot change.
+    narf_filesystem::__test_ensure_mount_target("/prop_none");
+    let priv_refused = !mount_ok(b"\0", b"/prop_none\0", b"\0", MS_PRIVATE | MS_REC);
     let after = narf_filesystem::registry().list().len();
     let no_new_mount = !registry_has("/prop_none");
     let count_stable = before == after;
@@ -2578,10 +2579,10 @@ fn smoke_propagation_only_noop() -> TestResult {
     crate::handlers::__test_root_dir_reset();
     let _ = unmount_for_test("/prop_none");
 
-    if slave_ok && priv_ok && no_new_mount && count_stable {
+    if slave_ok && priv_refused && no_new_mount && count_stable {
         TestResult::Pass
     } else {
-        TestResult::Fail("propagation-only mount must succeed and create no new mount")
+        TestResult::Fail("a propagation-only mount call must change a mount and create none")
     }
 }
 kernel_test_in!("userspace/mount", smoke_propagation_only_noop);

@@ -181,13 +181,26 @@ impl State {
     }
 }
 
-/// Cumulative counters for one registration, reset when the device is replaced.
+/// Cumulative counters for one registration, reset when the device is replaced
+/// or its driver asks ([`DiskStats::reset`]).
 #[derive(Debug)]
 pub struct DiskStats(IrqSafeSpinLock<State>);
 
 impl DiskStats {
     pub(crate) fn new() -> Self {
         Self(IrqSafeSpinLock::new(State::default()))
+    }
+
+    /// `part_stat_set_all(part, 0)`: count from zero again. Requests in flight
+    /// stay counted.
+    pub fn reset(&self) {
+        let mut state = self.0.lock();
+        *state = State {
+            in_flight: state.in_flight,
+            in_flight_rw: state.in_flight_rw,
+            last_ns: state.last_ns,
+            ..State::default()
+        };
     }
 
     /// The 17 Linux block stat fields in ABI order. Sectors are always 512 bytes.

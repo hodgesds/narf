@@ -45,6 +45,10 @@ pub struct BlockTopology {
     /// (`sd_read_block_characteristics`); NVMe and virtio-blk never do.
     /// The queue's `add_random` knob starts from it.
     pub add_random: bool,
+    /// Data must not change while it is written (`BLK_FEAT_STABLE_WRITES`): a
+    /// device that checksums or compresses it. The queue's `stable_writes`
+    /// knob starts from it.
+    pub stable_writes: bool,
     /// Largest single discard the device accepts, in 512-byte sectors
     /// (`max_hw_discard_sectors`). 0 = not reported; meaningful only
     /// when the device's `supports_trim()` is true.

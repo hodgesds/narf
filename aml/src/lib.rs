@@ -64,6 +64,7 @@ pub mod eval;
 pub mod gpe;
 pub mod irq_routing;
 pub mod oregion;
+pub mod pci_osc;
 pub mod pnp;
 pub mod prt_crs;
 pub mod resource;

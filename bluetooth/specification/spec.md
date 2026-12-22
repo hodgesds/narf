@@ -847,7 +847,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (WCN6855/WCN785x 2.0) patch headers by ROM, not by OEM USB ID. Board
   ID 0xffff selects the unqualified NVM. MT792x OEM IDs route to WMT,
   where the controller register must identify supported silicon (MT7961,
-  MT7922 or MT7925); an OEM label alone cannot select a blob.
+  MT7922 or MT7925, or MT7663 / MT7668 for the legacy patch path); an OEM
+  label alone cannot select a blob.
   Broadcom follows Linux `btusb`/`btbcm`: for the `BTUSB_BCM_PATCHRAM`
   vendors (`BCM_PATCHRAM_VENDORS`) btusb also binds a vendor-class
   0xFF/0x01/0x01 HCI interface and routes it to patchram setup. The patch

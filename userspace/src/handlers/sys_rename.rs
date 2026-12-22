@@ -238,7 +238,7 @@ fn rename_side_kind(path: &str, side: &RenameSide) -> Option<bool> {
 fn rename_side_inode_flags(path: &str, side: &RenameSide) -> u32 {
     match &side.node {
         Some(node) if node.stat().mode.file_type != narf_filesystem::FileType::Symlink => {
-            node.inode_flags()
+            may_delete_flags(node.as_ref())
         }
         Some(_) => path_inode_flags(path),
         None if side.subdir.is_some() => path_inode_flags(path),
