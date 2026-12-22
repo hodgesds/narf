@@ -112,6 +112,14 @@ pub fn init() {
             );
         }
         narf_scheduler::init();
+        // No flusher runs here and no timer ends a pause, so a writer
+        // `balance_dirty_pages` throttled would wait forever. Every
+        // operation's own sync, fsync and unmount write the data out, as
+        // the harness intends; dirty memory is left unthrottled.
+        narf_filesystem::writeback::dirty_throttle::set_dirty_bytes(1 << 40)
+            .expect("vm.dirty_bytes");
+        narf_filesystem::writeback::dirty_throttle::set_dirty_background_bytes(1 << 40)
+            .expect("vm.dirty_background_bytes");
     });
 }
 
