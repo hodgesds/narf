@@ -186,8 +186,15 @@ const ARM_PATH_WORDS: &[&str] = &[
 ];
 
 /// Names that make the item around them matter to an aarch64 boot: a
-/// `target_arch` condition, or a devicetree match (x86_64 boots from ACPI).
-const ARCH_WORDS: &[&str] = &["target_arch", "DtPlatform", "DtMatch"];
+/// `target_arch` condition, a devicetree match or a devicetree probe
+/// (x86_64 boots from ACPI). They count inside longer names too.
+const ARCH_WORDS: &[&str] = &[
+    "target_arch",
+    "DtPlatform",
+    "DtMatch",
+    "dt_probe",
+    "probe_dt",
+];
 
 /// The same for Raspberry Pi 4 hardware, which only `boot-smoke`'s raspi4b
 /// leg has.
@@ -2442,10 +2449,9 @@ fn items_naming(tokens: proc_macro2::TokenStream, words: &[&str], out: &mut Vec<
     use proc_macro2::{Delimiter, TokenTree};
     fn names(token: &TokenTree, words: &[&str]) -> bool {
         match token {
-            TokenTree::Ident(id) => words.iter().any(|w| id == w),
-            TokenTree::Literal(l) => {
-                let l = l.to_string();
-                words.iter().any(|w| l.contains(w))
+            TokenTree::Ident(_) | TokenTree::Literal(_) => {
+                let text = token.to_string();
+                words.iter().any(|w| text.contains(w))
             }
             TokenTree::Group(g) => g.stream().into_iter().any(|t| names(&t, words)),
             TokenTree::Punct(_) => false,
@@ -2563,24 +2569,28 @@ fn source_facts(
             gated_mods(tokens.clone(), gate, &mut gated);
             let mut out = BTreeSet::new();
             for target in gated {
-                // An `include!`d file declares its modules in the directory
-                // of the file that includes it, which `dir` often is.
-                let bases = match target {
-                    GatedMod::Named(m) => vec![format!("{mod_dir}/{m}"), format!("{dir}/{m}")],
+                let paths = match target {
+                    // An `include!`d file declares its modules beside itself.
+                    GatedMod::Named(m) => vec![
+                        format!("{mod_dir}/{m}.rs"),
+                        format!("{mod_dir}/{m}/"),
+                        format!("{dir}/{m}.rs"),
+                        format!("{dir}/{m}/"),
+                    ],
                     GatedMod::At(p) => normalize_rel(&format!("{dir}/{p}"))
-                        .map(|p| p.trim_end_matches(".rs").to_string())
-                        .into_iter()
-                        .collect(),
+                        .map(|p| vec![format!("{}/", p.trim_end_matches(".rs")), p])
+                        .unwrap_or_default(),
                 };
-                for base in bases {
-                    let (flat, nested) = (format!("{base}.rs"), format!("{base}/"));
-                    out.extend(
-                        files
-                            .iter()
-                            .filter(|f| **f == flat || f.starts_with(&nested))
-                            .cloned(),
-                    );
-                }
+                out.extend(
+                    files
+                        .iter()
+                        .filter(|f| {
+                            paths
+                                .iter()
+                                .any(|p| *f == p || (p.ends_with('/') && f.starts_with(p.as_str())))
+                        })
+                        .cloned(),
+                );
             }
             out
         };
@@ -4295,6 +4305,7 @@ cfg_if! { if #[cfg(target_arch = "x86_64")] {
         let arms = "#[cfg(target_arch = \"x86_64\")]\n1 => a(),\n2 => b(),\n";
         assert_eq!(ranges(&format!("{arms}{gate}3 => c(),")), [(1, 5)]);
         // Devicetree code is Arm code here.
+        assert_eq!(ranges("fn a() {}\nfn fan_dt_probe() {\n x()\n}"), [(2, 4)]);
         assert_eq!(
             ranges("fn a() {}\nfn b() {\n BusKind::DtPlatform\n}"),
             [(2, 4)]
