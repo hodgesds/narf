@@ -2165,6 +2165,14 @@ and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
 `PinnedScope.stop_at_exe` asks for it) instead of being spelled.
+A caller that owes `may_lookup` passes a `PinnedSearch`: the walk records
+every directory it looks a component up in, and the caller checks them after
+it, before it uses the result. `PinnedSearch::start_at` says that the next
+components only spell the way to an object the caller holds (`HeldInode`: a
+`dirfd`, the target of a proc-fd link); that way is dropped from the record
+when the walk does arrive at that inode, and kept otherwise. The walk calls
+it itself for `/proc/[pid]/{root,cwd,exe}`, with the inode that
+`PinnedSearch::new`'s callback names.
 Partial progress is reported (`PinnedWalk { dir, mount, remaining,
 error, target }`), so a path that does not exist yet still renders
 from the longest resolved prefix. `PinnedMountLookup` is the trait
