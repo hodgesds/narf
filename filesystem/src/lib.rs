@@ -7891,7 +7891,7 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
 pub fn mount_sources() -> Vec<String> {
     let mut sources = Vec::new();
     let mut collect = |registry: &VfsRegistry| {
-        let mounts: Vec<(Arc<dyn FsInstance>, Option<Arc<str>>)> = registry
+        let mounts: Vec<_> = registry
             .inner
             .lock()
             .iter()
