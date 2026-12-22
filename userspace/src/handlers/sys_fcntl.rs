@@ -242,11 +242,36 @@ fn sigio_permitted(target: u64, state: crate::fd::FasyncSnapshot) -> bool {
         || state.owner_uid == target_ids.uid
 }
 
+/// `hook_file_set_fowner`: the domain that `task` keeps the signals of a file
+/// inside of, unless they go to its own process.
+fn fasync_signal_domain(
+    task: u64,
+    owner: crate::fd::FasyncOwner,
+) -> Option<alloc::sync::Arc<crate::landlock::Domain>> {
+    let target = match owner {
+        crate::fd::FasyncOwner::None => None,
+        crate::fd::FasyncOwner::Tid(target) | crate::fd::FasyncOwner::Process(target) => {
+            Some(target)
+        }
+        crate::fd::FasyncOwner::ProcessGroup(group) => {
+            pgrp_task_snapshot(group).first().copied()
+        }
+    };
+    if target.is_some_and(|target| same_thread_group(task, target)) {
+        return None;
+    }
+    crate::landlock::signal_domain(task)
+}
+
 fn deliver_fasync(wake: &FasyncWake) {
     let Some(description) = wake.description.upgrade() else {
         return;
     };
-    let state = description.fasync_snapshot();
+    let (state, domain) = description.fasync_delivery();
+    let in_scope = |target: u64| {
+        (domain.as_deref())
+            .is_none_or(|domain| crate::landlock::signal_from(domain, target).is_ok())
+    };
     if !state.enabled || state.owner == crate::fd::FasyncOwner::None {
         return;
     }
@@ -307,7 +332,7 @@ fn deliver_fasync(wake: &FasyncWake) {
         }
     };
     for target in targets {
-        if sigio_permitted(target, state) {
+        if sigio_permitted(target, state) && in_scope(target) {
             raise_sigio_pending(target, state.signal, poll_code, poll_band, state.fd, group);
         }
     }
@@ -954,7 +979,13 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                 };
                 let ids = read_uidgid(task);
                 let owner_type = if who < 0 { F_OWNER_PGRP } else { F_OWNER_PID };
-                description.set_fasync_owner(owner, owner_type, ids.uid, ids.euid);
+                description.set_fasync_owner(
+                    owner,
+                    owner_type,
+                    ids.uid,
+                    ids.euid,
+                    fasync_signal_domain(task, owner),
+                );
                 ctx.set_return(SyscallReturn::ok(0));
             }
             F_GETOWN => {
@@ -1023,7 +1054,13 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                     return;
                 }
                 let ids = read_uidgid(task);
-                description.set_fasync_owner(owner, owner_type, ids.uid, ids.euid);
+                description.set_fasync_owner(
+                    owner,
+                    owner_type,
+                    ids.uid,
+                    ids.euid,
+                    fasync_signal_domain(task, owner),
+                );
                 ctx.set_return(SyscallReturn::ok(0));
             }
             F_GETOWN_EX => {

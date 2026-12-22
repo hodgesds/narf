@@ -222,31 +222,35 @@ pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool {
 }
 
 /// Whether swap I/O may go to `device`: not on a loop device, on a partition
-/// of one or on a mapping of either, nor on a device that is gone from the
-/// registry, about which nothing is known.
+/// of one or on a mapping that uses either, nor on a device that is gone from
+/// the registry, about which nothing is known.
 fn may_hold_area(device: &Arc<dyn BlockDeviceSync>) -> bool {
     let registered = narf_block::block_devices();
     let key = device_key(device);
-    let mut entry = registered
-        .iter()
-        .find(|entry| device_key(&entry.dev) == key);
-    // A mapping is made on a device that exists, so the chain ends; there can
-    // be no more links in it than devices.
-    for _ in 0..=registered.len() {
-        let Some(this) = entry else {
+    let Some(entry) = (registered.iter()).find(|entry| device_key(&entry.dev) == key) else {
+        return false;
+    };
+    // The device, and those below it.
+    let mut names = alloc::vec![entry.name];
+    let mut next = 0;
+    while let Some(&name) = names.get(next) {
+        next += 1;
+        let Some(this) = registered.iter().find(|entry| entry.name == name) else {
             return false;
         };
         if crate::devfs_loop::is_loop_name(this.parent.unwrap_or(this.name)) {
             return false;
         }
-        let Some(mapping) = crate::device_mapper::mapping_info(this.name) else {
-            return true;
+        let Some(mapping) = crate::device_mapper::mapping_info(name) else {
+            continue;
         };
-        entry = registered
-            .iter()
-            .find(|entry| Some(entry.name) == mapping.backing);
+        for (backing, _) in mapping.backings {
+            if !names.contains(&backing) {
+                names.push(backing);
+            }
+        }
     }
-    false
+    true
 }
 
 /// An entry of [`AREAS`] that goes away again unless it is completed.

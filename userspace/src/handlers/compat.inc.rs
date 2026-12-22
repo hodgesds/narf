@@ -3665,6 +3665,10 @@ impl narf_filesystem::FileOps for DirFdFile {
         self.dir.ino()
     }
 
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.dir.inode_key()
+    }
+
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         // `st_dev` (and nlink/atime/ctime) too: `(st_dev, st_ino)` names
         // the inode, and a path stat of the directory reports the
@@ -4282,8 +4286,14 @@ fn do_execve_resolved(
             let fs_path = fd_path_string_of(t, n).filter(|p| p.starts_with('/'));
             if let Some(real) = fs_path {
                 path_owned = real;
-            } else if let Some(bytes) = read_fd_image(t, n) {
-                image_override = Some(bytes);
+            } else {
+                match read_fd_image(t, n) {
+                    Ok(image) => image_override = image,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
             }
         }
     }
@@ -4461,6 +4471,14 @@ fn do_execve_resolved(
         if stat.mode.file_type != narf_filesystem::FileType::File {
             return Err(-EACCES);
         }
+        // `security_file_open` for a file opened with `__FMODE_EXEC`.
+        let open = crate::landlock::OpenFor {
+            read: true,
+            write: false,
+            exec: true,
+        };
+        let image = crate::landlock::Found::File(&*ops);
+        crate::landlock::file_open(current_task_id(), &ep, image, open).map_err(|errno| -errno)?;
         // `do_open_execat` opens the image through `->open`, so the
         // directory it was found in checks it as an open would
         // (`fscrypt_file_open`: EPERM for a file not of an encrypted
@@ -5392,11 +5410,25 @@ fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::H
 /// Read an entire open fd's contents into a Vec (for `execveat(fd,"",
 /// AT_EMPTY_PATH)` on a pathless fd such as a memfd). Returns None if the fd
 /// isn't open, isn't readable, or is empty.
-pub(crate) fn read_fd_image(task: u64, fd: u32) -> Option<ExecOverride> {
-    let (ops, description) = fd::with_table(task, |table| {
+///
+/// `Err` is the positive errno of a file that the calling `task` may not
+/// execute.
+pub(crate) fn read_fd_image(task: u64, fd: u32) -> Result<Option<ExecOverride>, i64> {
+    let opened = fd::with_table(task, |table| {
         Some((table.get(fd)?.ops.clone(), table.description(fd)?))
     })
-    .flatten()?;
+    .flatten();
+    let Some((ops, description)) = opened else {
+        return Ok(None);
+    };
+    crate::landlock::reopen_to_execute(task, &description, &*ops)?;
+    Ok(read_file_image(ops, &description))
+}
+
+fn read_file_image(
+    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    description: &crate::fd::OpenFileDescription,
+) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
     let name = description.name();
@@ -6508,7 +6540,7 @@ where
 // Linux fs/exec.c::do_open_execat retains the file's selected f_path;
 // local reference HEAD b90c984d615e8ce2af96f5b1411a962d83fed2ad. Select
 // the root, inode lookup context and mount facts from one routing snapshot.
-fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
+pub(crate) fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
@@ -6540,25 +6572,6 @@ where
         ns.resolve_parent_absolute(path, f)
     } else {
         narf_filesystem::registry().resolve_parent_absolute(path, f)
-    }
-}
-
-/// Namespace-aware `resolve_two_parents_absolute` — the cross-DIRECTORY
-/// rename counterpart of [`current_resolve_parent_absolute`].
-pub(crate) fn current_resolve_two_parents_absolute<R, F>(a: &str, b: &str, f: F) -> Option<R>
-where
-    F: FnOnce(
-        &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-    ) -> R,
-{
-    if let Some(ns) = current_mount_namespace() {
-        ns.resolve_two_parents_absolute(a, b, f)
-    } else {
-        narf_filesystem::registry().resolve_two_parents_absolute(a, b, f)
     }
 }
 
@@ -13568,13 +13581,17 @@ pub(crate) fn check_kill_permission(sender: u64, signum: u32, target: u64) -> Re
     if signum > 64 {
         return Err(EINVAL);
     }
-    if same_thread_group(sender, target) || kill_ok_by_cred(sender, target) {
+    if same_thread_group(sender, target) {
         return Ok(());
+    }
+    if kill_ok_by_cred(sender, target) {
+        // `security_task_kill`.
+        return crate::landlock::may_signal(sender, target);
     }
     // A shell continues the jobs of its session, whoever they run as.
     let session = |task| read_sid(process_state_key(task));
     if signum == SIGCONT && session(sender) == session(target) {
-        return Ok(());
+        return crate::landlock::may_signal(sender, target);
     }
     // One that was released meanwhile has no credentials to compare.
     if !signal_target_exists(target) {
@@ -22197,6 +22214,7 @@ mod handler_sys_umount2;
 mod handler_sys_umount2_for_test;
 #[path = "sys_uname.rs"]
 mod handler_sys_uname;
+use handler_sys_rename::{probe_rename_side, RenameSide};
 pub(crate) use handler_sys_uname::UTS_RELEASE;
 #[path = "sys_unlink.rs"]
 mod handler_sys_unlink;

@@ -32,6 +32,7 @@ pub mod blk_crypto;
 pub mod cgroup;
 pub mod disk_policy;
 pub mod dispatch;
+pub mod dm;
 pub mod dm_crypt;
 mod dm_crypt_iv;
 pub mod encrypted;

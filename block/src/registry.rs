@@ -63,6 +63,9 @@ pub struct BlockCaps {
     pub fua: bool,
 }
 
+/// The wait [`BlockDeviceSync::held_back`] returns.
+pub type HeldBack = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = ()> + Send + 'static>>;
+
 /// Synchronous block-device interface usable behind `dyn`.
 pub trait BlockDeviceSync: Send + Sync {
     /// Data address of the Arc backing this partition window, held live by
@@ -148,6 +151,18 @@ pub trait BlockDeviceSync: Send + Sync {
     /// gated as they window or gate the sync calls, so the async path keeps
     /// every layer's contract. The default is no queue.
     fn queue(&self) -> Option<Arc<dyn crate::BlockQueue>> {
+        None
+    }
+    /// While the device holds new requests back (a suspended device-mapper
+    /// device, or one mapped onto it): the wait until it may take them
+    /// again. `None` when a request would start now.
+    ///
+    /// The synchronous calls above sit such a time out themselves, with the
+    /// caller's task parked where it can be. [`SyncBlock`] waits here first,
+    /// so that an async submitter sleeps in its own future and its CPU runs
+    /// other tasks, the one that will let requests in again among them.
+    /// Wrappers must forward it.
+    fn held_back(&self) -> Option<HeldBack> {
         None
     }
     /// Whether [`Self::trim`] really deallocates on the device
@@ -888,13 +903,15 @@ impl BlockDevice for SyncBlock {
         if let Some(q) = &self.1 {
             return crate::queue::SyncSubmit::queued(q.submit(req));
         }
-        let buffer = narf_io::resolve_cap(&req.buffer);
-        let result = self.do_io(&req, buffer);
-        crate::queue::SyncSubmit::Ready(Some(BlockCompletion {
+        let perform = move |this: &Self| BlockCompletion {
             tag: 0,
             user_tag: req.user_tag,
-            result,
-        }))
+            result: this.do_io(&req, narf_io::resolve_cap(&req.buffer)),
+        };
+        match self.0.held_back() {
+            None => crate::queue::SyncSubmit::Ready(Some(perform(self))),
+            Some(wait) => crate::queue::SyncSubmit::queued(self.after(wait, perform)),
+        }
     }
     /// Forwards to [`BlockDeviceSync::flush`]; an error is dropped here
     /// (the trait returns `()`) — use [`BlockDevice::flush_result`].
@@ -908,7 +925,11 @@ impl BlockDevice for SyncBlock {
         if let Some(q) = &self.1 {
             return crate::queue::SyncFlush::queued(q.flush());
         }
-        crate::queue::SyncFlush::Ready(Some(self.0.flush().map_err(map_io_err)))
+        let perform = |this: &Self| this.0.flush().map_err(map_io_err);
+        match self.0.held_back() {
+            None => crate::queue::SyncFlush::Ready(Some(perform(self))),
+            Some(wait) => crate::queue::SyncFlush::queued(self.after(wait, perform)),
+        }
     }
     /// Through the device's queue when it carries discards — the caller
     /// waits in I/O wait (Linux `blkdev_issue_discard` →
@@ -925,6 +946,9 @@ impl BlockDevice for SyncBlock {
         if let Some(q) = self.1.as_ref().filter(|q| q.supports_discard()) {
             let _ = narf_lib::kstat::IoWaitFuture::new(q.discard(r)).await;
         } else if self.0.supports_trim() {
+            while let Some(wait) = self.0.held_back() {
+                wait.await;
+            }
             let _ = self.0.trim(r.start, r.blocks);
         }
     }
@@ -981,12 +1005,15 @@ impl BlockDevice for SyncBlock {
         if let Some(q) = &self.1 {
             return crate::queue::SyncSubmit::queued(crate::queue::submit_sg(&**q, req));
         }
-        let result = self.do_sg_iter(&req);
-        crate::queue::SyncSubmit::Ready(Some(BlockCompletion {
+        let perform = move |this: &Self| BlockCompletion {
             tag: 0,
             user_tag: req.user_tag,
-            result,
-        }))
+            result: this.do_sg_iter(&req),
+        };
+        match self.0.held_back() {
+            None => crate::queue::SyncSubmit::Ready(Some(perform(self))),
+            Some(wait) => crate::queue::SyncSubmit::queued(self.after(wait, perform)),
+        }
     }
 }
 
@@ -1001,6 +1028,22 @@ fn map_io_err(e: BlockIoError) -> BlockError {
 }
 
 impl SyncBlock {
+    /// `perform`, once the device no longer holds requests back.
+    fn after<T: Send + 'static>(
+        &self,
+        wait: HeldBack,
+        perform: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> core::pin::Pin<alloc::boxed::Box<dyn Future<Output = T> + Send + 'static>> {
+        let this = self.clone();
+        alloc::boxed::Box::pin(async move {
+            wait.await;
+            while let Some(wait) = this.0.held_back() {
+                wait.await;
+            }
+            perform(&this)
+        })
+    }
+
     /// Scatter-gather by iteration for a device without a queue: each run
     /// of up to 64 KiB is bounced through a kernel buffer.
     fn do_sg_iter(&self, req: &crate::SgRequest) -> Result<(), BlockError> {

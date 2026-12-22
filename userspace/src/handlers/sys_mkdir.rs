@@ -108,6 +108,12 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    // `security_path_mkdir`.
+    let kind = narf_filesystem::FileType::Dir;
+    if let Err(errno) = crate::landlock::path_make(current_task_id(), path_ref, &*parent, kind) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     if let Err(errno) = may_create_in(&*parent, current_task_id()) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;

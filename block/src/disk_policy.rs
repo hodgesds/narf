@@ -1395,6 +1395,10 @@ impl BlockDeviceSync for PolicyGuard {
     fn has_real_flush(&self) -> bool {
         self.inner.has_real_flush()
     }
+    /// The device's below.
+    fn held_back(&self) -> Option<crate::registry::HeldBack> {
+        self.inner.held_back()
+    }
     fn is_ram_backed(&self) -> bool {
         self.inner.is_ram_backed()
     }

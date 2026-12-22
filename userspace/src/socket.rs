@@ -1175,6 +1175,9 @@ pub struct SocketFile {
     /// `sk->sk_uid`: the creator's fsuid (Linux `sock_init_data` →
     /// `current_fsuid()`). The uid column of `/proc/net/{tcp,udp}*`.
     sk_uid: u32,
+    /// The Landlock domain that the socket was made in
+    /// (`sock->file->f_cred`).
+    landlock: Option<Arc<crate::landlock::Domain>>,
     /// Back-reference to this socket's own Arc (set by `Arc::new_cyclic` in
     /// `new`). `FileOps::read`/`write` only receive `&self`, but the
     /// per-family dispatchers need `&Arc<Self>` (bind registration holds
@@ -2504,6 +2507,7 @@ impl SocketFile {
             protocol,
             inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
             sk_uid: crate::handlers::current_fsuid(),
+            landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
             unix_pending_accept: AtomicBool::new(pending_accept),
             unix_dgram_established: AtomicBool::new(false),
@@ -11108,7 +11112,14 @@ impl SocketFile {
                 let listener = match &uaddr {
                     UnixAddr::Path(p) => {
                         let key = UnixPathKey::for_connect_path(p);
-                        LISTENERS.lock().as_ref().and_then(|m| m.get(&key).cloned())
+                        let found = LISTENERS.lock().as_ref().and_then(|m| m.get(&key).cloned());
+                        if let Some(Err(error)) = found
+                            .as_ref()
+                            .map(|found| found.landlock_unix_find(p, &key))
+                        {
+                            return SocketOpResult::Err(error);
+                        }
+                        found
                     }
                     UnixAddr::Abstract(n) => ABSTRACT_STREAM
                         .lock()
@@ -11177,6 +11188,12 @@ impl SocketFile {
                     }
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
+                // `security_unix_stream_connect`.
+                if matches!(uaddr, UnixAddr::Abstract(_)) {
+                    if let Err(error) = listener.landlock_reach_abstract() {
+                        return SocketOpResult::Err(error);
+                    }
+                }
                 // Mint two ring buffers; one direction each.
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
@@ -12562,6 +12579,48 @@ impl SocketFile {
         }
     }
 
+    /// `security_unix_find`: may the calling task reach this socket, which it
+    /// found under `key` at the pathname `path`?
+    fn landlock_unix_find(&self, path: &str, key: &UnixPathKey) -> Result<(), SockError> {
+        let task = crate::handlers::current_task_id();
+        crate::landlock::unix_find(task, self.landlock.as_ref(), || {
+            // The path may lead elsewhere by now, and the rules have to be about
+            // the place where this socket was found.
+            crate::handlers::unix_socket_node(path).filter(|(_, node)| {
+                UnixPathKey::for_connect_path(path) == *key
+                    && (!key.name.is_empty() || node.ino() == key.parent_ino)
+            })
+        })
+        .map_err(|_| SockError::Access)
+    }
+
+    /// Whether the calling task may reach this socket by its abstract address.
+    fn landlock_reach_abstract(&self) -> Result<(), SockError> {
+        let task = crate::handlers::current_task_id();
+        crate::landlock::abstract_unix(task, self.landlock.as_ref())
+            .map_err(|_| SockError::PermDenied)
+    }
+
+    /// `security_unix_may_send` to the socket `dest` with the address `addr`.
+    fn landlock_may_send(&self, dest: &Arc<Self>, addr: &UnixAddr) -> Result<(), SockError> {
+        if !matches!(addr, UnixAddr::Abstract(_)) {
+            return Ok(());
+        }
+        let Err(refused) = dest.landlock_reach_abstract() else {
+            return Ok(());
+        };
+        // Being connected to it already was allowed once, maybe before the
+        // task restricted itself.
+        let peer = match &*self.state.lock() {
+            SocketState::UnixDgram { peer, .. } => peer.as_ref().map(|(_, peer)| peer.clone()),
+            _ => None,
+        };
+        if peer.is_some_and(|peer| core::ptr::eq(peer.as_ptr(), Arc::as_ptr(dest))) {
+            return Ok(());
+        }
+        Err(refused)
+    }
+
     fn dispatch_unix_dgram_with_fds(
         self: &Arc<Self>,
         op: SocketOp<'_>,
@@ -12673,6 +12732,12 @@ impl SocketFile {
                                 return SocketOpResult::Err(SockError::ProtoType);
                             }
                         }
+                        if let Some(Err(error)) = target
+                            .as_ref()
+                            .map(|target| target.landlock_unix_find(p, &key))
+                        {
+                            return SocketOpResult::Err(error);
+                        }
                         (target, Some(key))
                     }
                     UnixAddr::Abstract(n) => {
@@ -12692,6 +12757,9 @@ impl SocketFile {
                 // is -EPERM.
                 if !self.unix_may_send(&target) {
                     return SocketOpResult::Err(SockError::PermDenied);
+                }
+                if let Err(error) = self.landlock_may_send(&target, &uaddr) {
+                    return SocketOpResult::Err(error);
                 }
                 let mut state = self.state.lock();
                 if matches!(&*state, SocketState::Fresh) {
@@ -12784,10 +12852,19 @@ impl SocketFile {
                         } else {
                             connected_path.unwrap_or_else(|| UnixPathKey::for_connect_path(p))
                         };
-                        UNIX_DGRAM_BOUND
+                        let found = UNIX_DGRAM_BOUND
                             .lock()
                             .as_ref()
-                            .and_then(|m| m.get(&key).cloned())
+                            .and_then(|m| m.get(&key).cloned());
+                        // A send to the connected peer looks nothing up.
+                        if let Some(Err(error)) = found
+                            .as_ref()
+                            .filter(|_| explicit_dest)
+                            .map(|found| found.landlock_unix_find(p, &key))
+                        {
+                            return SocketOpResult::Err(error);
+                        }
+                        found
                     }
                     UnixAddr::Abstract(n) => ABSTRACT_DGRAM
                         .lock()
@@ -12827,6 +12904,9 @@ impl SocketFile {
                 // is -EPIPE.
                 if self.sk_shutdown() & (SEND_SHUTDOWN as u8) != 0 {
                     return SocketOpResult::Err(SockError::Pipe);
+                }
+                if let Err(error) = self.landlock_may_send(&dest_sock, &dest_addr) {
+                    return SocketOpResult::Err(error);
                 }
                 let sender_cred = explicit_cred.or_else(|| {
                     (self.passcred() || dest_sock.passcred())

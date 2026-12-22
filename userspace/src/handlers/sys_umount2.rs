@@ -158,6 +158,13 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         ctx.set_return(fail(EPERM));
         return;
     }
+    // `do_umount` -> `security_sb_umount`, for what is a mount.
+    if mounted {
+        if let Err(errno) = crate::landlock::change_mounts(task) {
+            ctx.set_return(fail(errno));
+            return;
+        }
+    }
 
     // Protect the core API pseudo-filesystems from destructive unmount ONLY in
     // the GLOBAL registry: the global /proc, /sys, /dev (and cgroup2) are single

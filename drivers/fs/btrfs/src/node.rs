@@ -1445,6 +1445,15 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
         self.ino
     }
 
+    /// Each subvolume numbers its inodes from the start.
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        narf_filesystem::InodeKey {
+            dev: 0,
+            space: self.tree_id.unwrap_or(0),
+            ino: self.ino,
+        }
+    }
+
     /// One identity per inode, not per open: two opens of a journal file
     /// (journald writing, `journalctl` reading) must map the same
     /// `MAP_SHARED` pages, as they share one page cache on Linux.
