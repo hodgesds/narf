@@ -91,9 +91,11 @@ impl OverlayMounter for MounterCred {
         self.is_host() && self.has(cap)
     }
 
-    fn copied_file_caps(&self, value: &[u8]) -> Result<alloc::vec::Vec<u8>, FsError> {
-        // `validheader`.
-        let root = narf_filesystem::idmap::caps_root(value).ok_or(FsError::InvalidData)?;
+    fn copied_file_caps(&self, value: &[u8]) -> Result<Option<alloc::vec::Vec<u8>>, FsError> {
+        // `ovl_no_fscap`: "It grants no capability, so treat it as none".
+        let Some(root) = narf_filesystem::idmap::caps_root(value) else {
+            return Ok(None);
+        };
         #[cfg(feature = "container")]
         if let Some(ns) = self.0.user_ns.as_ref().filter(|ns| !ns.is_initial()) {
             // `cap_inode_getsecurity`: those of the namespace's own root, or
@@ -101,16 +103,16 @@ impl OverlayMounter for MounterCred {
             // namespace's own.
             let inside = ns.translate_uid_from_host(root);
             if inside.is_some_and(|inside| inside != 0) {
-                return Ok(value.to_vec());
+                return Ok(Some(value.to_vec()));
             }
             if inside.is_none() && !rootid_owns_ns(Arc::clone(ns), root) {
                 return Err(FsError::Overflow);
             }
             let own = (ns.translate_uid_range_to_host(0, 1)).ok_or(FsError::InvalidData)?;
-            return Ok(narf_filesystem::idmap::caps_with_root(value, own));
+            return Ok(Some(narf_filesystem::idmap::caps_with_root(value, own)));
         }
         // The host's: read and set as they are.
         let _ = root;
-        Ok(value.to_vec())
+        Ok(Some(value.to_vec()))
     }
 }

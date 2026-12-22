@@ -4312,6 +4312,12 @@ fn mknod_create(
         };
         match poll_blocking(parent.mknod(&leaf, file_type, dev)) {
             Some(Ok(n)) => Some(n),
+            // Refused, not missing.
+            Some(Err(
+                error @ (narf_filesystem::FsError::PermissionDenied
+                | narf_filesystem::FsError::OperationNotPermitted
+                | narf_filesystem::FsError::Overflow),
+            )) => return errno_ret(copy_fs_errno(error)),
             _ => poll_blocking(parent.create(&leaf)).and_then(|r| r.ok()),
         }
     } else if fmt == S_IFIFO {

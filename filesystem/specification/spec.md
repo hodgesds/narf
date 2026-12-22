@@ -4349,8 +4349,8 @@ contents.
 against the overlay's inode. What the overlay then does in a layer is checked
 against the credentials it was mounted with (Linux `ofs->creator_cred`), which
 `OverlayFs::mounted_by` takes as an `OverlayMounter`; `None` checks nothing and
-is for the kernel's own mounts and for a mounter with every capability in the
-initial user namespace. With a mounter:
+is for the kernel's own mounts and for a mounter that none of these checks would
+refuse. With a mounter:
 
 - a lookup in a layer needs search permission on that layer's directory, and a
   listing read permission on every one (EACCES);
@@ -4361,8 +4361,8 @@ initial user namespace. With a mounter:
   namespace (EOVERFLOW) and the right to give them away, read permission on
   the file, and the host's CAP_MKNOD for a device (EPERM);
 - a copy has the lower file's xattrs as if the mounter had read and set them:
-  `security.capability` is that of the mounter's root, `trusted.*` is left
-  out, and any other `security.*` refuses the copy (EPERM) unless the mounter
+  a `security.capability` that is anyone else's becomes that of the mounter's
+  root, one that is malformed is left out, as is `trusted.*`, and any other `security.*` refuses the copy (EPERM) unless the mounter
   has the host's CAP_SYS_ADMIN;
 - `DirOps::can_own` says whether both ids have a mapping there.
 

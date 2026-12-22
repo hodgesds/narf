@@ -7,11 +7,10 @@
 //! The caller of an operation is checked against the overlay's own inode, as
 //! for any filesystem. What the overlay then does in a layer it does with the
 //! credentials it was mounted with (Linux `ovl_override_creds`), so that a
-//! mount gives nobody a way to what its mounter could not reach or change.
+//! mounter cannot have it reach or change what it could not itself.
 //!
 //! LINUX-GAP: opening a file asks for the caller alone, where
-//! `ovl_permission` asks for the mounter as well. The file's owners and mode
-//! are the real ones, so the caller could open the real file as well.
+//! `ovl_permission` asks for the mounter as well.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -54,8 +53,8 @@ pub trait OverlayMounter: fmt::Debug + Send + Sync {
 
     /// The `security.capability` that a copy of a file with this one gets:
     /// read and set by the mounter (`cap_inode_getsecurity`,
-    /// `cap_convert_nscap`).
-    fn copied_file_caps(&self, value: &[u8]) -> Result<Vec<u8>, FsError>;
+    /// `cap_convert_nscap`). `None` for a value that grants nothing.
+    fn copied_file_caps(&self, value: &[u8]) -> Result<Option<Vec<u8>>, FsError>;
 }
 
 /// The checks on what an overlay does in its layers. Without a mounter it was
@@ -209,13 +208,16 @@ impl LayerAccess {
         }
     }
 
-    /// `chown_ok` and `chgrp_ok`. New owners need a mapping in the mounter's
-    /// user namespace too: an overlay's inodes have no other.
+    /// `chown_ok` and `chgrp_ok`. An owner that changes needs a mapping in the
+    /// mounter's user namespace too: an overlay's inodes have no other.
     pub(crate) fn chown(&self, from: (u32, u32), to: (u32, u32)) -> Result<(), FsError> {
         let Some(mounter) = &self.0 else {
             return Ok(());
         };
-        if !mounter.maps(to) {
+        let ids = mounter.ids();
+        let new_uid = if to.0 == from.0 { ids.0 } else { to.0 };
+        let new_gid = if to.1 == from.1 { ids.1 } else { to.1 };
+        if to != from && !mounter.maps((new_uid, new_gid)) {
             return Err(FsError::Overflow);
         }
         if mounter.capable_over(from, CAP_CHOWN) {
@@ -231,9 +233,11 @@ impl LayerAccess {
         }
     }
 
-    /// Something the mounter makes gets these owners.
+    /// The mounter's copy of something with these owners gets them too
+    /// (`ovl_copy_up_one`, `ovl_set_attr`).
     pub(crate) fn give(&self, owners: (u32, u32)) -> Result<(), FsError> {
         match &self.0 {
+            Some(mounter) if !mounter.maps(owners) => Err(FsError::Overflow),
             Some(mounter) => self.chown(mounter.ids(), owners),
             None => Ok(()),
         }
@@ -267,8 +271,8 @@ impl LayerAccess {
     }
 
     /// The value that the xattr `name` of a file being copied has on the
-    /// copy, which has these owners (`vfs_setxattr`). `None` for one the
-    /// mounter does not see.
+    /// copy, which has these owners (`vfs_setxattr`). `None` for one that the
+    /// copy does not get: the mounter does not see it, or it means nothing.
     pub(crate) fn xattr(
         &self,
         name: &str,
@@ -282,7 +286,7 @@ impl LayerAccess {
             if !mounter.capable_over(owners, CAP_SETFCAP) {
                 return Err(FsError::OperationNotPermitted);
             }
-            return mounter.copied_file_caps(&value).map(Some);
+            return mounter.copied_file_caps(&value);
         }
         if name.starts_with("trusted.") {
             return Ok(mounter.capable(CAP_SYS_ADMIN).then_some(value));

@@ -7,15 +7,19 @@
 
 #![cfg(any(test, feature = "kernel-test"))]
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::idmap::{caps_root, caps_with_root, caps_without_root};
 use crate::overlay_access::{OverlayMounter, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_SETFCAP};
 use crate::overlayfs_tests::{contents, dir_at, layer, listing, now, seed};
-use crate::{Accessor, DirOps, FileOps, FileType, FsError, OverlayFs};
+use crate::{
+    Accessor, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, OverlayFs,
+};
 
 const OWNER: u32 = 1000;
 const CAPS: &str = "security.capability";
@@ -52,8 +56,8 @@ impl OverlayMounter for NamespaceOwner {
         false
     }
 
-    fn copied_file_caps(&self, value: &[u8]) -> Result<Vec<u8>, FsError> {
-        Ok(caps_with_root(value, OWNER))
+    fn copied_file_caps(&self, value: &[u8]) -> Result<Option<Vec<u8>>, FsError> {
+        Ok(caps_root(value).map(|_| caps_with_root(value, OWNER)))
     }
 }
 
@@ -80,6 +84,46 @@ fn own_file(root: &Arc<dyn DirOps>, path: &str, owner: u32, mode: u16) {
     let file = file_at(root, path);
     now(file.set_owners(owner, owner)).expect("file owner");
     now(file.set_perms(mode)).expect("file mode");
+}
+
+/// A lower layer that takes its time: at the last of `left` lookups in it
+/// someone else becomes the upper directory's owner.
+struct Late {
+    inner: Arc<dyn DirOps>,
+    upper: Arc<dyn DirOps>,
+    left: AtomicUsize,
+}
+
+impl Late {
+    fn asked(&self) {
+        if self.left.fetch_sub(1, Ordering::Relaxed) == 1 {
+            own_dir(&self.upper, "", 0, 0o755);
+        }
+    }
+}
+
+impl DirOps for Late {
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        self.inner.lookup(name)
+    }
+
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.asked();
+        self.inner.lookup_async(name)
+    }
+
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        self.asked();
+        self.inner.lookup_dir_async(name)
+    }
+
+    fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+        self.inner.iter()
+    }
+
+    fn dir_mode(&self) -> u16 {
+        self.inner.dir_mode()
+    }
 }
 
 macro_rules! check {
@@ -220,6 +264,22 @@ fn smoke_overlay_mounter_copies_what_it_may() -> TestResult {
                 == Some(FsError::OperationNotPermitted),
         "a device was made in the upper layer"
     );
+    // Capabilities in no form that grants any are not worth a refusal.
+    seed(&lower, &["odd"]);
+    own_file(&lower, "odd", OWNER, 0o755);
+    let odd = file_at(&lower, "odd");
+    if now(odd.set_xattr(CAPS, b"odd", 0)).is_ok() {
+        check!(
+            now(file_at(&root, "odd").write(0, b"x")).is_ok()
+                && now(file_at(&upper, "odd").get_xattr(CAPS)).is_err(),
+            "file capabilities that mean nothing were copied"
+        );
+        check!(
+            now(root.unlink("odd")).is_ok(),
+            "removing a copied file failed"
+        );
+        now(upper.unlink(".wh.odd")).expect("whiteout");
+    }
     check!(
         listing(&upper, "").as_deref() == Ok("mapped"),
         "a refused copy left something behind"
@@ -321,3 +381,45 @@ kernel_test_in!(
     "filesystem/overlay",
     smoke_overlay_mounter_leaves_others_entries
 );
+
+/// What the mounter may do is asked when nothing slow is left before the
+/// change: whoever has the upper directory by then keeps it as it is.
+fn smoke_overlay_mounter_is_asked_last() -> TestResult {
+    let many = usize::MAX;
+    let mut lookups = many;
+    // First count the lookups, then let the directory go at the last one.
+    for left in [many, 0] {
+        let (lower, upper) = (layer("ova-lower"), layer("ova-upper"));
+        own_dir(&upper, "", OWNER, 0o755);
+        seed(&lower, &["f"]);
+        own_file(&lower, "f", OWNER, 0o644);
+        let late = Arc::new(Late {
+            inner: lower,
+            upper: Arc::clone(&upper),
+            left: AtomicUsize::new(many),
+        });
+        let late_layer: Arc<dyn DirOps> = Arc::clone(&late) as Arc<dyn DirOps>;
+        let root = overlay(&upper, core::slice::from_ref(&late_layer));
+        // The copy is made before, so that only the move is left.
+        check!(
+            now(file_at(&root, "f").write(0, b"x")).is_ok(),
+            "copying a file up failed"
+        );
+        let names = listing(&upper, "");
+        late.left
+            .store(if left == many { many } else { lookups }, Ordering::Relaxed);
+        let moved = now(root.rename("f", "e"));
+        if left == many {
+            check!(moved.is_ok(), "a rename in the mounter's directory failed");
+            lookups = many - late.left.load(Ordering::Relaxed);
+            check!(lookups > 0, "the lower layer was not asked");
+        } else {
+            check!(
+                moved == DENIED && listing(&upper, "") == names,
+                "a name was moved in a directory that is no longer the mounter's"
+            );
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/overlay", smoke_overlay_mounter_is_asked_last);

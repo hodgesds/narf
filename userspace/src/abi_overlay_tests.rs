@@ -16,7 +16,6 @@ const CLONE_NEWUSER: u64 = 0x1000_0000;
 const MS_RDONLY: u64 = 1;
 const O_WRONLY: u64 = 0o1;
 const O_CREAT: u64 = 0o100;
-const EROFS: i64 = -30;
 const USER: u32 = 1000;
 
 type Step<T = ()> = Result<T, &'static str>;
@@ -90,6 +89,8 @@ fn smoke_abi_overlay_writes_as_its_mounter() -> TestResult {
         root_mount_points(&[
             "/abi-ovl",
             "/abi-ovl-host",
+            "/abi-ovl-host/upper",
+            "/abi-ovl-host/work",
             "/abi-ovl-ro",
             "/abi-ovl-own",
             "/abi-ovl-closed",
@@ -97,6 +98,10 @@ fn smoke_abi_overlay_writes_as_its_mounter() -> TestResult {
         ]);
         if call_chmod(c"/abi-ovl-closed".as_ptr() as u64, 0o700) != Some(0) {
             return Err("chmod failed");
+        }
+        let user = u64::from(USER);
+        if call_chown(c"/abi-ovl-host/work".as_ptr() as u64, user, user) != Some(0) {
+            return Err("chown failed");
         }
         enter_namespace()?;
         if mount(c"tmpfs", c"/abi-ovl-own", 0, c"") != Some(0)
@@ -122,7 +127,7 @@ fn smoke_abi_overlay_writes_as_its_mounter() -> TestResult {
             c"overlay",
             c"/abi-ovl",
             0,
-            c"lowerdir=/abi-ovl-own/lower,upperdir=/abi-ovl-host,workdir=/abi-ovl-own/work",
+            c"lowerdir=/abi-ovl-own/lower,upperdir=/abi-ovl-host/upper,workdir=/abi-ovl-host/work",
         ) != Some(0)
         {
             return Err("an overlay over a directory of the host's was not mounted");
@@ -130,7 +135,7 @@ fn smoke_abi_overlay_writes_as_its_mounter() -> TestResult {
         if !write_to(c"/abi-ovl/f", 0).is_some_and(|written| written < 0) {
             return Err("a write through the overlay did not fail");
         }
-        if exists(c"/abi-ovl-host/f") {
+        if exists(c"/abi-ovl-host/upper/f") {
             return Err("the overlay wrote to a directory of the host's");
         }
         if umount(c"/abi-ovl") != Some(0) {
@@ -162,9 +167,9 @@ fn smoke_abi_overlay_writes_as_its_mounter() -> TestResult {
             c"/abi-ovl",
             0,
             c"lowerdir=/abi-ovl-own/lower,upperdir=/abi-ovl-ro,workdir=/abi-ovl-own/work",
-        ) != Some(EROFS)
+        ) != Some(EINVAL)
         {
-            return Err("a read-only mount as upperdir is not EROFS");
+            return Err("a read-only mount as upperdir is not EINVAL");
         }
         if mount(
             c"overlay",
