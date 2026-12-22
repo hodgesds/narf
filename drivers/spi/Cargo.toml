@@ -32,7 +32,8 @@ narf-filesystem   = { path = "../../filesystem" }
 narf-block        = { path = "../../block" }
 
 [features]
-kernel-test = []
+# The ACPI smokes use the scoped-namespace fixture.
+kernel-test = ["narf-aml/kernel-test"]
 
 [lints]
 workspace = true

@@ -41,11 +41,12 @@
 //! binds that drive it (issue #3001):
 //!
 //! - DT probe ([`register_dt_driver`]): a `DtMatch` for
-//!   `goodix,gt9916` / `goodix,gt9897` (GT9897 SPI-only, as in Linux;
-//!   GT9916 on either bus). The probe parses the binding properties
-//!   (`reg`, `interrupts`, `reset-gpios`, `touchscreen-size-x/y`,
-//!   `spi-max-frequency`), resolves the parent I2C/SPI bus and the
-//!   reset/IRQ GPIO controllers from the registries by node path
+//!   `goodix,gt9916` nodes behind an I2C controller, and a SPI driver
+//!   ([`SPI_DRIVER`]) for `goodix,gt9916` / `goodix,gt9897` nodes the
+//!   SPI core creates devices for (GT9897 SPI-only, as in Linux). The
+//!   probe parses the binding properties (`reg`, `interrupts`,
+//!   `reset-gpios`, `touchscreen-size-x/y`), resolves the parent I2C
+//!   bus and the reset/IRQ GPIO controllers from the registries by node path
 //!   (the name DT controller drivers register under), resolves
 //!   `avdd-supply` (required) and `vddio-supply` (optional) through
 //!   the regulator framework, probes the core, requests the IRQ on
@@ -476,9 +477,10 @@ pub fn decode_event_header(buf: &[u8]) -> Result<EventHeader, BerlinError> {
 
 /// Raw register access (Linux `regmap_raw_read` / `regmap_raw_write`
 /// with `reg_bits = 32, val_bits = 8`). Registers are 32-bit, values
-/// are byte streams.
+/// are byte streams. One owner drives a transport, so it needs no `Sync`:
+/// a [`SpiDevice`] session is exclusive and has none.
 #[async_trait]
-pub trait BerlinBus: Send + Sync + core::fmt::Debug {
+pub trait BerlinBus: Send + core::fmt::Debug {
     /// Read `buf.len()` bytes starting at 32-bit register `reg`.
     async fn raw_read(&mut self, reg: u32, buf: &mut [u8]) -> Result<(), BerlinError>;
     /// Write `data` starting at 32-bit register `reg`.

@@ -42,7 +42,8 @@ narf-drivers-spi  = { path = "../../spi" }
 narf-regulator    = { path = "../../../regulator" }
 
 [features]
-kernel-test = []
+# The ACPI smokes use the scoped-namespace fixture.
+kernel-test = ["narf-aml/kernel-test"]
 
 [lints]
 workspace = true

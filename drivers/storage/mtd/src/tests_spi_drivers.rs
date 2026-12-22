@@ -35,13 +35,11 @@ fn check(ok: bool, what: &'static str) -> Check {
 /// Run `f` with empty SPI and MTD registries and only the flash drivers.
 fn isolated(f: impl FnOnce() -> Check) -> TestResult {
     let mtds = registry::__snapshot_for_test();
+    registry::__reset_for_test();
     let spi = client::__take_for_test();
     spi_registry::__reset_for_test();
     crate::spi_drivers::register_spi_drivers();
     let r = f();
-    for mtd in registry::list() {
-        let _ = registry::del_device(&mtd);
-    }
     client::__restore_for_test(spi);
     spi_registry::__reset_for_test();
     registry::__restore_for_test(mtds);

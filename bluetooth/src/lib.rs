@@ -97,6 +97,8 @@ pub mod rfcomm_session;
 pub mod rfkill;
 pub mod sdp;
 pub mod sdp_server;
+/// Bluetooth controllers the firmware puts behind a UART.
+pub mod serdev_driver;
 pub mod services;
 pub mod smp;
 pub mod transport;
@@ -193,11 +195,9 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Late, "bluetooth-h4-boot", || {
         use core::fmt::Write as _;
         let Some(name) = h4_transport::boot_bind_name(narf_boot::args()) else {
-            // No operator opt-in: fall back to board discovery
-            // (#1556) — a Devicetree bluetooth child node under a
-            // serial parent names the UART. ACPI boots have no
-            // DTB and bind nothing here.
-            return if h4_transport::bind_discovered_dt() > 0 {
+            // No operator opt-in: the serdev drivers bind what the
+            // Devicetree or ACPI puts behind a UART (#1556).
+            return if serdev_driver::register() > 0 {
                 InitResult::Ok
             } else {
                 InitResult::NotPresent

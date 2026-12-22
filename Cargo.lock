@@ -943,6 +943,7 @@ dependencies = [
 name = "narf-bluetooth"
 version = "7.0.0"
 dependencies = [
+ "narf-aml",
  "narf-audio",
  "narf-boot",
  "narf-bus",
@@ -950,6 +951,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-drivers",
+ "narf-drivers-gpio",
  "narf-drivers-serial",
  "narf-efi",
  "narf-filesystem",

@@ -27,6 +27,7 @@
 //! lands when the PCI driver framework supports class-code probing.
 
 use crate::registry;
+use crate::serdev::{self, ControllerNode};
 use crate::uart_8250::{Uart8250, UartBase, UART_CLOCK_HZ};
 
 /// ACPI PNP ID for standard COM ports.
@@ -51,6 +52,8 @@ pub fn enumerate_acpi_uarts() {
         let Some(base) = dev.io_base else {
             continue;
         };
+        // Also for a port the legacy probe has: this is its companion.
+        serdev::controller_add(UartBase::Io(base), ControllerNode::Acpi(dev.path.clone()));
         if registry::uarts()
             .iter()
             .any(|u| u.base == UartBase::Io(base))
@@ -107,6 +110,13 @@ pub fn register_aml_pl011s() {
             let Some(base) = dev.mmio_base else {
                 continue;
             };
+            // SPCR names the console port.
+            if narf_acpi::spcr_info().is_none_or(|spcr| spcr.base != base) {
+                serdev::controller_add(
+                    UartBase::Mmio(narf_memory::PhysAddr::new(base)),
+                    ControllerNode::Acpi(dev.path.clone()),
+                );
+            }
             if crate::pl011::register_pl011(base, 0, 115_200, "acpi-armh0011") {
                 let _ = writeln!(
                     narf_console::Writer,

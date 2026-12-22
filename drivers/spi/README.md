@@ -30,6 +30,13 @@ and an Arm PrimeCell PL022 SSP driver, both commonly needed on aarch64
 boards. Register maps are drawn from the corresponding upstream Linux
 drivers under the kernel's GPL-compatible license.
 
+When a controller registers, the crate creates a device for each chip
+the Devicetree or the ACPI tables describe behind it and binds the
+matching SPI driver (`src/client.rs`). A bound driver talks to its chip
+through an exclusive session whose every transaction runs under one chip
+select with that chip's own mode and clock, so several chips can share a
+bus. The devices appear under `/sys/bus/spi/devices`.
+
 Probing is initcall-driven: each backend registers an independent
 initcall so a no-match or failure in one does not gate the others, and a
 platform without a given controller reports absence quietly. The crate
