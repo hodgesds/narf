@@ -40,8 +40,11 @@ byte streams are limited to 64 KiB and packages to 256 elements. Budget failure
 is terminal for that evaluation. No implicit wait, serialized-method lock,
 global-lock owner or unsupported opcode is synthesized.
 
-Strict evaluation requires a known 64-bit Integer profile derived from the
-actual DSDT revision 2 or later. Unknown and 32-bit profiles are refused; the
+The actual DSDT revision selects the Integer width: 64 bits from revision 2
+on, 32 bits for revision 1 (QEMU's tables, for one), where literals, the Ones
+object, arguments, stored Integers and results are narrowed to 32 bits as
+ACPICA's `acpi_ex_truncate_for32bit_table` does. A Field wider than an Integer
+is refused. So is every evaluation while the width is unknown; the
 compatibility evaluator is unchanged. Logical TRUE is the actual AML
 all-ones Integer. LEqual supports Integer/Integer, String/String and
 Buffer/Buffer only; mixed and Package pairs are explicitly unsupported.
