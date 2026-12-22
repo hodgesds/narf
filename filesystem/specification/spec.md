@@ -4047,9 +4047,28 @@ data, owner, mode, mtime, and supported xattrs. Copy-up never retargets an
 existing mapping: a VMA faults from the layer that was active when it was
 published (`mmap_pinned_file`, §3.6), matching Linux's pinned real file. Lower-file rename and hard
 link copy the source up first; unlink/rmdir/rename retain a whiteout whenever
-a lower object would otherwise reappear. With redirect directories disabled,
-renaming a lower or merged directory returns `FsError::CrossDevice` (EXDEV),
-matching Linux's default behavior.
+a lower object would otherwise reappear. A directory created or moved to where
+a lower one was deleted is marked opaque, so it starts without the lower one's
+contents.
+
+**Directory redirects** (`overlay_redirect.rs`) follow Linux's
+`redirect_dir=` modes. With `on`, renaming a lower or merged directory copies
+up the directory alone and stores where its lower part is in the upper
+directory's `trusted.overlay.redirect` xattr: the old name for a rename inside
+one directory, or a `/`-rooted path from the layer roots for one across
+directories. `RENAME_EXCHANGE` does the same for both sides. In every other
+mode, or when the redirect cannot be stored (a path over 256 bytes, an upper
+filesystem without xattrs), the rename returns `FsError::CrossDevice` (EXDEV)
+and the caller copies the tree. Lookup follows redirects in every layer except
+under `nofollow`, where a directory that needs one fails with `EPERM`; an
+invalid redirect fails with `EINVAL`. `follow` is the default and `off` means
+`follow`, as Linux builds by default. `OverlayRequest::resolve` settles
+`redirect_dir`, `metacopy` and `userxattr` against each other as
+`ovl_fs_params_verify` does, and refuses conflicts with `EINVAL`.
+
+All lookups of one directory share its upper-layer state (`UpperDir`) while
+any of them is held, so a directory handle opened before a rename follows the
+directory, and later copy-ups below it land under the new name.
 
 NARF backing filesystems encode a whiteout as a hidden zero-length
 `.wh.<name>` file and opacity as `.wh..wh..opq`; these are internal storage

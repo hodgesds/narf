@@ -151,6 +151,7 @@ mod fs_mount_e2e_tests;
 mod hidraw_tests;
 mod memfs_tests;
 mod mqueuefs_tests;
+mod overlayfs_tests;
 mod page_cache_tests;
 mod posix_acl_tests;
 mod procsys_e2e_tests;

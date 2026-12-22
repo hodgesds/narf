@@ -58,11 +58,14 @@ audited baseline; the tests in this change pin the replacement behavior.
 | Unlink of upper-over-lower does not reveal lower | Implemented | upper-with-lower unlink test |
 | `rmdir` checks the merged view for emptiness | Implemented | merged-rmdir test |
 | Lower regular-file rename | Implemented as copy-up, upper rename, old whiteout | rename test |
-| Lower/merged directory rename with redirects disabled | EXDEV | `FsError::CrossDevice`, syscall errno mapping |
+| Lower/merged directory rename without `redirect_dir=on` | EXDEV | `FsError::CrossDevice`, syscall errno mapping |
+| Lower/merged directory rename with `redirect_dir=on` | Implemented with `trusted.overlay.redirect` | `overlayfs_tests.rs` |
+| Redirects in lookup, in every layer | Implemented; `nofollow` refuses with EPERM | `overlayfs_tests.rs` |
+| New directory over a deleted lower one | Opaque | `overlayfs_tests.rs` |
 | Lower regular-file hard link | Implemented after copy-up | hard-link test |
 | Cross-parent rename/link inside one overlay | Implemented through `rename_to`/`link_to` | mount identity checked |
 | `RENAME_NOREPLACE` | Checked against the merged destination, then delegated | cross-parent rename test |
-| `RENAME_EXCHANGE` involving lower objects | Rejected | avoids a non-atomic partial emulation |
+| `RENAME_EXCHANGE` involving lower objects | Implemented: both copied up, then exchanged in the upper filesystem | `overlayfs_tests.rs` |
 | Linux mount data argument | Implemented; legacy source fallback retained | `sys_mount` |
 | Escaped colons in legacy `lowerdir=` | Implemented | `parse_overlay_lowerdirs` |
 | `upperdir`/`workdir` pairing and empty workdir | Validated | `sys_mount` |
@@ -110,10 +113,12 @@ These are explicit gaps, not silently accepted features.
   identity, so mount cannot prove that upper and work reside on the same
   filesystem or reject every overlapping subtree. Exact equality among a
   lower, upper, and work path is rejected.
-- **Redirects and advanced features:** `redirect_dir`, `index`, `metacopy`,
-  `nfs_export`, `volatile`, `verity`, data-only lower layers, `userxattr`, and
-  new mount API `lowerdir+`/fd-valued layers are not implemented. Their mount
-  options are rejected rather than accepted as no-ops.
+- **Advanced features:** `nfs_export=on`, `verity`, `xino=on`, `uuid=on`,
+  data-only lower layers and fd-valued layers are not implemented, and their
+  mount options are rejected. `index=on` is accepted without an inode index.
+  With `metacopy=on` a metadata-only upper file is read through the lower file
+  of the same name: its own metadata, a redirect on it, and copy-up of it are
+  not handled, and NARF never creates one.
 - **Directory metadata copy-up:** owner and mode are copied when a missing
   upper parent is created. `DirOps` has no directory xattr/time API, and its
   chmod/chown setters are synchronous, so a metadata-only mutation cannot
@@ -130,8 +135,6 @@ These are explicit gaps, not silently accepted features.
 - **Open-handle copy-up races:** NARF lacks a shared overlay inode/dentry cache.
   Concurrent handles can race copy-up by name; a winner is reused, but this is
   not Linux's workdir-backed atomic copy-up protocol.
-- **`RENAME_EXCHANGE` with lower objects:** rejected. Pure-upper exchange is
-  delegated to the upper filesystem.
 - **Copy-file-range and mmap write faults:** the current VFS does not tell the
   overlay wrapper whether a mapping is writable, and optimized
   `copy_file_range_to` cannot safely downcast arbitrary overlay endpoints.
@@ -146,6 +149,7 @@ The overlay kernel-test set covers union/shadow, upper create, lower and
 upper-origin whiteout removal, data and metadata copy-up, missing-parent
 copy-up, lower-layer whiteouts, opacity, cross-layer type conflicts, merged
 directory emptiness, read-only overlays, lower-file rename, lower-file hard
-links, and cross-parent rename with `RENAME_NOREPLACE`. Both architectures
+links, cross-parent rename with `RENAME_NOREPLACE`, and directory renames with
+redirects. Both architectures
 run these architecture-neutral tests through the ordinary filesystem test
 subsystem.
