@@ -2180,9 +2180,11 @@ fn open_impl_reserved(
         // filesystem pathname to walk. The proc magic link therefore obtains
         // another reference to the same object, with a fresh per-open
         // description and the caller's requested status/fd flags.
-        let ops =
-            fd::with_table(owner, |table| table.get(n).map(|entry| entry.ops.clone())).flatten();
-        let Some(ops) = ops else {
+        let source = fd::with_table(owner, |table| {
+            Some((table.get(n)?.ops.clone(), table.description(n)?))
+        })
+        .flatten();
+        let Some((ops, source)) = source else {
             // A stale proc fd link is a dangling link, not EBADF from an
             // operation on a caller-supplied descriptor.
             ctx.set_return(errno_ret(ENOENT));
@@ -2200,7 +2202,10 @@ fn open_impl_reserved(
             status_flags: open_status_flags,
         });
         match new_fd {
-            Some(fd) => ctx.set_return(SyscallReturn::ok(fd as u64)),
+            Some(fd) => {
+                crate::mqueue::register_fd_reopened(task, fd, &source);
+                ctx.set_return(SyscallReturn::ok(fd as u64));
+            }
             None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
         }
         return;
@@ -2312,7 +2317,17 @@ fn open_impl_reserved(
     // `O_TMPFILE` value; the directory arg is not itself opened.
     const O_TMPFILE_BIT: u64 = 0o20_000_000; // __O_TMPFILE (x86_64)
     if flags & O_TMPFILE_BIT != 0 && mnt_len == 0 {
-        match resolve_dir_absolute(path) {
+        let dir = resolve_dir_absolute(path);
+        // `do_tmpfile` takes `mnt_want_write`, then `vfs_tmpfile` asks for
+        // `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)`, both before
+        // it looks whether the filesystem has a tmpfile operation.
+        if let Some(dir) = &dir {
+            if let Err(errno) = mnt_want_write(path).and_then(|()| may_create_in(&**dir, task)) {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
+        match dir {
             Some(dir) if dir.supports_tmpfile() => {
                 // Linux `vfs_tmpfile`: the anonymous inode is born with the
                 // CALLER's requested mode (& ~umask) and `inode_init_owner`
@@ -2344,6 +2359,10 @@ fn open_impl_reserved(
                 // later `linkat` materialises a file the creator actually owns.
                 let accessor = current_accessor(task);
                 let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
+                // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
+                if flags & O_EXCL != 0 {
+                    node.forbid_first_link();
+                }
                 let new_fd = reservation.install(crate::fd::FdEntry {
                     ops: node,
                     offset: 0,
@@ -5629,6 +5648,42 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     }
 }
 
+/// `path_init` under `LOOKUP_LINKAT_EMPTY`, which `linkat` sets for
+/// AT_EMPTY_PATH:
+///
+/// ```text
+/// if (fd_file(f)->f_cred != current_cred() &&
+///     !ns_capable(fd_file(f)->f_cred->user_ns, CAP_DAC_READ_SEARCH))
+///         return ERR_PTR(-ENOENT);
+/// ```
+///
+/// Being handed a descriptor is not leave to give the file another name. A
+/// file with no recorded opener was not opened by path (a memfd, a pipe): it is
+/// on no mount, and [`link_fd_node_impl`] refuses it for that.
+pub(crate) fn may_link_from_fd(task: u64, src_fd: u32) -> Result<(), i64> {
+    let description = fd::with_table(task, |t| t.description(src_fd))
+        .flatten()
+        .ok_or(-EBADF)?;
+    let Some(opener) = description.opener() else {
+        return Ok(());
+    };
+    if opener.is_current(task) {
+        return Ok(());
+    }
+    #[cfg(feature = "container")]
+    let capable = match opener.user_ns() {
+        Some(ns) => task_ns_capable(task, ns, CAP_DAC_READ_SEARCH),
+        None => task_capable(task, CAP_DAC_READ_SEARCH),
+    };
+    #[cfg(not(feature = "container"))]
+    let capable = task_capable(task, CAP_DAC_READ_SEARCH);
+    if capable {
+        Ok(())
+    } else {
+        Err(-ENOENT)
+    }
+}
+
 /// Materialise the anonymous inode held by `src_fd` at the absolute path
 /// `new_path`, i.e. give an `O_TMPFILE` inode its first name. The fd keeps
 /// its own reference; the new name aliases the same inode via the target
@@ -5636,12 +5691,45 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
 /// should hand back. Used for both `linkat(fd,"",…,AT_EMPTY_PATH)` and the
 /// `linkat(AT_FDCWD,"/proc/self/fd/N",…,AT_SYMLINK_FOLLOW)` form systemd
 /// uses to publish its O_TMPFILE-staged files.
-fn link_fd_node_impl(task: u64, src_fd: u32, new_path: &str) -> i64 {
-    // Pull the fd's backing node out of the table (keeping its Arc alive).
-    let node = fd::with_table(task, |t| t.get(src_fd).map(|e| e.ops.clone())).flatten();
-    let Some(node) = node else {
-        return -9; // -EBADF: no such fd
+///
+/// Checked in the order `filename_linkat` and `vfs_link` check, as
+/// [`link_impl`] does for a source named by path: naming the source by
+/// descriptor changes nothing about the directory that gains the name.
+///
+/// `owner` is the task whose table holds `src_fd`: the caller, or the process
+/// a `/proc/<pid>/fd/N` link belongs to.
+fn link_fd_node_impl(
+    task: u64,
+    owner: u64,
+    src_fd: u32,
+    new_path: &str,
+    new_last: LastComponent,
+) -> i64 {
+    // Pull the fd's backing node out of the table (keeping its Arc alive),
+    // with the description that says which mount it was opened through.
+    let source = fd::with_table(owner, |t| {
+        Some((t.get(src_fd)?.ops.clone(), t.description(src_fd)?))
+    })
+    .flatten();
+    let Some((node, description)) = source else {
+        return -EBADF;
     };
+    if let Err(errno) = filename_create_check(new_path, new_last) {
+        return errno;
+    }
+    if let Err(errno) = mnt_want_write(new_path) {
+        return errno;
+    }
+    // `if (old_path.mnt != new_path.mnt) goto out_dput (-EXDEV)`. A file
+    // with no name here (a memfd, a pipe) is on one of Linux's internal
+    // mounts, which no path is on either. NARF looks the new directory up by
+    // path even when `newdirfd` names it, so two descriptors kept from a
+    // mount namespace the caller has since left are -EXDEV too.
+    if description.name().and_then(|name| name.mount_id)
+        != current_mount_id_at(parent_of_abs(new_path))
+    {
+        return -EXDEV;
+    }
     let Some(split) = new_path.rfind('/') else {
         return -22; // -EINVAL: newpath has no directory component
     };
@@ -5657,6 +5745,18 @@ fn link_fd_node_impl(task: u64, src_fd: u32, new_path: &str) -> i64 {
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -path_lookup_errno(new_path, None);
     };
+    // `vfs_link`: `may_create_dentry(idmap, dir, new_dentry)`, asked of the
+    // directory the link is made in rather than of its path a second time.
+    if let Err(errno) = may_create_in(&*dir, task) {
+        return errno;
+    }
+    // `if (IS_APPEND(inode) || IS_IMMUTABLE(inode)) return -EPERM;` and
+    // `if (S_ISDIR(inode->i_mode)) return -EPERM;`.
+    if node.inode_flags() & narf_filesystem::FS_PRIVILEGED_FL != 0
+        || node.stat().mode.file_type == narf_filesystem::FileType::Dir
+    {
+        return -EPERM;
+    }
     match poll_blocking(dir.link_node(&new_leaf, node)) {
         Some(Ok(())) => {
             // `IS_DIRSYNC(dir)`: the new name commits before returning.

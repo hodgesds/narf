@@ -16,6 +16,9 @@ use super::*;
 /// an inode by its open fd, not by a source path):
 ///   - `AT_EMPTY_PATH` + empty oldpath: olddirfd IS the O_TMPFILE fd.
 ///   - `AT_SYMLINK_FOLLOW` + oldpath = `/proc/self/fd/N`: N names the fd.
+///     `/proc/<pid>/fd/N` is that process's descriptor, which following the
+///     link needs `ptrace_may_access` for. Without the flag the link itself
+///     would be the source, and it is on procfs.
 ///
 /// Both file the fd's anonymous inode into newpath via `link_node`.
 pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
@@ -72,6 +75,10 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
+        if let Err(errno) = may_link_from_fd(task, src_fd as u32) {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
         let new_eff = match resolve_at_path(task, args.arg2 as i64, &new_raw) {
             Ok(p) => p,
             Err(errno) => {
@@ -80,11 +87,20 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             }
         };
         let new_abs = resolve_from_pin(task, &new_eff);
-        let r = link_fd_node_impl(task, src_fd as u32, &new_abs);
+        let r = link_fd_node_impl(task, task, src_fd as u32, &new_abs, LastComponent::of(&new_eff));
         ctx.set_return(SyscallReturn::ok(r as u64));
         return;
     }
 
+    // LOOKUP_LINKAT_EMPTY covers every walk that starts at a descriptor, and
+    // `path_init` asks before it looks what the descriptor is.
+    let olddirfd = args.arg0 as u32 as i32;
+    if flags & AT_EMPTY_PATH != 0 && !old_raw.starts_with('/') && olddirfd >= 0 {
+        if let Err(errno) = may_link_from_fd(task, olddirfd as u32) {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    }
     // Linux filename_linkat looks up oldpath first, then newpath.
     let old_eff = match resolve_at_path(task, args.arg0 as i64, &old_raw) {
         Ok(p) => p,
@@ -93,6 +109,18 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    let proc_fd = if flags & AT_SYMLINK_FOLLOW != 0 {
+        parse_proc_fd_magic_link(task, &resolve_from_pin(task, &old_eff))
+    } else {
+        None
+    };
+    // `proc_pid_get_link`: `proc_fd_access_allowed`, as an open of the link.
+    if let Some((owner, _)) = proc_fd {
+        if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
+    }
     let new_eff = match resolve_at_path(task, args.arg2 as i64, &new_raw) {
         Ok(p) => p,
         Err(errno) => {
@@ -100,7 +128,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    if let Some(src_fd) = parse_proc_self_fd(&old_eff) {
+    if let Some((owner, src_fd)) = proc_fd {
         // `linkat(…, "/proc/self/fd/N", …, AT_SYMLINK_FOLLOW)` means "give
         // the object this fd refers to another name", so linking the fd's
         // NODE is the direct answer — for an anonymous O_TMPFILE inode and
@@ -122,9 +150,9 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         // Instead: take the node route whenever the fd is live, and fall
         // back to the ordinary path-based link only if this filesystem
         // can't adopt a foreign node (-EOPNOTSUPP from `link_node`).
-        if fd::with_table(task, |t| t.get(src_fd).is_some()).unwrap_or(false) {
+        if fd::with_table(owner, |t| t.get(src_fd).is_some()).unwrap_or(false) {
             let new_abs = resolve_from_pin(task, &new_eff);
-            let r = link_fd_node_impl(task, src_fd, &new_abs);
+            let r = link_fd_node_impl(task, owner, src_fd, &new_abs, LastComponent::of(&new_eff));
             if r != -EOPNOTSUPP {
                 ctx.set_return(SyscallReturn::ok(r as u64));
                 return;

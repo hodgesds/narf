@@ -2066,6 +2066,13 @@ pub trait FileOps: Send + Sync {
         0
     }
 
+    /// This `O_TMPFILE` inode was opened with `O_EXCL`, which "prevents a
+    /// temporary file from being linked into the filesystem" (open(2)): the
+    /// filesystem must refuse to give it a name with
+    /// [`DirOps::link_node`]. Linux's `vfs_tmpfile` then leaves `I_LINKABLE`
+    /// clear. The default does nothing.
+    fn forbid_first_link(&self) {}
+
     /// Replace the inode's `FS_*_FL` flag word (`FS_IOC_SETFLAGS`).
     ///
     /// `Unsupported` by default, which the ioctl reports as ENOTTY: a

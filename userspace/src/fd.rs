@@ -143,6 +143,9 @@ pub(crate) struct OpenFileDescription {
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
     mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    /// Linux's `file::f_cred`: who opened the file. Recorded when the file is
+    /// opened by path; a pipe or a memfd has none.
+    cred: IrqSafeSpinLock<Option<crate::cred::FileCred>>,
     /// The file that an OFD lock or a `flock` was asked for on. Most
     /// descriptions never ask, and then their last close has no locks to drop.
     locked_file: IrqSafeSpinLock<Option<locks::FileKey>>,
@@ -284,6 +287,20 @@ impl OpenFileDescription {
         let previous = core::mem::replace(&mut *self.mount.lock(), active);
         // Released outside the lock: it may be the superblock's last.
         drop(previous);
+    }
+
+    /// `task` opened this file.
+    pub(crate) fn opened_by(&self, task: u64) {
+        let cred = crate::cred::FileCred::of(task);
+        let previous = self.cred.lock().replace(cred);
+        // Released outside the lock: it may be the last reference to a user
+        // namespace.
+        drop(previous);
+    }
+
+    /// The credential this file was opened with, if that was by path.
+    pub(crate) fn opener(&self) -> Option<crate::cred::FileCred> {
+        self.cred.lock().clone()
     }
 
     /// Another reference on the superblock this description holds — what
@@ -851,6 +868,7 @@ impl FdTable {
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             mount: IrqSafeSpinLock::new(None),
+            cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
             dir_stream: narf_filesystem::DirStream::new(),
         })

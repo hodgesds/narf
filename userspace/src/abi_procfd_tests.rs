@@ -578,6 +578,68 @@ kernel_test_in!(
     smoke_abi_procfd_pidfd_getfd_is_the_same_open_file
 );
 
+/// `linkat(AT_SYMLINK_FOLLOW)` of `/proc/<pid>/fd/N` links that process's
+/// file, not the caller's descriptor N, and following the link needs
+/// `ptrace_may_access` as opening through it does. Without the flag the
+/// source is the link itself, which no other filesystem can take.
+fn smoke_abi_procfd_linkat_takes_the_other_process_file() -> TestResult {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    const ENOENT_OR_EXDEV: [Option<i64>; 2] = [Some(EXDEV), Some(ENOENT)];
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        let inner = open("/pf/d/f", O_RDONLY, "open(d/f) failed")?;
+        let wanted = st_ino(inner);
+        fork_process(OTHER);
+        set_task(OTHER);
+        let replaced = call(Syscall::Dup3.raw(), a2(inner, fd, 0));
+        set_task(FAKE_TASK);
+        let link = |pid: &str, new: &[u8], flags: u64| {
+            let old = alloc::format!("/proc/{pid}/fd/{fd}\0");
+            call(
+                Syscall::Linkat.raw(),
+                a4(
+                    AT_FDCWD,
+                    old.as_ptr() as u64,
+                    AT_FDCWD,
+                    new.as_ptr() as u64,
+                    flags,
+                ),
+            )
+        };
+        let other = alloc::format!("{OTHER}");
+        let linked = link(&other, b"/pf/new\0", AT_SYMLINK_FOLLOW);
+        let unfollowed = link("self", b"/pf/unfollowed\0", 0);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let refused = link(&other, b"/pf/refused\0", AT_SYMLINK_FOLLOW);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        reap_process(OTHER);
+        let new = open("/pf/new", O_RDONLY, "the link was not made");
+        let got = new.and_then(st_ino);
+        for fd in [Ok(fd), Ok(inner), new].into_iter().flatten() {
+            close(fd);
+        }
+        if replaced != Some(fd as i64) {
+            return Err("fixture: dup3 in the child failed");
+        }
+        if linked != Some(0) || got? != wanted? {
+            return Err("linkat of /proc/<pid>/fd/N did not link that process's file");
+        }
+        if !ENOENT_OR_EXDEV.contains(&unfollowed) {
+            return Err("linkat of /proc/self/fd/N without AT_SYMLINK_FOLLOW linked the file");
+        }
+        if refused != Some(EACCES) {
+            return Err("linkat followed another user's /proc/<pid>/fd link");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_linkat_takes_the_other_process_file
+);
+
 // ─────────────────────── the name follows the file ───────────────────────
 
 /// `d_move`: after `rename(2)` of the file, of its directory, or into another
