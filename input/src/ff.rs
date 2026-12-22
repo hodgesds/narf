@@ -68,7 +68,7 @@ use code::{
 pub const MAX_EFFECTS: u16 = FF_GAIN;
 
 /// Why an upload or erase failed, as a positive errno. A number rather than
-/// an enum because a uinput device hands on whatever its daemon answered.
+/// an enum because a uinput device hands on what its daemon answered.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FfError(pub i32);
 
@@ -595,7 +595,8 @@ impl Mixer {
     }
 
     /// `ml_ff_upload`. An effect that is playing starts over with its new
-    /// parameters.
+    /// parameters. (Linux takes the start and end from the old ones, so that
+    /// a longer effect is cut short until it is played again.)
     fn upload(&mut self, id: u16, effect: FfEffect, now: u64) {
         let Some(state) = self.states.get_mut(usize::from(id)) else {
             return;
@@ -731,7 +732,11 @@ impl Memless {
             sink,
             mixer: IrqSafeSpinLock::new(Mixer::new()),
         });
-        MEMLESS.lock().push(Arc::downgrade(&device));
+        {
+            let mut devices = MEMLESS.lock();
+            devices.retain(|device| device.strong_count() != 0);
+            devices.push(Arc::downgrade(&device));
+        }
         for code in [
             FF_RUMBLE,
             FF_GAIN,

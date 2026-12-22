@@ -141,12 +141,19 @@ All code is derived strictly from the references below.
   that has only periodic effects is uploaded as a sine. `ff::Memless` is the
   driver for hardware without effect memory: it applies delay, length,
   repeat count, envelope and gain, mixes up to 16 effects and calls
-  `RumbleSink::rumble` with the motor levels whenever they change, from the
-  caller of `EV_FF` or from the timer. `FF_CONSTANT` is not offered there.
-- `evdev` output events: `DeviceOutputs::event` receives each LED and sound
-  change of the device as an `EvdevEvent` (Linux `input_dev::event`), beside
-  the bitmap hook below. `DeviceNode::dispatch_change` leaves out a key or
-  axis that already has the value reported.
+  `RumbleSink::rumble` with the motor levels on every play, stop, gain change
+  and step of an envelope, from the caller of `EV_FF` or from the timer. `FF_CONSTANT` is not offered there.
+- `evdev` output events: `DeviceOutputs::event` receives each LED change of
+  the device and each sound and force-feedback event sent to it as an
+  `EvdevEvent` (Linux `input_dev::event`), beside the bitmap hook below. With
+  it, `EV_FF` events do not reach `ff::FfDevice`, whose driver is then asked
+  for uploads and erases only, and to stop an effect being erased.
+- `evdev` input filter: `DeviceNode::dispatch_change` is `dispatch` with the
+  rules of Linux `input_event`: a key, switch, LED or axis that already has
+  the value reported is left out (an MT axis compared in its slot), as are
+  a relative move of 0 and a `SYN_DROPPED`, and an axis is smoothed by its
+  fuzz. `/dev/uinput` and the gamepad driver report through it; other
+  drivers use `dispatch`, which takes events as they are.
 - `evdev` LED output surface: `DeviceCaps::ledbit` (declared via
   `add_led`) advertises `EV_LED` codes. The input core owns the
   per-device LED state (`DeviceNode::led_state`, the bitmap

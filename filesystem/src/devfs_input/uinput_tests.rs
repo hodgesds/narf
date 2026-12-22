@@ -336,11 +336,15 @@ fn smoke_uinput_axes_and_close() -> TestResult {
 kernel_test_in!("filesystem/devfs_input", smoke_uinput_axes_and_close);
 
 fn smoke_uinput_reads_led_changes() -> TestResult {
+    const EV_SND: u16 = 0x12;
+    const SND_TONE: u16 = 2;
     run(|| {
         let daemon = Daemon::new();
         for (cmd, code) in [
             (uapi::UI_SET_EVBIT, u64::from(EV_LED)),
             (uapi::UI_SET_LEDBIT, u64::from(led::LED_NUML)),
+            (uapi::UI_SET_EVBIT, u64::from(EV_SND)),
+            (uapi::UI_SET_SNDBIT, u64::from(SND_TONE)),
         ] {
             check(daemon.ioctl(cmd, code) == Ok(0), "UI_SET_*BIT")?;
         }
@@ -355,10 +359,106 @@ fn smoke_uinput_reads_led_changes() -> TestResult {
             "readable",
         )?;
         check(daemon.read() == Ok(on.to_vec()), "one change, one event")?;
-        check(daemon.file.poll_readiness() & POLL_IN == 0, "drained")
+        check(daemon.file.poll_readiness() & POLL_IN == 0, "drained")?;
+        let tune = [(EV_SND, SND_TONE, 440), (EV_SND, SND_TONE, 880)];
+        check(client.write(&tune) == Ok(48), "two notes")?;
+        check(
+            client.write(&[(EV_SND, 1, 1)]) == Err(FsError::PermissionDenied),
+            "a sound it does not have",
+        )?;
+        check(daemon.read() == Ok(tune.to_vec()), "both notes")
     })
 }
 kernel_test_in!("filesystem/devfs_input", smoke_uinput_reads_led_changes);
+
+/// `input_event` stands between the process and its clients: no repeats of
+/// what they know, contacts compared slot by slot, noise smoothed.
+fn smoke_uinput_reports_changes_only() -> TestResult {
+    const EV_REL: u16 = 2;
+    const ABS_MT_SLOT: u16 = 0x2f;
+    const ABS_MT_POSITION_X: u16 = 0x35;
+    const REPORT: Record = (0, 0, 0);
+    run(|| {
+        let daemon = Daemon::new();
+        for (cmd, code) in [
+            (uapi::UI_SET_EVBIT, EV_KEY),
+            (uapi::UI_SET_KEYBIT, key::KEY_A),
+            (uapi::UI_SET_EVBIT, EV_REL),
+            (uapi::UI_SET_RELBIT, 0),
+            (uapi::UI_SET_EVBIT, EV_ABS),
+        ] {
+            check(daemon.ioctl(cmd, u64::from(code)) == Ok(0), "UI_SET_*BIT")?;
+        }
+        for (axis, max, fuzz) in [
+            (0, 1000, 16),
+            (ABS_MT_SLOT, 1, 0),
+            (ABS_MT_POSITION_X, 99, 0),
+        ] {
+            let mut setup = [0u8; 28];
+            setup[0..2].copy_from_slice(&u16::to_ne_bytes(axis));
+            setup[12..16].copy_from_slice(&i32::to_ne_bytes(max));
+            setup[16..20].copy_from_slice(&i32::to_ne_bytes(fuzz));
+            daemon.memory.put(ARG, &setup);
+            check(
+                daemon.ioctl(uapi::ui_abs_setup(28), ARG) == Ok(0),
+                "UI_ABS_SETUP",
+            )?;
+        }
+        check(daemon.set_up(b"Filtered", 0) == Ok(0), "setup")?;
+        let (_, client) = daemon.create()?;
+        let through = |events: &[Record]| {
+            let sent = wait_sync(daemon.file.write(0, &packed(events)));
+            check(sent == Ok(events.len() * 24), "write")?;
+            match read(&client.file) {
+                Err(FsError::WouldBlock) => Ok(Vec::new()),
+                got => got.map_err(|_| "read"),
+            }
+        };
+
+        let press = [(EV_KEY, key::KEY_A, 1), REPORT];
+        check(through(&press)? == press, "a press")?;
+        check(through(&press)?.is_empty(), "pressed already")?;
+        let repeat = [(EV_KEY, key::KEY_A, 2), REPORT];
+        check(through(&repeat)? == repeat, "a repeat of the key counts")?;
+        check(
+            through(&[(EV_REL, 0, 0), (0, 3, 0), REPORT])?.is_empty(),
+            "no movement, and no SYN_DROPPED of its own",
+        )?;
+
+        let both = [
+            (EV_ABS, ABS_MT_POSITION_X, 50),
+            (EV_ABS, ABS_MT_SLOT, 1),
+            (EV_ABS, ABS_MT_POSITION_X, 50),
+            REPORT,
+        ];
+        check(through(&both)? == both, "two contacts at one place")?;
+        check(
+            through(&[
+                (EV_ABS, ABS_MT_SLOT, 2),
+                (EV_ABS, ABS_MT_POSITION_X, 50),
+                REPORT,
+            ])?
+            .is_empty(),
+            "there is no slot 2, and slot 1 is there already",
+        )?;
+
+        // Fuzz 16: under 8 off is nothing, under 16 counts a quarter, under 32
+        // half.
+        for (value, reported) in [
+            (100, Some(100)),
+            (120, Some(110)),
+            (117, None),
+            (121, Some(112)),
+            (300, Some(300)),
+        ] {
+            let got = through(&[(EV_ABS, 0, value), REPORT])?;
+            let want = reported.map_or(Vec::new(), |value| vec![(EV_ABS, 0, value), REPORT]);
+            check(got == want, "an axis with a fuzz of 16")?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("filesystem/devfs_input", smoke_uinput_reports_changes_only);
 
 fn rumble_daemon(slots: u32) -> Result<(Daemon, Client), &'static str> {
     let daemon = Daemon::new();
@@ -427,15 +527,19 @@ fn smoke_uinput_force_feedback() -> TestResult {
         drop(upload);
         check(client.uploaded_id() == 0, "its slot number is written back")?;
 
-        // Play it, set the gain, and try one that is not there.
-        let plays = [(EV_FF, 0, 3), (EV_FF, FF_GAIN, 0x4000)];
-        check(client.write(&plays) == Ok(48), "play")?;
-        check(client.write(&[(EV_FF, 1, 1)]) == Ok(24), "no such effect")?;
+        // Play it, set the gain, and try one that is not there: the daemon
+        // gets the events as they are.
+        let plays = [(EV_FF, 0, 3), (EV_FF, FF_GAIN, 0x4000), (EV_FF, 1, 1)];
+        check(client.write(&plays) == Ok(72), "play")?;
         check(
             client.write(&[(EV_FF, 0, 1), (EV_KEY, 30, 1)]) == Err(FsError::PermissionDenied),
             "nothing but output",
         )?;
         check(daemon.read() == Ok(plays.to_vec()), "the daemon plays it")?;
+        check(
+            read(&client.file) == Err(FsError::WouldBlock),
+            "clients are not woken by it",
+        )?;
 
         // The daemon's refusal is the client's errno.
         let mut second = client.upload(&effect);

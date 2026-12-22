@@ -455,6 +455,37 @@ fn smoke_sysfs_abs_pointer_tagged_id_input_mouse() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_sysfs_abs_pointer_tagged_id_input_mouse);
 
+/// A gamepad is a joystick to udev, sticks or not; a keyboard that declares
+/// every key code, gamepad buttons among them, stays a keyboard.
+fn smoke_sysfs_gamepad_tagged_id_input_joystick() -> TestResult {
+    use narf_input::evdev::{key, DeviceCaps};
+    use narf_input::{abs, btn, AxisInfo};
+
+    let mut pad = DeviceCaps::new();
+    pad.add_key(btn::BTN_SOUTH);
+    let buttons_only = crate::sysfs::evdev_caps_uevent(&pad);
+    pad.add_abs_info(abs::ABS_X, AxisInfo::default());
+    let with_stick = crate::sysfs::evdev_caps_uevent(&pad);
+    for uevent in [buttons_only, with_stick] {
+        if !uevent.contains("ID_INPUT_JOYSTICK=1") || uevent.contains("ID_INPUT_KEYBOARD") {
+            return TestResult::Fail("gamepad not tagged ID_INPUT_JOYSTICK");
+        }
+    }
+
+    let mut every_key = DeviceCaps::new();
+    for code in 1..=key::KEY_MAX {
+        if !(key::BTN_LEFT..btn::BTN_TRIGGER).contains(&code) {
+            every_key.add_key(code);
+        }
+    }
+    let uevent = crate::sysfs::evdev_caps_uevent(&every_key);
+    if !uevent.contains("ID_INPUT_KEYBOARD=1") || uevent.contains("ID_INPUT_JOYSTICK") {
+        return TestResult::Fail("a keyboard with every key is no joystick");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_sysfs_gamepad_tagged_id_input_joystick);
+
 /// Property-driven classification: a BUTTONPAD device (ABS_MT + ABS +
 /// BTN_LEFT — the shape a PTP touchpad publishes) must be tagged
 /// `ID_INPUT_TOUCHPAD`, not fall through the caps heuristic to

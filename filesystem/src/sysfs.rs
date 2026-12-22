@@ -3264,6 +3264,22 @@ fn fmt_cap_bitmap(words: &[u64]) -> alloc::string::String {
     s
 }
 
+/// udev's `input_id` on a device without mouse buttons: a joystick or
+/// gamepad button makes a joystick, unless the device is a keyboard that
+/// declares every key there is.
+pub(crate) fn is_joystick(caps: &narf_input::evdev::DeviceCaps) -> bool {
+    /// LEFTCTRL, CAPSLOCK, NUMLOCK, INSERT, MUTE, CALC, FILE, MAIL,
+    /// PLAYPAUSE and BRIGHTNESSDOWN.
+    const WELL_KNOWN_KEYBOARD_KEYS: [u16; 10] = [29, 58, 69, 110, 113, 140, 144, 155, 164, 224];
+    let keyboard_keys = WELL_KNOWN_KEYBOARD_KEYS
+        .iter()
+        .filter(|key| caps.keybit.get(**key))
+        .count();
+    keyboard_keys < 4
+        && (narf_input::btn::BTN_TRIGGER..narf_input::btn::BTN_TOOL_PEN)
+            .any(|button| caps.keybit.get(button))
+}
+
 /// Build the `EV=`/`KEY=`/`REL=`/`ABS=` uevent lines a device's capability
 /// set contributes. udev (libudev/libudev-zero, replacing the kernel's
 /// `60-input-id` builtin) reads these to set `ID_INPUT*` — without them
@@ -3333,10 +3349,7 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
         // position. Tagging it TOUCHSCREEN instead would route it through
         // touch handling and starve apps of pointer/click events.
         s.push_str("ID_INPUT_MOUSE=1\n");
-    } else if (narf_input::btn::BTN_TRIGGER..narf_input::btn::BTN_TOOL_PEN)
-        .any(|button| caps.keybit.get(button))
-    {
-        // udev's `input_id` looks for a joystick or gamepad button.
+    } else if is_joystick(caps) {
         s.push_str("ID_INPUT_JOYSTICK=1\n");
     } else if has_abs {
         s.push_str("ID_INPUT_TOUCHSCREEN=1\n");

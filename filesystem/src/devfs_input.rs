@@ -388,7 +388,7 @@ impl FileOps for InputEventFile {
     /// consumed (Linux uinput is equally lenient).
     ///
     /// Hardware devices take the narrow exception in
-    /// [`Self::write_hardware_led`]: LED and force-feedback records only.
+    /// [`Self::write_hardware_led`]: LED, sound and force-feedback records.
     /// Arbitrary input injection into a hardware device stays
     /// impossible — the pre-#768 blanket denial is preserved for
     /// everything except that one path. (Linux's own `evdev_write`
@@ -427,17 +427,17 @@ impl FileOps for InputEventFile {
     }
 
     /// The hardware-device write path: what a client may send *to* a
-    /// device, keyboard LEDs and force feedback, and nothing else.
+    /// device, keyboard LEDs, sounds and force feedback, and nothing else.
     ///
-    /// The buffer must consist solely of `EV_LED` records for LEDs the
-    /// device declares, and `EV_FF` records (play or stop an effect, set
-    /// the gain) for a device that has effects. The whole buffer is
+    /// The buffer must consist solely of `EV_LED` and `EV_SND` records for
+    /// LEDs and sounds the device declares, and `EV_FF` records (play or
+    /// stop an effect, set the gain) for a device that has effects. The whole buffer is
     /// validated before any record is dispatched, so a denied write
     /// changes no state. Anything else — an `EV_KEY` record above all, a
-    /// mixed buffer, an LED code the device does not declare, or a
-    /// malformed length — is `PermissionDenied`. Accepted records flow
-    /// through `ROUTER.dispatch`, which updates the core LED bitmap,
-    /// plays the effects and fires the producer's output hook.
+    /// mixed buffer, a code the device does not declare, or a malformed
+    /// length — is `PermissionDenied`. Accepted records flow through
+    /// `ROUTER.dispatch`, which updates the core's state, plays the effects
+    /// and fires the producer's output hook.
     fn write_hardware_led(&self, buf: &[u8]) -> Result<usize, FsError> {
         if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
             return Err(FsError::PermissionDenied);
@@ -448,6 +448,7 @@ impl FileOps for InputEventFile {
             let mut ev = unpack_linux_event(record).ok_or(FsError::PermissionDenied)?;
             let allowed = match ev.type_ {
                 EventType::Led => caps.ledbit.get(ev.code),
+                EventType::Snd => caps.sndbit.get(ev.code),
                 EventType::Ff => has_type(&caps, EventType::Ff),
                 _ => false,
             };
@@ -638,6 +639,8 @@ fn alias_class_suffix(caps: &narf_input::evdev::DeviceCaps) -> &'static str {
         || caps.keybit.get(key::BTN_LEFT)
     {
         "-event-mouse"
+    } else if crate::sysfs::is_joystick(caps) {
+        "-event-joystick"
     } else if caps.evbit & (1 << (narf_input::evdev::EventType::Key as u16)) != 0 {
         "-event-kbd"
     } else {

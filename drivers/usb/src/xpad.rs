@@ -39,7 +39,7 @@
 #![allow(dead_code)]
 
 use narf_input::evdev::{
-    bus, DeviceCaps, DeviceNode, DeviceOutputs, EvdevEvent, EventType, InputId,
+    bus, key, DeviceCaps, DeviceNode, DeviceOutputs, EvdevEvent, EventType, InputId,
 };
 use narf_input::ff::{Memless, RumbleSink};
 use narf_input::{abs, btn, push_global, AbsoluteEvent, AxisInfo, ButtonEvent, InputEvent};
@@ -150,6 +150,9 @@ pub struct XpadBoundDevice {
 impl XpadBoundDevice {
     /// Decode one interrupt-IN payload.
     fn receive(&self, data: &[u8]) {
+        if let (Some(output), Some(sequence)) = (&self.output, wants_ack(self.xtype, data)) {
+            output.acknowledge(sequence);
+        }
         match self.receiver.lock().as_mut() {
             Some(receiver) => {
                 // The interface bound is the receiver's first.
@@ -1467,7 +1470,9 @@ pub fn xpad360w_process_packet(
     // Presence change — xpad.c:1026–1033
     if data[0] & 0x08 != 0 {
         let present = data[1] & 0x80 != 0;
-        receiver.update_presence(slot, present);
+        if receiver.update_presence(slot, present) && !present {
+            release_everything(node);
+        }
         return WirelessResult::PresenceChanged {
             slot,
             connected: present,
@@ -1483,6 +1488,48 @@ pub fn xpad360w_process_packet(
         xpad360_process_packet(&data[4..], mapping, true, node);
     }
     WirelessResult::DataDecoded
+}
+
+/// Let go of whatever a controller held when the receiver lost it, as Linux
+/// does by removing its input device.
+fn release_everything(node: &DeviceNode) {
+    let frame = &Frame::new(node);
+    for button in (0..=key::KEY_MAX).filter(|code| node.is_key_down(*code)) {
+        emit_btn(button, false, frame);
+    }
+    for (axis, _) in &node.caps.abs_info {
+        // Every axis rests at 0. Not through the fuzz, which would stop short
+        // of it.
+        if node.abs_value(*axis) != 0 {
+            node.dispatch(EvdevEvent {
+                time: frame.time,
+                type_: EventType::Abs,
+                code: *axis,
+                value: 0,
+            });
+            frame.changed.set(true);
+            push_global(InputEvent::Absolute(AbsoluteEvent {
+                axis: *axis,
+                value: 0,
+            }));
+        }
+    }
+    frame.sync();
+}
+
+/// The number of a Guide button report that has to be acknowledged. "The
+/// Xbox One S controller requires these reports to be acked otherwise it
+/// continues sending them forever and won't report further mode button
+/// events."
+fn wants_ack(xtype: u8, data: &[u8]) -> Option<u8> {
+    match *data {
+        [GIP_CMD_VIRTUAL_KEY, options, sequence, ..]
+            if xtype == XTYPE_XBOXONE && options == GIP_OPT_ACK | GIP_OPT_INTERNAL =>
+        {
+            Some(sequence)
+        }
+        _ => None,
+    }
 }
 
 /// Decode an Xbox One controller report.
@@ -1631,6 +1678,8 @@ static WIRELESS_INQUIRY: &[u8] = &[0x08, 0x00, 0x0F, 0xC0, 0, 0, 0, 0, 0, 0, 0, 
 struct OutQueue {
     /// Start-up packets, sent first and in order.
     start: VecDeque<&'static [u8]>,
+    /// The Guide button report to acknowledge, if one waits.
+    ack: Option<u8>,
     /// The newest motor levels, if they have not gone out. Levels overtaken
     /// by newer ones never need to.
     rumble: Option<(u16, u16)>,
@@ -1644,6 +1693,7 @@ impl OutQueue {
     fn new(start: VecDeque<&'static [u8]>) -> Self {
         Self {
             start,
+            ack: None,
             rumble: None,
             active: None,
             serial: 0,
@@ -1663,6 +1713,8 @@ impl OutQueue {
                 self.serial = self.serial.wrapping_add(1);
             }
             packet
+        } else if let Some(sequence) = self.ack.take() {
+            encode_guide_ack(sequence)
         } else {
             let (strong, weak) = self.rumble.take()?;
             encode_rumble(xtype, strong, weak, &mut self.serial)?
@@ -1703,6 +1755,13 @@ impl XpadOutput {
         }
     }
 
+    /// `xpadone_ack_mode_report`.
+    fn acknowledge(&self, sequence: u8) {
+        let mut queue = self.queue.lock();
+        queue.ack = Some(sequence);
+        self.send_next(&mut queue);
+    }
+
     /// Send whatever start-up packets were queued.
     fn start(&self) {
         self.send_next(&mut self.queue.lock());
@@ -1731,6 +1790,26 @@ impl RumbleSink for XpadOutput {
         queue.rumble = Some((strong, weak));
         self.send_next(&mut queue);
     }
+}
+
+/// Tell an Xbox One pad that Guide button report `sequence` arrived. It
+/// carries that number, not one of ours.
+fn encode_guide_ack(sequence: u8) -> OutPacket {
+    OutPacket::new(&[
+        GIP_CMD_ACK,
+        GIP_OPT_INTERNAL,
+        sequence,
+        0x09, // payload length
+        0x00,
+        GIP_CMD_VIRTUAL_KEY,
+        GIP_OPT_INTERNAL,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ])
 }
 
 /// Encode a rumble command for the given xtype.
@@ -2125,6 +2204,12 @@ mod tests {
             _ => return TestResult::Fail("the second start-up packet, as number 1"),
         }
         queue.rumble = Some((0xffff, 0x1000));
+        queue.ack = Some(0x77);
+        queue.active = None;
+        match queue.next(XTYPE_XBOXONE) {
+            Some(p) if p.bytes() == [1, 0x20, 0x77, 9, 0, 7, 0x20, 2, 0, 0, 0, 0, 0] => {}
+            _ => return TestResult::Fail("then the acknowledgement, under the report's number"),
+        }
         queue.active = None;
         match queue.next(XTYPE_XBOXONE) {
             Some(p) if p.data[0] == GIP_CMD_RUMBLE && p.data[2] == 2 && p.data[8] == 127 => {}
@@ -2137,6 +2222,108 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/xpad", smoke_xpad_output_queue);
+
+    fn smoke_xpadone_guide_ack() -> TestResult {
+        let report = [GIP_CMD_VIRTUAL_KEY, 0x30, 0x12, 0x02, 0x01, 0x5b];
+        if wants_ack(XTYPE_XBOXONE, &report) != Some(0x12) {
+            return TestResult::Fail("a Guide report with the ACK option set");
+        }
+        let mut unasked = report;
+        unasked[1] = GIP_OPT_INTERNAL;
+        if wants_ack(XTYPE_XBOXONE, &unasked).is_some()
+            || wants_ack(XTYPE_XBOX360, &report).is_some()
+            || wants_ack(XTYPE_XBOXONE, &report[..2]).is_some()
+        {
+            return TestResult::Fail("nothing else is acknowledged");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xpad", smoke_xpadone_guide_ack);
+
+    /// Linux's `lsusb -v` order for a 360 pad has IN first; its rumble needs
+    /// the OUT endpoint behind it.
+    fn smoke_xpad_finds_both_endpoints() -> TestResult {
+        const ENDPOINT_IN: [u8; 7] = [7, 5, 0x81, 3, 32, 0, 4];
+        const ENDPOINT_OUT: [u8; 7] = [7, 5, 0x01, 3, 32, 0, 8];
+        let config = |interfaces: &[(u8, [u8; 3], &[[u8; 7]])]| {
+            let mut cfg: Vec<u8> = vec![9, 2, 0, 0, 1, 1, 0, 0xa0, 250];
+            for (number, [class, subclass, protocol], endpoints) in interfaces {
+                let count = endpoints.len() as u8;
+                cfg.extend([9, 4, *number, 0, count, *class, *subclass, *protocol, 0]);
+                for endpoint in *endpoints {
+                    cfg.extend(endpoint);
+                }
+            }
+            cfg
+        };
+        let found = |cfg: &[u8]| {
+            find_xpad_interface(cfg).map(|(number, xtype, ep_in, ep_out)| {
+                (number, xtype, ep_in.ep_addr, ep_out.map(|ep| ep.ep_addr))
+            })
+        };
+        const PAD_360: [u8; 3] = [0xff, 93, 1];
+        const PAD_ONE: [u8; 3] = [0xff, 71, 208];
+        let audio: (u8, [u8; 3], &[[u8; 7]]) = (
+            1,
+            [0xff, 93, 3],
+            &[[7, 5, 0x82, 3, 32, 0, 2], [7, 5, 2, 3, 32, 0, 4]],
+        );
+        for endpoints in [[ENDPOINT_IN, ENDPOINT_OUT], [ENDPOINT_OUT, ENDPOINT_IN]] {
+            if found(&config(&[(0, PAD_360, &endpoints), audio]))
+                != Some((0, XTYPE_XBOX360, 0x81, Some(1)))
+            {
+                return TestResult::Fail("a 360 pad's IN and OUT endpoints, in either order");
+            }
+        }
+        if found(&config(&[(0, PAD_360, &[ENDPOINT_IN]), audio]))
+            != Some((0, XTYPE_XBOX360, 0x81, None))
+        {
+            return TestResult::Fail("the next interface's endpoints are not the pad's");
+        }
+        if found(&config(&[(0, PAD_ONE, &[ENDPOINT_IN])])).is_some() {
+            return TestResult::Fail("an Xbox One pad needs an OUT endpoint");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xpad", smoke_xpad_finds_both_endpoints);
+
+    /// A pad the receiver loses mid-game lets go of its buttons and sticks.
+    fn smoke_xpad360w_disconnect_releases() -> TestResult {
+        use narf_input::evdev::ROUTER;
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360W, MAP_DPAD_TO_BUTTONS);
+        let (id, node) = ROUTER.register_device(caps);
+        let mut rx = WirelessReceiver::new();
+        let mut packet = |data: &[u8]| {
+            xpad360w_process_packet(&mut rx, 0, data, MAP_DPAD_TO_BUTTONS, &node);
+        };
+        packet(&[0x08, 0x80]);
+        let mut held = [0u8; 32];
+        held[1] = 0x01;
+        held[7] = 1 << 4; // A
+        held[8] = 0xff; // LT
+        held[10] = 100; // LX, not far off the middle
+        packet(&held);
+        let before = (
+            node.is_key_down(btn::BTN_SOUTH),
+            node.abs_value(abs::ABS_Z),
+            node.abs_value(abs::ABS_X),
+        );
+        packet(&[0x08, 0x00]);
+        let after = (
+            node.is_key_down(btn::BTN_SOUTH),
+            node.abs_value(abs::ABS_Z),
+            node.abs_value(abs::ABS_X),
+        );
+        ROUTER.unregister_device(id);
+        if before != (true, 255, 100) {
+            return TestResult::Fail("the pad's report did not arrive");
+        }
+        if after != (false, 0, 0) {
+            return TestResult::Fail("the lost pad still holds something");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xpad", smoke_xpad360w_disconnect_releases);
 
     /// A report is one frame holding what changed.
     fn smoke_xpad_report_is_one_frame() -> TestResult {
@@ -2373,12 +2560,14 @@ const fn xpad_triple(subclass: u8, protocol: u8) -> crate::class_registry::UsbCl
     }
 }
 
+/// `(interface_num, xtype, ep_in, ep_out)` of a pad.
+type XpadInterface = (u8, u8, EndpointConfig, Option<EndpointConfig>);
+
 /// Scan the configuration descriptor for an Xbox-compatible interface
-/// and its IN/OUT endpoints. Returns `(interface_num, xtype, ep_in, ep_out)`.
-pub fn find_xpad_interface(cfg: &[u8]) -> Option<(u8, u8, EndpointConfig, Option<EndpointConfig>)> {
+/// and its IN/OUT endpoints, which come in either order.
+pub fn find_xpad_interface(cfg: &[u8]) -> Option<XpadInterface> {
     let mut i = 0usize;
-    let mut iface_num = None;
-    let mut xtype = None;
+    let mut interface = None;
     let mut ep_in = None;
     let mut ep_out = None;
 
@@ -2387,68 +2576,54 @@ pub fn find_xpad_interface(cfg: &[u8]) -> Option<(u8, u8, EndpointConfig, Option
         if len < 2 || i + len > cfg.len() {
             break;
         }
-        let dtype = cfg[i + 1];
-
-        match dtype {
-            // Interface Descriptor.
+        match cfg[i + 1] {
+            // Interface Descriptor: that was all of the one before.
             4 if len >= 9 => {
-                let class = cfg[i + 5];
-                let subclass = cfg[i + 6];
-                let protocol = cfg[i + 7];
-
-                if let Some(xt) = match_interface(class, subclass, protocol) {
-                    iface_num = Some(cfg[i + 2]);
-                    xtype = Some(xt);
-                    ep_in = None;
-                    ep_out = None;
+                if let Some(pad) = usable_interface(interface, ep_in, ep_out) {
+                    return Some(pad);
                 }
+                interface = match_interface(cfg[i + 5], cfg[i + 6], cfg[i + 7])
+                    .map(|xtype| (cfg[i + 2], xtype));
+                ep_in = None;
+                ep_out = None;
             }
-            // Endpoint Descriptor.
-            5 if len >= 7 && iface_num.is_some() => {
+            // Endpoint Descriptor, interrupt.
+            5 if len >= 7 && cfg[i + 3] & 0x03 == 3 => {
                 let ep_addr = cfg[i + 2];
-                let attr = cfg[i + 3];
-                let mps = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]);
-                let xfer_t = attr & 0x03;
                 let is_in = ep_addr & 0x80 != 0;
-
-                if xfer_t == 3 {
-                    // Interrupt endpoint
-                    let ep = EndpointConfig {
-                        ep_addr,
-                        max_packet: mps,
-                        kind: if is_in {
-                            EndpointKind::InterruptIn
-                        } else {
-                            EndpointKind::InterruptOut
-                        },
-                        interval: cfg[i + 6],
-
-                        companion: None,
-                    };
-                    if is_in && ep_in.is_none() {
-                        ep_in = Some(ep);
-                    } else if !is_in && ep_out.is_none() {
-                        ep_out = Some(ep);
-                    }
-                }
+                let endpoint = EndpointConfig {
+                    ep_addr,
+                    max_packet: u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]),
+                    kind: if is_in {
+                        EndpointKind::InterruptIn
+                    } else {
+                        EndpointKind::InterruptOut
+                    },
+                    interval: cfg[i + 6],
+                    companion: None,
+                };
+                let slot = if is_in { &mut ep_in } else { &mut ep_out };
+                slot.get_or_insert(endpoint);
             }
             _ => {}
         }
-
-        // Stop parsing if we found what we need (IN endpoint is required).
-        if let (Some(num), Some(xt), Some(ein)) = (iface_num, xtype, ep_in) {
-            // For Xbox One, we strictly need both IN and OUT.
-            if xt == XTYPE_XBOXONE {
-                if ep_out.is_some() {
-                    return Some((num, xt, ein, ep_out));
-                }
-            } else {
-                return Some((num, xt, ein, ep_out));
-            }
-        }
         i += len;
     }
-    None
+    usable_interface(interface, ep_in, ep_out)
+}
+
+/// An IN endpoint is required, and on an Xbox One pad, which stays silent
+/// until told to start, an OUT endpoint too.
+fn usable_interface(
+    interface: Option<(u8, u8)>,
+    ep_in: Option<EndpointConfig>,
+    ep_out: Option<EndpointConfig>,
+) -> Option<XpadInterface> {
+    let (number, xtype) = interface?;
+    if xtype == XTYPE_XBOXONE && ep_out.is_none() {
+        return None;
+    }
+    Some((number, xtype, ep_in?, ep_out))
 }
 
 /// The pad's node name: Linux's, by USB ID, not the product string.

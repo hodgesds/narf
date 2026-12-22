@@ -160,7 +160,7 @@ fn check_axis(axis: u16, info: &AxisInfo) -> Result<(), FsError> {
     let sane = info
         .max
         .checked_sub(info.min)
-        .is_some_and(|range| info.flat <= range);
+        .is_none_or(|range| info.flat <= range);
     // "Limit number of contacts to a reasonable value (100)."
     let slots = axis != abs::ABS_MT_SLOT || info.max <= 99;
     if ordered && sane && slots {
@@ -532,6 +532,10 @@ impl Draft {
         caps.evbit |= 1 << (EventType::Syn as u16);
         // "KEY_RESERVED is not supposed to be transmitted to userspace."
         caps.keybit.clear(key::KEY_RESERVED);
+        // `input_ff_create` sets it for a device with effects.
+        if self.ff_effects_max != 0 {
+            caps.evbit |= 1 << (EventType::Ff as u16);
+        }
         // `input_cleanse_bitmasks`: codes of a type the device does not have.
         let evbit = caps.evbit;
         for (type_, bits) in [
@@ -662,7 +666,7 @@ impl UinputControlFile {
             if ev.time == 0 || ev.time > now || now - ev.time > TIMESTAMP_WINDOW_NS {
                 ev.time = now;
             }
-            node.dispatch(ev);
+            node.dispatch_change(ev);
         }
         Ok(taken)
     }

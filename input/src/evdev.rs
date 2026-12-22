@@ -138,6 +138,10 @@ pub mod msc {
 pub mod syn {
     /// Normal end-of-report marker (`SYN_REPORT = 0`).
     pub const SYN_REPORT: u16 = 0;
+    /// `SYN_CONFIG = 1`.
+    pub const SYN_CONFIG: u16 = 1;
+    /// End of one contact, in the protocol without slots (`SYN_MT_REPORT`).
+    pub const SYN_MT_REPORT: u16 = 2;
     /// Ring overflow — oldest events were lost (`SYN_DROPPED = 3`).
     pub const SYN_DROPPED: u16 = 3;
 }
@@ -916,7 +920,8 @@ impl DeviceCaps {
 /// producer that wants them one by one rather than as an LED bitmap
 /// ([`DeviceNode::set_led_sink`]).
 pub trait OutputSink: Send + Sync {
-    /// An LED or sound of the device changed. May be called from an IRQ.
+    /// An LED of the device changed, or a sound or force-feedback event was
+    /// sent to it. May be called from an IRQ.
     fn output(&self, ev: EvdevEvent);
 }
 
@@ -997,7 +1002,8 @@ pub struct DeviceState {
     /// `[slot][code - ABS_MT_FIRST]`. `ABS_MT_TRACKING_ID`
     /// starts at -1 (no contact), as in Linux.
     pub mt: [[i32; (ABS_MT_LAST - ABS_MT_FIRST + 1) as usize]; MT_STATE_SLOTS],
-    /// Slot selected by the latest `ABS_MT_SLOT` event.
+    /// Slot selected by the latest `ABS_MT_SLOT` event. May be one past
+    /// those `mt` keeps.
     pub current_slot: usize,
     /// Autorepeat `[delay_ms, period_ms]` (Linux `dev->rep[]`),
     /// read by `EVIOCGREP`, written by `EVIOCSREP` (which Linux
@@ -1032,13 +1038,12 @@ impl DeviceState {
     /// also recorded against the selected slot.
     fn note(&mut self, ev: EvdevEvent) {
         match ev.type_ {
-            EventType::Key => {
-                if ev.value == 0 {
-                    self.key.clear(ev.code);
-                } else {
-                    self.key.set(ev.code);
-                }
-            }
+            EventType::Key => match ev.value {
+                0 => self.key.clear(ev.code),
+                // Autorepeat says nothing about whether the key is down.
+                2 => {}
+                _ => self.key.set(ev.code),
+            },
             EventType::Sw => {
                 if ev.value == 0 {
                     self.sw.clear(ev.code);
@@ -1058,12 +1063,14 @@ impl DeviceState {
                     self.abs[ev.code as usize] = ev.value;
                 }
                 if ev.code == crate::abs::ABS_MT_SLOT {
-                    if ev.value >= 0 && (ev.value as usize) < MT_STATE_SLOTS {
-                        self.current_slot = ev.value as usize;
+                    if let Ok(slot) = usize::try_from(ev.value) {
+                        self.current_slot = slot;
                     }
                 } else if (ABS_MT_FIRST..=ABS_MT_LAST).contains(&ev.code) {
                     let idx = (ev.code - ABS_MT_FIRST) as usize;
-                    self.mt[self.current_slot][idx] = ev.value;
+                    if let Some(slot) = self.mt.get_mut(self.current_slot) {
+                        slot[idx] = ev.value;
+                    }
                 }
             }
             EventType::Rep => {
@@ -1073,6 +1080,23 @@ impl DeviceState {
             }
             _ => {}
         }
+    }
+
+    /// What a new value of `axis` has to differ from: the axis's own, or
+    /// that of the selected slot on a device with `slots`. `None` if every
+    /// value counts, as those of contacts without slots do.
+    fn last_abs(&self, axis: u16, slots: bool) -> Option<i32> {
+        if axis == crate::abs::ABS_MT_SLOT {
+            return i32::try_from(self.current_slot).ok();
+        }
+        if !(ABS_MT_FIRST..=ABS_MT_LAST).contains(&axis) {
+            return self.abs.get(usize::from(axis)).copied();
+        }
+        if !slots {
+            return None;
+        }
+        let slot = self.mt.get(self.current_slot)?;
+        Some(slot[usize::from(axis - ABS_MT_FIRST)])
     }
 
     /// Per-slot values of MT axis `code` for `slots` slots
@@ -1440,6 +1464,23 @@ pub fn request_sysrq(code: u16) {
     SYSRQ_PENDING.store(u32::from(code), Ordering::Release);
 }
 
+/// `input_defuzz_abs_event`: small moves of an axis with noise are held back
+/// or halved.
+fn defuzzed(value: i32, last: i32, fuzz: i32) -> i32 {
+    let (new, old, fuzz) = (i64::from(value), i64::from(last), i64::from(fuzz));
+    let moved = (new - old).abs();
+    // Between two `i32`s, and so one itself.
+    if moved < fuzz / 2 {
+        last
+    } else if moved < fuzz {
+        ((old * 3 + new) / 4) as i32
+    } else if moved < fuzz * 2 {
+        ((old + new) / 2) as i32
+    } else {
+        value
+    }
+}
+
 impl DeviceNode {
     fn new(id: DeviceId, mut caps: DeviceCaps, outputs: DeviceOutputs) -> Self {
         let inner = DeviceNodeInner::new(&mut caps);
@@ -1619,7 +1660,11 @@ impl DeviceNode {
             if ev.value < 0 || self.caps.evbit & (1 << (EventType::Ff as u16)) == 0 {
                 return true;
             }
-            if let Some(ff) = self.ff() {
+            // Both are Linux's `dev->event`, of which a device has one. A
+            // producer that takes events one by one gets these as sent, too.
+            if let Some(output) = &self.outputs.event {
+                output.output(ev);
+            } else if let Some(ff) = self.ff() {
                 ff.event(ev.code, ev.value);
             }
         }
@@ -1627,12 +1672,8 @@ impl DeviceNode {
         // presses) — done before the ring push so a reader woken by
         // this event already observes the new state via EVIOCGLED.
         let led_change = self.note_led_effect(ev.type_, ev.code, ev.value);
-        let mut sound_change = false;
         {
             let mut g = self.inner.lock();
-            if ev.type_ == EventType::Snd && self.caps.sndbit.get(ev.code) {
-                sound_change = g.state.snd.get(ev.code) != (ev.value != 0);
-            }
             g.state.note(ev);
             let full = g
                 .clients
@@ -1656,7 +1697,8 @@ impl DeviceNode {
                 self.report_led(ev, bitmap, output.as_ref());
             }
         }
-        if sound_change {
+        // Every sound counts, not only a change: a tone's value is its pitch.
+        if ev.type_ == EventType::Snd && self.caps.sndbit.get(ev.code) {
             if let Some(output) = &self.outputs.event {
                 output.output(ev);
             }
@@ -1664,19 +1706,50 @@ impl DeviceNode {
         true
     }
 
-    /// [`DeviceNode::dispatch`] for a producer that reports everything it
-    /// has every time: a key or axis already at `ev.value` is left out, as
-    /// `input_event` does. Returns whether there was a change.
-    pub fn dispatch_change(&self, ev: EvdevEvent) -> bool {
-        let unchanged = {
+    /// [`DeviceNode::dispatch`] behind the filter `input_event` has: a key,
+    /// switch, LED or axis already at `ev.value` is left out, an axis first
+    /// smoothed by its fuzz. For producers that report everything they have
+    /// every time, and for those not to be trusted with the stream. Returns
+    /// whether the event went through.
+    pub fn dispatch_change(&self, mut ev: EvdevEvent) -> bool {
+        let on = ev.value != 0;
+        let passes = {
             let g = self.inner.lock();
             match ev.type_ {
-                EventType::Key => g.state.key.get(ev.code) == (ev.value != 0),
-                EventType::Abs => g.state.abs.get(usize::from(ev.code)) == Some(&ev.value),
-                _ => false,
+                // SYN_DROPPED is the core's own to say.
+                EventType::Syn => matches!(
+                    ev.code,
+                    syn::SYN_REPORT | syn::SYN_CONFIG | syn::SYN_MT_REPORT
+                ),
+                EventType::Key => ev.value == 2 || g.state.key.get(ev.code) != on,
+                EventType::Rel => on,
+                EventType::Abs => {
+                    let info = g.abs_info.iter().find(|(code, _)| *code == ev.code);
+                    let info = info.map(|(_, info)| *info).unwrap_or_default();
+                    let last = g
+                        .state
+                        .last_abs(ev.code, self.caps.absbit.get(crate::abs::ABS_MT_SLOT));
+                    if ev.code == crate::abs::ABS_MT_SLOT {
+                        (0..=info.max).contains(&ev.value) && last != Some(ev.value)
+                    } else if let Some(last) = last {
+                        ev.value = defuzzed(ev.value, last, info.fuzz);
+                        ev.value != last
+                    } else {
+                        true
+                    }
+                }
+                EventType::Sw => g.state.sw.get(ev.code) != on,
+                EventType::Led => {
+                    ev.code <= led::LED_MAX && (self.led_state() >> ev.code) & 1 != u16::from(on)
+                }
+                EventType::Rep => {
+                    let current = g.state.rep.get(usize::from(ev.code));
+                    u32::try_from(ev.value).is_ok_and(|new| current.is_some_and(|c| *c != new))
+                }
+                EventType::Msc | EventType::Snd | EventType::Ff => true,
             }
         };
-        !unchanged && self.dispatch(ev)
+        passes && self.dispatch(ev)
     }
 
     /// Mark the device as removed. Future dispatches become no-ops;
