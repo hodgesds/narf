@@ -1695,7 +1695,7 @@ impl DeviceNode {
         if keycode > key::KEY_MAX {
             return false;
         }
-        let stuck = {
+        let old = {
             let mut g = self.inner.lock();
             let Some(index) = g.keymap.locate(selector) else {
                 return false;
@@ -1707,30 +1707,44 @@ impl DeviceNode {
             g.keybit.set(keycode);
             // "Make sure KEY_RESERVED did not get enabled."
             g.keybit.clear(key::KEY_RESERVED);
-            (!g.keybit.get(old) && g.state.key.get(old)).then_some(old)
+            old
         };
-        if let Some(code) = stuck {
-            // "Simulate keyup event if keycode is not present in the keymap
-            // anymore", for every handler, the console's too.
+        self.release_unmapped(old);
+        true
+    }
+
+    /// "Simulate keyup event if keycode is not present in the keymap
+    /// anymore" and `code` is down, for every handler, the console's too.
+    fn release_unmapped(&self, code: u16) {
+        {
+            let mut g = self.inner.lock();
+            if g.keybit.get(code) || !g.state.key.get(code) {
+                return;
+            }
+            // Straight to the clients, past the filters of `dispatch`:
+            // nothing else will ever release it.
             let now = narf_time::monotonic_ns();
-            self.dispatch(EvdevEvent {
+            let up = EvdevEvent {
                 time: now,
                 type_: EventType::Key,
                 code,
                 value: 0,
-            });
-            self.dispatch(EvdevEvent {
+            };
+            g.state.note(up);
+            g.push(up);
+            g.push(EvdevEvent {
                 value: 1,
                 ..EvdevEvent::syn_report(now)
             });
-            match crate::KeyCode::from_evdev(code) {
-                crate::KeyCode::Unknown => {}
-                key => {
-                    let _ = crate::push_key(key, false);
-                }
+        }
+        // It may be the Alt or SysRq that is held.
+        self.sysrq.filter(code, 0);
+        match crate::KeyCode::from_evdev(code) {
+            crate::KeyCode::Unknown => {}
+            key => {
+                let _ = crate::push_key(key, false);
             }
         }
-        true
     }
 
     /// The keycode `scancode` produces on this device. `fallback`, the
@@ -2251,7 +2265,8 @@ pub fn dispatch_key_to_node(node: &DeviceNode, code: u16, pressed: bool) {
 /// out which scancode an unknown key sends.
 pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: bool, scan: u32) {
     let now = narf_time::monotonic_ns();
-    let code = node.keycode_for(scan, code);
+    let fallback = code;
+    let code = node.keycode_for(scan, fallback);
     node.dispatch(EvdevEvent {
         time: now,
         type_: EventType::Msc,
@@ -2267,6 +2282,11 @@ pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: boo
             code,
             value: if pressed { 1 } else { 0 },
         });
+        // Remapped between the lookup and the press: its release will come
+        // under the new code.
+        if pressed && node.keycode_for(scan, fallback) != code {
+            node.release_unmapped(code);
+        }
     }
     node.dispatch(EvdevEvent::syn_report(now));
 }

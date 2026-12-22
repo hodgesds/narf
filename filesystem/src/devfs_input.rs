@@ -53,7 +53,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem;
 
-use narf_input::evdev::{DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER};
+use narf_input::evdev::{syn, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -487,12 +487,13 @@ impl FileOps for InputEventFile {
     /// nothing else.
     ///
     /// The buffer must consist *solely* of `EV_LED` records whose
-    /// codes the device declares in its ledbit. The whole buffer is
+    /// codes the device declares in its ledbit, and the `SYN_REPORT`s
+    /// that make them readable to other clients. The whole buffer is
     /// validated before any record is dispatched, so a denied write
     /// changes no state. Anything else — an `EV_KEY` record above
     /// all, a mixed buffer, an LED code the device does not declare,
-    /// an LED record for a device with no LED capability, or a
-    /// malformed length — is `PermissionDenied`, exactly as every
+    /// an LED record for a device with no LED capability, nothing but
+    /// `SYN_REPORT`s, or a malformed length — is `PermissionDenied`, exactly as every
     /// hardware write was before the LED path existed. Accepted
     /// records flow through `ROUTER.dispatch`, which updates the
     /// core LED bitmap and fires the producer's output hook (the
@@ -506,11 +507,21 @@ impl FileOps for InputEventFile {
         let mut events = alloc::vec::Vec::with_capacity(count);
         for i in 0..count {
             let src = &buf[i * LINUX_INPUT_EVENT_SIZE..(i + 1) * LINUX_INPUT_EVENT_SIZE];
-            let ev = unpack_linux_event(src).ok_or(FsError::PermissionDenied)?;
-            if ev.type_ != EventType::Led || !caps.ledbit.get(ev.code) {
+            let mut ev = unpack_linux_event(src).ok_or(FsError::PermissionDenied)?;
+            let allowed = match ev.type_ {
+                EventType::Led => caps.ledbit.get(ev.code),
+                EventType::Syn => ev.code == syn::SYN_REPORT,
+                _ => false,
+            };
+            if !allowed {
                 return Err(FsError::PermissionDenied);
             }
+            // `input_inject_event` stamps events itself.
+            ev.time = narf_time::monotonic_ns();
             events.push(ev);
+        }
+        if !events.is_empty() && events.iter().all(|ev| ev.type_ == EventType::Syn) {
+            return Err(FsError::PermissionDenied);
         }
         for ev in events {
             ROUTER.dispatch(self.device_id, ev);
