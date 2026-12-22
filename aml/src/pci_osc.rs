@@ -12,6 +12,8 @@
 //!
 //! 1. Query (`OSC_QUERY_ENABLE` set) with the requested control mask,
 //!    repeating with firmware's answer until the answer stops shrinking.
+//!    An empty final offer (or an empty request) succeeds with nothing
+//!    granted and no commit, as Linux's query loop does.
 //! 2. If the final offer lacks PCI Express Capability Structure control,
 //!    stop: Linux never commits without it, and firmware keeps control.
 //! 3. Commit (query bit clear) with the offered mask. Firmware's returned
@@ -102,7 +104,9 @@ pub const NARF_REQUEST: u32 =
 /// How one root's negotiation ended.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OscOutcome {
-    /// Firmware committed this control mask to the OS.
+    /// Negotiation succeeded with this control mask: what firmware
+    /// committed, or 0 when the offer drained to nothing and no commit
+    /// was needed.
     Granted(u32),
     /// The query offered this non-empty mask, which lacks PCIe
     /// Capability control, so the OS did not commit and firmware keeps
@@ -339,10 +343,14 @@ pub fn negotiate_root(root: &str, request: u32) -> Option<RootOsc> {
 /// Every present ACPI PCI host bridge: a device whose `_HID` or `_CID`
 /// is `PNP0A03` or `PNP0A08` (so CXL host bridges, `ACPI0016` with a
 /// `PNP0A08` `_CID`, count too) and whose `_STA` reports it present or
-/// functional (Linux `acpi_device_is_present`). A `_STA` that fails to
-/// evaluate counts as present, as `prt_crs::evaluate_sta_for` does, so
-/// the root is negotiated rather than left fully native.
+/// functional (Linux `acpi_device_is_present`).
+///
+/// LINUX-GAP: a `_STA` that fails to evaluate counts as present here (as
+/// `pnp::device_present` does), so the root is negotiated rather than
+/// left fully native; Linux sets the status to 0 and never adds the root.
 pub fn pci_roots() -> Vec<String> {
+    const STA_PRESENT: u64 = 1 << 0;
+    const STA_FUNCTIONING: u64 = 1 << 3;
     let is_root = |id: &str| id == "PNP0A03" || id == "PNP0A08";
     let mut paths = Vec::new();
     crate::for_each_device(|n| paths.push(n.path.clone()));
@@ -352,7 +360,7 @@ pub fn pci_roots() -> Vec<String> {
             crate::device_hid(path).is_some_and(|h| is_root(&h))
                 || crate::device_cids(path).iter().any(|c| is_root(c))
         })
-        .filter(|path| !matches!(crate::device_status(path), Ok(sta) if sta & 0b1001 == 0))
+        .filter(|path| !matches!(crate::device_status(path), Ok(sta) if sta & (STA_PRESENT | STA_FUNCTIONING) == 0))
         .collect()
 }
 

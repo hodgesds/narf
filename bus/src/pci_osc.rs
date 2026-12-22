@@ -24,8 +24,9 @@
 //!   LINUX-GAP: Linux gives VMD child ports the parent root's flags.
 //! - `pcie_ports=native` adds the port services (hot-plug, PME, AER,
 //!   DPC) to a root's grant but not LTR, `pcie_ports=dpc-native` adds
-//!   DPC alone, `pcie_ports=compat` turns the port services off, as
-//!   Linux `pcie_port_setup`, on ACPI and DT boots alike.
+//!   DPC alone, `pcie_ports=compat` turns the port services off but
+//!   leaves LTR as it was, as Linux `pcie_port_setup`, on ACPI and DT
+//!   boots alike.
 
 extern crate alloc;
 
@@ -74,9 +75,11 @@ pub struct RootGrant {
 /// occurrence applies, matched by prefix).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortsOverride {
-    /// `pcie_ports=compat`: no PCIe port services at all.
+    /// `pcie_ports=compat`: no PCIe port services at all (LTR is not a
+    /// port service and keeps its usual owner).
     pub compat: bool,
-    /// `pcie_ports=native`: every feature, whatever firmware said.
+    /// `pcie_ports=native`: the port services (hot-plug, PME, AER, DPC)
+    /// whatever firmware said; LTR still follows `_OSC`.
     pub native: bool,
     /// `pcie_ports=dpc-native`: DPC even without AER control.
     pub dpc_native: bool,
@@ -164,14 +167,17 @@ pub fn control_for(
     segment: u16,
     bus: u8,
 ) -> u32 {
-    if over.compat {
-        return 0;
-    }
     let root = if negotiated {
         root_for(roots, segment, bus)
     } else {
         None
     };
+    let base = root.map_or(control::ALL, |r| r.control);
+    if over.compat {
+        // Linux: compat only stops portdrv; `native_ltr` and the other
+        // host-bridge flags stay as negotiated.
+        return base & !control::PORT_SERVICES;
+    }
     let Some(root) = root else {
         return control::ALL;
     };
@@ -273,8 +279,25 @@ mod tests {
             return TestResult::Fail("dpc-native must add DPC to a refusal");
         }
         let compat = PortsOverride::parse(["compat"]);
-        if control_for(false, compat, &roots, 0, 0) != 0 {
+        if control_for(false, compat, &roots, 0, 0) & control::PORT_SERVICES != 0
+            || control_for(true, compat, &roots, 0, 0x10) & control::PORT_SERVICES != 0
+        {
             return TestResult::Fail("compat must turn every port service off");
+        }
+        if control_for(false, compat, &roots, 0, 0) & control::LTR == 0 {
+            return TestResult::Fail("compat must leave LTR native on a DT boot");
+        }
+        let ltr_root = [root(
+            0,
+            0,
+            0xff,
+            control::LTR | control::PCIE_CAPABILITY,
+            true,
+        )];
+        if control_for(true, native, &ltr_root, 0, 0)
+            != control::LTR | control::PCIE_CAPABILITY | control::PORT_SERVICES
+        {
+            return TestResult::Fail("pcie_ports=native must keep a granted LTR");
         }
         if aspm_for(true, &roots, 0, 0x90) || !aspm_for(true, &roots, 0, 0x10) {
             return TestResult::Fail("ASPM must follow the root's negotiation");
