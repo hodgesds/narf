@@ -3361,8 +3361,18 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
             s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
-        if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOOL_PEN) {
+        // udev's `input_id`: with X and Y, a pen or a stylus button makes a
+        // tablet and a finger off the screen a touchpad.
+        let has_position =
+            caps.absbit.get(narf_input::abs::ABS_X) && caps.absbit.get(narf_input::abs::ABS_Y);
+        let is_direct = caps.has_prop(prop::DIRECT);
+        let has_pen = caps.keybit.get(key::BTN_TOOL_PEN) || caps.keybit.get(key::BTN_STYLUS);
+        if has_pen && (has_position || is_direct) {
             s.push_str("ID_INPUT_TABLET=1\n");
+            return s;
+        }
+        if has_position && caps.keybit.get(key::BTN_TOOL_FINGER) && !is_direct {
+            s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
         if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOUCH) {

@@ -27,14 +27,16 @@
 //!   touch pad's buttons follow the Win8 rule whatever its class, and
 //!   `ABS_MT_TOOL_TYPE`, a hovering class's `ABS_MT_DISTANCE` and a pen's
 //!   `BTN_TOOL_RUBBER` are declared whether the descriptor has them or not.
-//!   There is no `MSC_TIMESTAMP`, `ABS_MT_ORIENTATION` or `ABS_DISTANCE`;
+//!   There is no `MSC_TIMESTAMP`, `ABS_MT_ORIENTATION`, `ABS_MT_TOOL_X`,
+//!   `ABS_MT_TOOL_Y` or `ABS_DISTANCE`. A contact that turns into a palm as
+//!   it lifts just lifts, where Linux reports the palm first;
 //! - a touch device is not asked for its contact maximum or button type, nor
 //!   told its input mode (a touch screen) or its latency and switch modes;
 //! - a node for each report and application of a touch device, also for the
 //!   mouse that Linux leaves out with a touch screen older than Win8;
 //! - a tablet decoded by fields (a Digitizer application, or a pen or touch
-//!   pad without report ids) reports its switches as they are: no tool change on Invert
-//!   or Eraser, and no `BTN_TOUCH` from pressure alone;
+//!   pad without report ids) reports its switches as they are: no tool
+//!   change on Invert or Eraser, and no `BTN_TOUCH` from pressure alone;
 //! - a field of more than 32 bits, which Linux cuts to 32, is not read;
 //! - collections count by nesting, not by type: the outermost is the
 //!   application, the innermost the physical one;
@@ -99,7 +101,6 @@ const TELEPHONY: u16 = 0x0b;
 const CONSUMER: u16 = 0x0c;
 const DIGITIZER: u16 = 0x0d;
 const PHYSICAL_INTERFACE: u16 = 0x0f;
-const TIP_SWITCH: (u16, u16) = (DIGITIZER, 0x42);
 const BATTERY: u16 = 0x85;
 const CAMERA: u16 = 0x90;
 const HP_VENDOR: u16 = 0xff7f;
@@ -967,8 +968,9 @@ const MAX_SPLIT: u32 = 64;
 
 /// A variable field as one field for each element, with its one usage and
 /// the ranges as Linux reads them, which is what the decoders of touch
-/// devices and pens take. Tip Switch goes first, since a contact begins
-/// there. Any other field stays whole.
+/// devices and pens take. An element with the usage of the one before it is
+/// left out: `mt_touch_input_mapping` takes it for the centre of the contact
+/// (X and Y) or for padding. Any other field stays whole.
 fn elements(field: &Field) -> Vec<Field> {
     let hids = usages(field);
     if !field.flags.contains(FieldFlags::VARIABLE)
@@ -978,9 +980,9 @@ fn elements(field: &Field) -> Vec<Field> {
     {
         return vec![field.clone()];
     }
-    let mut split: Vec<Field> = hids
-        .iter()
+    hids.iter()
         .zip(0..field.report_count)
+        .filter(|&(hid, at)| at == 0 || hids[at as usize - 1] != *hid)
         .map(|(&hid, at)| {
             let (page, id) = ((hid >> 16) as u16, hid as u16);
             Field {
@@ -995,9 +997,7 @@ fn elements(field: &Field) -> Vec<Field> {
                 ..field.clone()
             }
         })
-        .collect();
-    split.sort_by_key(|field| field.usages[0] != TIP_SWITCH);
-    split
+        .collect()
 }
 
 /// `parsed` as far as one application's input report goes. The detectors

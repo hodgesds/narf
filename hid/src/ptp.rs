@@ -158,11 +158,18 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     let mut button1 = None;
     let mut button2 = None;
     let mut button3 = None;
+    let mut previous: &[(u16, u16)] = &[];
     for f in d
         .fields
         .iter()
         .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id && in_touchpad(f))
     {
+        // The second X and Y of a finger are the centre of its contact
+        // (`ABS_MT_TOOL_X`), not the next finger's.
+        if f.usages.len() == 1 && core::mem::replace(&mut previous, &f.usages) == f.usages {
+            continue;
+        }
+        previous = &f.usages;
         let members = [
             (digitizer::PAGE, digitizer::TIP_SWITCH),
             (digitizer::PAGE, digitizer::CONTACT_ID),
