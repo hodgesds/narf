@@ -596,7 +596,11 @@ The Linux ABI installation registers the linked FAT aliases, ext2/3/4,
 btrfs, SquashFS, exFAT, MINIX, ISO9660 and UDF constructors. Filesystem-owned
 constructors parse their options; overlay, FUSE and mqueue adapters retain
 access to the calling task's namespace or descriptors. FUSE subtype lookup is
-registry metadata and its INIT exchange still runs asynchronously. Names
+registry metadata and its INIT exchange still runs asynchronously. The overlay
+adapter looks its layers up as the caller (EACCES below a directory that may not
+be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
+a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),
+and hands the caller's credentials to the overlay. Names
 without a usable constructor, including XFS and the unconnected 9p/virtiofs
 transports, return ENODEV and are absent from `/proc/filesystems`.
 
