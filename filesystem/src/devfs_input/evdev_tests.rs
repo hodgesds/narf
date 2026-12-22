@@ -291,6 +291,10 @@ fn smoke_evdev_identity_ioctls() -> TestResult {
             "EV_REP has no bitmap",
         )?;
         check(client.ioctl(uapi::eviocgprop(64), ARG) == Ok(8), "props")?;
+        check(
+            client.ioctl(uapi::eviocguniq(64), ARG) == Err(FsError::NotFound),
+            "no unique string",
+        )?;
 
         // No autorepeat is ENOSYS, no axes and an unknown request EINVAL.
         check(
@@ -385,7 +389,7 @@ fn smoke_evdev_remap_releases_held_key() -> TestResult {
         client.memory.put(ARG + 4, &0u32.to_ne_bytes());
         check(client.ioctl(uapi::EVIOCSKEYCODE, ARG) == Ok(0), "unmap")?;
         check(
-            client.read() == Ok(vec![(1, key::KEY_A, 0), SYN]),
+            client.read() == Ok(vec![(1, key::KEY_A, 0), (0, 0, 1)]),
             "the held key is released",
         )?;
         check(
@@ -400,12 +404,59 @@ fn smoke_evdev_remap_releases_held_key() -> TestResult {
         check(
             client.read() == Ok(vec![(4, 4, 0x7_0004), SYN]),
             "only MSC_SCAN for an unmapped key",
+        )?;
+
+        // Moved to another keycode while down, a key is released as the old
+        // one only: nobody saw the new one go down.
+        let press = |pressed| {
+            dispatch_key_with_scan_to_node(&device.node, key::KEY_B, pressed, 0x7_0005);
+        };
+        press(true);
+        let _ = client.read();
+        client.memory.put(ARG, &0x7_0005u32.to_ne_bytes());
+        client.memory.put(ARG + 4, &59u32.to_ne_bytes());
+        check(client.ioctl(uapi::EVIOCSKEYCODE, ARG) == Ok(0), "remap")?;
+        press(false);
+        check(
+            client.read() == Ok(vec![(1, key::KEY_B, 0), (0, 0, 1), (4, 4, 0x7_0005), SYN]),
+            "one release, of the key that was pressed",
         )
     })
 }
 kernel_test_in!(
     "filesystem/devfs_input",
     smoke_evdev_remap_releases_held_key
+);
+
+/// The in-kernel console hears of the release too, or its Shift would stay
+/// down.
+fn smoke_evdev_remap_releases_held_modifier() -> TestResult {
+    const SHIFT_USAGE: u32 = 0x7_00e1;
+    const KEY_LEFTSHIFT: u16 = narf_input::KeyCode::LeftShift as u16;
+    let result = run(|| {
+        let mut keymap = Keymap::new();
+        keymap.push(SHIFT_USAGE, KEY_LEFTSHIFT);
+        let mut caps = DeviceCaps::new();
+        caps.set_keymap(keymap);
+        let device = Device::new(caps);
+        let client = device.open()?;
+        narf_input::__reset_modifiers_for_test();
+        let _ = narf_input::push_key(narf_input::KeyCode::LeftShift, true);
+        dispatch_key_with_scan_to_node(&device.node, KEY_LEFTSHIFT, true, SHIFT_USAGE);
+        client.memory.put(ARG, &SHIFT_USAGE.to_ne_bytes());
+        client.memory.put(ARG + 4, &59u32.to_ne_bytes());
+        check(client.ioctl(uapi::EVIOCSKEYCODE, ARG) == Ok(0), "remap")?;
+        check(
+            narf_input::current_modifiers().bits() == 0,
+            "the console still has Shift down",
+        )
+    });
+    narf_input::__reset_modifiers_for_test();
+    result
+}
+kernel_test_in!(
+    "filesystem/devfs_input",
+    smoke_evdev_remap_releases_held_modifier
 );
 
 fn smoke_evdev_event_masks() -> TestResult {
@@ -616,7 +667,7 @@ fn smoke_evdev_clock_selection() -> TestResult {
             client.ioctl(uapi::EVIOCSCLOCKID, ARG)
         };
         let seconds = || {
-            let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE];
+            let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE * 4];
             wait_sync(client.file.read(0, &mut buf)).map(|_| {
                 u64::from_ne_bytes([
                     buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
@@ -634,7 +685,11 @@ fn smoke_evdev_clock_selection() -> TestResult {
             code: key::KEY_A,
             value: 1,
         };
-        device.node.dispatch(event);
+        let press = || {
+            device.node.dispatch(event);
+            device.sync();
+        };
+        press();
         check(
             seconds() == Ok(stamp.saturating_add_signed(wall) / 1_000_000_000),
             "the first clock is the wall clock",
@@ -642,13 +697,22 @@ fn smoke_evdev_clock_selection() -> TestResult {
 
         // Changing the clock throws queued events away and says so; the
         // same clock again, or an empty queue, changes nothing.
-        device.node.dispatch(event);
+        press();
         check(set(0) == Ok(0), "same clock")?;
+        check(client.poll() & POLL_IN != 0, "keeps the queue")?;
         check(set(1) == Ok(0), "CLOCK_MONOTONIC")?;
-        check(client.read() == Ok(vec![SYN_DROPPED]), "SYN_DROPPED")?;
+        check(
+            client.read() == Err(FsError::WouldBlock),
+            "SYN_DROPPED waits for a frame",
+        )?;
+        press();
+        check(
+            client.read() == Ok(vec![SYN_DROPPED, (1, key::KEY_A, 1), SYN]),
+            "SYN_DROPPED",
+        )?;
         check(set(7) == Ok(0) && set(1) == Ok(0), "CLOCK_BOOTTIME")?;
         check(client.read() == Err(FsError::WouldBlock), "nothing lost")?;
-        device.node.dispatch(event);
+        press();
         check(seconds() == Ok(5), "monotonic time")
     })
 }
@@ -687,8 +751,10 @@ fn smoke_evdev_state_ioctl_drops_queued_events() -> TestResult {
             client.ioctl(uapi::eviocgkey(96), 0xffff_0000) == Err(FsError::BadAddress),
             "bad pointer",
         )?;
+        device.emit(EventType::Rel, rel::REL_X, 5);
+        device.sync();
         check(
-            client.read() == Ok(vec![SYN, SYN_DROPPED]),
+            client.read() == Ok(vec![SYN, SYN_DROPPED, (2, rel::REL_X, 5), SYN]),
             "SYN_DROPPED after a lost answer",
         )
     })
@@ -702,6 +768,7 @@ fn smoke_evdev_open_and_read_semantics() -> TestResult {
     run(|| {
         let device = Device::new(keyboard());
         device.emit(EventType::Key, key::KEY_A, 1);
+        device.sync();
         let name = alloc::format!("event{}", device.id.0 - 1);
         let node = DevInputDir.lookup(&name).ok_or("the node must exist")?;
 
@@ -728,8 +795,8 @@ fn smoke_evdev_open_and_read_semantics() -> TestResult {
         )?;
         check(wait_sync(first.read(0, &mut [])) == Ok(0), "empty buffer")?;
         check(
-            wait_sync(first.read(0, &mut buf)) == Ok(LINUX_INPUT_EVENT_SIZE),
-            "one event",
+            wait_sync(first.read(0, &mut buf)) == Ok(2 * LINUX_INPUT_EVENT_SIZE),
+            "one frame",
         )?;
 
         // A blocking read waits on the readiness cell, so the event it
@@ -738,10 +805,17 @@ fn smoke_evdev_open_and_read_semantics() -> TestResult {
             wait_sync(first.read(0, &mut buf)) == Err(FsError::WouldBlock),
             "an empty queue is would-block",
         )?;
+        // An event is not readable before its frame is closed.
         device.emit(EventType::Key, key::KEY_A, 0);
+        check(
+            first.poll_readiness() & POLL_IN == 0
+                && wait_sync(first.read(0, &mut buf)) == Err(FsError::WouldBlock),
+            "half a frame",
+        )?;
+        device.sync();
         check(first.poll_readiness() & POLL_IN != 0, "readable again")?;
         check(
-            wait_sync(first.read(0, &mut buf)) == Ok(LINUX_INPUT_EVENT_SIZE)
+            wait_sync(first.read(0, &mut buf)) == Ok(2 * LINUX_INPUT_EVENT_SIZE)
                 && wait_sync(first.read(0, &mut buf)) == Err(FsError::WouldBlock),
             "delivered once",
         )?;

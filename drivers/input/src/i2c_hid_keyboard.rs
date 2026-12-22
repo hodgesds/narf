@@ -267,6 +267,7 @@ fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
     }
     let now = narf_time::monotonic_ns();
     let mut keys = 0;
+    let mut sent = false;
     for e in emits {
         // Repeats are the input core's own in Linux, with no scancode.
         if e.value != 2 {
@@ -276,10 +277,12 @@ fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
                 code: msc::MSC_SCAN,
                 value: e.scan as i32,
             });
+            sent = true;
         }
-        let fallback = default_keycode(e.scan).unwrap_or(key::KEY_RESERVED);
-        let code = node.keycode_for(e.scan, fallback);
-        if code != key::KEY_RESERVED {
+        let code = node.keycode_for(e.scan, default_keymap_code(e.scan));
+        // A key remapped while down was released then, under its old code.
+        let known = e.value == 1 || node.is_key_down(code);
+        if known && code != key::KEY_RESERVED {
             node.dispatch(EvdevEvent {
                 time: now,
                 type_: EventType::Key,
@@ -287,9 +290,12 @@ fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
                 value: e.value,
             });
             keys += 1;
+            sent = true;
         }
     }
-    node.dispatch(EvdevEvent::syn_report(now));
+    if sent {
+        node.dispatch(EvdevEvent::syn_report(now));
+    }
     keys
 }
 
@@ -319,10 +325,15 @@ pub fn build_keyboard_caps() -> narf_input::evdev::DeviceCaps {
     caps
 }
 
-/// Give `scan` a keymap row holding its default keycode, `KEY_RESERVED` for
-/// a usage that has none, which `EVIOCSKEYCODE` can then set.
+/// The keycode of a usage's keymap row: `KEY_UNKNOWN` for one that has none,
+/// as hid-input does.
+fn default_keymap_code(scan: u32) -> u16 {
+    default_keycode(scan).unwrap_or(key::KEY_UNKNOWN)
+}
+
+/// Give `scan` a keymap row, which `EVIOCSKEYCODE` can then change.
 fn push_keymap_row(keymap: &mut Keymap, scan: u32) {
-    keymap.push(scan, default_keycode(scan).unwrap_or(key::KEY_RESERVED));
+    keymap.push(scan, default_keymap_code(scan));
 }
 
 /// Encode the Output-report body for the input core's LED bitmap

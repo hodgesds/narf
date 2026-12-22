@@ -886,10 +886,13 @@ fn decode(byte: u8, extended: bool) -> KeyCode {
             _ => KeyCode::Unknown,
         };
     }
-    // Plain set-1 mapping. Set-1 make codes 1..=83 match Linux evdev
-    // KEY_* values 1:1 in that range — `KeyCode::from_evdev` handles
-    // the conversion safely (no UB-transmute for invalid codes).
-    KeyCode::from_evdev(byte as u16)
+    // Plain set-1 mapping. Set-1 make codes 1..=83, F11 and F12 match
+    // Linux evdev KEY_* values 1:1; the keycodes past those belong to
+    // other scancodes (96 is KP Enter, `E0 1C`).
+    match byte {
+        0x01..=0x53 | 0x57 | 0x58 => KeyCode::from_evdev(byte as u16),
+        _ => KeyCode::Unknown,
+    }
 }
 
 /// Set by [`scancode`] on keys behind an `0xE0` prefix.
@@ -941,6 +944,7 @@ const EXTRA_KEYS: &[(u8, u16)] = &[
     (0xB2, 172), // KEY_HOMEPAGE
     (0xC5, 119), // KEY_PAUSE
     (0xC6, 119), // KEY_PAUSE (Ctrl + Break)
+    (0xCC, 112), // KEY_MACRO
     (0xCE, 118), // KEY_KPPLUSMINUS
     (0xDE, 116), // KEY_POWER
     (0xDF, 142), // KEY_SLEEP
@@ -954,6 +958,7 @@ const EXTRA_KEYS: &[(u8, u16)] = &[
     (0xEB, 157), // KEY_COMPUTER
     (0xEC, 155), // KEY_MAIL
     (0xED, 226), // KEY_MEDIA
+    (0xEF, 112), // KEY_MACRO
 ];
 
 /// The keymap the keyboard starts with, indexed by [`scancode`].
@@ -1058,11 +1063,11 @@ fn process_byte(byte: u8) {
     let extended = STATE.extended.swap(false, Ordering::AcqRel);
     // Fake shift: the keyboard wraps Print Screen's make in
     // `E0 2A …` and its break in `… E0 AA`, and inserts the same
-    // pair around some other E0 keys. 0x2A behind an E0 prefix is
-    // not LeftShift (that is the un-prefixed 0x2A) — swallow it,
+    // pair around some other E0 keys (`E0 36` for the right one).
+    // Behind an E0 prefix these are not the shift keys — swallow them,
     // as Linux atkbd does, or Print Screen would also toggle a
     // phantom shift.
-    if extended && make == 0x2A {
+    if extended && matches!(make, 0x2A | 0x36) {
         return;
     }
     emit_key(decode(make, extended), pressed, scancode(make, extended));

@@ -144,10 +144,11 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
         // plus the usage min..=max range (bounded — a hostile
         // descriptor must not make caps construction loop).
         let mut usages: Vec<u16> = field.usages.iter().map(|(_, id)| *id).collect();
+        let listed = usages.len();
         if let (Some(min), Some(max)) = (field.usage_min, field.usage_max) {
             let mut id = min.1;
-            while id <= max.1 && usages.len() < 256 {
-                if !usages.contains(&id) {
+            while id <= max.1 && usages.len() < MAX_FIELD_USAGES {
+                if !usages[..listed].contains(&id) {
                     usages.push(id);
                 }
                 match id.checked_add(1) {
@@ -168,7 +169,7 @@ fn generic_evdev_caps(descriptor: &ReportDescriptor) -> DeviceCaps {
                     if (0x04..=0xFF).contains(&usage) {
                         let code = keymap_code(usage_to_keycode(usage as u8));
                         keymap.push(hid_scancode(field.usage_page, usage), code);
-                        has_keyboard_keys |= code != key::KEY_RESERVED;
+                        has_keyboard_keys |= code != key::KEY_UNKNOWN;
                     }
                 }
             }
@@ -232,10 +233,15 @@ fn hid_scancode(page: u16, usage: u16) -> u32 {
     (u32::from(page) << 16) | u32::from(usage)
 }
 
-/// The keymap entry for a decoded key: `KEY_RESERVED` when unmapped.
+/// Usages of one field that are looked at: all of the consumer page's
+/// (`AC Distribute Vertically`, 0x29C, is the last with a key).
+const MAX_FIELD_USAGES: usize = 0x400;
+
+/// The keymap entry for a decoded key: `KEY_UNKNOWN` when unmapped, as
+/// hid-input does.
 fn keymap_code(code: KeyCode) -> u16 {
     match code {
-        KeyCode::Unknown => key::KEY_RESERVED,
+        KeyCode::Unknown => key::KEY_UNKNOWN,
         code => code as u16,
     }
 }
