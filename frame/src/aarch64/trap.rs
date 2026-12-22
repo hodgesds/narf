@@ -254,6 +254,7 @@ pub extern "C" fn rust_aarch64_sync(frame: &TrapFrame) -> ! {
     let _ = writeln!(Writer, "  FAR_EL1: {:#018x}", far);
     let _ = writeln!(Writer, "  ELR_EL1: {:#018x}", elr);
     dump_frame(frame);
+    narf_console::run_panic_notifiers();
     // SAFETY: exit is our fail path.
     unsafe { narf_arch::exit_kernel(42) }
 }
@@ -817,6 +818,7 @@ pub extern "C" fn rust_aarch64_sync_sp0(frame: &TrapFrame) -> ! {
     let esr = unsafe { sysreg::read_esr_el1() };
     let _ = writeln!(Writer, "\n*** AARCH64 SYNC (SP0) ***  ESR={:#x}", esr);
     dump_frame(frame);
+    narf_console::run_panic_notifiers();
     // SAFETY: exit.
     unsafe { narf_arch::exit_kernel(42) }
 }
@@ -827,6 +829,7 @@ pub extern "C" fn rust_aarch64_serror(frame: &TrapFrame) -> ! {
     let esr = unsafe { sysreg::read_esr_el1() };
     let _ = writeln!(Writer, "\n*** AARCH64 SError ***  ESR={:#x}", esr);
     dump_frame(frame);
+    narf_console::run_panic_notifiers();
     // SAFETY: exit.
     unsafe { narf_arch::exit_kernel(42) }
 }
@@ -1078,6 +1081,7 @@ pub extern "C" fn rust_aarch64_bad_stack(frame: &mut TrapFrame, old_sp: u64) {
 pub extern "C" fn rust_aarch64_unimpl(frame: &TrapFrame) -> ! {
     let _ = writeln!(Writer, "\n*** AARCH64 vector: unimplemented slot ***");
     dump_frame(frame);
+    narf_console::run_panic_notifiers();
     // SAFETY: exit.
     unsafe { narf_arch::exit_kernel(42) }
 }
