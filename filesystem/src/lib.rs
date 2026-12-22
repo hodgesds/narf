@@ -1035,7 +1035,8 @@ impl FsError {
     /// name: a walk failure, or a directory entry the filesystem refuses to
     /// use (an overlay redirect the mount does not follow is `EPERM`, an
     /// invalid one `EINVAL`) or cannot make out (a corrupt directory is
-    /// `EUCLEAN` or `EBADMSG`). The system call returns it, rather than
+    /// `EUCLEAN` or `EBADMSG`), or a server that does not answer (a FUSE
+    /// daemon that died is `ENOTCONN`). The system call returns it, rather than
     /// `ENOENT` for a name that is not free.
     pub fn stops_lookup(self) -> bool {
         self.is_walk_failure()
@@ -1046,6 +1047,18 @@ impl FsError {
                     | FsError::Corrupted
                     | FsError::BadChecksum
             )
+            || self.is_unanswered()
+    }
+
+    /// Whether whoever serves the filesystem gave no answer.
+    pub fn is_unanswered(self) -> bool {
+        matches!(
+            self,
+            FsError::NotConnected
+                | FsError::TransferTimedOut
+                | FsError::HostUnreachable
+                | FsError::RemoteIo
+        )
     }
 }
 

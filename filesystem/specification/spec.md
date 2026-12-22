@@ -923,8 +923,8 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   failure into `None` and are not used by the walk. A directory with no
   synchronous answer (FAT, exFAT, MINIX, UDF, SquashFS, ISO 9660, 9p, FUSE)
   returns `Err(Unsupported)` from the `try_*` forms rather than a miss.
-  Overlay lookups fail with such an error of a layer (`stops_lookup`)
-  instead of treating it as absence in that layer (`ovl_lookup_single`). The
+  Overlay lookups fail with any error of a layer that does not say the name is
+  absent, instead of treating it as absence there (`ovl_lookup_single`). The
   syscall layer maps one on the path to its errno before any
   ENOENT/ENOTDIR classification, and `open` does not fall through to its
   directory or `O_CREAT` handling on one. That errno is the failing walk's
@@ -4075,8 +4075,9 @@ any of them is held, so a directory handle opened before a rename follows the
 directory, and later copy-ups below it land under the new name. All lookups of
 one lower file share an `OverlayFile` the same way, so a handle from before a
 rename, an exchange or an unlink sees and makes the one copy: a copy-up after
-its name is gone is a file without a name. Renames, removals and `mkdir` are
-serialised across the mount, and a lookup that overlaps one is done again.
+its name is gone is a file without a name. Everything that makes, renames or
+removes a name is serialised across the mount, and a lookup that overlaps a
+rename, a removal or the end of a copy-up is done again.
 
 `DirOps::supports_exchange` says whether a filesystem's `rename_to` takes
 `RENAME_EXCHANGE` (default `false`; memfs, exFAT, MINIX and FUSE say `true`, an

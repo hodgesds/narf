@@ -285,15 +285,20 @@ fn rename_impl(
     if let Err(errno) = mnt_want_write(old_path).and_then(|()| mnt_want_write(new_path)) {
         return errno;
     }
-    // `do_renameat2`: `lookup_one_qstr_excl`'s ERR_PTR, for either name.
-    for side in [&old_side, &new_side] {
-        if let Some(error) = side.failed.filter(|_| !side.exists()) {
-            return rename_errno(error) as i64;
-        }
+    // `do_renameat2`: `lookup_one_qstr_excl`'s ERR_PTR, for the old name and,
+    // where there is one, the new.
+    let failure = |side: &RenameSide| {
+        (side.failed.filter(|_| !side.exists())).map(|error| rename_errno(error) as i64)
+    };
+    if let Some(errno) = failure(&old_side) {
+        return errno;
     }
     let Some(old_is_dir) = rename_side_kind(old_path, &old_side) else {
         return -ENOENT;
     };
+    if let Some(errno) = failure(&new_side) {
+        return errno;
+    }
     let new_kind = rename_side_kind(new_path, &new_side);
     if noreplace && new_kind.is_some() {
         return -EEXIST;

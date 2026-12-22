@@ -565,6 +565,8 @@ struct Faulty {
     broken: AtomicBool,
     /// An asynchronous lookup has to be polled twice.
     slow: AtomicBool,
+    /// Only asynchronous lookups answer, as on FUSE.
+    async_only: AtomicBool,
     created: AtomicUsize,
 }
 
@@ -575,6 +577,7 @@ impl Faulty {
             full: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             slow: AtomicBool::new(false),
+            async_only: AtomicBool::new(false),
             created: AtomicUsize::new(0),
         })
     }
@@ -584,6 +587,13 @@ impl Faulty {
             return Err(FsError::NotConnected);
         }
         Ok(())
+    }
+
+    fn check_sync(&self) -> Result<(), FsError> {
+        if self.async_only.load(Ordering::Relaxed) {
+            return Err(FsError::Unsupported);
+        }
+        self.check()
     }
 
     async fn wait(&self) {
@@ -605,26 +615,28 @@ impl DirOps for Faulty {
     }
 
     fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
-        self.check()?;
+        self.check_sync()?;
         self.inner.try_lookup(name)
     }
 
     fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
-        self.check()?;
+        self.check_sync()?;
         self.inner.try_lookup_dir(name)
     }
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             self.wait().await;
-            self.try_lookup(name)
+            self.check()?;
+            self.inner.try_lookup(name)
         })
     }
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             self.wait().await;
-            self.try_lookup_dir(name)
+            self.check()?;
+            self.inner.try_lookup_dir(name)
         })
     }
 
@@ -689,6 +701,17 @@ fn smoke_overlay_deleted_names_stay_deleted_on_error() -> TestResult {
         removed.is_err() || now(root.lookup_async("f")).err() == Some(FsError::NotFound),
         "deleting over an unreadable lower layer uncovered the lower file"
     );
+
+    // A synchronous lookup, as binding a file or directory makes, waits for a
+    // layer that has only an asynchronous answer.
+    lower.async_only.store(true, Ordering::Relaxed);
+    let (there, missing) = (root.try_lookup("g"), root.try_lookup("nope"));
+    lower.async_only.store(false, Ordering::Relaxed);
+    check!(
+        there.is_ok() && missing.err() == Some(FsError::NotFound),
+        "a synchronous lookup did not ask the layer asynchronously"
+    );
+    drop(there);
 
     // This upper cannot exchange, and is asked before anything is copied.
     let before = upper.created.load(Ordering::Relaxed);

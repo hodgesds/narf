@@ -87,8 +87,9 @@ fn probe<T>(result: Result<T, FsError>) -> Result<Option<T>, FsError> {
             // The name is something else.
             | FsError::InvalidPath
             | FsError::IsADirectory
-            // The filesystem has no such lookup.
-            | FsError::Unsupported
+            // The filesystem has no such lookup. `Unsupported` is not here:
+            // a synchronous lookup says so where only the asynchronous one
+            // can answer, and FUSE for an errno it does not know.
             | FsError::NotImplemented
             | FsError::OperationNotSupported,
         ) => Ok(None),
@@ -96,21 +97,12 @@ fn probe<T>(result: Result<T, FsError>) -> Result<Option<T>, FsError> {
     }
 }
 
-/// [`probe`] for a synchronous lookup, which is `Unsupported` where only the
-/// asynchronous one can answer.
-fn probe_now<T>(result: Result<T, FsError>) -> Result<Option<T>, FsError> {
-    match result {
-        Err(FsError::Unsupported) => Err(FsError::Unsupported),
-        result => probe(result),
-    }
-}
-
 fn probe_file(dir: &dyn DirOps, name: &str) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-    probe_now(dir.try_lookup(name))
+    probe(dir.try_lookup(name))
 }
 
 fn probe_dir(dir: &dyn DirOps, name: &str) -> Result<Option<Arc<dyn DirOps>>, FsError> {
-    probe_now(dir.try_lookup_dir(name))
+    probe(dir.try_lookup_dir(name))
 }
 
 fn probe_whiteout(dir: &dyn DirOps, name: &str) -> Result<bool, FsError> {
@@ -253,6 +245,14 @@ impl OverlayMount {
         seen.is_none_or(|seen| self.changes.load(Ordering::Acquire) == seen)
     }
 
+    /// [`Self::unchanged`], asked after a look into a table of [`Weak`]s:
+    /// where the entry was gone, a change made before it went is seen.
+    fn still_unchanged(&self, seen: Option<u64>) -> bool {
+        // Pairs with the release of the last `Arc`.
+        core::sync::atomic::fence(Ordering::Acquire);
+        self.unchanged(seen)
+    }
+
     /// The xattr that marks a directory of this mount's upper opaque, if the
     /// mounter may set it.
     fn opaque_xattr(&self) -> Option<&'static str> {
@@ -355,10 +355,13 @@ impl UpperDir {
     ) -> Option<Arc<Self>> {
         let known = {
             let mut children = self.children.lock();
-            if !self.mount.unchanged(seen) {
+            let known = children.get(name).and_then(Weak::upgrade);
+            if !self.mount.still_unchanged(seen) {
+                // `known` may be the last reference, whose drop takes the lock.
+                drop(children);
                 return None;
             }
-            match children.get(name).and_then(Weak::upgrade) {
+            match known {
                 Some(known) => known,
                 None => {
                     let place = Place::Child {
@@ -394,11 +397,14 @@ impl UpperDir {
         seen: u64,
     ) -> Option<Arc<OverlayFile>> {
         let mut files = self.files.lock();
-        if !self.mount.unchanged(Some(seen)) {
+        let known = files.get(name).and_then(Weak::upgrade);
+        if !self.mount.still_unchanged(Some(seen)) {
+            // `known` may be the last reference, whose drop takes the lock.
+            drop(files);
             return None;
         }
-        if let Some(known) = files.get(name).and_then(Weak::upgrade) {
-            return Some(known);
+        if known.is_some() {
+            return known;
         }
         let file = Arc::new(OverlayFile::new(Arc::clone(self), name.to_string(), lower));
         files.insert(name.to_string(), Arc::downgrade(&file));
@@ -1737,13 +1743,11 @@ impl DirOps for OverlayDir {
         let seen = self.mount.changes.load(Ordering::Acquire);
         if seen % 2 == 0 {
             let found = self.find_file_sync(name);
-            // The caller has to ask again asynchronously, as it would the
-            // layer itself.
-            if matches!(found, Err(FsError::Unsupported)) {
-                return Err(FsError::Unsupported);
-            }
-            if let Some(file) = self.adopt_file(name, found, seen) {
-                return file;
+            // `Unsupported` is a layer that answers only asynchronously.
+            if !matches!(found, Err(FsError::Unsupported)) {
+                if let Some(file) = self.adopt_file(name, found, seen) {
+                    return file;
+                }
             }
         }
         wait_layers(self.lookup_async(name))

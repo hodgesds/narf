@@ -4840,8 +4840,11 @@ fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -4909,6 +4912,7 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -4957,6 +4961,7 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
