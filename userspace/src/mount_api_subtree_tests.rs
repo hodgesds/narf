@@ -90,10 +90,7 @@ fn smoke_detached_clone_reroots_inode_and_descendants() -> TestResult {
             .clone_relative("mounted/child-marker", true, false)
             .map_err(|_| "descendant mount lookup failed")?;
         let file = leaf.fs.root_file().ok_or("file clone became a directory")?;
-        let descriptor = MountObjectFile {
-            id: u64::MAX,
-            root: MountRoot::of(&leaf.fs),
-        };
+        let descriptor = MountObjectFile::new(u64::MAX, MountRoot::of(&leaf.fs));
         if descriptor.ino() != file.ino()
             || descriptor.inode_attrs().dev != file.inode_attrs().dev
             || descriptor.stat().mode.file_type != narf_filesystem::FileType::File
@@ -234,7 +231,7 @@ fn smoke_open_tree_detached_dirfd_preserves_selected_file() -> TestResult {
         let root = MountRoot::of(&base.fs);
         let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         with_mounts(|m| m.insert(mid, base));
-        let fd = install_fd(Arc::new(MountObjectFile { id: mid, root }), false)
+        let fd = install_fd(Arc::new(MountObjectFile::new(mid, root)), false)
             .ok_or("source fd installation failed")?;
         let open = |dirfd: u32, path: &[u8], recursive| -> Result<u32, &'static str> {
             let mut ctx = Ctx {

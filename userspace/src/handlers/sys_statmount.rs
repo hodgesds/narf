@@ -475,6 +475,7 @@ pub(crate) fn sys_statmount(ctx: &mut dyn TrapContext) {
         const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
         const MOUNT_ATTR_STRICTATIME: u64 = 0x0000_0020;
         const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
+        const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
         const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
         let has = |needle: &str| mnt_opts.split(',').any(|o| o == needle);
         let mut attr = 0u64;
@@ -487,6 +488,7 @@ pub(crate) fn sys_statmount(ctx: &mut dyn TrapContext) {
             ("noexec", MOUNT_ATTR_NOEXEC),
             ("nodiratime", MOUNT_ATTR_NODIRATIME),
             ("nosymfollow", MOUNT_ATTR_NOSYMFOLLOW),
+            ("idmapped", MOUNT_ATTR_IDMAP),
         ] {
             if has(needle) {
                 attr |= bit;

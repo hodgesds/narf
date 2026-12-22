@@ -28,6 +28,7 @@ fn metadata_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::ReadOnly => EROFS,
         narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
         narf_filesystem::FsError::ArgumentListTooLong => E2BIG,
+        narf_filesystem::FsError::Overflow => EOVERFLOW,
         _ => EIO,
     }
 }

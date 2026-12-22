@@ -1,0 +1,1372 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! ID-mapped mounts (Linux `fs/mnt_idmapping.c`,
+//! `Documentation/filesystems/idmappings.rst`).
+//!
+//! A mount made with `MOUNT_ATTR_IDMAP` shows its filesystem's owners through
+//! an [`IdMap`]: what belongs to one id on disk belongs to another in the
+//! mount, for `stat`, for permission checks, and for what is created or
+//! chowned there. Linux passes the mount's `mnt_idmap` to every inode
+//! operation. NARF's operations are reached from the mount's root, so the
+//! mapping sits there: [`IdmappedFs`] wraps the filesystem, and whatever is
+//! looked up through it is wrapped as well ([`IdmappedDir`],
+//! [`IdmappedFile`]). Everything above the filesystem then sees and passes
+//! only the mount's ids (`vfsuid_t`), everything in it only its own.
+//!
+//! An id the mapping leaves out is [`INVALID_ID`] in the mount: nobody owns
+//! it, no capability reaches it, and the inode cannot be written.
+//!
+//! The wrappers forward every method, including `as_any` and the identities
+//! ([`DirOps::dcache_identity`], [`FileOps::mmap_backing_identity`]): a file
+//! is the same file through every mount of it. **A method added to one of the
+//! traits has to be forwarded here too.**
+//!
+//! LINUX-GAP: an access list entry for an id the mapping leaves out is left
+//! out of the list. It matches nobody either way, but Linux shows it with id
+//! -1, and lets a new file inherit it.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::posix_acl::{
+    PosixAcl, ACL_GROUP, ACL_USER, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
+};
+use crate::{
+    fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
+    FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
+    FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, IoctlContext, MmapBacking,
+    MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, Stat,
+};
+
+/// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
+/// counterpart in the mount.
+pub const INVALID_ID: u32 = u32::MAX;
+
+const S_ISGID: u16 = 0o2000;
+
+/// `XATTR_NAME_CAPS`, and the sizes and revisions of its value
+/// (`struct vfs_ns_cap_data`).
+const XATTR_NAME_CAPS: &str = "security.capability";
+const XATTR_CAPS_SZ_2: usize = 20;
+const XATTR_CAPS_SZ_3: usize = 24;
+const VFS_CAP_REVISION_MASK: u32 = 0xFF00_0000;
+const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+
+/// One run of ids: the `count` from `fs` on in the filesystem are those from
+/// `mount` on in the mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdRange {
+    pub fs: u32,
+    pub mount: u32,
+    pub count: u32,
+}
+
+/// `struct mnt_idmap`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IdMap {
+    uid: Vec<IdRange>,
+    gid: Vec<IdRange>,
+}
+
+/// `id` moved from the run of `ranges` it is in, by its position there.
+fn translate(
+    ranges: &[IdRange],
+    id: u32,
+    from: fn(&IdRange) -> u32,
+    to: fn(&IdRange) -> u32,
+) -> Option<u32> {
+    if id == INVALID_ID {
+        return None;
+    }
+    ranges.iter().find_map(|range| {
+        let at = id.checked_sub(from(range))?;
+        (at < range.count)
+            .then(|| to(range).checked_add(at))
+            .flatten()
+    })
+}
+
+impl IdMap {
+    pub fn new(uid: Vec<IdRange>, gid: Vec<IdRange>) -> Arc<Self> {
+        Arc::new(Self { uid, gid })
+    }
+
+    /// `make_vfsuid`.
+    pub fn uid_in(&self, uid: u32) -> u32 {
+        translate(&self.uid, uid, |range| range.fs, |range| range.mount).unwrap_or(INVALID_ID)
+    }
+
+    /// `make_vfsgid`.
+    pub fn gid_in(&self, gid: u32) -> u32 {
+        translate(&self.gid, gid, |range| range.fs, |range| range.mount).unwrap_or(INVALID_ID)
+    }
+
+    /// `from_vfsuid`.
+    pub fn uid_from(&self, uid: u32) -> Option<u32> {
+        translate(&self.uid, uid, |range| range.mount, |range| range.fs)
+    }
+
+    /// `from_vfsgid`.
+    pub fn gid_from(&self, gid: u32) -> Option<u32> {
+        translate(&self.gid, gid, |range| range.mount, |range| range.fs)
+    }
+
+    /// An inode's owners as the mount shows them (`i_uid_into_vfsuid`,
+    /// `i_gid_into_vfsgid`).
+    fn owners_in(&self, (uid, gid): (u32, u32)) -> (u32, u32) {
+        (self.uid_in(uid), self.gid_in(gid))
+    }
+
+    /// The owners an inode gets for the mount's `uid` and `gid`. `EOVERFLOW`
+    /// where one has no counterpart (`notify_change`, `fsuidgid_has_mapping`).
+    fn owners_from(&self, uid: u32, gid: u32) -> Result<(u32, u32), FsError> {
+        self.uid_from(uid)
+            .zip(self.gid_from(gid))
+            .ok_or(FsError::Overflow)
+    }
+
+    /// `notify_change` on an inode with these owners: "Don't allow
+    /// modifications of files with invalid uids or gids unless those uids &
+    /// gids are being made valid."
+    fn check_owned(&self, owners: (u32, u32)) -> Result<(), FsError> {
+        if crate::has_unmapped_id(self.owners_in(owners)) {
+            return Err(FsError::Overflow);
+        }
+        Ok(())
+    }
+
+    /// An access list with the mount's ids. One that does not decode is left
+    /// for whoever reads it to refuse.
+    fn acl_in(&self, value: Vec<u8>) -> Vec<u8> {
+        let Ok(Some(mut acl)) = PosixAcl::from_xattr(&value) else {
+            return value;
+        };
+        acl.entries.retain_mut(|entry| {
+            match entry.tag {
+                ACL_USER => entry.id = self.uid_in(entry.id),
+                ACL_GROUP => entry.id = self.gid_in(entry.id),
+                _ => return true,
+            }
+            entry.id != INVALID_ID
+        });
+        acl.to_xattr()
+    }
+
+    /// The access list to store for one with the mount's ids
+    /// (`vfs_set_acl_idmapped_mnt`). `posix_acl_valid` refuses an id without a
+    /// counterpart.
+    fn acl_from(&self, value: &[u8]) -> Result<Vec<u8>, FsError> {
+        if value.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(mut acl) = PosixAcl::from_xattr(value)? else {
+            return Ok(value.to_vec());
+        };
+        for entry in &mut acl.entries {
+            let id = match entry.tag {
+                ACL_USER => self.uid_from(entry.id),
+                ACL_GROUP => self.gid_from(entry.id),
+                _ => continue,
+            };
+            entry.id = id.ok_or(FsError::InvalidData)?;
+        }
+        Ok(acl.to_xattr())
+    }
+
+    /// File capabilities with the mount's root id. The old form without one
+    /// means root on the filesystem, who may be someone else in the mount
+    /// (`get_vfs_caps_from_disk`, `cap_inode_getsecurity`).
+    fn caps_in(&self, value: Vec<u8>) -> Vec<u8> {
+        match caps_root(&value) {
+            Some(root) => {
+                let mapped = self.uid_in(root);
+                if mapped == root {
+                    return value;
+                }
+                caps_with_root(&value, mapped)
+            }
+            None => value,
+        }
+    }
+
+    /// `cap_convert_nscap`.
+    fn caps_from(&self, value: &[u8]) -> Result<Vec<u8>, FsError> {
+        let Some(root) = caps_root(value) else {
+            return Ok(value.to_vec());
+        };
+        let root = self.uid_from(root).ok_or(FsError::OperationNotPermitted)?;
+        Ok(caps_with_root(value, root))
+    }
+
+    fn xattr_in(&self, name: &str, value: Vec<u8>) -> Vec<u8> {
+        match name {
+            XATTR_NAME_POSIX_ACL_ACCESS | XATTR_NAME_POSIX_ACL_DEFAULT => self.acl_in(value),
+            XATTR_NAME_CAPS => self.caps_in(value),
+            _ => value,
+        }
+    }
+
+    fn xattr_from(&self, name: &str, value: &[u8]) -> Result<Vec<u8>, FsError> {
+        match name {
+            XATTR_NAME_POSIX_ACL_ACCESS | XATTR_NAME_POSIX_ACL_DEFAULT => self.acl_from(value),
+            XATTR_NAME_CAPS => self.caps_from(value),
+            _ => Ok(value.to_vec()),
+        }
+    }
+
+    /// The mode of an inode with these owners after an access list was set, one
+    /// that had the mode `before` and has `after` now: `S_ISGID` stays only for
+    /// a caller in the group, or capable over it (`posix_acl_update_mode`). The
+    /// filesystem asked as well, but with its own ids.
+    fn setgid_after_acl(&self, owners: (u32, u32), before: u16, after: u16) -> u16 {
+        let (uid, gid) = self.owners_in(owners);
+        if before & S_ISGID != 0 && crate::caller_in_group_or_capable(uid, gid) {
+            after | S_ISGID
+        } else {
+            after & !S_ISGID
+        }
+    }
+
+    fn dir(self: &Arc<Self>, inner: Arc<dyn DirOps>) -> Arc<dyn DirOps> {
+        Arc::new(IdmappedDir {
+            inner,
+            map: Arc::clone(self),
+        })
+    }
+
+    fn file(self: &Arc<Self>, inner: Arc<dyn FileOps>) -> Arc<dyn FileOps> {
+        Arc::new(IdmappedFile {
+            inner,
+            map: Arc::clone(self),
+        })
+    }
+}
+
+/// The user a `security.capability` value belongs to; `None` for a value that
+/// is not one this maps.
+pub fn caps_root(value: &[u8]) -> Option<u32> {
+    let word = |at: usize| Some(u32::from_le_bytes(value.get(at..at + 4)?.try_into().ok()?));
+    match (value.len(), word(0)? & VFS_CAP_REVISION_MASK) {
+        (XATTR_CAPS_SZ_2, VFS_CAP_REVISION_2) => Some(0),
+        (XATTR_CAPS_SZ_3, VFS_CAP_REVISION_3) => word(XATTR_CAPS_SZ_2),
+        _ => None,
+    }
+}
+
+/// `value`, one with a [`caps_root`], as revision 3 for the user `root`.
+pub fn caps_with_root(value: &[u8], root: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(XATTR_CAPS_SZ_3);
+    out.extend_from_slice(&value[..XATTR_CAPS_SZ_2]);
+    // The revision is the top byte of the first, little-endian, word.
+    out[3] = (VFS_CAP_REVISION_3 >> 24) as u8;
+    out.extend_from_slice(&root.to_le_bytes());
+    out
+}
+
+/// `value`, one with a [`caps_root`], as revision 2, which names no user.
+pub fn caps_without_root(value: &[u8]) -> Vec<u8> {
+    let mut out = value[..XATTR_CAPS_SZ_2].to_vec();
+    out[3] = (VFS_CAP_REVISION_2 >> 24) as u8;
+    out
+}
+
+/// A filesystem as an ID-mapped mount shows it.
+pub struct IdmappedFs {
+    inner: Arc<dyn FsInstance>,
+    map: Arc<IdMap>,
+}
+
+impl IdmappedFs {
+    /// Mount `fs` with `map`, in place of any it has.
+    pub fn mapped(fs: &Arc<dyn FsInstance>, map: Arc<IdMap>) -> Arc<dyn FsInstance> {
+        Arc::new(Self {
+            inner: Self::unmapped(fs),
+            map,
+        })
+    }
+
+    /// `fs` without an ID mapping.
+    pub fn unmapped(fs: &Arc<dyn FsInstance>) -> Arc<dyn FsInstance> {
+        fs.idmapped()
+            .map_or_else(|| Arc::clone(fs), |(inner, _)| inner)
+    }
+}
+
+struct IdmappedDir {
+    inner: Arc<dyn DirOps>,
+    map: Arc<IdMap>,
+}
+
+impl IdmappedDir {
+    fn dir(&self, inner: Arc<dyn DirOps>) -> Arc<dyn DirOps> {
+        self.map.dir(inner)
+    }
+
+    fn file(&self, inner: Arc<dyn FileOps>) -> Arc<dyn FileOps> {
+        self.map.file(inner)
+    }
+}
+
+struct IdmappedFile {
+    inner: Arc<dyn FileOps>,
+    map: Arc<IdMap>,
+}
+
+impl DirOps for IdmappedDir {
+    fn can_own(&self, uid: u32, gid: u32) -> bool {
+        self.map
+            .owners_from(uid, gid)
+            .is_ok_and(|(uid, gid)| self.inner.can_own(uid, gid))
+    }
+
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        self.inner.dcache_identity()
+    }
+
+    fn rcu_walkable(&self) -> bool {
+        self.inner.rcu_walkable()
+    }
+
+    fn dcache_case_insensitive(&self) -> bool {
+        self.inner.dcache_case_insensitive()
+    }
+
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        self.inner.lookup(name).map(|file| self.file(file))
+    }
+
+    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        self.inner.lookup_dir(name).map(|dir| self.dir(dir))
+    }
+
+    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+        Ok(self.file(self.inner.try_lookup(name)?))
+    }
+
+    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+        Ok(self.dir(self.inner.try_lookup_dir(name)?))
+    }
+
+    fn entry_ino(&self, name: &str) -> Option<u64> {
+        self.inner.entry_ino(name)
+    }
+
+    fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+        self.inner.iter()
+    }
+
+    fn enumerate(
+        &self,
+        cursor: usize,
+        max: usize,
+    ) -> alloc::vec::Vec<(alloc::string::String, FileType)> {
+        self.inner.enumerate(cursor, max)
+    }
+
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.file(self.inner.lookup_async(name).await?)) })
+    }
+
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move { Ok(self.dir(self.inner.lookup_dir_async(name).await?)) })
+    }
+
+    fn enumerate_async<'a>(
+        &'a self,
+        cursor: usize,
+        max: usize,
+    ) -> FsFuture<'a, alloc::vec::Vec<(alloc::string::String, FileType)>> {
+        self.inner.enumerate_async(cursor, max)
+    }
+
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        self.inner.readdir_async(pos, max)
+    }
+
+    fn readdir_stream_async<'a>(
+        &'a self,
+        stream: &'a DirStream,
+        pos: u64,
+        max: usize,
+    ) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        self.inner.readdir_stream_async(stream, pos, max)
+    }
+
+    fn dir_mode(&self) -> u16 {
+        self.inner.dir_mode()
+    }
+
+    fn set_dir_mode(&self, perms: u16) {
+        self.inner.set_dir_mode(perms)
+    }
+
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.dir_owners())?;
+            self.inner.set_dir_mode_async(perms).await
+        })
+    }
+
+    fn dir_owners(&self) -> (u32, u32) {
+        self.map.owners_in(self.inner.dir_owners())
+    }
+
+    fn set_dir_owners(&self, uid: u32, gid: u32) {
+        if let Ok((uid, gid)) = self.map.owners_from(uid, gid) {
+            self.inner.set_dir_owners(uid, gid);
+        }
+    }
+
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            self.inner.set_dir_owners_async(uid, gid).await
+        })
+    }
+
+    fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
+        self.inner.fsync(data_only)
+    }
+
+    fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.inner.syncfs()
+    }
+
+    fn ioctl_async<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        self.inner.ioctl_async(cmd, arg, input, out_size)
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        self.inner.ioctl_user(cmd, arg, context)
+    }
+
+    fn snapshot_async<'a>(
+        &'a self,
+        source: Arc<dyn DirOps>,
+        name: &'a str,
+        readonly: bool,
+    ) -> FsFuture<'a, ()> {
+        self.inner.snapshot_async(source, name, readonly)
+    }
+
+    fn snapshot_with_quota_async<'a>(
+        &'a self,
+        source: Arc<dyn DirOps>,
+        name: &'a str,
+        readonly: bool,
+        quota: FsQuotaInherit,
+    ) -> FsFuture<'a, ()> {
+        self.inner
+            .snapshot_with_quota_async(source, name, readonly, quota)
+    }
+
+    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        self.inner.unlink(name)
+    }
+
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.file(self.inner.create(name).await?)) })
+    }
+
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            Ok(self.file(self.inner.create_with_attrs(name, perms, uid, gid).await?))
+        })
+    }
+
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.file(self.inner.create_socket(name, perms).await?)) })
+    }
+
+    fn create_socket_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            Ok(self.file(
+                self.inner
+                    .create_socket_with_attrs(name, perms, uid, gid)
+                    .await?,
+            ))
+        })
+    }
+
+    fn mknod<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.file(self.inner.mknod(name, file_type, rdev).await?)) })
+    }
+
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move { Ok(self.dir(self.inner.mkdir(name).await?)) })
+    }
+
+    fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        self.inner.rmdir(name)
+    }
+
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.file(self.inner.symlink(name, target).await?)) })
+    }
+
+    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
+        self.inner.rename(old_name, new_name)
+    }
+
+    fn rename_to<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        flags: u32,
+    ) -> FsFuture<'a, ()> {
+        self.inner.rename_to(old_name, new_dir, new_name, flags)
+    }
+
+    fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
+        self.inner.link(old_name, new_name)
+    }
+
+    fn link_to<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+    ) -> FsFuture<'a, ()> {
+        self.inner.link_to(old_name, new_dir, new_name)
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        self.inner.as_any()
+    }
+
+    fn check_open_child<'a>(&'a self, child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>> {
+        self.inner.check_open_child(child)
+    }
+
+    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+        self.inner.link_node(name, node)
+    }
+
+    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.file(self.inner.tmpfile(mode).await?)) })
+    }
+
+    fn supports_tmpfile(&self) -> bool {
+        self.inner.supports_tmpfile()
+    }
+
+    fn access_acl_present(&self) -> Option<bool> {
+        self.inner.access_acl_present()
+    }
+
+    fn default_acl(&self) -> Option<Vec<u8>> {
+        self.inner.default_acl().map(|acl| self.map.acl_in(acl))
+    }
+
+    fn dir_mtime_ns(&self) -> u64 {
+        self.inner.dir_mtime_ns()
+    }
+
+    fn inode_attrs(&self) -> InodeAttrs {
+        self.inner.inode_attrs()
+    }
+
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let value = self.map.xattr_from(name, value)?;
+            let before = self.inner.dir_mode();
+            self.inner.set_xattr(name, &value, flags).await?;
+            if name == XATTR_NAME_POSIX_ACL_ACCESS {
+                let after = self.inner.dir_mode();
+                let perms = (self.map).setgid_after_acl(self.inner.dir_owners(), before, after);
+                if perms != after {
+                    self.inner.set_dir_mode_async(perms).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let value = self.inner.get_xattr(name).await?;
+            Ok(self.map.xattr_in(name, value))
+        })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        self.inner.list_xattr()
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        self.inner.remove_xattr(name)
+    }
+}
+
+impl FileOps for IdmappedFile {
+    fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
+        Some(Arc::clone(&self.inner))
+    }
+
+    fn signal_eventfd(&self) -> bool {
+        self.inner.signal_eventfd()
+    }
+
+    fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
+        self.inner.hardware_clock()
+    }
+
+    fn ptp_clock(&self) -> Option<narf_time::phc::ClockHandle> {
+        self.inner.ptp_clock()
+    }
+
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        self.inner.read(offset, buf)
+    }
+
+    fn read_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a mut [u8],
+        options: ReadOptions,
+    ) -> FsFuture<'a, usize> {
+        self.inner.read_with_options(offset, buf, options)
+    }
+
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        self.inner.write(offset, buf)
+    }
+
+    fn sync_io(&self) -> bool {
+        self.inner.sync_io()
+    }
+
+    fn read_now(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_now(buf)
+    }
+
+    fn write_now(&self, buf: &[u8]) -> Result<usize, FsError> {
+        self.inner.write_now(buf)
+    }
+
+    fn arm_write_now(
+        &self,
+        id: u64,
+        buf: &[u8],
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        self.inner.arm_write_now(id, buf, waker)
+    }
+
+    fn write_hardware_led(&self, buf: &[u8]) -> Result<usize, FsError> {
+        self.inner.write_hardware_led(buf)
+    }
+
+    fn stat(&self) -> Stat {
+        self.inner.stat()
+    }
+
+    fn set_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) -> Result<(), FsError> {
+        self.map.check_owned(self.inner.owners())?;
+        self.inner.set_times(atime_ns, mtime_ns)
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.owners())?;
+            self.inner.set_times_async(atime_ns, mtime_ns).await
+        })
+    }
+
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+
+    fn internal_name(&self) -> Option<alloc::string::String> {
+        self.inner.internal_name()
+    }
+
+    fn anon_name(&self) -> Option<&'static str> {
+        self.inner.anon_name()
+    }
+
+    fn show_fdinfo(&self, out: &mut alloc::string::String) {
+        self.inner.show_fdinfo(out)
+    }
+
+    fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
+        self.inner.stat_async()
+    }
+
+    fn statx_async<'a>(&'a self, flags: u32, mask: u32) -> FsFuture<'a, FsStatx> {
+        Box::pin(async move {
+            let mut stat = self.inner.statx_async(flags, mask).await?;
+            (stat.uid, stat.gid) = self.map.owners_in((stat.uid, stat.gid));
+            Ok(stat)
+        })
+    }
+
+    fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
+        self.inner.truncate(len)
+    }
+
+    fn owners(&self) -> (u32, u32) {
+        self.map.owners_in(self.inner.owners())
+    }
+
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            self.inner.set_owners(uid, gid).await
+        })
+    }
+
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.owners())?;
+            self.inner.set_perms(perms).await
+        })
+    }
+
+    fn flush<'a>(&'a self, lock_owner: u64) -> FsFuture<'a, ()> {
+        self.inner.flush(lock_owner)
+    }
+
+    fn has_flush(&self) -> bool {
+        self.inner.has_flush()
+    }
+
+    fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
+        self.inner.fsync(data_only)
+    }
+
+    fn fsync_range<'a>(&'a self, start: u64, end: u64, data_only: bool) -> FsFuture<'a, ()> {
+        self.inner.fsync_range(start, end, data_only)
+    }
+
+    fn sync_file_range<'a>(&'a self, start: u64, end: u64, flags: u32) -> FsFuture<'a, ()> {
+        self.inner.sync_file_range(start, end, flags)
+    }
+
+    fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.inner.syncfs()
+    }
+
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let value = self.map.xattr_from(name, value)?;
+            let before = self.inner.stat().mode.perms;
+            self.inner.set_xattr(name, &value, flags).await?;
+            if name == XATTR_NAME_POSIX_ACL_ACCESS {
+                let after = self.inner.stat().mode.perms;
+                let perms = (self.map).setgid_after_acl(self.inner.owners(), before, after);
+                if perms != after {
+                    self.inner.set_perms(perms).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let value = self.inner.get_xattr(name).await?;
+            Ok(self.map.xattr_in(name, value))
+        })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        self.inner.list_xattr()
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        self.inner.remove_xattr(name)
+    }
+
+    fn cachestat_range(&self, first: u64, last: u64) -> Option<CacheStat> {
+        self.inner.cachestat_range(first, last)
+    }
+
+    fn inode_flags(&self) -> u32 {
+        self.inner.inode_flags()
+    }
+
+    fn set_inode_flags(&self, flags: u32) -> Result<(), FsError> {
+        self.inner.set_inode_flags(flags)
+    }
+
+    fn inode_attrs(&self) -> InodeAttrs {
+        self.inner.inode_attrs()
+    }
+
+    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
+        self.inner.access(mask)
+    }
+
+    fn get_lock<'a>(&'a self, owner: u64, lock: FileLock) -> FsFuture<'a, FileLock> {
+        self.inner.get_lock(owner, lock)
+    }
+
+    fn set_lock<'a>(&'a self, owner: u64, lock: FileLock, wait: bool) -> FsFuture<'a, ()> {
+        self.inner.set_lock(owner, lock, wait)
+    }
+
+    fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
+        self.inner.fallocate(mode, offset, len)
+    }
+
+    fn supports_dontcache(&self) -> bool {
+        self.inner.supports_dontcache()
+    }
+
+    fn drop_behind<'a>(&'a self, offset: u64, len: u64) -> FsFuture<'a, ()> {
+        self.inner.drop_behind(offset, len)
+    }
+
+    fn seek<'a>(&'a self, offset: u64, whence: u32) -> FsFuture<'a, u64> {
+        self.inner.seek(offset, whence)
+    }
+
+    fn llseek(&self, offset: i64, whence: u32) -> Option<Result<u64, i64>> {
+        self.inner.llseek(offset, whence)
+    }
+
+    fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>> {
+        self.inner.llseek_pos(offset, whence, pos)
+    }
+
+    fn unsigned_offsets(&self) -> bool {
+        self.inner.unsigned_offsets()
+    }
+
+    fn copy_file_range_to<'a>(
+        &'a self,
+        off_in: u64,
+        out: &'a dyn FileOps,
+        off_out: u64,
+        len: u64,
+        flags: u64,
+    ) -> FsFuture<'a, u64> {
+        self.inner
+            .copy_file_range_to(off_in, out, off_out, len, flags)
+    }
+
+    fn bmap<'a>(&'a self, block: u64, block_size: u32) -> FsFuture<'a, u64> {
+        self.inner.bmap(block, block_size)
+    }
+
+    fn setup_mapping<'a>(
+        &'a self,
+        file_offset: u64,
+        len: u64,
+        flags: u64,
+        memory_offset: u64,
+    ) -> FsFuture<'a, ()> {
+        self.inner
+            .setup_mapping(file_offset, len, flags, memory_offset)
+    }
+
+    fn remove_mappings<'a>(&'a self, ranges: &'a [FsMappingRange]) -> FsFuture<'a, ()> {
+        self.inner.remove_mappings(ranges)
+    }
+
+    fn poll_readiness(&self) -> u32 {
+        self.inner.poll_readiness()
+    }
+
+    fn poll_readiness_at(&self, offset: u64) -> u32 {
+        self.inner.poll_readiness_at(offset)
+    }
+
+    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+        self.inner.readiness()
+    }
+
+    fn arm_readiness(
+        &self,
+        task_id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        self.inner.arm_readiness(task_id, interest, waker)
+    }
+
+    fn arm_readiness_exclusive(
+        &self,
+        task_id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        self.inner.arm_readiness_exclusive(task_id, interest, waker)
+    }
+
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        self.inner.arm_readiness_persistent(id, interest, waker)
+    }
+
+    fn arm_readiness_persistent_exclusive(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        self.inner
+            .arm_readiness_persistent_exclusive(id, interest, waker)
+    }
+
+    fn disarm_readiness(&self, task_id: u64) -> bool {
+        self.inner.disarm_readiness(task_id)
+    }
+
+    fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
+        self.inner.acknowledge_poll_readiness(readiness)
+    }
+
+    fn poll_deadline(&self) -> Option<u64> {
+        self.inner.poll_deadline()
+    }
+
+    fn readiness_notifies(&self) -> bool {
+        self.inner.readiness_notifies()
+    }
+
+    fn poll_requires_rescan(&self) -> bool {
+        self.inner.poll_requires_rescan()
+    }
+
+    fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        self.inner.ioctl(cmd, arg)
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        self.inner.ioctl_user(cmd, arg, context)
+    }
+
+    fn ioctl_async<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        self.inner.ioctl_async(cmd, arg, input, out_size)
+    }
+
+    fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
+        self.inner.mmap_frames(offset, len)
+    }
+
+    fn validate_mmap(
+        &self,
+        offset: u64,
+        len: usize,
+        prot: u32,
+        flags: u32,
+    ) -> Result<u32, FsError> {
+        self.inner.validate_mmap(offset, len, prot, flags)
+    }
+
+    fn mmap_max_prot(&self, offset: u64) -> u32 {
+        self.inner.mmap_max_prot(offset)
+    }
+
+    fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
+        self.inner.mmap_backing(offset, len)
+    }
+
+    fn mmap_shared_backing(
+        &self,
+        offset: u64,
+        len: usize,
+        prot: u32,
+    ) -> Result<MmapBacking, FsError> {
+        self.inner.mmap_shared_backing(offset, len, prot)
+    }
+
+    fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap> {
+        self.inner.mmap_private_pfn(offset)
+    }
+
+    fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags {
+        self.inner.mmap_vm_flags(offset)
+    }
+
+    fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
+        self.inner.mmap_published(lifetime)
+    }
+
+    fn mmap_is_ram(&self) -> bool {
+        self.inner.mmap_is_ram()
+    }
+
+    fn is_shmem(&self) -> bool {
+        self.inner.is_shmem()
+    }
+
+    fn supports_mmap_fault(&self) -> bool {
+        self.inner.supports_mmap_fault()
+    }
+
+    fn mmap_pinned_file(
+        &self,
+        _own: alloc::sync::Arc<dyn FileOps>,
+    ) -> alloc::sync::Arc<dyn FileOps> {
+        // The mapping needs no owners.
+        self.inner.mmap_pinned_file(Arc::clone(&self.inner))
+    }
+
+    fn mmap_backing_identity(&self) -> usize {
+        self.inner.mmap_backing_identity()
+    }
+
+    fn splice_read_page(
+        &self,
+        offset: u64,
+        max: usize,
+    ) -> Result<Option<pipe_buffer::SplicePage>, FsError> {
+        self.inner.splice_read_page(offset, max)
+    }
+
+    fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<alloc::sync::Arc<dyn MmapLifetime>> {
+        self.inner.mmap_lifetime(offset, len)
+    }
+
+    fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
+        self.inner.mmap_fault_async(offset)
+    }
+
+    fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
+        self.inner.mmap_fault(offset)
+    }
+
+    fn mmap_cache_generation(&self) -> Option<u64> {
+        self.inner.mmap_cache_generation()
+    }
+
+    fn as_pty_master_id(&self) -> Option<u32> {
+        self.inner.as_pty_master_id()
+    }
+
+    fn as_drm_card_index(&self) -> Option<u32> {
+        self.inner.as_drm_card_index()
+    }
+
+    fn as_drm_render_index(&self) -> Option<u32> {
+        self.inner.as_drm_render_index()
+    }
+
+    fn drm_take_out_fences(&self) -> alloc::vec::Vec<(u64, u64)> {
+        self.inner.drm_take_out_fences()
+    }
+
+    fn drm_execbuf_fence(&self) -> Option<Arc<dyn DrmFence>> {
+        self.inner.drm_execbuf_fence()
+    }
+
+    fn drm_execbuf_context(&self, ring_idx: u32) -> Option<u64> {
+        self.inner.drm_execbuf_context(ring_idx)
+    }
+
+    fn as_prime_gem_handle(&self) -> Option<u32> {
+        self.inner.as_prime_gem_handle()
+    }
+
+    fn drm_prime_export_file(
+        &self,
+        gem_handle: u32,
+    ) -> Result<alloc::sync::Arc<dyn FileOps>, FsError> {
+        self.inner.drm_prime_export_file(gem_handle)
+    }
+
+    fn drm_prime_import_file(
+        &self,
+        dmabuf: &alloc::sync::Arc<dyn FileOps>,
+    ) -> Result<u32, FsError> {
+        self.inner.drm_prime_import_file(dmabuf)
+    }
+
+    fn tty_id(&self) -> Option<u32> {
+        self.inner.tty_id()
+    }
+
+    fn tty_fg_pgrp(&self) -> Option<u64> {
+        self.inner.tty_fg_pgrp()
+    }
+
+    fn tty_session(&self) -> Option<u64> {
+        self.inner.tty_session()
+    }
+
+    fn set_tty_fg_pgrp(&self, pgrp: u64) -> bool {
+        self.inner.set_tty_fg_pgrp(pgrp)
+    }
+
+    fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, FsError> {
+        self.inner.tty_acquire_controlling(arg, readable)
+    }
+
+    fn tty_tostop(&self) -> bool {
+        self.inner.tty_tostop()
+    }
+
+    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+        self.inner.as_dir().map(|dir| self.map.dir(dir))
+    }
+
+    fn rdev(&self) -> u64 {
+        self.inner.rdev()
+    }
+
+    fn write_should_block(&self) -> bool {
+        self.inner.write_should_block()
+    }
+
+    fn pipe_capacity(&self) -> Option<usize> {
+        self.inner.pipe_capacity()
+    }
+
+    fn is_stream(&self) -> bool {
+        self.inner.is_stream()
+    }
+
+    fn block_on_input(&self) -> bool {
+        self.inner.block_on_input()
+    }
+
+    fn nonblock_read_eagain(&self) -> bool {
+        self.inner.nonblock_read_eagain()
+    }
+
+    fn pidfd_target_pid(&self) -> Option<u64> {
+        self.inner.pidfd_target_pid()
+    }
+
+    fn is_ptmx_clone(&self) -> bool {
+        self.inner.is_ptmx_clone()
+    }
+
+    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+        self.inner.open_instance().map(|file| self.map.file(file))
+    }
+
+    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let file = self.inner.open_instance_checked(write)?;
+        Ok(file.map(|file| self.map.file(file)))
+    }
+
+    fn fifo_shared(&self) -> Option<Arc<fifo::FifoShared>> {
+        self.inner.fifo_shared()
+    }
+
+    fn mq_queue_id(&self) -> Option<u64> {
+        self.inner.mq_queue_id()
+    }
+
+    fn inotify_instance(&self) -> Option<u64> {
+        self.inner.inotify_instance()
+    }
+
+    fn fanotify_instance(&self) -> Option<u64> {
+        self.inner.fanotify_instance()
+    }
+
+    fn landlock_ruleset(&self) -> Option<u64> {
+        self.inner.landlock_ruleset()
+    }
+
+    fn fs_context_id(&self) -> Option<u64> {
+        self.inner.fs_context_id()
+    }
+
+    fn mount_object_id(&self) -> Option<u64> {
+        self.inner.mount_object_id()
+    }
+
+    fn pipe_peek(&self, max: usize) -> Option<alloc::vec::Vec<u8>> {
+        self.inner.pipe_peek(max)
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        self.inner.as_any()
+    }
+
+    fn can_poll(&self) -> bool {
+        self.inner.can_poll()
+    }
+}
+
+impl FsInstance for IdmappedFs {
+    fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<idmap::IdMap>)> {
+        Some((Arc::clone(&self.inner), Arc::clone(&self.map)))
+    }
+
+    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
+        self.inner.user_ns()
+    }
+
+    fn set_user_ns(&self, owner: Option<Arc<dyn NsOwner>>) {
+        self.inner.set_user_ns(owner)
+    }
+
+    fn root(&self) -> Arc<dyn DirOps> {
+        self.map.dir(self.inner.root())
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn owner_module(&self) -> Option<u64> {
+        self.inner.owner_module()
+    }
+
+    fn backing_identity(&self) -> usize {
+        self.inner.backing_identity()
+    }
+
+    fn always_read_only(&self) -> bool {
+        self.inner.always_read_only()
+    }
+
+    fn root_file(&self) -> Option<Arc<dyn FileOps>> {
+        self.inner.root_file().map(|file| self.map.file(file))
+    }
+
+    fn show_options(&self) -> String {
+        self.inner.show_options()
+    }
+
+    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+        self.inner.bdi()
+    }
+
+    fn kill_sb(&self) {
+        self.inner.kill_sb()
+    }
+
+    fn show_devname(&self) -> Option<String> {
+        self.inner.show_devname()
+    }
+
+    fn show_root(&self) -> String {
+        self.inner.show_root()
+    }
+
+    fn fs_type(&self) -> &str {
+        self.inner.fs_type()
+    }
+
+    fn magic(&self) -> u64 {
+        self.inner.magic()
+    }
+
+    fn statfs_fsid(&self) -> Option<u64> {
+        self.inner.statfs_fsid()
+    }
+
+    fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
+        self.inner.root_parent_ino()
+    }
+
+    fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
+        self.inner.statfs()
+    }
+
+    fn reconfigure(&self, options: &str) -> Result<(), FsError> {
+        self.inner.reconfigure(options)
+    }
+
+    fn reconfigure_sb(&self, sb_flags: u64, sb_mask: u64, options: &str) -> Result<(), FsError> {
+        self.inner.reconfigure_sb(sb_flags, sb_mask, options)
+    }
+
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        options: &'a str,
+    ) -> FsFuture<'a, ()> {
+        self.inner.reconfigure_sb_async(sb_flags, sb_mask, options)
+    }
+
+    fn quota_on(&self, kind: QuotaKind) -> Result<(), FsError> {
+        self.inner.quota_on(kind)
+    }
+
+    fn quota_off(&self, kind: QuotaKind) -> Result<(), FsError> {
+        self.inner.quota_off(kind)
+    }
+
+    fn quota_get(&self, kind: QuotaKind, id: u32) -> Result<FsDqBlk, FsError> {
+        self.inner.quota_get(kind, id)
+    }
+
+    fn quota_get_next(&self, kind: QuotaKind, id: u32) -> Result<(u32, FsDqBlk), FsError> {
+        self.inner.quota_get_next(kind, id)
+    }
+
+    fn quota_set(&self, kind: QuotaKind, id: u32, blk: &FsDqBlk) -> Result<(), FsError> {
+        self.inner.quota_set(kind, id, blk)
+    }
+
+    fn quota_get_info(&self, kind: QuotaKind) -> Result<FsDqInfo, FsError> {
+        self.inner.quota_get_info(kind)
+    }
+
+    fn quota_set_info(&self, kind: QuotaKind, info: &FsDqInfo) -> Result<(), FsError> {
+        self.inner.quota_set_info(kind, info)
+    }
+
+    fn quota_sync(&self) -> Result<(), FsError> {
+        self.inner.quota_sync()
+    }
+}

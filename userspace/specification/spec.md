@@ -517,7 +517,16 @@ shared mount, a move of a tree holding an unbindable mount onto a shared one,
 and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
 A detached mount keeps the group, the `MNT_*` flags and the source of the mount
 it was cloned from, and `mount_setattr` changes them at once, with
-`AT_RECURSIVE` on every mount of the tree. `umount2` is `EBUSY` while a cwd, a
+`AT_RECURSIVE` on every mount of the tree. `MOUNT_ATTR_IDMAP` gives a detached
+mount the ID mapping of the user namespace behind `userns_fd` (narf-filesystem
+§3, `idmap`): `EBADF` for a closed fd, `EINVAL` for one that is no user
+namespace, for the one the filesystem was mounted from, for a filesystem
+without `FS_ALLOW_IDMAP` and for a mount that is attached, `EPERM` for the
+initial user namespace, without `CAP_SYS_ADMIN` over the filesystem's, and for
+a mount that has a mapping. Only `open_tree_attr(OPEN_TREE_CLONE)` replaces or
+clears one. In the mount, a file cannot get an owner the mapping leaves out
+(`EOVERFLOW` from `chown` and from creating one), and one that has such an
+owner cannot be written. `umount2` is `EBUSY` while a cwd, a
 root or an open file is on the mount itself, whatever has the same path, or
 while a copy it would take is in use in its own namespace. After
 `unshare(CLONE_NEWNS)`, or once the mount a cwd is on was detached, the mount

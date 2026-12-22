@@ -4099,6 +4099,8 @@ impl DirOps for MemDir {
             if !source_sb.is_anonymous() && !Arc::ptr_eq(&self.superblock, source_sb) {
                 return Err(FsError::CrossDevice);
             }
+            // The inode itself, not a mount's view of its owners.
+            let node = node.unmapped().unwrap_or(node);
             let mut g = self.entries.lock();
             // linkat NEVER replaces an existing name (like `link` above).
             if g.contains_key(name) {
@@ -4369,6 +4371,8 @@ pub struct TmpFs {
     /// policy flags (`inode32`/`inode64`, `noswap`, the quota hard limits)
     /// that are not recoverable from the live superblock counters.
     options: TmpFsOptions,
+    /// [`FsInstance::user_ns`].
+    user_ns: IrqSafeSpinLock<Option<Arc<dyn crate::NsOwner>>>,
 }
 
 impl fmt::Debug for TmpFs {
@@ -4408,6 +4412,7 @@ impl TmpFs {
             inner,
             total_pages,
             options: parsed,
+            user_ns: IrqSafeSpinLock::new(None),
         })
     }
 
@@ -4506,6 +4511,15 @@ impl TmpFs {
 }
 
 impl FsInstance for TmpFs {
+    fn user_ns(&self) -> Option<Arc<dyn crate::NsOwner>> {
+        self.user_ns.lock().clone()
+    }
+
+    fn set_user_ns(&self, owner: Option<Arc<dyn crate::NsOwner>>) {
+        let old = core::mem::replace(&mut *self.user_ns.lock(), owner);
+        drop(old);
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         self.inner.root()
     }

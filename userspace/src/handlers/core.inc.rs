@@ -2314,6 +2314,12 @@ fn open_impl_reserved(
     if flags & O_TMPFILE_BIT != 0 && mnt_len == 0 {
         match resolve_dir_absolute(path) {
             Some(dir) if dir.supports_tmpfile() => {
+                // `vfs_tmpfile` -> `fsuidgid_has_mapping`.
+                let ids = read_uidgid(task);
+                if !dir.can_own(ids.fsuid, ids.fsgid) {
+                    ctx.set_return(errno_ret(EOVERFLOW));
+                    return;
+                }
                 // Linux `vfs_tmpfile`: the anonymous inode is born with the
                 // CALLER's requested mode (& ~umask) and `inode_init_owner`
                 // ownership — the creating task's fsuid/fsgid — NOT a hardcoded
@@ -2640,8 +2646,8 @@ fn open_impl_reserved(
                     // `PermissionDenied` is the refusal the create-result
                     // match below already maps to EACCES, which is the
                     // errno `may_create` produces.
-                    if may_create_in(&*parent, task).is_err() {
-                        return Some(Err(narf_filesystem::FsError::PermissionDenied));
+                    if let Err(error) = may_open_create(&*parent, task) {
+                        return Some(Err(error));
                     }
                     let inherited =
                         inherit_acls_from_parent(&*parent, (create_mode & 0o7777) as u16, false);
@@ -2662,8 +2668,8 @@ fn open_impl_reserved(
                 })
                 .or_else(|| {
                     resolve_parent_dir_async(path).map(|(parent, leaf)| {
-                        if may_create_in(&*parent, task).is_err() {
-                            return Some(Err(narf_filesystem::FsError::PermissionDenied));
+                        if let Err(error) = may_open_create(&*parent, task) {
+                            return Some(Err(error));
                         }
                         let inherited = inherit_acls_from_parent(
                             &*parent,
@@ -2927,7 +2933,9 @@ fn open_impl_reserved(
         // entry may override it. The overwhelmingly common open-by-owner can
         // therefore finish from lock-free inode metadata without allocating
         // an xattr future or reading groups/capabilities.
-        let owner_mode_grants = owner && ((stat.mode.perms >> 6) & wanted) == wanted;
+        let unmapped = narf_filesystem::has_unmapped_id((file_uid, file_gid));
+        let owner_mode_grants =
+            owner && !unmapped && ((stat.mode.perms >> 6) & wanted) == wanted;
         if !owner_mode_grants {
             // `may_open` reaches `check_acl` only after the owner branch. A
             // non-owner must still consult the ACCESS ACL; an owner denied by
@@ -7751,8 +7759,8 @@ fn bprm_fill_uid(
     // `mnt_may_suid`. LINUX-GAP: its other two terms — the mount belongs to
     // the caller's mount namespace (`check_mnt`) and the superblock's user
     // namespace is one the caller is in (`current_in_userns(s_user_ns)`) —
-    // have nothing to read: NARF resolves by path in the caller's own
-    // namespace, and a superblock carries no user namespace.
+    // are not tested: NARF resolves by path in the caller's own namespace,
+    // and only tmpfs says which user namespace it was mounted from.
     if narf_filesystem::any_restricted_mounts()
         && current_mount_flags_at(mount_path) & narf_filesystem::mnt_flags::NOSUID != 0
     {
@@ -8035,9 +8043,9 @@ pub(crate) fn exec_prepare_credentials(
 /// `cap_bprm_creds_from_file`'s downgrade intersects the grant with the
 /// old permitted set.
 ///
-/// LINUX-GAP: no superblock carries a user namespace and no mount is
-/// idmapped, so `fs_ns` is the initial namespace and the root id is used
-/// unmapped (`make_kuid(fs_ns, ..)` / `make_vfsuid` are the identity).
+/// The xattr of a file in an ID-mapped mount comes with the mount's root id
+/// (`make_vfsuid`, narf-filesystem's `idmap`). LINUX-GAP: `make_kuid(fs_ns,
+/// ..)` is the identity, as on-disk ids are the initial namespace's.
 fn get_file_caps(
     task: u64,
     file: &dyn narf_filesystem::FileOps,
@@ -9086,6 +9094,11 @@ fn chmod_setattr_check(
     if is_symlink {
         return Err(EOPNOTSUPP);
     }
+    // `notify_change`: "Don't allow modifications of files with invalid uids
+    // or gids".
+    if narf_filesystem::has_unmapped_id((uid, gid)) {
+        return Err(EOVERFLOW);
+    }
     if !inode_owner_or_capable(task, uid, gid) {
         return Err(EPERM);
     }
@@ -9119,6 +9132,10 @@ fn chown_setattr_check(
     // `may_setattr`: ATTR_UID / ATTR_GID on an immutable or append-only inode.
     if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
         return Err(EPERM);
+    }
+    // "...unless those uids & gids are being made valid."
+    if (!set_uid && file_uid == u32::MAX) || (!set_gid && file_gid == u32::MAX) {
+        return Err(EOVERFLOW);
     }
     if capable_wrt_inode(task, file_uid, file_gid, CAP_CHOWN) {
         return Ok(());
@@ -9245,6 +9262,46 @@ fn xattr_caps_check(value: &[u8], target: Option<&XattrTarget>, task: u64) -> Re
     }
 }
 
+/// The rest of `cap_convert_nscap`: file capabilities belong to a root user,
+/// and are stored with that user's id. One set without an id, or with an id of
+/// the caller's user namespace, gets the kernel's.
+fn caps_from_user(
+    task: u64,
+    value: alloc::vec::Vec<u8>,
+) -> Result<alloc::vec::Vec<u8>, i64> {
+    let Some(root) = narf_filesystem::idmap::caps_root(&value) else {
+        return Ok(value);
+    };
+    match uid_from_user(task, root) {
+        Some(kroot) if kroot == root => Ok(value),
+        Some(kroot) => Ok(narf_filesystem::idmap::caps_with_root(&value, kroot)),
+        None => Err(XE_INVAL),
+    }
+}
+
+/// `cap_inode_getsecurity`: file capabilities as `task` reads them. Those of
+/// its own root, or of an ancestor's, have no id; those of another user it can
+/// name have that user's.
+fn caps_to_user(
+    task: u64,
+    value: alloc::vec::Vec<u8>,
+) -> Result<alloc::vec::Vec<u8>, i64> {
+    let Some(kroot) = narf_filesystem::idmap::caps_root(&value) else {
+        return Ok(value);
+    };
+    #[cfg(feature = "container")]
+    let root = crate::namespaces::current_user_ns(task).translate_uid_from_host(kroot);
+    #[cfg(not(feature = "container"))]
+    let root = (kroot != u32::MAX).then_some(kroot);
+    match root {
+        Some(root) if root != 0 => Ok(narf_filesystem::idmap::caps_with_root(&value, root)),
+        _ if rootid_owns_currentns(task, kroot) => {
+            Ok(narf_filesystem::idmap::caps_without_root(&value))
+        }
+        _ => Err(-EOVERFLOW),
+    }
+}
+
 /// The permission gate for one xattr operation on one inode, in Linux's
 /// order: `may_write_xattr`, then `xattr_permission`, then the LSM hook
 /// (`security_inode_setxattr` / `_removexattr`, i.e. commoncap).
@@ -9279,6 +9336,15 @@ fn xattr_permission_check(
             _ => 0,
         };
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
+            return Err(XE_PERM);
+        }
+        // "Updating an xattr will likely cause i_uid and i_gid to be written
+        // back improperly if their true value is unknown to the vfs."
+        let owners = target.map(|target| {
+            let (uid, gid, ..) = target.meta();
+            (uid, gid)
+        });
+        if owners.is_some_and(narf_filesystem::has_unmapped_id) {
             return Err(XE_PERM);
         }
     }
@@ -9463,7 +9529,11 @@ fn xattr_set_copy(ctx: &mut dyn TrapContext) -> Result<XattrSetArgs, i64> {
 }
 
 fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn TrapContext) {
-    let XattrSetArgs { name, value, flags } = args;
+    let XattrSetArgs {
+        name,
+        mut value,
+        flags,
+    } = args;
     let task = current_task_id();
     // `filename_setxattr` -> `mnt_want_write` before anything else touches
     // the inode: an attribute is state on the filesystem like any other.
@@ -9485,6 +9555,15 @@ fn xattr_set_core(path: alloc::string::String, args: XattrSetArgs, ctx: &mut dyn
     if let Err(errno) = checked {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
+    }
+    if name == XATTR_NAME_CAPS {
+        value = match caps_from_user(task, value) {
+            Ok(value) => value,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        };
     }
     // `XATTR_CREATE` against a side-tabled value: the attribute exists
     // (the read paths fall back to the side table), so this is EEXIST
@@ -9573,7 +9652,16 @@ fn xattr_get_core(
     };
     match fetched {
         Some(Ok(value)) => {
-            return xattr_copy_value(ctx, a.arg2, size, &value);
+            let value = if name == XATTR_NAME_CAPS {
+                caps_to_user(current_task_id(), value)
+            } else {
+                Ok(value)
+            };
+            match value {
+                Ok(value) => xattr_copy_value(ctx, a.arg2, size, &value),
+                Err(errno) => ctx.set_return(SyscallReturn::ok(errno as u64)),
+            }
+            return;
         }
         // A real store answering `NotFound` / `NoData` does not settle
         // it: the value may be side-tabled from when the path named a
@@ -19721,7 +19809,10 @@ pub(crate) fn accessor_for_inode(
             acc.dac_read_search = false;
         }
     }
-    let _ = (file_uid, file_gid);
+    if narf_filesystem::has_unmapped_id((file_uid, file_gid)) {
+        acc.dac_override = false;
+        acc.dac_read_search = false;
+    }
     acc
 }
 
@@ -19756,6 +19847,9 @@ pub(crate) const CAP_FOWNER: u32 = 3;
 /// directory, ACL included.
 fn dir_write_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
     let (uid, gid) = dir.dir_owners();
+    if narf_filesystem::has_unmapped_id((uid, gid)) {
+        return false;
+    }
     // Mode-only fast path, for the same reason `open` has
     // `current_host_fsuid`: this now runs on every create and every
     // delete, and the full decision materialises a supplementary-group
@@ -19818,11 +19912,30 @@ fn dir_write_permitted(dir: &dyn narf_filesystem::DirOps, task: u64) -> bool {
 /// on the directory it is about to add a name to:
 ///
 /// ```text
+/// if (!fsuidgid_has_mapping(dir->i_sb, idmap)) return -EOVERFLOW;
 /// return inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC);
 /// ```
-///
-/// -EACCES when it fails.
 pub(crate) fn may_create_in(dir: &dyn narf_filesystem::DirOps, task: u64) -> Result<(), i64> {
+    let ids = read_uidgid(task);
+    if !dir.can_own(ids.fsuid, ids.fsgid) {
+        return Err(-EOVERFLOW);
+    }
+    dir_write_access(dir, task)
+}
+
+/// [`may_create_in`] for an open that creates the file (`may_o_create`).
+fn may_open_create(
+    dir: &dyn narf_filesystem::DirOps,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
+    may_create_in(dir, task).map_err(|errno| match errno {
+        errno if errno == -EOVERFLOW => narf_filesystem::FsError::Overflow,
+        _ => narf_filesystem::FsError::PermissionDenied,
+    })
+}
+
+/// [`dir_write_permitted`], -EACCES when it is not.
+fn dir_write_access(dir: &dyn narf_filesystem::DirOps, task: u64) -> Result<(), i64> {
     if dir_write_permitted(dir, task) {
         Ok(())
     } else {
@@ -19834,6 +19947,11 @@ pub(crate) fn may_create_in(dir: &dyn narf_filesystem::DirOps, task: u64) -> Res
 /// held in a user namespace that maps the inode's owner, so a namespaced
 /// root cannot use it to reach an inode owned outside its namespace.
 fn capable_wrt_inode(task: u64, file_uid: u32, file_gid: u32, cap: u32) -> bool {
+    // `privileged_wrt_inode_uidgid`: no namespace maps an id that the
+    // inode's mount does not.
+    if narf_filesystem::has_unmapped_id((file_uid, file_gid)) {
+        return false;
+    }
     if !task_capable(task, cap) {
         return false;
     }
@@ -19890,7 +20008,7 @@ pub(crate) fn may_delete_in(
     victim_gid: u32,
     task: u64,
 ) -> Result<(), i64> {
-    may_create_in(dir, task)?;
+    dir_write_access(dir, task)?;
     let (dir_uid, _) = dir.dir_owners();
     if dir.dir_mode() & 0o1000 != 0
         && !sticky_permits_removal(dir_uid, victim_uid, victim_gid, task)

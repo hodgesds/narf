@@ -112,6 +112,7 @@ pub mod fsopts;
 pub mod fuse;
 pub mod fuse_conn;
 pub mod hidraw;
+pub mod idmap;
 pub mod inode_id;
 pub mod io_cost_model;
 pub mod memfs;
@@ -150,6 +151,7 @@ mod devfs_pty_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
+mod idmap_tests;
 mod memfs_tests;
 mod mqueuefs_tests;
 mod page_cache_tests;
@@ -588,6 +590,11 @@ pub fn posix_access_ok_with_acl(
     want: AccessRequest,
     acl: Option<&PosixAcl>,
 ) -> bool {
+    // `inode_permission`: "Updating mtime will likely cause i_uid and i_gid to
+    // be written back improperly if their true value is unknown to the vfs."
+    if want.write && has_unmapped_id((file.uid, file.gid)) {
+        return false;
+    }
     let mut mask = 0u32;
     if want.read {
         mask |= 0o4;
@@ -679,6 +686,12 @@ fn acl_permission_check(
     } else {
         AclDecision::Denied
     }
+}
+
+/// `HAS_UNMAPPED_ID`: whether an inode with these owners has one that the
+/// mount it is seen through does not map ([`idmap::INVALID_ID`]).
+pub fn has_unmapped_id((uid, gid): (u32, u32)) -> bool {
+    uid == idmap::INVALID_ID || gid == idmap::INVALID_ID
 }
 
 /// Read and decode one of an open file's POSIX ACLs.
@@ -1779,6 +1792,12 @@ pub struct ReadOptions {
 pub const SYNC_IO_MAX: usize = 64;
 
 pub trait FileOps: Send + Sync {
+    /// This file without the ID mapping of the mount it was reached through
+    /// ([`idmap`]); `None` where there is none.
+    fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
+        None
+    }
+
     /// Signal an eventfd from a kernel producer, including the overflow
     /// sentinel reserved to kernel signals. Other file types return false.
     fn signal_eventfd(&self) -> bool {
@@ -3095,6 +3114,13 @@ pub const POLL_WRBAND: u32 = 0x0200;
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// Whether something can be made here that `uid` and `gid` own
+    /// (`fsuidgid_has_mapping`). Only an ID-mapped mount ([`idmap`]) has ids
+    /// it cannot store.
+    fn can_own(&self, _uid: u32, _gid: u32) -> bool {
+        true
+    }
+
     /// Real inode number of this directory, or 0 if the filesystem has no
     /// stable per-directory id (the synthetic default). The stat/statx
     /// handlers thread this into the Linux `st_ino` so a directory is
@@ -3696,6 +3722,23 @@ pub trait DirOps: Send + Sync {
 
 /// One mounted filesystem.
 pub trait FsInstance: Send + Sync + 'static {
+    /// The filesystem and the ID mapping of an ID-mapped mount
+    /// (`is_idmapped_mnt`); `None` for any other.
+    fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<idmap::IdMap>)> {
+        None
+    }
+
+    /// `sb->s_user_ns`: the user namespace this filesystem was mounted from.
+    /// `None` is the initial one.
+    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
+        None
+    }
+
+    /// Record [`FsInstance::user_ns`] of a filesystem just made. Only one that
+    /// can be mounted from another user namespace, and be ID-mapped, needs to
+    /// keep it.
+    fn set_user_ns(&self, _owner: Option<Arc<dyn NsOwner>>) {}
+
     /// Root directory. Path resolution starts here for any path under
     /// the mount.
     fn root(&self) -> Arc<dyn DirOps>;
@@ -6794,9 +6837,14 @@ pub mod sb_flags {
         Arc::as_ptr(fs) as *const ()
     }
 
+    /// An ID-mapped mount has the superblock of the filesystem it maps.
+    fn superblock(fs: &Arc<dyn crate::FsInstance>) -> Arc<dyn crate::FsInstance> {
+        crate::idmap::IdmappedFs::unmapped(fs)
+    }
+
     /// The instance's `s_flags` (only the bits above are modelled).
     pub fn of(fs: &Arc<dyn crate::FsInstance>) -> u64 {
-        let k = key(fs);
+        let k = key(&superblock(fs));
         TABLE
             .lock()
             .iter()
@@ -6807,6 +6855,7 @@ pub mod sb_flags {
     /// `WRITE_ONCE(sb->s_flags, (s_flags & ~mask) | (flags & mask))` — the
     /// last step of `reconfigure_super`.
     pub fn update(fs: &Arc<dyn crate::FsInstance>, flags: u64, mask: u64) {
+        let fs = &superblock(fs);
         let k = key(fs);
         let mut table = TABLE.lock();
         table.retain(|(w, _)| w.strong_count() > 0);
@@ -6921,6 +6970,16 @@ impl Mount {
     /// This mount's `MNT_*` flags.
     pub fn flags(&self) -> u64 {
         self.flags.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The mount's own options in `/proc/mounts` and mountinfo
+    /// (`show_mnt_opts`).
+    fn show_mnt_opts(&self) -> String {
+        let mut options = mnt_flags::render(self.flags());
+        if self.fs.idmapped().is_some() {
+            options.push_str(",idmapped");
+        }
+        options
     }
 
     /// This mount's propagation peer-group id, `mnt_group_id`; `0` when it is
@@ -7096,7 +7155,7 @@ fn mountinfo_rows_of(mounts: &[&Mount], root: &str) -> Vec<MountInfoRow> {
                 parent,
                 mount.path.clone(),
                 String::from(mount.fs.fs_type()),
-                mnt_flags::render(mount.flags()),
+                mount.show_mnt_opts(),
                 mount.fs.show_options(),
                 sb_flags::render(sb_flags::of(&mount.fs)),
                 mount.source(),
@@ -8751,6 +8810,9 @@ impl fmt::Debug for BindMount {
 }
 
 impl FsInstance for BindMount {
+    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
+        self.source.user_ns()
+    }
     fn root(&self) -> Arc<dyn DirOps> {
         self.root.clone()
     }
@@ -8866,6 +8928,9 @@ impl fmt::Debug for FileMount {
 }
 
 impl FsInstance for FileMount {
+    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
+        self.source.user_ns()
+    }
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(EmptyDir)
     }
@@ -8918,6 +8983,13 @@ fn build_clone_fs(
     source_root: Arc<Dentry>,
     rel: &str,
 ) -> Result<Arc<dyn FsInstance>, FsError> {
+    if let Some((fs, map)) = source_fs.idmapped() {
+        let root = pathwalk::Dentry::detached_root(fs.root());
+        return Ok(idmap::IdmappedFs::mapped(
+            &build_clone_fs(&fs, root, rel)?,
+            map,
+        ));
+    }
     if source_fs.root_file().is_none() {
         if let Some(root) = resolve_directory_cached(source_root.clone(), rel) {
             return Ok(Arc::new(BindMount {
@@ -8961,6 +9033,15 @@ fn build_bind_fs(
     source_root: Arc<Dentry>,
     rel: &str,
 ) -> Result<Arc<dyn FsInstance>, FsError> {
+    // `clone_mnt` copies the mapping: it stays outermost, for the bind to be
+    // recognised as ID-mapped.
+    if let Some((fs, map)) = source_fs.idmapped() {
+        let root = pathwalk::Dentry::detached_root(fs.root());
+        return Ok(idmap::IdmappedFs::mapped(
+            &build_bind_fs(&fs, root, rel)?,
+            map,
+        ));
+    }
     let fs_name = String::from(source_fs.name());
     let root_path = join_root_path(&source_fs.show_root(), rel);
     let comps: alloc::vec::Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
