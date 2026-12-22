@@ -9283,6 +9283,20 @@ fn join_root_path(root: &str, rel: &str) -> String {
     out
 }
 
+/// What `build` makes of `source_fs`, with its ID mapping. `clone_mnt` copies
+/// the mapping: it stays outermost, for the clone to be recognised as mapped.
+fn build_below_idmap(
+    source_fs: &Arc<dyn FsInstance>,
+    source_root: Arc<Dentry>,
+    build: impl Fn(&Arc<dyn FsInstance>, Arc<Dentry>) -> Result<Arc<dyn FsInstance>, FsError>,
+) -> Result<Arc<dyn FsInstance>, FsError> {
+    let Some((fs, map)) = source_fs.idmapped() else {
+        return build(source_fs, source_root);
+    };
+    let root = pathwalk::Dentry::detached_root(fs.root());
+    Ok(idmap::IdmappedFs::mapped(&build(&fs, root)?, map))
+}
+
 /// Preserve the directory resolver's cached identity and dot-component
 /// semantics, then allow an ordinary file leaf or an existing file mount.
 fn build_clone_fs(
@@ -9290,13 +9304,16 @@ fn build_clone_fs(
     source_root: Arc<Dentry>,
     rel: &str,
 ) -> Result<Arc<dyn FsInstance>, FsError> {
-    if let Some((fs, map)) = source_fs.idmapped() {
-        let root = pathwalk::Dentry::detached_root(fs.root());
-        return Ok(idmap::IdmappedFs::mapped(
-            &build_clone_fs(&fs, root, rel)?,
-            map,
-        ));
-    }
+    build_below_idmap(source_fs, source_root, |fs, root| {
+        build_unmapped_clone_fs(fs, root, rel)
+    })
+}
+
+fn build_unmapped_clone_fs(
+    source_fs: &Arc<dyn FsInstance>,
+    source_root: Arc<Dentry>,
+    rel: &str,
+) -> Result<Arc<dyn FsInstance>, FsError> {
     if source_fs.root_file().is_none() {
         if let Some(root) = resolve_directory_cached(source_root.clone(), rel) {
             return Ok(Arc::new(BindMount {
@@ -9308,7 +9325,7 @@ fn build_clone_fs(
             }));
         }
     }
-    build_bind_fs(source_fs, source_root, rel)
+    build_unmapped_bind_fs(source_fs, source_root, rel)
 }
 
 /// Clone a selected node within an already-owned filesystem reference.
@@ -9340,15 +9357,16 @@ fn build_bind_fs(
     source_root: Arc<Dentry>,
     rel: &str,
 ) -> Result<Arc<dyn FsInstance>, FsError> {
-    // `clone_mnt` copies the mapping: it stays outermost, for the bind to be
-    // recognised as ID-mapped.
-    if let Some((fs, map)) = source_fs.idmapped() {
-        let root = pathwalk::Dentry::detached_root(fs.root());
-        return Ok(idmap::IdmappedFs::mapped(
-            &build_bind_fs(&fs, root, rel)?,
-            map,
-        ));
-    }
+    build_below_idmap(source_fs, source_root, |fs, root| {
+        build_unmapped_bind_fs(fs, root, rel)
+    })
+}
+
+fn build_unmapped_bind_fs(
+    source_fs: &Arc<dyn FsInstance>,
+    source_root: Arc<Dentry>,
+    rel: &str,
+) -> Result<Arc<dyn FsInstance>, FsError> {
     let fs_name = String::from(source_fs.name());
     let root_path = join_root_path(&source_fs.show_root(), rel);
     let comps: alloc::vec::Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();

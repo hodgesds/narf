@@ -524,10 +524,13 @@ impl UpperDir {
             };
 
             for (slot, name) in missing.iter().rev() {
-                let owners = match slot.lower_metadata.as_ref() {
-                    Some(lower) => copied_owners(lower.dir_owners())?,
-                    None => (0, 0),
-                };
+                let lower = slot.lower_metadata.as_ref();
+                if let Some(lower) = lower {
+                    let (uid, gid) = copied_owners(lower.dir_owners())?;
+                    if !parent_dir.can_own(uid, gid) {
+                        return Err(FsError::Overflow);
+                    }
+                }
                 let created = match parent_dir.mkdir(name).await {
                     Ok(dir) => dir,
                     Err(FsError::Busy) => parent_dir
@@ -536,9 +539,12 @@ impl UpperDir {
                         .map_err(|_| FsError::Busy)?,
                     Err(error) => return Err(error),
                 };
-                if let Some(lower) = slot.lower_metadata.as_ref() {
+                if let Some(lower) = lower {
+                    // The owners first: until it has them, an ID mapping may
+                    // not let the mode be set.
+                    let (uid, gid) = lower.dir_owners();
+                    created.set_dir_owners_async(uid, gid).await?;
                     created.set_dir_mode_async(lower.dir_mode()).await?;
-                    created.set_dir_owners_async(owners.0, owners.1).await?;
                 }
                 parent_dir = slot.publish(created);
                 self.mount.copied();
@@ -1736,6 +1742,12 @@ struct OverlayDirCache {
 }
 
 impl DirOps for OverlayDir {
+    fn can_own(&self, uid: u32, gid: u32) -> bool {
+        // `ovl_create_or_link` makes it in the upper layer, whose mount may
+        // have an ID mapping.
+        (self.mount.upper.as_ref()).is_none_or(|upper| upper.can_own(uid, gid))
+    }
+
     fn ino(&self) -> u64 {
         self.upper_dir().map_or_else(
             || self.lowers.first().map_or(0, |lower| lower.dir.ino()),

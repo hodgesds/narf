@@ -22,7 +22,7 @@ use crate::posix_acl::{
 };
 use crate::{
     bootstrap_mount_authority, clone_filesystem_subtree, posix_access_ok, AccessRequest, Accessor,
-    DirOps, FileOps, FileOwner, FsError, FsInstance, MemFs, MountNamespace,
+    DirOps, FileOps, FileOwner, FsError, FsInstance, MemFs, MountNamespace, OverlayFs,
 };
 
 type Outcome = Result<(), &'static str>;
@@ -319,3 +319,43 @@ fn smoke_idmap_binds_keep_the_mapping() -> TestResult {
     report(binds_keep_the_mapping())
 }
 kernel_test_in!("filesystem/idmap", smoke_idmap_binds_keep_the_mapping);
+
+/// An overlay stores in its upper layer, so what that layer's mount maps is
+/// what it can hold (`ovl_upper_mnt_idmap`). A directory it cannot hold is not
+/// copied up in part.
+fn overlay_stores_through_the_upper_mapping() -> Outcome {
+    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("idmap-ovl-upper"));
+    let lower = MemFs::new("idmap-ovl-lower").root();
+    for (name, id) in [("held", 100_007), ("unheld", 7)] {
+        let dir = now(lower.mkdir(name)).map_err(|_| "creating a directory failed")?;
+        dir.set_dir_owners(id, id);
+    }
+    let upper = IdmappedFs::mapped(&fs, container_map()).root();
+    let overlay = OverlayFs::new("idmap-ovl", upper, alloc::vec![lower]).root();
+    if overlay.can_own(0, 0) || !overlay.can_own(100_001, 100_002) {
+        return Err("an overlay does not have the ids of its upper mount");
+    }
+    let create = |dir: &str| {
+        let dir = overlay.lookup_dir(dir).ok_or(FsError::NotFound)?;
+        now(dir.create_with_attrs("new", 0o600, 100_001, 100_002)).map(drop)
+    };
+    if create("held").is_err() || create("unheld") != Err(FsError::Overflow) {
+        return Err("a copy-up does not look at the ids of the upper mount");
+    }
+    let held = (fs.root().lookup_dir("held")).ok_or("a directory was not copied up")?;
+    if held.dir_owners() != (7, 7) || held.lookup("new").map(|f| f.owners()) != Some((1, 2)) {
+        return Err("a copy-up did not store the filesystem's ids");
+    }
+    if fs.root().lookup_dir("unheld").is_some() {
+        return Err("a refused copy-up left a directory behind");
+    }
+    Ok(())
+}
+
+fn smoke_idmap_overlay_stores_through_the_upper_mapping() -> TestResult {
+    report(overlay_stores_through_the_upper_mapping())
+}
+kernel_test_in!(
+    "filesystem/idmap",
+    smoke_idmap_overlay_stores_through_the_upper_mapping
+);
