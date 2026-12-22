@@ -8212,6 +8212,15 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     dedupe_superblocks(all)
 }
 
+/// The filesystems mounted, in any mount namespace, from the block device the
+/// registry calls `name`, each once (`bdev_freeze`'s superblock).
+pub fn filesystems_on_block_device(name: &str) -> Vec<Arc<dyn FsInstance>> {
+    narf_block::block_devices()
+        .iter()
+        .find(|entry| entry.name == name)
+        .map_or_else(Vec::new, |entry| super_active::filesystems_on(entry.dev_id))
+}
+
 /// The source strings of every mount in every mount namespace: which block
 /// devices are in use. A filesystem whose files outlive its last mount
 /// (`umount -l`) is in no table.

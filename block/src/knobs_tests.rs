@@ -988,8 +988,7 @@ kernel_test_in!("block/queue-knobs", smoke_block_flush_behind_plug);
 /// A flush waits behind a write waiting on a tag: it is issued only
 /// once that write has been dispatched, and is woken when it is.
 fn smoke_block_flush_behind_tag_wait() -> TestResult {
-    with_disk("kq-flushtag", 4, topo(), |rig| {
-        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
+    with_disk("kq-flushtag", 1, topo(), |rig| {
         rig.q.hold.store(true, Ordering::Relaxed);
         let q = rig.queue().ok_or("no queue")?;
         let (cap, _, owner) = buffer(1).ok_or("buffer allocation failed")?;
@@ -1109,7 +1108,7 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
     let Some(task) = PARKER_WAKER.lock().clone() else {
         return TestResult::Fail("the parked task published no waker");
     };
-    let result = with_disk("kq-rqaff", 4, topo(), |rig| {
+    let result = with_disk("kq-rqaff", 1, topo(), |rig| {
         rig.q.hold.store(true, Ordering::Relaxed);
         let q = rig.queue().ok_or("no queue")?;
         let mut owners = Vec::new();
@@ -1142,7 +1141,6 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
         // One tag: request 3 goes out, request 4 waits and is dispatched
         // when 3 completes, then completes on the other CPU.
         rig.knobs.set_rq_affinity(2);
-        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
         let mut first = submit(300)?;
         let mut waiting = submit(400)?;
         rig.q.complete(3);
