@@ -131,11 +131,13 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
             id,
             MountObject {
                 fs,
-                descendants: alloc::vec![(
-                    String::from("/child"),
-                    Arc::new(ReleaseProbe(child_released.clone())),
-                    MountPropagation::default(),
-                )],
+                descendants: alloc::vec![TreeMount {
+                    path: String::from("/child"),
+                    fs: Arc::new(ReleaseProbe(child_released.clone())),
+                    flags: 0,
+                    devname: None,
+                    propagation: MountPropagation::default(),
+                }],
                 devname: None,
                 propagation: MountPropagation::default(),
             },

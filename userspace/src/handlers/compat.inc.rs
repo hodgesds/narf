@@ -780,72 +780,75 @@ pub(crate) fn path_at_or_under(path: &str, prefix: &str) -> bool {
         || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
-/// Is any task's working directory at or under the host-absolute `target`?
-///
-/// Linux counts a task's `fs_struct.pwd` as a reference on the mount it sits
-/// on, which is half of why `umount(2)` answers -EBUSY. `CWD_TABLE` holds
-/// each task's cwd in ITS OWN chroot view, so the target has to be
-/// translated into that view per entry before the comparison — the same
-/// asymmetry [`chroot_path_matches`] exists for. A target outside a task's
-/// root cannot be its cwd at all.
-fn any_task_cwd_under(target: &str) -> bool {
-    CWD_TABLE.iter().any(|shard| {
-        shard
-            .map
-            .lock()
-            .as_ref()
-            .is_some_and(|m| m.iter().any(|(&key, cwd)| cwd_under(key, cwd, target)))
-    })
+/// Whether `task`'s mount namespace is the one with the table `table`.
+fn mounts_are_in(task: u64, table: &narf_filesystem::VfsRegistry) -> bool {
+    match mount_namespace_of(task) {
+        Some(ns) => core::ptr::eq(ns.store(), table),
+        None => core::ptr::eq(narf_filesystem::registry(), table),
+    }
 }
 
-/// Is `cwd`, in the view of the fs_struct `key`, at or under the
-/// host-absolute `target`?
-fn cwd_under(key: u64, cwd: &str, target: &str) -> bool {
-    let visible = match root_dir_key_prefix(key) {
-        Some(prefix) if prefix != "/" => match target.strip_prefix(prefix.as_str()) {
-            Some("") => "/",
-            Some(rest) => rest,
-            None => return false,
-        },
-        _ => target,
-    };
-    path_at_or_under(cwd, visible)
-}
-
-/// Does a task in the mount namespace `ns` — `None` is the initial one — have
-/// its cwd or root at or under `target`? [`any_task_cwd_under`] and
-/// [`any_task_root_under`] for a mount another namespace holds.
-fn any_task_dir_under_in(
-    ns: Option<&alloc::sync::Arc<narf_filesystem::MountNamespace>>,
-    target: &str,
-) -> bool {
-    crate::task::task_ids().into_iter().any(|task| {
-        let same_ns = match (mount_namespace_of(task), ns) {
-            (Some(theirs), Some(ns)) => alloc::sync::Arc::ptr_eq(&theirs, ns),
-            (None, None) => true,
-            _ => false,
-        };
+/// The keys of every fs_struct a task of the mount namespace with the table
+/// `table` uses.
+fn fs_structs_in(table: &narf_filesystem::VfsRegistry) -> alloc::collections::BTreeSet<u64> {
+    let mut keys = alloc::collections::BTreeSet::new();
+    let mut used = alloc::collections::BTreeSet::new();
+    for task in crate::task::task_ids() {
         let key = fs_key(task);
-        same_ns
-            && (task_map_get(&CWD_TABLE, key).is_some_and(|cwd| cwd_under(key, &cwd, target))
-                || root_dir_key_prefix(key).is_some_and(|root| path_at_or_under(&root, target)))
-    })
+        used.insert(key);
+        if mounts_are_in(task, table) {
+            keys.insert(key);
+        }
+    }
+    // A task outside the task table has the fs_struct of its own id.
+    let mut others: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for shard in &CWD_TABLE {
+        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+    }
+    for shard in &ROOT_DIR_TABLE {
+        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+    }
+    keys.extend(
+        others
+            .into_iter()
+            .filter(|key| !used.contains(key) && mounts_are_in(*key, table)),
+    );
+    keys
 }
 
-/// Is any task's root directory at or under the host-absolute `target`?
-/// `fs_struct.root` is the other half of the reference `pwd` holds, and
-/// `ROOT_DIR_TABLE` already stores the chroot prefix host-absolute, so this
-/// comparison needs no translation.
-fn any_task_root_under(target: &str) -> bool {
+/// Whether a task of the mount namespace with the table `table` has its root
+/// at the host-absolute `path` — see
+/// [`narf_filesystem::propagation::install_task_root_hook`].
+pub fn has_task_root(table: &narf_filesystem::VfsRegistry, path: &str) -> bool {
     if ROOT_DIR_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return false;
     }
-    ROOT_DIR_TABLE.iter().any(|shard| {
-        shard
-            .map
-            .lock()
-            .as_ref()
-            .is_some_and(|m| m.values().any(|root| path_at_or_under(root, target)))
+    fs_structs_in(table).into_iter().any(|key| {
+        root_dir_key_prefix(key).is_some_and(|root| root.trim_end_matches('/') == path)
+    })
+}
+
+/// Is the mount `id` of the namespace with the table `table` held by the cwd
+/// or root of a task there? `fs_struct.pwd` and `fs_struct.root` are each a
+/// reference on a mount, which is half of why `umount(2)` answers -EBUSY.
+///
+/// The pins say which mount each was opened on. A pin goes stale when
+/// `pivot_root` attaches the old root again, so the mount the path reaches now
+/// counts as well. The path alone is not enough: a task in a mount stacked on
+/// this one, or in another namespace, has the same path.
+fn any_task_dir_on(table: &narf_filesystem::VfsRegistry, id: u64) -> bool {
+    fs_structs_in(table).into_iter().any(|key| {
+        let pinned = task_map_get(&FS_PATH_TABLE, key).is_some_and(|paths| {
+            paths.pwd.mount_id == id || paths.root.is_some_and(|root| root.mount_id == id)
+        });
+        let root = root_dir_key_prefix(key).unwrap_or_default();
+        let root = root.trim_end_matches('/');
+        let cwd = task_map_get(&CWD_TABLE, key).unwrap_or_default();
+        let on = |path: &str| {
+            let path = path.trim_end_matches('/');
+            table.mount_id_at(if path.is_empty() { "/" } else { path }) == Some(id)
+        };
+        pinned || on(root) || on(&alloc::format!("{root}{cwd}"))
     })
 }
 
@@ -6299,7 +6302,10 @@ fn propagated_unmount_busy(target: &str) -> bool {
         } else {
             copy.namespace.as_ref()
         };
-        any_task_dir_under_in(ns, &copy.path)
+        match ns {
+            Some(ns) => any_task_dir_on(ns.store(), copy.id),
+            None => any_task_dir_on(narf_filesystem::registry(), copy.id),
+        }
     }) || crate::fd::names::any_on_mounts(&ids)
 }
 

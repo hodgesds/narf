@@ -7923,7 +7923,7 @@ impl MountNamespace {
     /// One accessor rather than a branch in each of the twenty-odd methods
     /// below: the two storage shapes are the same type, so only the
     /// *address* differs.
-    fn store(&self) -> &VfsRegistry {
+    pub fn store(&self) -> &VfsRegistry {
         match &self.store {
             MountStore::Owned(v) => v,
             MountStore::Registry => &REGISTRY,

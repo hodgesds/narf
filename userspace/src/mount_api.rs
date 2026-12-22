@@ -209,7 +209,8 @@ fn require_mountpoint(path: &str) -> Result<(), i64> {
 #[derive(Clone)]
 struct MountObject {
     fs: Arc<dyn FsInstance>,
-    descendants: alloc::vec::Vec<(String, Arc<dyn FsInstance>, MountPropagation)>,
+    /// The mounts below the root.
+    descendants: alloc::vec::Vec<TreeMount>,
     /// `mnt_devname`: the context's `source` for an `fsmount`, the cloned
     /// mount's for an `open_tree`.
     devname: Option<String>,
@@ -229,9 +230,7 @@ impl MountObject {
         let root = mounts.next()?;
         Some(Self {
             fs: root.fs,
-            descendants: mounts
-                .map(|mount| (mount.path, mount.fs, mount.propagation))
-                .collect(),
+            descendants: mounts.collect(),
             devname: root.devname.as_deref().map(String::from),
             propagation: root.propagation,
         })
@@ -246,40 +245,27 @@ impl MountObject {
             devname: self.devname.as_deref().map(Arc::from),
             propagation: self.propagation,
         };
-        let below = self
-            .descendants
-            .into_iter()
-            .map(|(path, fs, propagation)| TreeMount {
-                path,
-                fs,
-                flags: 0,
-                devname: None,
-                propagation,
-            });
-        core::iter::once(root).chain(below).collect()
+        core::iter::once(root).chain(self.descendants).collect()
     }
 
     /// The propagation state of the mount `path` is on.
     fn propagation_at(&self, path: &str) -> &MountPropagation {
         self.covering(path)
-            .map_or(&self.propagation, |(_, _, propagation)| propagation)
+            .map_or(&self.propagation, |mount| &mount.propagation)
     }
 
     /// The mount below the root that covers `path`, the topmost of a stack.
-    fn covering(&self, path: &str) -> Option<&(String, Arc<dyn FsInstance>, MountPropagation)> {
-        self.descendants.iter().rfind(|(prefix, ..)| {
-            path == prefix
-                || path
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|tail| tail.starts_with('/'))
-        })
+    fn covering(&self, path: &str) -> Option<&TreeMount> {
+        (self.descendants.iter()).rfind(|mount| path_at_or_under(path, &mount.path))
     }
 
     fn node_at(&self, path: &str) -> Result<Arc<dyn FsInstance>, i64> {
-        let (fs, rel) = self.covering(path).map_or(
-            (&self.fs, path.trim_start_matches('/')),
-            |(prefix, fs, _)| (fs, path[prefix.len()..].trim_start_matches('/')),
-        );
+        let (fs, rel) =
+            self.covering(path)
+                .map_or((&self.fs, path.trim_start_matches('/')), |mount| {
+                    let rel = &path[mount.path.len()..];
+                    (&mount.fs, rel.trim_start_matches('/'))
+                });
         narf_filesystem::clone_filesystem_subtree(fs, rel).map_err(mount_error_errno)
     }
 
@@ -382,7 +368,7 @@ impl MountObject {
             let mounts: alloc::vec::Vec<(&str, bool)> = core::iter::once(root)
                 .chain(
                     (base.descendants.iter())
-                        .map(|(path, _, propagation)| (path.as_str(), propagation.is_unbindable())),
+                        .map(|mount| (mount.path.as_str(), mount.propagation.is_unbindable())),
                 )
                 .collect();
             let source = mounts
@@ -393,10 +379,12 @@ impl MountObject {
                 .into_iter()
                 .skip(1)
                 .map(|index| {
-                    let (path, fs, propagation) = &base.descendants[index - 1];
-                    let relative = path.strip_prefix(selected_path.trim_end_matches('/'));
-                    let relative = String::from(relative.unwrap_or(path));
-                    (relative, fs.clone(), propagation.clone())
+                    let mut mount = base.descendants[index - 1].clone();
+                    let selected = selected_path.trim_end_matches('/');
+                    if let Some(relative) = mount.path.strip_prefix(selected) {
+                        mount.path = String::from(relative);
+                    }
+                    mount
                 })
                 .collect()
         } else {
@@ -460,22 +448,23 @@ fn attr_propagation(attr: &MountAttr) -> Option<MntPropagation> {
     }
 }
 
-/// `do_mount_setattr` on the detached mount `mid`: its flags are recorded for
-/// `move_mount`, and its propagation, with that of the mounts below it when
-/// `recursive`, changes now.
+/// `do_mount_setattr` on the detached mount `mid`, and on the mounts below it
+/// when `recursive`. The root's flags are recorded for `move_mount`; the rest
+/// changes now.
 fn set_detached_attr(mid: u64, attr: &MountAttr, recursive: bool) {
     record_detached_attr(mid, attr);
-    let Some(kind) = attr_propagation(attr) else {
-        return;
-    };
+    let kind = attr_propagation(attr);
     with_mounts(|mounts| {
         let Some(mount) = mounts.get_mut(&mid) else {
             return;
         };
-        mount.propagation.change(kind);
-        if recursive {
-            for (_, _, propagation) in &mut mount.descendants {
-                propagation.change(kind);
+        if let Some(kind) = kind {
+            mount.propagation.change(kind);
+        }
+        for below in mount.descendants.iter_mut().filter(|_| recursive) {
+            below.flags = mount_attr_to_mnt_flags(below.flags, attr);
+            if let Some(kind) = kind {
+                below.propagation.change(kind);
             }
         }
     });
@@ -1832,9 +1821,14 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
             propagation: MountPropagation::default(),
         })
     };
+    // `clone_mnt` copies `mnt_flags` too: a clone of a read-only mount is one.
+    let mut flags = 0;
     let mount = if a.arg2 & OPEN_TREE_CLONE != 0 {
         match current_clone_mount_tree(&path, a.arg2 & AT_RECURSIVE != 0, CloneFor::Detached) {
-            Ok(tree) => MountObject::from_tree(tree),
+            Ok(tree) => {
+                flags = tree.first().map_or(0, |root| root.flags);
+                MountObject::from_tree(tree)
+            }
             // `__do_loopback`: the source is unbindable.
             Err(FsError::InvalidData) => {
                 ctx.set_return(err(EINVAL));
@@ -1853,6 +1847,9 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     let root = MountRoot::of(&mount.fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
+    if flags != 0 {
+        with_mount_attrs(|m| m.insert(mid, flags));
+    }
     match install_fd(
         Arc::new(MountObjectFile { id: mid, root }),
         a.arg2 & OPEN_TREE_CLOEXEC != 0,

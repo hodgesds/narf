@@ -213,8 +213,7 @@ const MS_NOUSER: u64 = 1 << 31;
 ///     and -EACCES (an unsearchable target directory) have no NARF analogue:
 ///     the block layer here is a flat name→device registry with no file
 ///     identity, and there is no directory permission walk on the mount path.
-///   * MS_REC / MS_RELATIME are accepted and then ignored: NARF has no
-///     mount propagation (every mount is private) and no per-inode atime
+///   * MS_RELATIME is accepted and then ignored: NARF has no per-inode atime
 ///     policy to relax. MS_RDONLY / MS_NOSUID / MS_NODEV / MS_NOEXEC are
 ///     translated into the mount's `MNT_*` set and enforced.
 pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {

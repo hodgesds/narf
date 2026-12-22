@@ -390,3 +390,183 @@ kernel_test_in!(
     "syscall_abi/propagation",
     smoke_abi_propagation_unmount_sees_busy_copies
 );
+
+/// A copy goes on the root of the mount that receives it, where a task may
+/// have its root directory: PID 1 of an installed system, a pivoted service.
+/// It must not cover what that task sees (`mount --bind / /b; mount /b`).
+fn smoke_abi_propagation_copy_does_not_cover_a_task_root() -> TestResult {
+    with_setup(|| {
+        const JAILED: u64 = 0x5052;
+        make_targets(&["/abi-jail", "/abi-jail-bind"]);
+        narf_filesystem::propagation::install_task_root_hook(crate::handlers::has_task_root);
+        crate::task::release_task(JAILED);
+        let _ = crate::task::Task::new_registered(JAILED, JAILED);
+        let id_at = |path: &str| narf_filesystem::registry().mount_id_at(path);
+        let result = (|| {
+            if mount(c"none", c"/abi-jail", 0) != Some(0)
+                || change_type(c"/abi-jail", MS_SHARED) != Some(0)
+                || mount(c"/abi-jail", c"/abi-jail-bind", MS_BIND) != Some(0)
+            {
+                return Err("could not set up a shared mount and its bind");
+            }
+            let root = id_at("/abi-jail");
+            set_task(JAILED);
+            let entered = call(Syscall::Chroot.raw(), a0(c"/abi-jail".as_ptr() as u64));
+            set_task(FAKE_TASK);
+            if entered != Some(0) {
+                return Err("chroot into the shared mount failed");
+            }
+            if mount(c"none", c"/abi-jail-bind", 0) != Some(0) {
+                return Err("mounting on the bind failed");
+            }
+            if id_at("/abi-jail") != root {
+                return Err("a propagated copy covered a task's root directory");
+            }
+            // With nobody's root there, it arrives as on Linux.
+            if umount(c"/abi-jail-bind") != Some(0) {
+                return Err("unmounting from the bind failed");
+            }
+            set_task(JAILED);
+            crate::handlers::__test_fs_release(JAILED);
+            set_task(FAKE_TASK);
+            crate::task::release_task(JAILED);
+            if mount(c"none", c"/abi-jail-bind", 0) != Some(0) || id_at("/abi-jail") == root {
+                return Err("a copy did not arrive on a mount that is no task's root");
+            }
+            Ok(())
+        })();
+        crate::handlers::__test_fs_release(JAILED);
+        crate::task::release_task(JAILED);
+        set_task(FAKE_TASK);
+        for path in ["/abi-jail-bind", "/abi-jail-bind", "/abi-jail", "/abi-jail"] {
+            let _ = narf_filesystem::registry().unmount_tree(path);
+        }
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_copy_does_not_cover_a_task_root
+);
+
+/// A copy that another namespace covered with a mount of its own is not in
+/// use because a task is in the covering one (a service's private `/tmp`).
+fn smoke_abi_propagation_covered_copy_is_not_busy() -> TestResult {
+    with_setup(|| {
+        const SERVICE: u64 = 0x5053;
+        make_targets(&["/abi-cover"]);
+        crate::task::release_task(SERVICE);
+        let _ = crate::task::Task::new_registered(SERVICE, SERVICE);
+        let result = (|| {
+            if mount(c"none", c"/abi-cover", 0) != Some(0)
+                || change_type(c"/abi-cover", MS_SHARED) != Some(0)
+            {
+                return Err("could not set up a shared mount");
+            }
+            let service = MountNamespace::snapshot_global();
+            service.change_propagation_at(
+                "/abi-cover",
+                narf_filesystem::MntPropagation::Slave,
+                false,
+            );
+            attach(None, "/abi-cover/tmp")?;
+            attach(Some(service.as_ref()), "/abi-cover/tmp")?;
+            crate::handlers::install_mount_namespace(SERVICE, service.clone());
+            set_task(SERVICE);
+            let entered = call(Syscall::Chdir.raw(), a0(c"/abi-cover/tmp".as_ptr() as u64));
+            set_task(FAKE_TASK);
+            if entered != Some(0) {
+                return Err("chdir into the covering mount failed");
+            }
+            let before = service.list().len();
+            if umount(c"/abi-cover/tmp") != Some(0) {
+                return Err("a task in the covering mount made the copy beneath it busy");
+            }
+            if service.list().len() != before - 1 {
+                return Err("the unmount must take the copy and leave the covering mount");
+            }
+            Ok(())
+        })();
+        set_task(SERVICE);
+        crate::handlers::clear_current_mount_namespace_for_test();
+        crate::handlers::__test_fs_release(SERVICE);
+        crate::task::release_task(SERVICE);
+        set_task(FAKE_TASK);
+        let _ = narf_filesystem::registry().unmount_tree("/abi-cover");
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_covered_copy_is_not_busy
+);
+
+/// `mount_setattr(fd, "", AT_EMPTY_PATH | AT_RECURSIVE)` on a detached tree
+/// changes the mounts below its root as well.
+fn smoke_abi_propagation_recursive_attr_on_detached_tree() -> TestResult {
+    with_setup(|| {
+        const MOUNT_ATTR_RDONLY: u64 = 1;
+        make_targets(&["/abi-rec", "/abi-rec-to"]);
+        let result = (|| {
+            if mount(c"none", c"/abi-rec", 0) != Some(0) {
+                return Err("could not set up a mount");
+            }
+            attach(None, "/abi-rec/sub")?;
+            let fd = call(
+                Syscall::OpenTree.raw(),
+                a2(
+                    AT_FDCWD,
+                    c"/abi-rec".as_ptr() as u64,
+                    OPEN_TREE_CLONE | AT_RECURSIVE,
+                ),
+            )
+            .filter(|fd| *fd >= 0)
+            .ok_or("open_tree(OPEN_TREE_CLONE | AT_RECURSIVE) failed")? as u64;
+            let attr: [u64; 4] = [MOUNT_ATTR_RDONLY, 0, 0, 0];
+            let set = call(
+                Syscall::MountSetattr.raw(),
+                a4(
+                    fd,
+                    c"".as_ptr() as u64,
+                    AT_EMPTY_PATH | AT_RECURSIVE,
+                    attr.as_ptr() as u64,
+                    32,
+                ),
+            );
+            let moved = call(
+                Syscall::MoveMount.raw(),
+                a4(
+                    fd,
+                    c"".as_ptr() as u64,
+                    AT_FDCWD,
+                    c"/abi-rec-to".as_ptr() as u64,
+                    MOVE_MOUNT_F_EMPTY_PATH,
+                ),
+            );
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if set != Some(0) || moved != Some(0) {
+                return Err("changing or attaching the detached tree failed");
+            }
+            let read_only = |path: &str| {
+                (narf_filesystem::registry().list_mountinfo().iter())
+                    .rfind(|row| row.2 == path)
+                    .is_some_and(|row| row.4.split(',').any(|option| option == "ro"))
+            };
+            if !read_only("/abi-rec-to") || !read_only("/abi-rec-to/sub") {
+                return Err("a recursive change did not reach every mount of the tree");
+            }
+            if read_only("/abi-rec") || read_only("/abi-rec/sub") {
+                return Err("changing the clone changed the mounts it was cloned from");
+            }
+            Ok(())
+        })();
+        for path in ["/abi-rec-to", "/abi-rec"] {
+            let _ = narf_filesystem::registry().unmount_tree(path);
+        }
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/propagation",
+    smoke_abi_propagation_recursive_attr_on_detached_tree
+);

@@ -263,8 +263,10 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         .filter(|device| *device != 0);
     if !lazy
         && (!submounts.is_empty()
-            || any_task_cwd_under(target.as_str())
-            || any_task_root_under(target.as_str())
+            || current_mount_id_at(&target).is_some_and(|id| match private_ns.as_ref() {
+                Some(ns) => any_task_dir_on(ns.store(), id),
+                None => any_task_dir_on(narf_filesystem::registry(), id),
+            })
             || crate::mqueue::any_fd_path_under(target.as_str())
             // `propagate_mount_busy`: the copies that would go with it.
             || propagated_unmount_busy(target.as_str())
