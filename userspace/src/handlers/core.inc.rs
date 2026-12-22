@@ -2600,7 +2600,7 @@ fn open_impl_reserved(
                             Some(file)
                         }
                         Err(error) => {
-                            if error.is_walk_failure() {
+                            if error.stops_lookup() {
                                 walk_failure = Some(error);
                             }
                             None
@@ -4976,8 +4976,11 @@ fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -5043,8 +5046,11 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -5089,8 +5095,11 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         // A damaged directory or inode (EFSCORRUPTED / EFSBADCRC).
         FsError::Corrupted => -EUCLEAN,
         FsError::BadChecksum => -EBADMSG,
+        // An invalid overlay redirect (`ovl_get_redirect_xattr`).
+        FsError::InvalidData => -EINVAL,
         // The path walk's own failures (`lookup_slow`'s ERR_PTR).
         FsError::Interrupted => -EINTR,
+        e if e.is_unanswered() => -copy_fs_errno(e),
         // An encrypted directory whose key is absent (`fscrypt_prepare_*`).
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
@@ -5223,7 +5232,7 @@ fn filename_create_check(path: &str, last: LastComponent) -> Result<(), i64> {
         Ok(_) => return Err(-EEXIST),
         // `filename_create`'s lookup failed outright: its error, not a
         // creation over a name nobody could look up.
-        Err(error) if error.is_walk_failure() => return Err(-copy_fs_errno(error)),
+        Err(error) if error.stops_lookup() => return Err(-copy_fs_errno(error)),
         Err(_) => {}
     }
     if last == LastComponent::NormSlash {
