@@ -1701,9 +1701,10 @@ OOM (Linux `mem_cgroup_out_of_memory`) runs in the OOM reaper: it kills one
 process of the cgroup's subtree chosen by the OOM policy, or, if none is
 eligible, the task whose charge was refused, and bumps `oom`/`oom_kill`. A
 copy-on-write break of a page the task already owns is force-charged past
-`memory.max` (Linux `__GFP_NOFAIL`). A page-cache or tmpfs page that is refused
-has the cgroup drop clean page cache of its own and is charged again; if that
-fails, a system call fails with `ENOMEM` and a page fault waits as above. While a
+`memory.max` (Linux `__GFP_NOFAIL`). A page-cache page that is refused has the
+cgroup drop clean page cache of its own and is charged again. If that fails, and
+for tmpfs pages, a system call fails with `ENOMEM` and a page fault waits as
+above. While a
 killed process is still exiting, for up to two seconds, no other one is killed in
 its cgroups.
 

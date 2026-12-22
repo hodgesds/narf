@@ -354,18 +354,25 @@ fn retry_after_pressure(
 /// returned and the copy fails.
 ///
 /// `user`: the access was made in user mode, so that any signal ends the wait at
-/// a cgroup's limit; see [`signal_ended_wait`].
+/// a cgroup's limit; see [`refused_at_limit`]. The access of a process that is
+/// exiting waits only once: its memory may be what the others wait for
+/// (`task_is_dying` in `try_charge_memcg`).
 pub(crate) fn demand_page(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
     user: bool,
 ) -> Result<(), AddressSpaceError> {
+    // Asked before and after every wait.
+    let mut asked = 0u32;
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
         park_until_reclaim,
         |ticket| {
+            asked += 1;
             narf_userspace::handlers::current_task_fatal_signal_pending()
-                || (user && ticket.memcg && narf_userspace::handlers::current_task_signal_pending())
+                || (ticket.memcg
+                    && ((user && narf_userspace::handlers::current_task_signal_pending())
+                        || (asked > 2 && narf_userspace::handlers::current_process_exiting())))
         },
     );
     if result.is_ok() {
@@ -374,13 +381,13 @@ pub(crate) fn demand_page(
     result
 }
 
-/// Whether [`demand_page`] for a user access gave up its wait at a cgroup's limit
-/// for a signal. The trap delivers it and has the access made again, as Linux
-/// goes back to user mode between two tries: without room, and without a process
-/// to kill, a task must still be open to Ctrl-C.
-pub(crate) fn signal_ended_wait(result: Result<(), AddressSpaceError>) -> bool {
+/// Whether [`demand_page`] ended without room at a cgroup's limit. For a user
+/// access the trap then delivers what signals there are and has the access made
+/// again, as Linux goes back to user mode between two tries: without room, and
+/// without a process to kill, a task must still be open to Ctrl-C. It is never a
+/// SIGSEGV, also when the signal that ended the wait is gone by then.
+pub(crate) fn refused_at_limit(result: Result<(), AddressSpaceError>) -> bool {
     matches!(result, Err(AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg)
-        && narf_userspace::handlers::current_task_signal_pending()
 }
 
 /// `mem_cgroup_handle_over_high`: memory this fault was given took a cgroup
@@ -397,10 +404,13 @@ pub(crate) fn throttle_over_high() {
 
 /// `narf_memory`'s wait for a cgroup below its limit, for memory the kernel
 /// touches on a task's behalf without a page fault. Returns whether to try
-/// again.
-pub(crate) fn wait_at_limit(ticket: ReclaimTicket) -> bool {
+/// again after `waits` waits before this one.
+pub(crate) fn wait_at_limit(ticket: ReclaimTicket, waits: u32) -> bool {
     let killed = narf_userspace::handlers::current_task_fatal_signal_pending;
-    !killed() && park_until_reclaim(ticket) && !killed()
+    // See `demand_page` on an exiting process.
+    let give_up = waits as usize >= MAX_RECLAIM_RETRIES
+        || (waits != 0 && narf_userspace::handlers::current_process_exiting());
+    !give_up && !killed() && park_until_reclaim(ticket) && !killed()
 }
 
 #[cfg(feature = "kernel-test")]

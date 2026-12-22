@@ -974,7 +974,9 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
             .filter(|pids| !pids.is_empty())
             .and_then(narf_memory::oom::request_oom_relief_in)
             .or_else(|| {
-                (pid != 0)
+                // Never a process of another cgroup, which only touched a page
+                // that is charged here.
+                memcg_has_member(pid, id)
                     .then(|| narf_memory::oom::request_oom_relief_in(&[pid]))
                     .flatten()
             })

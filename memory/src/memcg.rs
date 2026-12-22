@@ -353,8 +353,8 @@ impl ReclaimRounds {
     }
 }
 
-/// Drop some clean page cache of the cgroup that refused a page-cache or tmpfs
-/// page of the current task: a task that reads files at its limit reuses its own
+/// Drop some clean page cache of the cgroup that refused a page-cache page
+/// of the current task: a task that reads files at its limit reuses its own
 /// pages. Neither sleeps nor allocates, and looks at a part of the cache only.
 #[cfg(feature = "cgroup")]
 pub(crate) fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {

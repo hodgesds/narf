@@ -543,12 +543,13 @@ async fn kswapd_kthread(node: usize) {
         // Memory cgroups at a limit first: the ticket completed below tells
         // the task whose charge was refused to try again.
         let mut requests = narf_memory::memcg::take_requests(node);
+        let mut total_freed = 0usize;
         loop {
             let step = requests.step();
             // The node's own shortage does not wait for them.
             if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
                 let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
-                kswapd_reclaim_chunk(node, 0, 1, goal);
+                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, 0, 1, goal));
                 narf_scheduler::yield_now().await;
             }
             match step {
@@ -568,7 +569,6 @@ async fn kswapd_kthread(node: usize) {
         // kills, so it is safe to run freely under the routine transient dips a
         // fork/vmalloc storm produces.
         let mut pass = 0;
-        let mut total_freed = 0usize;
         let mut zero_progress_passes = 0usize;
         // Once a node crosses low, keep balancing against its actual free-page
         // deficit until high. Gross eviction is not the stop condition because

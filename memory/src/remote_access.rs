@@ -321,9 +321,11 @@ impl AddressSpace {
                         return false;
                     };
                     // SAFETY: forwarded caller contract.
-                    if unsafe { self.try_grow_stack_limited(VirtAddr::new(page), limits) }.is_err()
-                    {
-                        return false;
+                    match unsafe { self.try_grow_stack_limited(VirtAddr::new(page), limits) } {
+                        // The stack grew, but there is no memory for the page
+                        // yet: the next pass waits for it.
+                        Ok(()) | Err(AddressSpaceError::ReclaimPressure(_)) => {}
+                        Err(_) => return false,
                     }
                 }
             }

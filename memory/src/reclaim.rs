@@ -1112,9 +1112,9 @@ pub(crate) fn request_reclaim_ticket(
     publish_reclaim_request(node, pages, authorize_oom, authorize_oom)
 }
 
-/// `fn(ticket) -> again`: wait for the cycle of `ticket` to complete. `false`
-/// when the caller cannot wait, or is being killed.
-pub type LimitWaitHook = fn(ReclaimTicket) -> bool;
+/// `fn(ticket, waits) -> again`: wait for the cycle of `ticket` to complete, after
+/// `waits` such waits. `false` when the caller cannot wait, or is to give up.
+pub type LimitWaitHook = fn(ReclaimTicket, u32) -> bool;
 
 static LIMIT_WAIT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
@@ -1124,11 +1124,13 @@ pub fn set_limit_wait_hook(hook: LimitWaitHook) {
 }
 
 /// Bring in a user page for the kernel itself, outside a page fault. While a
-/// memory cgroup's limit refuses it, wait for reclaim there and try again, as
-/// the charge does in Linux. Call it with no lock held.
+/// memory cgroup's limit refuses it, wait for reclaim there and try again, for a
+/// number of times, as the charge does in Linux (`MAX_RECLAIM_RETRIES`). Call it
+/// with no lock held.
 pub(crate) fn retry_at_limit(
     mut attempt: impl FnMut() -> Result<(), crate::AddressSpaceError>,
 ) -> Result<(), crate::AddressSpaceError> {
+    let mut waits = 0;
     loop {
         let result = attempt();
         let ticket = match result {
@@ -1141,9 +1143,10 @@ pub(crate) fn retry_at_limit(
         }
         // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
         let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
-        if !hook(ticket) {
+        if !hook(ticket, waits) {
             return result;
         }
+        waits += 1;
     }
 }
 

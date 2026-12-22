@@ -2412,8 +2412,8 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // whole address space outlived it (a kill storm's ~14 page
                 // tables and the pages of every such child). Should the hook
                 // return, take a fresh reference for the stack-grow attempt.
-                let interrupted = from_user && crate::bare::reclaim_wait::signal_ended_wait(r);
-                let as_arc = if interrupted
+                let refused = from_user && crate::bare::reclaim_wait::refused_at_limit(r);
+                let as_arc = if refused
                     || (from_user && narf_userspace::handlers::current_task_fatal_signal_pending())
                 {
                     drop(as_arc);
@@ -2421,7 +2421,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
                         hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
                     }
-                    if interrupted {
+                    if refused {
                         return;
                     }
                     narf_userspace::active_user_as()

@@ -9076,13 +9076,18 @@ pub fn is_signal_pending(task_id: u64) -> bool {
 /// action. Keep `is_signal_pending` as the raw deliverability probe used by
 /// diagnostics and signal consumption; blocking waits use this filtered form.
 pub(crate) fn has_interrupting_signal(task_id: u64) -> bool {
+    has_interrupting_signal_except(task_id, 0)
+}
+
+/// [`has_interrupting_signal`], leaving out the signals in `except`.
+fn has_interrupting_signal_except(task_id: u64, except: u64) -> bool {
     if crate::jobctl::pending(task_id) {
         // A stop or trap to take: the call is interrupted, and restarts once it
         // is over (`signal_wake_up` from `task_set_jobctl_pending`).
         return true;
     }
     let pending = signal_pending_for_delivery(task_id);
-    let mut deliverable = pending & !signal_mask_of(task_id);
+    let mut deliverable = pending & !signal_mask_of(task_id) & !except;
     if deliverable != 0 && crate::ptrace::is_traced(task_id) {
         // Its tracer sees every signal, the ignored ones too.
         return true;
@@ -10004,10 +10009,32 @@ pub fn current_task_fatal_signal_pending() -> bool {
     task_fatal_signal_pending(current_task_id())
 }
 
+/// The signals that the current task leaves for its `rt_sigtimedwait`.
+fn sigwait_reserved() -> u64 {
+    crate::user_task::current_user_task()
+        .map(|u| {
+            // SAFETY: in-flight task's poller-pinned UserTaskCtx; atomic load only.
+            unsafe {
+                (*u).sigwait_set.load(Ordering::Acquire)
+                    | (*u).sigwait_reserve.load(Ordering::Acquire)
+            }
+        })
+        .unwrap_or(0)
+}
+
 /// Whether a signal waits that the current task would take on its way to user
 /// mode (Linux `signal_pending`, without the ignored ones).
 pub fn current_task_signal_pending() -> bool {
-    has_interrupting_signal(current_task_id())
+    has_interrupting_signal_except(current_task_id(), sigwait_reserved())
+}
+
+/// Whether the current task's whole process is exiting. One thread that leaves a
+/// process alone does not count: others may join it.
+pub fn current_process_exiting() -> bool {
+    crate::task::with_task_ref(current_task_id(), |t| {
+        t.group_exiting.load(Ordering::Acquire) || t.group_exec.is_exiting()
+    })
+    .unwrap_or(false)
 }
 
 /// [`current_task_fatal_signal_pending`] for an explicit task. The pending
@@ -16131,15 +16158,7 @@ fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     // BETWEEN consecutive sigtimedwaits, where the nop-handler sigreturn
     // chain would otherwise drain the waiter's queue (and eat stress-ng
     // --sigrt's shutdown marker).
-    let sigwait_reserved = crate::user_task::current_user_task()
-        .map(|u| {
-            // SAFETY: in-flight task's poller-pinned UserTaskCtx; atomic load only.
-            unsafe {
-                (*u).sigwait_set.load(Ordering::Acquire)
-                    | (*u).sigwait_reserve.load(Ordering::Acquire)
-            }
-        })
-        .unwrap_or(0);
+    let sigwait_reserved = sigwait_reserved();
     // SIGKILL(9)/SIGSTOP(19) are unblockable AND unwaitable: Linux never lets a
     // signal mask OR a sigtimedwait set/reservation swallow them. The mask
     // already strips them at sigprocmask time, but `sigwait_reserved` does not —

@@ -2496,7 +2496,9 @@ fn charge_frame_to_current_as(
             MemcgPageKind::File
         };
         let mut charged = crate::cgroup_charge::charge_current(bytes, false);
-        if let Err((id, _)) = charged {
+        // Not for tmpfs, whose callers hold the file's lock: a fault there waits
+        // for reclaim instead.
+        if let (Err((id, _)), MemcgPageKind::File) = (charged, kind) {
             if crate::memcg::reclaim_file_at_limit(id, 1 << order) != 0 {
                 charged = crate::cgroup_charge::charge_current(bytes, false);
             }

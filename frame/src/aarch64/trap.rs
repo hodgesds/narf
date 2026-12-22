@@ -367,9 +367,10 @@ enum HealOutcome {
     /// The address is mapped but its backing file refused the page
     /// (`VM_FAULT_SIGBUS`): SIGBUS/BUS_ADRERR.
     Bus,
-    /// A signal ended the wait for memory at a cgroup's limit: deliver it, and
-    /// re-execute the instruction. Only for an abort from EL0.
-    Interrupted,
+    /// There was no room at a cgroup's limit, and the task was signalled: deliver
+    /// what signals there are, and re-execute the instruction. Only for an abort
+    /// from EL0.
+    Refused,
 }
 
 /// Whether an abort taken from EL0 with this exception class is one
@@ -502,7 +503,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // instruction abort, to the instruction that could not be fetched.
         match try_heal_user_abort(esr, far, true) {
             HealOutcome::Healed => return,
-            HealOutcome::Interrupted => {
+            HealOutcome::Refused => {
                 let mut ctx = Aarch64TrapContext::from_svc(frame);
                 if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
                     hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
@@ -697,8 +698,8 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
             if r.is_ok() {
                 return HealOutcome::Healed;
             }
-            if from_el0 && crate::bare::reclaim_wait::signal_ended_wait(r) {
-                return HealOutcome::Interrupted;
+            if from_el0 && crate::bare::reclaim_wait::refused_at_limit(r) {
+                return HealOutcome::Refused;
             }
             // The file refused a mapped page: SIGBUS, never a stack grow.
             bus = r == Err(narf_memory::AddressSpaceError::Bus);
