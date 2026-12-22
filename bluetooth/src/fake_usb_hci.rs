@@ -630,7 +630,7 @@ fn reset_all() {
 }
 
 /// Scan a Read Version return-params block for the IMAGE_TYPE TLV
-/// (tag 0x15) — fixture-owned TLV walk, independent of any
+/// (tag 0x1C) — fixture-owned TLV walk, independent of any
 /// production parser.
 fn tlv_image_type(ret: &[u8]) -> Option<u8> {
     let mut i = 0usize;
