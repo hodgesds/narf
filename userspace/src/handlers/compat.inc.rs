@@ -169,11 +169,25 @@ pub(crate) fn mount_active_at(
     task: u64,
     path: &str,
 ) -> Option<alloc::sync::Arc<narf_filesystem::SuperActive>> {
+    mount_reference_at(task, path).map(|(_, _, active)| active)
+}
+
+/// The mount covering the host-absolute `path` in `task`'s mount namespace, or
+/// the one that the walk of a [`CheckedPath`] of the calling task ended on: its
+/// id, whether `path` is the root of it, and its superblock reference.
+pub(crate) fn mount_reference_at(
+    task: u64,
+    path: &str,
+) -> Option<(u64, bool, alloc::sync::Arc<narf_filesystem::SuperActive>)> {
+    if task == current_task_id() {
+        if let Some(place) = checked_path::place_of(path) {
+            return Some(place.mount_reference());
+        }
+    }
     match mount_namespace_of(task) {
         Some(ns) => ns.mount_reference_at(path),
         None => narf_filesystem::registry().mount_reference_at(path),
     }
-    .map(|(_, _, active)| active)
 }
 
 /// Whether the host-absolute `path` is itself a mountpoint in `task`'s
@@ -1030,7 +1044,7 @@ impl PinnedResolved {
 fn render_pinned(walk: &narf_filesystem::PinnedWalk) -> Option<alloc::string::String> {
     let mut host = render_dentry_dir(&walk.dir, &walk.mount)?;
     match &walk.target {
-        Some(narf_filesystem::PinnedTarget::Leaf { name })
+        Some(narf_filesystem::PinnedTarget::Leaf { name, .. })
         | Some(narf_filesystem::PinnedTarget::MagicLink { name })
         | Some(narf_filesystem::PinnedTarget::ExeLink { name }) => {
             push_host_component(&mut host, name);
@@ -1272,6 +1286,9 @@ fn exempt_below(search: Option<&mut narf_filesystem::PinnedSearch>, path: &str, 
 /// name to walk to — a pipe, socket or anonymous descriptor — or the
 /// link cannot be spelled in the caller's view, in which case the caller
 /// falls back to the rendered link path itself.
+///
+/// `creds` are the ids the walk goes by, which may not be enough to follow the
+/// link of another process.
 fn jump_magic_link(
     task: u64,
     resolved: &PinnedResolved,
@@ -1279,6 +1296,7 @@ fn jump_magic_link(
     scope: narf_filesystem::PinnedScope,
     depth: u32,
     mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
     let PinnedResolved {
         dir,
@@ -1299,14 +1317,14 @@ fn jump_magic_link(
         Some(search) => {
             let (owner, n) = proc_fd_link_owner(task, visible)?;
             // `proc_pid_get_link`: `proc_fd_access_allowed`.
-            if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+            if !may_follow_proc_fd(task, owner, creds) {
                 search.refused = true;
                 return None;
             }
             fd_inode(owner, n)
         }
     };
-    let target_path = match proc_fd_landing(task, visible) {
+    let target_path = match proc_fd_landing_as(task, visible, creds) {
         Some(ProcFdLanding::Path(path)) => path,
         // A pathless descriptor, or no such descriptor: no jump.
         _ => return None,
@@ -1322,7 +1340,7 @@ fn jump_magic_link(
     for comp in remaining {
         push_host_component(&mut jumped, comp);
     }
-    resolve_host_pinned_depth(task, &jumped, follow_final, scope, depth, search)
+    resolve_host_pinned_depth(task, &jumped, follow_final, scope, depth, search, creds)
 }
 
 /// [`resolve_host_pinned`] with a magic-jump depth budget, so a chain
@@ -1335,6 +1353,7 @@ fn resolve_host_pinned_depth(
     scope: narf_filesystem::PinnedScope,
     depth: u32,
     mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
     if depth >= SYMLOOP_MAX as u32 {
         return None;
@@ -1345,7 +1364,8 @@ fn resolve_host_pinned_depth(
         resolved.target,
         Some(narf_filesystem::PinnedTarget::MagicLink { .. })
     ) {
-        return jump_magic_link(task, &resolved, follow_final, scope, depth + 1, search)
+        let depth = depth + 1;
+        return jump_magic_link(task, &resolved, follow_final, scope, depth, search, creds)
             .or(Some(resolved));
     }
     Some(resolved)
@@ -1362,7 +1382,7 @@ pub(crate) fn resolve_from_pin_dentry(
     path: &str,
     follow_final: bool,
 ) -> Option<PinnedResolved> {
-    resolve_from_pin_dentry_depth(task, path, follow_final, 0, None)
+    resolve_from_pin_dentry_depth(task, path, follow_final, 0, None, PtraceCreds::Fs)
 }
 
 fn resolve_from_pin_dentry_depth(
@@ -1371,6 +1391,7 @@ fn resolve_from_pin_dentry_depth(
     follow_final: bool,
     depth: u32,
     mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
     if depth >= SYMLOOP_MAX as u32 {
         return None;
@@ -1445,7 +1466,8 @@ fn resolve_from_pin_dentry_depth(
         resolved.target,
         Some(narf_filesystem::PinnedTarget::MagicLink { .. })
     ) {
-        return jump_magic_link(task, &resolved, follow_final, walker_scope, depth + 1, search)
+        let (scope, depth) = (walker_scope, depth + 1);
+        return jump_magic_link(task, &resolved, follow_final, scope, depth, search, creds)
             .or(Some(resolved));
     }
     Some(resolved)
@@ -1572,7 +1594,7 @@ fn walk_from_pin_searchable(
         let mut search = new_search(path_components(base), start.held.clone());
         let resolved = resolve_host_pinned(task, host, false, Default::default(), Some(&mut search));
         let Some(resolved) = resolved else {
-            return search_host_path(task, normalize_abs(host), false, creds);
+            return search_by_name(task, path, start, false, creds);
         };
         may_search_all(task, &mut search, creds)?;
         // `..` after a link leads elsewhere than its spelling, and it is the
@@ -1588,13 +1610,14 @@ fn walk_from_pin_searchable(
             (normal, next, Some(resolved))
         });
     }
-    let mut search = new_search(path_components(base), start.held);
-    if let Some(resolved) = resolve_from_pin_dentry_depth(task, path, false, 0, Some(&mut search)) {
+    let mut search = new_search(path_components(base), start.held.clone());
+    let resolved = resolve_from_pin_dentry_depth(task, path, false, 0, Some(&mut search), creds);
+    if let Some(resolved) = resolved {
         may_search_all(task, &mut search, creds)?;
         let next = search_after(&resolved);
         return Ok((resolved.host_path.clone(), next, Some(resolved)));
     }
-    search_host_path(task, resolve_cwd_path(task, path), false, creds)
+    search_by_name(task, path, start, false, creds)
 }
 
 fn path_has_dotdot(path: &str) -> bool {
@@ -1615,30 +1638,63 @@ fn search_after(resolved: &PinnedResolved) -> narf_filesystem::PinnedSearch {
     )
 }
 
-/// The rest of [`walk_from_pin_searchable`] when the walk's own start has
-/// no pin (a working directory on a detached mount): `host` is where the
-/// name leads from the root, and is searched from there.
-fn search_host_path(
+/// The rest of [`walk_from_pin_searchable`] when the way to where the walk
+/// ended cannot be told from its dentries: the dcache let go of a directory above
+/// the working directory, or the mount that the walk starts on was unmounted.
+///
+/// `path` is walked from the root then, by the name that the working directory
+/// has. Linux would start in that directory, so nothing above it is checked, if
+/// that is where the name leads.
+fn search_by_name(
     task: u64,
-    host: alloc::string::String,
+    path: &str,
+    start: WalkStart,
     follow_final: bool,
     creds: PtraceCreds,
 ) -> Result<SearchedWalk, i64> {
-    let mut search = new_search(0, None);
-    let walked = resolve_host_pinned(
-        task,
-        &host,
-        follow_final,
-        Default::default(),
-        Some(&mut search),
-    );
-    if walked.is_some() {
-        may_search_all(task, &mut search, creds)?;
+    let base = path.get(..start.len).unwrap_or("");
+    // `..` is left for the walk: it searches the directory that it leads out of.
+    let (spelled, components, held) = if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
+        let base = base.trim_start_matches(HOST_ANCHORED);
+        (alloc::string::String::from(host), path_components(base), start.held)
+    } else if path.starts_with('/') {
+        (apply_chroot(path), path_components(&apply_chroot(base)), start.held)
     } else {
-        let above_root = path_components(&resolve_cwd_path(task, "/"));
-        if !path_searchable_below(&host, above_root, task, creds) {
-            return Err(-EACCES);
-        }
+        let cwd = apply_chroot(&cwd_of(task));
+        let held = start.held.or_else(|| {
+            let pwd = pwd_pin(task)?.dentry.directory()?;
+            Some(narf_filesystem::HeldInode::Dir(pwd))
+        });
+        let components = path_components(&cwd) + path_components(base);
+        (alloc::format!("{}/{path}", cwd.trim_end_matches('/')), components, held)
+    };
+    // A root that is known by its name alone does not stop the walk of a `..`.
+    let is_bound = root_pin(task).is_some() || root_dir_prefix(task).is_none_or(|root| root == "/");
+    let spelled = if is_bound || !path_has_dotdot(&spelled) {
+        spelled
+    } else {
+        resolve_cwd_path(task, path)
+    };
+    let scope = pinned_scope_from(&current_resolve_scope(), false);
+    let mut search = new_search(components, held);
+    let walked = resolve_host_pinned_depth(
+        task,
+        &spelled,
+        follow_final,
+        scope,
+        0,
+        Some(&mut search),
+        creds,
+    );
+    if let Some(walked) = walked {
+        may_search_all(task, &mut search, creds)?;
+        let next = search_after(&walked);
+        return Ok((walked.host_path.clone(), next, Some(walked)));
+    }
+    let host = resolve_cwd_path(task, path);
+    let above_root = path_components(&resolve_cwd_path(task, "/"));
+    if !path_searchable_below(&host, above_root, task, creds) {
+        return Err(-EACCES);
     }
     Ok((host, new_search(0, None), None))
 }
@@ -1671,13 +1727,15 @@ pub(crate) fn resolve_dir_from_pin_searchable(
     task: u64,
     path: &str,
 ) -> Result<Option<PinnedResolved>, i64> {
+    let creds = PtraceCreds::Fs;
     let mut search = new_search(0, None);
-    let resolved = resolve_from_pin_dentry_depth(task, path, true, 0, Some(&mut search));
-    may_search_all(task, &mut search, PtraceCreds::Fs)?;
-    if resolved.is_none() {
-        search_host_path(task, resolve_cwd_path(task, path), true, PtraceCreds::Fs)?;
+    let resolved = resolve_from_pin_dentry_depth(task, path, true, 0, Some(&mut search), creds);
+    may_search_all(task, &mut search, creds)?;
+    if resolved.is_some() {
+        return Ok(resolved);
     }
-    Ok(resolved)
+    let (_, _, walked) = search_by_name(task, path, WalkStart::default(), true, creds)?;
+    Ok(walked)
 }
 
 /// The user-view half of [`resolve_from_pin`]: the resolved path as the
@@ -2010,17 +2068,17 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
         .filter(|component| !component.is_empty())
         .collect();
     let (leaf, parents) = components.split_last()?;
-    let parent = if let Some(place) = checked_path::parent_place_of(expanded) {
+    let (parent, mount_id) = if let Some(place) = checked_path::parent_place_of(expanded) {
         let (dir, _) = place.parent()?;
-        dir
+        (dir, place.walked_mount_id())
     } else {
         let parent_rel = parents.join("/");
-        poll_blocking(narf_filesystem::resolve_directory_dentry_async(
+        let parent = poll_blocking(narf_filesystem::resolve_directory_dentry_async(
             root,
             &parent_rel,
         ))
-        .and_then(Result::ok)?
-        .directory()?
+        .and_then(Result::ok)?;
+        (parent.directory()?, mount_id)
     };
 
     let resolved = if let Some(node) = parent.lookup(leaf) {
@@ -2081,7 +2139,7 @@ pub(crate) fn resolve_vfs_symlink_path(
     //
     // Nothing on the way is checked: a path that a caller of the kernel names
     // goes through [`walk_path`].
-    resolve_vfs_symlink_path_impl(path, follow_final, false, None)
+    resolve_vfs_symlink_path_impl(path, follow_final, false, None, PtraceCreds::Fs)
         .ok()
         .map(|(resolved, _)| resolved)
 }
@@ -2089,7 +2147,8 @@ pub(crate) fn resolve_vfs_symlink_path(
 /// The body of [`resolve_vfs_symlink_path`], reporting WHY it refused (-ELOOP
 /// for a symlink that a scope or a mount forbids, -EXDEV for leaving the
 /// permitted subtree or mount) and, where the dentry walk was asked, how that
-/// ended. `search` collects the directories searched.
+/// ended. `search` collects the directories searched, and `creds` are the ids
+/// that a `/proc/<pid>/fd/N` link on the way is followed by.
 ///
 /// `stat_exe` stops at a final `/proc/<pid>/exe`: a stat walk can land directly
 /// on the executable object. Keep that mode local to stat: pathname-only
@@ -2100,6 +2159,7 @@ fn resolve_vfs_symlink_path_impl(
     follow_final: bool,
     stat_exe: bool,
     mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
 ) -> Result<(alloc::string::String, Option<PinnedResolved>), i64> {
     use crate::errno::wire::{EACCES, ELOOP, EXDEV};
     let scope = current_resolve_scope();
@@ -2264,7 +2324,9 @@ fn resolve_vfs_symlink_path_impl(
                 return Err(EXDEV);
             }
         }
-        return match jump_magic_link(task, &resolved, follow_final, walker_scope, 0, search) {
+        let link = &resolved;
+        let jumped = jump_magic_link(task, link, follow_final, walker_scope, 0, search, creds);
+        return match jumped {
             Some(jumped) => finish(jumped),
             None => finish(resolved),
         };
@@ -3121,6 +3183,7 @@ pub(crate) fn user_path_lookup(
             follow_final = false;
         } else {
             path = path.follow_for_stat().map_err(|errno| -errno)?;
+            user_path = user_view_of_host(task, alloc::string::String::from(&*path));
         }
     }
     let follow_final = path.follows(follow_final);
@@ -3214,17 +3277,24 @@ fn name_too_long_in(dir: &str, comp: &str) -> bool {
 /// checked before that `..` contains them.
 ///
 /// `raw` is the caller's pathname before [`resolve_cwd_path`] (relative to
-/// the cwd, or absolute — including a dirfd base already joined on). Returns
-/// `Ok(Some(dir))` when the name ends in `/`, `/.` or `/..`: the final object
-/// was then proved to be a directory reached by FOLLOWING any final symlink
-/// (which is how Linux treats such a name even under `AT_SYMLINK_NOFOLLOW`),
-/// and `dir` is its link-expanded host path for the caller to use instead.
-/// A plain name costs nothing: only a `.`/`..` after a real component, or a
-/// trailing slash, triggers a lookup.
-pub(crate) fn literal_walk_check(
-    task: u64,
-    raw: &str,
-) -> Result<Option<alloc::string::String>, i64> {
+/// the cwd, or absolute — including a dirfd base already joined on). A plain
+/// name costs nothing: only a `.`/`..` after a real component, or a trailing
+/// slash, triggers a lookup.
+///
+/// Nothing on the way is checked here, so the caller's own walk, which follows a
+/// final symlink too, has to come first.
+pub(crate) fn literal_walk_check(task: u64, raw: &str) -> Result<(), i64> {
+    if literal_dots_check(task, raw)? {
+        literal_prefix_is_dir(task, raw)?;
+    }
+    Ok(())
+}
+
+/// [`literal_walk_check`] without the last step. Returns whether there is one:
+/// the name ends in `/`, `/.` or `/..`, so that what it leads to has to be a
+/// directory, reached by FOLLOWING any final symlink (which is how Linux treats
+/// such a name even under `AT_SYMLINK_NOFOLLOW`).
+fn literal_dots_check(task: u64, raw: &str) -> Result<bool, i64> {
     let bytes = raw.as_bytes();
     let mut seen_named = false;
     let mut last_is_dot = false;
@@ -3250,13 +3320,10 @@ pub(crate) fn literal_walk_check(
             seen_named = true;
         }
     }
-    if seen_named && (last_is_dot || raw.ends_with('/')) {
-        return literal_prefix_is_dir(task, raw).map(Some);
-    }
-    Ok(None)
+    Ok(seen_named && (last_is_dot || raw.ends_with('/')))
 }
 
-fn literal_prefix_is_dir(task: u64, prefix: &str) -> Result<alloc::string::String, i64> {
+fn literal_prefix_is_dir(task: u64, prefix: &str) -> Result<(), i64> {
     let host = resolve_from_pin(task, prefix);
     // Expand links first, as chdir does: a symlink-to-directory is a valid
     // non-final component, and the per-fs file lookup does not always hand
@@ -3265,7 +3332,7 @@ fn literal_prefix_is_dir(task: u64, prefix: &str) -> Result<alloc::string::Strin
         return Err(ELOOP);
     };
     match stat_ino_path_dir_aware_ext(&resolved, true) {
-        Ok((st, ..)) if st.mode.file_type == narf_filesystem::FileType::Dir => Ok(resolved),
+        Ok((st, ..)) if st.mode.file_type == narf_filesystem::FileType::Dir => Ok(()),
         Ok(_) => Err(ENOTDIR),
         Err(error) => Err(path_lookup_errno(&resolved, Some(error))),
     }
@@ -3596,7 +3663,8 @@ fn stat_ino_path_dir_aware_depth(
     // which keeps `lstat` describing the final link itself while still
     // expanding the intermediate components the walk has to cross.
     if depth < MAX_STAT_RETRY && !checked_path::is_walked(path) {
-        let expanded = match resolve_vfs_symlink_path_impl(path, follow_final, true, None) {
+        let creds = PtraceCreds::Fs;
+        let expanded = match resolve_vfs_symlink_path_impl(path, follow_final, true, None, creds) {
             Ok((expanded, _)) => Some(expanded),
             // A real proc exe reached through an ordinary alias still owes
             // the target access check; never turn that refusal into ENOENT.
@@ -4223,30 +4291,27 @@ fn do_execve_resolved(
     let mut opened = None;
     if image_override.is_none() {
         let task = current_task_id();
-        let mut walked = match walk_path(task, &path_owned, start) {
-            Ok(walked) => walked,
+        let anchored = path_owned.starts_with(HOST_ANCHORED);
+        let walked = if anchored {
+            walk_path(task, &path_owned, start).map(|walked| (walked, false))
+        } else {
+            walk_literal_path(task, &path_owned, start, PtraceCreds::Fs)
+        };
+        let mut walked = match walked {
+            Ok((walked, false)) => walked,
+            // A named final slash/dot/dotdot was walked as a directory.
+            // Do not normalize that proof away and reopen it as a file.
+            Ok((_, true)) => {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
         };
-        if !path_owned.starts_with(HOST_ANCHORED) {
-            match literal_walk_check(task, &path_owned) {
-                Err(errno) => {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
-                // A named final slash/dot/dotdot was walked as a directory.
-                // Do not normalize that proof away and reopen it as a file.
-                Ok(Some(_)) => {
-                    ctx.set_return(errno_ret(EACCES));
-                    return;
-                }
-                Ok(None) => {}
-            }
-            if !path_owned.starts_with('/') {
-                path_owned = resolve_from_pin_user(task, &path_owned);
-            }
+        if !anchored && !path_owned.starts_with('/') {
+            path_owned = resolve_from_pin_user(task, &path_owned);
         }
 
         // `/proc/<pid>/exe` is a magic link to the process's executable
@@ -4731,9 +4796,9 @@ fn do_execve_resolved(
             ctx.set_return(errno_ret(ENOENT)); // -ENOENT
             return;
         }
-        // `open_exec` of the interpreter failed `path_noexec`.
-        Err(crate::process::ProcessLoadError::InterpNoExec) => {
-            ctx.set_return(errno_ret(EACCES));
+        // `open_exec` of the interpreter failed: its walk, or `path_noexec`.
+        Err(crate::process::ProcessLoadError::InterpRefused(errno)) => {
+            ctx.set_return(errno_ret(errno));
             return;
         }
         Err(_) => {
@@ -6630,6 +6695,9 @@ pub(crate) fn current_clone_tree_at(
 pub(crate) fn current_fs_arc_at(
     path: &str,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>> {
+    if let Some(place) = checked_path::place_of(path) {
+        return Some(place.mount_fs());
+    }
     if let Some(ns) = current_mount_namespace() {
         ns.fs_arc_at(path)
     } else {
@@ -6769,6 +6837,15 @@ fn current_mount_list_with_names() -> alloc::vec::Vec<(alloc::string::String, al
 }
 
 fn current_mount_identity_at(path: &str) -> Option<(u64, bool)> {
+    match checked_path::place_of(path) {
+        Some(place) => Some(place.mount_identity()),
+        None => table_mount_identity_at(path),
+    }
+}
+
+/// [`current_mount_identity_at`] of the mount that the table has for `path`,
+/// wherever a walk of it ended.
+fn table_mount_identity_at(path: &str) -> Option<(u64, bool)> {
     match current_mount_namespace() {
         Some(ns) => ns.mount_identity_at(path),
         None => narf_filesystem::registry().mount_identity_at(path),
@@ -6776,9 +6853,15 @@ fn current_mount_identity_at(path: &str) -> Option<(u64, bool)> {
 }
 
 fn current_mount_id_at(path: &str) -> Option<u64> {
-    match current_mount_namespace() {
-        Some(ns) => ns.mount_id_at(path),
-        None => narf_filesystem::registry().mount_id_at(path),
+    current_mount_identity_at(path).map(|(id, _)| id)
+}
+
+/// The id of the mount that the directory holding the last component of `path`
+/// is on.
+fn current_parent_mount_id_at(path: &str) -> Option<u64> {
+    match checked_path::parent_place_of(path) {
+        Some(place) => Some(place.walked_mount_id()),
+        None => current_mount_id_at(parent_of_abs(path)),
     }
 }
 
@@ -6904,8 +6987,12 @@ pub(crate) fn current_mount_flags_exact(path: &str) -> Option<u64> {
 }
 
 /// The `MNT_*` flags of the mount covering `path` in the caller's
-/// namespace. A path no mount covers has no restrictions.
+/// namespace, or of the one that the walk of a [`CheckedPath`] ended on. A path
+/// no mount covers has no restrictions.
 pub(crate) fn current_mount_flags_at(path: &str) -> u64 {
+    if let Some(place) = checked_path::place_of(path) {
+        return place.mount_flags();
+    }
     if let Some(ns) = current_mount_namespace() {
         ns.flags_at(path)
     } else {

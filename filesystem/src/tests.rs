@@ -8292,7 +8292,7 @@ fn smoke_pinned_walk_follows_down_to_the_topmost_overmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != upper_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "upper")
     {
         return TestResult::Fail("the walk did not reach the topmost mount at /dir");
     }
@@ -8331,7 +8331,7 @@ fn smoke_pinned_walk_pivot_preserves_the_covered_mount() -> TestResult {
         return TestResult::Fail("walk into the old mount did not complete");
     };
     if ns.mount_id_at("/dir/oldroot/dir") != Some(walk.mount.id)
-        || !matches!(walk.target, Some(PinnedTarget::Leaf { ref name }) if name == "original")
+        || !matches!(walk.target, Some(PinnedTarget::Leaf { ref name, .. }) if name == "original")
     {
         return TestResult::Fail("old root's directory crossed into the new root's overmount");
     }
@@ -8365,7 +8365,7 @@ fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> T
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
         || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
     {
         return TestResult::Fail("`..` from the mount root did not land beside its mountpoint");
@@ -8419,7 +8419,8 @@ fn smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount() -> TestResult 
         Some(walk)
             if walk.error.is_none()
                 && walk.mount.id == inner_id
-                && matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "f") => {}
+                && matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "f") => {
+        }
         _ => return TestResult::Fail("NO_XDEV refused a path on the dirfd's own mount"),
     }
     let past_it = pinned_walk_scoped(
@@ -8518,7 +8519,7 @@ fn smoke_pinned_walk_crosses_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not cross the fresh mountpoint");
     }
@@ -8573,7 +8574,7 @@ fn smoke_pinned_walk_negative_dentry_does_not_shadow_fresh_mount() -> TestResult
             return TestResult::Fail("the post-mount walk did not complete");
         };
         let target_ok = if leaf {
-            matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+            matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
         } else {
             matches!(&walk.target, Some(PinnedTarget::Directory))
         };
@@ -8637,7 +8638,7 @@ fn smoke_pinned_walk_fresh_mountpoint_namespace_isolation() -> TestResult {
         return TestResult::Fail("the owning walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the owning namespace stopped crossing after mkdir");
     }
@@ -8679,7 +8680,7 @@ fn smoke_pinned_walk_deep_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not reach the deep fresh mount");
     }
@@ -8721,7 +8722,7 @@ fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != upper_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "upper")
     {
         return TestResult::Fail("the walk did not reach the topmost fresh mount");
     }
@@ -8736,7 +8737,7 @@ fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != lower_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "lower")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "lower")
     {
         return TestResult::Fail("the walk did not reach the revealed fresh mount");
     }
@@ -8781,7 +8782,7 @@ fn smoke_pinned_walk_dotdot_and_no_xdev_at_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
         || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
     {
         return TestResult::Fail("`..` from a fresh mount root did not land beside it");
@@ -8828,7 +8829,7 @@ fn smoke_pinned_walk_moved_fresh_mount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not reach the moved fresh mount");
     }
@@ -8879,7 +8880,7 @@ fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
         return TestResult::Fail("the snapshot walk did not complete");
     };
     if walk.mount.id != snap_sub.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the snapshot walk did not cross the fresh mountpoint");
     }
@@ -8895,7 +8896,7 @@ fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
         return TestResult::Fail("the snapshot `..` walk did not complete");
     };
     if walk.mount.id != snap_root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
     {
         return TestResult::Fail("snapshot `..` did not land beside the fresh mountpoint");
     }
@@ -8921,7 +8922,7 @@ fn smoke_pinned_walk_fresh_file_bind_mount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "freshfile")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "freshfile")
     {
         return TestResult::Fail("the fresh file bind did not classify as a leaf");
     }
@@ -9005,7 +9006,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != dev.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not cross into the orphan mount");
     }
@@ -9013,7 +9014,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
         return TestResult::Fail("the `..` walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
     {
         return TestResult::Fail("`..` from the orphan mount did not land beside it");
     }

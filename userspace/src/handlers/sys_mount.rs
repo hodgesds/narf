@@ -123,8 +123,8 @@ fn target_is_non_dir(path: &str) -> bool {
 /// `/proc/self/fd/N` magic link leads to its descriptor's file; other procfs
 /// magic links are left to the procfs-specific resolver.
 ///
-/// The path is all that is returned: a walk holds on to the mount it ended in,
-/// which the mount table would count as a use.
+/// The path is all that is returned. The mount table is keyed by it, and is to be
+/// asked what is there now, not where the walk ended.
 fn walk_mount_path(name: &str) -> Result<alloc::string::String, i64> {
     let task = current_task_id();
     if let Some(landed) = walk_fd_link(task, name)? {

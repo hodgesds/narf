@@ -115,8 +115,8 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         }
     });
     let target = match walked {
-        // The walk holds on to the mount it ended in, which would count as a
-        // use of it below: only the path is kept.
+        // Only the path is kept. The walk holds a reference on the superblock
+        // it ended in, and the shutdown of that would wait for the walk to go.
         Ok(walked) => {
             let path = walked.into_path();
             if path.len() > 1 {

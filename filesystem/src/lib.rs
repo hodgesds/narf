@@ -5125,8 +5125,12 @@ pub enum PinnedTarget {
     /// A directory: [`PinnedWalk::dir`] is the directory itself.
     Directory,
     /// A non-directory leaf: [`PinnedWalk::dir`] is its parent, `name`
-    /// the leaf spelling the caller asked for.
-    Leaf { name: alloc::string::String },
+    /// the leaf spelling the caller asked for. `symlink` says that it is a
+    /// symlink, which the walk was not to follow.
+    Leaf {
+        name: alloc::string::String,
+        symlink: bool,
+    },
     /// A proc-style magic link (`/proc/self/fd/N`, `/dev/fd/N`) whose
     /// readlink text is not a pathname (`pipe:[12345]`): the walk stops
     /// at the link so the caller can jump to the fd's own file instead
@@ -5824,6 +5828,7 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                                 Some(PinnedTarget::Leaf {
                                     name: seg.clone().into_owned(),
+                                    symlink: false,
                                 }),
                             );
                         }
@@ -6059,6 +6064,7 @@ pub fn resolve_pinned_async<'a>(
                                             None,
                                             Some(PinnedTarget::Leaf {
                                                 name: seg.clone().into_owned(),
+                                                symlink: false,
                                             }),
                                         );
                                     }
@@ -6174,6 +6180,7 @@ pub fn resolve_pinned_async<'a>(
                                     None,
                                     Some(PinnedTarget::Leaf {
                                         name: seg.clone().into_owned(),
+                                        symlink: false,
                                     }),
                                 );
                             }
@@ -6219,6 +6226,7 @@ pub fn resolve_pinned_async<'a>(
                             None,
                             Some(PinnedTarget::Leaf {
                                 name: seg.clone().into_owned(),
+                                symlink: kind == FileType::Symlink,
                             }),
                         );
                     }
@@ -6242,6 +6250,7 @@ pub fn resolve_pinned_async<'a>(
                                     None,
                                     Some(PinnedTarget::Leaf {
                                         name: seg.clone().into_owned(),
+                                        symlink: false,
                                     }),
                                 );
                             }
@@ -6515,6 +6524,7 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                                 Some(PinnedTarget::Leaf {
                                     name: seg.clone().into_owned(),
+                                    symlink: false,
                                 }),
                             );
                         }
@@ -6550,6 +6560,7 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                                 Some(PinnedTarget::Leaf {
                                     name: seg.clone().into_owned(),
+                                    symlink: false,
                                 }),
                             );
                         }
@@ -6611,6 +6622,7 @@ pub fn resolve_pinned_async<'a>(
                     None,
                     Some(PinnedTarget::Leaf {
                         name: seg.clone().into_owned(),
+                        symlink: true,
                     }),
                 );
             }
@@ -6816,6 +6828,7 @@ pub fn resolve_pinned_async<'a>(
                     None,
                     Some(PinnedTarget::Leaf {
                         name: seg.clone().into_owned(),
+                        symlink: false,
                     }),
                 );
             }
@@ -10063,6 +10076,13 @@ impl VfsRegistry {
     pub fn flags_at(&self, abs: &str) -> Option<u64> {
         let q = self.inner.lock();
         mount_flags_for(&q, abs)
+    }
+
+    /// [`Self::flags_at`] for the attachment with mount id `id`, if it is still
+    /// mounted.
+    pub fn flags_of(&self, id: u64) -> Option<u64> {
+        let q = self.inner.lock();
+        q.iter().find(|m| m.id == id).map(Mount::effective_flags)
     }
 
     /// The propagation peer-group id of the mount covering `abs` (`0` =

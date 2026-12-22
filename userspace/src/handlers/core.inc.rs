@@ -3378,16 +3378,17 @@ fn open_impl_reserved(
         }
     };
     // Inotify: emit IN_CREATE (new file) + IN_OPEN against any matching
-    // watch, then move the normalized pathname into the fd identity table.
-    // All three publications finish before the syscall returns; moving avoids
-    // cloning the path only to free the original immediately afterwards.
+    // watch, then record the normalized pathname in the fd identity table.
+    // All three publications finish before the syscall returns. The path is
+    // looked up there while its walk is still held, so that the file gets its
+    // reference on the mount it was found on.
     {
         let fd_mount_id = fast_create_mount_id.or_else(|| current_mount_id_at(path));
         if created {
             crate::mqueue::notify_create(path, false);
         }
         crate::mqueue::notify_open(path);
-        crate::mqueue::register_fd_path_owned(task, new_fd, path_owned, fd_mount_id);
+        crate::mqueue::register_fd_path(task, new_fd, path, fd_mount_id);
     }
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
 }
@@ -4418,28 +4419,39 @@ fn mknod_create(
 /// bind then has to fail.
 ///
 /// Without `make` the checks alone are done.
-pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64> {
+///
+/// Returns the walk to the node, which the socket is to be registered under
+/// ([`unix_node_key`]). `None` where a walk of its own has to find it, for want
+/// of a dentry to start from.
+pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<Option<CheckedPath>, i64> {
     // Abstract namespace (sun_path[0] == '\0') has no filesystem presence.
     if path.is_empty() || path.starts_with('\0') {
-        return Ok(());
+        return Ok(None);
     }
     let task = current_task_id();
     let walked = walk_path(task, path, WalkStart::default()).map_err(|errno| -errno)?;
-    if unix_path_final_node_exists(path) {
+    let is_listed = is_walked(&walked);
+    // `filename_create`: a symlink with the name takes it, wherever it leads.
+    let is_taken = if is_listed {
+        unix_node_key(&walked).is_some_and(|(_, _, _, name)| name.is_empty())
+    } else {
+        unix_path_final_node_exists(path)
+    };
+    if is_taken {
         return Err(EADDRINUSE);
     }
     // Symlinks on the way may lead to another mount than the one spelled, and
     // that is the one the node goes on. The walk has followed them, if there
     // was a root for it to start at.
     let expanded;
-    let path_ref = if is_walked(&walked) {
+    let path_ref = if is_listed {
         walked.trim_end_matches('/')
     } else {
         expanded = unix_expand_parent_symlinks(alloc::string::String::from(&*walked));
         expanded.trim_end_matches('/')
     };
     if path_ref.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let directory = resolve_parent_dir_async(path_ref);
     if directory.is_none() && root_pin(task).or_else(|| initial_fs_path(task)).is_some() {
@@ -4455,7 +4467,7 @@ pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64>
         crate::landlock::path_make(task, path_ref, &*parent, kind)?;
         may_create_in(&*parent, task).map_err(|errno| -errno)?;
         if !make {
-            return Ok(());
+            return Ok(None);
         }
         let mode = (0o777 & !current_umask()) as u16;
         let inherited = inherit_acls_from_parent(&*parent, mode, false);
@@ -4476,7 +4488,7 @@ pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<(), i64>
             crate::mqueue::notify_create(path_ref, false);
         }
     }
-    Ok(())
+    Ok(is_listed.then_some(walked))
 }
 
 // ── symlinkat / readlinkat — *at-keyed symlink ops ─────────────────
@@ -5655,7 +5667,8 @@ pub(crate) fn unix_find_path(path: &str) -> Result<CheckedPath, i64> {
 }
 
 /// [`unix_socket_path_key`] of the node at `path_ref`, in host coordinates,
-/// whose symlinks have been followed as far as they are to be.
+/// whose symlinks have been followed as far as they are to be. The name in it is
+/// empty if there is such a node.
 pub(crate) fn unix_node_key(
     path_ref: &str,
 ) -> Option<(
@@ -5703,10 +5716,12 @@ pub(crate) fn unix_node_key(
     }
     let last = path_ref.rfind('/')?;
     let parent_path = if last == 0 { "/" } else { &path_ref[..last] };
-    let (parent, leaf) = resolve_parent_dir_async(path_ref)?;
-    let name = leaf;
+    let (parent, name) = resolve_parent_dir_async(path_ref)?;
+    let parent_ino = parent.ino();
+    if let Some(place) = checked_path::parent_place_of(path_ref).filter(|_| parent_ino != 0) {
+        return Some((place.fs().backing_identity(), parent_ino, None, name));
+    }
     current_resolve_absolute(parent_path, |fs, _root, rel| {
-        let parent_ino = parent.ino();
         let fallback_parent_path = (parent_ino == 0).then(|| alloc::string::String::from(rel));
         (
             fs.backing_identity(),
@@ -5952,7 +5967,7 @@ fn link_impl(
     // `do_linkat`: `if (old_path.mnt != new_path.mnt) goto out (-EXDEV)` —
     // before `vfs_link` runs `may_create`, so a cross-mount link is EXDEV
     // even into a directory the caller could not write.
-    if current_mount_id_at(&old_path) != current_mount_id_at(parent_of_abs(&new_path)) {
+    if current_mount_id_at(&old_path) != current_parent_mount_id_at(&new_path) {
         ctx.set_return(errno_ret(EXDEV));
         return;
     }
@@ -6200,9 +6215,7 @@ fn link_fd_node_impl(
     // mounts, which no path is on either. NARF looks the new directory up by
     // path even when `newdirfd` names it, so two descriptors kept from a
     // mount namespace the caller has since left are -EXDEV too.
-    if description.name().and_then(|name| name.mount_id)
-        != current_mount_id_at(parent_of_abs(new_path))
-    {
+    if description.name().and_then(|name| name.mount_id) != current_parent_mount_id_at(new_path) {
         return -EXDEV;
     }
     let Some(split) = new_path.rfind('/') else {
@@ -10169,7 +10182,7 @@ fn xattr_file(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOp
         (root, alloc::string::String::from(rel))
     })?;
     match poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, &rel)) {
-        Some(Ok(file)) => Some(file),
+        Some(Ok(file)) if !checked_path::is_replaced(path, &file) => Some(file),
         _ => None,
     }
 }

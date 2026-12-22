@@ -16,7 +16,9 @@
 //! (`current_resolve_absolute`, `current_resolve_parent_absolute`,
 //! `resolve_parent_dir_async`, `resolve_dir_absolute`, ...) ask for the place of
 //! the path first and go on from the directory the walk stood in. What came
-//! before the last component is not walked again.
+//! before the last component is not walked again. What is asked about the mount
+//! of the path (`current_mount_flags_at`, `current_mount_id_at`,
+//! `current_fs_arc_at`, ...) is answered for the one the walk ended on.
 //!
 //! There is no place for a path on procfs, where nobody moves a directory, and
 //! none where the walk had no dentry to start from.
@@ -28,7 +30,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::{
     Dentry, DirOps, FileOps, FileType, FsError, FsInstance, HeldInode, MountLink, PinnedSearch,
-    PinnedTarget,
+    PinnedTarget, SuperActive,
 };
 
 #[allow(unused_imports)]
@@ -42,8 +44,6 @@ enum Above {
         dir: Arc<Dentry>,
         name: String,
     },
-    /// It was moved or removed right after the walk.
-    Lost,
 }
 
 /// What a walk ended at.
@@ -86,12 +86,12 @@ impl Place {
         }
         let dir = Arc::clone(&walked.dir);
         let end = match (&walked.target, walked.remaining.as_slice()) {
-            (Some(PinnedTarget::Directory), _) => Self::directory(dir, &walked.mount),
+            (Some(PinnedTarget::Directory), _) => Self::directory(dir, &walked.mount)?,
             // "/" has no component to walk.
             (None, []) if walked.error == Some(FsError::InvalidPath) => {
-                Self::directory(dir, &walked.mount)
+                Self::directory(dir, &walked.mount)?
             }
-            (Some(PinnedTarget::Leaf { name }), _) | (None, [name]) => End::Name {
+            (Some(PinnedTarget::Leaf { name, .. }), _) | (None, [name]) => End::Name {
                 dir,
                 name: name.clone(),
             },
@@ -105,16 +105,18 @@ impl Place {
         })
     }
 
-    fn directory(dir: Arc<Dentry>, mount: &MountLink) -> End {
+    /// `None` for the root of a tree that is not the root of `mount`: nothing
+    /// says what it is in.
+    fn directory(dir: Arc<Dentry>, mount: &MountLink) -> Option<End> {
         let above = if Arc::ptr_eq(&dir, &mount.root) {
             Above::MountRoot
         } else {
-            match dir.parent().flatten().zip(dir.name()) {
-                Some((parent, name)) => Above::In { dir: parent, name },
-                None => Above::Lost,
-            }
+            // Moved or removed right after the walk, it is not there any more,
+            // and the lookup of the name there says so.
+            let (parent, name) = dir.looked_up_in()?;
+            Above::In { dir: parent, name }
         };
-        End::Directory { dir, above }
+        Some(End::Directory { dir, above })
     }
 
     /// The directory that the last component is in, and that component. `None`
@@ -132,6 +134,65 @@ impl Place {
 
     pub(super) fn fs(&self) -> &dyn FsInstance {
         &*self.mount.fs
+    }
+
+    /// The id of the mount that the walk ended on.
+    pub(super) fn walked_mount_id(&self) -> u64 {
+        self.mount.id
+    }
+
+    /// The id of the mount that the path leads to, and whether the path is the
+    /// root of it.
+    pub(super) fn mount_identity(&self) -> (u64, bool) {
+        match &self.end {
+            // Something may be mounted on the name, which only the table shows.
+            End::Name { .. } => match table_mount_identity_at(&self.path) {
+                Some((id, true)) => (id, true),
+                _ => (self.mount.id, false),
+            },
+            End::Directory { above, .. } => (self.mount.id, matches!(above, Above::MountRoot)),
+            End::Nothing => (self.mount.id, false),
+        }
+    }
+
+    /// The mount `id` that [`Self::mount_identity`] named. One that was unmounted
+    /// since is as the walk found it.
+    fn mount_link(&self, id: u64) -> MountLink {
+        if id == self.mount.id {
+            return self.mount.clone();
+        }
+        match current_mount_namespace() {
+            Some(ns) => ns.mount_by_id(id),
+            None => narf_filesystem::registry().mount_by_id(id),
+        }
+        .unwrap_or_else(|| self.mount.clone())
+    }
+
+    /// The filesystem of the mount that the path leads to.
+    pub(super) fn mount_fs(&self) -> Arc<dyn FsInstance> {
+        self.mount_link(self.mount_identity().0).fs
+    }
+
+    /// [`Self::mount_identity`] with a reference on the superblock of the mount.
+    pub(super) fn mount_reference(&self) -> (u64, bool, Arc<SuperActive>) {
+        let (id, is_root) = self.mount_identity();
+        (id, is_root, self.mount_link(id).active)
+    }
+
+    /// The `MNT_*` flags of the mount that the path leads to. A remount may have
+    /// changed them since the walk.
+    pub(super) fn mount_flags(&self) -> u64 {
+        use narf_filesystem::{mnt_flags, sb_flags};
+        let (id, _) = self.mount_identity();
+        let ns = current_mount_namespace();
+        let table = match ns.as_ref() {
+            Some(ns) => ns.store(),
+            None => narf_filesystem::registry(),
+        };
+        table.flags_of(id).unwrap_or_else(|| {
+            let read_only = sb_flags::of(&self.mount.fs) & sb_flags::RDONLY != 0;
+            self.mount.flags | if read_only { mnt_flags::READONLY } else { 0 }
+        })
     }
 
     /// The directory the walk ended at, if it is one.
@@ -166,7 +227,6 @@ impl Place {
                 Above::In { dir, name } => {
                     Some(resolve(self.fs(), Arc::clone(dir), name, (id, false)))
                 }
-                Above::Lost => None,
             },
             End::Nothing => None,
         }
@@ -342,7 +402,7 @@ pub(crate) fn walk_empty_path(task: u64, dirfd: i64) -> Result<CheckedPath, i64>
 }
 
 /// [`walk_path`] of a name that is to be walked as it is written: see
-/// [`literal_walk_check`]. Also returns whether it ends in `/`, `/.` or `/..`,
+/// [`literal_dots_check`]. Also returns whether it ends in `/`, `/.` or `/..`,
 /// and so names a directory; a final symlink was followed then.
 pub(crate) fn walk_literal_path(
     task: u64,
@@ -351,10 +411,15 @@ pub(crate) fn walk_literal_path(
     creds: PtraceCreds,
 ) -> Result<(CheckedPath, bool), i64> {
     let walked = walk_path_as(task, path, start, creds)?;
-    match literal_walk_check(task, path) {
-        Ok(None) => Ok((walked, false)),
-        Ok(Some(_)) => Ok((walked.follow()?, true)),
-        Err(errno) => Err(-errno),
+    if !literal_dots_check(task, path).map_err(|errno| -errno)? {
+        return Ok((walked, false));
+    }
+    // What the link leads to is not told before the way there is allowed.
+    let walked = walked.follow()?;
+    match stat_ino_path_dir_aware_ext(&walked, walked.follows(true)) {
+        Ok((stat, ..)) if stat.mode.file_type == FileType::Dir => Ok((walked, true)),
+        Ok(_) => Err(-ENOTDIR),
+        Err(error) => Err(-path_lookup_errno(&walked, Some(error))),
     }
 }
 
@@ -440,7 +505,10 @@ impl CheckedPath {
             return self.expand(true);
         };
         let link = match &walked.target {
-            Some(PinnedTarget::Leaf { name }) if self.ends_at_symlink() => Some(name.clone()),
+            Some(PinnedTarget::Leaf {
+                name,
+                symlink: true,
+            }) => Some(name.clone()),
             Some(PinnedTarget::MagicLink { .. }) => None,
             _ => return Ok(self),
         };
@@ -448,6 +516,7 @@ impl CheckedPath {
             stop_at_exe,
             ..Default::default()
         };
+        let creds = self.creds;
         let mut search = new_search(0, None);
         let resolved = if let Some(link) = link {
             let Some(bound) = root_pin(task).or_else(|| initial_fs_path(task)) else {
@@ -464,14 +533,15 @@ impl CheckedPath {
                 return self.expand(true);
             };
             if matches!(found.target, Some(PinnedTarget::MagicLink { .. })) {
-                jump_magic_link(task, &found, true, scope, 1, Some(&mut search)).or(Some(found))
+                jump_magic_link(task, &found, true, scope, 1, Some(&mut search), creds)
+                    .or(Some(found))
             } else {
                 Some(found)
             }
         } else {
-            jump_magic_link(task, walked, true, scope, 1, Some(&mut search))
+            jump_magic_link(task, walked, true, scope, 1, Some(&mut search), creds)
         };
-        may_search_all(task, &mut search, self.creds)?;
+        may_search_all(task, &mut search, creds)?;
         refused_walk(resolved.as_ref())?;
         let Some(resolved) = resolved else {
             // A descriptor without a path: the link stands for its object.
@@ -479,13 +549,7 @@ impl CheckedPath {
         };
         let path = resolved.host_path.clone();
         let search = search_after(&resolved);
-        Ok(Self::new(task, path, search, Some(resolved), self.creds))
-    }
-
-    /// Whether what is at the path is a symlink.
-    fn ends_at_symlink(&self) -> bool {
-        resolve_file_absolute_ext(&self.path, false)
-            .is_some_and(|file| file.stat().mode.file_type == FileType::Symlink)
+        Ok(Self::new(task, path, search, Some(resolved), creds))
     }
 
     /// [`Self::follow`] by way of a second walk along the path, which is also
@@ -493,8 +557,8 @@ impl CheckedPath {
     /// the scope is.
     pub(crate) fn expand(mut self, follow: bool) -> Result<Self, i64> {
         let task = current_task_id();
-        let resolved =
-            resolve_vfs_symlink_path_impl(&self.path, follow, false, Some(&mut self.search));
+        let search = Some(&mut self.search);
+        let resolved = resolve_vfs_symlink_path_impl(&self.path, follow, false, search, self.creds);
         may_search_all(task, &mut self.search, self.creds)?;
         let (path, walked) = resolved?;
         refused_walk(walked.as_ref())?;

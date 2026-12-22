@@ -827,11 +827,17 @@ fn smoke_abi_procfd_changes_through_a_link_need_ptrace_access() -> TestResult {
             ),
         );
         // The real ids are root's still, and `access(2)` goes by them and by
-        // the permitted capabilities.
-        let real = call(Syscall::Faccessat.raw(), a2(AT_FDCWD, link, R_OK));
+        // the permitted capabilities, at the end of a symlink as well.
+        let access = |link: u64| call(Syscall::Faccessat.raw(), a2(AT_FDCWD, link, R_OK));
+        let real = [access(link), access(through)];
         crate::handlers::__test_uidgid_reset();
         crate::handlers::__test_caps_reset();
         let allowed = all(link);
+        // The other way round: another user's program that root owns.
+        let _ = call(Syscall::Setreuid.raw(), a1(957, u64::from(u32::MAX)));
+        let unreal = [access(link), access(through)];
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
         reap_process(OTHER);
         close(fd);
         if !owned || !linked || by_name != Some(0) {
@@ -843,7 +849,7 @@ fn smoke_abi_procfd_changes_through_a_link_need_ptrace_access() -> TestResult {
         if allowed != [Some(0); 5] {
             return Err("root could not follow another process's /proc/<pid>/fd link");
         }
-        if real != Some(0) {
+        if real != [Some(0); 2] || unreal != [Some(EACCES); 2] {
             return Err("access(2) did not follow the link by the caller's real ids");
         }
         Ok(())

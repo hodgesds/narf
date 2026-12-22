@@ -387,6 +387,54 @@ fn smoke_abi_path_search_checks_a_followed_link() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_path_search_checks_a_followed_link);
 
+/// A name with a slash after it is followed whatever the call, and has to be a
+/// directory. What a symlink leads to is told only to those who may go there.
+fn smoke_abi_path_search_checks_a_link_with_a_slash() -> TestResult {
+    with_tmpfs("/ps", "size=1M", || {
+        fixture()?;
+        if call_symlink(ptr(c"priv/missing"), ptr(c"/ps/gone")) != Some(0) {
+            return Err("fixture: symlink failed");
+        }
+        let calls: &[OnPath] = &[
+            ("stat(2)", stat),
+            ("lstat(2)", |path| {
+                let mut sb = [0u8; STAT_SIZE];
+                call_lstat(ptr(path), sb.as_mut_ptr() as u64)
+            }),
+            ("access(2)", |path| call_access(ptr(path), F_OK)),
+            ("readlink(2)", |path| {
+                let mut buf = [0u8; 64];
+                call_readlink(ptr(path), buf.as_mut_ptr() as u64, 64)
+            }),
+        ];
+        let links = [
+            c"/ps/final/",
+            c"/ps/final/.",
+            c"/ps/gone/",
+            c"/ps/gone/..",
+            c"/ps/middle/",
+        ];
+        let other = as_other_user(|| first_other(calls, &links, EACCES));
+        report(
+            other,
+            "a call told what is behind a symlink into another user's 0700 directory",
+        )?;
+        let root = [
+            stat(c"/ps/final/"),
+            stat(c"/ps/gone/"),
+            stat(c"/ps/middle/"),
+        ];
+        if root != [Some(ENOTDIR), Some(ENOENT), Some(0)] {
+            return Err("a name with a slash after it must lead to a directory");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_path_search_checks_a_link_with_a_slash
+);
+
 /// Root's capabilities and the owner's search bit let the calls through, and
 /// the search bit does without the read bit.
 fn smoke_abi_path_search_lets_through() -> TestResult {
@@ -506,6 +554,64 @@ fn smoke_abi_path_search_starts_below() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_path_search_starts_below);
 
+/// The dcache may let go of the working directory for want of room. That is
+/// where walks start all the same, and what is above it is not searched.
+fn smoke_abi_path_search_starts_at_an_evicted_directory() -> TestResult {
+    with_tmpfs("/ps", "size=1M", || {
+        fixture()?;
+        let shared = c"/ps/priv/shared";
+        if call_symlink(ptr(c"loop"), ptr(c"/ps/priv/shared/loop")) != Some(0)
+            || call(Syscall::Chdir.raw(), a0(ptr(shared))) != Some(0)
+        {
+            return Err("fixture: could not enter the directory");
+        }
+        let pwd = crate::handlers::pwd_pin(FAKE_TASK).map(|pwd| pwd.dentry);
+        let Some((pwd, dir)) = pwd.and_then(|pwd| pwd.directory().map(|dir| (pwd, dir))) else {
+            return Err("fixture: no dentry of the working directory");
+        };
+        let targets = [alloc::sync::Arc::as_ptr(&dir) as *const () as usize];
+        {
+            // The first poll drops the dentries. Nobody waits for the memory.
+            let mut evicted = core::pin::pin!(narf_filesystem::evict_inode_dentries(&targets));
+            let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+            let _ = core::future::Future::poll(evicted.as_mut(), &mut context);
+        }
+        let dropped = pwd.is_dropped();
+        let (below, looped, up, stays) = as_other_user(|| {
+            let below = [
+                stat(c"g"),
+                call_access(ptr(c"g"), F_OK),
+                closed(open(c"g", O_RDWR)),
+                call_mkdir(ptr(c"d"), 0o777),
+                call_rmdir(ptr(c"d")),
+            ];
+            let looped = stat(c"loop/any");
+            let up = [stat(c"../f"), stat(c"../missing")];
+            // This one finds the directory a new dentry.
+            let stays = call(Syscall::Chdir.raw(), a0(ptr(c".")));
+            (below, looped, up, stays)
+        });
+        let _ = call(Syscall::Chdir.raw(), a0(ptr(c"/")));
+        if !dropped {
+            return Err("fixture: the working directory is still cached");
+        }
+        if below != [Some(0); 5] || stays != Some(0) {
+            return Err("a walk from an evicted directory checked what is above it");
+        }
+        if looped != Some(ELOOP) {
+            return Err("a walk from an evicted directory lost its error");
+        }
+        if up != [Some(EACCES); 2] {
+            return Err("`..` led out of an evicted directory unchecked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_path_search_starts_at_an_evicted_directory
+);
+
 /// `access_override_creds`: access(2) walks by the real ids too, and without
 /// capabilities if they are not root's.
 fn smoke_abi_path_search_access_uses_real_ids() -> TestResult {
@@ -590,7 +696,12 @@ fn smoke_abi_path_search_bind_needs_the_directory() -> TestResult {
         if bind_new(c"/ps/priv/f/s") != Some(ENOTDIR) {
             return Err("bind(2) below a file must be -ENOTDIR");
         }
-        if bind_new(c"/ps/priv/f") != Some(EADDRINUSE) {
+        if call_symlink(ptr(c"none"), ptr(c"/ps/dangling")) != Some(0) {
+            return Err("fixture: symlink failed");
+        }
+        if bind_new(c"/ps/priv/f") != Some(EADDRINUSE)
+            || bind_new(c"/ps/dangling") != Some(EADDRINUSE)
+        {
             return Err("bind(2) to a name that is taken must be -EADDRINUSE");
         }
         Ok(())

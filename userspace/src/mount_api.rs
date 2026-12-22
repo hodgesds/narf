@@ -180,7 +180,8 @@ fn resolve_at_mount_path(task: u64, dfd: u64, raw: &str) -> Result<String, i64> 
 }
 
 /// The path of `walked` as the mount table spells it. The walk itself is let go
-/// of: it holds on to the mount it ended in, which would count as a use.
+/// of: it holds a reference on the superblock it ended in, which would put off
+/// the shutdown of that.
 fn mount_table_path(walked: CheckedPath) -> String {
     let path = walked.into_path();
     if path.len() > 1 {

@@ -45,17 +45,26 @@ pub(crate) fn sys_socket_bind(ctx: &mut dyn TrapContext) {
     // must not leave a node behind).
     // `unix_validate_addr` (an over-long sun_path is EINVAL) runs before the
     // mknod, so only a well-formed address may create a node.
+    let mut node = None;
     if addr.family == crate::socket::AF_UNIX && sock.domain == crate::socket::AF_UNIX {
         if let Some(crate::socket::UnixAddr::Path(path)) =
             crate::socket::UnixAddr::parse(&addr.body)
         {
-            if let Err(errno) = create_unix_socket_node(&path, sock.is_fresh()) {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
+            node = match create_unix_socket_node(&path, sock.is_fresh()) {
+                Ok(node) => node,
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            };
         }
     }
-    match sock.dispatch_op(crate::socket::SocketOp::Bind { addr }) {
+    let bound = match &node {
+        // The endpoint is the node that was made, whatever `path` leads to now.
+        Some(node) => sock.bind_unix_node(&addr, node),
+        None => sock.dispatch_op(crate::socket::SocketOp::Bind { addr }),
+    };
+    match bound {
         crate::socket::SocketOpResult::Ok(_) => ctx.set_return(SyscallReturn::ok(0)),
         // EADDRINUSE / EADDRNOTAVAIL / EINVAL / EACCES / EAFNOSUPPORT from the
         // family's bind op, rather than a bare -1/EPERM.

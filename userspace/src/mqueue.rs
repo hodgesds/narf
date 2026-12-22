@@ -869,10 +869,7 @@ pub(crate) fn mount_reference(
     path: &str,
     mount_id: Option<u64>,
 ) -> Option<(bool, Arc<narf_filesystem::SuperActive>)> {
-    let (id, root, active) = crate::handlers::mount_namespace_of(task).map_or_else(
-        || narf_filesystem::registry().mount_reference_at(path),
-        |ns| ns.mount_reference_at(path),
-    )?;
+    let (id, root, active) = crate::handlers::mount_reference_at(task, path)?;
     (Some(id) == mount_id).then_some((root, active))
 }
 

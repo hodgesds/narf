@@ -44,7 +44,7 @@ fn pivot_lookup_dir(raw: &str, resolved: &str) -> Result<(), i64> {
         return Err(ENOENT);
     }
     // The walk itself, which searches every directory on the way. It is not
-    // kept, for it would hold on to a mount that is about to move.
+    // kept: the mount table is about to change, and is asked by path.
     let walked = walk_path(current_task_id(), raw, WalkStart::default());
     drop(walked.and_then(CheckedPath::follow).map_err(|errno| -errno)?);
     // `resolve_dir_absolute`, not `resolve_absolute(|_,_| true)`: the latter

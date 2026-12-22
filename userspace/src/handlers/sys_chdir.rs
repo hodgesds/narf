@@ -112,8 +112,7 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
     }
     // The walk did not fully resolve to a directory. Keep the string
     // classification for the errno: a missing name is -ENOENT, a name
-    // that resolves to a non-directory is -ENOTDIR, an unsearchable
-    // ancestor is -EACCES.
+    // that resolves to a non-directory is -ENOTDIR.
     let resolved = pinned
         .map(|p| p.host_path)
         .unwrap_or_else(|| resolve_cwd_path(task, &path));
@@ -141,9 +140,8 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
             // walk: a NON-final component that is not a directory is also
             // -ENOTDIR in Linux (`link_path_walk`), which this used to
             // report as -ENOENT.
-            // `path_lookup_errno` also reports -EACCES when an ANCESTOR is
-            // not searchable, which is what Linux's walk would have failed
-            // with before it ever reached the final component.
+            // An ANCESTOR that is not searchable has been refused before:
+            // `resolve_dir_from_pin_searchable` checked every one.
             found => path_lookup_errno(&resolved, found.err()),
         };
         ctx.set_return(errno_ret(errno));

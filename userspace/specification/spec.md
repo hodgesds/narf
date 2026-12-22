@@ -1995,7 +1995,8 @@ caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
 root and reaches a separately mounted `/usr`. An interpreter that cannot be
 resolved fails the `execve` with `ENOENT`; one on a `noexec` mount fails it
-with `EACCES` (`do_open_execat`'s `path_noexec`).
+with `EACCES` (`do_open_execat`'s `path_noexec`), and a walk to it that is refused
+or cannot be carried out with its own errno (`EACCES`, `ELOOP`, `EIO`).
 The chmod/chown syscall families resolve relative `*at` paths through a real
 directory fd, reject invalid flags and dirfd shapes with Linux errnos, and
 follow the final symlink unless `AT_SYMLINK_NOFOLLOW` selects the link inode.
@@ -2544,11 +2545,15 @@ that is not there too (`walk_path`, `walk_path_at`; `resolve_dir_from_pin_search
 for `chdir(2)` and `chroot(2)`). The walk records the directories
 (`PinnedSearch`) and the syscall checks mode, ACL and capabilities. `access(2)`
 without `AT_EACCESS` searches with the caller's real ids and what capabilities go
-with them. `execve(2)` checks the way to a `#!` interpreter and to a `PT_INTERP`
-one alike. Nothing above the directory of `dirfd`, the working directory or the
+with them, and follows another process's `/proc/<pid>/fd/N` by them, at the end of
+a symlink as well. A name that ends in `/`, `/.` or `/..` is followed first and
+then has to be a directory, so that `ENOTDIR` or `ENOENT` is told only to a caller
+who may go where a symlink leads. `execve(2)` checks the way to a `#!` interpreter
+and to a `PT_INTERP` one alike. Nothing above the directory of `dirfd`, the working directory or the
 target of a `/proc` magic link is checked, since Linux does not walk there; NARF
-reaches a `dirfd` and a magic link's target by name, and leaves the way unchecked
-only when the name leads to the object held. Walks that the kernel makes for
+reaches a `dirfd` and a magic link's target by name, and a working directory too
+once the dcache has let go of its dentry or one above it (`search_by_name`), and
+leaves the way unchecked only when the name leads to the object held. Walks that the kernel makes for
 itself (usermode helpers, the program started at boot, core files) are not
 checked here.
 The result is a `CheckedPath`: the path, and the directory and last component
@@ -2558,8 +2563,14 @@ the walk ended at, listed under the task while the value lives. Lookups by name
 that directory, so that a directory or symlink that is put in the way after the
 check is not used; a path whose middle was missing stays missing, and a directory
 found in the place of the one walked to is refused (`HeldInode::is_another`).
-Dropping it is what lets go of the mount, so the calls that change the mount
-table, which is keyed by path, do that first.
+The flags, id, filesystem and superblock reference of the mount
+(`current_mount_flags_at`, `current_mount_identity_at`, `current_fs_arc_at`,
+`mount_reference_at`) are those of the one the walk ended on, with the flags it
+has now; whether something is mounted on a last component that is no directory
+only the mount table says. Landlock finds the directories above by a walk of its
+own, which has to end at the inode that the call uses. The calls that change the
+mount table, which is keyed by path, keep the path alone: the value holds a
+reference on the superblock, whose shutdown would wait for it.
 `linkat(2)` checks the directory that gains the name alike for a source named
 by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
 name, a read-only mount, a source on another mount, write and search
@@ -2582,7 +2593,8 @@ an existing file still opens there for reading. `bind(2)` of a pathname
 directory (`ENOENT`, `ENOTDIR`, `EACCES`), `EADDRINUSE` for a name that is taken,
 `EROFS` on a read-only mount, then Landlock, then write and search permission on
 the directory (`EACCES`), all before the socket's own `EINVAL` for one that is
-bound already. `connect(2)` and `sendto(2)` to a pathname need write permission
+bound already. The socket is registered under the node that was made there,
+whatever its pathname leads to by then. `connect(2)` and `sendto(2)` to a pathname need write permission
 on what is there as well (`EACCES`), ahead of `ECONNREFUSED` and `EPROTOTYPE`; a
 send to the connected peer looks nothing up. A core file is not written to a
 read-only mount.

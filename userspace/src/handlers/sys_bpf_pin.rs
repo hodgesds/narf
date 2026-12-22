@@ -64,7 +64,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-use alloc::string::String;
 use alloc::sync::Arc;
 
 use narf_bpf::link::LinkFile;

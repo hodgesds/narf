@@ -242,11 +242,10 @@ fn rename_side_kind(path: &str, side: &RenameSide) -> Option<bool> {
     None
 }
 
-/// `path_inode_flags` from the probe. A symlink's flags come from its
-/// TARGET (the file resolver follows the final link) and a directory
-/// answered through the file-shaped resolver — both keep the original
-/// helper; the overwhelmingly common regular-file leaf answers from the
-/// probed node directly.
+/// `path_inode_flags` from the probe. A symlink and a directory are asked
+/// through the file-shaped resolver, which finds the link itself for a path
+/// whose walk is checked; the overwhelmingly common regular-file leaf answers
+/// from the probed node directly.
 fn rename_side_inode_flags(path: &str, side: &RenameSide) -> u32 {
     match &side.node {
         Some(node) if node.stat().mode.file_type != narf_filesystem::FileType::Symlink => {
@@ -275,7 +274,15 @@ fn rename_impl(
         Ok(walked) => walked,
         Err(errno) => return errno,
     };
-    if current_mount_id_at(&old_dir) != current_mount_id_at(&new_dir) {
+    // The directory that a name is in is on the mount its walk ended on.
+    let mount_of = |path: &str, last: LastComponent, dir: &str| {
+        if last.is_norm() {
+            current_parent_mount_id_at(path)
+        } else {
+            current_mount_id_at(dir)
+        }
+    };
+    if mount_of(old_path, old_last, &old_dir) != mount_of(new_path, new_last, &new_dir) {
         return -EXDEV;
     }
     // `.`, `..` or `/` as either last component. Lexical normalisation used
