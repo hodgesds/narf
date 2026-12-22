@@ -1620,7 +1620,7 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// region carries the write bit only while `write_enabled(phys)` says so; a
 /// store to a read-only one reaches `cow_split_on_write`, which calls
 /// `write_notify(phys)` instead of copying, and the fault path re-installs
-/// the PTE. Both hooks run under the region lock and must not re-enter this
+/// the PTE, or raises SIGBUS where the hook answers false. Both hooks run under the region lock and must not re-enter this
 /// crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool, write_notify: fn(u64) -> bool);
 impl AddressSpace {

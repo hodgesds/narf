@@ -2874,6 +2874,7 @@ pub trait InodeWritebackOps: Send + Sync {
     fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()>;
     fn write_inode<'a>(&'a self, wbc: &'a WritebackControl) -> FsFuture<'a, ()>; // default Ok
     fn note_mapped_store(&self); // default no-op: page_mkwrite times
+    fn refuses_mapped_stores(&self) -> bool; // default false; an active swap file
 }
 
 pub const I_DIRTY_SYNC: u32;      // inode changed; fdatasync need not write it
@@ -4434,9 +4435,11 @@ pub fn start_deactivation(file: &dyn FileOps) -> Option<u8>;    // swapoff: the 
 pub fn finish_deactivation(swap_type: u8) -> Result<(), RemoveSwapError>;
 pub fn any_active() -> bool;
 pub fn is_active(file: &dyn FileOps) -> bool;      // IS_SWAPFILE
-pub fn device_is_active(name: &str) -> bool;       // the device is an area
+pub fn claimed_with(name: &str) -> Vec<&'static str>; // itself, its disk, its partitions
+pub fn device_is_active(name: &str) -> bool;       // one of those is an area
 pub fn device_holds_area(name: &str) -> bool;      // or holds a swap file
 pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool;
+pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool;
 pub fn totals() -> (u64, u64);                     // si_swapinfo, in pages
 // FileOps
 fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>>;
@@ -4445,12 +4448,13 @@ fn unpin_blocks(&self);
 ```
 
 Swap I/O goes to the blocks of the area's device and bypasses the filesystem,
-as on Linux. `activate` pins the file, syncs it, reads the `mkswap` header, asks
+as on Linux. `activate` syncs the file, reads the `mkswap` header, asks
 `FileOps::bmap` for the block of every page up to the header's `last_page`, and
 keeps the runs. A hole, a page that is not contiguous and page-aligned on the
 device, bad pages in a file's header, an encrypted file, and a filesystem
 without `bmap` and `swap_device` are `EINVAL`. ext2, ext3 and ext4 provide them;
-Btrfs, FAT and tmpfs do not. A block node is used whole. A loop device, and
+Btrfs, FAT and tmpfs do not. All that is done once to find out what is no swap
+area, and again with the file pinned. A block node is used whole. A loop device, and
 whatever lies on one, is `EINVAL` too, unlike on Linux: its I/O goes through a
 filesystem that may be waiting for the memory a page-out is to free.
 
@@ -4461,10 +4465,12 @@ Below that check the filesystem and the block node refuse the same changes with
 `FsError::Busy`: ext2 tests the pin under the inode-update lock, so a write that
 passed the check just before the swapon cannot move a block the area has mapped,
 and a store through a mapping made before it is a `SIGBUS`. The file may still
-grow. A read-only remount is `EBUSY`.
+grow. A read-only remount of its filesystem is `EBUSY`; one of a single mount
+(`MS_BIND`) is not, unlike on Linux, and does not keep `swapoff` from working.
 A device that is an area, or holds a swap file, cannot be opened with `O_EXCL`
 (`EBUSY`; nor can its disk or its partitions). A device that is an area cannot be
-mounted, and a mounted one cannot be activated. The mount of a swap file is busy,
+mounted, nor can its disk or its partitions, and a mounted one cannot be
+activated. The mount of a swap file is busy,
 and a lazy unmount leaves its superblock alive until `swapoff`. Two names of one
 inode, or two nodes of one device, are one area.
 

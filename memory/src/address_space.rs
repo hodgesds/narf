@@ -210,7 +210,8 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64)) {
 /// * `write_notify(phys)` — a store hit a read-only PTE for `phys` in a
 ///   writable shared region. The owner records the frame dirty and returns
 ///   `true`; the fault path then re-installs the PTE, now writable. `false`
-///   (not the owner's frame) leaves the fault to its usual outcome.
+///   (not the owner's frame, or one whose file refuses the store) makes the
+///   fault a `SIGBUS`.
 ///
 /// Both are called with this address space's region lock held: they must
 /// not call back into the memory crate. Uninstalled, every such PTE stays
@@ -15459,7 +15460,8 @@ impl AddressSpace {
     /// the trap).
     ///
     /// Returns `Unmapped` if no region contains `vaddr`, if WRITE is not an
-    /// authoritative permission, or if the region was not fork-COW marked.
+    /// authoritative permission, or if the region was not fork-COW marked, and
+    /// `Bus` if the owner of a shared file page refuses the store.
     /// Returns `Ok(())` if the split succeeded OR if the frame
     /// already had refcount 1 (sole owner — no split needed,
     /// just regain WRITE).

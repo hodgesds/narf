@@ -12,7 +12,7 @@
 //! backend that does its I/O on those blocks directly, as Linux's swap I/O
 //! bypasses the filesystem. The blocks must therefore stay where they are:
 //! while an area is active [`is_active`] answers for its file, and the VFS
-//! refuses to write, resize, unlink, rename or map it shared-writable
+//! refuses to write, shrink, unlink, rename or map it shared-writable
 //! (`IS_SWAPFILE`). A caller that does not go through the VFS checks, or that
 //! passed them just before the area was activated, is refused by the
 //! filesystem itself, which [`FileOps::pin_blocks`] told.
@@ -221,13 +221,32 @@ pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool {
             .any(|area| (area.mount.as_ref()).is_some_and(|mount| mount.is_of(fs)))
 }
 
-/// Whether `device` is a loop device or a partition of one.
-fn on_loop_device(device: &Arc<dyn BlockDeviceSync>) -> bool {
+/// Whether swap I/O may go to `device`: not on a loop device, on a partition
+/// of one or on a mapping of either, nor on a device that is gone from the
+/// registry, about which nothing is known.
+fn may_hold_area(device: &Arc<dyn BlockDeviceSync>) -> bool {
+    let registered = narf_block::block_devices();
     let key = device_key(device);
-    narf_block::block_devices()
+    let mut entry = registered
         .iter()
-        .find(|entry| device_key(&entry.dev) == key)
-        .is_some_and(|entry| crate::devfs_loop::is_loop_name(entry.parent.unwrap_or(entry.name)))
+        .find(|entry| device_key(&entry.dev) == key);
+    // A mapping is made on a device that exists, so the chain ends; there can
+    // be no more links in it than devices.
+    for _ in 0..=registered.len() {
+        let Some(this) = entry else {
+            return false;
+        };
+        if crate::devfs_loop::is_loop_name(this.parent.unwrap_or(this.name)) {
+            return false;
+        }
+        let Some(mapping) = crate::device_mapper::mapping_info(this.name) else {
+            return true;
+        };
+        entry = registered
+            .iter()
+            .find(|entry| Some(entry.name) == mapping.backing);
+    }
+    false
 }
 
 /// An entry of [`AREAS`] that goes away again unless it is completed.
@@ -244,7 +263,7 @@ impl Reservation {
     ) -> Result<Self, SwapOnError> {
         let device = file.swap_device().ok_or(SwapOnError::Invalid)?;
         let backing = Backing::of(file.as_ref()).ok_or(SwapOnError::Invalid)?;
-        if on_loop_device(&device) {
+        if !may_hold_area(&device) {
             return Err(SwapOnError::Invalid);
         }
         let mut areas = AREAS.lock();
@@ -500,6 +519,23 @@ fn open_device(dev: Arc<dyn BlockDeviceSync>) -> Result<SwapDevice, SwapOnError>
     Ok(device)
 }
 
+/// The blocks of the area on `file`. What `mkswap` wrote, and the allocation
+/// of the blocks, may still be in memory only, so they are written first.
+async fn sync_and_map(
+    file: &dyn FileOps,
+    dev: Arc<dyn BlockDeviceSync>,
+) -> Result<SwapDevice, SwapOnError> {
+    match file.fsync(false).await {
+        Ok(()) | Err(FsError::Unsupported) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match file.stat().mode.file_type {
+        FileType::Block => open_device(dev),
+        FileType::File => open_file(file, dev).await,
+        _ => Err(SwapOnError::Invalid),
+    }
+}
+
 /// Start swapping to `file`, which the caller opened for reading and writing
 /// at `path`. A regular file must hold an area `mkswap` made, without holes,
 /// on a filesystem that supports it; `mount` is the reference its mount holds.
@@ -520,20 +556,14 @@ pub fn activate(
         return Err(SwapOnError::Busy);
     }
     let device = crate::fs_registry::mount_wait(async {
-        // And from here on the filesystem does, too; a write to a file that
-        // passed the check before that is over.
+        // A file that is no swap area must be found out before it is pinned: a
+        // program that has it mapped would get a SIGBUS.
+        sync_and_map(file.as_ref(), dev.clone()).await?;
+        // From here on the filesystem protects the blocks, too, and a write to
+        // a file that passed the check before that is over. It, or a store
+        // through a mapping, may have changed what was found.
         file.pin_blocks().await?;
-        // What `mkswap` wrote, and the allocation of the blocks, may still be
-        // in memory only.
-        match file.fsync(false).await {
-            Ok(()) | Err(FsError::Unsupported) => {}
-            Err(error) => return Err(error.into()),
-        }
-        match file.stat().mode.file_type {
-            FileType::Block => open_device(dev),
-            FileType::File => open_file(file.as_ref(), dev).await,
-            _ => Err(SwapOnError::Invalid),
-        }
+        sync_and_map(file.as_ref(), dev).await
     })?;
     let rotational = device.dev.topology().rotational;
     let backend = BlockSwapBackend::admit(device).map_err(header_error)?;

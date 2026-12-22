@@ -44,8 +44,10 @@ fn open_area(name: u64) -> Result<(alloc::string::String, Arc<dyn FileOps>), i64
     let path = resolve_vfs_symlink_path(&found.path, true).unwrap_or(found.path);
     let ops = resolve_file_absolute_ext(&path, true).ok_or(ENOENT)?;
     let device = matches!(kind, FileType::Block | FileType::Special);
-    // A device node on a read-only mount may be opened for writing.
-    if !device && mnt_want_write(&path).is_err() {
+    // A device node on a read-only mount may be opened for writing. A mount
+    // that was made read-only under an active swap file, which a bind remount
+    // does not refuse here, must not keep it from being switched off.
+    if !device && !swapfile::is_active(ops.as_ref()) && mnt_want_write(&path).is_err() {
         return Err(EROFS);
     }
     let (uid, gid) = ops.owners();
