@@ -468,6 +468,12 @@ impl SpiBus for IntelLpssSpi {
     fn supports_messages(&self) -> bool {
         true
     }
+
+    /// The hardware has no limit; the polled FIFO holds the bus, and its
+    /// task on the CPU, for a whole message, so keep that short.
+    fn max_message_size(&self) -> usize {
+        4096
+    }
 }
 
 // ── Discovery ──────────────────────────────────────────────────────

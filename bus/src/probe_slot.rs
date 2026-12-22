@@ -17,6 +17,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use narf_lib::sync::IrqSafeSpinLock;
+
 use crate::driver_match::ProbeError;
 
 /// `deferred_trigger_count`.
@@ -41,9 +43,9 @@ pub enum Outcome {
     Declined,
 }
 
-/// The probe state of one device. Every access is `SeqCst`: the marks work
-/// because each side writes its own flag before it reads the other's.
-#[derive(Debug, Default)]
+/// The probe state of one device. The three flags are `SeqCst`: the marks
+/// work because each side writes its own flag before it reads the other's.
+#[derive(Debug)]
 pub struct ProbeSlot {
     /// A probe is running or a driver is bound.
     busy: AtomicBool,
@@ -51,8 +53,19 @@ pub struct ProbeSlot {
     again: AtomicBool,
     /// The last probe waits for a provider.
     waiting: AtomicBool,
-    /// A wait was logged.
-    logged: AtomicBool,
+    /// The wait logged last.
+    logged: IrqSafeSpinLock<Option<&'static str>>,
+}
+
+impl Default for ProbeSlot {
+    fn default() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            logged: IrqSafeSpinLock::new(None),
+        }
+    }
 }
 
 impl ProbeSlot {
@@ -109,9 +122,13 @@ impl ProbeSlot {
         self.waiting.swap(false, Ordering::SeqCst) && self.attach(&all(), &all, probe)
     }
 
-    /// Whether to log `error`: a wait only once, as every retry repeats it.
+    /// Whether to log `error`: a wait only when it is for something else
+    /// than the last one, as every retry repeats it.
     pub fn log_error(&self, error: &ProbeError) -> bool {
-        !matches!(error, ProbeError::Other(_)) || !self.logged.swap(true, Ordering::Relaxed)
+        match error {
+            ProbeError::Other(what) => self.logged.lock().replace(*what) != Some(*what),
+            _ => true,
+        }
     }
 }
 
@@ -175,7 +192,11 @@ fn smoke_probe_slot_late_arrivals() -> narf_kernel_test::TestResult {
         return TestResult::Fail("device that was given up on offered again");
     }
     let wait = ProbeError::Other("provider");
-    if !slot.log_error(&wait) || slot.log_error(&wait) || !slot.log_error(&ProbeError::BadDevice) {
+    if !slot.log_error(&wait)
+        || slot.log_error(&wait)
+        || !slot.log_error(&ProbeError::Other("another"))
+        || !slot.log_error(&ProbeError::BadDevice)
+    {
         return TestResult::Fail("wait logged more than once, or a failure not at all");
     }
     TestResult::Pass

@@ -48,8 +48,8 @@ use crate::{SpiBus, SpiError};
 pub const SPIDEV_MAJOR: u32 = 153;
 /// `CAP_SYS_RAWIO` (include/uapi/linux/capability.h).
 const CAP_SYS_RAWIO: u32 = 17;
-/// Largest single transfer buffer copied through the kernel.
-const MAX_TRANSFER: usize = 8192;
+/// Largest single transfer buffer copied through the kernel (`bufsiz`).
+const MAX_TRANSFER: usize = 4096;
 
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;

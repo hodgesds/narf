@@ -249,8 +249,8 @@ pub struct BcmSpi<R: BcmRegs> {
     /// life of the bus; `None` when resolution deferred.
     clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<State>,
-    /// One transfer at a time. Interrupts stay on: a transfer lasts as
-    /// long as the bytes take on the wire.
+    /// One transfer at a time. Leaves interrupts alone: a transfer lasts
+    /// as long as the bytes take on the wire.
     engine: BusLock,
 }
 
@@ -451,7 +451,7 @@ impl<R: BcmRegs> SpiBus for BcmSpi<R> {
     }
 
     /// `DLEN` allows 65535; the bus stays locked, and its task on the CPU,
-    /// for a whole message, so keep it to a few milliseconds.
+    /// for a whole message, so keep that short: 3 ms at 10 MHz.
     fn max_message_size(&self) -> usize {
         4096
     }

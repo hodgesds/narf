@@ -364,8 +364,8 @@ within `max_message_size()`. The BCM2835, BCM2835 AUX, AMD FCH and Intel
 LPSS controllers do. Each transaction programs the device's chip select,
 mode and clock under the controller's `registry::BusLock`, so devices share
 a bus; `/dev/spidev<B>.0` takes the same lock and is `EBUSY` while a driver
-has that chip select. The lock is a spin lock with interrupts on and
-preemption off: never take it from an interrupt handler.
+has that chip select. The lock is a spin lock that turns preemption off
+and leaves interrupts alone: never take it from an interrupt handler.
 
 SPI NOR (`jedec,spi-nor` and Linux's `spi_nor_dev_ids`) and SPI NAND
 (`spi-nand`) bind this way (`narf_drivers_storage_mtd::spi_drivers`), as

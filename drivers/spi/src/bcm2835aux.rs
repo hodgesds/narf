@@ -315,8 +315,8 @@ pub struct AuxSpi<R: AuxRegs> {
     /// life of the bus; `None` only for fixture construction.
     clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<State>,
-    /// One transfer at a time. Interrupts stay on: a transfer lasts as
-    /// long as the bytes take on the wire.
+    /// One transfer at a time. Leaves interrupts alone: a transfer lasts
+    /// as long as the bytes take on the wire.
     engine: BusLock,
     /// AUX demux child bound (probe sets this once the
     /// child line is enabled); transfers then run
@@ -505,6 +505,11 @@ impl<R: AuxRegs> AuxSpi<R> {
                 *xfer = None;
                 return Err(SpiError::Timeout);
             }
+            // A caller with interrupts masked on the CPU the line is routed
+            // to keeps the handler out: do its work from here.
+            if budget % 1024 == 0 {
+                self.irq_helper();
+            }
             core::hint::spin_loop();
         }
         if let Some(x) = self.xfer.lock().take() {
@@ -643,8 +648,8 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
         true
     }
 
-    /// The hardware has no limit; as for the main controller, this keeps the
-    /// time the bus is locked to a few milliseconds.
+    /// The hardware has no limit; as for the main controller, this bounds
+    /// the time the bus stays locked.
     fn max_message_size(&self) -> usize {
         4096
     }

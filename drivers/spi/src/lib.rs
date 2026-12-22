@@ -314,8 +314,8 @@ pub mod registry {
 
     /// Serialises the devices of one bus (`ctlr->bus_lock_mutex`): held
     /// from selecting a device to the end of its transfer. A spin lock
-    /// that leaves interrupts on, because a slow transfer takes
-    /// milliseconds, but not preemption: a task spinning in a system call
+    /// that leaves interrupts as they are, because a slow transfer takes
+    /// milliseconds, but turns preemption off: a task spinning in a system call
     /// would keep a preempted holder off its CPU for good. Never take it
     /// from an interrupt handler.
     #[derive(Debug, Default)]
@@ -331,12 +331,19 @@ pub mod registry {
     impl BusLock {
         pub fn lock(&self) -> BusGuard<'_> {
             let on_cpu = narf_scheduler::preempt_disable();
+            let mut spins: u32 = 0;
             while self
                 .0
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
                 core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                // A caller with interrupts masked cannot take a TLB
+                // shootdown; drain it here, as `IrqSafeSpinLock` does.
+                if spins & 0xff == 0 {
+                    narf_lib::sync::service_masked_spin();
+                }
             }
             BusGuard {
                 lock: self,
