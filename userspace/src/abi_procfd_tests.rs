@@ -640,6 +640,62 @@ kernel_test_in!(
     smoke_abi_procfd_linkat_takes_the_other_process_file
 );
 
+/// Opening `/proc/self/fd/N` of an unlinked file is an open of that inode, so
+/// `may_open` checks its mode: a descriptor for reading does not turn into one
+/// for writing.
+fn smoke_abi_procfd_reopen_of_unlinked_file_checks_its_mode() -> TestResult {
+    const O_TRUNC: u64 = 0o1000;
+    with_fs(|| {
+        let mode = b"/pf/f\0";
+        if call(
+            Syscall::Fchmodat.raw(),
+            a2(AT_FDCWD, mode.as_ptr() as u64, 0o644),
+        ) != Some(0)
+        {
+            return Err("fixture: chmod failed");
+        }
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        if !unlink("/pf/f") {
+            return Err("fixture: unlink failed");
+        }
+        let link = alloc::format!("/proc/self/fd/{fd}\0");
+        let reopen = |flags: u64| {
+            let got = call(
+                Syscall::Openat.raw(),
+                a3(AT_FDCWD, link.as_ptr() as u64, flags, 0),
+            );
+            if let Some(new) = got.filter(|&new| new >= 0) {
+                close(new as u64);
+                return Some(0);
+            }
+            got
+        };
+        let as_owner = reopen(O_RDWR);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let read = reopen(O_RDONLY);
+        let path_only = reopen(O_PATH);
+        let write = [reopen(O_WRONLY), reopen(O_RDWR), reopen(O_RDONLY | O_TRUNC)];
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        close(fd);
+        if as_owner != Some(0) {
+            return Err("the owner could not reopen an unlinked file for writing");
+        }
+        if read != Some(0) || path_only != Some(0) {
+            return Err("an unlinked file with mode 0644 could not be reopened for reading");
+        }
+        if write != [Some(EACCES); 3] {
+            return Err("an unlinked file was reopened for writing against its mode");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_reopen_of_unlinked_file_checks_its_mode
+);
+
 // ─────────────────────── the name follows the file ───────────────────────
 
 /// `d_move`: after `rename(2)` of the file, of its directory, or into another

@@ -2190,6 +2190,25 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(ENOENT));
             return;
         };
+        // A file whose name is gone is still an inode with a mode, on a
+        // mount: `may_open` and `mnt_want_write` ask about it as about any
+        // other, and holding it open for reading is not leave to write it.
+        if let Some(name) = source.name() {
+            if name.deleted && flags & u64::from(crate::fd::O_PATH) == 0 {
+                let may_write = want_w || flags & 0o1000 != 0;
+                let mut allowed = may_open_inode(task, &*ops, want_r, may_write);
+                if allowed.is_ok() && may_write {
+                    allowed = mnt_want_write(&name.path).map_err(|errno| -errno);
+                }
+                if allowed.is_ok() && inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
+                    allowed = Err(EPERM);
+                }
+                if let Err(errno) = allowed {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
+        }
         let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
             crate::fd::FD_CLOEXEC
         } else {
@@ -2927,74 +2946,14 @@ fn open_impl_reserved(
     // permission, a writable mount and a mutable inode. `do_open` drops
     // O_TRUNC (and the whole acc_mode) for a file it just created.
     let may_write = want_w || (flags & 0o1000 != 0 && !created);
-    let (stat, file_uid, file_gid) = if created {
-        // Linux's may_open() permission check applies to an existing inode.
-        // A newly created file is already open under the creation intent;
-        // checking its just-created mode could reject `open(O_CREAT, 000)`
-        // after the pathname had become visible.
-        (None, 0, 0)
-    } else {
-        let stat = ops.stat();
-        let (file_uid, file_gid) = ops.owners();
-        (Some(stat), file_uid, file_gid)
-    };
-    if let Some(stat) = stat {
-        let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
-        let owner = current_host_fsuid(task) == file_uid;
-        // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
-        // already mirrored into the mode's owner triplet, and no named ACL
-        // entry may override it. The overwhelmingly common open-by-owner can
-        // therefore finish from lock-free inode metadata without allocating
-        // an xattr future or reading groups/capabilities.
-        let owner_mode_grants = owner && ((stat.mode.perms >> 6) & wanted) == wanted;
-        if !owner_mode_grants {
-            // `may_open` reaches `check_acl` only after the owner branch. A
-            // non-owner must still consult the ACCESS ACL; an owner denied by
-            // its mode skips it but may receive a capability override below.
-            let acl = if owner {
-                None
-            } else {
-                match poll_blocking(narf_filesystem::acl_of_file(
-                    ops.as_ref(),
-                    narf_filesystem::AclType::Access,
-                )) {
-                    Some(Ok(acl)) => acl,
-                    // A stored ACL that does not decode is NOT a fallback to
-                    // mode bits: check_acl returns the decode error unchanged.
-                    Some(Err(narf_filesystem::FsError::Unsupported)) => {
-                        ctx.set_return(errno_ret(EOPNOTSUPP));
-                        return;
-                    }
-                    Some(Err(_)) => {
-                        ctx.set_return(errno_ret(EINVAL));
-                        return;
-                    }
-                    None => None,
-                }
-            };
-            // SECURITY: build the Accessor through the single translation
-            // funnel so user-namespace ids and inode-scoped capability
-            // overrides retain their existing host-id semantics.
-            if !narf_filesystem::posix_access_ok_with_acl(
-                narf_filesystem::FileOwner {
-                    uid: file_uid,
-                    gid: file_gid,
-                    perms: stat.mode.perms,
-                    is_dir: stat.mode.file_type == narf_filesystem::FileType::Dir,
-                },
-                &accessor_for_inode(task, file_uid, file_gid),
-                narf_filesystem::AccessRequest {
-                    read: want_r,
-                    write: may_write,
-                    exec: false,
-                },
-                acl.as_ref(),
-            ) {
-                // -EACCES, not the generic `fail` (-1/-EPERM). Linux open(2)
-                // reserves EPERM for a different class of failure.
-                ctx.set_return(errno_ret(EACCES));
-                return;
-            }
+    // Linux's may_open() permission check applies to an existing inode.
+    // A newly created file is already open under the creation intent;
+    // checking its just-created mode could reject `open(O_CREAT, 000)`
+    // after the pathname had become visible.
+    if !created {
+        if let Err(errno) = may_open_inode(task, &*ops, want_r, may_write) {
+            ctx.set_return(errno_ret(errno));
+            return;
         }
     }
 
@@ -3073,29 +3032,9 @@ fn open_impl_reserved(
         }
     }
 
-    // `inode_permission`'s "Nobody gets write access to an immutable
-    // file", plus `may_open`'s append-only arm:
-    //
-    //     if (IS_APPEND(inode)) {
-    //             if ((flag & O_ACCMODE) != O_RDONLY && !(flag & O_APPEND))
-    //                     return -EPERM;
-    //             if (flag & O_TRUNC)
-    //                     return -EPERM;
-    //     }
-    {
-        const O_APPEND: u64 = 0o2000;
-        const O_TRUNC: u64 = 0o1000;
-        let iflags = ops.inode_flags();
-        if may_write && iflags & narf_filesystem::FS_IMMUTABLE_FL != 0 {
-            ctx.set_return(errno_ret(EPERM)); // -EPERM
-            return;
-        }
-        if iflags & narf_filesystem::FS_APPEND_FL != 0
-            && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0)
-        {
-            ctx.set_return(errno_ret(EPERM)); // -EPERM
-            return;
-        }
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
+        ctx.set_return(errno_ret(EPERM)); // -EPERM
+        return;
     }
 
     // Landlock: a self-restricted task's open must be permitted by its
@@ -3270,6 +3209,96 @@ fn open_impl_reserved(
         crate::mqueue::register_fd_path_owned(task, new_fd, path_owned, fd_mount_id);
     }
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
+}
+
+/// `may_open`'s `inode_permission(idmap, inode, acc_mode)`: the mode bits,
+/// the ACCESS ACL and the capabilities that override them. Errors are
+/// POSITIVE errnos.
+fn may_open_inode(
+    task: u64,
+    ops: &dyn narf_filesystem::FileOps,
+    want_r: bool,
+    may_write: bool,
+) -> Result<(), i64> {
+    let stat = ops.stat();
+    let (file_uid, file_gid) = ops.owners();
+    let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
+    let owner = current_host_fsuid(task) == file_uid;
+    // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
+    // already mirrored into the mode's owner triplet, and no named ACL
+    // entry may override it. The overwhelmingly common open-by-owner can
+    // therefore finish from lock-free inode metadata without allocating
+    // an xattr future or reading groups/capabilities.
+    if owner && ((stat.mode.perms >> 6) & wanted) == wanted {
+        return Ok(());
+    }
+    // `may_open` reaches `check_acl` only after the owner branch. A
+    // non-owner must still consult the ACCESS ACL; an owner denied by
+    // its mode skips it but may receive a capability override below.
+    let acl = if owner {
+        None
+    } else {
+        match poll_blocking(narf_filesystem::acl_of_file(
+            ops,
+            narf_filesystem::AclType::Access,
+        )) {
+            Some(Ok(acl)) => acl,
+            // A stored ACL that does not decode is NOT a fallback to
+            // mode bits: check_acl returns the decode error unchanged.
+            Some(Err(narf_filesystem::FsError::Unsupported)) => return Err(EOPNOTSUPP),
+            Some(Err(_)) => return Err(EINVAL),
+            None => None,
+        }
+    };
+    // SECURITY: build the Accessor through the single translation
+    // funnel so user-namespace ids and inode-scoped capability
+    // overrides retain their existing host-id semantics.
+    if narf_filesystem::posix_access_ok_with_acl(
+        narf_filesystem::FileOwner {
+            uid: file_uid,
+            gid: file_gid,
+            perms: stat.mode.perms,
+            is_dir: stat.mode.file_type == narf_filesystem::FileType::Dir,
+        },
+        &accessor_for_inode(task, file_uid, file_gid),
+        narf_filesystem::AccessRequest {
+            read: want_r,
+            write: may_write,
+            exec: false,
+        },
+        acl.as_ref(),
+    ) {
+        Ok(())
+    } else {
+        // -EACCES, not the generic `fail` (-1/-EPERM). Linux open(2)
+        // reserves EPERM for a different class of failure.
+        Err(EACCES)
+    }
+}
+
+/// `may_open`'s refusals by inode flag, EPERM for each: "Nobody gets write
+/// access to an immutable file" (`inode_permission`), and
+///
+/// ```text
+/// if (IS_APPEND(inode)) {
+///         if ((flag & O_ACCMODE) != O_RDONLY && !(flag & O_APPEND))
+///                 return -EPERM;
+///         if (flag & O_TRUNC)
+///                 return -EPERM;
+/// }
+/// ```
+fn inode_flags_refuse_open(
+    ops: &dyn narf_filesystem::FileOps,
+    flags: u64,
+    want_w: bool,
+    may_write: bool,
+) -> bool {
+    const O_APPEND: u64 = 0o2000;
+    const O_TRUNC: u64 = 0o1000;
+    let iflags = ops.inode_flags();
+    (may_write && iflags & narf_filesystem::FS_IMMUTABLE_FL != 0)
+        || (iflags & narf_filesystem::FS_APPEND_FL != 0
+            && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
 }
 
 /// Open a named pipe (FIFO), applying the fifo(7) peer-rendezvous rules.
