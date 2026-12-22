@@ -136,6 +136,7 @@ pub mod rw_refusal;
 pub mod securityfs;
 pub mod super_active;
 pub mod super_magic;
+pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
 pub mod uevent;
@@ -2162,6 +2163,16 @@ pub trait FileOps: Send + Sync {
 
     fn bmap<'a>(&'a self, _block: u64, _block_size: u32) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// The block device `swapon(2)` is to do its I/O on: the one
+    /// [`Self::bmap`]'s answers count on for a regular file, the device
+    /// itself for a block node. `None`, the default, refuses the file, as a
+    /// filesystem without `swap_activate` and `bmap` does on Linux. A
+    /// filesystem that answers must keep a file's blocks in place unless the
+    /// file is written, resized or removed.
+    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        None
     }
 
     fn setup_mapping<'a>(
@@ -7854,6 +7865,41 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     // A lazily detached superblock with files still open is in no table.
     all.extend(super_active::active_filesystems());
     dedupe_superblocks(all)
+}
+
+/// The source strings of every mount in every mount namespace: which block
+/// devices are in use. A filesystem whose files outlive its last mount
+/// (`umount -l`) is in no table.
+pub fn mount_sources() -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut collect = |registry: &VfsRegistry| {
+        let mounts: Vec<(Arc<dyn FsInstance>, Option<Arc<str>>)> = registry
+            .inner
+            .lock()
+            .iter()
+            .map(|mount| (mount.fs.clone(), mount.devname.clone()))
+            .collect();
+        for (fs, devname) in mounts {
+            if let Some(source) = fs
+                .show_devname()
+                .or_else(|| devname.as_deref().map(String::from))
+            {
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+    };
+    collect(&REGISTRY);
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    for ns in private {
+        collect(ns.store());
+    }
+    sources
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.

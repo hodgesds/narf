@@ -1578,6 +1578,21 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         })
     }
 
+    /// `ext4_iomap_swap_activate`: a regular file's blocks stay where they are
+    /// until it is written, resized or removed. An encrypted file cannot be
+    /// swapped to, since swap I/O bypasses the filesystem (`swapon`).
+    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        let encrypted = self
+            .state
+            .lock()
+            .inode
+            .is_none_or(|inode| inode.flags & crate::volume::fscrypt::EXT4_ENCRYPT_FL != 0);
+        if encrypted {
+            return None;
+        }
+        self.volume.device.sync_device()
+    }
+
     /// `ext4_fallocate`. The VFS checks (`vfs_fallocate`: argument ranges,
     /// mode combinations, fd mode, file type, immutable/append-only) are the
     /// syscall layer's; what reaches here is a valid request.

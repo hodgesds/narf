@@ -1146,6 +1146,14 @@ pub fn __test_swap_as_for_task_lookup(
     }
 }
 
+/// Test hook: swap the all-spaces lookup, returning the previous one.
+#[doc(hidden)]
+pub fn __test_swap_all_address_spaces_lookup(
+    lookup: Option<AllAsLookupFn>,
+) -> Option<AllAsLookupFn> {
+    core::mem::replace(&mut *ALL_AS_LOOKUP.lock(), lookup)
+}
+
 pub(crate) fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
     (*ALL_AS_LOOKUP.lock())
         .map(|lookup| lookup())
@@ -3102,6 +3110,16 @@ fn open_impl_reserved(
         }
     }
 
+    // `bdev_open` with `BLK_OPEN_EXCL`: an active swap area holds its device
+    // exclusively. mkswap(8) opens this way.
+    if flags & O_EXCL != 0
+        && ops.stat().mode.file_type == narf_filesystem::FileType::Block
+        && narf_filesystem::swapfile::is_active(ops.as_ref())
+    {
+        ctx.set_return(errno_ret(EBUSY));
+        return;
+    }
+
     // Landlock: a self-restricted task's open must be permitted by its
     // active rulesets, else EACCES.
     if !created {
@@ -3150,6 +3168,10 @@ fn open_impl_reserved(
         && ops.stat().mode.file_type == narf_filesystem::FileType::File
         && ops.stat().size != 0
     {
+        if let Err(errno) = swapfile_check(ops.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         // Excluded from writeback, and followed by the cache invalidation:
         // see `mapped_file::size_change_serialized`.
         let Some(outcome) =
@@ -8313,6 +8335,27 @@ fn immutable_check(flags: u32, write: bool, appending: bool) -> Result<(), i64> 
     Ok(())
 }
 
+/// `generic_write_checks` and the other places that refuse to change an
+/// active swap area, whose blocks belong to the swap code: -ETXTBSY. For a
+/// block device `blkdev_write_iter` has the same test.
+pub(crate) fn swapfile_check(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    if narf_filesystem::swapfile::is_active(file) {
+        return Err(ETXTBSY);
+    }
+    Ok(())
+}
+
+/// The inode flags `may_delete` looks at. `IS_SWAPFILE` refuses there just
+/// as `IS_IMMUTABLE` does.
+pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
+    let flags = file.inode_flags();
+    if narf_filesystem::swapfile::is_active(file) {
+        flags | narf_filesystem::FS_IMMUTABLE_FL
+    } else {
+        flags
+    }
+}
+
 /// The `chattr` flags of the inode at `path`, or 0 when nothing there
 /// models them.
 fn path_inode_flags(path: &str) -> u32 {
@@ -11805,6 +11848,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     // it is trimmed, which is how `generic_write_checks` shortening `count`
     // manifests for a vectored write.
     let budget = if is_write {
+        if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         match fsize_check_write(task, off, count, || {
             endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
         }) {
@@ -19960,7 +20007,7 @@ pub(crate) fn entry_owner(
 ) -> Option<(u32, u32, u32)> {
     if let Some(file) = dir.lookup(leaf) {
         let (uid, gid) = file.owners();
-        return Some((uid, gid, file.inode_flags()));
+        return Some((uid, gid, may_delete_flags(file.as_ref())));
     }
     if let Some(sub) = dir.lookup_dir(leaf) {
         let (uid, gid) = sub.dir_owners();
@@ -19970,7 +20017,7 @@ pub(crate) fn entry_owner(
         .and_then(|r| r.ok())
         .map(|file| {
             let (uid, gid) = file.owners();
-            (uid, gid, file.inode_flags())
+            (uid, gid, may_delete_flags(file.as_ref()))
         })
 }
 

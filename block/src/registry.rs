@@ -919,6 +919,9 @@ impl BlockDevice for SyncBlock {
     fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
         self.0.crypto_profile()
     }
+    fn sync_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+        Some(self.0.clone())
+    }
     /// Performed synchronously through
     /// [`BlockDeviceSync::inline_crypt_io`].
     fn submit_inline(

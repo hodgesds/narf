@@ -258,6 +258,10 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     } else {
         endpoint.description.offset()
     };
+    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let count = match fsize_check_write(task, offset, count, || endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File) {
         Ok(c) => c,
         Err(errno) => {

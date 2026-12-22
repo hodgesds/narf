@@ -21,9 +21,10 @@
 //! `SWAPSPACE2` signature in the last 10 bytes of the page.
 //! Slot `i` lives at page `i + 1`; usable slots are
 //! `0..last_page`, so the capacity handed to
-//! `add_swap_area_tiered` is `last_page` pages. Bad pages named
-//! in the header are never written: a batch naming one fails
-//! whole, before any I/O.
+//! `activate_swap_area` is `last_page` pages. Bad pages named
+//! in the header are never written: `swapon` keeps their slots
+//! out of the slot allocator, and a batch naming one anyway
+//! fails whole, before any I/O.
 //!
 //! Bulk is the default, as everywhere in this subsystem: a
 //! contiguous slot run is one coalesced sector write / read
@@ -32,6 +33,13 @@
 //! failure is all-or-nothing in the populated map: bytes may
 //! have reached the platter, but no slot is marked populated,
 //! so the caller rolls the run back exactly as with zram.
+//!
+//! Swap-out runs when memory is short, so staging a run in one
+//! buffer is an optimisation: when the buffer cannot be had,
+//! the pages are transferred one by one from their frames.
+//! Freeing slots starts no I/O. The device hears of unused
+//! space in whole clusters ([`SwapBackend::discard_range`]),
+//! and only for areas that asked for it.
 
 extern crate alloc as alloc_crate;
 
@@ -91,6 +99,8 @@ pub enum SwapHeaderError {
     BadVersion(u32),
     /// `last_page` is zero or past the device end.
     BadLastPage(u32),
+    /// Not enough memory for the area's tables.
+    NoMemory,
     /// `nr_badpages` past the header page's capacity, or a
     /// bad-page entry outside `1..=last_page`.
     BadBadPages,
@@ -104,7 +114,7 @@ pub struct SwapHeader {
     pub last_page: u32,
     pub uuid: [u8; 16],
     pub volume: [u8; 16],
-    /// Bad page numbers (page indices, header page excluded).
+    /// Bad page numbers (page indices, header page excluded), ascending.
     pub badpages: Vec<u32>,
 }
 
@@ -113,7 +123,8 @@ fn u32_at(page: &[u8], off: usize) -> u32 {
 }
 
 /// Parse and validate a swap header page against a device of
-/// `device_pages` pages. Pure: admission I/O lives in
+/// `device_pages` pages. A header written by a machine of the
+/// other byte order is accepted, as in Linux. Pure: admission I/O lives in
 /// [`BlockSwapBackend::admit`].
 pub fn parse_swap_header(
     page: &[u8; ZPAGE_SIZE],
@@ -122,26 +133,37 @@ pub fn parse_swap_header(
     if &page[ZPAGE_SIZE - 10..] != SWAP_SIGNATURE {
         return Err(SwapHeaderError::BadSignature);
     }
-    let version = u32_at(page, OFF_VERSION);
+    let foreign = u32_at(page, OFF_VERSION).swap_bytes() == SWAP_HEADER_VERSION;
+    let field = |off| {
+        let value = u32_at(page, off);
+        if foreign {
+            value.swap_bytes()
+        } else {
+            value
+        }
+    };
+    let version = field(OFF_VERSION);
     if version != SWAP_HEADER_VERSION {
         return Err(SwapHeaderError::BadVersion(version));
     }
-    let last_page = u32_at(page, OFF_LAST_PAGE);
+    let last_page = field(OFF_LAST_PAGE);
     if last_page == 0 || u64::from(last_page) >= device_pages {
         return Err(SwapHeaderError::BadLastPage(last_page));
     }
-    let nr_badpages = u32_at(page, OFF_NR_BADPAGES) as usize;
+    let nr_badpages = field(OFF_NR_BADPAGES) as usize;
     if nr_badpages > MAX_BADPAGES {
         return Err(SwapHeaderError::BadBadPages);
     }
     let mut badpages = Vec::with_capacity(nr_badpages);
     for i in 0..nr_badpages {
-        let bad = u32_at(page, OFF_BADPAGES + i * 4);
+        let bad = field(OFF_BADPAGES + i * 4);
         if bad == 0 || bad > last_page {
             return Err(SwapHeaderError::BadBadPages);
         }
         badpages.push(bad);
     }
+    badpages.sort_unstable();
+    badpages.dedup();
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&page[OFF_UUID..OFF_UUID + 16]);
     let mut volume = [0u8; 16];
@@ -181,8 +203,8 @@ impl<D: SwapBlockIo> BlockSwapBackend<D> {
     /// Admit a device as a swap area: read header page 0,
     /// validate it against the device size, and refuse anything
     /// Linux `swapon` would refuse. The caller registers the
-    /// result with `add_swap_area_tiered(backend, tier,
-    /// capacity_pages(), priority)`.
+    /// result with `activate_swap_area`, passing
+    /// `capacity_pages()` and `bad_slots()`.
     pub fn admit(dev: D) -> Result<Self, SwapHeaderError> {
         let device_pages = dev.sector_count() / SECTORS_PER_PAGE;
         if device_pages < 2 {
@@ -194,11 +216,16 @@ impl<D: SwapBlockIo> BlockSwapBackend<D> {
         let page: &[u8; ZPAGE_SIZE] = page.as_slice().try_into().unwrap();
         let header = parse_swap_header(page, device_pages)?;
         let words = (header.last_page as usize).div_ceil(64);
+        let mut populated = Vec::new();
+        populated
+            .try_reserve_exact(words)
+            .map_err(|_| SwapHeaderError::NoMemory)?;
+        populated.resize(words, 0u64);
         Ok(Self {
             dev,
             header,
             inner: IrqSafeSpinLock::new(BlockInner {
-                populated: alloc_crate::vec![0u64; words],
+                populated,
                 populated_count: 0,
             }),
         })
@@ -211,6 +238,42 @@ impl<D: SwapBlockIo> BlockSwapBackend<D> {
 
     pub fn header(&self) -> &SwapHeader {
         &self.header
+    }
+
+    /// The device the area lives on.
+    pub fn device(&self) -> &D {
+        &self.dev
+    }
+
+    /// Slots of the bad pages.
+    pub fn bad_slots(&self) -> Vec<u64> {
+        self.header
+            .badpages
+            .iter()
+            .map(|page| u64::from(*page) - 1)
+            .collect()
+    }
+
+    /// Discard the whole area, which holds no page yet (Linux
+    /// `discard_swap`, at swapon). The header page is kept.
+    pub fn discard_all(&self) {
+        self.dev.discard_sectors(
+            SECTORS_PER_PAGE,
+            u64::from(self.header.last_page) * SECTORS_PER_PAGE,
+        );
+    }
+
+    /// A buffer for a run of `pages` pages, or `None` when one page needs
+    /// none or memory is too short for it.
+    fn staging(pages: usize) -> Option<Vec<u8>> {
+        if pages < 2 {
+            return None;
+        }
+        let len = pages * ZPAGE_SIZE;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).ok()?;
+        buf.resize(len, 0);
+        Some(buf)
     }
 
     /// Slots currently holding a page.
@@ -233,7 +296,7 @@ impl<D: SwapBlockIo> BlockSwapBackend<D> {
             if page > u64::from(self.header.last_page) {
                 return Err(SwapError::NoSlots);
             }
-            if self.header.badpages.contains(&(page as u32)) {
+            if self.header.badpages.binary_search(&(page as u32)).is_ok() {
                 return Err(SwapError::BackendFull);
             }
         }
@@ -270,18 +333,26 @@ impl<D: SwapBlockIo> SwapBackend for BlockSwapBackend<D> {
             return Err(SwapError::InvalidBatch);
         }
         let first_page = self.validate_run(slots)?;
-        // One coalesced write for the whole run: stage the frames
-        // into a single buffer so the device sees one submission.
-        let mut buf = alloc_crate::vec![0u8; slots.len() * ZPAGE_SIZE];
-        for (i, phys) in pages.iter().enumerate() {
+        let first = first_page * SECTORS_PER_PAGE;
+        let frame = |phys: &PhysAddr| {
             // SAFETY: caller contract — frames unmapped, shootdown
             // done, exclusively owned until this returns.
-            let src = unsafe { core::slice::from_raw_parts(phys.kernel_ptr::<u8>(), ZPAGE_SIZE) };
-            buf[i * ZPAGE_SIZE..(i + 1) * ZPAGE_SIZE].copy_from_slice(src);
-        }
-        self.dev
-            .write_sectors(first_page * SECTORS_PER_PAGE, &buf)
-            .map_err(|_| SwapError::BackendFull)?;
+            unsafe { core::slice::from_raw_parts(phys.kernel_ptr::<u8>(), ZPAGE_SIZE) }
+        };
+        // One coalesced write for the whole run: stage the frames
+        // into a single buffer so the device sees one submission.
+        let written = if let Some(mut buf) = Self::staging(pages.len()) {
+            for (phys, out) in pages.iter().zip(buf.chunks_exact_mut(ZPAGE_SIZE)) {
+                out.copy_from_slice(frame(phys));
+            }
+            self.dev.write_sectors(first, &buf)
+        } else {
+            pages.iter().enumerate().try_for_each(|(i, phys)| {
+                self.dev
+                    .write_sectors(first + i as u64 * SECTORS_PER_PAGE, frame(phys))
+            })
+        };
+        written.map_err(|()| SwapError::BackendFull)?;
         let mut inner = self.inner.lock();
         for slot in slots {
             Self::set_populated(&mut inner, slot.raw(), true);
@@ -312,16 +383,25 @@ impl<D: SwapBlockIo> SwapBackend for BlockSwapBackend<D> {
                 return Err(SwapError::SlotNotFound);
             }
         }
-        let mut buf = alloc_crate::vec![0u8; slots.len() * ZPAGE_SIZE];
-        self.dev
-            .read_sectors(first_page * SECTORS_PER_PAGE, &mut buf)
-            .map_err(|_| SwapError::BackendFull)?;
-        for (i, phys) in pages.iter().enumerate() {
+        let first = first_page * SECTORS_PER_PAGE;
+        let frame = |phys: &PhysAddr| {
             // SAFETY: caller contract — fresh exclusive frames,
             // unpublished until the whole batch returns Ok.
-            let dst =
-                unsafe { core::slice::from_raw_parts_mut(phys.kernel_mut_ptr::<u8>(), ZPAGE_SIZE) };
-            dst.copy_from_slice(&buf[i * ZPAGE_SIZE..(i + 1) * ZPAGE_SIZE]);
+            unsafe { core::slice::from_raw_parts_mut(phys.kernel_mut_ptr::<u8>(), ZPAGE_SIZE) }
+        };
+        if let Some(mut buf) = Self::staging(pages.len()) {
+            self.dev
+                .read_sectors(first, &mut buf)
+                .map_err(|()| SwapError::BackendFull)?;
+            for (phys, page) in pages.iter().zip(buf.chunks_exact(ZPAGE_SIZE)) {
+                frame(phys).copy_from_slice(page);
+            }
+        } else {
+            for (i, phys) in pages.iter().enumerate() {
+                self.dev
+                    .read_sectors(first + i as u64 * SECTORS_PER_PAGE, frame(phys))
+                    .map_err(|()| SwapError::BackendFull)?;
+            }
         }
         Ok(())
     }
@@ -331,26 +411,18 @@ impl<D: SwapBlockIo> SwapBackend for BlockSwapBackend<D> {
     }
 
     fn discard_batch(&self, slots: &[SwapSlot]) {
-        let mut runs: Vec<(u64, u64)> = Vec::new();
-        {
-            let mut inner = self.inner.lock();
-            for slot in slots {
-                if slot.raw() < self.capacity_pages() as u64
-                    && Self::is_populated(&inner, slot.raw())
-                {
-                    Self::set_populated(&mut inner, slot.raw(), false);
-                    if let Some(page) = Self::slot_page(*slot) {
-                        match runs.last_mut() {
-                            Some((start, len)) if *start + *len == page => *len += 1,
-                            _ => runs.push((page, 1)),
-                        }
-                    }
-                }
+        let mut inner = self.inner.lock();
+        for slot in slots {
+            if slot.raw() < self.capacity_pages() as u64 {
+                Self::set_populated(&mut inner, slot.raw(), false);
             }
         }
-        for (page, pages) in runs {
+    }
+
+    fn discard_range(&self, base: SwapSlot, slots: u64) {
+        if let Some(page) = Self::slot_page(base) {
             self.dev
-                .discard_sectors(page * SECTORS_PER_PAGE, pages * SECTORS_PER_PAGE);
+                .discard_sectors(page * SECTORS_PER_PAGE, slots * SECTORS_PER_PAGE);
         }
     }
 }
@@ -500,15 +572,20 @@ mod tests {
         }
         dev.fail_writes
             .store(false, core::sync::atomic::Ordering::Relaxed);
-        // Discard releases and TRIMs the coalesced run.
+        // Discard releases the slots without I/O; the device is told of
+        // unused space a range at a time.
         backend.discard_batch(&slots);
         if backend.populated_pages() != 0
             || backend.read(SwapSlot(0), &mut out) != Err(SwapError::SlotNotFound)
         {
             return TestResult::Fail("discard did not release");
         }
+        if !dev.discards.lock().is_empty() {
+            return TestResult::Fail("freeing slots started a discard");
+        }
+        backend.discard_range(SwapSlot(0), 4);
         if dev.discards.lock().as_slice() != [(SECTORS_PER_PAGE, 4 * SECTORS_PER_PAGE)] {
-            return TestResult::Fail("discard not coalesced");
+            return TestResult::Fail("range discard missed the slots' sectors");
         }
         for phys in src.iter().chain(dst.iter()).chain(bad_src.iter()) {
             crate::frame::free_frame(crate::frame::PhysFrame::new(*phys));
@@ -516,4 +593,31 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/swap", smoke_swap_block_batch_round_trip);
+
+    /// A header written with the other byte order describes the same area.
+    fn smoke_swap_block_foreign_endian_header() -> TestResult {
+        let dev = RamDev::new(64, &[9, 7]);
+        {
+            let mut data = dev.data.lock();
+            for off in [
+                OFF_VERSION,
+                OFF_LAST_PAGE,
+                OFF_NR_BADPAGES,
+                OFF_BADPAGES,
+                OFF_BADPAGES + 4,
+            ] {
+                data[off..off + 4].reverse();
+            }
+        }
+        match BlockSwapBackend::admit(dev) {
+            Ok(area)
+                if area.capacity_pages() == 63 && area.bad_slots() == alloc_crate::vec![6, 8] =>
+            {
+                TestResult::Pass
+            }
+            Ok(_) => TestResult::Fail("byte-swapped header misread"),
+            Err(_) => TestResult::Fail("byte-swapped header refused"),
+        }
+    }
+    kernel_test_in!("memory/swap", smoke_swap_block_foreign_endian_header);
 }

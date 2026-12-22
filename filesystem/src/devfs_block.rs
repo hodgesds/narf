@@ -538,6 +538,11 @@ impl FileOps for BlockFile {
         self.rdev
     }
 
+    fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+        // A node may show a window of its device only.
+        (self.start_lba == 0 && self.lba_count == self.dev.capacity()).then(|| self.dev.clone())
+    }
+
     fn ino(&self) -> u64 {
         0xd002_0000_0000_0000 | self.rdev.wrapping_add(1)
     }

@@ -4425,6 +4425,40 @@ names resolved by hash and cookie, encrypted symlinks, the hidden `c`
 context attribute, the same lookup and open checks, and the fscrypt ioctls
 (`SET_ENCRYPTION_POLICY` is `EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
 
+### 3.19 Swap files and `/proc/swaps` (`filesystem/src/swapfile.rs`)
+
+```rust
+pub fn activate(path: String, file: Arc<dyn FileOps>, options: SwapOnOptions)
+    -> Result<(), SwapOnError>;
+pub fn swap_type_of(file: &dyn FileOps) -> Option<u8>;
+pub fn deactivated(swap_type: u8);
+pub fn is_active(file: &dyn FileOps) -> bool;      // IS_SWAPFILE
+pub fn device_is_active(name: &str) -> bool;
+pub fn totals() -> (u64, u64);                     // si_swapinfo, in pages
+// FileOps
+fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>>;
+```
+
+Swap I/O goes to the blocks of the area's device and bypasses the filesystem,
+as on Linux. `activate` syncs the file, reads the `mkswap` header, asks
+`FileOps::bmap` for the block of every page up to the header's `last_page`, and
+keeps the runs. A hole, a page that is not contiguous and page-aligned on the
+device, bad pages in a file's header, an encrypted file, and a filesystem
+without `bmap` and `swap_device` are `EINVAL`. ext2, ext3 and ext4 provide both;
+Btrfs, FAT and tmpfs do not. A block node is used whole.
+
+While an area is active its file's blocks belong to the swap code. The system
+call layer therefore refuses, with Linux's errnos, to write, shrink, `fallocate`
+or map it shared and writable (`ETXTBSY`), and to unlink or rename it (`EPERM`).
+An active device cannot be opened with `O_EXCL` or mounted (`EBUSY`), and a
+mounted device cannot be activated. Two names of one inode, or two nodes of one
+device, are one area.
+
+`/proc/swaps` prints `swap_show`'s lines. Only areas `swapon(2)` activated are
+listed; `/proc/meminfo` and `sysinfo(2)` count every area that has a size. An
+open file polls `POLLERR | POLLPRI` once after each swapon or swapoff
+(`swaps_poll`).
+
 ## 4. Invariants & safety properties
 
 - **No ambient root.** A task that holds no `Cap<FileNode, _>` can

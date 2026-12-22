@@ -19269,6 +19269,9 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Mount, "mount", RawFnHandler(sys_mount));
     table.install_raw(Syscall::Umount2, "umount2", RawFnHandler(sys_umount2));
     table.install_raw(Syscall::Quotactl, "quotactl", RawFnHandler(sys_quotactl));
+    // x86_64 only: the variants have no aarch64 wire number.
+    table.install_raw(Syscall::Swapon, "swapon", RawFnHandler(sys_swapon));
+    table.install_raw(Syscall::Swapoff, "swapoff", RawFnHandler(sys_swapoff));
     table.install_raw(Syscall::Statfs, "statfs", RawFnHandler(sys_statfs));
     table.install_raw(Syscall::Fstatfs, "fstatfs", RawFnHandler(sys_fstatfs));
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
@@ -21734,6 +21737,8 @@ mod handler_sys_stat_linux;
 mod handler_sys_statfs;
 #[path = "sys_statx.rs"]
 mod handler_sys_statx;
+#[path = "sys_swapon.rs"]
+mod handler_sys_swapon;
 #[path = "sys_symlink.rs"]
 mod handler_sys_symlink;
 #[path = "sys_symlinkat.rs"]
@@ -22105,6 +22110,7 @@ pub(crate) use {
     handler_sys_socketpair::sys_socketpair,
     handler_sys_splice::sys_splice,
     handler_sys_statfs::sys_statfs,
+    handler_sys_swapon::{sys_swapoff, sys_swapon},
     handler_sys_symlink::{symlink_absolute, sys_symlink},
     handler_sys_symlinkat::sys_symlinkat,
     handler_sys_sync::sys_sync,

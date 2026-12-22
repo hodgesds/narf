@@ -4399,6 +4399,23 @@ kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
 sockets cannot be added, and a socket leaves its maps on close rather
 than when its connection ends.
 
+### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
+
+x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
+yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+
+`swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
+`CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
+then the open of the path for reading and writing. The default priority is -1
+for every area, as in current Linux (older releases count down from -2), and
+areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area once and freed clusters later;
+`_ONCE` and `_PAGES` select one of the two.
+
+`swapoff(path)` stops new pages, then reads every page back into the address
+spaces that own it. A pending signal (`EINTR`) or a lack of memory (`ENOMEM`)
+puts the area back into use. The pages of a process that exits meanwhile are
+dropped with it.
+
 ## 4. Invariants & safety properties
 
 - No ambient authority: a new process has only the caps explicitly granted.

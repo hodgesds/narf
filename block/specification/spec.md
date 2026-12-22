@@ -51,6 +51,10 @@ pub trait BlockDevice: Send + Sync {
     /// submitted). Required by `abi/` §3.1 cancellation protocol.
     fn cancel(&self, tag: u64) -> impl Future<Output = CancelResult>;
 
+    /// The registered device underneath, with the same block numbers, for swap
+    /// files; default `None`.
+    fn sync_device(&self) -> Option<Arc<dyn BlockDeviceSync>>;
+
     /// Inline encryption (§3.9); defaults: no profile, submit_inline refuses.
     fn crypto_profile(&self) -> Option<Arc<blk_crypto::CryptoProfile>>;
     fn submit_inline(&self, req: BlockRequest, crypt: blk_crypto::InlineCrypt)

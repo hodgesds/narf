@@ -83,6 +83,10 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
         finish_sendfile(ctx, offset_ptr, initial_offset, -EBADF);
         return;
     }
+    if let Err(errno) = swapfile_check(output.ops.as_ref()) {
+        finish_sendfile(ctx, offset_ptr, initial_offset, -errno);
+        return;
+    }
     let count = core::cmp::min(requested, MAX_RW_COUNT);
     // A non-pipe output goes through do_splice_direct: rw_verify_area(WRITE,
     // out, &out->f_pos, count), then O_APPEND -> -EINVAL.

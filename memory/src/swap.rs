@@ -373,11 +373,21 @@ pub trait SwapBackend: Send + Sync + 'static {
 
     /// Release a complete slot run. Backends should override this when a
     /// single lock acquisition or one storage discard command can cover it.
+    ///
+    /// Teardown calls this with interrupts off and under memory pressure, so
+    /// it must neither allocate nor start I/O. Telling the storage that whole
+    /// clusters are unused is [`SwapBackend::discard_range`]'s job.
     fn discard_batch(&self, slots: &[SwapSlot]) {
         for slot in slots {
             self.discard(*slot);
         }
     }
+
+    /// Tell the storage that the slots `[base, base + slots)`, none of them
+    /// in use, hold nothing (Linux `discard_swap_cluster`). May block; called
+    /// with no lock held, and only for areas activated with
+    /// [`SwapAreaSpec::discard_clusters`].
+    fn discard_range(&self, _base: SwapSlot, _slots: u64) {}
 
     /// Pages this backend holds in RAM that reclaim can demote to a
     /// slower tier (Linux zswap's shrinker `count_objects`). Zero for a
@@ -608,8 +618,10 @@ const SLOTS_PER_CLUSTER: usize = SWAP_BATCH_PAGES_MAX;
 /// released. It is neither allocatable nor referable until
 /// [`SlotAllocator::free_slot`] returns it.
 const SLOT_RETIRING: u32 = u32::MAX;
+/// A slot on a bad block, never handed out (Linux `SWAP_MAP_BAD`).
+const SLOT_BAD: u32 = SLOT_RETIRING - 1;
 /// Largest reference count one slot can carry.
-const SLOT_REFS_MAX: u32 = SLOT_RETIRING - 1;
+const SLOT_REFS_MAX: u32 = SLOT_BAD - 1;
 
 /// Partly used clusters [`SlotAllocator::alloc_extent`] examines for a full
 /// run before it settles for the longest shorter one it has seen.
@@ -623,6 +635,20 @@ struct SlotCluster {
     refs: Vec<u32>,
     /// Slots of this cluster whose count is 0.
     free: usize,
+    /// Slots of this cluster that are [`SLOT_BAD`].
+    bad: usize,
+    discard: ClusterDiscard,
+}
+
+/// Where an unused cluster is on its way to being discarded.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ClusterDiscard {
+    /// Nothing to discard; the cluster's free slots can be handed out.
+    None,
+    /// The last slot in use was freed and the storage has not been told.
+    Pending,
+    /// The discard is being issued.
+    Issuing,
 }
 
 impl SlotCluster {
@@ -633,7 +659,17 @@ impl SlotCluster {
         refs.try_reserve_exact(usable)
             .map_err(|_| SwapError::NoSlots)?;
         refs.resize(usable, 0);
-        Ok(Self { refs, free: usable })
+        Ok(Self {
+            refs,
+            free: usable,
+            bad: 0,
+            discard: ClusterDiscard::None,
+        })
+    }
+
+    /// No slot of the cluster is in use.
+    fn is_unused(&self) -> bool {
+        self.free + self.bad == self.refs.len()
     }
 
     /// The first run of `n` free slots, or the longest shorter one, as
@@ -695,8 +731,15 @@ struct SlotAllocator {
     high_water: u64,
     /// Slots in use: referenced or retiring.
     used: u64,
+    /// Slots that are [`SLOT_BAD`].
+    bad: u64,
     /// Every cluster below this index is full.
     first_free: usize,
+    /// Discard a cluster before its slots are reused once they all were
+    /// freed (Linux `SWP_PAGE_DISCARD`).
+    discard_clusters: bool,
+    /// Clusters that are [`ClusterDiscard::Pending`].
+    pending_discards: usize,
     clusters: Vec<SlotCluster>,
 }
 
@@ -706,7 +749,10 @@ impl SlotAllocator {
             capacity: None,
             high_water: 0,
             used: 0,
+            bad: 0,
             first_free: 0,
+            discard_clusters: false,
+            pending_discards: 0,
             clusters: Vec::new(),
         }
     }
@@ -730,6 +776,53 @@ impl SlotAllocator {
             slots.push_cluster()?;
         }
         Ok(slots)
+    }
+
+    /// Take a free slot out of use for good.
+    fn mark_bad(&mut self, slot: u64) {
+        let Some(count) = self.count_mut(slot) else {
+            return;
+        };
+        if *count != 0 {
+            return;
+        }
+        *count = SLOT_BAD;
+        let cluster = &mut self.clusters[(slot / SLOTS_PER_CLUSTER as u64) as usize];
+        cluster.free -= 1;
+        cluster.bad += 1;
+        self.bad += 1;
+    }
+
+    /// Slots that can hold a page; `None` for an unbounded area.
+    fn usable(&self) -> Option<u64> {
+        self.capacity.map(|capacity| capacity - self.bad)
+    }
+
+    /// Take one cluster off the pending list to be discarded, as
+    /// `(first slot, length)`. It stays out of use until
+    /// [`Self::finish_discard`].
+    fn start_discard(&mut self) -> Option<(u64, u64)> {
+        if self.pending_discards == 0 {
+            return None;
+        }
+        let index = self
+            .clusters
+            .iter()
+            .position(|cluster| cluster.discard == ClusterDiscard::Pending)?;
+        self.pending_discards -= 1;
+        self.clusters[index].discard = ClusterDiscard::Issuing;
+        Some((
+            index as u64 * SLOTS_PER_CLUSTER as u64,
+            self.clusters[index].refs.len() as u64,
+        ))
+    }
+
+    /// The discard of the cluster starting at `base` is done.
+    fn finish_discard(&mut self, base: u64) {
+        let index = (base / SLOTS_PER_CLUSTER as u64) as usize;
+        if let Some(cluster) = self.clusters.get_mut(index) {
+            cluster.discard = ClusterDiscard::None;
+        }
     }
 
     /// Append the next cluster, clipped to the capacity.
@@ -795,6 +888,10 @@ impl SlotAllocator {
                 if index == self.first_free {
                     self.first_free += 1;
                 }
+                index += 1;
+                continue;
+            }
+            if cluster.discard != ClusterDiscard::None {
                 index += 1;
                 continue;
             }
@@ -878,12 +975,17 @@ impl SlotAllocator {
         let Some(count) = self.count_mut(slot) else {
             return;
         };
-        if *count == 0 {
+        if *count == 0 || *count == SLOT_BAD {
             return;
         }
         *count = 0;
         let index = (slot / SLOTS_PER_CLUSTER as u64) as usize;
-        self.clusters[index].free += 1;
+        let cluster = &mut self.clusters[index];
+        cluster.free += 1;
+        if self.discard_clusters && cluster.is_unused() {
+            cluster.discard = ClusterDiscard::Pending;
+            self.pending_discards += 1;
+        }
         self.first_free = self.first_free.min(index);
         self.used -= 1;
         self.lower_high_water();
@@ -907,11 +1009,14 @@ impl SlotAllocator {
             let top = self.high_water - 1;
             let index = (top / SLOTS_PER_CLUSTER as u64) as usize;
             let cluster = &self.clusters[index];
-            if cluster.free == cluster.refs.len() {
+            if cluster.is_unused() {
                 self.high_water = index as u64 * SLOTS_PER_CLUSTER as u64;
                 continue;
             }
-            if cluster.refs[(top % SLOTS_PER_CLUSTER as u64) as usize] != 0 {
+            if !matches!(
+                cluster.refs[(top % SLOTS_PER_CLUSTER as u64) as usize],
+                0 | SLOT_BAD
+            ) {
                 break;
             }
             self.high_water = top;
@@ -979,8 +1084,10 @@ pub struct SwapAreaDesc {
     pub swap_type: u8,
     pub tier: SwapTier,
     pub priority: i32,
-    /// `None` = unbounded legacy area.
+    /// Pages the area can hold, bad ones excluded (the size `/proc/swaps`
+    /// shows). `None` = unbounded legacy area.
     pub capacity_pages: Option<u64>,
+    /// Slots in use.
     pub resident: u64,
     pub pages_out: u64,
     pub pages_in: u64,
@@ -999,9 +1106,15 @@ struct SwapArea {
     /// Read only by the x86_64 swap-out allocator; aarch64 paging is a stub.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     priority: i32,
-    /// Slots holding a paged-out page, for `swap_stats`. A slot that `fork`
-    /// shared between several swap PTEs counts once.
-    resident: u64,
+    /// New pages may be written here. Clear while swapoff empties the area
+    /// (Linux `SWP_WRITEOK`).
+    writable: bool,
+    /// When a slot was last allocated here, in allocations: areas of equal
+    /// priority take turns.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    last_turn: u64,
+    /// Cluster discards being issued.
+    discards_in_flight: u32,
     /// Total pages ever paged out, for `swap_stats`.
     pages_out: u64,
     /// Total pages ever faulted back in, for `swap_stats`.
@@ -1031,7 +1144,9 @@ impl SwapArea {
             tier,
             slots,
             priority,
-            resident: 0,
+            writable: true,
+            last_turn: 0,
+            discards_in_flight: 0,
             pages_out: 0,
             pages_in: 0,
             pages_moved_in: 0,
@@ -1043,12 +1158,16 @@ impl SwapArea {
 /// areas indexed by `swap_type`.
 struct SwapAreas {
     areas: [Option<SwapArea>; MAX_SWAP_AREAS],
+    /// Allocations so far; see [`SwapArea::last_turn`].
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    turn: u64,
 }
 
 impl SwapAreas {
     const fn new() -> Self {
         Self {
             areas: [const { None }; MAX_SWAP_AREAS],
+            turn: 0,
         }
     }
 
@@ -1058,9 +1177,9 @@ impl SwapAreas {
     }
 
     /// Allocate a run of up to `max` slots from the highest-priority area
-    /// with a free slot (ties broken by lowest index), so an area is filled
-    /// before a lower-priority one is used even when its free space is too
-    /// fragmented for the whole run. Returns
+    /// with a free slot, so an area is filled before a lower-priority one is
+    /// used even when its free space is too fragmented for the whole run.
+    /// Areas of equal priority take turns, run by run. Returns
     /// `(swap_type, base_slot, length, backend)`.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fn alloc_extent_by_priority(
@@ -1069,32 +1188,20 @@ impl SwapAreas {
     ) -> Result<(u8, u64, usize, Arc<dyn SwapBackend>), SwapError> {
         let mut tried = [false; MAX_SWAP_AREAS];
         loop {
-            // Pick the highest-priority not-yet-tried installed area.
-            let mut best: Option<usize> = None;
-            for (i, slot) in self.areas.iter().enumerate() {
-                if tried[i] {
-                    continue;
-                }
-                let Some(area) = slot.as_ref() else { continue };
-                match best {
-                    None => best = Some(i),
-                    Some(b) => {
-                        // Lower index already wins ties, so only a strictly
-                        // higher priority replaces the incumbent.
-                        if area.priority > self.areas[b].as_ref().unwrap().priority {
-                            best = Some(i);
-                        }
-                    }
-                }
-            }
-            let Some(i) = best else {
-                // No installed area (or every one is full).
-                return Err(SwapError::NoSlots);
-            };
-            tried[i] = true;
-            let area = self.areas[i].as_mut().unwrap();
+            // The next area in order; `NoSlots` once none is left.
+            let (index, area) = self
+                .areas
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, area)| area.as_mut().map(|area| (index, area)))
+                .filter(|(index, area)| area.writable && !tried[*index])
+                .min_by_key(|(_, area)| (core::cmp::Reverse(area.priority), area.last_turn))
+                .ok_or(SwapError::NoSlots)?;
+            tried[index] = true;
             if let Ok((base, len)) = area.slots.alloc_extent(max) {
-                return Ok((i as u8, base, len, area.backend.clone()));
+                self.turn += 1;
+                area.last_turn = self.turn;
+                return Ok((index as u8, base, len, area.backend.clone()));
             }
         }
     }
@@ -1125,7 +1232,8 @@ static SWAP: IrqSafeSpinLock<SwapAreas> = IrqSafeSpinLock::new(SwapAreas::new())
 /// Snapshot of swap counters for `/proc`-style diagnostics + tests.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwapStats {
-    /// Pages currently resident in swap (paged out, not yet faulted in).
+    /// Slots in use: paged out and not yet faulted in, or being written. A
+    /// slot that `fork` shared between several swap PTEs counts once.
     pub resident: u64,
     /// Slots ever handed out (high-water mark of the allocator).
     pub slots_high_water: u64,
@@ -1235,17 +1343,124 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
     tier: SwapTier,
     capacity_pages: u64,
 ) -> Option<u8> {
+    activate_swap_area(SwapAreaSpec {
+        backend: Arc::new(backend),
+        priority,
+        tier,
+        capacity_pages,
+        bad_slots: &[],
+        discard_clusters: false,
+    })
+    .ok()
+}
+
+/// What [`activate_swap_area`] is to install.
+pub struct SwapAreaSpec<'a> {
+    pub backend: Arc<dyn SwapBackend>,
+    pub priority: i32,
+    pub tier: SwapTier,
+    /// Slots of the area, bad ones included.
+    pub capacity_pages: u64,
+    /// Slots that must never be used.
+    pub bad_slots: &'a [u64],
+    /// Hand freed clusters to [`SwapBackend::discard_range`] before they are
+    /// used again (Linux `SWAP_FLAG_DISCARD_PAGES`).
+    pub discard_clusters: bool,
+}
+
+impl core::fmt::Debug for SwapAreaSpec<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SwapAreaSpec")
+            .field("backend", &self.backend.name())
+            .field("priority", &self.priority)
+            .field("capacity_pages", &self.capacity_pages)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why [`activate_swap_area`] failed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ActivateSwapError {
+    /// All [`MAX_SWAP_AREAS`] ids are taken.
+    TableFull,
+    /// The slot reference counts could not be allocated.
+    NoMemory,
+    /// The area has no usable slot.
+    Empty,
+}
+
+/// Install a swap area and let page-out use it, returning its `swap_type`
+/// (the `swapon(2)` core).
+pub fn activate_swap_area(spec: SwapAreaSpec<'_>) -> Result<u8, ActivateSwapError> {
     // Sized by the area, so built before the lock is taken.
-    let slots = SlotAllocator::try_with_capacity(capacity_pages).ok()?;
-    let area = SwapArea::tiered(Arc::new(backend), priority, tier, slots);
+    let mut slots = SlotAllocator::try_with_capacity(spec.capacity_pages)
+        .map_err(|_| ActivateSwapError::NoMemory)?;
+    for slot in spec.bad_slots {
+        slots.mark_bad(*slot);
+    }
+    if slots.usable() == Some(0) {
+        return Err(ActivateSwapError::Empty);
+    }
+    slots.discard_clusters = spec.discard_clusters;
+    let area = SwapArea::tiered(spec.backend, spec.priority, spec.tier, slots);
     let index = {
         let mut swap = SWAP.lock();
-        let index = swap.areas.iter().position(Option::is_none)?;
+        let index = swap
+            .areas
+            .iter()
+            .position(Option::is_none)
+            .ok_or(ActivateSwapError::TableFull)?;
         swap.areas[index] = Some(area);
         index
     };
     ensure_swap_shrinker();
-    Some(index as u8)
+    Ok(index as u8)
+}
+
+/// Stop, or resume, writing pages to an area. `swapoff(2)` stops first, reads
+/// every page back and then removes the area; it resumes when it gives up.
+/// `false` when there is no such area or it already is in that state, so of
+/// two concurrent swapoffs only one proceeds.
+pub fn set_swap_area_writable(swap_type: u8, writable: bool) -> bool {
+    match SWAP.lock().area_mut(swap_type) {
+        Some(area) if area.writable != writable => {
+            area.writable = writable;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Slots of an area that are in use, or `None` when there is no such area.
+pub fn swap_area_used(swap_type: u8) -> Option<u64> {
+    SWAP.lock().area_mut(swap_type).map(|area| area.slots.used)
+}
+
+/// Issue the discards that freed clusters are waiting for (Linux
+/// `swap_do_scheduled_discard`). May block on the devices, so it is called
+/// with no lock held, at the start of each page-out batch.
+pub fn flush_swap_discards() {
+    for ty in 0..MAX_SWAP_AREAS as u8 {
+        loop {
+            let (backend, base, len) = {
+                let mut swap = SWAP.lock();
+                let Some(area) = swap.area_mut(ty) else {
+                    break;
+                };
+                let Some((base, len)) = area.slots.start_discard() else {
+                    break;
+                };
+                // Keeps swapoff from removing the area under the I/O.
+                area.discards_in_flight += 1;
+                (area.backend.clone(), base, len)
+            };
+            backend.discard_range(SwapSlot(base), len);
+            if let Some(area) = SWAP.lock().area_mut(ty) {
+                area.slots.finish_discard(base);
+                area.discards_in_flight -= 1;
+            }
+        }
+    }
 }
 
 /// Why [`remove_swap_area`] refused.
@@ -1253,31 +1468,31 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
 pub enum RemoveSwapError {
     /// No area is installed at that `swap_type`.
     NotFound,
-    /// The area still holds resident pages. Linux `swapoff`
-    /// drains them back into RAM first; NARF has no drain walk
-    /// yet, so removal refuses instead of orphaning the swap
-    /// PTEs that name this area.
+    /// That many slots are in use, or, with 0, a cluster is being discarded.
+    /// `swapoff(2)` first reads every page back with
+    /// [`crate::address_space::AddressSpace::unuse_swap_area`].
     Resident(u64),
 }
 
-/// Remove the swap area at `swap_type` (the `swapoff(2)` core),
-/// freeing the id for a later [`add_swap_area`]. Refuses while
-/// pages are resident (see [`RemoveSwapError::Resident`]); the
-/// area is untouched on refusal.
+/// Remove the swap area at `swap_type`, freeing the id. Refuses, leaving the
+/// area untouched, while a slot is in use: a swap PTE would name the area.
 pub fn remove_swap_area(swap_type: u8) -> Result<(), RemoveSwapError> {
-    let mut swap = SWAP.lock();
-    let slot = swap
-        .areas
-        .get_mut(usize::from(swap_type))
-        .ok_or(RemoveSwapError::NotFound)?;
-    match slot {
-        None => Err(RemoveSwapError::NotFound),
-        Some(area) if area.resident != 0 => Err(RemoveSwapError::Resident(area.resident)),
-        Some(_) => {
-            *slot = None;
-            Ok(())
+    // Dropped after the lock: it frees the area's tables.
+    let _removed = {
+        let mut swap = SWAP.lock();
+        let slot = swap
+            .areas
+            .get_mut(usize::from(swap_type))
+            .ok_or(RemoveSwapError::NotFound)?;
+        match slot {
+            None => return Err(RemoveSwapError::NotFound),
+            Some(area) if area.slots.used != 0 || area.discards_in_flight != 0 => {
+                return Err(RemoveSwapError::Resident(area.slots.used))
+            }
+            Some(_) => slot.take(),
         }
-    }
+    };
+    Ok(())
 }
 
 /// Snapshot every installed area, lowest `swap_type` first.
@@ -1290,8 +1505,8 @@ pub fn swap_area_descs() -> Vec<SwapAreaDesc> {
                 swap_type: i as u8,
                 tier: area.tier,
                 priority: area.priority,
-                capacity_pages: area.slots.capacity,
-                resident: area.resident,
+                capacity_pages: area.slots.usable(),
+                resident: area.slots.used,
                 pages_out: area.pages_out,
                 pages_in: area.pages_in,
                 pages_moved_in: area.pages_moved_in,
@@ -1336,13 +1551,13 @@ pub fn swap_stats() -> SwapStats {
     let mut capacity: Option<u64> = Some(0);
     for area in swap.areas.iter().flatten() {
         let (hw, free) = area.slots.stats();
-        stats.resident += area.resident;
+        stats.resident += area.slots.used;
         stats.slots_high_water += hw;
         stats.slots_free += free;
         stats.pages_out += area.pages_out;
         stats.pages_in += area.pages_in;
         stats.pages_moved += area.pages_moved_in;
-        capacity = match (capacity, area.slots.capacity) {
+        capacity = match (capacity, area.slots.usable()) {
             (Some(total), Some(area_capacity)) => Some(total + area_capacity),
             _ => None,
         };
@@ -1540,11 +1755,13 @@ unsafe fn restore_swap_out_leaves(
 }
 
 /// Atomically replace a same-root set of expected swap leaves with restored
-/// present mappings under one page-table lock acquisition.
+/// present mappings, or with empty leaves if `map` is clear, under one
+/// page-table lock acquisition.
 #[cfg(target_arch = "x86_64")]
 unsafe fn commit_swap_in_batch(
     pml4_phys: PhysAddr,
     entries: &[SwapInCommit],
+    map: bool,
 ) -> Result<(), SwapError> {
     use crate::paging::{PageTableEntry, PtFlags};
 
@@ -1559,10 +1776,14 @@ unsafe fn commit_swap_in_batch(
     }
     for entry in entries {
         let leaf = walk_to_leaf(pml4_phys, entry.virt).ok_or(SwapError::MapFailed)?;
-        let present = PageTableEntry::new(entry.phys, entry.flags | PtFlags::PRESENT).raw();
+        let restored = if map {
+            PageTableEntry::new(entry.phys, entry.flags | PtFlags::PRESENT).raw()
+        } else {
+            0
+        };
         // SAFETY: validation proved the expected swap entry is still present
         // and the root lock prevents a concurrent fault from winning midway.
-        unsafe { core::ptr::write_volatile(leaf, present) };
+        unsafe { core::ptr::write_volatile(leaf, restored) };
     }
     // A not-present -> present transition needs no remote shootdown, but this
     // CPU may retain negative paging-structure-cache state. Retire the batch
@@ -1722,6 +1943,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
     //       with room, and carry its backend + type. A fragmented area may
     //       only have a shorter run: the pages past it stay resident, and
     //       the caller sees them missing from the count. ──
+    flush_swap_discards();
     let (swap_type, base, n, backend) = SWAP.lock().alloc_extent_by_priority(resolved.len())?;
     resolved.truncate(n);
     let slot_run: Vec<SwapSlot> = (0..n as u64).map(|k| SwapSlot(base + k)).collect();
@@ -1855,7 +2077,6 @@ pub(crate) unsafe fn swap_out_batch_owned(
     {
         let mut swap = SWAP.lock();
         if let Some(area) = swap.area_mut(swap_type) {
-            area.resident += done as u64;
             area.pages_out += done as u64;
         }
     }
@@ -1944,16 +2165,21 @@ pub unsafe fn swap_out_plan(plan: &crate::reclaim::ReclaimBatchPlan) -> SwapBatc
 /// Returned physical addresses preserve request order.
 #[cfg(target_arch = "x86_64")]
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError> {
-    swap_in_batch_owned(requests, |_| {})
+    swap_in_batch_owned(requests, true, |_| {})
 }
 
 /// Ownership-integrated implementation used by the AddressSpace fault path.
 /// `publish` runs after present PTEs are committed but before swap slots are
 /// discarded, so region backing becomes authoritative before the transaction
 /// can complete.
+///
+/// With `map` clear the leaves are emptied instead of mapping the restored
+/// frames: the pages of a `PROT_NONE` region are resident without a leaf, as
+/// `mprotect(PROT_NONE)` leaves them.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn swap_in_batch_owned(
     requests: &[SwapInRequest],
+    map: bool,
     publish: impl FnOnce(&[PhysAddr]),
 ) -> Result<Vec<PhysAddr>, SwapError> {
     if requests.is_empty() {
@@ -2021,8 +2247,7 @@ pub(crate) fn swap_in_batch_owned(
     }
     let phys: Vec<PhysAddr> = frames.iter().map(|frame| frame.start_address()).collect();
     // Read each page from ITS OWN area's backend — a consecutive fault run can
-    // span areas if the pages were paged out in separate batches. Grouped by
-    // swap_type so each backend still does one coalesced read.
+    // span areas if the pages were paged out in separate batches.
     if let Err(error) = read_pages_by_area(&expected, &phys) {
         for frame in frames {
             crate::frame::free_frame(frame);
@@ -2043,7 +2268,7 @@ pub(crate) fn swap_in_batch_owned(
         .collect();
     // SAFETY: all requests name the validated root and unique aligned leaves;
     // fresh frames remain exclusively owned until this all-or-nothing commit.
-    if unsafe { commit_swap_in_batch(root, &commits) }.is_err() {
+    if unsafe { commit_swap_in_batch(root, &commits, map) }.is_err() {
         for frame in frames {
             crate::frame::free_frame(frame);
         }
@@ -2060,27 +2285,22 @@ pub(crate) fn swap_in_batch_owned(
     Ok(phys)
 }
 
-/// Read pages back from their areas, grouped by `swap_type` so each backend
-/// does one coalesced read. `phys[i]` receives `expected[i]`'s page.
+/// Read pages back from their areas. `phys[i]` receives `expected[i]`'s page.
+/// Pages in neighbouring slots, in ascending order, share one backend call; a
+/// block backend turns it into one transfer.
 #[cfg(target_arch = "x86_64")]
 fn read_pages_by_area(expected: &[(u64, SwapPte)], phys: &[PhysAddr]) -> Result<(), SwapError> {
-    let mut handled = [false; MAX_SWAP_AREAS];
-    for (_, entry) in expected {
-        let ty = entry.swap_type;
-        if handled[ty as usize] {
-            continue;
-        }
-        handled[ty as usize] = true;
-        let mut gslots: Vec<SwapSlot> = Vec::new();
-        let mut gphys: Vec<PhysAddr> = Vec::new();
-        for (i, (_, e)) in expected.iter().enumerate() {
-            if e.swap_type == ty {
-                gslots.push(SwapSlot(e.offset));
-                gphys.push(phys[i]);
-            }
-        }
+    let mut slots: Vec<SwapSlot> = Vec::with_capacity(expected.len());
+    let mut done = 0;
+    for run in expected.chunk_by(|(_, a), (_, b)| {
+        a.swap_type == b.swap_type && a.offset.checked_add(1) == Some(b.offset)
+    }) {
+        let ty = run[0].1.swap_type;
         let backend = SWAP.lock().backend_of(ty).ok_or(SwapError::SlotNotFound)?;
-        backend.read_batch_into(&gslots, &gphys)?;
+        slots.clear();
+        slots.extend(run.iter().map(|(_, entry)| SwapSlot(entry.offset)));
+        backend.read_batch_into(&slots, &phys[done..done + run.len()])?;
+        done += run.len();
     }
     Ok(())
 }
@@ -2138,7 +2358,6 @@ fn retire_slots(entries: &mut [SwapPte], scratch: &mut [SwapSlot], count_in: boo
         let mut swap = SWAP.lock();
         if let Some(area) = swap.area_mut(ty) {
             area.slots.free_slots(slots);
-            area.resident = area.resident.saturating_sub(last as u64);
         }
         retired += last;
     }
@@ -2424,7 +2643,10 @@ pub unsafe fn move_swap_batch(
 
     let (base, backend) = {
         let mut swap = SWAP.lock();
-        let area = swap.area_mut(target_type).ok_or(SwapError::SlotNotFound)?;
+        let area = swap
+            .area_mut(target_type)
+            .filter(|area| area.writable)
+            .ok_or(SwapError::SlotNotFound)?;
         let base = area.slots.alloc_run(n)?;
         (base, area.backend.clone())
     };
@@ -2494,14 +2716,13 @@ pub unsafe fn move_swap_batch(
         crate::frame::free_frame(frame);
     }
 
-    // Old backing retires; residency transfers to the target area.
+    // Old backing retires.
     // Cgroup charge is unchanged: the pages are still swapped.
     let old_ptes: Vec<SwapPte> = old_entries.iter().map(|(_, entry)| *entry).collect();
     retire_slots_by_area(&old_ptes, /* count_in */ false);
     {
         let mut swap = SWAP.lock();
         if let Some(area) = swap.area_mut(target_type) {
-            area.resident += n as u64;
             area.pages_moved_in += n as u64;
         }
     }
@@ -3460,25 +3681,20 @@ mod tests {
         }
         // Simulate a resident page: removal must refuse and keep
         // the area installed.
-        {
-            let mut swap = SWAP.lock();
-            swap.areas[usize::from(first)]
-                .as_mut()
-                .expect("first area")
-                .resident = 1;
-        }
+        let slots = |edit: fn(&mut SlotAllocator)| {
+            if let Some(area) = SWAP.lock().area_mut(0) {
+                edit(&mut area.slots);
+            }
+        };
+        slots(|slots| {
+            let _ = slots.alloc_run(1);
+        });
         if remove_swap_area(first) != Err(RemoveSwapError::Resident(1))
             || swap_area_descs().len() != 2
         {
             return TestResult::Fail("resident area removal not refused cleanly");
         }
-        {
-            let mut swap = SWAP.lock();
-            swap.areas[usize::from(first)]
-                .as_mut()
-                .expect("first area")
-                .resident = 0;
-        }
+        slots(|slots| slots.free_slot(0));
         if remove_swap_area(first).is_err() || swap_area_descs().len() != 1 {
             return TestResult::Fail("drained area removal failed");
         }
@@ -3494,238 +3710,89 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/swap", smoke_swap_remove_area);
-}
 
-// ── swapon(2)/swapoff(2) ABI admission (#3697 remainder) ─────────────
-// Linux mm/swapfile.c: SWAP_FLAG_PREFER 0x8000, PRIO_MASK 0x7fff,
-// DISCARD 0x10000, DISCARD_ONCE 0x20000, DISCARD_PAGES 0x40000; unknown
-// flag bits are -EINVAL, unprivileged callers -EPERM (CAP_SYS_ADMIN),
-// an already-active area -EBUSY, a full table -ENOMEM (MAX_SWAPFILES).
-// This is the admission layer the syscall handler consumes; path
-// resolution and backend construction stay with the handler.
-pub mod swap_abi {
-    pub const SWAP_FLAG_PREFER: i32 = 0x8000;
-    pub const SWAP_FLAG_PRIO_MASK: i32 = 0x7fff;
-    pub const SWAP_FLAG_DISCARD: i32 = 0x1_0000;
-    pub const SWAP_FLAG_DISCARD_ONCE: i32 = 0x2_0000;
-    pub const SWAP_FLAG_DISCARD_PAGES: i32 = 0x4_0000;
-    const KNOWN: i32 = SWAP_FLAG_PREFER
-        | SWAP_FLAG_PRIO_MASK
-        | SWAP_FLAG_DISCARD
-        | SWAP_FLAG_DISCARD_ONCE
-        | SWAP_FLAG_DISCARD_PAGES;
-
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub struct SwaponPlan {
-        pub priority: i32,
-        pub discard: bool,
-        pub discard_once: bool,
-        pub discard_pages: bool,
-    }
-
-    /// Decode `swapflags` exactly as Linux does: priority is honoured
-    /// only under PREFER, otherwise the kernel assigns the next
-    /// automatic (negative, decreasing) priority.
-    pub fn plan_swapon(
-        flags: i32,
-        privileged: bool,
-        already_active: bool,
-        free_slots: usize,
-        next_auto_priority: i32,
-    ) -> Result<SwaponPlan, i32> {
-        if !privileged {
-            return Err(-1); // EPERM
-        }
-        if flags & !KNOWN != 0 {
-            return Err(-22); // EINVAL
-        }
-        if already_active {
-            return Err(-16); // EBUSY
-        }
-        if free_slots == 0 {
-            return Err(-12); // ENOMEM
-        }
-        let priority = if flags & SWAP_FLAG_PREFER != 0 {
-            flags & SWAP_FLAG_PRIO_MASK
-        } else {
-            next_auto_priority
+    /// Bad slots are never handed out and do not count as space, and a
+    /// freed cluster of an area that discards stays out of use until the
+    /// discard was issued.
+    fn smoke_swap_bad_slots_and_discards() -> TestResult {
+        let Ok(mut slots) = SlotAllocator::try_with_capacity(SLOTS_PER_CLUSTER as u64) else {
+            return TestResult::Skip("no memory for the slot table");
         };
-        Ok(SwaponPlan {
-            priority,
-            discard: flags & SWAP_FLAG_DISCARD != 0,
-            discard_once: flags & SWAP_FLAG_DISCARD_ONCE != 0,
-            discard_pages: flags & SWAP_FLAG_DISCARD_PAGES != 0,
-        })
+        slots.mark_bad(3);
+        slots.mark_bad(3);
+        slots.mark_bad(SLOTS_PER_CLUSTER as u64 - 1);
+        if slots.usable() != Some(SLOTS_PER_CLUSTER as u64 - 2) {
+            return TestResult::Fail("bad slots counted as space");
+        }
+        if slots.alloc_run(4) != Ok(4) || slots.alloc_extent(4) != Ok((8, 4)) {
+            return TestResult::Fail("a run covers a bad slot");
+        }
+        slots.free_slot(3);
+        if slots.alloc_run(3) != Ok(0) || slots.alloc_run(1) != Ok(12) {
+            return TestResult::Fail("a bad slot was freed");
+        }
+        slots.discard_clusters = true;
+        for slot in (0..3).chain(4..13) {
+            slots.free_slot(slot);
+        }
+        if slots.stats() != (0, 0) || slots.alloc_run(1).is_ok() {
+            return TestResult::Fail("a cluster was reused before its discard");
+        }
+        if slots.start_discard() != Some((0, SLOTS_PER_CLUSTER as u64))
+            || slots.start_discard().is_some()
+            || slots.alloc_run(1).is_ok()
+        {
+            return TestResult::Fail("the freed cluster is not discarded once");
+        }
+        slots.finish_discard(0);
+        if slots.alloc_run(1) != Ok(0) {
+            return TestResult::Fail("a discarded cluster stayed out of use");
+        }
+        TestResult::Pass
     }
+    kernel_test_in!("memory/swap", smoke_swap_bad_slots_and_discards);
 
-    /// swapoff admission: privileged, area must be active (-EINVAL
-    /// otherwise, Linux `find_swap_area` miss), resident pages drain
-    /// first — the caller must not remove while `resident != 0`.
-    pub fn plan_swapoff(privileged: bool, active: bool, resident: u64) -> Result<bool, i32> {
-        if !privileged {
-            return Err(-1);
-        }
-        if !active {
-            return Err(-22);
-        }
-        Ok(resident == 0)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn flags_decode_like_linux() {
-            let p = plan_swapon(
-                SWAP_FLAG_PREFER | 10 | SWAP_FLAG_DISCARD,
-                true,
-                false,
-                4,
-                -2,
-            )
-            .unwrap();
-            assert_eq!(p.priority, 10);
-            assert!(p.discard && !p.discard_once);
-            assert_eq!(plan_swapon(0, true, false, 4, -2).unwrap().priority, -2);
-            assert_eq!(plan_swapon(0x8_0000, true, false, 4, -2), Err(-22));
-            assert_eq!(plan_swapon(0, false, false, 4, -2), Err(-1));
-            assert_eq!(plan_swapon(0, true, true, 4, -2), Err(-16));
-            assert_eq!(plan_swapon(0, true, false, 0, -2), Err(-12));
-            assert_eq!(plan_swapoff(true, true, 0), Ok(true));
-            assert_eq!(plan_swapoff(true, true, 7), Ok(false));
-            assert_eq!(plan_swapoff(true, false, 0), Err(-22));
-        }
-    }
-}
-
-// ── Swap ABI / aarch64 / hibernate remainder (#3697) ────────────────
-// swapon/swapoff syscall admission above the tiered folio-extent
-// core, aarch64 swap-PTE field admission (widths supplied by the
-// arch layer; no PTE bit positions invented here), and hibernate
-// image admission on a swap area. Bulk tier movement stays the
-// default; fault-in remains single-page.
-pub mod swap_abi_remainder {
-    pub const EPERM: i32 = 1;
-    pub const EINVAL: i32 = 22;
-    pub const ENOMEM: i32 = 12;
-    pub const EBUSY: i32 = 16;
-
-    /// Linux swapon flags: SWAP_FLAG_PREFER (0x8000) with priority
-    /// in the low 15 bits, SWAP_FLAG_DISCARD (0x10000) and its
-    /// once/every sub-bits; anything else is EINVAL.
-    pub const SWAP_FLAG_PREFER: u32 = 0x8000;
-    pub const SWAP_FLAG_DISCARD: u32 = 0x1_0000;
-    pub const SWAP_FLAG_DISCARD_ONCE: u32 = 0x2_0000;
-    pub const SWAP_FLAG_DISCARD_PAGES: u32 = 0x4_0000;
-
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub struct SwaponPlan {
-        pub priority: i32,
-        pub discard: bool,
-        pub discard_once: bool,
-    }
-
-    pub fn swapon_admission(
-        flags: u32,
-        privileged: bool,
-        already_active: bool,
-        area_pages: u64,
-    ) -> Result<SwaponPlan, i32> {
-        if !privileged {
-            return Err(EPERM);
-        }
-        let known = SWAP_FLAG_PREFER
-            | SWAP_FLAG_DISCARD
-            | SWAP_FLAG_DISCARD_ONCE
-            | SWAP_FLAG_DISCARD_PAGES
-            | 0x7fff;
-        if flags & !known != 0 {
-            return Err(EINVAL);
-        }
-        if already_active {
-            return Err(EBUSY);
-        }
-        if area_pages == 0 {
-            return Err(EINVAL);
-        }
-        let priority = if flags & SWAP_FLAG_PREFER != 0 {
-            (flags & 0x7fff) as i32
-        } else {
-            -1
+    /// Areas of equal priority take turns, a higher priority goes first until
+    /// it is full, and an area being emptied gets nothing.
+    fn smoke_swap_area_selection() -> TestResult {
+        __reset_for_test();
+        let add = |priority| {
+            activate_swap_area(SwapAreaSpec {
+                backend: Arc::new(ZramBackend::new()),
+                priority,
+                tier: SwapTier::CompressedRam,
+                capacity_pages: 4,
+                bad_slots: &[],
+                discard_clusters: false,
+            })
         };
-        Ok(SwaponPlan {
-            priority,
-            discard: flags & SWAP_FLAG_DISCARD != 0,
-            discard_once: flags & SWAP_FLAG_DISCARD_ONCE != 0,
-        })
-    }
-
-    /// swapoff drains: admissible when the area is active and free
-    /// memory can absorb its used pages; otherwise ENOMEM and the
-    /// area stays on (Linux refuses rather than OOM-killing).
-    pub fn swapoff_admission(active: bool, used_pages: u64, free_pages: u64) -> Result<(), i32> {
-        if !active {
-            return Err(EINVAL);
+        let (Ok(first), Ok(second), Ok(high)) = (add(-1), add(-1), add(7)) else {
+            return TestResult::Fail("activation failed");
+        };
+        let next = || match SWAP.lock().alloc_extent_by_priority(2) {
+            Ok((ty, _, _, _)) => Some(ty),
+            Err(_) => None,
+        };
+        let order = [next(), next(), next(), next()];
+        if order != [Some(high), Some(high), Some(first), Some(second)] {
+            return TestResult::Fail("wrong order of areas");
         }
-        if used_pages > free_pages {
-            return Err(ENOMEM);
+        if !set_swap_area_writable(first, false) || set_swap_area_writable(first, false) {
+            return TestResult::Fail("two swapoffs of one area");
         }
-        Ok(())
-    }
-
-    /// aarch64 swap PTE admission: present bit must be clear and
-    /// type/offset must fit the arch-supplied field widths.
-    pub fn swap_pte_admissible(
-        present: bool,
-        swap_type: u64,
-        type_bits: u32,
-        offset: u64,
-        offset_bits: u32,
-    ) -> bool {
-        !present
-            && type_bits < 64
-            && offset_bits < 64
-            && swap_type < (1u64 << type_bits)
-            && offset < (1u64 << offset_bits)
-    }
-
-    /// Hibernate image on swap: the resume area must be the one
-    /// recorded, inactive as swap, and large enough for the image.
-    pub fn hibernate_admission(
-        area_pages: u64,
-        image_pages: u64,
-        area_active_as_swap: bool,
-        resume_matches: bool,
-    ) -> bool {
-        resume_matches && !area_active_as_swap && image_pages > 0 && image_pages <= area_pages
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn swapon_swapoff_rules() {
-            let p = swapon_admission(SWAP_FLAG_PREFER | 5, true, false, 1024).unwrap();
-            assert_eq!(p.priority, 5);
-            assert_eq!(swapon_admission(0, true, false, 1024).unwrap().priority, -1);
-            assert_eq!(swapon_admission(0, false, false, 1024), Err(EPERM));
-            assert_eq!(swapon_admission(0x8_0000, true, false, 1024), Err(EINVAL));
-            assert_eq!(swapon_admission(0, true, true, 1024), Err(EBUSY));
-            assert_eq!(swapon_admission(0, true, false, 0), Err(EINVAL));
-            assert_eq!(swapoff_admission(true, 10, 100), Ok(()));
-            assert_eq!(swapoff_admission(true, 200, 100), Err(ENOMEM));
-            assert_eq!(swapoff_admission(false, 0, 100), Err(EINVAL));
+        if next() != Some(second) || next().is_some() {
+            return TestResult::Fail("an area being emptied was written to");
         }
-        #[test]
-        fn pte_and_hibernate_rules() {
-            assert!(swap_pte_admissible(false, 3, 5, 1000, 20));
-            assert!(!swap_pte_admissible(true, 3, 5, 1000, 20));
-            assert!(!swap_pte_admissible(false, 32, 5, 1000, 20));
-            assert!(!swap_pte_admissible(false, 3, 5, 1 << 20, 20));
-            assert!(hibernate_admission(4096, 2048, false, true));
-            assert!(!hibernate_admission(1024, 2048, false, true));
-            assert!(!hibernate_admission(4096, 2048, true, true));
-            assert!(!hibernate_admission(4096, 2048, false, false));
+        if swap_area_used(first) != Some(2)
+            || remove_swap_area(first) != Err(RemoveSwapError::Resident(2))
+        {
+            return TestResult::Fail("an area in use was removed");
         }
+        if !set_swap_area_writable(first, true) || next() != Some(first) {
+            return TestResult::Fail("an area did not come back");
+        }
+        __reset_for_test();
+        TestResult::Pass
     }
+    kernel_test_in!("memory/swap", smoke_swap_area_selection);
 }

@@ -251,6 +251,94 @@ mod x86_64 {
     }
     kernel_test_in!("memory/swap", smoke_swap_skips_unfinished_cow_break);
 
+    // ── swapoff ──────────────────────────────────────────────────────────
+
+    fn add_area(slots: u64) -> Result<u8, TestResult> {
+        crate::activate_swap_area(crate::SwapAreaSpec {
+            backend: alloc::sync::Arc::new(ZramBackend::new()),
+            priority: 100,
+            tier: crate::SwapTier::CompressedRam,
+            capacity_pages: slots,
+            bad_slots: &[],
+            discard_clusters: false,
+        })
+        .map_err(|_| TestResult::Fail("swap area activation"))
+    }
+
+    fn unuse(space: &AddressSpace, area: u8) -> Check {
+        let mut cursor = 0;
+        for _ in 0..64 {
+            match space.unuse_swap_area(area, &mut cursor) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(_) => return Err(TestResult::Fail("swapoff could not read a page")),
+            }
+        }
+        Err(TestResult::Fail("the swapoff walk does not end"))
+    }
+
+    /// Emptying one area reads back exactly its pages, in every address
+    /// space that names them, and then the area can go. A page of a
+    /// PROT_NONE mapping comes back without becoming accessible.
+    fn smoke_swap_unuse_area() -> TestResult {
+        const BASE: u64 = 0x0000_0080_33a0_0000;
+        const HIDDEN: u64 = 0x0000_0080_33b0_0000;
+        run(|| {
+            let parent = space()?;
+            map(&parent, BASE, &[0x61, 0x62, 0x63, 0x64])?;
+            map(&parent, HIDDEN, &[0x6a])?;
+            // Page 3 goes to the area that stays.
+            swap_out(&parent, BASE, 3, 1)?;
+            let area = add_area(16)?;
+            swap_out(&parent, BASE, 0, 2)?;
+            swap_out(&parent, HIDDEN, 0, 1)?;
+            parent
+                .mprotect_range(va(HIDDEN, 0), PAGE, RegionPerms(0))
+                .map_err(|_| TestResult::Fail("mprotect of a swapped page"))?;
+            // SAFETY: the parent is a live, inactive address space.
+            let child = unsafe { parent.clone_for_fork() }
+                .map_err(|_| TestResult::Fail("fork refused swapped pages"))?;
+            check(
+                crate::set_swap_area_writable(area, false),
+                "the area did not stop",
+            )?;
+            unuse(&parent, area)?;
+            check(
+                crate::swap_area_used(area) == Some(3),
+                "the child's pages were dropped",
+            )?;
+            unuse(&child, area)?;
+            check(
+                crate::swap_area_used(area) == Some(0),
+                "pages were left behind",
+            )?;
+            check(crate::remove_swap_area(area).is_ok(), "removal refused")?;
+            for owner in [&parent, &child] {
+                check(
+                    !owner.is_page_swapping(va(BASE, 0)) && swapped(owner, va(BASE, 3)),
+                    "the wrong pages were read back",
+                )?;
+                // SAFETY: the fixture's live root.
+                let leaf = unsafe { crate::x86_64::paging::translate(owner.root, va(HIDDEN, 0)) };
+                check(leaf.is_none(), "a PROT_NONE page became accessible")?;
+                owner
+                    .mprotect_range(va(HIDDEN, 0), PAGE, RegionPerms::READ)
+                    .map_err(|_| TestResult::Fail("mprotect back"))?;
+                for (at, byte) in [
+                    (va(BASE, 0), 0x61),
+                    (va(BASE, 1), 0x62),
+                    (va(BASE, 2), 0x63),
+                    (va(BASE, 3), 0x64),
+                    (va(HIDDEN, 0), 0x6a),
+                ] {
+                    check(reads(owner, at, byte), "contents after swapoff")?;
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("memory/swap", smoke_swap_unuse_area);
+
     // ── mremap ───────────────────────────────────────────────────────────
 
     /// Moving a mapping moves its swapped pages; a truncated tail's slots

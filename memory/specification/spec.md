@@ -469,11 +469,13 @@ pub trait SwapBackend: Send + Sync {
     fn read_batch_into(&self, slots: &[SwapSlot], frames: &[PhysAddr])
         -> Result<(), SwapError>;
     fn discard_batch(&self, slots: &[SwapSlot]);
+    /// The storage of these free slots may be discarded.
+    fn discard_range(&self, base: SwapSlot, slots: u64);
 }
 /// Swap remains disabled until a backend is explicitly installed; pageout
 /// never creates an implicit area. This matches Linux's swapless boot state.
 pub fn install_swap_backend<B: SwapBackend>(backend: B);
-/// Used by frame's explicit `zram` boot option until swapon(2) is available.
+/// Used by frame's explicit `zram` boot option.
 pub fn install_default_swap_if_unset();
 /// zswap-first: a bounded compressed cache fronts a block swap tier.
 /// Writes compress into the pool until the accept threshold, then write
@@ -527,6 +529,19 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
     backend: B, priority: i32, tier: SwapTier, capacity_pages: u64,
 ) -> Option<u8>;
 pub fn swap_area_descs() -> Vec<SwapAreaDesc>;
+/// swapon(2) below the filesystem: install an area with its bad slots and
+/// its discard policy. Page-out fills the area of the highest priority, and
+/// takes areas of equal priority in turn.
+pub struct SwapAreaSpec<'a> { /* backend, priority, tier, capacity_pages,
+                                 bad_slots, discard_clusters */ }
+pub enum ActivateSwapError { TableFull, NoMemory, Empty }
+pub fn activate_swap_area(spec: SwapAreaSpec<'_>) -> Result<u8, ActivateSwapError>;
+/// swapoff(2): stop new pages (`false` if already in that state), read every
+/// page back with `AddressSpace::unuse_swap_area`, then remove the area,
+/// which is refused while a slot is in use or being discarded.
+pub fn set_swap_area_writable(swap_type: u8, writable: bool) -> bool;
+pub fn swap_area_used(swap_type: u8) -> Option<u64>;
+pub fn remove_swap_area(swap_type: u8) -> Result<(), RemoveSwapError>;
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn move_swap_batch(
     requests: &[SwapMoveRequest], target_type: u8,
@@ -1071,6 +1086,12 @@ impl AddressSpace {
         &self,
         plan: &ReclaimBatchPlan,
     ) -> SwapBatchReport;
+    /// Read one batch of this address space's pages back from an area, for
+    /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are
+    /// passed over, so the caller walks again until the area is empty. A page
+    /// of a PROT_NONE mapping comes back without a leaf.
+    pub fn unuse_swap_area(&self, swap_type: u8, cursor: &mut u64)
+        -> Result<bool, SwapError>;
     /// Select bounded private-anonymous resident runs with CLOCK ageing.
     /// A region-lock-protected virtual cursor resumes after the last inspected
     /// page and wraps through the address space, so successive bounded passes

@@ -11411,7 +11411,7 @@ impl AddressSpace {
         let mut wait = vma_lock::SwapWait::new(&self.vma_transaction);
         let claim = loop {
             loop {
-                match self.claim_swap_in(v)? {
+                match self.claim_swap_in(v, force, None)? {
                     SwapInClaim::Resident => break,
                     // Wait here rather than by retrying the access: a fault of
                     // the kernel's own access has interrupts masked, and the
@@ -17272,9 +17272,16 @@ impl AddressSpace {
     /// page). A VMA operation in progress makes the fault retry too: the page
     /// must not be in transit under it (see `vma_lock`).
     ///
-    /// The pages of a `PROT_NONE` region stay where they are.
+    /// The pages of a `PROT_NONE` region are readable only with `force`; they
+    /// come back resident without a leaf. `only_type` limits the batch to the
+    /// pages of one swap area.
     #[inline(never)]
-    fn claim_swap_in(&self, v: u64) -> Result<SwapInClaim<'_>, AddressSpaceError> {
+    fn claim_swap_in(
+        &self,
+        v: u64,
+        force: bool,
+        only_type: Option<u8>,
+    ) -> Result<SwapInClaim<'_>, AddressSpaceError> {
         let mut table = self.regions.lock();
         // A guard marker wins over any swap state (see claim_demand_page).
         if table.guard_pages.contains(&v) {
@@ -17292,9 +17299,9 @@ impl AddressSpace {
         };
         let region = table.containing(v).ok_or(AddressSpaceError::Unmapped)?;
         // A leaf published with the VMA's permissions would, for PROT_NONE,
-        // be an accessible user leaf. Only a forced remote access can reach
-        // here for one.
-        if region.perms.prot_only().0 == 0 {
+        // be an accessible user leaf.
+        let map = region.perms.prot_only().0 != 0;
+        if !map && !force {
             return Err(AddressSpaceError::NotImplemented);
         }
         let index = ((v - region.base.as_u64()) >> 12) as usize;
@@ -17319,12 +17326,15 @@ impl AddressSpace {
         let mut requests = Vec::with_capacity(batch);
         let mut cursor = v;
         while cursor < region_end && requests.len() < batch {
-            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped) {
+            let virt = VirtAddr::new(cursor);
+            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped)
+                || only_type.is_some_and(|ty| self.swapped_to(virt) != Some(ty))
+            {
                 break;
             }
             requests.push(crate::swap::SwapInRequest {
                 pml4_phys: self.root,
-                virt: VirtAddr::new(cursor),
+                virt,
                 flags,
             });
             cursor = cursor.saturating_add(4096);
@@ -17336,15 +17346,21 @@ impl AddressSpace {
         }
         Ok(SwapInClaim::Batch(SwapInBatch {
             requests,
+            map,
             _transition: transition,
         }))
+    }
+
+    /// The swap area the entry at `page` names.
+    fn swapped_to(&self, page: VirtAddr) -> Option<u8> {
+        crate::swap::swap_entry_at(self.root, page).map(|entry| entry.swap_type)
     }
 
     /// Read a claimed batch back. On failure its pages are swapped out as
     /// before.
     #[inline(never)]
     fn load_swapped_pages(&self, batch: &SwapInBatch<'_>) -> Result<(), crate::swap::SwapError> {
-        let loaded = crate::swap::swap_in_batch_owned(&batch.requests, |frames| {
+        let loaded = crate::swap::swap_in_batch_owned(&batch.requests, batch.map, |frames| {
             let mut table = self.regions.lock();
             for (request, phys) in batch.requests.iter().zip(frames) {
                 let va = request.virt.as_u64();
@@ -17366,6 +17382,8 @@ impl AddressSpace {
                 // accounting primitives).
                 table.acct.resident_pages = table.acct.resident_pages.saturating_add(1);
                 // Faulted back in and resident again → re-record its rmap.
+                // A page without a leaf has one too, as after
+                // mprotect(PROT_NONE).
                 crate::rmap::add(*phys, self.root, VirtAddr::new(va));
                 table.swap_pages.remove(&va);
             }
@@ -17382,12 +17400,63 @@ impl AddressSpace {
         }
         Err(error)
     }
+
+    /// Read one batch of this address space's pages back from the swap area
+    /// `swap_type`, for swapoff (Linux `unuse_mm`). `cursor` is where to look
+    /// from, and is moved on; start at 0. Returns whether there is more to
+    /// look at: `false` once the end was reached. A page that is in transit
+    /// is passed over, so the caller repeats the walk until the area has no
+    /// slot in use.
+    pub fn unuse_swap_area(
+        &self,
+        swap_type: u8,
+        cursor: &mut u64,
+    ) -> Result<bool, crate::swap::SwapError> {
+        /// Records looked at under one hold of the region lock.
+        const SCAN: usize = 256;
+        let found = {
+            let table = self.regions.lock();
+            let mut seen = 0;
+            let mut found = None;
+            for (&va, state) in table.swap_pages.range(*cursor..).take(SCAN) {
+                seen += 1;
+                *cursor = va + 4096;
+                if *state == SwapPageState::Swapped
+                    && self.swapped_to(VirtAddr::new(va)) == Some(swap_type)
+                {
+                    found = Some(va);
+                    break;
+                }
+            }
+            match found {
+                Some(va) => va,
+                None => return Ok(seen == SCAN),
+            }
+        };
+        match self.claim_swap_in(found, true, Some(swap_type)) {
+            Ok(SwapInClaim::Batch(batch)) => {
+                if let Some(last) = batch.requests.last() {
+                    *cursor = last.virt.as_u64() + 4096;
+                    self.load_swapped_pages(&batch)?;
+                }
+            }
+            // The page moved on since the scan, or a VMA operation has the
+            // address space.
+            Ok(SwapInClaim::Resident | SwapInClaim::Busy) => {}
+            // A page under a guard marker, or whose region the claim refuses,
+            // cannot be read back through a fault either.
+            Err(_) => return Err(crate::swap::SwapError::MapFailed),
+        }
+        Ok(true)
+    }
 }
 
 /// Pages claimed to be read back from swap, marked `Loading`.
 #[cfg(target_arch = "x86_64")]
 struct SwapInBatch<'a> {
     requests: Vec<crate::swap::SwapInRequest>,
+    /// Map the pages; clear for `PROT_NONE`.
+    map: bool,
     /// Held until every record is settled again.
     _transition: vma_lock::SwapTransition<'a>,
 }
@@ -17405,6 +17474,15 @@ enum SwapInClaim<'a> {
 /// Pages are never swapped out where the page tables have no swap entries.
 #[cfg(not(target_arch = "x86_64"))]
 impl AddressSpace {
+    /// Nothing to read back.
+    pub fn unuse_swap_area(
+        &self,
+        _swap_type: u8,
+        _cursor: &mut u64,
+    ) -> Result<bool, crate::swap::SwapError> {
+        Ok(false)
+    }
+
     fn discard_swap_range(&self, _regions: &mut RegionTable, _lo: u64, _hi: u64) {}
 
     fn fork_swap_records(&self) -> BTreeMap<u64, SwapPageState> {

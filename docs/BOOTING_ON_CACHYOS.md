@@ -596,7 +596,7 @@ the host to add failures from the packages it has on top of `base`:
 | --- | --- | --- | --- |
 | `systemd-sysusers`, `systemd-random-seed`, `ldconfig`, `systemd-update-done`, `systemd-journal-catalog-update` | `root-rw` only | First-boot or maintenance tasks that hit filesystem paths NARF does not yet cover | Each retries on the next boot. `/etc/ld.so.cache` and the random seed keep their previous contents. |
 | `ananicy-cpp.service` | sometimes | it cannot create its cgroups (`Read-only file system`) | No automatic nice/ionice rules. |
-| `dev-zram0.swap`, `systemd-zram-setup@zram0` | never generated | NARF has no zram block device (and no `swapon`), so the root-policy command line carries `systemd.zram=0`, zram-generator's opt-out. Without it the swap units wait 90 s for a `/dev/zram0` that never appears. | No compressed swap. |
+| `dev-zram0.swap`, `systemd-zram-setup@zram0` | never generated | NARF has no zram block device, so the root-policy command line carries `systemd.zram=0`, zram-generator's opt-out. Without it the swap units wait 90 s for a `/dev/zram0` that never appears. | No compressed swap. |
 | `systemd-modules-load` messages | always | Linux `.ko` modules do not load under NARF (`Failed to find module`) | The unit succeeds; each module is skipped. |
 | `[FAILED] Failed unmounting /root` at power-off | when a shell still has its cwd in `/root` | the unit-level unmount races the session's processes | systemd-shutdown unmounts it in its final pass, then remounts `/` read-only and syncs. |
 
