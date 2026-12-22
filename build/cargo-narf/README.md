@@ -71,8 +71,9 @@ to stdout in real time; CI enables it so long guest phases remain observable.
 
 **Change-based CI.** `affected` parses `cargo metadata` to build the
 workspace reverse-dependency closure and, from a git diff against a base
-ref, computes exactly which CI jobs and kernel-test subsystems a change
-can touch — emitting JSON or GitHub Actions outputs. Hub-crate,
+ref, computes which CI jobs, kernel-test subsystems and architectures a PR
+runs: the changed crates and their direct dependents, with the rest of the
+closure left to `main`. It emits JSON or GitHub Actions outputs. Hub-crate,
 build-infrastructure, or unknown-path changes (and push-to-main / nightly
 events) force a full run. Its pure core is unit-tested.
 
