@@ -33,6 +33,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_aml::serial_bus::{self, SerialBusKind};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::smbus::{I2cFunc, SmbusOp};
@@ -61,17 +62,7 @@ pub struct I2cClient {
 
 /// The interrupt `i2c_acpi_get_irq` finds in an ACPI client's `_CRS`: the
 /// first `Interrupt` / `IRQ` descriptor, else the first `GpioInt`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AcpiIrq {
-    /// A GSI, with the descriptor's wake capability.
-    Gsi { gsi: u32, wake_capable: bool },
-    /// Pin `pin` of the GPIO controller `controller` (its namespace path).
-    Gpio {
-        controller: String,
-        pin: u16,
-        wake_capable: bool,
-    },
-}
+pub use narf_aml::serial_bus::AcpiIrq;
 
 /// What `i2c_acpi_get_info` hands `i2c_new_client_device` for an ACPI
 /// device: the client's name (the ACPI device name, `acpi_set_modalias`),
@@ -271,7 +262,15 @@ pub fn unregister_device(client: &Arc<I2cClient>) {
         g.len() != before
     };
     if removed {
+        clear_enumerated(client);
         crate::i2c_dev::client_removed(client);
+    }
+}
+
+/// `acpi_device_clear_enumerated` for a client leaving the registry.
+fn clear_enumerated(client: &I2cClient) {
+    if let Some(handle) = client.acpi_handle() {
+        serial_bus::clear_enumerated(handle, SerialBusKind::I2c);
     }
 }
 
@@ -383,6 +382,7 @@ pub fn __reset_for_test() {
 pub fn __take_for_test() -> Vec<Arc<I2cClient>> {
     let taken = core::mem::take(&mut *CLIENTS.lock());
     for client in &taken {
+        clear_enumerated(client);
         crate::i2c_dev::client_removed(client);
     }
     taken
@@ -392,6 +392,9 @@ pub fn __take_for_test() -> Vec<Arc<I2cClient>> {
 /// devices come back now if their adapter is published, else when it is.
 #[doc(hidden)]
 pub fn __restore_for_test(clients: Vec<Arc<I2cClient>>) {
+    for handle in clients.iter().filter_map(|c| c.acpi_handle()) {
+        serial_bus::set_enumerated(handle, SerialBusKind::I2c);
+    }
     CLIENTS.lock().extend(clients.iter().cloned());
     for client in &clients {
         crate::i2c_dev::client_added(client);

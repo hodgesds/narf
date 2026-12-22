@@ -4,7 +4,10 @@
 
 //! SPI bus trait + AMD FCH and Intel LPSS controller drivers.
 //!
-//! Three layers:
+//! Layers:
+//! - `client` — SPI devices (`struct spi_device`) created from the
+//!   Devicetree children and ACPI `SpiSerialBus` devices behind each
+//!   registered controller, and the drivers that bind them.
 //! - `SpiBus` trait + `SpiMode` + `SpiError` — the subsystem contract
 //!   that controller drivers implement and client drivers consume.
 //! - `amd_fch` — AMD FCH SPI (PCI 1022:1682 / ACPI AMDI0061/62/63).
@@ -55,6 +58,8 @@ pub mod amd_fch;
 pub mod bcm2835;
 pub mod bcm2835aux;
 pub mod cadence;
+/// SPI devices from firmware and the drivers that bind them.
+pub mod client;
 pub mod intel_lpss;
 /// Intel PCH SPI *flash* controller — the BIOS-flash hardware
 /// sequencer at `00:1f.5`, distinct from the LPSS SSP masters above.
@@ -63,8 +68,11 @@ pub mod intel_spi_flash;
 pub mod pl022;
 pub mod spidev;
 pub mod spidev_dev;
+/// `/sys/bus/spi/devices`.
+mod sysfs;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -231,6 +239,65 @@ pub trait SpiBus: Send + Sync + core::fmt::Debug {
     /// Identifier for the registry — typically the ACPI path or PCI
     /// BDF string of the controller. Unique within a single boot.
     fn name(&self) -> &str;
+
+    /// The controller's Devicetree node path (`ctlr->dev.of_node`), whose
+    /// children are the devices on this bus.
+    fn of_node(&self) -> Option<String> {
+        None
+    }
+
+    /// The controller's ACPI companion, which `SpiSerialBus` resources
+    /// name.
+    fn acpi_companion(&self) -> Option<String> {
+        None
+    }
+
+    /// `ctlr->num_chipselect`.
+    fn num_chipselect(&self) -> u8 {
+        1
+    }
+
+    /// `ctlr->mode_bits`: the [`spidev::mode`] bits a device may ask for.
+    fn mode_bits(&self) -> u32 {
+        spidev::mode::CPHA | spidev::mode::CPOL
+    }
+
+    /// `ctlr->max_speed_hz`; 0 when the controller states no limit.
+    fn max_speed_hz(&self) -> u32 {
+        0
+    }
+
+    /// `ctlr->fw_translate_cs`: the chip select an ACPI `DeviceSelection`
+    /// means on this controller.
+    fn translate_acpi_cs(&self, device_selection: u16) -> Option<u8> {
+        u8::try_from(device_selection).ok()
+    }
+
+    /// Whether [`Self::write_then_read`] keeps chip select low from its
+    /// first byte to its last and releases it afterwards. A device session
+    /// ([`client::SpiClient::claim`]) needs that.
+    fn supports_messages(&self) -> bool {
+        false
+    }
+
+    /// The most bytes, both phases together, one
+    /// [`Self::write_then_read`] moves (`spi_max_message_size`).
+    fn max_message_size(&self) -> usize {
+        usize::MAX
+    }
+
+    /// One chip-select-low sequence on the selected device: `write`, then
+    /// `read.len()` bytes clocked in. The default suits a controller whose
+    /// [`Self::transfer`] is one such full-duplex sequence.
+    fn write_then_read(&self, write: &[u8], read: &mut [u8]) -> Result<(), SpiError> {
+        if read.is_empty() {
+            return self.transfer(write, &mut []);
+        }
+        let mut rx = alloc::vec![0u8; write.len() + read.len()];
+        self.transfer(write, &mut rx)?;
+        read.copy_from_slice(&rx[write.len()..]);
+        Ok(())
+    }
 }
 
 // ── Process-global registry ────────────────────────────────────────
@@ -240,35 +307,94 @@ pub mod registry {
     use super::SpiBus;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use narf_lib::sync::IrqSafeSpinLock;
 
     pub static REGISTERED_COUNT: AtomicU32 = AtomicU32::new(0);
 
-    static REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn SpiBus>>> = IrqSafeSpinLock::new(Vec::new());
+    /// Serialises the devices of one bus (`ctlr->bus_lock_mutex`): held
+    /// from selecting a device to the end of its transfer. A spin lock
+    /// that leaves interrupts on, because a slow transfer takes
+    /// milliseconds. Never take it from an interrupt handler.
+    #[derive(Debug, Default)]
+    pub struct BusLock(AtomicBool);
 
-    /// Register `bus` if no bus with the same `name()` is present.
-    /// Returns the existing Arc when a duplicate is found, otherwise
-    /// the newly-inserted one. Cheap Arc clone on the fast path.
-    pub fn register_unique(bus: Arc<dyn SpiBus>) -> Arc<dyn SpiBus> {
-        let mut guard = REGISTRY.lock();
-        if let Some(existing) = guard.iter().find(|b| b.name() == bus.name()) {
-            return existing.clone();
+    /// Holds a [`BusLock`].
+    #[derive(Debug)]
+    pub struct BusGuard<'a>(&'a BusLock);
+
+    impl BusLock {
+        pub fn lock(&self) -> BusGuard<'_> {
+            while self
+                .0
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            BusGuard(self)
         }
-        guard.push(bus.clone());
-        REGISTERED_COUNT.fetch_add(1, Ordering::Release);
+    }
+
+    impl Drop for BusGuard<'_> {
+        fn drop(&mut self) {
+            self.0 .0.store(false, Ordering::Release);
+        }
+    }
+
+    #[derive(Debug)]
+    struct Entry {
+        bus: Arc<dyn SpiBus>,
+        lock: Arc<BusLock>,
+    }
+
+    static REGISTRY: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+
+    /// Register `bus` if no bus with the same `name()` is present, and
+    /// create the devices the firmware describes behind it
+    /// ([`crate::client::register_devices`]). Returns the existing Arc
+    /// when a duplicate is found, otherwise the newly-inserted one. May
+    /// run AML and device probes: call it with no spinlock held.
+    pub fn register_unique(bus: Arc<dyn SpiBus>) -> Arc<dyn SpiBus> {
+        {
+            let mut guard = REGISTRY.lock();
+            if let Some(existing) = guard.iter().find(|e| e.bus.name() == bus.name()) {
+                return existing.bus.clone();
+            }
+            guard.push(Entry {
+                bus: bus.clone(),
+                lock: Arc::new(BusLock::default()),
+            });
+            REGISTERED_COUNT.fetch_add(1, Ordering::Release);
+        }
+        crate::client::register_devices(&bus);
         bus
     }
 
     /// Find a bus by name. O(n) — the list is short (≤8 buses on any
     /// real platform) so linear scan is fine.
     pub fn find(name: &str) -> Option<Arc<dyn SpiBus>> {
-        REGISTRY.lock().iter().find(|b| b.name() == name).cloned()
+        REGISTRY
+            .lock()
+            .iter()
+            .find(|e| e.bus.name() == name)
+            .map(|e| e.bus.clone())
+    }
+
+    /// The number (`ctlr->bus_num`, the registration index) and the lock
+    /// of the bus registered as `name`.
+    pub fn entry(name: &str) -> Option<(usize, Arc<BusLock>)> {
+        REGISTRY
+            .lock()
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.bus.name() == name)
+            .map(|(nr, e)| (nr, e.lock.clone()))
     }
 
     /// Snapshot of all registered buses.
     pub fn list() -> Vec<Arc<dyn SpiBus>> {
-        REGISTRY.lock().clone()
+        REGISTRY.lock().iter().map(|e| e.bus.clone()).collect()
     }
 
     /// Count of registered buses.

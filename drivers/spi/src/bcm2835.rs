@@ -424,6 +424,31 @@ impl<R: BcmRegs> SpiBus for BcmSpi<R> {
     fn name(&self) -> &str {
         &self.name
     }
+
+    /// Named after its Devicetree node.
+    fn of_node(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn num_chipselect(&self) -> u8 {
+        self.num_cs.min(3) as u8
+    }
+
+    /// Half the core clock (`ctlr->max_speed_hz`).
+    fn max_speed_hz(&self) -> u32 {
+        self.core_hz.unwrap_or(0) / 2
+    }
+
+    /// `TA` stays set, and with it the hardware chip select low, for the
+    /// whole of [`SpiBus::transfer`].
+    fn supports_messages(&self) -> bool {
+        true
+    }
+
+    /// `DLEN` is 16 bits wide.
+    fn max_message_size(&self) -> usize {
+        usize::from(u16::MAX)
+    }
 }
 
 /// Register the DT match. The Stage::Device `probe_all_dt` walk

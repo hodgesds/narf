@@ -2747,6 +2747,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-scheduler",
+ "narf-time",
 ]
 
 [[package]]
@@ -2863,6 +2864,7 @@ dependencies = [
 name = "narf-drivers-storage-mtd"
 version = "7.0.0"
 dependencies = [
+ "narf-aml",
  "narf-block",
  "narf-boot",
  "narf-bus",
@@ -2873,6 +2875,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-regulator",
  "narf-time",
 ]
 

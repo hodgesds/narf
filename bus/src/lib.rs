@@ -59,6 +59,8 @@ pub mod module_wireless;
 pub mod msi;
 pub mod msix;
 pub mod numa;
+/// Child nodes of a bus controller's Devicetree node.
+pub mod of_bus;
 pub mod of_cpu;
 pub mod of_net;
 pub mod opp;

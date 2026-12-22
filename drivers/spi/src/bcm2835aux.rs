@@ -600,6 +600,27 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
     fn name(&self) -> &str {
         &self.name
     }
+
+    /// Named after its Devicetree node.
+    fn of_node(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    /// No CPHA (`spi-bcm2835aux.c` mode_bits: `SPI_CPOL | SPI_CS_HIGH |
+    /// SPI_NO_CS`, of which only CPOL is driven here).
+    fn mode_bits(&self) -> u32 {
+        crate::spidev::mode::CPOL
+    }
+
+    fn max_speed_hz(&self) -> u32 {
+        self.core_hz.unwrap_or(0) / 2
+    }
+
+    /// `TXHOLD` keeps chip select low between chunks of one
+    /// [`SpiBus::transfer`].
+    fn supports_messages(&self) -> bool {
+        true
+    }
 }
 
 /// Register the DT match. The Stage::Device `probe_all_dt` walk

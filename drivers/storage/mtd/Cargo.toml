@@ -31,10 +31,15 @@ narf-kernel-test  = { path = "../../../verification/kernel-test" }
 # The physmap DT match (and the FdtBuilder fixture writer for the
 # ofpart and physmap smokes).
 narf-bus          = { path = "../../../bus" }
+# The ACPI flash smoke.
+narf-aml          = { path = "../../../aml" }
 narf-memory       = { path = "../../../memory" }
 narf-time         = { path = "../../../time" }
-# SPI NOR runs its spi-mem operations on a SPI device lease.
+# SPI NOR and SPI NAND run their spi-mem operations on a SPI device lease,
+# and bind the devices the SPI core creates.
 narf-drivers-spi  = { path = "../../spi" }
+# The flash's vcc-supply.
+narf-regulator    = { path = "../../../regulator" }
 
 [features]
 kernel-test = []

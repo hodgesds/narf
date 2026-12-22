@@ -67,6 +67,9 @@ pub mod oregion;
 pub mod pnp;
 pub mod prt_crs;
 pub mod resource;
+pub mod serial_bus;
+#[doc(hidden)]
+pub mod serial_bus_fixture;
 pub mod sync;
 pub mod table_load;
 pub mod wmi;

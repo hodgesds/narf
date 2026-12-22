@@ -49,7 +49,7 @@ struct Logged {
 }
 
 #[derive(Debug, Default)]
-struct State {
+pub(super) struct State {
     id: [u8; 6],
     size: u64,
     sfdp: Vec<u8>,
@@ -109,10 +109,10 @@ impl State {
 }
 
 #[derive(Debug, Clone)]
-struct Model(Arc<IrqSafeSpinLock<State>>);
+pub(super) struct Model(Arc<IrqSafeSpinLock<State>>);
 
 impl Model {
-    fn new(id: &[u8], size: u64, sfdp: Vec<u8>) -> Self {
+    pub(super) fn new(id: &[u8], size: u64, sfdp: Vec<u8>) -> Self {
         let mut st = State {
             size,
             sfdp,
@@ -130,7 +130,7 @@ impl Model {
         core::mem::take(&mut self.0.lock().log)
     }
 
-    fn fault(&self) -> Option<&'static str> {
+    pub(super) fn fault(&self) -> Option<&'static str> {
         self.0.lock().fault
     }
 }
