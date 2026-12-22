@@ -4116,7 +4116,7 @@ impl Controller {
 /// I/O budget — the queue is wedged, which the caller reports as a
 /// timeout.
 fn alloc_tag_sync(q: &IoQueue) -> Option<u16> {
-    if let Some(t) = q.try_alloc_tag(None) {
+    if let Some(t) = q.try_alloc_tag() {
         return Some(t);
     }
     let mut tag = None;
@@ -4125,7 +4125,7 @@ fn alloc_tag_sync(q: &IoQueue) -> Option<u16> {
             if q.cq_has_fresh() {
                 q.process_cq(false);
             }
-            tag = q.try_alloc_tag(None);
+            tag = q.try_alloc_tag();
             tag.is_some()
         },
         narf_time::Deadline::after_ms(io_timeout_ms()),

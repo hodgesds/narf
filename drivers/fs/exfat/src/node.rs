@@ -133,6 +133,8 @@ pub struct ExfatNode<B: BlockDevice> {
     /// the same on every lookup, and never 0 or 1 (the boot region
     /// precedes the cluster heap).
     ino: u64,
+    /// `None` for the root.
+    file_id: Option<Arc<super::volume::FileId>>,
     /// First clusters of this directory and its ancestors (root
     /// first), for refusing to rename a directory into its own
     /// subtree — exFAT directories carry no `..` entry to walk.
@@ -166,6 +168,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         Self {
             volume,
             ino: EXFAT_ROOT_INO,
+            file_id: None,
             ancestors: vec![first_cluster],
             state: IrqSafeSpinLock::new(ExfatNodeState {
                 first_cluster,
@@ -211,9 +214,11 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             let g = parent.state.lock();
             (g.no_fat_chain, g.data_length)
         };
+        let file_id = Some(volume.file_id(dirent.slot_pos));
         let node = Self {
             volume,
             ino: dirent.slot_pos,
+            file_id,
             ancestors,
             state: IrqSafeSpinLock::new(ExfatNodeState {
                 first_cluster: dirent.stream.first_cluster,
@@ -244,6 +249,14 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         };
         node.apply_dirent(dirent);
         node
+    }
+
+    fn key(&self) -> narf_filesystem::InodeKey {
+        narf_filesystem::InodeKey {
+            dev: 0,
+            space: (self.file_id.as_ref()).map_or(0, |id| Arc::as_ptr(id) as usize as u64),
+            ino: 1,
+        }
     }
 
     /// Fold a freshly read dirent into this node's state (stat,
@@ -1359,6 +1372,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         // Tombstone and flush first; only then free the chain.
         self.tombstone_group_locked(&clusters, &slots, index, count)
             .await?;
+        self.volume.forget_file_id(slot_pos);
         if first >= 2 {
             let chain = self.volume.chain_clusters(first, no_fat, data_len).await?;
             self.volume.free_cluster_list(&chain).await?;
@@ -1537,6 +1551,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         let new_slot_pos = dest_dir.slot_pos(&dst_clusters, index);
         self.volume.bump_cache_generation(src_snapshot.4);
         self.volume.bump_cache_generation(new_slot_pos);
+        self.volume.move_file_ids(&[(src_snapshot.4, new_slot_pos)]);
 
         // Tombstone the replaced destination, then the source.
         // Re-read the destination slots: capacity growth may have
@@ -1547,6 +1562,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
                 .tombstone_group_locked(&clusters, &slots, d_index, d_slots)
                 .await?;
             self.volume.bump_cache_generation(d_pos);
+            self.volume.forget_file_id(d_pos);
             if d_first >= 2 {
                 let chain = self.volume.chain_clusters(d_first, d_no_fat, d_len).await?;
                 self.volume.free_cluster_list(&chain).await?;
@@ -1609,10 +1625,13 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         dest_dir
             .splice_group_locked(&clusters, &slots, index, &src_as_dst)
             .await?;
+        let src_moved = (src_pos, dest_dir.slot_pos(&clusters, index));
         let needed = (dst_as_src.len() / DIR_ENTRY_SIZE) as u32;
         let (clusters, slots, index) = self.dir_capacity_locked(needed).await?;
         self.splice_group_locked(&clusters, &slots, index, &dst_as_src)
             .await?;
+        let dst_moved = (dst_pos, self.slot_pos(&clusters, index));
+        self.volume.move_file_ids(&[src_moved, dst_moved]);
         self.volume.bump_cache_generation(src_pos);
         self.volume.bump_cache_generation(dst_pos);
 
@@ -1698,6 +1717,10 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
 
     fn ino(&self) -> u64 {
         self.ino
+    }
+
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.key()
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
@@ -1845,6 +1868,10 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn ino(&self) -> u64 {
         self.ino
+    }
+
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.key()
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
@@ -1999,6 +2026,10 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
             let result = self.rename_locked(old_name, self, new_name, 0).await;
             self.volume.mutation_result(result)
         })
+    }
+
+    fn supports_exchange(&self) -> bool {
+        true
     }
 
     fn rename_to<'a>(

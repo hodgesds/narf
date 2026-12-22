@@ -25,6 +25,10 @@ pub use narf_drivers_storage_core::*;
 pub mod ahci;
 #[cfg(feature = "module")]
 mod module_probe;
+#[cfg(feature = "builtin")]
+pub mod satl;
+#[cfg(feature = "builtin")]
+mod satl_tests;
 narf_driver! {
     name: "ahci",
     module: {

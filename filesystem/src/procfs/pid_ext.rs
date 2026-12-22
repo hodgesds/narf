@@ -222,10 +222,13 @@ pub(super) fn list_dir(thread: bool) -> impl Iterator<Item = DirEntry> {
     let others = OTHER_FILES.iter().map(|&name| (name, FileType::File));
     let dirs = DIRS.iter().map(|&name| (name, FileType::Dir));
     let task = (!thread).then_some(("task", FileType::Dir));
+    let time_ns = (!thread && super::TIME_NS_HOOKS.get().is_some())
+        .then_some(("timens_offsets", FileType::File));
     others
         .chain(ext)
         .chain(dirs)
         .chain(task)
+        .chain(time_ns)
         .map(|(name, file_type)| DirEntry {
             name: name.into(),
             file_type,
@@ -253,6 +256,11 @@ pub struct PidExtFile {
 }
 
 impl PidExtFile {
+    /// The thread that the directory names, by its outer tid.
+    pub(crate) fn thread(&self) -> u64 {
+        self.task
+    }
+
     pub fn new(pid: u64, field: PidExtField) -> Self {
         Self::of_task(pid, pid, field, 0)
     }
@@ -484,6 +492,9 @@ pub(super) fn parse_numbuf(buf: &[u8], base: u32) -> Result<(i32, usize), FsErro
 }
 
 impl FileOps for PidExtFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     // Linux semantic reference (local reference HEAD
     // b90c984d615e8ce2af96f5b1411a962d83fed2ad): fs/proc/base.c
     // proc_exe_link/proc_pid_get_link. The syscall layer validates the actual
@@ -1016,7 +1027,7 @@ fn render_mountinfo(pid: u64) -> String {
     if let Some(rows) = super::hook_ns_mountinfo(pid) {
         let mut s = String::new();
         for line in rows.lines() {
-            let mut it = line.splitn(9, '\t');
+            let mut it = line.splitn(10, '\t');
             let id = it.next().unwrap_or("1");
             let parent = it.next().unwrap_or("0");
             let path = it.next().unwrap_or("/");
@@ -1033,6 +1044,7 @@ fn render_mountinfo(pid: u64) -> String {
             // own root.
             let source = it.next().unwrap_or(fs_name);
             let root = it.next().unwrap_or("/");
+            let propagation = it.next().unwrap_or("");
             push_mountinfo_row(
                 &mut s,
                 MountinfoRow {
@@ -1045,6 +1057,7 @@ fn render_mountinfo(pid: u64) -> String {
                     source,
                     super_flags,
                     sb_opts,
+                    propagation,
                 },
             );
         }
@@ -1054,7 +1067,7 @@ fn render_mountinfo(pid: u64) -> String {
         return s;
     }
     let mut s = String::new();
-    for (id, parent, path, fs_name, mnt_opts, sb_opts, super_flags, source, root) in
+    for (id, parent, path, fs_name, mnt_opts, sb_opts, super_flags, source, root, propagation) in
         crate::registry().list_mountinfo_from("/")
     {
         push_mountinfo_row(
@@ -1069,6 +1082,7 @@ fn render_mountinfo(pid: u64) -> String {
                 source: &source,
                 super_flags: &super_flags,
                 sb_opts: &sb_opts,
+                propagation: &propagation.to_string(),
             },
         );
     }
@@ -1092,6 +1106,9 @@ struct MountinfoRow<'a> {
     source: &'a str,
     super_flags: &'a str,
     sb_opts: &'a str,
+    /// The optional fields before the `-`
+    /// ([`crate::propagation::PropagationInfo`]).
+    propagation: &'a str,
 }
 
 /// One `show_mountinfo` row. The root and the mount point are escaped with
@@ -1105,7 +1122,11 @@ fn push_mountinfo_row(s: &mut String, row: MountinfoRow<'_>) {
     mangle_into(s, row.root, MANGLE_PATH);
     s.push(' ');
     mangle_into(s, row.path, MANGLE_PATH);
-    let _ = write!(s, " {} - ", row.mnt_opts);
+    let _ = write!(s, " {} ", row.mnt_opts);
+    if !row.propagation.is_empty() {
+        let _ = write!(s, "{} ", row.propagation);
+    }
+    s.push_str("- ");
     mangle_into(s, row.fs_name, MANGLE_NAME);
     s.push(' ');
     mangle_into(s, row.source, MANGLE_NAME);
@@ -1222,6 +1243,13 @@ pub struct ProcFdDir {
     pub(super) ino: u64,
 }
 
+impl ProcFdDir {
+    /// The thread whose descriptors these are, by its outer tid.
+    pub fn thread(&self) -> u64 {
+        self.task
+    }
+}
+
 /// Single fd pseudo-symlink file — returns the fd backing path as
 /// its read content.  Linux: these are actual symlinks; NARF models
 /// them as readable files for now.
@@ -1241,6 +1269,9 @@ pub(crate) struct ProcFdFile {
 }
 
 impl FileOps for ProcFdFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1296,6 +1327,12 @@ fn readdir_fds(pid: u64, file_type: FileType, pos: u64, max: usize) -> Vec<crate
 }
 
 impl DirOps for ProcFdDir {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
@@ -1364,6 +1401,9 @@ struct ProcFdInfoFile {
 }
 
 impl FileOps for ProcFdInfoFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1414,6 +1454,9 @@ impl FileOps for ProcFdInfoFile {
 }
 
 impl DirOps for ProcFdInfoDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
@@ -1500,6 +1543,9 @@ struct ProcTaskTidComm {
 }
 
 impl FileOps for ProcTaskTidComm {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1569,6 +1615,9 @@ struct ProcTaskTidStat {
 }
 
 impl FileOps for ProcTaskTidStat {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1629,6 +1678,9 @@ struct ProcTaskTidSyscall {
 }
 
 impl FileOps for ProcTaskTidSyscall {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1685,6 +1737,9 @@ struct ProcTaskTidStack {
 }
 
 impl FileOps for ProcTaskTidStack {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         Ok(Some(Arc::new(Self {
             opened_by_admin: Some(ops()?.sys_admin()),
@@ -1740,6 +1795,9 @@ impl FileOps for ProcTaskTidStack {
 }
 
 impl DirOps for ProcTaskTidDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }
@@ -1848,6 +1906,9 @@ impl ProcTaskDir {
 }
 
 impl DirOps for ProcTaskDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino())
+    }
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
     }

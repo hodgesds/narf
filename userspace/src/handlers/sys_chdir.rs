@@ -51,17 +51,24 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
+    // L3 (Refs #3177): resolve the target to a dentry from the pins
+    // first. The pin the walk installs is the directory the walk itself
+    // reached — a racing rename between validation and install cannot
+    // move it, because the dentry, not a string, is what gets stored.
+    // Every directory on the way has to be searchable, as for any walk.
+    let pinned = match resolve_dir_from_pin_searchable(task, &path) {
+        Ok(pinned) => pinned,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // The walk is literal: `chdir("file/..")` is -ENOTDIR and
     // `chdir("missing/..")` -ENOENT, though both normalise to a valid dir.
     if let Err(errno) = literal_walk_check(task, &path) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // L3 (Refs #3177): resolve the target to a dentry from the pins
-    // first. The pin the walk installs is the directory the walk itself
-    // reached — a racing rename between validation and install cannot
-    // move it, because the dentry, not a string, is what gets stored.
-    let pinned = resolve_from_pin_dentry(task, &path, true);
     if let Some(dir) = pinned.as_ref().and_then(|p| p.target_dentry()) {
         // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` — the
         // check runs AFTER the lookup, so a missing or non-directory
@@ -137,7 +144,7 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
             // `path_lookup_errno` also reports -EACCES when an ANCESTOR is
             // not searchable, which is what Linux's walk would have failed
             // with before it ever reached the final component.
-            found => path_lookup_errno(&resolved, found.err()),
+            found => searched_lookup_errno(&resolved, found.err()),
         };
         ctx.set_return(errno_ret(errno));
         return;

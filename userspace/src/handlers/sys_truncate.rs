@@ -111,6 +111,11 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    // `security_path_truncate`.
+    if let Err(errno) = crate::landlock::path_truncate(task, &path, &*ops) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // `notify_change` -> `inode_newsize_ok`: RLIMIT_FSIZE bounds a truncate
     // that GROWS the file. Ahead of `file_remove_privs` for the same reason
     // the write path is — a resize refused with -EFBIG must not strip the
@@ -118,6 +123,13 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
     if let Err(errno) = fsize_check_resize(task, stat.size, new_size) {
         ctx.set_return(errno_ret(errno));
         return;
+    }
+    // `inode_newsize_ok`: an active swap file may not shrink.
+    if new_size <= stat.size {
+        if let Err(errno) = swapfile_check(ops.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     }
     // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID` alongside the
     // size change, for the same reason a write does.

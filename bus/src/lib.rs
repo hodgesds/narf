@@ -78,6 +78,7 @@ pub mod pci_express;
 pub mod pci_firmware;
 pub mod pci_ide;
 pub mod pci_link;
+pub mod pci_osc;
 pub mod pci_remove;
 pub mod pci_reset;
 pub(crate) mod pci_reset_quirks;

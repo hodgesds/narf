@@ -91,6 +91,22 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    if endpoint.ops.sync_io() {
+        if let Some(io) = endpoint.ops.user_io() {
+            // `sg_check_file_access`.
+            if !endpoint.description.opener().is_some_and(|c| c.is_current(task)) {
+                ctx.set_return(errno_ret(EPERM));
+                return;
+            }
+            let context = handler_sys_ioctl::DeviceIoctlContext::new(endpoint.status_flags);
+            match io.write_user(user_ptr, count, &context) {
+                Ok(written) => ctx.set_return(SyscallReturn::ok(written)),
+                Err(errno) => ctx.set_return(errno_ret(errno)),
+            }
+            return;
+        }
+    }
+
     // An object with a synchronous entry — an eventfd counter — is written
     // from a buffer on this stack: no staging `Vec`, no boxed future. Linux
     // `eventfd_write` (fs/eventfd.c) is the same straight call. A write that
@@ -258,6 +274,10 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     } else {
         endpoint.description.offset()
     };
+    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let count = match fsize_check_write(task, offset, count, || endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File) {
         Ok(c) => c,
         Err(errno) => {
@@ -327,6 +347,23 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 }
                 Err(_) => break,
             };
+            // `uhid_dev_create`: the request holds a pointer to the rest of it.
+            if let Some((address, len)) = endpoint.ops.write_refers_to(&payload) {
+                // SAFETY: the copy validates the range and contains faults;
+                // nothing keeps the address.
+                let written = unsafe { copy_from_user_vec(address, len) }
+                    .map_err(|errno| errno as i64)
+                    .and_then(|referred| {
+                        poll_blocking(endpoint.ops.write_referring(&payload, &referred))
+                            .unwrap_or(Err(narf_filesystem::FsError::WouldBlock))
+                            .map_err(copy_fs_errno)
+                    });
+                ctx.set_return(match written {
+                    Ok(written) => SyscallReturn::ok(written as u64),
+                    Err(errno) => errno_ret(errno),
+                });
+                return;
+            }
             if endpoint.append() {
                 offset = endpoint.ops.stat().size;
             }

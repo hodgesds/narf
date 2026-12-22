@@ -41,7 +41,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_block::{registry::BlockDeviceSync, BlockError};
+use narf_block::{partition, registry::BlockDeviceSync, BlockError};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -110,6 +110,11 @@ fn block_attr_set_perms(name: &str, perms: u16) {
     entry.perms = perms & 0o7777;
 }
 
+/// The node `name` is gone: one that comes later starts anew.
+pub(crate) fn forget_block_attrs(name: &str) {
+    BLOCK_NODE_ATTRS.lock().remove(name);
+}
+
 /// Drop all persisted block-node attributes (test isolation).
 #[doc(hidden)]
 pub fn __reset_block_attrs_for_test() {
@@ -136,7 +141,7 @@ pub struct BlockFile {
     /// Low-9-bit POSIX permission word.  Default: 0o660 (root:disk).
     pub perms: u16,
     /// Linux device number (`st_rdev`). Registry-backed disks use block
-    /// extended major 259 and a stable enumeration minor.
+    /// extended major 259 and the minor they were registered with.
     pub rdev: u64,
     /// Block-registry name (e.g. `"sata0"`, `"vblk0p2"`), the key under which
     /// chown/chmod persist in `BLOCK_NODE_ATTRS`. `None` for directly-
@@ -196,6 +201,20 @@ fn blk_crypto_errno(error: narf_block::blk_crypto::BlkCryptoError) -> Result<u64
     })
 }
 
+/// `BLKRRPART`, `_IO(0x12, 95)`.
+pub(crate) const BLKRRPART: u32 = 0x125f;
+/// `BLKPG`, `_IO(0x12, 105)`.
+const BLKPG: u32 = 0x1269;
+
+fn map_partition(error: partition::PartitionError) -> FsError {
+    match error {
+        partition::PartitionError::NoDevice => FsError::NoDeviceAddress,
+        partition::PartitionError::Invalid => FsError::InvalidData,
+        partition::PartitionError::Busy => FsError::Busy,
+        partition::PartitionError::Protected => FsError::OperationNotPermitted,
+    }
+}
+
 impl BlockFile {
     /// Construct from a registered block device.
     pub fn from_dev(dev: Arc<dyn BlockDeviceSync>) -> Self {
@@ -212,10 +231,26 @@ impl BlockFile {
         }
     }
 
+    /// Logical block size. A registered device is asked each time: a mapped
+    /// device takes on its table's block size and length while it is open.
+    #[inline]
+    fn logical_block_size(&self) -> u32 {
+        if self.name.is_some() {
+            self.dev.lba_size()
+        } else {
+            self.block_size
+        }
+    }
+
     /// Total byte capacity.
     #[inline]
     fn byte_capacity(&self) -> u64 {
-        self.lba_count.saturating_mul(self.block_size as u64)
+        let blocks = if self.name.is_some() {
+            self.dev.capacity()
+        } else {
+            self.lba_count
+        };
+        blocks.saturating_mul(u64::from(self.logical_block_size()))
     }
 
     /// Handle the standard block-device size/geometry ioctls that
@@ -237,6 +272,7 @@ impl BlockFile {
         const BLKDISCARD: u32 = 0x1277; // _IO(0x12,119), arg -> u64 range[2]
         const BLKSECDISCARD: u32 = 0x127D; // _IO(0x12,125), arg -> u64 range[2]
         const BLKZEROOUT: u32 = 0x127F; // _IO(0x12,127), arg -> u64 range[2]
+        const HDIO_GETGEO: u32 = 0x0301; // include/uapi/linux/hdreg.h, struct hd_geometry
 
         let capacity = self.byte_capacity();
         match cmd {
@@ -257,21 +293,21 @@ impl BlockFile {
             }
             BLKSSZGET => {
                 // Logical sector size, written as a C `int` (4 bytes).
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKPBSZGET => {
                 // Physical block size. We don't track a separate physical
                 // size, so report the logical size (correct for 512n/4Kn;
                 // conservative for 512e).
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKBSZGET => {
                 // Linux's historical command encodes sizeof(size_t), but
                 // blkdev_ioctl uses put_int. Writing eight bytes corrupts
                 // callers such as libblkid that pass a four-byte int.
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKDISCARD | BLKSECDISCARD | BLKZEROOUT => {
@@ -282,12 +318,18 @@ impl BlockFile {
                 ctx.read(arg, &mut raw)?;
                 let start = u64::from_le_bytes(raw[0..8].try_into().unwrap());
                 let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-                let bs = u64::from(self.block_size.max(1));
+                let bs = u64::from(self.logical_block_size().max(1));
                 if start % bs != 0
                     || len % bs != 0
                     || start.checked_add(len).is_none_or(|end| end > capacity)
                 {
                     return Err(FsError::InvalidData);
+                }
+                // An active swap area holds its device exclusively. Linux only
+                // fails to claim it here and goes on (`truncate_bdev_range`),
+                // which would destroy what is swapped out.
+                if crate::swapfile::is_active(self) {
+                    return Err(FsError::Busy);
                 }
                 if cmd == BLKZEROOUT {
                     // Write zeroes over the range in bounded chunks.
@@ -313,6 +355,22 @@ impl BlockFile {
                     .map_err(Self::map_io)?;
                 Ok(0)
             }
+            BLKRRPART | BLKPG => self.partition_ioctl(cmd, arg, ctx),
+            HDIO_GETGEO => {
+                // `dm_blk_getgeo`; no other device here reports a geometry.
+                let geometry = self
+                    .name
+                    .as_deref()
+                    .and_then(crate::device_mapper::geometry)
+                    .ok_or(FsError::NotATty)?;
+                let mut raw = [0u8; 16];
+                raw[0] = geometry.heads;
+                raw[1] = geometry.sectors;
+                raw[2..4].copy_from_slice(&geometry.cylinders.to_le_bytes());
+                raw[8..].copy_from_slice(&geometry.start.to_le_bytes());
+                ctx.write(arg, &raw)?;
+                Ok(0)
+            }
             BLKFLSBUF => {
                 // No buffer cache below us to flush; the write path is
                 // synchronous straight to the driver. Succeed as a no-op.
@@ -329,6 +387,90 @@ impl BlockFile {
                 }
             }
         }
+    }
+
+    /// `BLKRRPART` and `BLKPG` (`blkpg_do_ioctl`, `disk_scan_partitions`):
+    /// read the disk's partition table again, or add, remove or resize one
+    /// partition without looking at the table.
+    fn partition_ioctl(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, FsError> {
+        const CAP_SYS_ADMIN: u32 = 21;
+        // `struct blkpg_ioctl_arg`: op, flags, datalen, data.
+        const ARG_DATA: usize = 16;
+        const ADD: u32 = 1;
+        const DELETE: u32 = 2;
+        const RESIZE: u32 = 3;
+
+        let disk = self.name.as_deref().ok_or(FsError::NotATty)?;
+        let mut request = [0u8; ARG_DATA + 8];
+        if cmd == BLKPG {
+            ctx.read(arg, &mut request)?;
+        }
+        if !crate::caller_capable(CAP_SYS_ADMIN) {
+            return Err(FsError::PermissionDenied);
+        }
+        // `struct blkpg_partition`: start, length, number and two unused
+        // names, padded to 152 bytes.
+        let mut partition = [0u8; 152];
+        if cmd == BLKPG {
+            let data = u64::from_le_bytes(request[ARG_DATA..].try_into().unwrap());
+            ctx.read(data, &mut partition)?;
+        }
+        let registered = narf_block::block_devices()
+            .into_iter()
+            .find(|entry| entry.name == disk)
+            // Another disk may have the name by now.
+            .filter(|entry| Arc::ptr_eq(&entry.dev, &self.dev))
+            .ok_or(FsError::NoDeviceAddress)?;
+        if registered.partno.is_some() {
+            return Err(FsError::InvalidData);
+        }
+        // `GENHD_FL_NO_PART`: a mapped device has no partitions of its own, and
+        // neither has a zram disk.
+        let takes_partitions = crate::device_mapper::device_number(disk).is_none()
+            && crate::devfs_zram::device_number(disk).is_none();
+        let nodes = crate::sysfs::partition_nodes(disk);
+        if cmd == BLKRRPART {
+            if !takes_partitions {
+                return Err(FsError::InvalidData);
+            }
+            let (change, error) = partition::rescan(&registered).map_err(map_partition)?;
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
+            return error.map_or(Ok(0), |_| Err(FsError::Io(BlockError::IOError)));
+        }
+
+        let field = |at: usize| i64::from_le_bytes(partition[at..at + 8].try_into().unwrap());
+        let number = i32::from_le_bytes(partition[16..20].try_into().unwrap());
+        let number = u32::try_from(number)
+            .ok()
+            .filter(|n| *n != 0)
+            .ok_or(FsError::InvalidData)?;
+        let op = u32::from_le_bytes(request[..4].try_into().unwrap());
+        if op == DELETE {
+            let change = partition::delete_partition(&registered, number).map_err(map_partition)?;
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
+            return Ok(0);
+        }
+        let (start, length) = (field(0), field(8));
+        if start < 0 || length <= 0 || start.checked_add(length).is_none() {
+            return Err(FsError::InvalidData);
+        }
+        let (start, length) = (start as u64, length as u64);
+        let block = u64::from(self.logical_block_size().max(1));
+        if start % block != 0 || length % block != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let (start, blocks) = (start / block, length / block);
+        match op {
+            ADD if takes_partitions => {
+                let change = partition::add_partition(&registered, number, start, blocks)
+                    .map_err(map_partition)?;
+                crate::sysfs::partitions_changed(disk, &nodes, &change);
+            }
+            RESIZE => partition::resize_partition(&registered, number, start, blocks)
+                .map_err(map_partition)?,
+            _ => return Err(FsError::InvalidData),
+        }
+        Ok(0)
     }
 
     /// Map `BlockIoError` → `FsError`.
@@ -362,7 +504,7 @@ impl BlockFile {
     /// returns the short count read so far (Linux `blkdev_read_iter`); a
     /// failure on the first chunk is the error.
     fn read_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize, FsError> {
-        let bs = self.block_size as u64;
+        let bs = self.logical_block_size() as u64;
         let capacity = self.byte_capacity();
 
         if offset >= capacity {
@@ -375,7 +517,7 @@ impl BlockFile {
         if len == 0 {
             return Ok(0);
         }
-        let max_lbas = Self::max_chunk_lbas(self.block_size);
+        let max_lbas = Self::max_chunk_lbas(self.logical_block_size());
         let mut done = 0usize;
         while done < len {
             let pos = offset + done as u64;
@@ -417,7 +559,11 @@ impl BlockFile {
         if src.is_empty() {
             return Ok(0);
         }
-        let bs = self.block_size as u64;
+        // For whoever comes past the VFS's own check (`blkdev_write_iter`).
+        if crate::swapfile::is_active(self) {
+            return Err(FsError::Busy);
+        }
+        let bs = self.logical_block_size() as u64;
         let capacity = self.byte_capacity();
 
         if offset >= capacity {
@@ -426,7 +572,7 @@ impl BlockFile {
         // Clamp write length to device capacity.
         let avail = (capacity - offset) as usize;
         let len = src.len().min(avail);
-        let max_lbas = Self::max_chunk_lbas(self.block_size);
+        let max_lbas = Self::max_chunk_lbas(self.logical_block_size());
         let mut done = 0usize;
         while done < len {
             let pos = offset + done as u64;
@@ -478,7 +624,7 @@ impl FileOps for BlockFile {
 
     fn stat(&self) -> Stat {
         let size = self.byte_capacity();
-        let bs = self.block_size as u64;
+        let bs = self.logical_block_size() as u64;
         let blocks = size.div_ceil(bs);
         // A persisted chmod (udev coldplug) overrides the default 0o660.
         let perms = self
@@ -538,6 +684,11 @@ impl FileOps for BlockFile {
         self.rdev
     }
 
+    fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+        // A node may show a window of its device only.
+        (self.start_lba == 0 && self.lba_count == self.dev.capacity()).then(|| self.dev.clone())
+    }
+
     fn ino(&self) -> u64 {
         0xd002_0000_0000_0000 | self.rdev.wrapping_add(1)
     }
@@ -565,12 +716,27 @@ impl FileOps for BlockFile {
                 }
             }
         }
+        if let Some(name) = self.name.as_deref() {
+            if let Some(answer) = crate::scsi_ioctl::block_ioctl(name, cmd, arg, context) {
+                let result = Ok(crate::scsi_generic::errno_answer(answer));
+                return Box::pin(async move { result });
+            }
+        }
         let result = self.blk_ioctl(cmd, arg, context);
         Box::pin(async move { result })
     }
 }
 
 // ── lookup helper ─────────────────────────────────────────────────────
+
+/// `(major, minor)` of the registered block device `name`, whose registry minor
+/// is `minor`. Every place that shows a device number asks here.
+pub(crate) fn device_number(name: &str, minor: u32) -> (u32, u32) {
+    crate::device_mapper::device_number(name)
+        .or_else(|| crate::devfs_loop::device_number(name))
+        .or_else(|| crate::devfs_zram::device_number(name))
+        .unwrap_or((BLOCK_EXT_MAJOR, minor))
+}
 
 /// Attempt to resolve `name` as a registered block device, returning
 /// a `BlockFile` if found.
@@ -579,9 +745,7 @@ impl FileOps for BlockFile {
 pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
         let mut file = BlockFile::from_dev(dev);
-        let (major, minor) = crate::device_mapper::device_number(name)
-            .or_else(|| crate::devfs_loop::device_number(name))
-            .unwrap_or((BLOCK_EXT_MAJOR, minor as u32));
+        let (major, minor) = device_number(name, minor);
         file.rdev = crate::devfs::linux_makedev(major, minor);
         // Carry the registry name so chown/chmod persist across lookups.
         file.name = Some(String::from(name));

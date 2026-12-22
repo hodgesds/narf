@@ -5,16 +5,23 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// `sysinfo(struct sysinfo*)` — fill the uptime (from the monotonic
-/// clock) and RAM totals (from the frame allocator). Swap, loads, and
-/// the high-memory fields stay zero; mem_unit is 1 (bytes).
+/// `sysinfo(struct sysinfo*)`: the uptime (CLOCK_BOOTTIME as the caller's time
+/// namespace has it), the load averages, the RAM totals (from the frame
+/// allocator) and the swap totals. The high-memory fields stay zero; mem_unit is
+/// 1 (bytes).
 pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     let buf = ctx.args().arg0;
     if buf == 0 {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    let uptime_secs = (narf_scheduler::narf_time::monotonic_ns() / 1_000_000_000) as i64;
+    // `ktime_get_boottime_ts64(&tp); timens_add_boottime(&tp);
+    // info->uptime = tp.tv_sec + (tp.tv_nsec ? 1 : 0);`
+    let (secs, nanos) = crate::time_ns::timespec_of(crate::time_ns::shifted(
+        narf_scheduler::narf_time::hrtimer::ClockId::Boottime,
+        narf_scheduler::narf_time::boottime_ns(),
+    ));
+    let uptime_secs = secs + i64::from(nanos != 0);
     let stats = narf_memory::frame_stats();
     let total_bytes = (stats.total as u64).saturating_mul(4096);
     let free_bytes = (stats.free as u64).saturating_mul(4096);
@@ -38,6 +45,9 @@ pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     }
     si[32..40].copy_from_slice(&total_bytes.to_ne_bytes());
     si[40..48].copy_from_slice(&free_bytes.to_ne_bytes());
+    let (total_swap, free_swap) = narf_filesystem::swapfile::totals();
+    si[64..72].copy_from_slice(&(total_swap * 4096).to_ne_bytes());
+    si[72..80].copy_from_slice(&(free_swap * 4096).to_ne_bytes());
     let procs = narf_scheduler::all_task_ids().len().min(u16::MAX as usize) as u16;
     si[80..82].copy_from_slice(&procs.to_ne_bytes()); // procs
     si[104..108].copy_from_slice(&1u32.to_ne_bytes()); // mem_unit = 1 byte

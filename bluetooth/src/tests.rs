@@ -175,6 +175,12 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         0x00,
         &[0x04, 0x0C, 0x02],
     ));
+    // LE features (§7.8.3), the last bring-up read.
+    lt.enqueue_event(make_command_complete(
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        0x00,
+        &[0; 8],
+    ));
 
     let controller = Controller::new(lt.clone());
     let cap = bootstrap_bluetooth_authority();
@@ -219,6 +225,7 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         op::HCI_SET_EVENT_MASK,
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
     ];
     if sent.len() != want.len() {
         return TestResult::Fail("wrong number of commands emitted");
@@ -4678,14 +4685,12 @@ fn smoke_btusb_quirks_identification() -> TestResult {
         }
     }
     // Every Linux BTUSB_INTEL_COMBINED part the loader serves.
-    for product in [0x0025, 0x0035, 0x0037, 0x0038, 0x0039, 0x0a2b, 0x0aaa] {
+    for product in [
+        0x0025, 0x0035, 0x0037, 0x0038, 0x0039, 0x0a2b, 0x0aaa, 0x07dc, 0x0a2a, 0x0aa7,
+    ] {
         if identify(0x8087, product) != Some(Quirk::Intel) {
             return TestResult::Fail("Intel combined part not matched");
         }
-    }
-    // Legacy ROM parts need the .bseq path, which is not implemented.
-    if identify(0x8087, 0x07dc).is_some() {
-        return TestResult::Fail("Intel ROM part routed to the bootloader loader");
     }
     // MediaTek: the OEM rows, and every MediaTek Bluetooth-class
     // interface, except the MT76x0E row Linux runs as plain HCI.
@@ -5659,6 +5664,12 @@ fn seed_bringup_sequence(lt: &LoopbackTransport, bd_addr: [u8; 6]) {
         op::HCI_READ_CLASS_OF_DEVICE,
         0x00,
         &[0x04, 0x0C, 0x02],
+    ));
+    // LE features (§7.8.3), the last bring-up read.
+    lt.enqueue_event(make_command_complete(
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        0x00,
+        &[0; 8],
     ));
 }
 

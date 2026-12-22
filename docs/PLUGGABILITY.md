@@ -126,8 +126,9 @@ the subsystem is callable. The order is:
 3. `memory::pager::init()` — installs `NoopPager`.
 4. `scheduler::init()` — installs `ClassScheduler`,
    `HeadQueueDonation`, `NumaAwareSteal`.
-5. Driver-framework boot — block `IoScheduler`, network `CongestionControl`
-   installs land per-device / per-socket later.
+5. Driver-framework boot — network `CongestionControl` installs land
+   per-socket later. A disk's I/O scheduler is chosen by its number of
+   hardware queues and changed in `/sys/block/<disk>/queue/scheduler`.
 6. `power::init()` — installs default `IdleGovernor` next to
    `Performance` DVFS.
 7. `tracing::init()` — installs `FlightRecorderSink`.
@@ -196,7 +197,7 @@ The `0x0200..` block in `CapKind`:
 | `SchedPolicy` (0x0203) | install scheduler policy | `scheduler` |
 | `DonationPolicy` (0x0204) | install donation policy | `scheduler` |
 | `StealStrategy` (0x0205) | install steal strategy | `scheduler` |
-| `IoScheduler` (0x0206) | install per-device I/O scheduler | `block` |
+| `IoScheduler` (0x0206) | reserved, unused: I/O schedulers are built in | `block` |
 | `CongestionControl` (0x0207) | install per-socket TCP cc | `net::tcp` |
 | `IdleGovernor` (0x0208) | install idle governor | `power` |
 | `EventSink` (0x0209) | install tracing sink | `tracing` |

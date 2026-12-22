@@ -221,7 +221,8 @@ pub enum CmdOutcome {
 /// landing on a new command.
 struct TagState {
     free: VecDeque<u16>,
-    waiters: VecDeque<Waker>,
+    /// Oldest first, each with its [`TagWait::id`].
+    waiters: VecDeque<(u64, Waker)>,
 }
 
 struct CqState {
@@ -520,30 +521,70 @@ impl IoQueue {
 
     // ── tags ──────────────────────────────────────────────────────
 
-    /// Take a free tag. With `waker`, a caller that gets `None` is woken
-    /// when one is returned (`blk_mq_get_tag`'s wait).
-    pub fn try_alloc_tag(&self, waker: Option<&Waker>) -> Option<u16> {
+    /// Take a free tag.
+    pub fn try_alloc_tag(&self) -> Option<u16> {
         if let Some(t) = self.tags.lock().free.pop_front() {
             return Some(t);
         }
         // Nothing free: reclaim completed-but-abandoned commands first.
         if self.sweep() > 0 {
-            if let Some(t) = self.tags.lock().free.pop_front() {
-                return Some(t);
-            }
-        }
-        if let Some(w) = waker {
-            let mut g = self.tags.lock();
-            // Register, then re-check under the lock: a tag freed between
-            // the pop above and here is not missed.
-            if let Some(t) = g.free.pop_front() {
-                return Some(t);
-            }
-            if !g.waiters.iter().any(|q| q.will_wake(w)) {
-                g.waiters.push_back(w.clone());
-            }
+            return self.tags.lock().free.pop_front();
         }
         None
+    }
+
+    /// Take a free tag, or have `waker` woken when one is returned
+    /// (`blk_mq_get_tag`'s wait). `waited` is what the caller got from here
+    /// the last time, if it found none then.
+    pub(crate) fn alloc_tag_or_wait(
+        self: &Arc<Self>,
+        waker: &Waker,
+        waited: Option<TagWait>,
+    ) -> Result<u16, TagWait> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        if let Some(t) = self.try_alloc_tag() {
+            return Ok(t);
+        }
+        let wait = match waited {
+            Some(wait) if Arc::ptr_eq(&wait.queue, self) => wait,
+            _ => TagWait {
+                queue: Arc::clone(self),
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            },
+        };
+        {
+            let mut g = self.tags.lock();
+            // Register, then re-check under the lock: a tag freed between
+            // the look above and here is not missed.
+            if let Some(t) = g.free.pop_front() {
+                return Ok(t);
+            }
+            match g.waiters.iter_mut().find(|(id, _)| *id == wait.id) {
+                Some((_, present)) => present.clone_from(waker),
+                None => g.waiters.push_back((wait.id, waker.clone())),
+            }
+        }
+        // An abandoned command that ended before the registration told
+        // nobody. Its tag wakes the first waiter.
+        self.sweep();
+        if self.vector.is_none() {
+            // An abandoned command has no owner that looks for its
+            // completion: whoever waits for a tag does.
+            if self.cq_has_fresh() {
+                self.process_cq(false);
+            }
+            waker.wake_by_ref();
+        }
+        Err(wait)
+    }
+
+    /// Have the first that waits for a tag look: a command that nobody owns
+    /// is over, and its tag is to be reclaimed in process context. By
+    /// reference, as this is called in interrupts.
+    fn wake_tag_waiter(&self) {
+        if let Some((_, w)) = self.tags.lock().waiters.front() {
+            w.wake_by_ref();
+        }
     }
 
     /// Return a tag taken by [`Self::try_alloc_tag`] that was never
@@ -558,7 +599,7 @@ impl IoQueue {
             g.free.push_back(tag);
             g.waiters.pop_front()
         };
-        if let Some(w) = waiter {
+        if let Some((_, w)) = waiter {
             w.wake();
         }
     }
@@ -723,6 +764,7 @@ impl IoQueue {
     pub fn process_cq(&self, from_irq: bool) -> usize {
         let mut reclaim: [u16; 16] = [0; 16];
         let mut n_reclaim = 0usize;
+        let mut left_over = false;
         let mut n = 0usize;
         if from_irq {
             self.isr_runs.fetch_add(1, Ordering::Relaxed);
@@ -746,6 +788,8 @@ impl IoQueue {
                     if !from_irq && n_reclaim < reclaim.len() {
                         reclaim[n_reclaim] = tag;
                         n_reclaim += 1;
+                    } else {
+                        left_over = true;
                     }
                 }
                 if REAP_ONE_FOR_TEST.load(Ordering::Relaxed) {
@@ -763,6 +807,9 @@ impl IoQueue {
         }
         for &tag in &reclaim[..n_reclaim] {
             self.reclaim_abandoned(tag);
+        }
+        if left_over {
+            self.wake_tag_waiter();
         }
         n
     }
@@ -1228,6 +1275,11 @@ impl Cmd {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
+        // Every look found other commands' completions. A polled queue has
+        // nobody else to wake this one.
+        if self.queue.vector.is_none() {
+            cx.waker().wake_by_ref();
+        }
         Poll::Pending
     }
 
@@ -1260,6 +1312,34 @@ impl Cmd {
             if self.queue.cq_has_fresh() {
                 self.queue.process_cq(false);
             }
+        }
+    }
+}
+
+/// A wait for a tag of a queue ([`IoQueue::alloc_tag_or_wait`]). Dropped when
+/// the request has a tag, gives up or waits elsewhere: then its waker no longer
+/// waits, and if that was woken already, which was for a free tag, the next
+/// one is instead.
+pub(crate) struct TagWait {
+    queue: Arc<IoQueue>,
+    id: u64,
+}
+
+impl Drop for TagWait {
+    fn drop(&mut self) {
+        let next = {
+            let mut g = self.queue.tags.lock();
+            match g.waiters.iter().position(|(id, _)| *id == self.id) {
+                Some(at) => {
+                    g.waiters.remove(at);
+                    None
+                }
+                None if g.free.is_empty() => None,
+                None => g.waiters.pop_front(),
+            }
+        };
+        if let Some((_, waker)) = next {
+            waker.wake();
         }
     }
 }

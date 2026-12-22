@@ -67,18 +67,34 @@ pub(crate) fn openat_path(
         })
         .flatten();
         if let Some(ops) = mount {
-            let status_flags =
-                (flags as u32) & (crate::fd::O_ACCMODE | crate::fd::O_SETFL_MASK);
+            // `O_PATH` opens nothing (`do_dentry_open`).
+            let denied = if flags & crate::fd::O_PATH as u64 != 0 {
+                Ok(0)
+            } else {
+                crate::landlock::detached_open(task, &*ops)
+            };
+            let denied = match denied {
+                Ok(denied) => denied,
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            };
+            let status_flags = (flags as u32)
+                & (crate::fd::O_ACCMODE | crate::fd::O_SETFL_MASK | crate::fd::O_PATH);
             let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
                 crate::fd::FD_CLOEXEC
             } else {
                 0
             };
-            let reopened = fd::install(task, crate::fd::FdEntry {
-                ops,
-                offset: 0,
-                flags: fd_flags,
-                status_flags,
+            let reopened = fd::reserve(task).and_then(|mut reservation| {
+                reservation.deny_landlock(denied);
+                reservation.install(crate::fd::FdEntry {
+                    ops,
+                    offset: 0,
+                    flags: fd_flags,
+                    status_flags,
+                })
             });
             ctx.set_return(SyscallReturn::ok(
                 reopened.map(|fd| fd as u64).unwrap_or((-EMFILE) as u64),
@@ -95,8 +111,8 @@ pub(crate) fn openat_path(
     // attached to a seat. `resolve_at_path` verifies `dirfd` is a valid
     // directory descriptor (returning -ENOTDIR if not, and -EBADF if invalid),
     // matching Linux path_init / do_sys_openat2 (fs/namei.c:2750-2755).
-    let effective = match resolve_at_path(task, dirfd, &path_str) {
-        Ok(path) => path,
+    let (effective, start) = match resolve_at_path_from(task, dirfd, &path_str) {
+        Ok(joined) => joined,
         Err(errno) => {
             // `FD_ADD` reserves the descriptor before `path_init` looks at
             // `dirfd`, so a full table is -EMFILE ahead of -EBADF/-ENOTDIR.
@@ -111,7 +127,7 @@ pub(crate) fn openat_path(
     // `open_impl` handles proc-fd magic links after its VFS-wide symlink
     // expansion, not only when callers spell `/proc/self/fd/N` directly.
     // That is also what makes devtmpfs's `/dev/fd/N -> /proc/self/fd/N` work.
-    open_impl(ctx, effective, flags, 0, 0, mode);
+    open_impl(ctx, effective, start, flags, 0, 0, mode);
 }
 
 /// Re-enter `openat` with the pathname and directory fd from `ctx`, but a

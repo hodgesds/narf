@@ -46,8 +46,8 @@
 //! - `HIDIOCREVOKE` wakes this fd's pollers and parked readers; Linux's
 //!   `hidraw_revoke` only sets the flag, and a reader already blocked on
 //!   an empty ring stays blocked.
-//! - The first open's `hid_hw_power(PM_HINT_FULLON)` / `hid_hw_open` and
-//!   last close's `hid_hw_close` have no `HidTransport` counterpart.
+//! - The first open's `hid_hw_power(PM_HINT_FULLON)` has no `HidTransport`
+//!   counterpart.
 //! - No `fasync` (`SIGIO`) and no `DRIVER=` / `driver` link: NARF binds no
 //!   HID drivers to the bus.
 
@@ -339,6 +339,7 @@ impl HidrawNode {
             st.open += 1;
             st.lists.push(list.clone());
         }
+        self.hid.hw_open();
         Ok(Arc::new(HidrawFile {
             node: self.clone(),
             list: Some(list),
@@ -353,6 +354,8 @@ impl HidrawNode {
             st.open = st.open.saturating_sub(1);
             st.open == 0 && !st.exist
         };
+        // Nothing once the device is gone: that closed it.
+        self.hid.hw_close();
         list.reports.lock().clear();
         if free {
             self.free_minor();

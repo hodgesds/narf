@@ -540,7 +540,7 @@ pub(super) unsafe fn stage_cqe(
 /// wait for its outcome the way the gate-held paths do.
 fn io_submit(ctrl: &Controller, sqe: Sqe) -> CmdOutcome {
     let q = ctrl.io_queues()[0].clone();
-    let Some(tag) = q.try_alloc_tag(None) else {
+    let Some(tag) = q.try_alloc_tag() else {
         return CmdOutcome::TimedOut;
     };
     let Ok(id) = q.post(tag, sqe, CmdResources::default()) else {

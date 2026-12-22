@@ -158,7 +158,7 @@ fn smoke_virtio_scsi_pci_live_report_luns() -> TestResult {
             let _ = resp;
             TestResult::Pass
         }
-        Some(Err(_)) => TestResult::Fail("submit_cmd returned err"),
+        Some(Err(_)) => TestResult::Fail("REPORT LUNS got no answer"),
         None => TestResult::Skip("controller missing"),
     }
 }
@@ -166,3 +166,60 @@ kernel_test_in!(
     "drivers/virtio/scsi_pci",
     smoke_virtio_scsi_pci_live_report_luns
 );
+
+// ── Logical units for `/dev/sg*` ───────────────────────────────────
+
+fn smoke_virtio_scsi_reported_luns() -> TestResult {
+    let mut list = [0u8; 8 + 8 * 6];
+    list[3] = 8 * 5;
+    // LUN 0, 5 and 300 (flat space), one behind another bus, and one of two
+    // levels; the sixth is past the length the list gives.
+    for (entry, lun) in [(1, [0, 5, 0]), (2, [0x41, 0x2c, 0]), (3, [1, 3, 0])] {
+        list[8 + entry * 8..][..3].copy_from_slice(&lun);
+    }
+    list[8 + 4 * 8..][..3].copy_from_slice(&[0, 6, 1]);
+    list[8 + 5 * 8..][..2].copy_from_slice(&[0, 9]);
+    if super::reported_luns(&list) != [0, 5, 300] {
+        return TestResult::Fail("LUNs in a REPORT LUNS list");
+    }
+    // A longer length than there is list, and no list at all.
+    list[3] = 0xf8;
+    if super::reported_luns(&list) != [0, 5, 300, 9] || !super::reported_luns(&[0; 7]).is_empty() {
+        return TestResult::Fail("a REPORT LUNS list that is cut off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/virtio/scsi_pci", smoke_virtio_scsi_reported_luns);
+
+fn smoke_virtio_scsi_command_results() -> TestResult {
+    use super::wire::{self, VirtioScsiCmdResp, SENSE_SIZE};
+    use narf_block::scsi_device::host_status as host;
+    let resp = |response, status, residual, sense_len| VirtioScsiCmdResp {
+        sense_len,
+        residual,
+        status_qualifier: 0,
+        status,
+        response,
+        sense: [0x70; SENSE_SIZE],
+    };
+    for (response, want) in [
+        (wire::VIRTIO_SCSI_S_OK, (0, host::DID_OK)),
+        (wire::VIRTIO_SCSI_S_OVERRUN, (0, host::DID_ERROR)),
+        (wire::VIRTIO_SCSI_S_BAD_TARGET, (0, host::DID_BAD_TARGET)),
+        (wire::VIRTIO_SCSI_S_BUSY, (0, host::DID_BUS_BUSY)),
+        (wire::VIRTIO_SCSI_S_NEXUS_FAILURE, (0x18, host::DID_OK)),
+        (0xff, (0, host::DID_ERROR)),
+    ] {
+        let r = super::result_of(&resp(response, 0, 0, 0), 512);
+        if (r.status, r.host) != want {
+            return TestResult::Fail("response code translated differently from Linux");
+        }
+    }
+    // Neither length is believed further than it can be true.
+    let r = super::result_of(&resp(wire::VIRTIO_SCSI_S_OK, 2, 9_999, 9_999), 512);
+    if (r.status, r.resid, usize::from(r.sense_len)) != (2, 512, SENSE_SIZE) {
+        return TestResult::Fail("residue or sense length of a CHECK CONDITION");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/virtio/scsi_pci", smoke_virtio_scsi_command_results);

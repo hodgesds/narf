@@ -353,11 +353,115 @@ kernel_test_in!(
     smoke_mount_overlay_uses_linux_data_argument
 );
 
+/// `redirect_dir=on` through `mount(2)`: a renamed lower directory keeps its
+/// contents, also for a later mount of the same layers, and a mount that
+/// does not follow redirects refuses the directory with `EPERM` instead of
+/// showing it empty.
+fn smoke_mount_overlay_redirect_dir_survives_remount() -> TestResult {
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    set_task(0x71_42);
+    crate::handlers::__test_root_dir_reset();
+    let cleanup = || {
+        for name in ["target", "work", "upper", "lower"] {
+            let _ = unmount_for_test(&alloc::format!("/overlay-redir-{name}"));
+        }
+    };
+    cleanup();
+    let outcome = overlay_redirect_steps();
+    cleanup();
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!(
+    "userspace/mount",
+    smoke_mount_overlay_redirect_dir_survives_remount
+);
+
+fn overlay_redirect_steps() -> Result<(), &'static str> {
+    use narf_filesystem::{DirOps, FsError, FsInstance, MemFs};
+    const TARGET: &str = "/overlay-redir-target";
+
+    let lower: Arc<dyn FsInstance> = Arc::new(MemFs::new("overlay-redir-lower"));
+    let Some(Ok(dir)) = crate::handlers::poll_blocking(lower.root().mkdir("old")) else {
+        return Err("could not seed the lower directory");
+    };
+    let Some(Ok(_)) = crate::handlers::poll_blocking(dir.create("kept")) else {
+        return Err("could not seed the lower file");
+    };
+    let authority = narf_filesystem::bootstrap_mount_authority();
+    let upper: Arc<dyn FsInstance> = Arc::new(MemFs::new("overlay-redir-upper"));
+    let work: Arc<dyn FsInstance> = Arc::new(MemFs::new("overlay-redir-work"));
+    for (path, fs) in [
+        ("/overlay-redir-lower", lower),
+        ("/overlay-redir-upper", upper),
+        ("/overlay-redir-work", work),
+    ] {
+        narf_filesystem::registry()
+            .mount_arc(&authority, path, fs)
+            .map_err(|_| "could not mount the overlay layers")?;
+    }
+
+    let mount_with = |mode: &str| -> Option<Arc<dyn DirOps>> {
+        let data = alloc::format!(
+            "lowerdir=/overlay-redir-lower,upperdir=/overlay-redir-upper,\
+             workdir=/overlay-redir-work,redirect_dir={mode}\0"
+        );
+        let mut ctx = StubCtx {
+            args: mount_args_with_data(
+                b"overlay\0",
+                b"/overlay-redir-target\0",
+                b"overlay\0",
+                0,
+                data.as_bytes(),
+            ),
+            ret: None,
+        };
+        crate::handlers::sys_mount_for_test(&mut ctx);
+        if ctx.ret.map(|result| result.value) != Some(0) {
+            return None;
+        }
+        let mounted = narf_filesystem::registry().fs_arc_at(TARGET)?;
+        Some(mounted.root())
+    };
+    let kept = |root: &Arc<dyn DirOps>| {
+        root.lookup_dir("old").is_none()
+            && root
+                .lookup_dir("new")
+                .is_some_and(|dir| dir.lookup("kept").is_some())
+    };
+
+    let on = mount_with("on").ok_or("redirect_dir=on did not mount")?;
+    let Some(Ok(())) = crate::handlers::poll_blocking(on.rename("old", "new")) else {
+        return Err("renaming a lower directory failed with redirect_dir=on");
+    };
+    if !kept(&on) {
+        return Err("the renamed directory lost its lower contents");
+    }
+    let _ = unmount_for_test(TARGET);
+
+    // `redirect_dir=off` still follows, as Linux builds by default.
+    let off = mount_with("off").ok_or("redirect_dir=off did not mount")?;
+    if !kept(&off) {
+        return Err("a later mount did not follow the redirect");
+    }
+    let _ = unmount_for_test(TARGET);
+
+    let nofollow = mount_with("nofollow").ok_or("redirect_dir=nofollow did not mount")?;
+    if !matches!(
+        nofollow.try_lookup_dir("new"),
+        Err(FsError::OperationNotPermitted)
+    ) {
+        return Err("redirect_dir=nofollow did not refuse a redirected directory");
+    }
+    Ok(())
+}
+
 /// Runtimes assemble the full overlay option string, including Linux
 /// parameters at their off values (`metacopy=off,redirect_dir=off,...`).
-/// Those select exactly the behaviour NARF implements and must mount;
-/// a semantic value (`metacopy=on`) must still be refused rather than
-/// silently claimed.
+/// Those must mount; a combination Linux calls conflicting
+/// (`ovl_fs_params_verify`) must not.
 fn smoke_mount_overlay_accepts_linux_off_options() -> TestResult {
     use narf_filesystem::MemFs;
 
@@ -401,14 +505,15 @@ fn smoke_mount_overlay_accepts_linux_off_options() -> TestResult {
         .fs_arc_at(TARGET)
         .is_some_and(|fs| fs.root().lookup("base").is_some());
     let _ = unmount_for_test(TARGET);
-    let on = mount_with(b"lowerdir=/overlay-opts-lower,metacopy=on\0");
+    let conflicting =
+        mount_with(b"lowerdir=/overlay-opts-lower,metacopy=on,redirect_dir=nofollow\0");
     let _ = unmount_for_test(TARGET);
     let _ = unmount_for_test(LOWER);
     if off != Some(0) || !visible {
         return TestResult::Fail("overlay mount with Linux off options was refused");
     }
-    if on != Some((-22i64) as u64) {
-        return TestResult::Fail("overlay metacopy=on was not refused with EINVAL");
+    if conflicting != Some((-22i64) as u64) {
+        return TestResult::Fail("conflicting overlay options were not refused with EINVAL");
     }
     TestResult::Pass
 }
@@ -2442,10 +2547,10 @@ fn smoke_umount_keeps_sole_global_proc_mount() -> TestResult {
 }
 kernel_test_in!("userspace/mount", smoke_umount_keeps_sole_global_proc_mount);
 
-// ── Smoke 15: propagation-only mount is a no-op success ────────────
+// ── Smoke 15: a propagation-only mount call mounts nothing ─────────
 // mount(NULL, target, NULL, MS_SLAVE|MS_REC) / MS_PRIVATE changes only the
-// propagation type of an existing mount. NARF has no propagation model, so
-// it returns success and creates NO new mount at the target.
+// propagation type of the mount at the target, and is -EINVAL where there is
+// none. Either way there is no new mount.
 // systemd does `mount(NULL, "/", NULL, MS_SLAVE|MS_REC, NULL)` right after
 // clone(CLONE_NEWNS); failing it aborts the sandbox ("Protocol error").
 // Linux ref: fs/namespace.c:do_change_type.
@@ -2464,8 +2569,9 @@ fn smoke_propagation_only_noop() -> TestResult {
     ensure_writable_root();
     let before = narf_filesystem::registry().list().len();
     let slave_ok = mount_ok(b"\0", b"/\0", b"\0", MS_SLAVE | MS_REC);
-    // MS_PRIVATE|MS_REC on an unmounted path also succeeds without creating it.
-    let priv_ok = mount_ok(b"\0", b"/prop_none\0", b"\0", MS_PRIVATE | MS_REC);
+    // Nothing is mounted at a plain directory, so its type cannot change.
+    narf_filesystem::__test_ensure_mount_target("/prop_none");
+    let priv_refused = !mount_ok(b"\0", b"/prop_none\0", b"\0", MS_PRIVATE | MS_REC);
     let after = narf_filesystem::registry().list().len();
     let no_new_mount = !registry_has("/prop_none");
     let count_stable = before == after;
@@ -2473,10 +2579,10 @@ fn smoke_propagation_only_noop() -> TestResult {
     crate::handlers::__test_root_dir_reset();
     let _ = unmount_for_test("/prop_none");
 
-    if slave_ok && priv_ok && no_new_mount && count_stable {
+    if slave_ok && priv_refused && no_new_mount && count_stable {
         TestResult::Pass
     } else {
-        TestResult::Fail("propagation-only mount must succeed and create no new mount")
+        TestResult::Fail("a propagation-only mount call must change a mount and create none")
     }
 }
 kernel_test_in!("userspace/mount", smoke_propagation_only_noop);

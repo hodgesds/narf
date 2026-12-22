@@ -158,6 +158,13 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         ctx.set_return(fail(EPERM));
         return;
     }
+    // `do_umount` -> `security_sb_umount`, for what is a mount.
+    if mounted {
+        if let Err(errno) = crate::landlock::change_mounts(task) {
+            ctx.set_return(fail(errno));
+            return;
+        }
+    }
 
     // Protect the core API pseudo-filesystems from destructive unmount ONLY in
     // the GLOBAL registry: the global /proc, /sys, /dev (and cgroup2) are single
@@ -234,10 +241,11 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // recursively-bound new root, then lazily detaches the top mount. Entries
     // that predate that stack operation belong to the new root and must
     // survive, including its recursively cloned `/run` mount.
-    let topmost = mount_list
-        .iter()
-        .rposition(|mount| mount == &target)
-        .expect("mounted target must have a topmost attachment");
+    let Some(topmost) = mount_list.iter().rposition(|mount| mount == &target) else {
+        // Unmounted since `mounted` was read.
+        ctx.set_return(fail(EINVAL));
+        return;
+    };
     let submounts: alloc::vec::Vec<alloc::string::String> = mount_list
         .into_iter()
         .skip(topmost + 1)
@@ -262,12 +270,18 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         .filter(|device| *device != 0);
     if !lazy
         && (!submounts.is_empty()
-            || any_task_cwd_under(target.as_str())
-            || any_task_root_under(target.as_str())
-            || crate::mqueue::any_fd_path_under(target.as_str())
+            || current_mount_id_at(&target).is_some_and(|id| mount_in_use(&target, id))
+            // `propagate_mount_busy`: the copies that would go with it.
+            || propagated_unmount_busy(target.as_str())
             // A shared mapping of one of its files holds the mount, as
             // `vma->vm_file` does on Linux.
-            || device.is_some_and(crate::mapped_file::device_mapped))
+            || device.is_some_and(crate::mapped_file::device_mapped)
+            // And so does an active swap file: swapon keeps it open.
+            || device.is_some_and(|device| {
+                narf_filesystem::swapfile::any_file_on(device, |path| {
+                    path_at_or_under(path, target.as_str())
+                })
+            }))
     {
         ctx.set_return(fail(EBUSY));
         return;
@@ -288,22 +302,16 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap(
         );
     let _ = auth;
-    let unmount_one = |path: &str| {
-        if let Some(ns) = private_ns.as_ref() {
-            ns.unmount(path)
-        } else {
-            narf_filesystem::registry().unmount(&handle, path)
-        }
+    // `umount_tree(mnt, UMOUNT_PROPAGATE)`: a lazy unmount takes every mount
+    // below the target too, and either takes the copies on the mounts its
+    // parent propagates to.
+    let result = if lazy {
+        current_unmount_tree(target.as_str())
+    } else if let Some(ns) = private_ns.as_ref() {
+        ns.unmount(target.as_str())
+    } else {
+        narf_filesystem::registry().unmount(&handle, target.as_str())
     };
-    if lazy {
-        // Deepest first, so no entry is left parented on a popped mount.
-        let mut nested = submounts;
-        nested.sort_by_key(|path| core::cmp::Reverse(path.len()));
-        for path in &nested {
-            let _ = unmount_one(path.as_str());
-        }
-    }
-    let result = unmount_one(target.as_str());
     // A real mount (including the old root systemd detaches after pivot_root)
     // unmounts and returns 0. A racing unmount that emptied the slot between
     // the check above and here lands on `NotFound` → -EINVAL, Linux's answer

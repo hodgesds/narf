@@ -25,6 +25,21 @@
 //!   `narf_usb_video_done`, so a failed PROBE/COMMIT fails `STREAMON` just
 //!   as it does built in (#1243: no silent black stream). The module reads
 //!   the request with `narf_usb_video_request`.
+//! * **Frame interval.** A start request carries the interval
+//!   `VIDIOC_S_PARM` chose (snapped to what the committed frame size
+//!   supports); the module reads it with `narf_usb_video_interval` and puts
+//!   it in its PROBE, as the built-in driver does.
+//! * **Controls.** The kernel builds the node's V4L2 control list itself,
+//!   from the VideoControl descriptors and the camera's own answers, with
+//!   the same code the built-in binder uses ([`crate::uvc_ctrl`]): booleans,
+//!   menus and integer ranges alike. It cannot reach the camera's EP0 while
+//!   the module owns it, so every class request goes through a control
+//!   relay: the kernel posts one request (`[seq, bRequest, selector, unit,
+//!   length, data]`), runs the module's event callback, and waits for
+//!   `narf_usb_video_ctrl_done`. The relay carries one request at a time
+//!   per node. The list is queried by a kernel task right after the node is
+//!   published, so it fills in shortly after the camera appears; until then
+//!   the node advertises no controls.
 //! * **Frames.** The module delivers whole reassembled frames with
 //!   `narf_usb_video_frame`; they are copied into the node exactly as the
 //!   built-in capture pump's `deliver_frame` does.
@@ -36,11 +51,16 @@
 //! likewise fails when the device refuses the committed format.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::module_usb::{self, Completion};
 use narf_drivers_video::devfs_bridge;
-use narf_drivers_video::v4l2_ioctl::{PixFormat, StreamHookFuture, StreamOps};
+use narf_drivers_video::uvc::ControlId;
+use narf_drivers_video::v4l2_ioctl::{
+    ControlHookFuture, ControlOps, PixFormat, StreamHookFuture, StreamOps,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 const ENODEV: i32 = -19;
@@ -59,6 +79,39 @@ pub const VIDEO_OP_STOP: u32 = 2;
 /// whose module never answers.
 const ANSWER_TIMEOUT_NS: u64 = 5_000_000_000;
 
+/// How long one relayed control request may take, queueing behind another
+/// included. A control transfer completes in milliseconds; one second still
+/// bounds a `VIDIOC_G_CTRL` whose module never answers.
+const CTRL_TIMEOUT_NS: u64 = 1_000_000_000;
+
+/// Largest payload a relayed control request carries back.
+pub const CTRL_MAX: usize = 8;
+
+/// One relayed answer: `(seq, status, data, len)`.
+type CtrlAnswer = (u32, i32, [u8; CTRL_MAX], usize);
+
+/// Answers kept for waiters that have not collected theirs yet. Each waiter
+/// removes its own; the oldest are dropped past this many (a waiter whose
+/// future was dropped never collects).
+const CTRL_ANSWERS: usize = 8;
+
+/// The control relay of one node: one request in flight at a time.
+#[derive(Default)]
+struct CtrlChannel {
+    /// Sequence number of the latest request; never 0 once one was made.
+    seq: u32,
+    /// `[bRequest, selector, unit, length, data]` of the latest request.
+    words: [u32; 5],
+    /// The latest request still waits for the module's answer.
+    pending: bool,
+    /// When the latest request stops holding the channel even if the
+    /// module never answers it (its waiter may be gone).
+    expires: Option<narf_time::Deadline>,
+    /// Answers not yet collected by their waiters, oldest first. Keyed by
+    /// sequence number, so posting the next request never discards the
+    /// answer to the previous one before its waiter reads it.
+    answers: VecDeque<CtrlAnswer>,
+}
 struct Port {
     node: u32,
     owner: u64,
@@ -72,11 +125,25 @@ struct Port {
     pending: bool,
     /// `(seq, status)` of the latest answer.
     answer: Option<(u32, i32)>,
+    /// Frame interval (100 ns units) the latest start request asks for.
+    interval: u32,
+    /// The control relay.
+    ctrl: CtrlChannel,
+    /// Unit ids the bound controls are addressed to, and each bound
+    /// control's payload length.
+    pu_unit_id: u8,
+    ct_unit_id: u8,
+    controls: Vec<(ControlId, u8)>,
 }
 
 static PORTS: IrqSafeSpinLock<Vec<Port>> = IrqSafeSpinLock::new(Vec::new());
 
 static MODULE_STREAM_OPS: StreamOps = StreamOps { start, stop };
+
+static MODULE_CONTROL_OPS: ControlOps = ControlOps {
+    get: control_get,
+    set: control_set,
+};
 
 /// Publish `/dev/video<N>` for the streaming interface `vs_iface` of a
 /// module-driven device whose configuration descriptor is `config`.
@@ -104,12 +171,33 @@ pub(crate) fn register(
     if formats.is_empty() {
         return Err(EINVAL);
     }
+    let (ct, pu) = crate::uvc::parse_vc_control_units(&probe.vc_cs_blob);
+    let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
+    let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
+    let query = pu_bitmap != 0 || ct_bitmap != 0;
     let node = devfs_bridge::register_video_with_formats("USB Video Device", formats);
-    // Controls are not forwarded to modules yet: advertise none rather
-    // than the synthetic default table.
-    devfs_bridge::set_controls(node, Vec::new());
+    // No synthetic default table: the controls the camera really has are
+    // queried through the relay once the module can answer, and control
+    // ioctls wait (bounded) for them, because applications enumerate
+    // controls once, at open.
+    if query {
+        devfs_bridge::set_controls_pending(node);
+    } else {
+        devfs_bridge::set_controls(node, Vec::new());
+    }
     devfs_bridge::set_stream_ops(node, MODULE_STREAM_OPS);
+    devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
     let node = node as u32;
+    push_port(node, owner, token, event);
+    if query {
+        narf_scheduler::spawn(async move {
+            install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+        });
+    }
+    Ok(node)
+}
+
+fn push_port(node: u32, owner: u64, token: u64, event: Completion) {
     PORTS.lock().push(Port {
         node,
         owner,
@@ -124,8 +212,36 @@ pub(crate) fn register(
         },
         pending: false,
         answer: None,
+        interval: 0,
+        ctrl: CtrlChannel::default(),
+        pu_unit_id: 0,
+        ct_unit_id: 0,
+        controls: Vec::new(),
     });
-    Ok(node)
+}
+
+/// Query the camera's controls through the relay and install them on the
+/// node (V4L2 list) and the port (transfer targets).
+async fn install_controls(
+    node: u32,
+    pu_unit_id: u8,
+    pu_bitmap: u32,
+    ct_unit_id: u8,
+    ct_bitmap: u32,
+) {
+    let pipe = RelayPipe::new(node);
+    let bound =
+        crate::uvc_ctrl::query_controls(&pipe, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+    {
+        let mut ports = PORTS.lock();
+        let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
+            return; // withdrawn while querying
+        };
+        port.pu_unit_id = pu_unit_id;
+        port.ct_unit_id = ct_unit_id;
+        port.controls = bound.iter().map(|b| (b.id, b.len)).collect();
+    }
+    devfs_bridge::set_controls(node as usize, bound.iter().map(|b| b.state).collect());
 }
 
 /// Withdraw a module's node (context retired). Any STREAMON/STREAMOFF still
@@ -197,6 +313,256 @@ pub(crate) fn frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
     0
 }
 
+/// The frame interval (100 ns units) the latest start request asks for, 0
+/// when it asks for none.
+pub(crate) fn interval(owner: u64, token: u64, node: u32) -> Result<u32, i32> {
+    owned(owner, token, node, |p| Ok(p.interval))
+}
+
+/// The control request waiting on the node: `[seq, bRequest, selector,
+/// unit, length, data]` (`data` the little-endian SET_CUR payload, 0 for a
+/// GET). `-EAGAIN` when none is waiting for an answer.
+pub(crate) fn ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
+    owned(owner, token, node, |p| {
+        if !p.ctrl.pending {
+            return Err(EAGAIN);
+        }
+        let [request, selector, unit, len, data] = p.ctrl.words;
+        Ok([p.ctrl.seq, request, selector, unit, len, data])
+    })
+}
+
+/// The module's answer to control request `seq`: 0 with the bytes a GET
+/// read (at most [`CTRL_MAX`]), or a negative errno. `-EINVAL` for a stale
+/// or unknown sequence number, a positive status or too many bytes.
+pub(crate) fn ctrl_done(
+    owner: u64,
+    token: u64,
+    node: u32,
+    seq: u32,
+    status: i32,
+    data: &[u8],
+) -> i32 {
+    owned(owner, token, node, |p| {
+        if status > 0 || data.len() > CTRL_MAX || !p.ctrl.pending || p.ctrl.seq != seq {
+            return Err(EINVAL);
+        }
+        let mut bytes = [0u8; CTRL_MAX];
+        bytes[..data.len()].copy_from_slice(data);
+        p.ctrl.pending = false;
+        p.ctrl.expires = None;
+        if p.ctrl.answers.len() >= CTRL_ANSWERS {
+            p.ctrl.answers.pop_front();
+        }
+        p.ctrl.answers.push_back((seq, status, bytes, data.len()));
+        Ok(())
+    })
+    .err()
+    .unwrap_or(0)
+}
+
+/// Why a relayed control request failed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RelayError {
+    /// The relay itself failed: the node is gone, the module could not be
+    /// entered, or it never answered. Further requests would fail the same
+    /// way. Carries the positive errno.
+    Relay(i64),
+    /// The module answered with this (positive) errno: the camera refused
+    /// or timed out this one transfer.
+    Device(i64),
+}
+
+/// Relay one VideoControl class request to the module that owns `node`
+/// and wait for its answer: the bytes read (empty for SET_CUR), or why it
+/// failed.
+async fn relay(
+    node: u32,
+    request: u8,
+    selector: u8,
+    unit: u8,
+    len: usize,
+    data: u32,
+) -> Result<([u8; CTRL_MAX], usize), RelayError> {
+    let gone = RelayError::Relay(i64::from(-ENODEV));
+    let deadline = narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS);
+    // One request at a time per node: wait for the channel to be free.
+    let (owner, event, seq) = loop {
+        {
+            let mut ports = PORTS.lock();
+            let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
+                return Err(gone);
+            };
+            // A request whose waiter gave up and that the module never
+            // answered stops holding the channel once it expires.
+            let stale = port.ctrl.expires.is_some_and(|d| d.expired());
+            if !port.ctrl.pending || stale {
+                let seq = port.ctrl.seq.wrapping_add(1).max(1);
+                port.ctrl.seq = seq;
+                port.ctrl.words = [
+                    u32::from(request),
+                    u32::from(selector),
+                    u32::from(unit),
+                    len as u32,
+                    data,
+                ];
+                port.ctrl.pending = true;
+                port.ctrl.expires = Some(narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS));
+                break (port.owner, port.event, seq);
+            }
+        }
+        if deadline.expired() {
+            return Err(RelayError::Relay(i64::from(-ETIMEDOUT)));
+        }
+        narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+    };
+    if let Some(callback) = event.callback {
+        if module_usb::call_module_usb_callback(owner, callback, event.cookie) == ENODEV {
+            abandon_ctrl(node, seq);
+            return Err(gone);
+        }
+    }
+    loop {
+        let state = {
+            let mut ports = PORTS.lock();
+            match ports.iter_mut().find(|p| p.node == node) {
+                None => Some(Err(gone)),
+                Some(p) => {
+                    let mine = p.ctrl.answers.iter().position(|a| a.0 == seq);
+                    match mine.and_then(|i| p.ctrl.answers.remove(i)) {
+                        Some((_, status, bytes, n)) => Some(if status == 0 {
+                            Ok((bytes, n))
+                        } else {
+                            Err(RelayError::Device(i64::from(-status)))
+                        }),
+                        None if deadline.expired() => {
+                            if p.ctrl.pending && p.ctrl.seq == seq {
+                                p.ctrl.pending = false;
+                                p.ctrl.expires = None;
+                            }
+                            Some(Err(RelayError::Relay(i64::from(-ETIMEDOUT))))
+                        }
+                        None => None,
+                    }
+                }
+            }
+        };
+        match state {
+            Some(Ok(answer)) => return Ok(answer),
+            Some(Err(error)) => return Err(error),
+            None => narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await,
+        }
+    }
+}
+
+/// Withdraw control request `seq` that the module could not be told about.
+fn abandon_ctrl(node: u32, seq: u32) {
+    if let Some(p) = PORTS.lock().iter_mut().find(|p| p.node == node) {
+        if p.ctrl.pending && p.ctrl.seq == seq {
+            p.ctrl.pending = false;
+            p.ctrl.expires = None;
+        }
+    }
+}
+
+/// The camera's VideoControl EP0 as seen through a module node's relay.
+struct RelayPipe {
+    node: u32,
+    /// The relay itself failed (the module stopped answering, or the node
+    /// is gone): fail the rest of this pipe's requests at once instead of
+    /// waiting out a timeout for each. A transfer the camera refuses does
+    /// not count: the next control may well work.
+    dead: AtomicBool,
+}
+
+impl RelayPipe {
+    fn new(node: u32) -> Self {
+        RelayPipe {
+            node,
+            dead: AtomicBool::new(false),
+        }
+    }
+
+    async fn relay(
+        &self,
+        request: u8,
+        selector: u8,
+        unit: u8,
+        len: usize,
+        data: u32,
+    ) -> Result<([u8; CTRL_MAX], usize), ()> {
+        if self.dead.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        relay(self.node, request, selector, unit, len, data)
+            .await
+            .map_err(|e| {
+                if matches!(e, RelayError::Relay(_)) {
+                    self.dead.store(true, Ordering::Relaxed);
+                }
+            })
+    }
+}
+
+impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
+    async fn get(&self, request: u8, selector: u8, unit: u8, buf: &mut [u8]) -> Result<usize, ()> {
+        let len = buf.len().min(CTRL_MAX);
+        let (bytes, n) = self.relay(request, selector, unit, len, 0).await?;
+        let n = n.min(len);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    async fn set(&self, selector: u8, unit: u8, data: &[u8]) -> Result<(), ()> {
+        if data.len() > 4 {
+            return Err(());
+        }
+        let mut word = [0u8; 4];
+        word[..data.len()].copy_from_slice(data);
+        self.relay(
+            narf_drivers_video::uvc::control::SET_CUR,
+            selector,
+            unit,
+            data.len(),
+            u32::from_le_bytes(word),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// The bound control `id` on `node`: `(control, len, pu_unit, ct_unit)`.
+fn bound_control(node: usize, id: u32) -> Result<(ControlId, u8, u8, u8), i64> {
+    let control = ControlId::from_v4l2_id(id).ok_or(i64::from(-ENODEV))?;
+    let ports = PORTS.lock();
+    let port = ports
+        .iter()
+        .find(|p| p.node as usize == node)
+        .ok_or(i64::from(-ENODEV))?;
+    let &(_, len) = port
+        .controls
+        .iter()
+        .find(|(c, _)| *c == control)
+        .ok_or(i64::from(-ENODEV))?;
+    Ok((control, len, port.pu_unit_id, port.ct_unit_id))
+}
+
+fn control_get(node: usize, id: u32) -> ControlHookFuture {
+    Box::pin(async move {
+        let (control, len, pu, ct) = bound_control(node, id)?;
+        let pipe = RelayPipe::new(node as u32);
+        crate::uvc_ctrl::get_value(&pipe, control, len, pu, ct).await
+    })
+}
+
+fn control_set(node: usize, id: u32, value: i32) -> ControlHookFuture {
+    Box::pin(async move {
+        let (control, len, pu, ct) = bound_control(node, id)?;
+        let pipe = RelayPipe::new(node as u32);
+        crate::uvc_ctrl::set_value(&pipe, control, len, pu, ct, value).await
+    })
+}
+
 fn start(node: usize, format: PixFormat) -> StreamHookFuture {
     Box::pin(ask(node, VIDEO_OP_START, format))
 }
@@ -219,6 +585,15 @@ async fn ask(node: usize, op: u32, format: PixFormat) -> Result<(), i64> {
     let Ok(node) = u32::try_from(node) else {
         return Err(i64::from(-ENODEV));
     };
+    // The interval VIDIOC_S_PARM chose, snapped to the committed frame
+    // size (30 fps when none was set); read before the port lock.
+    let interval = if op == VIDEO_OP_START {
+        devfs_bridge::get_device(node as usize)
+            .map(|dev| dev.lock().frame_interval_100ns())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let (owner, event, seq) = {
         let mut ports = PORTS.lock();
         let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
@@ -227,6 +602,7 @@ async fn ask(node: usize, op: u32, format: PixFormat) -> Result<(), i64> {
         port.seq = port.seq.wrapping_add(1).max(1);
         port.op = op;
         port.format = format;
+        port.interval = interval;
         port.pending = true;
         port.answer = None;
         (port.owner, port.event, port.seq)
@@ -271,4 +647,45 @@ pub fn __port_count_for_test() -> usize {
 /// Test-only: run the node's STREAMON hook (what `VIDIOC_STREAMON` awaits).
 pub fn __start_for_test(node: u32, format: PixFormat) -> StreamHookFuture {
     start(node as usize, format)
+}
+
+#[doc(hidden)]
+/// Test-only: publish a module-style node whose port runs no module
+/// callback, so a test can play the module's side of the relays itself
+/// (owner and token 0).
+pub fn __register_for_test() -> u32 {
+    let node = devfs_bridge::register_video("relay test camera");
+    devfs_bridge::set_controls(node, Vec::new());
+    devfs_bridge::set_stream_ops(node, MODULE_STREAM_OPS);
+    devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
+    let node = node as u32;
+    push_port(
+        node,
+        0,
+        0,
+        Completion {
+            callback: None,
+            cookie: 0,
+        },
+    );
+    node
+}
+
+#[doc(hidden)]
+/// Test-only: the control query a registration spawns, for a node made by
+/// [`__register_for_test`].
+pub async fn __install_controls_for_test(
+    node: u32,
+    pu_unit_id: u8,
+    pu_bitmap: u32,
+    ct_unit_id: u8,
+    ct_bitmap: u32,
+) {
+    install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+}
+
+#[doc(hidden)]
+/// Test-only: withdraw a node made by [`__register_for_test`].
+pub fn __retire_for_test(node: u32) {
+    retire(0, 0, node);
 }

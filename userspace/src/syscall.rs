@@ -1044,7 +1044,7 @@ pub enum Syscall {
     MLock,
 
     /// `munlock(addr, len)` — clear the LOCKED flag. Frames stay
-    /// backed (no swap exists yet to reclaim them). arg0 = base
+    /// backed, and may be swapped out from now on. arg0 = base
     /// addr, arg1 = length in bytes. Ok(0) on success, InvalidOp
     /// on no-region.
     MUnlock,
@@ -2318,6 +2318,15 @@ pub enum Syscall {
     /// (x86_64=179, aarch64=60). Backed for tmpfs mounted `usrquota`/`grpquota`.
     Quotactl,
 
+    /// `swapon(path, flags)`: start swapping to a file or a block device.
+    /// Linux `swapon` (x86_64=167). aarch64 has no swap yet, so its number
+    /// (224) stays unassigned and answers -ENOSYS.
+    Swapon,
+
+    /// `swapoff(path)`: read an area's pages back and stop using it. Linux
+    /// `swapoff` (x86_64=168; aarch64's 225 stays unassigned).
+    Swapoff,
+
     /// `splice(fd_in, off_in*, fd_out, off_out*, len, flags)` — move
     /// data between two fds (one a pipe) without a userspace copy.
     /// Linux `splice` (x86_64=275, aarch64=76).
@@ -2802,8 +2811,8 @@ pub enum Syscall {
     /// ruleset fd. Linux (x86_64=444, aarch64=444).
     LandlockCreateRuleset,
 
-    /// `landlock_add_rule(ruleset_fd, rule_type, rule_attr, flags)` — add a
-    /// path_beneath rule. Linux (x86_64=445, aarch64=445).
+    /// `landlock_add_rule(ruleset_fd, rule_type, rule_attr, flags)` — allow
+    /// something beneath a path or on a TCP port. Linux (x86_64=445, aarch64=445).
     LandlockAddRule,
 
     /// `landlock_restrict_self(ruleset_fd, flags)` — apply a ruleset to the
@@ -3201,6 +3210,8 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::PivotRoot, 155),
     (Syscall::Mount, 165),
     (Syscall::Umount2, 166),
+    (Syscall::Swapon, 167),
+    (Syscall::Swapoff, 168),
     (Syscall::Reboot, 169),
     (Syscall::KexecLoad, 246),
     (Syscall::KexecFileLoad, 320),
@@ -4055,9 +4066,8 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
         // every in-range-but-absent entry points at `sys_ni_syscall`, which
         // is `return -ENOSYS;`.
         //
-        // NARF implements 333 of the 385 x86_64 numbers. The other 52 — among
-        // them `io_uring_setup`, `userfaultfd`, `statmount`, `swapon`,
-        // `kexec_load` and the `setxattrat` family — used to report 0 here,
+        // The numbers NARF does not implement, among them `io_uring_setup`
+        // and `userfaultfd`, used to report 0 here,
         // which is success. That is the answer userspace feature-probes with:
         // a runtime that calls `io_uring_setup` and gets 0 concludes io_uring
         // is available and that 0 is its ring fd.

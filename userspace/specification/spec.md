@@ -508,6 +508,26 @@ or below its mountpoint and covers it until it is unmounted, as Linux's
 `graft_tree` does: after a tmpfs is mounted on a directory, the mounts made
 below that directory earlier are unreachable (`mkdir` of their mountpoint
 names creates in the tmpfs) and appear again once the tmpfs goes.
+Mounts and unmounts propagate between peer groups and to slaves as
+`Documentation/filesystems/sharedsubtree.rst` specifies (narf-filesystem §3,
+`propagation`). `mount(2)` with one of `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE`,
+`MS_UNBINDABLE` is `EINVAL` where nothing is mounted at the target; so are a
+bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
+shared mount, a move of a tree holding an unbindable mount onto a shared one,
+and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
+A detached mount keeps the group, the `MNT_*` flags and the source of the mount
+it was cloned from, and `mount_setattr` changes them at once, with
+`AT_RECURSIVE` on every mount of the tree. `umount2` is `EBUSY` while a cwd, a
+root or an open file is on the mount itself, whatever has the same path, or
+while a copy it would take is in use in its own namespace. After
+`unshare(CLONE_NEWNS)`, or once the mount a cwd is on was detached, the mount
+its path reaches counts as the one in use until the next `chdir`.
+`/proc/<pid>/mountinfo` prints the optional propagation fields and `statmount(2)` fills
+`mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
+`move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
+in the caller's mount namespace, and no detached source). An attach, a move or
+a bind that would leave a namespace with more than `fs.mount-max` mounts,
+propagated copies included, is `ENOSPC`.
 `mount(MS_MOVE)` and `move_mount(2)` of an attached mount take it with every
 mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
@@ -2014,6 +2034,26 @@ in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
 republished on every NTP re-anchor and clock step
 (`steer::set_vsyscall_notifier`), and the
 vDSO reads the counter inside its seqlock section.
+Time namespaces (`CLONE_NEWTIME`, `time_ns.rs`, container builds) follow
+`kernel/time/namespace.c`. Each moves CLOCK_MONOTONIC, its `_RAW` and `_COARSE`
+forms, and CLOCK_BOOTTIME with its `_ALARM` form by a constant. The kernel keeps
+the host's clocks: `clock_gettime`, `sysinfo`, `/proc/uptime`, `btime` and
+process start times add the offset for the caller, and an absolute time that a
+program gives to `clock_nanosleep`, a timerfd, a POSIX timer or a futex has it
+taken off (`time_ns::ktime_to_host`). Relative times are left alone. A task has
+the namespace whose clocks it reads and one for its children, which
+`unshare(CLONE_NEWTIME)` replaces; `clone3` gives the child a new one
+(`clone` cannot, as the flag lies in `CSIGNAL`). A child without CLONE_VM, and a
+program started by `execve`, enter the one for children. `setns` changes both,
+and is `EUSERS` for a caller whose memory another task uses. The offsets are
+written to `/proc/<pid>/timens_offsets` with CAP_SYS_TIME over the namespace's
+owner, `EACCES` once a task has entered it, `ERANGE` if the clock would go below
+zero or above half of `KTIME_MAX`. For the vDSO, a namespace has a page of its
+own (`vdso::join_time_ns`): `seq` is 1 for good, a mark is at 72 and the offsets
+are at 80 (monotonic) and 88 (boottime). It is mapped where the vvar page
+otherwise is, and the vvar page then lies one page below. `mremap` of the vvar
+page beforehand keeps a program's vDSO on the clocks it had, and is `EFAULT` for
+the namespace's page.
 A periodic timer's expiry does not restart it, so that a program asking for a
 period shorter than the interrupt takes cannot hold a CPU there. A timerfd
 restarts when it is read or queried (`timerfd_gettime`), a POSIX timer or
@@ -2473,6 +2513,33 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
+`open(2)`, `openat(2)`, `openat2(2)`, `link(2)`, `linkat(2)`, `chdir(2)` and
+`chroot(2)` need search permission on every directory their walk looks a name
+up in, symlinks included, and answer `EACCES`
+(`resolve_from_pin_searchable`). The walk records the directories
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. Nothing
+above the directory of `dirfd`, the working directory or the target of a
+`/proc` magic link is checked, since Linux does not walk there; NARF reaches a
+`dirfd` and a magic link's target by name, and leaves the way unchecked only
+when the name leads to the object held. The check is on the walk; `open` and
+`link` then look the resolved path up again.
+`linkat(2)` checks the directory that gains the name alike for a source named
+by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
+name, a read-only mount, a source on another mount, write and search
+permission on the directory itself, then an immutable, append-only or
+directory source. Both link in the caller's mount namespace. A descriptor
+source must still have a name, or be an `O_TMPFILE` file that never had one
+and was not opened with `O_EXCL` (`FileOps::forbid_first_link`); on FUSE the
+daemon decides about a file whose names are gone. With `AT_EMPTY_PATH` the
+caller must also be the file's opener (`OpenFileDescription::opener`, Linux's
+`f_cred`) or hold `CAP_DAC_READ_SEARCH` in the opener's user namespace. A
+directory named by `newdirfd` is looked up again by path, so two descriptors
+kept from a mount namespace the caller has left are `EXDEV`; Linux links them. `open(O_TMPFILE)` needs write and search permission on
+its directory and a writable mount.
+`open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
+namespace, except for a namespace handle, which has nsfs's own rule. A file
+handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
+relaxation for a caller privileged over the mount is not offered.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
@@ -2590,6 +2657,36 @@ namespace (or that capability at child creation); this prevents a namespaced
 root from gaining host-root file capabilities. `setgroups(2)` requires
 CAP_SETGID in the current user namespace, an installed gid_map, and an
 allow-state that has not been disabled.
+The capability bounding set is per thread and only shrinks:
+`PR_CAPBSET_DROP` needs CAP_SETPCAP in the caller's own user namespace, leaves
+the held sets alone, and bounds what execve and a raise of the inheritable set
+can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
+`unshare`, `setns`) starts over with a full one and default securebits.
+Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
+`landlock_restrict_self`; ABI 9, as in Linux 7.1) is a stack of at most 16
+layers in the task's credential, so fork, clone and exec keep it and no change
+of ids removes it. An action has to be allowed by every layer that handles it.
+File rules are kept by superblock and inode key and are looked up for the
+object and every directory above it, across mounts: opens, `O_TRUNC`,
+`truncate(2)`, exec and its interpreters, making, removing, linking and
+renaming names, and connecting to a Unix socket by path. `TRUNCATE` and
+`IOCTL_DEV` are decided by the open and stay with the open file description.
+The path is walked again for the check and has to end at the inode that the
+call acts on; the rename and link that follow act on the directories that were
+checked, and look the name up in them once more. A file that lost its name, or
+never had one, keeps the directory it was in (`fd::names` follows that
+directory when it moves) and is opened again or executed through its
+descriptor with the rights from there; once the directory is removed no rule
+applies. A file that does not say where it is, like the object of a fanotify
+event, cannot be opened again. What `fsmount` and `open_tree` return is an
+`O_PATH` descriptor. A rule holds its inode, not the superblock. A domain with
+file rules may not mount, unmount, remount, move a mount or pivot the root
+(`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP sockets. The
+scopes keep signals, `SIGIO` included, and connections to abstract Unix
+sockets inside the domain, and a tracer has to be in the tracee's domain or an
+outer one. `LANDLOCK_RESTRICT_SELF_TSYNC` gives the domain to every thread of
+the process. Denials are not written to the audit log, and the `LOG_*` flags
+change nothing.
 Exec honours file capabilities (`security/commoncap.c::get_file_caps`): the
 `security.capability` value of the file being mapped (v1/v2/v3; a v3 root id
 must map to uid 0 in the caller's user namespace or an ancestor) sets
@@ -4398,6 +4495,24 @@ every map. LINUX-GAP: receive programs run only on loopback connections
 kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
 sockets cannot be added, and a socket leaves its maps on close rather
 than when its connection ends.
+
+### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
+
+x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
+yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+
+`swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
+`CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
+then the open of the path for reading and writing. The default priority is -1
+for every area, as in current Linux (older releases count down from -2), and
+areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
+once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
+
+`swapoff(path)` stops new pages, then reads every page back into the address
+spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
+(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
+Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
+dropped with it.
 
 ## 4. Invariants & safety properties
 

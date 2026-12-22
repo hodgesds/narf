@@ -28,6 +28,8 @@
 //!   `submit_bio_noacct` does for `!bdev_write_cache`;
 //! * `nr_requests`, `nomerges` — the queued path's tag depth and merging
 //!   ([`crate::dispatch`]);
+//! * `scheduler` — mq-deadline or none ([`Scheduler`]), for a disk with a
+//!   queue, and its settings in `iosched/`;
 //! * `iostats` — whether new requests are accounted in `stat` /
 //!   `/proc/diskstats` ([`crate::stats`]);
 //! * `add_random` — completion timing fed to the entropy pool through the
@@ -47,6 +49,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering}
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::mq_deadline::{SchedState, Tunable};
 use crate::registry::{BlockCaps, BlockDeviceSync};
 use crate::topology::BlockTopology;
 use crate::QueueLimits;
@@ -59,6 +62,10 @@ pub const BLK_DEF_MAX_SECTORS_CAP: u32 = (4 << 20) >> 9;
 pub const BLK_MIN_USER_SECTORS: u32 = 4096 / 512;
 /// Linux `BLKDEV_MIN_RQ` (include/linux/blkdev.h).
 pub const BLKDEV_MIN_RQ: u32 = 4;
+/// Linux `BLKDEV_DEFAULT_RQ` (include/linux/blk-mq.h).
+pub const BLKDEV_DEFAULT_RQ: u32 = 128;
+/// Linux `MAX_SCHED_RQ` (block/blk-mq-sched.h): the most scheduler tags.
+pub const MAX_SCHED_RQ: u32 = 16 * BLKDEV_DEFAULT_RQ;
 /// Linux `VM_READAHEAD_PAGES` (include/linux/pagemap.h): 128 KiB.
 pub const VM_READAHEAD_PAGES: u32 = (128 * 1024) / 4096;
 /// 512-byte sectors per 4 KiB page (`PAGE_SECTORS`).
@@ -197,6 +204,32 @@ pub enum Feature {
     StableWrites,
 }
 
+/// The I/O schedulers a disk can have (`elv_list`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Scheduler {
+    None,
+    MqDeadline,
+}
+
+impl Scheduler {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::MqDeadline => "mq-deadline",
+        }
+    }
+
+    /// The one a store to `queue/scheduler` names (`elevator_change`):
+    /// anything that begins with "none", or a name or its alias.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            _ if name.starts_with("none") => Some(Self::None),
+            "mq-deadline" | "deadline" => Some(Self::MqDeadline),
+            _ => None,
+        }
+    }
+}
+
 const UNINIT: u8 = 0;
 const INITIALISING: u8 = 1;
 const READY: u8 = 2;
@@ -214,8 +247,10 @@ pub struct QueueKnobs {
     max_user_discard_sectors: AtomicU32,
     /// `bdi->ra_pages` in 4 KiB pages.
     ra_pages: AtomicU32,
-    /// `q->nr_requests` (0 = the per-queue depth, as at allocation).
+    /// `q->nr_requests` (0 = what the queue or its scheduler starts with).
     nr_requests: AtomicU32,
+    /// The disk has a scheduler. Changed under the stage's lock, with it.
+    scheduled: AtomicBool,
     /// `BLK_FLAG_WRITE_CACHE_DISABLED`.
     wc_disabled: AtomicBool,
     rotational: AtomicBool,
@@ -267,6 +302,7 @@ impl QueueKnobs {
             max_user_discard_sectors: AtomicU32::new(u32::MAX),
             ra_pages: AtomicU32::new(0),
             nr_requests: AtomicU32::new(0),
+            scheduled: AtomicBool::new(false),
             wc_disabled: AtomicBool::new(false),
             rotational: AtomicBool::new(false),
             add_random: AtomicBool::new(false),
@@ -320,10 +356,16 @@ impl QueueKnobs {
             .store(limits.topo.rotational, Ordering::Relaxed);
         self.add_random
             .store(limits.topo.add_random, Ordering::Relaxed);
+        self.stable_writes
+            .store(limits.topo.stable_writes, Ordering::Relaxed);
         self.rq_affinity
             .store(u8::from(limits.queue.is_some()), Ordering::Relaxed);
         *self.hw.lock() = Some(limits);
         self.commit();
+        // `elevator_get_default`: a disk with one hardware queue.
+        if limits.queue.is_some_and(|q| q.nr_queues == 1) {
+            self.set_scheduler(Scheduler::MqDeadline);
+        }
         self.state.store(READY, Ordering::Release);
     }
 
@@ -337,6 +379,21 @@ impl QueueKnobs {
         let limits = DeviceLimits::read(dev);
         *self.hw.lock() = Some(limits);
         self.recompute();
+    }
+
+    /// Take the limits of a stacked device whose table changed
+    /// (`dm_table_set_restrictions`): they may differ in any way from the
+    /// previous table's, and `rotational` follows the devices below.
+    pub fn restack(&self, dev: &dyn BlockDeviceSync) {
+        if !self.ready() {
+            self.ensure(dev);
+            return;
+        }
+        let limits = DeviceLimits::read(dev);
+        self.rotational
+            .store(limits.topo.rotational, Ordering::Relaxed);
+        *self.hw.lock() = Some(limits);
+        self.commit();
     }
 
     /// The device limits as last read.
@@ -441,12 +498,44 @@ impl QueueKnobs {
     pub fn nr_hw_queues(&self) -> u32 {
         self.hw_queues.load(Ordering::Relaxed).max(1)
     }
-    /// `q->nr_requests`: requests each hardware queue may have in flight.
+    /// `q->nr_requests`: requests each hardware queue may have in flight, or
+    /// in the scheduler and in flight if there is one, which starts with
+    /// twice the device's tags (`blk_mq_init_sched`).
     pub fn nr_requests(&self) -> u32 {
         match self.nr_requests.load(Ordering::Relaxed) {
+            0 if self.scheduled.load(Ordering::Relaxed) => {
+                2 * self.queue_depth().min(BLKDEV_DEFAULT_RQ)
+            }
             0 => self.queue_depth(),
             nr => nr,
         }
+    }
+    /// Requests of a hardware queue the device may have at once
+    /// (`hctx->tags`).
+    pub fn device_tags(&self) -> u32 {
+        if self.scheduled.load(Ordering::Relaxed) {
+            self.queue_depth()
+        } else {
+            self.nr_requests()
+        }
+    }
+    /// The I/O scheduler; `None` for a disk that cannot have one, because
+    /// requests do not go through a queue (`elv_support_iosched`).
+    pub fn scheduler(&self) -> Option<Scheduler> {
+        self.device_limits()?.queue?;
+        Some(if self.scheduled.load(Ordering::Relaxed) {
+            Scheduler::MqDeadline
+        } else {
+            Scheduler::None
+        })
+    }
+    /// The scheduler's counters.
+    pub fn sched_state(&self) -> Option<SchedState> {
+        self.stage.sched_state()
+    }
+    /// A setting of the scheduler (`queue/iosched/`).
+    pub fn sched_tunable(&self, which: Tunable) -> Option<i32> {
+        self.stage.tunable(which, self.nr_requests())
     }
     /// `bdi->ra_pages`.
     pub fn ra_pages(&self) -> u32 {
@@ -531,20 +620,49 @@ impl QueueKnobs {
         self.ra_pages.store(kb >> 2, Ordering::Relaxed);
     }
 
-    /// `queue_requests_store` with no elevator: `BLKDEV_MIN_RQ` at least,
-    /// never more than the device's tags.
+    /// `queue_requests_store`: `BLKDEV_MIN_RQ` at least, and at most the
+    /// device's tags, or [`MAX_SCHED_RQ`] with a scheduler.
     pub fn set_nr_requests(&self, nr: u32) -> Result<(), KnobError> {
-        if nr == self.nr_requests() {
-            return Ok(());
-        }
-        let nr = nr.max(BLKDEV_MIN_RQ);
-        if nr > self.queue_depth() {
-            return Err(KnobError::Invalid);
-        }
-        self.nr_requests.store(nr, Ordering::Relaxed);
+        self.stage.update_depth(|| {
+            let given = nr;
+            let nr = nr.max(BLKDEV_MIN_RQ);
+            // Also what is shown, if a device has fewer tags than that.
+            if [given, nr].contains(&self.nr_requests()) {
+                return Ok(false);
+            }
+            let most = if self.scheduled.load(Ordering::Relaxed) {
+                MAX_SCHED_RQ.max(self.nr_requests())
+            } else {
+                self.queue_depth()
+            };
+            if nr > most {
+                return Err(KnobError::Invalid);
+            }
+            self.nr_requests.store(nr, Ordering::Relaxed);
+            Ok(true)
+        })?;
         // A larger depth lets waiting requests go now.
         self.stage.kick_all(self);
         Ok(())
+    }
+
+    /// `elevator_change`. `nr_requests` goes back to what the choice starts
+    /// with.
+    pub fn set_scheduler(&self, scheduler: Scheduler) {
+        let on = scheduler == Scheduler::MqDeadline;
+        self.stage.set_scheduler(on, self, || {
+            self.scheduled.store(on, Ordering::Relaxed);
+            self.nr_requests.store(0, Ordering::Relaxed);
+        });
+    }
+
+    /// Change a setting of the scheduler, cut to its range.
+    pub fn set_sched_tunable(&self, which: Tunable, value: i32) -> Result<(), KnobError> {
+        if self.stage.set_tunable(which, value, self) {
+            Ok(())
+        } else {
+            Err(KnobError::NoDevice)
+        }
     }
 
     /// `queue_wc_store`.

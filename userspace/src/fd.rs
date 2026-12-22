@@ -143,6 +143,16 @@ pub(crate) struct OpenFileDescription {
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
     mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    /// The rights among Landlock's `TRUNCATE` and `IOCTL_DEV` that the opener
+    /// did not have (`landlock_file(file)->allowed_access`, inverted). Decided
+    /// by the open and kept, whoever uses the file later.
+    landlock_denied: u32,
+    /// The domain that the owner of [`Self::fasync`] is signalled from
+    /// (`landlock_file(file)->fown_subject`), if it keeps signals to itself.
+    signal_domain: IrqSafeSpinLock<Option<Arc<crate::landlock::Domain>>>,
+    /// Linux's `file::f_cred`: who opened the file. Recorded when the file is
+    /// opened by path; a pipe or a memfd has none.
+    cred: IrqSafeSpinLock<Option<crate::cred::FileCred>>,
     /// The file that an OFD lock or a `flock` was asked for on. Most
     /// descriptions never ask, and then their last close has no locks to drop.
     locked_file: IrqSafeSpinLock<Option<locks::FileKey>>,
@@ -286,6 +296,20 @@ impl OpenFileDescription {
         drop(previous);
     }
 
+    /// `task` opened this file.
+    pub(crate) fn opened_by(&self, task: u64) {
+        let cred = crate::cred::FileCred::of(task);
+        let previous = self.cred.lock().replace(cred);
+        // Released outside the lock: it may be the last reference to a user
+        // namespace.
+        drop(previous);
+    }
+
+    /// The credential this file was opened with, if that was by path.
+    pub(crate) fn opener(&self) -> Option<crate::cred::FileCred> {
+        self.cred.lock().clone()
+    }
+
     /// Another reference on the superblock this description holds — what
     /// `path_get(&file->f_path)` takes for a cwd set by `fchdir`, a mapping
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
@@ -398,8 +422,16 @@ impl OpenFileDescription {
     }
 
     pub(crate) fn fasync_snapshot(&self) -> FasyncSnapshot {
-        let state = *self.fasync.lock();
-        FasyncSnapshot {
+        self.fasync_delivery().0
+    }
+
+    /// [`Self::fasync_snapshot`] and the Landlock domain that goes with that
+    /// owner, whom only that one may signal for this file
+    /// (`hook_file_send_sigiotask`).
+    pub(crate) fn fasync_delivery(&self) -> (FasyncSnapshot, Option<Arc<crate::landlock::Domain>>) {
+        let state = self.fasync.lock();
+        let domain = self.signal_domain.lock().clone();
+        let snapshot = FasyncSnapshot {
             owner: state.owner,
             owner_type: state.owner_type,
             signal: state.signal,
@@ -407,7 +439,8 @@ impl OpenFileDescription {
             owner_uid: state.owner_uid,
             owner_euid: state.owner_euid,
             enabled: state.enabled,
-        }
+        };
+        (snapshot, domain)
     }
 
     pub(crate) fn set_fasync_owner(
@@ -416,12 +449,24 @@ impl OpenFileDescription {
         owner_type: i32,
         uid: u32,
         euid: u32,
+        signal_domain: Option<Arc<crate::landlock::Domain>>,
     ) {
-        let mut state = self.fasync.lock();
-        state.owner = owner;
-        state.owner_type = owner_type;
-        state.owner_uid = uid;
-        state.owner_euid = euid;
+        let previous = {
+            let mut state = self.fasync.lock();
+            state.owner = owner;
+            state.owner_type = owner_type;
+            state.owner_uid = uid;
+            state.owner_euid = euid;
+            let mut domain = self.signal_domain.lock();
+            core::mem::replace(&mut *domain, signal_domain)
+        };
+        // Outside the locks: a domain holds files.
+        drop(previous);
+    }
+
+    /// Whether the opener of this file lacked the Landlock right `right`.
+    pub(crate) fn landlock_denies(&self, right: u32) -> bool {
+        self.landlock_denied & right != 0
     }
 
     pub(crate) fn set_fasync_signal(&self, signal: u32) {
@@ -470,6 +515,18 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 /// Path-only open description. Unlike the access-mode value 0 (`O_RDONLY`),
 /// an `O_PATH` file has neither Linux `FMODE_READ` nor `FMODE_WRITE`.
 pub const O_PATH: u32 = 0o10000000;
+
+/// `FMODE_READ`, which `OPEN_FMODE` gives `O_RDONLY` and `O_RDWR`. Access
+/// mode 3 opens a file for ioctls: it needs read and write permission and
+/// gives neither. An `O_PATH` file has none either.
+pub(crate) fn opened_for_reading(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_RDONLY | O_RDWR)
+}
+
+/// `FMODE_WRITE`: see [`opened_for_reading`].
+pub(crate) fn opened_for_writing(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_WRONLY | O_RDWR)
+}
 
 /// Settable subset of file status flags per `F_SETFL`. Linux honours
 /// these and silently masks the rest.
@@ -797,25 +854,28 @@ impl FdTable {
         Some(candidate)
     }
 
-    fn install_reserved(&mut self, fd: u32, entry: FdEntry) -> bool {
+    fn install_reserved(&mut self, fd: u32, entry: FdEntry, landlock_denied: u32) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
         {
             return false;
         }
-        self.set(fd, entry);
+        let description = Self::restricted_description(&entry, landlock_denied);
+        self.set_with_description(fd, entry, description);
         true
     }
 
-    pub(crate) fn install_reserved_batch(&mut self, entries: Vec<(u32, FdEntry)>) -> bool {
-        if entries.iter().any(|(fd, _)| {
+    /// Each entry with the Landlock rights that its opener lacked.
+    pub(crate) fn install_reserved_batch(&mut self, entries: Vec<(u32, FdEntry, u32)>) -> bool {
+        if entries.iter().any(|(fd, ..)| {
             !self.reserved.contains(fd) || self.slots.get(*fd as usize).is_some_and(Option::is_some)
         }) {
             return false;
         }
-        for (fd, entry) in entries {
+        for (fd, entry, landlock_denied) in entries {
             let removed = self.reserved.remove(&fd);
             debug_assert!(removed);
-            self.set(fd, entry);
+            let description = Self::restricted_description(&entry, landlock_denied);
+            self.set_with_description(fd, entry, description);
         }
         true
     }
@@ -829,6 +889,12 @@ impl FdTable {
     }
 
     fn new_description(entry: &FdEntry) -> Description {
+        Self::restricted_description(entry, 0)
+    }
+
+    /// The description of a file whose opener lacked the Landlock rights
+    /// `landlock_denied`.
+    fn restricted_description(entry: &FdEntry, landlock_denied: u32) -> Description {
         Arc::new(OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
                 offset: entry.offset,
@@ -851,6 +917,9 @@ impl FdTable {
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             mount: IrqSafeSpinLock::new(None),
+            landlock_denied,
+            signal_domain: IrqSafeSpinLock::new(None),
+            cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
             dir_stream: narf_filesystem::DirStream::new(),
         })
@@ -1357,9 +1426,16 @@ pub(crate) struct FdReservation {
     task_id: u64,
     fd: u32,
     active: bool,
+    landlock_denied: u32,
 }
 
 impl FdReservation {
+    /// The file to be installed is one that Landlock does not allow these
+    /// rights on ([`OpenFileDescription::landlock_denies`]).
+    pub(crate) fn deny_landlock(&mut self, rights: u32) {
+        self.landlock_denied = rights;
+    }
+
     /// The reserved descriptor number, for ioctls that copy it out to the
     /// caller before `fd_install` (Linux `sync_file_ioctl_merge`,
     /// `dma_buf_export_sync_file`).
@@ -1368,8 +1444,10 @@ impl FdReservation {
     }
 
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
-        let installed = with_table(self.task_id, |table| table.install_reserved(self.fd, entry))
-            .unwrap_or(false);
+        let installed = with_table(self.task_id, |table| {
+            table.install_reserved(self.fd, entry, self.landlock_denied)
+        })
+        .unwrap_or(false);
         if installed {
             self.active = false;
             Some(self.fd)
@@ -1395,6 +1473,7 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         task_id,
         fd,
         active: true,
+        landlock_denied: 0,
     })
 }
 
@@ -1797,6 +1876,10 @@ pub fn __test_reset_tty() {
 }
 
 impl FileOps for ConsoleFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     /// init's fds 0/1/2 are, on Linux, `console_on_rootfs`'s open of
     /// `/dev/console` (TTYAUX_MAJOR 5, minor 1): report that node's
     /// `st_rdev` and devfs inode so `ttyname`, which matches `/proc/self/fd/N`

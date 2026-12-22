@@ -345,11 +345,6 @@ pub fn register_all() {
         ucount_entry!("user/max_ipc_namespaces", 4);
         ucount_entry!("user/max_uts_namespaces", 5);
         ucount_entry!("user/max_cgroup_namespaces", 6);
-        // Linux publishes max_time_namespaces with the rest
-        // (UCOUNT_TIME_NAMESPACES); the time namespace itself
-        // stays honest -EINVAL (#4120 item 1, Daniel call
-        // owed), so this limit is stored surface like the
-        // others, not a claim timens exists.
         ucount_entry!("user/max_time_namespaces", 7);
     }
 }

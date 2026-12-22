@@ -1384,6 +1384,34 @@ fn smoke_hid_ptp_packed_variables_and_input_mode() -> TestResult {
 }
 kernel_test_in!("hid", smoke_hid_ptp_packed_variables_and_input_mode);
 
+/// Padding that names the usage of the data behind it hides nothing.
+fn smoke_hid_ptp_constant_contact_id() -> TestResult {
+    #[rustfmt::skip]
+    let blob = [
+        0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x03, // Touch Pad, report 3
+        0x09, 0x22, 0xa1, 0x02, 0x15, 0x00, 0x25, 0x01, // Finger
+        0x09, 0x42, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Tip Switch
+        0x09, 0x51, 0x25, 0x07, 0x75, 0x03, 0x81, 0x03, // Contact ID, constant
+        0x09, 0x51, 0x75, 0x04, 0x81, 0x02, // Contact ID, data
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x26, 0xff, 0x7f, // X, Y
+        0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0,
+        0x05, 0x0d, 0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // Contact Count
+        0xc0,
+    ];
+    let Ok(parsed) = parse(&blob) else {
+        return TestResult::Fail("descriptor parse");
+    };
+    let Some(profile) = detect(&parsed) else {
+        return TestResult::Fail("PTP not detected");
+    };
+    let id = profile.contacts[0].contact_id.as_ref();
+    if profile.contacts.len() != 1 || id.map(|f| f.bit_offset) != Some(4) {
+        return TestResult::Fail("the contact id is the data behind the padding");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid", smoke_hid_ptp_constant_contact_id);
+
 // ── HID device-group scan (issue #2822) ──────────────────────────
 // Linux `hid_scan_report` (`drivers/hid/hid-core.c:934-998`,
 // v7.4-rc5): the group is derived from the descriptor's usages

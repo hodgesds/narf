@@ -136,9 +136,9 @@ const FRAGMENT_PAYLOAD_MAX: usize = 252;
 
 /// Version TLV tags (Linux `btintel.h` INTEL_TLV_*).
 const TLV_CNVI_BT: u8 = 0x12;
-const TLV_IMAGE_TYPE: u8 = 0x15;
-const TLV_LIMITED_CCE: u8 = 0x1E;
-const TLV_SBE_TYPE: u8 = 0x1F;
+const TLV_IMAGE_TYPE: u8 = 0x1C;
+const TLV_LIMITED_CCE: u8 = 0x2E;
+const TLV_SBE_TYPE: u8 = 0x2F;
 
 /// `img_type` value for bootloader mode.
 const IMG_TYPE_BOOTLOADER: u8 = 0x01;
@@ -630,7 +630,7 @@ fn reset_all() {
 }
 
 /// Scan a Read Version return-params block for the IMAGE_TYPE TLV
-/// (tag 0x15) — fixture-owned TLV walk, independent of any
+/// (tag 0x1C) — fixture-owned TLV walk, independent of any
 /// production parser.
 fn tlv_image_type(ret: &[u8]) -> Option<u8> {
     let mut i = 0usize;
@@ -993,10 +993,10 @@ fn smoke_fake_usb_hci_e2e_attach_firmware_bringup_pump() -> TestResult {
         return fail("pump responses missing, misrouted, or off the bulk-OUT endpoint");
     }
     // USB-level accounting: every event the host consumed came off
-    // the interrupt-IN endpoint (9 firmware CCs + bootup + 7
+    // the interrupt-IN endpoint (9 firmware CCs + bootup + 8
     // bring-up CCs + 1 connection event), every inbound ACL off
     // bulk-IN, every outbound ACL onto bulk-OUT.
-    if fake.interrupt_in_served() != 18 {
+    if fake.interrupt_in_served() != 19 {
         return fail("interrupt-IN event count wrong");
     }
     if fake.bulk_in_served() != 2 {

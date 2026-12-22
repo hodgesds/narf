@@ -112,13 +112,19 @@ struct Pending {
 pub(super) struct State {
     next: u64,
     pending: Option<Pending>,
+    /// Bytes that the last TD had moved when the device stalled it.
+    stalled_after: usize,
 }
 impl State {
     pub const fn new() -> Self {
         Self {
             next: 1,
             pending: None,
+            stalled_after: 0,
         }
+    }
+    pub fn stalled_after(&self) -> usize {
+        self.stalled_after
     }
     pub fn active(&self) -> bool {
         self.pending.is_some()
@@ -193,6 +199,7 @@ impl State {
         if self.active() {
             return Err(Error::Busy);
         }
+        self.stalled_after = 0;
         let Endpoint {
             generation,
             slot,
@@ -328,6 +335,14 @@ impl State {
         }
         Ok(())
     }
+    /// The TD was not stopped after all, and stays.
+    pub fn cancel_stop(&mut self, id: StopIdentity) -> Result<(), Error> {
+        self.validate_stop(id)?;
+        if let Some(p) = self.pending.as_mut() {
+            p.stopping = false;
+        }
+        Ok(())
+    }
     /// Only the completed Stop+SetDequeue coordinator may call this after
     /// context verification and quarantined event-queue removal.
     pub fn finish_stop(&mut self, id: StopIdentity) -> Result<(), Error> {
@@ -401,6 +416,13 @@ impl State {
         let code = (event[2] >> 24) as u8;
         if code != 1 && !(code == 13 && token.direction == Direction::In) {
             self.pending.as_mut().unwrap().poisoned = true;
+            const STALL: u8 = 6;
+            if code == STALL {
+                // What came before the STALL counts.
+                let residue = (event[2] & 0xff_ffff) as usize;
+                self.stalled_after = token.length.saturating_sub(residue);
+                consume(self.stalled_after);
+            }
             return Err(Error::Completion(code));
         }
         let residue = (event[2] & 0xff_ffff) as usize;
@@ -665,8 +687,15 @@ impl StreamPool {
     /// Route a Transfer Event to the stream whose TD it names.
     /// Exact pointer matches win over the stopping quarantine, as
     /// in [`IsochPool::record`]: a sibling stream's genuine
-    /// completion latches even while another stream is mid-stop.
+    /// completion latches even while another stream is mid-stop. That Stop
+    /// Endpoint interrupted its TD (Stopped and its two variants, codes 26 to
+    /// 28) is none: the TD goes on when its doorbell rings again.
     pub fn record(&mut self, event: super::event_wait::Event) -> bool {
+        if (26..=28).contains(&(event[2] >> 24))
+            && self.slots.iter().any(|slot| slot.quarantines(&event))
+        {
+            return true;
+        }
         for slot in self.slots.iter_mut() {
             if slot.record_exact(event) {
                 return true;
@@ -725,6 +754,11 @@ impl StreamPool {
     pub fn validate_stop(&self, id: StopIdentity) -> Result<(), Error> {
         let slot = self.slots.get(id.stream as usize).ok_or(Error::Stale)?;
         slot.validate_stop(id)
+    }
+
+    pub fn cancel_stop(&mut self, id: StopIdentity) -> Result<(), Error> {
+        let slot = self.slots.get_mut(id.stream as usize).ok_or(Error::Stale)?;
+        slot.cancel_stop(id)
     }
 
     /// Finish a stop: release only the stopped stream's TD. The

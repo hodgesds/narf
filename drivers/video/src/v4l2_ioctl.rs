@@ -22,8 +22,15 @@
 //!   negotiation, endpoint configuration, `SET_INTERFACE`, and
 //!   capture-pump start — and fails the ioctl if that fails; STREAMOFF
 //!   awaits the reverse teardown before resetting local buffer state.
-//! - `VIDIOC_G_PARM` / `S_PARM` (capture frame interval).
-//! - `VIDIOC_G_CTRL` / `S_CTRL` / `QUERYCTRL`. The control list is
+//! - `VIDIOC_G_PARM` / `S_PARM` (capture frame interval). `S_PARM` stores
+//!   the requested interval, snapped to the nearest one the current frame
+//!   size supports (Linux `uvc_v4l2_set_streamparm()`), and fails with
+//!   `EBUSY` while streaming; STREAMON hands it to the class driver, which
+//!   requests it in the UVC PROBE (see [`VideoDevice::frame_interval_100ns`]).
+//! - `VIDIOC_G_CTRL` / `S_CTRL` / `QUERYCTRL` / `QUERY_EXT_CTRL` /
+//!   `QUERYMENU`. Controls carry their V4L2 type: integer, boolean or menu
+//!   (power-line frequency, auto exposure), as Linux `uvc_ctrl.c` maps
+//!   them; a menu control accepts only the items its mask lists. The control list is
 //!   built from the device's real PU/CT descriptors at bind (see
 //!   [`crate::uvc::control::supported_controls`]) with ranges read
 //!   from the hardware via GET_MIN/GET_MAX/GET_RES/GET_DEF; when the
@@ -82,6 +89,8 @@ const EINVAL: i64 = 22;
 const ENODEV: i64 = 19;
 const ENOTTY: i64 = 25;
 const ENOSPC: i64 = 28;
+const EACCES: i64 = 13;
+const ERANGE: i64 = 34;
 
 /// Encode a negative errno as the `u64` ioctl return value.
 #[inline]
@@ -147,6 +156,8 @@ const VIDIOC_ENUMINPUT: u32 = 26;
 const VIDIOC_G_CTRL: u32 = 27;
 const VIDIOC_S_CTRL: u32 = 28;
 const VIDIOC_QUERYCTRL: u32 = 36;
+const VIDIOC_QUERYMENU: u32 = 37;
+const VIDIOC_QUERY_EXT_CTRL: u32 = 103;
 const VIDIOC_G_EXT_CTRLS: u32 = 71;
 const VIDIOC_S_EXT_CTRLS: u32 = 72;
 const VIDIOC_TRY_EXT_CTRLS: u32 = 73;
@@ -197,11 +208,17 @@ const V4L2_CAP_TIMEPERFRAME: u32 = 0x1000;
 
 const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
 const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
+const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
 
 const V4L2_INPUT_TYPE_CAMERA: u32 = 2;
 
 const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
+const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
+const V4L2_CTRL_TYPE_MENU: u32 = 3;
 const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
+const V4L2_CTRL_FLAG_NEXT_COMPOUND: u32 = 0x4000_0000;
+/// `v4l2_queryctrl.flags`: the control cannot be set.
+pub const V4L2_CTRL_FLAG_READ_ONLY: u32 = 0x0004;
 /// `v4l2_ext_controls.which`: current vs default value set (v4l2-controls.h).
 const V4L2_CTRL_WHICH_CUR_VAL: u32 = 0;
 const V4L2_CTRL_WHICH_DEF_VAL: u32 = 0x0f00_0000;
@@ -262,6 +279,13 @@ const SZ_FRMSIZEENUM: usize = 44;
 const SZ_FRMIVALENUM: usize = 52;
 const SZ_CONTROL: usize = 8;
 const SZ_QUERYCTRL: usize = 68;
+/// `struct v4l2_querymenu` (packed): id, index, name[32] / s64 value,
+/// reserved.
+const SZ_QUERYMENU: usize = 44;
+/// `struct v4l2_query_ext_ctrl`: id, type, name[32], s64 minimum, maximum,
+/// u64 step, s64 default_value, flags, elem_size, elems, nr_of_dims,
+/// dims[4], reserved[32].
+const SZ_QUERY_EXT_CTRL: usize = 232;
 const SZ_INPUT: usize = 80;
 /// `v4l2_ext_controls` (64-bit): which/count/error_idx/request_fd/reserved then
 /// an 8-byte-aligned `controls` pointer at offset 24.
@@ -296,6 +320,8 @@ const _: () = assert!(SZ_FRMSIZEENUM == 44);
 const _: () = assert!(SZ_FRMIVALENUM == 52);
 const _: () = assert!(SZ_CONTROL == 8);
 const _: () = assert!(SZ_QUERYCTRL == 68);
+const _: () = assert!(SZ_QUERYMENU == 44);
+const _: () = assert!(SZ_QUERY_EXT_CTRL == 232);
 const _: () = assert!(SZ_INPUT == 80);
 const _: () = assert!(SZ_EXT_CONTROLS == 32);
 const _: () = assert!(SZ_EXT_CONTROL == 20);
@@ -322,6 +348,8 @@ fn struct_size(nr: u32) -> usize {
         VIDIOC_G_PARM | VIDIOC_S_PARM => SZ_STREAMPARM,
         VIDIOC_G_CTRL | VIDIOC_S_CTRL => SZ_CONTROL,
         VIDIOC_QUERYCTRL => SZ_QUERYCTRL,
+        VIDIOC_QUERYMENU => SZ_QUERYMENU,
+        VIDIOC_QUERY_EXT_CTRL => SZ_QUERY_EXT_CTRL,
         VIDIOC_G_EXT_CTRLS | VIDIOC_S_EXT_CTRLS | VIDIOC_TRY_EXT_CTRLS => SZ_EXT_CONTROLS,
         VIDIOC_DQEVENT => SZ_EVENT,
         VIDIOC_SUBSCRIBE_EVENT | VIDIOC_UNSUBSCRIBE_EVENT => SZ_EVENT_SUBSCRIPTION,
@@ -360,6 +388,11 @@ fn wr_u64(b: &mut [u8], o: usize, v: u64) {
 fn rd_i32(b: &[u8], o: usize) -> i32 {
     i32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
+#[inline]
+fn wr_i64(b: &mut [u8], o: usize, v: i64) {
+    b[o..o + 8].copy_from_slice(&v.to_ne_bytes());
+}
+
 #[inline]
 fn rd_u64(b: &[u8], o: usize) -> u64 {
     let mut a = [0u8; 8];
@@ -413,7 +446,11 @@ pub struct FrameSize {
     pub width: u32,
     pub height: u32,
     /// `(numerator, denominator)` seconds-per-frame, e.g. `(1, 30)` = 30 fps.
+    /// For a continuous range this holds just the frame's default.
     pub intervals: Vec<(u32, u32)>,
+    /// A continuous interval range, `(min, max, step)` in 100 ns units (UVC
+    /// `bFrameIntervalType` 0). `None` for a discrete list.
+    pub continuous: Option<(u32, u32, u32)>,
 }
 
 /// A supported pixel format for `VIDIOC_ENUM_FMT`.
@@ -430,11 +467,89 @@ pub struct FmtEntry {
 pub struct ControlState {
     pub id: u32,
     pub name: &'static str,
+    /// `v4l2_ctrl_type`: integer (1), boolean (2) or menu (3).
+    pub ctrl_type: u32,
+    /// `v4l2_queryctrl.flags` (e.g. [`V4L2_CTRL_FLAG_READ_ONLY`]).
+    pub flags: u32,
     pub min: i32,
     pub max: i32,
     pub step: i32,
     pub default: i32,
     pub value: i32,
+    /// Menu controls: bit *i* set when item *i* is usable (Linux
+    /// `uvc_control_mapping::menu_mask`). 0 for other types.
+    pub menu_mask: u64,
+    /// Menu controls: item names indexed by value. Empty for other types.
+    pub menu: &'static [&'static str],
+}
+
+impl ControlState {
+    /// An integer control with no flags.
+    pub const fn integer(
+        id: u32,
+        name: &'static str,
+        min: i32,
+        max: i32,
+        step: i32,
+        default: i32,
+        value: i32,
+    ) -> Self {
+        ControlState {
+            id,
+            name,
+            ctrl_type: V4L2_CTRL_TYPE_INTEGER,
+            flags: 0,
+            min,
+            max,
+            step,
+            default,
+            value,
+            menu_mask: 0,
+            menu: &[],
+        }
+    }
+
+    /// Validate a value an application sets, as the V4L2 control core
+    /// (`v4l2-ctrls-core.c` `std_validate()`) and Linux `uvc_ctrl_set()`
+    /// do: integers are clamped into `[min, max]` and snapped to `step`,
+    /// booleans to 0/1; a menu value outside `[min, max]` fails `ERANGE`
+    /// and one whose item the mask leaves out fails `EINVAL`. `Err`
+    /// carries the positive errno.
+    pub fn validate(&self, value: i32) -> Result<i32, i64> {
+        match self.ctrl_type {
+            V4L2_CTRL_TYPE_MENU => {
+                if value < self.min || value > self.max {
+                    return Err(ERANGE);
+                }
+                if !(0..64).contains(&value) || self.menu_mask & (1u64 << value) == 0 {
+                    return Err(EINVAL);
+                }
+                Ok(value)
+            }
+            V4L2_CTRL_TYPE_BOOLEAN => Ok(i32::from(value != 0)),
+            _ => {
+                let mut v = value.clamp(self.min, self.max);
+                if self.step > 1 {
+                    v -= (v - self.min) % self.step;
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    /// The name of menu item `index`, when the control is a menu that
+    /// offers it.
+    pub fn menu_item(&self, index: u32) -> Option<&'static str> {
+        if self.ctrl_type != V4L2_CTRL_TYPE_MENU
+            || index >= 64
+            || (index as i32) < self.min
+            || (index as i32) > self.max
+            || self.menu_mask & (1u64 << index) == 0
+        {
+            return None;
+        }
+        self.menu.get(index as usize).copied()
+    }
 }
 
 /// Future returned by a [`StreamOps`] hook. `Err` carries the positive
@@ -658,11 +773,13 @@ pub fn default_formats() -> Vec<FmtEntry> {
                     width: 640,
                     height: 480,
                     intervals: vec![(1, 30), (1, 15)],
+                    continuous: None,
                 },
                 FrameSize {
                     width: 1280,
                     height: 720,
                     intervals: vec![(1, 30)],
+                    continuous: None,
                 },
             ],
         },
@@ -675,11 +792,13 @@ pub fn default_formats() -> Vec<FmtEntry> {
                     width: 1280,
                     height: 720,
                     intervals: vec![(1, 30)],
+                    continuous: None,
                 },
                 FrameSize {
                     width: 1920,
                     height: 1080,
                     intervals: vec![(1, 30)],
+                    continuous: None,
                 },
             ],
         },
@@ -689,42 +808,10 @@ pub fn default_formats() -> Vec<FmtEntry> {
 /// Default user controls (brightness/contrast/saturation/gain).
 pub fn default_controls() -> Vec<ControlState> {
     vec![
-        ControlState {
-            id: V4L2_CID_BRIGHTNESS,
-            name: "Brightness",
-            min: -64,
-            max: 64,
-            step: 1,
-            default: 0,
-            value: 0,
-        },
-        ControlState {
-            id: V4L2_CID_CONTRAST,
-            name: "Contrast",
-            min: 0,
-            max: 64,
-            step: 1,
-            default: 32,
-            value: 32,
-        },
-        ControlState {
-            id: V4L2_CID_SATURATION,
-            name: "Saturation",
-            min: 0,
-            max: 128,
-            step: 1,
-            default: 64,
-            value: 64,
-        },
-        ControlState {
-            id: V4L2_CID_GAIN,
-            name: "Gain",
-            min: 0,
-            max: 100,
-            step: 1,
-            default: 0,
-            value: 0,
-        },
+        ControlState::integer(V4L2_CID_BRIGHTNESS, "Brightness", -64, 64, 1, 0, 0),
+        ControlState::integer(V4L2_CID_CONTRAST, "Contrast", 0, 64, 1, 32, 32),
+        ControlState::integer(V4L2_CID_SATURATION, "Saturation", 0, 128, 1, 64, 64),
+        ControlState::integer(V4L2_CID_GAIN, "Gain", 0, 100, 1, 0, 0),
     ]
 }
 
@@ -774,14 +861,134 @@ fn gcd(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Convert a UVC frame interval (100 ns units per frame) to a reduced V4L2
-/// `(numerator, denominator)` seconds-per-frame fraction. 0 → 30 fps.
+/// Convert a UVC frame interval (100 ns units per frame) to a V4L2
+/// `(numerator, denominator)` seconds-per-frame fraction, simplified the way
+/// Linux reports it: `uvc_v4l2.c` passes `interval / 10_000_000` through
+/// `v4l2_simplify_fraction(…, 8, 333)`, a continued-fraction approximation
+/// that turns 333333/10000000 into 1/30. 0 → 30 fps.
 fn interval_to_fract(interval_100ns: u32) -> (u32, u32) {
     if interval_100ns == 0 {
         return (1, 30);
     }
-    let g = gcd(interval_100ns, 10_000_000);
-    (interval_100ns / g, 10_000_000 / g)
+    simplify_fraction(interval_100ns, 10_000_000, 8, 333)
+}
+
+/// Linux `v4l2_simplify_fraction()` (`v4l2-common.c`): expand
+/// `numerator / denominator` as a continued fraction of at most `n_terms`
+/// terms, stopping at the first term of `threshold` or more, and fold it
+/// back into a fraction.
+fn simplify_fraction(
+    numerator: u32,
+    denominator: u32,
+    n_terms: usize,
+    threshold: u32,
+) -> (u32, u32) {
+    let mut an = [0u32; 8];
+    let n_terms = n_terms.min(an.len());
+    let (mut x, mut y) = (numerator, denominator);
+    let mut n = 0;
+    while n < n_terms && y != 0 {
+        an[n] = x / y;
+        if an[n] >= threshold {
+            if n < 2 {
+                n += 1;
+            }
+            break;
+        }
+        let r = x - an[n] * y;
+        x = y;
+        y = r;
+        n += 1;
+    }
+    // Expand the continued fraction back to an integer fraction.
+    let (mut x, mut y) = (0u32, 1u32);
+    for &term in an[..n].iter().rev() {
+        let r = y;
+        y = term.wrapping_mul(y).wrapping_add(x);
+        x = r;
+    }
+    if x == 0 {
+        // Degenerate (denominator 0): keep the exact gcd-reduced form.
+        let g = gcd(numerator, denominator);
+        return (numerator / g, denominator / g);
+    }
+    (y, x)
+}
+
+/// A `(numerator, denominator)` seconds-per-frame fraction in 100 ns units,
+/// rounded to the nearest unit (Linux `v4l2_fraction_to_interval()`
+/// truncates; rounding keeps 1/30 at 333333 either way). 0 for a zero
+/// fraction, which `VIDIOC_S_PARM` takes as a request for the default
+/// rate; saturates at `u32::MAX`.
+pub fn fract_to_interval(numerator: u32, denominator: u32) -> u32 {
+    if numerator == 0 || denominator == 0 {
+        return 0;
+    }
+    let den = u64::from(denominator);
+    let v = (u64::from(numerator) * 10_000_000 + den / 2) / den;
+    v.clamp(1, u64::from(u32::MAX)) as u32
+}
+
+/// The frame interval used when the application never set one: 30 fps,
+/// the rate the built-in driver has always requested.
+pub const DEFAULT_FRAME_INTERVAL: u32 = 333_333;
+
+/// The interval a frame size supports nearest `want` (100 ns units), as
+/// `(interval, (numerator, denominator))` — Linux
+/// `uvc_try_frame_interval()`: a discrete list answers its closest entry
+/// (the later one on a tie, as Linux's walk does; reported with that
+/// entry's own fraction), a continuous range clamps
+/// `want` into it and rounds to the nearest step. `want` 0 asks for
+/// [`DEFAULT_FRAME_INTERVAL`].
+pub fn nearest_frame_interval(size: &FrameSize, want: u32) -> (u32, (u32, u32)) {
+    let want = if want == 0 {
+        DEFAULT_FRAME_INTERVAL
+    } else {
+        want
+    };
+    if let Some((min, max, step)) = size.continuous {
+        let clamped = want.clamp(min, max);
+        let snapped = if step == 0 {
+            clamped
+        } else {
+            let steps = (u64::from(clamped - min) + u64::from(step) / 2) / u64::from(step);
+            (u64::from(min) + steps * u64::from(step)).min(u64::from(max)) as u32
+        };
+        return (snapped, interval_to_fract(snapped));
+    }
+    size.intervals
+        .iter()
+        .rev()
+        .map(|&(n, d)| (fract_to_interval(n, d), (n, d)))
+        .min_by_key(|&(iv, _)| iv.abs_diff(want))
+        .unwrap_or((want, interval_to_fract(want)))
+}
+
+/// The interval `format` streams at when `requested` (100 ns units, 0 for
+/// none) was asked for: the nearest one its frame size supports, or the
+/// request itself when the table has no such size.
+pub fn effective_frame_interval(
+    formats: &[FmtEntry],
+    format: &PixFormat,
+    requested: u32,
+) -> (u32, (u32, u32)) {
+    formats
+        .iter()
+        .find(|f| f.fourcc == format.fourcc)
+        .and_then(|f| {
+            f.sizes
+                .iter()
+                .find(|s| s.width == format.width && s.height == format.height)
+        })
+        .map(|size| nearest_frame_interval(size, requested))
+        .unwrap_or_else(|| {
+            let want = if requested == 0 {
+                DEFAULT_FRAME_INTERVAL
+            } else {
+                requested
+            };
+            (want, interval_to_fract(want))
+        })
 }
 
 /// Build a V4L2 `ENUM_FMT` table from parsed UVC streaming descriptors
@@ -804,14 +1011,22 @@ pub fn uvc_to_v4l2_formats(formats: &[crate::uvc::StreamFormat]) -> Vec<FmtEntry
                 .iter()
                 .map(|&i| interval_to_fract(i))
                 .collect();
+            let continuous = match (fm.continuous_min, fm.continuous_max) {
+                (Some(min), Some(max)) if fm.frame_intervals.is_empty() && min <= max => {
+                    Some((min, max, fm.continuous_step.unwrap_or(0)))
+                }
+                _ => None,
+            };
             if intervals.is_empty() {
-                // Continuous interval range — advertise the default rate.
+                // Continuous interval range: the list keeps the default rate,
+                // ENUM_FRAMEINTERVALS reports the range itself.
                 intervals.push(interval_to_fract(fm.default_frame_interval));
             }
             sizes.push(FrameSize {
                 width: fm.width as u32,
                 height: fm.height as u32,
                 intervals,
+                continuous,
             });
         }
         if sizes.is_empty() {
@@ -1030,6 +1245,9 @@ pub fn dispatch<'a>(
             ctx.read(arg, &mut buf[..csize])?;
         }
 
+        if is_control_request(nr) {
+            wait_for_controls(&dev).await;
+        }
         let ret = handle(&dev, nr, &mut buf, arg, ctx, &events).await?;
 
         if ret == 0 && dir & IOC_READ != 0 && csize > 0 {
@@ -1037,6 +1255,42 @@ pub fn dispatch<'a>(
         }
         Ok(ret)
     })
+}
+
+/// The requests that read or change the control list.
+fn is_control_request(nr: u32) -> bool {
+    matches!(
+        nr,
+        VIDIOC_G_CTRL
+            | VIDIOC_S_CTRL
+            | VIDIOC_QUERYCTRL
+            | VIDIOC_QUERY_EXT_CTRL
+            | VIDIOC_QUERYMENU
+            | VIDIOC_G_EXT_CTRLS
+            | VIDIOC_S_EXT_CTRLS
+            | VIDIOC_TRY_EXT_CTRLS
+    )
+}
+
+/// How long a control ioctl waits for a camera's control list that is still
+/// being queried. A handful of control transfers takes milliseconds; this
+/// bounds the wait if the query stalls, after which the list is reported as
+/// it stands.
+const CONTROLS_WAIT_NS: u64 = 3_000_000_000;
+
+/// Wait (bounded) while the class driver is still querying the control list
+/// ([`crate::devfs_bridge::set_controls_pending`]).
+async fn wait_for_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
+    let deadline = narf_time::Deadline::after_ns(CONTROLS_WAIT_NS);
+    while !deadline.expired() {
+        {
+            let g = dev.lock();
+            if !g.controls_pending || g.disconnected {
+                return;
+            }
+        }
+        narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+    }
 }
 
 /// Run one request against the staging buffer `b`, which has already been
@@ -1065,10 +1319,13 @@ async fn handle(
         VIDIOC_DQBUF => dqbuf(dev, b, ctx).await?,
         VIDIOC_STREAMON => streamon(dev, b, true, events).await,
         VIDIOC_STREAMOFF => streamon(dev, b, false, events).await,
-        VIDIOC_G_PARM | VIDIOC_S_PARM => g_parm(dev, b),
+        VIDIOC_G_PARM => g_parm(dev, b),
+        VIDIOC_S_PARM => s_parm(dev, b),
         VIDIOC_G_CTRL => g_ctrl(dev, b).await,
         VIDIOC_S_CTRL => s_ctrl(dev, b, events).await,
         VIDIOC_QUERYCTRL => queryctrl(dev, b),
+        VIDIOC_QUERY_EXT_CTRL => query_ext_ctrl(dev, b),
+        VIDIOC_QUERYMENU => querymenu(dev, b),
         VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Get, events).await?,
         VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Set, events).await?,
         VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Try, events).await?,
@@ -1279,6 +1536,24 @@ fn enum_frameintervals(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) ->
     let Some(size) = entry.sizes.iter().find(|s| s.width == w && s.height == h) else {
         return errno(EINVAL);
     };
+    if let Some((min, max, step)) = size.continuous {
+        // A continuous range is one entry carrying min/max/step, reported
+        // as Linux `uvc_ioctl_enum_frameintervals()` does.
+        if index != 0 {
+            return errno(EINVAL);
+        }
+        let (min_n, min_d) = interval_to_fract(min);
+        let (max_n, max_d) = interval_to_fract(max);
+        let (step_n, step_d) = interval_to_fract(step.max(1));
+        wr_u32(b, 16, V4L2_FRMIVAL_TYPE_CONTINUOUS); // type
+        wr_u32(b, 20, min_n); // stepwise.min
+        wr_u32(b, 24, min_d);
+        wr_u32(b, 28, max_n); // stepwise.max
+        wr_u32(b, 32, max_d);
+        wr_u32(b, 36, step_n); // stepwise.step
+        wr_u32(b, 40, step_d);
+        return 0;
+    }
     let Some(&(num, den)) = size.intervals.get(index) else {
         return errno(EINVAL);
     };
@@ -1727,10 +2002,45 @@ async fn streamon(
     0
 }
 
+/// `VIDIOC_G_PARM`: the capture frame interval STREAMON requests.
 fn g_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
         return errno(EINVAL);
     }
+    let (_, fract) = {
+        let g = dev.lock();
+        effective_frame_interval(&g.formats, &g.format, g.frame_interval)
+    };
+    write_streamparm(b, fract);
+    0
+}
+
+/// `VIDIOC_S_PARM`: request a capture frame interval. It is snapped to the
+/// nearest one the current frame size supports and reported back, and is
+/// what the next STREAMON asks the camera for (Linux
+/// `uvc_v4l2_set_streamparm()`). A zero fraction asks for the default rate.
+/// `EBUSY` while streaming: the interval is part of the committed stream
+/// parameters, as on Linux.
+fn s_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
+        return errno(EINVAL);
+    }
+    // capture.timeperframe sits at offset 12 (capability, capturemode).
+    let requested = fract_to_interval(rd_u32(b, 12), rd_u32(b, 16));
+    let fract = {
+        let mut g = dev.lock();
+        if g.streaming {
+            return errno(EBUSY);
+        }
+        let (interval, fract) = effective_frame_interval(&g.formats, &g.format, requested);
+        g.frame_interval = if requested == 0 { 0 } else { interval };
+        fract
+    };
+    write_streamparm(b, fract);
+    0
+}
+
+fn write_streamparm(b: &mut [u8], (num, den): (u32, u32)) {
     // parm.capture begins at offset 4 (union is 4-byte aligned).
     for byte in b.iter_mut() {
         *byte = 0;
@@ -1738,11 +2048,9 @@ fn g_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     wr_u32(b, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
     wr_u32(b, 4, V4L2_CAP_TIMEPERFRAME); // capture.capability
     wr_u32(b, 8, 0); // capture.capturemode
-    wr_u32(b, 12, 1); // timeperframe.numerator
-    wr_u32(b, 16, 30); // timeperframe.denominator (30 fps)
+    wr_u32(b, 12, num); // timeperframe.numerator
+    wr_u32(b, 16, den); // timeperframe.denominator
     wr_u32(b, 24, 1); // readbuffers
-    let _ = dev;
-    0
 }
 
 /// `VIDIOC_G_CTRL`: read the control's current value.
@@ -1803,11 +2111,14 @@ async fn s_ctrl(
         let Some(c) = g.controls.iter().find(|c| c.id == id) else {
             return errno(EINVAL);
         };
-        // Clamp to [min, max] and snap to step, like v4l2 does.
-        let mut val = val_in.clamp(c.min, c.max);
-        if c.step > 1 {
-            val -= (val - c.min) % c.step;
+        if c.flags & V4L2_CTRL_FLAG_READ_ONLY != 0 {
+            return errno(EACCES);
         }
+        // Clamp/snap an integer, normalise a boolean, check a menu item.
+        let val = match c.validate(val_in) {
+            Ok(v) => v,
+            Err(e) => return errno(e),
+        };
         (g.index, val, g.control_ops)
     };
     let Some(ops) = ops else {
@@ -1845,9 +2156,9 @@ fn emit_ctrl_event(events: &IrqSafeSpinLock<FdEvents>, c: &ControlState) {
     // v4l2_event_ctrl laid out within the 64-byte `u` payload (offset 0 = `u`).
     let mut p = [0u8; 64];
     wr_u32(&mut p, 0, V4L2_EVENT_CTRL_CH_VALUE); // changes
-    wr_u32(&mut p, 4, V4L2_CTRL_TYPE_INTEGER); // type
+    wr_u32(&mut p, 4, c.ctrl_type); // type
     wr_i32(&mut p, 8, c.value); // value (union @8)
-    wr_u32(&mut p, 16, 0); // flags
+    wr_u32(&mut p, 16, c.flags); // flags
     wr_i32(&mut p, 20, c.min); // minimum
     wr_i32(&mut p, 24, c.max); // maximum
     wr_i32(&mut p, 28, c.step); // step
@@ -1856,11 +2167,34 @@ fn emit_ctrl_event(events: &IrqSafeSpinLock<FdEvents>, c: &ControlState) {
 }
 
 fn queryctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let raw_id = rd_u32(b, 0);
+    let Some(c) = find_ctrl(dev, rd_u32(b, 0)) else {
+        return errno(EINVAL);
+    };
+    wr_u32(b, 0, c.id); // id (resolved, for NEXT_CTRL)
+    wr_u32(b, 4, c.ctrl_type); // type
+    wr_cstr(b, 8, 32, c.name); // name[32]
+    wr_i32(b, 40, c.min); // minimum
+    wr_i32(b, 44, c.max); // maximum
+    wr_i32(b, 48, c.step); // step
+    wr_i32(b, 52, c.default); // default_value
+    wr_u32(b, 56, c.flags); // flags
+    0
+}
+
+/// Resolve a `QUERYCTRL`/`QUERY_EXT_CTRL` id: the control itself, or with
+/// `V4L2_CTRL_FLAG_NEXT_CTRL` the one with the smallest id above it. Every
+/// control here is a simple (non-compound) one, so `NEXT_COMPOUND` alone
+/// finds nothing and together with `NEXT_CTRL` walks the same list
+/// (v4l2-ctrls-api.c `v4l2_query_ext_ctrl()`).
+fn find_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, raw_id: u32) -> Option<ControlState> {
     let next = raw_id & V4L2_CTRL_FLAG_NEXT_CTRL != 0;
-    let id = raw_id & !V4L2_CTRL_FLAG_NEXT_CTRL;
+    let compound = raw_id & V4L2_CTRL_FLAG_NEXT_COMPOUND != 0;
+    let id = raw_id & !(V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND);
     let g = dev.lock();
-    let found = if next {
+    if compound && !next {
+        return None;
+    }
+    if next {
         // Smallest control id strictly greater than `id` (NEXT_CTRL walk).
         g.controls
             .iter()
@@ -1869,19 +2203,53 @@ fn queryctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
             .copied()
     } else {
         g.controls.iter().find(|c| c.id == id).copied()
-    };
-    drop(g);
-    let Some(c) = found else {
+    }
+}
+
+/// `VIDIOC_QUERY_EXT_CTRL`: the 64-bit form of `QUERYCTRL` that v4l2-ctl and
+/// libv4l2 try first. Every control is a single 32-bit element.
+fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let Some(c) = find_ctrl(dev, rd_u32(b, 0)) else {
         return errno(EINVAL);
     };
-    wr_u32(b, 0, c.id); // id (resolved, for NEXT_CTRL)
-    wr_u32(b, 4, V4L2_CTRL_TYPE_INTEGER); // type
+    for byte in b.iter_mut() {
+        *byte = 0;
+    }
+    wr_u32(b, 0, c.id); // id
+    wr_u32(b, 4, c.ctrl_type); // type
     wr_cstr(b, 8, 32, c.name); // name[32]
-    wr_i32(b, 40, c.min); // minimum
-    wr_i32(b, 44, c.max); // maximum
-    wr_i32(b, 48, c.step); // step
-    wr_i32(b, 52, c.default); // default_value
-    wr_u32(b, 56, 0); // flags
+    wr_i64(b, 40, i64::from(c.min)); // minimum
+    wr_i64(b, 48, i64::from(c.max)); // maximum
+    wr_u64(b, 56, c.step.max(0) as u64); // step
+    wr_i64(b, 64, i64::from(c.default)); // default_value
+    wr_u32(b, 72, c.flags); // flags
+    wr_u32(b, 76, 4); // elem_size
+    wr_u32(b, 80, 1); // elems
+    wr_u32(b, 84, 0); // nr_of_dims
+    0
+}
+
+/// `VIDIOC_QUERYMENU`: the name of item `index` of menu control `id`.
+/// `EINVAL` for a non-menu control or an item the camera does not offer,
+/// which is how applications skip the gaps in a menu (v4l2-ctrls-api.c
+/// `v4l2_querymenu()`).
+fn querymenu(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let id = rd_u32(b, 0);
+    let index = rd_u32(b, 4);
+    let name = {
+        let g = dev.lock();
+        g.controls
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.menu_item(index))
+    };
+    let Some(name) = name else {
+        return errno(EINVAL);
+    };
+    for byte in b[8..].iter_mut() {
+        *byte = 0;
+    }
+    wr_cstr(b, 8, 32, name); // name[32]
     0
 }
 
@@ -1966,11 +2334,17 @@ async fn ext_ctrls(
                     }
                 }
                 ExtCtrlOp::Set | ExtCtrlOp::Try => {
-                    let mut v = rd_i32(&e, 12).clamp(c.min, c.max);
-                    if c.step > 1 {
-                        v -= (v - c.min) % c.step;
+                    if c.flags & V4L2_CTRL_FLAG_READ_ONLY != 0 {
+                        drop(g);
+                        return fail_at_errno(i, EACCES);
                     }
-                    v
+                    match c.validate(rd_i32(&e, 12)) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            drop(g);
+                            return fail_at_errno(i, err);
+                        }
+                    }
                 }
             };
             (g.index, value, g.control_ops)

@@ -1223,6 +1223,18 @@ fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
     crate::module_video::frame(owner, token, node, data)
 }
 
+fn video_interval(owner: u64, token: u64, node: u32) -> Result<u32, i32> {
+    crate::module_video::interval(owner, token, node)
+}
+
+fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
+    crate::module_video::ctrl_request(owner, token, node)
+}
+
+fn video_ctrl_done(owner: u64, token: u64, node: u32, seq: u32, status: i32, data: &[u8]) -> i32 {
+    crate::module_video::ctrl_done(owner, token, node, seq, status, data)
+}
+
 fn context_live(owner: u64, token: u64) -> bool {
     CONTEXTS
         .lock()
@@ -1247,6 +1259,9 @@ static DATAPATH: Datapath = Datapath {
     video_request,
     video_done,
     video_frame,
+    video_interval,
+    video_ctrl_request,
+    video_ctrl_done,
 };
 
 /// Install the datapath hooks behind the `narf_usb_*` exports. Idempotent;

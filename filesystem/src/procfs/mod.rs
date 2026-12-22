@@ -92,6 +92,7 @@ pub mod net;
 pub mod pid_ext;
 pub mod pressure;
 pub mod stubs;
+mod swaps;
 pub mod sys;
 pub mod sys_crypto;
 pub mod sys_fs;
@@ -182,6 +183,16 @@ pub(crate) fn pid_dir_ino(pid: u64) -> u64 {
 /// Inode of the per-process entry `name` directly under `/proc/<pid>`.
 pub(crate) fn pid_entry_ino(pid: u64, name: &str) -> u64 {
     proc_pid_ino(pid_dir_ino(pid), name)
+}
+
+/// The key of the inode `ino` in the directory of the process or thread `task`:
+/// a later one with the same number has other inodes.
+fn process_inode_key(task: u64, ino: u64) -> crate::InodeKey {
+    crate::InodeKey {
+        dev: 0,
+        space: task_ops::ops().map_or(0, |ops| ops.instance(task)),
+        ino,
+    }
 }
 
 /// Inode of the registry entry at `components` (relative to `/proc`).
@@ -1299,6 +1310,29 @@ pub mod ns_tag {
     pub const MNT: u8 = 4;
     pub const CGROUP: u8 = 5;
     pub const USER: u8 = 6;
+    pub const TIME: u8 = 7;
+    pub const TIME_FOR_CHILDREN: u8 = 8;
+}
+
+/// Open `/proc/<pid>/timens_offsets`: `(process, inode, owners)`.
+pub type TimensOffsetsOpenFn = fn(u64, u64, (u32, u32)) -> Arc<dyn FileOps>;
+/// How far the reader's time namespace moves the time since boot, in ns.
+pub type BoottimeOffsetFn = fn() -> i64;
+
+static TIME_NS_HOOKS: narf_lib::sync::OnceLock<(TimensOffsetsOpenFn, BoottimeOffsetFn)> =
+    narf_lib::sync::OnceLock::new();
+
+/// Wire `/proc/<pid>/timens_offsets` and the files that show the time since
+/// boot to the time namespaces. Without it, the first is not there.
+pub fn install_time_ns_hooks(offsets_open: TimensOffsetsOpenFn, boottime_offset: BoottimeOffsetFn) {
+    let _ = TIME_NS_HOOKS.set((offsets_open, boottime_offset));
+}
+
+/// The time since boot in ns, as the reader's time namespace has it
+/// (`timens_add_boottime`).
+fn seen_uptime_ns() -> u64 {
+    let offset = TIME_NS_HOOKS.get().map_or(0, |(_, offset)| offset());
+    narf_time::boottime_ns().saturating_add_signed(offset)
 }
 
 /// Wire the namespace procfs hooks. Called once at boot when the full
@@ -2435,6 +2469,9 @@ impl core::fmt::Debug for ProcPidFile {
 }
 
 impl FileOps for ProcPidFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2723,6 +2760,9 @@ impl ProcPidDir {
 }
 
 impl DirOps for ProcPidDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino())
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2758,6 +2798,17 @@ impl DirOps for ProcPidDir {
         if pid_ext::DIRS.contains(&name) {
             let marker = ProcDirMarker::for_task(ino, self.pid);
             return try_proc_file_node(marker.mode(pid_ext::dir_perms(name)));
+        }
+        if name == "timens_offsets" {
+            // `#ifdef CONFIG_TIME_NS` in `tgid_base_stuff`; a thread has none.
+            let Some((open, _)) = TIME_NS_HOOKS.get() else {
+                return Err(FsError::NotFound);
+            };
+            return try_proc_file_node(ProcTimensOffsets {
+                pid: self.pid,
+                ino,
+                open: *open,
+            });
         }
         match pid_ext::PidExtFile::lookup(self.pid, self.task, name, ino, false) {
             Some(file) => try_proc_file_node(file),
@@ -2813,9 +2864,14 @@ const NS_NAMES: &[(&str, u8)] = &[
     ("mnt", ns_tag::MNT),
     ("cgroup", ns_tag::CGROUP),
     ("user", ns_tag::USER),
+    ("time", ns_tag::TIME),
+    ("time_for_children", ns_tag::TIME_FOR_CHILDREN),
 ];
 
 impl DirOps for ProcNsDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2848,6 +2904,9 @@ impl DirOps for ProcNsDir {
 }
 
 impl FileOps for ProcNsLink {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2903,6 +2962,9 @@ struct ProcAttrDir {
 }
 
 impl DirOps for ProcAttrDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.pid, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2918,6 +2980,7 @@ impl DirOps for ProcAttrDir {
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         if ATTR_NAMES.contains(&name) {
             Some(Arc::new(ProcAttrFile {
+                task: self.pid,
                 ino: proc_pid_ino(self.ino, name),
             }))
         } else {
@@ -2939,6 +3002,7 @@ impl DirOps for ProcAttrDir {
 /// succeed as no-ops so a relabel attempt does not error.
 #[derive(Debug)]
 struct ProcAttrFile {
+    task: u64,
     ino: u64,
 }
 
@@ -2947,6 +3011,9 @@ struct ProcAttrFile {
 // write a security label. This is the sole `FILE_RW_ALL` user; everything
 // else writable takes the 0644 default.
 impl FileOps for ProcAttrFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2980,6 +3047,9 @@ struct ProcIdMapFile {
 }
 
 impl FileOps for ProcIdMapFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -3014,6 +3084,48 @@ impl FileOps for ProcIdMapFile {
 
     fn owners(&self) -> (u32, u32) {
         hook_ns_idmap_owners(self.task).unwrap_or_else(|| task_file_owners(self.pid))
+    }
+}
+
+/// `/proc/<pid>/timens_offsets`: how far the clocks of the process's next
+/// children are moved. An open file has the opener's rights, so the hook makes
+/// one for each open(2).
+struct ProcTimensOffsets {
+    pid: u64,
+    ino: u64,
+    open: TimensOffsetsOpenFn,
+}
+
+impl FileOps for ProcTimensOffsets {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        proc_attrs()
+    }
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        Ok(Some((self.open)(self.pid, self.ino, self.owners())))
+    }
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            // `REG("timens_offsets", S_IRUGO|S_IWUSR, ...)`.
+            mode: Mode {
+                file_type: FileType::File,
+                perms: 0o644,
+            },
+            mtime_cycles: 0,
+        }
+    }
+    fn owners(&self) -> (u32, u32) {
+        task_file_owners(self.pid)
     }
 }
 
@@ -3450,6 +3562,9 @@ struct ProcPidNetDir {
 }
 
 impl DirOps for ProcPidNetDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.outer_id, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.outer_id)
     }
@@ -3781,22 +3896,11 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
-    // Swap areas are real (tiered, #3697); report the bounded
-    // ones instead of the old hardcoded swapless zeros, matching
-    // /proc/swaps (aggregate.rs): a legacy unbounded area has no
-    // finite size, so it contributes neither total nor free
-    // rather than a fabricated capacity. Linux prints both lines
-    // even swapless, and systemd-oomd requires them.
-    let (mut swap_total_kb, mut swap_used_kb) = (0u64, 0u64);
-    for area in narf_memory::swap_area_descs() {
-        if let Some(capacity) = area.capacity_pages {
-            swap_total_kb += capacity * 4;
-            swap_used_kb += area.resident * 4;
-        }
-    }
-    let swap_free_kb = swap_total_kb.saturating_sub(swap_used_kb);
-    let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total_kb);
-    let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free_kb);
+    // Linux prints both lines even without swap, and systemd-oomd requires
+    // them.
+    let (swap_total, swap_free) = crate::swapfile::totals();
+    let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total * 4);
+    let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free * 4);
     // The filesystem page cache's dirty and in-flight pages
     // (`NR_FILE_DIRTY`, `NR_WRITEBACK`).
     let dirty = crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::FileDirty);
@@ -3935,12 +4039,13 @@ pub(crate) fn ns_mounts_for(pid: u64) -> Vec<(String, String, String)> {
 fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
     if let Some(rows) = hook_ns_mountinfo(pid) {
         // Hook rows are "id\tparent\tpath\tfsname\tmount-options\t
-        // show-options\tsuper-options\tsource\troot" — NINE fields; the last
-        // five are optional (older rows stop after fsname, or after the super
-        // options). Splitting fewer than nine leaves the tail in one field,
-        // which put a tab and extra columns into every /proc/mounts line. A
-        // row with no source is a mount made without one, which reports its
-        // filesystem's name.
+        // show-options\tsuper-options\tsource\troot\tpropagation" — TEN
+        // fields; the last six are optional (older rows stop after fsname, or
+        // after the super options), and the last two, split off together
+        // here, are not in /proc/mounts. Splitting fewer than nine leaves the
+        // tail in one field, which put a tab and extra columns into every
+        // /proc/mounts line. A row with no source is a mount made without
+        // one, which reports its filesystem's name.
         let parsed: Vec<(String, String, String, String)> = rows
             .lines()
             .filter_map(|line| {
@@ -3969,7 +4074,7 @@ fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
         .list_mountinfo_from("/")
         .into_iter()
         .map(
-            |(_, _, path, fs_name, mnt_opts, show_options, super_opts, source, _)| {
+            |(_, _, path, fs_name, mnt_opts, show_options, super_opts, source, ..)| {
                 let options = vfsmnt_options(&mnt_opts, &show_options, &super_opts);
                 (path, fs_name, options, source)
             },
@@ -4119,7 +4224,7 @@ fn gen_stat() -> String {
     }
 
     let mut s = String::new();
-    let up_ns = narf_time::monotonic_ns();
+    let up_ns = seen_uptime_ns();
     // Online CPUs via the SMP bitmap; each CPU's times are a lock-free
     // sequence-count read of its own accounting cell (issue #2134: no queue
     // locks on the /proc path).
@@ -4198,17 +4303,21 @@ fn gen_sched() -> String {
     s
 }
 
-fn gen_partitions() -> String {
+pub(crate) fn gen_partitions() -> String {
     use core::fmt::Write as _;
     // Linux format:
     //   major minor  #blocks  name
     // Keep dev_t consistent with devfs/sysfs, including mapped devices.
     // #blocks is capacity_kb, derived from capacity * lba_size.
     let mut s = String::from("major minor  #blocks  name\n");
-    for (i, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::device_mapper::device_number(dev.name)
-            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, i as u32));
+    for dev in &narf_block::block_devices() {
+        let (major, minor) = crate::devfs_block::device_number(dev.name, dev.minor);
         let bytes = dev.dev.capacity().saturating_mul(dev.dev.lba_size() as u64);
+        // `show_partition` leaves out a disk without a size, like a zram
+        // device that is not configured.
+        if bytes == 0 {
+            continue;
+        }
         let kb = bytes / 1024;
         let _ = writeln!(s, "{major:>5}  {minor:>4}  {kb:>10}  {}", dev.name);
     }
@@ -4216,7 +4325,7 @@ fn gen_partitions() -> String {
 }
 
 fn gen_uptime() -> String {
-    let now_ns = narf_time::monotonic_ns();
+    let now_ns = seen_uptime_ns();
     let seconds = now_ns / 1_000_000_000;
     let frac_centi = (now_ns / 10_000_000) % 100;
     // Linux's second field is the combined idle time of all CPUs, so it
@@ -4550,11 +4659,8 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
             info.sig_caught,
         ),
     );
-    // Capability sets — NARF runs everything with full capabilities (no
-    // capability model yet), so the bounding/effective/permitted/inheritable
-    // masks all read as the full 41-bit set. systemd's capability probe
-    // (CapBnd/CapEff) parses these hex bitmaps; an all-set value is the
-    // "unconfined" answer it expects for PID 1.
+    // Capability sets, from the task's credential. systemd's capability probe
+    // (CapBnd/CapEff) parses these hex bitmaps.
     for (label, set) in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]
         .iter()
         .zip(info.caps.iter())

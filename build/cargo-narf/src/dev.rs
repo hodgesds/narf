@@ -1000,12 +1000,11 @@ fn grub_image_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
     Ok(usb_image::with_display_console(line))
 }
 
-/// zram-generator's documented opt-out. NARF has no zram block device (and
-/// no `swapon`), so the swap units the distro's zram-generator writes wait
-/// for a `/dev/zram0` that can never appear and time out 90 s into every
-/// boot ("Timed out waiting for device /dev/zram0"), exactly as on a Linux
-/// kernel built without zram. An installed-root boot tells the generator to
-/// stay out instead; `--cmdline-extra systemd.zram=...` overrides it.
+/// zram-generator's documented opt-out. NARF has a zram disk and swapon(2),
+/// but no installed distro has been booted with the generator's swap units on
+/// them yet, and a unit that waits for its device in vain costs 90 s of every
+/// boot. Until that has been tried, an installed-root boot tells the generator
+/// to stay out; `--cmdline-extra systemd.zram=1` lets it in.
 pub(crate) const NO_ZRAM_ARG: &str = "systemd.zram=0";
 
 fn grub_image_policy_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
@@ -6792,14 +6791,16 @@ mod narf_versions_tests {
         // (narf_dmaengine_register_memcpy, narf_dmaengine_unregister))
         // plus the virtio transport exports
         // (narf_virtio_register_driver, narf_virtio_mmio_bound_count)
-        // and this PR's monitor-TX export
-        // (narf_netif_monitor_enable_tx).
+        // and the monitor-TX export (narf_netif_monitor_enable_tx),
+        // plus the uvcvideo control relay and frame-interval exports
+        // (narf_usb_video_ctrl_request, narf_usb_video_ctrl_done,
+        // narf_usb_video_interval).
         // The hash folds the whole `kernel_abi!`
         // table, so any export add/remove/signature change moves it —
         // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0xaa9e_33db
+            0x08e6_3d73
         );
     }
 

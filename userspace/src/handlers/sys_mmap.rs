@@ -282,6 +282,7 @@ fn publish_in_transaction<T>(
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
+    let _quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
     let held = check.fixed_shm.map(|shm| shm.transaction.lock());
     let transaction = || {
         as_ref.with_vma_transaction(|| {
@@ -666,7 +667,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    if let Some((_, status_flags)) = file.as_ref() {
+    if let Some((ops, status_flags)) = file.as_ref() {
         // `case MAP_SHARED_VALIDATE: if (flags & ~flags_mask) return
         // -EOPNOTSUPP;`. MAP_SHARED drops what is not in LEGACY_MAP_MASK,
         // and no NARF file has `FOP_MMAP_SYNC`. MAP_FIXED_NOREPLACE is not a
@@ -686,6 +687,15 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         {
             ctx.set_return(errno_ret(EACCES));
             return;
+        }
+        // "Make sure we don't allow writing to an active swap file".
+        if (map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE)
+            && prot & PROT_WRITE != 0
+        {
+            if let Err(errno) = swapfile_check(ops.as_ref()) {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
         if access_mode != crate::fd::O_RDONLY && access_mode != crate::fd::O_RDWR {
             ctx.set_return(errno_ret(EACCES));

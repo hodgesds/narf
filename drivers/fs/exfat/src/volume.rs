@@ -146,6 +146,9 @@ pub struct ExfatVolume<B: BlockDevice> {
     /// mints a fresh one (safe: generations distinguish file
     /// instances even if an anchor address is recycled).
     mmap_anchors: IrqSafeSpinLock<BTreeMap<u64, Weak<MmapAnchor>>>,
+    /// Which file has its entry at a slot position, for the files that
+    /// something holds a node of ([`FileId`]).
+    file_ids: IrqSafeSpinLock<BTreeMap<u64, Weak<FileId>>>,
     /// Volume-wide generation fold (#681): bumping it invalidates
     /// every retained page on the volume at once. Per-file bumps
     /// ([`ExfatVolume::bump_cache_generation`]) are the write
@@ -171,6 +174,14 @@ struct RootMetadata {
 #[derive(Debug)]
 pub struct MmapAnchor {
     _key: u64,
+}
+
+/// Names one file for as long as something holds this, by its address: the
+/// position of the file's entry changes with a rename, and another file can get
+/// the old one.
+#[derive(Debug)]
+pub(crate) struct FileId {
+    _slot: u64,
 }
 
 /// Content-generation counters for one volume (the FAT construction).
@@ -336,6 +347,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             dirty_on_disk: AtomicBool::new(false),
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
             writable_epoch: AtomicU64::new(0),
         }))
     }
@@ -469,6 +481,38 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             generations.next_tick = 1;
         }
         generations.values.insert(key, tick);
+    }
+
+    /// The live [`FileId`] of the file whose entry sits at slot position
+    /// `slot`, created on first use. Dead entries are pruned as the table
+    /// grows.
+    pub(crate) fn file_id(&self, slot: u64) -> Arc<FileId> {
+        let mut ids = self.file_ids.lock();
+        if let Some(id) = ids.get(&slot).and_then(Weak::upgrade) {
+            return id;
+        }
+        if ids.len() >= 256 && ids.len().is_power_of_two() {
+            ids.retain(|_, id| id.strong_count() != 0);
+        }
+        let id = Arc::new(FileId { _slot: slot });
+        ids.insert(slot, Arc::downgrade(&id));
+        id
+    }
+
+    /// The entries at the slot positions `moved.0` are written at `moved.1`
+    /// instead: a rename moves one, an exchange two.
+    pub(crate) fn move_file_ids(&self, moved: &[(u64, u64)]) {
+        let mut ids = self.file_ids.lock();
+        for (from, to) in moved {
+            if let Some(id) = ids.remove(from) {
+                ids.insert(*to, id);
+            }
+        }
+    }
+
+    /// The file whose entry was at slot position `slot` is removed.
+    pub(crate) fn forget_file_id(&self, slot: u64) {
+        self.file_ids.lock().remove(&slot);
     }
 
     /// The live [`MmapAnchor`] for the file whose entry sits at slot

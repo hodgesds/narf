@@ -79,6 +79,12 @@ pub(crate) fn symlink_absolute(
     let task = current_task_id();
     let mut refused = None;
     let outcome = current_resolve_parent_absolute(link_path, |_fs, parent, leaf| {
+        // `security_path_symlink`.
+        let kind = narf_filesystem::FileType::Symlink;
+        if let Err(errno) = crate::landlock::path_make(task, link_path, &*parent, kind) {
+            refused = Some(-errno);
+            return None;
+        }
         if let Err(errno) = may_create_in(&*parent, task) {
             refused = Some(errno);
             return None;

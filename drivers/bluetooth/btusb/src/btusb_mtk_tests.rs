@@ -75,21 +75,24 @@ fn smoke_mtk_usb_alias_identity_and_firmware() -> TestResult {
         return TestResult::Fail("0616 alias bypassed MediaTek firmware setup");
     }
     let reads = vec![
+        (read_request(0x80000008), 0u32.to_le_bytes().to_vec()),
         (read_request(0x70010200), 0x7922u32.to_le_bytes().to_vec()),
         (read_request(0x80021004), 0u32.to_le_bytes().to_vec()),
         (read_request(0x70010020), 0u32.to_le_bytes().to_vec()),
     ];
     let io = Replay::new(reads);
-    if narf_scheduler::block_on_spin(read_identity(&io, 0x0616)).as_deref()
-        != Ok("mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin")
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x0616))
+        != Ok(MtkFirmware::RamCode(
+            "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin".into(),
+        ))
         || !io.reads.lock().is_empty()
     {
         return TestResult::Fail("USB ROM identity did not select the MT7922 firmware");
     }
-    let io = Replay::new(vec![(
-        read_request(0x70010200),
-        0x7961u32.to_le_bytes().to_vec(),
-    )]);
+    let io = Replay::new(vec![
+        (read_request(0x80000008), 0u32.to_le_bytes().to_vec()),
+        (read_request(0x70010200), 0x7961u32.to_le_bytes().to_vec()),
+    ]);
     if narf_scheduler::block_on_spin(read_identity(&io, 0x0616)) != Err(MtkError::UnsupportedDevice)
         || !io.writes.lock().is_empty()
     {
@@ -116,12 +119,15 @@ fn smoke_mtk_oem_pid_chip_register_identity() -> TestResult {
     use narf_bluetooth::btusb_quirks::{identify, Quirk};
     // 3563 ships as MT7921: do not pin all such modules to MT7922.
     let io = Replay::new(vec![
+        (read_request(0x80000008), 0u32.to_le_bytes().to_vec()),
         (read_request(0x70010200), 0x7961u32.to_le_bytes().to_vec()),
         (read_request(0x80021004), 1u32.to_le_bytes().to_vec()),
         (read_request(0x70010020), 0x80u32.to_le_bytes().to_vec()),
     ]);
-    if narf_scheduler::block_on_spin(read_identity(&io, 0x3563)).as_deref()
-        != Ok("mediatek/BT_RAM_CODE_MT7961_1a_2_hdr.bin")
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x3563))
+        != Ok(MtkFirmware::RamCode(
+            "mediatek/BT_RAM_CODE_MT7961_1a_2_hdr.bin".into(),
+        ))
     {
         return TestResult::Fail("OEM PID overrode the MT7961 register identity");
     }
@@ -136,20 +142,23 @@ fn smoke_mtk_oem_pid_chip_register_identity() -> TestResult {
         }
     }
     let reads = vec![
+        (read_request(0x80000008), 0u32.to_le_bytes().to_vec()),
         (read_request(0x70010200), 0x7922u32.to_le_bytes().to_vec()),
         (read_request(0x80021004), 0u32.to_le_bytes().to_vec()),
         (read_request(0x70010020), 0u32.to_le_bytes().to_vec()),
     ];
     let io = Replay::new(reads);
-    if narf_scheduler::block_on_spin(read_identity(&io, 0x3610)).as_deref()
-        != Ok("mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin")
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x3610))
+        != Ok(MtkFirmware::RamCode(
+            "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin".into(),
+        ))
     {
         return TestResult::Fail("OEM PID did not select MT7922 firmware by chip register");
     }
-    let io = Replay::new(vec![(
-        read_request(0x70010200),
-        0x7920u32.to_le_bytes().to_vec(),
-    )]);
+    let io = Replay::new(vec![
+        (read_request(0x80000008), 0u32.to_le_bytes().to_vec()),
+        (read_request(0x70010200), 0x7920u32.to_le_bytes().to_vec()),
+    ]);
     if narf_scheduler::block_on_spin(read_identity(&io, 0x3610)) != Err(MtkError::UnsupportedDevice)
         || !io.writes.lock().is_empty()
     {
@@ -288,3 +297,179 @@ kernel_test_in!(
     "drivers/usb/btusb/mediatek",
     smoke_mtk_usb_wmt_reply_poll_retries_stage_timeout
 );
+
+/// FUNC_CTRL query reply carrying a BE16 function status.
+fn func_status(status: u16) -> (UsbRequest, Vec<u8>) {
+    let [hi, lo] = status.to_be_bytes();
+    (WMT_REPLY, vec![0xe4, 7, 2, 6, 3, 0, 0, hi, lo])
+}
+
+/// MT7663 answers in register 0x80000008 and MT7668 in the chip-id
+/// register; both take Linux's legacy patch files, and neither reads
+/// the RAM-code version registers.
+fn smoke_mtk_legacy_chip_identity() -> TestResult {
+    use narf_bluetooth::btusb_quirks::{identify, Quirk};
+    for (vendor, product) in [
+        (0x13d3, 0x3560),
+        (0x043e, 0x310c),
+        (0x04ca, 0x3801),
+        (0x043e, 0x3109),
+    ] {
+        if identify(vendor, product) != Some(Quirk::MediaTek) {
+            return TestResult::Fail("MT7615E / MT7663 / MT7668 ID bypassed MediaTek setup");
+        }
+    }
+    let io = Replay::new(vec![(
+        read_request(0x80000008),
+        0x7663u32.to_le_bytes().to_vec(),
+    )]);
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x310c))
+        != Ok(MtkFirmware::Legacy("mediatek/mt7663pr2h.bin"))
+        || !io.reads.lock().is_empty()
+    {
+        return TestResult::Fail("MT7663 not identified from register 0x80000008");
+    }
+    let io = Replay::new(vec![
+        (read_request(0x80000008), 0u32.to_le_bytes().to_vec()),
+        (read_request(0x70010200), 0x7668u32.to_le_bytes().to_vec()),
+    ]);
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x3109))
+        != Ok(MtkFirmware::Legacy("mediatek/mt7668pr2h.bin"))
+        || !io.reads.lock().is_empty()
+    {
+        return TestResult::Fail("MT7668 not identified from the chip-id register");
+    }
+    // A PID pinned to MT7922 still refuses an MT7663.
+    let io = Replay::new(vec![(
+        read_request(0x80000008),
+        0x7663u32.to_le_bytes().to_vec(),
+    )]);
+    if narf_scheduler::block_on_spin(read_identity(&io, 0x0616)) != Err(MtkError::UnsupportedDevice)
+    {
+        return TestResult::Fail("MT7922 alias accepted an MT7663");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb/mediatek", smoke_mtk_legacy_chip_identity);
+
+/// Legacy patch download (Linux `btmtk_setup_firmware`): data RAM on,
+/// the file past its 30-byte header in 250-byte chunks flagged 1 / 2 /
+/// 3, WMT RST flag 4, then the function query and enable.
+fn smoke_mtk_legacy_patch_then_function_enable() -> TestResult {
+    let single = legacy_chunks(&[0u8; 10]);
+    if single.len() != 1 || single[0].0 != 3 {
+        return TestResult::Fail("single-chunk legacy patch not flagged last");
+    }
+
+    // 30-byte header + 600-byte body: chunks of 250, 250, 100.
+    let mut file = vec![0x11u8; 30];
+    file.extend(core::iter::repeat_n(0xaa, 600));
+    let io = Replay::new(vec![
+        response(0x17, 2), // SEMAPHORE: no patch yet
+        response(6, 0),    // FUNC_CTRL: data RAM on
+        response(1, 1),
+        response(1, 1),
+        response(1, 2),
+        response(7, 0),     // RST
+        func_status(0x420), // still starting
+        func_status(0x000), // off
+        response(6, 0),     // enable
+    ]);
+    if narf_scheduler::block_on_spin(legacy_setup(&io, Some(&file))).is_err()
+        || !io.reads.lock().is_empty()
+    {
+        return TestResult::Fail("legacy WMT conversation did not complete");
+    }
+    let writes = io.writes.lock();
+    let wmt = |i: usize| -> (u8, u8, usize) {
+        let bytes = &writes[i].1;
+        (bytes[4], bytes[7], bytes.len() - 8)
+    };
+    let want: [(u8, u8, usize); 9] = [
+        (0x17, 1, 0),
+        (6, 3, 1),
+        (1, 1, 250),
+        (1, 2, 250),
+        (1, 3, 100),
+        (7, 4, 0),
+        (6, 4, 1),
+        (6, 4, 1),
+        (6, 0, 1),
+    ];
+    if writes.len() != want.len() || (0..want.len()).any(|i| wmt(i) != want[i]) {
+        return TestResult::Fail("legacy WMT commands or chunk flags diverged from Linux");
+    }
+    if writes[2].1[8..].iter().any(|b| *b != 0xaa) {
+        return TestResult::Fail("legacy patch header was sent");
+    }
+    if io.delays.lock().as_slice() != [12_000, 2_000] {
+        return TestResult::Fail("legacy activation / function poll delays wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/btusb/mediatek",
+    smoke_mtk_legacy_patch_then_function_enable
+);
+
+/// A legacy ROM that already holds its patch and has the function on
+/// needs neither the patch file nor an enable.
+fn smoke_mtk_legacy_already_patched_and_on() -> TestResult {
+    let io = Replay::new(vec![response(0x17, 1), func_status(0x404)]);
+    if narf_scheduler::block_on_spin(legacy_setup(&io, None)).is_err()
+        || io.writes.lock().len() != 2
+    {
+        return TestResult::Fail("patched, enabled legacy part was patched or enabled again");
+    }
+    // An unpatched ROM without its patch file fails before writing.
+    let io = Replay::new(vec![response(0x17, 2)]);
+    if narf_scheduler::block_on_spin(legacy_setup(&io, None)) != Err(MtkError::FirmwareUnavailable)
+        || io.writes.lock().len() != 1
+    {
+        return TestResult::Fail("missing legacy patch did not stop setup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/btusb/mediatek",
+    smoke_mtk_legacy_already_patched_and_on
+);
+
+/// Legacy patch edge cases: a body that is an exact multiple of the
+/// chunk size ends on a full last chunk, a header-only file goes
+/// straight to the reset, and a file shorter than its header is
+/// refused before any data RAM is powered on.
+fn smoke_mtk_legacy_patch_edges() -> TestResult {
+    let body = [0u8; 500];
+    let flags: Vec<(u8, usize)> = legacy_chunks(&body)
+        .iter()
+        .map(|(flag, chunk)| (*flag, chunk.len()))
+        .collect();
+    if flags != [(1, 250), (3, 250)] {
+        return TestResult::Fail("500-byte legacy body chunked wrong");
+    }
+
+    let header_only = [0u8; 30];
+    let io = Replay::new(vec![
+        response(0x17, 2),
+        response(6, 0),
+        response(7, 0),
+        func_status(0x404),
+    ]);
+    if narf_scheduler::block_on_spin(legacy_setup(&io, Some(&header_only))).is_err()
+        || io.writes.lock().len() != 4
+        || io.writes.lock()[2].1[4] != 7
+    {
+        return TestResult::Fail("header-only legacy patch did not go straight to the reset");
+    }
+
+    let io = Replay::new(vec![response(0x17, 2)]);
+    if narf_scheduler::block_on_spin(legacy_setup(&io, Some(&[0u8; 29])))
+        != Err(MtkError::FirmwareInvalid)
+        || io.writes.lock().len() != 1
+    {
+        return TestResult::Fail("legacy patch shorter than its header accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb/mediatek", smoke_mtk_legacy_patch_edges);

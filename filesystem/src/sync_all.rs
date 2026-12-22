@@ -85,19 +85,37 @@ pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, us
 /// a partition's flush is the disk's flush — sent through an entry the
 /// `narf.disks` policy currently lets write. A disk with no writable entry
 /// never received a write from this kernel, so there is nothing of ours in
-/// its cache and it is left alone. Returns `(flushed, failed)`.
+/// its cache and it is left alone. A device that holds requests back (a
+/// suspended mapping) is left alone too: its flush would wait for whoever
+/// suspended it, and Linux's `sync(2)` sends a clean block device nothing.
+/// So is one of no size, a mapping without a table. Returns
+/// `(flushed, failed)`.
 pub fn flush_block_devices() -> (usize, usize) {
-    let devices = narf_block::block_devices();
+    // Not held over the flushes: a device someone holds is in use, and
+    // cannot be removed, reset or have its partitions read again. A disk in
+    // RAM has no cache to flush.
+    let mut entries = narf_block::block_devices();
+    // A disk before its partitions: one of those only where the disk is
+    // read-only.
+    entries.sort_by_key(|entry| entry.partno.is_some());
+    let devices: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| !entry.dev.is_ram_backed())
+        .map(|entry| (entry.disk, Arc::downgrade(&entry.dev)))
+        .collect();
     let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();
     let mut flushed = 0;
     let mut failed = 0;
-    for entry in &devices {
-        if done.contains(&entry.disk) || entry.dev.is_read_only() {
+    for (disk, dev) in devices {
+        let Some(dev) = dev.upgrade() else {
+            continue;
+        };
+        if done.contains(&disk) || dev.is_read_only() || dev.capacity() == 0 || dev.is_suspended() {
             continue;
         }
-        done.push(entry.disk);
+        done.push(disk);
         flushed += 1;
-        if entry.dev.flush().is_err() {
+        if dev.flush().is_err() {
             failed += 1;
         }
     }

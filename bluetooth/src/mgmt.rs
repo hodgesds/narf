@@ -7041,7 +7041,9 @@ mod tests {
         let mut timed = alloc::vec![1u8];
         timed.extend_from_slice(&0u32.to_le_bytes());
         timed.extend_from_slice(&5u16.to_le_bytes());
-        timed.extend_from_slice(&[0, 0, 0]);
+        // Timeout 0, no advertising data, no scan response: the
+        // 11-byte `mgmt_cp_add_advertising` header.
+        timed.extend_from_slice(&[0, 0, 0, 0]);
         // A nonzero duration records and expires on tick (#4064).
         let timed_ok = is_cmd_complete(
             &handle(&mgmt_cmd(OP_ADD_ADVERTISING, index, &timed)),
