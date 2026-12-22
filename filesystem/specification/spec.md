@@ -1709,12 +1709,14 @@ Crossing `memory.high` commits the charge, bumps `high` and requests reclaim fro
 the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
 `memory.high` below the usage reclaims before the write returns, and
 `memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
-optional `swappiness=`, and is `EAGAIN` when less could be reclaimed.
+optional `swappiness=`, and is `EAGAIN` when less could be reclaimed
+(`FsError::TryAgain`, which never waits).
 
 Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
 by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
-mapped or dirty file pages stay. LINUX-GAP: there is no LRU list per cgroup, and
-no throttling beyond that one cycle.
+mapped or dirty file pages stay; dirty ones are written back meanwhile. LINUX-GAP:
+there is no LRU list per cgroup, no throttling beyond that one cycle, and none for
+file I/O by system calls. A refused BPF charge has global reclaim run instead.
 
 A swapped page counts in `memory.swap.current` of the cgroup its frame was
 charged to, and of the ancestors, until its slot is freed. `memory.swap.max`

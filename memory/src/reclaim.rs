@@ -983,6 +983,10 @@ static RECLAIM_REQUESTS: [AtomicU64; crate::frame::MAX_NUMA_NODES] =
 pub struct ReclaimTicket {
     pub node: usize,
     pub sequence: u32,
+    /// A memory cgroup's limit refused the charge, not the allocator. Its
+    /// request ends in room or in an OOM kill there, so the fault is retried
+    /// however often others take the room first.
+    pub memcg: bool,
 }
 
 /// One atomically consumed background-reclaim request.
@@ -1054,7 +1058,11 @@ fn publish_reclaim_request(
         previous_sequence + 1
     } as u32;
     wake_kswapd(node);
-    Some(ReclaimTicket { node, sequence })
+    Some(ReclaimTicket {
+        node,
+        sequence,
+        memcg: false,
+    })
 }
 
 /// Ask the background reclaimer for up to `pages` base pages on `node`.
@@ -1103,7 +1111,11 @@ pub fn take_reclaim_request(node: usize) -> ReclaimRequest {
         target_pages,
         oom_authorized: packed & RECLAIM_OOM_BIT != 0,
         oom_requires_waiter: packed & RECLAIM_OOM_WAITER_BIT != 0,
-        ticket: (target_pages != 0).then_some(ReclaimTicket { node, sequence }),
+        ticket: (target_pages != 0).then_some(ReclaimTicket {
+            node,
+            sequence,
+            memcg: false,
+        }),
     }
 }
 
@@ -1534,6 +1546,9 @@ impl ReclaimFlags {
     pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
     /// Nothing may be swapped out: only pages that need no swap space go.
     pub const NO_SWAP: ReclaimFlags = ReclaimFlags(1 << 4);
+    /// The last try before the pass's caller gives up: pages in active use go
+    /// too, and every place that may hold a page is looked at.
+    pub const LAST_TRY: ReclaimFlags = ReclaimFlags(1 << 5);
 
     /// Empty flag set.
     #[inline]
@@ -1617,6 +1632,37 @@ impl ReclaimCtx {
     /// True when this pass may reclaim from any node.
     pub const fn is_global(self) -> bool {
         self.node.is_none()
+    }
+}
+
+/// Which pages of an address space a scan for reclaim candidates takes, and how
+/// many it looks at, all under one hold of the region lock.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AnonScan {
+    /// Only pages charged to this memory cgroup or to one below it; 0 = any.
+    pub memcg: u32,
+    /// Also pages used since the last scan, which are spared otherwise.
+    pub used: bool,
+    /// Pages to look at.
+    pub max_pages: usize,
+}
+
+impl AnonScan {
+    /// Unused pages of any cgroup, wherever they are.
+    pub const ALL: Self = Self {
+        memcg: 0,
+        used: false,
+        max_pages: usize::MAX,
+    };
+
+    /// Whether to take a page whose accessed bit was as given; `None` is a page
+    /// without a leaf.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn takes(&self, accessed: Option<bool>) -> bool {
+        match accessed {
+            Some(accessed) => self.used || !accessed,
+            None => false,
+        }
     }
 }
 

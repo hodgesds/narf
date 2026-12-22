@@ -508,6 +508,7 @@ async fn oom_reaper_kthread() {
 )))]
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
+    use narf_memory::memcg::MemcgStep;
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
@@ -541,9 +542,12 @@ async fn kswapd_kthread(node: usize) {
 
         // Memory cgroups at a limit first: the ticket completed below tells
         // the task whose charge was refused to try again.
-        while let Some(mut request) = narf_memory::memcg::take_request(node) {
-            while request.step() {
-                narf_scheduler::yield_now().await;
+        let mut requests = narf_memory::memcg::take_requests(node);
+        loop {
+            match requests.step() {
+                MemcgStep::Done => break,
+                MemcgStep::Freed => narf_scheduler::yield_now().await,
+                MemcgStep::Wait(ms) => narf_time::sleep_ms(ms).await,
             }
         }
 

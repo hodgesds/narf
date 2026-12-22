@@ -2190,20 +2190,24 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   memory-cgroup reclaim (`memory/src/memcg.rs`) and returns `ReservePressure`;
   a copy-on-write break is force-charged.
 - Memory-cgroup reclaim runs with no lock held: in the kswapd of the node, which
-  works off a node's requests (`memcg::take_request`) before it completes the
-  ticket of the refused charge, or in a task that writes a limit
+  works off a node's requests side by side (`memcg::take_requests`) before it
+  completes the ticket of the refused charge, or in a task that writes a limit
   (`memcg::ReclaimRounds`). It takes only pages whose recorded cgroup is the one
   being reclaimed or below it: private anonymous pages through swap, clean
   unmapped page cache through `memcg::register_file_reclaimer`. The memcg OOM is
-  queued only after several rounds in a row freed nothing, and does nothing when
-  there is room by then. A cgroup refused a page-cache page first drops clean
-  page cache of its own, without waiting, and is charged again.
+  queued only after several rounds in a row, some milliseconds apart, freed
+  nothing, and does nothing when there is room by then. The last of these rounds
+  also takes pages in active use, and those of processes that left the cgroup.
+  A fault retries at a cgroup's limit (`ReclaimTicket::memcg`) until there is
+  room or its task is killed. A cgroup refused a page-cache page first drops
+  clean page cache of its own, without waiting, and is charged again.
 - Every used swap slot records the memory cgroup charged for it (Linux
   `swap_cgroup`). The charge is made before the slot is allocated, against the
   cgroup the frame is charged to, and given back by the one place that frees a
   slot, `release_slots`; moving a page to another area moves the record. A page
   read back is charged to the recorded cgroup, or to the current task's when
-  that one is offline.
+  that one is offline. Pages read ahead with it stay swapped out when there is no
+  room for them.
 - Runtime memory online is transactional: overlapping/unmapped ranges are
   rejected before donation, and allocator metadata may not grow while the
   frame lock is held. The free-state words for the new range are installed

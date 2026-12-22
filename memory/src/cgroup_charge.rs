@@ -223,7 +223,8 @@ pub(crate) fn charge_current(bytes: u64, force: bool) -> Result<(MemcgId, u64), 
 /// a page read back from swap returns to the cgroup it was swapped out of.
 /// See [`crate::memcg::MemcgOps::charge`].
 pub(crate) fn charge_memcg(id: MemcgId, bytes: u64) -> Result<MemcgId, MemcgId> {
-    let charged = crate::memcg::charge(id, bytes);
+    let pid = current_charge_pid().unwrap_or(0);
+    let charged = crate::memcg::charge(id, bytes, pid);
     if matches!(charged, Ok(id) if id != 0) {
         USER_CHARGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     }

@@ -10856,7 +10856,8 @@ impl AddressSpace {
 
     /// Append cold private-anonymous reclaim candidates from this address
     /// space to `out`, stopping once the emitted runs cover at least
-    /// `max_pages` resident pages (or a fixed per-call run cap is hit).
+    /// `max_pages` resident pages (or a fixed per-call run cap is hit). Returns
+    /// how many pages it looked at.
     ///
     /// Emits page-aligned contiguous runs of resident (`phys != 0`),
     /// non-transitioning pages drawn only from regions the swap executor
@@ -10883,19 +10884,19 @@ impl AddressSpace {
     /// A per-address-space virtual cursor resumes after the last inspected page
     /// and wraps once, avoiding repeated scans of an already-swapped prefix.
     ///
-    /// With `memcg` set only pages charged to that memory cgroup, or to one
-    /// below it, are looked at and aged. Pages of a cgroup that may take no
-    /// more swap (`memory.swap.max`) are always left alone.
+    /// `scan` narrows the pages down and bounds the walk, which goes on where
+    /// this one ended when it is called again. Pages of a cgroup that may take
+    /// no more swap (`memory.swap.max`) are always left alone.
     #[cfg(target_arch = "x86_64")]
     pub fn collect_anon_reclaim_candidates_in(
         &self,
         out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
         max_pages: usize,
-        memcg: u32,
-    ) {
+        scan: crate::reclaim::AnonScan,
+    ) -> usize {
         use crate::reclaim::ReclaimRangeCandidate;
         if max_pages == 0 {
-            return;
+            return 0;
         }
         // Per-call cap on distinct runs. Anonymous regions are usually
         // contiguous so a handful of runs cover them; a heavily fragmented
@@ -10905,7 +10906,8 @@ impl AddressSpace {
         let mut scratch: [Option<ReclaimRangeCandidate>; MAX_RUNS] = [None; MAX_RUNS];
         let mut n = 0usize;
         let mut collected = 0usize;
-        let mut scope = crate::memcg::SwapScope::new(memcg);
+        let mut looked = 0usize;
+        let mut scope = crate::memcg::SwapScope::new(scan.memcg);
         {
             let table = self.regions.lock();
             let start = table.anon_reclaim_cursor.get() & !0xFFF;
@@ -10940,6 +10942,10 @@ impl AddressSpace {
                     let mut i = ((begin - rb) >> 12) as usize;
                     let last = ((end - rb) >> 12) as usize;
                     while let Some((next, _)) = region.phys.indexed_range(i, last).next() {
+                        if looked >= scan.max_pages {
+                            return true;
+                        }
+                        looked += 1;
                         i = next;
                         let va = rb + (i as u64) * 4096;
                         next_cursor = va.saturating_add(4096);
@@ -10961,8 +10967,8 @@ impl AddressSpace {
                         // SAFETY: `root` is this space's live identity-reachable root.
                         let cold = unsafe {
                             crate::x86_64::paging::test_and_clear_accessed(root, VirtAddr::new(va))
-                        } == Some(false);
-                        if !cold {
+                        };
+                        if !scan.takes(cold) {
                             i += 1;
                             continue;
                         }
@@ -10979,6 +10985,7 @@ impl AddressSpace {
                             {
                                 break;
                             }
+                            looked += 1;
                             next_cursor = cva.saturating_add(4096);
                             // SAFETY: `root` is this space's live identity-reachable root.
                             let cold = unsafe {
@@ -10986,8 +10993,8 @@ impl AddressSpace {
                                     root,
                                     VirtAddr::new(cva),
                                 )
-                            } == Some(false);
-                            if !cold {
+                            };
+                            if !scan.takes(cold) {
                                 // Warm page: its A-bit was just cleared (second
                                 // chance). Consume it so the outer loop doesn't
                                 // re-examine the now-cold bit and wrongly include it.
@@ -11028,17 +11035,18 @@ impl AddressSpace {
             }
         }
         out.extend(scratch.iter().take(n).filter_map(|c| *c));
+        looked
     }
 
     /// [`Self::collect_anon_reclaim_candidates_in`] for pages of any memory
-    /// cgroup.
+    /// cgroup, looking at the whole address space if need be.
     #[cfg(target_arch = "x86_64")]
     pub fn collect_anon_reclaim_candidates(
         &self,
         out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
         max_pages: usize,
     ) {
-        self.collect_anon_reclaim_candidates_in(out, max_pages, 0);
+        self.collect_anon_reclaim_candidates_in(out, max_pages, crate::reclaim::AnonScan::ALL);
     }
 
     /// Whether `va` is swapped out or on its way to or from swap.
@@ -17383,7 +17391,7 @@ impl AddressSpace {
     }
 
     /// Read a claimed batch back. On failure its pages are swapped out as
-    /// before.
+    /// before; so are the last of them when there is no memory for all.
     #[inline(never)]
     fn load_swapped_pages(&self, batch: &SwapInBatch<'_>) -> Result<(), crate::swap::SwapError> {
         let loaded = crate::swap::swap_in_batch_owned(&batch.requests, batch.map, |frames| {
@@ -17414,9 +17422,10 @@ impl AddressSpace {
                 table.swap_pages.remove(&va);
             }
         });
-        let Err(error) = loaded else {
+        let loaded = loaded.map(|frames| frames.len());
+        if loaded == Ok(batch.requests.len()) {
             return Ok(());
-        };
+        }
         let mut table = self.regions.lock();
         for request in &batch.requests {
             let va = request.virt.as_u64();
@@ -17424,7 +17433,7 @@ impl AddressSpace {
                 table.swap_pages.insert(va, SwapPageState::Swapped);
             }
         }
-        Err(error)
+        loaded.map(|_| ())
     }
 
     /// Read one batch of this address space's pages back from the swap area
@@ -18904,6 +18913,7 @@ fn smoke_memory_demand_pressure_is_distinct_from_range_failure() -> TestResult {
     let ticket = crate::reclaim::ReclaimTicket {
         node: 0,
         sequence: 1,
+        memcg: false,
     };
     if anonymous_demand_alloc_error(crate::FrameAllocError::ReservePressure(ticket))
         != AddressSpaceError::ReclaimPressure(ticket)
@@ -18932,6 +18942,7 @@ fn smoke_memory_mlock_population_error_is_typed() -> TestResult {
     let ticket = crate::reclaim::ReclaimTicket {
         node: NODE,
         sequence: 1,
+        memcg: false,
     };
     if mlock_population_error(AddressSpaceError::OutOfRange) != AddressSpaceError::LockFailed
         || mlock_population_error(AddressSpaceError::ReclaimPressure(ticket))

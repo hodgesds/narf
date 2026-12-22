@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::cgroupfs::{fork_inherit, task_exited, CgroupFs};
-use crate::{DirOps, FileType, FsInstance};
+use crate::{DirOps, FileType, FsError, FsInstance};
 
 #[cfg(feature = "cgroup-hugetlb")]
 #[path = "cgroupfs_hugetlb_tests.rs"]
@@ -914,6 +914,22 @@ fn smoke_cgroup_memory() -> TestResult {
         for text in [&b"1M"[..], b"lots", b"0 swappiness=201", b"0 now"] {
             if write_attr(cg, "memory.reclaim", text).is_ok() {
                 return TestResult::Fail("memory.reclaim accepted what it must refuse");
+            }
+        }
+        // `WouldBlock` would have a blocking write wait and try for ever.
+        let error = cg
+            .lookup("memory.reclaim")
+            .and_then(|file| poll_once(file.write(0, b"1M")));
+        if error != Some(Err(FsError::TryAgain)) {
+            return TestResult::Fail("memory.reclaim must fail with EAGAIN");
+        }
+        for name in ["memory.min", "memory.low"] {
+            if write_attr(cg, name, b"2K").is_err()
+                || read_attr(cg, name).as_deref() != Some("2048\n")
+                || write_attr(cg, name, b"max").is_err()
+                || read_attr(cg, name).as_deref() != Some("max\n")
+            {
+                return TestResult::Fail("memory.min and memory.low take a size or max");
             }
         }
         TestResult::Pass
@@ -4159,6 +4175,7 @@ kernel_test_in!(
 #[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
 fn smoke_memcg_swap_out_and_in() -> TestResult {
     use alloc::vec::Vec;
+    use narf_memory::swap::SwapError;
     use narf_memory::{AddressSpace, Region, RegionPerms, SwapAreaSpec, SwapTier, VirtAddr};
 
     const BASE: u64 = 0x0000_0080_3600_0000;
@@ -4229,6 +4246,36 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
                 return Err("a page came back with other contents");
             }
         }
+
+        // With room for one page, the page after it is not read ahead, and with
+        // no room at all the fault waits for reclaim.
+        // SAFETY: as above.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        write_attr(cg, "memory.max", b"12K").map_err(|()| "set memory.max failed")?;
+        set_test_pid(pid);
+        cursor = 0;
+        if out != Ok(2) || space.unuse_swap_area(swap_type, &mut cursor).is_err() || !shows(3, 1) {
+            return Err("a batch with room for one page did not bring one page");
+        }
+        cursor = 0;
+        let refused = space.unuse_swap_area(swap_type, &mut cursor);
+        if !matches!(refused, Err(SwapError::ReclaimPressure(ticket)) if ticket.memcg)
+            || !shows(3, 1)
+        {
+            return Err("a page was read back over memory.max");
+        }
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        set_test_pid(0);
+        cursor = 0;
+        while space
+            .unuse_swap_area(swap_type, &mut cursor)
+            .map_err(|_| "reading back failed")?
+        {}
+        if !shows(4, 0) {
+            return Err("a page was lost at the limit");
+        }
+
         // What is swapped when the memory goes is uncharged too.
         // SAFETY: as above.
         let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };

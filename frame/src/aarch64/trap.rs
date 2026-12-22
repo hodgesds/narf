@@ -497,7 +497,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // Demand paging / stack grow / COW split for the EL0 fault. On
         // success we `eret` back to the faulting user instruction — or, for an
         // instruction abort, to the instruction that could not be fetched.
-        match try_heal_user_abort(esr, far, true) {
+        match try_heal_user_abort(esr, far, false) {
             HealOutcome::Healed => return,
             outcome => {
                 // A fatal signal can wake a task parked in demand-fault
@@ -581,14 +581,13 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // x86_64 #PF handler servicing a CPL=0 fault on a user vaddr.
         //
         // A guarded copy's recovery is lifted off this CPU for the heal: a
-        // file-backed page can park the task on its read, and the task can
-        // resume on another CPU (see `uaccess::suspend_guarded_copy`).
+        // file-backed page can park the task on its read, any page on reclaim,
+        // and the task can resume on another CPU (see `uaccess::suspend_guarded_copy`).
         let suspended = narf_arch::aarch64::uaccess::suspend_guarded_copy();
-        let may_wait_for_reclaim = suspended.is_none();
         // A Bus outcome is not healed: the guarded copy's fixup below turns
         // it into -EFAULT, as Linux's copy_*_user does over a SIGBUS page.
         let healed = in_user_half(far)
-            && try_heal_user_abort(esr, far, may_wait_for_reclaim) == HealOutcome::Healed;
+            && try_heal_user_abort(esr, far, suspended.is_some()) == HealOutcome::Healed;
         if let Some(s) = suspended {
             narf_arch::aarch64::uaccess::resume_guarded_copy(s);
         }
@@ -654,7 +653,10 @@ fn in_user_half(a: u64) -> bool {
 /// instruction abort, so a fetch is classified as a non-write and can never
 /// take the COW arm — matching Linux, which sets `vm_flags = VM_EXEC` without
 /// `FAULT_FLAG_WRITE` for `ESR_ELx_EC_IABT_LOW`.
-fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOutcome {
+///
+/// `for_copy`: a guarded copy's recovery is suspended for this (see
+/// `uaccess::suspend_guarded_copy`).
+fn try_heal_user_abort(esr: u64, far: u64, for_copy: bool) -> HealOutcome {
     // ISS field for a Data Abort (Arm ARM DDI0487 D5.4):
     //   bit  6  (WnR)  : 0 = read, 1 = write
     //   bits [5:0] DFSC: fault status code. Top 4 bits 0b0011 indicate a
@@ -682,14 +684,10 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            // A guarded EL1 uaccess owns a per-CPU recovery slot. It may heal
-            // with an immediate allocation, but reserve pressure must reach
-            // probe fixup/EFAULT rather than context-switching with that slot
-            // armed. Lower-EL faults retain the reclaim wait path.
-            let r = if may_wait_for_reclaim {
-                crate::bare::reclaim_wait::demand_page(&as_arc, v)
+            let r = if for_copy {
+                crate::bare::reclaim_wait::demand_page_for_copy(&as_arc, v)
             } else {
-                crate::bare::reclaim_wait::demand_page_no_wait(&as_arc, v)
+                crate::bare::reclaim_wait::demand_page(&as_arc, v)
             };
             if r.is_ok() {
                 return HealOutcome::Healed;
@@ -700,14 +698,21 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
             let guard_fault = r == Err(narf_memory::AddressSpaceError::GuardPage);
             if !bus && !guard_fault {
                 // SAFETY: same identity-map argument.
-                if unsafe {
+                let grown = unsafe {
                     as_arc.try_grow_stack_with_limits(
                         v,
                         narf_userspace::handlers::current_stack_growth_limits,
                     )
+                };
+                // The stack grew but there is no memory for the page. The
+                // retried access faults on it as on any other and waits.
+                if matches!(
+                    grown,
+                    Err(narf_memory::AddressSpaceError::ReclaimPressure(_))
+                ) {
+                    return HealOutcome::Healed;
                 }
-                .is_ok()
-                {
+                if grown.is_ok() {
                     // Stack growth heals without I/O: a minor fault.
                     narf_lib::kstat::account_fault(
                         narf_userspace::handlers::current_task_id(),
@@ -736,6 +741,10 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
                         narf_userspace::handlers::current_task_id(),
                         false,
                     );
+                    if !for_copy {
+                        drop(as_arc);
+                        crate::bare::reclaim_wait::throttle_over_high();
+                    }
                     return HealOutcome::Healed;
                 }
             }

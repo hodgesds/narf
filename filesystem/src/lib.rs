@@ -930,6 +930,11 @@ pub enum FsError {
     ///
     /// Maps to POSIX `EAGAIN`/`EWOULDBLOCK`.
     WouldBlock,
+    /// The operation could not be done as asked, and waiting for the file would
+    /// not help: `memory.reclaim` that found too little to free. Maps to
+    /// `EAGAIN` whether the caller blocks or not, unlike
+    /// [`FsError::WouldBlock`].
+    TryAgain,
     /// The device gave up on the work after its timeout: a GPU job that
     /// hung (Linux sets the job fence's error to `-ETIME`). Maps to `ETIME`.
     TimedOut,

@@ -310,10 +310,18 @@ fn retry_after_pressure(
         return result;
     }
 
-    for _ in 0..MAX_RECLAIM_RETRIES {
+    let mut retries = 0;
+    while retries < MAX_RECLAIM_RETRIES {
         let Err(AddressSpaceError::ReclaimPressure(ticket)) = result else {
             return result;
         };
+        // At a cgroup's limit other tasks may take what reclaim freed, any
+        // number of times. Linux tries on (`try_charge_memcg`), or fails the
+        // fault, which user mode then repeats; it never sends SIGSEGV. A cycle
+        // that frees nothing ends in an OOM kill there.
+        if !ticket.memcg {
+            retries += 1;
+        }
         // A fatal signal (notably SIGKILL from stress-ng's timeout/OOM parent)
         // must break a task out of reclaim backpressure. The signal path kicks
         // the scheduler slot, so `yield_current_stackful` below resumes, but a
@@ -329,7 +337,8 @@ fn retry_after_pressure(
 }
 
 /// Resolve one demand fault, parking only for anonymous reserve pressure and
-/// retrying after completed reclaim cycles with Linux's bounded retry count.
+/// retrying after completed reclaim cycles with Linux's bounded retry count (at
+/// a memory cgroup's limit, until there is room or the task is killed).
 /// No-stackful/full-table paths terminate immediately; none busy-yield.
 pub(crate) fn demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
     let result = retry_after_pressure(
@@ -346,8 +355,9 @@ pub(crate) fn demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), 
 
 /// `mem_cgroup_handle_over_high`: memory this fault was given took a cgroup
 /// over its `memory.high`, so the task waits for one cycle of the reclaim that
-/// asked for. That slows down the task that allocates.
-fn throttle_over_high() {
+/// asked for. That slows down the task that allocates. Call it with no lock
+/// held and no guarded copy armed.
+pub(crate) fn throttle_over_high() {
     if let Some(ticket) = narf_memory::memcg::take_high_wait() {
         if !narf_userspace::handlers::current_task_fatal_signal_pending() {
             let _ = park_until_reclaim(ticket);
@@ -355,16 +365,28 @@ fn throttle_over_high() {
     }
 }
 
-/// Resolve one demand fault without entering the reclaim wait path.
+/// Resolve the demand fault of a guarded kernel uaccess, whose per-CPU recovery
+/// state the trap has suspended (`suspend_guarded_copy`).
 ///
-/// Guarded kernel uaccess owns architecture-local probe state (and x86 SMAP's
-/// AC window), so it cannot context-switch on reserve pressure. A successful
-/// allocation still heals the fault; `ReclaimPressure` is returned unchanged
-/// so the trap can consume the probe and surface `EFAULT` to the syscall.
-pub(crate) fn demand_page_no_wait(
+/// A system call's copy waits for reclaim like the task itself: its buffer may
+/// have been swapped out to get a cgroup under its limit, and `EFAULT` for a
+/// valid buffer would be wrong. An interrupt that looks at user memory cannot
+/// wait and gets `EFAULT`.
+pub(crate) fn demand_page_for_copy(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
 ) -> Result<(), AddressSpaceError> {
+    if narf_lib::context::in_irq() {
+        demand_page_no_wait(aspace, vaddr)
+    } else {
+        demand_page(aspace, vaddr)
+    }
+}
+
+/// Resolve one demand fault without entering the reclaim wait path. A
+/// successful allocation still heals the fault; `ReclaimPressure` is returned
+/// unchanged so the trap can consume the probe and surface `EFAULT`.
+fn demand_page_no_wait(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
     retry_after_pressure(
         || try_demand_page(aspace, vaddr),
         |_| unreachable!("no-wait demand fault entered reclaim parking"),
@@ -411,6 +433,7 @@ mod tests {
             } else {
                 current + 1
             },
+            memcg: false,
         }
     }
 
@@ -508,6 +531,7 @@ mod tests {
         let ticket = ReclaimTicket {
             node: 0,
             sequence: 1,
+            memcg: false,
         };
         let mut attempts = 0usize;
         let mut waits = 0usize;
@@ -528,6 +552,28 @@ mod tests {
             || waits != MAX_RECLAIM_RETRIES
         {
             return TestResult::Fail("zero-progress pressure exceeded the Linux retry bound");
+        }
+
+        // A cgroup's limit is waited out, however often others are faster.
+        let mut attempts = 0usize;
+        let result = retry_after_pressure(
+            || {
+                attempts += 1;
+                if attempts <= 3 * MAX_RECLAIM_RETRIES {
+                    Err(AddressSpaceError::ReclaimPressure(ReclaimTicket {
+                        memcg: true,
+                        ..ticket
+                    }))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| true,
+            || false,
+            true,
+        );
+        if result.is_err() {
+            return TestResult::Fail("a fault gave up at a cgroup's limit");
         }
 
         let mut nonpressure_attempts = 0usize;
@@ -555,6 +601,7 @@ mod tests {
         let ticket = ReclaimTicket {
             node: 0,
             sequence: 1,
+            memcg: false,
         };
         let fatal = core::cell::Cell::new(false);
         let mut attempts = 0usize;
@@ -589,6 +636,7 @@ mod tests {
         let ticket = ReclaimTicket {
             node: 0,
             sequence: 1,
+            memcg: false,
         };
         let mut attempts = 0usize;
         let mut waited = false;

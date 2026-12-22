@@ -749,9 +749,10 @@ fn memcg_usage(id: u32) -> Option<MemcgUsage> {
 }
 
 /// Charge `bytes` of user memory to memory cgroup `id` and its ancestors, for a
-/// page read back from swap. A cgroup that is gone is not charged any more; the
-/// caller keeps the charge to the current task's (`css_tryget_online`).
-fn charge_memcg(id: u32, bytes: u64) -> Result<u32, u32> {
+/// page that process `pid` has read back from swap. A cgroup that is gone is not
+/// charged any more; the caller charges the current task's instead
+/// (`css_tryget_online`).
+fn charge_memcg(id: u32, bytes: u64, pid: u64) -> Result<u32, u32> {
     match memcg_by_id(id) {
         Some((_, false)) => {}
         _ => return Ok(0),
@@ -760,7 +761,7 @@ fn charge_memcg(id: u32, bytes: u64) -> Result<u32, u32> {
     let mut breach = None;
     walk_levels(id, |m| match m.try_reserve_charge(bytes) {
         Ok(now) => {
-            over_high(m, 0, m.finish_reserved_charge(now));
+            over_high(m, pid, m.finish_reserved_charge(now));
             charged += 1;
             true
         }
@@ -1116,7 +1117,10 @@ fn locked_max_line(limit: &IrqSafeSpinLock<Option<u64>>) -> String {
 
 fn locked_u64_line(value: &IrqSafeSpinLock<u64>) -> String {
     let value = *value.lock();
-    format!("{value}\n")
+    match value {
+        u64::MAX => "max\n".into(),
+        value => format!("{value}\n"),
+    }
 }
 
 fn parse_limit(buf: &[u8]) -> Result<Option<u64>, FsError> {
@@ -1130,12 +1134,17 @@ fn parse_limit(buf: &[u8]) -> Result<Option<u64>, FsError> {
     }
 }
 
-fn parse_u64(buf: &[u8]) -> Result<u64, FsError> {
-    core::str::from_utf8(buf)
-        .map_err(|_| FsError::InvalidData)?
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| FsError::InvalidData)
+/// A round of reclaim for a task that writes a limit file, see
+/// [`ReclaimRounds::round`]. Lets other tasks have the CPU after it, and waits a
+/// moment when nothing was freed.
+fn reclaim_round(rounds: &mut ReclaimRounds, pages: usize) -> Option<usize> {
+    let freed = rounds.round(pages)?;
+    if freed == 0 {
+        crate::wait_sync(narf_time::sleep_ms(rounds.pause_ms()));
+    } else {
+        crate::wait_sync(narf_scheduler::yield_now());
+    }
+    Some(freed)
 }
 
 impl MemoryState {
@@ -1325,14 +1334,15 @@ impl MemoryState {
             return;
         };
         let signals = SignalWatch::new();
-        let over = || match self.current_bytes().saturating_sub(limit) {
-            0 => None,
-            _ if *self.max.lock() != max || signals.interrupted() => None,
-            over => Some(over.div_ceil(narf_memory::PAGE_SIZE) as usize),
+        let over = || {
+            let over = self.current_bytes().saturating_sub(limit);
+            let now = *self.max.lock();
+            let go_on = over != 0 && now == max && !signals.interrupted();
+            go_on.then(|| over.div_ceil(narf_memory::PAGE_SIZE) as usize)
         };
         let mut rounds = ReclaimRounds::new(id, None);
         while let Some(pages) = over() {
-            if rounds.round(pages).is_some() {
+            if reclaim_round(&mut rounds, pages).is_some() {
                 continue;
             }
             if !memcg_oom_hook(id, 0) {
@@ -1361,11 +1371,12 @@ impl MemoryState {
         let mut rounds = ReclaimRounds::new(id, None);
         loop {
             let over = self.current_bytes().saturating_sub(mark);
-            if over == 0 || *self.high.lock() != high || signals.interrupted() {
+            let now = *self.high.lock();
+            if over == 0 || now != high || signals.interrupted() {
                 return;
             }
             let pages = over.div_ceil(narf_memory::PAGE_SIZE) as usize;
-            if rounds.round(pages).is_none() {
+            if reclaim_round(&mut rounds, pages).is_none() {
                 return;
             }
         }
@@ -1397,7 +1408,7 @@ impl MemoryState {
             if signals.interrupted() {
                 return Err(FsError::Interrupted);
             }
-            let freed = rounds.round(left).ok_or(FsError::WouldBlock)?;
+            let freed = reclaim_round(&mut rounds, left).ok_or(FsError::TryAgain)?;
             left = left.saturating_sub(freed);
         }
         Ok(())
@@ -1627,11 +1638,11 @@ impl ControllerState for MemoryState {
     fn write(&self, file: &str, buf: &[u8]) -> Result<(), FsError> {
         match file {
             "memory.min" => {
-                *self.min.lock() = parse_u64(buf)?;
+                *self.min.lock() = parse_limit(buf)?.unwrap_or(u64::MAX);
                 Ok(())
             }
             "memory.low" => {
-                *self.low.lock() = parse_u64(buf)?;
+                *self.low.lock() = parse_limit(buf)?.unwrap_or(u64::MAX);
                 Ok(())
             }
             "memory.high" => {

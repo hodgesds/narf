@@ -92,10 +92,11 @@
 //!
 //! # cgroup swap accounting
 //!
-//! Every successful batched page-out calls `cgroup_charge` for the run
-//! (positive `memory.swap.*` delta); every page-in / discard uncharges.
-//! Under the `cgroup` feature this drives the real hook; without it the
-//! calls compile to a no-op counter so the seam stays clean.
+//! Page-out charges each page to `memory.swap.current` of the memory cgroup its
+//! frame was charged to, and the slot records that cgroup (Linux
+//! `swap_cgroup`). Freeing the slot gives the charge back, whoever frees it, and
+//! a page read back is charged to the recorded cgroup again. See
+//! [`crate::memcg`]; without the `cgroup` feature nothing is charged.
 //!
 //! # Provenance
 //!
@@ -2248,8 +2249,10 @@ pub unsafe fn swap_out_plan(plan: &crate::reclaim::ReclaimBatchPlan) -> SwapBatc
 /// addresses. The function validates every swap PTE, allocates all destination
 /// frames, performs one [`SwapBackend::read_batch_into`], and only then
 /// publishes every present PTE atomically with respect to same-root mutation.
-/// If validation, allocation, or I/O fails, no PTE or swap slot is changed.
-/// Returned physical addresses preserve request order.
+/// If validation, I/O or the allocation of the first page fails, no PTE or swap
+/// slot is changed. When a later page finds no memory, that page and those after
+/// it stay swapped out, and the result is shorter than `requests`. Returned
+/// physical addresses preserve request order.
 #[cfg(target_arch = "x86_64")]
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError> {
     swap_in_batch_owned(requests, true, |_| {})
@@ -2328,27 +2331,24 @@ pub(crate) fn swap_in_batch_owned(
     };
     let mut frames = Vec::with_capacity(requests.len());
     for memcg in memcgs {
-        let frame = crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
-            .and_then(|frame| crate::frame::charge_swapped_in(frame, memcg));
-        match frame {
+        match crate::frame::alloc_swapped_in(memcg, frames.is_empty()) {
             Ok(frame) => frames.push(frame),
-            Err(error) => {
-                for frame in frames {
-                    crate::frame::free_frame(frame);
-                }
-                return match error {
-                    crate::FrameAllocError::ReservePressure(ticket) => {
-                        Err(SwapError::ReclaimPressure(ticket))
-                    }
-                    _ => Err(SwapError::MapFailed),
-                };
+            // The caller needs the first page. The others are read ahead, and
+            // a cgroup close to its limit, or a limit below a batch, must not
+            // fail the fault for them.
+            Err(_) if !frames.is_empty() => break,
+            Err(crate::FrameAllocError::ReservePressure(ticket)) => {
+                return Err(SwapError::ReclaimPressure(ticket));
             }
+            Err(_) => return Err(SwapError::MapFailed),
         }
     }
+    let requests = &requests[..frames.len()];
+    let expected = &expected[..frames.len()];
     let phys: Vec<PhysAddr> = frames.iter().map(|frame| frame.start_address()).collect();
     // Read each page from ITS OWN area's backend — a consecutive fault run can
     // span areas if the pages were paged out in separate batches.
-    if let Err(error) = read_pages_by_area(&expected, &phys) {
+    if let Err(error) = read_pages_by_area(expected, &phys) {
         for frame in frames {
             crate::frame::free_frame(frame);
         }
@@ -2614,8 +2614,8 @@ pub fn swap_in_folio(
 ) -> Result<Vec<PhysAddr>, SwapError> {
     let requests = folio.requests(flags);
     let mut frames = Vec::with_capacity(requests.len());
-    for chunk in requests.chunks(swap_batch_pages()) {
-        frames.extend(swap_in_batch(chunk)?);
+    while let Some(rest) = requests.get(frames.len()..).filter(|rest| !rest.is_empty()) {
+        frames.extend(swap_in_batch(&rest[..rest.len().min(swap_batch_pages())])?);
     }
     Ok(frames)
 }
@@ -2752,7 +2752,7 @@ pub unsafe fn move_swap_batch(
     // write target tier as one vector. Frames never publish.
     let mut frames = Vec::with_capacity(n);
     for _ in 0..n {
-        match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
+        match crate::mempolicy::alloc_frame_policied_uncharged(crate::frame::local_node()) {
             Ok(frame) => frames.push(frame),
             Err(error) => {
                 for frame in frames {

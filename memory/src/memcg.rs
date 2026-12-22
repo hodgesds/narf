@@ -13,7 +13,7 @@
 //!
 //! A charge is made with allocator or address-space locks held, so a charge
 //! over a limit cannot reclaim in place. It leaves a request, and the kswapd of
-//! its node works it off ([`take_request`]) before it completes the ticket the
+//! its node works it off ([`take_requests`]) before it completes the ticket the
 //! faulting task waits on. Only when that gets nowhere is the cgroup's OOM
 //! killer asked, as `try_charge_memcg` does in the order reclaim, retry, OOM.
 //!
@@ -50,10 +50,10 @@ pub struct MemcgOps {
     /// Whether process `pid` is in cgroup `id` or below it.
     pub member: fn(pid: u64, id: u32) -> bool,
     pub usage: fn(id: u32) -> Option<MemcgUsage>,
-    /// Charge `bytes` of user memory to `id`: `Ok(id)`, `Ok(0)` when the
-    /// cgroup is offline and nothing was charged, or `Err` with the cgroup
-    /// whose `memory.max` refused it.
-    pub charge: fn(id: u32, bytes: u64) -> Result<u32, u32>,
+    /// Charge `bytes` of user memory to `id`, for process `pid` (0 for none):
+    /// `Ok(id)`, `Ok(0)` when the cgroup is offline and nothing was charged, or
+    /// `Err` with the cgroup whose `memory.max` refused it.
+    pub charge: fn(id: u32, bytes: u64, pid: u64) -> Result<u32, u32>,
     /// Charge up to `pages` of swap to `id`; returns how many fit under
     /// `memory.swap.max` there and above.
     pub swap_charge: fn(id: u32, pages: u64) -> u64,
@@ -104,8 +104,11 @@ pub fn is_member(pid: u64, id: u32) -> bool {
 
 /// Charge `bytes` to cgroup `id`, see [`MemcgOps::charge`].
 #[cfg(feature = "cgroup")]
-pub(crate) fn charge(id: u32, bytes: u64) -> Result<u32, u32> {
-    ops().map_or(Ok(0), |ops| (ops.charge)(id, bytes))
+pub(crate) fn charge(id: u32, bytes: u64, pid: u64) -> Result<u32, u32> {
+    match ops() {
+        Some(ops) if id != 0 => (ops.charge)(id, bytes, pid),
+        _ => Ok(0),
+    }
 }
 
 // ── Swap accounting ────────────────────────────────────────────────
@@ -189,12 +192,15 @@ pub fn register_file_reclaimer(reclaimer: FileReclaimer) {
     FILE_RECLAIMER.store(reclaimer as usize, Ordering::Release);
 }
 
+fn has_file(id: u32) -> bool {
+    ops()
+        .and_then(|ops| (ops.usage)(id))
+        .is_some_and(|usage| usage.file != 0)
+}
+
 fn reclaim_file(id: u32, pages: usize, priority: u32) -> usize {
     let reclaimer = FILE_RECLAIMER.load(Ordering::Acquire);
-    let has_file = ops()
-        .and_then(|ops| (ops.usage)(id))
-        .is_some_and(|usage| usage.file != 0);
-    if reclaimer == 0 || pages == 0 || !has_file {
+    if reclaimer == 0 || pages == 0 || !has_file(id) {
         return 0;
     }
     // SAFETY: stored only by `register_file_reclaimer`, from a
@@ -203,22 +209,28 @@ fn reclaim_file(id: u32, pages: usize, priority: u32) -> usize {
     reclaimer(id, pages, priority)
 }
 
-/// Rounds without progress before reclaim gives up. Each looks at more pages
-/// than the one before.
-const RECLAIM_RETRIES: u32 = 4;
+/// Rounds in a row without progress before reclaim gives up, where giving up has
+/// consequences: an OOM kill, or an error to who asked (Linux
+/// `MAX_RECLAIM_RETRIES` is 16).
+const RECLAIM_RETRIES: u32 = 12;
+/// The same for reclaim that may as well free nothing.
+const BRIEF_RETRIES: u32 = 2;
 /// Pages a round tries to free at least (Linux `MEMCG_CHARGE_BATCH`), so that a
 /// cgroup at its limit does not reclaim for every page.
 const RECLAIM_BATCH: usize = 64;
 /// Pages a round tries to free at most.
 const RECLAIM_ROUND_MAX: usize = 1024;
+/// The priority of the first round (see [`reclaim`]).
+const FIRST_PRIORITY: u32 = 4;
 
 /// One pass of `try_to_free_mem_cgroup_pages`: take up to `pages` pages back
 /// from cgroup `id` and those below it, and return how many went. `swappiness`
-/// is the global one unless given. The lower `priority`, the more pages are
-/// looked at; 0 looks at all of them and spares none that was used lately.
+/// is the global one unless given. The lower `priority`, the more of the page
+/// cache is looked at; 0 looks at all of it and spares nothing that was used
+/// lately. `last` does so for anonymous memory.
 ///
 /// Does I/O and may sleep: call it with no lock held.
-fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, priority: u32) -> usize {
+fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, priority: u32, last: bool) -> usize {
     if id == 0 || pages == 0 {
         return 0;
     }
@@ -230,8 +242,16 @@ fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, priority: u32) -> usi
         // Pages userspace gave up with MADV_FREE still go.
         ctx.flags = ctx.flags.union(ReclaimFlags::NO_SWAP);
     }
+    if last {
+        ctx.flags = ctx.flags.union(ReclaimFlags::LAST_TRY);
+    }
     freed += crate::reclaim::reclaim_anon_pages_ctx(&ctx);
-    freed + reclaim_file(id, pages.saturating_sub(freed), priority)
+    freed += reclaim_file(id, pages.saturating_sub(freed), priority);
+    if freed < pages && priority < FIRST_PRIORITY && has_file(id) {
+        // What is left may be dirty. A later round finds it written.
+        crate::reclaim::wake_flushers();
+    }
+    freed
 }
 
 /// Reclaim from one cgroup, round by round, until it gets nowhere.
@@ -239,6 +259,8 @@ fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, priority: u32) -> usi
 pub struct ReclaimRounds {
     id: u32,
     swappiness: Option<u64>,
+    /// Rounds without progress that are left, and how many there were.
+    left: u32,
     retries: u32,
 }
 
@@ -248,32 +270,66 @@ impl ReclaimRounds {
         Self {
             id,
             swappiness,
+            left: RECLAIM_RETRIES,
             retries: RECLAIM_RETRIES,
+        }
+    }
+
+    /// [`Self::new`], but soon content with having freed nothing.
+    fn brief(id: u32) -> Self {
+        Self {
+            left: BRIEF_RETRIES,
+            retries: BRIEF_RETRIES,
+            ..Self::new(id, None)
         }
     }
 
     /// Try to free `pages` pages, a bounded number of them at a time. Returns
     /// how many went, or `None` once several rounds in a row freed nothing.
     /// Call it with no lock held; it may sleep.
+    ///
+    /// After a round that freed nothing wait for [`Self::pause_ms`]: the memory
+    /// may be busy only for the moment, as while its process forks, while
+    /// another reclaimer writes it out, or while it is dirty.
     pub fn round(&mut self, pages: usize) -> Option<usize> {
         let pages = pages.min(RECLAIM_ROUND_MAX);
-        let freed = reclaim(self.id, pages, self.swappiness, self.retries);
+        let priority = (self.left * FIRST_PRIORITY).div_ceil(self.retries);
+        let last = self.left == 0 && self.retries == RECLAIM_RETRIES;
+        let freed = reclaim(self.id, pages, self.swappiness, priority, last);
         if freed != 0 {
-            self.retries = RECLAIM_RETRIES;
-        } else if self.retries == 0 {
+            self.left = self.retries;
+        } else if self.left == 0 {
             return None;
         } else {
-            self.retries -= 1;
+            self.left -= 1;
         }
         Some(freed)
+    }
+
+    /// Milliseconds to wait after a round that freed nothing: short at first,
+    /// then long enough for a disk to write some pages.
+    pub fn pause_ms(&self) -> u64 {
+        if 2 * self.left >= self.retries {
+            1
+        } else {
+            5
+        }
     }
 }
 
 /// Drop some clean page cache of the cgroup that refused a page-cache page of
 /// the current task: a task that reads files at its limit reuses its own
 /// pages. Neither sleeps nor allocates.
-pub fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {
-    reclaim_file(id, pages.max(RECLAIM_BATCH), 0)
+#[cfg(feature = "cgroup")]
+pub(crate) fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {
+    let mut freed = 0;
+    for priority in (0..=FIRST_PRIORITY).rev().step_by(2) {
+        freed += reclaim_file(id, pages.max(RECLAIM_BATCH).saturating_sub(freed), priority);
+        if freed >= pages {
+            break;
+        }
+    }
+    freed
 }
 
 // ── Requests from charges ──────────────────────────────────────────
@@ -327,17 +383,29 @@ fn queue(node: usize, id: u32, pid: u64, pages: u64, flags: u64) {
     }
 }
 
-/// Cgroup `id` refused `pages` pages to `pid` at its `memory.max`. The caller
-/// wakes the kswapd of `node`.
+/// Cgroup `id` refused `pages` pages to `pid` at its `memory.max`: have the
+/// kswapd of `node` reclaim there. The ticket completes when that is done.
 #[cfg(feature = "cgroup")]
-pub(crate) fn request_limit_reclaim(node: usize, id: u32, pid: u64, pages: u64) {
+pub(crate) fn request_limit_reclaim(
+    node: usize,
+    id: u32,
+    pid: u64,
+    pages: u64,
+) -> Option<ReclaimTicket> {
+    let node = crate::frame::reclaim_node(node);
+    // Before the ticket, whose kswapd cycle works off the request.
     queue(node, id, pid, pages, LIMIT | OOM);
+    let ticket = crate::reclaim::request_reclaim_ticket(node, 1, false)?;
+    Some(ReclaimTicket {
+        memcg: true,
+        ..ticket
+    })
 }
 
 /// A charge that must not fail took cgroup `id` over its `memory.max`: bring it
 /// back under, without an OOM kill. Called with any lock held.
 pub fn request_overrun_reclaim(id: u32) {
-    let node = crate::frame::local_node();
+    let node = crate::frame::reclaim_node(crate::frame::local_node());
     queue(node, id, 0, 1, LIMIT);
     crate::reclaim::request_reclaim(node, 1);
 }
@@ -350,12 +418,13 @@ static HIGH_WAITS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
 const WAIT_NODE_SHIFT: u32 = 30;
 const WAIT_PID_SHIFT: u32 = 36;
 
-/// A charge for `pid` took cgroup `id` `pages` pages over its `memory.high`.
-/// Called with any lock held.
+/// A charge for `pid`, or for no process if that is 0, took cgroup `id` `pages`
+/// pages over its `memory.high`. Called with any lock held.
 pub fn request_high_reclaim(id: u32, pid: u64, pages: u64) {
-    let node = crate::frame::local_node().min(MAX_NUMA_NODES - 1);
+    let node = crate::frame::reclaim_node(crate::frame::local_node());
     queue(node, id, pid, pages, 0);
-    if let Some(ticket) = crate::reclaim::request_reclaim_ticket(node, 1, false) {
+    let ticket = crate::reclaim::request_reclaim_ticket(node, 1, false);
+    if let Some(ticket) = ticket.filter(|_| pid != 0) {
         let wait = (pid << WAIT_PID_SHIFT)
             | ((ticket.node as u64) << WAIT_NODE_SHIFT)
             | u64::from(ticket.sequence);
@@ -370,8 +439,10 @@ pub fn request_high_reclaim(id: u32, pid: u64, pages: u64) {
 /// (`mem_cgroup_handle_over_high`, which reclaims before the task returns to
 /// user mode). A task that changed CPU in between goes on without waiting.
 ///
-/// LINUX-GAP: Linux also puts the task to sleep for up to 2 s when reclaim does
-/// not get the cgroup, or its swap (`memory.swap.high`), below the mark.
+/// LINUX-GAP: only page faults wait. A system call that read or wrote files past
+/// the mark has the cgroup reclaimed, but goes on. Linux also puts the task to
+/// sleep for up to 2 s when reclaim does not get the cgroup, or its swap
+/// (`memory.swap.high`), below the mark.
 pub fn take_high_wait() -> Option<ReclaimTicket> {
     let slot = HIGH_WAITS.get(narf_lib::percpu::current_cpu())?;
     if slot.load(Ordering::Relaxed) == 0 {
@@ -387,42 +458,93 @@ pub fn take_high_wait() -> Option<ReclaimTicket> {
     (wait != 0 && same).then_some(ReclaimTicket {
         node: (wait >> WAIT_NODE_SHIFT) as usize % (1 << (WAIT_PID_SHIFT - WAIT_NODE_SHIFT)),
         sequence: (wait % (1 << WAIT_NODE_SHIFT)) as u32,
+        memcg: true,
     })
 }
 
 /// Rounds one request may take. kswapd has other work, and a cgroup whose tasks
-/// use up what is freed asks again.
-const REQUEST_ROUNDS: u32 = 64;
+/// use up what is freed asks again. More than [`RECLAIM_RETRIES`].
+const REQUEST_ROUNDS: u32 = 32;
+/// Pages one round for a request tries to free at most: requests are worked off
+/// side by side, and tasks wait for all of them.
+const REQUEST_ROUND_MAX: usize = 256;
 
 /// A cgroup's request, being worked off by a kswapd.
 #[derive(Debug)]
-pub struct MemcgRequest {
+struct MemcgRequest {
     id: u32,
     #[cfg_attr(not(feature = "cgroup"), allow(dead_code))]
     pid: u64,
+    /// The room wanted under `memory.max`, or how much is over `memory.high`.
     pages: u64,
     flags: u64,
     rounds: ReclaimRounds,
     left: u32,
 }
 
-/// Take a pending request of `node`. Its kswapd works off all of them before it
+/// What became of a round of [`MemcgRequests::step`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MemcgStep {
+    /// Every request is done with.
+    Done,
+    /// Pages were freed.
+    Freed,
+    /// Nothing could be freed just now. Wait that many milliseconds.
+    Wait(u64),
+}
+
+/// The requests of a node that one kswapd cycle works off. A request made
+/// meanwhile is left to the next cycle, for which it wakes the kswapd: tasks
+/// wait for this one to end.
+#[derive(Debug)]
+pub struct MemcgRequests([Option<MemcgRequest>; REQUEST_SLOTS]);
+
+/// Take the pending requests of `node`. Its kswapd works them off before it
 /// completes the tickets of the charges that made them.
-pub fn take_request(node: usize) -> Option<MemcgRequest> {
-    let request = REQUESTS
-        .get(node)?
-        .iter()
-        .map(|slot| slot.swap(0, Ordering::AcqRel))
-        .find(|request| *request != 0)?;
-    let id = (request >> ID_SHIFT) as u32;
-    Some(MemcgRequest {
-        id,
-        pid: request & PID_MASK,
-        pages: (request >> PAGES_SHIFT) & PAGES_MASK,
-        flags: request & (LIMIT | OOM),
-        rounds: ReclaimRounds::new(id, None),
-        left: REQUEST_ROUNDS,
-    })
+pub fn take_requests(node: usize) -> MemcgRequests {
+    MemcgRequests(core::array::from_fn(|slot| {
+        let request = REQUESTS.get(node)?[slot].swap(0, Ordering::AcqRel);
+        if request == 0 {
+            return None;
+        }
+        let id = (request >> ID_SHIFT) as u32;
+        let flags = request & (LIMIT | OOM);
+        Some(MemcgRequest {
+            id,
+            pid: request & PID_MASK,
+            pages: (request >> PAGES_SHIFT) & PAGES_MASK,
+            flags,
+            rounds: if flags & OOM != 0 {
+                ReclaimRounds::new(id, None)
+            } else {
+                ReclaimRounds::brief(id)
+            },
+            left: REQUEST_ROUNDS,
+        })
+    }))
+}
+
+impl MemcgRequests {
+    /// One round of reclaim for every request that is not done with. Call it
+    /// with no lock held; it may sleep.
+    pub fn step(&mut self) -> MemcgStep {
+        let mut outcome = MemcgStep::Done;
+        for slot in &mut self.0 {
+            let Some(request) = slot else {
+                continue;
+            };
+            outcome = match (request.step(), outcome) {
+                (MemcgStep::Done, _) => {
+                    *slot = None;
+                    outcome
+                }
+                (MemcgStep::Wait(ms), MemcgStep::Wait(other)) => MemcgStep::Wait(ms.min(other)),
+                (step, MemcgStep::Done) => step,
+                _ => MemcgStep::Freed,
+            };
+        }
+        outcome
+    }
 }
 
 impl MemcgRequest {
@@ -431,36 +553,48 @@ impl MemcgRequest {
         let Some(usage) = ops().and_then(|ops| (ops.usage)(self.id)) else {
             return 0;
         };
+        let wanted = self.pages * PAGE_SIZE;
         let over = if self.flags & LIMIT != 0 {
-            let wanted = usage.current.saturating_add(self.pages * PAGE_SIZE);
-            wanted.saturating_sub(usage.max)
+            usage
+                .current
+                .saturating_add(wanted)
+                .saturating_sub(usage.max)
         } else {
-            usage.current.saturating_sub(usage.high)
+            // As much as was charged over the mark; who goes on charging asks
+            // again (`reclaim_high`).
+            usage.current.saturating_sub(usage.high).min(wanted)
         };
         over.div_ceil(PAGE_SIZE) as usize
     }
 
-    /// One round of reclaim. `false` once the request is done with: there is
-    /// room, or there is nothing to reclaim and the OOM killer was asked. Call
-    /// it with no lock held; it may sleep.
-    pub fn step(&mut self) -> bool {
+    /// One round of reclaim. `Done` when there is room, or when there is nothing
+    /// to reclaim and the OOM killer was asked.
+    fn step(&mut self) -> MemcgStep {
         let missing = self.missing();
         if missing == 0 || self.left == 0 {
-            return false;
+            return MemcgStep::Done;
         }
         self.left -= 1;
-        let progress = self.rounds.round(missing.max(RECLAIM_BATCH));
+        let freed = self
+            .rounds
+            .round(missing.clamp(RECLAIM_BATCH, REQUEST_ROUND_MAX));
+        if self.flags & LIMIT == 0 {
+            self.pages = self.pages.saturating_sub(freed.unwrap_or(0) as u64);
+        }
         if self.missing() == 0 {
-            return false;
+            return MemcgStep::Done;
         }
-        if progress.is_none() {
-            #[cfg(feature = "cgroup")]
-            if self.flags & OOM != 0 {
-                crate::cgroup_charge::request_memcg_oom(self.id, self.pid);
+        match freed {
+            Some(0) => MemcgStep::Wait(self.rounds.pause_ms()),
+            Some(_) => MemcgStep::Freed,
+            None => {
+                #[cfg(feature = "cgroup")]
+                if self.flags & OOM != 0 {
+                    crate::cgroup_charge::request_memcg_oom(self.id, self.pid);
+                }
+                MemcgStep::Done
             }
-            return false;
         }
-        true
     }
 }
 
@@ -468,9 +602,8 @@ impl MemcgRequest {
 #[doc(hidden)]
 pub fn __run_requests_for_test() {
     for node in 0..MAX_NUMA_NODES {
-        while let Some(mut request) = take_request(node) {
-            while request.step() {}
-        }
+        let mut requests = take_requests(node);
+        while requests.step() != MemcgStep::Done {}
     }
 }
 
@@ -489,39 +622,50 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// Requests of one cgroup become one, those of different cgroups stay
-    /// apart, and a full table drops the rest.
+    /// apart, a full table drops the rest, and one that is made while others are
+    /// worked off waits for the next cycle.
     fn smoke_memcg_requests_merge() -> TestResult {
         const NODE: usize = MAX_NUMA_NODES - 1;
-        while take_request(NODE).is_some() {}
+        let take = || {
+            let requests = take_requests(NODE).0;
+            let count = requests.iter().flatten().count();
+            (requests, count)
+        };
+        let _ = take();
         queue(NODE, 7, 0, 9, 0);
         queue(NODE, 7, 42, 3, LIMIT | OOM);
         queue(NODE, 7, 43, 1, 0);
         queue(NODE, 65_535, u64::MAX, u64::MAX, LIMIT);
-        let first = take_request(NODE);
-        let second = take_request(NODE);
-        let none = take_request(NODE).is_none();
-        let merged =
-            first.is_some_and(|r| (r.id, r.pid, r.pages, r.flags) == (7, 42, 9, LIMIT | OOM));
-        let apart = second.is_some_and(|r| {
-            (r.id, r.pid, r.pages, r.flags) == (65_535, PID_MASK, PAGES_MASK, LIMIT)
-        });
-        if !merged || !apart || !none {
+        let (requests, count) = take();
+        let is = |slot: usize, wanted: (u32, u64, u64, u64)| {
+            requests[slot]
+                .as_ref()
+                .is_some_and(|r| (r.id, r.pid, r.pages, r.flags) == wanted)
+        };
+        if count != 2
+            || !is(0, (7, 42, 9, LIMIT | OOM))
+            || !is(1, (65_535, PID_MASK, PAGES_MASK, LIMIT))
+        {
             return TestResult::Fail("requests were not merged by cgroup");
         }
         queue(NODE, 0, 1, 1, OOM);
         queue(NODE, 65_536, 1, 1, OOM);
-        if take_request(NODE).is_some() {
+        if take().1 != 0 {
             return TestResult::Fail("a request for no cgroup was queued");
         }
         for id in 1..=REQUEST_SLOTS as u32 + 1 {
             queue(NODE, id, 1, 1, OOM);
         }
-        let mut taken = 0;
-        while take_request(NODE).is_some() {
-            taken += 1;
-        }
-        if taken != REQUEST_SLOTS {
+        let (_, count) = take();
+        if count != REQUEST_SLOTS {
             return TestResult::Fail("the table does not hold a request per slot");
+        }
+        queue(NODE, 7, 1, 1, OOM);
+        let mut cycle = take_requests(NODE);
+        queue(NODE, 7, 1, 1, OOM);
+        // No such cgroup: nothing to do for it.
+        if cycle.step() != MemcgStep::Done || take().1 != 1 {
+            return TestResult::Fail("a later request joined the cycle under way");
         }
         TestResult::Pass
     }
