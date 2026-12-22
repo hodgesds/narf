@@ -2586,6 +2586,16 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext4_extent_max_len_is_initialized);
 /// fixture. Logical block zero is the checksummed index root and logical block
 /// one is a classic checksummed leaf containing the original entries.
 fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
+    build_ext4_metadata_csum_htree_fixture_blocks(2)
+}
+
+/// [`build_ext4_metadata_csum_htree_fixture`] with `dir_blocks` directory
+/// blocks (2..=8) at blocks `9..9 + dir_blocks`: the root, the leaf with
+/// the original entries, then empty checksummed leaves the index does not
+/// name yet. The file's data moves to block `9 + dir_blocks`.
+fn build_ext4_metadata_csum_htree_fixture_blocks(
+    dir_blocks: usize,
+) -> Result<Vec<u8>, &'static str> {
     const BS: usize = 1024;
     const SB: usize = BS;
     const GDT: usize = 2 * BS;
@@ -2594,24 +2604,30 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
     const ROOT_INODE: usize = ITABLE + INODE_SIZE;
     const FILE_INODE: usize = ITABLE + 11 * INODE_SIZE;
 
+    if !(2..=8).contains(&dir_blocks) {
+        return Err("HTREE fixture takes 2..=8 directory blocks");
+    }
+    let file_block = 9 + dir_blocks;
     let mut image = build_ext4_extent_image(b"htree-data");
 
-    // Move the regular file from block 10 to 11 so blocks 9..10 can be the
-    // root directory's contiguous two-block extent.
-    image.copy_within(10 * BS..11 * BS, 11 * BS);
-    image[10 * BS..11 * BS].fill(0);
-    put_u32(&mut image, FILE_INODE + 60, 11);
-    image[3 * BS + 1] |= 1 << 3; // block 11 is allocated
+    // Move the regular file from block 10 past the directory so blocks
+    // 9..file_block can be the root directory's contiguous extent.
+    image.copy_within(10 * BS..11 * BS, file_block * BS);
+    image[10 * BS..file_block * BS].fill(0);
+    put_u32(&mut image, FILE_INODE + 60, file_block as u32);
+    for block in 11..=file_block {
+        image[3 * BS + block / 8] |= 1 << (block % 8);
+    }
     set_free_counts(&mut image, 64, 32);
 
-    put_u32(&mut image, ROOT_INODE + 4, (2 * BS) as u32);
-    put_u32(&mut image, ROOT_INODE + 28, (2 * BS / 512) as u32);
+    put_u32(&mut image, ROOT_INODE + 4, (dir_blocks * BS) as u32);
+    put_u32(&mut image, ROOT_INODE + 28, (dir_blocks * BS / 512) as u32);
     put_u32(
         &mut image,
         ROOT_INODE + 32,
         super::inode::I_FLAGS_EXTENTS | super::inode::I_FLAGS_INDEX,
     );
-    put_u16(&mut image, ROOT_INODE + 56, 2); // extent length
+    put_u16(&mut image, ROOT_INODE + 56, dir_blocks as u16); // extent length
 
     // Preserve the original linear directory as HTREE leaf block 1.
     image.copy_within(9 * BS..10 * BS, 10 * BS);
@@ -2622,6 +2638,12 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
     image[leaf_tail + 6] = 0;
     image[leaf_tail + 7] = 0xde;
     put_u32(&mut image, leaf_tail + 8, 0);
+    // Later leaves: one empty record, then the same tail.
+    for block in 11..file_block {
+        let leaf = &mut image[block * BS..(block + 1) * BS];
+        put_u16(leaf, 4, (BS - 12) as u16);
+        leaf[BS - 12..BS].copy_from_slice(&[0, 0, 0, 0, 12, 0, 0, 0xde, 0, 0, 0, 0]);
+    }
 
     // Build the HTREE root. Entry zero's hash word is the `(limit, count)`
     // overlay; its block word points at logical directory block 1.
@@ -2662,17 +2684,20 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
         put_u32(&mut image, SB + 236 + i * 4, *word);
     }
     put_u32(&mut image, SB + 624, 0x4d3c_2b1a);
-    put_u32(&mut image, SB + 12, 52); // 64 total - blocks 0..=11
+    let free = (64 - 1 - file_block) as u32; // 64 total - blocks 0..=file_block
+    put_u32(&mut image, SB + 12, free);
     put_u32(&mut image, SB + 16, 29);
-    put_u16(&mut image, GDT + 12, 52);
+    put_u16(&mut image, GDT + 12, free as u16);
     put_u16(&mut image, GDT + 14, 29);
 
     let sb = Superblock::parse(&image[SB..SB + 1024]).ok_or("HTREE superblock parse")?;
     if sb.hash_seed != [1, 2, 3, 4] {
         return Err("HTREE hash seed did not parse");
     }
-    write_directory_block_checksum(&sb, 2, 0, &mut image[10 * BS..11 * BS])
-        .ok_or("HTREE leaf checksum")?;
+    for block in 10..file_block {
+        write_directory_block_checksum(&sb, 2, 0, &mut image[block * BS..(block + 1) * BS])
+            .ok_or("HTREE leaf checksum")?;
+    }
     write_htree_block_checksum(&sb, 2, 0, &mut image[9 * BS..10 * BS])
         .ok_or("HTREE root checksum")?;
     let block_bitmap = image[3 * BS..3 * BS + 8].to_vec();
@@ -2924,6 +2949,121 @@ fn smoke_ext4_htree_lookup_fails_on_a_bad_index_block() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_htree_lookup_fails_on_a_bad_index_block
+);
+
+/// `ext4_dx_find_entry` searches the leaf the name's hash selects, then
+/// each next leaf whose index hash continues that hash
+/// (`ext4_htree_next_block`: the low bit marks a run of equal hashes split
+/// across leaves), and no other leaf. A name filed in a leaf the index does
+/// not route its hash to is not found, though a linear scan would find it;
+/// a continued leaf that cannot be read fails the lookup. `.` and `..` are
+/// found in the first block.
+fn smoke_ext4_htree_lookup_follows_only_continued_leaves() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    use crate::htree::{ext4fs_dirhash, hash_version, lookup_hash_version};
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let fixture = match build_ext4_metadata_csum_htree_fixture_blocks(3) {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let (root, leaf2) = (9 * BS, 11 * BS);
+    let (sb, generation) = {
+        let device = RamBlockDevice::from_image(512, fixture.clone());
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("three-block HTREE fixture did not mount"),
+        };
+        match poll_once(volume.read_inode(crate::EXT2_ROOT_INO)) {
+            Some(Ok(inode)) => (volume.superblock, inode.generation),
+            _ => return TestResult::Fail("root inode read failed"),
+        }
+    };
+    let version = lookup_hash_version(hash_version::TEA, sb.hash_unsigned());
+    let hash = |name: &[u8]| ext4fs_dirhash(name, version, &sb.hash_seed).map(|h| h.hash);
+    let Some(data) = hash(b"data") else {
+        return TestResult::Fail("no hash for data");
+    };
+    // A name hashing above "data", with room above its hash.
+    let Some((moved, moved_hash)) = (0..64)
+        .map(|i| alloc::format!("moved{i}"))
+        .filter_map(|name| hash(name.as_bytes()).map(|h| (name, h)))
+        .find(|&(_, h)| h > data && h < 0xffff_fff0)
+    else {
+        return TestResult::Fail("no candidate name hashes above data");
+    };
+    let moved = moved.as_bytes();
+    // The fixture with root entry 1 = (`entry_hash`, logical `entry_block`)
+    // and `moved` (inode 12, a regular file) filed in logical block 2.
+    let image_with = |entry_hash: u32, entry_block: u32| -> Option<Vec<u8>> {
+        let mut image = fixture.clone();
+        put_u16(&mut image, root + 34, 2);
+        put_u32(&mut image, root + 40, entry_hash);
+        put_u32(&mut image, root + 44, entry_block);
+        put_u32(&mut image, leaf2, 12);
+        image[leaf2 + 6] = moved.len() as u8;
+        image[leaf2 + 7] = ftype::REGULAR;
+        image[leaf2 + 8..leaf2 + 8 + moved.len()].copy_from_slice(moved);
+        write_directory_block_checksum(&sb, 2, generation, &mut image[leaf2..leaf2 + BS])?;
+        write_htree_block_checksum(&sb, 2, generation, &mut image[root..root + BS])?;
+        Some(image)
+    };
+    let lookup = |image: &Option<Vec<u8>>, name: &[u8]| {
+        let device = RamBlockDevice::from_image(512, image.clone()?);
+        let volume = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0))?.ok()?;
+        let dir = poll_once(volume.read_inode(crate::EXT2_ROOT_INO))?.ok()?;
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &dir, name))
+    };
+    let found =
+        |r: Option<Result<(u32, u8), FsError>>, ino: u32| matches!(r, Some(Ok((i, _))) if i == ino);
+
+    // The index routes `moved`'s hash to logical 2.
+    let direct = image_with(moved_hash, 2);
+    // Logical 2 continues the hash that starts in logical 1.
+    let continued = image_with(moved_hash | 1, 2);
+    // Logical 2 starts a higher hash: `moved` is filed in the wrong leaf.
+    let misfiled = image_with(moved_hash + 2, 2);
+    // The continuing leaf lies past `i_size`.
+    let past_size = image_with(moved_hash | 1, 5);
+    for image in [&direct, &continued, &misfiled, &past_size] {
+        if image.is_none() {
+            return TestResult::Fail("could not sign a three-block HTREE image");
+        }
+        if !found(lookup(image, b"data"), 12) {
+            return TestResult::Fail("data, in the leaf its hash selects, was not found");
+        }
+    }
+    if !found(lookup(&direct, moved), 12) {
+        return TestResult::Fail("a name in the leaf its hash selects was not found");
+    }
+    if !found(lookup(&continued, moved), 12) {
+        return TestResult::Fail("a name in a leaf continuing its hash was not found");
+    }
+    if !matches!(lookup(&misfiled, moved), Some(Err(FsError::NotFound))) {
+        return TestResult::Fail(
+            "a name in a leaf its hash does not reach was found: the lookup scanned the directory",
+        );
+    }
+    match lookup(&past_size, moved) {
+        Some(Err(FsError::NotFound)) | Some(Ok(_)) | None => {
+            return TestResult::Fail("a continued leaf past i_size must fail the lookup")
+        }
+        Some(Err(_)) => {}
+    }
+    if !found(lookup(&misfiled, b"."), crate::EXT2_ROOT_INO)
+        || !found(lookup(&misfiled, b".."), crate::EXT2_ROOT_INO)
+    {
+        return TestResult::Fail(". and .. must be found in the first block");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_lookup_follows_only_continued_leaves
 );
 
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash

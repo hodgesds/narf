@@ -5,7 +5,7 @@
 // fs/namei.c (lookups and readdir hold the directory's i_rwsem shared, so
 // no split runs under them), at b90c984d615e; see
 // LICENSES.md#linux-kernel-credits.
-// NARF source: drivers/fs/ext2/src/volume/dir_seq.rs at 84787f2e98da,
+// NARF source: drivers/fs/ext2/src/volume/dir_seq.rs at f88524612,
 // https://github.com/hodgesds/narf (the read check this scenario judges).
 
 //! Lookups and readdir of an indexed directory racing leaf splits.
@@ -42,17 +42,18 @@ const SPLIT_NAMES: usize = 210;
 /// How long the paused read is waited for.
 const PARK_WAIT: Duration = Duration::from_secs(10);
 
-/// One leaf of a one-level index, as `debugfs htree` shows it.
-struct Leaf {
+/// One leaf of an index, as `debugfs htree` shows it.
+pub(crate) struct Leaf {
     /// The index's lowest hash for this leaf.
-    start: u32,
+    pub(crate) start: u32,
     /// Its names: (hash, minor, inode, name).
-    names: Vec<(u32, u32, u32, String)>,
+    pub(crate) names: Vec<(u32, u32, u32, String)>,
 }
 
-/// `debugfs htree <dir>`: the root's hash version and the leaves in hash
-/// order. `None` unless the index has one level.
-fn leaves(image: &Path, dir: &str) -> Option<(u8, Vec<Leaf>)> {
+/// `debugfs htree <dir>`: the root's hash version, the index's indirect
+/// levels, and the leaves in hash order. `None` for an unindexed
+/// directory.
+pub(crate) fn leaves(image: &Path, dir: &str) -> Option<(u8, u32, Vec<Leaf>)> {
     let out = std::process::Command::new("debugfs")
         .args(["-R", &format!("htree {dir}")])
         .arg(image)
@@ -107,7 +108,7 @@ fn leaves(image: &Path, dir: &str) -> Option<(u8, Vec<Leaf>)> {
             }
         }
     }
-    (levels == Some(0)).then_some((version?, leaves))
+    Some((version?, levels?, leaves))
 }
 
 /// The volume's `s_hash_seed`, from the UUID-shaped string `dumpe2fs`
@@ -224,8 +225,13 @@ fn listed_once(listed: &[ReaddirEntry], expected: &[&str]) -> Result<(), String>
 pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     let name = format!("dirrace-{seed}");
     let fx = fixture::build(&o.workdir, &name, &fixture::Spec::root(), seed);
-    let (version, leaves) =
-        leaves(&fx.image, "/usr/lib").ok_or("/usr/lib is not a one-level indexed directory")?;
+    let (version, levels, leaves) =
+        leaves(&fx.image, "/usr/lib").ok_or("/usr/lib is not an indexed directory")?;
+    if levels != 0 {
+        return Err(format!(
+            "/usr/lib has {levels} indirect levels, wants a one-level index"
+        ));
+    }
     if leaves.len() < 4 {
         return Err(format!("/usr/lib has {} leaves, wants 4", leaves.len()));
     }

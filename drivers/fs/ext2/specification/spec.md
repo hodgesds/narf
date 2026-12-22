@@ -408,6 +408,25 @@ A device without `BlockFeature::Discard` fails the ioctl with
     the inode; after it the error is recorded.
   - LINUX-GAP: a full one-block linear directory grows linearly; it is not
     converted to an index (`make_indexed_dir`).
+- **HTREE lookups read the index, not the directory** (`dir_mut.rs`,
+  `ext4_dx_find_entry`). A name in an indexed directory is looked for in
+  the leaf `dx_probe` chooses for its hash, then in each next leaf whose
+  index hash continues that hash (the low bit, `ext4_htree_next_block`),
+  and nowhere else: a cold lookup reads the index levels and one leaf.
+  `dir_lookup` and `dir_locate` (the entry a delete or rename changes)
+  share it. `.` and `..` are looked for in the first block only.
+  - A name filed in a leaf its hash does not reach is `NotFound`, as in
+    Linux, which does not scan an indexed directory for a name the index
+    misses.
+  - `ERR_BAD_DX_DIR` (a bad root or node, also a record that fails
+    `__ext4_check_dir_entry` in a searched leaf) is logged and the
+    directory is scanned linearly. A searched block past `i_size`, a hole,
+    a failed read or checksum fails the lookup.
+  - Nodes read stepping to a continuing leaf are checked as `dx_probe`
+    checks the nodes on its path (Linux does not check them), so a bad
+    `count` is `ERR_BAD_DX_DIR`, not a read past the block.
+  - LINUX-GAP: a no-key lookup in an encrypted directory still scans
+    linearly (Linux decodes the dirhash from the no-key name and probes).
 - **Namespace changes keep a no-journal-safe order** (`dir_mut.rs`).
   - A new inode is written before its dirent, which is the commit. A
     failure before it clears the inode slot, then frees its data block.
