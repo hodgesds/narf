@@ -2500,14 +2500,14 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     // region was just touched by cow_split_on_write
                     // so it definitely exists.
                     // SAFETY: Valid memory or trusted environment
-                    let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
+                    let remapped = unsafe { as_arc.remap_page(v) };
                     // Reclaim can take the page between this fault and the
                     // remap. Its leaf is then a swap entry: the retried
                     // access faults again and pages it back in.
-                    if !remap_ok && as_arc.is_page_swapping(v) {
+                    if remapped == Err(narf_memory::AddressSpaceError::InSwap) {
                         return;
                     }
-                    if remap_ok {
+                    if remapped.is_ok() {
                         // A COW split heals without I/O: a minor fault.
                         narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),

@@ -219,6 +219,33 @@ mod x86_64 {
     }
     kernel_test_in!("memory/swap", smoke_swap_out_after_fork);
 
+    /// A write fault gives a page its private copy first and repoints the leaf
+    /// second. Reclaim between the two leaves the page alone: the leaf still
+    /// maps the shared original.
+    fn smoke_swap_skips_unfinished_cow_break() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3328_0000;
+        run(|| {
+            let parent = space()?;
+            map(&parent, BASE, &[0x55])?;
+            // SAFETY: the parent is a live, inactive address space.
+            let child =
+                unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork failed"))?;
+            // SAFETY: the fixture's live root and shared page.
+            unsafe { parent.cow_split_on_write(va(BASE, 0)) }
+                .map_err(|_| TestResult::Fail("COW split"))?;
+            // SAFETY: the fixture's live root and private resident page.
+            let done = unsafe { parent.swap_out_private_batch(va(BASE, 0), 1) };
+            check(done == Ok(0), "swapped a page whose leaf is not its own")?;
+            // SAFETY: as above.
+            unsafe { parent.remap_page(va(BASE, 0)) }
+                .map_err(|_| TestResult::Fail("remap after the split"))?;
+            swap_out(&parent, BASE, 0, 1)?;
+            check(reads(&parent, va(BASE, 0), 0x55), "the private copy")?;
+            check(reads(&child, va(BASE, 0), 0x55), "the shared original")
+        })
+    }
+    kernel_test_in!("memory/swap", smoke_swap_skips_unfinished_cow_break);
+
     // ── mremap ───────────────────────────────────────────────────────────
 
     /// Moving a mapping moves its swapped pages; a truncated tail's slots
@@ -345,6 +372,27 @@ mod x86_64 {
         })
     }
     kernel_test_in!("memory/swap", smoke_swap_entries_keep_their_page_table);
+
+    /// MADV_DONTNEED drops swapped pages, but like resident ones not those of
+    /// a locked mapping.
+    fn smoke_swap_dontneed_keeps_locked() -> TestResult {
+        const BASE: u64 = 0x0000_0080_33E8_0000;
+        run(|| {
+            let space = space()?;
+            map(&space, BASE, &[0x95, 0x96])?;
+            swap_out(&space, BASE, 0, 2)?;
+            space
+                .mlock_range_onfault(va(BASE, 1), PAGE)
+                .map_err(|_| TestResult::Fail("mlock2(MLOCK_ONFAULT)"))?;
+            space
+                .madvise_dontneed(va(BASE, 0), 2 * PAGE)
+                .map_err(|_| TestResult::Fail("MADV_DONTNEED"))?;
+            check(resident() == 1, "wrong slots freed")?;
+            check(reads(&space, va(BASE, 0), 0), "dropped page is not zero")?;
+            check(reads(&space, va(BASE, 1), 0x96), "locked page was dropped")
+        })
+    }
+    kernel_test_in!("memory/swap", smoke_swap_dontneed_keeps_locked);
 
     // ── VMA operations exclude swap I/O ──────────────────────────────────
 

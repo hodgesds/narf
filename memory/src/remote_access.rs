@@ -22,7 +22,8 @@
 //! space (a fork sibling, the vDSO master) still maps.
 
 use super::{
-    lock_address_space_shared_mapping_transaction, AddressSpace, RegionPerms, StackGrowthLimits,
+    lock_address_space_shared_mapping_transaction, AddressSpace, AddressSpaceError, RegionPerms,
+    StackGrowthLimits,
 };
 use crate::{PhysAddr, VirtAddr};
 
@@ -303,11 +304,13 @@ impl AddressSpace {
                     // retire every CPU's cached translation of the old one).
                     // A PROT_NONE page has no leaf to repoint.
                     // SAFETY: forwarded caller contract.
-                    if !prot_none && unsafe { self.remap_page(VirtAddr::new(page)) }.is_err() {
-                        // Reclaim may already have taken the private copy;
-                        // the next pass faults it back in.
-                        if !self.is_page_swapping(VirtAddr::new(page)) {
-                            return false;
+                    if !prot_none {
+                        // SAFETY: forwarded caller contract.
+                        match unsafe { self.remap_page(VirtAddr::new(page)) } {
+                            // Reclaim already took the private copy: the next
+                            // pass faults it back in.
+                            Ok(()) | Err(AddressSpaceError::InSwap) => {}
+                            Err(_) => return false,
                         }
                     }
                 }

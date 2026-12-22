@@ -402,6 +402,7 @@ fn mremap_core_limited(
         let lpid = task_to_pid_raw(task).unwrap_or(task);
         let as_key = shm_as_key_ref(as_ref);
         shm_register_as_owner(as_key, lpid);
+        let _quiesced = as_ref.quiesce_swap();
         let shm_transaction = shm_mapping_transaction(as_key);
         let _shm_guard = shm_transaction.lock();
 
@@ -579,6 +580,7 @@ fn mremap_core_limited(
     let lpid = task_to_pid_raw(task).unwrap_or(task);
     let as_key = shm_as_key_ref(as_ref);
     shm_register_as_owner(as_key, lpid);
+    let quiesced = as_ref.quiesce_swap();
     let shm_transaction = shm_mapping_transaction(as_key);
     let _shm_guard = shm_transaction.lock();
 
@@ -896,6 +898,8 @@ fn mremap_core_limited(
         },
         |&(destination, _)| destination,
     )?;
+    // The population may page in.
+    drop(quiesced);
     as_ref.finish_relocation_population(moved.1);
     Ok(moved.0)
 }

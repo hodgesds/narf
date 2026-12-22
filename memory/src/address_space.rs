@@ -58,7 +58,7 @@ pub use shared_relocation::with_revoked_shared_frames;
 pub(crate) use shared_relocation::{
     __shared_alias_census, __test_fail_shared_revocation_prepare_at,
 };
-pub use vma_lock::{install_vma_wait_hook, VmaWaitHook};
+pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
 /// Serializes creation and replacement of externally-owned shared aliases.
 ///
@@ -316,6 +316,25 @@ fn guard_masked<'a>(
     } else {
         masked
     }
+}
+
+/// `slots` (backing for the pages from `base`) with every page zeroed that a
+/// swap-out batch holds, so that no installer maps it over the swap entry.
+#[cfg(target_arch = "x86_64")]
+fn evicting_masked<'a>(
+    swap_pages: &BTreeMap<u64, SwapPageState>,
+    base: u64,
+    slots: alloc::borrow::Cow<'a, [PhysAddr]>,
+) -> alloc::borrow::Cow<'a, [PhysAddr]> {
+    let end = base.saturating_add((slots.len() as u64) << 12);
+    if swap_pages.range(base..end).next().is_none() {
+        return slots;
+    }
+    let mut masked = slots.into_owned();
+    for (&page, _) in swap_pages.range(base..end) {
+        masked[((page - base) >> 12) as usize] = PhysAddr::new(0);
+    }
+    alloc::borrow::Cow::Owned(masked)
 }
 
 /// True when `new` removes READ or WRITE that `old` grants: the protection
@@ -1612,7 +1631,7 @@ enum SwapPageState {
     /// flight, so a fault waits (retries) until the batch publishes
     /// `Swapped` or restores the leaf, and the VMA operations
     /// (munmap, mprotect, MADV_DONTNEED, mremap, fork) wait for the batch
-    /// before they start (see [`vma_lock`]); migration, `remap_page` and the
+    /// before they start (see `vma_lock`); migration, `remap_page` and the
     /// OOM reaper refuse the page. `refused` is set when a pin or a kernel
     /// write reaches `phys` through this metadata after the batch selected
     /// the page: the snapshot may predate it, so publication keeps the page
@@ -1691,10 +1710,9 @@ impl RegionTable {
         }
     }
 
-    /// Whether a swap batch holds a page of `[lo, hi)`. Taking the VMA lock
-    /// waits for the batches in flight, so a VMA operation only sees one if
-    /// its caller could not wait (see [`vma_lock`]), and then refuses the
-    /// range.
+    /// Whether a swap batch holds a page of `[lo, hi)`. A VMA operation sees
+    /// one only if its caller did not wait for the batches in flight
+    /// ([`AddressSpace::quiesce_swap`]), and then refuses the range.
     fn swap_in_transit(&self, lo: u64, hi: u64) -> bool {
         self.swap_pages.range(lo..hi).any(|(_, state)| {
             matches!(
@@ -2915,6 +2933,9 @@ pub enum AddressSpaceError {
     Pinned,
     /// No online, allowed node exists in a strictly slower memory tier.
     NoDemotionTarget,
+    /// The page is in swap, or on its way there or back. Its leaf is not a
+    /// mapping: an access faults and pages it in.
+    InSwap,
 }
 
 /// Failure from a fixed-target relocation after Linux-style destructive
@@ -3061,7 +3082,7 @@ pub struct AddressSpace {
     /// equivalent lock per AS (rather than global) lets unrelated processes
     /// mutate their VMAs concurrently while making limit admission +
     /// MAP_FIXED replacement + publication indivisible to CLONE_VM peers.
-    /// Taking it waits for the swap batches in flight; see [`vma_lock`].
+    /// While it is held no swap batch starts; see `vma_lock`.
     vma_transaction: vma_lock::VmaLock,
     /// Deferred remote-TLB-flush quarantine — the mmu_gather-across-
     /// operations batching Linux uses for unmap storms. An eligible unmap
@@ -3775,6 +3796,20 @@ impl AddressSpace {
         self.membarrier_task_state
             .fetch_or(bits, core::sync::atomic::Ordering::AcqRel)
             & MEMBARRIER_STATE_MASK
+    }
+
+    /// Keep pages of this address space from going to or coming back from
+    /// swap until the guard is dropped, after waiting for those on their way.
+    /// The wait may sleep.
+    ///
+    /// Taken around a VMA operation (`mprotect`, `munmap`, a destructive
+    /// `MAP_FIXED`, `mremap`, ...), just before its first spinlock: the
+    /// operation refuses a range with a page in transit, and cannot wait for
+    /// the page itself. The caller must not hold a spinlock, and must not
+    /// touch user memory or fault a page in before it drops the guard, since
+    /// a swapped-out page could not come back.
+    pub fn quiesce_swap(&self) -> SwapQuiesced<'_> {
+        self.vma_transaction.quiesce_swap()
     }
 
     /// Run one compound VMA mutation while excluding CLONE_VM peers.
@@ -10816,7 +10851,8 @@ impl AddressSpace {
     /// Emits page-aligned contiguous runs of resident (`phys != 0`),
     /// non-transitioning pages drawn only from regions the swap executor
     /// accepts — private anonymous mappings (not `SHARED` / `FILE_DEMAND` /
-    /// `COW` / `LOCKED`) with non-zero prot — so the runs feed
+    /// `LOCKED`) with non-zero prot, and in them the pages no other address
+    /// space or KSM shares — so the runs feed
     /// [`crate::reclaim::plan_reclaim_ranges`] and then
     /// [`Self::swap_out_reclaim_plan`] without the executor rejecting them.
     /// `mapcount` is 1 and `expected_free_pages` equals the run length because
@@ -11001,7 +11037,7 @@ impl AddressSpace {
     /// atomically under the region lock; a failed write restores every leaf
     /// and the records are dropped. Shared, file-backed, locked, lazy, and
     /// already-transitioning pages are rejected, and nothing is swapped out
-    /// (`Ok(0)`) while a VMA operation runs or waits (see [`vma_lock`]).
+    /// (`Ok(0)`) while a VMA operation runs or waits (see `vma_lock`).
     ///
     /// Some pages of the run are skipped and stay resident with their leaves;
     /// the count returned excludes them:
@@ -11012,6 +11048,7 @@ impl AddressSpace {
     ///   it was `Evicting`, even if the pin is already gone;
     /// - a page whose frame another address space still maps after a fork, or
     ///   KSM shares: evicting it here would free nothing;
+    /// - a page whose leaf does not map its frame (yet);
     /// - the end of the run, if swap space is too fragmented to hold it all.
     ///
     /// # Safety
@@ -11070,6 +11107,16 @@ impl AddressSpace {
                 // fork or KSM shares is skipped the same way; it cannot
                 // become shared during the batch, which excludes both.
                 if swap_must_keep(phys) {
+                    continue;
+                }
+                // A write fault that just gave the page a private copy has
+                // not repointed the leaf yet (`remap_page`): what the leaf
+                // maps is still the shared original. From the record below
+                // on, only this batch changes the leaf.
+                // SAFETY: the region lock keeps this live root's tables.
+                if unsafe { crate::x86_64::paging::translate(self.root, VirtAddr::new(va)) }
+                    != Some(phys)
+                {
                     continue;
                 }
                 victims.push((
@@ -11356,131 +11403,33 @@ impl AddressSpace {
         use crate::x86_64::paging::{map_4kb_demand, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
         // Swap faults are resolved before anonymous/file demand allocation.
-        // Evicting/Loading means another CPU owns the transition; returning Ok
-        // retries the instruction until that bounded batch publishes a leaf.
-        // An Evicting page's leaf may already be its swap entry while the
-        // backend write is still pending (the swap-out snapshots the frame
-        // only after unmapping it and retiring every translation). Its slot
-        // is not readable yet, so the fault must not page in: it waits, as a
-        // Linux fault waits on the locked swap-cache folio, and retries until
-        // the batch publishes Swapped (the slot then holds the data) or
-        // restores the leaf (a failed write or a refused page). A VMA
-        // operation in progress makes the fault retry too: the page must not
-        // be in transit under it (see `vma_lock`).
-        let swap_requests = {
-            let mut table = self.regions.lock();
-            // A guard marker wins over any swap state (see claim_demand_page).
-            if table.guard_pages.contains(&v) {
-                return Err(AddressSpaceError::GuardPage);
-            }
-            match table.swap_pages.get(&v).copied() {
-                Some(SwapPageState::Evicting { .. }) | Some(SwapPageState::Loading) => {
-                    return Ok(())
+        let mut attempt = 0;
+        loop {
+            match self.claim_swap_in(v)? {
+                SwapInClaim::Resident => break,
+                // Wait here rather than by retrying the access: a fault of
+                // the kernel's own access has interrupts masked, and the
+                // batch or VMA operation it waits for may need this CPU.
+                SwapInClaim::Busy if vma_lock::pause(attempt) => {
+                    attempt = attempt.saturating_add(1);
                 }
-                Some(SwapPageState::Swapped) => {
-                    let Some(transition) = self.vma_transaction.begin_swap_transition() else {
-                        return Ok(());
-                    };
-                    let region = table.containing(v).ok_or(AddressSpaceError::Unmapped)?;
-                    // Swap-in publishes a leaf with the VMA's permissions,
-                    // which for PROT_NONE would be an accessible user leaf.
-                    // Only a forced remote access can reach here for one.
-                    if region.perms.prot_only().0 == 0 {
-                        return Err(AddressSpaceError::NotImplemented);
-                    }
-                    let index = ((v - region.base.as_u64()) >> 12) as usize;
-                    if region.phys.get(index).is_none_or(|phys| phys.raw() != 0) {
-                        return Err(AddressSpaceError::NotImplemented);
-                    }
-                    // The swap backend picks the frame later, and it is always
-                    // allocator RAM, so this leaf is write-back whatever the
-                    // region requested. A zero frame makes
-                    // `effective_memory_type` answer write-back without a
-                    // RAM lookup; the request could only have been refused.
-                    let flags = user_leaf_flags(
-                        region.perms,
-                        region.perms.contains(RegionPerms::WRITE),
-                        PhysAddr::new(0),
-                    );
-                    // Read-ahead consecutive swapped leaves in this VMA. The
-                    // faulting page is first, followed by increasing VAs, so
-                    // a sequential workload consumes the complete contiguous
-                    // slot run with one backend/PTE transaction.
-                    let region_end = region.base.as_u64().saturating_add(region.len);
-                    let mut requests = Vec::with_capacity(crate::swap::swap_batch_pages());
-                    let mut cursor = v;
-                    while cursor < region_end && requests.len() < crate::swap::swap_batch_pages() {
-                        if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped) {
-                            break;
-                        }
-                        requests.push(crate::swap::SwapInRequest {
-                            pml4_phys: self.root,
-                            virt: VirtAddr::new(cursor),
-                            flags,
-                        });
-                        cursor = cursor.saturating_add(4096);
-                    }
-                    for request in &requests {
-                        table
-                            .swap_pages
-                            .insert(request.virt.as_u64(), SwapPageState::Loading);
-                    }
-                    Some((requests, transition))
-                }
-                None => None,
-            }
-        };
-        // `_transition` is held until every record is settled again.
-        if let Some((requests, _transition)) = swap_requests {
-            let loaded = crate::swap::swap_in_batch_owned(&requests, |frames| {
-                let mut table = self.regions.lock();
-                for (request, phys) in requests.iter().zip(frames) {
-                    let va = request.virt.as_u64();
-                    assert_eq!(
-                        table.swap_pages.get(&va),
-                        Some(&SwapPageState::Loading),
-                        "swap-in ownership transition changed before publish"
-                    );
-                    {
-                        let region = table
-                            .containing_backing_mut(va)
-                            .expect("swap-in region disappeared during transaction");
-                        let index = ((va - region.base.as_u64()) >> 12) as usize;
-                        assert_eq!(region.phys[index], PhysAddr::new(0));
-                        region.store_backing(index, *phys);
-                    }
-                    // Swapped back in: one more resident page (in-place
-                    // backing write, invisible to the insert/remove
-                    // accounting primitives).
-                    table.acct.resident_pages = table.acct.resident_pages.saturating_add(1);
-                    // Faulted back in and resident again → re-record its rmap.
-                    crate::rmap::add(*phys, self.root, VirtAddr::new(va));
-                    table.swap_pages.remove(&va);
-                }
-            });
-            let error = match loaded {
-                Ok(_) => {
+                // Not a task. Returning Ok retries the access.
+                SwapInClaim::Busy => return Ok(()),
+                SwapInClaim::Batch(batch) => {
+                    self.load_swapped_pages(&batch)
+                        .map_err(|error| match error {
+                            crate::swap::SwapError::ReclaimPressure(ticket) => {
+                                AddressSpaceError::ReclaimPressure(ticket)
+                            }
+                            _ => AddressSpaceError::OutOfRange,
+                        })?;
                     // A swap-in resolves the fault with I/O: a major fault.
-                    // The batch may have read ahead, but this counts the
-                    // one faulting page only.
+                    // The batch may have read ahead, but this counts the one
+                    // faulting page only.
                     Self::note_fault(fault_task, true);
                     return Ok(());
                 }
-                Err(error) => error,
-            };
-            let mut table = self.regions.lock();
-            for request in requests {
-                let va = request.virt.as_u64();
-                if table.swap_pages.get(&va) == Some(&SwapPageState::Loading) {
-                    table.swap_pages.insert(va, SwapPageState::Swapped);
-                }
             }
-            return Err(match error {
-                crate::swap::SwapError::ReclaimPressure(ticket) => {
-                    AddressSpaceError::ReclaimPressure(ticket)
-                }
-                _ => AddressSpaceError::OutOfRange,
-            });
         }
         let claim = self.claim_demand_page_mode(v, force, |phys, perms| {
             // A forced remote access to a backed PROT_NONE page needs the
@@ -12952,6 +12901,8 @@ impl AddressSpace {
             return Ok(());
         }
         let transitioning = {
+            // Not held for the population below, which pages in.
+            let _quiesced = self.quiesce_swap();
             let _vma_guard = self.vma_transaction.lock();
             let huge = self.huge_regions.lock();
             let mut g = self.regions.lock();
@@ -13010,24 +12961,16 @@ impl AddressSpace {
             unsafe { self.demand_alloc_page(VirtAddr::new(va)) }.map_err(mlock_population_error)?;
             // `demand_alloc_page` returns Ok when a peer owns this page's
             // ticket or a swap transition is in progress. mlock cannot claim
-            // eager population completed until backing is visible; a swap
-            // transition ends by itself, so that page is tried again.
-            let (backed, swapped) = {
+            // eager population completed until backing is visible.
+            let backed = {
                 let regions = self.regions.lock();
                 let Some(region) = regions.containing(va) else {
                     return Err(AddressSpaceError::LockFailed);
                 };
                 let index = ((va - region.base.as_u64()) >> 12) as usize;
-                (
-                    region.phys.get(index).is_some_and(|phys| phys.raw() != 0),
-                    regions.swap_pages.contains_key(&va),
-                )
+                region.phys.get(index).is_some_and(|phys| phys.raw() != 0)
             };
             if !backed {
-                if swapped {
-                    vma_lock::pause();
-                    continue;
-                }
                 return Err(AddressSpaceError::LockFailed);
             }
             cursor = va.saturating_add(4096);
@@ -13618,8 +13561,7 @@ impl AddressSpace {
             .filter(|end| *end <= Self::USER_HALF_END)
             .ok_or(AddressSpaceError::OutOfRange)?;
 
-        // Linux zaps under `mmap_lock` and the page-table lock; here the VMA
-        // lock is what waits for a page on its way to or from swap.
+        let _quiesced = self.quiesce_swap();
         let _vma_guard = self.vma_transaction.lock();
         // Reject holes before clearing any backing. madvise is a hint, but
         // Linux still reports ENOMEM when part of the requested range is not
@@ -13648,7 +13590,20 @@ impl AddressSpace {
             if g.swap_in_transit(lo, hi) {
                 return Err(AddressSpaceError::NotImplemented);
             }
-            self.discard_swap_range(&mut g, lo, hi);
+            if !g.swap_pages.is_empty() {
+                // As below, a LOCKED region keeps its pages.
+                let mut cursor = lo;
+                while let Some(region) = g.containing(cursor) {
+                    let end = region.base.as_u64().saturating_add(region.len).min(hi);
+                    if !region.perms.contains(RegionPerms::LOCKED) {
+                        self.discard_swap_range(&mut g, cursor, end);
+                    }
+                    cursor = end;
+                    if cursor >= hi {
+                        break;
+                    }
+                }
+            }
             // Nothing below fails. Fire in this
             // region-lock hold, before any leaf or frame of the range retires.
             self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::Clear);
@@ -14828,6 +14783,13 @@ impl AddressSpace {
                     slice,
                     r.perms.contains(RegionPerms::SHARED),
                 );
+                // A swap-out batch still owns the frames it is writing: the
+                // leaf holds its swap entry.
+                let slice = evicting_masked(
+                    &regions.swap_pages,
+                    r.base.as_u64() + ((first as u64) << 12),
+                    slice,
+                );
                 let slice: &[PhysAddr] = &slice;
                 let cow_counts = r
                     .perms
@@ -15216,6 +15178,10 @@ impl AddressSpace {
                 false
             }
         };
+        // Both before the first spinlock: one may sleep, the other allocates
+        // a record per swapped-out page.
+        let quiesced = self.quiesce_swap();
+        let swap_records = self.fork_swap_records();
         // Linearize the parent topology snapshot before taking the shared-
         // owner transaction. The child is not scheduler-visible during
         // construction. Release the VMA transaction once regular/huge
@@ -15305,7 +15271,7 @@ impl AddressSpace {
             // its own reference to the swap slot instead.
             // SAFETY: the parent's region lock is held with nothing in
             // transit, and the child is unpublished.
-            unsafe { self.fork_swap_pages_into(&g, &child, &mut child_regions) }?;
+            unsafe { self.fork_swap_pages_into(&g, &child, &mut child_regions, swap_records) }?;
             // `copy_page_range` copies guard PTE markers into the child. Only
             // markers inside a region the child actually received carry over.
             for &page in &g.guard_pages {
@@ -15333,6 +15299,7 @@ impl AddressSpace {
         }
         child.protection_keys.copy_from(&self.protection_keys);
         drop(vma_guard);
+        drop(quiesced);
 
         // Private hugetlb mappings are copied eagerly. The hugepage pool has
         // no sub-page COW metadata, so sharing a writable hardware block leaf
@@ -16063,6 +16030,11 @@ impl AddressSpace {
             if region.phys.get(page_idx).copied() != Some(expected_src) {
                 return Err(()); // raced: no longer maps the source
             }
+            // A swap-out batch took the page once its other owners were gone:
+            // its leaf is the batch's swap entry, not a mapping of the source.
+            if regions.swap_pages.contains_key(&v) {
+                return Err(());
+            }
             // A pin taken through this space since the caller's check: this
             // owner keeps the pinned frame (Linux try_to_migrate_one backs
             // off a folio_maybe_dma_pinned page). Pins are taken under this
@@ -16502,7 +16474,7 @@ impl AddressSpace {
         // its swap-out batch is about to free. The swap fault path owns
         // those pages; a NUMA hint fault that lands here falls back to it.
         if g.swap_pages.contains_key(&v) {
-            return Err(AddressSpaceError::NotImplemented);
+            return Err(AddressSpaceError::InSwap);
         }
         let region = g
             .iter()
@@ -16699,8 +16671,11 @@ impl AddressSpace {
                 return false;
             }
             // SAFETY: cow_split_on_write just touched this region's page.
-            if unsafe { self.remap_page(vaddr) }.is_err() {
-                return false;
+            match unsafe { self.remap_page(vaddr) } {
+                // Reclaim took the private copy: the write faults it back in,
+                // writable.
+                Ok(()) | Err(AddressSpaceError::InSwap) => {}
+                Err(_) => return false,
             }
         }
         true
@@ -17017,6 +16992,10 @@ impl AddressSpace {
                 regions.swap_pages.remove(&page.as_u64());
             }
             crate::swap::swap_discard_batch_noalloc(&mut entries[..count], &mut slots[..count]);
+            // Interrupts stay off for the whole range, as they do while the
+            // resident pages of a range are unmapped: answer the CPUs that
+            // wait for this one to acknowledge a shootdown.
+            narf_lib::sync::service_masked_work();
         }
     }
 
@@ -17114,19 +17093,69 @@ impl AddressSpace {
         }
     }
 
+    /// The keys a fork child's swap records will need, inserted before the
+    /// fork takes its spinlocks: under them the allocator may not reclaim,
+    /// and a heavily swapped process forks when memory is short. The records
+    /// say `Loading` until [`Self::fork_swap_pages_into`] stores the entry.
+    #[inline(never)]
+    fn fork_swap_records(&self) -> BTreeMap<u64, SwapPageState> {
+        let mut records = BTreeMap::new();
+        let mut keys = [0u64; SWAP_LEAF_BATCH];
+        let mut cursor = 0;
+        loop {
+            let count = {
+                let regions = self.regions.lock();
+                let mut count = 0;
+                for (&va, _) in regions.swap_pages.range(cursor..).take(SWAP_LEAF_BATCH) {
+                    keys[count] = va;
+                    count += 1;
+                }
+                count
+            };
+            for &key in &keys[..count] {
+                records.insert(key, SwapPageState::Loading);
+                cursor = key + 4096;
+            }
+            if count < SWAP_LEAF_BATCH {
+                return records;
+            }
+        }
+    }
+
     /// Give a fork child this address space's swapped-out pages (the swap
     /// half of Linux `copy_nonpresent_pte`): each slot gains a reference and
     /// the child a leaf naming it. Whichever of the two touches the page
     /// first reads its own copy back; the slot is freed when neither needs
     /// it any more. Pages the child already received stay its own to release
-    /// if this fails.
+    /// if this fails. `records` is [`Self::fork_swap_records`]'s.
     ///
     /// # Safety
     /// The caller holds this address space's region lock over `regions` with
     /// no page in transit, and `child` is a fresh, unpublished fork child
     /// whose region table is `child_regions`.
-    #[inline(never)]
     unsafe fn fork_swap_pages_into(
+        &self,
+        regions: &RegionTable,
+        child: &AddressSpace,
+        child_regions: &mut RegionTable,
+        records: BTreeMap<u64, SwapPageState>,
+    ) -> Result<(), AddressSpaceError> {
+        child_regions.swap_pages = records;
+        // SAFETY: forwarded caller contract.
+        let copied = unsafe { self.copy_swap_pages_into(regions, child, child_regions) };
+        // Pages the child did not receive, or that left swap meanwhile.
+        child_regions
+            .swap_pages
+            .retain(|_, state| *state == SwapPageState::Swapped);
+        copied
+    }
+
+    /// The loop of [`Self::fork_swap_pages_into`].
+    ///
+    /// # Safety
+    /// As there.
+    #[inline(never)]
+    unsafe fn copy_swap_pages_into(
         &self,
         regions: &RegionTable,
         child: &AddressSpace,
@@ -17172,12 +17201,160 @@ impl AddressSpace {
             }
         }
     }
+
+    /// Look up the swap record of the page at `v` and, if the page is swapped
+    /// out, take it and the swapped pages after it out of the table to be
+    /// read back.
+    ///
+    /// Evicting/Loading means another CPU owns the transition, which ends
+    /// when that bounded batch publishes a leaf. An Evicting page's leaf may
+    /// already be its swap entry while the backend write is still pending
+    /// (the swap-out snapshots the frame only after unmapping it and retiring
+    /// every translation). Its slot is not readable yet, so a fault must not
+    /// page in: it waits, as a Linux fault waits on the locked swap-cache
+    /// folio, and retries until the batch publishes Swapped (the slot then
+    /// holds the data) or restores the leaf (a failed write or a refused
+    /// page). A VMA operation in progress makes the fault retry too: the page
+    /// must not be in transit under it (see `vma_lock`).
+    ///
+    /// The pages of a `PROT_NONE` region stay where they are.
+    #[inline(never)]
+    fn claim_swap_in(&self, v: u64) -> Result<SwapInClaim<'_>, AddressSpaceError> {
+        let mut table = self.regions.lock();
+        // A guard marker wins over any swap state (see claim_demand_page).
+        if table.guard_pages.contains(&v) {
+            return Err(AddressSpaceError::GuardPage);
+        }
+        match table.swap_pages.get(&v) {
+            None => return Ok(SwapInClaim::Resident),
+            Some(SwapPageState::Evicting { .. } | SwapPageState::Loading) => {
+                return Ok(SwapInClaim::Busy)
+            }
+            Some(SwapPageState::Swapped) => {}
+        }
+        let Some(transition) = self.vma_transaction.begin_swap_transition() else {
+            return Ok(SwapInClaim::Busy);
+        };
+        let region = table.containing(v).ok_or(AddressSpaceError::Unmapped)?;
+        // A leaf published with the VMA's permissions would, for PROT_NONE,
+        // be an accessible user leaf. Only a forced remote access can reach
+        // here for one.
+        if region.perms.prot_only().0 == 0 {
+            return Err(AddressSpaceError::NotImplemented);
+        }
+        let index = ((v - region.base.as_u64()) >> 12) as usize;
+        if region.phys.get(index).is_none_or(|phys| phys.raw() != 0) {
+            return Err(AddressSpaceError::NotImplemented);
+        }
+        // The swap backend picks the frame later, and it is always allocator
+        // RAM, so this leaf is write-back whatever the region requested. A
+        // zero frame makes `effective_memory_type` answer write-back without
+        // a RAM lookup; the request could only have been refused.
+        let flags = user_leaf_flags(
+            region.perms,
+            region.perms.contains(RegionPerms::WRITE),
+            PhysAddr::new(0),
+        );
+        // Read-ahead consecutive swapped leaves in this VMA. The faulting
+        // page is first, followed by increasing VAs, so a sequential workload
+        // consumes the complete contiguous slot run with one backend/PTE
+        // transaction.
+        let region_end = region.base.as_u64().saturating_add(region.len);
+        let batch = crate::swap::swap_batch_pages();
+        let mut requests = Vec::with_capacity(batch);
+        let mut cursor = v;
+        while cursor < region_end && requests.len() < batch {
+            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped) {
+                break;
+            }
+            requests.push(crate::swap::SwapInRequest {
+                pml4_phys: self.root,
+                virt: VirtAddr::new(cursor),
+                flags,
+            });
+            cursor = cursor.saturating_add(4096);
+        }
+        for request in &requests {
+            table
+                .swap_pages
+                .insert(request.virt.as_u64(), SwapPageState::Loading);
+        }
+        Ok(SwapInClaim::Batch(SwapInBatch {
+            requests,
+            _transition: transition,
+        }))
+    }
+
+    /// Read a claimed batch back. On failure its pages are swapped out as
+    /// before.
+    #[inline(never)]
+    fn load_swapped_pages(&self, batch: &SwapInBatch<'_>) -> Result<(), crate::swap::SwapError> {
+        let loaded = crate::swap::swap_in_batch_owned(&batch.requests, |frames| {
+            let mut table = self.regions.lock();
+            for (request, phys) in batch.requests.iter().zip(frames) {
+                let va = request.virt.as_u64();
+                assert_eq!(
+                    table.swap_pages.get(&va),
+                    Some(&SwapPageState::Loading),
+                    "swap-in ownership transition changed before publish"
+                );
+                {
+                    let region = table
+                        .containing_backing_mut(va)
+                        .expect("swap-in region disappeared during transaction");
+                    let index = ((va - region.base.as_u64()) >> 12) as usize;
+                    assert_eq!(region.phys[index], PhysAddr::new(0));
+                    region.store_backing(index, *phys);
+                }
+                // Swapped back in: one more resident page (in-place
+                // backing write, invisible to the insert/remove
+                // accounting primitives).
+                table.acct.resident_pages = table.acct.resident_pages.saturating_add(1);
+                // Faulted back in and resident again → re-record its rmap.
+                crate::rmap::add(*phys, self.root, VirtAddr::new(va));
+                table.swap_pages.remove(&va);
+            }
+        });
+        let Err(error) = loaded else {
+            return Ok(());
+        };
+        let mut table = self.regions.lock();
+        for request in &batch.requests {
+            let va = request.virt.as_u64();
+            if table.swap_pages.get(&va) == Some(&SwapPageState::Loading) {
+                table.swap_pages.insert(va, SwapPageState::Swapped);
+            }
+        }
+        Err(error)
+    }
+}
+
+/// Pages claimed to be read back from swap, marked `Loading`.
+#[cfg(target_arch = "x86_64")]
+struct SwapInBatch<'a> {
+    requests: Vec<crate::swap::SwapInRequest>,
+    /// Held until every record is settled again.
+    _transition: vma_lock::SwapTransition<'a>,
+}
+
+/// What [`AddressSpace::claim_swap_in`] found.
+#[cfg(target_arch = "x86_64")]
+enum SwapInClaim<'a> {
+    /// The page is not in swap.
+    Resident,
+    /// The page is in transit, or a VMA operation excludes swap-in for now.
+    Busy,
+    Batch(SwapInBatch<'a>),
 }
 
 /// Pages are never swapped out where the page tables have no swap entries.
 #[cfg(not(target_arch = "x86_64"))]
 impl AddressSpace {
     fn discard_swap_range(&self, _regions: &mut RegionTable, _lo: u64, _hi: u64) {}
+
+    fn fork_swap_records(&self) -> BTreeMap<u64, SwapPageState> {
+        BTreeMap::new()
+    }
 
     unsafe fn copy_swap_leaves(
         &self,
@@ -17196,6 +17373,7 @@ impl AddressSpace {
         _regions: &RegionTable,
         _child: &AddressSpace,
         _child_regions: &mut RegionTable,
+        _records: BTreeMap<u64, SwapPageState>,
     ) -> Result<(), AddressSpaceError> {
         Ok(())
     }

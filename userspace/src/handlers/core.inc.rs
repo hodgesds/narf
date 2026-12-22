@@ -1517,6 +1517,17 @@ impl narf_filesystem::procfs::ProcFile for NarfMmOrphansFile {
     }
 }
 
+/// `narf_memory`'s wait for a swap batch. Yielding is enough while the batch
+/// only needs its CPU back; one that waits for a disk, or whose task has a
+/// lower real-time priority than this one, needs this task to sleep.
+fn wait_for_swap_batch(attempt: u32) -> bool {
+    const YIELDS: u32 = 16;
+    if attempt < YIELDS || narf_scheduler::stackful::current_stackful_waker().is_none() {
+        return cond_resched();
+    }
+    poll_blocking(narf_scheduler::narf_time::sleep_ms(1)).is_some()
+}
+
 /// Linux's killable folio wait: competitors sleep while one fault owns the
 /// page, and SIGKILL can end that sleep without cancelling the owner's I/O.
 fn wait_for_demand_owner(
@@ -1599,7 +1610,7 @@ fn proc_net_namespace(
 pub fn init_per_task_state() {
     bootstrap_init();
     narf_memory::address_space::install_demand_page_wait_hook(wait_for_demand_owner);
-    narf_memory::address_space::install_vma_wait_hook(cond_resched);
+    narf_memory::address_space::install_vma_wait_hook(wait_for_swap_batch);
     // Publish the descriptor-allocation bound to the fd table. Until this is
     // installed every table is unbounded, which is what the boot path needs
     // while it seeds stdio into tables whose tasks do not exist yet.
@@ -12252,6 +12263,7 @@ fn mprotect_core(
     prot: u32,
     key: Option<u8>,
 ) -> Result<(), i64> {
+    let _quiesced = as_ref.quiesce_swap();
     crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
         mprotect_unsplit(as_ref, base, len, prot, key)
     })

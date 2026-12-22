@@ -1988,7 +1988,8 @@ unsafe fn detach_empty_kernel_pt(root: PhysAddr, virt: VirtAddr, out: &mut [u64;
 }
 
 /// Detach (but do NOT free) the level-1 PT covering `virt` when it holds
-/// neither a present leaf nor a swap entry: clear its PD entry, unregister it, and push its frame —
+/// neither a present leaf nor a swap entry: clear its PD entry, unregister
+/// it, and push its frame —
 /// plus the PD's, when the detach empties the PD too — onto `out`. Returns
 /// true when a PT was detached.
 ///
