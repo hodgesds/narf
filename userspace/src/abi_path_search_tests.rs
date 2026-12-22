@@ -758,6 +758,44 @@ fn smoke_abi_path_search_listdir_in_a_chroot() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_path_search_listdir_in_a_chroot);
 
+/// `copy_mnt_ns` moves the root and the working directory of the task onto the
+/// copies of their mounts, so its walks start and check there as before.
+fn smoke_abi_path_search_in_a_copied_namespace() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    with_tmpfs("/ps", "size=1M", || {
+        fixture()?;
+        if call_symlink(ptr(c"priv/f"), ptr(c"/ps/last")) != Some(0) {
+            return Err("fixture: symlink failed");
+        }
+        let entered = call(Syscall::Chroot.raw(), a0(ptr(c"/ps"))) == Some(0)
+            && call(Syscall::Chdir.raw(), a0(ptr(c"/open"))) == Some(0)
+            && call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) == Some(0);
+        let paths = [
+            c"/last",
+            c"/middle/g",
+            c"/priv/f",
+            c"../last",
+            c"/open/o",
+            c"o",
+        ];
+        let found = as_other_user(|| paths.map(stat));
+        crate::handlers::clear_current_mount_namespace_for_test();
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        if !entered {
+            return Err("fixture: chroot, chdir or unshare failed");
+        }
+        if found[..4] != [Some(EACCES); 4] {
+            return Err("a copied mount namespace lost the search checks");
+        }
+        if found[4..] != [Some(0); 2] {
+            return Err("a copied mount namespace lost the caller's root or directory");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_path_search_in_a_copied_namespace);
+
 /// The inode of the directory that the last component of `path` is looked up
 /// in.
 fn parent_ino(path: &str) -> Option<u64> {

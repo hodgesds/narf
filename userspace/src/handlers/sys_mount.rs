@@ -437,6 +437,15 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     {
         match walk_mount_path(&source) {
             Ok(source) => source,
+            // A label may look like a path that leads nowhere.
+            Err(_)
+                if flags & SOURCE_IS_PATH == 0
+                    && fstype != "bind"
+                    && narf_filesystem::lookup_fstype(&fstype)
+                        .is_none_or(|fs_type| !fs_type.requires_device) =>
+            {
+                source.clone()
+            }
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;

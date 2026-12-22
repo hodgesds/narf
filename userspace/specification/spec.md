@@ -2570,8 +2570,10 @@ and to a `PT_INTERP` one alike. Nothing above the directory of `dirfd`, the work
 target of a `/proc` magic link is checked, since Linux does not walk there; NARF
 reaches a `dirfd` and a magic link's target by name, and a working directory too
 once the dcache has let go of its dentry or one above it (`search_by_name`), and
-leaves the way unchecked only when the name leads to the object held. Walks that the kernel makes for
-itself (usermode helpers, the program started at boot, core files) are not
+leaves the way unchecked only when the name leads to the object held. A copied
+mount namespace takes the root and the working directory of the task that made it
+along to the copies of their mounts (`move_fs_paths_into_copy`), so that its walks
+start there. Walks that the kernel makes for itself (usermode helpers, the program started at boot, core files) are not
 checked here.
 The result is a `CheckedPath`: the path, and the directory and last component
 the walk ended at, listed under the task while the value lives. Lookups by name

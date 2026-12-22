@@ -8360,6 +8360,8 @@ pub struct MountNamespace {
     /// namespace. `None` is the initial user namespace — every mount
     /// namespace built before any `unshare(CLONE_NEWUSER)`.
     owner: Option<Arc<dyn NsOwner>>,
+    /// The mounts copied from another namespace: theirs, and the copy's id.
+    copied: alloc::collections::BTreeMap<u64, u64>,
     store: MountStore,
 }
 
@@ -8513,6 +8515,7 @@ pub fn initial_mount_ns() -> Arc<MountNamespace> {
     let ns = Arc::new(MountNamespace {
         id: NS_INIT_ID_MNT,
         owner: None,
+        copied: alloc::collections::BTreeMap::new(),
         store: MountStore::Registry,
     });
     ns_tree_add(
@@ -8601,6 +8604,7 @@ impl MountNamespace {
         let ns = Arc::new(Self {
             id,
             owner,
+            copied: new_ids,
             store: MountStore::Owned(VfsRegistry {
                 inner: IrqSafeSpinLock::new(copied),
                 lookup,
@@ -8661,6 +8665,13 @@ impl MountNamespace {
         let _topology = propagation::TOPOLOGY.lock();
         let g = self.store().inner.lock();
         Self::from_mounts(&g, self.owner.as_ref(), owner)
+    }
+
+    /// The copy that this namespace was made with of the mount `id`, of the
+    /// namespace it is a copy of. The root and the working directory of the task
+    /// that made it go there (`copy_mnt_ns`).
+    pub fn copy_of(&self, id: u64) -> Option<u64> {
+        self.copied.get(&id).copied()
     }
 
     /// Stable namespace id (nsfs inode in Linux).

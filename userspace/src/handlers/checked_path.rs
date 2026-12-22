@@ -411,7 +411,7 @@ pub(crate) fn walk_literal_path(
     creds: PtraceCreds,
 ) -> Result<(CheckedPath, bool), i64> {
     let walked = walk_path_as(task, path, start, creds)?;
-    if !literal_dots_check(task, path).map_err(|errno| -errno)? {
+    if !literal_dots_check(task, path, creds).map_err(|errno| -errno)? {
         return Ok((walked, false));
     }
     // What the link leads to is not told before the way there is allowed.

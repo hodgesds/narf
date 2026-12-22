@@ -15273,10 +15273,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // the inherited Arc above.
     const CLONE_NEWNS: u64 = 0x0002_0000;
     if !share_thread && flags & CLONE_NEWNS != 0 {
-        install_mount_namespace(
-            child_tid.raw(),
-            snapshot_current_mount_namespace(child_ns_owner),
-        );
+        let snap = snapshot_current_mount_namespace(child_ns_owner);
+        move_fs_paths_into_copy(child_tid.raw(), &snap);
+        install_mount_namespace(child_tid.raw(), snap);
     }
 
     #[cfg(feature = "container")]

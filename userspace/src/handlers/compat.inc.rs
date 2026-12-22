@@ -711,6 +711,22 @@ fn initial_fs_path(task: u64) -> Option<FsPath> {
     Some(FsPath { dentry, mount_id, active })
 }
 
+/// `copy_mnt_ns`: the root and the working directory of `task`, which has an
+/// fs_struct of its own, are on the copies in `ns` of the mounts they were on.
+pub(crate) fn move_fs_paths_into_copy(task: u64, ns: &narf_filesystem::MountNamespace) {
+    let key = fs_key(task);
+    let mut shard = FS_PATH_TABLE[task_map_shard(key)].map.lock();
+    let paths = shard.as_mut().and_then(|entries| entries.get_mut(&key));
+    let Some(FsPaths { root, pwd }) = paths else {
+        return;
+    };
+    for pin in root.iter_mut().chain(core::iter::once(pwd)) {
+        if let Some(copy) = ns.copy_of(pin.mount_id) {
+            pin.mount_id = copy;
+        }
+    }
+}
+
 /// Upsert the pwd pin of the fs_struct keyed `key`, preserving the root
 /// pin. A new entry starts with `root: None` (the initial root).
 fn set_pwd_pin_key(key: u64, pwd: FsPath) {
@@ -863,8 +879,8 @@ pub fn task_roots_in(
 /// task on a mount stacked on this one, or beneath it, has the same path.
 ///
 /// LINUX-GAP: a pin names a mount of the table the task was in when it was
-/// taken, so after `unshare(CLONE_NEWNS)`, or once that mount was detached,
-/// the mount that the path reaches counts instead.
+/// taken, so once that mount was detached, the mount that the path reaches
+/// counts instead.
 fn task_dir_mounts(
     table: &narf_filesystem::VfsRegistry,
     keys: Option<&alloc::collections::BTreeSet<u64>>,
@@ -3284,8 +3300,8 @@ fn name_too_long_in(dir: &str, comp: &str) -> bool {
 /// Nothing on the way is checked here, so the caller's own walk, which follows a
 /// final symlink too, has to come first.
 pub(crate) fn literal_walk_check(task: u64, raw: &str) -> Result<(), i64> {
-    if literal_dots_check(task, raw)? {
-        literal_prefix_is_dir(task, raw)?;
+    if literal_dots_check(task, raw, PtraceCreds::Fs)? {
+        literal_prefix_is_dir(task, raw, PtraceCreds::Fs)?;
     }
     Ok(())
 }
@@ -3294,7 +3310,7 @@ pub(crate) fn literal_walk_check(task: u64, raw: &str) -> Result<(), i64> {
 /// the name ends in `/`, `/.` or `/..`, so that what it leads to has to be a
 /// directory, reached by FOLLOWING any final symlink (which is how Linux treats
 /// such a name even under `AT_SYMLINK_NOFOLLOW`).
-fn literal_dots_check(task: u64, raw: &str) -> Result<bool, i64> {
+fn literal_dots_check(task: u64, raw: &str, creds: PtraceCreds) -> Result<bool, i64> {
     let bytes = raw.as_bytes();
     let mut seen_named = false;
     let mut last_is_dot = false;
@@ -3314,7 +3330,7 @@ fn literal_dots_check(task: u64, raw: &str) -> Result<bool, i64> {
             // The cwd / root anchor is a directory by construction; only a
             // prefix that names something needs looking at.
             if seen_named {
-                literal_prefix_is_dir(task, &raw[..start])?;
+                literal_prefix_is_dir(task, &raw[..start], creds)?;
             }
         } else {
             seen_named = true;
@@ -3323,12 +3339,12 @@ fn literal_dots_check(task: u64, raw: &str) -> Result<bool, i64> {
     Ok(seen_named && (last_is_dot || raw.ends_with('/')))
 }
 
-fn literal_prefix_is_dir(task: u64, prefix: &str) -> Result<(), i64> {
+fn literal_prefix_is_dir(task: u64, prefix: &str, creds: PtraceCreds) -> Result<(), i64> {
     let host = resolve_from_pin(task, prefix);
     // Expand links first, as chdir does: a symlink-to-directory is a valid
     // non-final component, and the per-fs file lookup does not always hand
     // a directory back as a node.
-    let Some(resolved) = resolve_vfs_symlink_path(&host, true) else {
+    let Ok((resolved, _)) = resolve_vfs_symlink_path_impl(&host, true, false, None, creds) else {
         return Err(ELOOP);
     };
     match stat_ino_path_dir_aware_ext(&resolved, true) {
