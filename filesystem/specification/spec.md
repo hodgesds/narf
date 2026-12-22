@@ -313,7 +313,7 @@ userspace. TABLE_LOAD hands the target line to `narf_block::dm_crypt::crypt_ctr`
 (block `encrypted.md` §3.5): any cipher specification in either Linux syntax
 whose transforms the crypto API has (`aes-xts-plain64`,
 `capi:xts(aes)-plain64`, `aes-cbc-essiv:sha256`, `aes-cbc-lmk`, ...), a hex
-key or a `:<size>:logon|user:<desc>` key from the keyring `add_key` fills,
+key or a `:<size>:logon|user:<desc>` key from the caller's keyrings,
 validated payload bounds and 512/1024/2048/4096-byte encryption sectors. The
 ordinary single-segment LUKS1/LUKS2 activation path can therefore use the
 existing Linux tool. `sector_size`, `iv_large_sectors`, and explicit
@@ -4458,6 +4458,17 @@ An image linked without the patch step has an empty `/proc/kallsyms`.
 pub const CAP_SYSLOG: u32;                                   // 34
 pub fn kallsyms_show_value(cap_syslog: impl FnOnce() -> bool) -> bool;
 pub fn register_all();
+
+// procfs::keys: /proc/keys, /proc/key-users and kernel.keys.*. The key service
+// is in narf-userspace and installs the tables, each bound to its opener.
+pub trait KeyTables: Sync {
+    fn keys(&self) -> Arc<dyn ProcFile>;
+    fn key_users(&self) -> Arc<dyn ProcFile>;
+}
+pub fn install_key_tables(tables: &'static dyn KeyTables);
+pub fn quota_of(uid: u32) -> (usize, usize);  // live [root_]maxkeys, [root_]maxbytes
+pub fn gc_delay() -> u32;                      // live kernel.keys.gc_delay; boots 300
+pub fn persistent_expiry() -> u32;             // boots 259200
 
 // procfs::sys_kernel
 pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2; boots 0

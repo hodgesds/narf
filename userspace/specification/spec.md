@@ -4514,6 +4514,62 @@ spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
 Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
 dropped with it.
 
+### 3.12 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
+
+`crate::keyring` is the key retention service of `security/keys`. A `Key` has
+a type (`keyring`, `user`, `logon`, and `.request_key_auth` for the kernel's
+own use), a description, an owner, a permission mask with a byte each for
+possessor, owner, group and other (`key_perm_t`), an expiry and a state. It
+lives as long as a keyring, a credential or a running call refers to it;
+nothing finds a key by its serial number after that. A key without a link is
+gone at once, and `gc` removes the links to invalidated keys, and to expired
+ones `gc_delay` seconds later.
+
+**Keyrings of a credential.** `Cred::keys` holds the thread, process and
+session keyrings, the assumed authority and the `KEYCTL_SET_REQKEY_KEYRING`
+setting. A new process starts without the thread and process keyrings, a new
+thread with one of its own if its maker has one, and `execve` drops both. The
+thread keyring follows the fsuid and fsgid. `_uid.N` and `_uid_ses.N` are made
+on first use, per user namespace, as are the persistent keyrings and the names
+that `KEYCTL_JOIN_SESSION_KEYRING` joins. `KEYCTL_SESSION_TO_PARENT` takes
+effect at the parent's next use of its keyrings, before anything can tell the
+difference.
+
+**Permissions.** A caller possesses a key that a search through its own
+keyrings reaches (six levels down). `Key::permits` is `key_task_permission`:
+one of owner, group and other, joined with the possessor's rights. A keyring
+that would contain itself is `EDEADLK`, one nested too deep `ELOOP`.
+
+**Quotas.** Each user has `kernel.keys.maxkeys` keys of `maxbytes` bytes in
+all, and root the `root_` ones. A key counts its description, its contents and
+4 bytes for each link in it; over the limit is `EDQUOT`.
+
+**Making a key on request.** `request_key(2)` with callout information starts
+`/sbin/request-key create KEY UID GID THREAD PROCESS SESSION` through
+`umh::run_helper` (`UMH_WAIT_PROC`) with the authority to make that one key in
+its session keyring, and waits for it. Any user can cause that, so a helper is
+looked up in the initial mount namespace and root (`umh::walks_as_kernel`), not
+in the caller's. The same goes for the `core_pattern` helper. `KEYCTL_INSTANTIATE`,
+`KEYCTL_INSTANTIATE_IOV`, `KEYCTL_NEGATE` and `KEYCTL_REJECT` use the authority
+up. Without an answer the key is a negative one for 60 seconds.
+
+**Lock order.** The service's sleeping mutexes, then a keyring's lock, then
+that of a key which is no keyring, then the serial index, the quota table and
+the list of names. Two keyrings are locked together only by `KEYCTL_MOVE`, the
+lower serial number first. No key is dropped with one of the last three held.
+
+LINUX-GAP: the types and operations that Linux has behind configuration
+options of their own (`big_key`, `trusted`, `encrypted`, `asymmetric`:
+`ENODEV`; `KEYCTL_DH_COMPUTE`, `KEYCTL_PKEY_*`, `KEYCTL_WATCH_KEY`:
+`EOPNOTSUPP`).
+
+```rust
+// for dm-crypt's `:<size>:logon|user:<desc>` keys: `request_key` as the
+// calling task; errors are positive
+pub fn keyring::kernel_key_payload(ktype: &str, desc: &str)
+    -> Result<narf_block::dm_crypt::KeyPayload, i32>;
+```
+
 ## 4. Invariants & safety properties
 
 - No ambient authority: a new process has only the caps explicitly granted.

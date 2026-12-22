@@ -1439,6 +1439,8 @@ pub struct UserNamespace {
     /// The owner's counts in the parent namespace, and the owner's limits when
     /// the namespace was made.
     above: Option<Arc<crate::ucounts::Above>>,
+    /// The keyrings that it keeps for its users.
+    keyrings: crate::keyring::NsKeyrings,
     inner: IrqSafeSpinLock<UserInner>,
 }
 
@@ -1483,6 +1485,7 @@ impl UserNamespace {
             owner_gid: 0,
             parent_could_setfcap: true,
             above: None,
+            keyrings: crate::keyring::NsKeyrings::new(),
             inner: IrqSafeSpinLock::new(UserInner {
                 uid_map: alloc::vec![IdMapEntry {
                     inner_start: 0,
@@ -1539,6 +1542,7 @@ impl UserNamespace {
             owner_gid,
             parent_could_setfcap,
             above: Some(Arc::new(crate::ucounts::Above { owner, limits })),
+            keyrings: crate::keyring::NsKeyrings::new(),
             inner: IrqSafeSpinLock::new(UserInner {
                 setgroups_allowed,
                 ..UserInner::default()
@@ -1566,6 +1570,10 @@ impl UserNamespace {
 
     pub fn is_initial(&self) -> bool {
         self.parent.is_none()
+    }
+
+    pub(crate) fn keyrings(&self) -> &crate::keyring::NsKeyrings {
+        &self.keyrings
     }
 
     pub(crate) fn above(&self) -> Option<&Arc<crate::ucounts::Above>> {

@@ -13,7 +13,8 @@
 //!
 //! - the program is resolved and loaded under PID 1's root (the installed
 //!   distro root an `init=/usr/lib/systemd/systemd` boot runs in; the global root otherwise),
-//!   in the initial mount namespace, with root credentials;
+//!   in the initial mount namespace, with root credentials, whatever mounts,
+//!   root or personality the task has that causes it ([`WalkAsKernel`]);
 //! - the process has no parent, so it is reaped by the kernel when it exits,
 //!   as `kthreadd`'s children are;
 //! - the call returns `Ok` once the image is loaded and the task published,
@@ -21,11 +22,16 @@
 //!   `ENOEXEC` for one that is not a loadable executable, `EAGAIN` with no
 //!   free pid.
 //!
-//! The only user is `narf_power`'s orderly power-off (`run_cmd`), installed
-//! by [`crate::handlers::wait_init`].
+//! The users are `narf_power`'s orderly power-off (`run_cmd`), installed by
+//! [`crate::handlers::wait_init`], the core dumper, and `request_key(2)`, which
+//! waits for its program to end (`UMH_WAIT_PROC`, [`run_helper`]).
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::process::{load_user_process_from_path, resolve_exec_file};
 
@@ -52,6 +58,47 @@ fn rooted_path(root: Option<&str>, path: &str) -> String {
     }
 }
 
+/// The tasks that are loading a helper, by task id.
+static LOADING: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+/// Entries in [`LOADING`], written under its lock.
+static LOADING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// While this lives, the calling task resolves paths as the kernel does: in
+/// the initial mount namespace and from its root, and a task that it makes gets
+/// nothing from it. Linux loads a helper on a kworker. Here whoever caused it
+/// does that, and must not be able to put a program of its own in the helper's
+/// place by mounts or a root of its own.
+struct WalkAsKernel(u64);
+
+impl WalkAsKernel {
+    fn new() -> Self {
+        let task = crate::handlers::current_task_id();
+        let mut loading = LOADING.lock();
+        loading.push(task);
+        LOADING_COUNT.store(loading.len(), Ordering::Release);
+        Self(task)
+    }
+}
+
+impl Drop for WalkAsKernel {
+    fn drop(&mut self) {
+        let mut loading = LOADING.lock();
+        if let Some(at) = loading.iter().position(|&task| task == self.0) {
+            loading.swap_remove(at);
+        }
+        LOADING_COUNT.store(loading.len(), Ordering::Release);
+    }
+}
+
+/// Whether `task` is the calling task and is loading a helper
+/// ([`WalkAsKernel`]). To everybody else it has the mounts and the root that it
+/// always had.
+pub(crate) fn walks_as_kernel(task: u64) -> bool {
+    LOADING_COUNT.load(Ordering::Acquire) != 0
+        && task == crate::handlers::current_task_id()
+        && LOADING.lock().contains(&task)
+}
+
 /// Resolve and load `argv[0]` under `root` without publishing a task: the
 /// part of the helper that can fail. The caller owns the returned process
 /// (and its pid).
@@ -64,6 +111,7 @@ pub(crate) fn load_helper(
     let path = rooted_path(root, program);
     // The ELF interpreter too comes from there, and not from the caller's root.
     let root = Some(root.unwrap_or("/"));
+    let _kernel = WalkAsKernel::new();
     if resolve_exec_file(&path).is_none() {
         return Err(ENOENT);
     }
@@ -98,7 +146,6 @@ impl PreparedHelper {
         self.pid.expect("prepared helper")
     }
 
-    #[cfg(feature = "kernel-test")]
     pub(crate) fn task_id(&self) -> narf_scheduler::TaskId {
         self.pending.as_ref().expect("prepared helper").task_id()
     }
@@ -142,18 +189,27 @@ pub(crate) fn prepare_helper(
     limit_core: bool,
 ) -> Result<PreparedHelper, i32> {
     use core::fmt::Write as _;
+    prepare_quietly(argv, envp, stdin, pidfd, limit_core).inspect_err(|e| {
+        let _ = writeln!(
+            narf_console::Writer,
+            "umh: could not start {}: errno {e}",
+            argv.first().copied().unwrap_or("")
+        );
+    })
+}
+
+/// [`prepare_helper`] without a line on the console when there is no such
+/// program, for a helper that any user can ask for.
+fn prepare_quietly(
+    argv: &[&str],
+    envp: &[&str],
+    stdin: Option<Arc<dyn narf_filesystem::FileOps>>,
+    pidfd: Option<Arc<dyn narf_filesystem::FileOps>>,
+    limit_core: bool,
+) -> Result<PreparedHelper, i32> {
+    let _kernel = WalkAsKernel::new();
     let root = init_root();
-    let process = match load_helper(argv, envp, root.as_deref()) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "umh: could not start {}: errno {e}",
-                argv.first().copied().unwrap_or("")
-            );
-            return Err(e);
-        }
-    };
+    let process = load_helper(argv, envp, root.as_deref())?;
     let pid = process.pid;
     let pending = crate::user_task::prepare_user_process_initial(
         process,
@@ -171,6 +227,7 @@ pub(crate) fn prepare_helper(
     #[cfg(feature = "cgroup")]
     narf_filesystem::cgroupfs::attach_to_root(pid.raw());
     crate::handlers::set_proc_argv(tid.raw(), argv);
+    crate::handlers::set_proc_environ(tid.raw(), envp);
     let comm = argv[0].rsplit('/').next().unwrap_or(argv[0]);
     crate::handlers::set_proc_comm(tid.raw(), comm);
     if stdin.is_some() || pidfd.is_some() {
@@ -232,6 +289,34 @@ pub(crate) fn spawn_helper_with_stdio(
     let helper = prepare_helper(argv, envp, stdin, pidfd, true)?;
     helper.spawn();
     Ok(())
+}
+
+/// `call_usermodehelper_exec(.., UMH_WAIT_PROC)`: run the helper and return
+/// when it has ended, however it did. `init` gets its task before that runs.
+/// Nothing interrupts the wait, as in Linux.
+pub(crate) fn run_helper(argv: &[&str], envp: &[&str], init: impl FnOnce(u64)) -> Result<(), i32> {
+    let helper = prepare_quietly(argv, envp, None, None, false)?;
+    let pid = helper.pid().raw();
+    let task = helper.task_id().raw();
+    init(task);
+    // Before the helper runs: afterwards its pid could be another's already.
+    let ended = crate::pidfd::mint_for(pid, task, true);
+    let waiter = crate::handlers::current_task_id();
+    helper.spawn();
+    let waited = crate::user_task::own_stack_wait(
+        true,
+        || ended.exited.load(Ordering::Acquire),
+        |waker| {
+            let _ = ended.readiness.arm(waiter, narf_filesystem::POLL_IN, waker);
+        },
+    );
+    ended.readiness.disarm(waiter);
+    // Only a system-call test has no stack to sleep on.
+    if waited {
+        Ok(())
+    } else {
+        Err(EAGAIN)
+    }
 }
 
 pub fn call_usermodehelper_exec(argv: &[&str], envp: &[&str]) -> Result<(), i32> {
@@ -345,6 +430,38 @@ mod tests {
         )
     }
     kernel_test_in!("userspace/umh", smoke_umh_resolves_under_init_root);
+
+    /// A helper runs as root, so the mounts of whoever makes the kernel start
+    /// it have no say in which program that is.
+    fn smoke_umh_ignores_the_callers_mounts() -> TestResult {
+        use crate::handlers::{
+            clear_current_mount_namespace_for_test, current_mount_namespace, current_task_id,
+            install_mount_namespace,
+        };
+        // The caller's mounts from before `/umh-root` was one.
+        let theirs = narf_filesystem::MountNamespace::snapshot_global_owned_by(None);
+        let elf = exit_elf();
+        with_memfs("/umh-root", "umh-root", &[("poweroff", &elf)], || {
+            install_mount_namespace(current_task_id(), theirs);
+            let envp = narf_power::orderly::HELPER_ENVP;
+            let to_caller = super::resolve_exec_file("/umh-root/poweroff").is_some();
+            let loaded = super::load_helper(&["/poweroff"], &envp, Some("/umh-root"));
+            let still_theirs = current_mount_namespace().is_some();
+            clear_current_mount_namespace_for_test();
+            if to_caller {
+                return Err("the caller's mounts have the program, so this shows nothing");
+            }
+            let process = loaded.map_err(|_| "the helper came from the caller's mounts")?;
+            let pid = process.pid;
+            drop(process);
+            crate::release_pid(pid);
+            if !still_theirs {
+                return Err("the caller lost its mount namespace");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("userspace/umh", smoke_umh_ignores_the_callers_mounts);
 
     /// `wait_init` installs this helper into the power crate: without it the
     /// orderly power-off cannot run the poweroff command and a power-button

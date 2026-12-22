@@ -14,9 +14,6 @@
 //! | path                               | value     | reason |
 //! |------------------------------------|-----------|--------|
 //! | /proc/cgroups                      | hdr/live  | controller list when enabled |
-//! | /proc/keys                         | ""        | no keyring subsystem |
-//! | /proc/key-users                    | ""        | no keyring subsystem |
-//! | /proc/sys/kernel/keys/maxkeys      | "200\n"   | no keyring subsystem |
 //! | /proc/sys/user/max_*_namespaces    | "0\n"     | namespace support disabled in this build |
 //! | (container builds)                 | INT_MAX   | real ucount limits, writable (#4120) |
 //! | /proc/sys/kernel/unprivileged_userns_clone | 0/1 | userns clone policy (#4120) |
@@ -71,55 +68,6 @@ impl ProcFile for CgroupsFile {
             b"#subsys_name\thierarchy\tnum_cgroups\tenabled\n".to_vec()
         }
     }
-}
-
-// ── /proc/keys ──────────────────────────────────────────────────
-//
-// Linux: lists every key held by the calling task's keyring, one per
-// line. NARF has no keyring subsystem (security/keys/).  Return empty
-// so tools that cat this file get a clean result rather than ENOENT.
-// When the keyring subsystem lands, replace with a real renderer.
-
-#[derive(Debug)]
-struct KeysFile;
-
-impl ProcFile for KeysFile {
-    fn read(&self) -> Vec<u8> {
-        // No keyring subsystem in NARF. Return empty (not ENOENT).
-        // Linux ref: security/keys/proc.c::proc_keys_show.
-        Vec::new()
-    }
-}
-
-// ── /proc/key-users ─────────────────────────────────────────────
-//
-// Linux: lists per-uid keyring quota (nkeys/nikeys/qnkeys/qnbytes).
-// NARF has no keyring subsystem. Return empty.
-// When the keyring subsystem lands, replace with a real renderer.
-
-#[derive(Debug)]
-struct KeyUsersFile;
-
-impl ProcFile for KeyUsersFile {
-    fn read(&self) -> Vec<u8> {
-        // No keyring subsystem in NARF. Return empty (not ENOENT).
-        // Linux ref: security/keys/proc.c::proc_key_users_show.
-        Vec::new()
-    }
-}
-
-// ── /proc/sys/kernel/keys/maxkeys ───────────────────────────────
-//
-// Linux: per-uid limit on the number of keys that can be held in a
-// keyring (default 200).  NARF has no keyring subsystem; expose the
-// Linux default so tools that probe this sysctl don't get ENOENT.
-// When the keyring subsystem lands, back this with a real atomic.
-
-fn read_maxkeys() -> String {
-    // Linux default is 200. NARF has no keyring subsystem; we expose
-    // the default so probes don't get ENOENT.
-    // Linux ref: security/keys/sysctl.c::key_quota_maxkeys.
-    String::from("200\n")
 }
 
 // ── /proc/sys/user/* ────────────────────────────────────────────
@@ -246,16 +194,7 @@ fn unprivileged_userns_clone_write(value: &str) -> Result<(), crate::FsError> {
 pub fn register_all() {
     // /proc top-level files.
     register_proc("cgroups", Arc::new(CgroupsFile));
-    register_proc("keys", Arc::new(KeysFile));
-    register_proc("key-users", Arc::new(KeyUsersFile));
-
-    // /proc/sys/kernel/keys/maxkeys — no keyring subsystem.
-    register_sysctl(SysctlEntry {
-        path: "kernel/keys/maxkeys",
-        read: read_maxkeys,
-        write: None,
-        perms: 0o444,
-    });
+    super::keys::register();
 
     #[cfg(not(feature = "container"))]
     register_sysctl(SysctlEntry {
@@ -419,42 +358,6 @@ kernel_test_in!(
     "filesystem/procfs/stubs",
     smoke_namespace_limits_ucount_defaults
 );
-
-fn smoke_proc_keys_empty() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["keys"]);
-    let ok = matches!(snap, Some(ProcNodeSnapshot::File(ref f)) if f.read().is_empty());
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("/proc/keys did not return empty body")
-    }
-}
-kernel_test_in!("filesystem/procfs/stubs", smoke_proc_keys_empty);
-
-fn smoke_sys_kernel_keys_maxkeys_200() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "kernel", "keys", "maxkeys"]);
-    let ok = matches!(snap, Some(ProcNodeSnapshot::File(ref f)) if f.read() == b"200\n");
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("maxkeys did not return '200\\n'")
-    }
-}
-kernel_test_in!("filesystem/procfs/stubs", smoke_sys_kernel_keys_maxkeys_200);
-
-fn smoke_proc_key_users_empty() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["key-users"]);
-    let ok = matches!(snap, Some(ProcNodeSnapshot::File(ref f)) if f.read().is_empty());
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("/proc/key-users did not return empty body")
-    }
-}
-kernel_test_in!("filesystem/procfs/stubs", smoke_proc_key_users_empty);
 
 fn smoke_unprivileged_userns_clone() -> TestResult {
     register_all();

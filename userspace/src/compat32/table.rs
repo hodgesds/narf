@@ -242,6 +242,7 @@ pub mod nr {
     pub const WAITID: u32 = 284;
     pub const ADD_KEY: u32 = 286;
     pub const REQUEST_KEY: u32 = 287;
+    pub const KEYCTL: u32 = 288;
     pub const IOPRIO_SET: u32 = 289;
     pub const IOPRIO_GET: u32 = 290;
     pub const INOTIFY_INIT: u32 = 291;
@@ -716,6 +717,8 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         MQ_UNLINK => forward(ctx, Syscall::MqUnlink),
         ADD_KEY => forward_sx(ctx, Syscall::AddKey, 0b10000),
         REQUEST_KEY => forward_sx(ctx, Syscall::RequestKey, 0b1000),
+        // `compat_sys_keyctl`: `KEYCTL_INSTANTIATE_IOV` reads i386 iovecs.
+        KEYCTL => forward(ctx, Syscall::Keyctl),
         IOPRIO_SET => forward_sx(ctx, Syscall::IoprioSet, 0b111),
         IOPRIO_GET => forward_sx(ctx, Syscall::IoprioGet, 0b11),
         INOTIFY_INIT => forward(ctx, Syscall::InotifyInit),

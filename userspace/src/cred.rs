@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::handlers::Caps;
+use crate::keyring::CredKeys;
 use crate::landlock::Domain;
 use crate::ucounts::{Counted, Ucounts};
 
@@ -65,6 +66,8 @@ pub(crate) struct Cred {
     pub(crate) ucounts: Ucounts,
     /// Supplementary groups (`group_info`); `None` for an empty list.
     pub(crate) groups: Option<Arc<[u32]>>,
+    /// The keyrings (`CONFIG_KEYS`).
+    pub(crate) keys: CredKeys,
     /// `None` for the initial user namespace.
     #[cfg(feature = "container")]
     pub(crate) user_ns: Option<Arc<crate::namespaces::UserNamespace>>,
@@ -88,6 +91,7 @@ static INIT_CRED: Cred = Cred {
     caps: Caps::boot(),
     ucounts: Ucounts::ROOT,
     groups: None,
+    keys: CredKeys::NONE,
     #[cfg(feature = "container")]
     user_ns: None,
     landlock: None,
@@ -385,6 +389,7 @@ pub(crate) fn commit(task: u64, change: impl FnOnce(&mut Cred)) {
     if old.is_left_by(&next) {
         crate::handlers::forget_trust(task);
     }
+    next.keys.follow_ids(&old.ids, &next.ids);
     publish_change(task, next);
 }
 

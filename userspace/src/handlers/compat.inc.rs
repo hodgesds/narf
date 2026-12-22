@@ -258,7 +258,10 @@ pub(crate) fn current_personality() -> u32 {
 /// asked for a fixed layout was randomised anyway and `personality(2)`
 /// reported success for it.
 pub(crate) fn randomize_user_layout() -> bool {
-    narf_memory::kaslr::user_aslr_enabled() && current_personality() & ADDR_NO_RANDOMIZE == 0
+    // Whoever causes a kernel helper has no say in its layout either.
+    let is_wanted = || current_personality() & ADDR_NO_RANDOMIZE == 0;
+    narf_memory::kaslr::user_aslr_enabled()
+        && (crate::umh::walks_as_kernel(current_task_id()) || is_wanted())
 }
 
 /// `arch/x86/kernel/process_64.c::set_personality_64bit`, the SET_PERSONALITY
@@ -541,6 +544,9 @@ pub fn pwd_pin(task: u64) -> Option<FsPath> {
 /// The pinned root of `task`'s fs_struct — `None` when the task sees the
 /// initial root (no root pin installed) or has no pin entry at all.
 pub fn root_pin(task: u64) -> Option<FsPath> {
+    if crate::umh::walks_as_kernel(task) {
+        return None;
+    }
     task_map_get(&FS_PATH_TABLE, fs_key(task)).and_then(|paths| paths.root)
 }
 
@@ -6472,6 +6478,9 @@ pub fn current_mount_namespace() -> Option<alloc::sync::Arc<narf_filesystem::Mou
         return None;
     }
     let task = current_task_id();
+    if crate::umh::walks_as_kernel(task) {
+        return None;
+    }
     let g = TASK_MOUNT_NS.lock();
     g.as_ref().and_then(|m| m.get(&task).cloned())
 }
@@ -7062,7 +7071,9 @@ pub(crate) fn current_move_mount(
 
 /// Look up the mount namespace of an arbitrary task by id.
 pub fn mount_namespace_of(task: u64) -> Option<alloc::sync::Arc<narf_filesystem::MountNamespace>> {
-    if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+    if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0
+        || crate::umh::walks_as_kernel(task)
+    {
         return None;
     }
     let g = TASK_MOUNT_NS.lock();

@@ -491,25 +491,33 @@ fn smoke_abi_misc_recvmmsg_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_misc_recvmmsg_neg);
 
-// ── Keyrings: AddKey / RequestKey / Keyctl. The store is a kernel-global
-//    BTreeMap; reset it for determinism. ──
+// ── Keyrings: AddKey / RequestKey / Keyctl. The keys outlive a case, so
+//    each starts without any. More in `keyring/tests.rs`. ──
+
+/// `KEY_SPEC_SESSION_KEYRING`.
+const SESSION_KEYRING: u64 = -3i64 as u64;
+
+/// `add_key("user", desc, "secret", 6, KEY_SPEC_SESSION_KEYRING)`.
+fn add_user_key(desc: &[u8]) -> Option<i64> {
+    let ktype = b"user\0";
+    let payload = b"secret";
+    let args = a4(
+        ktype.as_ptr() as u64,
+        desc.as_ptr() as u64,
+        payload.as_ptr() as u64,
+        payload.len() as u64,
+        SESSION_KEYRING,
+    );
+    // Serial numbers below 3 are never given out.
+    call(Syscall::AddKey.raw(), args).filter(|&serial| serial >= 3)
+}
 
 fn smoke_abi_misc_add_key_pos() -> TestResult {
     with_setup(|| {
         crate::keyring::__test_keyring_reset();
-        let ktype = b"user\0";
-        let desc = b"abi:add\0";
-        let payload = b"secret";
-        // add_key(type, desc, payload, plen, keyring) → fresh serial (>=1000).
-        let args = a3(
-            ktype.as_ptr() as u64,
-            desc.as_ptr() as u64,
-            payload.as_ptr() as u64,
-            payload.len() as u64,
-        );
-        match call(Syscall::AddKey.raw(), args) {
-            Some(serial) if serial >= 1000 => Ok(()),
-            _ => Err("add_key should return a fresh serial >= 1000"),
+        match add_user_key(b"abi:add\0") {
+            Some(_) => Ok(()),
+            None => Err("add_key should return a serial number"),
         }
     })
 }
@@ -518,10 +526,10 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_add_key_pos);
 fn smoke_abi_misc_add_key_neg() -> TestResult {
     with_setup(|| {
         crate::keyring::__test_keyring_reset();
-        // Null type pointer → -EINVAL.
+        // `key_get_type_from_user`: a null type pointer → -EFAULT.
         match call(Syscall::AddKey.raw(), a3(0, 0, 0, 0)) {
-            Some(v) if v == EINVAL => Ok(()),
-            _ => Err("add_key with a null type should return -EINVAL"),
+            Some(EFAULT) => Ok(()),
+            _ => Err("add_key with a null type should return -EFAULT"),
         }
     })
 }
@@ -533,11 +541,7 @@ fn smoke_abi_misc_request_key_pos() -> TestResult {
         let ktype = b"user\0";
         let desc = b"abi:req\0";
         // Seed the key first, then request it back by (type, desc).
-        let add = a3(ktype.as_ptr() as u64, desc.as_ptr() as u64, 0, 0);
-        let serial = match call(Syscall::AddKey.raw(), add) {
-            Some(s) if s >= 1000 => s,
-            _ => return Err("seed add_key failed"),
-        };
+        let serial = add_user_key(desc).ok_or("seed add_key failed")?;
         let req = a2(ktype.as_ptr() as u64, desc.as_ptr() as u64, 0);
         match call(Syscall::RequestKey.raw(), req) {
             Some(s) if s == serial => Ok(()),
@@ -552,10 +556,10 @@ fn smoke_abi_misc_request_key_neg() -> TestResult {
         crate::keyring::__test_keyring_reset();
         let ktype = b"user\0";
         let desc = b"abi:absent\0";
-        // No upcall: a miss is -ENOKEY.
+        // Without callout information nobody is asked: a miss is -ENOKEY.
         let req = a2(ktype.as_ptr() as u64, desc.as_ptr() as u64, 0);
         match call(Syscall::RequestKey.raw(), req) {
-            Some(v) if v == ENOKEY => Ok(()),
+            Some(ENOKEY) => Ok(()),
             _ => Err("request_key for an absent key should return -ENOKEY"),
         }
     })
@@ -564,10 +568,13 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_request_key_neg);
 
 fn smoke_abi_misc_keyctl_pos() -> TestResult {
     with_setup(|| {
-        // KEYCTL_GET_KEYRING_ID (op 0) → the single session keyring id (1).
-        match call(Syscall::Keyctl.raw(), a0(0)) {
-            Some(1) => Ok(()),
-            _ => Err("keyctl(KEYCTL_GET_KEYRING_ID) should return 1"),
+        crate::keyring::__test_keyring_reset();
+        // KEYCTL_GET_KEYRING_ID (op 0) with create → a session keyring, and
+        // the same one the next time.
+        let id = call(Syscall::Keyctl.raw(), a2(0, SESSION_KEYRING, 1));
+        match id {
+            Some(3..) if call(Syscall::Keyctl.raw(), a2(0, SESSION_KEYRING, 0)) == id => Ok(()),
+            _ => Err("keyctl(KEYCTL_GET_KEYRING_ID) should return the session keyring"),
         }
     })
 }
@@ -586,12 +593,13 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_keyctl_neg);
 
 fn smoke_abi_misc_keyctl_join_session() -> TestResult {
     with_setup(|| {
-        // KEYCTL_JOIN_SESSION_KEYRING (op 1) — systemd's setup_keyring()
-        // gate. Must return a positive session keyring serial, not
-        // -EOPNOTSUPP.
-        match call(Syscall::Keyctl.raw(), a1(1, 0)) {
-            Some(s) if s > 0 => Ok(()),
-            _ => Err("keyctl(KEYCTL_JOIN_SESSION_KEYRING) should return a serial > 0"),
+        crate::keyring::__test_keyring_reset();
+        // KEYCTL_JOIN_SESSION_KEYRING (op 1): systemd's setup_keyring() gate.
+        // Every anonymous session is a new one.
+        let join = || call(Syscall::Keyctl.raw(), a1(1, 0));
+        match (join(), join()) {
+            (Some(first @ 3..), Some(second @ 3..)) if first != second => Ok(()),
+            _ => Err("keyctl(KEYCTL_JOIN_SESSION_KEYRING) should start a session"),
         }
     })
 }
@@ -600,22 +608,14 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_keyctl_join_session);
 fn smoke_abi_misc_keyctl_describe_roundtrip() -> TestResult {
     with_setup(|| {
         crate::keyring::__test_keyring_reset();
-        let ktype = b"user\0";
-        let desc = b"abi:desc\0";
-        let serial = match call(
-            Syscall::AddKey.raw(),
-            a3(ktype.as_ptr() as u64, desc.as_ptr() as u64, 0, 0),
-        ) {
-            Some(s) if s >= 1000 => s,
-            _ => return Err("seed add_key failed"),
-        };
+        let serial = add_user_key(b"abi:desc\0").ok_or("seed add_key failed")?;
         // KEYCTL_DESCRIBE (op 6) renders "type;uid;gid;perm;desc\0".
         let mut buf = [0u8; 64];
         let n = match call(
             Syscall::Keyctl.raw(),
             a3(6, serial as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
         ) {
-            Some(n) if n > 0 => n as usize,
+            Some(n @ 1..=64) => n as usize,
             _ => return Err("keyctl(KEYCTL_DESCRIBE) should return the description length"),
         };
         // The rendered summary must start with the type and end with the
@@ -633,22 +633,19 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_keyctl_describe_roundtrip);
 fn smoke_abi_misc_keyctl_set_timeout() -> TestResult {
     with_setup(|| {
         crate::keyring::__test_keyring_reset();
-        let ktype = b"user\0";
-        let desc = b"abi:timeout\0";
-        let serial = match call(
-            Syscall::AddKey.raw(),
-            a3(ktype.as_ptr() as u64, desc.as_ptr() as u64, 0, 0),
-        ) {
-            Some(s) if s >= 1000 => s,
-            _ => return Err("seed add_key failed"),
-        };
+        let serial = add_user_key(b"abi:timeout\0").ok_or("seed add_key failed")?;
         // KEYCTL_SET_TIMEOUT (op 15) on a live key → 0; on an absent key
         // → -ENOKEY.
         if call(Syscall::Keyctl.raw(), a2(15, serial as u64, 60)) != Some(0) {
             return Err("keyctl(KEYCTL_SET_TIMEOUT) on a live key should return 0");
         }
-        match call(Syscall::Keyctl.raw(), a2(15, 9_999_999, 60)) {
-            Some(v) if v == ENOKEY => Ok(()),
+        let absent = if serial == 9_999_999 {
+            9_999_998
+        } else {
+            9_999_999
+        };
+        match call(Syscall::Keyctl.raw(), a2(15, absent, 60)) {
+            Some(ENOKEY) => Ok(()),
             _ => Err("keyctl(KEYCTL_SET_TIMEOUT) on an absent key should return -ENOKEY"),
         }
     })
