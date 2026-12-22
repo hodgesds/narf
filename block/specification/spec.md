@@ -95,6 +95,14 @@ on the write policy — a read-only guard neither advertises Discard nor
 forwards a trim, matching the queued path, which refuses
 `BlockOp::Trim` via `op_writes`.
 
+Two more methods are for devices that keep their data in memory, like zram.
+`swap_blocks_freed(lba, n_blocks)` says that swap no longer needs those blocks
+(Linux `swap_slot_free_notify`); it is called with interrupts off and must not
+sleep, allocate or start I/O. `is_ram_backed()` says that no write to the device
+reaches a disk, so `PolicyGuard` and `write_allowed` let it be written under
+every `narf.disks=` policy. A device on top of another one must not claim that.
+`PolicyGuard` forwards both.
+
 ### 3.2 Request / completion
 
 ```rust

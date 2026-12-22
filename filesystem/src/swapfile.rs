@@ -418,6 +418,13 @@ impl SwapBlockIo for SwapDevice {
         self.pages * SECTORS_PER_PAGE
     }
 
+    fn page_freed(&self, lba: u64) {
+        let _ = self.for_each_piece(lba, PAGE, 1, |lba, blocks, _| {
+            self.dev.swap_blocks_freed(lba, blocks);
+            Ok(())
+        });
+    }
+
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), ()> {
         self.for_each_piece(lba, buf.len(), MAX_TRANSFER_PAGES, |lba, blocks, bytes| {
             self.dev

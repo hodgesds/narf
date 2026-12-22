@@ -477,6 +477,24 @@ pub trait SwapBackend: Send + Sync {
 pub fn install_swap_backend<B: SwapBackend>(backend: B);
 /// Used by frame's explicit `zram` boot option.
 pub fn install_default_swap_if_unset();
+/// zram's table and pool (`memory/src/zram.rs`), without the disk around it:
+/// pages by number, compressed with LZ4 under no lock, looked up and
+/// decompressed under a lock per group of pages. `read` allocates nothing. A
+/// page that repeats a word takes no pool memory; one that compresses to more
+/// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
+/// memory at each write.
+pub struct ZramStore { /* … */ }
+impl ZramStore {
+    pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
+    pub fn read(&self, page: u64, out: &mut [u8; 4096]) -> Result<(), ZramError>;
+    pub fn write(&self, page: u64, data: &[u8; 4096], limit_pages: u64)
+        -> Result<(), ZramError>;
+    pub fn free(&self, page: u64);          // discard, or a freed swap slot
+    pub fn stats(&self) -> ZramStats;
+    pub fn reset_max_used(&self);
+    pub fn pages(&self) -> u64;
+}
+pub enum ZramError { OutOfRange, NoMemory, Corrupt }
 /// zswap-first: a bounded compressed cache fronts a block swap tier.
 /// Writes compress into the pool until the accept threshold, then write
 /// through; `writeback_batch` bulk-demotes oldest cached pages to the

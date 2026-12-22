@@ -1364,6 +1364,7 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "  8 sd");
     let _ = writeln!(s, " 11 sr");
     let _ = writeln!(s, " 65 sd");
+    let _ = writeln!(s, "{} zram", crate::devfs_zram::ZRAM_MAJOR);
     let _ = writeln!(s, "252 virtblk");
     let _ = writeln!(s, "253 device-mapper");
     let _ = writeln!(s, "259 blkext");

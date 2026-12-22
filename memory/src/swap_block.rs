@@ -86,6 +86,9 @@ pub trait SwapBlockIo: Send + Sync + 'static {
     /// Default: unsupported, silently kept — Linux treats swap
     /// discard the same way when the device refuses it.
     fn discard_sectors(&self, _lba: u64, _sectors: u64) {}
+    /// Swap no longer needs the page at sector `lba`. Must not sleep,
+    /// allocate or start I/O; for a device that keeps the page in RAM.
+    fn page_freed(&self, _lba: u64) {}
 }
 
 /// Why a device was refused as a swap area (Linux
@@ -412,11 +415,16 @@ impl<D: SwapBlockIo> SwapBackend for BlockSwapBackend<D> {
     }
 
     fn discard_batch(&self, slots: &[SwapSlot]) {
-        let mut inner = self.inner.lock();
-        for slot in slots {
-            if slot.raw() < self.capacity_pages() as u64 {
-                Self::set_populated(&mut inner, slot.raw(), false);
+        {
+            let mut inner = self.inner.lock();
+            for slot in slots {
+                if slot.raw() < self.capacity_pages() as u64 {
+                    Self::set_populated(&mut inner, slot.raw(), false);
+                }
             }
+        }
+        for page in slots.iter().filter_map(|slot| Self::slot_page(*slot)) {
+            self.dev.page_freed(page * SECTORS_PER_PAGE);
         }
     }
 

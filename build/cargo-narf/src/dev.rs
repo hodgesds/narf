@@ -1000,12 +1000,11 @@ fn grub_image_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
     Ok(usb_image::with_display_console(line))
 }
 
-/// zram-generator's documented opt-out. NARF has no zram block device,
-/// so the swap units the distro's zram-generator writes wait
-/// for a `/dev/zram0` that can never appear and time out 90 s into every
-/// boot ("Timed out waiting for device /dev/zram0"), exactly as on a Linux
-/// kernel built without zram. An installed-root boot tells the generator to
-/// stay out instead; `--cmdline-extra systemd.zram=...` overrides it.
+/// zram-generator's documented opt-out. NARF has a zram disk and swapon(2),
+/// but no installed distro has been booted with the generator's swap units on
+/// them yet, and a unit that waits for its device in vain costs 90 s of every
+/// boot. Until that has been tried, an installed-root boot tells the generator
+/// to stay out; `--cmdline-extra systemd.zram=1` lets it in.
 pub(crate) const NO_ZRAM_ARG: &str = "systemd.zram=0";
 
 fn grub_image_policy_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {

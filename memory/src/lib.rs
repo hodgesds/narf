@@ -89,6 +89,7 @@ pub mod tlb_shootdown;
 pub mod vmalloc;
 pub mod wx;
 pub mod zpool;
+pub mod zram;
 pub mod zswap;
 
 mod device_revoke_tests;

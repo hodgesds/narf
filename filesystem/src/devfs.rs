@@ -2353,6 +2353,7 @@ impl DirOps for DevDir {
         }
         providers::lookup(name)
             .or_else(|| crate::devfs_loop::lookup_loop_file(name))
+            .or_else(|| crate::devfs_zram::lookup_zram_file(name))
             .or_else(|| crate::devfs_block::lookup_block_file(name))
             .or_else(|| dynamic_lookup_file(&DYNAMIC_NODES, name))
     }

@@ -4479,6 +4479,36 @@ listed; `/proc/meminfo` and `sysinfo(2)` count every area that has a size, and o
 one that a `swapoff` is emptying only the pages still in it. An open file polls
 `POLLERR | POLLPRI` once after each swapon or swapoff (`swaps_poll`).
 
+### 3.20 zram disks (`filesystem/src/devfs_zram.rs`, `sysfs/zram.rs`)
+
+```rust
+pub fn init(devices: u32);                  // zram.num_devices=, default 1
+pub fn add() -> Result<u32, FsError>;       // hot_add
+pub fn remove(number: u32) -> Result<(), FsError>;   // hot_remove
+```
+
+`/dev/zram<N>` (major 251) is a disk of 4 KiB blocks whose pages are kept
+compressed in RAM (`narf_memory::zram`). It is in the block registry from the
+start, with size 0 until `disksize` is written. `/sys/block/zram<N>/` has the
+driver's attributes with its formats and errors: `disksize`, `initstate`,
+`reset`, `comp_algorithm`, `max_comp_streams`, `mem_limit`, `mem_used_max`,
+`compact`, `idle`, `io_stat`, `mm_stat` and `debug_stat`.
+`/sys/class/zram-control/` has `hot_add` and `hot_remove`. `reset` and
+`hot_remove` are `EBUSY` while the node is open or the device is mounted, an
+active swap area or mapped by device-mapper.
+
+A discard frees the pages it covers, and swap frees each page as soon as it no
+longer needs it. The write policy for disks (`narf.disks=`) does not apply.
+
+LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
+kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has
+nothing to compact, so `compact` only checks that the device is configured.
+
+`sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
+does something when it is read, like `hot_add`: its callback runs once for a
+read from the start, and not for a `stat`.
+
 ## 4. Invariants & safety properties
 
 - **No ambient root.** A task that holds no `Cap<FileNode, _>` can

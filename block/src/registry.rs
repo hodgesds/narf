@@ -174,6 +174,20 @@ pub trait BlockDeviceSync: Send + Sync {
         let _ = (lba, n_blocks);
         Err(BlockIoError::DriverError)
     }
+    /// The swap code no longer needs what it wrote to these blocks (Linux
+    /// `swap_slot_free_notify`). A device that pays for what it holds, as
+    /// zram does, drops it now. Called with interrupts off and under memory
+    /// pressure: do not sleep, allocate or start I/O. Guards must forward it.
+    fn swap_blocks_freed(&self, lba: u64, n_blocks: u64) {
+        let _ = (lba, n_blocks);
+    }
+    /// The device keeps its data in RAM only, so a write to it cannot change
+    /// what is on a disk: the write policy ([`crate::disk_policy`]) lets it
+    /// pass. Not to be claimed by a device that is backed by another one.
+    /// Guards must forward it.
+    fn is_ram_backed(&self) -> bool {
+        false
+    }
     /// The medium's topology (Linux `queue_limits` fields that userspace
     /// reads from `/sys/block/<disk>/queue/`): physical block size,
     /// minimum / optimal I/O, alignment, rotation, discard and write-zeroes

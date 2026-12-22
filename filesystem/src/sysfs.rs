@@ -97,6 +97,7 @@ mod speculation_control;
 mod vulnerabilities;
 #[cfg(target_arch = "aarch64")]
 mod vulnerabilities_arm64;
+mod zram;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
     __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
@@ -542,6 +543,9 @@ pub struct Kobject {
     /// default (0444, or 0644 with a store; 0444 for a binary one) — a
     /// root-only 0400 one, say. Linux ref: `struct attribute::mode`.
     modes: IrqSafeSpinLock<BTreeMap<&'static str, u16>>,
+    /// Attributes whose show callback changes something
+    /// ([`kobject_add_read_effect_attr`]).
+    read_effects: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
     /// `bin_attribute::size` of a binary attribute that has one (its
     /// `st_size`; 0 when absent).
     bin_sizes: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
@@ -575,6 +579,7 @@ impl Kobject {
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
             symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         })
@@ -594,6 +599,7 @@ impl Kobject {
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
             symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         });
@@ -938,6 +944,7 @@ pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
     kobj.attrs.lock().remove(name);
     kobj.store_attrs.lock().remove(name);
     kobj.modes.lock().remove(name);
+    kobj.read_effects.lock().remove(name);
     kobj.attr_events.lock().remove(name);
 }
 
@@ -957,6 +964,22 @@ where
 {
     kobj.modes.lock().insert(name, mode);
     kobject_add_attr(kobj, name, show);
+}
+
+/// An attribute that does something when it is read, like
+/// `zram-control/hot_add`: `show` runs once per read from the start of the
+/// file, and not for a `stat` or for the read that finds the end of the file
+/// (the `seq_file` Linux puts between keeps the text).
+pub(crate) fn kobject_add_read_effect_attr<F>(
+    kobj: &Kobject,
+    name: &'static str,
+    mode: u16,
+    show: F,
+) where
+    F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
+{
+    kobj.read_effects.lock().insert(name, Arc::new(show));
+    kobject_add_attr_mode(kobj, name, mode, String::new);
 }
 
 /// [`kobject_add_bin_attr`] with the `bin_attribute`'s `mode` and `size`,
@@ -1336,6 +1359,7 @@ fn block_node(
 
 /// Publish canonical disk and partition kobjects and their Linux discovery links.
 pub fn populate_block_class() {
+    zram::populate_control_class();
     refresh_block_devices();
 }
 
@@ -1368,6 +1392,7 @@ pub fn refresh_block_devices() {
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
                     number: crate::device_mapper::device_number(dev.name)
                         .or_else(|| crate::devfs_loop::device_number(dev.name))
+                        .or_else(|| crate::devfs_zram::device_number(dev.name))
                         .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
                     backing: mapping.as_ref().and_then(|info| info.backing),
                     backing_id: mapping.and_then(|info| info.backing_id),
@@ -1436,8 +1461,9 @@ pub fn refresh_block_devices() {
     }
 
     block_host::materialize_controllers();
-    // Device-mapper owns major 253 and its allocated minor. Other block
-    // devices use major 259 and their current registry index, matching devfs.
+    // Device-mapper owns major 253 and its allocated minor; loop and zram
+    // devices have a major of their own. Other block devices use major 259
+    // and their current registry index, matching devfs.
     for dev in registered {
         let name: &'static str = dev.name;
         let (major, minor) = current[name].number;
@@ -1536,7 +1562,9 @@ pub fn refresh_block_devices() {
         if is_partition {
             block_queue::add_partition_attrs(&kobj, &dev);
         } else {
-            let no_part = crate::device_mapper::mapping_info(name).is_some();
+            // `GENHD_FL_NO_PART`.
+            let is_zram = crate::devfs_zram::device_number(name).is_some();
+            let no_part = is_zram || crate::device_mapper::mapping_info(name).is_some();
             block_queue::add_disk_attrs(&kobj, &dev, no_part);
         }
         kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
@@ -1546,6 +1574,9 @@ pub fn refresh_block_devices() {
         // udev's to create, on the resume CHANGE (see `dm_activated`).
         if crate::device_mapper::mapping_info(name).is_some() {
             add_dm_attrs(&kobj, name, dev.dev_id);
+        }
+        if let Some(device) = crate::devfs_zram::by_name(name) {
+            zram::add_disk_attrs(&kobj, &device);
         }
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise
@@ -2315,6 +2346,31 @@ pub fn emit_block_device_add_events() -> usize {
 /// Set once boot has queued the block ADD events (the coldplug window).
 static BLOCK_ADDS_EMITTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// `device_add_disk`: tell udev about the disk `name`, which
+/// [`refresh_block_devices`] published. Before boot has queued the block ADD
+/// events, it is announced with them.
+pub(crate) fn block_device_added(name: &str) {
+    if BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire) {
+        emit_block_event(name, UeventAction::Add);
+    }
+}
+
+/// `del_gendisk`: the disk `name` is about to go.
+pub(crate) fn block_device_removed(name: &str) {
+    emit_block_event(name, UeventAction::Remove);
+}
+
+fn emit_block_event(name: &str, action: UeventAction) {
+    let registered = narf_block::block_devices();
+    if let Some(kobj) = registered
+        .iter()
+        .find(|entry| entry.name == name)
+        .and_then(block_kobject)
+    {
+        kobject_emit_uevent(&kobj, action);
+    }
+}
 
 /// The canonical `/sys/devices/...` kobject of `entry`.
 fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
@@ -6891,6 +6947,9 @@ struct SysAttrFile {
     attr_name: &'static str,
     events: Arc<AttrEvents>,
     observed: AtomicU64,
+    /// What the last read from the start gave, of an attribute that does
+    /// something when it is read.
+    effect: IrqSafeSpinLock<String>,
 }
 
 impl SysAttrFile {
@@ -6911,7 +6970,22 @@ impl SysAttrFile {
             attr_name,
             events,
             observed: AtomicU64::new(0),
+            effect: IrqSafeSpinLock::new(String::new()),
         }
+    }
+
+    /// The attribute's text, for a read at `offset`.
+    fn show(&self, offset: u64) -> Result<String, FsError> {
+        let effect = self.kobj.read_effects.lock().get(self.attr_name).cloned();
+        let Some(effect) = effect else {
+            return self.kobj.attr_show_result(self.attr_name);
+        };
+        if offset == 0 {
+            let text = effect()?;
+            *self.effect.lock() = text.clone();
+            return Ok(text);
+        }
+        Ok(self.effect.lock().clone())
     }
 }
 
@@ -6994,7 +7068,7 @@ impl FileOps for SysAttrFile {
                 Ordering::Release,
             );
         }
-        let content = self.kobj.attr_show_result(self.attr_name);
+        let content = self.show(offset);
         Box::pin(async move {
             let content = content?;
             let bytes = content.as_bytes();

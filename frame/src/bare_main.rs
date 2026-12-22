@@ -5742,6 +5742,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // coldplug then sees `/sys/class/block/vblk0p1/uevent` with
             // DEVTYPE=partition and can satisfy fstab UUID .device units.
             narf_init::register(narf_init::Stage::Late, "sysfs-block-class", || {
+                // `zram_init`: the disks userspace expects to find, of size 0
+                // until it configures them.
+                let zram_disks = narf_boot::args()
+                    .value("zram.num_devices")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1);
+                narf_filesystem::devfs_zram::init(zram_disks);
                 narf_filesystem::sysfs::populate_block_class();
                 // Only the finished block projection is replayable. Earlier
                 // bring-up uevents can predate their completed sysfs object.

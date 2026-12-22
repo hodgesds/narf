@@ -631,6 +631,83 @@ fn smoke_abi_swap_file_on_ext2() -> TestResult {
 }
 kernel_test_in!("syscall_abi/swap", smoke_abi_swap_file_on_ext2);
 
+/// Swap on zram: it takes the pages in memory, compressed, and drops each as
+/// soon as swap no longer needs it.
+fn smoke_abi_swap_on_zram() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3520_0000;
+    with_setup(|| {
+        let number =
+            narf_filesystem::devfs_zram::add().map_err(|_| "no zram device could be added")?;
+        let name = alloc::format!("zram{number}");
+        let device = alloc::format!("/dev/{name}");
+        let outcome = (|| {
+            let disk = ["devices", "virtual", "block", name.as_str()]
+                .iter()
+                .try_fold(narf_filesystem::sysfs::get_root(), |at, part| {
+                    at.get_child(part)
+                })
+                .ok_or("the disk has no sysfs directory")?;
+            let stored = || {
+                disk.attr_show("mm_stat")
+                    .and_then(|text| text.split_whitespace().next()?.parse::<u64>().ok())
+                    .map(|bytes| bytes / PAGE as u64)
+            };
+            check(
+                swapon(&device, 0) == EINVAL,
+                "swapon of an unconfigured disk must be EINVAL",
+            )?;
+            check(
+                disk.attr_store("disksize", b"64K") == Some(Ok(())),
+                "disksize failed",
+            )?;
+            // The header alone, so that the disk holds nothing else.
+            let area = &mkswap(16)[..PAGE];
+            let fd = open(&device, O_RDWR);
+            check(fd >= 0, "cannot open the disk")?;
+            let written = call(
+                Syscall::Pwrite64.raw(),
+                a3(fd as u64, area.as_ptr() as u64, area.len() as u64, 0),
+            );
+            close(fd);
+            check(written == Some(area.len() as i64), "cannot write the area")?;
+            let empty = stored().ok_or("no mm_stat")?;
+            check(swapon(&device, HIGHEST) == 0, "swapon of the disk failed")?;
+            check(
+                disk.attr_store("reset", b"1") == Some(Err(narf_filesystem::FsError::Busy)),
+                "a reset under an active area must be EBUSY",
+            )?;
+            with_pages(BASE, &[0x71, 0x72, 0x73], |space| {
+                // SAFETY: the fixture's live root and private resident run.
+                let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 3) };
+                check(out == Ok(3), "nothing was swapped out")?;
+                check(
+                    stored() == Some(empty + 3),
+                    "the pages are not on the zram disk",
+                )?;
+                check(swapoff(&device) == 0, "swapoff failed")?;
+                for (page, byte) in [0x71, 0x72, 0x73].into_iter().enumerate() {
+                    check(
+                        resident(space, BASE + (page * PAGE) as u64) == Some(byte),
+                        "swapoff lost a page",
+                    )?;
+                }
+                check(
+                    stored() == Some(empty),
+                    "the disk still holds pages that swap has freed",
+                )
+            })
+        })();
+        let _ = swapoff(&device);
+        let removed = narf_filesystem::devfs_zram::remove(number);
+        outcome?;
+        check(
+            removed == Ok(()),
+            "the disk cannot be removed after swapoff",
+        )
+    })
+}
+kernel_test_in!("syscall_abi/swap", smoke_abi_swap_on_zram);
+
 /// A filesystem without fixed blocks cannot hold a swap file.
 fn smoke_abi_swap_file_on_tmpfs() -> TestResult {
     const TARGET: &str = "/abi-swap-tmpfs";
