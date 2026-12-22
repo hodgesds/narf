@@ -850,11 +850,13 @@ impl FileOps for UinputControlFile {
             if buf.is_empty() {
                 return Ok(0);
             }
+            // `udev->mutex`, over the whole of it: two threads that write a
+            // frame each do not mix them.
+            let mut draft = self.draft.lock().await;
             let node = self.created.lock().as_ref().map(|(_, node)| node.clone());
             if let Some(node) = node {
                 return self.inject(&node, buf);
             }
-            let mut draft = self.draft.lock().await;
             draft.editable()?;
             draft.set_up_legacy(buf)?;
             Ok(buf.len())

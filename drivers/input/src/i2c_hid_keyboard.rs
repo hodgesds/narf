@@ -279,7 +279,8 @@ fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
             });
             sent = true;
         }
-        let code = node.keycode_for(e.scan, default_keymap_code(e.scan));
+        let fallback = default_keymap_code(e.scan);
+        let code = node.keycode_for(e.scan, fallback);
         // A key remapped while down was released then, under its old code.
         let known = e.value == 1 || node.is_key_down(code);
         if known && code != key::KEY_RESERVED {
@@ -289,6 +290,9 @@ fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
                 code,
                 value: e.value,
             });
+            if e.value == 1 {
+                node.settle_press(e.scan, fallback, code);
+            }
             keys += 1;
             sent = true;
         }

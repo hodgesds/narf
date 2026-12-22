@@ -540,6 +540,7 @@ fn smoke_uinput_force_feedback() -> TestResult {
         // gets the events as they are.
         let plays = [(EV_FF, 0, 3), (EV_FF, FF_GAIN, 0x4000), (EV_FF, 1, 1)];
         check(client.write(&plays) == Ok(72), "play")?;
+        check(client.write(&[(0, 0, 0)]) == Ok(24), "SYN_REPORT")?;
         check(
             client.write(&[(EV_FF, 0, 1), (EV_KEY, 30, 1)]) == Err(FsError::PermissionDenied),
             "nothing but output",

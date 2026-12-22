@@ -326,15 +326,19 @@ impl InputEventFile {
     /// End this client, if it has effects its driver has to be told to
     /// erase, and return the telling.
     fn take_effects(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let reader = self.reader.take_if(|reader| {
-            let id = reader.client_id();
-            reader.is_valid() && reader.node().ff().is_some_and(|ff| ff.must_flush(id))
-        })?;
+        let node = {
+            let reader = self.reader.as_ref().filter(|reader| reader.is_valid())?;
+            let left = reader
+                .node()
+                .ff()
+                .is_some_and(|ff| ff.disown(reader.client_id()));
+            left.then(|| Arc::clone(reader.node()))?
+        };
         // The client is gone, whatever its effects still wait for.
-        reader.revoke();
+        self.reader = None;
         Some(async move {
-            if let Some(ff) = reader.node().ff() {
-                ff.flush(reader.client_id()).await;
+            if let Some(ff) = node.ff() {
+                ff.flush_closed().await;
             }
         })
     }
@@ -444,10 +448,12 @@ impl FileOps for InputEventFile {
     /// `SYN_REPORT`s that make them readable to other clients. The whole
     /// buffer is validated before any record is dispatched, so a denied
     /// write changes no state. Anything else — an `EV_KEY` record above
-    /// all, a mixed buffer, a code the device does not declare, nothing but
-    /// `SYN_REPORT`s, or a malformed length — is `PermissionDenied`.
-    /// Accepted records flow through `ROUTER.dispatch`, which updates the
-    /// core's state, plays the effects and fires the producer's output hook.
+    /// all, a mixed buffer, a code the device does not declare, any record
+    /// for a device with no such outputs, or a malformed length — is
+    /// `PermissionDenied`. A write is ignored while another client holds the
+    /// grab (`input_inject_event`). Accepted records flow through
+    /// `ROUTER.dispatch`, which updates the core's state, plays the effects
+    /// and fires the producer's output hook.
     fn write_hardware_led(&self, buf: &[u8]) -> Result<usize, FsError> {
         if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
             return Err(FsError::PermissionDenied);
@@ -460,7 +466,12 @@ impl FileOps for InputEventFile {
                 EventType::Led => caps.ledbit.get(ev.code),
                 EventType::Snd => caps.sndbit.get(ev.code),
                 EventType::Ff => has_type(&caps, EventType::Ff),
-                EventType::Syn => ev.code == syn::SYN_REPORT,
+                // On its own too: some programs write an event at a time.
+                EventType::Syn => {
+                    let outputs = [EventType::Led, EventType::Snd, EventType::Ff];
+                    ev.code == syn::SYN_REPORT
+                        && outputs.iter().any(|&type_| has_type(&caps, type_))
+                }
                 _ => false,
             };
             if !allowed {
@@ -469,9 +480,6 @@ impl FileOps for InputEventFile {
             // `input_inject_event` stamps events itself.
             ev.time = narf_time::monotonic_ns();
             events.push(ev);
-        }
-        if !events.is_empty() && events.iter().all(|ev| ev.type_ == EventType::Syn) {
-            return Err(FsError::PermissionDenied);
         }
         if !self.reader()?.is_grabbed_by_another() {
             for ev in events {
