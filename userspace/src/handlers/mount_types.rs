@@ -76,6 +76,22 @@ struct OverlayLayer {
     read_only: bool,
 }
 
+impl OverlayLayer {
+    fn new(
+        path: alloc::string::String,
+        dir: Arc<dyn narf_filesystem::DirOps>,
+        mount: &narf_filesystem::MountLink,
+    ) -> Self {
+        let read_only = mount.flags & narf_filesystem::mnt_flags::READONLY != 0
+            || narf_filesystem::sb_flags::of(&mount.fs) & narf_filesystem::sb_flags::RDONLY != 0;
+        Self {
+            path,
+            dir,
+            read_only,
+        }
+    }
+}
+
 /// The directory at `path`, no link followed, with its mount. Which mount that
 /// is can change at any time, so its flags are looked up by its id.
 fn overlay_layer_at(path: &str) -> Option<OverlayLayer> {
@@ -93,19 +109,30 @@ fn overlay_layer_at(path: &str) -> Option<OverlayLayer> {
         Some(ns) => ns.mount_by_id(mount_id),
         None => narf_filesystem::registry().mount_by_id(mount_id),
     }?;
-    let read_only = mount.flags & narf_filesystem::mnt_flags::READONLY != 0
-        || narf_filesystem::sb_flags::of(&mount.fs) & narf_filesystem::sb_flags::RDONLY != 0;
-    Some(OverlayLayer {
-        path: path.into(),
-        dir,
-        read_only,
-    })
+    Some(OverlayLayer::new(path.into(), dir, &mount))
 }
 
 /// The directory a layer option names, looked up as the mounter
-/// (`ovl_mount_dir`).
-fn overlay_layer(path: &str) -> Result<OverlayLayer, FsError> {
+/// (`ovl_mount_dir`). With `checked` it is the one that the walk reached and
+/// no other: what a path leads to can change between two walks.
+fn overlay_layer(path: &str, checked: bool) -> Result<OverlayLayer, FsError> {
     let task = current_task_id();
+    let pinned = resolve_dir_from_pin_searchable(task, path).map_err(|errno| {
+        if errno == -EACCES {
+            FsError::PermissionDenied
+        } else {
+            FsError::NotFound
+        }
+    })?;
+    if let Some(resolved) = pinned {
+        if let Some(dir) = (resolved.target_dentry()).and_then(|dentry| dentry.directory()) {
+            return Ok(OverlayLayer::new(resolved.host_path, dir, &resolved.mount));
+        }
+    }
+    // By its path, for a task without a root to walk from.
+    if checked && (root_pin(task).is_some() || initial_fs_path(task).is_some()) {
+        return Err(FsError::NotFound);
+    }
     let (path, search) = resolve_from_pin_searchable(task, path, WalkStart::default())
         .map_err(|_| FsError::PermissionDenied)?;
     // Where the last component is a link, the way it leads is walked too.
@@ -249,16 +276,17 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     let mut lowers: alloc::vec::Vec<alloc::sync::Arc<dyn narf_filesystem::DirOps>> =
         alloc::vec::Vec::new();
     let mut resolved_lower_paths = alloc::vec::Vec::new();
+    let mounter = super::overlay_cred::current_mounter();
+    let checked = mounter.is_some();
     for lp in &lowerdirs {
-        let layer = overlay_layer(lp)?;
+        let layer = overlay_layer(lp, checked)?;
         resolved_lower_paths.push(layer.path);
         lowers.push(layer.dir);
     }
-    let mounter = super::overlay_cred::current_mounter();
     let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = match (upperdir, workdir) {
         (Some(upper_path), Some(work_path)) => {
-            let upper = overlay_layer(upper_path)?;
-            let work = overlay_layer(work_path)?;
+            let upper = overlay_layer(upper_path, checked)?;
+            let work = overlay_layer(work_path, checked)?;
             // Linux requires separate work/upper subtrees. NARF does not
             // yet expose a filesystem identity through DirOps, so the
             // stronger same-superblock check remains an audited gap.

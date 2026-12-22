@@ -2452,6 +2452,15 @@ fn open_impl_reserved(
                         // safely accept the anonymous in-memory node.
                         narf_filesystem::new_anon_memfile()
                     }
+                    // `may_o_create`'s answers.
+                    Some(Err(
+                        error @ (narf_filesystem::FsError::PermissionDenied
+                        | narf_filesystem::FsError::OperationNotPermitted
+                        | narf_filesystem::FsError::Overflow),
+                    )) => {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
+                    }
                     _ => {
                         ctx.set_return(errno_ret(EOPNOTSUPP));
                         return;
@@ -4270,6 +4279,22 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
     }
 }
 
+/// The node that a filesystem made, `None` for one that could not, or the
+/// errno where it says that the caller may not.
+fn made_or_refused(
+    made: Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
+) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> {
+    match made {
+        Some(Ok(node)) => Ok(Some(node)),
+        Some(Err(
+            error @ (narf_filesystem::FsError::PermissionDenied
+            | narf_filesystem::FsError::OperationNotPermitted
+            | narf_filesystem::FsError::Overflow),
+        )) => Err(copy_fs_errno(error)),
+        _ => Ok(None),
+    }
+}
+
 /// The node-creating tail of [`mknod_common`], once every `filename_create`
 /// / `vfs_mknod` check has passed.
 fn mknod_create(
@@ -4310,15 +4335,9 @@ fn mknod_create(
         } else {
             narf_filesystem::FileType::Special
         };
-        match poll_blocking(parent.mknod(&leaf, file_type, dev)) {
-            Some(Ok(n)) => Some(n),
-            // Refused, not missing.
-            Some(Err(
-                error @ (narf_filesystem::FsError::PermissionDenied
-                | narf_filesystem::FsError::OperationNotPermitted
-                | narf_filesystem::FsError::Overflow),
-            )) => return errno_ret(copy_fs_errno(error)),
-            _ => poll_blocking(parent.create(&leaf)).and_then(|r| r.ok()),
+        match made_or_refused(poll_blocking(parent.mknod(&leaf, file_type, dev))) {
+            Ok(None) => made_or_refused(poll_blocking(parent.create(&leaf))),
+            made => made,
         }
     } else if fmt == S_IFIFO {
         // A named pipe (musl `mkfifo` → `mknodat(S_IFIFO|mode, 0)`). Route to
@@ -4327,12 +4346,17 @@ fn mknod_create(
         // buffer keyed by the node identity — NOT a plain file. No device-node
         // fallback: a FIFO on a filesystem without FIFO support is a hard
         // failure, not a degraded regular file.
-        poll_blocking(parent.mknod(&leaf, narf_filesystem::FileType::Fifo, 0)).and_then(|r| r.ok())
+        made_or_refused(poll_blocking(parent.mknod(
+            &leaf,
+            narf_filesystem::FileType::Fifo,
+            0,
+        )))
     } else {
-        poll_blocking(parent.create(&leaf)).and_then(|r| r.ok())
+        made_or_refused(poll_blocking(parent.create(&leaf)))
     };
     match node {
-        Some(n) => {
+        Err(errno) => errno_ret(errno),
+        Ok(Some(n)) => {
             // Linux mknod(2)/mkfifo(3): the new node is owned by the creating
             // task's filesystem uid/gid and carries the permission bits from
             // `mode` (the caller already folded in its umask). Persist both so
@@ -4367,7 +4391,7 @@ fn mknod_create(
         // that rather than a blanket error. The sentinel reached userspace as
         // EPERM, colliding with the one genuine EPERM this syscall has
         // (S_IFDIR, screened above).
-        None => errno_ret(EIO), // -EIO
+        Ok(None) => errno_ret(EIO), // -EIO
     }
 }
 
@@ -5908,6 +5932,8 @@ fn link_impl(
                 | narf_filesystem::FsError::Corrupted
                 | narf_filesystem::FsError::BadChecksum
                 | narf_filesystem::FsError::NoSpace
+                | narf_filesystem::FsError::PermissionDenied
+                | narf_filesystem::FsError::OperationNotPermitted
                 | narf_filesystem::FsError::Overflow
                 | narf_filesystem::FsError::Io(_)),
             )) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),

@@ -132,8 +132,8 @@ fn smoke_abi_overlay_writes_as_its_mounter() -> TestResult {
         {
             return Err("an overlay over a directory of the host's was not mounted");
         }
-        if !write_to(c"/abi-ovl/f", 0).is_some_and(|written| written < 0) {
-            return Err("a write through the overlay did not fail");
+        if write_to(c"/abi-ovl/f", 0) != Some(EACCES) {
+            return Err("a write through the overlay is not EACCES");
         }
         if exists(c"/abi-ovl-host/upper/f") {
             return Err("the overlay wrote to a directory of the host's");

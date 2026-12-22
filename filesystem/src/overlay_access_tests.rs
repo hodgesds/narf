@@ -19,6 +19,7 @@ use crate::overlay_access::{OverlayMounter, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOW
 use crate::overlayfs_tests::{contents, dir_at, layer, listing, now, seed};
 use crate::{
     Accessor, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, OverlayFs,
+    FS_IMMUTABLE_FL,
 };
 
 const OWNER: u32 = 1000;
@@ -355,6 +356,17 @@ fn smoke_overlay_mounter_leaves_others_entries() -> TestResult {
             && now(file.set_owners(OWNER, OWNER)) == Err(FsError::OperationNotPermitted)
             && contents(&upper, "f").as_deref() == Ok("f"),
         "a write went to someone else's file in the upper layer"
+    );
+    // One of its own that it could not replace either.
+    own_file(&upper, "f", OWNER, 0o644);
+    let mine = file_at(&upper, "f");
+    check!(
+        mine.set_inode_flags(FS_IMMUTABLE_FL).is_ok()
+            && now(file.write(0, b"x")).err() == Some(FsError::OperationNotPermitted)
+            && mine.set_inode_flags(0).is_ok()
+            && now(file.write(0, b"x")).is_ok()
+            && contents(&upper, "f").as_deref() == Ok("x"),
+        "a write went to an immutable file in the upper layer"
     );
     check!(
         now(dir.create("x")).err() == Some(FsError::PermissionDenied)

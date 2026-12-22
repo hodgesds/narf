@@ -26,7 +26,7 @@ use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
     DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStatx, InodeKey, Stat,
+    FsMappingRange, FsStatx, InodeKey, Stat, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -322,7 +322,8 @@ impl OverlayMount {
     ) -> Result<(), FsError> {
         if self.access.is_checked() {
             match probe_file_async(dir, name).await? {
-                Some(there) if there.inode_key() == file.inode_key() => {}
+                Some(there)
+                    if there.inode_key() == file.inode_key() && file.inode_key().ino != 0 => {}
                 _ => return Ok(()),
             }
             self.access.remove(dir, file.owners())?;
@@ -2326,8 +2327,9 @@ impl DirOps for OverlayDir {
             let over_whiteout = probe_whiteout_async(upper.as_ref(), name).await?;
             let created = upper.mkdir(name).await?;
             if let Some((uid, gid)) = self.mount.access.ids() {
-                // The mounter's until the caller's are set, which is asked
-                // about as a change by the mounter.
+                // LINUX-GAP: `ovl_create_or_link` makes it with the caller's
+                // ids. Here it is the mounter's until the caller's are set,
+                // for which a mounter needs CAP_CHOWN and CAP_FOWNER.
                 if let Err(error) = created.set_dir_owners_async(uid, gid).await {
                     let _ = upper.rmdir(name).await;
                     return Err(error);
@@ -2580,6 +2582,16 @@ impl OverlayFile {
         }
     }
 
+    /// Take a file that is in the upper layer already for the copy.
+    fn adopt(&self, existing: Arc<dyn FileOps>) -> Result<Arc<dyn FileOps>, FsError> {
+        self.mount.access.own(existing.owners())?;
+        // `may_delete`, which Linux's rename of the copy to this name asks.
+        if self.mount.access.is_checked() && existing.inode_flags() & FS_PRIVILEGED_FL != 0 {
+            return Err(FsError::OperationNotPermitted);
+        }
+        Ok(existing)
+    }
+
     /// Copy the file to `name` in `upper`. One that is there already is an
     /// earlier copy, or was made in the layer itself, past the overlay: then
     /// it has to be the mounter's.
@@ -2591,14 +2603,11 @@ impl OverlayFile {
     ) -> Result<Arc<dyn FileOps>, FsError> {
         self.mount.access.modify(upper).await?;
         if let Some(existing) = probe_file_async(upper, name).await? {
-            self.mount.access.own(existing.owners())?;
-            return Ok(existing);
+            return self.adopt(existing);
         }
         let file = match self.create_in(upper, name).await {
             Err(FsError::Busy) => {
-                let existing = upper.lookup_async(name).await?;
-                self.mount.access.own(existing.owners())?;
-                return Ok(existing);
+                return self.adopt(upper.lookup_async(name).await?);
             }
             created => created?,
         };
@@ -2651,6 +2660,8 @@ impl OverlayFile {
                 let read = self.lower.read(0, &mut target).await?;
                 target.truncate(read);
                 let target = core::str::from_utf8(&target).map_err(|_| FsError::InvalidData)?;
+                // Once more: the lower layer may have taken long.
+                self.mount.access.modify(upper).await?;
                 upper.symlink(name, target).await?
             }
             FileType::Socket => upper.create_socket(name, stat.mode.perms).await?,
@@ -2693,6 +2704,11 @@ impl OverlayFile {
 }
 
 impl FileOps for OverlayFile {
+    /// `ovl_copyflags` from the real inode.
+    fn inode_flags(&self) -> u32 {
+        self.active().inode_flags()
+    }
+
     /// `ovl_file_operations` sets no `.poll`, so an overlaid regular file is
     /// not pollable — the overlay does not change what the inode is. Decided
     /// per inode, so a special file showing through stays pollable.

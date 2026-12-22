@@ -283,10 +283,11 @@ impl LayerAccess {
             return Ok(Some(value));
         };
         if name == XATTR_NAME_CAPS {
-            if !mounter.capable_over(owners, CAP_SETFCAP) {
+            let copied = mounter.copied_file_caps(&value)?;
+            if copied.is_some() && !mounter.capable_over(owners, CAP_SETFCAP) {
                 return Err(FsError::OperationNotPermitted);
             }
-            return mounter.copied_file_caps(&value);
+            return Ok(copied);
         }
         if name.starts_with("trusted.") {
             return Ok(mounter.capable(CAP_SYS_ADMIN).then_some(value));
