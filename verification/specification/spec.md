@@ -22,10 +22,15 @@ build orchestration (`build/`), release sign-off (`process/`).
   structured exit codes + instrumentation output.
 - `cargo narf test test --subsystem NAME` selects that registered subsystem and
   its `/`-delimited children; comma-separated names select their union.
-  PR and push CI select all tests owned by changed crates and their reverse
-  dependents. Equivalent prefixes compact large inventories without widening
-  the selected set. Nightly/manual runs and conservative fallback cases retain
-  the unfiltered suite; `ci-full` explicitly requests it for a PR.
+  PR CI selects all tests owned by changed crates and by the crates that
+  depend on them directly, plus the `frame` composition tests. Tests further
+  along the dependency graph run on `main`. Equivalent prefixes compact large
+  inventories without widening the selected set; a selection of more than
+  twelve tags runs the whole fixed groups it touches. Pushes to `main`, the two
+  scheduled daily runs, manual runs and conservative fallback cases retain the
+  unfiltered suite; `ci-full` explicitly requests it for a PR.
+- A PR boots x86_64, and aarch64 as well when the diff touches
+  architecture-specific code; generic code is still linted for both.
 - `cargo narf test test --exclude-subsystem NAME` removes that subtree from
   whatever the include filter (or the full suite) selects, with the same
   prefix matching; the two filters compose. The primary CI invocation always
