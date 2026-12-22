@@ -1759,6 +1759,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let table_byte_off = gd.inode_table * bs;
         let inode_byte_off = table_byte_off + (index as u64) * inode_size as u64;
         let mut buf = vec![0u8; inode_size];
+        let mut before = None;
         if fresh {
             if inode_size >= 130 {
                 let extra = self
@@ -1769,6 +1770,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         } else {
             self.read_byte_range(inode_byte_off, &mut buf).await?;
+            before = Some(buf.clone());
         }
         let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(inode.blocks)?;
         // `ext4_update_inode`: the first file past 2 GiB turns the volume's
@@ -1797,14 +1799,32 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if inode_no == super::EXT2_ROOT_INO {
             *self.root_inode.lock() = Some(*inode);
         }
+        // `ext4_do_update_inode`'s `need_datasync`, widened to every field
+        // a read of the data depends on: size, block count, flags, the
+        // block map or extent root.
+        let datasync = before.is_none_or(|old| {
+            [4..8, 28..36, 40..100, 108..112, 116..118]
+                .into_iter()
+                .any(|field| old[field.clone()] != buf[field])
+        });
         // The cached in-memory inode is the one every holder of this inode
         // reads; keep it identical to what was just written. The upgrade's
         // icache guard is released before the node is touched or dropped.
         let live = self.icache_get(inode_no);
         if let Some(node) = live {
             node.set_cached_inode(*inode);
+            node.note_transaction(self.journal_running_tid(), datasync);
         }
         Ok(())
+    }
+
+    /// An extent node of `inode_no` below the root changed (an allocation,
+    /// a split, an unwritten extent converted): `fdatasync` must commit it
+    /// (`ext4_update_inode_fsync_trans(handle, inode, 1)`).
+    pub(crate) fn note_block_map(&self, inode_no: u32) {
+        if let Some(node) = self.icache_get(inode_no) {
+            node.note_transaction(self.journal_running_tid(), true);
+        }
     }
 
     /// The live node of `inode_no`, if any (no I/O).

@@ -19,6 +19,7 @@ mod host;
 mod model;
 mod narf;
 mod rng;
+mod stall;
 mod workload;
 
 use std::path::{Path, PathBuf};
@@ -37,7 +38,8 @@ USAGE: narf-ext4-host [OPTIONS]
   --seeds N         seeds per scenario (default 2)
   --ops N           operations per run (default 1500)
   --scenario LIST   comma-separated subset of: baseline,lifecycle,gate,uninit,
-                    htree,extents,replay,crash,reuse,abort,orphan,concurrency
+                    htree,extents,replay,crash,reuse,abort,orphan,concurrency,
+                    stall
                     (default all)
   --workdir DIR     scratch directory (default target/ext4-host)
   --keep            keep the images of passing runs
@@ -1849,7 +1851,7 @@ fn main() {
     host::init();
     std::fs::create_dir_all(&o.workdir).unwrap();
     type Scenario = fn(&Opts, u64) -> Result<String, String>;
-    let all: [(&str, Scenario); 12] = [
+    let all: [(&str, Scenario); 13] = [
         ("baseline", baseline),
         ("lifecycle", lifecycle),
         ("gate", gate),
@@ -1862,6 +1864,7 @@ fn main() {
         ("abort", abort),
         ("orphan", orphan),
         ("concurrency", concurrency::run),
+        ("stall", stall::run),
     ];
     let mut failed = 0;
     for (name, run) in all {

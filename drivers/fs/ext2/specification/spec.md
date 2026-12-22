@@ -234,9 +234,17 @@ A device without `BlockFeature::Discard` fails the ioctl with
     block with FUA, checkpoints (writes every block home, flushes) and
     moves the log tail past it (FUA).
   - It happens when an operation starts and the transaction is at its
-    limit (a quarter of the log, at most 4 MiB), on `fsync`/`syncfs`,
-    every 5 s (`JBD2_DEFAULT_MAX_COMMIT_AGE`), and at remount read-only and
-    unmount.
+    limit (a quarter of the log, at most 4 MiB), on `syncfs`, every 5 s
+    (`JBD2_DEFAULT_MAX_COMMIT_AGE`), and at remount read-only and unmount.
+    `fsync` of a directory or special file commits too (`ext4_force_commit`).
+  - `fsync` of a regular file commits only the transaction that last
+    changed its inode (`i_sync_tid`), `fdatasync` only the last that
+    changed its size, block map or an extent's written state
+    (`i_datasync_tid`), and only while that transaction is still running
+    (`ext4_fsync_journal`, `jbd2_complete_transaction`); otherwise either
+    writes the file's dirty pages and flushes the device, with no commit.
+    An inode read in starts out waiting for the running transaction, as
+    `ext4_iget` sets both tids.
   - The journal features are ext4's (`ext4_set_journal_csum_feature_set`:
     csum v3 under `metadata_csum`, none without; 64-bit tags on a 64-bit
     filesystem). A v1 journal superblock cannot carry them: EINVAL.

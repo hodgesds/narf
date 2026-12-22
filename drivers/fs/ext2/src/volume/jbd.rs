@@ -57,7 +57,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
@@ -105,6 +105,13 @@ pub(crate) struct Jbd {
     /// The periodic commit timer has been spawned (once per mount, however
     /// often the volume remounts read-write).
     timer_started: AtomicBool,
+    /// The running transaction's id (`j_running_transaction->t_tid`): the
+    /// transaction a change landing now is committed in. A commit moves it
+    /// on as it takes its snapshot, so a change landing after the snapshot
+    /// is recorded against the next transaction, not the one committing.
+    running_tid: AtomicU32,
+    /// The last transaction committed (`j_commit_sequence`).
+    committed_tid: AtomicU32,
 }
 
 impl core::fmt::Debug for Jbd {
@@ -126,6 +133,7 @@ impl Jbd {
         let quarter = (journal.log_len() / 4) as usize;
         let cap = MAX_TRANSACTION_BYTES / block_size.max(1);
         let limit = quarter.min(cap).max(1);
+        let sequence = journal.transaction_sequence;
         Self {
             inode,
             journal: Mutex::new(journal),
@@ -138,6 +146,8 @@ impl Jbd {
             started_ns: AtomicU64::new(0),
             last_commit_sec: AtomicU64::new(0),
             timer_started: AtomicBool::new(false),
+            running_tid: AtomicU32::new(sequence),
+            committed_tid: AtomicU32::new(sequence.wrapping_sub(1)),
         }
     }
 
@@ -448,12 +458,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         }
         let mut journal = jbd.journal.lock().await;
-        let blocks: Vec<(u64, Arc<[u8]>)> = jbd
-            .running
-            .lock()
-            .iter()
-            .map(|(&b, d)| (b, d.clone()))
-            .collect();
+        let (blocks, tid) = {
+            let running = jbd.running.lock();
+            // A change landing from here on is the next transaction's
+            // (`jbd2_journal_commit_transaction` retiring
+            // `j_running_transaction`): its writer, which records the tid
+            // after its block is in the map, records the next one, so an
+            // `fsync` of it never takes this commit for its own.
+            let tid = if running.is_empty() {
+                journal.transaction_sequence
+            } else {
+                jbd.running_tid.fetch_add(1, Ordering::SeqCst)
+            };
+            let blocks: Vec<(u64, Arc<[u8]>)> =
+                running.iter().map(|(&b, d)| (b, d.clone())).collect();
+            (blocks, tid)
+        };
+        debug_assert_eq!(tid, journal.transaction_sequence);
         if blocks.is_empty() {
             jbd.held.lock().clear();
             return Ok(());
@@ -461,6 +482,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let result = self.commit_blocks(jbd, &mut journal, &blocks).await;
         match result {
             Ok(()) => {
+                jbd.committed_tid.store(tid, Ordering::SeqCst);
                 // Remove only the snapshot this commit
                 // checkpointed (issue #3276): a newer copy a
                 // writer landed during the commit I/O starts
@@ -554,6 +576,51 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .update_sb_log_tail(&mut io, tail_tid, tail)
             .await
             .map_err(jerr)
+    }
+
+    /// The running transaction's id: the transaction a change that has
+    /// just landed in it commits in (0 without a journal).
+    pub(crate) fn journal_running_tid(&self) -> u32 {
+        self.jbd
+            .as_ref()
+            .map_or(0, |j| j.running_tid.load(Ordering::SeqCst))
+    }
+
+    /// Whether transaction `tid` has committed (`tid_geq(j_commit_sequence,
+    /// tid)`).
+    fn journal_committed(jbd: &Jbd, tid: u32) -> bool {
+        (jbd.committed_tid.load(Ordering::SeqCst).wrapping_sub(tid) as i32) >= 0
+    }
+
+    /// `ext4_fsync_journal` for a regular file: make transaction `tid` (the
+    /// inode's `i_sync_tid` or `i_datasync_tid`) durable, and with it the
+    /// data the caller has already written and waited for. A transaction
+    /// still running is committed (`jbd2_complete_transaction`); its commit
+    /// flushes the device before the commit block, which covers that data.
+    /// One already committed needs no commit, only the flush
+    /// (`jbd2_trans_will_send_data_barrier` is false for it, so
+    /// `needs_barrier`). Unlike `sync_metadata` this neither commits other
+    /// files' work for nothing nor drains the orphan list.
+    pub(crate) async fn journal_complete(&self, tid: u32) -> Result<(), FsError> {
+        if self.is_read_only() {
+            return Ok(());
+        }
+        let Some(jbd) = self.jbd.as_ref() else {
+            return self.sync_metadata().await;
+        };
+        if !Self::journal_committed(jbd, tid) {
+            let _update = self.inode_update_lock.lock().await;
+            if !Self::journal_committed(jbd, tid) {
+                self.journal_commit().await?;
+                if Self::journal_committed(jbd, tid) {
+                    return Ok(());
+                }
+            }
+        }
+        // Committed by somebody else's commit, whose flush may have run
+        // before the caller's data landed; or nothing was in the running
+        // transaction to commit.
+        self.device.flush_result().await.map_err(FsError::Io)
     }
 
     /// `jbd2_journal_flush` at remount read-only and unmount: commit, then

@@ -95,6 +95,12 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// On the running transaction's ordered-data list
     /// (`Ext2Volume::ordered_add`).
     ordered: core::sync::atomic::AtomicBool,
+    /// The last journal transaction that changed this inode (`i_sync_tid`),
+    /// and the last that changed what its data reads back as: size, block
+    /// map, an extent's written state (`i_datasync_tid`). `fsync` and
+    /// `fdatasync` wait for that one transaction only.
+    sync_tid: core::sync::atomic::AtomicU32,
+    datasync_tid: core::sync::atomic::AtomicU32,
     /// Its last link went while this node was live (Linux: `i_nlink == 0`
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
@@ -137,12 +143,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Arc::new_cyclic(|self_weak: &Weak<Self>| {
             let ops: Weak<dyn InodeWritebackOps> = self_weak.clone();
             let wb = volume.new_wb_inode(inode_no, ops);
+            // `ext4_iget`: an inode read in may have changed in the running
+            // transaction under a node since dropped, so it starts out
+            // waiting for that one.
+            let tid = volume.journal_running_tid();
             Self {
                 inode_no,
                 self_weak: self_weak.clone(),
                 mapping: FileMapping::with_host(wb.clone()),
                 wb,
                 ordered: core::sync::atomic::AtomicBool::new(false),
+                sync_tid: core::sync::atomic::AtomicU32::new(tid),
+                datasync_tid: core::sync::atomic::AtomicU32::new(tid),
                 orphaned: core::sync::atomic::AtomicBool::new(false),
                 swapfile: core::sync::atomic::AtomicBool::new(false),
                 crypt: IrqSafeSpinLock::new(None),
@@ -154,6 +166,23 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 volume,
             }
         })
+    }
+
+    /// `ext4_update_inode_fsync_trans`: this inode changed in transaction
+    /// `tid`, after the change landed in it; `datasync` when the change is
+    /// one `fdatasync` must make durable.
+    pub(crate) fn note_transaction(&self, tid: u32, datasync: bool) {
+        use core::sync::atomic::Ordering;
+        // Only forward: tids wrap, so compare as jbd2's `tid_gt` does.
+        let raise = |slot: &core::sync::atomic::AtomicU32| {
+            let _ = slot.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                ((tid.wrapping_sub(held) as i32) > 0).then_some(tid)
+            });
+        };
+        raise(&self.sync_tid);
+        if datasync {
+            raise(&self.datasync_tid);
+        }
     }
 
     /// Whether the inode's release waits for this node's drop.
@@ -1425,17 +1454,45 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     }
 
     /// `ext4_sync_file`: write this inode's dirty pages in the range and
-    /// wait for them (`file_write_and_wait_range`), persist the inode
-    /// itself, then commit the journal and flush the device's volatile
-    /// cache so data and inode are durable. The inode step is not
-    /// optional: on a non-journaled volume an allocating write defers
-    /// size and block map to writeback, and writing the pages alone
-    /// leaves the on-disk inode pointing at the old tree.
-    fn fsync_range<'a>(&'a self, start: u64, end: u64, _data_only: bool) -> FsFuture<'a, ()> {
+    /// wait for them (`file_write_and_wait_range`), then make the inode
+    /// durable and flush the device's volatile cache.
+    ///
+    /// Without a journal the inode step is `sync_inode_metadata`: an
+    /// allocating write defers size and block map to writeback, and writing
+    /// the pages alone leaves the on-disk inode pointing at the old tree.
+    /// Then everything commits, as for a directory or other non-regular
+    /// file (`ext4_force_commit`).
+    ///
+    /// A journaled regular file's inode changes are in the journal already
+    /// (`ext4_fsync_journal`): only the transaction that last changed it —
+    /// for `fdatasync`, the last that changed its size or block map — has
+    /// to commit, and none does when it has. The exception is an mmap
+    /// store's times, which fault context leaves `I_DIRTY_SYNC` for
+    /// `->write_inode`; that is written first, and only when dirty, so the
+    /// flusher's pass over this inode is not waited out for nothing.
+    fn fsync_range<'a>(&'a self, start: u64, end: u64, data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            use core::sync::atomic::Ordering;
             writeback::filemap_write_and_wait_range(&self.wb, start, end).await?;
-            writeback::sync_inode_metadata(&self.wb, true).await?;
-            self.volume.sync_metadata().await
+            let regular = self.cached_inode().is_some_and(|inode| inode.is_regular());
+            if !self.volume.journaling() || !regular {
+                writeback::sync_inode_metadata(&self.wb, true).await?;
+                return self.volume.sync_metadata().await;
+            }
+            let pending = if data_only {
+                I_DIRTY_DATASYNC
+            } else {
+                I_DIRTY_SYNC | I_DIRTY_DATASYNC
+            };
+            if self.wb.state() & pending != 0 {
+                writeback::sync_inode_metadata(&self.wb, true).await?;
+            }
+            let tid = if data_only {
+                self.datasync_tid.load(Ordering::SeqCst)
+            } else {
+                self.sync_tid.load(Ordering::SeqCst)
+            };
+            self.volume.journal_complete(tid).await
         })
     }
 
