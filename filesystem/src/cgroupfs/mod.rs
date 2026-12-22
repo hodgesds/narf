@@ -755,23 +755,23 @@ fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<Arc<dyn Contro
 /// `None` when no live cgroup carries `state` (it has gone offline).
 #[cfg(feature = "cgroup-memory")]
 pub(super) fn memcg_member_pids(state: &Arc<dyn ControllerState>) -> Option<Vec<u64>> {
-    fn find(cg: &Arc<Cgroup>, state: &Arc<dyn ControllerState>) -> Option<Arc<Cgroup>> {
-        if snapshot_ctrl_state(cg, "memory").is_some_and(|s| Arc::ptr_eq(&s, state)) {
-            return Some(cg.clone());
+    // Parents before children, in name order. The tree is as deep as userspace
+    // made it, so the walk keeps its own stack.
+    let mut stack = alloc::vec![root()];
+    let cg = loop {
+        let cg = stack.pop()?;
+        if snapshot_ctrl_state(&cg, "memory").is_some_and(|s| Arc::ptr_eq(&s, state)) {
+            break cg;
         }
-        let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
-        children.iter().find_map(|child| find(child, state))
-    }
-    fn collect(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-        out.extend(cg.members.lock().iter().copied());
-        let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
-        for child in &children {
-            collect(child, out);
-        }
-    }
-    let cg = find(&root(), state)?;
+        stack.extend(cg.children.lock().values().rev().cloned());
+    };
+    stack.clear();
+    stack.push(cg);
     let mut pids = Vec::new();
-    collect(&cg, &mut pids);
+    while let Some(cg) = stack.pop() {
+        pids.extend(cg.members.lock().iter().copied());
+        stack.extend(cg.children.lock().values().rev().cloned());
+    }
     Some(pids)
 }
 

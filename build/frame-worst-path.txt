@@ -11,7 +11,7 @@
 # ath11k bring-up closure frames. Census: kernel-test images at
 # 662b5dbd (#4035); lowered after boxing the pci_start core/hooks
 # and heap-building its sub-futures (ci 50838322944).
-x86_64 87344 # census ceiling; shrink the ath11k bring-up closure frames to lower it
+x86_64 87328 # census ceiling; shrink the ath11k bring-up closure frames to lower it
 aarch64 79008 # census ceiling; shrink the ath11k bring-up closure frames to lower it
-x86_64 native-ring 87328 # native-ring inlining of the same ath11k bring-up path (ci 50850961030); shrink the closure frames to lower it
+x86_64 native-ring 87312 # native-ring inlining of the same ath11k bring-up path; shrink the closure frames to lower it
 aarch64 native-ring 79040 # native-ring inlining of the same ath11k bring-up path (ci 50850961030); shrink the closure frames to lower it

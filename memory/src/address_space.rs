@@ -17648,8 +17648,7 @@ impl Drop for AddressSpace {
             // drains and the allocation returns null, panicking teardown
             // on an otherwise-healthy kernel with gigabytes free).
             let placeholder = RegionTable::empty_placeholder();
-            let regions = core::mem::replace(&mut *self.regions.lock(), placeholder);
-            let mut regions = regions;
+            let mut regions = core::mem::replace(&mut *self.regions.lock(), placeholder);
             self.discard_swap_range(&mut regions, 0, u64::MAX);
 
             if self.root.as_u64() != 0 {
