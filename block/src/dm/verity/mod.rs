@@ -115,10 +115,19 @@ struct Tree {
     hash_end: u64,
 }
 
+/// Room for `bytes`. A block can be large, and a read that finds no memory
+/// for it fails.
+fn buffer(bytes: usize) -> Result<Vec<u8>, BlockIoError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes)
+        .map_err(|_| BlockIoError::DriverError)?;
+    Ok(out)
+}
+
 impl Tree {
     /// `verity_hash`.
     fn digest(&self, data: &[u8]) -> Result<Vec<u8>, BlockIoError> {
-        let mut message = Vec::with_capacity(data.len() + self.salt.len());
+        let mut message = buffer(data.len() + self.salt.len())?;
         if self.version >= 1 {
             message.extend_from_slice(&self.salt);
         }
@@ -146,7 +155,8 @@ impl Tree {
     }
 
     fn read_block(device: &TableDevice, bits: u32, block: u64) -> Result<Vec<u8>, BlockIoError> {
-        let mut out = alloc::vec![0u8; 1 << bits];
+        let mut out = buffer(1 << bits)?;
+        out.resize(1 << bits, 0);
         device.read_sectors(block << (bits - 9), &mut out)?;
         Ok(out)
     }
@@ -748,7 +758,7 @@ pub(super) fn ctr(
             blocks: BTreeMap::new(),
             order: BTreeMap::new(),
             clock: 0,
-            max: (CACHE_BYTES >> hash_bits).max(16),
+            max: (CACHE_BYTES >> hash_bits).max(4),
         }),
         failed: AtomicBool::new(false),
         reported: AtomicU32::new(0),
