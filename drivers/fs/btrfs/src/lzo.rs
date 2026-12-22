@@ -39,8 +39,8 @@ fn le16(src: &[u8], ip: usize) -> Result<usize, FsError> {
 /// Decompress a single raw LZO1X stream in `src`, appending to `out`.
 ///
 /// Port of `lzo1x_decompress_safe`. Match copies reference already-emitted
-/// output (LZ77); overlapping copies are done one byte at a time.
-pub fn lzo1x_decompress(src: &[u8], out: &mut Vec<u8>) -> Result<(), FsError> {
+/// output (LZ77). `out` never grows past `limit` bytes.
+pub fn lzo1x_decompress(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), FsError> {
     if src.len() < 3 {
         return Err(FsError::InvalidData);
     }
@@ -60,26 +60,42 @@ pub fn lzo1x_decompress(src: &[u8], out: &mut Vec<u8>) -> Result<(), FsError> {
         0
     };
 
+    // Refuse to grow `out` past `limit` (`HAVE_OP`, `LZO_E_OUTPUT_OVERRUN`).
+    // A run length costs one input byte per 255 output bytes, so an unbounded
+    // copy turns a crafted extent into a huge allocation.
+    macro_rules! room {
+        ($n:expr) => {{
+            if $n > limit.saturating_sub(out.len()) {
+                return Err(FsError::InvalidData);
+            }
+        }};
+    }
     // Copy `n` bytes of a back-reference starting at output index `m` to the end
-    // of `out`, byte by byte (safe for overlap).
+    // of `out`. An overlapping copy repeats the bytes from `m` on, so each round
+    // may copy everything emitted since `m`.
     macro_rules! copy_match {
         ($m:expr, $n:expr) => {{
-            let mut mm = $m;
-            for _ in 0..$n {
-                let b = *out.get(mm).ok_or(FsError::InvalidData)?;
-                out.push(b);
-                mm += 1;
+            let start: usize = $m;
+            let mut left: usize = $n;
+            if start >= out.len() {
+                return Err(FsError::InvalidData);
+            }
+            room!(left);
+            while left > 0 {
+                let take = left.min(out.len() - start);
+                out.extend_from_within(start..start + take);
+                left -= take;
             }
         }};
     }
     // Copy `n` literal bytes from the input at `ip` to `out`.
     macro_rules! copy_literals {
         ($n:expr) => {{
-            for _ in 0..$n {
-                let b = rd(src, ip)?;
-                out.push(b);
-                ip += 1;
-            }
+            let n: usize = $n;
+            let end = ip.checked_add(n).ok_or(FsError::InvalidData)?;
+            room!(n);
+            out.extend_from_slice(src.get(ip..end).ok_or(FsError::InvalidData)?);
+            ip = end;
         }};
     }
 
@@ -196,9 +212,8 @@ pub fn lzo1x_decompress(src: &[u8], out: &mut Vec<u8>) -> Result<(), FsError> {
                 t &= 7;
                 t |= usize::from(rd(src, ip + 2)?) << 3;
                 t += MIN_ZERO_RUN_LENGTH;
-                for _ in 0..t {
-                    out.push(0);
-                }
+                room!(t);
+                out.resize(out.len() + t, 0);
                 next &= 3;
                 ip += 3;
                 goto_match_next = Some(next);
@@ -253,8 +268,13 @@ pub fn lzo1x_decompress(src: &[u8], out: &mut Vec<u8>) -> Result<(), FsError> {
 }
 
 /// Decompress a whole btrfs LZO extent (`compressed`) into a fresh buffer,
-/// honoring the segment framing and sector padding for `sectorsize`.
-pub fn decompress_extent(compressed: &[u8], sectorsize: usize) -> Result<Vec<u8>, FsError> {
+/// honoring the segment framing and sector padding for `sectorsize`. An extent
+/// that decodes to more than `limit` bytes is corrupt.
+pub fn decompress_extent(
+    compressed: &[u8],
+    sectorsize: usize,
+    limit: usize,
+) -> Result<Vec<u8>, FsError> {
     if compressed.len() < LZO_LEN || sectorsize == 0 {
         return Err(FsError::InvalidData);
     }
@@ -269,7 +289,7 @@ pub fn decompress_extent(compressed: &[u8], sectorsize: usize) -> Result<Vec<u8>
         cur += LZO_LEN;
         let end = cur.checked_add(seg_len).ok_or(FsError::InvalidData)?;
         let seg = compressed.get(cur..end).ok_or(FsError::InvalidData)?;
-        lzo1x_decompress(seg, &mut out)?;
+        lzo1x_decompress(seg, &mut out, limit)?;
         cur = end;
         // A segment header never crosses a sector boundary; skip padding zeros.
         let sector_bytes_left = sectorsize - (cur % sectorsize);
@@ -283,4 +303,47 @@ pub fn decompress_extent(compressed: &[u8], sectorsize: usize) -> Result<Vec<u8>
 fn le32(src: &[u8], off: usize) -> Result<u32, FsError> {
     let b = src.get(off..off + 4).ok_or(FsError::InvalidData)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EOS: [u8; 3] = [0x11, 0, 0];
+
+    #[test]
+    fn copies_and_limit() {
+        // First byte 17 + 4: four literals. Then an M3 match (t = 32 | 7) of
+        // nine bytes at distance 3, which overlaps its own output.
+        let mut stream = alloc::vec![21, b'a', b'b', b'c', b'd', 32 | 7, 2 << 2, 0];
+        stream.extend_from_slice(&EOS);
+        let mut out = Vec::new();
+        lzo1x_decompress(&stream, &mut out, 13).unwrap();
+        assert_eq!(out, b"abcdbcdbcdbcd");
+        assert_eq!(
+            lzo1x_decompress(&stream, &mut Vec::new(), 12),
+            Err(FsError::InvalidData)
+        );
+        // A literal run past the input's end.
+        assert_eq!(
+            lzo1x_decompress(&[21, b'a', b'b'], &mut Vec::new(), 64),
+            Err(FsError::InvalidData)
+        );
+    }
+
+    #[test]
+    fn a_length_bomb_is_refused_before_it_allocates() {
+        // An M3 match whose length is spelled by 64 KiB of zero bytes: 16 MiB
+        // of output.
+        let mut stream = alloc::vec![21, b'a', b'b', b'c', b'd', 32];
+        stream.resize(stream.len() + 65536, 0);
+        stream.extend_from_slice(&[1, 0, 0]);
+        stream.extend_from_slice(&EOS);
+        let mut out = Vec::new();
+        assert_eq!(
+            lzo1x_decompress(&stream, &mut out, 128 * 1024),
+            Err(FsError::InvalidData)
+        );
+        assert!(out.capacity() <= 256 * 1024);
+    }
 }

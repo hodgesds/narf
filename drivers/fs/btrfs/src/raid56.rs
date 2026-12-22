@@ -21,15 +21,15 @@ pub(crate) fn syndromes(data: &[&[u8]], with_q: bool) -> Result<(Vec<u8>, Vec<u8
     }
     let mut p = vec![0u8; len];
     let mut q = vec![0u8; if with_q { len } else { 0 }];
-    let mut coefficient = 1u8;
-    for stripe in data {
-        for (at, byte) in stripe.iter().copied().enumerate() {
-            p[at] ^= byte;
-            if with_q {
-                q[at] ^= gf_mul(byte, coefficient);
-            }
+    // Q = D0 ^ 2*D1 ^ 4*D2 ^ ... by Horner's rule, last stripe first: one
+    // doubling per stripe, eight bytes at a time, instead of a full GF
+    // multiplication per byte (Linux `lib/raid6/int.uc`).
+    for stripe in data.iter().rev() {
+        xor_into(&mut p, stripe);
+        if with_q {
+            mul2_in_place(&mut q);
+            xor_into(&mut q, stripe);
         }
-        coefficient = gf_mul2(coefficient);
     }
     Ok((p, q))
 }
@@ -78,8 +78,9 @@ pub(crate) fn recover(
                     }
                 }
                 let inverse = gf_inv(gf_pow2(target)).ok_or(FsError::InvalidData)?;
+                let table = mul_table(inverse);
                 for byte in &mut rebuilt {
-                    *byte = gf_mul(*byte, inverse);
+                    *byte = table[usize::from(*byte)];
                 }
             } else {
                 return Err(FsError::InvalidData);
@@ -107,8 +108,10 @@ pub(crate) fn recover(
             let inverse = gf_inv(ca ^ cb).ok_or(FsError::InvalidData)?;
             let mut second_data = vec![0u8; len];
             let mut first_data = vec![0u8; len];
+            mul_xor_into(&mut q_missing, &p_missing, ca);
+            let table = mul_table(inverse);
             for at in 0..len {
-                second_data[at] = gf_mul(q_missing[at] ^ gf_mul(ca, p_missing[at]), inverse);
+                second_data[at] = table[usize::from(q_missing[at])];
                 first_data[at] = p_missing[at] ^ second_data[at];
             }
             data[first] = Some(first_data);
@@ -125,9 +128,36 @@ fn xor_into(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Multiply every byte of `buf` by 2 in GF(2^8), eight at a time.
+fn mul2_in_place(buf: &mut [u8]) {
+    let mut words = buf.chunks_exact_mut(8);
+    for word in &mut words {
+        let v = u64::from_le_bytes([
+            word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+        ]);
+        let carry = (v >> 7) & 0x0101_0101_0101_0101;
+        // `carry` has one bit per byte, so the product never crosses bytes.
+        let doubled = ((v << 1) & 0xfefe_fefe_fefe_fefe) ^ (carry * 0x1d);
+        word.copy_from_slice(&doubled.to_le_bytes());
+    }
+    for byte in words.into_remainder() {
+        *byte = gf_mul2(*byte);
+    }
+}
+
+/// The products of every byte with `coefficient`.
+fn mul_table(coefficient: u8) -> [u8; 256] {
+    let mut table = [0u8; 256];
+    for (value, product) in (0u8..=255).zip(table.iter_mut()) {
+        *product = gf_mul(value, coefficient);
+    }
+    table
+}
+
 fn mul_xor_into(dst: &mut [u8], src: &[u8], coefficient: u8) {
+    let table = mul_table(coefficient);
     for (dst, src) in dst.iter_mut().zip(src.iter().copied()) {
-        *dst ^= gf_mul(src, coefficient);
+        *dst ^= table[usize::from(src)];
     }
 }
 
@@ -171,4 +201,59 @@ fn gf_inv(value: u8) -> Option<u8> {
         exponent >>= 1;
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The definition: P = xor of Di, Q = xor of 2^i * Di.
+    fn reference(data: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
+        let len = data[0].len();
+        let (mut p, mut q) = (vec![0u8; len], vec![0u8; len]);
+        for (i, stripe) in data.iter().enumerate() {
+            for at in 0..len {
+                p[at] ^= stripe[at];
+                q[at] ^= gf_mul(stripe[at], gf_pow2(i));
+            }
+        }
+        (p, q)
+    }
+
+    #[test]
+    fn syndromes_and_recovery_match_the_definition() {
+        // Lengths on and off the eight-byte word; every byte value occurs.
+        for (stripes, len) in [(1usize, 9usize), (2, 256), (5, 1021), (17, 512)] {
+            let owned: Vec<Vec<u8>> = (0..stripes)
+                .map(|i| {
+                    (0..len)
+                        .map(|at| (at * (2 * i + 1) + i * 37) as u8)
+                        .collect()
+                })
+                .collect();
+            let data: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            let (p, q) = syndromes(&data, true).unwrap();
+            assert_eq!((p.clone(), q.clone()), reference(&data));
+            for a in 0..stripes {
+                for b in a..stripes {
+                    let lose = || {
+                        let mut left: Vec<Option<Vec<u8>>> =
+                            owned.iter().cloned().map(Some).collect();
+                        left[a] = None;
+                        left[b] = None;
+                        left
+                    };
+                    let whole: Vec<Option<Vec<u8>>> = owned.iter().cloned().map(Some).collect();
+                    let mut left = lose();
+                    recover(&mut left, Some(&p), Some(&q), len).unwrap();
+                    assert_eq!(left, whole);
+                    if a == b {
+                        let mut left = lose();
+                        recover(&mut left, None, Some(&q), len).unwrap();
+                        assert_eq!(left, whole);
+                    }
+                }
+            }
+        }
+    }
 }
