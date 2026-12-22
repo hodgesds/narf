@@ -59,6 +59,8 @@ impl Held {
 struct HeldFuture {
     /// Wake at every poll, as a queue without an interrupt does.
     restless: bool,
+    /// The submitting CPU, and the polls there.
+    cpu: usize,
     polls: Arc<AtomicUsize>,
     held: Arc<Held>,
     user_tag: u64,
@@ -72,7 +74,9 @@ impl Future for HeldFuture {
         if let Some((seen, device)) = self.unsent.take() {
             device.take(seen, &self.held);
         }
-        self.polls.fetch_add(1, Ordering::Relaxed);
+        if narf_lib::percpu::current_cpu() == self.cpu {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+        }
         *self.held.waker.lock() = Some(cx.waker().clone());
         if self.held.done.load(Ordering::Acquire) {
             return Poll::Ready(BlockCompletion {
@@ -112,7 +116,7 @@ struct FakeQueue {
     /// Take a request only when its future is polled, as real drivers do.
     lazy: AtomicBool,
     restless: AtomicBool,
-    /// Polls of the requests' futures.
+    /// Polls of the requests' futures on the submitting CPU.
     polls: Arc<AtomicUsize>,
 }
 
@@ -145,6 +149,7 @@ impl FakeQueue {
         };
         alloc::boxed::Box::pin(HeldFuture {
             restless: self.restless.load(Ordering::Relaxed),
+            cpu: narf_lib::percpu::current_cpu(),
             polls: self.polls.clone(),
             held,
             user_tag,
@@ -1244,6 +1249,18 @@ kernel_test_in!("block/queue-knobs", smoke_block_rq_affinity_completion_cpu);
 
 // ── The I/O scheduler ─────────────────────────────────────────────
 
+/// Run executor rounds until `done`, for two seconds at most.
+fn rounds_until(done: impl Fn() -> bool) -> bool {
+    let end = narf_time::monotonic_ns() + 2_000_000_000;
+    while narf_time::monotonic_ns() < end {
+        if done() {
+            return true;
+        }
+        narf_scheduler::poll_one_round();
+    }
+    done()
+}
+
 /// Requests submitted to a rig that holds them at the device.
 struct Submitted {
     q: Arc<dyn BlockQueue>,
@@ -1276,8 +1293,10 @@ impl Submitted {
     /// Complete the requests at the device, in the order they came there,
     /// until all are done.
     fn finish(&mut self, rig: &Rig) -> bool {
-        (0..self.futs.len() * 2).any(|i| {
-            rig.q.complete(i);
+        // More rounds than there are requests: another CPU's worker may have
+        // one just when it is polled here.
+        (0..100_000).any(|i| {
+            rig.q.complete(i % self.futs.len());
             drain(&mut self.futs, &mut self.done)
         })
     }
@@ -1412,13 +1431,7 @@ fn smoke_block_sched_needs_no_submitter() -> TestResult {
         }
         for i in 0..4 {
             // `kblockd`'s worker is a task of this CPU.
-            for _ in 0..10_000 {
-                if rig.q.queued() > i {
-                    break;
-                }
-                narf_scheduler::poll_one_round();
-            }
-            if rig.q.queued() != i + 1 {
+            if !rounds_until(|| rig.q.queued() > i) || rig.q.queued() != i + 1 {
                 return Err("a completion must have the next request sent");
             }
             rig.q.complete(i);
@@ -1444,16 +1457,18 @@ kernel_test_in!("block/queue-knobs", smoke_block_sched_needs_no_submitter);
 fn smoke_block_unwatched_request_is_finished() -> TestResult {
     with_disk("kq-unwatched", 4, topo(), |rig| {
         let mut all = Submitted::new(rig)?;
+        let taken = || rounds_until(|| rig.knobs.tag_snapshot() == [(0, 0)]);
         all.submit(BlockOp::Read, 100)?;
         rig.q.complete(0);
-        for _ in 0..10_000 {
-            if rig.knobs.tag_snapshot() == [(0, 0)] {
-                break;
-            }
-            narf_scheduler::poll_one_round();
-        }
-        if rig.knobs.tag_snapshot() != [(0, 0)] {
+        if !taken() {
             return Err("a completion that nobody waits for must be taken");
+        }
+        // Also if the submitter has looked once, and does not come back.
+        all.submit(BlockOp::Read, 200)?;
+        let _ = drain(&mut all.futs, &mut all.done);
+        rig.q.complete(1);
+        if !taken() {
+            return Err("a completion that nobody comes for must be taken");
         }
         if !drain(&mut all.futs, &mut all.done) {
             return Err("the submitter must see it later");

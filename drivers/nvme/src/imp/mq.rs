@@ -221,7 +221,8 @@ pub enum CmdOutcome {
 /// landing on a new command.
 struct TagState {
     free: VecDeque<u16>,
-    waiters: VecDeque<Waker>,
+    /// Oldest first, each with its [`TagWait::id`].
+    waiters: VecDeque<(u64, Waker)>,
 }
 
 struct CqState {
@@ -520,30 +521,50 @@ impl IoQueue {
 
     // ── tags ──────────────────────────────────────────────────────
 
-    /// Take a free tag. With `waker`, a caller that gets `None` is woken
-    /// when one is returned (`blk_mq_get_tag`'s wait).
-    pub fn try_alloc_tag(&self, waker: Option<&Waker>) -> Option<u16> {
+    /// Take a free tag.
+    pub fn try_alloc_tag(&self) -> Option<u16> {
         if let Some(t) = self.tags.lock().free.pop_front() {
             return Some(t);
         }
         // Nothing free: reclaim completed-but-abandoned commands first.
         if self.sweep() > 0 {
-            if let Some(t) = self.tags.lock().free.pop_front() {
-                return Some(t);
-            }
-        }
-        if let Some(w) = waker {
-            let mut g = self.tags.lock();
-            // Register, then re-check under the lock: a tag freed between
-            // the pop above and here is not missed.
-            if let Some(t) = g.free.pop_front() {
-                return Some(t);
-            }
-            if !g.waiters.iter().any(|q| q.will_wake(w)) {
-                g.waiters.push_back(w.clone());
-            }
+            return self.tags.lock().free.pop_front();
         }
         None
+    }
+
+    /// Take a free tag, or have `waker` woken when one is returned
+    /// (`blk_mq_get_tag`'s wait). `waited` is what the caller got from here
+    /// the last time, if it found none then.
+    pub(crate) fn alloc_tag_or_wait(
+        self: &Arc<Self>,
+        waker: &Waker,
+        waited: Option<TagWait>,
+    ) -> Result<u16, TagWait> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        if let Some(t) = self.try_alloc_tag() {
+            return Ok(t);
+        }
+        let wait = match waited {
+            Some(wait) if Arc::ptr_eq(&wait.queue, self) => wait,
+            _ => TagWait {
+                queue: Arc::clone(self),
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            },
+        };
+        {
+            let mut g = self.tags.lock();
+            // Register, then re-check under the lock: a tag freed between
+            // the look above and here is not missed.
+            if let Some(t) = g.free.pop_front() {
+                return Ok(t);
+            }
+            match g.waiters.iter_mut().find(|(id, _)| *id == wait.id) {
+                Some((_, present)) => present.clone_from(waker),
+                None => g.waiters.push_back((wait.id, waker.clone())),
+            }
+        }
+        Err(wait)
     }
 
     /// Return a tag taken by [`Self::try_alloc_tag`] that was never
@@ -558,7 +579,7 @@ impl IoQueue {
             g.free.push_back(tag);
             g.waiters.pop_front()
         };
-        if let Some(w) = waiter {
+        if let Some((_, w)) = waiter {
             w.wake();
         }
     }
@@ -1228,6 +1249,11 @@ impl Cmd {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
+        // Every look found other commands' completions. A polled queue has
+        // nobody else to wake this one.
+        if self.queue.vector.is_none() {
+            cx.waker().wake_by_ref();
+        }
         Poll::Pending
     }
 
@@ -1264,34 +1290,20 @@ impl Cmd {
     }
 }
 
-/// A waker that waits for a tag of a queue ([`IoQueue::try_alloc_tag`]).
-/// Dropped when the request has a tag, gives up or waits elsewhere: then it no
-/// longer waits, and if it was woken already, which was for a free tag, the
-/// next one is instead.
+/// A wait for a tag of a queue ([`IoQueue::alloc_tag_or_wait`]). Dropped when
+/// the request has a tag, gives up or waits elsewhere: then its waker no longer
+/// waits, and if that was woken already, which was for a free tag, the next
+/// one is instead.
 pub(crate) struct TagWait {
     queue: Arc<IoQueue>,
-    waker: Waker,
-}
-
-impl TagWait {
-    pub(crate) fn new(queue: &Arc<IoQueue>, waker: &Waker) -> Self {
-        Self {
-            queue: Arc::clone(queue),
-            waker: waker.clone(),
-        }
-    }
-
-    /// This is `waker` waiting for `queue`.
-    pub(crate) fn is(&self, queue: &Arc<IoQueue>, waker: &Waker) -> bool {
-        Arc::ptr_eq(&self.queue, queue) && self.waker.will_wake(waker)
-    }
+    id: u64,
 }
 
 impl Drop for TagWait {
     fn drop(&mut self) {
         let next = {
             let mut g = self.queue.tags.lock();
-            match g.waiters.iter().position(|w| w.will_wake(&self.waker)) {
+            match g.waiters.iter().position(|(id, _)| *id == self.id) {
                 Some(at) => {
                     g.waiters.remove(at);
                     None
@@ -1300,7 +1312,7 @@ impl Drop for TagWait {
                 None => g.waiters.pop_front(),
             }
         };
-        if let Some(waker) = next {
+        if let Some((_, waker)) = next {
             waker.wake();
         }
     }

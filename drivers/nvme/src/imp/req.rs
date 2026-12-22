@@ -649,12 +649,12 @@ impl NvmeRequest {
         let Some(q) = pick_queue(&path.queues, &path.queue_map) else {
             return Ok(Err(Stall::NoPath));
         };
-        let Some(tag) = q.try_alloc_tag(Some(cx.waker())) else {
-            self.tag_wait = Some(match waited {
-                Some(wait) if wait.is(q, cx.waker()) => wait,
-                _ => TagWait::new(q, cx.waker()),
-            });
-            return Ok(Err(Stall::NoTag));
+        let tag = match q.alloc_tag_or_wait(cx.waker(), waited) {
+            Ok(tag) => tag,
+            Err(wait) => {
+                self.tag_wait = Some(wait);
+                return Ok(Err(Stall::NoTag));
+            }
         };
         let built = match self.op {
             ReqOp::Flush => {

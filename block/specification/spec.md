@@ -689,9 +689,10 @@ polled again. The stage does this itself: it polls a request as it dispatches
 it, so that the device gets them in the order chosen, and polls those their
 drivers have woken before it looks for the next to dispatch. While requests
 wait, or if no submitter waits for the request, a completion queues that as
-work on `kblockd`. The requests of a queue without an interrupt, which ask for
-another poll at each, are polled by their submitters and by one work of
-`kblockd`, not by other submitters. And a scheduler that holds requests back although the device has
+work on `kblockd`, and otherwise in 3 ms, in case the submitter does not look.
+The requests of a queue without an interrupt, which ask for another poll at
+each, are polled by their submitters and by one work, not by other submitters.
+And a scheduler that holds requests back although the device has
 tags left is asked again after 3 ms (`BLK_MQ_BUDGET_DELAY`). No submitter
 has to run for another's request to go on. A flush is sequenced
 behind the stage (`REQ_PREFLUSH`): submitting one flushes every plug and

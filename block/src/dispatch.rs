@@ -53,10 +53,10 @@
 //! their tags come back though their submitters do not run: it polls one as
 //! it dispatches it, and those the driver has woken whenever it looks for more
 //! to dispatch ([`Stage::kick`]), for which a completion queues work on
-//! `kblockd` while requests wait or if no submitter would look. A driver
-//! without an interrupt wakes a request as it is polled, to be polled again;
-//! that is left to the submitter and to one work of `kblockd`, for nobody who
-//! submits is to wait for it.
+//! `kblockd` while requests wait or if no submitter would look, and in 3 ms
+//! in case the submitter does not. A driver without an interrupt wakes a
+//! request as it is polled, to be polled again; that is left to the submitter
+//! and to one work, for nobody who submits is to wait for it.
 //!
 //! Merging and splitting a data request need its payload as pages: a DMA
 //! buffer is described by its frames, which is only its device address when
@@ -551,6 +551,8 @@ struct WakeList {
     woken: AtomicBool,
     /// The driver wakes this at every poll.
     restless: AtomicBool,
+    /// [`Entry::drive`] has the request, and looks at `woken` afterwards.
+    driven: AtomicBool,
     /// Hardware queue and tag of the request at the device.
     slot: AtomicU64,
     /// The CPU the entry's request was submitted on (a merged submission
@@ -587,23 +589,31 @@ impl WakeList {
     /// The device completed the request, or can take it now. Often in an
     /// interrupt.
     fn complete(&self) {
+        let news = !self.woken.swap(true, Ordering::SeqCst);
+        if !self.driven.load(Ordering::SeqCst) {
+            self.look_soon(news);
+        }
+    }
+
+    /// Have the request polled: it was woken, for the first time if `news`.
+    fn look_soon(&self, news: bool) {
         let stage = &self.knobs.stage;
         let restless = self.restless.load(Ordering::SeqCst);
-        if !self.woken.swap(true, Ordering::SeqCst) && !restless {
-            stage.note_woken(self.slot.load(Ordering::Relaxed));
-        }
         if restless {
             stage.restless.store(true, Ordering::SeqCst);
+        } else if news {
+            stage.note_woken(self.slot.load(Ordering::Relaxed));
         }
-        // Until the submitter looks the driver keeps what the request holds
-        // there, which another may wait for, in the stage or in the driver.
-        if self.wake_parts(None) && !stage.backlog.load(Ordering::SeqCst) {
-            return;
-        }
-        if restless {
-            stage.poll_soon();
-        } else {
-            stage.kick_soon();
+        let watched = self.wake_parts(None);
+        // Until it is polled the driver keeps what the request holds there,
+        // which another may wait for, in the stage or in the driver.
+        match (stage.backlog.load(Ordering::SeqCst), restless) {
+            (true, true) => stage.poll_soon(),
+            (true, false) => stage.kick_soon(),
+            (false, false) if !watched => stage.kick_soon(),
+            // The submitter looks, or nobody is in need of it: make sure in a
+            // while.
+            (false, _) => stage.kick_later(),
         }
     }
 }
@@ -688,6 +698,7 @@ impl Entry {
                 wakers: IrqSafeSpinLock::new(Vec::new()),
                 woken: AtomicBool::new(false),
                 restless: AtomicBool::new(false),
+                driven: AtomicBool::new(false),
                 slot: AtomicU64::new(0),
                 cpu: narf_lib::percpu::current_cpu() as u32,
                 knobs: path.knobs.clone(),
@@ -829,6 +840,7 @@ impl Entry {
         // Once more if it is woken while it is out here, where nobody else can
         // poll it, unless that is what it always does.
         for again in [!self.wake.restless.load(Ordering::SeqCst), false] {
+            self.wake.driven.store(true, Ordering::SeqCst);
             self.wake.woken.store(false, Ordering::SeqCst);
             if let Poll::Ready(c) = inflight.poll_done(&mut Context::from_waker(&waker)) {
                 let tag = inflight.tag.take();
@@ -851,6 +863,8 @@ impl Entry {
                 return inflight.tag.take();
             }
             st.phase = Phase::Running(Some(inflight));
+            // Whoever wakes it from here on sees to it.
+            self.wake.driven.store(false, Ordering::SeqCst);
             if !self.wake.woken.load(Ordering::SeqCst) {
                 return None;
             }
@@ -865,7 +879,7 @@ impl Entry {
         // It asks for another poll at every one. It gets them from those who
         // wait for it, in their own time.
         self.wake.restless.store(true, Ordering::SeqCst);
-        self.wake.complete();
+        self.wake.look_soon(true);
         None
     }
 
@@ -1190,8 +1204,9 @@ static KBLOCKD: OnceLock<&'static Workqueue> = OnceLock::new();
 /// each CPU, so that one that is slow to run its own holds up no other.
 static RUN: [WorkStruct; MAX_CPUS] =
     [const { WorkStruct::new(WorkFn::Sync(run_queues)) }; MAX_CPUS];
-/// The same, later (`blk_mq_delay_run_hw_queues`).
-static RERUN: DelayedWork = DelayedWork::new(WorkFn::Sync(run_queues), false);
+/// The same, later (`blk_mq_delay_run_hw_queues`), for those whose
+/// [`Stage::later`] is set, and with their restless requests.
+static RERUN: DelayedWork = DelayedWork::new(WorkFn::Sync(rerun_queues), false);
 /// For the disks with [`Stage::restless`] requests. One for all, since it is
 /// queued again and again while there are any.
 static POLL: WorkStruct = WorkStruct::new(WorkFn::Sync(poll_queues));
@@ -1200,6 +1215,10 @@ static STAGES: IrqSafeSpinLock<Vec<Weak<QueueKnobs>>> = IrqSafeSpinLock::new(Vec
 
 fn run_queues(_: WorkRef) {
     for_stages(false, |stage| &stage.run);
+}
+
+fn rerun_queues(_: WorkRef) {
+    for_stages(true, |stage| &stage.later);
 }
 
 fn poll_queues(_: WorkRef) {
@@ -1253,6 +1272,8 @@ pub(crate) struct Stage {
     restless: AtomicBool,
     /// [`run_queues`] is to kick this one.
     run: AtomicBool,
+    /// [`rerun_queues`] is to.
+    later: AtomicBool,
     /// This one is in [`STAGES`].
     listed: AtomicBool,
 }
@@ -1279,6 +1300,7 @@ impl Stage {
             woken_slots: IrqSafeSpinLock::new(Vec::new()),
             restless: AtomicBool::new(false),
             run: AtomicBool::new(false),
+            later: AtomicBool::new(false),
             listed: AtomicBool::new(false),
         }
     }
@@ -1315,12 +1337,11 @@ impl Stage {
         self.woken.store(true, Ordering::SeqCst);
     }
 
-    /// Have `kblockd` poll the restless requests, and kick this stage.
+    /// Have the restless requests polled, and kick this stage.
     fn poll_soon(&self) {
-        if let Some(wq) = KBLOCKD.get() {
-            // SAFETY: the work is a static.
-            unsafe { workqueue::queue_work(wq, &POLL) };
-        }
+        // On any CPU, beside other tasks and not before them.
+        // SAFETY: the work is a static.
+        unsafe { workqueue::queue_work(workqueue::system_unbound_wq(), &POLL) };
     }
 
     /// Have `kblockd` kick this stage.
@@ -1335,7 +1356,7 @@ impl Stage {
 
     /// Kick this stage again in [`RERUN_MS`].
     fn kick_later(&self) {
-        self.run.store(true, Ordering::SeqCst);
+        self.later.store(true, Ordering::SeqCst);
         if let Some(wq) = KBLOCKD.get() {
             let delay = narf_time::timer::msecs_to_jiffies(RERUN_MS);
             // SAFETY: the delayed work is a static.
