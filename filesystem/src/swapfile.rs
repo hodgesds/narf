@@ -338,7 +338,7 @@ struct SwapDevice {
 impl SwapDevice {
     fn new(dev: Arc<dyn BlockDeviceSync>) -> Result<Self, SwapOnError> {
         let block = dev.lba_size() as usize;
-        if !PAGE.is_multiple_of(block) {
+        if PAGE % block != 0 {
             return Err(SwapOnError::Invalid);
         }
         Ok(Self {
@@ -381,7 +381,7 @@ impl SwapDevice {
         limit: u64,
         mut op: impl FnMut(u64, u64, core::ops::Range<usize>) -> Result<(), ()>,
     ) -> Result<(), ()> {
-        if !sector.is_multiple_of(SECTORS_PER_PAGE) || !len.is_multiple_of(PAGE) {
+        if sector % SECTORS_PER_PAGE != 0 || len % PAGE != 0 {
             return Err(());
         }
         let mut page = sector / SECTORS_PER_PAGE;
