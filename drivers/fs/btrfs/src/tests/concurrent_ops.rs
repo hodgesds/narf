@@ -1311,3 +1311,85 @@ kernel_test_in!(
     "drivers/fs/btrfs/race",
     smoke_btrfs_rename_beside_overwrites
 );
+
+/// Two CPUs rewriting different data stripes of one RAID5/6 full stripe:
+/// each write reads the other's data to compute the parity, so unless one
+/// waits for the other the parity ends up over data that is no longer there,
+/// and a lost device would be rebuilt into garbage (Linux
+/// `lock_stripe_add`). Checked where it matters: the parity on the devices
+/// against the data on them.
+fn raid56_neighbours() -> Result<(), &'static str> {
+    const ROUNDS: u32 = 300;
+    const LEN: usize = 4096;
+    if narf_lib::smp::cpu_count() < 5 {
+        return Err("skip");
+    }
+    for fixtures in [FIXTURE_RAID5, FIXTURE_RAID6] {
+        let vol = mount_writable_devices(&writable_sparse_devices(fixtures))
+            .map_err(|_| "fixture did not mount")?;
+        let file = poll_once(vol.root().lookup_async("payload.bin"))
+            .and_then(|r| r.ok())
+            .ok_or("payload missing")?;
+        let extents = poll_once(btree::collect_for(
+            &*vol,
+            vol.fs_tree_root().0,
+            file.ino(),
+            format::EXTENT_DATA_KEY,
+        ))
+        .and_then(|r| r.ok())
+        .ok_or("extents did not read")?;
+        // `disk_bytenr` of the payload's first extent: any address in a data
+        // chunk names a full stripe.
+        let logical = extents
+            .first()
+            .and_then(|(_, body)| format::le64(body, 21).ok())
+            .ok_or("the payload has no extent")?;
+        let set = vol
+            .__test_raid56_set(logical)
+            .map_err(|_| "the payload is not on RAID5/6")?;
+        let jobs = (0..set.data.len().min(2))
+            .map(|stripe| {
+                let (vol, set) = (vol.clone(), set.clone());
+                let at = set.logical_start + stripe as u64 * set.stripe_len;
+                let job: Job = Box::pin(async move {
+                    for round in 0..ROUNDS {
+                        let fill = (round as u8).wrapping_mul(7) ^ (stripe as u8 + 1) << 6;
+                        vol.write_raid56(at, &[fill; LEN], &set)
+                            .await
+                            .map_err(err("raid56 write"))?;
+                        if round % 16 == 0 {
+                            crate::write::step_break().await;
+                        }
+                    }
+                    Ok(())
+                });
+                (stripe as u32 + 1, job)
+            })
+            .collect();
+        run_parallel(jobs)?;
+        let read = |at: &crate::chunk::StripeLocation| -> Result<Vec<u8>, &'static str> {
+            let mut bytes = alloc::vec![0u8; LEN];
+            match poll_once(vol.read_physical_unkillable(at.devid, at.physical, &mut bytes)) {
+                Some(Ok(())) => Ok(bytes),
+                _ => Err("a stripe did not read back"),
+            }
+        };
+        let data = set.data.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+        let slices: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+        let (p, q) = crate::raid56::syndromes(&slices, set.parity.len() == 2)
+            .map_err(|_| "syndrome generation failed")?;
+        if read(&set.parity[0])? != p || (set.parity.len() == 2 && read(&set.parity[1])? != q) {
+            return Err("concurrent writes left a full stripe's parity stale");
+        }
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_raid56_neighbours_keep_the_parity() -> TestResult {
+    result(raid56_neighbours())
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/race",
+    smoke_btrfs_raid56_neighbours_keep_the_parity
+);

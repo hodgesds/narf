@@ -336,6 +336,19 @@ the group bits, named entries stay, and it is stored as `btrfs_set_acl`
 stores one; an inode without an access ACL gets none. Test:
 `smoke_btrfs_chmod_remasks_the_access_acl` (`drivers/fs/btrfs/acl-chmod`).
 
+What does not fit one leaf item is refused before anything is staged: an
+xattr larger than `BTRFS_MAX_XATTR_SIZE` with `NoSpace`, one whose name-hash
+bucket is full with `Overflow` (EOVERFLOW), a name whose back reference no
+longer fits the inode's `INODE_REF` item with `TooManyLinks` (extended
+references are read, not written). Creating what exists is `Busy` from the
+inode operations and `XATTR_CREATE`, `AlreadyExists` from the subvolume and
+snapshot ioctls; the caller maps both to EEXIST. Deleting the default
+subvolume is `OperationNotPermitted`. A directory entry or xattr whose name
+is not UTF-8 is left out of lookups and listings (`decode_nameable_items`);
+an edit of the item that holds one still fails. `st_blocks` is the inode's
+`nbytes` in whole sectors. Tests: `src/tests/item_limits.rs`,
+`src/tests/subvolumes.rs`.
+
 Space accounting (`src/space_info.rs`; Linux `btrfs_statfs`,
 `struct btrfs_space_info`, `btrfs_update_block_group`).
 
@@ -766,7 +779,12 @@ leaves the previous log whole. An inode logged earlier and changed since is
 logged again by the next logging, and one unlinked since stays as it was
 logged, so every log on the device holds each of its inodes as some
 operation left it, never older than its last `fsync`
-(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`).
+(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`) — unless another
+inode has one of its logged names by then: replay would give the name to
+whichever has the higher number, so the transaction commits
+(`smoke_btrfs_fsync_of_a_replacement_keeps_the_name`). A file reached
+through a nested subvolume's directory is logged in that subvolume's tree
+(`smoke_btrfs_fsync_in_a_nested_subvolume_is_durable`).
 
 The transaction commits instead (`Logged::Commit`,
 Linux `BTRFS_LOG_FORCE_COMMIT`) for: `notreelog`; an allocator without a
@@ -812,11 +830,15 @@ Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 Operations of different inodes run side by side (`txn_gate`, Linux
 `num_writers` and `TRANS_STATE_COMMIT_START`). An operation takes its locks
 first — a data operation (write, truncate or fallocate step, attribute or
-xattr change) its inode's `content_lock`; a namespace change its
-directories' locks by inode number, then the locks of the inodes it names
-by inode number, with the cross-directory rename lock (Linux
-`s_vfs_rename_mutex`) before both — and only then joins the running
-transaction (`begin_data_op`, `begin_op`); it never waits for a lock while
+xattr change) its inode's `content_lock`; a namespace change its directory's
+lock, then the locks of the inodes it names, directories first, then by inode
+number (`sorted_anchors`). One that may lock two directories neither of which
+is in the other — every rename, and a link into another directory
+(`link_to`) — takes the filesystem's rename lock (Linux `s_vfs_rename_mutex`)
+before any of them; one of two parents locks both, an ancestor before its
+descendant (`lock_two_directories`, `two_dirs_in_order`), then the inodes,
+none of which may be an ancestor of a directory held. Only then an operation joins
+the running transaction (`begin_data_op`, `begin_op`); it never waits for a lock while
 joined. Namespace changes also queue on `op_lock`, which keeps new inode
 numbers distinct; administrative work (subvolumes, snapshots, quota and
 qgroup changes, remount, device replace, orphan recovery at mount) queues
@@ -833,6 +855,8 @@ at once (`claim_for_eviction`), and one pass of the delayed iputs runs at a
 time (`reaper`). Tested on four CPUs
 (`smoke_btrfs_concurrent_creates_get_distinct_numbers`,
 `smoke_btrfs_cross_dir_renames_do_not_deadlock`,
+`smoke_btrfs_rename_up_against_rmdir`,
+`smoke_btrfs_sibling_directory_renames_do_not_deadlock`,
 `smoke_btrfs_orphan_eviction_beside_lookups`,
 `smoke_btrfs_quota_two_concurrent_writers`).
 
@@ -873,6 +897,12 @@ block a subvolume COW replaces first goes through `update_ref_for_cow`
 (`backref.rs`), so a block or data extent another tree (a snapshot, a
 reflink, a relocation tree) still references is never freed, and the extent
 tree's inline and keyed backrefs always add up to each extent's `refs`.
+Each tree of a transaction decides from the committed counts plus its own
+changes, so two trees that share blocks — a subvolume and its snapshot —
+cannot both change one extent's references in one transaction:
+`batch_stage_refs` finds the clash while staging, the open transaction
+commits, and the operation runs again in the next
+(`smoke_btrfs_subvolume_and_snapshot_written_in_one_transaction`).
 Independently, every commit audits each tree block it is about to free
 against the extent tree (refs 1, one inline TREE_BLOCK_REF, no unreleased
 FULL_BACKREF or relocation flag) before writing anything, and aborts

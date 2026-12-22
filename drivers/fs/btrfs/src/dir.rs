@@ -64,8 +64,22 @@ impl DirEntry {
     }
 }
 
-/// Decode every `btrfs_dir_item` packed into one item `body`.
+/// Decode every `btrfs_dir_item` packed into one item `body`. A name that is
+/// not UTF-8 is an error: what follows is usually an edit of the item, which
+/// must account for every record in it.
 pub fn decode_dir_items(body: &[u8]) -> Result<Vec<DirEntry>, FsError> {
+    decode_items(body, false)
+}
+
+/// [`decode_dir_items`] for a lookup or a listing. Linux names are bytes, and
+/// the VFS here holds them as strings, so one that is not UTF-8 cannot be
+/// named; it is left out, rather than failing every other name of the
+/// directory with it.
+pub fn decode_nameable_items(body: &[u8]) -> Result<Vec<DirEntry>, FsError> {
+    decode_items(body, true)
+}
+
+fn decode_items(body: &[u8], skip_unnameable: bool) -> Result<Vec<DirEntry>, FsError> {
     let mut entries = Vec::new();
     let mut pos = 0usize;
     while pos < body.len() {
@@ -81,23 +95,22 @@ pub fn decode_dir_items(body: &[u8]) -> Result<Vec<DirEntry>, FsError> {
             .checked_add(name_len)
             .ok_or(FsError::InvalidData)?;
         let name_bytes = body.get(name_start..name_end).ok_or(FsError::InvalidData)?;
-        let name = core::str::from_utf8(name_bytes)
-            .map_err(|_| FsError::InvalidData)?
-            .into();
         // The value (xattr data) follows the name; ordinary dir items have
         // data_len == 0.
         let value_end = name_end.checked_add(data_len).ok_or(FsError::InvalidData)?;
-        let value = body
-            .get(name_end..value_end)
-            .ok_or(FsError::InvalidData)?
-            .to_vec();
+        let value = body.get(name_end..value_end).ok_or(FsError::InvalidData)?;
+        pos = value_end;
+        let name = match core::str::from_utf8(name_bytes) {
+            Ok(name) => name.into(),
+            Err(_) if skip_unnameable => continue,
+            Err(_) => return Err(FsError::InvalidData),
+        };
         entries.push(DirEntry {
             name,
             location,
             ftype,
-            value,
+            value: value.to_vec(),
         });
-        pos = value_end;
     }
     Ok(entries)
 }

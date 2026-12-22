@@ -453,11 +453,13 @@ pub(crate) async fn current_view<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
 ) -> Result<Option<(Arc<FreeView>, bool)>, FsError> {
     let (root_tree, _) = vol.root_tree_root();
-    let Ok((fst_root, _)) =
-        roots::find_root(vol, root_tree, format::FREE_SPACE_TREE_OBJECTID).await
-    else {
-        return Ok(None);
-    };
+    // Only a tree that is not there: a failed read must not pass for a
+    // filesystem without one, whose free space is then derived another way.
+    let fst_root =
+        match roots::find_optional_root(vol, root_tree, format::FREE_SPACE_TREE_OBJECTID).await? {
+            Some((root, _)) => root,
+            None => return Ok(None),
+        };
     // The root node's own generation: with its address it names one version
     // of the tree, since a freed root block reused later is rewritten with a
     // newer generation.

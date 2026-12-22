@@ -125,6 +125,8 @@ struct LoggedInode {
     /// The inode's keys in the log tree, to drop when it is logged again
     /// (Linux `truncate_inode_items` on the log before a full log).
     keys: Vec<BtrfsKey>,
+    /// The names the log gives it, `(directory, name)`.
+    names: Vec<(u64, Vec<u8>)>,
 }
 
 /// What became of an inode's logging (Linux `btrfs_log_dentry_safe`).
@@ -250,6 +252,31 @@ async fn new_names_replayable<B: BlockDevice + 'static>(
         }
     }
     Ok(true)
+}
+
+/// Whether the tree at `live` has one of `names`, logged for inode `ino`, for
+/// some other inode.
+async fn names_taken<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    live: u64,
+    ino: u64,
+    names: &[(u64, Vec<u8>)],
+) -> Result<bool, FsError> {
+    for (parent, name) in names {
+        let Ok(name_str) = core::str::from_utf8(name) else {
+            return Ok(true);
+        };
+        let key = BtrfsKey::new(*parent, format::DIR_ITEM_KEY, u64::from(name_hash(name)));
+        let Some(bucket) = btree::find_item(vol, live, &key).await? else {
+            continue;
+        };
+        match find_dir_item(&bucket, name_str) {
+            Ok(entry) if entry.location.objectid != ino => return Ok(true),
+            Ok(_) | Err(FsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 /// Derive the log items of inode `ino`: what replay must apply to the tree
@@ -456,7 +483,22 @@ pub(crate) async fn log_inode<B: BlockDevice + 'static>(
             // items as well, and removes only the name:
             // `btrfs_del_inode_ref_in_log`.) The extents those items name
             // stay unallocated until the commit (`batch_stage_refs`).
-            Derived::Gone => {}
+            //
+            // Not if another file has its name by now. Replay goes by inode
+            // number and gives a name to the last inode logged with it: this
+            // one, if its number is the higher — over the file that replaced
+            // it, whose own `fsync` may be the one running. (Linux takes the
+            // name out of the log: `btrfs_del_inode_ref_in_log`.)
+            Derived::Gone => {
+                let names = log
+                    .trees
+                    .get(&tree_id)
+                    .and_then(|tree| tree.inodes.get(&target))
+                    .map_or(&[][..], |logged| logged.names.as_slice());
+                if names_taken(vol, live, target, names).await? {
+                    return Ok(Logged::Commit);
+                }
+            }
             Derived::Items(items, data) => derived.push((target, items, data)),
         }
     }
@@ -471,7 +513,7 @@ pub(crate) async fn log_inode<B: BlockDevice + 'static>(
     let tree = log.trees.entry(tree_id).or_default();
     let mut deletes: BTreeSet<BtrfsKey> = BTreeSet::new();
     let mut upserts: BTreeMap<BtrfsKey, Vec<u8>> = BTreeMap::new();
-    let mut logged: Vec<(u64, Vec<BtrfsKey>)> = Vec::new();
+    let mut logged: Vec<(u64, LoggedInode)> = Vec::new();
     {
         let born: BTreeMap<u64, &DataRef> = batch
             .new_data
@@ -506,9 +548,27 @@ pub(crate) async fn log_inode<B: BlockDevice + 'static>(
                 }
             }
             let keys: Vec<BtrfsKey> = items.iter().map(|(key, _)| *key).collect();
+            let mut names = Vec::new();
+            for (key, body) in &items {
+                if key.item_type == format::INODE_REF_KEY {
+                    names.extend(
+                        inode_ref_names(body)?
+                            .into_iter()
+                            .map(|(_, name)| (key.offset, name.to_vec())),
+                    );
+                }
+            }
             deletes.extend(old.iter().copied());
             upserts.extend(items);
-            logged.push((target, keys));
+            logged.push((
+                target,
+                LoggedInode {
+                    seq,
+                    transid: 0, // set once the items are in the log
+                    keys,
+                    names,
+                },
+            ));
         }
     }
     deletes.retain(|key| !upserts.contains_key(key));
@@ -591,9 +651,8 @@ pub(crate) async fn log_inode<B: BlockDevice + 'static>(
     let transid = log.transid + 1;
     let tree = log.trees.entry(tree_id).or_default();
     tree.root = Some((root, level));
-    for (target, keys) in logged {
-        tree.inodes
-            .insert(target, LoggedInode { seq, transid, keys });
+    for (target, inode) in logged {
+        tree.inodes.insert(target, LoggedInode { transid, ..inode });
     }
     log.transid = transid;
     Ok(Logged::InLog { gen, transid })

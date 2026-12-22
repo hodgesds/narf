@@ -328,7 +328,8 @@ async fn zero_if_dirty<B: BlockDevice + 'static>(
     }
     let inode = InodeItem::decode(&inode_body(vol, ino).await?)?;
     buf.fill(0);
-    cow_write_file_once(vol, ino, &inode, from, &buf).await?;
+    // At most the extent the boundary is in: not worth growing for.
+    cow_write_file_once(vol, ino, &inode, from, &buf, true).await?;
     Ok(())
 }
 
@@ -398,7 +399,7 @@ async fn uninline<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>, ino: u64) -> R
     if data.is_empty() {
         return Ok(());
     }
-    cow_write_file_once(vol, ino, &inode, 0, &data).await?;
+    cow_write_file_once(vol, ino, &inode, 0, &data, true).await?;
     Ok(())
 }
 

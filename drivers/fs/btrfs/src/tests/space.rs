@@ -500,3 +500,98 @@ fn smoke_btrfs_space_sysfs_layout() -> TestResult {
     result(sysfs_layout())
 }
 kernel_test_in!("drivers/fs/btrfs/space", smoke_btrfs_space_sysfs_layout);
+
+/// Fill free data space with two files written a sector at a time, turn about,
+/// and delete one: a hole of a sector between every two of the other's.
+/// `grow`: until the filesystem cannot grow any more, else until its data
+/// block groups are full.
+fn fragment(vol: &Vol, grow: bool) -> Result<(), &'static str> {
+    const PAGE: usize = 4096;
+    let root = vol.root();
+    let create = |name: &str| {
+        poll_once(root.create(name))
+            .and_then(|r| r.ok())
+            .ok_or("create failed")
+    };
+    let (keep, drop) = if grow {
+        ("keep-2", "drop-2")
+    } else {
+        ("keep-1", "drop-1")
+    };
+    let files = [create(keep)?, create(drop)?];
+    let page = noise(7, PAGE);
+    'fill: for i in 0u64.. {
+        for file in &files {
+            let at = i * PAGE as u64;
+            let wrote = if grow {
+                poll_once(file.write(at, &page))
+            } else {
+                poll_once(async {
+                    let _op = vol.begin_data_op().await?;
+                    let inode = vol.load_inode(file.ino()).await?;
+                    crate::write::cow_write_file(vol, file.ino(), &inode, at, &page, false).await
+                })
+            };
+            match wrote {
+                Some(Ok(PAGE)) => {}
+                Some(Err(FsError::NoSpace)) => break 'fill,
+                _ => return Err("filling the disk failed other than with ENOSPC"),
+            }
+        }
+    }
+    unlink(&root, drop)?;
+    sync(vol)
+}
+
+/// Write `body` as file `name`, read it back, and count its extents.
+fn extents_of_new_file(vol: &Vol, name: &str, body: &[u8]) -> Result<usize, &'static str> {
+    let root = vol.root();
+    put(&root, name, body)?;
+    sync(vol)?;
+    let file = poll_once(root.lookup_async(name))
+        .and_then(|r| r.ok())
+        .ok_or("lookup failed")?;
+    if read_all(&file, body.len() + 4096).as_deref() != Some(body) {
+        return Err("a write into fragmented space reads back wrong");
+    }
+    poll_once(btree::collect_for(
+        &**vol,
+        vol.fs_tree_root().0,
+        file.ino(),
+        format::EXTENT_DATA_KEY,
+    ))
+    .and_then(|r| r.ok())
+    .map(|extents| extents.len())
+    .ok_or("extents did not read")
+}
+
+/// A write larger than any free run grows the filesystem while the device has
+/// room (`find_free_extent` allocates a chunk before it answers -ENOSPC), and
+/// is laid out in the runs there are once it has none
+/// (`btrfs_reserve_extent` halves the size it asks for down to a sector):
+/// neither cut to pieces for nothing nor refused with ENOSPC on a filesystem
+/// that is half empty.
+fn fragmented_write() -> Result<(), &'static str> {
+    const LEN: usize = 256 * KIB;
+    const WHOLE: usize = LEN / (128 * KIB);
+    let vol =
+        mount_writable(writable_sparse(FIXTURE_FST_SPARSE)).map_err(|_| "fixture did not mount")?;
+    fragment(&vol, false)?;
+    if extents_of_new_file(&vol, "large-1", &noise(8, LEN))? != WHOLE {
+        return Err("a write was cut to pieces although the device has room for a chunk");
+    }
+    fragment(&vol, true)?;
+    if extents_of_new_file(&vol, "large-2", &noise(9, LEN))? <= WHOLE {
+        return Err("the free space was not fragmented, so nothing was tested");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_space_write_into_fragmented_space() -> TestResult {
+    result(fragmented_write())
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/space",
+    smoke_btrfs_space_write_into_fragmented_space
+);

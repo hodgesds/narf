@@ -9033,7 +9033,9 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         | FsError::OperationNotSupported
         | FsError::NotConnected
         | FsError::Interrupted
-        | FsError::OutOfMemory => -copy_fs_errno(error),
+        | FsError::OutOfMemory
+        // `btrfs_setxattr`: names sharing one hash fill their item.
+        | FsError::Overflow => -copy_fs_errno(error),
         _ => XE_IO,
     })
 }

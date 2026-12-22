@@ -324,6 +324,52 @@ fn metadata_times_follow_namespace_and_xattr_ops() -> Result<(), &'static str> {
         true,
         "rmdir left the parent directory times stale",
     )?;
+
+    // A subvolume's or snapshot's creation and deletion are changes of the
+    // parent too (`btrfs_mksubvol`, `btrfs_delete_subvolume`).
+    for snapshot in [false, true] {
+        sentinel(&vol, &[root_ino])?;
+        let before = raw_inode(&vol, root_ino);
+        let made = if snapshot {
+            poll_once(root.snapshot_async(root.clone(), "sv", false))
+        } else {
+            poll_once(crate::write::create_subvolume(&vol, root_ino, "sv", false))
+                .map(|r| r.map(drop))
+        };
+        if !matches!(made, Some(Ok(()))) {
+            return Err("creating a subvolume failed");
+        }
+        check_stamped(
+            &vol,
+            root_ino,
+            &before,
+            true,
+            "a subvolume's creation left the parent directory times stale",
+        )?;
+        if snapshot {
+            break;
+        }
+        sentinel(&vol, &[root_ino])?;
+        let before = raw_inode(&vol, root_ino);
+        if !matches!(
+            poll_once(crate::write::destroy_subvolume(
+                &vol,
+                root_ino,
+                Some("sv"),
+                None
+            )),
+            Some(Ok(()))
+        ) {
+            return Err("deleting a subvolume failed");
+        }
+        check_stamped(
+            &vol,
+            root_ino,
+            &before,
+            true,
+            "a subvolume's deletion left the parent directory times stale",
+        )?;
+    }
     Ok(())
 }
 

@@ -38,6 +38,7 @@ mod group_commit;
 mod grow_tall;
 mod hung_wait;
 mod inode_lock;
+mod item_limits;
 mod metadata_times;
 mod mirror_repair;
 mod ordered_data;
@@ -49,6 +50,7 @@ mod sg_io;
 mod snapshot_gen;
 mod snapshots;
 mod space;
+mod subvolumes;
 mod tree_log;
 mod two_handles;
 mod verified_copies;
@@ -7549,16 +7551,20 @@ fn smoke_btrfs_cow_node_split() -> TestResult {
     // Internal-node key-ptrs re-tile past the fanout into ordered level-1 nodes.
     let ptrs: Vec<(BtrfsKey, u64, u64)> = (0..130u64).map(|i| (mk(i), 0x1000 + i, 7)).collect();
     let header = alloc::vec![0u8; NS];
-    let nodes = regroup_internal(&header, &ptrs, NS, 1);
-    if nodes.len() < 2 {
-        return TestResult::Fail("internal node never split");
-    }
-    let total: usize = nodes
-        .iter()
-        .map(|nd| btree::nritems(nd).unwrap_or(0) as usize)
-        .sum();
-    if total != 130 || nodes.iter().any(|nd| btree::level(nd).unwrap_or(0) != 1) {
-        return TestResult::Fail("internal re-tiling lost pointers or level");
+    // An insert past the end keeps the first node full; one in the middle
+    // splits evenly, so neither half splits again at the next insert.
+    for (append, fills) in [(true, [121usize, 9]), (false, [65, 65])] {
+        let nodes = regroup_internal(&header, &ptrs, NS, 1, append);
+        if nodes.iter().any(|nd| btree::level(nd).unwrap_or(0) != 1) {
+            return TestResult::Fail("internal re-tiling lost the level");
+        }
+        let counts: Vec<usize> = nodes
+            .iter()
+            .map(|nd| btree::nritems(nd).unwrap_or(0) as usize)
+            .collect();
+        if counts != fills {
+            return TestResult::Fail("internal re-tiling: wrong fill");
+        }
     }
     TestResult::Pass
 }
@@ -8476,7 +8482,14 @@ fn smoke_btrfs_mount_subvol_option() -> TestResult {
         Ok(Some(crate::volume::Subvol::Name(ref n))) if n == "container/outer/inner" => {}
         _ => return TestResult::Fail("multi-level subvol path did not parse"),
     }
-    for bad in ["subvol=a//b", "subvol=a/./b", "subvol=a/../b"] {
+    // The top level, as `show_options` spells it and as `subvolid=0` means it.
+    for top in ["subvol=/", "subvolid=0", "subvolid=5"] {
+        match crate::parse_mount_subvol(top) {
+            Ok(Some(crate::volume::Subvol::Id(format::FS_TREE_OBJECTID))) => {}
+            _ => return TestResult::Fail("top-level selector did not parse"),
+        }
+    }
+    for bad in ["subvol=", "subvol=a//b", "subvol=a/./b", "subvol=a/../b"] {
         if crate::parse_mount_subvol(bad).is_ok() {
             return TestResult::Fail("ambiguous subvol path should be rejected");
         }
@@ -10148,6 +10161,7 @@ fn smoke_btrfs_rdev_decode() -> TestResult {
     let mk = |rdev: u64| {
         let inode = crate::inode::InodeItem {
             size: 0,
+            nbytes: 0,
             mode: 0,
             uid: 0,
             gid: 0,

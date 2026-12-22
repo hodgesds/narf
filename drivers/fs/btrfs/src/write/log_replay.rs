@@ -326,7 +326,12 @@ async fn stage<B: BlockDevice + 'static>(
     let batch = guard.as_mut().ok_or(FsError::InvalidData)?;
     qgroup_begin_op(batch);
     qgroup_reserve_meta(vol, batch, vol.fs_tree_id(), edits.len()).await?;
-    batch_stage_refs(vol, batch, edits, dropped, added, new_data).await
+    match batch_stage_refs(vol, batch, edits, dropped, added, new_data).await {
+        // Logs of a subvolume and of its snapshot, un-sharing one block: not
+        // for one transaction, and replay is one.
+        Err(error) if error == super::TXN_CONFLICT => Err(FsError::Unsupported),
+        other => other,
+    }
 }
 
 /// `BTRFS_FT_*` of an inode mode (Linux `btrfs_inode_type`).

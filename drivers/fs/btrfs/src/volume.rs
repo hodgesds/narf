@@ -716,8 +716,8 @@ pub(crate) struct ReaderEpochs {
     /// Running readers per the epoch they started in.
     active: BTreeMap<u64, u32>,
     /// Ranges a commit released while older readers ran: `(last epoch that
-    /// can reference it, start, len)`.
-    retired: alloc::vec::Vec<(u64, u64, u64)>,
+    /// can reference it, start, len)`, oldest epoch first.
+    retired: alloc::collections::VecDeque<(u64, u64, u64)>,
 }
 
 impl ReaderEpochs {
@@ -727,13 +727,20 @@ impl ReaderEpochs {
     }
 
     fn exit(&mut self, epoch: u64) {
-        if let Some(count) = self.active.get_mut(&epoch) {
-            *count -= 1;
-            if *count == 0 {
-                self.active.remove(&epoch);
-            }
+        let Some(count) = self.active.get_mut(&epoch) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
         }
-        self.prune();
+        // Only the oldest epoch withholds anything: a younger one going
+        // leaves every range where it was.
+        let oldest = self.active.keys().next() == Some(&epoch);
+        self.active.remove(&epoch);
+        if oldest {
+            self.prune();
+        }
     }
 
     /// A commit made these ranges unreachable from every tree a reader
@@ -760,9 +767,17 @@ impl ReaderEpochs {
     }
 
     fn prune(&mut self) {
-        match self.active.keys().next().copied() {
-            Some(oldest) => self.retired.retain(|&(epoch, _, _)| epoch >= oldest),
-            None => self.retired.clear(),
+        let Some(oldest) = self.active.keys().next().copied() else {
+            self.retired.clear();
+            return;
+        };
+        // `current` only grows, so `retired` is ordered by epoch.
+        while self
+            .retired
+            .front()
+            .is_some_and(|&(epoch, _, _)| epoch < oldest)
+        {
+            self.retired.pop_front();
         }
     }
 }
@@ -1750,9 +1765,13 @@ pub struct VolCore<B: BlockDevice> {
     /// tests drive every operation of their volume themselves (a fault
     /// injected or a crash armed included), unless a test turns it on.
     reaper_on: core::sync::atomic::AtomicBool,
-    /// Held by a cross-directory rename around its directory locks (Linux
-    /// `s_vfs_rename_mutex` in `lock_rename`).
+    /// Held by every rename, and by a link into another directory, around
+    /// their inode locks: whoever locks two directories neither of which is in
+    /// the other (Linux `s_vfs_rename_mutex` in `lock_rename`).
     rename_lock: Mutex<()>,
+    /// Held across a read-modify-write of a RAID5/6 full stripe: the peers'
+    /// data read, the data slice and the parity written ([`BtrfsVolume::write_raid56`]).
+    raid56_lock: Mutex<()>,
     /// Generation of the newest superblock this core has written to the
     /// device (Linux `fs_info->last_trans_committed`, counted at the
     /// superblock write rather than at the commit, because a commit's
@@ -2188,14 +2207,25 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if self.core_read_only() {
             return Ok(());
         }
+        // Thawed on every way out, the wait below killed or this future
+        // dropped included: a filesystem left frozen is still writable
+        // (`core_read_only` is false) and refuses every write.
+        struct Thaw<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for Thaw<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, core::sync::atomic::Ordering::Release);
+            }
+        }
         self.frozen.store(true, Ordering::Release);
+        let _thaw = Thaw(&self.frozen);
         // Wait out any operation admitted before the freeze; none can start
         // after it.
         let _ops = self.begin_admin().await?;
-        let result = loop {
-            if let Err(err) = self.sync_to_disk().await {
-                break Err(err);
-            }
+        // From here on dropped before `_ops`: an operation that waited must
+        // not find the filesystem frozen once the transaction opens again.
+        let _thaw_first = _thaw;
+        loop {
+            self.sync_to_disk().await?;
             // Close the window an operation admitted just before the freeze
             // could still use: flip only with no batch open and nothing
             // staged, under the lock every new batch must take.
@@ -2209,10 +2239,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
             *batch = None;
             self.read_only.store(true, Ordering::Release);
-            break Ok(());
-        };
-        self.frozen.store(false, Ordering::Release);
-        result
+            return Ok(());
+        }
     }
 
     /// Run the gate's deferred sharing walk if this core was mounted
@@ -2233,6 +2261,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
         self.sharing_checked.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Test accessor: the RAID5/6 full stripe holding `logical`.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn __test_raid56_set(
+        &self,
+        logical: u64,
+    ) -> Result<crate::chunk::Raid56Set, FsError> {
+        self.state.lock().chunk_map.raid56_set(logical)
     }
 
     /// Test accessor: whether the gate's sharing walk has run for this core.
@@ -2386,7 +2423,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let (devid, source) = self.state.lock().superblock_source;
         let mut raw = alloc::vec![0u8; format::SUPERBLOCK_SIZE];
         if self
-            .read_physical_on(devid, source, &mut raw)
+            .read_physical_unkillable(devid, source, &mut raw)
             .await
             .is_err()
         {
@@ -3060,6 +3097,18 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         Err(last)
     }
 
+    /// Read `len` bytes at `logical` from the first copy only, for a caller
+    /// that checks them and has its own fallback to the other copies.
+    pub(crate) async fn read_logical_first_copy(
+        &self,
+        logical: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        let mut buf = crate::databuf::zeroed(len)?;
+        self.read_logical_copy(logical, &mut buf, 0).await?;
+        Ok(buf)
+    }
+
     /// Read a logical range from the first physical copy whose bytes match the
     /// supplied on-disk data checksum. Unlike [`Self::read_logical`], checksum
     /// failure is part of copy selection, so a readable-but-corrupt primary DUP
@@ -3303,9 +3352,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .unwrap_or(false)
     }
 
-    /// [`Self::read_physical_on`] that a fatal signal does not end: a
-    /// repair's reads are part of the repair, which runs to its end.
-    async fn read_physical_unkillable(
+    /// [`Self::read_physical_on`] that a fatal signal does not end, for a
+    /// read that is part of a write: a repair runs to its end, and so does
+    /// the read-modify-write of a RAID5/6 stripe — a commit's write-out runs
+    /// with the transaction open, so [`Self::read_physical_on`] would take
+    /// it for a plain reader's, and a killed task would abort the
+    /// filesystem.
+    pub(crate) async fn read_physical_unkillable(
         &self,
         devid: u64,
         offset: u64,
@@ -4064,6 +4117,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             txn_gate: crate::txn_gate::TxnGate::new(),
             reaper: Mutex::new(()),
             rename_lock: Mutex::new(()),
+            raid56_lock: Mutex::new(()),
             durable_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             staged_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             dirty_objects: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -4880,7 +4934,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// The objectid of the on-disk default subvolume, from the root tree's
     /// `ROOT_TREE_DIR` "default" `DIR_ITEM`. `None` if unset.
-    async fn default_subvol_id(&self, root_tree: u64) -> Result<Option<u64>, FsError> {
+    pub(crate) async fn default_subvol_id(&self, root_tree: u64) -> Result<Option<u64>, FsError> {
         let key = BtrfsKey::new(
             format::ROOT_TREE_DIR_OBJECTID,
             format::DIR_ITEM_KEY,
@@ -5368,7 +5422,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Boxed, out of line: every `fsync`/`msync`/`syncfs` future would
     /// otherwise hold the commit's and the write-out's states inline.
     #[inline(never)]
-    fn commit_through(&self, target: u64) -> crate::write::BoxFut<'_, ()> {
+    pub(crate) fn commit_through(&self, target: u64) -> crate::write::BoxFut<'_, ()> {
         Box::pin(self.commit_through_inner(target))
     }
 
@@ -5392,7 +5446,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
             drop(commit);
         }
-        self.write_staged_super().await
+        self.write_staged_super().await?;
+        // Whoever waited for the write-out of `target` first was told it
+        // failed, and took the job with it: this caller finds none, nothing
+        // staged, and the device flushes. Its changes are lost all the same
+        // (Linux: every waiter on the transaction sees `cur_trans->aborted`).
+        if self.durable_gen() < target && self.transaction_aborted() {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(())
     }
 
     /// `syncfs`: [`Self::sync_to_disk_exclusive`] plus a trailing device
@@ -5817,7 +5879,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Read-modify-write one data slice and its P/Q parity. The caller splits
     /// writes at stripe boundaries, and writable mounts require every declared
     /// member, so all peer data is available without degraded reconstruction.
-    async fn write_raid56(
+    ///
+    /// One at a time: two writes to different data stripes of one full stripe
+    /// would each compute the parity from the other's old data, and the later
+    /// parity write would leave the stripe unable to rebuild either (Linux
+    /// holds the full stripe in `lock_stripe_add`; one lock for the
+    /// filesystem is enough here, where a write is a handful of transfers).
+    pub(crate) async fn write_raid56(
         &self,
         logical: u64,
         src: &[u8],
@@ -5832,14 +5900,19 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             return Err(FsError::InvalidData);
         }
 
+        let _stripe = self.raid56_lock.lock().await;
         let mut data = Vec::with_capacity(set.data.len());
         for (index, location) in set.data.iter().enumerate() {
             if index == target {
                 data.push(src.to_vec());
             } else {
                 let mut bytes = vec![0u8; src.len()];
-                self.read_physical_on(location.devid, location.physical + within, &mut bytes)
-                    .await?;
+                self.read_physical_unkillable(
+                    location.devid,
+                    location.physical + within,
+                    &mut bytes,
+                )
+                .await?;
                 data.push(bytes);
             }
         }
