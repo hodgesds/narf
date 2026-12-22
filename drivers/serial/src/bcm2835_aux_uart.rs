@@ -604,6 +604,16 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             virt: Some(region.va()),
         });
     }
+    let console = narf_firmware_fdt::console::stdout_console_node(blob);
+    if console.is_none_or(|console| console.base != node.reg) {
+        crate::serdev::controller_add(
+            base,
+            crate::serdev::ControllerNode::Of(narf_bus::of_bus::OfNode {
+                blob,
+                path: node.path.clone(),
+            }),
+        );
+    }
     // Bind AUX child 0 through the demux when the tree
     // describes it: request masked, publish the port
     // (the handler reaches it through `port()`), arm

@@ -39,6 +39,8 @@ pub mod pci_serial;
 pub mod pl011;
 pub mod probe;
 pub mod registry;
+/// Devices wired to a UART and the drivers that bind them.
+pub mod serdev;
 pub mod uart_8250;
 
 mod tests;

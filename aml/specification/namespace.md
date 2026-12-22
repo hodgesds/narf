@@ -144,6 +144,17 @@ of a PCI root. It runs AML with no lock held; `scanned()`, `device_name()`,
 never run AML. `acpi_device_bid(handle)` is `acpi_device_get_busid`'s bus id
 (`ACPI` for the root, else the NameSeg less up to two trailing `_`).
 
+`serial_bus` holds what the I2C, SPI and serdev cores share when they
+create devices for scanned nodes with `SerialBus` resources:
+`enumerated_by_parent()` and `status_present()` (which nodes),
+`resolve_resource_source()` (which controller), `irq_from_resources()`,
+`AcpiIdentity` (`_HID` / `_CID`, and the `_DSD` `compatible` of a `PRP0001`
+device) and the enumerated mark (`set_enumerated()`, `enumerated()`,
+`clear_enumerated()`) that keeps a second bus from creating the device
+again. In a `SpiSerialBus`, `device_polarity_high` is the descriptor's
+`DevicePolarity` bit: set means chip select is active high.
+`__test_namespace_scope()` also isolates the recorded scan and the marks.
+
 ## 4. Invariants
 
 Namespace loading does not run `_INI` or deferred table statements. The HID

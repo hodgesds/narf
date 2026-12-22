@@ -39,42 +39,13 @@ use alloc::vec::Vec;
 use narf_aml::Value;
 use narf_drivers_extcon::fwnode::{install_backend, Fwnode, FwnodeBackend, FwnodeKind};
 
-/// The `_DSD` device-properties UUID, in ACPI buffer byte order.
-pub const DEVICE_PROPERTIES_UUID: [u8; 16] = [
-    0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
-];
+pub use narf_aml::serial_bus::{dsd_device_properties, DEVICE_PROPERTIES_UUID};
 
 /// The `_DSD` hierarchical-data-extension UUID
 /// (dbb8e3e6-5886-4ba6-8795-1319f52a966b), in ACPI buffer byte order.
 pub const HIERARCHICAL_DATA_UUID: [u8; 16] = [
     0xe6, 0xe3, 0xb8, 0xdb, 0x86, 0x58, 0x4b, 0x4a, 0x87, 0x95, 0x13, 0x19, 0xf5, 0x2a, 0x96, 0x6b,
 ];
-
-/// `acpi_extract_properties`: the `(name, value)` pairs of every
-/// device-properties package in a `_DSD` value. Malformed entries are
-/// skipped, as `acpi_properties_format_valid` rejects them.
-pub fn dsd_device_properties(dsd: &Value) -> Vec<(String, Value)> {
-    let Value::Package(dsd) = dsd else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for pair in dsd.chunks_exact(2) {
-        let (Value::Buffer(uuid), Value::Package(props)) = (&pair[0], &pair[1]) else {
-            continue;
-        };
-        if uuid.as_slice() != DEVICE_PROPERTIES_UUID {
-            continue;
-        }
-        for prop in props {
-            if let Value::Package(kv) = prop {
-                if let [Value::String(key), value] = kv.as_slice() {
-                    out.push((key.clone(), value.clone()));
-                }
-            }
-        }
-    }
-    out
-}
 
 /// The `(key, target-name)` pairs of every hierarchical-data
 /// package in a `_DSD`-shaped value: `Package() { "port@0",

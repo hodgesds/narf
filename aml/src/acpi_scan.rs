@@ -986,7 +986,16 @@ pub fn scan_namespace(fadt_flags: Option<u32>) -> Vec<AcpiDevice> {
     scan.out
 }
 
-static SCANNED: IrqSafeSpinLock<Option<Arc<Vec<AcpiDevice>>>> = IrqSafeSpinLock::new(None);
+/// The recorded scan; `None` before the first one.
+pub(crate) type Scanned = Option<Arc<Vec<AcpiDevice>>>;
+
+static SCANNED: IrqSafeSpinLock<Scanned> = IrqSafeSpinLock::new(None);
+
+/// Test-only: replace the recorded scan, returning the old one.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __swap_scanned_for_test(scan: Scanned) -> Scanned {
+    core::mem::replace(&mut *SCANNED.lock(), scan)
+}
 
 /// The machine's ACPI devices, enumerated on the first call (`acpi_scan_init`)
 /// and kept: later calls return the same list. Runs AML on the first call;

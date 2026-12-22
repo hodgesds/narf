@@ -629,7 +629,11 @@ pub fn serial_port_by_index(n: u32) -> Option<&'static TtyPort> {
         return None;
     }
     let ports = *SERIAL_PORTS.lock().get_or_insert_with(build_serial_ports);
-    ports.get((n - 1) as usize).copied()
+    // By number, not position: ports with no tty leave holes.
+    ports
+        .iter()
+        .find(|port| matches!(port.kind(), PortKind::SerialPort(_, index) if index == n))
+        .copied()
 }
 
 static SERIAL_PORTS: IrqSafeSpinLock<Option<&'static [&'static TtyPort]>> =
@@ -651,6 +655,11 @@ fn build_serial_ports() -> &'static [&'static TtyPort] {
         // then the entry is invisible here (it stays bindable by H5
         // through `H5Transport::byte_port_for`).
         if entry.kind != UartFamily::Uart8250 {
+            continue;
+        }
+        // A port with a device behind it is that device's driver's
+        // (`serdev_tty_port_register`): no tty.
+        if narf_drivers_serial::serdev::owns(entry.base) {
             continue;
         }
         let handle: &'static Uart8250 = Box::leak(Box::new(match entry.base {
