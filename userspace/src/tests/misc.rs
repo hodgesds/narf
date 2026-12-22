@@ -2449,7 +2449,7 @@ fn smoke_userspace_cleartid_exit_wake_reaches_shared_waiter() -> TestResult {
     const TID: u64 = 71_101;
     const PID: u64 = 71_100;
     const JOINER_TID: u64 = 71_142;
-    // A word no other test touches (as_root=0 in the scoped entry skips the
+    // A word no other test touches (no address space in the scoped entry skips the
     // word write; the wake still fires — the subject of this test).
     const UADDR: u64 = 0x5EC0_5000;
     // Models the exiting thread's private namespace (an AddressSpace Arc

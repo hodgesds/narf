@@ -581,6 +581,14 @@ impl RegionPerms {
     pub const WRITE: RegionPerms = RegionPerms(1 << 1);
     pub const READ: RegionPerms = RegionPerms(1 << 2);
 
+    /// The opposite of Linux `VM_MAYWRITE`: `mprotect` may not make this
+    /// mapping writable. Bit 6, preserved by VMA splits, mprotect, mremap, and
+    /// fork like the other internal flags.
+    pub const NO_MAY_WRITE: RegionPerms = RegionPerms(1 << 6);
+
+    /// The opposite of Linux `VM_MAYEXEC`, as [`Self::NO_MAY_WRITE`]. Bit 7.
+    pub const NO_MAY_EXEC: RegionPerms = RegionPerms(1 << 7);
+
     /// Internal flag: this region is `mlock`'d and a future swap /
     /// page-reclaim pass must leave it alone. Plain `mlock` eagerly backs
     /// every page; `mlock2(MLOCK_ONFAULT)` may leave zero entries that become
@@ -743,6 +751,13 @@ impl RegionPerms {
     #[inline]
     pub const fn contains(self, o: RegionPerms) -> bool {
         self.0 & o.0 == o.0
+    }
+
+    /// Whether `mprotect` may give a mapping that has these flags `prot`.
+    #[inline]
+    pub const fn may(self, prot: RegionPerms) -> bool {
+        !(self.contains(Self::NO_MAY_WRITE) && prot.contains(Self::WRITE)
+            || self.contains(Self::NO_MAY_EXEC) && prot.contains(Self::EXEC))
     }
 
     #[inline]
@@ -2910,6 +2925,9 @@ pub enum AddressSpaceError {
     OutOfRange,
     AlignmentMismatch,
     Unmapped,
+    /// A mapping in the range may not have the access asked for: `mprotect`
+    /// is `EACCES`. See [`RegionPerms::may`].
+    AccessDenied,
     /// A mapping receipt was invalidated by a structural VMA mutation.
     StaleMapping,
     /// Kernel metadata for the requested VMA shape could not be allocated.
@@ -13121,6 +13139,10 @@ impl AddressSpace {
     /// per-page form, that means callers can change perms at any
     /// page granularity.
     ///
+    /// The new permissions replace every flag that a region has, and
+    /// [`RegionPerms::may`] is not asked: this is not for a request from
+    /// userspace, which [`Self::mprotect_range`] is.
+    ///
     /// Returns `Unmapped` if no regions intersect the requested
     /// range. Otherwise returns `Ok(())` after applying perms to
     /// every matching region.
@@ -13246,6 +13268,8 @@ impl AddressSpace {
     /// Returns:
     /// - `Ok(())` on a successful change or zero-length no-op.
     /// - `Err(Unmapped)` if any page in a non-empty request is unmapped.
+    /// - `Err(AccessDenied)` if a mapping may not have that access
+    ///   ([`RegionPerms::may`]). Nothing is changed then.
     /// - `Err(AlignmentMismatch)` if `base` is not page-aligned, or if
     ///   `new_perms` carries `WRITE | EXEC` (W^X). Length rounds upward.
     pub fn mprotect_range(
@@ -13365,6 +13389,11 @@ impl AddressSpace {
         let mut g = self.regions.lock();
         if Self::mappings_covered_prefix_end(&huge, &g, lo, hi) < hi {
             return Err(AddressSpaceError::Unmapped);
+        }
+        // `if ((newflags & ~(newflags >> 4)) & VM_ACCESS_FLAGS)
+        //          error = -EACCES;`
+        if g.overlapping(lo, hi).any(|region| !region.perms.may(prot)) {
+            return Err(AddressSpaceError::AccessDenied);
         }
         // As in `change_perms_range`: an in-flight swap-in or swap-out has
         // captured leaf flags it may republish.
@@ -17648,8 +17677,7 @@ impl Drop for AddressSpace {
             // drains and the allocation returns null, panicking teardown
             // on an otherwise-healthy kernel with gigabytes free).
             let placeholder = RegionTable::empty_placeholder();
-            let regions = core::mem::replace(&mut *self.regions.lock(), placeholder);
-            let mut regions = regions;
+            let mut regions = core::mem::replace(&mut *self.regions.lock(), placeholder);
             self.discard_swap_range(&mut regions, 0, u64::MAX);
 
             if self.root.as_u64() != 0 {

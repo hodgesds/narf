@@ -166,9 +166,15 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         | RegionPerms::SHARED
         | RegionPerms::EXTERNAL_REFS
         | RegionPerms::SYSV_SHM;
-    if flg & SHM_RDONLY == 0 {
-        perms = perms | RegionPerms::WRITE;
-    }
+    // `do_shmat` opens the segment `O_RDONLY` for SHM_RDONLY, and `do_mmap`
+    // clears VM_MAYWRITE for a file that is not open for writing: the segment
+    // may be one that the caller has no permission to write.
+    perms = perms
+        | if flg & SHM_RDONLY == 0 {
+            RegionPerms::WRITE
+        } else {
+            RegionPerms::NO_MAY_WRITE
+        };
     if flg & SHM_EXEC != 0 {
         perms = perms | RegionPerms::EXEC;
     }

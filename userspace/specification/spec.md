@@ -872,7 +872,11 @@ before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
 same length rounding and full-coverage rule to base-page mappings before
 discarding resident private backing. Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. `mincore(2)` samples the complete range under one coherent
+fragment unchanged. `mprotect` is `EACCES`, and changes nothing, for a range with
+a mapping that may not have the access (`RegionPerms::may`, Linux's
+`VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, and a SysV
+segment attached with `SHM_RDONLY` cannot be made writable. `mincore(2)` samples
+the complete range under one coherent
 address-space metadata snapshot, reports lazy pages as nonresident and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
@@ -4860,9 +4864,10 @@ futexes it registered (`set_robust_list`), while its address space is still
 there (Linux `futex_exit_release`, `futex_exec_release`). A word that names the
 thread by its `gettid()` gets FUTEX_OWNER_DIED, and one waiter is woken. The PI
 futexes that it still owns go to their next waiter, on a robust list or not
-(`exit_pi_state_list`). Then the child-tid word is cleared and a waiter woken;
-an exec does that only if somebody else uses the address space. All of it comes
-before a vfork parent resumes.
+(`exit_pi_state_list`). Then the child-tid word is cleared, if it is in a
+mapping of the thread's that it may write to, and a waiter woken; an exec does
+that only if somebody else uses the address space. All of it comes before a
+vfork parent resumes.
 
 A contended PI futex has a state in the kernel (`futex_pi`, Linux
 `kernel/futex/pi.c`): its owner, and its waiters by priority and then by

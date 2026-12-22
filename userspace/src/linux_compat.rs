@@ -596,7 +596,7 @@ impl FileOps for MemFdFile {
     ///
     /// LINUX-GAP: Linux also clears `VM_MAYWRITE` on a read-only shared
     /// mapping created under the seal, so a later `mprotect(PROT_WRITE)` is
-    /// EACCES. NARF has no per-mapping may-write bit to record that in.
+    /// EACCES. NARF does not record that (`RegionPerms::NO_MAY_WRITE`).
     fn validate_mmap(
         &self,
         _offset: u64,
