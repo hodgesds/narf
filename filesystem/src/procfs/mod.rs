@@ -92,6 +92,7 @@ pub mod net;
 pub mod pid_ext;
 pub mod pressure;
 pub mod stubs;
+mod swaps;
 pub mod sys;
 pub mod sys_crypto;
 pub mod sys_fs;
@@ -3859,22 +3860,11 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
-    // Swap areas are real (tiered, #3697); report the bounded
-    // ones instead of the old hardcoded swapless zeros, matching
-    // /proc/swaps (aggregate.rs): a legacy unbounded area has no
-    // finite size, so it contributes neither total nor free
-    // rather than a fabricated capacity. Linux prints both lines
-    // even swapless, and systemd-oomd requires them.
-    let (mut swap_total_kb, mut swap_used_kb) = (0u64, 0u64);
-    for area in narf_memory::swap_area_descs() {
-        if let Some(capacity) = area.capacity_pages {
-            swap_total_kb += capacity * 4;
-            swap_used_kb += area.resident * 4;
-        }
-    }
-    let swap_free_kb = swap_total_kb.saturating_sub(swap_used_kb);
-    let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total_kb);
-    let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free_kb);
+    // Linux prints both lines even without swap, and systemd-oomd requires
+    // them.
+    let (swap_total, swap_free) = crate::swapfile::totals();
+    let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total * 4);
+    let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free * 4);
     // The filesystem page cache's dirty and in-flight pages
     // (`NR_FILE_DIRTY`, `NR_WRITEBACK`).
     let dirty = crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::FileDirty);
@@ -4013,12 +4003,13 @@ pub(crate) fn ns_mounts_for(pid: u64) -> Vec<(String, String, String)> {
 fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
     if let Some(rows) = hook_ns_mountinfo(pid) {
         // Hook rows are "id\tparent\tpath\tfsname\tmount-options\t
-        // show-options\tsuper-options\tsource\troot" — NINE fields; the last
-        // five are optional (older rows stop after fsname, or after the super
-        // options). Splitting fewer than nine leaves the tail in one field,
-        // which put a tab and extra columns into every /proc/mounts line. A
-        // row with no source is a mount made without one, which reports its
-        // filesystem's name.
+        // show-options\tsuper-options\tsource\troot\tpropagation" — TEN
+        // fields; the last six are optional (older rows stop after fsname, or
+        // after the super options), and the last two, split off together
+        // here, are not in /proc/mounts. Splitting fewer than nine leaves the
+        // tail in one field, which put a tab and extra columns into every
+        // /proc/mounts line. A row with no source is a mount made without
+        // one, which reports its filesystem's name.
         let parsed: Vec<(String, String, String, String)> = rows
             .lines()
             .filter_map(|line| {
@@ -4047,7 +4038,7 @@ fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
         .list_mountinfo_from("/")
         .into_iter()
         .map(
-            |(_, _, path, fs_name, mnt_opts, show_options, super_opts, source, _)| {
+            |(_, _, path, fs_name, mnt_opts, show_options, super_opts, source, ..)| {
                 let options = vfsmnt_options(&mnt_opts, &show_options, &super_opts);
                 (path, fs_name, options, source)
             },
@@ -4276,7 +4267,7 @@ fn gen_sched() -> String {
     s
 }
 
-fn gen_partitions() -> String {
+pub(crate) fn gen_partitions() -> String {
     use core::fmt::Write as _;
     // Linux format:
     //   major minor  #blocks  name
@@ -4284,9 +4275,13 @@ fn gen_partitions() -> String {
     // #blocks is capacity_kb, derived from capacity * lba_size.
     let mut s = String::from("major minor  #blocks  name\n");
     for (i, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::device_mapper::device_number(dev.name)
-            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, i as u32));
+        let (major, minor) = crate::devfs_block::device_number(dev.name, i);
         let bytes = dev.dev.capacity().saturating_mul(dev.dev.lba_size() as u64);
+        // `show_partition` leaves out a disk without a size, like a zram
+        // device that is not configured.
+        if bytes == 0 {
+            continue;
+        }
         let kb = bytes / 1024;
         let _ = writeln!(s, "{major:>5}  {minor:>4}  {kb:>10}  {}", dev.name);
     }

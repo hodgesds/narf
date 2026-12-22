@@ -1209,7 +1209,7 @@ const ENOTCONN: u32 = 107;
 /// ENOSYS stays `Unsupported`: Linux turns it into a per-operation answer
 /// (no FUSE_OPEN needed, EOPNOTSUPP for xattrs, success for flush), and the
 /// callers here that need one key on `Unsupported`.
-fn errno_to_fs_error(neg_errno: i32) -> FsError {
+pub(crate) fn errno_to_fs_error(neg_errno: i32) -> FsError {
     match -neg_errno {
         1 => FsError::OperationNotPermitted, // EPERM
         2 => FsError::NotFound,              // ENOENT

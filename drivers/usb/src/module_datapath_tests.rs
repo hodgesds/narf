@@ -11,6 +11,7 @@
 //! device is `cargo narf smoke ftdi-module-serial-smoke`.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use narf_bus::module_usb::{self, Completion};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -479,4 +480,191 @@ fn smoke_module_datapath_video_node() -> TestResult {
 kernel_test_in!(
     "drivers/usb/module-datapath",
     smoke_module_datapath_video_node
+);
+
+/// The module video node's control relay and frame interval, with the test
+/// playing the module: the kernel builds the node's controls (menus and
+/// booleans included) from the camera's answers carried through
+/// `narf_usb_video_ctrl_request` / `_ctrl_done`, a V4L2 set reaches the
+/// module as the camera's own value, a refused transfer fails the ioctl,
+/// and a start request carries the `VIDIOC_S_PARM` interval.
+fn smoke_module_video_control_relay_and_interval() -> TestResult {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    const POWER_LINE: u32 = 0x0098_0918;
+    const AE_MODE: u32 = 0x009a_0901;
+    const BRIGHTNESS: u32 = 0x0098_0900;
+    /// The modelled camera: `(unit, selector) -> (len, min, max, res, def, cur)`.
+    fn answer(unit: u32, selector: u32, request: u32, cur: &[i32; 3]) -> Option<(usize, i32)> {
+        let (slot, len, min, max, res, def) = match (unit, selector) {
+            (2, 0x02) => (0, 2, -10, 10, 1, 0), // brightness
+            (2, 0x05) => (1, 1, 0, 2, 1, 1),    // power line, UVC 1.1 items
+            (1, 0x02) => (2, 1, 0, 0, 0x03, 2), // AE mode: manual + auto
+            _ => return None,
+        };
+        let value = match request {
+            0x85 => return Some((2, len as i32)), // GET_LEN
+            0x82 => min,
+            0x83 => max,
+            0x84 => res,
+            0x87 => def,
+            0x81 => cur[slot],
+            _ => return None,
+        };
+        Some((len, value))
+    }
+    /// SET_CUR requests the modelled camera saw, as `(unit, selector, value)`.
+    type SetLog = Vec<(u32, u32, u32)>;
+    /// Poll `fut` to completion, answering every relayed control request
+    /// from the modelled camera. Returns the output and the SET_CUR
+    /// requests seen as `(unit, selector, value)`; `None` if it never
+    /// finishes.
+    fn drive<F: Future>(node: u32, cur: &mut [i32; 3], fut: F) -> Option<(F::Output, SetLog)> {
+        let mut fut = core::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut sets = Vec::new();
+        let deadline = narf_time::Deadline::after_ns(5_000_000_000);
+        loop {
+            if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return Some((v, sets));
+            }
+            if let Ok([seq, request, selector, unit, len, data]) =
+                crate::module_video::ctrl_request(0, 0, node)
+            {
+                if request == 0x01 {
+                    sets.push((unit, selector, data));
+                    let slot = match (unit, selector) {
+                        (2, 0x02) => Some(0),
+                        (2, 0x05) => Some(1),
+                        (1, 0x02) => Some(2),
+                        _ => None,
+                    };
+                    let status = match slot {
+                        // The camera refuses brightness 7.
+                        Some(0) if data == 7 => -32,
+                        Some(i) => {
+                            cur[i] = if len == 2 {
+                                data as u16 as i16 as i32
+                            } else {
+                                data as i32
+                            };
+                            0
+                        }
+                        None => -32,
+                    };
+                    crate::module_video::ctrl_done(0, 0, node, seq, status, &[]);
+                } else {
+                    match answer(unit, selector, request, cur) {
+                        Some((n, v)) if n as u32 <= len => {
+                            let bytes = v.to_le_bytes();
+                            crate::module_video::ctrl_done(0, 0, node, seq, 0, &bytes[..n]);
+                        }
+                        // An unmodelled control stalls.
+                        _ => {
+                            crate::module_video::ctrl_done(0, 0, node, seq, -32, &[]);
+                        }
+                    }
+                }
+            }
+            if deadline.expired() {
+                return None;
+            }
+        }
+    }
+    let node = crate::module_video::__register_for_test();
+    let result = (|| {
+        let Some(dev) = narf_drivers_video::devfs_bridge::get_device(node as usize) else {
+            return TestResult::Fail("test node not published");
+        };
+        let mut cur = [3, 2, 2];
+        // PU unit 2: brightness (D0) + power line (D10); CT unit 1: AE
+        // mode (D1).
+        if drive(
+            node,
+            &mut cur,
+            crate::module_video::__install_controls_for_test(node, 2, 0x401, 1, 0x02),
+        )
+        .is_none()
+        {
+            return TestResult::Fail("the control query never finished");
+        }
+        let listed: Vec<(u32, u32, i32, i32, i32, u64)> = dev
+            .lock()
+            .controls
+            .iter()
+            .map(|c| (c.id, c.ctrl_type, c.min, c.max, c.value, c.menu_mask))
+            .collect();
+        let expect: Vec<(u32, u32, i32, i32, i32, u64)> = alloc::vec![
+            (BRIGHTNESS, 1, -10, 10, 3, 0),
+            (POWER_LINE, 3, 0, 3, 2, 0b111),
+            // Auto (bit D1) is item 0, manual (D0) item 1.
+            (AE_MODE, 3, 0, 3, 0, 0b11),
+        ];
+        if listed != expect {
+            return TestResult::Fail("relayed answers must build the node's typed controls");
+        }
+        let ops = dev.lock().control_ops;
+        let Some(ops) = ops else {
+            return TestResult::Fail("module node has no control hooks");
+        };
+        // Manual exposure goes to the module as the camera's bit D0.
+        let Some((set, sets)) = drive(node, &mut cur, (ops.set)(node as usize, AE_MODE, 1)) else {
+            return TestResult::Fail("S_CTRL never finished");
+        };
+        if set != Ok(1) || sets != alloc::vec![(1, 0x02, 1)] {
+            return TestResult::Fail("S_CTRL must reach the module as the camera's mode bit");
+        }
+        let get = drive(node, &mut cur, (ops.get)(node as usize, AE_MODE)).map(|(v, _)| v);
+        if get != Some(Ok(1)) {
+            return TestResult::Fail("G_CTRL must map the relayed mode bit back to the menu item");
+        }
+        let get = drive(node, &mut cur, (ops.get)(node as usize, BRIGHTNESS)).map(|(v, _)| v);
+        if get != Some(Ok(3)) {
+            return TestResult::Fail("G_CTRL brightness must come through the relay");
+        }
+        // A transfer the camera refuses fails the ioctl with EIO.
+        let refused =
+            drive(node, &mut cur, (ops.set)(node as usize, BRIGHTNESS, 7)).map(|(v, _)| v);
+        if refused != Some(Err(5)) {
+            return TestResult::Fail("a refused relayed SET_CUR must fail the ioctl");
+        }
+        // Nothing waits once every request was answered.
+        if crate::module_video::ctrl_request(0, 0, node) != Err(-11)
+            || crate::module_video::ctrl_done(0, 0, node, 1, 0, &[]) != -22
+        {
+            return TestResult::Fail("an answered relay must leave nothing waiting");
+        }
+        // The start request carries the S_PARM interval: 15 fps on the
+        // default YUYV 640x480 table.
+        dev.lock().frame_interval = 666_667;
+        let mut start = crate::module_video::__start_for_test(
+            node,
+            narf_drivers_video::v4l2_ioctl::PixFormat {
+                width: 640,
+                height: 480,
+                fourcc: u32::from_le_bytes(*b"YUYV"),
+            },
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = start.as_mut().poll(&mut cx);
+        let Ok([seq, op, ..]) = crate::module_video::request(0, 0, node) else {
+            return TestResult::Fail("STREAMON posted no start request");
+        };
+        if op != crate::module_video::VIDEO_OP_START
+            || crate::module_video::interval(0, 0, node) != Ok(666_667)
+        {
+            return TestResult::Fail("the start request must carry the S_PARM interval");
+        }
+        let _ = crate::module_video::done(0, 0, node, seq, 0);
+        if narf_scheduler::block_on(start) != Ok(()) {
+            return TestResult::Fail("an answered start request must let STREAMON succeed");
+        }
+        TestResult::Pass
+    })();
+    crate::module_video::__retire_for_test(node);
+    result
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_video_control_relay_and_interval
 );

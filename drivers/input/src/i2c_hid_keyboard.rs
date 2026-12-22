@@ -47,10 +47,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_hid::keyboard::{
-    consumer_usage_to_keycode, hid_usage_to_keycode, modifier_bit_to_keycode, DecodedKeyboardReport,
-};
-use narf_input::evdev::{DeviceNode, EvdevEvent, EventType};
+use narf_hid::keyboard::{consumer_usage_to_keycode, hid_usage_to_keycode, DecodedKeyboardReport};
+use narf_input::evdev::{key, msc, DeviceNode, EvdevEvent, EventType, Keymap};
 
 /// Per-device keyboard state carried between reports. Owns the
 /// previous decoded report so the pump can diff press/release/repeat.
@@ -81,6 +79,47 @@ pub struct KeyEmit {
     pub value: i32,
 }
 
+/// One key usage changing state, before the keymap turns it into a
+/// keycode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct UsageEmit {
+    /// `page << 16 | usage`, Linux hid-input's scancode (`usage->hid`): the
+    /// `MSC_SCAN` value and what `EVIOCSKEYCODE` looks a key up by.
+    scan: u32,
+    /// As in [`KeyEmit`].
+    value: i32,
+}
+
+const PAGE_KEYBOARD: u32 = 0x07;
+const PAGE_CONSUMER: u32 = 0x0C;
+
+const fn hid_scancode(page: u32, usage: u16) -> u32 {
+    (page << 16) | usage as u32
+}
+
+/// The keycode a usage has before any `EVIOCSKEYCODE`.
+fn default_keycode(scan: u32) -> Option<u16> {
+    let usage = scan as u16;
+    match scan >> 16 {
+        PAGE_KEYBOARD => hid_usage_to_keycode(usage),
+        PAGE_CONSUMER => consumer_usage_to_keycode(usage),
+        _ => None,
+    }
+}
+
+/// The transitions of `usages` whose keys have a keycode by default.
+fn default_key_emits(usages: &[UsageEmit]) -> Vec<KeyEmit> {
+    usages
+        .iter()
+        .filter_map(|e| {
+            default_keycode(e.scan).map(|code| KeyEmit {
+                code,
+                value: e.value,
+            })
+        })
+        .collect()
+}
+
 /// Diff `decoded` against `state`'s previous report and produce the
 /// ordered list of `(KEY_* code, value)` transitions. Updates `state`
 /// to hold `decoded` as the new baseline.
@@ -91,14 +130,23 @@ pub struct KeyEmit {
 /// then modifiers, then key presses/repeats. Autorepeat (value 2) is
 /// emitted for any key still held across the two reports.
 pub fn diff_report(state: &mut KeyboardPumpState, decoded: &DecodedKeyboardReport) -> Vec<KeyEmit> {
+    default_key_emits(&diff_report_usages(state, decoded))
+}
+
+/// [`diff_report`] in terms of usages, unmapped ones included.
+fn diff_report_usages(
+    state: &mut KeyboardPumpState,
+    decoded: &DecodedKeyboardReport,
+) -> Vec<UsageEmit> {
     let mut out = Vec::new();
 
     // ── Key array releases: previously held, now absent ──
     for &usage in &state.prev_keys {
         if !decoded.keys.contains(&usage) {
-            if let Some(code) = hid_usage_to_keycode(usage) {
-                out.push(KeyEmit { code, value: 0 });
-            }
+            out.push(UsageEmit {
+                scan: hid_scancode(PAGE_KEYBOARD, usage),
+                value: 0,
+            });
         }
     }
 
@@ -109,25 +157,24 @@ pub fn diff_report(state: &mut KeyboardPumpState, decoded: &DecodedKeyboardRepor
         if changed & mask == 0 {
             continue;
         }
-        if let Some(code) = modifier_bit_to_keycode(bit) {
-            let pressed = decoded.modifiers & mask != 0;
-            out.push(KeyEmit {
-                code,
-                value: if pressed { 1 } else { 0 },
-            });
-        }
+        // Usages 0xE0..=0xE7 in bit order (`modifier_bit_to_keycode`).
+        out.push(UsageEmit {
+            scan: hid_scancode(PAGE_KEYBOARD, 0xE0 + u16::from(bit)),
+            value: i32::from(decoded.modifiers & mask != 0),
+        });
     }
 
     // ── Key array presses / repeats ──
     for &usage in &decoded.keys {
-        if let Some(code) = hid_usage_to_keycode(usage) {
-            let value = if state.prev_keys.contains(&usage) {
-                2 // still held → autorepeat
-            } else {
-                1 // newly pressed
-            };
-            out.push(KeyEmit { code, value });
-        }
+        let value = if state.prev_keys.contains(&usage) {
+            2 // still held → autorepeat
+        } else {
+            1 // newly pressed
+        };
+        out.push(UsageEmit {
+            scan: hid_scancode(PAGE_KEYBOARD, usage),
+            value,
+        });
     }
 
     // Latch the new baseline.
@@ -141,14 +188,14 @@ pub fn diff_report(state: &mut KeyboardPumpState, decoded: &DecodedKeyboardRepor
 /// Diff a decoded keyboard report against the previous one and
 /// dispatch the resulting `EV_KEY` transitions (+ a closing
 /// `EV_SYN SYN_REPORT`) to `node`. Returns the number of key events
-/// emitted (excluding the SYN). A frame that changed nothing emits no
-/// SYN — keeping idle polls off the evdev ring.
+/// emitted (excluding the scancodes and the SYN). A frame that changed
+/// nothing emits no SYN — keeping idle polls off the evdev ring.
 pub fn pump_report(
     node: &DeviceNode,
     state: &mut KeyboardPumpState,
     decoded: &DecodedKeyboardReport,
 ) -> usize {
-    let emits = diff_report(state, decoded);
+    let emits = diff_report_usages(state, decoded);
     dispatch_emits(node, &emits)
 }
 
@@ -170,21 +217,28 @@ impl ConsumerPumpState {
 /// release transitions. Consumer keys are momentary and don't
 /// autorepeat, so only 1/0 are emitted.
 pub fn diff_consumer(state: &mut ConsumerPumpState, active: &[u16]) -> Vec<KeyEmit> {
+    default_key_emits(&diff_consumer_usages(state, active))
+}
+
+/// [`diff_consumer`] in terms of usages, unmapped ones included.
+fn diff_consumer_usages(state: &mut ConsumerPumpState, active: &[u16]) -> Vec<UsageEmit> {
     let mut out = Vec::new();
     // Releases.
     for &usage in &state.prev {
         if !active.contains(&usage) {
-            if let Some(code) = consumer_usage_to_keycode(usage) {
-                out.push(KeyEmit { code, value: 0 });
-            }
+            out.push(UsageEmit {
+                scan: hid_scancode(PAGE_CONSUMER, usage),
+                value: 0,
+            });
         }
     }
     // Presses (newly active only).
     for &usage in active {
         if !state.prev.contains(&usage) {
-            if let Some(code) = consumer_usage_to_keycode(usage) {
-                out.push(KeyEmit { code, value: 1 });
-            }
+            out.push(UsageEmit {
+                scan: hid_scancode(PAGE_CONSUMER, usage),
+                value: 1,
+            });
         }
     }
     state.prev.clear();
@@ -193,48 +247,75 @@ pub fn diff_consumer(state: &mut ConsumerPumpState, active: &[u16]) -> Vec<KeyEm
 }
 
 /// Diff + dispatch a consumer report to `node`. Returns the number of
-/// key events emitted (excluding the closing SYN).
+/// key events emitted (excluding the scancodes and the closing SYN).
 pub fn pump_consumer_report(
     node: &DeviceNode,
     state: &mut ConsumerPumpState,
     active: &[u16],
 ) -> usize {
-    let emits = diff_consumer(state, active);
+    let emits = diff_consumer_usages(state, active);
     dispatch_emits(node, &emits)
 }
 
-/// Dispatch a slice of key transitions to `node` as one evdev frame,
-/// appending a single `SYN_REPORT` iff at least one key event was
-/// emitted. Shared by the keyboard + consumer pumps.
-fn dispatch_emits(node: &DeviceNode, emits: &[KeyEmit]) -> usize {
+/// Dispatch a report's key transitions to `node` as one evdev frame, closed
+/// by one `SYN_REPORT` if there were any. The node's keymap picks each
+/// keycode; `MSC_SCAN` precedes a press or release, also of a usage mapped
+/// to nothing. Shared by the keyboard + consumer pumps.
+fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
     if emits.is_empty() {
         return 0;
     }
-    let now = narf_time::now_cycles();
+    let now = narf_time::monotonic_ns();
+    let mut keys = 0;
+    let mut sent = false;
     for e in emits {
-        node.dispatch(EvdevEvent {
-            time: now,
-            type_: EventType::Key,
-            code: e.code,
-            value: e.value,
-        });
+        // Repeats are the input core's own in Linux, with no scancode.
+        if e.value != 2 {
+            node.dispatch(EvdevEvent {
+                time: now,
+                type_: EventType::Msc,
+                code: msc::MSC_SCAN,
+                value: e.scan as i32,
+            });
+            sent = true;
+        }
+        let fallback = default_keymap_code(e.scan);
+        let code = node.keycode_for(e.scan, fallback);
+        // A key remapped while down was released then, under its old code.
+        let known = e.value == 1 || node.is_key_down(code);
+        if known && code != key::KEY_RESERVED {
+            node.dispatch(EvdevEvent {
+                time: now,
+                type_: EventType::Key,
+                code,
+                value: e.value,
+            });
+            if e.value == 1 {
+                node.settle_press(e.scan, fallback, code);
+            }
+            keys += 1;
+            sent = true;
+        }
     }
-    node.dispatch(EvdevEvent::syn_report(now));
-    emits.len()
+    if sent {
+        node.dispatch(EvdevEvent::syn_report(now));
+    }
+    keys
 }
 
 /// Build the evdev capability set for a HID keyboard: declare every
 /// `KEY_*` code the HID-usage table can produce so `libevdev` /
 /// `libinput` accept the device as a keyboard. Walks the whole
-/// Keyboard usage page (0x00..=0xE7) + the modifier range and adds
-/// each mapped code.
+/// Keyboard usage page (0x04..=0xE7, modifiers included), gives each
+/// usage a keymap row and declares each mapped code.
 pub fn build_keyboard_caps() -> narf_input::evdev::DeviceCaps {
     let mut caps = narf_input::evdev::DeviceCaps::new();
-    for usage in 0u16..=0xE7 {
-        if let Some(code) = hid_usage_to_keycode(usage) {
-            caps.add_key(code);
-        }
+    let mut keymap = Keymap::new();
+    for usage in 0x04u16..=0xE7 {
+        push_keymap_row(&mut keymap, hid_scancode(PAGE_KEYBOARD, usage));
     }
+    caps.set_keymap(keymap);
+    caps.add_msc(msc::MSC_SCAN);
     // Lock LEDs: the HID boot keyboard (and every descriptor
     // modelled on it) declares an LED-page Output report, so the
     // device advertises EV_LED. The pump only *sends* an output
@@ -246,6 +327,17 @@ pub fn build_keyboard_caps() -> narf_input::evdev::DeviceCaps {
     // Autorepeat (EV_REP): true keyboard collection.
     caps.add_rep();
     caps
+}
+
+/// The keycode of a usage's keymap row: `KEY_UNKNOWN` for one that has none,
+/// as hid-input does.
+fn default_keymap_code(scan: u32) -> u16 {
+    default_keycode(scan).unwrap_or(key::KEY_UNKNOWN)
+}
+
+/// Give `scan` a keymap row, which `EVIOCSKEYCODE` can then change.
+fn push_keymap_row(keymap: &mut Keymap, scan: u32) {
+    keymap.push(scan, default_keymap_code(scan));
 }
 
 /// Encode the Output-report body for the input core's LED bitmap
@@ -269,11 +361,12 @@ pub fn add_consumer_caps(caps: &mut narf_input::evdev::DeviceCaps) {
     // The consumer usages we map are sparse; probe the ones the table
     // knows about. 0x000..=0x2FF covers the volume/transport/brightness
     // cluster plus AC Search.
-    for usage in 0u16..=0x2FF {
-        if let Some(code) = consumer_usage_to_keycode(usage) {
-            caps.add_key(code);
-        }
+    let mut keymap = core::mem::take(&mut caps.keymap);
+    for usage in 1u16..=0x2FF {
+        push_keymap_row(&mut keymap, hid_scancode(PAGE_CONSUMER, usage));
     }
+    caps.set_keymap(keymap);
+    caps.add_msc(msc::MSC_SCAN);
 }
 
 /// Log a one-line boot summary describing the keyboard collection we

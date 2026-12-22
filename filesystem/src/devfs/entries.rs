@@ -255,6 +255,13 @@ pub(super) const ENTRIES: &[Entry] = &[
         visible: || true,
     },
     Entry {
+        name: "uhid",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_uhid::UhidFile::new())),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
         name: "fuse",
         file_type: FileType::Special,
         file: || Some(Arc::new(DevFuseNode)),

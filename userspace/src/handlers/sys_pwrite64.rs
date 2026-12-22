@@ -62,6 +62,10 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
     let mut offset = offset;
     // RLIMIT_FSIZE against the EXPLICIT offset — pwrite never appends, so
     // there is no i_size to consult.
+    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let count = match fsize_check_write(task, offset, count, || endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File) {
         Ok(c) => c,
         Err(errno) => {

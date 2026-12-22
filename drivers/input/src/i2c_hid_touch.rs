@@ -786,16 +786,13 @@ fn pump_touchscreen_core(
         } else {
             None
         };
+        // `IGNORE_DUPLICATES`: a contact already emitted in this frame is a
+        // firmware duplicate, up or down: emit once.
+        if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES) && state.slot_seen_this_frame(cid) {
+            continue;
+        }
         if active {
             let was_active = state.slot_of(cid).is_some();
-            // `IGNORE_DUPLICATES`: a contact already emitted in
-            // this frame is a firmware duplicate — emit once.
-            if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                && was_active
-                && state.slot_seen_this_frame(cid)
-            {
-                continue;
-            }
             let slot = match state.map_contact(cid, num_received) {
                 Some(s) => s,
                 None => {
@@ -1241,14 +1238,14 @@ fn dispatch_ptp_frame(
             } else {
                 None
             };
+            // `IGNORE_DUPLICATES`: a contact already emitted in this frame
+            // is a firmware duplicate, up or down: emit once.
+            if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
+                && state.slot_seen_this_frame(c.contact_id)
+            {
+                continue;
+            }
             if active {
-                // `IGNORE_DUPLICATES`: a contact already emitted
-                // in this frame is a firmware duplicate — emit once.
-                if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                    && state.slot_seen_this_frame(c.contact_id)
-                {
-                    continue;
-                }
                 match state.map_contact(c.contact_id, num_received) {
                     Some(slot) => updates.push(MtContactUpdate {
                         slot,

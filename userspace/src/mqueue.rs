@@ -920,18 +920,6 @@ pub(crate) fn fd_path(task: u64, fd: u32) -> Option<String> {
     fd_name(task, fd).map(|name| String::from(&*name.path))
 }
 
-/// Is any open file, in any task, at or under `prefix`?
-///
-/// This is NARF's stand-in for Linux's `mnt_get_count()`: the per-mount
-/// reference count a `struct file` on that mount holds, which is what makes
-/// `umount(2)` answer -EBUSY — see `sys_umount2`.
-///
-/// `prefix` is a host-absolute path with no trailing slash (`/` itself is
-/// passed as `/`, and then everything is under it).
-pub(crate) fn any_fd_path_under(prefix: &str) -> bool {
-    crate::fd::names::any_under(prefix)
-}
-
 /// Mount that was visible when `fd` was opened.
 pub(crate) fn fd_mount_id(task: u64, fd: u32) -> Option<u64> {
     fd_name(task, fd).and_then(|name| name.mount_id)

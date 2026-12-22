@@ -16,30 +16,37 @@
 //! # What is enforced vs accounting-only
 //!
 //! * **`memory.max` — ENFORCED for user memory.** A charge that would push
-//!   any level over its `memory.max` publishes a capped background-reclaim
-//!   request, bumps that level's `max` event and is refused. A refused user
-//!   page queues a memory-cgroup OOM, run by the OOM reaper with no lock
-//!   held, which kills a process of the cgroup's subtree (or the task whose
-//!   charge was refused) and bumps `oom`/`oom_kill`; the faulting task waits
-//!   on a reclaim cycle and retries. A copy-on-write break is force-charged.
-//! * **`memory.high` — deferred reclaim trigger.** v2 `memory.high` is a
-//!   throttle/reclaim trigger, never a hard wall. A positive charge that
-//!   would push a level over `high` publishes the same kind of background
-//!   request, commits the charge, and bumps the `high` event counter.
+//!   any level over its `memory.max` bumps that level's `max` event and is
+//!   refused. For a user page kswapd then reclaims from that cgroup and those
+//!   below it, and the faulting task waits for that and retries. Only when
+//!   nothing can be reclaimed is a memory-cgroup OOM queued, run by the OOM
+//!   reaper with no lock held, which kills a process of the cgroup's subtree
+//!   (or the task whose charge was refused) and bumps `oom`/`oom_kill`. A
+//!   copy-on-write break is force-charged. Writing a `memory.max` below the
+//!   usage reclaims, then kills, before the write returns.
+//! * **`memory.high` — reclaim trigger.** A charge that pushes a level over
+//!   `high` is made, bumps the `high` event counter and has kswapd reclaim
+//!   from the cgroup; the faulting task waits for one cycle of that. Writing
+//!   `memory.high` reclaims before the write returns.
+//! * **`memory.reclaim`** reclaims in the writer's context.
 //!
 //! ## Reclaim scope + limitations
 //!
-//! Background work enters the global kswapd reclaim engines rather than a
-//! per-cgroup LRU, so a cgroup at `memory.max` is relieved by its OOM kill,
-//! not by reclaiming its own pages.
+//! `narf_memory::memcg` has the engine. It swaps out private anonymous memory
+//! and drops clean, unmapped page cache, by the cgroup each page is charged
+//! to. Pages still shared after a fork, tmpfs pages and mapped or dirty file
+//! pages stay. There is no LRU list per cgroup: page-out walks the address
+//! spaces of the cgroup's processes, and the page cache its one clock.
+//! LINUX-GAP: a cgroup over `memory.high` or `memory.swap.high` is not
+//! throttled further when reclaim does not help.
 //! * **`memory.current` / `memory.peak` — REAL.** Live charged-byte
 //!   totals, summed from actual frame allocations attributed to the
 //!   cgroup's tasks (no fabricated numbers).
 //! * **`memory.min` / `memory.low` — reclaim protection.** The
 //!   effective protection (own value capped by ancestors and by
 //!   usage) bounds the background-reclaim deficit a charge may
-//!   publish: reclaim stops at `low` under normal pressure. They are accepted
-//!   and echoed back but have no runtime effect.
+//!   publish: reclaim stops at `low` under normal pressure. Otherwise they
+//!   are accepted and echoed back but have no runtime effect.
 //! * **`memory.stat` / `memory.numa_stat` — REAL page split.** The frame
 //!   records what kind of user page it is beside its cgroup id: anonymous
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
@@ -56,13 +63,16 @@
 //!   (`memory.low` is not acted on); `oom_group_kill` counts
 //!   group kills under `memory.oom.group=1`, which the memcg
 //!   OOM hook acts on by queueing every member for the reaper.
-//! * **swap / zswap — accounting-only zero.** No swap/zswap accounting
-//!   seam exists in the allocator; `memory.swap.current`,
-//!   `memory.swap.peak`, `memory.swap.events` and `memory.zswap.current`
-//!   stay `0` and `memory.swap.high`, `memory.swap.max` and
-//!   `memory.zswap.max` store their limits without effect. (They are
-//!   present so systemd and container runtimes can read the knobs back
-//!   rather than seeing ENOENT.)
+//! * **`memory.swap.*` — REAL.** A page that is swapped out counts in
+//!   `memory.swap.current` of the cgroup it was charged to and of its
+//!   ancestors until its slot is freed; read back, it is charged to that
+//!   cgroup again. A page that would exceed `memory.swap.max` stays in memory
+//!   and counts as `max` and `fail` in `memory.swap.events`. Going over
+//!   `memory.swap.high` counts as `high` and has no other effect.
+//! * **zswap — accounting-only zero.** `memory.zswap.current` stays `0` and
+//!   `memory.zswap.max` stores its limit without effect. (They are present so
+//!   systemd and container runtimes can read the knobs back rather than
+//!   seeing ENOENT.)
 //! * **`memory.peak` — not resettable.** Linux 6.12 lets a writer reset the
 //!   peak for its own open file; cgroupfs files keep no per-open state, so
 //!   the file stays read-only.
@@ -79,9 +89,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
+use narf_memory::memcg::{MemcgOps, MemcgUsage, ReclaimRounds};
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
+use crate::killable::SignalWatch;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -221,6 +233,15 @@ static BYPASS_CHARGE: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
 /// coalesce by maximum in `narf-memory`, so a burst cannot accumulate an
 /// unbounded kswapd debt.
 const BACKGROUND_RECLAIM_MAX_PAGES: usize = 4096;
+
+/// How often, and how many milliseconds apart, a `memory.max` write looks
+/// whether the process it had killed has gone.
+const OOM_LOOKS: usize = 100;
+const OOM_PAUSE_MS: u64 = 10;
+/// How long a cgroup's OOM killer waits for its victim to exit before it takes
+/// another process. Linux gives up on a victim after the OOM reaper has tried
+/// for a second (`MAX_OOM_REAP_RETRIES`); here nothing is freed before the exit.
+const OOM_VICTIM_NS: u64 = 2_000_000_000;
 
 pub(super) struct ChargeBypassGuard {
     cpu: usize,
@@ -396,6 +417,7 @@ fn ensure_hook_installed() {
             memcg_oom_hook,
         );
         narf_memory::install_page_stat_hook(page_stat_hook);
+        narf_memory::memcg::install_memcg_ops(&MEMCG_OPS);
         narf_scheduler::install_memory_pid_provider();
     }
 }
@@ -409,11 +431,11 @@ fn ensure_hook_installed() {
 //
 // A cgroup that is removed (rmdir, or `memory` disabled in its parent's
 // `cgroup.subtree_control`) while pages are still charged to it goes
-// offline but keeps its id and counters until its `memory.current` reaches
-// 0, so late uncharges land on it and on its ancestors exactly as the charges
-// did. Linux reparents the dying cgroup's objcg to the parent; the
-// ancestors' counters come out the same either way, because a charge is
-// accounted at every level of the chain.
+// offline but keeps its id and counters until its `memory.current` and
+// `memory.swap.current` reach 0, so late uncharges land on it and on its
+// ancestors exactly as the charges did. Linux reparents the dying cgroup's
+// objcg to the parent; the ancestors' counters come out the same either way,
+// because a charge is accounted at every level of the chain.
 
 /// Linux `MEM_CGROUP_ID_MAX`.
 const MEMCG_ID_MAX: usize = 65535;
@@ -530,7 +552,7 @@ fn release_if_drained(id: narf_memory::MemcgId) {
                 && e.state
                     .as_any()
                     .downcast_ref::<MemoryState>()
-                    .is_some_and(|m| m.current.load(Ordering::Acquire) == 0)
+                    .is_some_and(MemoryState::is_drained)
         });
         if drained {
             entry.take()
@@ -603,18 +625,15 @@ fn charge_page_hook(
             continue;
         };
         match m.try_reserve_charge(bytes) {
-            Ok(now) => {
-                m.finish_reserved_charge(now);
-            }
-            Err(deficit) if force => {
-                let now = m.current.fetch_add(bytes, Ordering::AcqRel) + bytes;
-                m.peak.fetch_max(now, Ordering::AcqRel);
+            Ok(_) => {}
+            Err(_) if force => {
+                m.current.fetch_add(bytes, Ordering::AcqRel);
                 m.note_max_event();
-                queue_background_reclaim(deficit);
+                narf_memory::memcg::request_overrun_reclaim(m.memcg_id());
             }
-            Err(deficit) => {
+            // The allocator asks for reclaim there.
+            Err(_) => {
                 m.note_max_event();
-                queue_background_reclaim(deficit);
                 breach = Some(m.memcg_id());
                 break;
             }
@@ -630,14 +649,34 @@ fn charge_page_hook(
         // A breach at a level with no id (table full) is scoped to the leaf.
         return Err(if breach == 0 { leaf } else { breach });
     }
+    for state in levels {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            finish_charge(m, pid);
+        }
+    }
     Ok(leaf)
 }
 
-/// `narf_memory` page-uncharge hook: return `bytes` to memory cgroup `id` and
-/// each ancestor it was charged through. Runs on frame-free paths with any
-/// lock held: allocation-free, per-slot locks only, no lock held across the
-/// counter updates.
-fn uncharge_page_hook(id: narf_memory::MemcgId, bytes: u64) {
+/// A charge for `pid` that every level took: the peak, and what going over
+/// `memory.high` leads to. Not before, or a charge that an ancestor refuses would
+/// count.
+fn finish_charge(m: &MemoryState, pid: u64) {
+    over_high(m, pid, m.finish_reserved_charge(m.current_bytes()));
+}
+
+/// A charge for `pid` left `m` `deficit` bytes over what `memory.high` lets it
+/// keep; 0 when it is not.
+fn over_high(m: &MemoryState, pid: u64, deficit: u64) {
+    if deficit != 0 {
+        let pages = deficit.div_ceil(narf_memory::PAGE_SIZE);
+        narf_memory::memcg::request_high_reclaim(m.memcg_id(), pid, pages);
+    }
+}
+
+/// Visit memory cgroup `id` and its ancestors, bottom up, until `visit` returns
+/// `false`. No lock is held while it runs, and an offline cgroup that it leaves
+/// with nothing charged is released. Allocation-free.
+fn walk_levels(id: narf_memory::MemcgId, mut visit: impl FnMut(&MemoryState) -> bool) {
     let Some(slots) = memcg_slots() else {
         return;
     };
@@ -648,23 +687,227 @@ fn uncharge_page_hook(id: narf_memory::MemcgId, bytes: u64) {
         if next == 0 || next as usize > MEMCG_ID_MAX {
             break;
         }
-        let current = next;
         let (state, parent, offline) = {
-            let entry = slots[current as usize - 1].entry.lock();
+            let entry = slots[next as usize - 1].entry.lock();
             match entry.as_ref() {
                 Some(e) => (e.state.clone(), e.parent, e.offline),
                 None => break,
             }
         };
-        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
-            m.uncharge(bytes);
-        }
+        let more = state
+            .as_any()
+            .downcast_ref::<MemoryState>()
+            .is_none_or(&mut visit);
         drop(state);
         if offline {
-            release_if_drained(current);
+            release_if_drained(next);
+        }
+        if !more {
+            break;
         }
         next = parent;
     }
+}
+
+/// The state of memory cgroup `id`, and whether the cgroup is gone.
+fn memcg_by_id(id: narf_memory::MemcgId) -> Option<(Arc<dyn ControllerState>, bool)> {
+    let slot = memcg_slots()?.get((id as usize).checked_sub(1)?)?;
+    let entry = slot.entry.lock();
+    entry.as_ref().map(|e| (e.state.clone(), e.offline))
+}
+
+// ── Reclaim and swap accounting (`narf_memory::memcg`) ───────────────────
+
+static MEMCG_OPS: MemcgOps = MemcgOps {
+    within: memcg_within,
+    member: memcg_has_member,
+    usage: memcg_usage,
+    charge: charge_memcg,
+    full: full_memcg,
+    swap_charge: charge_swap,
+    swap_uncharge: uncharge_swap,
+    swap_room,
+    swap_failed,
+};
+
+/// `mem_cgroup_is_descendant`.
+fn memcg_within(inner: u32, outer: u32) -> bool {
+    let mut found = false;
+    walk_levels(inner, |m| {
+        found = m.memcg_id() == outer;
+        !found
+    });
+    found
+}
+
+fn memcg_has_member(pid: u64, id: u32) -> bool {
+    let mut found = false;
+    super::with_existing_chain_states(pid, "memory", |state| {
+        found |= state
+            .as_any()
+            .downcast_ref::<MemoryState>()
+            .is_some_and(|m| m.memcg_id() == id);
+    });
+    found
+}
+
+fn memcg_usage(id: u32) -> Option<MemcgUsage> {
+    let (state, _) = memcg_by_id(id)?;
+    let m = state.as_any().downcast_ref::<MemoryState>()?;
+    let high = *m.high.lock();
+    let max = *m.max.lock();
+    Some(MemcgUsage {
+        current: m.current_bytes(),
+        high: high.unwrap_or(u64::MAX),
+        max: max.unwrap_or(u64::MAX),
+        file: m.total_pages(MemcgPageKind::File),
+    })
+}
+
+/// Charge `bytes` of user memory to memory cgroup `id` and its ancestors, for a
+/// page that process `pid` has read back from swap. A cgroup that is gone is not
+/// charged any more; the caller charges the current task's instead
+/// (`css_tryget_online`).
+fn charge_memcg(id: u32, bytes: u64, pid: u64) -> Result<u32, u32> {
+    match memcg_by_id(id) {
+        Some((_, false)) => {}
+        _ => return Ok(0),
+    }
+    let mut charged = 0usize;
+    let mut breach = None;
+    walk_levels(id, |m| match m.try_reserve_charge(bytes) {
+        Ok(_) => {
+            charged += 1;
+            true
+        }
+        Err(_) => {
+            m.note_max_event();
+            breach = Some(m.memcg_id());
+            false
+        }
+    });
+    if let Some(breach) = breach {
+        undo_levels(id, charged, |m| m.uncharge(bytes));
+        return Err(breach);
+    }
+    if charged == 0 {
+        return Ok(0);
+    }
+    walk_levels(id, |m| {
+        finish_charge(m, pid);
+        true
+    });
+    Ok(id)
+}
+
+/// The cgroup of `pid`, or above it, that has no room for another page.
+fn full_memcg(pid: u64) -> u32 {
+    let mut full = 0;
+    super::with_existing_chain_states(pid, "memory", |state| {
+        let Some(m) = state.as_any().downcast_ref::<MemoryState>() else {
+            return;
+        };
+        let max = *m.max.lock();
+        let then = m.current_bytes().saturating_add(narf_memory::PAGE_SIZE);
+        if full == 0 && max.is_some_and(|max| then > max) {
+            full = m.memcg_id();
+        }
+    });
+    full
+}
+
+/// Undo a charge on the first `levels` levels from `id` up.
+fn undo_levels(id: u32, mut levels: usize, mut undo: impl FnMut(&MemoryState)) {
+    if levels == 0 {
+        return;
+    }
+    walk_levels(id, |m| {
+        undo(m);
+        levels -= 1;
+        levels != 0
+    });
+}
+
+/// `mem_cgroup_try_charge_swap` for `pages` pages of cgroup `id`: how many of
+/// them fit under every `memory.swap.max` up the hierarchy.
+fn charge_swap(id: u32, pages: u64) -> u64 {
+    let mut fits = pages;
+    while fits != 0 {
+        let bytes = fits * narf_memory::PAGE_SIZE;
+        let mut charged = 0usize;
+        let mut room = None;
+        walk_levels(id, |m| match m.try_charge_swap(bytes) {
+            Ok(()) => {
+                charged += 1;
+                true
+            }
+            Err(left) => {
+                room = Some(left / narf_memory::PAGE_SIZE);
+                false
+            }
+        });
+        let Some(room) = room else {
+            break;
+        };
+        undo_levels(id, charged, |m| m.uncharge_swap(bytes));
+        fits = room.min(fits - 1);
+    }
+    if fits != 0 {
+        walk_levels(id, |m| {
+            m.note_swap_charged();
+            true
+        });
+    }
+    if fits < pages {
+        if let Some((state, _)) = memcg_by_id(id) {
+            if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+                m.memory_events(MemoryEvent::SwapMax, pages - fits);
+                m.memory_events(MemoryEvent::SwapFail, pages - fits);
+            }
+        }
+    }
+    fits
+}
+
+/// `mem_cgroup_uncharge_swap`. Runs with any lock held.
+fn uncharge_swap(id: u32, pages: u64) {
+    walk_levels(id, |m| {
+        m.uncharge_swap(pages * narf_memory::PAGE_SIZE);
+        true
+    });
+}
+
+/// `mem_cgroup_get_nr_swap_pages`: the pages cgroup `id` may still swap out.
+fn swap_room(id: u32) -> u64 {
+    let mut room = u64::MAX;
+    walk_levels(id, |m| {
+        let max = *m.swap_max.lock();
+        if let Some(max) = max {
+            let left = max.saturating_sub(m.swap_current.load(Ordering::Acquire));
+            room = room.min(left / narf_memory::PAGE_SIZE);
+        }
+        room != 0
+    });
+    room
+}
+
+fn swap_failed(id: u32, pages: u64) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.memory_events(MemoryEvent::SwapFail, pages);
+        }
+    }
+}
+
+/// `narf_memory` page-uncharge hook: return `bytes` to memory cgroup `id` and
+/// each ancestor it was charged through. Runs on frame-free paths with any
+/// lock held: allocation-free, per-slot locks only, no lock held across the
+/// counter updates.
+fn uncharge_page_hook(id: narf_memory::MemcgId, bytes: u64) {
+    walk_levels(id, |m| {
+        m.uncharge(bytes);
+        true
+    });
 }
 
 /// `narf_memory` memcg-OOM hook, run by the OOM reaper with no allocator or
@@ -673,17 +916,22 @@ fn uncharge_page_hook(id: narf_memory::MemcgId, bytes: u64) {
 /// none is eligible, the task whose charge was refused. Returns whether a
 /// victim was queued.
 fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
-    let state = memcg_slots().and_then(|slots| {
-        if id == 0 || id as usize > MEMCG_ID_MAX {
-            return None;
-        }
-        slots[id as usize - 1]
-            .entry
-            .lock()
-            .as_ref()
-            .map(|e| e.state.clone())
-    });
+    let state = memcg_by_id(id).map(|(state, _)| state);
     let members = state.as_ref().and_then(super::memcg_member_pids);
+    if let (Some(m), Some(pids)) = (
+        state
+            .as_ref()
+            .and_then(|s| s.as_any().downcast_ref::<MemoryState>()),
+        members.as_deref(),
+    ) {
+        // Its memory is about to be free: `oom_evaluate_task` ends the selection.
+        let victim = *m.oom_victim.lock();
+        if victim.is_some_and(|(victim, until)| {
+            narf_time::monotonic_ns() < until && pids.contains(&victim)
+        }) {
+            return true;
+        }
+    }
     if let Some(m) = state
         .as_ref()
         .and_then(|s| s.as_any().downcast_ref::<MemoryState>())
@@ -726,7 +974,9 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
             .filter(|pids| !pids.is_empty())
             .and_then(narf_memory::oom::request_oom_relief_in)
             .or_else(|| {
-                (pid != 0)
+                // Never a process of another cgroup, which only touched a page
+                // that is charged here.
+                memcg_has_member(pid, id)
                     .then(|| narf_memory::oom::request_oom_relief_in(&[pid]))
                     .flatten()
             })
@@ -740,7 +990,11 @@ fn memcg_oom_hook(id: narf_memory::MemcgId, pid: u64) -> bool {
         // every ancestor up through the one that ran out). A victim that has
         // already left every cgroup is counted where the OOM ran.
         let mut victim_state = None;
+        let until = narf_time::monotonic_ns().saturating_add(OOM_VICTIM_NS);
         super::with_existing_chain_states(victim, "memory", |s| {
+            if let Some(m) = s.as_any().downcast_ref::<MemoryState>() {
+                *m.oom_victim.lock() = Some((victim, until));
+            }
             if victim_state.is_none() {
                 victim_state = Some(s.clone());
             }
@@ -762,6 +1016,22 @@ pub fn charge_page_for_test(pid: u64, bytes: u64) -> Result<u32, u32> {
 #[doc(hidden)]
 pub fn uncharge_page_for_test(id: u32, bytes: u64) {
     uncharge_page_hook(id, bytes);
+}
+
+/// Test seams for the swap accounting.
+#[doc(hidden)]
+pub fn charge_swap_for_test(id: u32, pages: u64) -> u64 {
+    charge_swap(id, pages)
+}
+
+#[doc(hidden)]
+pub fn uncharge_swap_for_test(id: u32, pages: u64) {
+    uncharge_swap(id, pages);
+}
+
+#[doc(hidden)]
+pub fn swap_room_for_test(id: u32) -> u64 {
+    swap_room(id)
 }
 
 #[derive(Debug)]
@@ -793,6 +1063,7 @@ impl Controller for MemoryController {
             events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
             pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
             oom_group: AtomicBool::new(false),
+            oom_victim: IrqSafeSpinLock::new(None),
             zswap_writeback: AtomicBool::new(true),
         });
         register_memcg(&state, parent.as_ref());
@@ -821,7 +1092,7 @@ pub struct MemoryState {
     /// `None` = "max".
     high: IrqSafeSpinLock<Option<u64>>,
     max: IrqSafeSpinLock<Option<u64>>,
-    /// `memory.swap.high` — stored; swap is not charged to cgroups yet.
+    /// `memory.swap.high` — going over it only counts an event.
     swap_high: IrqSafeSpinLock<Option<u64>>,
     swap_max: IrqSafeSpinLock<Option<u64>>,
     /// `memory.zswap.max` — stored limit, accounting-only (no effect),
@@ -842,6 +1113,9 @@ pub struct MemoryState {
     /// [`memcg_oom_hook`]: every member is queued for the OOM
     /// reaper and `oom_group_kill` counts the group kill.
     oom_group: AtomicBool,
+    /// The last process killed here or below for lack of memory, and until when
+    /// (`CLOCK_MONOTONIC`, ns) its exit is waited for before another is.
+    oom_victim: IrqSafeSpinLock<Option<(u64, u64)>>,
 }
 
 /// Linux `enum memcg_memory_event`.
@@ -872,28 +1146,11 @@ fn kind_index(kind: MemcgPageKind) -> usize {
 /// `node` came (`delta > 0`) or went for memory cgroup `id`. Walks the same
 /// id chain as `uncharge_page_hook`; allocation-free.
 fn page_stat_hook(id: narf_memory::MemcgId, node: usize, kind: MemcgPageKind, delta: i64) {
-    let Some(slots) = memcg_slots() else {
-        return;
-    };
     let node = node.min(MAX_NUMA_NODES - 1);
-    let mut next = id;
-    for _ in 0..MEMCG_ID_MAX {
-        if next == 0 || next as usize > MEMCG_ID_MAX {
-            break;
-        }
-        let (state, parent) = {
-            let entry = slots[next as usize - 1].entry.lock();
-            match entry.as_ref() {
-                Some(e) => (e.state.clone(), e.parent),
-                None => break,
-            }
-        };
-        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
-            m.add_pages(node, kind, delta);
-        }
-        drop(state);
-        next = parent;
-    }
+    walk_levels(id, |m| {
+        m.add_pages(node, kind, delta);
+        true
+    });
 }
 
 fn max_line(v: &Option<u64>) -> String {
@@ -922,7 +1179,10 @@ fn locked_max_line(limit: &IrqSafeSpinLock<Option<u64>>) -> String {
 
 fn locked_u64_line(value: &IrqSafeSpinLock<u64>) -> String {
     let value = *value.lock();
-    format!("{value}\n")
+    match value {
+        u64::MAX => "max\n".into(),
+        value => format!("{value}\n"),
+    }
 }
 
 fn parse_limit(buf: &[u8]) -> Result<Option<u64>, FsError> {
@@ -932,16 +1192,21 @@ fn parse_limit(buf: &[u8]) -> Result<Option<u64>, FsError> {
     if t == "max" {
         Ok(None)
     } else {
-        t.parse::<u64>().map(Some).map_err(|_| FsError::InvalidData)
+        memory_parse_limit(t).map(Some).ok_or(FsError::InvalidData)
     }
 }
 
-fn parse_u64(buf: &[u8]) -> Result<u64, FsError> {
-    core::str::from_utf8(buf)
-        .map_err(|_| FsError::InvalidData)?
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| FsError::InvalidData)
+/// A round of reclaim for a task that writes a limit file, see
+/// [`ReclaimRounds::round`]. Lets other tasks have the CPU after it, and waits a
+/// moment when nothing was freed.
+fn reclaim_round(rounds: &mut ReclaimRounds, pages: usize) -> Option<usize> {
+    let freed = rounds.round(pages)?;
+    if freed == 0 {
+        crate::wait_sync(narf_time::sleep_ms(rounds.pause_ms()));
+    } else {
+        crate::wait_sync(narf_scheduler::yield_now());
+    }
+    Some(freed)
 }
 
 impl MemoryState {
@@ -1078,17 +1343,137 @@ impl MemoryState {
     /// Uncharge `amount` bytes, saturating at 0 so a free that races a
     /// fresh/zeroed state can never underflow.
     fn uncharge(&self, amount: u64) {
-        let mut cur = self.current.load(Ordering::Acquire);
+        let _ = self
+            .current
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+                Some(now.saturating_sub(amount))
+            });
+    }
+
+    /// Nothing is charged here any more, in memory or in swap.
+    fn is_drained(&self) -> bool {
+        self.current.load(Ordering::Acquire) == 0 && self.swap_current.load(Ordering::Acquire) == 0
+    }
+
+    /// Charge `amount` bytes of swap to this level, or return how many still
+    /// fit. The limit's lock keeps a new limit out until the charge is made.
+    fn try_charge_swap(&self, amount: u64) -> Result<(), u64> {
+        let max = self.swap_max.lock();
+        let max_bytes = max.unwrap_or(u64::MAX);
+        self.swap_current
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+                now.checked_add(amount).filter(|then| *then <= max_bytes)
+            })
+            .map(|_| ())
+            .map_err(|now| max_bytes.saturating_sub(now))
+    }
+
+    /// A charge of swap that every level took: the peak, and the event for
+    /// going over `memory.swap.high`.
+    fn note_swap_charged(&self) {
+        let now = self.swap_current.load(Ordering::Acquire);
+        self.swap_peak.fetch_max(now, Ordering::AcqRel);
+        let high = *self.swap_high.lock();
+        if high.is_some_and(|high| now > high) {
+            self.memory_event(MemoryEvent::SwapHigh);
+        }
+    }
+
+    fn uncharge_swap(&self, amount: u64) {
+        let _ = self
+            .swap_current
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+                Some(now.saturating_sub(amount))
+            });
+    }
+
+    /// `memory_max_write`: set the limit, then reclaim, and at last kill, until
+    /// the usage is below it, another limit is written or a signal arrives.
+    fn write_max(&self, max: Option<u64>) {
+        *self.max.lock() = max;
+        let id = self.memcg_id();
+        let Some(limit) = max.filter(|_| id != 0) else {
+            return;
+        };
+        let signals = SignalWatch::new();
+        let over = || {
+            let over = self.current_bytes().saturating_sub(limit);
+            let now = *self.max.lock();
+            let go_on = over != 0 && now == max && !signals.interrupted();
+            go_on.then(|| over.div_ceil(narf_memory::PAGE_SIZE) as usize)
+        };
+        let mut rounds = ReclaimRounds::new(id, None);
+        while let Some(pages) = over() {
+            if reclaim_round(&mut rounds, pages).is_some() {
+                continue;
+            }
+            if !memcg_oom_hook(id, 0) {
+                return;
+            }
+            // The reaper frees the victim's memory.
+            for _ in 0..OOM_LOOKS {
+                if over().is_none() {
+                    return;
+                }
+                crate::wait_sync(narf_time::sleep_ms(OOM_PAUSE_MS));
+            }
+            rounds = ReclaimRounds::new(id, None);
+        }
+    }
+
+    /// `memory_high_write`: set the mark, then reclaim until the usage is below
+    /// it, or that gets nowhere.
+    fn write_high(&self, high: Option<u64>) {
+        *self.high.lock() = high;
+        let id = self.memcg_id();
+        let Some(mark) = high.filter(|_| id != 0) else {
+            return;
+        };
+        let signals = SignalWatch::new();
+        let mut rounds = ReclaimRounds::new(id, None);
         loop {
-            let next = cur.saturating_sub(amount);
-            match self
-                .current
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
+            let over = self.current_bytes().saturating_sub(mark);
+            let now = *self.high.lock();
+            if over == 0 || now != high || signals.interrupted() {
+                return;
+            }
+            let pages = over.div_ceil(narf_memory::PAGE_SIZE) as usize;
+            if reclaim_round(&mut rounds, pages).is_none() {
+                return;
             }
         }
+    }
+
+    /// `memory_reclaim`: "<size>[ swappiness=<0..=200>]". `EAGAIN` when less
+    /// than that much could be reclaimed.
+    fn write_reclaim(&self, buf: &[u8]) -> Result<(), FsError> {
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+        let mut words = text.split_whitespace();
+        let bytes = words
+            .next()
+            .filter(|size| *size != "max")
+            .and_then(memory_parse_limit)
+            .ok_or(FsError::InvalidData)?;
+        let mut swappiness = None;
+        for word in words {
+            let value = word
+                .strip_prefix("swappiness=")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value <= 200)
+                .ok_or(FsError::InvalidData)?;
+            swappiness = Some(value);
+        }
+        let mut left = usize::try_from(bytes / narf_memory::PAGE_SIZE).unwrap_or(usize::MAX);
+        let signals = SignalWatch::new();
+        let mut rounds = ReclaimRounds::new(self.memcg_id(), swappiness);
+        while left != 0 {
+            if signals.interrupted() {
+                return Err(FsError::Interrupted);
+            }
+            let freed = reclaim_round(&mut rounds, left).ok_or(FsError::TryAgain)?;
+            left = left.saturating_sub(freed);
+        }
+        Ok(())
     }
 
     /// Record that a charge was ultimately rejected for exceeding
@@ -1102,11 +1487,16 @@ impl MemoryState {
     /// every ancestor (`memory.events`), as Linux `memcg_memory_event` does.
     /// Allocation-free and lock-free.
     fn memory_event(&self, event: MemoryEvent) {
+        self.memory_events(event, 1);
+    }
+
+    /// `count` of [`Self::memory_event`].
+    fn memory_events(&self, event: MemoryEvent, count: u64) {
         let event = event as usize;
-        self.events_local[event].fetch_add(1, Ordering::Relaxed);
+        self.events_local[event].fetch_add(count, Ordering::Relaxed);
         let mut level = Some(self);
         while let Some(m) = level {
-            m.events[event].fetch_add(1, Ordering::Relaxed);
+            m.events[event].fetch_add(count, Ordering::Relaxed);
             level = m
                 .parent
                 .as_ref()
@@ -1310,19 +1700,19 @@ impl ControllerState for MemoryState {
     fn write(&self, file: &str, buf: &[u8]) -> Result<(), FsError> {
         match file {
             "memory.min" => {
-                *self.min.lock() = parse_u64(buf)?;
+                *self.min.lock() = parse_limit(buf)?.unwrap_or(u64::MAX);
                 Ok(())
             }
             "memory.low" => {
-                *self.low.lock() = parse_u64(buf)?;
+                *self.low.lock() = parse_limit(buf)?.unwrap_or(u64::MAX);
                 Ok(())
             }
             "memory.high" => {
-                *self.high.lock() = parse_limit(buf)?;
+                self.write_high(parse_limit(buf)?);
                 Ok(())
             }
             "memory.max" => {
-                *self.max.lock() = parse_limit(buf)?;
+                self.write_max(parse_limit(buf)?);
                 Ok(())
             }
             "memory.swap.high" => {
@@ -1344,24 +1734,7 @@ impl ControllerState for MemoryState {
                 }
                 Ok(())
             }
-            "memory.reclaim" => {
-                // "<bytes>[ swappiness=<n>]". Parsed for validity;
-                // NARF has no reclaim path, so accepting the request
-                // is a no-op (the charged pages stay). Linux returns
-                // success for whatever it managed to reclaim.
-                let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-                let mut it = text.split_whitespace();
-                let amount = it.next().ok_or(FsError::InvalidData)?;
-                amount.parse::<u64>().map_err(|_| FsError::InvalidData)?;
-                for tok in it {
-                    let (key, val) = tok.split_once('=').ok_or(FsError::InvalidData)?;
-                    if key != "swappiness" {
-                        return Err(FsError::InvalidData);
-                    }
-                    val.parse::<u64>().map_err(|_| FsError::InvalidData)?;
-                }
-                Ok(())
-            }
+            "memory.reclaim" => self.write_reclaim(buf),
             "memory.zswap.max" => {
                 *self.zswap_max.lock() = parse_limit(buf)?;
                 Ok(())

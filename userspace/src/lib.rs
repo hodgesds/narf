@@ -233,6 +233,7 @@ mod abi_populate_tests;
 mod abi_proc2_tests;
 mod abi_proc_tests;
 mod abi_procfd_tests;
+mod abi_propagation_tests;
 mod abi_ptrace_seize_tests;
 mod abi_pty_tests;
 mod abi_readahead_tests;
@@ -248,6 +249,8 @@ mod abi_socket_errno_tests;
 pub use tests::proc_tcp::__test_proc_tcp_loopback_identity;
 mod abi_socket_tests;
 mod abi_sound_tests;
+#[cfg(target_arch = "x86_64")]
+mod abi_swap_tests;
 mod abi_sync_file_tests;
 mod abi_test_support;
 mod abi_tests;
