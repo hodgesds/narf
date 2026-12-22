@@ -16,7 +16,6 @@ aarch64 <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Dro
 <core::pin::Pin<P> as core::future::future::Future>::poll # pinned future combinator nesting fixed by the future type; depth is compile-time combinator depth
 <narf_aml::NameValue as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_aml::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
-aarch64 <narf_aml::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
 <narf_ctap2::cbor::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_ctap2::cbor::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
 <narf_drivers_qcom_soc::fixtures::Node as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
@@ -52,6 +51,7 @@ core::str::iter::SplitInternal<P>::next_back # skips empty trailing split segmen
 narf_aml::eval::objects::Object::name_snapshot_at # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_aml::eval::objects::Object::snapshot_at # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_aml::eval::objects::Object::snapshot_with_named_references_at # AML term/object nesting from firmware tables; depth is the table's term nesting
+aarch64 narf_aml::eval::strict::Context::stored # AML package nesting of a stored value; Context::depth caps it at DEPTH
 narf_aml::load::skip_arg # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_aml::oregion::write_field # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_aml::skip_predicate_term_arg # AML term/object nesting from firmware tables; depth is the table's term nesting
