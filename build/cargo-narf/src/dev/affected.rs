@@ -594,13 +594,15 @@ fn direct_dependents(seeds: &BTreeSet<String>, crates: &[CrateInfo]) -> BTreeSet
 /// to a full run and leaves architecture selection to paths and crates.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiffFacts {
-    /// Changed files with a `target_arch` condition in them, or whose own
-    /// `mod` declaration has one that lets them build on aarch64.
+    /// Files whose changed lines are in an item with a `target_arch`
+    /// condition other than "x86_64 only", or whose own `mod` declaration has one that lets them build
+    /// on aarch64.
     pub arch_conditional_files: BTreeSet<String>,
     /// Crates that compile a changed file they do not own, through
     /// `#[path]` or `include*!`. No Cargo dependency shows this.
     pub including_crates: BTreeSet<String>,
-    /// Changed code files that name the `native-ring` feature.
+    /// Files whose changed lines are in an item that names the `native-ring`
+    /// feature.
     pub native_ring_files: BTreeSet<String>,
     /// `Cargo.lock` changed only in workspace members' own entries: no
     /// external package was added, removed or moved to another version, so
@@ -1146,14 +1148,14 @@ fn dual_build_crates(json: &serde_json::Value) -> BTreeSet<String> {
 }
 
 /// True when the `cfg` predicate `pred` (the tokens inside `cfg(...)`) can
-/// only hold with the `module` feature on: `feature = "module"`, or an
-/// `all(...)` with such a conjunct. `any`, `not` and everything else are
-/// treated as possibly-builtin.
-fn cfg_implies_module(pred: &[proc_macro2::TokenTree]) -> bool {
+/// only hold with `key = "value"`: that very option, or an `all(...)` with
+/// such a conjunct. `any`, `not` and everything else are treated as possibly
+/// holding without it.
+fn cfg_implies(pred: &[proc_macro2::TokenTree], key: &str, value: &str) -> bool {
     use proc_macro2::{Delimiter, TokenTree};
     match pred {
         [TokenTree::Ident(f), TokenTree::Punct(eq), TokenTree::Literal(lit)] => {
-            f == "feature" && eq.as_char() == '=' && lit.to_string() == "\"module\""
+            f == key && eq.as_char() == '=' && lit.to_string().trim_matches('"') == value
         }
         [TokenTree::Ident(all), TokenTree::Group(g)]
             if all == "all" && g.delimiter() == Delimiter::Parenthesis =>
@@ -1161,14 +1163,14 @@ fn cfg_implies_module(pred: &[proc_macro2::TokenTree]) -> bool {
             let tokens: Vec<TokenTree> = g.stream().into_iter().collect();
             tokens
                 .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
-                .any(cfg_implies_module)
+                .any(|p| cfg_implies(p, key, value))
         }
         _ => false,
     }
 }
 
-/// One outer attribute (`#[...]` contents) gates its item on `module`.
-fn attr_implies_module(attr: &proc_macro2::Group) -> bool {
+/// One attribute (`#[...]` contents) gates its item on `key = "value"`.
+fn attr_implies(attr: &proc_macro2::Group, key: &str, value: &str) -> bool {
     use proc_macro2::{Delimiter, TokenTree};
     let tokens: Vec<TokenTree> = attr.stream().into_iter().collect();
     match tokens.as_slice() {
@@ -1176,7 +1178,7 @@ fn attr_implies_module(attr: &proc_macro2::Group) -> bool {
             if cfg == "cfg" && g.delimiter() == Delimiter::Parenthesis =>
         {
             let pred: Vec<TokenTree> = g.stream().into_iter().collect();
-            cfg_implies_module(&pred)
+            cfg_implies(&pred, key, value)
         }
         _ => false,
     }
@@ -1255,7 +1257,8 @@ fn collect_mod_decls(
                 if let Some(TokenTree::Ident(name)) = tokens.get(i + 1) {
                     let name = name.to_string();
                     let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
-                    let child_gated = gated || attrs.iter().any(attr_implies_module);
+                    let child_gated =
+                        gated || attrs.iter().any(|a| attr_implies(a, "feature", "module"));
                     let relocated = attrs.iter().any(attr_mentions_path);
                     let child_dir = format!("{mod_dir}/{name}");
                     match tokens.get(i + 2) {
@@ -2313,7 +2316,7 @@ fn diff_facts(root: &Path, from: &str, head: &str, files: &[String]) -> Result<D
         return Ok(facts);
     }
     let mut mentions = |pattern: &str, out: fn(&mut DiffFacts) -> &mut BTreeSet<String>| {
-        for rev in [from, head] {
+        for (rev, new_side) in [(from, false), (head, true)] {
             let mut cmd = Command::new("git");
             cmd.args(["grep", "-l", "-I", "-z", "-F"]).current_dir(root);
             let found = cmd.args(["-e", pattern, rev, "--"]).args(files).output()?;
@@ -2322,12 +2325,14 @@ fn diff_facts(root: &Path, from: &str, head: &str, files: &[String]) -> Result<D
                 bail!("git grep: {}", String::from_utf8_lossy(&found.stderr));
             }
             let prefix = format!("{rev}:");
-            out(&mut facts).extend(
-                String::from_utf8_lossy(&found.stdout)
-                    .split('\0')
-                    .filter_map(|l| l.strip_prefix(&prefix))
-                    .map(String::from),
-            );
+            for file in String::from_utf8_lossy(&found.stdout)
+                .split('\0')
+                .filter_map(|l| l.strip_prefix(&prefix))
+            {
+                if changes_item_naming(root, (from, head), file, new_side, pattern)? {
+                    out(&mut facts).insert(file.to_string());
+                }
+            }
         }
         anyhow::Ok(())
     };
@@ -2347,6 +2352,153 @@ fn diff_facts(root: &Path, from: &str, head: &str, files: &[String]) -> Result<D
         facts.lock_is_workspace_only = external(from)? == external(head)?;
     }
     Ok(facts)
+}
+
+/// Whether the diff changes a line of an item that names `word`, on the old
+/// (`from`) or new (`head`) side. A big file has one such item for a hundred
+/// that do not care, so the file alone says little. Anything but Rust source
+/// that tokenizes counts as a whole.
+fn changes_item_naming(
+    root: &Path,
+    (from, head): (&str, &str),
+    file: &str,
+    new_side: bool,
+    word: &str,
+) -> Result<bool> {
+    if !file.ends_with(".rs") {
+        return Ok(true);
+    }
+    let git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git").args(args).current_dir(root).output()?;
+        if !out.status.success() {
+            bail!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let rev = if new_side { head } else { from };
+    let Ok(tokens) = git(&["show", &format!("{rev}:{file}")])?.parse() else {
+        return Ok(true);
+    };
+    let mut items = Vec::new();
+    items_naming(tokens, word, &mut items);
+    let range = format!("{from}..{head}");
+    let mut diff = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+    diff.extend([
+        "--no-renames",
+        "--inter-hunk-context=0",
+        "-U0",
+        &range,
+        "--",
+    ]);
+    diff.push(file);
+    let lines = changed_lines(&git(&diff)?, new_side)?;
+    Ok(lines
+        .iter()
+        .any(|(a, b)| items.iter().any(|(start, end)| a <= end && start <= b)))
+}
+
+/// The line ranges (first, last) a `-U0` diff changes on one side.
+fn changed_lines(diff: &str, new_side: bool) -> Result<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    for line in diff.lines().filter(|l| l.starts_with("@@ ")) {
+        let mark = if new_side { '+' } else { '-' };
+        let side = line
+            .split(' ')
+            .skip(1)
+            .take(2)
+            .find_map(|part| part.strip_prefix(mark))
+            .with_context(|| format!("hunk header `{line}`"))?;
+        let (start, count) = side.split_once(',').unwrap_or((side, "1"));
+        let (start, count): (usize, usize) = (start.parse()?, count.parse()?);
+        if count > 0 {
+            out.push((start, start + count - 1));
+        }
+    }
+    Ok(out)
+}
+
+/// Collect the line ranges of the items that name `word`, attributes
+/// included. A module, `impl` or `trait` whose own header does not name it is
+/// judged member by member. Where an item's end is unclear the range runs on
+/// into the next one, never short.
+///
+/// For `target_arch` the question is what an aarch64 boot could show, so an
+/// item that only x86_64 compiles contributes just the attribute saying so.
+fn items_naming(tokens: proc_macro2::TokenStream, word: &str, out: &mut Vec<(usize, usize)>) {
+    use proc_macro2::{Delimiter, TokenTree};
+    fn names(token: &TokenTree, word: &str) -> bool {
+        match token {
+            TokenTree::Ident(id) => id == word,
+            TokenTree::Literal(l) => l.to_string().contains(word),
+            TokenTree::Group(g) => g.stream().into_iter().any(|t| names(&t, word)),
+            TokenTree::Punct(_) => false,
+        }
+    }
+    let punct =
+        |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let x86_only = |t: &TokenTree| {
+        word == "target_arch"
+            && matches!(t, TokenTree::Group(g) if attr_implies(g, "target_arch", "x86_64"))
+    };
+    let lines = |a: &TokenTree, b: &TokenTree| (a.span().start().line, b.span().end().line);
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut start = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        let item = &tokens[start..=i];
+        // `#![cfg(..)]` holds for everything around it.
+        if item.len() == 3 && punct(item.first(), '#') && punct(item.get(1), '!') {
+            if x86_only(token) {
+                out.push(lines(token, token));
+                return;
+            }
+            if names(token, word) {
+                out.push((1, usize::MAX));
+            }
+            start = i + 1;
+            continue;
+        }
+        let body = match token {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => Some(g),
+            _ => None,
+        };
+        // A brace ends an item, except in a value (`static A: T = T { .. };`).
+        let ends = i + 1 == tokens.len()
+            || punct(Some(token), ';')
+            || (body.is_some() && !item.iter().any(|t| punct(Some(t), '=')));
+        if !ends {
+            continue;
+        }
+        start = i + 1;
+        // Outer attributes come first, as `#` and `[..]` pairs. A brace before
+        // the last token may mean the range ran on, past what they gate.
+        let gate = item
+            .chunks(2)
+            .take_while(|pair| punct(pair.first(), '#'))
+            .find_map(|pair| pair.get(1).filter(|t| x86_only(t)));
+        let one = !item[..item.len() - 1]
+            .iter()
+            .any(|t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace));
+        if let (Some(gate), true) = (gate, one) {
+            out.push(lines(gate, gate));
+            continue;
+        }
+        let keyword = |k: &str| {
+            item.iter()
+                .any(|t| matches!(t, TokenTree::Ident(id) if id == k))
+        };
+        let container = !keyword("fn")
+            && !punct(item.get(item.len().wrapping_sub(2)), '!')
+            && ["mod", "impl", "trait"].iter().any(|k| keyword(k));
+        match body {
+            Some(g) if container && !item[..item.len() - 1].iter().any(|t| names(t, word)) => {
+                items_naming(g.stream(), word, out);
+            }
+            _ if item.iter().any(|t| names(t, word)) => {
+                out.push(lines(&item[0], token));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Add what the source tree says about the changed files: which crates
@@ -3984,6 +4136,148 @@ mod tests {
         assert!(read.contains("narf-drivers-net"), "{read:?}");
         let plain = facts_for("lib/src/lib.rs");
         assert!(plain.including_crates.is_empty());
+    }
+
+    #[test]
+    fn arch_items_are_found_by_line() {
+        let ranges = |src: &str| {
+            let mut out = Vec::new();
+            items_naming(src.parse().unwrap(), "target_arch", &mut out);
+            out
+        };
+        let src = r#"use a::b;
+#[cfg(target_arch = "x86_64")]
+use a::c;
+fn plain() -> impl Fn() {
+    body();
+}
+/// Doc.
+fn inline() {
+    if cfg!(target_arch = "aarch64") {
+        body();
+    }
+}
+impl T {
+    fn one() {}
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn two() {
+        body();
+    }
+    fn three() {}
+}
+mod tests {
+    mod deep {
+        #[cfg(target_arch = "aarch64")]
+        const X: u32 = 1;
+        // target_arch in a comment is not a condition.
+        const Y: u32 = 2;
+    }
+}
+#[cfg(target_arch = "aarch64")]
+impl U {
+    fn four() {}
+}
+static A: S = S {
+    v: if cfg!(target_arch = "x86_64") { 1 } else { 2 },
+};
+fn last() {}
+cfg_if! { if #[cfg(target_arch = "x86_64")] {
+    fn a() {}
+} }
+"#;
+        assert_eq!(
+            ranges(src),
+            [
+                (2, 2),
+                (7, 12),
+                (15, 18),
+                (23, 24),
+                (29, 32),
+                (33, 35),
+                (37, 39)
+            ]
+        );
+        assert_eq!(
+            ranges("#![no_std]\n#![cfg(target_arch = \"x86_64\")]\nfn a() {}"),
+            [(2, 2)]
+        );
+        assert_eq!(
+            ranges("#![cfg(not(target_arch = \"x86_64\"))]\nfn a() {}"),
+            [(1, usize::MAX)]
+        );
+        // Only x86_64 compiles these, whatever their bodies say; the gate
+        // itself still counts, since moving it moves the item.
+        let src = "/// Doc.\n#[cfg(all(test, target_arch = \"x86_64\"))]\nmod t {\n\
+                   fn a() { cfg!(target_arch = \"aarch64\") }\n}\n\
+                   #[cfg(any(test, target_arch = \"x86_64\"))]\nfn b() {}";
+        assert_eq!(ranges(src), [(2, 2), (6, 7)]);
+        // `Item = u8` hides where the `impl` ends, so its gate covers too much.
+        let src = "#[cfg(target_arch = \"x86_64\")]\nimpl A for B where C: I<Item = u8> {}\n\
+                   fn b() { cfg!(target_arch = \"aarch64\") }\nuse c;";
+        assert_eq!(ranges(src), [(1, 4)]);
+        // Match arms in an `include!`d file: too wide is fine, too narrow is not.
+        assert_eq!(
+            ranges("1 => { a() }\n2 => if cfg!(target_arch = \"x86_64\") {\n b() }\n3 => c()"),
+            [(1, 4)]
+        );
+        let mut ring = Vec::new();
+        let src = "fn a() {}\n#[cfg(feature = \"native-ring\")]\nfn b() {}";
+        items_naming(src.parse().unwrap(), "native-ring", &mut ring);
+        assert_eq!(ring, [(2, 3)]);
+    }
+
+    #[test]
+    fn changed_lines_are_read_from_hunk_headers() {
+        let diff = "--- a/x\n+++ b/x\n@@ -3 +3,2 @@ fn a\n-x\n+y\n+z\n@@ -10,4 +11,0 @@\n-q\n";
+        assert_eq!(changed_lines(diff, false).unwrap(), [(3, 3), (10, 13)]);
+        assert_eq!(changed_lines(diff, true).unwrap(), [(3, 4)]);
+        assert!(changed_lines("@@ garbled", true).is_err());
+    }
+
+    #[test]
+    fn diff_facts_judge_the_changed_lines() {
+        let dir = std::env::temp_dir().join(format!("narf-affected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        let commit = |text: &str, manifest: &str| {
+            std::fs::write(dir.join("a.rs"), text).unwrap();
+            std::fs::write(dir.join("b.toml"), manifest).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "x"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let gated = "#[cfg(target_arch = \"aarch64\")]\nfn a() {\n    1;\n}\n";
+        let base = commit(&format!("{gated}fn b() {{\n    2;\n}}\n"), "k = 1");
+        let plain = commit(&format!("{gated}fn b() {{\n    3;\n}}\n"), "k = 1");
+        let gone = commit("fn b() {\n    3;\n}\n", "k = 1");
+        let config = commit("fn b() {\n    3;\n}\n", "[target.'cfg(target_arch)']");
+        let files = ["a.rs".to_string(), "b.toml".to_string()];
+        let arch = |from: &str, to: &str| {
+            diff_facts(&dir, from, to, &files)
+                .unwrap()
+                .arch_conditional_files
+        };
+        assert_eq!(arch(&base, &plain), strings(&[]), "only `b` changed");
+        assert_eq!(arch(&plain, &gone), strings(&["a.rs"]), "removed code");
+        assert_eq!(arch(&gone, &config), strings(&["b.toml"]), "not Rust");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
