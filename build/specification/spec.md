@@ -303,14 +303,27 @@ kernel IPC. CI checks both native-ring feature configurations.
   Kernel-test config:
   `XTASK_QEMU_SECOND_NIC=1 cargo narf test test --arch=x86_64 --subsystem drivers/net/e1000`.
   CI runs that invocation as the `run_second_nic` shard of the `kernel-test`
-  job (x86_64 only) whenever the e1000 driver, the net hub, or the bus
-  changes, a frame/verification change re-links the test harness, or the
-  run is full.
+  job (x86_64 only) whenever the e1000 driver, the shared net driver crates,
+  or the bus changes, a frame/verification change re-links the test harness,
+  or the run is full.
 - `cargo narf ci affected --base REF --head REF --event EVENT` computes CI jobs,
   directly changed packages, reverse-dependent packages, and kernel subsystem
-  filters from Cargo metadata and Rust registration tokens. PRs use their head
+  filters from Cargo metadata and Rust registration tokens. Kernel tests cover
+  the changed packages and their direct dependents. Jobs that build an image of
+  their own (`musl-demo`, `net-smoke`, the `native-ring`, `user-mode` and
+  `apic-gapped` shards, the firmware and packaging legs of `boot-smoke`) follow
+  the changed packages alone, by the tables at the top of
+  `build/cargo-narf/src/dev/affected.rs`. `build-module` builds the `.ko`s whose
+  own build compiles a changed package. `test_arches` is what the QEMU jobs
+  boot: x86_64, plus aarch64 when a changed file is under an `aarch64` path,
+  contains `target_arch`, or belongs to a boot, trap or paging package; a diff
+  confined to one architecture's directories boots that one. Changes to the
+  frame ratchet, this planner, the clippy driver or `configs/` run the build
+  gates on both architectures and the `frame` tests. A `Cargo.lock` change that
+  leaves every external package alone adds nothing to the plan; any other one
+  is infrastructure. PRs use their head
   and base SHAs; pushes compare the event's before/after SHAs directly, including force pushes. Nightly, manual,
-  `--force-full`/`ci-full`, infrastructure, hub-crate, and unknown-input changes
+  `--force-full`/`ci-full`, other infrastructure, hub-crate, and unknown-input changes
   retain full-test fallbacks. Failed diffs or inventory scans also fall back.
   Embedded userspace images are build inputs to `narf-verification`, even
   though their manifests are outside the kernel workspace.

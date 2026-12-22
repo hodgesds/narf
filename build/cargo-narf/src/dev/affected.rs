@@ -10,15 +10,17 @@
 //! workspace crates, so the dominant CI cost is compilation, and the big
 //! lever is skipping *orthogonal jobs* (a `drivers/gpu` change need not run
 //! `net-smoke`) rather than splitting the build. This command implements a
-//! deliberately conservative over-approximation:
+//! selection for PRs, backed by the full matrix on `main` and the scheduled
+//! runs:
 //!
 //! 1. `git diff` the merge-base with the base ref → changed files.
 //! 2. Map each file to its owning workspace crate (longest manifest-dir
 //!    prefix), via `cargo metadata --no-deps`.
-//! 3. Expand to the reverse-transitive closure over workspace-local
-//!    dependency edges (if crate X changed, everything that depends on X is
-//!    affected — this is how a public-API change in one subsystem pulls in
-//!    the subsystems that call it).
+//! 3. Select kernel tests from the changed crates and the crates that depend
+//!    on them directly, over workspace-local dependency edges. The full
+//!    reverse closure decides only whether a kernel crate changed at all;
+//!    its tests run on `main`. Jobs that build their own image follow the
+//!    changed crates alone (the gate tables below).
 //! 4. Trip `full = true` (run everything, exactly like today) when the
 //!    change touches build infrastructure, a hub crate, an unrecognized
 //!    path, or when the CI event is a nightly / manual run — or a push
@@ -26,15 +28,16 @@
 //! 5. Leaf-driver narrowing: when every non-ignorable changed file falls
 //!    under a directory in `driver-test-map.toml`, the kernel-test
 //!    filter narrows to that driver's tags plus `frame`, instead of
-//!    expanding through the reverse-dependency closure (which would
-//!    pull in every sibling driver via the family aggregator crate).
-//!    Anything not leaf-covered falls through to the closure logic
-//!    above, unchanged.
+//!    following dependents (which would pull in every sibling driver via
+//!    the family aggregator crate). Anything not leaf-covered falls
+//!    through to the rule above, unchanged.
 //! 6. Packaging-only narrowing: a diff confined to `packaging/**` (plus
 //!    docs) owns no crate and cannot change the kernel image, so it runs
 //!    only the packaging job and `boot-smoke` (whose steps drive the
 //!    packaging boot scripts) instead of tripping the unmapped-path
 //!    full run. See [`Plan::packaging_only`].
+//! 7. Boot x86_64, and aarch64 when the diff touches code that can differ
+//!    there ([`test_arches`]). Clippy covers both either way.
 //!
 //! The policy (which crates are hubs, which crates map to which job) lives
 //! in this one file so there is a single place to reason about correctness;
@@ -64,19 +67,118 @@ const HUB_CRATES: &[&str] = &[
     "narf-verification",
 ];
 
-/// A change reaching any of these (in the reverse closure) exercises the
-/// linux-compat userspace execution path that `musl-demo` covers.
+// ── PR gate tables ──────────────────────────────────────────────────
+// Each job below builds its own image or boots a slow scenario, so on a PR
+// it runs when one of these crates is itself in the diff. Matching the
+// reverse closure instead ran nearly all of them on nearly every PR: a FAT
+// fix reached `narf-userspace` and ran musl-demo, a power fix reached
+// `narf-net` and ran net-smoke. A break that only shows up further along
+// the graph is caught by the full matrix on `main` and the scheduled runs.
+
+/// Linux-compat userspace execution path (`musl-demo`).
 const MUSL_CRATES: &[&str] = &[
     "narf-userspace",
     "narf-filesystem",
     "narf-memory",
     "narf-scheduler",
     "narf-abi",
+    "narf-ipc",
+    "narf-shmem",
+    "narf-time",
 ];
 
-/// A change reaching any of these exercises the off-box networking path
-/// that `net-smoke` covers.
-const NET_CRATES: &[&str] = &["narf-net", "narf-ipc", "narf-io", "narf-drivers-net"];
+/// Off-box networking path (`net-smoke`).
+const NET_CRATES: &[&str] = &[
+    "narf-net",
+    "narf-ipc",
+    "narf-io",
+    "narf-drivers-net",
+    "narf-drivers-net-core",
+    "narf-drivers-virtio",
+];
+
+/// Frame placement at 8 GiB (`large-memory` shard).
+const LARGE_MEMORY_CRATES: &[&str] = &["narf-memory", "narf-boot", "narf-arch", KERNEL_BIN];
+
+/// Interrupt delivery and CPU topology (`xAPIC` boot, `apic-gapped` shard).
+const APIC_CRATES: &[&str] = &[
+    "narf-acpi",
+    "narf-interrupts",
+    "narf-memory",
+    "narf-scheduler",
+    "narf-arch",
+    KERNEL_BIN,
+];
+
+/// Populated virtio-mmio transport (aarch64 shard).
+const VIRTIO_MMIO_CRATES: &[&str] = &[
+    "narf-drivers-virtio",
+    "narf-bus",
+    "narf-io",
+    "narf-arch",
+    KERNEL_BIN,
+    VERIFICATION,
+];
+
+/// Two-device e1000 boot (`second-NIC` shard).
+const SECOND_NIC_CRATES: &[&str] = &[
+    "narf-drivers-net-e1000",
+    "narf-drivers-net",
+    "narf-drivers-net-core",
+    "narf-bus",
+    KERNEL_BIN,
+    VERIFICATION,
+];
+
+/// Real ring-3 / EL0 execution (`user-mode` shard, its own feature build).
+const USER_MODE_CRATES: &[&str] = &[
+    "narf-userspace",
+    "narf-interrupts",
+    "narf-memory",
+    "narf-scheduler",
+    "narf-abi",
+    KERNEL_BIN,
+    VERIFICATION,
+];
+
+/// Native submission ring (`native-ring` shard, its own feature build). A
+/// changed file that names the feature selects the shard as well
+/// ([`DiffFacts::native_ring_files`]).
+const NATIVE_RING_CRATES: &[&str] = &["narf-abi", "narf-ipc", "narf-scheduler", KERNEL_BIN];
+
+/// Everything between firmware and the first kernel instruction, plus NVMe
+/// for the no-controller boot: a change here runs all of `boot-smoke`'s
+/// firmware, board and packaging legs, not just the plain boot.
+const FIRMWARE_BOOT_CRATES: &[&str] = &[
+    "narf-acpi",
+    "narf-arch",
+    "narf-boot",
+    "narf-boot-protocol",
+    "narf-drivers-nvme",
+    "narf-efi",
+    "narf-initramfs",
+    "narf-memory",
+    KERNEL_BIN,
+];
+
+/// Crates that run on both architectures' boot, trap and paging paths. A
+/// change here tests on x86_64 and aarch64 even when the changed file has
+/// no `target_arch` of its own.
+const BOTH_ARCH_CRATES: &[&str] = &[
+    "narf-arch",
+    "narf-boot",
+    "narf-boot-protocol",
+    "narf-efi",
+    "narf-interrupts",
+    "narf-memory",
+    KERNEL_BIN,
+];
+
+/// Owns the KABI export table every `.ko` is checked against.
+const KABI_CRATE: &str = "narf-modules";
+
+/// The host-side btrfs crash harness.
+const BTRFS_HOST: &str = "narf-btrfs-host";
 
 /// Crates whose kernel-test registrations partition cleanly by directory,
 /// so a change confined to one partition cell narrows the kernel-test
@@ -104,8 +206,8 @@ const NET_CRATES: &[&str] = &["narf-net", "narf-ipc", "narf-io", "narf-drivers-n
 /// filename-prefix map or a crate split, not this mechanism.
 const DIR_NARROW_CRATES: &[(&str, usize)] = &[("narf-drivers-wireless", 2)];
 
-/// A change reaching any of these must run the dedicated GPU kernel-test
-/// job: the GPU driver crate owns every `drivers/gpu` test registration,
+/// A changed crate or direct dependent in this list runs the dedicated GPU
+/// kernel-test job: the GPU driver crate owns every `drivers/gpu` test registration,
 /// and `narf-boot` parses the kernel cmdline keys (`test_subsystem=`,
 /// `test_subsystem_exclude=`) the GPU split threads. The GPU crate's hub
 /// dependencies (lib / arch / capabilities / kernel-test) force a full
@@ -120,9 +222,41 @@ const KERNEL_BIN: &str = "narf-frame";
 /// The all-crates test aggregator; changed whenever any tested crate is.
 const VERIFICATION: &str = "narf-verification";
 
+/// Host tooling and build tables whose whole effect is on how the kernel is
+/// built and checked, not on what any smoke does: the stack-frame ratchet,
+/// this planner, the clippy driver and the driver-set configs. They run the
+/// build gates on both arches (kernel-test image with its frame ratchet,
+/// plain and release-config boots, every `.ko`) and the `frame` tests
+/// instead of the whole matrix. The rest of `build/cargo-narf/` drives the
+/// QEMU and smoke harnesses and stays a full run.
+fn is_build_tool_path(rel: &str) -> bool {
+    matches!(
+        rel,
+        "build/cargo-narf/src/dev/affected.rs"
+            | "build/cargo-narf/src/dev/ci_clippy.rs"
+            | "build/cargo-narf/src/dev/configs.rs"
+            | "build/cargo-narf/src/dev/frame_budget.rs"
+            | "build/cargo-narf/driver-test-map.toml"
+            | "build/frame-budget.txt"
+            | "build/frame-recursion.txt"
+            | "build/frame-worst-path.txt"
+    ) || (rel.starts_with("configs/") && rel.ends_with(".toml"))
+}
+
+/// Workflows and templates that `ci.yml` neither calls nor reads. They run
+/// on their own triggers, so no job here can judge them; the host tests
+/// that parse `release.yml` always run.
+fn is_other_workflow_path(rel: &str) -> bool {
+    (rel.starts_with(".github/workflows/") && rel != ".github/workflows/ci.yml")
+        || rel.starts_with(".github/ISSUE_TEMPLATE/")
+}
+
 /// Path prefixes/basenames that force a full run: touching the build
 /// system or CI itself invalidates the whole affected computation.
 fn is_infra_path(rel: &str) -> bool {
+    if is_build_tool_path(rel) || is_other_workflow_path(rel) {
+        return false;
+    }
     rel == "Cargo.toml"
         || rel == "Cargo.lock"
         || rel == "rust-toolchain.toml"
@@ -131,7 +265,6 @@ fn is_infra_path(rel: &str) -> bool {
         || rel.starts_with(".github/")
         || rel.starts_with("build/cargo-narf/")
         || rel.starts_with("build/linker/")
-        || rel == "build/frame-budget.txt"
         || rel == "run_ci_locally.sh"
 }
 
@@ -242,9 +375,9 @@ pub struct Plan {
     /// feature matrix skip.
     /// Never true on nightly/manual/push runs (those force `full`).
     pub module_only: bool,
-    /// The crates whose `.ko` the `build-module` job builds: the changed
-    /// crates on a module-only run, empty (meaning every `.ko` it lists)
-    /// otherwise. Emitted as the `module_crates` output.
+    /// The crates whose `.ko` the `build-module` job builds: those whose
+    /// module build compiles a changed crate. Empty with
+    /// `run_build_module` set means every `.ko` the job lists.
     pub module_crates: BTreeSet<String>,
     /// Every non-doc changed file is under `packaging/`
     /// ([`is_packaging_path`]) and the run is not forced full: only the
@@ -260,6 +393,19 @@ pub struct Plan {
     /// packaging + kernel diff is not packaging-only: the kernel files
     /// drive the normal closure gates.
     pub packaging_only: bool,
+    /// Architectures the QEMU jobs boot. `clippy_arches` always lists both,
+    /// so generic code still compiles for each; a PR boots aarch64 only for
+    /// code that can behave differently there ([`test_arches`]).
+    pub test_arches: Vec<String>,
+    /// `boot-smoke`'s firmware, board, debug-link and packaging legs.
+    pub run_firmware_boot: bool,
+    /// The release-composition boot (drivers as autoloaded `.ko`s).
+    pub run_release_smoke: bool,
+    /// The `.ko` builds; which ones is `module_crates`.
+    pub run_build_module: bool,
+    pub run_native_ring: bool,
+    pub run_btrfs_host: bool,
+    pub run_packaging: bool,
     pub reasons: Vec<String>,
     pub crates: BTreeSet<String>,
     pub changed_crates: BTreeSet<String>,
@@ -298,7 +444,11 @@ impl Plan {
         push(self.run_clippy, "clippy-kernel");
         push(!self.host_clippy_crates.is_empty(), "clippy-host");
         push(self.run_uefi, "uefi-loader");
+        push(self.run_packaging, "packaging");
+        push(self.run_btrfs_host, "btrfs-host");
+        push(self.run_build_module, "build-module");
         push(self.run_boot_smoke, "boot-smoke");
+        push(self.run_release_smoke, "release-smoke");
         push(self.run_kernel_test, "kernel-test");
         push(self.run_gpu_tests, "kernel-test-gpu");
         push(self.run_musl_demo, "musl-demo");
@@ -351,6 +501,71 @@ pub fn reverse_closure(seeds: &BTreeSet<String>, crates: &[CrateInfo]) -> BTreeS
         }
     }
     out
+}
+
+/// The seeds plus every crate that names one of them as a dependency. A PR
+/// tests this far: the changed code and its direct callers. The rest of the
+/// reverse closure is tested on `main`.
+fn direct_dependents(seeds: &BTreeSet<String>, crates: &[CrateInfo]) -> BTreeSet<String> {
+    let mut out = seeds.clone();
+    out.extend(
+        crates
+            .iter()
+            .filter(|c| c.deps.iter().any(|d| seeds.contains(d)))
+            .map(|c| c.name.clone()),
+    );
+    out
+}
+
+/// What a diff says beyond its file names. Computed from git by
+/// [`diff_facts`]; `Default` claims nothing, which widens the lockfile rule
+/// to a full run and leaves architecture selection to paths and crates.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DiffFacts {
+    /// Changed files with a `target_arch` condition in them.
+    pub arch_conditional_files: BTreeSet<String>,
+    /// Changed files that name the `native-ring` feature.
+    pub native_ring_files: BTreeSet<String>,
+    /// `Cargo.lock` changed only in workspace members' own entries: no
+    /// external package was added, removed or moved to another version, so
+    /// the changed manifests already name every affected crate.
+    pub lock_is_workspace_only: bool,
+}
+
+/// The one architecture a path belongs to, when a directory or file name in
+/// it says so.
+fn path_arch(rel: &str) -> Option<&'static str> {
+    rel.split('/')
+        .find_map(|part| match part.strip_suffix(".rs").unwrap_or(part) {
+            "x86_64" => Some("x86_64"),
+            "aarch64" => Some("aarch64"),
+            _ => None,
+        })
+}
+
+/// Which architectures a non-full run boots. A diff that lives entirely in
+/// one architecture's directories boots that one. Otherwise x86_64 always
+/// boots, and aarch64 joins it when the diff touches architecture-specific
+/// code or one of [`BOTH_ARCH_CRATES`].
+fn test_arches(files: &[&String], changed: &BTreeSet<String>, facts: &DiffFacts) -> Vec<String> {
+    let by_path: Vec<Option<&str>> = files.iter().map(|f| path_arch(f)).collect();
+    if let Some(Some(only)) = by_path.first() {
+        if by_path.iter().all(|a| *a == Some(*only)) {
+            return vec![only.to_string()];
+        }
+    }
+    let aarch64 = by_path.contains(&Some("aarch64"))
+        || files
+            .iter()
+            .any(|f| facts.arch_conditional_files.contains(*f))
+        || changed
+            .iter()
+            .any(|c| BOTH_ARCH_CRATES.contains(&c.as_str()));
+    let mut arches = vec!["x86_64".to_string()];
+    if aarch64 {
+        arches.push("aarch64".to_string());
+    }
+    arches
 }
 
 /// Collapse a tag set so that a tag is dropped when a strict prefix of it
@@ -589,6 +804,10 @@ pub struct ModuleOnlyMap {
     /// Crates whose `.ko` the kernel-test image stages for `modules/e2e`,
     /// each with the kernel-test subsystems whose smokes load it.
     pub fixture_tests: BTreeMap<String, BTreeSet<String>>,
+    /// Every crate with a loadable-module build, each with the workspace
+    /// crates that build compiles (itself included). See
+    /// [`module_build_inputs`].
+    pub module_builds: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ModuleOnlyMap {
@@ -599,6 +818,93 @@ impl ModuleOnlyMap {
             && (self.files.contains(rel)
                 || self.dirs.iter().any(|d| rel.starts_with(&format!("{d}/"))))
     }
+}
+
+/// The workspace crates each loadable-module build
+/// (`--no-default-features --features module`) compiles.
+///
+/// The module crate's own optional dependencies count only when `module`
+/// reaches them, which is what keeps the built-in driver's kernel crates
+/// out. Dependencies further down count every edge, optional ones included,
+/// so the set can only be too large.
+fn module_build_inputs(json: &serde_json::Value) -> BTreeMap<String, BTreeSet<String>> {
+    struct Dep {
+        key: String,
+        name: String,
+        optional: bool,
+    }
+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|v| v.as_str()).map(String::from);
+    let mut deps: BTreeMap<String, Vec<Dep>> = BTreeMap::new();
+    let mut features: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for p in json
+        .get("packages")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = text(p, "name") else {
+            continue;
+        };
+        let list = p
+            .get("dependencies")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|d| text(d, "path").is_some() && text(d, "kind").as_deref() != Some("dev"))
+            .filter_map(|d| {
+                let name = text(d, "name")?;
+                Some(Dep {
+                    key: text(d, "rename").unwrap_or_else(|| name.clone()),
+                    name,
+                    optional: d.get("optional").and_then(|o| o.as_bool()).unwrap_or(true),
+                })
+            })
+            .collect();
+        deps.insert(name.clone(), list);
+        let table = p.get("features").and_then(|f| f.as_object());
+        features.insert(
+            name,
+            table
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| {
+                    let values = v.as_array().into_iter().flatten();
+                    let values = values.filter_map(|x| x.as_str().map(String::from));
+                    (k.clone(), values.collect())
+                })
+                .collect(),
+        );
+    }
+    let mut out = BTreeMap::new();
+    for (name, table) in &features {
+        if !table.contains_key("module") {
+            continue;
+        }
+        // Features and optional dependencies `module` switches on.
+        let mut enabled: BTreeSet<&str> = BTreeSet::new();
+        let mut stack = vec!["module"];
+        while let Some(feature) = stack.pop() {
+            if enabled.insert(feature) {
+                for value in table.get(feature).into_iter().flatten() {
+                    let value = value.strip_prefix("dep:").unwrap_or(value);
+                    stack.push(value.split(['/', '?']).next().unwrap_or(value));
+                }
+            }
+        }
+        let mut inputs = BTreeSet::from([name.clone()]);
+        let mut stack: Vec<&str> = deps[name]
+            .iter()
+            .filter(|d| !d.optional || enabled.contains(d.key.as_str()))
+            .map(|d| d.name.as_str())
+            .collect();
+        while let Some(dep) = stack.pop() {
+            if inputs.insert(dep.to_string()) {
+                stack.extend(deps.get(dep).into_iter().flatten().map(|d| d.name.as_str()));
+            }
+        }
+        out.insert(name.clone(), inputs);
+    }
+    out
 }
 
 /// Dual-build crates whose `module` feature no workspace build of the
@@ -1133,6 +1439,7 @@ pub fn plan(
         dir_tag_map,
         leaf_map,
         &ModuleOnlyMap::default(),
+        &DiffFacts::default(),
         event,
         force_full,
     )
@@ -1149,6 +1456,7 @@ pub fn plan_with_modules(
     dir_tag_map: &BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     leaf_map: &LeafDriverMap,
     module_map: &ModuleOnlyMap,
+    facts: &DiffFacts,
     event: &str,
     force_full: bool,
 ) -> Plan {
@@ -1180,7 +1488,9 @@ pub fn plan_with_modules(
     // Classify each changed file.
     let mut seeds: BTreeSet<String> = BTreeSet::new();
     let mut embedded = false;
-    let mut cargo_toml_touched = false;
+    let mut build_tools = false;
+    // Crates whose own manifest changed.
+    let mut manifests: BTreeSet<String> = BTreeSet::new();
     // `push` is deliberately absent here: a push runs the full *test*
     // matrix (see the event trigger above), but clippy still lints only
     // the changed crates — linting all ~170 crates × 2 arches × 4
@@ -1188,9 +1498,20 @@ pub fn plan_with_modules(
     let mut lint_all =
         force_full || matches!(event, "schedule" | "workflow_dispatch") || changed_files.is_empty();
     for f in changed_files {
-        let base = f.rsplit('/').next().unwrap_or(f);
-        if base == "Cargo.toml" && f != "Cargo.toml" {
-            cargo_toml_touched = true;
+        if f == "Cargo.lock" && facts.lock_is_workspace_only {
+            continue;
+        }
+        if is_other_workflow_path(f) {
+            continue;
+        }
+        if is_build_tool_path(f) {
+            build_tools = true;
+            // `driver-test-map.toml` and the sources belong to cargo-narf,
+            // which its clippy and the host tests cover.
+            if let Some(name) = file_to_crate(f, crates) {
+                seeds.insert(name.to_string());
+            }
+            continue;
         }
         if is_infra_path(f) {
             p.full = true;
@@ -1235,6 +1556,9 @@ pub fn plan_with_modules(
         match file_to_crate(f, crates) {
             Some(name) => {
                 seeds.insert(name.to_string());
+                if f.ends_with("/Cargo.toml") {
+                    manifests.insert(name.to_string());
+                }
             }
             None if embedded_input(f) => {}
             None => {
@@ -1260,7 +1584,11 @@ pub fn plan_with_modules(
     }
     let closure = reverse_closure(&seeds, crates);
     let has = |n: &str| closure.contains(n);
-    let has_any = |set: &[&str]| set.iter().any(|n| closure.contains(*n));
+    // The changed crates and their direct dependents, and the changed
+    // crates alone; see `direct_dependents` and the gate tables.
+    let near = direct_dependents(&seeds, crates);
+    let near_any = |set: &[&str]| set.iter().any(|n| near.contains(*n));
+    let changed_any = |set: &[&str]| set.iter().any(|n| seeds.contains(*n));
 
     let lint = if lint_all {
         crates.iter().map(|c| c.name.clone()).collect()
@@ -1286,42 +1614,55 @@ pub fn plan_with_modules(
         .collect();
     p.clippy_crates = lint.difference(&p.host_clippy_crates).cloned().collect();
     p.run_clippy = !p.clippy_crates.is_empty();
-    // Any kernel crate can contain architecture-specific code. Keep both
+    // Any kernel crate can contain architecture-specific code. Lint both
     // targets; package selection, rather than path guesses, reduces lint work.
     p.clippy_arches = vec!["x86_64".into(), "aarch64".into()];
+    let code_files: Vec<&String> = changed_files
+        .iter()
+        .filter(|f| !is_ignorable_path(f))
+        .collect();
+    p.test_arches = if p.full || build_tools {
+        p.clippy_arches.clone()
+    } else {
+        test_arches(&code_files, &seeds, facts)
+    };
     p.run_uefi |= lint_all;
-    p.run_large_memory =
-        p.full || has_any(&["narf-memory", "narf-boot", "narf-arch"]) || seeds.contains(KERNEL_BIN);
-    p.run_xapic = p.full
-        || has_any(&[
-            "narf-acpi",
-            "narf-interrupts",
-            "narf-memory",
-            "narf-scheduler",
-            "narf-arch",
-        ])
-        || seeds.contains(KERNEL_BIN);
-    p.run_virtio_mmio = p.full
-        || has_any(&["narf-drivers-virtio", "narf-bus", "narf-io", "narf-arch"])
-        || seeds.contains(KERNEL_BIN)
-        || seeds.contains(VERIFICATION);
-    p.run_second_nic = p.full
-        || has_any(&["narf-drivers-net-e1000", "narf-drivers-net", "narf-bus"])
-        || seeds.contains(KERNEL_BIN)
-        || seeds.contains(VERIFICATION);
-    p.run_user_mode = p.full
-        || has_any(MUSL_CRATES)
-        || seeds.contains(KERNEL_BIN)
-        || seeds.contains(VERIFICATION);
+    let packaging = changed_files
+        .iter()
+        .any(|f| !is_ignorable_path(f) && is_packaging_path(f));
+    p.run_large_memory = p.full || changed_any(LARGE_MEMORY_CRATES);
+    p.run_xapic = p.full || changed_any(APIC_CRATES);
+    p.run_virtio_mmio =
+        p.full || (changed_any(VIRTIO_MMIO_CRATES) && p.test_arches.iter().any(|a| a == "aarch64"));
+    p.run_second_nic = p.full || changed_any(SECOND_NIC_CRATES);
+    p.run_user_mode = p.full || changed_any(USER_MODE_CRATES);
+    p.run_native_ring =
+        p.full || changed_any(NATIVE_RING_CRATES) || !facts.native_ring_files.is_empty();
+    p.run_firmware_boot = p.full || p.run_uefi || packaging || changed_any(FIRMWARE_BOOT_CRATES);
+    p.run_packaging = p.run_firmware_boot || build_tools;
+    p.run_btrfs_host = p.full || near.contains(BTRFS_HOST);
+    // A `.ko` can only break when its own build compiles a changed crate,
+    // or the KABI table or build tool it is checked with changed.
+    let every_module = p.full || build_tools || seeds.contains(KABI_CRATE);
+    let modules: BTreeSet<String> = module_map
+        .module_builds
+        .iter()
+        .filter(|(_, inputs)| !inputs.is_disjoint(&seeds))
+        .map(|(name, _)| name.clone())
+        .collect();
+    p.run_build_module = every_module || !modules.is_empty();
+    // The release composition loads drivers as `.ko`s, so besides the boot
+    // path it follows module crates that changed or use a changed crate.
+    p.run_release_smoke = p.run_firmware_boot || every_module || !near.is_disjoint(&modules);
+    if !every_module {
+        p.module_crates = modules;
+    }
     // The GPU fixtures run in their own job (the primary kernel-test job
-    // excludes `drivers/gpu` unconditionally), so this gate decides
-    // whether they run at all for a change: GPU code or one of its
-    // non-hub inputs changed, a frame/verification change re-links the
-    // test harness (its registrations and cmdline dispatch included),
-    // or the run is full — infra and hub changes included, so a change
-    // to this split itself (ci.yml / build/cargo-narf) exercises the GPU job.
-    p.run_gpu_tests =
-        p.full || has_any(GPU_CRATES) || seeds.contains(KERNEL_BIN) || seeds.contains(VERIFICATION);
+    // excludes `drivers/gpu` unconditionally), so this gate decides whether
+    // they run at all. It boots the shared kernel-test image, so it follows
+    // the same direct-dependent rule as the kernel-test filter; a
+    // frame/verification change re-links the test harness itself.
+    p.run_gpu_tests = p.full || near_any(GPU_CRATES) || changed_any(&[KERNEL_BIN, VERIFICATION]);
 
     // Docs-only: every changed file is documentation/metadata and nothing
     // forced a full run. The run_* outputs above are already all false
@@ -1347,10 +1688,7 @@ pub fn plan_with_modules(
     // module-only file, so its result cannot differ from main's. Never on
     // a full run — `!p.full` keeps push/nightly/manual, `ci-full`, infra
     // and hub changes on the whole matrix.
-    let module_files: Vec<&String> = changed_files
-        .iter()
-        .filter(|f| !is_ignorable_path(f))
-        .collect();
+    let module_files = &code_files;
     let universe: BTreeSet<String> = tag_map.values().flatten().cloned().collect();
     // The changed fixtures' kernel-test subsystems. A subsystem that
     // selects no scanned test (a stale row) widens to all of
@@ -1409,6 +1747,12 @@ pub fn plan_with_modules(
         ));
         p.crates = p.changed_crates.clone();
         p.module_crates = p.changed_crates.clone();
+        p.run_build_module = true;
+        p.run_release_smoke = false;
+        p.run_native_ring = false;
+        p.run_firmware_boot = false;
+        p.run_packaging = false;
+        p.run_btrfs_host = false;
         p.clippy_crates.clear();
         p.run_clippy = false;
         p.run_uefi = false;
@@ -1451,6 +1795,11 @@ pub fn plan_with_modules(
         p.reasons
             .push("packaging-only change — packaging job + boot-smoke only".into());
         p.crates.clear();
+        p.test_arches = p.clippy_arches.clone();
+        p.run_build_module = false;
+        p.module_crates.clear();
+        p.run_native_ring = false;
+        p.run_btrfs_host = false;
         p.clippy_crates.clear();
         p.host_clippy_crates.clear();
         p.run_clippy = false;
@@ -1483,24 +1832,32 @@ pub fn plan_with_modules(
 
     // Boot-based gates: only when a real kernel crate is in the closure
     // (frame links ~everything, so frame ∈ closure ⟺ a kernel crate
-    // changed; cargo narf/doc-only changes never pull it in).
-    p.run_boot_smoke = has(KERNEL_BIN) || p.run_uefi;
-    p.run_kernel_test = has(KERNEL_BIN) || has(VERIFICATION);
+    // changed; cargo narf/doc-only changes never pull it in), or when a
+    // build tool changed how the image is made.
+    p.run_boot_smoke = has(KERNEL_BIN) || p.run_uefi || packaging || build_tools;
+    p.run_kernel_test = has(KERNEL_BIN) || has(VERIFICATION) || build_tools;
+    if build_tools {
+        p.reasons
+            .push("build-tool change — build gates on both arches and the frame tests".into());
+    }
 
     // musl-demo: linux-compat userspace execution path, plus the C libc
     // dir (not a cargo member, so keyed by path).
     let libc_touched = changed_files.iter().any(|f| f.starts_with("narf-libc/"));
-    p.run_musl_demo = has_any(MUSL_CRATES) || libc_touched || embedded;
+    p.run_musl_demo = changed_any(MUSL_CRATES) || libc_touched || embedded;
 
     // net-smoke: off-box networking path.
-    p.run_net_smoke = has_any(NET_CRATES);
+    p.run_net_smoke = changed_any(NET_CRATES);
 
-    // feature-matrix: feature forwarding lives in member Cargo.toml files.
-    p.run_feature_matrix = cargo_toml_touched;
+    // feature-matrix: it checks `narf-userspace`, so only a manifest that
+    // build resolves (its own or a dependency's) can change the result.
+    p.run_feature_matrix = reverse_closure(&manifests, crates).contains("narf-userspace");
 
-    // Preserve all dependent test tags, then compact equivalent prefixes.
-    // Fall back to the whole suite only if the byte budget is exceeded.
-    // Seed crates on the directory-narrow allowlist contribute only
+    // Test the changed crates and their direct dependents, then compact
+    // equivalent prefixes. Fall back to the whole suite only if the byte
+    // budget is exceeded. `narf-frame` depends on nearly every crate, so as
+    // a dependent it contributes its composition tests (`frame`), and its
+    // own full tag set only when it changed itself. Seed crates on the directory-narrow allowlist contribute only
     // their partition cell's tags when the change is confined to one
     // cell; every other crate in the closure (dependents included, so
     // `narf-frame` and its composition tests always ride along)
@@ -1523,7 +1880,10 @@ pub fn plan_with_modules(
             ));
             tags = leaf_tags;
         } else {
-            for c in &closure {
+            for c in &near {
+                if c == KERNEL_BIN && !p.changed_crates.contains(c) {
+                    continue;
+                }
                 if p.changed_crates.contains(c) {
                     if let Some(narrowed) = narrowed_tags(c, changed_files, crates, dir_tag_map) {
                         tags.extend(narrowed);
@@ -1533,6 +1893,9 @@ pub fn plan_with_modules(
                 if let Some(t) = tag_map.get(c) {
                     tags.extend(t.iter().cloned());
                 }
+            }
+            if tag_selects_tests("frame", &universe) {
+                tags.insert("frame".into());
             }
         }
         let collapsed = compact_tags(tags, &universe);
@@ -1584,19 +1947,25 @@ const MAX_SUBSYSTEM_FILTER_BYTES: usize = 1024;
 /// no test registered at that exact parent. Never invent a broad `drivers`
 /// filter that would also run unrelated drivers.
 fn compact_tags(tags: BTreeSet<String>, universe: &BTreeSet<String>) -> BTreeSet<String> {
+    // Selected when the tag or one of its `/` ancestors is in `tags`. Looked
+    // up by prefix: scanning every pair took most of the planner's minute.
     let selected = |tag: &str| {
-        tags.iter()
-            .any(|t| tag == t || tag.starts_with(&format!("{t}/")))
+        tags.contains(tag)
+            || tag
+                .match_indices('/')
+                .any(|(i, _)| tags.contains(&tag[..i]))
     };
     let mut compacted = BTreeSet::new();
     for tag in &tags {
         let mut chosen = tag.as_str();
         for (i, _) in tag.match_indices('/') {
             let prefix = &tag[..i];
-            if universe
-                .iter()
-                .filter(|t| *t == prefix || t.starts_with(&format!("{prefix}/")))
-                .all(|t| selected(t))
+            let subtree = format!("{prefix}/");
+            if (!universe.contains(prefix) || selected(prefix))
+                && universe
+                    .range(subtree.clone()..)
+                    .take_while(|t| t.starts_with(&subtree))
+                    .all(|t| selected(t))
             {
                 chosen = prefix;
                 break;
@@ -1766,10 +2135,11 @@ fn workspace_crates(json: &serde_json::Value) -> Result<Vec<CrateInfo>> {
     Ok(crates)
 }
 
-/// The changed files between the merge-base of `base` and `head`.
-fn git_changed_files(root: &Path, base: &str, head: &str, event: &str) -> Result<Vec<String>> {
-    let range = if event == "push" {
-        format!("{base}..{head}")
+/// The commit a diff starts from: `base` itself for a push, else the
+/// merge-base with `head`.
+fn diff_base(root: &Path, base: &str, head: &str, event: &str) -> Result<String> {
+    Ok(if event == "push" {
+        base.to_string()
     } else {
         let mb = Command::new("git")
             .args(["merge-base", base, head])
@@ -1782,9 +2152,71 @@ fn git_changed_files(root: &Path, base: &str, head: &str, event: &str) -> Result
                 String::from_utf8_lossy(&mb.stderr)
             );
         }
-        let base_sha = String::from_utf8_lossy(&mb.stdout).trim().to_string();
-        format!("{base_sha}..{head}")
+        String::from_utf8_lossy(&mb.stdout).trim().to_string()
+    })
+}
+
+/// Read what [`DiffFacts`] records from both sides of the diff. Any git or
+/// parse failure is an error, and the caller then runs the full matrix.
+fn diff_facts(root: &Path, from: &str, head: &str, files: &[String]) -> Result<DiffFacts> {
+    let mut facts = DiffFacts::default();
+    if files.is_empty() {
+        return Ok(facts);
+    }
+    let mut mentions = |pattern: &str, out: fn(&mut DiffFacts) -> &mut BTreeSet<String>| {
+        for rev in [from, head] {
+            let mut cmd = Command::new("git");
+            cmd.args(["grep", "-l", "-I", "-z", "-F"]).current_dir(root);
+            let found = cmd.args(["-e", pattern, rev, "--"]).args(files).output()?;
+            // Exit status 1 is "no match"; anything above is a failure.
+            if found.status.code().is_none_or(|c| c > 1) {
+                bail!("git grep: {}", String::from_utf8_lossy(&found.stderr));
+            }
+            let prefix = format!("{rev}:");
+            out(&mut facts).extend(
+                String::from_utf8_lossy(&found.stdout)
+                    .split('\0')
+                    .filter_map(|l| l.strip_prefix(&prefix))
+                    .map(String::from),
+            );
+        }
+        anyhow::Ok(())
     };
+    mentions("target_arch", |f| &mut f.arch_conditional_files)?;
+    mentions("native-ring", |f| &mut f.native_ring_files)?;
+    if files.iter().any(|f| f == "Cargo.lock") {
+        let external = |rev: &str| -> Result<BTreeSet<String>> {
+            let out = Command::new("git")
+                .args(["show", &format!("{rev}:Cargo.lock")])
+                .current_dir(root)
+                .output()?;
+            if !out.status.success() {
+                bail!("git show: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            external_packages(&String::from_utf8_lossy(&out.stdout))
+        };
+        facts.lock_is_workspace_only = external(from)? == external(head)?;
+    }
+    Ok(facts)
+}
+
+/// Every external package in a lockfile, as its full entry (version, source,
+/// checksum and dependencies). Workspace members have no `source`.
+fn external_packages(lock: &str) -> Result<BTreeSet<String>> {
+    let lock: toml::Value = toml::from_str(lock).context("parsing Cargo.lock")?;
+    Ok(lock
+        .get("package")
+        .and_then(|p| p.as_array())
+        .context("Cargo.lock has no packages")?
+        .iter()
+        .filter(|p| p.get("source").is_some())
+        .map(|p| p.to_string())
+        .collect())
+}
+
+/// The files that differ between `from` and `head`.
+fn git_changed_files(root: &Path, from: &str, head: &str) -> Result<Vec<String>> {
+    let range = format!("{from}..{head}");
     let out = Command::new("git")
         .args(["diff", "--no-renames", "--name-only", "-z", &range])
         .current_dir(root)
@@ -1942,6 +2374,11 @@ fn plan_value(p: &Plan) -> serde_json::Value {
         "run_xapic": p.run_xapic, "run_virtio_mmio": p.run_virtio_mmio,
         "run_second_nic": p.run_second_nic,
         "run_user_mode": p.run_user_mode, "run_gpu_tests": p.run_gpu_tests,
+        "test_arches": p.test_arches, "run_firmware_boot": p.run_firmware_boot,
+        "run_release_smoke": p.run_release_smoke,
+        "run_build_module": p.run_build_module,
+        "run_native_ring": p.run_native_ring, "run_btrfs_host": p.run_btrfs_host,
+        "run_packaging": p.run_packaging,
     })
 }
 
@@ -2006,16 +2443,22 @@ pub fn affected_cmd(args: &AffectedArgs, root: &Path) -> Result<()> {
         .or_else(|| std::env::var("GITHUB_EVENT_NAME").ok())
         .unwrap_or_else(|| "pull_request".to_string());
 
-    let (changed, diff_failed) = if !args.changed_files.is_empty() {
-        (args.changed_files.clone(), false)
+    let (changed, facts, diff_failed) = if !args.changed_files.is_empty() {
+        (args.changed_files.clone(), DiffFacts::default(), false)
     } else {
-        match git_changed_files(root, &args.base, &args.head, &event) {
-            Ok(f) => (f, false),
+        let read = || -> Result<_> {
+            let from = diff_base(root, &args.base, &args.head, &event)?;
+            let files = git_changed_files(root, &from, &args.head)?;
+            let facts = diff_facts(root, &from, &args.head, &files)?;
+            Ok((files, facts))
+        };
+        match read() {
+            Ok((files, facts)) => (files, facts, false),
             Err(e) => {
                 eprintln!(
                     "cargo narf ci affected: git diff failed ({e}); defaulting to a full run"
                 );
-                (Vec::new(), true)
+                (Vec::new(), DiffFacts::default(), true)
             }
         }
     };
@@ -2034,7 +2477,7 @@ pub fn affected_cmd(args: &AffectedArgs, root: &Path) -> Result<()> {
 
     // A module-only scan failure only loses the module-only short-circuit
     // (the empty map covers nothing), so it never under-selects.
-    let module_map = match scan_module_only(
+    let mut module_map = match scan_module_only(
         root,
         &crates,
         &dual_build_crates(&metadata),
@@ -2048,6 +2491,7 @@ pub fn affected_cmd(args: &AffectedArgs, root: &Path) -> Result<()> {
             ModuleOnlyMap::default()
         }
     };
+    module_map.module_builds = module_build_inputs(&metadata);
 
     let force_full = args.force_full || diff_failed || scan_failed || map_failed;
     let p = plan_with_modules(
@@ -2057,6 +2501,7 @@ pub fn affected_cmd(args: &AffectedArgs, root: &Path) -> Result<()> {
         &dir_map,
         &leaf_map,
         &module_map,
+        &facts,
         &event,
         force_full,
     );
@@ -2506,9 +2951,14 @@ mod tests {
         assert!(p.crates.is_empty() && p.subsystems.is_empty());
         assert_eq!(
             p.jobs(),
-            vec!["fmt".to_string(), "boot-smoke".to_string()],
+            ["fmt", "packaging", "boot-smoke", "release-smoke"],
             "no host-tests on a packaging-only diff"
         );
+        assert!(
+            p.run_firmware_boot,
+            "the packaging boot scripts are its legs"
+        );
+        assert_eq!(p.test_arches, ["x86_64", "aarch64"]);
         // The GitHub outputs carry what the workflow gates on.
         let outputs = plan_to_github(&p);
         assert!(outputs.lines().any(|l| l == "packaging_only=true"));
@@ -2995,9 +3445,255 @@ mod tests {
             "pull_request",
             false,
         );
-        assert!(p.run_user_mode);
+        // `narf-userspace` depends on the filesystem, but the shard builds
+        // its own image, so only a change to the crate itself selects it.
+        assert!(!p.run_user_mode && !p.run_native_ring);
         assert!(!p.run_large_memory && !p.run_xapic && !p.run_virtio_mmio);
         assert!(!p.run_second_nic);
+        let p = plan(
+            &["userspace/src/lib.rs".into()],
+            &fixture(),
+            &tags(),
+            &BTreeMap::new(),
+            &LeafDriverMap::default(),
+            "pull_request",
+            false,
+        );
+        assert!(p.run_user_mode && !p.run_native_ring);
+    }
+
+    fn facts_plan(files: &[&str], facts: &DiffFacts, map: &ModuleOnlyMap) -> Plan {
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        plan_with_modules(
+            &files,
+            &fixture(),
+            &tags(),
+            &BTreeMap::new(),
+            &LeafDriverMap::default(),
+            map,
+            facts,
+            "pull_request",
+            false,
+        )
+    }
+
+    #[test]
+    fn kernel_tests_reach_direct_dependents_only() {
+        // memory <- filesystem <- userspace: hub crates run everything, so
+        // use net, whose dependents are drivers/net, frame and verification.
+        let mut crates = fixture();
+        crates.push(ci("narf-far", "far", &["narf-drivers-net"]));
+        for c in &mut crates {
+            if c.name == "narf-frame" {
+                c.deps.push("narf-far".into());
+            }
+        }
+        let mut tags = tags();
+        tags.insert("narf-far".into(), strings(&["far"]));
+        tags.insert("narf-drivers-net".into(), strings(&["drivers/net"]));
+        tags.insert("narf-frame".into(), strings(&["frame", "efi/runtime"]));
+        let p = plan(
+            &["net/src/lib.rs".into()],
+            &crates,
+            &tags,
+            &BTreeMap::new(),
+            &LeafDriverMap::default(),
+            "pull_request",
+            false,
+        );
+        assert!(!p.full && p.run_kernel_test);
+        assert!(p.crates.contains("narf-far"), "still in the closure");
+        assert!(p.subsystems.contains("drivers/net"), "{:?}", p.subsystems);
+        assert!(!p.subsystems.contains("far"), "two edges away");
+        // The kernel binary brings its composition tests, not every tag.
+        assert!(p.subsystems.contains("frame"));
+        assert!(!p.subsystems.contains("efi/runtime"));
+
+        // Changing the kernel binary itself runs all of its own tests.
+        let p = plan(
+            &["frame/src/lib.rs".into()],
+            &crates,
+            &tags,
+            &BTreeMap::new(),
+            &LeafDriverMap::default(),
+            "pull_request",
+            false,
+        );
+        assert!(!p.full && p.run_firmware_boot && p.run_native_ring);
+        // (`efi/runtime` is the only `efi` test here, so it compacts to it.)
+        assert!(p.subsystems.contains("frame") && p.subsystems.contains("efi"));
+        assert_eq!(p.test_arches, ["x86_64", "aarch64"]);
+    }
+
+    #[test]
+    fn aarch64_boots_only_for_code_that_can_differ_there() {
+        let none = DiffFacts::default();
+        let map = ModuleOnlyMap::default();
+        let p = facts_plan(&["net/src/lib.rs", "docs/net.md"], &none, &map);
+        assert_eq!(p.test_arches, ["x86_64"]);
+        assert_eq!(p.clippy_arches, ["x86_64", "aarch64"], "still compiled");
+
+        // A `target_arch` condition in a changed file.
+        let conditional = DiffFacts {
+            arch_conditional_files: strings(&["net/src/lib.rs"]),
+            ..none.clone()
+        };
+        let p = facts_plan(&["net/src/lib.rs"], &conditional, &map);
+        assert_eq!(p.test_arches, ["x86_64", "aarch64"]);
+
+        // Files inside one architecture's directories boot that one, and a
+        // generic file beside them brings the other back.
+        let p = facts_plan(&["frame/src/aarch64/trap.rs"], &none, &map);
+        assert_eq!(p.test_arches, ["aarch64"]);
+        let p = facts_plan(&["net/src/x86_64.rs"], &none, &map);
+        assert_eq!(p.test_arches, ["x86_64"]);
+        let p = facts_plan(&["net/src/aarch64/csum.rs", "net/src/lib.rs"], &none, &map);
+        assert_eq!(p.test_arches, ["x86_64", "aarch64"]);
+
+        // Full runs always boot both.
+        let p = facts_plan(&["memory/src/x86_64/paging.rs"], &none, &map);
+        assert!(p.full);
+        assert_eq!(p.test_arches, ["x86_64", "aarch64"]);
+    }
+
+    #[test]
+    fn native_ring_shard_follows_files_that_name_the_feature() {
+        let facts = DiffFacts {
+            native_ring_files: strings(&["userspace/src/task.rs"]),
+            ..DiffFacts::default()
+        };
+        let p = facts_plan(
+            &["userspace/src/task.rs"],
+            &facts,
+            &ModuleOnlyMap::default(),
+        );
+        assert!(p.run_native_ring && !p.full);
+    }
+
+    #[test]
+    fn workspace_only_lockfile_change_is_scoped_to_its_crates() {
+        let map = ModuleOnlyMap::default();
+        let files = ["Cargo.lock", "userspace/Cargo.toml", "userspace/src/lib.rs"];
+        let moved = facts_plan(&files, &DiffFacts::default(), &map);
+        assert!(moved.full, "an external package may have moved");
+        let facts = DiffFacts {
+            lock_is_workspace_only: true,
+            ..DiffFacts::default()
+        };
+        let p = facts_plan(&files, &facts, &map);
+        assert!(!p.full, "{:?}", p.reasons);
+        assert_eq!(p.changed_crates, strings(&["narf-userspace"]));
+        assert!(p.run_feature_matrix);
+
+        let member = "[[package]]\nname = \"narf-x\"\nversion = \"1.0.0\"\n";
+        let external = |v: &str| {
+            format!(
+                "[[package]]\nname = \"log\"\nversion = \"{v}\"\n\
+                 source = \"registry+x\"\nchecksum = \"c{v}\"\n"
+            )
+        };
+        let before = external_packages(&external("0.4.1")).unwrap();
+        let with_member = format!("{member}{}", external("0.4.1"));
+        assert_eq!(before, external_packages(&with_member).unwrap());
+        assert_ne!(before, external_packages(&external("0.4.2")).unwrap());
+        assert!(external_packages("not toml [").is_err());
+    }
+
+    #[test]
+    fn build_tool_change_runs_the_build_gates() {
+        let map = ModuleOnlyMap::default();
+        let mut crates = fixture();
+        crates.push(ci("cargo-narf", "build/cargo-narf", &[]));
+        let mut tags = tags();
+        tags.insert("narf-frame".into(), strings(&["frame"]));
+        for file in [
+            "build/cargo-narf/src/dev/frame_budget.rs",
+            "build/frame-budget.txt",
+            "configs/release.toml",
+        ] {
+            let p = plan(
+                &[file.into()],
+                &crates,
+                &tags,
+                &BTreeMap::new(),
+                &LeafDriverMap::default(),
+                "pull_request",
+                false,
+            );
+            assert!(!p.full, "{file}: {:?}", p.reasons);
+            assert!(p.run_boot_smoke && p.run_release_smoke && p.run_kernel_test);
+            assert!(
+                p.run_build_module && p.module_crates.is_empty(),
+                "every .ko"
+            );
+            assert!(!p.run_musl_demo && !p.run_net_smoke && !p.run_native_ring);
+            assert_eq!(p.test_arches, ["x86_64", "aarch64"]);
+            assert_eq!(p.subsystems, strings(&["frame"]), "{file}");
+        }
+        // The harness that drives QEMU, and CI itself, stay full.
+        for file in [
+            "build/cargo-narf/src/dev.rs",
+            ".github/actions/setup-qemu/action.yml",
+        ] {
+            assert!(
+                facts_plan(&[file], &DiffFacts::default(), &map).full,
+                "{file}"
+            );
+        }
+        // A workflow this one never reads selects no kernel job.
+        let p = facts_plan(
+            &[".github/workflows/release.yml"],
+            &DiffFacts::default(),
+            &map,
+        );
+        assert!(!p.full && !p.docs_only && !p.run_kernel_test && !p.run_boot_smoke);
+        assert_eq!(p.jobs(), ["fmt", "host-tests"]);
+    }
+
+    #[test]
+    fn module_builds_follow_what_each_ko_compiles() {
+        let map = ModuleOnlyMap {
+            module_builds: BTreeMap::from([
+                (
+                    "narf-drivers-net".into(),
+                    strings(&["narf-drivers-net", "narf-lib"]),
+                ),
+                (
+                    "narf-drivers-gpu".into(),
+                    strings(&["narf-drivers-gpu", "narf-net"]),
+                ),
+            ]),
+            ..ModuleOnlyMap::default()
+        };
+        let none = DiffFacts::default();
+        let p = facts_plan(&["drivers/net/src/lib.rs"], &none, &map);
+        assert!(p.run_build_module && p.run_release_smoke);
+        assert_eq!(p.module_crates, strings(&["narf-drivers-net"]));
+        // Reached through the module build, not through the crate's name.
+        let p = facts_plan(&["net/src/lib.rs"], &none, &map);
+        assert_eq!(p.module_crates, strings(&["narf-drivers-gpu"]));
+        // Compiled into no `.ko`: no module build at all.
+        let p = facts_plan(&["filesystem/src/lib.rs"], &none, &map);
+        assert!(!p.run_build_module && !p.run_release_smoke);
+    }
+
+    #[test]
+    fn module_build_inputs_drop_builtin_only_dependencies() {
+        let dep = |name: &str, optional: bool| serde_json::json!({"name": name, "path": "x", "optional": optional, "kind": null});
+        let json = serde_json::json!({"packages": [
+            {"name": "drv", "features": {
+                "default": ["builtin"], "builtin": ["dep:kernel"], "module": ["dep:rt", "codec/std"]},
+             "dependencies": [dep("kernel", true), dep("rt", true), dep("codec", false),
+                {"name": "harness", "path": "x", "optional": false, "kind": "dev"}]},
+            {"name": "rt", "features": {}, "dependencies": [dep("rt-core", true)]},
+            {"name": "rt-core", "features": {}, "dependencies": []},
+            {"name": "codec", "features": {}, "dependencies": []},
+            {"name": "kernel", "features": {}, "dependencies": []},
+        ]});
+        assert_eq!(
+            module_build_inputs(&json),
+            BTreeMap::from([("drv".into(), strings(&["codec", "drv", "rt", "rt-core"]))])
+        );
     }
 
     #[test]
@@ -3265,7 +3961,8 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(outputs["clippy_crates"]).unwrap(),
             json["clippy_crates"]
         );
-        assert_eq!(outputs["run_user_mode"], "true");
+        assert_eq!(outputs["run_musl_demo"], "true");
+        assert_eq!(outputs["test_arches"], r#"["x86_64"]"#);
         assert_eq!(outputs["subsystems"], "filesystem,syscall_abi");
     }
     #[test]
@@ -3480,6 +4177,7 @@ mod tests {
                 "drivers/stale/src/module_probe.rs",
             ]),
             dirs: strings(&["drivers/plain/src/module_probe"]),
+            module_builds: BTreeMap::new(),
             fixture_tests: BTreeMap::from([
                 ("fixture-drv".to_string(), strings(&["modules/e2e/wired"])),
                 ("stale-drv".to_string(), strings(&["modules/e2e/gone"])),
@@ -3503,6 +4201,7 @@ mod tests {
             &BTreeMap::new(),
             &LeafDriverMap::default(),
             &map,
+            &DiffFacts::default(),
             event,
             force_full,
         )
@@ -3522,6 +4221,12 @@ mod tests {
             && !p.run_virtio_mmio
             && !p.run_second_nic
             && !p.run_user_mode
+            && !p.run_native_ring
+            && !p.run_release_smoke
+            && !p.run_firmware_boot
+            && !p.run_btrfs_host
+            && !p.run_packaging
+            && p.run_build_module
     }
 
     #[test]
@@ -3546,7 +4251,7 @@ mod tests {
         assert!(!p.run_clippy && p.clippy_crates.is_empty());
         assert_eq!(p.crates, strings(&["plain-drv"]));
         assert_eq!(p.module_crates, strings(&["plain-drv"]));
-        assert_eq!(p.jobs(), vec!["fmt".to_string()]);
+        assert_eq!(p.jobs(), ["fmt", "build-module"]);
 
         // A kernel-test fixture crate: only the subsystem that loads its
         // `.ko`, not the rest of `modules/e2e`.
@@ -3560,7 +4265,7 @@ mod tests {
         assert!(p.run_kernel_test);
         assert_eq!(p.subsystems, strings(&["modules/e2e/wired"]));
         assert_eq!(p.module_crates, strings(&["fixture-drv"]));
-        assert_eq!(p.jobs(), vec!["fmt".to_string(), "kernel-test".to_string()]);
+        assert_eq!(p.jobs(), ["fmt", "build-module", "kernel-test"]);
 
         // The GitHub outputs carry what the workflow gates on.
         let outputs = plan_to_github(&p);
@@ -3601,7 +4306,8 @@ mod tests {
 
     #[test]
     fn module_crates_is_empty_outside_module_only_runs() {
-        // An empty list is what tells `build-module` to build every `.ko`.
+        // An empty list with `run_build_module` set is what tells the job to
+        // build every `.ko`; this fixture maps no module builds.
         for files in [
             &["drivers/plain/src/lib.rs"][..],
             &["drivers/plain/README.md"][..],
@@ -3612,7 +4318,7 @@ mod tests {
             assert!(plan_to_github(&p).lines().any(|l| l == "module_crates=[]"));
         }
         let p = module_plan(&["drivers/plain/src/module_probe.rs"], "push", false);
-        assert!(p.full && p.module_crates.is_empty());
+        assert!(p.full && p.run_build_module && p.module_crates.is_empty());
     }
 
     #[test]
@@ -3647,7 +4353,7 @@ mod tests {
             false,
         );
         assert!(!p.module_only);
-        assert!(p.run_feature_matrix);
+        assert!(p.run_kernel_test && p.run_boot_smoke);
 
         // Infra rides along: full.
         let p = module_plan(
@@ -3699,6 +4405,7 @@ mod tests {
             &BTreeMap::new(),
             &LeafDriverMap::default(),
             &map,
+            &DiffFacts::default(),
             "pull_request",
             false,
         );
@@ -3962,6 +4669,26 @@ mod tests {
                     "fixture {f}'s subsystem {t} selects no kernel test"
                 );
             }
+        }
+        // Every crate in a CI `.ko` list has a module build the planner can
+        // see, or a change to it would build no `.ko` at all.
+        let builds = module_build_inputs(&metadata);
+        let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci");
+        let job = ci
+            .split("\n  build-module:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  clippy-kernel:\n").next())
+            .expect("build-module job in ci.yml");
+        let listed: BTreeSet<&str> = job
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .flat_map(|l| l.split([' ', ';', '\\']))
+            .filter(|w| w.starts_with("narf-"))
+            .collect();
+        assert!(listed.len() > 50, "only {} crates parsed", listed.len());
+        for name in listed {
+            assert!(builds.contains_key(name), "{name} has no `module` feature");
         }
         let map = scan_module_only(&root, &crates, &dual, &fixtures).expect("scan succeeds");
         for f in [
