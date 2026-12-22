@@ -7859,31 +7859,10 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
 /// The filesystems mounted, in any mount namespace, from the block device the
 /// registry calls `name`, each once (`bdev_freeze`'s superblock).
 pub fn filesystems_on_block_device(name: &str) -> Vec<Arc<dyn FsInstance>> {
-    let mut stores = Vec::new();
-    {
-        let mut g = PRIVATE_MOUNT_NS.lock();
-        g.retain(|w| w.strong_count() > 0);
-        stores.extend(g.iter().filter_map(|w| w.upgrade()));
-    }
-    let mut mounts: Vec<(String, Arc<dyn FsInstance>)> = REGISTRY
-        .inner
-        .lock()
+    narf_block::block_devices()
         .iter()
-        .map(|m| (m.source(), m.fs.clone()))
-        .collect();
-    for ns in stores {
-        mounts.extend(
-            ns.store()
-                .inner
-                .lock()
-                .iter()
-                .map(|m| (m.source(), m.fs.clone())),
-        );
-    }
-    // Resolved without a mount table locked: a name may need the block and
-    // device-mapper registries.
-    mounts.retain(|(source, _)| fs_registry::block_source_name(source) == Some(name));
-    dedupe_superblocks(mounts.into_iter().map(|(_, fs)| fs).collect())
+        .find(|entry| entry.name == name)
+        .map_or_else(Vec::new, |entry| super_active::filesystems_on(entry.dev_id))
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
@@ -9465,6 +9444,9 @@ impl VfsRegistry {
         // is introduced with the module registry.
         let module_pins = mount_module_pins(&fs, devname)?;
         let active = super_active::activate(&fs, module_pins.clone());
+        if let Some(source) = fs.show_devname().as_deref().or(devname) {
+            active.note_device(source);
+        }
         // The mountpoint/parent are resolved against the pre-attach table,
         // before the writer lock (see `mountpoint_for_attach`). `attach_bind`
         // funnels through here, so a bind records the mountpoint of its

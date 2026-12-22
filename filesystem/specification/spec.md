@@ -186,7 +186,7 @@ options, creator uid/gid and whether this is the initial mount namespace.
 10:236, mode 0600) using Linux's `dm_ioctl` ABI, as `dmsetup`, LVM and
 `cryptsetup` drive it. Every request requires `caller_capable(CAP_SYS_ADMIN)`
 in the initial user namespace (EACCES without it). The interface version is
-4.44.0, the last before the IMA status type, which is not implemented. The
+Linux v6.8's, 4.48.0; a status asked for as an IMA measurement is EINVAL. The
 targets are those of `narf_block::dm` (block spec §3.10): `linear`, `striped`,
 `zero`, `error` and `crypt`.
 
@@ -204,7 +204,8 @@ All 18 commands are implemented (`drivers/md/dm-ioctl.c`):
   the table; without NOFLUSH or SKIP_LOCKFS it first syncs the filesystems
   mounted from the device. Without the flag it switches to the loaded table,
   if any (a table its devices cannot hold is EINVAL and leaves the device
-  suspended on the old one), lets I/O through, and emits CHANGE with
+  suspended on the old one, as does one with another logical block size while
+  something holds the device), lets I/O through, and emits CHANGE with
   `DM_COOKIE=<event_nr>` and, when the size changed, `RESIZE=1`. The queue
   limits, the size every open handle sees and the `slaves`/`holders` links
   follow the new table.
@@ -225,9 +226,17 @@ All 18 commands are implemented (`drivers/md/dm-ioctl.c`):
   `HDIO_GETGEO` reports, until the size changes.
 
 I/O of a suspended device sleeps, uninterruptibly as on Linux. Removal ends the
-wait with an error.
+wait with an error. An async submitter sleeps in its own future
+(`BlockDeviceSync::held_back`, block spec §3.10), so the task that will resume
+the device can run. `sync(2)` sends no cache flush to a suspended device.
 
-Differences from Linux: suspension syncs but does not freeze the filesystem, so
+DEV_SUSPEND waits for the write-back and for the requests in the table under a
+lock of the one mapping (`md->suspend_lock`), not under the lock the other
+commands share: a request may be waiting for another mapping to be resumed. A
+signal ends the wait for the requests (EINTR) and lets I/O through again.
+
+Differences from Linux: the logical block size of a held device is fixed, since
+requests are numbered in blocks and not in sectors; suspension syncs but does not freeze the filesystem, so
 a snapshot taken under it is one a journal recovers; a crypt table is not
 loaded over a live crypt table (below); the `@stats` messages, the crypt
 target's key messages and IMA measurement are absent; a table's device paths

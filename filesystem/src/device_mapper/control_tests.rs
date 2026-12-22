@@ -588,7 +588,7 @@ fn suspended_io() -> Result<(), &'static str> {
             narf_scheduler::yield_now().await;
         }
         let early = READER.load(Ordering::Acquire) != WAITING;
-        let resumed = run(DEV_SUSPEND, &mut request("dmt-lv")).is_ok();
+        let resumed = dev_suspend(&mut request("dmt-lv")).await.is_ok();
         let state = if resumed && !early { SERVED } else { WRONG };
         RESUMED.store(state, Ordering::Release);
     });
@@ -607,6 +607,136 @@ fn dm_suspended_io() -> TestResult {
     verdict(suspended_io())
 }
 kernel_test_in!("filesystem/device_mapper", dm_suspended_io);
+
+/// Suspending a device waits for the requests in it. While one of them is
+/// held up by a suspended device further down, that device can still be
+/// resumed, and an async submitter to it leaves its CPU to others.
+fn suspended_stack() -> Result<(), &'static str> {
+    const SYNC_READ: u32 = 1;
+    const ASYNC_FLUSH: u32 = 2;
+    const TOP_SUSPENDED: u32 = 4;
+    const EARLY: u32 = 8;
+    const FAILED: u32 = 16;
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    DONE.store(0, Ordering::Release);
+
+    let _disks = Disks::new();
+    let bottom = activate("dmt-bottom", &[(0, 64, "linear", "/dev/dmt-a 0")])?;
+    let top = activate("dmt-top", &[(0, 64, "linear", "/dev/mapper/dmt-bottom 0")])?;
+    run(DEV_SUSPEND, &mut asking("dmt-bottom", SUSPENDED, 0)).map_err(|_| "suspend")?;
+    let view = narf_block::find_block_device(top).ok_or("device")?;
+    if view.held_back().is_none() {
+        return Err("a mapping over a suspended one takes requests");
+    }
+    // `sync(2)` does not wait for whoever suspended a device.
+    crate::sync_all::flush_block_devices();
+
+    fn note(ok: bool, bit: u32) {
+        DONE.fetch_or(if ok { bit } else { FAILED }, Ordering::AcqRel);
+    }
+    narf_scheduler::__reset_queues_for_test();
+    let block = narf_block::SyncBlock::new(view.clone());
+    narf_scheduler::spawn_stackful(async move {
+        note(first_byte(&view, 5) == Some(5), SYNC_READ);
+    });
+    narf_scheduler::spawn(async move {
+        use narf_block::BlockDevice as _;
+        note(block.flush_result().await.is_ok(), ASYNC_FLUSH);
+    });
+    narf_scheduler::spawn(async {
+        // Once the read is in the device.
+        for _ in 0..8 {
+            narf_scheduler::yield_now().await;
+        }
+        let mut b = asking("dmt-top", SUSPENDED, 0);
+        note(dev_suspend(&mut b).await.is_ok(), TOP_SUSPENDED);
+    });
+    narf_scheduler::spawn(async move {
+        for _ in 0..32 {
+            narf_scheduler::yield_now().await;
+        }
+        if DONE.load(Ordering::Acquire) != 0 {
+            note(true, EARLY);
+        }
+        note(dev_suspend(&mut request("dmt-bottom")).await.is_ok(), 0);
+        while DONE.load(Ordering::Acquire) & (TOP_SUSPENDED | FAILED) == 0 {
+            narf_scheduler::yield_now().await;
+        }
+        // The flush may have come after the suspension of the top.
+        note(dev_suspend(&mut request("dmt-top")).await.is_ok(), 0);
+    });
+    narf_scheduler::run_until_empty();
+    if narf_block::find_block_device(bottom).is_none() {
+        return Err("device");
+    }
+    match DONE.load(Ordering::Acquire) {
+        done if done & EARLY != 0 => Err("a suspended device took a request"),
+        done if done & FAILED != 0 => Err("a held request or a suspension failed"),
+        done if done == SYNC_READ | ASYNC_FLUSH | TOP_SUSPENDED => Ok(()),
+        _ => Err("a held request or a suspension never finished"),
+    }
+}
+fn dm_suspended_stack() -> TestResult {
+    verdict(suspended_stack())
+}
+kernel_test_in!("filesystem/device_mapper", dm_suspended_stack);
+
+/// A disk with 4096-byte blocks.
+struct Coarse(Ram);
+impl BlockDeviceSync for Coarse {
+    fn lba_size(&self) -> u32 {
+        4096
+    }
+    fn capacity(&self) -> u64 {
+        self.0.capacity() / 8
+    }
+    fn read(&self, lba: u64, count: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
+        self.0.read(lba * 8, count * 8, out)
+    }
+    fn write(&self, lba: u64, count: u16, data: &[u8]) -> Result<(), BlockIoError> {
+        self.0.write(lba * 8, count * 8, data)
+    }
+}
+
+/// An open device keeps its block size; a table without devices keeps the
+/// limits of the one it replaces.
+fn block_size_change() -> Result<(), &'static str> {
+    let _disks = Disks::new();
+    let coarse = Coarse(Ram(IrqSafeSpinLock::new(vec![0u8; 1024 * 512])));
+    narf_block::register_block_device("dmt-c", Arc::new(coarse));
+    let fine = [(0, 64, "linear", "/dev/dmt-a 0")];
+    let dm = activate("dmt-lv", &fine)?;
+    let view = narf_block::find_block_device(dm).ok_or("device")?;
+    let larger = [(0, 64, "linear", "/dev/dmt-c 0")];
+    let swap = |targets: &[(u64, u64, &str, &str)]| {
+        run(TABLE_LOAD, &mut load("dmt-lv", targets))?;
+        run(DEV_SUSPEND, &mut request("dmt-lv"))
+    };
+    if swap(&larger).is_ok() || view.lba_size() != 512 {
+        return Err("the block size changed under a holder");
+    }
+    // The refused table is gone and the old one resumes.
+    run(DEV_SUSPEND, &mut request("dmt-lv")).map_err(|_| "resume")?;
+    if first_byte(&view, 5) != Some(5) {
+        return Err("the old table is not in use");
+    }
+    drop(view);
+    swap(&larger).map_err(|_| "a new block size with nothing open")?;
+    let view = narf_block::find_block_device(dm).ok_or("device")?;
+    if view.lba_size() != 4096 || view.capacity() != 8 {
+        return Err("block size of the new table");
+    }
+    // `dmsetup wipe_table`.
+    swap(&[(0, 64, "error", "")]).map_err(|_| "wipe an open device")?;
+    if view.lba_size() != 4096 || view.read(0, 1, &mut [0u8; 4096]).is_ok() {
+        return Err("a wiped device");
+    }
+    Ok(())
+}
+fn dm_block_size_change() -> TestResult {
+    verdict(block_size_change())
+}
+kernel_test_in!("filesystem/device_mapper", dm_block_size_change);
 
 /// DM_DEV_WAIT, and the poll that DM_DEV_ARM_POLL re-arms.
 fn events() -> Result<(), &'static str> {

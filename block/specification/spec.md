@@ -744,9 +744,10 @@ pub struct TableBuilder<'a>;                     // new(read_only, lookup)
 pub struct TableError { target: Option<String>, message, errno }
 pub struct Table;  // sectors, devices, status(StatusType), message(sector, argv),
                    // calculate_limits, supports_discards, capabilities,
-                   // read / write / discard / flush, set_event_sink
-pub trait Target { name, read, write, discard, status, spans, discards, flushes,
-                   io_hints, message, as_crypt }
+                   // read / write / discard / flush, set_event_sink,
+                   // has_no_data_devices
+pub trait Target { name, read, write, discard, status, spans, lists_devices,
+                   discards, flushes, io_hints, message, as_crypt }
 pub static TARGET_TYPES: &[TargetType];          // crypt, striped, linear, zero, error
 pub struct TableDevice;                          // a registered device, once per table
 pub struct Limits;                               // blk_stack_limits
@@ -765,6 +766,14 @@ every device once. FUA is passed to the devices. Discards need every target to
 take them and, but for `zero` and `error`, every device below. `striped`
 counts I/O errors per stripe, marks a stripe failed in its status and raises a
 table event for the first errors.
+
+A mapped device can hold requests back while it is suspended, and with it every
+device mapped onto it. `BlockDeviceSync::held_back() -> Option<HeldBack>` is the
+wait until such a device takes requests again; wrappers forward it. `SyncBlock`
+awaits it before it performs a request, flush or discard, so a waiting async
+submitter leaves its CPU to other tasks. The synchronous calls wait themselves,
+which only a task that can be parked may do. A device suspended between the two
+is waited for by the synchronous call.
 
 `QueueKnobs::restack(dev)` takes over the limits of a stacked device whose
 table changed.

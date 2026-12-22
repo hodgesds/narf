@@ -7,14 +7,15 @@
 //! The block device of a mapping: the table bound to it, the gate that
 //! suspension closes on its I/O, and its events.
 
-use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::sync::{Arc, Weak};
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
 use narf_block::dm::{EventSink, Limits, Table, TableError, SECTOR};
-use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError};
+use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError, HeldBack};
 use narf_block::BlockTopology;
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -51,6 +52,8 @@ struct State {
 
 /// See the module docs.
 pub(super) struct LiveDevice {
+    /// The device itself, for what outlives a borrow of it.
+    this: Weak<LiveDevice>,
     state: IrqSafeSpinLock<State>,
     removed: AtomicBool,
     /// Woken when I/O may enter again and when the last request leaves a
@@ -60,39 +63,24 @@ pub(super) struct LiveDevice {
     events: WaitQueue,
 }
 
-impl Default for LiveDevice {
-    fn default() -> Self {
-        Self {
-            state: IrqSafeSpinLock::new(State::default()),
-            removed: AtomicBool::new(false),
-            gate: WaitQueue::new(),
-            event_nr: AtomicU32::new(0),
-            events: WaitQueue::new(),
-        }
-    }
-}
-
 impl core::fmt::Debug for LiveDevice {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DmBlockDevice").finish_non_exhaustive()
     }
 }
 
-/// One request's hold on the table: it keeps a suspension waiting.
-struct Request<'a> {
-    live: &'a LiveDevice,
-    bound: Bound,
-}
+/// One request in the table: it keeps a suspension waiting.
+struct Request<'a>(&'a LiveDevice);
 
 impl Drop for Request<'_> {
     fn drop(&mut self) {
         let drained = {
-            let mut state = self.live.state.lock();
+            let mut state = self.0.state.lock();
             state.in_flight -= 1;
             state.blocked && state.in_flight == 0
         };
         if drained {
-            self.live.gate.wake(crate::POLL_IN);
+            self.0.gate.wake(crate::POLL_IN);
         }
     }
 }
@@ -103,7 +91,101 @@ fn waiter_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Until the device lets requests in, or is removed.
+struct GateWait {
+    live: Arc<LiveDevice>,
+    id: u64,
+}
+
+impl Future for GateWait {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let live = &self.live;
+        let open = || if live.holds_back() { 0 } else { crate::POLL_IN };
+        live.gate
+            .arm(self.id, crate::POLL_IN, cx.waker(), open)
+            .map(|_| ())
+    }
+}
+
+impl Drop for GateWait {
+    fn drop(&mut self) {
+        self.live.gate.disarm(self.id);
+    }
+}
+
+/// Until `ready`, which something waking `queue` makes true, or a signal
+/// (`TASK_INTERRUPTIBLE`; `EINTR`).
+struct SignalWait<'a, R> {
+    queue: &'a WaitQueue,
+    ready: R,
+    id: u64,
+    signals: crate::killable::SignalWatch,
+}
+
+impl<'a, R: Fn() -> bool> SignalWait<'a, R> {
+    fn new(queue: &'a WaitQueue, ready: R) -> Self {
+        Self {
+            queue,
+            ready,
+            id: waiter_id(),
+            signals: crate::killable::SignalWatch::new(),
+        }
+    }
+}
+
+impl<R: Fn() -> bool + Unpin> Future for SignalWait<'_, R> {
+    type Output = Result<(), FsError>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let ready = || if (this.ready)() { crate::POLL_IN } else { 0 };
+        if this
+            .queue
+            .arm(this.id, crate::POLL_IN, cx.waker(), ready)
+            .is_ready()
+        {
+            return Poll::Ready(Ok(()));
+        }
+        this.signals.arm(cx.waker());
+        if this.signals.interrupted() {
+            return Poll::Ready(Err(FsError::Interrupted));
+        }
+        this.signals.sleep_interruptible();
+        Poll::Pending
+    }
+}
+
+impl<R> Drop for SignalWait<'_, R> {
+    fn drop(&mut self) {
+        self.queue.disarm(self.id);
+    }
+}
+
+/// Lets requests in again when a suspension does not come about.
+struct Reopen<'a>(Option<&'a LiveDevice>);
+
+impl Drop for Reopen<'_> {
+    fn drop(&mut self) {
+        if let Some(live) = self.0 {
+            live.state.lock().blocked = false;
+            live.gate.wake(crate::POLL_IN);
+        }
+    }
+}
+
 impl LiveDevice {
+    /// A device without a table.
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            state: IrqSafeSpinLock::new(State::default()),
+            removed: AtomicBool::new(false),
+            gate: WaitQueue::new(),
+            event_nr: AtomicU32::new(0),
+            events: WaitQueue::new(),
+        })
+    }
+
     /// The table in use (`dm_get_live_table`).
     pub(super) fn table(&self) -> Option<Arc<Table>> {
         self.state.lock().bound.as_ref().map(|b| b.table.clone())
@@ -118,11 +200,24 @@ impl LiveDevice {
         self.state.lock().blocked
     }
 
+    /// [`Self::remove`] was called.
+    pub(super) fn is_removed(&self) -> bool {
+        self.removed.load(Ordering::Acquire)
+    }
+
+    /// A request would wait now. Without a table it fails instead.
+    fn holds_back(&self) -> bool {
+        let state = self.state.lock();
+        state.blocked && state.bound.is_some() && !self.is_removed()
+    }
+
     /// Enter the table with a request, waiting out a suspension
-    /// (`dm_submit_bio`).
-    fn enter(&self) -> Result<Request<'_>, BlockIoError> {
+    /// (`dm_submit_bio`). A caller drops the table before the [`Request`],
+    /// so a drained device's old table has no holder left: bind them in this
+    /// order.
+    fn enter(&self) -> Result<(Request<'_>, Bound), BlockIoError> {
         loop {
-            if self.removed.load(Ordering::Acquire) {
+            if self.is_removed() {
                 return Err(BlockIoError::DeviceRemoved);
             }
             {
@@ -131,34 +226,30 @@ impl LiveDevice {
                 let bound = state.bound.clone().ok_or(BlockIoError::DriverError)?;
                 if !state.blocked {
                     state.in_flight += 1;
-                    return Ok(Request { live: self, bound });
+                    return Ok((Request(self), bound));
                 }
             }
-            self.sleep_until(|live| live.removed.load(Ordering::Acquire) || !live.is_suspended());
+            // An async submitter waited in `held_back` before it came here.
+            let live = self.this.upgrade().ok_or(BlockIoError::DeviceRemoved)?;
+            crate::wait_sync(GateWait {
+                live,
+                id: waiter_id(),
+            });
         }
     }
 
-    /// Sleep until `ready`, which something waking `gate` makes true.
-    fn sleep_until(&self, ready: impl Fn(&Self) -> bool) {
-        let id = waiter_id();
-        crate::wait_sync(core::future::poll_fn(|cx| {
-            self.gate
-                .arm(id, crate::POLL_IN, cx.waker(), || {
-                    if ready(self) {
-                        crate::POLL_IN
-                    } else {
-                        0
-                    }
-                })
-                .map(|_| ())
-        }));
-    }
-
     /// Hold back new requests and wait for those in the table to finish
-    /// (`__dm_suspend`). The caller has synced the filesystem on top.
-    pub(super) fn suspend(&self) {
+    /// (`__dm_suspend`). A signal ends the wait (`EINTR`) and lets requests
+    /// in again. The caller has synced the filesystem on top.
+    pub(super) async fn suspend(&self) -> Result<(), FsError> {
         self.state.lock().blocked = true;
-        self.sleep_until(|live| live.state.lock().in_flight == 0);
+        let mut reopen = Reopen(Some(self));
+        SignalWait::new(&self.gate, || {
+            self.is_removed() || self.state.lock().in_flight == 0
+        })
+        .await?;
+        reopen.0 = None;
+        Ok(())
     }
 
     /// Let requests in again (`__dm_resume`). Refused without a table.
@@ -174,19 +265,51 @@ impl LiveDevice {
     }
 
     /// Bind `table` in place of the present one (`dm_swap_table`). The
-    /// device is suspended, or not in use yet.
-    pub(super) fn bind(self: &Arc<Self>, table: Arc<Table>) -> Result<(), TableError> {
-        let limits = table.calculate_limits()?;
-        let live: Arc<dyn EventSink> = self.clone();
-        table.set_event_sink(Some(Arc::downgrade(&live)));
+    /// device is suspended, or not in use yet. With `open`, something holds
+    /// the device: its logical block size may not change then, because
+    /// requests are numbered in blocks here, where Linux's bios are in
+    /// sectors, and a holder goes on using the size it found.
+    pub(super) fn bind(&self, table: Arc<Table>, open: bool) -> Result<(), TableError> {
+        let present = self.bound();
+        // "If the new table has no data devices, retain the existing
+        // limits", so that wiping a table changes nothing for its users.
+        let limits = match &present {
+            Some(present) if table.has_no_data_devices() => present.limits,
+            _ => table.calculate_limits()?,
+        };
+        let refuse = |message| {
+            Err(TableError {
+                target: None,
+                message,
+                errno: narf_block::dm_crypt::errno::EINVAL,
+            })
+        };
+        if open
+            && present.is_some_and(|present| {
+                present.limits.logical_block_size != limits.logical_block_size
+            })
+        {
+            return refuse("logical block size changes under an open device");
+        }
+        let live: Weak<dyn EventSink> = self.this.clone();
+        table.set_event_sink(Some(live));
         let bound = Bound {
             rotational: table.is_rotational(),
             limits,
             table,
         };
-        let old = self.state.lock().bound.replace(bound);
+        let old = {
+            let mut state = self.state.lock();
+            // `remove` marks the device first and takes the table after.
+            if self.is_removed() {
+                drop(state);
+                return refuse("device is gone");
+            }
+            state.bound.replace(bound)
+        };
         if let Some(old) = old {
             old.table.set_event_sink(None);
+            issue_global_event();
         }
         Ok(())
     }
@@ -222,13 +345,8 @@ impl LiveDevice {
 
     /// `dm_wait_event`: until the event number is no longer `seen`, or a
     /// signal arrives (`EINTR`).
-    pub(super) fn wait_event(&self, seen: u32) -> EventWait<'_> {
-        EventWait {
-            live: self,
-            seen,
-            id: waiter_id(),
-            signals: crate::killable::SignalWatch::new(),
-        }
+    pub(super) async fn wait_event(&self, seen: u32) -> Result<(), FsError> {
+        SignalWait::new(&self.events, || self.event_nr() != seen).await
     }
 
     fn scale(bound: &Bound) -> u64 {
@@ -244,12 +362,11 @@ impl LiveDevice {
     }
 
     fn write_with(&self, lba: u64, count: u16, data: &[u8], fua: bool) -> Result<(), BlockIoError> {
-        let request = self.enter()?;
-        let bound = &request.bound;
+        let (_request, bound) = self.enter()?;
         if bound.table.is_read_only() {
             return Err(BlockIoError::ReadOnly);
         }
-        let (sector, sectors) = Self::sectors_of(bound, lba, count.into())?;
+        let (sector, sectors) = Self::sectors_of(&bound, lba, count.into())?;
         let data = data
             .get(..sectors as usize * SECTOR)
             .ok_or(BlockIoError::BufferTooSmall)?;
@@ -266,49 +383,6 @@ impl EventSink for LiveDevice {
     }
 }
 
-/// The future of [`LiveDevice::wait_event`].
-pub(super) struct EventWait<'a> {
-    live: &'a LiveDevice,
-    seen: u32,
-    id: u64,
-    signals: crate::killable::SignalWatch,
-}
-
-impl Future for EventWait<'_> {
-    type Output = Result<(), FsError>;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let live = this.live;
-        let seen = this.seen;
-        let ready = || {
-            if live.event_nr() != seen {
-                crate::POLL_IN
-            } else {
-                0
-            }
-        };
-        if live
-            .events
-            .arm(this.id, crate::POLL_IN, cx.waker(), ready)
-            .is_ready()
-        {
-            return Poll::Ready(Ok(()));
-        }
-        this.signals.arm(cx.waker());
-        if this.signals.interrupted() {
-            return Poll::Ready(Err(FsError::Interrupted));
-        }
-        this.signals.sleep_interruptible();
-        Poll::Pending
-    }
-}
-
-impl Drop for EventWait<'_> {
-    fn drop(&mut self) {
-        self.live.events.disarm(self.id);
-    }
-}
-
 impl BlockDeviceSync for LiveDevice {
     fn lba_size(&self) -> u32 {
         self.bound().map_or(512, |b| b.limits.logical_block_size)
@@ -322,17 +396,27 @@ impl BlockDeviceSync for LiveDevice {
     fn is_read_only(&self) -> bool {
         self.table().is_some_and(|t| read_only(&t))
     }
+    /// This device's suspension, else that of one it is mapped onto.
+    fn held_back(&self) -> Option<HeldBack> {
+        if self.holds_back() {
+            return Some(Box::pin(GateWait {
+                live: self.this.upgrade()?,
+                id: waiter_id(),
+            }));
+        }
+        self.table()?.devices().iter().find_map(|d| d.held_back())
+    }
     /// The registered devices below account the I/O that reaches them.
     fn accounts_process_io(&self) -> bool {
         true
     }
     fn read(&self, lba: u64, count: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
-        let request = self.enter()?;
-        let (sector, sectors) = Self::sectors_of(&request.bound, lba, count.into())?;
+        let (_request, bound) = self.enter()?;
+        let (sector, sectors) = Self::sectors_of(&bound, lba, count.into())?;
         let out = out
             .get_mut(..sectors as usize * SECTOR)
             .ok_or(BlockIoError::BufferTooSmall)?;
-        request.bound.table.read(sector, out)
+        bound.table.read(sector, out)
     }
     fn write(&self, lba: u64, count: u16, data: &[u8]) -> Result<(), BlockIoError> {
         self.write_with(lba, count, data, false)
@@ -341,7 +425,8 @@ impl BlockDeviceSync for LiveDevice {
         self.write_with(lba, count, data, true)
     }
     fn flush(&self) -> Result<(), BlockIoError> {
-        self.enter()?.bound.table.flush()
+        let (_request, bound) = self.enter()?;
+        bound.table.flush()
     }
     fn has_real_flush(&self) -> bool {
         self.table().is_some_and(|t| t.has_real_flush())
@@ -359,15 +444,14 @@ impl BlockDeviceSync for LiveDevice {
             .map_or_else(BlockTopology::default, |b| b.limits.topology(b.rotational))
     }
     fn trim(&self, lba: u64, count: u64) -> Result<(), BlockIoError> {
-        let request = self.enter()?;
-        let bound = &request.bound;
+        let (_request, bound) = self.enter()?;
         if bound.table.is_read_only() {
             return Err(BlockIoError::ReadOnly);
         }
         if !bound.table.supports_discards() {
             return Err(BlockIoError::DriverError);
         }
-        let (sector, sectors) = Self::sectors_of(bound, lba, count)?;
+        let (sector, sectors) = Self::sectors_of(&bound, lba, count)?;
         bound.table.discard(sector, sectors)
     }
 }

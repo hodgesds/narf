@@ -103,6 +103,11 @@ pub trait Target: Send + Sync {
     fn spans(&self) -> Vec<Span<'_>> {
         Vec::new()
     }
+    /// Whether [`Self::spans`] is an answer (the type has an
+    /// `iterate_devices`).
+    fn lists_devices(&self) -> bool {
+        true
+    }
     /// Which discards it takes.
     fn discards(&self) -> Discards {
         Discards::Never
@@ -527,7 +532,9 @@ impl Table {
             let spans = slot.target.spans();
             for span in &spans {
                 let (device, at) = Limits::of_device(&**span.device);
-                own.stack(&device, at + span.start);
+                // Only its alignment counts here, and a start past the end
+                // of the device is refused below.
+                own.stack(&device, at.wrapping_add(span.start));
             }
             // The devices' block size, before the target's own hints: what
             // `validate_hardware_logical_block_alignment` looks at.
@@ -564,6 +571,14 @@ impl Table {
             Some(slot) if remaining != 0 => Err(slot),
             _ => Ok(()),
         }
+    }
+
+    /// `dm_table_has_no_data_devices`: every target says which devices it
+    /// uses, and none uses any.
+    pub fn has_no_data_devices(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|s| s.target.lists_devices() && s.target.spans().is_empty())
     }
 
     /// `dm_table_supports_discards`.

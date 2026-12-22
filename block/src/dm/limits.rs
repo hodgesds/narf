@@ -79,7 +79,7 @@ fn lcm_not_zero(a: u32, b: u32) -> u64 {
 }
 
 /// Whether intervals of `top` and `bottom` bytes line up.
-fn line_up(top: u32, bottom: u32) -> bool {
+fn line_up(top: u64, bottom: u64) -> bool {
     let low = top.min(bottom);
     low == 0 || top.max(bottom) % low == 0
 }
@@ -132,8 +132,11 @@ impl Limits {
 
         let alignment = bottom.alignment_at(start);
         if self.alignment_offset != alignment {
-            let top = self.physical_block_size.max(self.io_min) + self.alignment_offset;
-            let low = bottom.physical_block_size.max(bottom.io_min) + alignment;
+            let interval = |limits: &Self, offset: u32| {
+                u64::from(limits.physical_block_size.max(limits.io_min)) + u64::from(offset)
+            };
+            let top = interval(self, self.alignment_offset);
+            let low = interval(bottom, alignment);
             self.misaligned |= !line_up(top, low);
         }
 

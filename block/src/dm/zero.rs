@@ -45,6 +45,10 @@ impl Target for Zero {
     fn status(&self, _kind: StatusType) -> String {
         String::new()
     }
+    /// `zero_target` has no `iterate_devices`.
+    fn lists_devices(&self) -> bool {
+        false
+    }
     fn discards(&self) -> Discards {
         Discards::Always
     }
