@@ -1934,7 +1934,8 @@ pub mod tests {
         // The endpoint bar end to end: link establishment, then the
         // mandatory HCI bring-up (Reset → Read Local Version → Read
         // BD_ADDR → Read Buffer Size → Set Event Mask, Vol 4 Part E
-        // §3) over the H5 transport against the scripted peer.
+        // §3, then the identity and LE features reads) over the H5
+        // transport against the scripted peer.
         let (peer, transport) = peer_transport(
             default_answer(),
             false,

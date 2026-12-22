@@ -12816,7 +12816,7 @@ mod tests {
         }
         let sent = fake.sent_command_params();
         let expect_params: [u8; 7] = [0x00, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00];
-        // Bring-up is 8 commands (#815), so the first post-bring-up
+        // Bring-up is 8 commands (#815, #4064), so the first post-bring-up
         // command sits at index 8.
         if sent.len() != 9
             || sent[8].0 != op::HCI_LE_SET_SCAN_PARAMETERS
@@ -13269,7 +13269,7 @@ mod tests {
             0x00, 0x00, 0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0x01, 0x30, 0x00, 0x30, 0x00,
             0x18, 0x00, 0x28, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00,
         ];
-        // Bring-up is 8 commands (#815): the extended create is
+        // Bring-up is 8 commands (#815, #4064): the extended create is
         // the 9th command sent.
         if sent.len() != 9
             || sent[8].0 != op::HCI_LE_EXTENDED_CREATE_CONNECTION
@@ -13604,7 +13604,7 @@ mod tests {
         }
         let sent = fake.sent_command_params();
         let expect_params: [u8; 8] = [0x00, 0x00, 0x01, 0x00, 0x30, 0x00, 0x30, 0x00];
-        // Bring-up is 8 commands (#815): parameters are the 9th.
+        // Bring-up is 8 commands (#815, #4064): parameters are the 9th.
         if sent.len() != 9
             || sent[8].0 != op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS
             || sent[8].1 != expect_params
@@ -13805,7 +13805,7 @@ mod tests {
             0x00, 0x13, 0x00, 0xA0, 0x00, 0x00, 0xA0, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x7F, 0x01, 0x00, 0x01, 0x00, 0x00,
         ];
-        // Bring-up is 8 commands (#815): parameters are the 9th.
+        // Bring-up is 8 commands (#815, #4064): parameters are the 9th.
         if sent.len() != 9
             || sent[8].0 != op::HCI_LE_SET_EXTENDED_ADVERTISING_PARAMETERS
             || sent[8].1 != expect_params
@@ -14000,7 +14000,7 @@ mod tests {
             reset_all();
             return TestResult::Fail("oversize advertising data must be BadData");
         }
-        // Bring-up is 8 commands (#815): nothing else sent yet.
+        // Bring-up is 8 commands (#815, #4064): nothing else sent yet.
         if fake.sent_command_params().len() != 8 {
             reset_all();
             return TestResult::Fail("BadData start must not issue a command");
@@ -14106,7 +14106,7 @@ mod tests {
         }
         let sent = fake.sent_command_params();
         let expect_inquiry: [u8; 5] = [0x33, 0x8B, 0x9E, 0x08, 0x00];
-        // Bring-up is 8 commands (#815): the inquiry is the 9th.
+        // Bring-up is 8 commands (#815, #4064): the inquiry is the 9th.
         if sent.len() != 9 || sent[8].0 != op::HCI_INQUIRY || sent[8].1 != expect_inquiry {
             reset_all();
             return TestResult::Fail("HCI_Inquiry bytes mismatch");
@@ -19003,7 +19003,7 @@ mod tests {
             return TestResult::Fail("periodic_adv_set_parameters rejected");
         }
         let sent = fake.sent_command_params();
-        // Bring-up is 8 commands (#815): parameters are the 9th.
+        // Bring-up is 8 commands (#815, #4064): parameters are the 9th.
         if sent.len() != 9
             || sent[8].0 != op::HCI_LE_SET_PERIODIC_ADVERTISING_PARAMETERS
             || sent[8].1 != [0x00, 0x50, 0x00, 0x50, 0x00, 0x01, 0x00]
@@ -19948,7 +19948,7 @@ mod tests {
             reset_all();
             return TestResult::Fail("terminate/cancel accepted from Idle");
         }
-        // Bring-up is 8 commands (#815): nothing else sent yet.
+        // Bring-up is 8 commands (#815, #4064): nothing else sent yet.
         if fake.sent_command_params().len() != 8 {
             reset_all();
             return TestResult::Fail("rejected calls emitted commands");

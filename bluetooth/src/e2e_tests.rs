@@ -93,8 +93,9 @@ fn smoke_e2e_hci_mandatory_sequence_order() -> TestResult {
     // Read BD_ADDR → Read Buffer Size → Set Event Mask before any
     // higher-layer traffic; the informational Read Local Name +
     // Read Class of Device follow (issue #815: the identity mgmt
-    // READ_INFO reports). Verify our controller fires exactly that
-    // chain in order.
+    // READ_INFO reports), then the best-effort LE features read
+    // (#4064: mgmt PHY configuration). Verify our controller fires
+    // exactly that chain in order.
     let lt = Arc::new(LoopbackTransport::new("e2e-mandatory"));
     lt.enqueue_event(cc(op::HCI_RESET, 0x00, &[]));
     lt.enqueue_event(cc(
