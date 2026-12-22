@@ -1244,6 +1244,93 @@ pub(crate) async fn send_command_and_await_complete(
     }
 }
 
+/// Issue one HCI Command and wait for the event `event_code` it
+/// produces, returning that event's whole parameter block (Linux
+/// `__hci_cmd_sync_ev`). A Command Status for this command
+/// acknowledges it when successful and fails the call otherwise; a
+/// Command Complete counts only when it is for this command; other
+/// events are skipped. Intel's `.bseq` patch files script commands
+/// this way, each with the event it must answer.
+pub(crate) async fn send_command_and_await_event(
+    xhci: &Xhci,
+    slot_id: u8,
+    interface: u8,
+    event_dci: u8,
+    opcode: u16,
+    params: &[u8],
+    event_code: u8,
+) -> Result<Vec<u8>, BtUsbError> {
+    send_command(xhci, slot_id, interface, opcode, params).await?;
+    let event = await_event(xhci, slot_id, event_dci, 5_500, |event| {
+        if event.code == EventCode::CommandStatus as u8 && event_code != event.code {
+            return match CommandStatus::parse(event) {
+                Some(status) if status.opcode == opcode && status.status != 0 => {
+                    EventMatch::Fail(BtUsbError::BadStatus(status.status))
+                }
+                _ => EventMatch::Skip,
+            };
+        }
+        if event.code != event_code {
+            return EventMatch::Skip;
+        }
+        if event.code == EventCode::CommandComplete as u8
+            && CommandComplete::parse(event).map(|cc| cc.opcode) != Some(opcode)
+        {
+            return EventMatch::Skip;
+        }
+        EventMatch::Take
+    })
+    .await?;
+    Ok(event.params)
+}
+
+/// What [`await_event`] does with one received event.
+pub(crate) enum EventMatch {
+    /// Return this event.
+    Take,
+    /// Discard it and keep waiting.
+    Skip,
+    /// Stop waiting with this error.
+    Fail(BtUsbError),
+}
+
+/// Read interrupt-IN events for up to `budget_ms` until `matches`
+/// takes one. Vendor setup uses this for the asynchronous events a
+/// bootloader sends (Intel's secure-send result and bootup events).
+pub(crate) async fn await_event(
+    xhci: &Xhci,
+    slot_id: u8,
+    event_dci: u8,
+    budget_ms: u64,
+    mut matches: impl FnMut(&Event) -> EventMatch,
+) -> Result<Event, BtUsbError> {
+    let deadline = narf_time::Deadline::after_ms(budget_ms);
+    let mut buf = [0u8; 257];
+    loop {
+        match xhci.poll_interrupt_in(slot_id, event_dci, &mut buf) {
+            Ok(Some(n)) => {
+                if let Some(event) = Event::decode(&buf[..n]) {
+                    match matches(&event) {
+                        EventMatch::Take => return Ok(event),
+                        EventMatch::Fail(error) => return Err(error),
+                        EventMatch::Skip => {}
+                    }
+                }
+                if deadline.expired() {
+                    return Err(BtUsbError::EventTimeout);
+                }
+            }
+            Ok(None) => {
+                if deadline.expired() {
+                    return Err(BtUsbError::EventTimeout);
+                }
+                narf_scheduler::yield_now().await;
+            }
+            Err(_) => return Err(BtUsbError::CommandTransfer),
+        }
+    }
+}
+
 /// Send one HCI command on the control endpoint without waiting
 /// for its completion. Vendor sequences use this for commands
 /// Linux sends with `hdev->send` and never awaits (Realtek's

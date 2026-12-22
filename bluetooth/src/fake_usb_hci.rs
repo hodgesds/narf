@@ -136,9 +136,9 @@ const FRAGMENT_PAYLOAD_MAX: usize = 252;
 
 /// Version TLV tags (Linux `btintel.h` INTEL_TLV_*).
 const TLV_CNVI_BT: u8 = 0x12;
-const TLV_IMAGE_TYPE: u8 = 0x15;
-const TLV_LIMITED_CCE: u8 = 0x1E;
-const TLV_SBE_TYPE: u8 = 0x1F;
+const TLV_IMAGE_TYPE: u8 = 0x1C;
+const TLV_LIMITED_CCE: u8 = 0x2E;
+const TLV_SBE_TYPE: u8 = 0x2F;
 
 /// `img_type` value for bootloader mode.
 const IMG_TYPE_BOOTLOADER: u8 = 0x01;

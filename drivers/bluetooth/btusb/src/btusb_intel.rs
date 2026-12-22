@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Intel USB Bluetooth firmware setup (AX200 / AX210 class).
+//! Intel USB Bluetooth firmware setup.
 //!
 //! Intel combo controllers enumerate in a bootloader mode that only
 //! understands vendor commands; the operational firmware (`.sfi`)
@@ -16,11 +16,27 @@
 //! `btintel_secure_send`, `btintel_load_ddc_config`), GPL-2.0,
 //! consulted under NARF's GPL-2.0-or-later licensing.
 //!
-//! Sequence implemented here (newgen / TLV devices — hw variants
-//! 0x17–0x1D: AX210, AX211, BE200, … — and the legacy bootloader
-//! `intel_version` devices, hw variants 0x0B / 0x0C / 0x11–0x14,
-//! which share the same secure-send machinery with an RSA-only
-//! header):
+//! Three families (Linux `btintel_setup_combined`):
+//!
+//! - TLV parts, hw variants 0x17–0x1D (AX210, AX211, BE200, …) and
+//!   0x1E / 0x1F / 0x22 (BlazarI, Scorpius Peak, BlazarIW). From
+//!   0x1E on, the ROM first loads an intermediate loader
+//!   (`ibt-<cnvi>-<cnvr>-iml.sfi`), which boots, reports its own
+//!   version with a firmware id, and takes the operational image
+//!   (`ibt-<cnvi>-<cnvr>-<fw_id>.sfi`) in a second download and boot.
+//!   Between the two, BlazarI / BlazarIW B0 and Scorpius Peak get the
+//!   board's DSBR drive strength (from the `UefiCnvCommonDSBR` UEFI
+//!   variable, or disabled), as do Gale Peak2 and BlazarU once
+//!   operational.
+//! - Legacy bootloader parts, hw variants 0x0B / 0x0C / 0x11–0x14,
+//!   which share the secure-send machinery with an RSA-only header.
+//! - Legacy ROM parts, hw variants 0x07 / 0x08 (PIDs 0x07dc, 0x0a2a,
+//!   0x0aa7): no download; an `ibt-hw-….bseq` patch file of scripted
+//!   commands and expected events is replayed in manufacturer mode
+//!   (`btintel_legacy_rom_setup`), and the part runs its ROM firmware
+//!   when there is no patch.
+//!
+//! Bootloader sequence:
 //!
 //! 1. Read Version — opcode 0xFC05 with one 0xFF parameter, as
 //!    Linux's `btintel_setup_combined` sends to every part. A reply
@@ -50,9 +66,12 @@
 //!    ECDSA secure-boot engine, the ECDSA header at offset 644
 //!    (128 / 96 / 96 B); then the payload as type 0x01 Data
 //!    fragments grouped on 4-byte-aligned HCI-command boundaries.
+//!    The bootloader then reports its verdict in vendor event
+//!    0xFF/0x06, which must be all zeros.
 //! 6. Boot: Intel Reset — opcode 0xFC01, params
 //!    {reset_type 0x00, patch_enable 0x01, ddc_reload 0x00,
-//!    boot_option 0x01, boot_param}.
+//!    boot_option 0x01, boot_param} — then wait up to 5 s for the
+//!    bootup event 0xFF/0x02.
 //! 7. DDC: each record of the `.ddc` file as one Intel Write DDC
 //!    command (opcode 0xFC8B), best-effort — the device works
 //!    without DDC parameters.
@@ -102,26 +121,35 @@ const CSS_VER_ECDSA: u32 = 0x0002_0000;
 /// limit minus the fragment-type byte).
 const FRAGMENT_PAYLOAD_MAX: usize = 252;
 
-// Version TLV type tags (`btintel.h` INTEL_TLV_*).
+// Version TLV type tags (`btintel.h` `enum intel_tlv_type`): numbered
+// consecutively from CNVI_TOP = 0x10, except FW_ID = 0x50. The
+// btintel-pcie driver's `fw.rs` carries the same table.
 const TLV_CNVI_TOP: u8 = 0x10;
 const TLV_CNVR_TOP: u8 = 0x11;
 const TLV_CNVI_BT: u8 = 0x12;
 const TLV_CNVR_BT: u8 = 0x13;
-const TLV_DEV_REV_ID: u8 = 0x14;
-const TLV_IMAGE_TYPE: u8 = 0x15;
-const TLV_TIME_STAMP: u8 = 0x16;
-const TLV_BUILD_TYPE: u8 = 0x17;
-const TLV_BUILD_NUM: u8 = 0x18;
-const TLV_SECURE_BOOT: u8 = 0x19;
-const TLV_OTP_LOCK: u8 = 0x1A;
-const TLV_API_LOCK: u8 = 0x1B;
-const TLV_DEBUG_LOCK: u8 = 0x1C;
-const TLV_MIN_FW: u8 = 0x1D;
-const TLV_LIMITED_CCE: u8 = 0x1E;
-const TLV_SBE_TYPE: u8 = 0x1F;
+const TLV_DEV_REV_ID: u8 = 0x16;
+const TLV_IMAGE_TYPE: u8 = 0x1C;
+const TLV_TIME_STAMP: u8 = 0x1D;
+const TLV_BUILD_TYPE: u8 = 0x1E;
+const TLV_BUILD_NUM: u8 = 0x1F;
+const TLV_SECURE_BOOT: u8 = 0x28;
+const TLV_OTP_LOCK: u8 = 0x2A;
+const TLV_API_LOCK: u8 = 0x2B;
+const TLV_DEBUG_LOCK: u8 = 0x2C;
+const TLV_MIN_FW: u8 = 0x2D;
+const TLV_LIMITED_CCE: u8 = 0x2E;
+const TLV_SBE_TYPE: u8 = 0x2F;
+const TLV_FW_ID: u8 = 0x50;
+/// `BTINTEL_FWID_MAXLEN`: the firmware id string's buffer.
+const FWID_MAXLEN: usize = 64;
 
 /// `img_type` value for bootloader mode.
 const IMG_TYPE_BOOTLOADER: u8 = 0x01;
+/// `img_type` value for the intermediate loader (IML) that hw
+/// variants 0x1E and later boot between the ROM and the operational
+/// image.
+const IMG_TYPE_IML: u8 = 0x02;
 /// `img_type` value for operational firmware.
 const IMG_TYPE_OPERATIONAL: u8 = 0x03;
 /// Legacy `fw_variant` value for bootloader mode.
@@ -155,8 +183,11 @@ pub(crate) enum IntelError {
     BootParams,
     /// No provisioned `.sfi` image for this controller.
     FirmwareUnavailable,
-    /// The `.sfi` image failed CSS / structure validation.
+    /// The `.sfi` image failed CSS / structure validation, or a
+    /// `.bseq` patch file did not parse.
     FirmwareInvalid,
+    /// The bootloader's secure-send verdict refused the image.
+    FirmwareRejected,
 }
 
 impl From<BtUsbError> for IntelError {
@@ -166,7 +197,7 @@ impl From<BtUsbError> for IntelError {
 }
 
 /// Parsed Intel version TLV stream (newgen devices).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IntelVersionTlv {
     pub cnvi_top: u32,
     pub cnvr_top: u32,
@@ -179,6 +210,10 @@ pub(crate) struct IntelVersionTlv {
     pub min_fw_build_nn: u8,
     pub min_fw_build_cw: u8,
     pub min_fw_build_yy: u8,
+    /// Firmware id the IML and operational images report; names the
+    /// operational image on hw variants 0x1E and later. Empty when
+    /// the TLV is absent.
+    pub fw_id: String,
 }
 
 impl IntelVersionTlv {
@@ -218,6 +253,10 @@ impl IntelVersionTlv {
                     }
                 }
                 TLV_IMAGE_TYPE => ver.img_type = *val.first()?,
+                // An operational image reports its running build as a
+                // calendar week / year time stamp and a build number;
+                // a bootloader reports the minimum it accepts in
+                // MIN_FW, which comes later in the stream and wins.
                 TLV_TIME_STAMP => {
                     if val.len() >= 2 {
                         ver.min_fw_build_cw = val[0];
@@ -225,13 +264,27 @@ impl IntelVersionTlv {
                     }
                 }
                 TLV_BUILD_NUM => ver.min_fw_build_nn = *val.first()?,
+                TLV_MIN_FW => {
+                    if val.len() >= 3 {
+                        ver.min_fw_build_nn = val[0];
+                        ver.min_fw_build_cw = val[1];
+                        ver.min_fw_build_yy = val[2];
+                    }
+                }
                 TLV_LIMITED_CCE => ver.limited_cce = *val.first()?,
                 TLV_SBE_TYPE => ver.sbe_type = *val.first()?,
-                // TIME_STAMP handled above; BUILD_TYPE / SECURE_BOOT /
-                // OTP_LOCK / API_LOCK / DEBUG_LOCK / MIN_FW and unknown
-                // tags are informational for this loader.
-                TLV_BUILD_TYPE | TLV_SECURE_BOOT | TLV_OTP_LOCK | TLV_API_LOCK | TLV_DEBUG_LOCK
-                | TLV_MIN_FW => {}
+                // `snprintf("%s")`: the string up to its first NUL.
+                TLV_FW_ID => {
+                    let id = &val[..val.len().min(FWID_MAXLEN - 1)];
+                    let id = id.split(|b| *b == 0).next().unwrap_or(&[]);
+                    ver.fw_id = core::str::from_utf8(id)
+                        .map(String::from)
+                        .unwrap_or_default();
+                }
+                // BUILD_TYPE / SECURE_BOOT / the lock flags and
+                // unknown tags are informational for this loader.
+                TLV_BUILD_TYPE | TLV_SECURE_BOOT | TLV_OTP_LOCK | TLV_API_LOCK | TLV_DEBUG_LOCK => {
+                }
                 _ => {}
             }
             i += 2 + len;
@@ -262,6 +315,8 @@ pub(crate) struct IntelVersion {
     pub fw_build_num: u8,
     pub fw_build_ww: u8,
     pub fw_build_yy: u8,
+    /// Patch a ROM part is running; 0 when unpatched.
+    pub fw_patch_num: u8,
 }
 
 impl IntelVersion {
@@ -278,6 +333,7 @@ impl IntelVersion {
             fw_build_num: ret[6],
             fw_build_ww: ret[7],
             fw_build_yy: ret[8],
+            fw_patch_num: ret[9],
         })
     }
 }
@@ -299,13 +355,36 @@ pub(crate) fn cnvx_top_pack(top: u32) -> u16 {
 }
 
 /// Firmware basename (no `intel/` prefix, no extension) for a TLV
-/// part, Linux `btintel_get_fw_name_tlv` for variants below 0x1E:
-/// `ibt-<cnvi>-<cnvr>`.
+/// part, Linux `btintel_get_fw_name_tlv`: `ibt-<cnvi>-<cnvr>`. Hw
+/// variants 0x1E and later boot an intermediate loader first, so
+/// their ROM bootloader asks for `ibt-<cnvi>-<cnvr>-iml`, and the
+/// loader and operational images name the operational image by the
+/// firmware id they report, `ibt-<cnvi>-<cnvr>-<fw_id>` (the plain
+/// name when no id is reported).
 pub(crate) fn tlv_firmware_base(ver: &IntelVersionTlv) -> String {
-    format!(
-        "ibt-{:04x}-{:04x}",
-        cnvx_top_pack(ver.cnvi_top),
-        cnvx_top_pack(ver.cnvr_top)
+    let cnvi = cnvx_top_pack(ver.cnvi_top);
+    let cnvr = cnvx_top_pack(ver.cnvr_top);
+    if ver.hw_variant() >= FIRST_IML_HW_VARIANT {
+        if ver.img_type == IMG_TYPE_BOOTLOADER {
+            return format!("ibt-{cnvi:04x}-{cnvr:04x}-iml");
+        }
+        if !ver.fw_id.is_empty() {
+            return format!("ibt-{cnvi:04x}-{cnvr:04x}-{}", ver.fw_id);
+        }
+    }
+    format!("ibt-{cnvi:04x}-{cnvr:04x}")
+}
+
+/// First hw variant (BlazarI) that boots an intermediate loader.
+const FIRST_IML_HW_VARIANT: u8 = 0x1E;
+
+/// TLV hw variants this loader brings up: the btusb list in Linux
+/// v6.18 `btintel_setup_combined` (TyP, Slr, Slr-F, Mgr, GaP, BlazarU,
+/// BlazarI, Scorpius Peak, BlazarIW).
+pub(crate) fn tlv_variant_supported(variant: u8) -> bool {
+    matches!(
+        variant,
+        0x17 | 0x18 | 0x19 | 0x1B | 0x1C | 0x1D | 0x1E | 0x1F | 0x22
     )
 }
 
@@ -493,24 +572,10 @@ pub(crate) fn secure_send_params(fragment_type: u8, chunk: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn secure_send(
-    xhci: &Xhci,
-    slot_id: u8,
-    interface: u8,
-    event_dci: u8,
-    fragment_type: u8,
-    data: &[u8],
-) -> Result<(), IntelError> {
+async fn secure_send(link: &Link<'_>, fragment_type: u8, data: &[u8]) -> Result<(), IntelError> {
     for chunk in data.chunks(FRAGMENT_PAYLOAD_MAX) {
-        btusb::send_command_and_await_complete(
-            xhci,
-            slot_id,
-            interface,
-            event_dci,
-            OP_SECURE_SEND,
-            &secure_send_params(fragment_type, chunk),
-        )
-        .await?;
+        link.command(OP_SECURE_SEND, &secure_send_params(fragment_type, chunk))
+            .await?;
     }
     Ok(())
 }
@@ -548,7 +613,7 @@ fn select_firmware(
 /// `[len][DDC id(2)][value(len-2)]` and goes out as one Write DDC
 /// command whose parameter block is the whole record (`len + 1`
 /// bytes). Errors are ignored — the device works without DDC.
-async fn load_ddc(xhci: &Xhci, slot_id: u8, interface: u8, event_dci: u8, ddc_name: &str) {
+async fn load_ddc(link: &Link<'_>, ddc_name: &str) {
     let Some(cap) = btusb::firmware_cap(ddc_name) else {
         return;
     };
@@ -562,16 +627,10 @@ async fn load_ddc(xhci: &Xhci, slot_id: u8, interface: u8, event_dci: u8, ddc_na
         if rec_len < 3 || pos + rec_len > bytes.len() {
             break;
         }
-        if btusb::send_command_and_await_complete(
-            xhci,
-            slot_id,
-            interface,
-            event_dci,
-            OP_WRITE_DDC,
-            &bytes[pos..pos + rec_len],
-        )
-        .await
-        .is_err()
+        if link
+            .command(OP_WRITE_DDC, &bytes[pos..pos + rec_len])
+            .await
+            .is_err()
         {
             break;
         }
@@ -631,6 +690,154 @@ async fn read_version(
         .ok_or(IntelError::Version)
 }
 
+/// HCI Reset (Vol 4 Part E §7.3.2).
+const OP_HCI_RESET: u16 = 0x0C03;
+/// Intel Manufacturer Mode (vendor opcode 0xFC11): `[1, 0]` enters it,
+/// `[0, mode]` leaves it.
+const OP_MFG_MODE: u16 = 0xFC11;
+/// Intel Set DSBR (vendor opcode 0xFC0A): BRI response drive strength.
+const OP_SET_DSBR: u16 = 0xFC0A;
+/// The `.bseq` command that loads a patch; its presence decides
+/// whether manufacturer mode is left with the patch activated.
+const OP_LOAD_PATCH: u16 = 0xFC8E;
+/// Vendor-specific event code.
+const EVT_VENDOR: u8 = 0xFF;
+/// Vendor subevent: the operational (or IML) image finished booting.
+const SUBEVT_BOOTUP: u8 = 0x02;
+/// Vendor subevent: the bootloader's verdict on a downloaded image.
+const SUBEVT_SECURE_SEND_RESULT: u8 = 0x06;
+/// Linux allows 5 s for each of the download verdict and the boot.
+const BOOT_WAIT_MS: u64 = 5_000;
+
+/// Leave manufacturer mode without a reset.
+const MFG_EXIT: u8 = 0x00;
+/// Leave manufacturer mode with a reset, patches deactivated.
+const MFG_EXIT_RESET_DEACTIVATE: u8 = 0x01;
+/// Leave manufacturer mode with a reset, patches activated.
+const MFG_EXIT_RESET_ACTIVATE: u8 = 0x02;
+
+/// Whether Linux sends an HCI Reset before the first Read Version:
+/// the ROM parts it flags `BTUSB_INTEL_BROKEN_SHUTDOWN_LED` (which
+/// leave the controller in rfkill until a reset) or
+/// `BTUSB_INTEL_BROKEN_INITIAL_NCMD`.
+pub(crate) fn needs_initial_reset(product_id: u16) -> bool {
+    matches!(product_id, 0x07dc | 0x0a2a | 0x0aa7)
+}
+
+/// Patch file names for a legacy ROM part, in the order Linux tries
+/// them (`btintel_legacy_rom_get_fw`): the one for its exact ROM build,
+/// then the default patch for its platform and variant. Fields print
+/// in unpadded hex.
+pub(crate) fn rom_patch_names(ver: &IntelVersion) -> [String; 2] {
+    [
+        format!(
+            "intel/ibt-hw-{:x}.{:x}.{:x}-fw-{:x}.{:x}.{:x}.{:x}.{:x}.bseq",
+            ver.hw_platform,
+            ver.hw_variant,
+            ver.hw_revision,
+            ver.fw_variant,
+            ver.fw_revision,
+            ver.fw_build_num,
+            ver.fw_build_ww,
+            ver.fw_build_yy
+        ),
+        format!(
+            "intel/ibt-hw-{:x}.{:x}.bseq",
+            ver.hw_platform, ver.hw_variant
+        ),
+    ]
+}
+
+/// One scripted step of a `.bseq` patch file: a command and the event
+/// it must answer with (the last of the events listed after it).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BseqStep {
+    pub opcode: u16,
+    /// `(offset, len)` of the command parameters in the file.
+    pub params: (usize, usize),
+    pub event: u8,
+    /// `(offset, len)` of the expected event parameters.
+    pub event_params: (usize, usize),
+}
+
+/// Split a `.bseq` file into its steps (`btintel_legacy_rom_patching`):
+/// each is `0x01`, an HCI command header (opcode LE16, length) and its
+/// parameters, then one or more `0x02`, HCI event header (code,
+/// length) and parameters. `None` for a file that does not parse, which
+/// Linux treats as corrupt.
+pub(crate) fn bseq_steps(file: &[u8]) -> Option<Vec<BseqStep>> {
+    let mut steps = Vec::new();
+    let mut pos = 0;
+    while pos < file.len() {
+        if file[pos] != 0x01 || pos + 4 > file.len() {
+            return None;
+        }
+        let opcode = u16::from_le_bytes([file[pos + 1], file[pos + 2]]);
+        let plen = file[pos + 3] as usize;
+        pos += 4;
+        if pos + plen > file.len() {
+            return None;
+        }
+        let params = (pos, plen);
+        pos += plen;
+        let mut event = None;
+        while pos + 3 <= file.len() && file[pos] == 0x02 {
+            let code = file[pos + 1];
+            let elen = file[pos + 2] as usize;
+            pos += 3;
+            if pos + elen > file.len() {
+                return None;
+            }
+            event = Some((code, (pos, elen)));
+            pos += elen;
+        }
+        let (event, event_params) = event?;
+        steps.push(BseqStep {
+            opcode,
+            params,
+            event,
+            event_params,
+        });
+    }
+    Some(steps)
+}
+
+/// Whether Linux sends the DSBR command for this controller in the
+/// image it is now running (`btintel_set_dsbr`, by CNVi top type):
+/// BlazarI / BlazarIW B0 and Scorpius Peak in the intermediate loader,
+/// Gale Peak2 and BlazarU in the operational image over USB.
+pub(crate) fn dsbr_required(ver: &IntelVersionTlv) -> bool {
+    let step = (ver.cnvi_top >> 24) & 0x0f;
+    match ver.cnvi_top & 0x0fff {
+        0x900 | 0x901 => ver.img_type == IMG_TYPE_IML && step == 0x01,
+        0x910 | 0x930 => ver.img_type == IMG_TYPE_OPERATIONAL,
+        0xA00 => ver.img_type == IMG_TYPE_IML,
+        _ => false,
+    }
+}
+
+/// DSBR command parameters from the board's DSBR word: bit 0 enables
+/// it, bits 4..8 are the value. Platforms without the UEFI variable
+/// send the disabled default, as Linux does.
+pub(crate) fn dsbr_params(dsbr: u32) -> [u8; 2] {
+    [(dsbr & 1) as u8, ((dsbr >> 4) & 0x0f) as u8]
+}
+
+/// The board's DSBR word from the `UefiCnvCommonDSBR` UEFI variable
+/// (`struct btintel_dsbr { u8 header; u32 dsbr; }`), if it has one.
+fn board_dsbr() -> Option<u32> {
+    let guid = narf_efi::runtime::EfiGuid::new(
+        0xe65d_8884,
+        0xd4af,
+        0x4b20,
+        [0x8d, 0x03, 0x77, 0x2e, 0xcc, 0x3d, 0xa5, 0x31],
+    );
+    // SAFETY: called from the bind task, with runtime services
+    // installed for the life of the kernel.
+    let data = unsafe { narf_efi::runtime::get_variable("UefiCnvCommonDSBR", &guid) }.ok()?;
+    (data.len() == 5).then(|| u32::from_le_bytes([data[1], data[2], data[3], data[4]]))
+}
+
 /// Run the Intel firmware setup for a just-configured USB Bluetooth
 /// controller. On success the controller is running operational
 /// firmware (or already was) and the generic bring-up may proceed.
@@ -641,103 +848,279 @@ pub(crate) async fn setup_intel(
     event_dci: u8,
     product_id: u16,
 ) -> Result<(), IntelError> {
-    let fallback = uses_provisioned_fallback(product_id);
-
-    // `legacy` carries the legacy version for naming SfP / WsP images
-    // once the boot params give the device revision.
-    let (hw_variant, sbe_type, running_build, operational, mut base, legacy) =
-        match read_version(xhci, slot_id, interface, event_dci).await? {
-            Version::Tlv(ver) => {
-                // 0x1E and later load an intermediate loader (IML)
-                // first; that two-stage download is not implemented.
-                if !matches!(ver.hw_variant(), 0x17 | 0x18 | 0x19 | 0x1B | 0x1C | 0x1D) {
-                    return Err(IntelError::UnsupportedVariant);
-                }
-                let base = Some(tlv_firmware_base(&ver));
-                match ver.img_type {
-                    IMG_TYPE_OPERATIONAL => {
-                        (ver.hw_variant(), ver.sbe_type, (0, 0, 0), true, base, None)
-                    }
-                    IMG_TYPE_BOOTLOADER => {
-                        if ver.limited_cce != 0x00 {
-                            return Err(IntelError::LimitedCce);
-                        }
-                        if ver.sbe_type > 0x01 {
-                            return Err(IntelError::SecureBootEngine);
-                        }
-                        (
-                            ver.hw_variant(),
-                            ver.sbe_type,
-                            (
-                                ver.min_fw_build_nn,
-                                ver.min_fw_build_cw,
-                                ver.min_fw_build_yy,
-                            ),
-                            false,
-                            base,
-                            None,
-                        )
-                    }
-                    _ => return Err(IntelError::UnsupportedImage),
-                }
-            }
-            Version::Legacy(ver) => {
-                if ver.hw_platform != HW_PLATFORM {
-                    return Err(IntelError::UnsupportedPlatform);
-                }
-                // 0x07 / 0x08 are ROM parts patched from `.bseq`
-                // files (`btintel_legacy_rom_setup`), not implemented.
-                if !matches!(ver.hw_variant, 0x0B | 0x0C | 0x11 | 0x12 | 0x13 | 0x14) {
-                    return Err(IntelError::UnsupportedVariant);
-                }
-                let base = legacy_firmware_base(&ver, None);
-                match ver.fw_variant {
-                    FW_VARIANT_OPERATIONAL => (ver.hw_variant, 0, (0, 0, 0), true, base, Some(ver)),
-                    FW_VARIANT_BOOTLOADER => (
-                        ver.hw_variant,
-                        0,
-                        (ver.fw_build_num, ver.fw_build_ww, ver.fw_build_yy),
-                        false,
-                        base,
-                        Some(ver),
-                    ),
-                    _ => return Err(IntelError::UnsupportedImage),
-                }
-            }
-        };
-
-    if operational {
-        // Already running operational firmware: apply DDC if a pair
-        // is provisioned, and finish. Nothing here may fail the bind.
-        if let Some((_cap, Some(ddc_name))) = select_firmware(base.as_deref(), fallback) {
-            load_ddc(xhci, slot_id, interface, event_dci, &ddc_name).await;
-        }
-        return Ok(());
-    }
-
-    // Boot params (validates the bootloader is responsive and gives
-    // the device revision for the transcript).
-    let ret = btusb::send_command_and_await_complete(
+    let link = Link {
         xhci,
         slot_id,
         interface,
         event_dci,
-        OP_READ_BOOT_PARAMS,
-        &[],
-    )
-    .await?;
-    let boot_params = IntelBootParams::parse(&ret).ok_or(IntelError::BootParams)?;
-    if base.is_none() {
-        base = legacy
-            .as_ref()
-            .and_then(|ver| legacy_firmware_base(ver, Some(boot_params.dev_revid)));
+    };
+    if needs_initial_reset(product_id) {
+        link.command(OP_HCI_RESET, &[]).await?;
+    }
+    let fallback = uses_provisioned_fallback(product_id);
+    match read_version(xhci, slot_id, interface, event_dci).await? {
+        Version::Legacy(ver) => {
+            if ver.hw_platform != HW_PLATFORM {
+                return Err(IntelError::UnsupportedPlatform);
+            }
+            match ver.hw_variant {
+                0x07 | 0x08 => legacy_rom_setup(&link, &ver).await,
+                0x0B | 0x0C | 0x11..=0x14 => legacy_bootloader_setup(&link, &ver, fallback).await,
+                _ => Err(IntelError::UnsupportedVariant),
+            }
+        }
+        Version::Tlv(ver) => tlv_bootloader_setup(&link, ver, fallback).await,
+    }
+}
+
+/// The controller a setup talks to.
+struct Link<'a> {
+    xhci: &'a Xhci,
+    slot_id: u8,
+    interface: u8,
+    event_dci: u8,
+}
+
+impl Link<'_> {
+    async fn command(&self, opcode: u16, params: &[u8]) -> Result<Vec<u8>, IntelError> {
+        Ok(btusb::send_command_and_await_complete(
+            self.xhci,
+            self.slot_id,
+            self.interface,
+            self.event_dci,
+            opcode,
+            params,
+        )
+        .await?)
     }
 
-    let (cap, ddc_name) =
-        select_firmware(base.as_deref(), fallback).ok_or(IntelError::FirmwareUnavailable)?;
-    let view = narf_firmware::view_of(&cap).map_err(|_| IntelError::FirmwareUnavailable)?;
-    let image = view.bytes;
+    /// Wait for the Intel vendor event `subevent`, returning its
+    /// parameters after the subevent byte.
+    async fn vendor_event(&self, subevent: u8) -> Result<Vec<u8>, IntelError> {
+        let event = btusb::await_event(
+            self.xhci,
+            self.slot_id,
+            self.event_dci,
+            BOOT_WAIT_MS,
+            |event| {
+                if event.code == EVT_VENDOR && event.params.first() == Some(&subevent) {
+                    btusb::EventMatch::Take
+                } else {
+                    btusb::EventMatch::Skip
+                }
+            },
+        )
+        .await?;
+        Ok(event.params[1..].to_vec())
+    }
+}
 
+/// Legacy ROM parts (WP 0x07, StP 0x08): no download, only a `.bseq`
+/// patch replayed in manufacturer mode (`btintel_legacy_rom_setup`).
+/// A part with no patch file, or one already patched, runs its ROM
+/// firmware; a patch that fails partway is deactivated, as in Linux.
+async fn legacy_rom_setup(link: &Link<'_>, ver: &IntelVersion) -> Result<(), IntelError> {
+    if ver.fw_patch_num != 0 {
+        return Ok(());
+    }
+    let Some(cap) = rom_patch_names(ver)
+        .iter()
+        .find_map(|name| btusb::firmware_cap(name))
+    else {
+        return Ok(());
+    };
+    let view = narf_firmware::view_of(&cap).map_err(|_| IntelError::FirmwareUnavailable)?;
+    let file = view.bytes;
+    let steps = bseq_steps(file).ok_or(IntelError::FirmwareInvalid)?;
+
+    link.command(OP_MFG_MODE, &[0x01, 0x00]).await?;
+    let mut patched = false;
+    let mut failed = false;
+    for step in &steps {
+        let (p_off, p_len) = step.params;
+        let (e_off, e_len) = step.event_params;
+        match btusb::send_command_and_await_event(
+            link.xhci,
+            link.slot_id,
+            link.interface,
+            link.event_dci,
+            step.opcode,
+            &file[p_off..p_off + p_len],
+            step.event,
+        )
+        .await
+        {
+            Ok(got) if got == file[e_off..e_off + e_len] => {
+                patched |= step.opcode == OP_LOAD_PATCH;
+            }
+            _ => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    let exit = if failed {
+        MFG_EXIT_RESET_DEACTIVATE
+    } else if patched {
+        MFG_EXIT_RESET_ACTIVATE
+    } else {
+        MFG_EXIT
+    };
+    link.command(OP_MFG_MODE, &[0x00, exit]).await?;
+    if exit != MFG_EXIT {
+        // The reset restarts the controller; let what it queued go.
+        btusb::drain_pending_events(link.xhci, link.slot_id, link.event_dci, 200).await;
+    }
+    Ok(())
+}
+
+/// Legacy bootloader parts (SfP / WsP 0x0B / 0x0C, JfP … CcP
+/// 0x11–0x14): RSA-signed `.sfi` over secure send.
+async fn legacy_bootloader_setup(
+    link: &Link<'_>,
+    ver: &IntelVersion,
+    fallback: bool,
+) -> Result<(), IntelError> {
+    match ver.fw_variant {
+        FW_VARIANT_OPERATIONAL => {
+            // Already running: apply DDC if a file is there.
+            let base = legacy_firmware_base(ver, None);
+            if let Some((_cap, Some(ddc_name))) = select_firmware(base.as_deref(), fallback) {
+                load_ddc(link, &ddc_name).await;
+            }
+            Ok(())
+        }
+        FW_VARIANT_BOOTLOADER => {
+            let boot_params = read_boot_params(link).await?;
+            let base = legacy_firmware_base(ver, Some(boot_params.dev_revid));
+            let (cap, ddc_name) = select_firmware(base.as_deref(), fallback)
+                .ok_or(IntelError::FirmwareUnavailable)?;
+            let view = narf_firmware::view_of(&cap).map_err(|_| IntelError::FirmwareUnavailable)?;
+            download_and_boot(
+                link,
+                view.bytes,
+                ver.hw_variant,
+                0,
+                (ver.fw_build_num, ver.fw_build_ww, ver.fw_build_yy),
+            )
+            .await?;
+            if let Some(ddc_name) = &ddc_name {
+                load_ddc(link, ddc_name).await;
+            }
+            Ok(())
+        }
+        _ => Err(IntelError::UnsupportedImage),
+    }
+}
+
+/// TLV parts (`btintel_bootloader_setup_tlv`): download the image the
+/// version names and boot it; on hw variants 0x1E and later that
+/// first image is the intermediate loader (IML), which reports its
+/// own version and takes the operational image in a second
+/// download-and-boot.
+async fn tlv_bootloader_setup(
+    link: &Link<'_>,
+    mut ver: IntelVersionTlv,
+    fallback: bool,
+) -> Result<(), IntelError> {
+    if ver.hw_platform() != HW_PLATFORM {
+        return Err(IntelError::UnsupportedPlatform);
+    }
+    if !tlv_variant_supported(ver.hw_variant()) {
+        return Err(IntelError::UnsupportedVariant);
+    }
+    match ver.img_type {
+        IMG_TYPE_OPERATIONAL => {
+            let base = tlv_firmware_base(&ver);
+            if let Some((_cap, Some(ddc_name))) = select_firmware(Some(&base), fallback) {
+                load_ddc(link, &ddc_name).await;
+            }
+            return Ok(());
+        }
+        IMG_TYPE_BOOTLOADER => {
+            if ver.limited_cce != 0x00 {
+                return Err(IntelError::LimitedCce);
+            }
+        }
+        IMG_TYPE_IML => {}
+        _ => return Err(IntelError::UnsupportedImage),
+    }
+    if ver.sbe_type > 0x01 {
+        return Err(IntelError::SecureBootEngine);
+    }
+
+    // The provisioned pairs only ever stood in for a first-stage image.
+    tlv_download_stage(
+        link,
+        &ver,
+        fallback && ver.hw_variant() < FIRST_IML_HW_VARIANT,
+    )
+    .await?;
+    ver = read_tlv_version(link).await?;
+
+    if dsbr_required(&ver) {
+        let params = dsbr_params(board_dsbr().unwrap_or(0));
+        link.command(OP_SET_DSBR, &params).await?;
+    }
+
+    if ver.img_type == IMG_TYPE_IML {
+        tlv_download_stage(link, &ver, false).await?;
+    }
+
+    // Linux names the DDC from the version the IML (or the first
+    // boot) reported: the operational image's name.
+    let base = tlv_firmware_base(&ver);
+    if let Some((_cap, Some(ddc_name))) = select_firmware(Some(&base), false) {
+        load_ddc(link, &ddc_name).await;
+    }
+    Ok(())
+}
+
+/// Download the image `ver` names and boot it.
+async fn tlv_download_stage(
+    link: &Link<'_>,
+    ver: &IntelVersionTlv,
+    fallback: bool,
+) -> Result<(), IntelError> {
+    let base = tlv_firmware_base(ver);
+    let (cap, _ddc) =
+        select_firmware(Some(&base), fallback).ok_or(IntelError::FirmwareUnavailable)?;
+    let view = narf_firmware::view_of(&cap).map_err(|_| IntelError::FirmwareUnavailable)?;
+    download_and_boot(
+        link,
+        view.bytes,
+        ver.hw_variant(),
+        ver.sbe_type,
+        (
+            ver.min_fw_build_nn,
+            ver.min_fw_build_cw,
+            ver.min_fw_build_yy,
+        ),
+    )
+    .await
+}
+
+async fn read_tlv_version(link: &Link<'_>) -> Result<IntelVersionTlv, IntelError> {
+    let ret = link.command(OP_READ_VERSION, &[0xFF]).await?;
+    IntelVersionTlv::parse(&ret).ok_or(IntelError::Version)
+}
+
+async fn read_boot_params(link: &Link<'_>) -> Result<IntelBootParams, IntelError> {
+    let ret = link.command(OP_READ_BOOT_PARAMS, &[]).await?;
+    IntelBootParams::parse(&ret).ok_or(IntelError::BootParams)
+}
+
+/// Download `image` over secure send (unless its build already runs),
+/// wait for the bootloader's verdict, then boot it with the Intel
+/// Reset and wait for the bootup event (`btintel_download_fw_tlv`,
+/// `btintel_download_wait`, `btintel_boot`).
+async fn download_and_boot(
+    link: &Link<'_>,
+    image: &[u8],
+    hw_variant: u8,
+    sbe_type: u8,
+    running_build: (u8, u8, u8),
+) -> Result<(), IntelError> {
     let use_ecdsa = validate_css(image, hw_variant, sbe_type)?;
     let payload_offset = if hw_variant >= 0x17 {
         RSA_HEADER_LEN + ECDSA_HEADER_LEN
@@ -757,52 +1140,25 @@ pub(crate) async fn setup_intel(
     if !already_loaded {
         let fragments = header_fragments(image, use_ecdsa).ok_or(IntelError::FirmwareInvalid)?;
         for (fragment_type, offset, len) in fragments {
-            secure_send(
-                xhci,
-                slot_id,
-                interface,
-                event_dci,
-                fragment_type,
-                &image[offset..offset + len],
-            )
-            .await?;
+            secure_send(link, fragment_type, &image[offset..offset + len]).await?;
         }
         let payload =
             payload_fragments(image, payload_offset).ok_or(IntelError::FirmwareInvalid)?;
         for (offset, len) in payload {
-            secure_send(
-                xhci,
-                slot_id,
-                interface,
-                event_dci,
-                0x01,
-                &image[offset..offset + len],
-            )
-            .await?;
+            secure_send(link, 0x01, &image[offset..offset + len]).await?;
+        }
+        // `struct intel_secure_send_result { u8 result; __le16 opcode;
+        // u8 status; }`: anything but zeros means the image was refused.
+        let verdict = link.vendor_event(SUBEVT_SECURE_SEND_RESULT).await?;
+        if verdict.first().copied().unwrap_or(1) != 0 || verdict.get(3).copied().unwrap_or(0) != 0 {
+            return Err(IntelError::FirmwareRejected);
         }
     }
 
-    // Boot the downloaded image (Intel Reset with a boot address).
     let mut params = [0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0];
     params[4..8].copy_from_slice(&boot_param.to_le_bytes());
-    btusb::send_command_and_await_complete(
-        xhci,
-        slot_id,
-        interface,
-        event_dci,
-        OP_INTEL_RESET,
-        &params,
-    )
-    .await?;
-
-    if let Some(ddc_name) = &ddc_name {
-        load_ddc(xhci, slot_id, interface, event_dci, ddc_name).await;
-    }
-
-    // The boot emits an asynchronous vendor bootup event (0xFF/0x02);
-    // drain it (and anything else queued) so the generic bring-up's
-    // first Command Complete is the next event read.
-    btusb::drain_pending_events(xhci, slot_id, event_dci, 200).await;
+    link.command(OP_INTEL_RESET, &params).await?;
+    link.vendor_event(SUBEVT_BOOTUP).await?;
     Ok(())
 }
 
