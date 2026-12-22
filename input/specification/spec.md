@@ -167,7 +167,11 @@ All code is derived strictly from the references below.
   `DeviceNode::dispatch` sets/clears bits for `EV_LED` events and
   toggles the matching bit on a lock-key (Caps/Num/Scroll) press, which
   clients read as an `EV_LED` event after the key's. An `EV_LED` with the
-  state an LED already has is no event.
+  state an LED already has is no event. LINUX-GAP: the LED event is in the
+  key's own frame, where Linux's keyboard handler sends it in one of its own,
+  and it comes while a client holds the grab too, which Linux's handler never
+  hears of. LINUX-GAP: a HID keyboard key mapped to `KEY_RESERVED` still
+  reports `MSC_SCAN`.
   On every change the core invokes the producer's registered LED
   sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
   producer polls `led_state` from its own pump (I2C-HID). evdev
