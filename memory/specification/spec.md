@@ -2099,7 +2099,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   encodes exactly as before memory types existed. Memory-type bits are
   disjoint from the PKS key field (59..=62), NX, USER, WRITABLE and the
   aarch64 AP/GP bits; a type never grants write or execute permission
-  (aarch64 non-cacheable types force UXN|PXN like Linux arm64). User leaves
+  (aarch64 non-cacheable types force UXN|PXN like Linux arm64). Every aarch64
+  user leaf carries PXN: EL1 never executes a user page. User leaves
   never select `ATTR_TAGGED`; a future `PROT_MTE` must refuse non-write-back
   regions as Linux `arch_validate_flags` refuses non-RAM VMAs.
 - Large x86_64 leaves carry their PAT bit at 12 (`protval_4k_2_large`);

@@ -2813,9 +2813,9 @@ fn user_huge_leaf_flags(
 /// [`user_leaf_flags`] for aarch64's descriptor bits.
 ///
 /// aarch64 spells the same three decisions differently — EL0 access is an AP
-/// field rather than a USER bit, and "not executable" is UXN plus PXN rather
-/// than one NX bit — which is why the two arches' sites never shared code and
-/// each accumulated its own dozen-odd copies.
+/// field rather than a USER bit, and "not executable" is UXN rather than NX,
+/// with PXN on every user page — which is why the two arches' sites never
+/// shared code and each accumulated its own dozen-odd copies.
 ///
 /// The memory type comes from `phys` exactly as on x86_64. Write-back is
 /// `AttrIndx` 0, which the paging layer's `ATTR_NORMAL` default already is,
@@ -2833,8 +2833,11 @@ fn user_leaf_flags(
     } else {
         PtFlags::AP_RO_EL0
     };
+    // No user page is executable at EL1, whatever EL0 may do with it: Linux's
+    // user protections all carry `PTE_PXN` (`asm/pgtable-prot.h`).
+    flags = flags | PtFlags::PXN;
     if !perms.contains(RegionPerms::EXEC) {
-        flags = flags | PtFlags::UXN | PtFlags::PXN;
+        flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {
         // Guarded Page: an indirect branch into this page must land on a `BTI`
         // (or `PACIASP`/`PACIBSP`) instruction or the CPU takes a Branch Target
@@ -3428,8 +3431,10 @@ impl AddressSpace {
     /// the low-address hardening Linux gets from `mmap_min_addr` — the
     /// null page and the first 64 KiB stay unmappable so a null
     /// dereference faults instead of landing in user-controlled memory.
-    /// Policy is enforced at the syscall boundary (`sys_mmap` MAP_FIXED
-    /// and `sys_mremap` MREMAP_FIXED), not in `map_region` —
+    /// Policy is enforced where a user names an address (`sys_mmap`
+    /// MAP_FIXED, `sys_mremap` MREMAP_FIXED, `sys_shmat`, the ELF
+    /// loader's `PT_LOAD` segments and the IA-32 heap that starts after
+    /// them), not in `map_region` —
     /// kernel-internal callers and unit tests still place structural
     /// regions at low VAs.
     pub const USER_FIXED_FLOOR: u64 = 0x1_0000;

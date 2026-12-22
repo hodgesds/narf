@@ -225,6 +225,8 @@ pub fn install_tlb_shootdown_bridge();
 pub fn install_resched_ipi(); // notification-only; no queue work in hard IRQ
 pub fn rcu_expedite_ipi();     // expedited-RCU request -> resched_current()
 
+/// `pages` 4 KiB pages from `va`. No address is special, 0 included; only a
+/// range of no pages sends nothing.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn ipi::shoot_range_mask(
     va: u64,

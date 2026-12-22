@@ -110,6 +110,22 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    // An address is `do_mmap(MAP_FIXED)`, whose `security_mmap_addr` refuses
+    // one below `mmap_min_addr`. `do_shmat` has looked for an overlap (EINVAL)
+    // before that.
+    if base != 0 {
+        if let Some(as_ref) = current_address_space() {
+            if base < user_fixed_floor(&as_ref) {
+                let overlaps = flg & SHM_REMAP == 0
+                    && !as_ref
+                        .perms_intersecting(VirtAddr::new(base), reserve_len)
+                        .is_empty();
+                shm_cancel_attach(object);
+                ctx.set_return(errno_ret(if overlaps { EINVAL } else { EPERM }));
+                return;
+            }
+        }
+    }
 
     let vtable = match shmem_vtable() {
         Some(vtable) => vtable,

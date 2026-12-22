@@ -463,7 +463,8 @@ ELF `PT_LOAD` construction follows Linux's BSS split: file-image pages are
 materialized, the unused tail of the final file page is zero-filled, and every
 following full page through `p_memsz` is private anonymous demand-zero memory.
 Untouched BSS therefore consumes neither a frame nor fork-COW ownership, while
-first access observes zeroes with the segment's original permissions.
+first access observes zeroes with the segment's original permissions. A segment
+with a zero `p_memsz` maps nothing.
 
 The stat family (`stat`, `lstat`, `fstat`, `newfstatat`) writes the
 architecture's uapi `struct stat`: the 144-byte x86_64 layout
@@ -1614,7 +1615,8 @@ validation order. `shmat(2)` validates signed ids and address shape first,
 rounds `SHM_RND` addresses to `SHMLBA`, requires a non-null address for
 `SHM_REMAP`, ignores otherwise unknown attach bits, and checks the requested
 read/write/execute permission before mapping. A fixed attach rejects overlap
-with `EINVAL` unless `SHM_REMAP` is present; replacement, registration, and
+with `EINVAL` unless `SHM_REMAP` is present, then an address below the lowest
+one `mmap` gives (`USER_FIXED_FLOOR`) with `EPERM`; replacement, registration, and
 materialization maintain exact rollback and backing-lifetime accounting. Like
 a `MAP_FIXED` `mmap`, `SHM_REMAP` retires the file-mapping owner rows (§3.2)
 of what it replaces in the same VMA transaction, and with them the lifetime
@@ -4138,9 +4140,13 @@ an address space of its own class (`load_elf_into_at_file` answers
   loader run directly; randomized by the user-image slot) and whether it
   wants `READ_IMPLIES_EXEC` (no PT_GNU_STACK). Fork copies the entry and the
   address-space drop hook removes it. `brk(2)` on an IA-32 address space grows
-  from `start_brk` up to the mmap floor.
+  from `start_brk` up to the mmap floor; an image whose `start_brk` is below
+  the lowest mappable address has no heap, and its break stays where it is.
 - `MAP_FIXED`/`MREMAP_FIXED` in an IA-32 address space may name any address
   from `COMPAT32_MMAP_MIN_ADDR` (64 KiB, Linux's default `mmap_min_addr`).
+- The same floors hold for the address of `shmat(2)` and for every nonempty
+  PT_LOAD of a program or its interpreter at its load address: below them both
+  are `EPERM` (`security_mmap_addr`).
 - `MAP_FIXED`/`MREMAP_FIXED` in a 64-bit address space may name any address
   from `USER_FIXED_FLOOR` (64 KiB, Linux's default `mmap_min_addr`). The floor
   was 512 GiB while PML4[0] carried the kernel low identity map; e9011c1 left
