@@ -37,6 +37,10 @@ pub const VIRTIO_SCSI_S_TRANSPORT_FAILURE: u8 = 6;
 pub const VIRTIO_SCSI_S_TARGET_FAILURE: u8 = 7;
 pub const VIRTIO_SCSI_S_NEXUS_FAILURE: u8 = 8;
 pub const VIRTIO_SCSI_S_FAILURE: u8 = 9;
+/// Response codes of a task-management function only.
+pub const VIRTIO_SCSI_S_FUNCTION_SUCCEEDED: u8 = 10;
+pub const VIRTIO_SCSI_S_FUNCTION_REJECTED: u8 = 11;
+pub const VIRTIO_SCSI_S_INCORRECT_LUN: u8 = 12;
 
 /// SCSI REPORT LUNS opcode (SPC-4 §6.33).
 pub const SCSI_OP_REPORT_LUNS: u8 = 0xA0;

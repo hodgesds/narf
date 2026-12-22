@@ -8,14 +8,21 @@
 //! Modern transitional virtio-scsi PCI device id: `0x1040 + 8 = 0x1048`.
 //!
 //! Live surface: controlq (queue 0) + eventq (queue 1) + the first
-//! command queue (queue 2). `submit_cmd` builds a request /
-//! response descriptor chain on the cmd queue and polls used.
-//! `submit_tmf` does the same on the controlq for task-management.
+//! command queue (queue 2). `command` builds a request / response
+//! descriptor chain on a command queue and polls used. `submit_tmf` does
+//! the same on the controlq for task-management.
+//!
+//! Each logical unit found at probe is registered with
+//! [`narf_block::scsi_device`], for `/dev/sg*`. LINUX-GAP: none becomes a
+//! block device, as there is no `sd` over this driver yet.
 
-use core::sync::atomic::{compiler_fence, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 extern crate alloc;
 
+use narf_block::scsi_device::{
+    self, host_status, ResetScope, ScsiData, ScsiInfo, ScsiResult, ScsiTransport,
+};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
@@ -27,6 +34,7 @@ use crate::pci::{
     VirtioRegion, CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::req_gate::ReqGate;
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -60,12 +68,15 @@ const EVENT_BUFFERS: usize = 4;
 /// `struct virtio_scsi_event` wire size (event, reason, lun[8]).
 const EVENT_LEN: usize = 16;
 
-/// One extra command queue beyond cmdq[0], with its own scratch
-/// pool so concurrent submits never share request/response slots.
+/// The most data one command carries.
+const MAX_TRANSFER: usize = 128 * 1024;
+
+/// One extra command queue beyond cmdq[0].
 pub struct ScsiCmdQueue {
     q: IrqSafeSpinLock<Option<Virtqueue>>,
+    /// One command at a time.
+    gate: AtomicBool,
     _buf: DmaBuffer,
-    pool: DmaBuffer,
     notify_off: u16,
     idx: u16,
 }
@@ -86,6 +97,11 @@ pub struct VirtioScsiPci {
     #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     eventq: IrqSafeSpinLock<Option<Virtqueue>>,
     cmdq: IrqSafeSpinLock<Option<Virtqueue>>,
+    cmd_gate: AtomicBool,
+    /// Guards `pool` and the order on the controlq.
+    ctrl_gate: AtomicBool,
+    dma: DmaDevice,
+    next_id: AtomicU64,
     extra_cmdqs: alloc::vec::Vec<ScsiCmdQueue>,
     next_cmdq: AtomicUsize,
     pub config: Option<crate::scsi_config::ScsiConfig>,
@@ -95,8 +111,7 @@ pub struct VirtioScsiPci {
     _ctrl_buf: DmaBuffer,
     _event_buf: DmaBuffer,
     _cmd_buf: DmaBuffer,
-    /// Per-cmd scratch: 4 KiB enough for one inflight req + resp +
-    /// data slot (request at +0, response at +0x800, data at +0x1000).
+    /// Task-management scratch (request at +0, response at +0x800).
     pool: DmaBuffer,
     ctrl_notify_off: u16,
     cmd_notify_off: u16,
@@ -134,7 +149,7 @@ impl VirtioScsiPci {
 
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
         // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
-        // INOUT (submit_cmd already chains data-out + data-in),
+        // INOUT (a command names the way its data go),
         // HOTPLUG and CHANGE (eventq buffers below) (#4106);
         // FEATURES_OK verified, FAILED on rejection.
         // SAFETY: caller-owned device.
@@ -190,16 +205,10 @@ impl VirtioScsiPci {
                 break;
             };
             q.set_event_idx(event_idx);
-            let epool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
-                .map_err(|_| VirtioPciError::BarMapFailed)?;
-            // SAFETY: page-sized DMA.
-            unsafe {
-                core::ptr::write_bytes(epool.cpu_mut_ptr::<u8>(), 0, 8192);
-            }
             extra_cmdqs.push(ScsiCmdQueue {
                 q: IrqSafeSpinLock::new(Some(q)),
+                gate: AtomicBool::new(false),
                 _buf: buf,
-                pool: epool,
                 notify_off: nof,
                 idx,
             });
@@ -225,12 +234,8 @@ impl VirtioScsiPci {
         unsafe {
             core::ptr::write_bytes(event_pool.cpu_mut_ptr::<u8>(), 0, 4096);
         }
-        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+        let pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        // SAFETY: page-sized DMA.
-        unsafe {
-            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
-        }
 
         let dev = Self {
             common,
@@ -239,6 +244,10 @@ impl VirtioScsiPci {
             ctrlq: IrqSafeSpinLock::new(Some(ctrlq)),
             eventq: IrqSafeSpinLock::new(Some(eventq)),
             cmdq: IrqSafeSpinLock::new(Some(cmdq)),
+            cmd_gate: AtomicBool::new(false),
+            ctrl_gate: AtomicBool::new(false),
+            dma,
+            next_id: AtomicU64::new(1),
             extra_cmdqs,
             next_cmdq: AtomicUsize::new(0),
             config,
@@ -357,171 +366,131 @@ impl VirtioScsiPci {
         Ok(v)
     }
 
-    /// Submit a single SCSI command via the first request queue.
-    /// `data_in_len` > 0 → the device writes `data_in_len` bytes of
-    /// data after the response. Returns the decoded response.
-    pub fn submit_cmd(
+    /// Send one command and wait for its response, `timeout_ms` at most. One
+    /// that takes longer is aborted.
+    pub fn command(
         &self,
         target: u8,
         lun: u16,
-        cdb: &[u8; CDB_SIZE],
-        data_in_len: u32,
-        data_out: &[u8],
-    ) -> Result<(CmdRespDecoded, alloc::vec::Vec<u8>), VirtioPciError> {
-        if data_in_len > 4096 || data_out.len() > 4096 {
-            return Err(VirtioPciError::QueueTooSmall);
+        cdb: &[u8],
+        data: ScsiData<'_>,
+        timeout_ms: u32,
+    ) -> Result<VirtioScsiCmdResp, VirtioPciError> {
+        const OFF_RESP: usize = 0x80;
+        const OFF_DATA: usize = 0x200;
+        const REQ_LEN: usize = core::mem::size_of::<VirtioScsiCmdReq>();
+        const RESP_LEN: usize = core::mem::size_of::<VirtioScsiCmdResp>();
+        const _: () = assert!(REQ_LEN <= OFF_RESP && OFF_RESP + RESP_LEN <= OFF_DATA);
+
+        let len = data.len();
+        if cdb.len() > CDB_SIZE || len > MAX_TRANSFER {
+            return Err(VirtioPciError::RequestTooLarge);
         }
-        // Round-robin across command queues (#4106); each extra
-        // queue has its own scratch pool.
-        if let Some(cfg) = self.config {
-            let segs = 2 + u32::from(!data_out.is_empty()) + u32::from(data_in_len > 0);
-            if segs > cfg.seg_max {
-                return Err(VirtioPciError::QueueTooSmall);
+        let mut full_cdb = [0u8; CDB_SIZE];
+        full_cdb[..cdb.len()].copy_from_slice(cdb);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = encode_cmd_req(target, lun, id, wire::VIRTIO_SCSI_S_SIMPLE, full_cdb);
+
+        let buf = narf_io::dma_alloc_coherent(&self.dma, OFF_DATA + len, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::OutOfMemory)?;
+        // SAFETY: a zeroed buffer of `OFF_DATA + len` bytes that no device has
+        // been told of; the packed request is plain bytes.
+        unsafe {
+            buf.cpu_mut_ptr::<VirtioScsiCmdReq>().write_unaligned(req);
+            if let ScsiData::Out(from) = &data {
+                core::ptr::copy_nonoverlapping(
+                    from.as_ptr(),
+                    buf.cpu_mut_ptr::<u8>().add(OFF_DATA),
+                    len,
+                );
             }
         }
+        let desc = |offset: usize, len: usize, flags| VirtqDesc {
+            addr: buf.dma_addr_at(offset as u64).raw(),
+            len: len as u32,
+            flags,
+            next: 0,
+        };
+        // What the device reads comes before what it writes.
+        let request = desc(0, REQ_LEN, 0);
+        let response = desc(OFF_RESP, RESP_LEN, VIRTQ_DESC_F_WRITE);
+        let chain = match &data {
+            _ if len == 0 => [Some(request), Some(response), None],
+            ScsiData::Out(_) => [Some(request), Some(desc(OFF_DATA, len, 0)), Some(response)],
+            _ => [
+                Some(request),
+                Some(response),
+                Some(desc(OFF_DATA, len, VIRTQ_DESC_F_WRITE)),
+            ],
+        };
+        let chain: alloc::vec::Vec<VirtqDesc> = chain.into_iter().flatten().collect();
+
+        // Round-robin across command queues (#4106).
         let sel = self.next_cmdq.fetch_add(1, Ordering::Relaxed) % self.cmd_queue_count();
-        let (cmdq_lock, pool, cmd_notify_off, cmd_idx) = if sel == 0 {
-            (&self.cmdq, &self.pool, self.cmd_notify_off, CMDQ0_IDX)
+        let (queue, gate, notify_off, idx) = if sel == 0 {
+            (&self.cmdq, &self.cmd_gate, self.cmd_notify_off, CMDQ0_IDX)
         } else {
             let e = &self.extra_cmdqs[sel - 1];
-            (&e.q, &e.pool, e.notify_off, e.idx)
+            (&e.q, &e.gate, e.notify_off, e.idx)
         };
-        let pool_phys = pool.dma_addr().raw();
-        let req_phys = pool_phys;
-        let resp_phys = pool_phys + 0x800;
-        let data_phys = pool_phys + 0x1000;
-
-        // Build req + resp via the wire helper, then DMA-write the
-        // packed struct as raw bytes.
-        let req = encode_cmd_req(target, lun, 0xCAFE_BABE, wire::VIRTIO_SCSI_S_SIMPLE, *cdb);
-        let req_size = core::mem::size_of::<VirtioScsiCmdReq>();
-        // SAFETY: identity-mapped DMA, packed struct is plain old data.
-        unsafe {
-            let src = &req as *const _ as *const u8;
-            for i in 0..req_size {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(req_phys + i as u64).kernel_mut_ptr::<u8>(),
-                    *src.add(i),
-                );
-            }
-            core::ptr::write_bytes(
-                narf_memory::PhysAddr::new(resp_phys).kernel_mut_ptr::<u8>(),
-                0,
-                core::mem::size_of::<VirtioScsiCmdResp>(),
-            );
-            for (i, &b) in data_out.iter().enumerate() {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(data_phys + i as u64).kernel_mut_ptr::<u8>(),
-                    b,
-                );
-            }
-        }
-
-        // Build descriptor chain.
-        let mut descs: alloc::vec::Vec<VirtqDesc> = alloc::vec::Vec::with_capacity(4);
-        descs.push(VirtqDesc {
-            addr: req_phys,
-            len: req_size as u32,
-            flags: 0,
-            next: 0,
-        });
-        if !data_out.is_empty() {
-            descs.push(VirtqDesc {
-                addr: data_phys,
-                len: data_out.len() as u32,
-                flags: 0,
-                next: 0,
-            });
-        }
-        descs.push(VirtqDesc {
-            addr: resp_phys,
-            len: core::mem::size_of::<VirtioScsiCmdResp>() as u32,
-            flags: VIRTQ_DESC_F_WRITE,
-            next: 0,
-        });
-        if data_in_len > 0 {
-            descs.push(VirtqDesc {
-                addr: data_phys,
-                len: data_in_len,
-                flags: VIRTQ_DESC_F_WRITE,
-                next: 0,
-            });
-        }
+        let _gate = ReqGate::acquire(gate);
         let head = {
-            let mut g = cmdq_lock.lock();
+            let mut g = queue.lock();
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
-            q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
+            q.add_buffer(&chain)
+                .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        let off = (cmd_notify_off as u64) * (self.notify_off_multiplier as u64);
         compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
-            self.notify.write16(off, cmd_idx);
+            self.notify.write16(
+                u64::from(notify_off) * u64::from(self.notify_off_multiplier),
+                idx,
+            );
         }
-
-        // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
-        // while waiting for the device to publish a used-ring entry.
-        let mut q_err = false;
-        let done = narf_scheduler::responsive_spin_until(
-            || {
-                let elem = {
-                    let mut g = cmdq_lock.lock();
-                    match g.as_mut() {
-                        Some(q) => q.poll_used(),
-                        None => {
-                            q_err = true;
+        let ended_by = |ms: u64| {
+            narf_scheduler::responsive_spin_until(
+                || {
+                    let mut g = queue.lock();
+                    let Some(q) = g.as_mut() else { return false };
+                    while let Some((used, _)) = q.poll_used() {
+                        // Another one is a command that was given up.
+                        q.free_chain(used);
+                        if used == u32::from(head) {
                             return true;
                         }
                     }
-                };
-                matches!(elem, Some((id, _)) if id == head as u32)
-            },
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if q_err {
-            return Err(VirtioPciError::NoQueues);
-        }
-        if !done {
-            return Err(VirtioPciError::QueueTooSmall);
-        }
-        // Read back response.
-        let mut resp = VirtioScsiCmdResp {
-            sense_len: 0,
-            residual: 0,
-            status_qualifier: 0,
-            status: 0,
-            response: 0,
-            sense: [0u8; SENSE_SIZE],
+                    false
+                },
+                narf_time::Deadline::after_ms(ms),
+            )
         };
-        // SAFETY: identity-mapped DMA.
-        unsafe {
-            let p = narf_memory::PhysAddr::new(resp_phys).kernel_ptr::<u8>();
-            resp.sense_len = core::ptr::read_volatile(p.add(0) as *const u32);
-            resp.residual = core::ptr::read_volatile(p.add(4) as *const u32);
-            resp.status_qualifier = core::ptr::read_volatile(p.add(8) as *const u16);
-            resp.status = core::ptr::read_volatile(p.add(10));
-            resp.response = core::ptr::read_volatile(p.add(11));
-            for i in 0..SENSE_SIZE {
-                resp.sense[i] = core::ptr::read_volatile(p.add(12 + i));
+        let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
+        if !ended_by(timeout.into()) {
+            // `virtscsi_abort`.
+            let _ = self.submit_tmf(wire::VIRTIO_SCSI_T_TMF_ABORT_TASK, target, lun, id);
+            if !ended_by(1_000) {
+                // The device may still write there.
+                core::mem::forget(buf);
             }
+            return Err(VirtioPciError::CompletionTimeout);
         }
-        let decoded = decode_cmd_resp(&resp);
-
-        // Pull data-in if any.
-        let mut data_in = alloc::vec![0u8; data_in_len as usize];
-        // SAFETY: same.
-        unsafe {
-            for (i, slot) in data_in.iter_mut().enumerate().take(data_in_len as usize) {
-                *slot = core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(data_phys + i as u64).kernel_ptr::<u8>(),
+        // SAFETY: the device has given the buffer back; both reads are inside
+        // it, and any bytes are a valid packed response.
+        let resp = unsafe {
+            if let ScsiData::In(to) = data {
+                core::ptr::copy_nonoverlapping(
+                    buf.cpu_ptr::<u8>().add(OFF_DATA),
+                    to.as_mut_ptr(),
+                    len,
                 );
             }
-        }
-        let mut g = cmdq_lock.lock();
-        if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
-        }
-        Ok((decoded, data_in))
+            buf.cpu_ptr::<u8>()
+                .add(OFF_RESP)
+                .cast::<VirtioScsiCmdResp>()
+                .read_unaligned()
+        };
+        Ok(resp)
     }
 
     /// Issue a Task-Management Function on the controlq.
@@ -532,6 +501,7 @@ impl VirtioScsiPci {
         lun: u16,
         tag: u64,
     ) -> Result<u8, VirtioPciError> {
+        let _gate = ReqGate::acquire(&self.ctrl_gate);
         let req = encode_tmf_req(subtype, target, lun, tag);
         let req_size = core::mem::size_of::<VirtioScsiCtrlTmfReq>();
         let pool_phys = self.pool.dma_addr().raw();
@@ -599,7 +569,7 @@ impl VirtioScsiPci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
-            return Err(VirtioPciError::QueueTooSmall);
+            return Err(VirtioPciError::CompletionTimeout);
         }
         // SAFETY: identity-mapped DMA.
         let response = unsafe {
@@ -621,7 +591,18 @@ impl VirtioScsiPci {
         alloc_len: u32,
     ) -> Result<(CmdRespDecoded, alloc::vec::Vec<u8>), VirtioPciError> {
         let cdb = wire::build_report_luns_cdb(alloc_len);
-        self.submit_cmd(target, 0, &cdb, alloc_len, &[])
+        let mut list = alloc::vec![0u8; alloc_len as usize];
+        let resp = self.command(target, 0, &cdb, ScsiData::In(&mut list), 1_000)?;
+        Ok((decode_cmd_resp(&resp), list))
+    }
+
+    /// The most bytes a command may carry for this device.
+    fn max_transfer(&self) -> u32 {
+        let sectors = self.config.map_or(0, |c| c.max_sectors);
+        match sectors {
+            0 => MAX_TRANSFER as u32,
+            n => n.saturating_mul(512).min(MAX_TRANSFER as u32),
+        }
     }
 }
 
@@ -653,7 +634,166 @@ unsafe fn setup_queue(
     Ok((buf, q, notify_off))
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioScsiPci>> = IrqSafeSpinLock::new(None);
+/// One target's logical unit, for [`narf_block::scsi_device`].
+struct LogicalUnit {
+    host: &'static VirtioScsiPci,
+    target: u8,
+    lun: u16,
+}
+
+/// `virtscsi_complete_cmd`: the result of a command from its response.
+fn result_of(resp: &VirtioScsiCmdResp, len: u32) -> ScsiResult {
+    let host = match resp.response {
+        wire::VIRTIO_SCSI_S_OK => host_status::DID_OK,
+        wire::VIRTIO_SCSI_S_ABORTED => host_status::DID_ABORT,
+        wire::VIRTIO_SCSI_S_BAD_TARGET | wire::VIRTIO_SCSI_S_TARGET_FAILURE => {
+            host_status::DID_BAD_TARGET
+        }
+        wire::VIRTIO_SCSI_S_RESET => host_status::DID_RESET,
+        wire::VIRTIO_SCSI_S_BUSY => host_status::DID_BUS_BUSY,
+        wire::VIRTIO_SCSI_S_TRANSPORT_FAILURE => host_status::DID_TRANSPORT_DISRUPTED,
+        wire::VIRTIO_SCSI_S_NEXUS_FAILURE => host_status::DID_OK,
+        _ => host_status::DID_ERROR,
+    };
+    let sense_len = (resp.sense_len as usize).min(SENSE_SIZE);
+    let sense = resp.sense;
+    let mut r = ScsiResult::device(resp.status, resp.residual.min(len), &sense[..sense_len]);
+    r.host = host;
+    if resp.response == wire::VIRTIO_SCSI_S_NEXUS_FAILURE {
+        r.status = narf_block::scsi::STATUS_RESERVATION_CONFLICT;
+    }
+    r
+}
+
+impl ScsiTransport for LogicalUnit {
+    fn execute(&self, cdb: &[u8], data: ScsiData<'_>, timeout_ms: u32) -> ScsiResult {
+        let len = data.len() as u32;
+        match self
+            .host
+            .command(self.target, self.lun, cdb, data, timeout_ms)
+        {
+            Ok(resp) => result_of(&resp, len),
+            Err(VirtioPciError::CompletionTimeout) => {
+                ScsiResult::host(host_status::DID_TIME_OUT, len)
+            }
+            Err(_) => ScsiResult::host(host_status::DID_ERROR, len),
+        }
+    }
+
+    fn max_transfer(&self) -> u32 {
+        self.host.max_transfer()
+    }
+
+    /// `virtscsi_device_reset`, the only reset it has.
+    fn reset(&self, scope: ResetScope) -> bool {
+        // FUNCTION COMPLETE and FUNCTION SUCCEEDED.
+        scope == ResetScope::Device
+            && matches!(
+                self.host.submit_tmf(
+                    wire::VIRTIO_SCSI_T_TMF_LOGICAL_UNIT_RESET,
+                    self.target,
+                    self.lun,
+                    0,
+                ),
+                Ok(wire::VIRTIO_SCSI_S_OK | wire::VIRTIO_SCSI_S_FUNCTION_SUCCEEDED)
+            )
+    }
+}
+
+/// The logical units in a REPORT LUNS parameter list that this driver can
+/// name: those of one level.
+fn reported_luns(list: &[u8]) -> alloc::vec::Vec<u16> {
+    let Some((header, entries)) = list.split_at_checked(8) else {
+        return alloc::vec::Vec::new();
+    };
+    let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    entries[..len.min(entries.len())]
+        .chunks_exact(8)
+        .filter(|e| e[2..] == [0; 6])
+        .filter_map(|e| match e[0] >> 6 {
+            // Peripheral device addressing on bus 0, and flat space.
+            0 if e[0] == 0 => Some(u16::from(e[1])),
+            1 => Some(u16::from_be_bytes([e[0] & 0x3f, e[1]])),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Look for logical units on every target and register them
+/// (`scsi_scan_host`).
+fn scan(host: &'static VirtioScsiPci, device: &BusDevice) {
+    use narf_filesystem::sysfs::block_host::{self, VirtioDevice};
+    let mut template = ScsiInfo {
+        host_no: scsi_device::alloc_host_numbers(1),
+        host_name: "Virtio SCSI HBA",
+        proc_name: "virtio_scsi",
+        cmd_per_lun: host
+            .config
+            .map_or(1, |c| c.cmd_per_lun.clamp(1, u16::MAX.into()) as u16),
+        queue_depth: 1,
+        sg_tablesize: (host.max_transfer() / 4096).max(1) as u16,
+        ..Default::default()
+    };
+    if let narf_bus::BusAddr::Pcie(pci) = device.addr {
+        let index = block_host::alloc_virtio_index();
+        template.bus_name = alloc::format!("virtio{index}");
+        template.sysfs_parent = block_host::publish_virtio_device(&VirtioDevice {
+            pci,
+            index,
+            device: u32::from(device.id.device - 0x1040),
+            vendor: u32::from(device.id.subsystem_vendor),
+            driver: "virtio_scsi",
+            features: [host.negotiated, 0],
+            status: device_status,
+        });
+    }
+    let last_target = host.config.map_or(0, |c| c.max_target.min(255));
+    for target in 0..=last_target {
+        let target = target as u8;
+        let unit = |lun| LogicalUnit { host, target, lun };
+        // LUN 0 answers for the target, with a logical unit there or not.
+        let mut inquiry = [0u8; 36];
+        let r = unit(0).execute(
+            &narf_block::scsi::inquiry(false, 0, 36),
+            ScsiData::In(&mut inquiry),
+            1_000,
+        );
+        if r.host != host_status::DID_OK {
+            continue;
+        }
+        let mut luns = match host.report_luns(target, 8 + 8 * 256) {
+            Ok((resp, list)) if resp.response == wire::VIRTIO_SCSI_S_OK && resp.status == 0 => {
+                reported_luns(&list)
+            }
+            _ => alloc::vec![0],
+        };
+        luns.sort_unstable();
+        luns.dedup();
+        for lun in luns {
+            let unit = unit(lun);
+            let Some(inquiry) = scsi_device::inquire(&unit) else {
+                continue;
+            };
+            let mut info = ScsiInfo {
+                id: target.into(),
+                lun: lun.into(),
+                ..template.clone()
+            };
+            info.set_inquiry(&inquiry);
+            scsi_device::add(info, alloc::sync::Arc::new(unit));
+        }
+    }
+}
+
+/// Live `device_status` of the controller, for sysfs (`vp_get_status`).
+fn device_status() -> u8 {
+    // SAFETY: the common configuration of an installed controller, which
+    // stays mapped.
+    with_controller(|c| unsafe { c.common.read8(CC_DEVICE_STATUS) }).unwrap_or(0)
+}
+
+/// The controller, which is never taken away once installed.
+static CONTROLLER: IrqSafeSpinLock<Option<&'static VirtioScsiPci>> = IrqSafeSpinLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLER.lock().is_some() {
@@ -674,7 +814,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
-    *CONTROLLER.lock() = Some(dev);
+    let host: &'static VirtioScsiPci = alloc::boxed::Box::leak(alloc::boxed::Box::new(dev));
+    *CONTROLLER.lock() = Some(host);
+    scan(host, &device);
     Ok(())
 }
 
@@ -694,5 +836,6 @@ pub fn is_probed() -> bool {
 }
 
 pub fn with_controller<R>(f: impl FnOnce(&VirtioScsiPci) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(f)
+    let host = *CONTROLLER.lock();
+    host.map(f)
 }
