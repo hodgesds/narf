@@ -1596,52 +1596,24 @@ pub fn open_fds(task_id: u64) -> Vec<u32> {
 /// bytes are exactly the kernel struct (the speeds live at offset 52+).
 const KERNEL_TERMIOS_LEN: usize = 36;
 
-/// SMAP-safe read of a kernel `struct termios` (36 bytes) from a user
-/// pointer, zero-extended into NARF's 60-byte internal buffer. Uses
-/// `read_unaligned` inside the SMAP window deliberately: a memcpy escapes
-/// the STAC/CLAC bracket and faults the kernel reading the user page.
+/// Read a kernel `struct termios` (36 bytes) from a user pointer,
+/// zero-extended into NARF's 60-byte internal buffer. A bad pointer is
+/// `EFAULT`.
 unsafe fn read_user_termios(uptr: u64) -> Result<[u8; 60], FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP and
-    // read_unaligned emits inline loads.
-    let k = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN])
-        })
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    let k = unsafe { core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN]) };
     let mut out = [0u8; 60];
-    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k);
+    // SAFETY: ioctl syscall context; `copy_from_user` checks the range and
+    // survives a fault.
+    unsafe { crate::handlers::copy_from_user(&mut out[..KERNEL_TERMIOS_LEN], uptr) }
+        .map_err(|_| FsError::BadAddress)?;
     Ok(out)
 }
 
-/// SMAP-safe write of a kernel `struct termios` (the first 36 bytes of
-/// NARF's 60-byte internal buffer) to a user pointer.
+/// Write a kernel `struct termios` (the first 36 bytes of NARF's 60-byte
+/// internal buffer) to a user pointer.
 unsafe fn write_user_termios(uptr: u64, src: [u8; 60]) -> Result<(), FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
-    let mut k = [0u8; KERNEL_TERMIOS_LEN];
-    k.copy_from_slice(&src[..KERNEL_TERMIOS_LEN]);
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP and
-    // write_unaligned emits inline stores.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS_LEN], k)
-        });
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    unsafe {
-        core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS_LEN], k);
-    }
-    Ok(())
+    // SAFETY: as in `read_user_termios`.
+    unsafe { crate::handlers::copy_to_user(uptr, &src[..KERNEL_TERMIOS_LEN]) }
+        .map_err(|_| FsError::BadAddress)
 }
 
 /// Kernel `struct termios2` length: the 36-byte `termios` + `c_ispeed`/
@@ -1651,51 +1623,27 @@ const KERNEL_TERMIOS2_LEN: usize = 44;
 /// console (no real line rate); tcgetattr only needs a consistent value.
 const TERMIOS2_BAUD: u32 = 38400;
 
-/// SMAP-safe read of a kernel `struct termios2` (44 bytes); keep the 36-byte
-/// `termios` part in NARF's 60-byte internal buffer (speeds are meaningless
-/// for a virtual console).
+/// Read a kernel `struct termios2` (44 bytes); keep the 36-byte `termios`
+/// part in NARF's 60-byte internal buffer (speeds are meaningless for a
+/// virtual console).
 unsafe fn read_user_termios2(uptr: u64) -> Result<[u8; 60], FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS2_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP.
-    let k = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN])
-        })
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    let k = unsafe { core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN]) };
+    let mut k = [0u8; KERNEL_TERMIOS2_LEN];
+    // SAFETY: as in `read_user_termios`.
+    unsafe { crate::handlers::copy_from_user(&mut k, uptr) }.map_err(|_| FsError::BadAddress)?;
     let mut out = [0u8; 60];
-    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k);
+    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k[..KERNEL_TERMIOS_LEN]);
     Ok(out)
 }
 
-/// SMAP-safe write of a kernel `struct termios2` (44 bytes): the 36-byte
-/// `termios` (first 36 bytes of the internal buffer) + `c_ispeed`/`c_ospeed`.
+/// Write a kernel `struct termios2` (44 bytes): the 36-byte `termios` (first
+/// 36 bytes of the internal buffer) + `c_ispeed`/`c_ospeed`.
 unsafe fn write_user_termios2(uptr: u64, src: [u8; 60]) -> Result<(), FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS2_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
     let mut k = [0u8; KERNEL_TERMIOS2_LEN];
     k[..KERNEL_TERMIOS_LEN].copy_from_slice(&src[..KERNEL_TERMIOS_LEN]);
     k[36..40].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
     k[40..44].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS2_LEN], k)
-        });
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    unsafe {
-        core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS2_LEN], k);
-    }
-    Ok(())
+    // SAFETY: as in `read_user_termios`.
+    unsafe { crate::handlers::copy_to_user(uptr, &k) }.map_err(|_| FsError::BadAddress)
 }
 
 /// The boot console behind fd 0/1/2: `/dev/console`, i.e. the tty the
@@ -1995,9 +1943,7 @@ impl FileOps for ConsoleFile {
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         // Terminal ioctls. All return Ok(0) on success; any
-        // user-pointer fault is reported as FsError::InvalidData
-        // (→ EINVAL at the syscall layer — close enough to EFAULT
-        // for ABI purposes since the wire shape is the same).
+        // user-pointer fault is FsError::BadAddress (EFAULT).
         match cmd {
             TCGETS => {
                 // Return the current termios from the shared console_tty
@@ -2006,7 +1952,7 @@ impl FileOps for ConsoleFile {
                 // cooked tty (ICANON|ECHO). The discipline now enforces it.
                 let raw = console_port().termios();
                 // SAFETY: `arg` is the user `struct termios *` from ioctl;
-                // write_user_termios range-validates + SMAP-brackets it.
+                // write_user_termios range-checks it and survives a fault.
                 unsafe { write_user_termios(arg as u64, raw)? };
                 Ok(0)
             }
@@ -2057,7 +2003,7 @@ impl FileOps for ConsoleFile {
                 // SAFETY: `copy_to_user` validates `arg` through the SMAP
                 // window; the length is the fixed 4-byte `pid_t` encoding.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2099,7 +2045,7 @@ impl FileOps for ConsoleFile {
                 // `bytes` buffer holding the serialized `struct winsize`.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2110,7 +2056,7 @@ impl FileOps for ConsoleFile {
                 // `bytes` buffer that receives the serialized `struct winsize`.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_from_user(&mut bytes, arg as u64) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 // SAFETY: `Winsize` is a `repr(C)` POD of four `u16` (8 bytes)
                 // with no padding and every bit pattern valid, so the
@@ -2130,7 +2076,7 @@ impl FileOps for ConsoleFile {
                 // little-endian encoding of the `i32` pending-byte count.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2162,7 +2108,7 @@ impl FileOps for ConsoleFile {
                 // little-endian encoding of the `pid_t` foreground pgid.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2173,7 +2119,7 @@ impl FileOps for ConsoleFile {
                 // buffer that receives the little-endian `pid_t` pgid.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_from_user(&mut bytes, arg as u64) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 let pgrp = i32::from_le_bytes(bytes);
                 if pgrp < 0 {
@@ -2214,7 +2160,7 @@ impl FileOps for ConsoleFile {
                 // little-endian encoding of the `int` keyboard mode.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2225,7 +2171,7 @@ impl FileOps for ConsoleFile {
                 // SAFETY: `copy_to_user` validates `arg` through the SMAP
                 // window; the length is the fixed 4-byte `int` encoding.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2249,7 +2195,7 @@ impl FileOps for ConsoleFile {
                 // window; the length is the fixed 4-byte `int` encoding.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2267,7 +2213,7 @@ impl FileOps for ConsoleFile {
                 // encoding.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2302,7 +2248,7 @@ impl FileOps for ConsoleFile {
                 // encoding.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2313,7 +2259,7 @@ impl FileOps for ConsoleFile {
                 // receives the serialized `struct vt_mode`.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_from_user(&mut bytes, arg as u64) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 let mode = narf_filesystem::vt::VtMode {
                     mode: bytes[0],

@@ -146,6 +146,7 @@ pub mod super_magic;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
+pub mod uaccess;
 pub mod uevent;
 pub mod vt;
 pub mod writeback;
@@ -2498,9 +2499,10 @@ pub trait FileOps: Send + Sync {
     /// table.
     ///
     /// Implementations are responsible for their own user-pointer
-    /// validation through the kernel `copy_from_user` /
-    /// `copy_to_user` helpers; the syscall layer hands `arg` straight
-    /// through without inspecting it.
+    /// validation, through [`uaccess::copy_in`] / [`uaccess::copy_out`]
+    /// here or the kernel `copy_from_user` / `copy_to_user` above this
+    /// crate; the syscall layer hands `arg` straight through without
+    /// inspecting it.
     ///
     /// Linux ref: `fs/ioctl.c::do_vfs_ioctl` +
     /// `include/linux/fs.h::file_operations.unlocked_ioctl`.

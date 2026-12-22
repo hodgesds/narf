@@ -1523,7 +1523,22 @@ device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file. Drivers never dereference process
-addresses themselves. `BadFileState` maps to EBADFD (77), `NoDeviceAddress`
+addresses themselves.
+
+A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
+caller passed it and copies through `uaccess`:
+`unsafe fn copy_in(uptr: usize, dst: &mut [u8]) -> Result<(), FsError>` and
+`unsafe fn copy_out(uptr: usize, src: &[u8]) -> Result<(), FsError>`. The range
+must end at or below `(1 << 47) - 4096` on x86_64 and `1 << 48` on aarch64. A
+null pointer, a range outside that and a fault that cannot be resolved are all
+`BadAddress` (EFAULT). Both need syscall context with the caller's address
+space active and no spin lock held, because a fault may sleep. The tty, VT,
+random and framebuffer nodes use them. In a `kernel-test` build a range wholly
+inside the kernel half also passes, so that smokes can use a kernel buffer;
+`uaccess::kernel_test_buffers::StrictUserCopies` turns that off on the calling
+CPU.
+
+`BadFileState` maps to EBADFD (77), `NoDeviceAddress`
 to ENXIO (6), `StreamSuspended` to ESTRPIPE (86), and `StreamXrun` to EPIPE
 (32) without generating SIGPIPE.
 
