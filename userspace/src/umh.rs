@@ -62,6 +62,8 @@ pub(crate) fn load_helper(
 ) -> Result<crate::UserProcess, i32> {
     let program = argv.first().ok_or(ENOENT)?;
     let path = rooted_path(root, program);
+    // The ELF interpreter too comes from there, and not from the caller's root.
+    let root = Some(root.unwrap_or("/"));
     if resolve_exec_file(&path).is_none() {
         return Err(ENOENT);
     }

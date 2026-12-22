@@ -53,6 +53,13 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `security_file_truncate`.
+    let truncate = crate::landlock::access_fs::TRUNCATE;
+    if endpoint.description.landlock_denies(truncate) {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
+
     // `do_truncate` -> `notify_change` -> `inode_newsize_ok`: RLIMIT_FSIZE
     // bounds a truncate that GROWS the file. Shrinking is always allowed,
     // including from above the limit — that is how a process gets back under

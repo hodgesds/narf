@@ -4873,6 +4873,8 @@ fn smoke_abi_proc_exe_fd_image_pins_source_before_fd_reuse() -> TestResult {
                 .mount_identity_at("/exe-fd-source/original")
                 .ok_or("original image mount facts")?;
             let image = crate::handlers::read_fd_image(FAKE_TASK, fd as u32)
+                .ok()
+                .flatten()
                 .ok_or("copy pinned fd image")?;
             if call(Syscall::Close.raw(), a0(fd)) != Some(0) {
                 return Err("close original descriptor");

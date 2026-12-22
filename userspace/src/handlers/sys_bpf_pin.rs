@@ -234,6 +234,19 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
         Err(e) => return e,
     };
 
+    // `bpf_obj_do_pin` -> `security_path_mknod`.
+    if crate::landlock::restricts_files(current_task_id()) {
+        let kind = narf_filesystem::FileType::File;
+        let allowed = current_resolve_parent_absolute(&path, |_fs, parent, _leaf| {
+            crate::landlock::path_make(current_task_id(), &path, &*parent, kind)
+        });
+        match allowed {
+            Some(Ok(())) => {}
+            Some(Err(errno)) => return -errno,
+            None => return -ENOENT,
+        }
+    }
+
     // `pin_object` takes a strong reference; the fd keeps its own. This clone
     // IS the pin's reference — the object now outlives `close(fd)`.
     match with_bpf_parent(&path, |dir, leaf| dir.pin_object(leaf, Arc::clone(&ops))) {

@@ -723,6 +723,12 @@ impl Drop for FsContextFile {
     }
 }
 
+/// What is mounted, if `file` was returned by `fsmount(2)` or `open_tree(2)`.
+pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<Arc<dyn FsInstance>> {
+    let id = file.mount_object_id()?;
+    with_mounts(|mounts| mounts.get(&id).map(|mount| Arc::clone(&mount.fs)))
+}
+
 impl Drop for MountObjectFile {
     fn drop(&mut self) {
         let mount = with_mounts(|mounts| mounts.remove(&self.id));
@@ -826,6 +832,12 @@ impl FileOps for MountObjectFile {
 }
 
 fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
+    // `dentry_open(path, O_PATH, ..)` for a mount: whoever wants to list its
+    // root opens that first.
+    let status_flags = match file.mount_object_id() {
+        Some(_) => fd::O_PATH,
+        None => 0,
+    };
     let flags = if cloexec { fd::FD_CLOEXEC } else { 0 };
     let installed = fd::install(
         current_task_id(),
@@ -835,7 +847,7 @@ fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
             ops: file.clone(),
             offset: 0,
             flags,
-            status_flags: 0,
+            status_flags,
         },
     );
     drop(file);
@@ -1281,7 +1293,9 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             });
             let result = match inputs {
                 Some(Ok((fs, sb_flags, sb_mask, options))) => {
-                    let result = reconfigure_super(&fs, sb_flags, sb_mask, &options);
+                    // `security_sb_remount` comes first.
+                    let result = crate::landlock::change_mounts(task)
+                        .and_then(|()| reconfigure_super(&fs, sb_flags, sb_mask, &options));
                     with_contexts(|m| {
                         let context = m.get_mut(&id)?;
                         match result {
@@ -1617,7 +1631,9 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            if let Err(errno) = require_mountpoint(&source) {
+            // `vfs_move_mount` -> `security_move_mount`.
+            let allowed = crate::landlock::change_mounts(task);
+            if let Err(errno) = allowed.and_then(|()| require_mountpoint(&source)) {
                 ctx.set_return(err(errno));
                 return;
             }
@@ -1650,6 +1666,10 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    if let Err(errno) = crate::landlock::change_mounts(task) {
+        ctx.set_return(err(errno));
+        return;
+    }
     // Its copies on the mounts that the target's propagates to get the same
     // flags as the mount itself.
     match current_mount_tree_on_top(&auth, &target, mount.into_tree()) {

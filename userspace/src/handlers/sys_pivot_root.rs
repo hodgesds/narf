@@ -124,6 +124,11 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
+    // `path_pivot_root` -> `security_sb_pivotroot`.
+    if let Err(errno) = crate::landlock::change_mounts(task) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // The caller's cwd as a host path, resolved in the CURRENT (pre-swap) root
     // frame. systemd does `fchdir(new_root_fd); pivot_root(".", ".")`, so this
     // equals new_root_resolved for that idiom. Captured before ROOT_DIR_TABLE is

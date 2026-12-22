@@ -185,6 +185,16 @@ pub(crate) fn pid_entry_ino(pid: u64, name: &str) -> u64 {
     proc_pid_ino(pid_dir_ino(pid), name)
 }
 
+/// The key of the inode `ino` in the directory of the process or thread `task`:
+/// a later one with the same number has other inodes.
+fn process_inode_key(task: u64, ino: u64) -> crate::InodeKey {
+    crate::InodeKey {
+        dev: 0,
+        space: task_ops::ops().map_or(0, |ops| ops.instance(task)),
+        ino,
+    }
+}
+
 /// Inode of the registry entry at `components` (relative to `/proc`).
 fn registry_ino(components: &[&str]) -> u64 {
     components
@@ -2436,6 +2446,9 @@ impl core::fmt::Debug for ProcPidFile {
 }
 
 impl FileOps for ProcPidFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2724,6 +2737,9 @@ impl ProcPidDir {
 }
 
 impl DirOps for ProcPidDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino())
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2817,6 +2833,9 @@ const NS_NAMES: &[(&str, u8)] = &[
 ];
 
 impl DirOps for ProcNsDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2849,6 +2868,9 @@ impl DirOps for ProcNsDir {
 }
 
 impl FileOps for ProcNsLink {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2904,6 +2926,9 @@ struct ProcAttrDir {
 }
 
 impl DirOps for ProcAttrDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.pid, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.pid)
     }
@@ -2919,6 +2944,7 @@ impl DirOps for ProcAttrDir {
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         if ATTR_NAMES.contains(&name) {
             Some(Arc::new(ProcAttrFile {
+                task: self.pid,
                 ino: proc_pid_ino(self.ino, name),
             }))
         } else {
@@ -2940,6 +2966,7 @@ impl DirOps for ProcAttrDir {
 /// succeed as no-ops so a relabel attempt does not error.
 #[derive(Debug)]
 struct ProcAttrFile {
+    task: u64,
     ino: u64,
 }
 
@@ -2948,6 +2975,9 @@ struct ProcAttrFile {
 // write a security label. This is the sole `FILE_RW_ALL` user; everything
 // else writable takes the 0644 default.
 impl FileOps for ProcAttrFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2981,6 +3011,9 @@ struct ProcIdMapFile {
 }
 
 impl FileOps for ProcIdMapFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -3451,6 +3484,9 @@ struct ProcPidNetDir {
 }
 
 impl DirOps for ProcPidNetDir {
+    fn inode_key(&self) -> crate::InodeKey {
+        process_inode_key(self.outer_id, self.ino)
+    }
     fn dir_owners(&self) -> (u32, u32) {
         task_file_owners(self.outer_id)
     }
@@ -4545,11 +4581,8 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
             info.sig_caught,
         ),
     );
-    // Capability sets — NARF runs everything with full capabilities (no
-    // capability model yet), so the bounding/effective/permitted/inheritable
-    // masks all read as the full 41-bit set. systemd's capability probe
-    // (CapBnd/CapEff) parses these hex bitmaps; an all-set value is the
-    // "unconfined" answer it expects for PID 1.
+    // Capability sets, from the task's credential. systemd's capability probe
+    // (CapBnd/CapEff) parses these hex bitmaps.
     for (label, set) in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]
         .iter()
         .zip(info.caps.iter())
