@@ -564,7 +564,27 @@ impl IoQueue {
                 None => g.waiters.push_back((wait.id, waker.clone())),
             }
         }
+        // An abandoned command that ended before the registration told
+        // nobody. Its tag wakes the first waiter.
+        self.sweep();
+        if self.vector.is_none() {
+            // An abandoned command has no owner that looks for its
+            // completion: whoever waits for a tag does.
+            if self.cq_has_fresh() {
+                self.process_cq(false);
+            }
+            waker.wake_by_ref();
+        }
         Err(wait)
+    }
+
+    /// Have the first that waits for a tag look: a command that nobody owns
+    /// is over, and its tag is to be reclaimed in process context. By
+    /// reference, as this is called in interrupts.
+    fn wake_tag_waiter(&self) {
+        if let Some((_, w)) = self.tags.lock().waiters.front() {
+            w.wake_by_ref();
+        }
     }
 
     /// Return a tag taken by [`Self::try_alloc_tag`] that was never
@@ -744,6 +764,7 @@ impl IoQueue {
     pub fn process_cq(&self, from_irq: bool) -> usize {
         let mut reclaim: [u16; 16] = [0; 16];
         let mut n_reclaim = 0usize;
+        let mut left_over = false;
         let mut n = 0usize;
         if from_irq {
             self.isr_runs.fetch_add(1, Ordering::Relaxed);
@@ -767,6 +788,8 @@ impl IoQueue {
                     if !from_irq && n_reclaim < reclaim.len() {
                         reclaim[n_reclaim] = tag;
                         n_reclaim += 1;
+                    } else {
+                        left_over = true;
                     }
                 }
                 if REAP_ONE_FOR_TEST.load(Ordering::Relaxed) {
@@ -784,6 +807,9 @@ impl IoQueue {
         }
         for &tag in &reclaim[..n_reclaim] {
             self.reclaim_abandoned(tag);
+        }
+        if left_over {
+            self.wake_tag_waiter();
         }
         n
     }

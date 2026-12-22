@@ -116,7 +116,8 @@ struct FakeQueue {
     /// Take a request only when its future is polled, as real drivers do.
     lazy: AtomicBool,
     restless: AtomicBool,
-    /// Polls of the requests' futures on the submitting CPU.
+    /// The CPU the test runs on, and the polls of the requests' futures there.
+    cpu: usize,
     polls: Arc<AtomicUsize>,
 }
 
@@ -132,6 +133,7 @@ impl FakeQueue {
             hold: AtomicBool::new(false),
             lazy: AtomicBool::new(false),
             restless: AtomicBool::new(false),
+            cpu: narf_lib::percpu::current_cpu(),
             polls: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -149,7 +151,7 @@ impl FakeQueue {
         };
         alloc::boxed::Box::pin(HeldFuture {
             restless: self.restless.load(Ordering::Relaxed),
-            cpu: narf_lib::percpu::current_cpu(),
+            cpu: self.cpu,
             polls: self.polls.clone(),
             held,
             user_tag,
@@ -1212,7 +1214,7 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
             let _ = narf_scheduler::__test_take_wake_cpu(&task);
             complete_on(rig, i, other)?;
             let asked = narf_scheduler::__test_take_wake_cpu(&task);
-            if poll(&mut f, &task).is_none() {
+            if !finishes(&mut f, &task) {
                 out = Err("a completed request did not finish");
             } else if asked != want {
                 out = Err("an issued request's completion asked for the wrong CPU");
@@ -1224,13 +1226,13 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
         let mut first = submit(300)?;
         let mut waiting = submit(400)?;
         rig.q.complete(3);
-        if poll(&mut first, &task).is_none() || poll(&mut waiting, &task).is_some() {
+        if !finishes(&mut first, &task) || poll(&mut waiting, &task).is_some() {
             out = Err("the waiting request was not dispatched");
         }
         let _ = narf_scheduler::__test_take_wake_cpu(&task);
         complete_on(rig, 4, other)?;
         let asked = narf_scheduler::__test_take_wake_cpu(&task);
-        if poll(&mut waiting, &task).is_none() {
+        if !finishes(&mut waiting, &task) {
             out = Err("the waited request did not finish");
         } else if asked != Some(me) {
             out = Err("a waited request's completion did not ask for the submitting CPU");
@@ -1259,6 +1261,19 @@ fn rounds_until(done: impl Fn() -> bool) -> bool {
         narf_scheduler::poll_one_round();
     }
     done()
+}
+
+/// Whether `f`, which is done at the device, is ready: at once, or when
+/// another CPU's worker that looks at it is through.
+fn finishes(f: &mut BoxedCompletion, w: &Waker) -> bool {
+    let end = narf_time::monotonic_ns() + 2_000_000_000;
+    while poll(f, w).is_none() {
+        if narf_time::monotonic_ns() >= end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
 }
 
 /// Requests submitted to a rig that holds them at the device.
@@ -1293,12 +1308,20 @@ impl Submitted {
     /// Complete the requests at the device, in the order they came there,
     /// until all are done.
     fn finish(&mut self, rig: &Rig) -> bool {
-        // More rounds than there are requests: another CPU's worker may have
-        // one just when it is polled here.
-        (0..100_000).any(|i| {
+        // For two seconds at most: another CPU's worker may have one just
+        // when it is polled here.
+        let end = narf_time::monotonic_ns() + 2_000_000_000;
+        let mut i = 0;
+        loop {
             rig.q.complete(i % self.futs.len());
-            drain(&mut self.futs, &mut self.done)
-        })
+            if drain(&mut self.futs, &mut self.done) {
+                return true;
+            }
+            i += 1;
+            if narf_time::monotonic_ns() >= end {
+                return false;
+            }
+        }
     }
 }
 

@@ -1200,6 +1200,9 @@ impl StageState {
 
 /// Linux `kblockd_workqueue`; made with the first request.
 static KBLOCKD: OnceLock<&'static Workqueue> = OnceLock::new();
+/// The one [`POLL`] runs on: any CPU, beside other tasks and not before them,
+/// and one at a time, as it queues itself while it runs.
+static KBLOCKD_POLL: OnceLock<&'static Workqueue> = OnceLock::new();
 /// `blk_mq_run_work_fn`, for the disks whose [`Stage::run`] is set. One for
 /// each CPU, so that one that is slow to run its own holds up no other.
 static RUN: [WorkStruct; MAX_CPUS] =
@@ -1317,6 +1320,9 @@ impl Stage {
                 0,
             )
         });
+        let _ = KBLOCKD_POLL.get_or_init(|| {
+            workqueue::alloc_ordered_workqueue("kblockd_poll", workqueue::WQ_MEM_RECLAIM)
+        });
         self.woken_slots.lock().reserve_exact(WOKEN_MAX);
         let mut stages = STAGES.lock();
         if !self.listed.load(Ordering::Acquire) {
@@ -1339,9 +1345,10 @@ impl Stage {
 
     /// Have the restless requests polled, and kick this stage.
     fn poll_soon(&self) {
-        // On any CPU, beside other tasks and not before them.
-        // SAFETY: the work is a static.
-        unsafe { workqueue::queue_work(workqueue::system_unbound_wq(), &POLL) };
+        if let Some(wq) = KBLOCKD_POLL.get() {
+            // SAFETY: the work is a static.
+            unsafe { workqueue::queue_work(wq, &POLL) };
+        }
     }
 
     /// Have `kblockd` kick this stage.
