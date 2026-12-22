@@ -13392,13 +13392,19 @@ impl AddressSpace {
         // capacity before the split is published.
         let mut huge = self.huge_regions.lock();
         let mut g = self.regions.lock();
-        if Self::mappings_covered_prefix_end(&huge, &g, lo, hi) < hi {
-            return Err(AddressSpaceError::Unmapped);
-        }
         // `if ((newflags & ~(newflags >> 4)) & VM_ACCESS_FLAGS)
         //          error = -EACCES;`
-        if g.overlapping(lo, hi).any(|region| !region.perms.may(prot)) {
+        // Asked here, under the locks the change below is published under, so
+        // the answer is for the mappings that change. Linux walks the range in
+        // order: a refusal before a hole wins over the hole.
+        let covered = Self::mappings_covered_prefix_end(&huge, &g, lo, hi);
+        if g.overlapping(lo, covered)
+            .any(|region| !region.perms.may(prot))
+        {
             return Err(AddressSpaceError::AccessDenied);
+        }
+        if covered < hi {
+            return Err(AddressSpaceError::Unmapped);
         }
         // As in `change_perms_range`: an in-flight swap-in or swap-out has
         // captured leaf flags it may republish.

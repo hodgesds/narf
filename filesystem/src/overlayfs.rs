@@ -2708,6 +2708,9 @@ impl FileOps for OverlayFile {
     fn mmap_max_prot(&self, offset: u64) -> u32 {
         self.active().mmap_max_prot(offset)
     }
+    fn mmap_shared_max_prot(&self, offset: u64, prot: u32) -> u32 {
+        self.active().mmap_shared_max_prot(offset, prot)
+    }
     fn mmap_vm_flags(&self, offset: u64) -> crate::MmapVmFlags {
         self.active().mmap_vm_flags(offset)
     }

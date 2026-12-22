@@ -1138,6 +1138,7 @@ pub trait FileOps {
     fn mmap_shared_backing(&self, offset: u64, len: usize, prot: u32) -> Result<MmapBacking, FsError>; // default mmap_backing
     fn validate_mmap(&self, offset: u64, len: usize, prot: u32, flags: u32) -> Result<u32, FsError>;
     fn mmap_max_prot(&self, offset: u64) -> u32;
+    fn mmap_shared_max_prot(&self, offset: u64, prot: u32) -> u32; // default mmap_max_prot
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
@@ -1532,7 +1533,12 @@ fallback. A `MAP_SHARED` `mmap` asks `mmap_shared_backing`, which adds the
 mapping's `PROT_*` bits (as `validate_mmap` left them) for a provider whose
 `f_op->mmap` reads `vm_flags`, as Linux `perf_mmap` does to make a ring
 without `VM_WRITE` overwrite; the default calls `mmap_backing`. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
-including after fd close, fork and mapping splits. Overlay forwards these hooks.
+including after fd close, fork and mapping splits: the syscall layer asks once,
+at `mmap`, and records the write and exec limits in the mapping. For a
+`MAP_SHARED` mapping it asks `mmap_shared_max_prot`, which adds the mapping's
+`PROT_*` bits, for a file whose `f_op->mmap` clears `VM_MAYWRITE` by them (a
+BPF map) or by its own state (a write-sealed memfd); the default calls
+`mmap_max_prot`. Overlay forwards these hooks.
 `mmap_private_pfn` returning `Some(PrivatePfnMap { dont_copy })` makes a
 `MAP_PRIVATE` request that passed `validate_mmap` a read-only alias of the
 `mmap_backing` frames and lifetime, as a driver's `remap_pfn_range` into a

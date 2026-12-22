@@ -274,7 +274,9 @@ linearises these through `BpfMap::begin_sys_write` / `SysWrite`, so freeze
 cannot return while an earlier userspace write can still commit. Ring buffers
 return `EOPNOTSUPP`: their writable consumer-page `mmap` is not yet represented
 in that writer accounting, so reporting success would leave a userspace alias
-that can still mutate the ring.
+that can still mutate the ring. That page is the only one of a ring buffer a
+mapping can write (`ringbuf_map_mmap_kern`): a writable `mmap` of any other
+range is `EPERM`, and a mapping made without `PROT_WRITE` never gains it.
 
 `BPF_PROG_BIND_MAP` adds an object-wide, post-load lifetime reference from a
 program to a map. It never extends the verifier-visible or executable map set:

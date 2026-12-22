@@ -908,7 +908,9 @@ impl RegionPerms {
     /// Lazy memory locking; always accompanied by LOCKED.
     pub const LOCK_ONFAULT: RegionPerms;
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
-    /// gives the mapping that access (AddressSpaceError::AccessDenied).
+    /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
+    /// when the mapping is published; asked by mprotect_range under the region
+    /// locks it publishes the change under, ahead of a later hole's Unmapped.
     pub const NO_MAY_WRITE: RegionPerms;
     pub const NO_MAY_EXEC: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;

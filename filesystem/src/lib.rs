@@ -2567,10 +2567,19 @@ pub trait FileOps: Send + Sync {
         Ok(_prot)
     }
 
-    /// Maximum PROT_READ/WRITE/EXEC bits for this device offset. The mapping
-    /// owner enforces this on later mprotect calls as well as initial mmap.
+    /// Maximum PROT_READ/WRITE/EXEC bits for this device offset. Asked once,
+    /// at `mmap`: the mapping keeps the write and exec limits, and later
+    /// mprotect calls are held to them as the initial mmap was.
     fn mmap_max_prot(&self, _offset: u64) -> u32 {
         7
+    }
+
+    /// [`Self::mmap_max_prot`] of a `MAP_SHARED` mapping made with the
+    /// `PROT_*` bits `prot` (as [`Self::validate_mmap`] left them): the
+    /// `VM_MAYWRITE` and `VM_MAYEXEC` that a driver's `f_op->mmap` leaves it.
+    /// Linux `bpf_map_mmap` clears `VM_MAYWRITE` of one without `VM_WRITE`.
+    fn mmap_shared_max_prot(&self, offset: u64, _prot: u32) -> u32 {
+        self.mmap_max_prot(offset)
     }
 
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
