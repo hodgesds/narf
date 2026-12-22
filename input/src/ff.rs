@@ -267,8 +267,11 @@ pub trait FfDriver: Send + Sync {
     fn set_autocenter(&self, _magnitude: u16) {}
 }
 
+/// The owner of effects whose client is gone. Clients count from 1.
+const CLOSED: u64 = 0;
+
 struct Slot {
-    /// The client that uploaded it.
+    /// The client that uploaded it, or [`CLOSED`].
     owner: u64,
     effect: FfEffect,
 }
@@ -340,6 +343,9 @@ impl FfDevice {
         }
 
         let _serial = self.changing.lock().await;
+        // Linux erases these before the close that ended their client
+        // returns, so a program that opens the device again finds room.
+        self.erase_closed().await;
         let old = self.claim(&mut effect, owner)?;
         self.driver.upload(effect, old).await?;
         let id = effect.id();
@@ -412,16 +418,39 @@ impl FfDevice {
         }
     }
 
-    /// Whether `owner` has effects the driver keeps, so that a client that
-    /// goes away has to [`Self::flush`] them.
-    pub fn must_flush(&self, owner: u64) -> bool {
-        self.driver.keeps_effects()
-            && self
-                .slots
-                .lock()
-                .iter()
-                .flatten()
-                .any(|slot| slot.owner == owner)
+    /// The client `owner` goes away. Returns whether it leaves effects the
+    /// driver has to be told to erase, with [`Self::flush_closed`].
+    pub fn disown(&self, owner: u64) -> bool {
+        if !self.driver.keeps_effects() {
+            return false;
+        }
+        let mut left = false;
+        for slot in self.slots.lock().iter_mut().flatten() {
+            if slot.owner == owner {
+                slot.owner = CLOSED;
+                left = true;
+            }
+        }
+        left
+    }
+
+    /// Erase what clients that are gone have left.
+    pub async fn flush_closed(&self) {
+        let _serial = self.changing.lock().await;
+        self.erase_closed().await;
+    }
+
+    async fn erase_closed(&self) {
+        for id in 0..self.max_effects() {
+            let closed = |slot: &Option<Slot>| slot.as_ref().is_some_and(|s| s.owner == CLOSED);
+            if !self.slots.lock().get(id).is_some_and(closed) {
+                continue;
+            }
+            if self.erase_locked(id as i32, CLOSED).await.is_err() {
+                // The driver will not, and nobody is left to ask again.
+                self.slots.lock()[id] = None;
+            }
+        }
     }
 
     /// Stop `owner`'s effects and free their slots without telling the
@@ -637,14 +666,15 @@ impl Mixer {
             state.started = true;
             state.count = value;
             state.begin(now);
-        } else if state.playing {
+        } else if state.playing && now >= state.play_at {
             state.aborting = true;
         } else {
+            state.playing = false;
             state.started = false;
         }
         let levels = self.play(now);
-        // Not in Linux: an effect that was replaced and then stopped before it
-        // started over left the motors running.
+        // Not in Linux: an effect that was replaced or played again, and then
+        // stopped before it started over, left the motors running.
         if value <= 0
             && levels.is_none()
             && self.sent != (0, 0)

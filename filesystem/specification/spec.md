@@ -141,7 +141,8 @@ below one record, `ENODEV` once the device is gone or the client revoked. The
 `EVIOC*` ioctls follow `evdev_do_ioctl`, with `EINVAL` for an unknown request.
 `EVIOCSFF` and `EVIOCRMFF` wait for the device's driver. The last close of the
 open file erases the effects the client uploaded (`evdev_release`), in a task
-of its own where the driver has to be told. A write to a hardware `eventN` may
+of its own where the driver has to be told, or before the device's next upload
+if that comes first. A write to a hardware `eventN` may
 hold `EV_LED`, `EV_SND` and `EV_FF` records the device declares and the
 `SYN_REPORT` behind them, nothing else.
 

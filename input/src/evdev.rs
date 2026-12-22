@@ -1675,11 +1675,17 @@ impl DeviceNode {
             } else if let Some(ff) = self.ff() {
                 ff.event(ev.code, ev.value);
             }
+            // INPUT_PASS_TO_DEVICE alone: no client sees it.
+            return true;
         }
         // Input-core LED state update (EV_LED events and lock-key
         // presses) — done before the ring push so a reader woken by
         // this event already observes the new state via EVIOCGLED.
         let led_change = self.note_led_effect(ev.type_, ev.code, ev.value);
+        if ev.type_ == EventType::Led && led_change.is_none() {
+            // `input_get_disposition`: an LED that is so already is no event.
+            return true;
+        }
         {
             let mut g = self.inner.lock();
             g.state.note(ev);
@@ -1901,7 +1907,7 @@ impl DeviceNode {
         if keycode > key::KEY_MAX {
             return false;
         }
-        let old = {
+        let released = {
             let mut g = self.inner.lock();
             let Some(index) = g.keymap.locate(selector) else {
                 return false;
@@ -1913,36 +1919,53 @@ impl DeviceNode {
             g.keybit.set(keycode);
             // "Make sure KEY_RESERVED did not get enabled."
             g.keybit.clear(key::KEY_RESERVED);
-            old
+            Self::release_unmapped(&mut g, old).then_some(old)
         };
-        self.release_unmapped(old);
+        if let Some(old) = released {
+            self.console_released(old);
+        }
         true
     }
 
-    /// "Simulate keyup event if keycode is not present in the keymap
-    /// anymore" and `code` is down, for every handler, the console's too.
-    fn release_unmapped(&self, code: u16) {
-        {
-            let mut g = self.inner.lock();
-            if g.keybit.get(code) || !g.state.key.get(code) {
-                return;
-            }
-            // Straight to the clients, past the filters of `dispatch`:
-            // nothing else will ever release it.
-            let now = narf_time::monotonic_ns();
-            let up = EvdevEvent {
-                time: now,
-                type_: EventType::Key,
-                code,
-                value: 0,
-            };
-            g.state.note(up);
-            g.push(up);
-            g.push(EvdevEvent {
-                value: 1,
-                ..EvdevEvent::syn_report(now)
-            });
+    /// After a press of `code`, which was what `scancode` produced when it
+    /// was looked up: if it was remapped since, its release will come under
+    /// the new code, so `code` is let go here.
+    pub fn settle_press(&self, scancode: u32, fallback: u16, code: u16) {
+        if self.keycode_for(scancode, fallback) == code {
+            return;
         }
+        let released = Self::release_unmapped(&mut self.inner.lock(), code);
+        if released {
+            self.console_released(code);
+        }
+    }
+
+    /// "Simulate keyup event if keycode is not present in the keymap
+    /// anymore" and `code` is down. Returns whether it did.
+    fn release_unmapped(inner: &mut DeviceNodeInner, code: u16) -> bool {
+        if inner.keybit.get(code) || !inner.state.key.get(code) {
+            return false;
+        }
+        // Straight to the clients, past the filters of `dispatch`: nothing
+        // else will ever release it.
+        let now = narf_time::monotonic_ns();
+        let up = EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code,
+            value: 0,
+        };
+        inner.state.note(up);
+        inner.push(up);
+        inner.push(EvdevEvent {
+            value: 1,
+            ..EvdevEvent::syn_report(now)
+        });
+        true
+    }
+
+    /// [`Self::release_unmapped`] for the handlers beside evdev.
+    fn console_released(&self, code: u16) {
         // It may be the Alt or SysRq that is held.
         self.sysrq.filter(code, 0);
         match crate::KeyCode::from_evdev(code) {
@@ -2534,10 +2557,8 @@ pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: boo
             code,
             value: if pressed { 1 } else { 0 },
         });
-        // Remapped between the lookup and the press: its release will come
-        // under the new code.
-        if pressed && node.keycode_for(scan, fallback) != code {
-            node.release_unmapped(code);
+        if pressed {
+            node.settle_press(scan, fallback, code);
         }
     }
     node.dispatch(EvdevEvent::syn_report(now));

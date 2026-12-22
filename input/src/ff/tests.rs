@@ -197,6 +197,31 @@ fn smoke_ff_slots_and_owners() -> TestResult {
         check(
             driver.take_plays() == [(0, 0), (1, 1)],
             "a flush takes that client's effects alone",
+        )?;
+
+        // Both slots taken, and one client closes: the next upload finds its
+        // slot, erased by then.
+        check(now(ff.upload(rumble, 3)) == Ok(0), "the other slot")?;
+        check(now(ff.upload(rumble, 4)) == Err(FfError::NO_SPACE), "full")?;
+        check(!ff.disown(9), "a client without effects leaves none")?;
+        check(ff.disown(3), "one with effects does")?;
+        let _ = driver.take_plays();
+        check(now(ff.upload(rumble, 4)) == Ok(0), "room at once")?;
+        check(driver.take_plays() == [(0, 0)], "stopped and erased first")?;
+        check(ff.disown(4), "it closes too")?;
+        driver.stuck.store(true, Ordering::Relaxed);
+        check(
+            now(async {
+                ff.flush_closed().await;
+                Ok(())
+            })
+            .is_ok(),
+            "the driver refuses to erase it",
+        )?;
+        driver.stuck.store(false, Ordering::Relaxed);
+        check(
+            now(ff.upload(rumble, 5)) == Ok(0),
+            "nobody could erase it any more, so the slot is free",
         )
     })
 }
@@ -255,7 +280,19 @@ fn smoke_ff_memless_timing() -> TestResult {
         // Replaced by one with a delay, and stopped during that.
         check(mixer.playback(1, 1, 3000) == Some((1, 2)), "endless again")?;
         mixer.upload(1, with_id(FfEffect::rumble(3, 4, 0, 50), 1), 3010);
-        check(mixer.playback(1, 0, 3020) == Some((0, 0)), "motors off")
+        check(mixer.playback(1, 0, 3020) == Some((0, 0)), "motors off")?;
+
+        // Played again after a delay, and stopped during that. The next play
+        // is not taken for the stop.
+        check(mixer.playback(1, 1, 4000).is_none(), "delay")?;
+        check(mixer.play(4050) == Some((3, 4)), "start")?;
+        check(mixer.playback(1, 1, 4100).is_none(), "delay again")?;
+        check(
+            mixer.playback(1, 0, 4110) == Some((0, 0)),
+            "stopped at once",
+        )?;
+        mixer.upload(1, with_id(FfEffect::rumble(5, 6, 0, 0), 1), 4120);
+        check(mixer.playback(1, 1, 4130) == Some((5, 6)), "the next play")
     })
 }
 kernel_test_in!("input/ff", smoke_ff_memless_timing);

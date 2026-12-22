@@ -3002,7 +3002,20 @@ fn smoke_dev_input_write_hardware_denied() -> TestResult {
     let read = other
         .as_ref()
         .and_then(|other| poll_once_devfs_input(other.read(0, &mut seen)));
+    // The same state again is no event, and a SYN_REPORT may come alone.
+    let again = poll_once_devfs_input(file.write(0, &closed));
+    let alone = poll_once_devfs_input(file.write(0, &[0u8; LINUX_INPUT_EVENT_SIZE]));
+    let mut more = [0u8; LINUX_INPUT_EVENT_SIZE];
+    let nothing = other
+        .as_ref()
+        .and_then(|other| poll_once_devfs_input(other.read(0, &mut more)));
     ROUTER.unregister_device(id);
+    if !matches!(again, Some(Ok(n)) if n == closed.len())
+        || !matches!(alone, Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE)
+        || !matches!(nothing, Some(Err(FsError::WouldBlock)))
+    {
+        return TestResult::Fail("an LED write that changes nothing wakes nobody");
+    }
     if !matches!(wrote, Some(Ok(n)) if n == closed.len())
         || !matches!(read, Some(Ok(n)) if n == closed.len())
     {
