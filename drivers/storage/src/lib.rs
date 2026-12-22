@@ -103,6 +103,9 @@ pub fn register_initcalls() {
     // composition time, not an initcall, so the census is unchanged.
     // The bus's Stage::Device DT walk binds the flash node.
     narf_drivers_storage_mtd::physmap::register_dt_driver();
+    // SPI NOR and SPI NAND: SPI core driver-list state, likewise. They
+    // bind as the SPI core creates the devices.
+    narf_drivers_storage_mtd::spi_drivers::register_spi_drivers();
     #[cfg(any(
         feature = "ahci",
         feature = "megaraid",

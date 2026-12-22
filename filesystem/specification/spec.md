@@ -117,10 +117,12 @@ request queue gets the queue files (`state` with the `run` / `start` /
 `kick` writes, `pm_only`, `poll_stat`, `requeue_list`, `zone_wplugs`),
 `hctx<N>/` per hardware queue (`state`, `flags`, `dispatch`, `ctx_map`,
 `tags_bitmap` from the block stage's numbered tags in
-`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap`, `active`,
-`dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
-for the CPUs it serves (`cpu % nr_hw_queues`). `busy` and `tags` are not
-published (no per-request records, no `sbitmap_queue`).
+`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap` from its
+scheduler tags, `active`, `dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
+for the CPUs it serves (`cpu % nr_hw_queues`). With mq-deadline there is
+`sched/` (`batching`, `starved`, `async_depth`, `dispatch`,
+`owned_by_driver`, `queued`). `busy`, `tags` and the scheduler's request
+lists are not published (no per-request records, no `sbitmap_queue`).
 `dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
 and writes `narf_console::dynamic_debug`'s callsite table; a write over
 4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters
@@ -245,23 +247,66 @@ options, creator uid/gid and whether this is the initial mount namespace.
 ### 3.0a.1 Device-mapper activation
 
 `device_mapper::Control` implements `/dev/mapper/control` (character device
-10:236, mode 0600) using Linux's `dm_ioctl` ABI. Every request also requires
-`caller_capable(CAP_SYS_ADMIN)` in the initial user namespace. The supported
-interface version is 4.26.0 and the `crypt` target reports 1.17.0 (keyring
-keys, which cryptsetup uses from crypt 1.15 on, are supported); deferred
-removal is not advertised.
+10:236, mode 0600) using Linux's `dm_ioctl` ABI, as `dmsetup`, LVM and
+`cryptsetup` drive it. Every request requires `caller_capable(CAP_SYS_ADMIN)`
+in the initial user namespace (EACCES without it). The interface version is
+Linux v6.8's, 4.48.0; a status asked for as an IMA measurement is EINVAL. The
+targets are those of `narf_block::dm` (block spec §3.10): `linear`, `striped`,
+`zero`, `error`, `crypt` and `verity`.
 
-The initial command set supports VERSION, LIST_DEVICES, LIST_VERSIONS,
-DEV_CREATE, DEV_REMOVE, DEV_RENAME (including initial UUID assignment),
-DEV_STATUS, TABLE_LOAD, TABLE_CLEAR, TABLE_DEPS, TABLE_STATUS and activation
-through DEV_SUSPEND with the suspend flag clear. A created mapping has no
-active table and zero capacity. TABLE_LOAD builds one inactive crypt target;
-resume publishes that target. Active table replacement, live suspension,
-key messages, event waits, and unsupported targets/options return errors.
-These are not simulated successes. Removal returns EBUSY while any open,
-mounted filesystem or stacked mapping retains the mapped block device, and so
-does suspension of such an active mapping (an unheld one reports the
-unimplemented live suspension as unsupported).
+All 18 commands are implemented (`drivers/md/dm-ioctl.c`):
+
+- DEV_CREATE makes a device with no table: zero capacity, I/O fails, not
+  suspended. A name or UUID in use is EBUSY. With PERSISTENT_DEV the minor
+  asked for is used.
+- TABLE_LOAD builds a table of any number of targets beside the one in use;
+  the first is also checked against its devices' limits (`dm_setup_md_queue`).
+  It announces the disk (ADD) the first time. A table may not map onto its own
+  device, directly or through others, nor make a stack of more than 17 mapped
+  devices, and is refused (EROFS) for writing over
+  a device that is read-only or that `narf.disks` protects.
+- DEV_SUSPEND with the suspend flag holds back new I/O and waits for what is in
+  the table; without NOFLUSH or SKIP_LOCKFS it first syncs the filesystems
+  mounted from the device. Without the flag it switches to the loaded table,
+  if any (a table its devices cannot hold is EINVAL and leaves the device
+  suspended on the old one, as does one with another logical block size while
+  something holds the device), lets I/O through, and emits CHANGE with
+  `DM_COOKIE=<event_nr>` and, when the size changed, `RESIZE=1`. The queue
+  limits, the size every open handle sees and the `slaves`/`holders` links
+  follow the new table.
+- DEV_REMOVE is EBUSY while an open, mounted filesystem or stacked mapping
+  holds the device, or with DEFERRED_REMOVE is put off until the last holder
+  is gone (looked for every 50 ms); `@cancel_deferred_remove` takes that back.
+  REMOVE_ALL removes what nothing holds.
+- DEV_RENAME sets a name, or the UUID of a device without one, and emits
+  CHANGE.
+- DEV_STATUS, TABLE_CLEAR, TABLE_DEPS, TABLE_STATUS (info and table lines,
+  with BUFFER_FULL when the reply does not fit), LIST_DEVICES (event numbers,
+  UUIDs, prefix filter), LIST_VERSIONS and GET_TARGET_VERSION report state;
+  QUERY_INACTIVE_TABLE selects the loaded table.
+- DEV_WAIT sleeps until the device's event number differs from the caller's or
+  a signal arrives. A poll of the control file reports events after its open or
+  its last DEV_ARM_POLL.
+- TARGET_MSG goes to the target at a sector. DEV_SET_GEOMETRY sets what
+  `HDIO_GETGEO` reports, until the size changes.
+
+I/O of a suspended device sleeps, uninterruptibly as on Linux. Removal ends the
+wait with an error. An async submitter sleeps in its own future
+(`BlockDeviceSync::held_back`, block spec §3.10), so the task that will resume
+the device can run. `sync(2)` sends no cache flush to a suspended device.
+
+DEV_SUSPEND waits for the write-back and for the requests in the table under a
+lock of the one mapping (`md->suspend_lock`), not under the lock the other
+commands share: a request may be waiting for another mapping to be resumed. A
+signal ends the wait for the requests (EINTR) and lets I/O through again.
+
+Differences from Linux: the logical block size of a held device is fixed, since
+requests are numbered in blocks and not in sectors; suspension syncs but does not freeze the filesystem, so
+a snapshot taken under it is one a journal recovers; a crypt table is not
+loaded over a live crypt table (below); the `@stats` messages, the crypt
+target's key messages and IMA measurement are absent; a table's device paths
+are registry names, `/dev/mapper/<name>` or `major:minor`, not arbitrary
+symlinks.
 
 `cryptsetup` performs LUKS parsing, key derivation and key authentication in
 userspace. TABLE_LOAD hands the target line to `narf_block::dm_crypt::crypt_ctr`
@@ -281,11 +326,12 @@ it (ENOENT, ENOMEM, ENODEV, EROFS, EACCES; otherwise EINVAL). The status
 lists the features in Linux's fixed order and a keyring key by its
 description.
 
-Ioctl allocation is capped at 1 MiB and mapping count at 256. Copied table
+Ioctl allocation is capped at 1 MiB. Copied table
 buffers and decoded keys use zeroizing storage. SECURE_DATA requests clear
 the user input buffer before processing; table status returns a zero-filled
-key placeholder preserving key length, never the volume key. Active reload is
-refused so this redacted status cannot be used to replace a live key.
+key placeholder preserving key length, never the volume key. Loading a crypt
+table over a live crypt table is refused (EBUSY), so this redacted status
+cannot be used to replace a live key.
 The mapped adapter retains guarded backing devices. Neither raw supplied
 keys nor mapping creation confer authenticated encrypted-root write authority;
 `narf.disks` continues to gate both the mapped view and its backing disk.
@@ -297,12 +343,12 @@ sysfs; procfs reports the same major/minor. Node discovery is synchronous and
 does not require udev. `/dev/mapper` also accepts symlinks, renames and
 unlinks as devtmpfs does, so udev's own `mapper/<name>` link (a temporary
 name renamed into place) replaces the synthesized one; such links are dropped
-with their mapping. Udev-cookie events are not claimed for control-device
-activations: the UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
+with their mapping. A resume, rename or removal that emitted its uevent sets the
+UEVENT_GENERATED output flag, and udev's rules then complete the cookie.
+`block_source_name` resolves mapper
 aliases for named filesystem constructors, including Btrfs and ext4 mounts.
 Linux's historical libdevmapper existence bit is preserved in successful
-responses. With the advertised ABI version, libdevmapper completes its own
-udev cookie when the response reports no generated event.
+responses.
 Block nodes implement `BLKROGET` using their effective read-only state, in
 addition to the existing size and sector-geometry queries used by cryptsetup.
 `BLKBSZGET` writes a four-byte C `int`, matching Linux's historical payload
@@ -312,11 +358,33 @@ after that result remain untouched. `BLKCRYPTOIMPORTKEY`,
 `narf_block::blk_crypto::ioctl` with the device's crypto profile (a
 partition's is its disk's; `EOPNOTSUPP` without one).
 
+`BLKRRPART` reads a disk's partition table again and `BLKPG` adds, deletes or
+resizes one partition without looking at the table (block §3.5). Both need
+`CAP_SYS_ADMIN` (`EACCES`) and a whole disk (`EINVAL` on a partition). A
+partition to be removed must not be in use, and one to be added must not take
+blocks or a number of another (`EBUSY`); a range that is empty, unaligned to
+the logical block or past the end of the disk is `EINVAL`, and a partition
+that does not exist `ENXIO`, as is a disk that another has replaced since it
+was opened. A partition that is writable only by a `narf.disks` designation
+cannot grow (`EPERM`). `BLKRRPART` is `EINVAL` on a device-mapper disk, and on a loop device without `LO_FLAGS_PARTSCAN`, which `BLKPG` does not need.
+`sysfs::partitions_changed` then brings the tree up to date and emits `remove`
+for the partitions that went, `change` for the disk when it was read again and
+has a table, and `add` for those that came. Owner and mode set on a node in
+`/dev` go with its partition (LINUX-GAP: not when a driver takes a whole disk
+away, where the next one of that name has them).
+LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
+`BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
+accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
+
+A target may announce a condition of its own in a CHANGE uevent of the mapping
+(`EventSink::uevent`): `verity` names a corrupt block.
+
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
 with `/sys/block`, `/sys/class/block` and `/sys/dev/block/253:N` aliases;
 `dm/{name,uuid,suspended}` and size/geometry attributes reflect live state.
-Identity-bound `slaves`/`holders` links describe the backing dependency.
+Identity-bound `slaves`/`holders` links describe the backing dependencies, one
+pair per device of the active table.
 `/sys/class/misc/device-mapper` and `/proc/misc` identify control device 10:236;
 `/proc/partitions` and `/proc/diskstats` use the same block device numbers.
 
@@ -351,8 +419,8 @@ dependency. `crypt` must be an authenticated LUKS open of exactly the
 registered `backing_name`; the entry is registered through
 `narf_block::registry::register_encrypted_root`, so it keeps exactly that
 partition's write authority and `narf.disks` gates it as before. Its table is
-never replaced while registered (TABLE_LOAD and resume refuse an active
-mapping); DEV_REMOVE and DEV_SUSPEND return EBUSY while the root is mounted.
+never replaced while registered: TABLE_LOAD and suspension of this mapping
+return EBUSY, and so does DEV_REMOVE while the root is mounted.
 No `allow_discards`, cryptsetup's default. DEV_STATUS reports it ACTIVE with
 a nonzero open count while mounted, which libcryptsetup's `crypt_status`
 reports as `CRYPT_BUSY`: the installed system's `systemd-cryptsetup attach`
@@ -376,7 +444,7 @@ initrd. A first ADD without it is treated as Linux treats `dm_create`'s ADD:
 
 `device_mapper::device_number(registry_name)` and
 `device_mapper::mapping_info(registry_name)` supply non-secret discovery
-snapshots. Dependency snapshots include the immutable backing registration ID,
+snapshots. Dependency snapshots include the immutable backing registration IDs,
 so removal/reuse of a registry name cannot relink a stale mapping to new media.
 
 ### 3.0d Random devices and the userspace CSPRNG floor
@@ -1354,6 +1422,13 @@ text:
 The state is per thread: `ThreadStat` carries the same two fields, and
 `/proc/<pid>/task/<tid>/status` and `/proc/<tid>/status` report the
 thread's own.
+
+`procfs::install_time_ns_hooks` connects time namespaces (container builds).
+`/proc/<pid>/timens_offsets` (0644) shows and sets the offsets of the namespace
+that the process's children get, and `/proc/<pid>/ns/` has `time` and
+`time_for_children`. `/proc/uptime` and `btime` in `/proc/stat` are in the
+reader's CLOCK_BOOTTIME.
+
 `open_instance_checked` runs after open permission checks, accepts whether
 write access was requested, and can reject the open. It defaults to calling
 `open_instance`; `O_PATH` bypasses per-open setup. Procfs map nodes use it to
@@ -1955,6 +2030,39 @@ replayed.
   `EFAULT` (the syscall relay copies it first); `HIDIOCREVOKE` wakes the
   fd's waiters; no `SIGIO`, no `hid_hw_power` on first open, no
   `DRIVER=`.
+
+### 3.3.5 SCSI generic (`/dev/sg<N>`, `SG_IO`; `filesystem/src/{scsi_generic,scsi_ioctl}.rs`)
+
+Linux `drivers/scsi/{sg.c,scsi_ioctl.c}` for every logical unit in
+`narf_block::scsi_device`: SATA disks and ATAPI drives (`drivers/storage/ahci`,
+through a translation like libata's), USB storage and virtio-scsi.
+
+- **Node.** Char major 21, listed in `/proc/devices` as `21 sg`; the lowest
+  free minor, which stays taken until a removed device's last open file is
+  closed. `root:root 0600`. `/sys/class/scsi_generic/sg<N>` and
+  `/sys/dev/char/21:<N>` lead to `<scsi device>/scsi_generic/sg<N>`, and the
+  SCSI device has a `generic` link to it. Uevents `add` and `remove`.
+- **open.** `FileOps::open_with` gives the device the flags. `O_EXCL`
+  with `O_RDONLY` is `EPERM`; a file that others keep from opening is `EBUSY`
+  with `O_NONBLOCK`, else the caller waits and tries again.
+- **read, write.** They go through `FileOps::user_io`, since a request
+  points to other memory of the caller's. Both the `sg_io_hdr` and the older
+  `sg_header` interface. At most 16 requests in a file (`EDOM`), 1 before it
+  uses `sg_io_hdr` or `SG_SET_COMMAND_Q`. A command runs in a task of its own,
+  one at a time for each device; its data are copied in the `write` and in the
+  `read`. Both need the credential that opened the file (`EPERM`), so that a
+  descriptor cannot be used on the memory of a program with more privilege.
+- **SG_IO on a block device.** The same command, answered at once, on a
+  disk that is a SCSI logical unit, with the other ioctls of `scsi_ioctl()`.
+  On a partition they need `CAP_SYS_RAWIO` (else `ENOTTY`).
+- **Who may send what.** `scsi_cmd_allowed`'s list, unless the caller has
+  `CAP_SYS_RAWIO` or, on `/dev/sg*`, has the file open for reading and
+  writing. On top of that a disk that `narf.disks` protects takes no command
+  that might change it, whoever asks: `EROFS`.
+- **Gaps.** No interrupted `SG_IO` and so no orphans, no `mmap(2)`, no
+  `SIGPOLL`, a bad data pointer is `EFAULT` in the `write` also where Linux
+  finds it in the `read`, no `/proc/scsi/sg`, no `readv`/`writev`, no `HDIO_*` ioctls, no
+  32-bit structures. The module heads have the whole list.
 
 ### 3.4 Directory operations
 
@@ -3735,7 +3843,12 @@ writable knobs `max_sectors_kb`, `discard_max_bytes`, `read_ahead_kb`,
 validates them. They read and write the disk's `narf_block::QueueKnobs`
 (block §3.8), shared with its partitions, and take effect there: request
 and discard splitting, write-through, tag depth, merging, iostats,
-add_random and rotational (which btrfs turns into `ssd`). `read_ahead_kb`
+add_random and rotational (which btrfs turns into `ssd`). `scheduler`
+(`elv_iosched_show`: `none [mq-deadline] `) chooses between mq-deadline and
+none (block §3.3), any other name is `EINVAL`; a disk without a queue shows
+`none` and ignores a store. While it is mq-deadline, `iosched/` holds
+`read_expire`, `write_expire`, `writes_starved`, `front_merges`,
+`async_depth`, `fifo_batch` and `prio_aging_expire`. `read_ahead_kb`
 sizes the on-demand read-ahead of files on the disk: a description's
 `file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
 `page_cache_async_ra`) takes `ra_pages` from it on first use, and

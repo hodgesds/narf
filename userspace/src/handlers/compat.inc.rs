@@ -4955,6 +4955,13 @@ pub(crate) fn exec_commit(
     set_proc_exe_image(task, &cur_path, exe);
     set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
 
+    // `exec_task_namespaces`: the program goes into the time namespace that
+    // the old one had for its children, and nothing has run in its memory yet.
+    // `begin_new_exec` ends in SIGKILL if that fails.
+    #[cfg(feature = "container")]
+    if crate::time_ns::exec(task, &new_proc.address_space).is_err() {
+        raise_group_signal(task, 9, GroupSigInfo::Kernel);
+    }
 
     // Step 5: swap the scheduler slot's AS Arc. Without this the
     // poll path's later activate() would still target the old AS
@@ -7225,6 +7232,8 @@ pub fn proc_ns_readlink(pid: u64, tag: u8) -> Option<alloc::string::String> {
         ns_tag::MNT => crate::namespaces::NsFlavour::Mnt,
         ns_tag::USER => crate::namespaces::NsFlavour::User,
         ns_tag::CGROUP => crate::namespaces::NsFlavour::Cgroup,
+        ns_tag::TIME => crate::namespaces::NsFlavour::Time,
+        ns_tag::TIME_FOR_CHILDREN => crate::namespaces::NsFlavour::TimeForChildren,
         _ => return None,
     };
     namespace_fd_for_task(task, flavour).map(|fd| fd.link_text())
@@ -7342,6 +7351,33 @@ pub fn proc_ns_mountinfo_generation(pid: u64) -> u64 {
     mount_namespace_of(task)
         .map(|ns| ns.mountinfo_generation())
         .unwrap_or_else(|| narf_filesystem::registry().mountinfo_generation())
+}
+
+/// `file->f_cred`, as far as [`Self::capable`] needs it.
+#[cfg(feature = "container")]
+#[derive(Clone, Debug)]
+pub(crate) struct OpenerCred {
+    user_ns: Arc<crate::namespaces::UserNamespace>,
+    euid: u32,
+    effective: u64,
+}
+
+#[cfg(feature = "container")]
+impl OpenerCred {
+    /// Of the current task, which opens a file.
+    pub(crate) fn current() -> Self {
+        let opener = current_task_id();
+        Self {
+            user_ns: crate::namespaces::current_user_ns(opener),
+            euid: read_uidgid(opener).euid,
+            effective: read_caps(opener).effective,
+        }
+    }
+
+    /// `file_ns_capable`: whoever opened the file has `cap` over `target`.
+    pub(crate) fn capable(&self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+        cred_ns_capable(&self.user_ns, self.euid, self.effective, target, cap)
+    }
 }
 
 /// Per-open procfs state, mirroring proc_id_map_open and file->f_cred.
@@ -8172,6 +8208,35 @@ fn ioprio_of_task(task: u64) -> u32 {
         .unwrap_or(IOPRIO_DEFAULT)
 }
 
+/// `get_current_ioprio`: what `ioprio_set` gave the calling task, or by its
+/// scheduling policy and nice value (`task_nice_ioclass`,
+/// `task_nice_ioprio`).
+pub(crate) fn current_ioprio() -> u16 {
+    const CLASS_SHIFT: u32 = 13;
+    let task = current_task_id();
+    let given = if IOPRIO_ROWS.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        0
+    } else {
+        IOPRIO_TABLE
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&task))
+            .map_or(0, |v| v.load(core::sync::atomic::Ordering::Acquire))
+    };
+    if given >> CLASS_SHIFT != 0 {
+        return given as u16;
+    }
+    let class = match sched_policy_of(task).0 {
+        // SCHED_FIFO, SCHED_RR, SCHED_DEADLINE.
+        1 | 2 | 6 => 1,
+        // SCHED_IDLE.
+        5 => 3,
+        _ => 2,
+    };
+    let level = (nice_of_task(task) + 20).clamp(0, 39) / 5;
+    ((class << CLASS_SHIFT) | level) as u16
+}
+
 /// Materialise/update a task's `io_context`. The Arc is load-bearing:
 /// `clone(CLONE_IO)` installs the same Arc in parent and child, so a later
 /// ioprio_set through either task is immediately visible through the other.
@@ -8579,7 +8644,7 @@ pub fn __test_signal_bucket_index(task: u64) -> usize {
 // * `proc_stat_usage` — `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`;
 // * `account_reaped_child` — the `wait_task_zombie` fold.
 
-/// Task creation timestamp (monotonic ns) — /proc/[pid]/stat field 22
+/// Task creation timestamp (`start_boottime`, in ns) — /proc/[pid]/stat field 22
 /// (starttime, in USER_HZ ticks since boot). Recorded by
 /// `Task::new_registered`, swept with the other per-task tables.
 static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> =
@@ -8587,7 +8652,7 @@ static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>
 
 /// Record `tid`'s creation time. Called from `Task::new_registered`.
 pub(crate) fn record_task_start_ns(tid: u64) {
-    let now = narf_scheduler::narf_time::monotonic_ns();
+    let now = narf_scheduler::narf_time::boottime_ns();
     let mut g = TASK_START_NS.lock();
     g.get_or_insert_with(BTreeMap::new)
         .entry(tid)
@@ -8600,6 +8665,16 @@ fn task_start_ns(tid: u64) -> u64 {
         .as_ref()
         .and_then(|m| m.get(&tid).copied())
         .unwrap_or(0)
+}
+
+/// When `tid` was created, in ticks since boot, as the time namespace of the
+/// task that reads `/proc` has it: `nsec_to_clock_t(timens_add_boottime_ns(
+/// task->start_boottime))`.
+fn seen_start_ticks(tid: u64) -> u64 {
+    // USER_HZ = 100 → 10ms per tick.
+    const NS_PER_TICK: u64 = 10_000_000;
+    let boottime = narf_scheduler::narf_time::hrtimer::ClockId::Boottime;
+    crate::time_ns::shifted(boottime, task_start_ns(tid)) / NS_PER_TICK
 }
 
 /// `utime`/`stime` of thread `task` (a TaskId), including its open span.
@@ -11865,7 +11940,6 @@ pub fn proc_task_info(
             .unwrap_or_default();
         let (tty_nr, tpgid) = proc_stat_tty(tid);
         let used = proc_stat_usage(tid, true);
-        const NS_PER_TICK: u64 = 10_000_000;
         return Some(ProcTaskInfo {
             pid: visible_pid,
             comm: proc_comm_of_task(tid).unwrap_or_else(|| {
@@ -11889,7 +11963,7 @@ pub fn proc_task_info(
             cstime_ticks: used.cstime_ticks,
             faults: used.faults,
             num_threads: thread_group_live_count(pid),
-            starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
+            starttime_ticks: seen_start_ticks(tid),
             vm_size_bytes: stats.mapped_bytes,
             resident_pages: stats.resident_pages,
             processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
@@ -12115,8 +12189,7 @@ pub fn proc_task_info(
     let (tty_nr, tpgid) = proc_stat_tty(tid);
     // stat fields 4-6, 14, 22: parentage + CPU + start time. `tid` (hoisted
     // above) resolves the accounting tables (they key on TaskId); PARENT_OF
-    // keys on the visible pid. USER_HZ = 100 → 10ms per tick.
-    const NS_PER_TICK: u64 = 10_000_000;
+    // keys on the visible pid.
     // One pass over the disposition table; it is behind a lock.
     let dispositions = sig_disposition_masks(thread);
     let ids = read_uidgid(thread);
@@ -12183,7 +12256,7 @@ pub fn proc_task_info(
         cutime_ticks: used.cutime_ticks,
         cstime_ticks: used.cstime_ticks,
         faults: used.faults,
-        starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
+        starttime_ticks: seen_start_ticks(tid),
         // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
@@ -13798,7 +13871,8 @@ const FUTEX_OP_MASK: u64 = !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
 
 /// `futex_init_timeout`: when the wait with the optional `struct timespec *` of
 /// a futex call ends. `FUTEX_WAIT` supplies a relative duration; all others
-/// supply an absolute time, on CLOCK_REALTIME only when requested.
+/// supply an absolute time, on CLOCK_REALTIME only when requested, and
+/// otherwise on the CLOCK_MONOTONIC of the caller's time namespace.
 fn futex_timeout_deadline(
     timeout_ptr: u64,
     absolute: bool,
@@ -13838,7 +13912,11 @@ fn futex_timeout_deadline(
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds as u64);
     Ok(Some(match absolute {
-        true => SleepTarget::at(realtime, requested),
+        true if realtime => SleepTarget::at(true, requested),
+        true => {
+            let monotonic = narf_scheduler::narf_time::hrtimer::ClockId::Monotonic;
+            SleepTarget::at(false, crate::time_ns::ktime_to_host(monotonic, requested))
+        }
         false => {
             let now = narf_scheduler::narf_time::monotonic_ns();
             SleepTarget::at(false, now.saturating_add(requested))

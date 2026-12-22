@@ -1388,6 +1388,8 @@ pub mod tests {
             // by bring-up.
             op::HCI_READ_LOCAL_NAME => &[0u8; 248],
             op::HCI_READ_CLASS_OF_DEVICE => &[0x0C, 0x01, 0x00],
+            // LE features (8 bytes), read last.
+            op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES => &[0u8; 8],
             _ => &[],
         };
         let mut params = Vec::with_capacity(4 + ret.len());
@@ -1932,7 +1934,8 @@ pub mod tests {
         // The endpoint bar end to end: link establishment, then the
         // mandatory HCI bring-up (Reset → Read Local Version → Read
         // BD_ADDR → Read Buffer Size → Set Event Mask, Vol 4 Part E
-        // §3) over the H5 transport against the scripted peer.
+        // §3, then the identity and LE features reads) over the H5
+        // transport against the scripted peer.
         let (peer, transport) = peer_transport(
             default_answer(),
             false,
@@ -1956,16 +1959,17 @@ pub mod tests {
         if info.bd_addr != [0x11, 0x22, 0x33, 0x44, 0x55, 0x66] {
             return TestResult::Fail("BD_ADDR not captured");
         }
-        // Seven commands (reset, version, BD_ADDR, buffer size, event
-        // mask, local name, class), each at the next sequence number.
+        // Eight commands (reset, version, BD_ADDR, buffer size, event
+        // mask, local name, class, LE features), each at the next
+        // sequence number.
         let frames = peer.received_frames();
         let cmds: Vec<u8> = frames
             .iter()
             .filter(|f| f.header.ptype == H5PacketType::HciCommand)
             .map(|f| f.header.seq)
             .collect();
-        if cmds != alloc::vec![0u8, 1, 2, 3, 4, 5, 6] {
-            return TestResult::Fail("bring-up commands not sequenced 0..6");
+        if cmds != alloc::vec![0u8, 1, 2, 3, 4, 5, 6, 7] {
+            return TestResult::Fail("bring-up commands not sequenced 0..7");
         }
         TestResult::Pass
     }

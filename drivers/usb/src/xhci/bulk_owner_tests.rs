@@ -217,10 +217,13 @@ fn smoke_xhci_bulk_ambiguous_errors_keep_endpoint_poisoned() -> TestResult {
         let mut state = State::new();
         let token = state.begin(id(), direction, 512, || 0x1000).unwrap();
         let consumed = Cell::new(false);
+        // What came before a STALL is data.
+        let stalled = code == 6;
         if state.complete(42, &token, &event(&token, code, residue), |_| {
             consumed.set(true)
         }) != Err(error)
-            || consumed.get()
+            || consumed.get() != stalled
+            || state.stalled_after() != if stalled { 512 } else { 0 }
             || !state.active()
             || !matches!(
                 state.begin(id(), direction, 512, || panic!("reuse after error")),

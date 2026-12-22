@@ -273,6 +273,9 @@ kernel_test_in!("input/mousedev", smoke_mousedev_tablet);
 fn smoke_mousedev_mice() -> TestResult {
     run(|| {
         let first = Pointer::new(mouse_caps());
+        // Kept for evdev, until someone else follows the mouse.
+        first.frame(&[(Key, btn::BTN_LEFT, 1)]);
+        first.frame(&[(Key, btn::BTN_LEFT, 0)]);
         let mice = MouseReader::open_mice();
         let second = Pointer::new(mouse_caps());
         first.frame(&[(Rel, rel::REL_X, 1)]);

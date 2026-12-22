@@ -72,6 +72,7 @@ use alloc::vec::Vec;
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::registry::BusLock;
 use crate::{SpiBus, SpiError, SpiMode};
 
 /// `of_match_table` row this driver claims.
@@ -314,6 +315,9 @@ pub struct AuxSpi<R: AuxRegs> {
     /// life of the bus; `None` only for fixture construction.
     clock: Option<narf_clk::Clock>,
     state: IrqSafeSpinLock<State>,
+    /// One transfer at a time. Leaves interrupts alone: a transfer lasts
+    /// as long as the bytes take on the wire.
+    engine: BusLock,
     /// AUX demux child bound (probe sets this once the
     /// child line is enabled); transfers then run
     /// interrupt-driven instead of polling.
@@ -329,6 +333,7 @@ impl<R: AuxRegs> AuxSpi<R> {
             regs,
             core_hz: None,
             clock: None,
+            engine: BusLock::default(),
             state: IrqSafeSpinLock::new(State {
                 mode: SpiMode::Mode0,
                 speed: CNTL0_SPEED_MAX,
@@ -476,16 +481,34 @@ impl<R: AuxRegs> AuxSpi<R> {
     fn transfer_irq(&self, tx: &[u8], rx: &mut [u8], len: usize) -> Result<(), SpiError> {
         self.begin_irq_transfer(tx, len);
         let mut budget = POLL_BUDGET;
+        let mut seen = 0;
         loop {
-            let done = self.xfer.lock().as_ref().is_some_and(|x| x.done);
+            let (done, received) = self
+                .xfer
+                .lock()
+                .as_ref()
+                .map_or((false, seen), |x| (x.done, x.received));
             if done {
                 break;
             }
+            // The budget bounds a stall, not the whole transfer.
+            if received != seen {
+                seen = received;
+                budget = POLL_BUDGET;
+            }
             budget -= 1;
             if budget == 0 {
+                // Under the lock, so a handler on another CPU cannot arm the
+                // interrupts again after the reset.
+                let mut xfer = self.xfer.lock();
                 self.reset_hw();
-                *self.xfer.lock() = None;
+                *xfer = None;
                 return Err(SpiError::Timeout);
+            }
+            // A caller with interrupts masked on the CPU the line is routed
+            // to keeps the handler out: do its work from here.
+            if budget % 1024 == 0 {
+                self.irq_helper();
             }
             core::hint::spin_loop();
         }
@@ -504,12 +527,13 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
         if len == 0 {
             return Ok(());
         }
+        let _engine = self.engine.lock();
         if self.irq_bound() {
             return self.transfer_irq(tx, rx, len);
         }
-        let state = self.state.lock();
+        let cntl0 = self.cntl0_value(&self.state.lock());
         self.regs.write32(REG_CNTL1, CNTL1_MSBF_IN);
-        self.regs.write32(REG_CNTL0, self.cntl0_value(&state));
+        self.regs.write32(REG_CNTL0, cntl0);
         let mut sent = 0usize;
         let mut received = 0usize;
         let mut pending = 0usize;
@@ -549,7 +573,9 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
                 self.regs.write32(reg, data);
                 progressed = true;
             }
-            if !progressed {
+            if progressed {
+                budget = POLL_BUDGET;
+            } else {
                 budget -= 1;
                 if budget == 0 {
                     self.reset_hw();
@@ -599,6 +625,33 @@ impl<R: AuxRegs> SpiBus for AuxSpi<R> {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Named after its Devicetree node.
+    fn of_node(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    /// No CPHA (`spi-bcm2835aux.c` mode_bits: `SPI_CPOL | SPI_CS_HIGH |
+    /// SPI_NO_CS`, of which only CPOL is driven here).
+    fn mode_bits(&self) -> u32 {
+        crate::spidev::mode::CPOL
+    }
+
+    fn max_speed_hz(&self) -> u32 {
+        self.core_hz.unwrap_or(0) / 2
+    }
+
+    /// `TXHOLD` keeps chip select low between chunks of one
+    /// [`SpiBus::transfer`].
+    fn supports_messages(&self) -> bool {
+        true
+    }
+
+    /// The hardware has no limit; as for the main controller, this bounds
+    /// the time the bus stays locked.
+    fn max_message_size(&self) -> usize {
+        4096
     }
 }
 

@@ -22,6 +22,19 @@
 //! from there. The kernel publishes those under a seqlock so a concurrent
 //! `clock_settime` update is observed atomically.
 //!
+//! In a process in a time namespace, a page of the namespace's own takes the
+//! vvar page's place, and the vvar page goes one page below it
+//! ([`join_time_ns`]), as Linux orders its TIMENS and VVAR pages:
+//!
+//! ```text
+//!   VDSO_MAP_BASE-0x1000 ┌──────────────┐  vvar  (RO, SHARED)
+//!   VDSO_MAP_BASE        ├──────────────┤  seq = 1, the offsets  (RO)
+//!   VDSO_MAP_BASE+0x1000 ├──────────────┤  vdso ELF
+//! ```
+//!
+//! A sequence number that is odd for good sends the fast path to where it
+//! looks for the offsets, so that no other process pays for the check.
+//!
 //! The image frames are allocated once and mapped `SHARED`, so they are
 //! neither double-freed on the second map nor released on process teardown.
 
@@ -29,6 +42,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+#[cfg(feature = "container")]
+use narf_memory::AddressSpaceError;
 use narf_memory::{alloc_frame, AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
 /// Base of the [vvar][vdso] mapping in every process. Chosen well clear of
@@ -72,6 +87,13 @@ const VVAR_BASE_NS: usize = 48; // u64 — steered ns at the anchor (`basetime`)
 const VVAR_RAW_MULT: usize = 56; // u32 — the counter's own multiplier (`tkr_raw`)
 const VVAR_RAW_SHIFT: usize = 60; // u32 — the counter's own shift
 const VVAR_BASE_FRAC: usize = 64; // u64 — sub-ns rest of `base_ns`, 2^-shift ns (`xtime_nsec`)
+                                  // Only on a time namespace's page, which has nothing else but `seq`.
+#[cfg(feature = "container")]
+const VVAR_TIMENS: usize = 72; // u32 — 1: this is such a page (`VDSO_CLOCKMODE_TIMENS`)
+#[cfg(feature = "container")]
+const VVAR_TIMENS_MONOTONIC: usize = 80; // i64 — ns to add to CLOCK_MONOTONIC and _RAW
+#[cfg(feature = "container")]
+const VVAR_TIMENS_BOOTTIME: usize = 88; // i64 — ns to add to CLOCK_BOOTTIME
 
 struct VdsoImage {
     vvar_frame: PhysAddr,
@@ -215,6 +237,139 @@ pub fn map_into(addr_space: &AddressSpace) -> Option<u64> {
         })
         .ok()?;
     Some(VDSO_VADDR)
+}
+
+/// Where the vvar page is in a process in a time namespace.
+#[cfg(feature = "container")]
+const TIMENS_VVAR_VADDR: u64 = VDSO_MAP_BASE - 0x1000;
+
+/// How a time namespace's page is mapped: private, so that each mapping holds
+/// a reference to it, and COW, so that nobody writes to the page the others
+/// read, whatever a debugger or mprotect(2) does.
+///
+/// LINUX-GAP: `[vvar]` is VM_PFNMAP without VM_MAYWRITE. A debugger can read
+/// this page here, and change it for its tracee alone.
+#[cfg(feature = "container")]
+const TIMENS_PERMS: RegionPerms =
+    RegionPerms(RegionPerms::READ.0 | RegionPerms::COW.0 | RegionPerms::LOCK_EXEMPT.0);
+
+/// Make `page` an unwritten page for a time namespace.
+#[cfg(feature = "container")]
+pub(crate) fn clear_time_ns_page(page: PhysAddr) {
+    zero_frame(page);
+}
+
+/// `timens_setup_vdso_data`: the offsets of a time namespace in ns, on its
+/// page, which nothing has mapped yet.
+#[cfg(feature = "container")]
+pub(crate) fn write_time_ns_page(page: PhysAddr, monotonic: i64, boottime: i64) {
+    let base = page.kernel_mut_ptr::<u8>();
+    // SAFETY: an identity-mapped frame of the namespace's own; all offsets
+    // are aligned and within the page.
+    unsafe {
+        core::ptr::write_volatile(base.add(VVAR_TIMENS_MONOTONIC) as *mut i64, monotonic);
+        core::ptr::write_volatile(base.add(VVAR_TIMENS_BOOTTIME) as *mut i64, boottime);
+        core::ptr::write_volatile(base.add(VVAR_TIMENS) as *mut u32, 1);
+        core::ptr::write_volatile(base.add(VVAR_SEQ) as *mut u32, 1);
+    }
+    fence(Ordering::Release);
+}
+
+/// `vdso_join_timens`: programs that run in `space` read the clocks of the
+/// time namespace that `page` belongs to, `None` for the initial one. No task
+/// is running in `space` but the caller. Fails for want of memory, or of room
+/// below the vvar page.
+#[cfg(feature = "container")]
+pub(crate) fn join_time_ns(
+    space: &AddressSpace,
+    page: Option<PhysAddr>,
+) -> Result<(), AddressSpaceError> {
+    let Some(vvar) = VDSO.lock().as_ref().map(|img| img.vvar_frame) else {
+        return Ok(());
+    };
+    swap_clock_page(space, vvar, page)
+}
+
+/// The body of [`join_time_ns`], with the vvar page `vvar`.
+#[cfg(feature = "container")]
+fn swap_clock_page(
+    space: &AddressSpace,
+    vvar: PhysAddr,
+    page: Option<PhysAddr>,
+) -> Result<(), AddressSpaceError> {
+    const VVAR_PERMS: RegionPerms =
+        RegionPerms(RegionPerms::READ.0 | RegionPerms::SHARED.0 | RegionPerms::LOCK_EXEMPT.0);
+    let is_vvar = |at: u64| {
+        space.lookup(VirtAddr::new(at)).is_some_and(|region| {
+            // Its flags can have changed: mprotect(2), and what a tracer
+            // does to follow writes.
+            region.len == 0x1000
+                && region.perms.contains(RegionPerms::SHARED)
+                && region.backing_at(0) == vvar
+        })
+    };
+    // The page that a program finds first: the vvar page or a namespace's. An
+    // IA-32 program has neither, and any program may have unmapped it.
+    //
+    // LINUX-GAP: one that mremap(2)ed it elsewhere keeps the clocks it had. In
+    // a namespace, mremap(2) of the page is -EFAULT.
+    //
+    // A program can have changed the namespace's page and its flags. It has no
+    // other way to a private mapping with LOCK_EXEMPT and COW.
+    let is_timens = space
+        .lookup(VirtAddr::new(VVAR_VADDR))
+        .is_some_and(|region| {
+            let special = RegionPerms(RegionPerms::COW.0 | RegionPerms::LOCK_EXEMPT.0);
+            region.len == 0x1000
+                && region.perms.contains(special)
+                && !region.perms.contains(RegionPerms::SHARED)
+        });
+    if !is_timens && !is_vvar(VVAR_VADDR) {
+        return Ok(());
+    }
+    let place = |at: u64, perms: RegionPerms, frame: PhysAddr| -> Result<(), AddressSpaceError> {
+        let region = Region {
+            base: VirtAddr::new(at),
+            len: 0x1000,
+            perms,
+            phys: alloc::vec![frame].into(),
+        };
+        if perms.contains(RegionPerms::SHARED) {
+            space.with_vma_transaction(|| {
+                narf_memory::with_address_space_shared_mapping_transaction(space.identity(), || {
+                    // SAFETY: both transactions are held.
+                    unsafe {
+                        space.replace_region_locked_limited_receipt(region, false, u64::MAX, true)
+                    }
+                })
+            })?;
+        } else {
+            space.replace_region_limited(region, false, u64::MAX, true)?;
+        }
+        // SAFETY: `space` is live, and so are its page tables. A page that is
+        // not mapped now is mapped when it is first read.
+        let _ = unsafe { space.materialize_range(VirtAddr::new(at), 0x1000) };
+        Ok(())
+    };
+    let Some(page) = page else {
+        if is_timens {
+            place(VVAR_VADDR, VVAR_PERMS, vvar)?;
+        }
+        return Ok(());
+    };
+    if !is_vvar(TIMENS_VVAR_VADDR) {
+        // Outside where mmap(2) looks for room, so only MAP_FIXED can have put
+        // something there. That stays.
+        if space.lookup(VirtAddr::new(TIMENS_VVAR_VADDR)).is_some() {
+            return Err(AddressSpaceError::Overlap);
+        }
+        place(TIMENS_VVAR_VADDR, VVAR_PERMS, vvar)?;
+    }
+    // The mapping's reference, which goes with the mapping.
+    let _ = narf_memory::frame::cow::inc_ref(page);
+    place(VVAR_VADDR, TIMENS_PERMS, page).inspect_err(|_| {
+        narf_memory::free_frame(narf_memory::frame::PhysFrame::new(page));
+    })
 }
 
 fn zero_frame(frame: PhysAddr) {
@@ -436,4 +591,98 @@ mod tests {
         }
     }
     kernel_test_in!("vdso/steer", smoke_vdso_vvar_publishes_the_steered_clock);
+
+    /// The first page's frame and permissions at `at` in `space`.
+    #[cfg(feature = "container")]
+    fn mapped(space: &AddressSpace, at: u64) -> Option<(PhysAddr, RegionPerms)> {
+        let region = space.lookup(VirtAddr::new(at))?;
+        Some((region.backing_at(0), region.perms))
+    }
+
+    /// `vdso_join_timens`: a namespace's page takes the vvar page's place, and
+    /// the vvar page is then the one below. A fork copies that, a second join
+    /// changes the namespace's page alone, and the way back leaves the vvar
+    /// page where every other program finds it. Each mapping holds a reference.
+    #[cfg(feature = "container")]
+    fn smoke_vdso_join_time_ns_swaps_the_clock_page() -> TestResult {
+        use narf_memory::frame::cow;
+        let frames: Vec<_> = (0..3).filter_map(|_| alloc_frame().ok()).collect();
+        let [vvar, one, two] = frames[..] else {
+            return TestResult::Fail("no frames");
+        };
+        let [vvar, one, two] = [vvar, one, two].map(|frame| frame.start_address());
+        for page in [vvar, one, two] {
+            zero_frame(page);
+        }
+        write_time_ns_page(one, -5, 7);
+        let run = || -> Result<(), &'static str> {
+            // SAFETY: paging is live in a kernel test.
+            let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+            let shared = RegionPerms::READ | RegionPerms::SHARED | RegionPerms::LOCK_EXEMPT;
+            // An IA-32 program has no vvar page, and gets none.
+            swap_clock_page(&space, vvar, Some(one)).map_err(|_| "join without a vDSO failed")?;
+            if mapped(&space, VVAR_VADDR).is_some() || mapped(&space, TIMENS_VVAR_VADDR).is_some() {
+                return Err("a program without a vDSO got a clock page");
+            }
+            space
+                .map_region(Region {
+                    base: VirtAddr::new(VVAR_VADDR),
+                    len: 0x1000,
+                    perms: shared,
+                    phys: alloc::vec![vvar].into(),
+                })
+                .map_err(|_| "the vvar page cannot be mapped")?;
+            let has = |space: &AddressSpace, page: PhysAddr| {
+                mapped(space, VVAR_VADDR) == Some((page, TIMENS_PERMS))
+                    && mapped(space, TIMENS_VVAR_VADDR) == Some((vvar, shared))
+            };
+            // A program may change the access to either page.
+            let protect = |space: &AddressSpace, at: u64, perms: RegionPerms| {
+                space
+                    .mprotect_range(VirtAddr::new(at), 0x1000, perms)
+                    .map_err(|_| "mprotect failed")
+            };
+            protect(&space, VVAR_VADDR, RegionPerms(0))?;
+            swap_clock_page(&space, vvar, Some(one)).map_err(|_| "join failed")?;
+            if !has(&space, one) || cow::count(one) != 2 {
+                return Err("the namespace's page is not where the vDSO looks");
+            }
+            // SAFETY: as above.
+            let child = unsafe { space.clone_for_fork() }.map_err(|_| "fork failed")?;
+            if !has(&child, one) || cow::count(one) != 3 {
+                return Err("a fork does not keep the clock page");
+            }
+            protect(&child, VVAR_VADDR, RegionPerms(0))?;
+            protect(&child, TIMENS_VVAR_VADDR, RegionPerms(0))?;
+            swap_clock_page(&child, vvar, Some(two)).map_err(|_| "a second join failed")?;
+            protect(&child, TIMENS_VVAR_VADDR, RegionPerms::READ)?;
+            if !has(&child, two) || !has(&space, one) {
+                return Err("a join changed the wrong page");
+            }
+            swap_clock_page(&space, vvar, None).map_err(|_| "the way back failed")?;
+            if mapped(&space, VVAR_VADDR) != Some((vvar, shared)) {
+                return Err("the vvar page is not back");
+            }
+            Ok(())
+        };
+        let verdict = run();
+        // SAFETY: identity-mapped frames of this test's; aligned and in bounds.
+        let intact = unsafe {
+            let page = one.kernel_ptr::<u8>();
+            core::ptr::read_volatile(page as *const u32) == 1
+                && core::ptr::read_volatile(page.add(VVAR_TIMENS) as *const u32) == 1
+                && core::ptr::read_volatile(page.add(VVAR_TIMENS_MONOTONIC) as *const i64) == -5
+                && core::ptr::read_volatile(page.add(VVAR_TIMENS_BOOTTIME) as *const i64) == 7
+        };
+        for frame in frames {
+            narf_memory::free_frame(frame);
+        }
+        match verdict {
+            Ok(()) if intact => TestResult::Pass,
+            Ok(()) => TestResult::Fail("the namespace's page was written to or freed"),
+            Err(why) => TestResult::Fail(why),
+        }
+    }
+    #[cfg(feature = "container")]
+    kernel_test_in!("vdso/timens", smoke_vdso_join_time_ns_swaps_the_clock_page);
 }

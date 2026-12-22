@@ -20,6 +20,7 @@ use narf_aml::acpi_scan::{AcpiDevice, BusType, Evaluated};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
+use crate::client::AcpiIrq;
 use crate::{I2cBus, I2cError, I2cOp};
 
 fn check(ok: bool, what: &'static str) -> Result<(), &'static str> {

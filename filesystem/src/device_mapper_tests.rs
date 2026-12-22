@@ -3,8 +3,13 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Device-mapper ABI lifecycle and secret-buffer regression tests.
+use super::control::*;
 use super::*;
+use crate::IoctlContext;
 use narf_kernel_test::{kernel_test_in, TestResult};
+
+#[path = "device_mapper/control_tests.rs"]
+mod control_tests;
 
 struct Ram(IrqSafeSpinLock<Vec<u8>>);
 impl BlockDeviceSync for Ram {
@@ -75,7 +80,7 @@ fn lifecycle() -> Result<(), &'static str> {
     text_field(&mut b, 176, 129, "CRYPT-LUKS2-test");
     __dispatch_for_test(3, &mut b).map_err(|_| "create")?;
     let device = u64_at(&b, 40);
-    if (device >> 8) & 0xfff != 253 || u32_at(&b, 28) & (SUSPENDED | EXISTS) != SUSPENDED | EXISTS {
+    if (device >> 8) & 0xfff != 253 || u32_at(&b, 28) != EXISTS {
         return Err("created identity/state");
     }
     let registry = registry_name("narf-dm-test").ok_or("mapper alias missing")?;
@@ -203,7 +208,7 @@ impl IoctlContext for Context {
 struct FaultingReadContext(Context);
 impl IoctlContext for FaultingReadContext {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
-        if address >= HEADER as u64 && !destination.is_empty() {
+        if address >= FIXED as u64 && !destination.is_empty() {
             let prefix = destination.len().min(8);
             self.0.read(address, &mut destination[..prefix])?;
             return Err(FsError::BadAddress);
@@ -229,7 +234,7 @@ fn dm_control_permissions_and_secure_errors() -> TestResult {
     let ctx = Context(IrqSafeSpinLock::new(request("missing-dm-device")));
     if !matches!(
         narf_scheduler::block_on_spin(Control.ioctl_user(0xc138fd00, 0, &ctx)),
-        Err(FsError::OperationNotPermitted)
+        Err(FsError::PermissionDenied)
     ) {
         return TestResult::Fail("DM control missing admin gate");
     }
@@ -258,7 +263,7 @@ fn dm_control_permissions_and_secure_errors() -> TestResult {
     put32(&mut b, 12, (MAX_REQUEST + 1) as u32);
     *ctx.0.lock() = b;
     if !matches!(
-        narf_scheduler::block_on_spin(Control.ioctl_user(0xc138fd00, 0, &ctx)),
+        narf_scheduler::block_on_spin(Control.ioctl_user(0xc138fd02, 0, &ctx)),
         Err(FsError::InvalidData)
     ) {
         return TestResult::Fail("unbounded DM request accepted");

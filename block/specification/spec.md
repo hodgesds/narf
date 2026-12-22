@@ -173,23 +173,43 @@ not a copy stage.
 
 ### 3.3 I/O scheduler
 
-Baseline algorithm: **deadline + fair-share**.
+`block/src/mq_deadline.rs` is Linux's **mq-deadline**
+(`block/mq-deadline.c`), one per disk, in the software stage (§3.8). A
+disk with a queue has it or none (`queue/scheduler`,
+`QueueKnobs::set_scheduler`); as `elevator_get_default` has it, a disk with
+one hardware queue starts with mq-deadline and one with several without.
 
-- Each request carries a `QosHint`. Latency-class requests get a
-  short deadline (default 1 ms); throughput-class requests get a
-  longer deadline (default 100 ms); background-class requests yield
-  to the others.
-- **Per-`Cap<BlockDevice>` rate limiting**, not per-task. Each cap
-  carries a configurable token bucket (tokens-per-second, default
-  unlimited). Revocation of the cap atomically removes its bucket
-  from the scheduler's accounting table. Per-cap is correct because
-  one task may hold multiple caps with different rates (e.g. a fast
-  log device + a throttled scratch device).
-- Priority inversion avoided by treating the highest-class pending
-  request as the scheduler's head-of-line.
+- **Classes.** A request carries its submitter's I/O priority
+  (`ioprio_set`, else from its scheduling policy and nice value, through
+  the hook `dispatch::install_ioprio`). Real-time requests go before
+  best-effort ones and those before idle ones, and a class waits while a
+  higher one has requests queued or at the device; a request that waited for
+  `prio_aging_expire` (10 s) goes regardless.
+- **Order.** Within a class, reads and writes go in batches of up to
+  `fifo_batch` (16) requests by ascending sector. A new batch starts with
+  the oldest request once that has waited `read_expire` (500 ms) or
+  `write_expire` (5 s), else goes on from where the last one ended. Reads go
+  first, but at most `writes_starved` (2) batches while a write waits.
+- **Merging** with the neighbours by sector (`elv_merge`), in front only
+  with `front_merges`.
+- **Limits.** `nr_requests` counts the requests of a hardware queue in the
+  scheduler and at the device (twice the device's tags at first, up to
+  2048); writes take only the first `async_depth` of these tags
+  (`dd_limit_depth`).
 
-Deliberately simpler than Linux's mq-deadline/BFQ. Replaceable per
-device via `BlockSchedulerPolicy` if a specific workload demands it.
+`Tunable` names these settings, `QueueKnobs::set_sched_tunable` changes
+them. A change of scheduler moves the queued requests over in order of
+arrival. `QosHint` is a hint to the driver and does not enter into this.
+
+LINUX-GAP: there is no kyber and no BFQ; two queued requests do not merge
+with each other, be it that a third one joined them or that one comes from a
+plug (`blk_mq_sched_try_insert_merge`); a request takes a device tag of any
+hardware queue, not only its submitter's; `/proc/diskstats` counts from the
+dispatch, not from the submission; `async_depth` starts over with the new `nr_requests` when that is stored,
+where 6.8 takes the old, and compares the tag
+number in the whole hardware queue, where Linux 6.8 does so in each word of
+its bitmap; a switch does not wait for the requests at the device. There
+are no zoned disks, so no zone locks.
 
 ### 3.4 Multi-queue dispatch
 
@@ -255,7 +275,7 @@ registered disk the software stage (§3.8) splits it to the disk's
 pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>>;
 pub fn find_block_device_indexed(
     name: &str,
-) -> Option<(usize, Arc<dyn BlockDeviceSync>)>;
+) -> Option<(u32, Arc<dyn BlockDeviceSync>)>;
 ```
 
 Each registered device exposes a fresh `stats` handle. Its `linux_fields()`
@@ -278,8 +298,10 @@ the filesystem spec).
 `BlockDeviceSync::accounts_process_io()` follows the live backing handle,
 so a retained partition still charges its reader after the disk leaves the registry.
 
-Registered GPT partitions carry their GPT type GUID, label, and unique GUID
-plus a best-effort volume UUID parsed from immutable FAT, ext, LUKS1, or LUKS2
+Registered GPT partitions carry their GPT type GUID, label, and unique GUID,
+and those of a DOS table the PARTUUID Linux gives them
+(`<disk signature>-<number>`, as `1234abcd-05`; an extended partition has
+none), plus a best-effort volume UUID parsed from immutable FAT, ext, LUKS1, or LUKS2
 identification bytes. `PartitionMetadata::is_efi_system_partition()` identifies
 an EFI System Partition solely by its UEFI GPT type GUID, never by a volatile
 device name, label, or volume UUID.
@@ -289,7 +311,8 @@ aliases; discovery never validates or mounts the filesystem.
 root-selection code after an encrypted adapter has been opened.
 
 The partition scanner (`partition::scan_and_register_partitions(parent,
-name)`) registers `{name}p{n}` for each MBR or GPT entry. The GPT entry array
+name)`) registers `{name}p{n}` for each MBR or GPT entry, in place of the
+partitions the disk had. The GPT entry array
 is read through `partition::read_gpt_entry_array(dev, &header)` in
 `GPT_ENTRY_READ_CHUNK_BYTES` (4 KiB) requests, retried one LBA at a time if a
 device refuses a chunk, so a standard 128-entry (16 KiB) table never needs a
@@ -300,10 +323,53 @@ transfer larger than one page. Headers with an entry size other than
 (Linux `is_pte_valid`). Each registered partition is logged as
 `block: <disk>: partition <name> at lba <start>, <n> blocks`.
 
+A disk is read as GPT when any of its four MBR entries is a protective one at
+LBA 1, so a hybrid MBR is GPT too (`is_pmbr_valid`). Otherwise
+`partition::msdos` follows `block/partitions/msdos.c`: primary partitions keep
+their slot's number, and the logical ones in an extended partition (types
+0x05, 0x0f, 0x85) are numbered from 5 along the chain of tables, up to number
+255 and 100 tables in a row without a partition. The extended partition itself
+is registered as its first 1 KiB. A sector whose boot indicators are neither
+0x00 nor 0x80 is a boot sector and no table. A partition of either kind that
+starts past the end of the disk is left out, and one that ends there is cut.
+LINUX-GAP: BSD, Solaris x86, Minix and Unixware labels inside a primary
+partition are not looked for, nor is the label of AIX.
+
+```rust
+pub fn rescan(disk: &str)
+    -> Result<(PartitionChange, Option<BlockIoError>), PartitionError>;
+pub fn drop_partitions(disk: &str) -> PartitionChange;
+pub fn add_partition(disk: &str, partno: u32, start: u64, blocks: u64)
+    -> Result<PartitionChange, PartitionError>;
+pub fn delete_partition(disk: &str, partno: u32)
+    -> Result<PartitionChange, PartitionError>;
+pub fn resize_partition(disk: &str, partno: u32, start: u64, blocks: u64)
+    -> Result<(), PartitionError>;
+```
+
+These change the partitions of a registered disk (`BLKRRPART`, `BLKPG`). The
+registry swaps the entries in one step under its lock. `rescan` and
+`delete_partition` answer `Busy` while a partition they would remove is in use,
+that is while anyone but the registry holds its guard (someone who only looks
+at the registry is waited for a moment); `add_partition` and
+`resize_partition` answer it for blocks or a number another partition has.
+`rescan` drops the partitions of a disk whose table is gone or cannot be read,
+reports an error reading the first block, and tells in `PartitionChange::table`
+whether there is a table. `resize_partition` changes the length in place, so
+a mounted partition's holders and queues see it at once. A partition that
+`narf.disks` or `narf.esp_rw` singles out for writing may shrink but not grow
+(`Protected`), or it would take in blocks the policy keeps read-only. For the
+same reason one that `BLKPG` made or widened is never taken for the boot-log
+stick, which is looked for when userspace runs already.
+Unregistering a disk unregisters its partitions. A partition keeps one
+interned name for each number, however often its disk is read.
+
 Targeted lookups clone only the matched device `Arc`; they do not allocate an
-owned registry snapshot. The indexed form captures the registration-order index
-and device under the same registry lock so `devfs` can derive a coherent Linux
-minor number across concurrent hot-unplug.
+owned registry snapshot. The indexed form captures the device and its minor
+number under the same registry lock. The registry gives each device the lowest
+minor under the extended block major that no other one has
+(`RegisteredBlockDevice::minor`, Linux `blk_alloc_ext_minor`), and the device
+keeps it for as long as it is registered, whatever comes and goes beside it.
 
 **Names and identity.** Registry names are Linux-like and follow enumeration
 order (`nvme0n1`, `nvme1n1`, ... in NVMe probe = PCI order; partitions
@@ -624,9 +690,11 @@ impl QueueKnobs {
     pub fn set_nomerges(&self, v: u32);
     pub fn set_rq_affinity(&self, v: u32);
     pub fn plug(self: &Arc<Self>) -> dispatch::Plug;                         // blk_start_plug
-    pub fn hctx_tags(&self) -> Vec<dispatch::HctxTags>; // per hctx: busy, tag bitmap, waiting
+    pub fn set_scheduler(&self, scheduler: Scheduler);  // None | MqDeadline; elevator_change
+    pub fn set_sched_tunable(&self, which: Tunable, value: i32) -> Result<(), KnobError>;
+    pub fn hctx_tags(&self) -> Vec<dispatch::HctxTags>; // per hctx: tags of device and scheduler, waiting
     pub fn run_hw_queues(&self);                                             // blk_mq_run_hw_queues
-    /* getters: max_sectors(), ra_pages(), io_pages(), nr_requests(), ... */
+    /* getters: max_sectors(), ra_pages(), io_pages(), nr_requests(), scheduler(), ... */
 }
 pub fn knobs_of(name: &str) -> Option<Arc<QueueKnobs>>;
 pub fn ra_pages_of(name: &str) -> Option<(u32, u32)>;                        // (ra_pages, io_pages)
@@ -657,21 +725,40 @@ What each knob does:
   (`userspace/src/fd/readahead.rs`).
 
 The queued path behind a registered disk (`PolicyQueue`) goes through the
-software stage (`block/src/dispatch.rs`, Linux blk-mq with no elevator):
+software stage (`block/src/dispatch.rs`, Linux blk-mq). Without a scheduler:
 splitting as above, `nr_requests` tags per hardware queue (submitting CPU
 `% nr_hw_queues`) with submitters parked on a waker when none is free,
 back/front merges with waiting requests and the task's plug
 (`blk_bio_list_merge`, `blk_attempt_plug_merge`; `nomerges = 2` turns
-them off, and 1 equals 0 because there is no elevator), counted in the
+them off, 1 only the lookup by sector in a scheduler), counted in the
 `merged` diskstats, and per-task `Plug`s flushed at 32 requests, a
-128 KiB request, or the first wait. A tag is released when the
-submission future observes its completion or is dropped. Tags are numbered
+128 KiB request, or the first wait. A tag is released when the submission
+future or the stage observes its completion, or the future is dropped. Tags are numbered
 per hardware queue, lowest free first (`rq->tag`); `hctx_tags()` reports
-which are in use for blk-mq debugfs (filesystem §3). A flush is sequenced
+which are in use for blk-mq debugfs (filesystem §3). With the scheduler
+(§3.3) a submission instead waits for one of its hardware queue's
+`nr_requests` scheduler tags, then in the scheduler, until a device tag
+(`device_tags()`) of any hardware queue is free and it is chosen; every
+queued read and write goes this way, not the synchronous calls nor
+`BlockQueue::discard`, and both tags go back together.
+
+A driver's future sends its request when first polled and is done when
+polled again. The stage does this itself: it polls a request as it dispatches
+it, so that the device gets them in the order chosen, and polls those their
+drivers have woken before it looks for the next to dispatch. While requests
+wait, or if no submitter waits for the request, a completion queues that as
+work on `kblockd`, and otherwise in 3 ms, in case the submitter does not look.
+The requests of a queue without an interrupt, which ask for another poll at
+each, are polled by their submitters and by one work, not by other submitters.
+And a scheduler that holds requests back although the device has
+tags left is asked again after 3 ms (`BLK_MQ_BUDGET_DELAY`). No submitter
+has to run for another's request to go on. A flush is sequenced
 behind the stage (`REQ_PREFLUSH`): submitting one flushes every plug and
-the flush command reaches the driver only after every request that was
-plugged or waiting on a tag ahead of it has been dispatched, so a flush
-cannot overtake queued writes; requests already at the device were
+the flush command reaches the driver only after every write that was
+plugged, waiting on a tag or in the scheduler ahead of it has been
+dispatched, so a flush cannot overtake queued writes, which the scheduler
+lets go before all else for it (LINUX-GAP: Linux sends the flush past the
+scheduler, and as there it covers completed writes only); requests already at the device were
 submitted before it. The synchronous guard's `flush` drains the stage the
 same way before forwarding. A declared write-through queue
 (`write_cache = "write through"`) and a device with no real flush keep
@@ -683,7 +770,7 @@ submitting task, so `rq_affinity` picks the CPU the completion's wake runs
 that task on (`dispatch::completion_cpu`, after `blk_mq_complete_need_ipi`):
 2 the submitting CPU while it is online, 0 the CPU the completion fired on,
 both through `narf_scheduler::wake_on`; 1 (the default) is the executor's
-ordinary wake placement. The I/O scheduler stays `none`.
+ordinary wake placement.
 
 ### 3.9 Inline encryption (`block/src/blk_crypto/`)
 
@@ -743,6 +830,75 @@ LINUX-GAP: no request merging by DUN contiguity, no capability intersection
 for stacked devices other than partitions, the fallback keys one transform
 per key instead of keeping keyslots.
 
+### 3.10 Device-mapper tables (`block/src/dm/`)
+
+Linux dm tables and targets (`drivers/md/dm-table.c`), without the mapped
+device itself: names, ioctls, suspension and the registry entry are
+`narf_filesystem::device_mapper` (filesystem §3.0a.1).
+
+```rust
+pub type DeviceLookup<'a> = &'a dyn Fn(&str) -> Result<Arc<TableDevice>, i32>;
+pub struct TableBuilder<'a>;                     // new(read_only, lookup)
+//   add_target(kind, begin, len, params), complete() -> Result<Table, TableError>
+pub struct TableError { target: Option<String>, message, errno }
+pub struct Table;  // sectors, devices, status(StatusType), message(sector, argv),
+                   // calculate_limits, supports_discards, capabilities,
+                   // read / write / discard / flush, set_event_sink,
+                   // has_no_data_devices, immutable_type, may_replace,
+                   // postsuspend
+pub trait Target { name, read, write, discard, status, spans, lists_devices,
+                   discards, flushes, io_hints, postsuspend, message, as_crypt }
+pub static TARGET_TYPES: &[TargetType]; // crypt, striped, linear, zero, error, verity
+pub trait EventSink { table_event, uevent(key, value) } // the mapped device
+pub struct TableEvent;                           // trigger, uevent: to the bound sink
+pub struct TableDevice;                          // a registered device, once per table
+pub struct Limits;                               // blk_stack_limits
+```
+
+Sectors are 512 bytes. Targets cover the device from sector 0 without gaps;
+`TableBuilder` applies `dm_table_add_target`'s checks and returns the message
+Linux logs. A `Table` is immutable. `calculate_limits` stacks the limits of
+every device a target maps, checks that each mapped area lies inside its
+device on block boundaries, and that requests split at target boundaries stay
+aligned to each target's block size.
+
+A request is cut at target and stripe-chunk boundaries and its pieces go to the
+devices one after another; the first failure is the result. A flush reaches
+every device once. FUA is passed to the devices. Discards need every target to
+take them and, but for `zero` and `error`, every device below. `striped`
+counts I/O errors per stripe, marks a stripe failed in its status and raises a
+table event for the first errors.
+
+`verity` (`dm/verity/`, read-only tables) checks every data block against a
+hash tree, formats 1 and 0, with any hash of the crypto API. Verified hash
+blocks are kept (2 MiB, or 16 blocks if that is more; dropped on suspension). A
+hash block is at most 1 MiB, where Linux sets no limit but the block layer's. A corrupt block fails the read
+with an I/O error, sets the status to `C`, is logged and is announced in a
+CHANGE uevent (`DM_VERITY_ERR_BLOCK_NR=<0 data|1 hash>,<block>`), the last two
+for the first 100. `ignore_corruption`, `restart_on_corruption` (through
+`verity::install_restart`), `panic_on_corruption`, `ignore_zero_blocks`,
+`check_at_most_once` and `try_verify_in_tasklet` (no effect: reads verify where
+they are issued) are taken, and so are the four FEC options: a corrupt
+block, or a data block that cannot be read, is rebuilt from Reed-Solomon parity, first by the code
+alone, then with the hashes naming the bad blocks. Root hash signatures
+(`root_hash_sig_key_desc`) are refused as unrecognized, as by a kernel built
+without them: there is no PKCS#7 verification. A table holding `verity` is not
+replaced by one of another type, except `error`'s.
+
+A mapped device can hold requests back while it is suspended, and with it every
+device mapped onto it. `BlockDeviceSync::held_back() -> Option<HeldBack>` is the
+wait until such a device takes requests again; wrappers forward it. `SyncBlock`
+awaits it before it performs a request, flush or discard, so a waiting async
+submitter leaves its CPU to other tasks. The synchronous calls wait themselves,
+which only a task that can be parked may do. A device suspended between the two
+is waited for by the synchronous call.
+
+`QueueKnobs::restack(dev)` takes over the limits of a stacked device whose
+table changed.
+
+LINUX-GAP: I/O is synchronous, so a mapped device has no submission queue of
+its own and stripes are not read in parallel.
+
 ## 4. Invariants & safety properties
 
 - No byte of I/O data ever lives in `block/` address space; all
@@ -761,17 +917,15 @@ per key instead of keeping keyslots.
   previously-submitted write on the same device has completed.
 - Discard is advisory (blocks may or may not be zeroed on next read
   unless `WriteZeroes` is used); document this to callers.
-- QoS hints are hints. The scheduler never misses a hard deadline
-  because of a QoS reordering; it only reorders within the slack.
+- QoS hints are hints, passed on to the driver. The scheduler goes by I/O
+  priority, sector and age (§3.3).
 - **Submission and completion rings inherit `ipc/` §4 in full:**
   explicit release/acquire barrier pair on indices (matters on
   aarch64), cache-line partitioning, 2-bit wrap counter +
   AVAIL/USED flag, no silent completion drops.
 - **Submission back-pressure: standard `ipc/` blocking-via-waker.**
   A consumer that submits faster than the device can absorb is
-  blocked until queue space frees. Latency-class submissions are
-  scheduled ahead of background-class ones within the slack but
-  receive no exemption from back-pressure.
+  blocked until queue space frees. No I/O priority is exempt.
 - **Cancellation:** dropping the Future returned by `submit` requests
   cancellation, not blind discard. The driver returns a definitive
   `Cancelled` completion; the DMA buffer is reclaimed only after
@@ -806,7 +960,7 @@ Largely arch-neutral. Two points of contact:
 
 | Stage | Lands                                                          |
 | ----- | -------------------------------------------------------------- |
-| 3     | Core `BlockDevice` trait + `cancel`, single-queue deadline scheduler, flush, virtio-blk backing, **composable device stacking via `stack(inner: Cap<BlockDevice, _>, transform: BlockTransform) -> Cap<BlockDevice, _>`** so `crypto/` can register encrypted-at-rest as the first transform without forcing a Stage 4 retrofit of `filesystem/`. |
+| 3     | Core `BlockDevice` trait + `cancel`, mq-deadline scheduler, flush, virtio-blk backing, **composable device stacking via `stack(inner: Cap<BlockDevice, _>, transform: BlockTransform) -> Cap<BlockDevice, _>`** so `crypto/` can register encrypted-at-rest as the first transform without forcing a Stage 4 retrofit of `filesystem/`. |
 | 4     | Multi-queue dispatch, discard/TRIM, write-zeroes, per-consumer fair-share, NVMe backing. |
 | post-1.0 | Zoned block devices, atomic writes, write hints (stream IDs). |
 
@@ -826,6 +980,9 @@ unless the FS layer above intercepts. This keeps `block/`
 simple and lets per-FS caching strategies coexist.
 
 ### 8.2 Request fairness (resolved)
+
+**Status:** not implemented; the scheduler is mq-deadline (§3.3), which
+knows classes and no shares.
 
 **Decision:** **per-cap-chain fair share** with a fallback
 to per-process when the cap chain is unidentifiable. The

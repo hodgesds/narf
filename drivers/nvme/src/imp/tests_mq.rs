@@ -90,7 +90,7 @@ fn smoke_nvme_mq_dropped_future_releases_only_on_completion() -> TestResult {
     let Some(prp) = q.prp_page() else {
         return TestResult::Fail("no PRP page");
     };
-    let Some(tag) = q.try_alloc_tag(None) else {
+    let Some(tag) = q.try_alloc_tag() else {
         return TestResult::Fail("no tag");
     };
     let res = CmdResources {
@@ -151,7 +151,7 @@ fn smoke_nvme_mq_teardown_resets_inflight_and_refuses_posts() -> TestResult {
     };
     let payload = Arc::new(payload);
     let post = |hold: bool| -> Option<Cmd> {
-        let tag = q.try_alloc_tag(None)?;
+        let tag = q.try_alloc_tag()?;
         let res = CmdResources {
             prp_list: None,
             hold: hold.then(|| Arc::clone(&payload)),
@@ -181,7 +181,7 @@ fn smoke_nvme_mq_teardown_resets_inflight_and_refuses_posts() -> TestResult {
     if q.in_flight() != 0 || Arc::strong_count(&payload) != 1 || q.free_tags() != tags {
         return TestResult::Fail("teardown did not release the commands");
     }
-    let Some(tag) = q.try_alloc_tag(None) else {
+    let Some(tag) = q.try_alloc_tag() else {
         return TestResult::Fail("no tag after teardown");
     };
     if q.post(
@@ -211,23 +211,39 @@ fn smoke_nvme_mq_tag_exhaustion_wakes_waiter() -> TestResult {
     };
     let q = queue_of(&fx.ctrl);
     let mut held = Vec::new();
-    while let Some(t) = q.try_alloc_tag(None) {
+    while let Some(t) = q.try_alloc_tag() {
         held.push(t);
     }
     if held.len() != q.tag_count() || held.len() != q.depth as usize - 1 {
         return TestResult::Fail("tag count is not depth - 1");
     }
     let waker = counting_waker();
-    let before = WAKES.load(Ordering::Acquire);
-    if q.try_alloc_tag(Some(&waker)).is_some() {
+    // Three waits of one task.
+    let (Err(first), Err(gone), Err(second)) = (
+        q.alloc_tag_or_wait(&waker, None),
+        q.alloc_tag_or_wait(&waker, None),
+        q.alloc_tag_or_wait(&waker, None),
+    ) else {
         return TestResult::Fail("a tag appeared out of nowhere");
-    }
+    };
+    // The queue has no interrupt, so each of them was to look again.
+    let before = WAKES.load(Ordering::Acquire);
+    drop(gone);
     let last = held.pop().expect("held tags");
     q.release_tag_unused(last);
     if WAKES.load(Ordering::Acquire) != before + 1 {
         return TestResult::Fail("returning a tag did not wake the waiter");
     }
-    let Some(again) = q.try_alloc_tag(None) else {
+    // The one that was woken gives up: the tag is for the next.
+    drop(first);
+    if WAKES.load(Ordering::Acquire) != before + 2 {
+        return TestResult::Fail("a wake that was not used was not passed on");
+    }
+    drop(second);
+    if WAKES.load(Ordering::Acquire) != before + 2 {
+        return TestResult::Fail("a wait that was over woke somebody");
+    }
+    let Some(again) = q.try_alloc_tag() else {
         return TestResult::Fail("the returned tag is not allocatable");
     };
     if again != last {
@@ -237,6 +253,62 @@ fn smoke_nvme_mq_tag_exhaustion_wakes_waiter() -> TestResult {
 }
 kernel_test_in!("drivers/nvme/mq", smoke_nvme_mq_tag_exhaustion_wakes_waiter);
 
+fn smoke_nvme_mq_abandoned_commands_wake_tag_waiter() -> TestResult {
+    // Every tag is a command's whose owner is gone. The end of one, seen in
+    // an interrupt, has the waiter look, and its look reclaims the tag. On a
+    // queue without an interrupt the waiter finds the completion itself.
+    let Some(fx) = fake() else {
+        return TestResult::Fail("fake controller setup failed");
+    };
+    let q = queue_of(&fx.ctrl);
+    let mut tags = Vec::new();
+    while let Some(tag) = q.try_alloc_tag() {
+        let Ok(id) = q.post(tag, read_sqe(fx.id_dma), CmdResources::default()) else {
+            return TestResult::Fail("post failed");
+        };
+        drop(Cmd::new(Arc::clone(&q), id));
+        tags.push(tag);
+    }
+    if tags.len() < 2 || q.in_flight() != tags.len() {
+        return TestResult::Fail("the queue is not full");
+    }
+    let waker = counting_waker();
+    let Err(wait) = q.alloc_tag_or_wait(&waker, None) else {
+        return TestResult::Fail("a tag appeared out of nowhere");
+    };
+    let before = WAKES.load(Ordering::Acquire);
+    // SAFETY: the fake queue's live CQ page; slot 0.
+    unsafe { stage_cqe(fx.cq_io, 0, tags[0], 1, 0) };
+    if q.process_cq(true) != 1 || q.free_tags() != 0 {
+        return TestResult::Fail("the interrupt did not take the completion");
+    }
+    if WAKES.load(Ordering::Acquire) != before + 1 {
+        return TestResult::Fail("the end of an abandoned command woke no waiter");
+    }
+    match q.alloc_tag_or_wait(&waker, Some(wait)) {
+        Ok(tag) if tag == tags[0] => {}
+        _ => return TestResult::Fail("the waiter's look did not reclaim the tag"),
+    }
+    let Err(wait) = q.alloc_tag_or_wait(&waker, None) else {
+        return TestResult::Fail("a second tag appeared");
+    };
+    // SAFETY: slot 1 of the same page.
+    unsafe { stage_cqe(fx.cq_io, 1, tags[1], 1, 0) };
+    // This look consumes the completion, the next takes the tag.
+    let wait = match q.alloc_tag_or_wait(&waker, Some(wait)) {
+        Ok(_) => return TestResult::Fail("a tag was taken before its completion was seen"),
+        Err(wait) => wait,
+    };
+    match q.alloc_tag_or_wait(&waker, Some(wait)) {
+        Ok(tag) if tag == tags[1] => TestResult::Pass,
+        _ => TestResult::Fail("a waiter on a queue without an interrupt saw no completion"),
+    }
+}
+kernel_test_in!(
+    "drivers/nvme/mq",
+    smoke_nvme_mq_abandoned_commands_wake_tag_waiter
+);
+
 fn smoke_nvme_mq_timeout_timer_marks_expired_commands() -> TestResult {
     // The queue's timer (not a waiter's deadline check) marks an expired
     // command and wakes its owner, whose next poll reports the timeout
@@ -245,7 +317,7 @@ fn smoke_nvme_mq_timeout_timer_marks_expired_commands() -> TestResult {
         return TestResult::Fail("fake controller setup failed");
     };
     let q = queue_of(&fx.ctrl);
-    let Some(tag) = q.try_alloc_tag(None) else {
+    let Some(tag) = q.try_alloc_tag() else {
         return TestResult::Fail("no tag");
     };
     super::IO_TIMEOUT_MS_FOR_TEST.store(20, Ordering::Release);

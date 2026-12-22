@@ -1311,6 +1311,29 @@ pub mod ns_tag {
     pub const MNT: u8 = 4;
     pub const CGROUP: u8 = 5;
     pub const USER: u8 = 6;
+    pub const TIME: u8 = 7;
+    pub const TIME_FOR_CHILDREN: u8 = 8;
+}
+
+/// Open `/proc/<pid>/timens_offsets`: `(process, inode, owners)`.
+pub type TimensOffsetsOpenFn = fn(u64, u64, (u32, u32)) -> Arc<dyn FileOps>;
+/// How far the reader's time namespace moves the time since boot, in ns.
+pub type BoottimeOffsetFn = fn() -> i64;
+
+static TIME_NS_HOOKS: narf_lib::sync::OnceLock<(TimensOffsetsOpenFn, BoottimeOffsetFn)> =
+    narf_lib::sync::OnceLock::new();
+
+/// Wire `/proc/<pid>/timens_offsets` and the files that show the time since
+/// boot to the time namespaces. Without it, the first is not there.
+pub fn install_time_ns_hooks(offsets_open: TimensOffsetsOpenFn, boottime_offset: BoottimeOffsetFn) {
+    let _ = TIME_NS_HOOKS.set((offsets_open, boottime_offset));
+}
+
+/// The time since boot in ns, as the reader's time namespace has it
+/// (`timens_add_boottime`).
+fn seen_uptime_ns() -> u64 {
+    let offset = TIME_NS_HOOKS.get().map_or(0, |(_, offset)| offset());
+    narf_time::boottime_ns().saturating_add_signed(offset)
 }
 
 /// Wire the namespace procfs hooks. Called once at boot when the full
@@ -2777,6 +2800,17 @@ impl DirOps for ProcPidDir {
             let marker = ProcDirMarker::for_task(ino, self.pid);
             return try_proc_file_node(marker.mode(pid_ext::dir_perms(name)));
         }
+        if name == "timens_offsets" {
+            // `#ifdef CONFIG_TIME_NS` in `tgid_base_stuff`; a thread has none.
+            let Some((open, _)) = TIME_NS_HOOKS.get() else {
+                return Err(FsError::NotFound);
+            };
+            return try_proc_file_node(ProcTimensOffsets {
+                pid: self.pid,
+                ino,
+                open: *open,
+            });
+        }
         match pid_ext::PidExtFile::lookup(self.pid, self.task, name, ino, false) {
             Some(file) => try_proc_file_node(file),
             None => shared_file(self.pid, self.task, self.thread, name, ino),
@@ -2831,6 +2865,8 @@ const NS_NAMES: &[(&str, u8)] = &[
     ("mnt", ns_tag::MNT),
     ("cgroup", ns_tag::CGROUP),
     ("user", ns_tag::USER),
+    ("time", ns_tag::TIME),
+    ("time_for_children", ns_tag::TIME_FOR_CHILDREN),
 ];
 
 impl DirOps for ProcNsDir {
@@ -3049,6 +3085,48 @@ impl FileOps for ProcIdMapFile {
 
     fn owners(&self) -> (u32, u32) {
         hook_ns_idmap_owners(self.task).unwrap_or_else(|| task_file_owners(self.pid))
+    }
+}
+
+/// `/proc/<pid>/timens_offsets`: how far the clocks of the process's next
+/// children are moved. An open file has the opener's rights, so the hook makes
+/// one for each open(2).
+struct ProcTimensOffsets {
+    pid: u64,
+    ino: u64,
+    open: TimensOffsetsOpenFn,
+}
+
+impl FileOps for ProcTimensOffsets {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        proc_attrs()
+    }
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        Ok(Some((self.open)(self.pid, self.ino, self.owners())))
+    }
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            // `REG("timens_offsets", S_IRUGO|S_IWUSR, ...)`.
+            mode: Mode {
+                file_type: FileType::File,
+                perms: 0o644,
+            },
+            mtime_cycles: 0,
+        }
+    }
+    fn owners(&self) -> (u32, u32) {
+        task_file_owners(self.pid)
     }
 }
 
@@ -4147,7 +4225,7 @@ fn gen_stat() -> String {
     }
 
     let mut s = String::new();
-    let up_ns = narf_time::monotonic_ns();
+    let up_ns = seen_uptime_ns();
     // Online CPUs via the SMP bitmap; each CPU's times are a lock-free
     // sequence-count read of its own accounting cell (issue #2134: no queue
     // locks on the /proc path).
@@ -4233,8 +4311,8 @@ pub(crate) fn gen_partitions() -> String {
     // Keep dev_t consistent with devfs/sysfs, including mapped devices.
     // #blocks is capacity_kb, derived from capacity * lba_size.
     let mut s = String::from("major minor  #blocks  name\n");
-    for (i, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::devfs_block::device_number(dev.name, i);
+    for dev in &narf_block::block_devices() {
+        let (major, minor) = crate::devfs_block::device_number(dev.name, dev.minor);
         let bytes = dev.dev.capacity().saturating_mul(dev.dev.lba_size() as u64);
         // `show_partition` leaves out a disk without a size, like a zram
         // device that is not configured.
@@ -4248,7 +4326,7 @@ pub(crate) fn gen_partitions() -> String {
 }
 
 fn gen_uptime() -> String {
-    let now_ns = narf_time::monotonic_ns();
+    let now_ns = seen_uptime_ns();
     let seconds = now_ns / 1_000_000_000;
     let frac_centi = (now_ns / 10_000_000) % 100;
     // Linux's second field is the combined idle time of all CPUs, so it

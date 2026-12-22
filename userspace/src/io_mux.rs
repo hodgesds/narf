@@ -498,7 +498,7 @@ fn timerfd_tmrproc(
 }
 
 /// `include/uapi/linux/timerfd.h`.
-const TFD_TIMER_ABSTIME: u32 = 1 << 0;
+pub(crate) const TFD_TIMER_ABSTIME: u32 = 1 << 0;
 const TFD_TIMER_CANCEL_ON_SET: u32 = 1 << 1;
 /// What `timerfd_settime` takes (`fs/timerfd.c`).
 pub(crate) const TFD_SETTIME_FLAGS: u32 = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
@@ -542,6 +542,12 @@ impl TimerFd {
     /// `isalarm`.
     pub(crate) fn is_alarm(&self) -> bool {
         self.timer.is_alarm()
+    }
+
+    /// `timens_ktime_to_host`: the time `value` on the fd's clock that the
+    /// current task gave, as the kernel's clock has it.
+    pub(crate) fn time_to_host(&self, value: u64) -> u64 {
+        crate::time_ns::ktime_to_host(crate::posix_timer::clock_base_of(self.clockid), value)
     }
 
     /// Current time of the timer's clock.

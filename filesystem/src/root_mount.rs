@@ -474,8 +474,9 @@ pub fn try_mount_root_with_options(
         // for. ByName matches the registry-string; ByPartLabel /
         // ByPartUuid match the GPT metadata the partition scanner
         // attached at register_block_device_with_meta time
-        // (None = whole-disk parent or legacy-MBR partition, both
-        // never match a PARTLABEL/PARTUUID selector).
+        // (None = whole-disk parent, which never matches a
+        // PARTLABEL/PARTUUID selector; an MBR partition has no
+        // label).
         if let Some(sel) = selector {
             use crate::root_selector::RootSelector;
             match sel {

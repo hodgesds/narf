@@ -86,6 +86,10 @@ fn install_ns_proc_hooks() {
         narf_userspace::handlers::proc_ns_idmap_open,
         narf_userspace::handlers::proc_ns_idmap_owners,
     );
+    narf_filesystem::procfs::install_time_ns_hooks(
+        narf_userspace::time_ns::proc_offsets_open,
+        narf_userspace::time_ns::proc_boottime_offset,
+    );
 }
 
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path

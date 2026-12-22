@@ -64,6 +64,8 @@ use crate::registry::BlockDeviceSync;
 pub mod errno {
     /// No such algorithm.
     pub const ENOENT: i32 = 2;
+    /// A size past what the format or the device holds.
+    pub const E2BIG: i32 = 7;
     /// Allocation refused.
     pub const ENOMEM: i32 = 12;
     /// Permission denied.
