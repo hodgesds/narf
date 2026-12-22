@@ -291,6 +291,11 @@ impl ProcTaskOps for TaskOps {
         task_of(task).is_ok()
     }
 
+    /// The scheduler never uses the number of a task again.
+    fn instance(&self, task: u64) -> u64 {
+        task_of(task).unwrap_or(0)
+    }
+
     fn may_access(&self, task: u64) -> bool {
         task_of(task)
             .is_ok_and(|task| ptrace_may_access_mode(current_task_id(), task, PtraceCreds::Fs))

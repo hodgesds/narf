@@ -18,7 +18,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::knobs::{split_discard, split_rw, Feature, QueueKnobs};
+use crate::knobs::{split_discard, split_rw, Feature, QueueKnobs, Scheduler};
+use crate::mq_deadline::Tunable;
 use crate::queue::{BlockQueue, BoxedCancel, BoxedCompletion, BoxedResult, QueueLimits};
 use crate::registry::{BlockCaps, BlockDeviceSync, BlockIoError, RegisteredBlockDevice};
 use crate::topology::BlockTopology;
@@ -56,13 +57,26 @@ impl Held {
 }
 
 struct HeldFuture {
+    /// Wake at every poll, as a queue without an interrupt does.
+    restless: bool,
+    /// The submitting CPU, and the polls there.
+    cpu: usize,
+    polls: Arc<AtomicUsize>,
     held: Arc<Held>,
     user_tag: u64,
+    /// The request, until it is polled, for a queue that is `lazy`.
+    unsent: Option<(Seen, Arc<Device>)>,
 }
 
 impl Future for HeldFuture {
     type Output = BlockCompletion;
-    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<BlockCompletion> {
+    fn poll(mut self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<BlockCompletion> {
+        if let Some((seen, device)) = self.unsent.take() {
+            device.take(seen, &self.held);
+        }
+        if narf_lib::percpu::current_cpu() == self.cpu {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+        }
         *self.held.waker.lock() = Some(cx.waker().clone());
         if self.held.done.load(Ordering::Acquire) {
             return Poll::Ready(BlockCompletion {
@@ -71,48 +85,87 @@ impl Future for HeldFuture {
                 result: Ok(()),
             });
         }
+        if self.restless {
+            cx.waker().wake_by_ref();
+        }
         Poll::Pending
+    }
+}
+
+/// What has come to the fake disk.
+struct Device {
+    seen: IrqSafeSpinLock<Vec<Seen>>,
+    held: IrqSafeSpinLock<Vec<Arc<Held>>>,
+}
+
+impl Device {
+    fn take(&self, seen: Seen, held: &Arc<Held>) {
+        self.seen.lock().push(seen);
+        self.held.lock().push(held.clone());
     }
 }
 
 /// The fake disk's submission queue.
 struct FakeQueue {
     depth: u32,
-    seen: IrqSafeSpinLock<Vec<Seen>>,
+    device: Arc<Device>,
     /// The frames of each scatter-gather request's payload, in order.
     frames: IrqSafeSpinLock<Vec<Vec<u64>>>,
-    held: IrqSafeSpinLock<Vec<Arc<Held>>>,
     /// Hold queued requests until completed (else complete at once).
     hold: AtomicBool,
+    /// Take a request only when its future is polled, as real drivers do.
+    lazy: AtomicBool,
+    restless: AtomicBool,
+    /// The CPU the test runs on, and the polls of the requests' futures there.
+    cpu: usize,
+    polls: Arc<AtomicUsize>,
 }
 
 impl FakeQueue {
     fn new(depth: u32) -> Arc<Self> {
         Arc::new(Self {
             depth,
-            seen: IrqSafeSpinLock::new(Vec::new()),
+            device: Arc::new(Device {
+                seen: IrqSafeSpinLock::new(Vec::new()),
+                held: IrqSafeSpinLock::new(Vec::new()),
+            }),
             frames: IrqSafeSpinLock::new(Vec::new()),
-            held: IrqSafeSpinLock::new(Vec::new()),
             hold: AtomicBool::new(false),
+            lazy: AtomicBool::new(false),
+            restless: AtomicBool::new(false),
+            cpu: narf_lib::percpu::current_cpu(),
+            polls: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     fn record(&self, seen: Seen, user_tag: u64) -> BoxedCompletion {
-        self.seen.lock().push(seen);
         let held = Arc::new(Held {
             done: AtomicBool::new(!self.hold.load(Ordering::Relaxed)),
             waker: IrqSafeSpinLock::new(None),
         });
-        self.held.lock().push(held.clone());
-        alloc::boxed::Box::pin(HeldFuture { held, user_tag })
+        let unsent = if self.lazy.load(Ordering::Relaxed) {
+            Some((seen, self.device.clone()))
+        } else {
+            self.device.take(seen, &held);
+            None
+        };
+        alloc::boxed::Box::pin(HeldFuture {
+            restless: self.restless.load(Ordering::Relaxed),
+            cpu: self.cpu,
+            polls: self.polls.clone(),
+            held,
+            user_tag,
+            unsent,
+        })
     }
 
     fn seen(&self) -> Vec<Seen> {
-        self.seen.lock().clone()
+        self.device.seen.lock().clone()
     }
 
     fn queued(&self) -> usize {
-        self.seen
+        self.device
+            .seen
             .lock()
             .iter()
             .filter(|s| matches!(s, Seen::Queued(..)))
@@ -120,14 +173,14 @@ impl FakeQueue {
     }
 
     fn complete(&self, i: usize) {
-        let held = self.held.lock().get(i).cloned();
+        let held = self.device.held.lock().get(i).cloned();
         if let Some(h) = held {
             h.complete();
         }
     }
 
     fn complete_all(&self) {
-        let held: Vec<_> = self.held.lock().clone();
+        let held: Vec<_> = self.device.held.lock().clone();
         for h in held {
             h.complete();
         }
@@ -153,14 +206,15 @@ impl BlockQueue for FakeQueue {
         )
     }
     fn flush(&self) -> BoxedResult {
-        self.seen.lock().push(Seen::Flush);
+        self.device.seen.lock().push(Seen::Flush);
         alloc::boxed::Box::pin(core::future::ready(Ok(())))
     }
     fn cancel(&self, _tag: u64) -> BoxedCancel {
         alloc::boxed::Box::pin(core::future::ready(CancelResult::Completed))
     }
     fn in_flight(&self) -> usize {
-        self.held
+        self.device
+            .held
             .lock()
             .iter()
             .filter(|h| !h.done.load(Ordering::Relaxed))
@@ -214,19 +268,23 @@ impl BlockDeviceSync for FakeDisk {
         1 << 20
     }
     fn read(&self, lba: u64, n: u16, _out: &mut [u8]) -> Result<(), BlockIoError> {
-        self.q.seen.lock().push(Seen::Read(lba, n.into()));
+        self.q.device.seen.lock().push(Seen::Read(lba, n.into()));
         Ok(())
     }
     fn write(&self, lba: u64, n: u16, _data: &[u8]) -> Result<(), BlockIoError> {
-        self.q.seen.lock().push(Seen::Write(lba, n.into()));
+        self.q.device.seen.lock().push(Seen::Write(lba, n.into()));
         Ok(())
     }
     fn write_fua(&self, lba: u64, n: u16, _data: &[u8]) -> Result<(), BlockIoError> {
-        self.q.seen.lock().push(Seen::WriteFua(lba, n.into()));
+        self.q
+            .device
+            .seen
+            .lock()
+            .push(Seen::WriteFua(lba, n.into()));
         Ok(())
     }
     fn flush(&self) -> Result<(), BlockIoError> {
-        self.q.seen.lock().push(Seen::Flush);
+        self.q.device.seen.lock().push(Seen::Flush);
         Ok(())
     }
     fn has_real_flush(&self) -> bool {
@@ -242,7 +300,7 @@ impl BlockDeviceSync for FakeDisk {
         true
     }
     fn trim(&self, lba: u64, n: u64) -> Result<(), BlockIoError> {
-        self.q.seen.lock().push(Seen::Trim(lba, n));
+        self.q.device.seen.lock().push(Seen::Trim(lba, n));
         Ok(())
     }
     fn topology(&self) -> BlockTopology {
@@ -274,14 +332,29 @@ impl Rig {
     }
 }
 
-/// Register a fake disk `name`, run `f`, and put the registry back.
+/// Register a fake disk `name` without a scheduler, run `f`, and put the
+/// registry back.
 fn with_disk(
     name: &'static str,
     depth: u32,
     topo: BlockTopology,
     f: impl FnOnce(&Rig) -> Result<(), &'static str>,
 ) -> TestResult {
+    with_scheduled_disk(name, depth, topo, |rig| {
+        rig.knobs.set_scheduler(Scheduler::None);
+        f(rig)
+    })
+}
+
+/// [`with_disk`], but with the scheduler such a disk starts with.
+fn with_scheduled_disk(
+    name: &'static str,
+    depth: u32,
+    topo: BlockTopology,
+    f: impl FnOnce(&Rig) -> Result<(), &'static str>,
+) -> TestResult {
     use crate::disk_policy::{DiskPolicy, __set_policy_for_test};
+    crate::dispatch::__cancel_work_for_test();
     let snap = crate::registry::__snapshot_for_test();
     crate::registry::__reset_for_test();
     __set_policy_for_test(Some(DiskPolicy::All));
@@ -298,6 +371,7 @@ fn with_disk(
         }
         f(&Rig { q, entry, knobs })
     })();
+    crate::dispatch::__cancel_work_for_test();
     __set_policy_for_test(None);
     crate::registry::__restore_for_test(snap);
     match result {
@@ -433,7 +507,7 @@ fn smoke_block_knobs_sync_split() -> TestResult {
         if g.read(0, 40, &mut buf[..20 * 512]) != Err(BlockIoError::BufferTooSmall) {
             return Err("a short buffer must fail");
         }
-        rig.q.seen.lock().clear();
+        rig.q.device.seen.lock().clear();
         // Discards split at discard_max_bytes on 4 KiB granules.
         rig.knobs
             .set_discard_max_bytes(1000)
@@ -545,7 +619,7 @@ fn smoke_block_discard_waits_in_the_queue() -> TestResult {
 
         // A partition's window is checked and shifted, as for a write.
         rig.q.hold.store(false, Ordering::Relaxed);
-        rig.q.seen.lock().clear();
+        rig.q.device.seen.lock().clear();
         let window = OffsetQueue::new(rig.q.clone(), 100, 50);
         let mut result = |start, blocks| {
             let mut f = window.discard(LbaRange { start, blocks });
@@ -755,6 +829,7 @@ fn smoke_block_knobs_tag_limit_blocks() -> TestResult {
                 busy: 4,
                 bitmap: alloc::vec![0b1111],
                 waiting: 1,
+                ..Default::default()
             }];
         // The device finishes the first request; its completion frees the
         // tag and the fifth goes out, waking its submitter.
@@ -988,8 +1063,7 @@ kernel_test_in!("block/queue-knobs", smoke_block_flush_behind_plug);
 /// A flush waits behind a write waiting on a tag: it is issued only
 /// once that write has been dispatched, and is woken when it is.
 fn smoke_block_flush_behind_tag_wait() -> TestResult {
-    with_disk("kq-flushtag", 4, topo(), |rig| {
-        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
+    with_disk("kq-flushtag", 1, topo(), |rig| {
         rig.q.hold.store(true, Ordering::Relaxed);
         let q = rig.queue().ok_or("no queue")?;
         let (cap, _, owner) = buffer(1).ok_or("buffer allocation failed")?;
@@ -1082,7 +1156,14 @@ fn complete_held_here(arg: u64) -> u64 {
 
 /// Complete held request `i` on `cpu` (IPI context there).
 fn complete_on(rig: &Rig, i: usize, cpu: u32) -> Result<(), &'static str> {
-    let held = rig.q.held.lock().get(i).cloned().ok_or("no held request")?;
+    let held = rig
+        .q
+        .device
+        .held
+        .lock()
+        .get(i)
+        .cloned()
+        .ok_or("no held request")?;
     narf_lib::smp_call::call_on_cpu(cpu, complete_held_here, Arc::as_ptr(&held) as u64)
         .map(|_| ())
         .map_err(|_| "cross-CPU completion call failed")
@@ -1109,7 +1190,7 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
     let Some(task) = PARKER_WAKER.lock().clone() else {
         return TestResult::Fail("the parked task published no waker");
     };
-    let result = with_disk("kq-rqaff", 4, topo(), |rig| {
+    let result = with_disk("kq-rqaff", 1, topo(), |rig| {
         rig.q.hold.store(true, Ordering::Relaxed);
         let q = rig.queue().ok_or("no queue")?;
         let mut owners = Vec::new();
@@ -1133,7 +1214,7 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
             let _ = narf_scheduler::__test_take_wake_cpu(&task);
             complete_on(rig, i, other)?;
             let asked = narf_scheduler::__test_take_wake_cpu(&task);
-            if poll(&mut f, &task).is_none() {
+            if !finishes(&mut f, &task) {
                 out = Err("a completed request did not finish");
             } else if asked != want {
                 out = Err("an issued request's completion asked for the wrong CPU");
@@ -1142,17 +1223,16 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
         // One tag: request 3 goes out, request 4 waits and is dispatched
         // when 3 completes, then completes on the other CPU.
         rig.knobs.set_rq_affinity(2);
-        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
         let mut first = submit(300)?;
         let mut waiting = submit(400)?;
         rig.q.complete(3);
-        if poll(&mut first, &task).is_none() || poll(&mut waiting, &task).is_some() {
+        if !finishes(&mut first, &task) || poll(&mut waiting, &task).is_some() {
             out = Err("the waiting request was not dispatched");
         }
         let _ = narf_scheduler::__test_take_wake_cpu(&task);
         complete_on(rig, 4, other)?;
         let asked = narf_scheduler::__test_take_wake_cpu(&task);
-        if poll(&mut waiting, &task).is_none() {
+        if !finishes(&mut waiting, &task) {
             out = Err("the waited request did not finish");
         } else if asked != Some(me) {
             out = Err("a waited request's completion did not ask for the submitting CPU");
@@ -1168,3 +1248,333 @@ fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
     result
 }
 kernel_test_in!("block/queue-knobs", smoke_block_rq_affinity_completion_cpu);
+
+// ── The I/O scheduler ─────────────────────────────────────────────
+
+/// Run executor rounds until `done`, for two seconds at most.
+fn rounds_until(done: impl Fn() -> bool) -> bool {
+    let end = narf_time::monotonic_ns() + 2_000_000_000;
+    while narf_time::monotonic_ns() < end {
+        if done() {
+            return true;
+        }
+        narf_scheduler::poll_one_round();
+    }
+    done()
+}
+
+/// Whether `f`, which is done at the device, is ready: at once, or when
+/// another CPU's worker that looks at it is through.
+fn finishes(f: &mut BoxedCompletion, w: &Waker) -> bool {
+    let end = narf_time::monotonic_ns() + 2_000_000_000;
+    while poll(f, w).is_none() {
+        if narf_time::monotonic_ns() >= end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Requests submitted to a rig that holds them at the device.
+struct Submitted {
+    q: Arc<dyn BlockQueue>,
+    futs: Futs,
+    done: Vec<bool>,
+    owners: Vec<Owner>,
+}
+
+impl Submitted {
+    fn new(rig: &Rig) -> Result<Self, &'static str> {
+        rig.q.hold.store(true, Ordering::Relaxed);
+        Ok(Self {
+            q: rig.queue().ok_or("no queue")?,
+            futs: Vec::new(),
+            done: Vec::new(),
+            owners: Vec::new(),
+        })
+    }
+
+    /// Submit eight blocks at `lba`.
+    fn submit(&mut self, op: BlockOp, lba: u64) -> Result<(), &'static str> {
+        let (cap, _, owner) = buffer(1).ok_or("buffer allocation failed")?;
+        self.owners.push(owner);
+        let (_, w) = waker();
+        self.futs.push((self.q.submit(request(op, lba, 8, cap)), w));
+        self.done.push(false);
+        Ok(())
+    }
+
+    /// Complete the requests at the device, in the order they came there,
+    /// until all are done.
+    fn finish(&mut self, rig: &Rig) -> bool {
+        // For two seconds at most: another CPU's worker may have one just
+        // when it is polled here.
+        let end = narf_time::monotonic_ns() + 2_000_000_000;
+        let mut i = 0;
+        loop {
+            rig.q.complete(i % self.futs.len());
+            if drain(&mut self.futs, &mut self.done) {
+                return true;
+            }
+            i += 1;
+            if narf_time::monotonic_ns() >= end {
+                return false;
+            }
+        }
+    }
+}
+
+impl Drop for Submitted {
+    fn drop(&mut self) {
+        self.futs.clear();
+        for owner in self.owners.drain(..) {
+            narf_io::unregister(owner);
+        }
+    }
+}
+
+const WRITE: BlockOp = BlockOp::Write { fua: false };
+
+fn smoke_block_sched_orders_requests() -> TestResult {
+    with_scheduled_disk("kq-sched0", 1, topo(), |rig| {
+        // One hardware queue: mq-deadline, with twice the device's tags.
+        if rig.knobs.scheduler() != Some(Scheduler::MqDeadline)
+            || rig.knobs.nr_requests() != 2
+            || rig.knobs.device_tags() != 1
+            || rig.knobs.set_nr_requests(2049).is_ok()
+            || rig.knobs.set_nr_requests(8).is_err()
+        {
+            return Err("the scheduler a disk starts with");
+        }
+        let mut all = Submitted::new(rig)?;
+        for (op, lba) in [
+            (BlockOp::Read, 500),
+            (BlockOp::Read, 900),
+            (BlockOp::Read, 700),
+            (WRITE, 50),
+            (BlockOp::Read, 600),
+            (BlockOp::Read, 608),
+            (BlockOp::Read, 592),
+        ] {
+            all.submit(op, lba)?;
+        }
+        // The first is at the device, the last two are merged, one at the
+        // end and one in front.
+        let tags = &rig.knobs.hctx_tags()[0];
+        if (tags.busy, tags.waiting, tags.sched_busy) != (1, 0, 5) || rig.stat(1) != 2 {
+            return Err("requests in the scheduler");
+        }
+        if !all.finish(rig) {
+            return Err("a scheduled request did not finish");
+        }
+        if rig.q.seen()
+            != [
+                Seen::Queued(BlockOp::Read, 500, 8, false),
+                Seen::Queued(BlockOp::Read, 592, 24, true),
+                Seen::Queued(BlockOp::Read, 700, 8, false),
+                Seen::Queued(BlockOp::Read, 900, 8, false),
+                Seen::Queued(WRITE, 50, 8, false),
+            ]
+        {
+            return Err("requests must reach the device in the scheduler's order");
+        }
+        let tags = &rig.knobs.hctx_tags()[0];
+        if (tags.busy, tags.sched_busy) != (0, 0)
+            || rig.knobs.sched_state().is_none_or(|s| s.queued != [0; 3])
+        {
+            return Err("every request must return its tags");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("block/queue-knobs", smoke_block_sched_orders_requests);
+
+/// `nr_requests` and `async_depth` limit what the scheduler holds, and a
+/// change of scheduler loses nothing.
+fn smoke_block_sched_tags_and_switch() -> TestResult {
+    with_scheduled_disk("kq-sched1", 1, topo(), |rig| {
+        rig.knobs.set_nr_requests(8).map_err(|_| "nr_requests 8")?;
+        rig.knobs
+            .set_sched_tunable(Tunable::AsyncDepth, 2)
+            .map_err(|_| "async_depth 2")?;
+        let mut all = Submitted::new(rig)?;
+        for lba in [100, 200, 300, 400] {
+            all.submit(WRITE, lba)?;
+        }
+        all.submit(BlockOp::Read, 500)?;
+        // Two writes, and a read past the two others.
+        let tags = &rig.knobs.hctx_tags()[0];
+        if (tags.sched_busy, tags.waiting) != (3, 2) || tags.sched_bitmap != [0b111] {
+            return Err("async_depth must limit writes only");
+        }
+        let nr = rig.knobs.nr_requests();
+        rig.knobs.set_scheduler(Scheduler::None);
+        if nr != 8
+            || rig.knobs.tag_snapshot() != [(1, 4)]
+            || rig.knobs.nr_requests() != 1
+            || rig.knobs.sched_state().is_some()
+            || rig.knobs.set_sched_tunable(Tunable::AsyncDepth, 2).is_ok()
+        {
+            return Err("without the scheduler its requests wait in the queue");
+        }
+        // The next goes out as it came.
+        rig.q.complete(0);
+        if drain(&mut all.futs, &mut all.done)
+            || rig.q.seen().last() != Some(&Seen::Queued(WRITE, 200, 8, false))
+        {
+            return Err("order of the requests the scheduler gave back");
+        }
+        rig.knobs.set_scheduler(Scheduler::MqDeadline);
+        let tags = &rig.knobs.hctx_tags()[0];
+        if (tags.busy, tags.sched_busy, tags.waiting) != (1, 2, 1) {
+            return Err("the scheduler takes over what is queued");
+        }
+        if !all.finish(rig) || rig.q.queued() != 5 {
+            return Err("a request got lost between schedulers");
+        }
+        let tags = &rig.knobs.hctx_tags()[0];
+        if (tags.busy, tags.sched_busy, tags.waiting) != (0, 0, 0) {
+            return Err("every request must return its tags");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("block/queue-knobs", smoke_block_sched_tags_and_switch);
+
+/// The stage sends the requests and takes them back by itself, whichever
+/// future is waited for: here none is, until all are done.
+fn smoke_block_sched_needs_no_submitter() -> TestResult {
+    with_scheduled_disk("kq-sched3", 1, topo(), |rig| {
+        rig.q.lazy.store(true, Ordering::Relaxed);
+        rig.knobs.set_nr_requests(8).map_err(|_| "nr_requests 8")?;
+        let mut all = Submitted::new(rig)?;
+        for lba in [500, 900, 700, 600] {
+            all.submit(BlockOp::Read, lba)?;
+        }
+        for i in 0..4 {
+            // `kblockd`'s worker is a task of this CPU.
+            if !rounds_until(|| rig.q.queued() > i) || rig.q.queued() != i + 1 {
+                return Err("a completion must have the next request sent");
+            }
+            rig.q.complete(i);
+        }
+        let read = |lba| Seen::Queued(BlockOp::Read, lba, 8, false);
+        if rig.q.seen() != [500, 600, 700, 900].map(read) {
+            return Err("requests must reach the device in the scheduler's order");
+        }
+        if !drain(&mut all.futs, &mut all.done) {
+            return Err("every future must see its request done");
+        }
+        let tags = &rig.knobs.hctx_tags()[0];
+        if (tags.busy, tags.sched_busy, tags.waiting) != (0, 0, 0) {
+            return Err("every request must return its tags");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("block/queue-knobs", smoke_block_sched_needs_no_submitter);
+
+/// A request that is done gives back what it holds in the driver though its
+/// submitter has not looked, and though nothing waits in the stage.
+fn smoke_block_unwatched_request_is_finished() -> TestResult {
+    with_disk("kq-unwatched", 4, topo(), |rig| {
+        let mut all = Submitted::new(rig)?;
+        let taken = || rounds_until(|| rig.knobs.tag_snapshot() == [(0, 0)]);
+        all.submit(BlockOp::Read, 100)?;
+        rig.q.complete(0);
+        if !taken() {
+            return Err("a completion that nobody waits for must be taken");
+        }
+        // Also if the submitter has looked once, and does not come back.
+        all.submit(BlockOp::Read, 200)?;
+        let _ = drain(&mut all.futs, &mut all.done);
+        rig.q.complete(1);
+        if !taken() {
+            return Err("a completion that nobody comes for must be taken");
+        }
+        if !drain(&mut all.futs, &mut all.done) {
+            return Err("the submitter must see it later");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "block/queue-knobs",
+    smoke_block_unwatched_request_is_finished
+);
+
+/// A queue without an interrupt wakes a request at each poll: submitting must
+/// not wait for it, with a scheduler or without.
+fn smoke_block_sched_polled_queue() -> TestResult {
+    for scheduler in [Scheduler::MqDeadline, Scheduler::None] {
+        let result = with_scheduled_disk("kq-sched4", 4, topo(), |rig| {
+            rig.knobs.set_scheduler(scheduler);
+            rig.q.restless.store(true, Ordering::Relaxed);
+            let mut all = Submitted::new(rig)?;
+            for lba in [100, 300, 500, 700, 900, 1100] {
+                all.submit(BlockOp::Read, lba)?;
+            }
+            // Two for each of the four at the device, whoever came later.
+            if rig.q.polls.load(Ordering::Relaxed) > 8 {
+                return Err("a submission must not poll for the device");
+            }
+            if !all.finish(rig) || rig.q.queued() != 6 {
+                return Err("a polled request did not finish");
+            }
+            Ok(())
+        });
+        if !matches!(result, TestResult::Pass) {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/queue-knobs", smoke_block_sched_polled_queue);
+
+/// A flush waits for the writes in the scheduler, which go before all else,
+/// and a submission given up leaves it.
+fn smoke_block_sched_flush_and_cancel() -> TestResult {
+    with_scheduled_disk("kq-sched2", 1, topo(), |rig| {
+        rig.knobs.set_nr_requests(8).map_err(|_| "nr_requests 8")?;
+        let mut all = Submitted::new(rig)?;
+        all.submit(WRITE, 100)?;
+        all.submit(WRITE, 200)?;
+        all.submit(BlockOp::Read, 50)?;
+        all.submit(WRITE, 60)?;
+        // Without the flush, the read would be next after the batch of writes
+        // from 100 on.
+        let (_, w) = waker();
+        let mut flush = all.q.flush();
+        let held = flush
+            .as_mut()
+            .poll(&mut Context::from_waker(&w))
+            .is_pending();
+        drop(all.futs.remove(1));
+        all.done.remove(1);
+        let tags = &rig.knobs.hctx_tags()[0];
+        let withdrawn = (tags.sched_busy, tags.waiting) == (3, 0);
+        rig.q.complete(0);
+        let first = drain(&mut all.futs, &mut all.done);
+        let flushed = flush.as_mut().poll(&mut Context::from_waker(&w)).is_ready();
+        let seen = rig.q.seen();
+        if !held || !withdrawn || first {
+            return Err("a flush must wait for the scheduler's writes");
+        }
+        if !flushed
+            || seen
+                != [
+                    Seen::Queued(WRITE, 100, 8, false),
+                    Seen::Queued(WRITE, 60, 8, false),
+                    Seen::Flush,
+                ]
+        {
+            return Err("the flush goes out behind them, and before the read");
+        }
+        if !all.finish(rig) {
+            return Err("the other requests did not finish");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("block/queue-knobs", smoke_block_sched_flush_and_cancel);

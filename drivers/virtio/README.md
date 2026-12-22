@@ -25,7 +25,7 @@ working.
 | `console_pci`  | 3  (`0x1043`)    | receiveq + transmitq + ConsoleConfig (cols/rows/emerg_wr) + ControlEvent decode + write_bytes / read_bytes + MSI-X. |
 | `rng_pci`      | 4  (`0x1044`)    | requestq + `read_bytes(out)` polled entropy fetch. |
 | `balloon_pci`  | 5  (`0x1045`)    | inflate + deflate queues, `inflate(pfns)` / `deflate(pfns)` polled, ≤ 1024 PFNs / call. |
-| `scsi_pci`     | 8  (`0x1048`)    | controlq + eventq + cmdq[0] + submit_cmd + submit_tmf + REPORT LUNS helper + MSI-X. |
+| `scsi_pci`     | 8  (`0x1048`)    | controlq + eventq + cmdq[0] + command + submit_tmf + REPORT LUNS + MSI-X; each unit found is a `/dev/sg*` (no block device). |
 | `p9_pci`       | 9  (`0x1009`)    | requestq + 9P2000.L `tversion` / `tattach` / `twalk` / `tlopen` / `tread` / `tclunk` live ops + MSI-X. |
 | `gpu_pci`      | 16 (`0x1050`)    | controlq + cursorq, 2D pipeline (`init_scanout` / `paint_solid` / `paint_test_pattern` / `flush`) + MSI-X. |
 | `input_pci`    | 18 (`0x1052`)    | eventQ drain → `narf_input` global ring (KEY / REL events) + MSI-X. |

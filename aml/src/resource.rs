@@ -192,9 +192,11 @@ pub enum ResourceItem {
     /// some BT controllers, and various embedded sensors.
     SpiSerialBus {
         device_selection: u16,
-        /// Wire mode + polarity flags (Type-Specific Flags).
+        /// Three-wire mode (Type-Specific Flags bit 0).
         wire_mode_3wire: bool,
-        device_polarity_low: bool,
+        /// The device selection is active high (Type-Specific Flags bit
+        /// 1; `ACPI_SPI_ACTIVE_HIGH`).
+        device_polarity_high: bool,
         data_bit_length: u8,
         clock_phase: u8,
         clock_polarity: u8,
@@ -896,7 +898,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
             ResourceItem::SpiSerialBus {
                 device_selection,
                 wire_mode_3wire: type_specific_flags & 0x0001 != 0,
-                device_polarity_low: type_specific_flags & 0x0002 != 0,
+                device_polarity_high: type_specific_flags & 0x0002 != 0,
                 data_bit_length,
                 clock_phase,
                 clock_polarity,
@@ -922,8 +924,8 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
             let parity = td[8];
             let lines_in_use = td[9];
             // Type-Specific Flags layout (ACPI §6.4.3.8.2.3):
-            // bits 0-1 = flow control, 2-3 = stop bits, 4-7 =
-            // data bits, 8 = big-endian.
+            // bits 0-1 = flow control, 2-3 = stop bits, 4-6 =
+            // data bits, 7 = big-endian (ACPICA rsserial.c).
             let flow_control = (type_specific_flags & 0x3) as u8;
             let stop_bits = ((type_specific_flags >> 2) & 0x3) as u8;
             let data_bits = ((type_specific_flags >> 4) & 0x7) as u8;
@@ -936,7 +938,7 @@ fn decode_serial_bus(tag: u8, payload: &[u8]) -> ResourceItem {
                 flow_control,
                 stop_bits,
                 data_bits,
-                endianness_big: type_specific_flags & 0x0100 != 0,
+                endianness_big: type_specific_flags & 0x0080 != 0,
                 slave_mode: general_flags & 0x0001 != 0,
                 resource_source,
                 resource_source_index,

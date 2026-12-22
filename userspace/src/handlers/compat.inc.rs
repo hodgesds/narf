@@ -3665,6 +3665,10 @@ impl narf_filesystem::FileOps for DirFdFile {
         self.dir.ino()
     }
 
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.dir.inode_key()
+    }
+
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         // `st_dev` (and nlink/atime/ctime) too: `(st_dev, st_ino)` names
         // the inode, and a path stat of the directory reports the
@@ -4282,8 +4286,14 @@ fn do_execve_resolved(
             let fs_path = fd_path_string_of(t, n).filter(|p| p.starts_with('/'));
             if let Some(real) = fs_path {
                 path_owned = real;
-            } else if let Some(bytes) = read_fd_image(t, n) {
-                image_override = Some(bytes);
+            } else {
+                match read_fd_image(t, n) {
+                    Ok(image) => image_override = image,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
             }
         }
     }
@@ -4461,6 +4471,14 @@ fn do_execve_resolved(
         if stat.mode.file_type != narf_filesystem::FileType::File {
             return Err(-EACCES);
         }
+        // `security_file_open` for a file opened with `__FMODE_EXEC`.
+        let open = crate::landlock::OpenFor {
+            read: true,
+            write: false,
+            exec: true,
+        };
+        let image = crate::landlock::Found::File(&*ops);
+        crate::landlock::file_open(current_task_id(), &ep, image, open).map_err(|errno| -errno)?;
         // `do_open_execat` opens the image through `->open`, so the
         // directory it was found in checks it as an open would
         // (`fscrypt_file_open`: EPERM for a file not of an encrypted
@@ -4931,6 +4949,13 @@ pub(crate) fn exec_commit(
     set_proc_exe_image(task, &cur_path, exe);
     set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
 
+    // `exec_task_namespaces`: the program goes into the time namespace that
+    // the old one had for its children, and nothing has run in its memory yet.
+    // `begin_new_exec` ends in SIGKILL if that fails.
+    #[cfg(feature = "container")]
+    if crate::time_ns::exec(task, &new_proc.address_space).is_err() {
+        raise_group_signal(task, 9, GroupSigInfo::Kernel);
+    }
 
     // Step 5: swap the scheduler slot's AS Arc. Without this the
     // poll path's later activate() would still target the old AS
@@ -5392,11 +5417,25 @@ fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::H
 /// Read an entire open fd's contents into a Vec (for `execveat(fd,"",
 /// AT_EMPTY_PATH)` on a pathless fd such as a memfd). Returns None if the fd
 /// isn't open, isn't readable, or is empty.
-pub(crate) fn read_fd_image(task: u64, fd: u32) -> Option<ExecOverride> {
-    let (ops, description) = fd::with_table(task, |table| {
+///
+/// `Err` is the positive errno of a file that the calling `task` may not
+/// execute.
+pub(crate) fn read_fd_image(task: u64, fd: u32) -> Result<Option<ExecOverride>, i64> {
+    let opened = fd::with_table(task, |table| {
         Some((table.get(fd)?.ops.clone(), table.description(fd)?))
     })
-    .flatten()?;
+    .flatten();
+    let Some((ops, description)) = opened else {
+        return Ok(None);
+    };
+    crate::landlock::reopen_to_execute(task, &description, &*ops)?;
+    Ok(read_file_image(ops, &description))
+}
+
+fn read_file_image(
+    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    description: &crate::fd::OpenFileDescription,
+) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
     let name = description.name();
@@ -6508,7 +6547,7 @@ where
 // Linux fs/exec.c::do_open_execat retains the file's selected f_path;
 // local reference HEAD b90c984d615e8ce2af96f5b1411a962d83fed2ad. Select
 // the root, inode lookup context and mount facts from one routing snapshot.
-fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
+pub(crate) fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
@@ -6540,25 +6579,6 @@ where
         ns.resolve_parent_absolute(path, f)
     } else {
         narf_filesystem::registry().resolve_parent_absolute(path, f)
-    }
-}
-
-/// Namespace-aware `resolve_two_parents_absolute` — the cross-DIRECTORY
-/// rename counterpart of [`current_resolve_parent_absolute`].
-pub(crate) fn current_resolve_two_parents_absolute<R, F>(a: &str, b: &str, f: F) -> Option<R>
-where
-    F: FnOnce(
-        &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-    ) -> R,
-{
-    if let Some(ns) = current_mount_namespace() {
-        ns.resolve_two_parents_absolute(a, b, f)
-    } else {
-        narf_filesystem::registry().resolve_two_parents_absolute(a, b, f)
     }
 }
 
@@ -7201,6 +7221,8 @@ pub fn proc_ns_readlink(pid: u64, tag: u8) -> Option<alloc::string::String> {
         ns_tag::MNT => crate::namespaces::NsFlavour::Mnt,
         ns_tag::USER => crate::namespaces::NsFlavour::User,
         ns_tag::CGROUP => crate::namespaces::NsFlavour::Cgroup,
+        ns_tag::TIME => crate::namespaces::NsFlavour::Time,
+        ns_tag::TIME_FOR_CHILDREN => crate::namespaces::NsFlavour::TimeForChildren,
         _ => return None,
     };
     namespace_fd_for_task(task, flavour).map(|fd| fd.link_text())
@@ -7318,6 +7340,33 @@ pub fn proc_ns_mountinfo_generation(pid: u64) -> u64 {
     mount_namespace_of(task)
         .map(|ns| ns.mountinfo_generation())
         .unwrap_or_else(|| narf_filesystem::registry().mountinfo_generation())
+}
+
+/// `file->f_cred`, as far as [`Self::capable`] needs it.
+#[cfg(feature = "container")]
+#[derive(Clone, Debug)]
+pub(crate) struct OpenerCred {
+    user_ns: Arc<crate::namespaces::UserNamespace>,
+    euid: u32,
+    effective: u64,
+}
+
+#[cfg(feature = "container")]
+impl OpenerCred {
+    /// Of the current task, which opens a file.
+    pub(crate) fn current() -> Self {
+        let opener = current_task_id();
+        Self {
+            user_ns: crate::namespaces::current_user_ns(opener),
+            euid: read_uidgid(opener).euid,
+            effective: read_caps(opener).effective,
+        }
+    }
+
+    /// `file_ns_capable`: whoever opened the file has `cap` over `target`.
+    pub(crate) fn capable(&self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+        cred_ns_capable(&self.user_ns, self.euid, self.effective, target, cap)
+    }
 }
 
 /// Per-open procfs state, mirroring proc_id_map_open and file->f_cred.
@@ -8148,6 +8197,35 @@ fn ioprio_of_task(task: u64) -> u32 {
         .unwrap_or(IOPRIO_DEFAULT)
 }
 
+/// `get_current_ioprio`: what `ioprio_set` gave the calling task, or by its
+/// scheduling policy and nice value (`task_nice_ioclass`,
+/// `task_nice_ioprio`).
+pub(crate) fn current_ioprio() -> u16 {
+    const CLASS_SHIFT: u32 = 13;
+    let task = current_task_id();
+    let given = if IOPRIO_ROWS.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        0
+    } else {
+        IOPRIO_TABLE
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&task))
+            .map_or(0, |v| v.load(core::sync::atomic::Ordering::Acquire))
+    };
+    if given >> CLASS_SHIFT != 0 {
+        return given as u16;
+    }
+    let class = match sched_policy_of(task).0 {
+        // SCHED_FIFO, SCHED_RR, SCHED_DEADLINE.
+        1 | 2 | 6 => 1,
+        // SCHED_IDLE.
+        5 => 3,
+        _ => 2,
+    };
+    let level = (nice_of_task(task) + 20).clamp(0, 39) / 5;
+    ((class << CLASS_SHIFT) | level) as u16
+}
+
 /// Materialise/update a task's `io_context`. The Arc is load-bearing:
 /// `clone(CLONE_IO)` installs the same Arc in parent and child, so a later
 /// ioprio_set through either task is immediately visible through the other.
@@ -8555,7 +8633,7 @@ pub fn __test_signal_bucket_index(task: u64) -> usize {
 // * `proc_stat_usage` — `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`;
 // * `account_reaped_child` — the `wait_task_zombie` fold.
 
-/// Task creation timestamp (monotonic ns) — /proc/[pid]/stat field 22
+/// Task creation timestamp (`start_boottime`, in ns) — /proc/[pid]/stat field 22
 /// (starttime, in USER_HZ ticks since boot). Recorded by
 /// `Task::new_registered`, swept with the other per-task tables.
 static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> =
@@ -8563,7 +8641,7 @@ static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>
 
 /// Record `tid`'s creation time. Called from `Task::new_registered`.
 pub(crate) fn record_task_start_ns(tid: u64) {
-    let now = narf_scheduler::narf_time::monotonic_ns();
+    let now = narf_scheduler::narf_time::boottime_ns();
     let mut g = TASK_START_NS.lock();
     g.get_or_insert_with(BTreeMap::new)
         .entry(tid)
@@ -8576,6 +8654,16 @@ fn task_start_ns(tid: u64) -> u64 {
         .as_ref()
         .and_then(|m| m.get(&tid).copied())
         .unwrap_or(0)
+}
+
+/// When `tid` was created, in ticks since boot, as the time namespace of the
+/// task that reads `/proc` has it: `nsec_to_clock_t(timens_add_boottime_ns(
+/// task->start_boottime))`.
+fn seen_start_ticks(tid: u64) -> u64 {
+    // USER_HZ = 100 → 10ms per tick.
+    const NS_PER_TICK: u64 = 10_000_000;
+    let boottime = narf_scheduler::narf_time::hrtimer::ClockId::Boottime;
+    crate::time_ns::shifted(boottime, task_start_ns(tid)) / NS_PER_TICK
 }
 
 /// `utime`/`stime` of thread `task` (a TaskId), including its open span.
@@ -11841,7 +11929,6 @@ pub fn proc_task_info(
             .unwrap_or_default();
         let (tty_nr, tpgid) = proc_stat_tty(tid);
         let used = proc_stat_usage(tid, true);
-        const NS_PER_TICK: u64 = 10_000_000;
         return Some(ProcTaskInfo {
             pid: visible_pid,
             comm: proc_comm_of_task(tid).unwrap_or_else(|| {
@@ -11865,7 +11952,7 @@ pub fn proc_task_info(
             cstime_ticks: used.cstime_ticks,
             faults: used.faults,
             num_threads: thread_group_live_count(pid),
-            starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
+            starttime_ticks: seen_start_ticks(tid),
             vm_size_bytes: stats.mapped_bytes,
             resident_pages: stats.resident_pages,
             processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
@@ -12091,8 +12178,7 @@ pub fn proc_task_info(
     let (tty_nr, tpgid) = proc_stat_tty(tid);
     // stat fields 4-6, 14, 22: parentage + CPU + start time. `tid` (hoisted
     // above) resolves the accounting tables (they key on TaskId); PARENT_OF
-    // keys on the visible pid. USER_HZ = 100 → 10ms per tick.
-    const NS_PER_TICK: u64 = 10_000_000;
+    // keys on the visible pid.
     // One pass over the disposition table; it is behind a lock.
     let dispositions = sig_disposition_masks(thread);
     let ids = read_uidgid(thread);
@@ -12159,7 +12245,7 @@ pub fn proc_task_info(
         cutime_ticks: used.cutime_ticks,
         cstime_ticks: used.cstime_ticks,
         faults: used.faults,
-        starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
+        starttime_ticks: seen_start_ticks(tid),
         // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
@@ -13539,13 +13625,17 @@ pub(crate) fn check_kill_permission(sender: u64, signum: u32, target: u64) -> Re
     if signum > 64 {
         return Err(EINVAL);
     }
-    if same_thread_group(sender, target) || kill_ok_by_cred(sender, target) {
+    if same_thread_group(sender, target) {
         return Ok(());
+    }
+    if kill_ok_by_cred(sender, target) {
+        // `security_task_kill`.
+        return crate::landlock::may_signal(sender, target);
     }
     // A shell continues the jobs of its session, whoever they run as.
     let session = |task| read_sid(process_state_key(task));
     if signum == SIGCONT && session(sender) == session(target) {
-        return Ok(());
+        return crate::landlock::may_signal(sender, target);
     }
     // One that was released meanwhile has no credentials to compare.
     if !signal_target_exists(target) {
@@ -13770,7 +13860,8 @@ const FUTEX_OP_MASK: u64 = !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
 
 /// `futex_init_timeout`: when the wait with the optional `struct timespec *` of
 /// a futex call ends. `FUTEX_WAIT` supplies a relative duration; all others
-/// supply an absolute time, on CLOCK_REALTIME only when requested.
+/// supply an absolute time, on CLOCK_REALTIME only when requested, and
+/// otherwise on the CLOCK_MONOTONIC of the caller's time namespace.
 fn futex_timeout_deadline(
     timeout_ptr: u64,
     absolute: bool,
@@ -13810,7 +13901,11 @@ fn futex_timeout_deadline(
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds as u64);
     Ok(Some(match absolute {
-        true => SleepTarget::at(realtime, requested),
+        true if realtime => SleepTarget::at(true, requested),
+        true => {
+            let monotonic = narf_scheduler::narf_time::hrtimer::ClockId::Monotonic;
+            SleepTarget::at(false, crate::time_ns::ktime_to_host(monotonic, requested))
+        }
         false => {
             let now = narf_scheduler::narf_time::monotonic_ns();
             SleepTarget::at(false, now.saturating_add(requested))
@@ -22168,6 +22263,7 @@ mod handler_sys_umount2;
 mod handler_sys_umount2_for_test;
 #[path = "sys_uname.rs"]
 mod handler_sys_uname;
+use handler_sys_rename::{probe_rename_side, RenameSide};
 pub(crate) use handler_sys_uname::UTS_RELEASE;
 #[path = "sys_unlink.rs"]
 mod handler_sys_unlink;

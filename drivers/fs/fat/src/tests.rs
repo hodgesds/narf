@@ -1771,6 +1771,13 @@ fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
     if b.mmap_backing_identity() == id_a {
         return TestResult::Fail("renamed file kept its old slot identity on fresh lookup");
     }
+    // The inode key names the file, not the slot.
+    if a.inode_key() != b.inode_key() {
+        return TestResult::Fail("a rename gave the file another inode key");
+    }
+    if c.inode_key() == b.inode_key() {
+        return TestResult::Fail("the new tenant of a slot has the old one's inode key");
+    }
     TestResult::Pass
 }
 kernel_test_in!(

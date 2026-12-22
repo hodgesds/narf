@@ -443,7 +443,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .and_then(|name| {
             let resolved = match root {
                 Some(prefix) if prefix != "/" => alloc::format!("{}{}", prefix, name),
-                Some(_) => alloc::string::String::from(name),
+                // The initial root, for a program that the kernel starts.
+                Some(_) => crate::handlers::resolve_vfs_symlink_path(name, true)?,
                 None => crate::handlers::resolve_vfs_symlink_path(
                     &crate::handlers::resolve_from_pin(crate::handlers::current_task_id(), name),
                     true,
@@ -459,6 +460,19 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                 return None;
             }
             let opened = resolve_exec_file(&resolved)?;
+            let open = crate::landlock::OpenFor {
+                read: true,
+                write: false,
+                exec: true,
+            };
+            let file = crate::landlock::Found::File(&*opened.0);
+            let task = crate::handlers::current_task_id();
+            // With a root given it is a helper, which the kernel starts.
+            let is_own = root.is_none();
+            if is_own && crate::landlock::file_open(task, &resolved, file, open).is_err() {
+                interp_noexec = true;
+                return None;
+            }
             interp_mount =
                 crate::handlers::mount_active_at(crate::handlers::current_task_id(), &resolved);
             Some(opened)

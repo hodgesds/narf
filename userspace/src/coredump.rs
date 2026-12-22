@@ -1369,7 +1369,9 @@ fn dump_to_file(
     // directory there is no core, and nothing of anyone else's is removed
     // from it.
     if let Some((victim_uid, victim_gid, _)) = crate::handlers::entry_owner(&*parent, &leaf) {
-        if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err() {
+        if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err()
+            || crate::landlock::path_remove(task, &path, &*parent, false).is_err()
+        {
             let _ = writeln!(
                 narf_console::Writer,
                 "coredump: pid={pid} may not replace existing core file; skipping core dump"
@@ -1386,7 +1388,13 @@ fn dump_to_file(
             return;
         }
     }
-    if crate::handlers::may_create_in(&*parent, task).is_err() {
+    // A Landlock domain of the crashing task has to allow both making the file
+    // and writing to it.
+    let kind = narf_filesystem::FileType::File;
+    if crate::handlers::may_create_in(&*parent, task).is_err()
+        || crate::landlock::path_make(task, &path, &*parent, kind).is_err()
+        || crate::landlock::new_file_open(task, &path, &*parent).is_err()
+    {
         let _ = writeln!(
             narf_console::Writer,
             "coredump: pid={pid} may not create core file in target directory; skipping core dump"

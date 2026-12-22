@@ -1279,8 +1279,9 @@ impl ClientRing {
 
 /// Internal mutable state of a device node's reader set + rings.
 struct DeviceNodeInner {
-    /// Events dispatched with no client open, inherited by the
-    /// first client to open (boot-time key/lid priming).
+    /// Events dispatched with no client open and no other handler
+    /// following, inherited by the first client to open (boot-time
+    /// key/lid priming).
     backlog: alloc::collections::VecDeque<EvdevEvent>,
     clients: Vec<ClientRing>,
     /// The client holding `EVIOCGRAB` (`evdev->grab`), by slot.
@@ -1347,8 +1348,11 @@ impl DeviceNodeInner {
             }
             client.pass(ev);
         }
-        // What someone has read as a mouse is no news to the next reader.
-        if !open && self.handler_opens == 0 {
+        if self.handler_opens != 0 {
+            // What a mouse or joystick node follows is no news to evdev,
+            // and what came before it is out of date.
+            self.backlog.clear();
+        } else if !open {
             Self::push_ring(&mut self.backlog, ev);
         }
     }
@@ -1827,7 +1831,9 @@ impl DeviceNode {
                 .clients
                 .iter()
                 .any(|c| c.alive && c.ring.len() >= RING_CAP)
-                || (g.clients.iter().all(|c| !c.alive) && g.backlog.len() >= RING_CAP);
+                || (g.handler_opens == 0
+                    && g.clients.iter().all(|c| !c.alive)
+                    && g.backlog.len() >= RING_CAP);
             g.push(ev);
             if let Some(led) = lock_led {
                 g.push(led);

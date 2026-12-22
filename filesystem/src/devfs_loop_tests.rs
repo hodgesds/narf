@@ -338,6 +338,141 @@ kernel_test_in!(
     smoke_loop_configure_partscan_autoclear
 );
 
+/// `BLKPG` adds, resizes and deletes partitions of a loop device bound
+/// without `LO_FLAGS_PARTSCAN`; `BLKRRPART` needs that flag.
+fn partition_ioctls() -> Result<(), &'static str> {
+    const BLKPG: u32 = 0x1269;
+    const BLKRRPART: u32 = 0x125f;
+    const REQUEST: u64 = 4096;
+    const PARTITION: u64 = 4200;
+    struct Capable(Option<fn(u32) -> bool>);
+    impl Drop for Capable {
+        fn drop(&mut self) {
+            crate::__test_swap_caller_capable_hook(self.0);
+        }
+    }
+
+    cleanup(213);
+    control_ioctl(LOOP_CTL_ADD, 213).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop213").ok_or("node missing")?;
+    let backing = RamFile::new(1024 * 1024, 0);
+    {
+        // One partition of 64 sectors at sector 128.
+        let mut data = backing.0.lock();
+        data[450] = 0x83;
+        data[454..458].copy_from_slice(&128u32.to_le_bytes());
+        data[458..462].copy_from_slice(&64u32.to_le_bytes());
+        data[510..512].copy_from_slice(&[0x55, 0xaa]);
+    }
+    let mut files = BTreeMap::new();
+    files.insert(5, backing as Arc<dyn FileOps>);
+    let ctx = TestContext::new(files);
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
+
+    let on = |file: &dyn FileOps, op: u32, number: i32, start: i64, length: i64| {
+        {
+            let mut mem = ctx.mem.lock();
+            put32(&mut mem, REQUEST as usize, op);
+            put64(&mut mem, REQUEST as usize + 16, PARTITION);
+            put64(&mut mem, PARTITION as usize, start as u64);
+            put64(&mut mem, PARTITION as usize + 8, length as u64);
+            put32(&mut mem, PARTITION as usize + 16, number as u32);
+        }
+        crate::wait_sync(file.ioctl_user(BLKPG, REQUEST, &ctx))
+    };
+    let pg = |op, number, start, length| on(&*node, op, number, start, length);
+    let capable = Capable(crate::__test_swap_caller_capable_hook(Some(|_| false)));
+    if !matches!(pg(1, 1, 65536, 32768), Err(FsError::PermissionDenied))
+        || !matches!(
+            crate::wait_sync(node.ioctl_user(BLKRRPART, 0, &ctx)),
+            Err(FsError::PermissionDenied)
+        )
+    {
+        return Err("partitions changed without CAP_SYS_ADMIN");
+    }
+    crate::__test_swap_caller_capable_hook(Some(|cap| cap == 21));
+
+    pg(1, 1, 65536, 32768).map_err(|_| "BLKPG_ADD_PARTITION")?;
+    let sysfs = |name: &str| {
+        crate::sysfs::sysfs_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|d| d.get_child("block"))
+            .and_then(|d| d.get_child("loop213"))
+            .and_then(|d| d.get_child(name))
+    };
+    let start = sysfs("loop213p1").and_then(|k| k.attr_show("start"));
+    if start.as_deref() != Some("128\n") {
+        return Err("sysfs of the added partition");
+    }
+    let part = crate::devfs_block::lookup_block_file("loop213p1").ok_or("partition node")?;
+    if part.stat().size != 32768 {
+        return Err("size of the added partition");
+    }
+    // The open node sees the new size.
+    pg(3, 1, 65536, 65536).map_err(|_| "BLKPG_RESIZE_PARTITION")?;
+    if part.stat().size != 65536 {
+        return Err("size after BLKPG_RESIZE_PARTITION");
+    }
+    let refused = [
+        (pg(1, 1, 262144, 4096), FsError::Busy, "number in use"),
+        (pg(1, 2, 65536, 4096), FsError::Busy, "overlap"),
+        (pg(1, 0, 262144, 4096), FsError::InvalidData, "number 0"),
+        (pg(1, 2, 262144, 100), FsError::InvalidData, "unaligned"),
+        (pg(1, 2, -512, 4096), FsError::InvalidData, "start below 0"),
+        (pg(1, 2, 262144, 0), FsError::InvalidData, "no length"),
+        (pg(1, 2, 1048576, 512), FsError::InvalidData, "past the end"),
+        (pg(4, 2, 262144, 4096), FsError::InvalidData, "unknown op"),
+        (pg(2, 9, 0, 0), FsError::NoDeviceAddress, "delete of none"),
+        (pg(2, 1, 0, 0), FsError::Busy, "delete of an open one"),
+        (
+            on(&*part, 1, 1, 0, 512),
+            FsError::InvalidData,
+            "partition of a partition",
+        ),
+    ];
+    for (result, expected, what) in refused {
+        if result.err() != Some(expected) {
+            return Err(what);
+        }
+    }
+    drop(part);
+    pg(2, 1, 0, 0).map_err(|_| "BLKPG_DEL_PARTITION")?;
+    if narf_block::find_block_device("loop213p1").is_some() || sysfs("loop213p1").is_some() {
+        return Err("the deleted partition is still there");
+    }
+
+    let reread = || crate::wait_sync(node.ioctl_user(BLKRRPART, 0, &ctx));
+    if !matches!(reread(), Err(FsError::InvalidData)) {
+        return Err("BLKRRPART without LO_FLAGS_PARTSCAN");
+    }
+    find_device(213).ok_or("device")?.state.lock().flags |= LO_FLAGS_PARTSCAN;
+    reread().map_err(|_| "BLKRRPART")?;
+    let part = narf_block::find_block_device("loop213p1").ok_or("reread table")?;
+    if part.capacity() != 64 || !matches!(reread(), Err(FsError::Busy)) {
+        return Err("BLKRRPART with a partition in use");
+    }
+    drop(part);
+    crate::wait_sync(node.ioctl_user(LOOP_CLR_FD, 0, &ctx)).map_err(|_| "clr-fd")?;
+    if narf_block::find_block_device("loop213p1").is_some() {
+        return Err("a partition outlived its device");
+    }
+    drop(capable);
+    drop(node);
+    control_ioctl(LOOP_CTL_REMOVE, 213).map_err(|_| "remove")?;
+    Ok(())
+}
+
+fn smoke_loop_partition_ioctls() -> TestResult {
+    let result = partition_ioctls();
+    cleanup(213);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_partition_ioctls);
+
 fn control_and_refusals() -> Result<(), &'static str> {
     cleanup(212);
     // The preallocated devices exist and enumerate.

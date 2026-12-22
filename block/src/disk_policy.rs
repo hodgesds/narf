@@ -389,6 +389,13 @@ fn trust_log_stick(device_name: &str, disk: DiskId) {
         && entry
             .parent
             .is_none_or(|parent| parent.starts_with("usb-msc"));
+    // Userspace runs by now: a window it made or widened itself (`BLKPG`) may
+    // cover more than the stick's own partition.
+    let unread =
+        |entry: &RegisteredBlockDevice| entry.window.as_ref().is_some_and(|w| w.is_unread());
+    if unread(&entry) {
+        return refuse_unread_stick(device_name);
+    }
     let root_disk = DESIGNATED_DISK.load(Ordering::Acquire);
     if !usb_partition || (root_disk != 0 && root_disk == disk) {
         let _ = writeln!(
@@ -406,11 +413,25 @@ fn trust_log_stick(device_name: &str, disk: DiskId) {
         return;
     }
     LOG_STICK_DISK.store(disk, Ordering::Release);
+    // Again now that the choice is made: a change from here on is refused
+    // (`singled_out`, under the registry's lock).
+    if entry_named(device_name).as_ref().is_some_and(unread) {
+        LOG_STICK_DEV.store(0, Ordering::Release);
+        return refuse_unread_stick(device_name);
+    }
     framed(&alloc::format!(
         "disks: WRITABLE (log stick): {device_name} — the boot-log USB stick whose /NARFLOG.ID \
          matches narf.bootlog= ({ARG}={}); nothing else on that stick or any other disk",
         policy().as_str()
     ));
+}
+
+fn refuse_unread_stick(device_name: &str) {
+    let _ = writeln!(
+        narf_console::Writer,
+        "disks: {device_name}: not accepted as the boot-log stick: \
+         its extent does not come from the partition table"
+    );
 }
 
 /// The boot-log stick partition guard `dev` may be written.
@@ -927,6 +948,25 @@ fn dev_writable(dev: DevId) -> bool {
     dev != 0 && !REVOKED.load(Ordering::Acquire) && DESIGNATED_DEV.load(Ordering::Acquire) == dev
 }
 
+/// Test-only: designate `dev` without the checks of [`designate_root`].
+#[doc(hidden)]
+pub fn __designate_for_test(dev: DevId) {
+    DESIGNATED_DEV.store(dev, Ordering::Release);
+}
+
+/// Whether the active policy lets `dev` be written for being that very
+/// registration, and not for the medium it is on. What it covers must not
+/// grow then.
+pub(crate) fn singled_out(dev: DevId) -> bool {
+    match policy() {
+        DiskPolicy::All => false,
+        DiskPolicy::BootOnly => esp::writable(dev),
+        DiskPolicy::RootRo | DiskPolicy::RootRw => {
+            dev_writable(dev) || esp::writable(dev) || log_stick_writable(dev)
+        }
+    }
+}
+
 // ── The guard ───────────────────────────────────────────────────────
 
 /// Number of writes refused by the policy since boot (all devices).
@@ -1207,9 +1247,8 @@ impl crate::BlockQueue for PolicyQueue {
     }
     /// Forwarded even when writes are refused, as the sync `flush` is.
     /// Sequenced behind the dispatch stage (Linux `REQ_PREFLUSH`): the
-    /// flush reaches the driver only after every request plugged or
-    /// waiting on a tag ahead of it has been dispatched, so it cannot
-    /// overtake queued writes and order nothing.
+    /// flush reaches the driver only after every write queued ahead of it
+    /// has been dispatched.
     fn flush(&self) -> crate::BoxedResult {
         if self.cache_disabled() {
             // `submit_bio_noacct`: an empty flush on a queue without a
@@ -1395,6 +1434,13 @@ impl BlockDeviceSync for PolicyGuard {
     }
     fn has_real_flush(&self) -> bool {
         self.inner.has_real_flush()
+    }
+    /// The device's below.
+    fn held_back(&self) -> Option<crate::registry::HeldBack> {
+        self.inner.held_back()
+    }
+    fn is_suspended(&self) -> bool {
+        self.inner.is_suspended()
     }
     fn is_ram_backed(&self) -> bool {
         self.inner.is_ram_backed()

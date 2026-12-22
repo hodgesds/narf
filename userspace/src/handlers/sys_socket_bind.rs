@@ -26,6 +26,12 @@ pub(crate) fn sys_socket_bind(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // `security_socket_bind`.
+    let action = crate::landlock::TcpAction::Bind;
+    if let Err(errno) = crate::landlock::tcp_socket(current_task_id(), &sock, &addr, action) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // `unix_bind_bsd()` creates the S_IFSOCK dentry before publishing the
     // socket.  The registry key is consequently the inode identity from the
     // outset, which lets a later file bind find the same endpoint through a
@@ -49,7 +55,7 @@ pub(crate) fn sys_socket_bind(ctx: &mut dyn TrapContext) {
             }
             if sock.is_fresh() {
                 if let Err(errno) = create_unix_socket_node(&path) {
-                    ctx.set_return(SyscallReturn::ok(errno as u64));
+                    ctx.set_return(errno_ret(errno));
                     return;
                 }
             }

@@ -164,6 +164,11 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         .iter()
         .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id && in_touchpad(f))
     {
+        // Constant padding may name a usage, and is no data all the same.
+        if f.flags.contains(FieldFlags::CONSTANT) {
+            previous = &[];
+            continue;
+        }
         // The second X and Y of a finger are the centre of its contact
         // (`ABS_MT_TOOL_X`), not the next finger's.
         if f.usages.len() == 1 && core::mem::replace(&mut previous, &f.usages) == f.usages {

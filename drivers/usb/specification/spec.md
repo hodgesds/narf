@@ -1784,7 +1784,11 @@ the USB download itself remains a target-silicon gate.
   failure before publication drops the pipes, selects the BOT
   alternate setting, and binds BOT; there is no mid-I/O transport
   switch. Detach tears the shared transport down before
-  unpublishing. Fixture-validated against an independent device-side
+  unpublishing. Each LUN, on UAS or BOT, is also a SCSI logical unit
+  (`narf_block::scsi_device`) for `/dev/sg*` and `SG_IO`: a command of
+  the caller's with the caller's timeout, of 4 KiB at most on UAS and
+  120 KiB (1 MiB at SuperSpeed) on BOT, where block I/O waits for its end.
+  Fixture-validated against an independent device-side
   model of the IU conversation; real-enclosure validation is
   hardware-gated.
 - **Hub** (`hub`): hub class enumeration, multiple-TT detection from the

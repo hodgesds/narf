@@ -166,10 +166,30 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
     n
 }
 
-/// [`probe_blob`] over the boot Devicetree. `0` without one (x86_64, a
-/// DTB-less boot).
+/// Offers the devices of one bus core that wait for a provider to their
+/// drivers again. Returns how many bound.
+pub type DeferredProbeFn = fn() -> usize;
+
+static DEFERRED: IrqSafeSpinLock<Vec<(&'static str, DeferredProbeFn)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Have [`probe_all`] call `retry` after its walk
+/// (`driver_deferred_probe_trigger`). For the bus cores whose devices are
+/// not Devicetree platform devices; `name` keys the registration.
+pub fn register_deferred_probe(name: &'static str, retry: DeferredProbeFn) {
+    let mut deferred = DEFERRED.lock();
+    if !deferred.iter().any(|(n, _)| *n == name) {
+        deferred.push((name, retry));
+    }
+}
+
+/// [`probe_blob`] over the boot Devicetree, if there is one (not on x86_64
+/// or a DTB-less boot), then the deferred probes of the other bus cores.
+/// Returns how many devices bound.
 pub fn probe_all() -> usize {
-    probe_all_filtered(None)
+    let bound = probe_all_filtered(None);
+    let deferred = DEFERRED.lock().clone();
+    bound + deferred.iter().map(|(_, retry)| retry()).sum::<usize>()
 }
 
 /// [`probe_all`] restricted to nodes claiming `compatible`.

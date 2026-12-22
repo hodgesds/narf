@@ -91,6 +91,22 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    if endpoint.ops.sync_io() {
+        if let Some(io) = endpoint.ops.user_io() {
+            // `sg_check_file_access`.
+            if !endpoint.description.opener().is_some_and(|c| c.is_current(task)) {
+                ctx.set_return(errno_ret(EPERM));
+                return;
+            }
+            let context = handler_sys_ioctl::DeviceIoctlContext::new(endpoint.status_flags);
+            match io.write_user(user_ptr, count, &context) {
+                Ok(written) => ctx.set_return(SyscallReturn::ok(written)),
+                Err(errno) => ctx.set_return(errno_ret(errno)),
+            }
+            return;
+        }
+    }
+
     // An object with a synchronous entry — an eventfd counter — is written
     // from a buffer on this stack: no staging `Vec`, no boxed future. Linux
     // `eventfd_write` (fs/eventfd.c) is the same straight call. A write that

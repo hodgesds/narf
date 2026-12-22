@@ -328,9 +328,74 @@ retains the original host/pad owner in quarantine. Session drop is not a
 radio/DMA/IRQ stop receipt. The host enforces current capability authority;
 the wire contract itself grants no selected firmware/radio authority.
 
-Existing AMD FCH, LPSS, PL022 and Cadence legacy methods do not implement
-this contract by implication. CYW43439 diagnostics require the actual
-whole-CS/shared-pad session and refuse the unsupported default.
+The PL022 and Cadence legacy methods do not implement this contract by
+implication. CYW43439 diagnostics require the actual whole-CS/shared-pad
+session and refuse the unsupported default.
+
+#### SPI devices and drivers (`narf_drivers_spi::client`)
+
+`registry::register_unique(bus)` creates a `SpiClient` (`struct
+spi_device`) for each device firmware describes behind a new controller:
+
+- every enabled child of `SpiBus::of_node()` with a `compatible` and a
+  valid `reg` (`of_spi_parse_dt`: CPOL, CPHA, CS_HIGH, LSB_FIRST, 3WIRE,
+  lane widths, `spi-max-frequency`, `spi-cs-inactive-delay-ns`);
+- every present ACPI `Device` whose `SpiSerialBus` resources all name
+  `SpiBus::acpi_companion()` (`acpi_spi_add_resource`), with the
+  controller's `translate_acpi_cs`. IDs in `ignore_serial_bus_ids` and
+  devices another serial-bus core created are skipped.
+
+`client::add_device` applies `spi_setup`'s checks: the chip select must
+exist and be free, mode bits the controller lacks refuse the device except
+the multi-lane ones, which are dropped, words are 8 bits, and the clock is
+capped at `max_speed_hz`. Devices are named `spi<bus>.<cs>` or `spi-<ACPI
+name>` and appear under `/sys/bus/spi/devices`.
+
+`client::register_driver(SpiDriver)` matches as `spi_match_device`: the
+Devicetree table, the ACPI table (a `PRP0001` device on its `_DSD`
+`compatible`), then `id_table` against the modalias. Order between drivers
+and devices does not matter. A probe that returns `ProbeError::Other`
+leaves the device for `client::probe_deferred()`.
+
+`SpiClient::claim()` is the driver's `Box<dyn SpiDevice>`. It needs a
+controller whose `supports_messages()` holds: `write_then_read` keeps chip
+select low from the first byte to the last and releases it on every result,
+within `max_message_size()`. The BCM2835, BCM2835 AUX, AMD FCH and Intel
+LPSS controllers do. Each transaction programs the device's chip select,
+mode and clock under the controller's `registry::BusLock`, so devices share
+a bus; `/dev/spidev<B>.0` takes the same lock and is `EBUSY` while a driver
+has that chip select. The lock is a spin lock that turns preemption off
+and leaves interrupts alone: never take it from an interrupt handler.
+
+SPI NOR (`jedec,spi-nor` and Linux's `spi_nor_dev_ids`) and SPI NAND
+(`spi-nand`) bind this way (`narf_drivers_storage_mtd::spi_drivers`), as
+does the Goodix Berlin touchscreen.
+
+LINUX-GAP: one chip select per device, active low only (a device with an
+active-high one is refused), one data line, no `cs-gpios` or CS setup and
+hold delays, no `_DEP` wait, no Apple `_DSM`, no `spi<N>` alias
+numbers, no device removal, no SPI drivers from loadable modules.
+
+#### Serial devices and drivers (`narf_drivers_serial::serdev`)
+
+UART drivers pass their port and its firmware node to
+`serdev::controller_add(uart, node)`. A port gets one `SerdevDevice`: the
+first enabled Devicetree child with a `compatible`, or the present ACPI
+device whose last resolvable `UartSerialBus` names the port
+(`serdev_acpi_devices_blacklist` excepted). The console UART is never a
+controller. Devices are created when the first driver registers
+(`serdev::register_driver`), since ports register before the ACPI namespace
+is scanned; ports added later get theirs at once. `serdev::owns(uart)`
+tells the tty layer to make no `/dev/ttyS<N>` for a port with a device.
+
+`narf_bluetooth::serdev_driver` binds Bluetooth chips: Devicetree nodes on
+plain H4, and the Broadcom ACPI IDs of `hci_bcm` at the baud rate of their
+`UartSerialBus` after their shutdown and device-wakeup GPIOs are driven.
+
+LINUX-GAP: no `/sys/bus/serial`, no Apple `baud` property, no DMI table of
+tablets whose UART devices are bogus
+(`acpi_quirk_skip_serdev_enumeration`), no devices behind PCI UARTs or
+UARTs a loadable module publishes.
 
 ### 3.8 SMBus transactions, I2C clients and SPD sensors
 
@@ -493,8 +558,10 @@ registration, and the register cache across suspend.
   (`AcpiIrq`: first Interrupt / IRQ descriptor, else first GpioInt).
   `_CRS` is evaluated once per boot. `client::find_client(bus, addr)`,
   `client::find_acpi_client(handle)` and `i2c_dev::client_sysfs_path(client)`
-  look clients up. LINUX-GAP: no `_DEP` wait, no 10-bit clients, `PRP0001`
-  names, or DMI skip quirks.
+  look clients up. The device filter, the interrupt and the enumerated mark
+  (`acpi_device_set_enumerated`) are `narf_aml::serial_bus`, shared with the
+  SPI and serdev cores. LINUX-GAP: no `_DEP` wait, no 10-bit clients,
+  `PRP0001` names, or DMI skip quirks.
 - `/dev/i2c-<N>` implements `read`, `write` (8192-byte cap) and
   `I2C_RETRIES`, `I2C_TIMEOUT`, `I2C_SLAVE`, `I2C_SLAVE_FORCE`,
   `I2C_TENBIT`, `I2C_FUNCS`, `I2C_RDWR` (≤ 42 messages), `I2C_PEC`,

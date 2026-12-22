@@ -1336,8 +1336,8 @@ struct BlockProjection {
     /// (`block_host::Placement::dir`).
     dir: String,
     number: (u32, u32),
-    backing: Option<&'static str>,
-    backing_id: Option<narf_block::disk_policy::DevId>,
+    /// What a device-mapper mapping is stacked on: names and registrations.
+    backings: Vec<(&'static str, narf_block::disk_policy::DevId)>,
 }
 
 // Serializes graph refreshes, never held by the block or device-mapper registries.
@@ -1367,6 +1367,15 @@ pub fn populate_block_class() {
 /// Callers release device-mapper and block-registry locks before entering here.
 /// This updates the graph only; the caller owns its operation's uevent/cookie.
 pub fn refresh_block_devices() {
+    // A disk gets its scheduler with its limits, for which the driver is
+    // asked outside the lock.
+    let mut disks = narf_block::block_devices();
+    disks.retain(|disk| disk.partno.is_none());
+    for disk in disks {
+        if disk.dev.queue().is_some() {
+            disk.knobs.ensure(&*disk.dev);
+        }
+    }
     let mut published = BLOCK_PUBLICATION.lock();
     let registered = narf_block::block_devices();
     // A partition lives in its disk's directory.
@@ -1377,8 +1386,7 @@ pub fn refresh_block_devices() {
         .collect();
     let current: BTreeMap<_, _> = registered
         .iter()
-        .enumerate()
-        .map(|(index, dev)| {
+        .map(|dev| {
             let mapping = crate::device_mapper::mapping_info(dev.name);
             let disk = partition_parent(dev).unwrap_or(dev.name);
             (
@@ -1389,9 +1397,8 @@ pub fn refresh_block_devices() {
                     dir: placements
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
-                    number: crate::devfs_block::device_number(dev.name, index),
-                    backing: mapping.as_ref().and_then(|info| info.backing),
-                    backing_id: mapping.and_then(|info| info.backing_id),
+                    number: crate::devfs_block::device_number(dev.name, dev.minor),
+                    backings: mapping.map_or_else(Vec::new, |info| info.backings),
                 },
             )
         })
@@ -1415,28 +1422,26 @@ pub fn refresh_block_devices() {
         let same = replacement.is_some_and(|next| {
             next.id == previous.id && next.parent == previous.parent && next.dir == previous.dir
         });
-        let backing_changed = previous.backing.is_some_and(|backing| {
-            current.get(backing).map(|info| info.id) != published.get(backing).map(|info| info.id)
-        });
-        if !same
-            || backing_changed
-            || replacement.and_then(|next| next.backing) != previous.backing
-            || replacement.and_then(|next| next.backing_id) != previous.backing_id
-        {
-            if let Some(backing) = previous.backing {
-                if let Some(backing_info) = published.get(backing) {
-                    if let Some(holders) =
-                        block_node(&devices, &backing_info.dir, backing, backing_info.parent)
-                            .and_then(|node| node.get_child("holders"))
-                    {
-                        holders.remove_symlink(name);
-                    }
-                }
-                if let Some(slaves) = block_node(&devices, &previous.dir, name, previous.parent)
-                    .and_then(|node| node.get_child("slaves"))
-                {
-                    slaves.remove_symlink(backing);
-                }
+        // Drop the links to every backing this device no longer has, or
+        // whose registration was replaced.
+        for &(backing, id) in &previous.backings {
+            let kept = same
+                && replacement.is_some_and(|next| next.backings.contains(&(backing, id)))
+                && current.get(backing).is_some_and(|info| info.id == id);
+            if kept {
+                continue;
+            }
+            if let Some(holders) = published
+                .get(backing)
+                .and_then(|info| block_node(&devices, &info.dir, backing, info.parent))
+                .and_then(|node| node.get_child("holders"))
+            {
+                holders.remove_symlink(name);
+            }
+            if let Some(slaves) = block_node(&devices, &previous.dir, name, previous.parent)
+                .and_then(|node| node.get_child("slaves"))
+            {
+                slaves.remove_symlink(backing);
             }
         }
         if !same {
@@ -1459,7 +1464,7 @@ pub fn refresh_block_devices() {
     block_host::materialize_controllers();
     // Device-mapper owns major 253 and its allocated minor; loop and zram
     // devices have a major of their own. Other block devices use major 259
-    // and their current registry index, matching devfs.
+    // and their registry minor, matching devfs.
     for dev in registered {
         let name: &'static str = dev.name;
         let (major, minor) = current[name].number;
@@ -1597,30 +1602,28 @@ pub fn refresh_block_devices() {
         }
     }
     for (&name, projection) in &current {
-        let Some(backing) = projection.backing else {
-            continue;
-        };
-        let Some(backing_info) = current.get(backing) else {
-            continue;
-        };
-        if Some(backing_info.id) != projection.backing_id {
+        if projection.backings.is_empty() {
             continue;
         }
         let Some(mapped) = block_node(&devices, &projection.dir, name, projection.parent) else {
             continue;
         };
-        let Some(backing_node) =
-            block_node(&devices, &backing_info.dir, backing, backing_info.parent)
-        else {
-            continue;
-        };
         let slaves = get_or_create_child(&mapped, "slaves");
-        slaves.add_symlink(
-            backing,
-            block_host::rel_link(&slaves.path(), &backing_node.path()),
-        );
-        let holders = get_or_create_child(&backing_node, "holders");
-        holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
+        for &(backing, id) in &projection.backings {
+            let Some(backing_node) = current
+                .get(backing)
+                .filter(|info| info.id == id)
+                .and_then(|info| block_node(&devices, &info.dir, backing, info.parent))
+            else {
+                continue;
+            };
+            slaves.add_symlink(
+                backing,
+                block_host::rel_link(&slaves.path(), &backing_node.path()),
+            );
+            let holders = get_or_create_child(&backing_node, "holders");
+            holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
+        }
     }
     *published = current;
     populate_device_mapper_control(&root);
@@ -2370,12 +2373,67 @@ fn emit_block_event(name: &str, action: UeventAction) {
 
 /// The canonical `/sys/devices/...` kobject of `entry`.
 fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
-    let dir = BLOCK_PUBLICATION
+    published_block(entry.name)
+}
+
+/// The kobject of the published block device `name`.
+fn published_block(name: &str) -> Option<Arc<Kobject>> {
+    let (name, dir, parent) = BLOCK_PUBLICATION
         .lock()
-        .get(entry.name)
-        .map(|projection| projection.dir.clone())?;
+        .get_key_value(name)
+        .map(|(name, shown)| (*name, shown.dir.clone(), shown.parent))?;
     let devices = get_root().get_child("devices")?;
-    block_node(&devices, &dir, entry.name, partition_parent(entry))
+    block_node(&devices, &dir, name, parent)
+}
+
+/// The kobjects of `disk`'s partitions, to be taken before a change for
+/// [`partitions_changed`]: anyone may refresh the tree as soon as a partition
+/// is gone.
+pub(crate) fn partition_nodes(disk: &str) -> Vec<Arc<Kobject>> {
+    let names: Vec<&'static str> = BLOCK_PUBLICATION
+        .lock()
+        .iter()
+        .filter(|(_, shown)| shown.parent == Some(disk))
+        .map(|(name, _)| *name)
+        .collect();
+    names.into_iter().filter_map(published_block).collect()
+}
+
+/// The partitions of `disk` changed: REMOVE for those that went, CHANGE for
+/// the disk when it was read again and has a table, ADD for those that came
+/// (`bdev_disk_changed`). Before boot queues the block ADD events only the
+/// tree is brought up to date, and theirs go out with the others. `before` is
+/// what [`partition_nodes`] gave.
+pub(crate) fn partitions_changed(
+    disk: &str,
+    before: &[Arc<Kobject>],
+    change: &narf_block::registry::PartitionChange,
+) {
+    // The nodes in /dev go too, and with them what was set on them.
+    for entry in &change.removed {
+        crate::devfs_block::forget_block_attrs(entry.name);
+    }
+    let announce = BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire);
+    if announce {
+        let gone = |node: &&Arc<Kobject>| change.removed.iter().any(|e| e.name == node.name());
+        for kobj in before.iter().filter(gone) {
+            kobject_emit_uevent(kobj, UeventAction::Remove);
+        }
+    }
+    refresh_block_devices();
+    if !announce {
+        return;
+    }
+    if change.table {
+        if let Some(kobj) = published_block(disk) {
+            kobject_emit_uevent(&kobj, UeventAction::Change);
+        }
+    }
+    for added in &change.added {
+        if let Some(kobj) = published_block(added.name) {
+            kobject_emit_uevent(&kobj, UeventAction::Add);
+        }
+    }
 }
 
 /// Linux `do_resume` → `dm_kobject_uevent(md, KOBJ_CHANGE, cookie)`: the
@@ -2385,6 +2443,44 @@ fn emit_dm_activation(kobj: &Kobject, registry_name: &str) {
         let cookie = format!("{cookie}");
         kobject_emit_uevent_env(kobj, UeventAction::Change, &[("DM_COOKIE", &cookie)]);
     }
+}
+
+/// Linux `dm_kobject_uevent`: announce `action` on mapping `registry_name`,
+/// with the ioctl's udev `cookie` unless 0, and `RESIZE=1` when the mapping
+/// changed size. Returns whether the device was there to announce.
+pub(crate) fn dm_uevent(
+    registry_name: &str,
+    action: UeventAction,
+    cookie: u32,
+    resized: bool,
+) -> bool {
+    let cookie = (cookie != 0).then(|| format!("{cookie}"));
+    let mut env = Vec::new();
+    if let Some(cookie) = &cookie {
+        env.push(("DM_COOKIE", cookie.as_str()));
+    }
+    if resized {
+        env.push(("RESIZE", "1"));
+    }
+    block_uevent(registry_name, action, &env)
+}
+
+/// Emit `action` with the variables `env` for the registered block device
+/// `registry_name`. Returns whether it was there.
+pub(crate) fn block_uevent(
+    registry_name: &str,
+    action: UeventAction,
+    env: &[(&str, &str)],
+) -> bool {
+    let Some(kobj) = narf_block::block_devices()
+        .iter()
+        .find(|entry| entry.name == registry_name)
+        .and_then(block_kobject)
+    else {
+        return false;
+    };
+    kobject_emit_uevent_env(&kobj, action, env);
+    true
 }
 
 /// A boot-activated mapping `registry_name` was published. Before boot
@@ -6530,6 +6626,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
         SysfsProvider {
             name: "hidraw",
             populate: crate::hidraw::populate_hidraw_class
+        },
+        SysfsProvider {
+            name: "scsi_generic",
+            populate: crate::scsi_generic::populate_scsi_generic_class
         },
         SysfsProvider {
             name: "tty",

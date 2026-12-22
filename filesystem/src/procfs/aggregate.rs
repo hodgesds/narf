@@ -201,8 +201,8 @@ pub(crate) fn disk_stat_line(stats: &narf_block::stats::DiskStats, partition: bo
 
 pub(crate) fn gen_diskstats() -> Vec<u8> {
     let mut s = String::new();
-    for (index, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::devfs_block::device_number(dev.name, index);
+    for dev in &narf_block::block_devices() {
+        let (major, minor) = crate::devfs_block::device_number(dev.name, dev.minor);
         let _ = write!(s, "{:4} {:7} {} ", major, minor, dev.name);
         s.push_str(&disk_stat_line(
             &dev.stats,
@@ -1338,6 +1338,7 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "  7 vcs");
     let _ = writeln!(s, " 10 misc");
     let _ = writeln!(s, " 13 input");
+    let _ = writeln!(s, " 21 sg");
     let _ = writeln!(s, " 29 fb");
     let _ = writeln!(s, " 89 i2c");
     let _ = writeln!(s, " 90 mtd");

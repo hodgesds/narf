@@ -1241,6 +1241,14 @@ impl VfsRegistry {
             // is introduced with the module registry.
             let module_pins = mount_module_pins(&node.fs, node.devname.as_deref())?;
             let active = super_active::activate(&node.fs, module_pins.clone());
+            if let Some(source) = node
+                .fs
+                .show_devname()
+                .as_deref()
+                .or(node.devname.as_deref())
+            {
+                active.note_device(source);
+            }
             // The root's mountpoint is resolved below, in the table it goes
             // into; the others are attached inside the tree.
             let (mountpoint, parent) = match parents[index] {

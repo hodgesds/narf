@@ -59,6 +59,8 @@ pub mod module_wireless;
 pub mod msi;
 pub mod msix;
 pub mod numa;
+/// Child nodes of a bus controller's Devicetree node.
+pub mod of_bus;
 pub mod of_cpu;
 pub mod of_net;
 pub mod opp;
@@ -91,6 +93,8 @@ pub mod pcie_dpc;
 pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
+/// Matching devices with drivers that turn up in any order.
+pub mod probe_slot;
 pub mod registry;
 pub mod smmu_dt;
 pub mod sriov;
@@ -140,8 +144,8 @@ pub use driver_match::{
 };
 pub use dt_match::{
     bound as bound_dt_nodes, probe_all as probe_all_dt, probe_blob as probe_dt_blob,
-    register as register_dt_driver, registered as registered_dt_drivers,
-    unregister as unregister_dt_driver, DtMatch, DtProbeFn,
+    register as register_dt_driver, register_deferred_probe, registered as registered_dt_drivers,
+    unregister as unregister_dt_driver, DeferredProbeFn, DtMatch, DtProbeFn,
 };
 pub use hotplug::{dispatch_event, register_listener, HotplugError, HotplugEvent, HotplugListener};
 pub use msix::{enable_msix, MsixError, MsixTable, MsixVector};

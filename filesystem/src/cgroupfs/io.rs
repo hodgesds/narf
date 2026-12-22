@@ -622,8 +622,8 @@ fn install_hook_once() {
 /// The packed `MAJ:MIN` of registered disk `unit`: what its `/dev` node
 /// reports (`devfs_block::lookup_block_file`).
 pub(crate) fn unit_dev(unit: &str) -> Option<u64> {
-    let (index, _) = narf_block::find_block_device_indexed(unit)?;
-    let (major, minor) = crate::devfs_block::device_number(unit, index);
+    let (minor, _) = narf_block::find_block_device_indexed(unit)?;
+    let (major, minor) = crate::devfs_block::device_number(unit, minor);
     let (major, minor) = (u64::from(major), u64::from(minor));
     (major <= 0xfff && minor <= 0xf_ffff).then_some((major << 20) | minor)
 }

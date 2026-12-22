@@ -24,7 +24,8 @@
 //!
 //! Capability gate (NARF policy, as i2c-dev): opening requires
 //! `CAP_SYS_RAWIO` — a spidev descriptor reaches every device on
-//! the bus with no kernel driver in between.
+//! the bus with no kernel driver in between. Opening a chip select whose
+//! device has a driver ([`crate::client`]) fails with `EBUSY`.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -47,8 +48,8 @@ use crate::{SpiBus, SpiError};
 pub const SPIDEV_MAJOR: u32 = 153;
 /// `CAP_SYS_RAWIO` (include/uapi/linux/capability.h).
 const CAP_SYS_RAWIO: u32 = 17;
-/// Largest single transfer buffer copied through the kernel.
-const MAX_TRANSFER: usize = 8192;
+/// Largest single transfer buffer copied through the kernel (`bufsiz`).
+const MAX_TRANSFER: usize = 4096;
 
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
@@ -84,6 +85,12 @@ fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
     let nr = parse_name(name)?;
     let bus = crate::registry::list().into_iter().nth(nr)?;
     Some(Arc::new(SpidevNode { bus, nr }))
+}
+
+/// Test-only: the node devfs would hand out for `name`.
+#[doc(hidden)]
+pub fn __node_for_test(name: &str) -> Option<Arc<dyn FileOps>> {
+    lookup(name)
 }
 
 fn enumerate() -> Vec<(String, FileType)> {
@@ -135,8 +142,17 @@ impl FileOps for SpidevNode {
         if !narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             return Err(FsError::OperationNotPermitted);
         }
+        // Linux makes a spidev node only for a device the spidev driver is
+        // bound to. This one exists for every bus, so it steps aside when
+        // another driver has the chip select.
+        if crate::client::find_client(self.bus.name(), 0).is_some_and(|c| c.driver().is_some()) {
+            return Err(FsError::Busy);
+        }
         Ok(Some(Arc::new(SpidevFile {
             bus: self.bus.clone(),
+            lock: crate::registry::entry(self.bus.name())
+                .map(|(_, lock)| lock)
+                .unwrap_or_default(),
             nr: self.nr,
             state: IrqSafeSpinLock::new(State::default()),
         })))
@@ -166,6 +182,7 @@ impl Default for State {
 #[derive(Debug)]
 struct SpidevFile {
     bus: Arc<dyn SpiBus>,
+    lock: Arc<crate::registry::BusLock>,
     nr: usize,
     state: IrqSafeSpinLock<State>,
 }
@@ -181,6 +198,7 @@ impl SpidevFile {
     /// Apply per-open settings and run one full-duplex transfer.
     fn transfer(&self, tx: &mut [u8], rx: &mut [u8]) -> Result<(), i32> {
         let state = *self.state.lock();
+        let _bus = self.lock.lock();
         self.bus.set_cs(0).map_err(spi_errno)?;
         self.bus
             .set_mode(spi_mode_of(state.mode_bits))

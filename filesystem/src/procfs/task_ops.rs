@@ -52,6 +52,10 @@ pub trait ProcTaskOps: Sync {
     /// `get_proc_task`: it is there, alive or a zombie.
     fn exists(&self, task: u64) -> bool;
 
+    /// Tells `task` from every other that has or had its number
+    /// (`struct pid`); 0 if it is not there.
+    fn instance(&self, task: u64) -> u64;
+
     /// `ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS)` by the caller.
     fn may_access(&self, task: u64) -> bool;
 
@@ -121,6 +125,10 @@ impl Drop for AllowAll {
 struct AllowAllOps;
 
 impl ProcTaskOps for AllowAllOps {
+    fn instance(&self, task: u64) -> u64 {
+        task
+    }
+
     fn exists(&self, _task: u64) -> bool {
         true
     }

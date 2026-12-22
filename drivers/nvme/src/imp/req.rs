@@ -41,7 +41,9 @@ use narf_block::{
 use narf_io::DmaBuffer;
 use narf_lib::cpumask::CpuMask;
 
-use super::mq::{Cmd, CmdId, CmdOutcome, CmdResources, IoQueue, STATUS_COMMAND_ABORT_REQUESTED};
+use super::mq::{
+    Cmd, CmdId, CmdOutcome, CmdResources, IoQueue, TagWait, STATUS_COMMAND_ABORT_REQUESTED,
+};
 use super::ns::NamespaceInfo;
 use super::{prp, IoOpcode, NvmeError, Sqe};
 
@@ -553,6 +555,8 @@ pub struct NvmeRequest {
     cur_blocks: u64,
     /// The command in flight, if any.
     cmd: Option<Cmd>,
+    /// The wait for a tag for the next command.
+    tag_wait: Option<TagWait>,
     /// Kernel tag of the last posted command (echoed in the completion).
     last_tag: u64,
     /// Replays after a controller reset.
@@ -618,6 +622,7 @@ impl NvmeRequest {
             done: 0,
             cur_blocks: 0,
             cmd: None,
+            tag_wait: None,
             last_tag: 0,
             replays: 0,
             path_retries: 0,
@@ -634,6 +639,8 @@ impl NvmeRequest {
 
     /// Post the next command of this request.
     fn issue(&mut self, cx: &mut Context<'_>) -> Result<Result<(), Stall>, BlockError> {
+        // Over with this call, unless it finds no tag either.
+        let waited = self.tag_wait.take();
         let slot = super::slot_of(self.instance).ok_or(BlockError::DeviceRemoved)?;
         let Some(path) = slot.io_path() else {
             return Ok(Err(Stall::NoPath));
@@ -642,8 +649,12 @@ impl NvmeRequest {
         let Some(q) = pick_queue(&path.queues, &path.queue_map) else {
             return Ok(Err(Stall::NoPath));
         };
-        let Some(tag) = q.try_alloc_tag(Some(cx.waker())) else {
-            return Ok(Err(Stall::NoTag));
+        let tag = match q.alloc_tag_or_wait(cx.waker(), waited) {
+            Ok(tag) => tag,
+            Err(wait) => {
+                self.tag_wait = Some(wait);
+                return Ok(Err(Stall::NoTag));
+            }
         };
         let built = match self.op {
             ReqOp::Flush => {

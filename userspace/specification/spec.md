@@ -2043,6 +2043,26 @@ in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
 republished on every NTP re-anchor and clock step
 (`steer::set_vsyscall_notifier`), and the
 vDSO reads the counter inside its seqlock section.
+Time namespaces (`CLONE_NEWTIME`, `time_ns.rs`, container builds) follow
+`kernel/time/namespace.c`. Each moves CLOCK_MONOTONIC, its `_RAW` and `_COARSE`
+forms, and CLOCK_BOOTTIME with its `_ALARM` form by a constant. The kernel keeps
+the host's clocks: `clock_gettime`, `sysinfo`, `/proc/uptime`, `btime` and
+process start times add the offset for the caller, and an absolute time that a
+program gives to `clock_nanosleep`, a timerfd, a POSIX timer or a futex has it
+taken off (`time_ns::ktime_to_host`). Relative times are left alone. A task has
+the namespace whose clocks it reads and one for its children, which
+`unshare(CLONE_NEWTIME)` replaces; `clone3` gives the child a new one
+(`clone` cannot, as the flag lies in `CSIGNAL`). A child without CLONE_VM, and a
+program started by `execve`, enter the one for children. `setns` changes both,
+and is `EUSERS` for a caller whose memory another task uses. The offsets are
+written to `/proc/<pid>/timens_offsets` with CAP_SYS_TIME over the namespace's
+owner, `EACCES` once a task has entered it, `ERANGE` if the clock would go below
+zero or above half of `KTIME_MAX`. For the vDSO, a namespace has a page of its
+own (`vdso::join_time_ns`): `seq` is 1 for good, a mark is at 72 and the offsets
+are at 80 (monotonic) and 88 (boottime). It is mapped where the vvar page
+otherwise is, and the vvar page then lies one page below. `mremap` of the vvar
+page beforehand keeps a program's vDSO on the clocks it had, and is `EFAULT` for
+the namespace's page.
 A periodic timer's expiry does not restart it, so that a program asking for a
 period shorter than the interrupt takes cannot hold a CPU there. A timerfd
 restarts when it is read or queried (`timerfd_gettime`), a POSIX timer or
@@ -2646,6 +2666,36 @@ namespace (or that capability at child creation); this prevents a namespaced
 root from gaining host-root file capabilities. `setgroups(2)` requires
 CAP_SETGID in the current user namespace, an installed gid_map, and an
 allow-state that has not been disabled.
+The capability bounding set is per thread and only shrinks:
+`PR_CAPBSET_DROP` needs CAP_SETPCAP in the caller's own user namespace, leaves
+the held sets alone, and bounds what execve and a raise of the inheritable set
+can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
+`unshare`, `setns`) starts over with a full one and default securebits.
+Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
+`landlock_restrict_self`; ABI 9, as in Linux 7.1) is a stack of at most 16
+layers in the task's credential, so fork, clone and exec keep it and no change
+of ids removes it. An action has to be allowed by every layer that handles it.
+File rules are kept by superblock and inode key and are looked up for the
+object and every directory above it, across mounts: opens, `O_TRUNC`,
+`truncate(2)`, exec and its interpreters, making, removing, linking and
+renaming names, and connecting to a Unix socket by path. `TRUNCATE` and
+`IOCTL_DEV` are decided by the open and stay with the open file description.
+The path is walked again for the check and has to end at the inode that the
+call acts on; the rename and link that follow act on the directories that were
+checked, and look the name up in them once more. A file that lost its name, or
+never had one, keeps the directory it was in (`fd::names` follows that
+directory when it moves) and is opened again or executed through its
+descriptor with the rights from there; once the directory is removed no rule
+applies. A file that does not say where it is, like the object of a fanotify
+event, cannot be opened again. What `fsmount` and `open_tree` return is an
+`O_PATH` descriptor. A rule holds its inode, not the superblock. A domain with
+file rules may not mount, unmount, remount, move a mount or pivot the root
+(`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP sockets. The
+scopes keep signals, `SIGIO` included, and connections to abstract Unix
+sockets inside the domain, and a tracer has to be in the tracee's domain or an
+outer one. `LANDLOCK_RESTRICT_SELF_TSYNC` gives the domain to every thread of
+the process. Denials are not written to the audit log, and the `LOG_*` flags
+change nothing.
 Exec honours file capabilities (`security/commoncap.c::get_file_caps`): the
 `security.capability` value of the file being mapped (v1/v2/v3; a v3 root id
 must map to uid 0 in the caller's user namespace or an ancestor) sets

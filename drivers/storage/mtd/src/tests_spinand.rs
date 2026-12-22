@@ -67,7 +67,7 @@ struct Die {
 }
 
 #[derive(Debug, Default)]
-struct State {
+pub(super) struct State {
     info: Option<&'static SpinandInfo>,
     mfr: u8,
     dies: Vec<Die>,
@@ -151,10 +151,10 @@ impl State {
 }
 
 #[derive(Debug, Clone)]
-struct Model(Arc<IrqSafeSpinLock<State>>);
+pub(super) struct Model(Arc<IrqSafeSpinLock<State>>);
 
 impl Model {
-    fn new(mfr: u8, info: &'static SpinandInfo) -> Self {
+    pub(super) fn new(mfr: u8, info: &'static SpinandInfo) -> Self {
         let m = info.memorg;
         let die = Die {
             // Power-up: OTP off, ECC on, everything locked; some parts
@@ -182,7 +182,7 @@ impl Model {
         core::mem::take(&mut self.0.lock().log)
     }
 
-    fn fault(&self) -> Option<&'static str> {
+    pub(super) fn fault(&self) -> Option<&'static str> {
         self.0.lock().fault
     }
 
@@ -459,7 +459,7 @@ impl SpiMem for Model {
     }
 }
 
-fn part(table: &'static [SpinandInfo], model: &str) -> &'static SpinandInfo {
+pub(super) fn part(table: &'static [SpinandInfo], model: &str) -> &'static SpinandInfo {
     table.iter().find(|i| i.model == model).unwrap()
 }
 

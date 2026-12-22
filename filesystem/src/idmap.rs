@@ -39,9 +39,9 @@ use crate::posix_acl::{
 use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InstallFdError, IoctlContext,
-    MmapBacking, MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind, ReadOptions,
-    ReaddirEntry, RemoteMm, ReservedFd, Stat,
+    FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind,
+    ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -332,6 +332,10 @@ impl DirOps for IdmappedDir {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         self.inner.dcache_identity()
+    }
+
+    fn inode_key(&self) -> InodeKey {
+        self.inner.inode_key()
     }
 
     fn rcu_walkable(&self) -> bool {
@@ -1245,6 +1249,23 @@ impl FileOps for IdmappedFile {
         Ok(file.map(|file| self.map.file(file)))
     }
 
+    fn open_with(
+        &self,
+        flags: u32,
+        context: &dyn IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let context = IdmappedContext {
+            inner: context,
+            map: &self.map,
+        };
+        let file = self.inner.open_with(flags, &context)?;
+        Ok(file.map(|file| self.map.file(file)))
+    }
+
+    fn user_io(&self) -> Option<&dyn UserIo> {
+        self.inner.user_io()
+    }
+
     fn fifo_shared(&self) -> Option<Arc<fifo::FifoShared>> {
         self.inner.fifo_shared()
     }
@@ -1261,8 +1282,8 @@ impl FileOps for IdmappedFile {
         self.inner.fanotify_instance()
     }
 
-    fn landlock_ruleset(&self) -> Option<u64> {
-        self.inner.landlock_ruleset()
+    fn inode_key(&self) -> InodeKey {
+        self.inner.inode_key()
     }
 
     fn fs_context_id(&self) -> Option<u64> {

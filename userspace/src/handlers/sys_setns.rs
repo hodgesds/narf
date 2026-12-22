@@ -106,6 +106,19 @@ pub(crate) fn sys_setns(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(EPERM));
                     return;
                 }
+                SetnsVerdict::Eusers => {
+                    ctx.set_return(errno_ret(EUSERS));
+                    return;
+                }
+            }
+            // A time namespace also changes the memory of the caller, which
+            // can fail.
+            if let crate::namespaces::HeldNs::Time(ns) = &held {
+                ctx.set_return(match crate::time_ns::join(caller, ns) {
+                    Ok(()) => SyscallReturn::ok(0),
+                    Err(errno) => errno_ret(errno),
+                });
+                return;
             }
             let outer = task_to_pid_raw(caller).unwrap_or(caller);
             // Mount-ns is held but installed through the handlers' mount

@@ -733,6 +733,16 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
         u64::from(self.ino)
     }
 
+    /// The number of a removed file is used again, even while the file is open.
+    /// Its cell is not.
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        narf_filesystem::InodeKey {
+            dev: 0,
+            space: Arc::as_ptr(&self.inode) as usize as u64,
+            ino: u64::from(self.ino),
+        }
+    }
+
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         self.attrs()
     }
@@ -908,6 +918,16 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     /// (the root is `MINIX_ROOT_INO` = 1).
     fn ino(&self) -> u64 {
         u64::from(self.ino)
+    }
+
+    /// The number of a removed file is used again, even while the file is open.
+    /// Its cell is not.
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        narf_filesystem::InodeKey {
+            dev: 0,
+            space: Arc::as_ptr(&self.inode) as usize as u64,
+            ino: u64::from(self.ino),
+        }
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
