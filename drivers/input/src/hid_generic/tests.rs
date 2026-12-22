@@ -545,6 +545,48 @@ kernel_test_in!(
     smoke_hid_generic_packed_touchscreen
 );
 
+/// Two fingers of a Win8 screen, each with Confidence in an item of its own
+/// ahead of the tip switch, and with X and Y twice: where it is touched and
+/// the centre of the contact.
+fn smoke_hid_generic_touch_and_centre() -> TestResult {
+    run(|| {
+        let mut descriptor = vec![0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x01];
+        for _ in 0..2 {
+            descriptor.extend_from_slice(&[
+                0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01,
+                0x09, 0x47, 0x81, 0x02, 0x09, 0x42, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03, 0x09, 0x51,
+                0x25, 0x0f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x26, 0xff, 0x0f, 0x75,
+                0x10, 0x95, 0x02, 0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02, 0xc0,
+            ]);
+        }
+        descriptor.extend_from_slice(&[
+            0x05, 0x0d, 0x09, 0x54, 0x25, 0x02, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+            // The feature that says Win8: 256 bytes of vendor usage 0xc5.
+            0x85, 0x44, 0x06, 0x00, 0xff, 0x09, 0xc5, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+            0x96, 0x00, 0x01, 0xb1, 0x02, 0xc0,
+        ]);
+        let rig = Rig::new(descriptor);
+        let client = rig.client(0)?;
+        let mut report = [0u8; 22];
+        report[..11].copy_from_slice(&[1, 0x03, 5, 0x23, 1, 0x30, 1, 0x56, 4, 0x60, 4]);
+        report[21] = 1;
+        let palm = (EV_ABS, abs::ABS_MT_TOOL_TYPE, 2);
+        let events = rig.after(&client, &report);
+        check(
+            events.contains(&(EV_ABS, abs::ABS_MT_POSITION_X, 0x123))
+                && events.contains(&(EV_ABS, abs::ABS_MT_POSITION_Y, 0x456)),
+            "where it is touched",
+        )?;
+        check(!events.contains(&palm), "with its own confidence")?;
+        report[1] = 0x02;
+        check(rig.after(&client, &report).contains(&palm), "and without")
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_generic_touch_and_centre
+);
+
 fn smoke_hid_generic_no_input() -> TestResult {
     run(|| {
         // A vendor collection of 8 bytes in and out: nothing for evdev.

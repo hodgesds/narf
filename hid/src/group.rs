@@ -158,10 +158,9 @@ pub fn scan_group(d: &ReportDescriptor, vendor: u16, _product: u16) -> HidGroup 
                 if f.flags.contains(FieldFlags::CONSTANT) {
                     continue;
                 }
-                if f.usages
-                    .iter()
-                    .any(|&(p, u)| p == digitizer::PAGE && u == digitizer::CONTACT_ID)
-                {
+                if f.as_linux.usage_ranges.iter().any(|&(p, first, last)| {
+                    p == digitizer::PAGE && (first..=last).contains(&digitizer::CONTACT_ID)
+                }) {
                     group = HidGroup::Multitouch;
                 }
             }

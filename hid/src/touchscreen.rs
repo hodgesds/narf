@@ -122,120 +122,52 @@ pub fn detect(d: &ReportDescriptor) -> Option<TouchscreenProfile> {
     })?;
     let input_report_id = tip_switch_field.report_id;
 
-    // Walk the input fields in declaration order, grouping per
-    // contact at every Tip Switch boundary. Same shape as the
-    // PTP probe in `ptp.rs` — touchpads and touchscreens use
-    // the same wire pattern, differing only in the top-level
-    // collection usage (0x05 vs 0x04).
+    // Walk the input fields in declaration order. As in the PTP probe in
+    // `ptp.rs`, a member that a contact already has starts the next contact,
+    // whichever comes first in a finger.
     let mut contacts: Vec<ContactFields> = Vec::new();
-    let mut current: Option<ContactFields> = None;
+    let mut current: [Option<Field>; MEMBERS.len()] = core::array::from_fn(|_| None);
     let mut contact_count: Option<Field> = None;
-    let mut x_range = (0i32, 0i32);
-    let mut y_range = (0i32, 0i32);
+    let mut previous = None;
 
     for f in d
         .fields
         .iter()
         .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id)
     {
-        if let Some(usage_id) = first_usage_on_page(f, digitizer::PAGE) {
-            match usage_id {
-                u if u == digitizer::TIP_SWITCH => {
-                    if let Some(c) = current.take() {
-                        contacts.push(c);
-                    }
-                    current = Some(ContactFields {
-                        tip_switch: f.clone(),
-                        contact_id: None,
-                        x: None,
-                        y: None,
-                        pressure: None,
-                        in_range: None,
-                        confidence: None,
-                        width: None,
-                        height: None,
-                    });
-                    continue;
-                }
-                u if u == digitizer::CONTACT_ID => {
-                    if let Some(c) = current.as_mut() {
-                        c.contact_id = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::TIP_PRESSURE => {
-                    if let Some(c) = current.as_mut() {
-                        c.pressure = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::IN_RANGE => {
-                    if let Some(c) = current.as_mut() {
-                        c.in_range = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::TOUCH_VALID || u == digitizer::CONFIDENCE => {
-                    if let Some(c) = current.as_mut() {
-                        c.confidence = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::CONTACT_COUNT => {
-                    contact_count = Some(f.clone());
-                    continue;
-                }
-                u if u == digitizer::WIDTH => {
-                    if let Some(c) = current.as_mut() {
-                        c.width = Some(f.clone());
-                    }
-                    continue;
-                }
-                u if u == digitizer::HEIGHT => {
-                    if let Some(c) = current.as_mut() {
-                        c.height = Some(f.clone());
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(usage_id) = first_usage_on_page(f, generic_desktop::PAGE) {
-            match usage_id {
-                u if u == generic_desktop::X => {
-                    if let Some(c) = current.as_mut() {
-                        // The first finger's X range carries the
-                        // touchscreen's device-coordinate bounds.
-                        // Per-finger Logical Min/Max are normally
-                        // identical across fingers (Microsoft's
-                        // sample descriptors all declare them once
-                        // and the same), so latching from contact
-                        // 0 is sound.
-                        if contacts.is_empty() {
-                            x_range = (f.logical_min, f.logical_max);
-                        }
-                        c.x = Some(f.clone());
-                    }
-                }
-                u if u == generic_desktop::Y => {
-                    if let Some(c) = current.as_mut() {
-                        if contacts.is_empty() {
-                            y_range = (f.logical_min, f.logical_max);
-                        }
-                        c.y = Some(f.clone());
-                    }
-                }
-                _ => {}
-            }
+        let usage = [digitizer::PAGE, generic_desktop::PAGE]
+            .into_iter()
+            .find_map(|page| first_usage_on_page(f, page).map(|id| (page, id)));
+        // Declared twice in a row, X and Y are the touch point and then the
+        // centre of the contact (`ABS_MT_TOOL_X`), and anything else is
+        // padding that Linux ignores as well.
+        if usage == core::mem::replace(&mut previous, usage) {
             continue;
         }
+        let Some(usage) = usage else {
+            continue;
+        };
+        if usage == (digitizer::PAGE, digitizer::CONTACT_COUNT) {
+            contact_count = Some(f.clone());
+        }
+        let Some(member) = MEMBERS.iter().position(|member| *member == usage) else {
+            continue;
+        };
+        if current[member].is_some() {
+            contacts.extend(finish_contact(&mut current));
+        }
+        current[member] = Some(f.clone());
     }
-    if let Some(c) = current.take() {
-        contacts.push(c);
-    }
-    if contacts.is_empty() {
-        return None;
-    }
+    contacts.extend(finish_contact(&mut current));
+    // The first finger's ranges are the screen's. Per-finger Logical
+    // Min/Max are normally identical across fingers (Microsoft's sample
+    // descriptors all declare them once and the same).
+    let first = contacts.first()?;
+    let range = |axis: &Option<Field>| {
+        axis.as_ref()
+            .map_or((0, 0), |f| (f.logical_min, f.logical_max))
+    };
+    let (x_range, y_range) = (range(&first.x), range(&first.y));
 
     let contacts_max = contacts.len();
     Some(TouchscreenProfile {
@@ -368,6 +300,36 @@ pub fn decode_input(
 
 fn first_value(field: &Field, body: &[u8]) -> Result<i32, ReportError> {
     extract(field, body).map(|v| v.first().copied().unwrap_or(0))
+}
+
+/// What [`ContactFields`] is made of, in the order of its members.
+const MEMBERS: [(u16, u16); 9] = [
+    (digitizer::PAGE, digitizer::TIP_SWITCH),
+    (digitizer::PAGE, digitizer::CONTACT_ID),
+    (generic_desktop::PAGE, generic_desktop::X),
+    (generic_desktop::PAGE, generic_desktop::Y),
+    (digitizer::PAGE, digitizer::TIP_PRESSURE),
+    (digitizer::PAGE, digitizer::IN_RANGE),
+    (digitizer::PAGE, digitizer::CONFIDENCE),
+    (digitizer::PAGE, digitizer::WIDTH),
+    (digitizer::PAGE, digitizer::HEIGHT),
+];
+
+/// The contact `fields` make up, if there is a Tip Switch among them.
+fn finish_contact(fields: &mut [Option<Field>; MEMBERS.len()]) -> Option<ContactFields> {
+    let [tip_switch, contact_id, x, y, pressure, in_range, confidence, width, height] =
+        core::mem::replace(fields, core::array::from_fn(|_| None));
+    Some(ContactFields {
+        tip_switch: tip_switch?,
+        contact_id,
+        x,
+        y,
+        pressure,
+        in_range,
+        confidence,
+        width,
+        height,
+    })
 }
 
 fn first_usage_on_page(f: &Field, page: u16) -> Option<u16> {
