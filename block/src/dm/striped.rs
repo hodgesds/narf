@@ -117,13 +117,14 @@ impl Striped {
     }
 
     /// `stripe_end_io`: count a failure against every stripe on the device
-    /// that failed, and report it while the device is under the threshold.
+    /// that failed, and report it while the device is under the threshold. A
+    /// write that `narf.disks` refuses says nothing about the device.
     fn end_io(
         &self,
         stripe: &Stripe,
         result: Result<(), BlockIoError>,
     ) -> Result<(), BlockIoError> {
-        if result.is_err() {
+        if result.is_err_and(|error| error != BlockIoError::ReadOnly) {
             for s in &self.stripes {
                 if s.device.devt == stripe.device.devt
                     && s.errors.fetch_add(1, Ordering::Relaxed) + 1 < ERROR_THRESHOLD

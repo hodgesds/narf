@@ -91,21 +91,29 @@ pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, us
 /// So is one of no size, a mapping without a table. Returns
 /// `(flushed, failed)`.
 pub fn flush_block_devices() -> (usize, usize) {
-    let devices = narf_block::block_devices();
+    // Not held over the flushes: a device someone holds is in use, and
+    // cannot be removed or have its partitions read again.
+    let devices: Vec<_> = narf_block::block_devices()
+        .into_iter()
+        .map(|entry| (entry.disk, Arc::downgrade(&entry.dev)))
+        .collect();
     let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();
     let mut flushed = 0;
     let mut failed = 0;
-    for entry in &devices {
-        if done.contains(&entry.disk)
-            || entry.dev.is_read_only()
-            || entry.dev.capacity() == 0
-            || entry.dev.held_back().is_some()
+    for (disk, dev) in devices {
+        let Some(dev) = dev.upgrade() else {
+            continue;
+        };
+        if done.contains(&disk)
+            || dev.is_read_only()
+            || dev.capacity() == 0
+            || dev.held_back().is_some()
         {
             continue;
         }
-        done.push(entry.disk);
+        done.push(disk);
         flushed += 1;
-        if entry.dev.flush().is_err() {
+        if dev.flush().is_err() {
             failed += 1;
         }
     }

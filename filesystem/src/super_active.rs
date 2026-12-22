@@ -137,7 +137,14 @@ pub(crate) fn filesystems_on(id: DevId) -> Vec<Arc<dyn FsInstance>> {
 impl SuperActive {
     /// Note the block device the superblock was mounted from, which a later
     /// rename of the device, or of the path that led to it, does not change.
+    /// A type that takes no device calls its source what it likes.
     pub(crate) fn note_device(&self, source: &str) {
+        let nodev = self.inner.as_ref().is_some_and(|inner| {
+            crate::lookup_fstype(inner.fs.fs_type()).is_some_and(|t| !t.requires_device)
+        });
+        if nodev {
+            return;
+        }
         let id = crate::fs_registry::block_source_name(source).and_then(|name| {
             narf_block::block_devices()
                 .iter()

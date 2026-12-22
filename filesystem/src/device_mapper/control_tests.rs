@@ -433,6 +433,41 @@ fn dm_live_reload() -> TestResult {
 }
 kernel_test_in!("filesystem/device_mapper", dm_live_reload);
 
+/// A table loaded after a resume began, but before it had the control lock, is
+/// switched to like any other: with the device suspended for it.
+fn load_during_resume() -> Result<(), &'static str> {
+    let _disks = Disks::new();
+    let mut reader = UeventReader::new();
+    let dm = activate("dmt-lv", &[(0, 64, "linear", "/dev/dmt-a 0")])?;
+    let map = mapping(dm).ok_or("mapping")?;
+    let _ = announced(&mut reader, dm);
+
+    let control = narf_scheduler::block_on_spin(CONTROL.lock());
+    let mut b = asking("dmt-lv", 0, 9);
+    let mut resuming = core::pin::pin!(dev_suspend(&mut b));
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    if core::future::Future::poll(resuming.as_mut(), &mut cx).is_ready() {
+        return Err("the resume did not wait for the lock");
+    }
+    let request = load("dmt-lv", &[(0, 128, "linear", "/dev/dmt-b 0")]);
+    let table = build_table(&map, &request, request.len()).map_err(|_| "table")?;
+    map.metadata.lock().inactive = Some(Arc::new(table));
+    drop(control);
+    narf_scheduler::block_on_spin(resuming).map_err(|_| "resume")?;
+    if map.live.sectors() != 128 || map.live.is_suspended() {
+        return Err("the loaded table is not in use");
+    }
+    // Only the end of a suspension announces CHANGE.
+    if announced(&mut reader, dm) != [(UeventAction::Change, Some("9".to_string()), true)] {
+        return Err("the table was switched without a suspension");
+    }
+    Ok(())
+}
+fn dm_load_during_resume() -> TestResult {
+    verdict(load_during_resume())
+}
+kernel_test_in!("filesystem/device_mapper", dm_load_during_resume);
+
 fn rename_and_remove() -> Result<(), &'static str> {
     let _disks = Disks::new();
     let dm = activate("dmt-old", &[(0, 8, "zero", "")])?;
@@ -555,6 +590,38 @@ fn stacking() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// The levels above a mapping count against the limit as those below it do.
+fn stack_depth() -> Result<(), &'static str> {
+    let _disks = Disks::new();
+    let on = |name: &str, below: &str| {
+        let path = format!("{below} 0");
+        activate(name, &[(0, 8, "linear", &path)])
+    };
+    on("dmt-0", "/dev/dmt-a")?;
+    for i in 1..MAX_STACK {
+        on(&format!("dmt-{i}"), &format!("/dev/mapper/dmt-{}", i - 1))?;
+    }
+    on("dmt-x", "/dev/dmt-b")?;
+    on("dmt-y", "/dev/mapper/dmt-x")?;
+    let onto = |path: &str| run(TABLE_LOAD, &mut load("dmt-0", &[(0, 8, "linear", path)]));
+    let result = if onto("/dev/mapper/dmt-y 0").is_ok() {
+        Err("a stack grew too deep from below")
+    } else if onto("/dev/mapper/dmt-x 0").is_err() {
+        Err("a stack within the limit")
+    } else {
+        Ok(())
+    };
+    // From the top, for the disks' own cleanup is for short stacks.
+    for i in (0..MAX_STACK).rev() {
+        run(DEV_REMOVE, &mut request(&format!("dmt-{i}"))).map_err(|_| "remove")?;
+    }
+    result
+}
+fn dm_stack_depth() -> TestResult {
+    verdict(stack_depth())
+}
+kernel_test_in!("filesystem/device_mapper", dm_stack_depth);
+
 fn dm_stacking() -> TestResult {
     verdict(stacking())
 }
