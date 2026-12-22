@@ -215,6 +215,10 @@ impl UpperDir {
                     parent_dir = existing;
                     continue;
                 }
+                let owners = match slot.lower_metadata.as_ref() {
+                    Some(lower) => copied_owners(lower.dir_owners())?,
+                    None => (0, 0),
+                };
                 let created = match parent_dir.mkdir(&name).await {
                     Ok(dir) => dir,
                     Err(FsError::Busy) => parent_dir
@@ -225,14 +229,22 @@ impl UpperDir {
                 };
                 if let Some(lower) = slot.lower_metadata.as_ref() {
                     created.set_dir_mode_async(lower.dir_mode()).await?;
-                    let (uid, gid) = lower.dir_owners();
-                    created.set_dir_owners_async(uid, gid).await?;
+                    created.set_dir_owners_async(owners.0, owners.1).await?;
                 }
                 parent_dir = slot.publish(created);
             }
             Ok(parent_dir)
         })
     }
+}
+
+/// The owners of a copy. `ovl_copy_up_one` is `EOVERFLOW` for an inode that
+/// the lower layer's ID mapping leaves without one.
+fn copied_owners(owners: (u32, u32)) -> Result<(u32, u32), FsError> {
+    if crate::has_unmapped_id(owners) {
+        return Err(FsError::Overflow);
+    }
+    Ok(owners)
 }
 
 /// A mounted overlay. A missing upper creates Linux's read-only lower-only
@@ -1394,6 +1406,7 @@ impl OverlayFile {
         }
 
         let stat = self.lower.stat();
+        let (uid, gid) = copied_owners(self.lower.owners())?;
         let create_result = match stat.mode.file_type {
             FileType::File => upper_dir.create(&self.name).await,
             FileType::Symlink => {
@@ -1426,7 +1439,6 @@ impl OverlayFile {
                 Self::copy_regular_data(self.lower.as_ref(), upper_file.as_ref(), stat.size)
                     .await?;
             }
-            let (uid, gid) = self.lower.owners();
             upper_file.set_owners(uid, gid).await?;
             upper_file.set_perms(stat.mode.perms).await?;
             // `ovl_set_timestamps` copies the lower inode's mtime exactly.

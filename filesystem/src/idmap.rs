@@ -31,6 +31,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::posix_acl::{
     PosixAcl, ACL_GROUP, ACL_USER, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -39,7 +40,8 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, IoctlContext, MmapBacking,
-    MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, Stat,
+    MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry,
+    RemoteMm, ReservedFd, Stat,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -199,7 +201,7 @@ impl IdMap {
         let Some(root) = caps_root(value) else {
             return Ok(value.to_vec());
         };
-        let root = self.uid_from(root).ok_or(FsError::OperationNotPermitted)?;
+        let root = self.uid_from(root).ok_or(FsError::InvalidData)?;
         Ok(caps_with_root(value, root))
     }
 
@@ -457,7 +459,13 @@ impl DirOps for IdmappedDir {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        self.inner.ioctl_user(cmd, arg, context)
+        Box::pin(async move {
+            let context = IdmappedContext {
+                inner: context,
+                map: &self.map,
+            };
+            self.inner.ioctl_user(cmd, arg, &context).await
+        })
     }
 
     fn snapshot_async<'a>(
@@ -988,7 +996,13 @@ impl FileOps for IdmappedFile {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        self.inner.ioctl_user(cmd, arg, context)
+        Box::pin(async move {
+            let context = IdmappedContext {
+                inner: context,
+                map: &self.map,
+            };
+            self.inner.ioctl_user(cmd, arg, &context).await
+        })
     }
 
     fn ioctl_async<'a>(
@@ -1244,8 +1258,113 @@ impl FileOps for IdmappedFile {
     }
 }
 
+impl fmt::Debug for IdmappedFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdmappedFs")
+            .field("map", &self.map)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The caller of an ioctl, asked about owners by a filesystem that knows only
+/// its own ids.
+struct IdmappedContext<'a> {
+    inner: &'a dyn IoctlContext,
+    map: &'a IdMap,
+}
+
+impl IoctlContext for IdmappedContext<'_> {
+    fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
+        let (uid, gid) = self.map.owners_in((uid, gid));
+        self.inner.inode_owner_or_capable(uid, gid)
+    }
+
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        self.inner.read(address, destination)
+    }
+
+    fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        self.inner.write(address, source)
+    }
+
+    fn read_u64_acquire(&self, address: u64) -> Result<u64, FsError> {
+        self.inner.read_u64_acquire(address)
+    }
+
+    fn write_u64_release(&self, address: u64, value: u64) -> Result<(), FsError> {
+        self.inner.write_u64_release(address, value)
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.inner.nonblocking()
+    }
+
+    fn writable(&self) -> bool {
+        self.inner.writable()
+    }
+
+    fn capable(&self, cap: u32) -> bool {
+        self.inner.capable(cap)
+    }
+
+    fn fsuid(&self) -> Option<u32> {
+        self.inner.fsuid()
+    }
+
+    fn pin_user_pages(
+        &self,
+        address: u64,
+        pages: u64,
+        writable: bool,
+    ) -> Result<Vec<narf_memory::address_space::UserPagePin>, FsError> {
+        self.inner.pin_user_pages(address, pages, writable)
+    }
+
+    fn mmu_interval_notifier(
+        &self,
+        address: u64,
+        length: u64,
+        ops: Arc<dyn narf_memory::mmu_notifier::MmuIntervalNotifierOps>,
+    ) -> Result<narf_memory::mmu_notifier::MmuIntervalNotifier, FsError> {
+        self.inner.mmu_interval_notifier(address, length, ops)
+    }
+
+    fn address_space_identity(&self) -> Option<u64> {
+        self.inner.address_space_identity()
+    }
+
+    fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>> {
+        self.inner.remote_mm()
+    }
+
+    fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+        self.inner.file(fd)
+    }
+
+    fn process_id(&self) -> u32 {
+        self.inner.process_id()
+    }
+
+    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+        self.inner.install_file(file, cloexec)
+    }
+
+    fn reserve_fd(&self, cloexec: bool) -> Result<Box<dyn ReservedFd>, FsError> {
+        self.inner.reserve_fd(cloexec)
+    }
+
+    fn install_file_flags(
+        &self,
+        file: Arc<dyn FileOps>,
+        cloexec: bool,
+        status_flags: u32,
+    ) -> Result<i32, FsError> {
+        self.inner.install_file_flags(file, cloexec, status_flags)
+    }
+}
+
 impl FsInstance for IdmappedFs {
-    fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<idmap::IdMap>)> {
+    fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<IdMap>)> {
         Some((Arc::clone(&self.inner), Arc::clone(&self.map)))
     }
 

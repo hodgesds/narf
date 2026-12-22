@@ -48,7 +48,10 @@ pub(crate) fn sys_socket_bind(ctx: &mut dyn TrapContext) {
                 return;
             }
             if sock.is_fresh() {
-                create_unix_socket_node(&path);
+                if let Err(errno) = create_unix_socket_node(&path) {
+                    ctx.set_return(SyscallReturn::ok(errno as u64));
+                    return;
+                }
             }
         }
     }

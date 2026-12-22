@@ -143,7 +143,7 @@ fn unmapped_owner_is_nobody() -> Outcome {
         perms: 0o666,
         is_dir: false,
     };
-    let ask = |write| AccessRequest {
+    let ask = |write: bool| AccessRequest {
         read: !write,
         write,
         exec: false,
@@ -219,8 +219,8 @@ fn acls_and_capabilities_are_mapped() -> Outcome {
         return Err("file capabilities were stored for the wrong user");
     }
     caps[20..].copy_from_slice(&0u32.to_le_bytes());
-    if now(shown.set_xattr(name, &caps, 0)) != Err(FsError::OperationNotPermitted) {
-        return Err("cap_convert_nscap: an unmapped root is EPERM");
+    if now(shown.set_xattr(name, &caps, 0)) != Err(FsError::InvalidData) {
+        return Err("cap_convert_nscap: an unmapped root is EINVAL");
     }
     Ok(())
 }

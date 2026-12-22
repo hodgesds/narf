@@ -4132,15 +4132,18 @@ fn mknod_create(
 /// registry, independent of this node). Makes `stat`/`[ -S ]`/`ls`/
 /// `unlink`/`chmod` on the bound path behave like Linux — wayland, dbus,
 /// and shells all probe the socket path this way.
-pub(crate) fn create_unix_socket_node(path: &str) {
+///
+/// The one failure is `vfs_mknod`'s -EOVERFLOW, for a caller whose ids the
+/// mount does not map.
+pub(crate) fn create_unix_socket_node(path: &str) -> Result<(), i64> {
     // Abstract namespace (sun_path[0] == '\0') has no filesystem presence.
     if path.is_empty() || path.starts_with('\0') {
-        return;
+        return Ok(());
     }
     let abs = resolve_from_pin(current_task_id(), path);
     let path_ref = abs.trim_end_matches('/');
     if path_ref.is_empty() {
-        return;
+        return Ok(());
     }
     if let Some((parent, leaf)) = resolve_parent_dir_async(path_ref) {
         // Linux unix_bind_bsd applies umask to the socket's 0777 mode before
@@ -4149,6 +4152,9 @@ pub(crate) fn create_unix_socket_node(path: &str) {
         // creator's later chmod fail with EPERM (e.g. Codex daemon startup).
         let mode = (0o777 & !current_umask()) as u16;
         let inherited = inherit_acls_from_parent(&*parent, mode, false);
+        if !parent.can_own(inherited.uid, inherited.gid) {
+            return Err(-EOVERFLOW);
+        }
         if let Some(Ok(file)) = poll_blocking(parent.create_socket_with_attrs(
             &leaf,
             inherited.mode,
@@ -4163,6 +4169,7 @@ pub(crate) fn create_unix_socket_node(path: &str) {
             crate::mqueue::notify_create(&abs, false);
         }
     }
+    Ok(())
 }
 
 // ── symlinkat / readlinkat — *at-keyed symlink ops ─────────────────
@@ -5524,6 +5531,15 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         ctx.set_return(errno_ret(EXDEV));
         return;
     }
+    // `may_linkat`: "Inode writeback is not safe when the uid or gid are
+    // invalid." Only a file of an ID-mapped mount can have such an owner.
+    if current_fs_arc_at(&old_path).is_some_and(|fs| fs.idmapped().is_some())
+        && resolve_file_absolute_ext(&old_path, false)
+            .is_some_and(|file| narf_filesystem::has_unmapped_id(file.owners()))
+    {
+        ctx.set_return(errno_ret(EOVERFLOW));
+        return;
+    }
     // `vfs_link` -> `may_create(new_dir, ..)`. The OLD name is only read, so
     // it needs no directory write permission — only the directory gaining a
     // name does.
@@ -5658,6 +5674,20 @@ fn link_fd_node_impl(task: u64, src_fd: u32, new_path: &str) -> i64 {
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -path_lookup_errno(new_path, None);
     };
+    // `do_linkat`: `if (old_path.mnt != path.mnt) return -EXDEV;`. The mounts
+    // themselves are not compared (LINUX-GAP), but the file must not get the
+    // other's ID mapping.
+    let target = current_fs_arc_at(dir_path).and_then(|fs| fs.idmapped());
+    if node.unmapped().is_some() != target.is_some() {
+        return -EXDEV;
+    }
+    // `may_linkat`, then `may_create`.
+    if narf_filesystem::has_unmapped_id(node.owners()) {
+        return -EOVERFLOW;
+    }
+    if let Err(errno) = may_create_in(&*dir, task) {
+        return errno;
+    }
     match poll_blocking(dir.link_node(&new_leaf, node)) {
         Some(Ok(())) => {
             // `IS_DIRSYNC(dir)`: the new name commits before returning.
@@ -9140,11 +9170,15 @@ fn chown_setattr_check(
     if capable_wrt_inode(task, file_uid, file_gid, CAP_CHOWN) {
         return Ok(());
     }
+    // `chown_ok` and `chgrp_ok`: an id the mount does not map can be replaced
+    // with CAP_CHOWN over the filesystem's user namespace. LINUX-GAP: taken to
+    // be the initial one.
+    let replaces = |id: u32| id == u32::MAX && capable(CAP_CHOWN);
     let owner = current_host_fsuid(task) == file_uid;
-    if set_uid && !(owner && new_uid == file_uid) {
+    if set_uid && !(owner && new_uid == file_uid) && !replaces(file_uid) {
         return Err(EPERM);
     }
-    if set_gid {
+    if set_gid && !replaces(file_gid) {
         let ids = read_uidgid(task);
         let in_group = ids.fsgid == new_gid || in_supplementary_groups(task, new_gid);
         if !(owner && (new_gid == file_gid || in_group)) {
@@ -9635,8 +9669,6 @@ fn xattr_get_core(
     name: alloc::string::String,
     ctx: &mut dyn TrapContext,
 ) {
-    let a = *ctx.args();
-    let size = a.arg3 as usize;
     let target = xattr_target(&path);
     // `vfs_getxattr`: `xattr_permission(MAY_READ)`, then the handler lookup.
     if let Err(errno) = xattr_permission_check(target.as_ref(), &name, false, current_task_id())
@@ -9652,16 +9684,7 @@ fn xattr_get_core(
     };
     match fetched {
         Some(Ok(value)) => {
-            let value = if name == XATTR_NAME_CAPS {
-                caps_to_user(current_task_id(), value)
-            } else {
-                Ok(value)
-            };
-            match value {
-                Ok(value) => xattr_copy_value(ctx, a.arg2, size, &value),
-                Err(errno) => ctx.set_return(SyscallReturn::ok(errno as u64)),
-            }
-            return;
+            return xattr_return_value(ctx, &name, value);
         }
         // A real store answering `NotFound` / `NoData` does not settle
         // it: the value may be side-tabled from when the path named a
@@ -9684,7 +9707,22 @@ fn xattr_get_core(
             return;
         }
     };
-    xattr_copy_value(ctx, a.arg2, size, &value);
+    xattr_return_value(ctx, &name, value);
+}
+
+/// The end of a getxattr of `name`: `value` as the caller is to see it, to the
+/// buffer at arg2, whose size is arg3.
+fn xattr_return_value(ctx: &mut dyn TrapContext, name: &str, value: alloc::vec::Vec<u8>) {
+    let a = *ctx.args();
+    let value = if name == XATTR_NAME_CAPS {
+        caps_to_user(current_task_id(), value)
+    } else {
+        Ok(value)
+    };
+    match value {
+        Ok(value) => xattr_copy_value(ctx, a.arg2, a.arg3 as usize, &value),
+        Err(errno) => ctx.set_return(SyscallReturn::ok(errno as u64)),
+    }
 }
 
 fn xattr_copy_value(ctx: &mut dyn TrapContext, ptr: u64, size: usize, value: &[u8]) {
@@ -9904,6 +9942,10 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
     if !touch {
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
             return Err(-EPERM);
+        }
+        // `notify_change`, as for a chmod.
+        if narf_filesystem::has_unmapped_id((uid, gid)) {
+            return Err(-EOVERFLOW);
         }
         return if inode_owner_or_capable(task, uid, gid) {
             Ok(())
@@ -20008,6 +20050,10 @@ pub(crate) fn may_delete_in(
     victim_gid: u32,
     task: u64,
 ) -> Result<(), i64> {
+    // "Inode writeback is not safe when the uid or gid are invalid."
+    if narf_filesystem::has_unmapped_id((victim_uid, victim_gid)) {
+        return Err(-EOVERFLOW);
+    }
     dir_write_access(dir, task)?;
     let (dir_uid, _) = dir.dir_owners();
     if dir.dir_mode() & 0o1000 != 0

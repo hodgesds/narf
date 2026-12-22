@@ -190,6 +190,10 @@ fn smoke_abi_idmap_mount_shows_and_stores_mapped_owners() -> TestResult {
         if attach(tree, c"/abi-idmap-to") != Some(0) {
             return Err("attaching an ID-mapped mount failed");
         }
+        let map = mapping_fd()?;
+        if setattr(tree, MOUNT_ATTR_IDMAP, 0, map) != Some(EINVAL) {
+            return Err("the mount behind an fd cannot be ID-mapped once it is attached");
+        }
         close(tree);
         if owners(c"/abi-idmap-to/f") != Some((FIRST, FIRST))
             || owners(c"/abi-idmap/f") != Some((0, 0))
@@ -305,3 +309,57 @@ fn smoke_abi_idmap_replaced_on_a_clone_only() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_idmap_replaced_on_a_clone_only);
+
+/// "Inode writeback is not safe when the uid or gid are invalid": in the mount,
+/// nobody changes, moves or removes a file whose owner it does not map, until
+/// it gets one that is.
+fn smoke_abi_idmap_unmapped_owner_is_left_alone() -> TestResult {
+    with_tmpfs(|| {
+        if chown(c"/abi-idmap/f", 5000) != Some(0)
+            || call(
+                Syscall::Chmod.raw(),
+                a1(c"/abi-idmap/f".as_ptr() as u64, 0o600),
+            ) != Some(0)
+        {
+            return Err("could not set up a file of another user");
+        }
+        let tree = open_tree(c"/abi-idmap")?;
+        let map = mapping_fd()?;
+        if setattr(tree, MOUNT_ATTR_IDMAP, 0, map) != Some(0)
+            || attach(tree, c"/abi-idmap-to") != Some(0)
+        {
+            return Err("could not set up an ID-mapped mount");
+        }
+        let (f, g) = (
+            c"/abi-idmap-to/f".as_ptr() as u64,
+            c"/abi-idmap-to/g".as_ptr() as u64,
+        );
+        if call(Syscall::Unlink.raw(), a0(f)) != Some(EOVERFLOW)
+            || call(Syscall::Rename.raw(), a1(f, g)) != Some(EOVERFLOW)
+            || call(Syscall::Link.raw(), a1(f, g)) != Some(EOVERFLOW)
+            || call(Syscall::Chmod.raw(), a1(f, 0o666)) != Some(EOVERFLOW)
+        {
+            return Err("a file whose owner the mount does not map was not EOVERFLOW");
+        }
+        const R_OK: u64 = 4;
+        let opened = call(Syscall::Openat.raw(), a3(AT_FDCWD, f, 0, 0));
+        if opened != Some(EACCES) || call(Syscall::Access.raw(), a1(f, R_OK)) != Some(EACCES) {
+            return Err("no capability reaches a file whose owner the mount does not map");
+        }
+        if owners(c"/abi-idmap/f") != Some((5000, 5000)) {
+            return Err("a refused call changed the file");
+        }
+        // Each of the two is replaced on its own (`chown_ok`, `chgrp_ok`).
+        if call(Syscall::Chown.raw(), a2(f, u64::from(FIRST), u64::MAX)) != Some(EOVERFLOW)
+            || chown(c"/abi-idmap-to/f", FIRST + 1) != Some(0)
+            || owners(c"/abi-idmap/f") != Some((1, 1))
+        {
+            return Err("chown could not give the file an owner the mount maps");
+        }
+        if call(Syscall::Unlink.raw(), a0(f)) != Some(0) {
+            return Err("unlinking a file with a mapped owner failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_idmap_unmapped_owner_is_left_alone);

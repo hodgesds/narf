@@ -457,7 +457,9 @@ fn set_detached_attr(
     };
     let before = match attr.idmap {
         IdmapChange::Keep => alloc::vec::Vec::new(),
-        _ => with_mounts(|mounts| mounts.get(&mid).map(filesystems)).unwrap_or_default(),
+        // The fd's mount was attached: "already been visible in the filesystem
+        // hierarchy".
+        _ => with_mounts(|mounts| mounts.get(&mid).map(filesystems)).ok_or(EINVAL)?,
     };
     for fs in &before {
         can_idmap_mount(&attr.idmap, fs, replace)?;
@@ -470,7 +472,10 @@ fn set_detached_attr(
     // What the mounts showed before is dropped with no lock held.
     let replaced = with_mounts(|mounts| {
         let Some(mount) = mounts.get_mut(&mid) else {
-            return Ok(mapped);
+            if mapped.is_empty() {
+                return Ok(mapped);
+            }
+            return Err((EINVAL, mapped));
         };
         let now = filesystems(mount);
         let same = before.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b));
