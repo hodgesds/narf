@@ -1126,3 +1126,59 @@ fn smoke_btusb_intel_rom_patch() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/btusb", smoke_btusb_intel_rom_patch);
+
+/// Intel bootloader plumbing: bulk-IN bytes split into whole events,
+/// a later Read Version reply merges over the earlier one as in Linux,
+/// and the legacy boot params carry limited CCE at byte 21.
+fn smoke_btusb_intel_bootloader_plumbing() -> TestResult {
+    use crate::btusb_intel::{take_event, IntelBootParams, IntelVersionTlv};
+
+    // Two events, the second split across deliveries.
+    let mut bytes = alloc::vec![0x0e, 0x04, 0x01, 0x09, 0xfc, 0x00, 0xff, 0x05, 0x06];
+    let Some(first) = take_event(&mut bytes) else {
+        return TestResult::Fail("whole bulk-IN event not taken");
+    };
+    if first.code != 0x0e || first.params != [0x01, 0x09, 0xfc, 0x00] {
+        return TestResult::Fail("bulk-IN event decoded wrong");
+    }
+    if take_event(&mut bytes).is_some() || bytes != [0xff, 0x05, 0x06] {
+        return TestResult::Fail("partial bulk-IN event taken early or lost");
+    }
+    bytes.extend_from_slice(&[0x00, 0x09, 0xfc, 0x00]);
+    match take_event(&mut bytes) {
+        Some(event) if event.code == 0xff && event.params == [0x06, 0x00, 0x09, 0xfc, 0x00] => {}
+        _ => return TestResult::Fail("reassembled bulk-IN event wrong"),
+    }
+    if !bytes.is_empty() {
+        return TestResult::Fail("bulk-IN bytes left after the last event");
+    }
+
+    // ROM bootloader version, then an IML reply without SBE_TYPE.
+    let mut rom = alloc::vec![0x00u8];
+    rom.extend_from_slice(&[0x12, 4]);
+    rom.extend_from_slice(&0x001f_3700u32.to_le_bytes());
+    rom.extend_from_slice(&[0x1C, 1, 0x01, 0x2F, 1, 0x01]);
+    let Some(mut ver) = IntelVersionTlv::parse(&rom) else {
+        return TestResult::Fail("ROM version did not parse");
+    };
+    if ver.update(&[0x00, 0x1C, 1, 0x02]).is_none() || ver.img_type != 0x02 || ver.sbe_type != 0x01
+    {
+        return TestResult::Fail("later version reply did not merge over the earlier one");
+    }
+    if ver.update(&[0x01]).is_some() {
+        return TestResult::Fail("failed Read Version accepted");
+    }
+
+    let mut params = alloc::vec![0u8; 23];
+    params[4] = 0x10;
+    params[21] = 0x01;
+    match IntelBootParams::parse(&params) {
+        Some(boot) if boot.dev_revid == 0x10 && boot.limited_cce == 0x01 => {}
+        _ => return TestResult::Fail("boot params decoded wrong"),
+    }
+    if IntelBootParams::parse(&[0u8; 24]).is_some() {
+        return TestResult::Fail("boot params of the wrong length accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_btusb_intel_bootloader_plumbing);

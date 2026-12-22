@@ -72,7 +72,7 @@
 //!    (128 / 96 / 96 B); then the payload as type 0x01 Data
 //!    fragments grouped on 4-byte-aligned HCI-command boundaries.
 //!    The bootloader then reports its verdict in vendor event
-//!    0xFF/0x06, which must be all zeros.
+//!    0xFF/0x06, whose result byte must be zero.
 //! 6. Boot: Intel Reset — opcode 0xFC01, params
 //!    {reset_type 0x00, patch_enable 0x01, ddc_reload 0x00,
 //!    boot_option 0x01, boot_param}, which gets no Command Complete —
@@ -84,8 +84,8 @@
 //!
 //! The pure helpers (`IntelVersionTlv::parse`, `header_fragments`,
 //! `payload_fragments`, `scan_boot_param`, `validate_css`) carry the
-//! conversation fixtures; the async glue is a thin loop over them
-//! through `btusb::send_command_and_await_complete`.
+//! conversation fixtures; the async glue runs the conversation over
+//! EP0, interrupt-IN and, in bootloader mode, the bulk endpoints.
 
 extern crate alloc;
 
@@ -194,8 +194,7 @@ pub(crate) enum IntelError {
     BootParams,
     /// No provisioned `.sfi` image for this controller.
     FirmwareUnavailable,
-    /// The `.sfi` image failed CSS / structure validation, or a
-    /// `.bseq` patch file did not parse.
+    /// The `.sfi` image failed CSS / structure validation.
     FirmwareInvalid,
     /// The bootloader's secure-send verdict refused the image.
     FirmwareRejected,
@@ -448,7 +447,7 @@ impl IntelBootParams {
     /// min_fw_build_nn, min_fw_build_cw, min_fw_build_yy,
     /// limited_cce, unlocked_state — 23 bytes.
     pub(crate) fn parse(ret: &[u8]) -> Option<Self> {
-        if ret.len() < 23 || ret[0] != 0 {
+        if ret.len() != 23 || ret[0] != 0 {
             return None;
         }
         Some(Self {
@@ -602,10 +601,7 @@ async fn secure_send(link: &Link<'_>, fragment_type: u8, data: &[u8]) -> Result<
         let command =
             Command::with_params(OP_SECURE_SEND, &secure_send_params(fragment_type, chunk))
                 .encode();
-        link.xhci
-            .bulk_out(link.slot_id, link.bulk_out_dci, &command)
-            .await
-            .map_err(|_| IntelError::Transport(BtUsbError::CommandTransfer))?;
+        link.bulk_send(&command).await?;
         link.wait_complete(OP_SECURE_SEND).await?;
     }
     Ok(())
@@ -727,6 +723,21 @@ const SECURE_SEND_RESULT_LEN: usize = 4;
 const BOOTUP_LEN: usize = 6;
 /// Bulk-IN receive size while the bootloader may answer there.
 const BULK_RX_LEN: usize = 512;
+/// Vendor events kept for a later wait; older ones are dropped.
+const KEPT_VENDOR_EVENTS: usize = 16;
+
+/// Take one whole HCI event (code, length, parameters) off the front of
+/// `bytes`, which collects what bulk-IN delivered. `None` until the
+/// whole event is there.
+pub(crate) fn take_event(bytes: &mut Vec<u8>) -> Option<Event> {
+    if bytes.len() < 2 || bytes.len() < 2 + bytes[1] as usize {
+        return None;
+    }
+    let len = 2 + bytes[1] as usize;
+    let event = Event::decode(&bytes[..len]);
+    *bytes = bytes.split_off(len);
+    event
+}
 
 /// Leave manufacturer mode without a reset.
 const MFG_EXIT: u8 = 0x00;
@@ -884,6 +895,7 @@ pub(crate) async fn setup_intel(
         generation,
         bootloader: AtomicBool::new(false),
         bulk_rx: IrqSafeSpinLock::new(None),
+        bulk_used: AtomicBool::new(false),
         bulk_bytes: IrqSafeSpinLock::new(Vec::new()),
         vendor_events: IrqSafeSpinLock::new(VecDeque::new()),
     };
@@ -904,7 +916,7 @@ async fn setup_intel_on(link: &Link<'_>, product_id: u16) -> Result<(), IntelErr
             }
             match ver.hw_variant {
                 0x07 | 0x08 => legacy_rom_setup(link, &ver).await,
-                0x0B | 0x0C | 0x11..=0x14 => legacy_bootloader_setup(link, &ver, fallback).await,
+                0x0B | 0x0C | 0x11..=0x14 => legacy_bootloader_setup(link, &ver).await,
                 _ => Err(IntelError::UnsupportedVariant),
             }
         }
@@ -925,8 +937,12 @@ struct Link<'a> {
     /// In bootloader (or IML) mode the controller may also send its
     /// events on bulk-IN (`btusb_recv_bulk_intel`).
     bootloader: AtomicBool,
-    /// The bulk-IN receive staged while in bootloader mode.
+    /// The bulk-IN receive staged while in bootloader mode. A receive
+    /// that failed stays here: the controller holds it until the
+    /// endpoint is reset.
     bulk_rx: IrqSafeSpinLock<Option<BulkToken>>,
+    /// Whether this setup ever staged a bulk-IN receive.
+    bulk_used: AtomicBool,
     /// Bulk-IN bytes not yet forming a whole event.
     bulk_bytes: IrqSafeSpinLock<Vec<u8>>,
     /// Intel vendor events received while waiting for something else:
@@ -940,16 +956,8 @@ impl Link<'_> {
         self.bootloader.store(on, Ordering::Relaxed);
     }
 
-    /// Take one whole event out of the bulk-IN bytes, if there is one.
     fn bulk_event(&self) -> Option<Event> {
-        let mut bytes = self.bulk_bytes.lock();
-        if bytes.len() < 2 || bytes.len() < 2 + bytes[1] as usize {
-            return None;
-        }
-        let len = 2 + bytes[1] as usize;
-        let event = Event::decode(&bytes[..len]);
-        *bytes = bytes.split_off(len);
-        event
+        take_event(&mut self.bulk_bytes.lock())
     }
 
     /// Poll bulk-IN once, staging a receive if none is.
@@ -963,16 +971,19 @@ impl Link<'_> {
                 self.generation,
                 BULK_RX_LEN,
             ) {
-                Ok(token) => token,
+                Ok(token) => {
+                    self.bulk_used.store(true, Ordering::Relaxed);
+                    token
+                }
                 Err(_) => return,
             },
         };
         let mut buf = [0u8; BULK_RX_LEN];
         match self.xhci.poll_bulk_in(&token, &mut buf) {
-            Ok(None) => *self.bulk_rx.lock() = Some(token),
             Ok(Some(n)) => self.bulk_bytes.lock().extend_from_slice(&buf[..n]),
-            // A failed receive is retired; the next poll stages another.
-            Err(_) => {}
+            // Still pending, or failed: a failed receive stays held by
+            // the controller until `finish` resets the endpoint.
+            Ok(None) | Err(_) => *self.bulk_rx.lock() = Some(token),
         }
     }
 
@@ -1035,7 +1046,11 @@ impl Link<'_> {
                 continue;
             }
             if event.code == EVT_VENDOR {
-                self.vendor_events.lock().push_back(event);
+                let mut kept = self.vendor_events.lock();
+                if kept.len() == KEPT_VENDOR_EVENTS {
+                    kept.pop_front();
+                }
+                kept.push_back(event);
             }
         }
     }
@@ -1103,10 +1118,65 @@ impl Link<'_> {
         }
     }
 
+    /// Drop kept vendor events, so an old bootup event or verdict
+    /// cannot answer a later wait (Linux takes them only while it is
+    /// booting or downloading).
+    fn forget_vendor_events(&self) {
+        self.vendor_events.lock().clear();
+    }
+
+    /// Send one HCI command down bulk-OUT, bounded by the command
+    /// budget rather than the single-transfer wait.
+    async fn bulk_send(&self, bytes: &[u8]) -> Result<(), IntelError> {
+        let token = self
+            .xhci
+            .begin_bulk_out(self.slot_id, self.bulk_out_dci, self.generation, bytes)
+            .map_err(|_| IntelError::Transport(BtUsbError::CommandTransfer))?;
+        let deadline = narf_time::Deadline::after_ms(COMMAND_WAIT_MS);
+        loop {
+            match self.xhci.poll_bulk_out(&token) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if !deadline.expired() => narf_scheduler::yield_now().await,
+                result => {
+                    self.release(token, self.bulk_out_dci).await;
+                    return Err(IntelError::Transport(match result {
+                        Ok(_) => BtUsbError::EventTimeout,
+                        Err(_) => BtUsbError::CommandTransfer,
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Give back an endpoint this setup used: a halted endpoint is reset
+    /// on both sides (xHC Reset Endpoint, then CLEAR_FEATURE
+    /// ENDPOINT_HALT to the device), a running one has its transfer
+    /// stopped.
+    async fn release(&self, token: BulkToken, dci: u8) {
+        if self
+            .xhci
+            .endpoint_halted(self.slot_id, self.generation, dci)
+        {
+            let _ = self
+                .xhci
+                .reset_endpoint(self.slot_id, self.generation, dci)
+                .await;
+            // DCI 2n + 1 is IN endpoint n, 2n is OUT endpoint n.
+            let address = (dci >> 1) | if dci & 1 == 1 { 0x80 } else { 0x00 };
+            let _ = self
+                .xhci
+                .control_out(self.slot_id, 0x02, 0x01, 0, u16::from(address), &[])
+                .await;
+        } else {
+            let _ = self.xhci.stop_bulk(&token).await;
+        }
+    }
+
     /// Boot `boot_param` with the Intel Reset. The bootloader sends no
     /// Command Complete for it (Linux injects one), so only the bootup
     /// event is waited for.
     async fn boot(&self, boot_param: u32) -> Result<(), IntelError> {
+        self.forget_vendor_events();
         let mut params = [0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0];
         params[4..8].copy_from_slice(&boot_param.to_le_bytes());
         btusb::send_command(
@@ -1123,8 +1193,11 @@ impl Link<'_> {
 
     /// After a failed download or boot, hard-reset the controller back
     /// to its bootloader so the next bind can retry
-    /// (`btintel_reset_to_bootloader`). Best-effort.
+    /// (`btintel_reset_to_bootloader`). Best-effort. The bulk-IN
+    /// receive is withdrawn first, while the device is still there,
+    /// and the controller gets Linux's 150 ms to go.
     async fn reset_to_bootloader(&self) {
+        self.finish().await;
         let params = [0x01, 0x01, 0x01, 0x00, 0, 0, 0, 0];
         let _ = btusb::send_command(
             self.xhci,
@@ -1134,14 +1207,21 @@ impl Link<'_> {
             &params,
         )
         .await;
+        let deadline = narf_time::Deadline::after_ms(150);
+        while !deadline.expired() {
+            narf_scheduler::yield_now().await;
+        }
     }
 
     /// Withdraw any bulk-IN receive this setup staged, so the transport
-    /// owns the endpoint afterwards.
+    /// owns the endpoint afterwards. Runs once.
     async fn finish(&self) {
         let token = self.bulk_rx.lock().take();
+        if !self.bulk_used.swap(false, Ordering::Relaxed) {
+            return;
+        }
         if let Some(token) = token {
-            let _ = self.xhci.stop_bulk(&token).await;
+            self.release(token, self.bulk_in_dci).await;
         }
     }
 }
@@ -1213,11 +1293,7 @@ async fn legacy_rom_setup(link: &Link<'_>, ver: &IntelVersion) -> Result<(), Int
 /// 0x11–0x14): RSA-signed `.sfi` over secure send
 /// (`btintel_bootloader_setup`). A part already running operational
 /// firmware is left as it is, as in Linux.
-async fn legacy_bootloader_setup(
-    link: &Link<'_>,
-    ver: &IntelVersion,
-    fallback: bool,
-) -> Result<(), IntelError> {
+async fn legacy_bootloader_setup(link: &Link<'_>, ver: &IntelVersion) -> Result<(), IntelError> {
     match ver.fw_variant {
         FW_VARIANT_OPERATIONAL => Ok(()),
         FW_VARIANT_BOOTLOADER => {
@@ -1227,8 +1303,9 @@ async fn legacy_bootloader_setup(
                 return Err(IntelError::LimitedCce);
             }
             let base = legacy_firmware_base(ver, Some(boot_params.dev_revid));
-            let (cap, ddc_name) = select_firmware(base.as_deref(), fallback)
-                .ok_or(IntelError::FirmwareUnavailable)?;
+            // The provisioned pairs are TLV images, never for these parts.
+            let (cap, ddc_name) =
+                select_firmware(base.as_deref(), false).ok_or(IntelError::FirmwareUnavailable)?;
             let view = narf_firmware::view_of(&cap).map_err(|_| IntelError::FirmwareUnavailable)?;
             // SfP and WsP don't carry their version in the image, so
             // Linux skips the version check (and boots address 0).
@@ -1285,7 +1362,8 @@ async fn tlv_bootloader_setup(
     )
     .await?;
     let ret = link.command(OP_READ_VERSION, &[0xFF]).await?;
-    ver.update(&ret).ok_or(IntelError::Version)?;
+    // Linux keeps what parsed of a malformed reply and carries on.
+    let _ = ver.update(&ret);
 
     if dsbr_required(&ver) {
         let params = dsbr_params(board_dsbr().unwrap_or(0));
@@ -1350,8 +1428,14 @@ async fn download_and_boot(
     sbe_type: u8,
     running: Option<(u8, u8, u8)>,
 ) -> Result<(), IntelError> {
+    // Linux refuses a file shorter than the RSA header before sending
+    // anything, and leaves a part whose bootloader refused the image
+    // where it is; every other failure resets it to the bootloader.
+    if image.len() < RSA_HEADER_LEN {
+        return Err(IntelError::FirmwareInvalid);
+    }
     let result = download_and_boot_once(link, image, hw_variant, sbe_type, running).await;
-    if result.is_err() {
+    if matches!(result, Err(ref error) if *error != IntelError::FirmwareRejected) {
         link.reset_to_bootloader().await;
     }
     result
@@ -1388,6 +1472,7 @@ async fn download_and_boot_once(
     };
 
     if !already_loaded {
+        link.forget_vendor_events();
         let fragments = header_fragments(image, use_ecdsa).ok_or(IntelError::FirmwareInvalid)?;
         for (fragment_type, offset, len) in fragments {
             secure_send(link, fragment_type, &image[offset..offset + len]).await?;
