@@ -25,6 +25,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
 use crate::sg::SgRequest;
@@ -131,21 +132,31 @@ pub fn submit_sg(q: &dyn BlockQueue, req: SgRequest) -> BoxedCompletion {
 pub struct OffsetQueue {
     inner: Arc<dyn BlockQueue>,
     start: u64,
-    len: u64,
+    /// Shared with the partition, which may be resized.
+    len: Arc<AtomicU64>,
 }
 
 impl core::fmt::Debug for OffsetQueue {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OffsetQueue")
             .field("start", &self.start)
-            .field("len", &self.len)
+            .field("len", &self.len())
             .finish_non_exhaustive()
     }
 }
 
 impl OffsetQueue {
     pub fn new(inner: Arc<dyn BlockQueue>, start: u64, len: u64) -> Arc<Self> {
+        Self::resizable(inner, start, Arc::new(AtomicU64::new(len)))
+    }
+
+    /// A window whose length its owner may change.
+    pub fn resizable(inner: Arc<dyn BlockQueue>, start: u64, len: Arc<AtomicU64>) -> Arc<Self> {
         Arc::new(Self { inner, start, len })
+    }
+
+    fn len(&self) -> u64 {
+        self.len.load(Ordering::Acquire)
     }
 }
 
@@ -169,7 +180,7 @@ impl BlockQueue for OffsetQueue {
     }
     fn submit(&self, mut req: BlockRequest) -> BoxedCompletion {
         let end = req.lba.checked_add(req.blocks as u64);
-        if end.is_none_or(|end| end > self.len) {
+        if end.is_none_or(|end| end > self.len()) {
             return ready_completion(req.user_tag, Err(BlockError::InvalidRange));
         }
         req.lba += self.start;
@@ -186,7 +197,7 @@ impl BlockQueue for OffsetQueue {
     }
     fn submit_sg(&self, mut req: SgRequest) -> BoxedCompletion {
         let end = req.lba.checked_add(req.blocks as u64);
-        if end.is_none_or(|end| end > self.len) {
+        if end.is_none_or(|end| end > self.len()) {
             return ready_completion(req.user_tag, Err(BlockError::InvalidRange));
         }
         req.lba += self.start;
@@ -197,7 +208,7 @@ impl BlockQueue for OffsetQueue {
     }
     fn discard(&self, range: LbaRange) -> BoxedResult {
         let end = range.start.checked_add(range.blocks);
-        if end.is_none_or(|end| end > self.len) {
+        if end.is_none_or(|end| end > self.len()) {
             return ready_result(Err(BlockError::InvalidRange));
         }
         self.inner.discard(LbaRange {

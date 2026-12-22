@@ -243,7 +243,7 @@ registered disk the software stage (§3.8) splits it to the disk's
 pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>>;
 pub fn find_block_device_indexed(
     name: &str,
-) -> Option<(usize, Arc<dyn BlockDeviceSync>)>;
+) -> Option<(u32, Arc<dyn BlockDeviceSync>)>;
 ```
 
 Each registered device exposes a fresh `stats` handle. Its `linux_fields()`
@@ -266,8 +266,10 @@ the filesystem spec).
 `BlockDeviceSync::accounts_process_io()` follows the live backing handle,
 so a retained partition still charges its reader after the disk leaves the registry.
 
-Registered GPT partitions carry their GPT type GUID, label, and unique GUID
-plus a best-effort volume UUID parsed from immutable FAT, ext, LUKS1, or LUKS2
+Registered GPT partitions carry their GPT type GUID, label, and unique GUID,
+and those of a DOS table the PARTUUID Linux gives them
+(`<disk signature>-<number>`, as `1234abcd-05`; an extended partition has
+none), plus a best-effort volume UUID parsed from immutable FAT, ext, LUKS1, or LUKS2
 identification bytes. `PartitionMetadata::is_efi_system_partition()` identifies
 an EFI System Partition solely by its UEFI GPT type GUID, never by a volatile
 device name, label, or volume UUID.
@@ -277,7 +279,8 @@ aliases; discovery never validates or mounts the filesystem.
 root-selection code after an encrypted adapter has been opened.
 
 The partition scanner (`partition::scan_and_register_partitions(parent,
-name)`) registers `{name}p{n}` for each MBR or GPT entry. The GPT entry array
+name)`) registers `{name}p{n}` for each MBR or GPT entry, in place of the
+partitions the disk had. The GPT entry array
 is read through `partition::read_gpt_entry_array(dev, &header)` in
 `GPT_ENTRY_READ_CHUNK_BYTES` (4 KiB) requests, retried one LBA at a time if a
 device refuses a chunk, so a standard 128-entry (16 KiB) table never needs a
@@ -288,10 +291,46 @@ transfer larger than one page. Headers with an entry size other than
 (Linux `is_pte_valid`). Each registered partition is logged as
 `block: <disk>: partition <name> at lba <start>, <n> blocks`.
 
+A disk is read as GPT when any of its four MBR entries is a protective one at
+LBA 1, so a hybrid MBR is GPT too (`is_pmbr_valid`). Otherwise
+`partition::msdos` follows `block/partitions/msdos.c`: primary partitions keep
+their slot's number, and the logical ones in an extended partition (types
+0x05, 0x0f, 0x85) are numbered from 5 along the chain of tables, up to number
+255 and 100 tables in a row without a partition. The extended partition itself
+is registered as its first 1 KiB. A sector whose boot indicators are neither
+0x00 nor 0x80 is a boot sector and no table. A partition of either kind that
+starts past the end of the disk is left out, and one that ends there is cut.
+LINUX-GAP: BSD, Solaris x86, Minix and Unixware labels inside a primary
+partition are not looked for.
+
+```rust
+pub fn rescan(disk: &str)
+    -> Result<(PartitionChange, Option<BlockIoError>), PartitionError>;
+pub fn drop_partitions(disk: &str) -> PartitionChange;
+pub fn add_partition(disk: &str, partno: u32, start: u64, blocks: u64)
+    -> Result<PartitionChange, PartitionError>;
+pub fn delete_partition(disk: &str, partno: u32)
+    -> Result<PartitionChange, PartitionError>;
+pub fn resize_partition(disk: &str, partno: u32, start: u64, blocks: u64)
+    -> Result<(), PartitionError>;
+```
+
+These change the partitions of a registered disk (`BLKRRPART`, `BLKPG`). The
+registry swaps the entries in one step under its lock. `rescan` and
+`delete_partition` answer `Busy` while a partition they would remove is in use,
+that is while anyone but the registry holds its guard; `add_partition` and
+`resize_partition` answer it for blocks or a number another partition has.
+`rescan` drops the partitions of a disk whose table is gone or cannot be read,
+and reports the read error. `resize_partition` changes the length in place, so
+a mounted partition's holders and queues see it at once. A partition keeps one
+interned name for each number, however often its disk is read.
+
 Targeted lookups clone only the matched device `Arc`; they do not allocate an
-owned registry snapshot. The indexed form captures the registration-order index
-and device under the same registry lock so `devfs` can derive a coherent Linux
-minor number across concurrent hot-unplug.
+owned registry snapshot. The indexed form captures the device and its minor
+number under the same registry lock. The registry gives each device the lowest
+minor under the extended block major that no other one has
+(`RegisteredBlockDevice::minor`, Linux `blk_alloc_ext_minor`), and the device
+keeps it for as long as it is registered, whatever comes and goes beside it.
 
 **Names and identity.** Registry names are Linux-like and follow enumeration
 order (`nvme0n1`, `nvme1n1`, ... in NVMe probe = PCI order; partitions

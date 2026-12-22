@@ -62,6 +62,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
@@ -95,10 +96,6 @@ const LOOP_CTL_ADD: u32 = 0x4c80;
 const LOOP_CTL_REMOVE: u32 = 0x4c81;
 /// `LOOP_CTL_GET_FREE`.
 const LOOP_CTL_GET_FREE: u32 = 0x4c82;
-/// `BLKRRPART` (`_IO(0x12, 95)`, include/uapi/linux/fs.h): re-read
-/// the partition table, which for a loop device is a rescan of
-/// the backing image.
-const BLKRRPART: u32 = 0x125f;
 
 /// `LO_FLAGS_READ_ONLY`.
 const LO_FLAGS_READ_ONLY: u32 = 1;
@@ -171,8 +168,6 @@ struct LoopState {
     /// Usable byte capacity, recomputed whenever the binding, the
     /// offset/limit, the block size or the backing size changes.
     capacity_bytes: u64,
-    /// Partition names registered by the partscan, for teardown.
-    partitions: Vec<String>,
 }
 
 impl LoopState {
@@ -184,7 +179,6 @@ impl LoopState {
             flags: 0,
             block_size: DEFAULT_BLOCK_SIZE,
             capacity_bytes: 0,
-            partitions: Vec::new(),
         }
     }
 
@@ -398,30 +392,27 @@ fn publish(device: &Arc<LoopDevice>) {
     crate::sysfs::refresh_block_devices();
 }
 
-/// (Re)run the GPT/MBR partition scan, replacing any partition
-/// registrations from a previous scan. A scan failure (no valid
-/// partition table) registers nothing, as on Linux.
+/// (Re)run the GPT/MBR partition scan, replacing the partitions the device
+/// has, unless one is in use (`loop_reread_partitions`). A scan failure (no
+/// valid partition table) registers nothing, as on Linux.
 fn scan_partitions(device: &Arc<LoopDevice>) {
-    let old: Vec<String> = core::mem::take(&mut device.state.lock().partitions);
-    for name in &old {
-        narf_block::unregister_block_device(name);
-    }
-    // Scan through the registry entry so partitions inherit the
-    // policy guard of the loop device itself.
-    let Some(guarded) = narf_block::find_block_device(device.name) else {
-        return;
-    };
-    if let Ok(report) = narf_block::partition::scan_and_register_partitions(guarded, device.name) {
-        device.state.lock().partitions = report.registered;
+    match narf_block::partition::rescan(device.name) {
+        Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &change, true),
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "{}: partition scan failed: {error:?}",
+                device.name
+            );
+        }
     }
 }
 
 /// Withdraw a device from the block registry, partitions first.
 fn unpublish(device: &LoopDevice) {
-    let partitions: Vec<String> = core::mem::take(&mut device.state.lock().partitions);
-    for name in &partitions {
-        narf_block::unregister_block_device(name);
-    }
+    let change = narf_block::partition::drop_partitions(device.name);
+    crate::sysfs::partitions_changed(device.name, &change, false);
+    drop(change);
     narf_block::unregister_block_device(device.name);
     crate::sysfs::refresh_block_devices();
 }
@@ -821,14 +812,6 @@ fn loop_ioctl(
             }
             Ok(0)
         }
-        BLKRRPART => {
-            if !device.is_bound() {
-                return Err(FsError::NoDeviceAddress);
-            }
-            scan_partitions(device);
-            crate::sysfs::refresh_block_devices();
-            Ok(0)
-        }
         LOOP_SET_BLOCK_SIZE => {
             let block_size = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
             validate_block_size(block_size)?;
@@ -1016,11 +999,18 @@ impl FileOps for LoopFile {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        if (0x4c00..=0x4c0a).contains(&cmd) || cmd == BLKRRPART {
+        if (0x4c00..=0x4c0a).contains(&cmd) {
             let result = loop_ioctl(&self.device, cmd, arg, context);
             return Box::pin(async move { result });
         }
-        // The generic BLK* geometry ioctls, via the block node.
+        // `GD_SUPPRESS_PART_SCAN` until `LO_FLAGS_PARTSCAN` is given.
+        // `BLKPG` works either way.
+        if cmd == crate::devfs_block::BLKRRPART
+            && self.device.state.lock().flags & LO_FLAGS_PARTSCAN == 0
+        {
+            return Box::pin(async { Err(FsError::InvalidData) });
+        }
+        // The generic BLK* ioctls, via the block node.
         Box::pin(async move {
             let file = self.block_file();
             file.ioctl_user(cmd, arg, context).await

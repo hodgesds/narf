@@ -4205,9 +4205,8 @@ fn gen_partitions() -> String {
     // Keep dev_t consistent with devfs/sysfs, including mapped devices.
     // #blocks is capacity_kb, derived from capacity * lba_size.
     let mut s = String::from("major minor  #blocks  name\n");
-    for (i, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::device_mapper::device_number(dev.name)
-            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, i as u32));
+    for dev in &narf_block::block_devices() {
+        let (major, minor) = crate::devfs_block::device_number(dev.name, dev.minor);
         let bytes = dev.dev.capacity().saturating_mul(dev.dev.lba_size() as u64);
         let kb = bytes / 1024;
         let _ = writeln!(s, "{major:>5}  {minor:>4}  {kb:>10}  {}", dev.name);

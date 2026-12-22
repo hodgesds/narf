@@ -1343,7 +1343,6 @@ pub fn populate_block_class() {
 /// Callers release device-mapper and block-registry locks before entering here.
 /// This updates the graph only; the caller owns its operation's uevent/cookie.
 pub fn refresh_block_devices() {
-    use crate::devfs_block::BLOCK_EXT_MAJOR;
     let mut published = BLOCK_PUBLICATION.lock();
     let registered = narf_block::block_devices();
     // A partition lives in its disk's directory.
@@ -1354,8 +1353,7 @@ pub fn refresh_block_devices() {
         .collect();
     let current: BTreeMap<_, _> = registered
         .iter()
-        .enumerate()
-        .map(|(index, dev)| {
+        .map(|dev| {
             let mapping = crate::device_mapper::mapping_info(dev.name);
             let disk = partition_parent(dev).unwrap_or(dev.name);
             (
@@ -1366,9 +1364,7 @@ pub fn refresh_block_devices() {
                     dir: placements
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
-                    number: crate::device_mapper::device_number(dev.name)
-                        .or_else(|| crate::devfs_loop::device_number(dev.name))
-                        .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
+                    number: crate::devfs_block::device_number(dev.name, dev.minor),
                     backing: mapping.as_ref().and_then(|info| info.backing),
                     backing_id: mapping.and_then(|info| info.backing_id),
                 },
@@ -1437,7 +1433,7 @@ pub fn refresh_block_devices() {
 
     block_host::materialize_controllers();
     // Device-mapper owns major 253 and its allocated minor. Other block
-    // devices use major 259 and their current registry index, matching devfs.
+    // devices use major 259 and their registry minor, matching devfs.
     for dev in registered {
         let name: &'static str = dev.name;
         let (major, minor) = current[name].number;
@@ -2324,6 +2320,45 @@ fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobjec
         .map(|projection| projection.dir.clone())?;
     let devices = get_root().get_child("devices")?;
     block_node(&devices, &dir, entry.name, partition_parent(entry))
+}
+
+/// The partitions of `disk` changed: REMOVE for those that went, CHANGE for
+/// the disk when its table was read, ADD for those that came
+/// (`bdev_disk_changed`). Before boot queues the block ADD events only the
+/// tree is brought up to date, and theirs go out with the others.
+pub(crate) fn partitions_changed(
+    disk: &str,
+    change: &narf_block::registry::PartitionChange,
+    table: bool,
+) {
+    let announce = BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire);
+    if announce {
+        // Their directories are there until the refresh.
+        for entry in &change.removed {
+            if let Some(kobj) = block_kobject(entry) {
+                kobject_emit_uevent(&kobj, UeventAction::Remove);
+            }
+        }
+    }
+    refresh_block_devices();
+    if !announce {
+        return;
+    }
+    if table {
+        let registered = narf_block::block_devices();
+        let node = registered
+            .iter()
+            .find(|entry| entry.name == disk)
+            .and_then(block_kobject);
+        if let Some(kobj) = node {
+            kobject_emit_uevent(&kobj, UeventAction::Change);
+        }
+    }
+    for entry in &change.added {
+        if let Some(kobj) = block_kobject(entry) {
+            kobject_emit_uevent(&kobj, UeventAction::Add);
+        }
+    }
 }
 
 /// Linux `do_resume` → `dm_kobject_uevent(md, KOBJ_CHANGE, cookie)`: the
