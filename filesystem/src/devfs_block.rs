@@ -324,6 +324,12 @@ impl BlockFile {
                 {
                     return Err(FsError::InvalidData);
                 }
+                // An active swap area holds its device exclusively. Linux only
+                // fails to claim it here and goes on (`truncate_bdev_range`),
+                // which would destroy what is swapped out.
+                if crate::swapfile::is_active(self) {
+                    return Err(FsError::Busy);
+                }
                 if cmd == BLKZEROOUT {
                     // Write zeroes over the range in bounded chunks.
                     let zeroes = alloc::vec![0u8; 64 * 1024];
@@ -402,8 +408,10 @@ impl BlockFile {
         if registered.partno.is_some() {
             return Err(FsError::InvalidData);
         }
-        // `GENHD_FL_NO_PART`: a mapped device has no partitions of its own.
-        let takes_partitions = crate::device_mapper::device_number(disk).is_none();
+        // `GENHD_FL_NO_PART`: a mapped device has no partitions of its own, and
+        // neither has a zram disk.
+        let takes_partitions = crate::device_mapper::device_number(disk).is_none()
+            && crate::devfs_zram::device_number(disk).is_none();
         let nodes = crate::sysfs::partition_nodes(disk);
         if cmd == BLKRRPART {
             if !takes_partitions {
@@ -535,6 +543,10 @@ impl BlockFile {
         if src.is_empty() {
             return Ok(0);
         }
+        // For whoever comes past the VFS's own check (`blkdev_write_iter`).
+        if crate::swapfile::is_active(self) {
+            return Err(FsError::Busy);
+        }
         let bs = self.logical_block_size() as u64;
         let capacity = self.byte_capacity();
 
@@ -656,6 +668,11 @@ impl FileOps for BlockFile {
         self.rdev
     }
 
+    fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+        // A node may show a window of its device only.
+        (self.start_lba == 0 && self.lba_count == self.dev.capacity()).then(|| self.dev.clone())
+    }
+
     fn ino(&self) -> u64 {
         0xd002_0000_0000_0000 | self.rdev.wrapping_add(1)
     }
@@ -688,15 +705,16 @@ impl FileOps for BlockFile {
     }
 }
 
-/// `(major, minor)` of the registered device `name`, whose registry minor is
-/// `minor`: device-mapper and loop devices have numbers of their own.
+// ── lookup helper ─────────────────────────────────────────────────────
+
+/// `(major, minor)` of the registered block device `name`, whose registry minor
+/// is `minor`. Every place that shows a device number asks here.
 pub(crate) fn device_number(name: &str, minor: u32) -> (u32, u32) {
     crate::device_mapper::device_number(name)
         .or_else(|| crate::devfs_loop::device_number(name))
+        .or_else(|| crate::devfs_zram::device_number(name))
         .unwrap_or((BLOCK_EXT_MAJOR, minor))
 }
-
-// ── lookup helper ─────────────────────────────────────────────────────
 
 /// Attempt to resolve `name` as a registered block device, returning
 /// a `BlockFile` if found.

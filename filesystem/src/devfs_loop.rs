@@ -302,6 +302,11 @@ fn parse_loop_name(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// Whether `name` is that of a loop device, not of a partition on one.
+pub(crate) fn is_loop_name(name: &str) -> bool {
+    parse_loop_name(name).is_some()
+}
+
 /// `(major, minor)` for a registered loop name, for the block-node
 /// and sysfs device-number paths. Only devices that exist answer,
 /// so a name merely shaped like a loop device keeps the generic

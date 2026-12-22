@@ -95,8 +95,8 @@ pub(crate) fn openat_path(
     // attached to a seat. `resolve_at_path` verifies `dirfd` is a valid
     // directory descriptor (returning -ENOTDIR if not, and -EBADF if invalid),
     // matching Linux path_init / do_sys_openat2 (fs/namei.c:2750-2755).
-    let effective = match resolve_at_path(task, dirfd, &path_str) {
-        Ok(path) => path,
+    let (effective, start) = match resolve_at_path_from(task, dirfd, &path_str) {
+        Ok(joined) => joined,
         Err(errno) => {
             // `FD_ADD` reserves the descriptor before `path_init` looks at
             // `dirfd`, so a full table is -EMFILE ahead of -EBADF/-ENOTDIR.
@@ -111,7 +111,7 @@ pub(crate) fn openat_path(
     // `open_impl` handles proc-fd magic links after its VFS-wide symlink
     // expansion, not only when callers spell `/proc/self/fd/N` directly.
     // That is also what makes devtmpfs's `/dev/fd/N -> /proc/self/fd/N` work.
-    open_impl(ctx, effective, flags, 0, 0, mode);
+    open_impl(ctx, effective, start, flags, 0, 0, mode);
 }
 
 /// Re-enter `openat` with the pathname and directory fd from `ctx`, but a

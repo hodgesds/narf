@@ -1700,18 +1700,14 @@ fn emit_ptp_frame(
         // slot alive; it is never released for hovering.
         let active = c.tip_switch || (hovering && c.in_range);
         let distance = if c.tip_switch { 0 } else { 1 };
+        // `IGNORE_DUPLICATES`: a contact already emitted in this frame is a
+        // firmware duplicate, up or down (Linux `mt_process_slot` returns
+        // `-EAGAIN` for an already-active-and-used slot): emit once.
+        if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES) && state.slot_seen_this_frame(cid) {
+            continue;
+        }
         if active {
             let was_active = state.slot_of(cid).is_some();
-            // `IGNORE_DUPLICATES`: a contact already emitted in
-            // this frame is a firmware duplicate (Linux
-            // `mt_process_slot` returns `-EAGAIN` for an
-            // already-active-and-used slot) — emit once.
-            if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                && was_active
-                && state.slot_seen_this_frame(cid)
-            {
-                continue;
-            }
             let slot = match state.map_contact(cid, dev.quirks, num_received, dev.max_contacts) {
                 Some(s) => s,
                 None => {
@@ -1849,6 +1845,12 @@ fn emit_screen_frame(
         let active = c.tip_switch || (hovering && c.in_range);
         let distance = if c.tip_switch { 0 } else { 1 };
 
+        // `IGNORE_DUPLICATES`: same one-emission-per-frame rule as the PTP
+        // path.
+        if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES) && state.slot_seen_this_frame(cid) {
+            continue;
+        }
+
         // Per-spec for INPUT_MT_DIRECT: emit absolute X/Y on the
         // *first* active contact so a window-system "shadow"
         // cursor can ride contact 0 without re-deriving from MT.
@@ -1875,14 +1877,6 @@ fn emit_screen_frame(
 
         if active {
             let was_active = state.slot_of(cid).is_some();
-            // `IGNORE_DUPLICATES`: same one-emission-per-frame rule
-            // as the PTP path.
-            if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                && was_active
-                && state.slot_seen_this_frame(cid)
-            {
-                continue;
-            }
             let slot = match state.map_contact(cid, dev.quirks, num_received, dev.max_contacts) {
                 Some(s) => s,
                 None => {

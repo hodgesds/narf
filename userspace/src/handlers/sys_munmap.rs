@@ -97,6 +97,7 @@ fn munmap_core(as_ref: &AddressSpace, base: u64, requested_len: u64) -> Result<u
 #[cfg(feature = "native-ring")]
 pub(crate) fn munmap_native_v1(as_ref: &AddressSpace, base: u64) -> Result<(), ()> {
     let base = VirtAddr::new(base);
+    let _quiesced = as_ref.quiesce_swap();
     match as_ref.unmap_region(base) {
         // The closed VMA's policy goes with it.
         Ok(region) => drop_mbind_range(as_ref.identity(), base.as_u64(), region.len),
@@ -157,6 +158,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     // the punch. If no SysV VMA overlaps, a first shmat cannot publish one
     // until this unmap releases the transaction, so the global SysV owner and
     // attachment registries are unnecessary.
+    let quiesced = as_ref.quiesce_swap();
     let fast_result = as_ref.with_vma_transaction(|| {
         // SAFETY: the enclosing closure holds the VMA transaction through the
         // classification and, on the fast path, the structural punch.
@@ -169,6 +171,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
         }
     });
     if let Some(result) = fast_result {
+        drop(quiesced);
         if result.is_ok() {
             left_dirty_pages_behind();
         }
@@ -184,7 +187,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     let as_key = shm_as_key(&as_ref);
     shm_register_as_owner(as_key, lpid);
     let shm_transaction = shm_mapping_transaction(as_key);
-    let _shm_guard = shm_transaction.lock();
+    let shm_guard = shm_transaction.lock();
     let result: Result<(), i64> = as_ref.with_vma_transaction(|| {
         munmap_current_locked(&as_ref, base, len)?;
         // Keep SysV close accounting in the same VMA transaction as the
@@ -192,6 +195,9 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
         shm_record_fixed_punch(as_key, base.as_u64(), base.as_u64() + len, lpid);
         Ok(())
     });
+    // Throttling a writer sleeps.
+    drop(shm_guard);
+    drop(quiesced);
     match result {
         Ok(()) => {
             left_dirty_pages_behind();

@@ -952,7 +952,7 @@ fn smoke_btusb_intel_version_and_firmware_names() -> TestResult {
     tlv.extend_from_slice(&0x0000_0410u32.to_le_bytes());
     tlv.extend_from_slice(&[0x12, 4]);
     tlv.extend_from_slice(&0x0017_3700u32.to_le_bytes());
-    tlv.extend_from_slice(&[0x15, 1, 0x01]);
+    tlv.extend_from_slice(&[0x1C, 1, 0x01]); // IMAGE_TYPE: bootloader
     if is_legacy_version(&tlv) {
         return TestResult::Fail("TLV reply taken for legacy");
     }
@@ -980,3 +980,205 @@ kernel_test_in!(
     "drivers/usb/btusb",
     smoke_btusb_intel_version_and_firmware_names
 );
+
+/// Intel TLV tags follow Linux's `enum intel_tlv_type` (IMAGE_TYPE
+/// 0x1C, MIN_FW 0x2D, SBE_TYPE 0x2F, FW_ID 0x50, …), and hw variants
+/// 0x1E and later name an intermediate loader in the ROM bootloader
+/// and the operational image by firmware id after it.
+fn smoke_btusb_intel_tlv_tags_and_iml_names() -> TestResult {
+    use crate::btusb_intel::{
+        dsbr_params, dsbr_required, tlv_firmware_base, tlv_variant_supported, IntelVersionTlv,
+    };
+
+    // Scorpius Peak (variant 0x1F), CNVi top type 0xA00 step 0, CNVr
+    // top type 0xA10 step 1, in its ROM bootloader.
+    let mut tlv = alloc::vec![0x00u8];
+    tlv.extend_from_slice(&[0x10, 4]);
+    tlv.extend_from_slice(&0x0000_0a00u32.to_le_bytes());
+    tlv.extend_from_slice(&[0x11, 4]);
+    tlv.extend_from_slice(&0x0100_0a10u32.to_le_bytes());
+    tlv.extend_from_slice(&[0x12, 4]);
+    tlv.extend_from_slice(&0x001f_3700u32.to_le_bytes());
+    tlv.extend_from_slice(&[0x16, 2, 0x05, 0x00]); // DEV_REV_ID
+    tlv.extend_from_slice(&[0x1C, 1, 0x01]); // IMAGE_TYPE: bootloader
+    tlv.extend_from_slice(&[0x1D, 2, 0x10, 0x19]); // TIME_STAMP
+    tlv.extend_from_slice(&[0x1F, 4, 0x07, 0, 0, 0]); // BUILD_NUM
+    tlv.extend_from_slice(&[0x2D, 3, 0x2a, 0x30, 0x18]); // MIN_FW
+    tlv.extend_from_slice(&[0x2E, 1, 0x00]); // LIMITED_CCE
+    tlv.extend_from_slice(&[0x2F, 1, 0x01]); // SBE_TYPE: ECDSA
+    let Some(mut ver) = IntelVersionTlv::parse(&tlv) else {
+        return TestResult::Fail("Scorpius Peak version did not parse");
+    };
+    if ver.img_type != 0x01
+        || ver.sbe_type != 0x01
+        || ver.dev_rev_id != 5
+        || (
+            ver.min_fw_build_nn,
+            ver.min_fw_build_cw,
+            ver.min_fw_build_yy,
+        ) != (0x2a, 0x30, 0x18)
+    {
+        return TestResult::Fail("TLV fields read from the wrong tags");
+    }
+    if !tlv_variant_supported(ver.hw_variant()) || tlv_variant_supported(0x20) {
+        return TestResult::Fail("TLV variant list wrong");
+    }
+    if tlv_firmware_base(&ver) != "ibt-00a0-01a1-iml" {
+        return TestResult::Fail("ROM bootloader of an IML part named the wrong image");
+    }
+    if dsbr_required(&ver) {
+        return TestResult::Fail("DSBR sent from the ROM bootloader");
+    }
+
+    // The IML boots and reports img_type 0x02 and its firmware id.
+    let mut iml = tlv.clone();
+    iml.extend_from_slice(&[0x1C, 1, 0x02]);
+    iml.extend_from_slice(&[0x50, 6]);
+    iml.extend_from_slice(b"0180\0\0");
+    ver = match IntelVersionTlv::parse(&iml) {
+        Some(v) => v,
+        None => return TestResult::Fail("IML version did not parse"),
+    };
+    if ver.fw_id != "0180" || tlv_firmware_base(&ver) != "ibt-00a0-01a1-0180" {
+        return TestResult::Fail("operational image not named by firmware id");
+    }
+    if !dsbr_required(&ver) || dsbr_params(0x0000_0051) != [0x01, 0x05] {
+        return TestResult::Fail("Scorpius Peak IML DSBR wrong");
+    }
+    // No firmware id: the plain name.
+    ver.fw_id.clear();
+    if tlv_firmware_base(&ver) != "ibt-00a0-01a1" {
+        return TestResult::Fail("IML without firmware id named the wrong image");
+    }
+    // Pre-IML parts never take the -iml name.
+    ver.cnvi_bt = 0x0017_3700;
+    ver.img_type = 0x01;
+    if tlv_firmware_base(&ver) != "ibt-00a0-01a1" {
+        return TestResult::Fail("pre-IML part asked for an IML image");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/btusb",
+    smoke_btusb_intel_tlv_tags_and_iml_names
+);
+
+/// Intel legacy ROM parts: the `.bseq` patch names Linux tries, the
+/// parse of its scripted command / expected event pairs, and the
+/// initial reset the broken-LED parts get.
+fn smoke_btusb_intel_rom_patch() -> TestResult {
+    use crate::btusb_intel::{
+        bseq_steps, needs_initial_reset, rom_patch_names, BseqStep, IntelVersion,
+    };
+
+    // WP (0x07) ROM: platform 0x37, hw rev 0x10, fw variant 0x01,
+    // fw rev 0x0e, build 0x0b week 0x2c year 0x0f, unpatched.
+    let Some(ver) =
+        IntelVersion::parse(&[0x00, 0x37, 0x07, 0x10, 0x01, 0x0e, 0x0b, 0x2c, 0x0f, 0x00])
+    else {
+        return TestResult::Fail("ROM version did not parse");
+    };
+    let [exact, default] = rom_patch_names(&ver);
+    if exact != "intel/ibt-hw-37.7.10-fw-1.e.b.2c.f.bseq" || default != "intel/ibt-hw-37.7.bseq" {
+        return TestResult::Fail("ROM patch names wrong");
+    }
+
+    // Two steps: a Command Complete-answered command with two events
+    // listed (the last one counts), then the patch-load command.
+    let file: alloc::vec::Vec<u8> = alloc::vec![
+        0x01, 0x11, 0xfc, 0x02, 0x01, 0x00, // cmd 0xfc11 [01 00]
+        0x02, 0x0f, 0x04, 0x00, 0x01, 0x11, 0xfc, // CS (skipped)
+        0x02, 0x0e, 0x04, 0x01, 0x11, 0xfc, 0x00, // CC
+        0x01, 0x8e, 0xfc, 0x01, 0xaa, // cmd 0xfc8e [aa]
+        0x02, 0xff, 0x02, 0x1b, 0x00, // vendor event
+    ];
+    let Some(steps) = bseq_steps(&file) else {
+        return TestResult::Fail("well-formed bseq refused");
+    };
+    let want = [
+        BseqStep {
+            opcode: 0xfc11,
+            params: (4, 2),
+            event: 0x0e,
+            event_params: (16, 4),
+        },
+        BseqStep {
+            opcode: 0xfc8e,
+            params: (24, 1),
+            event: 0xff,
+            event_params: (28, 2),
+        },
+    ];
+    if steps != want {
+        return TestResult::Fail("bseq steps parsed wrong");
+    }
+    // A command with no expected event, or a truncated record, is corrupt.
+    if bseq_steps(&file[..21]).is_some() || bseq_steps(&file[..29]).is_some() {
+        return TestResult::Fail("corrupt bseq accepted");
+    }
+    if bseq_steps(&[0x02, 0x0e, 0x00]).is_some() {
+        return TestResult::Fail("bseq starting with an event accepted");
+    }
+
+    if !needs_initial_reset(0x07dc) || !needs_initial_reset(0x0aa7) || needs_initial_reset(0x0032) {
+        return TestResult::Fail("initial reset scope wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_btusb_intel_rom_patch);
+
+/// Intel bootloader plumbing: bulk-IN bytes split into whole events,
+/// a later Read Version reply merges over the earlier one as in Linux,
+/// and the legacy boot params carry limited CCE at byte 21.
+fn smoke_btusb_intel_bootloader_plumbing() -> TestResult {
+    use crate::btusb_intel::{take_event, IntelBootParams, IntelVersionTlv};
+
+    // Two events, the second split across deliveries.
+    let mut bytes = alloc::vec![0x0e, 0x04, 0x01, 0x09, 0xfc, 0x00, 0xff, 0x05, 0x06];
+    let Some(first) = take_event(&mut bytes) else {
+        return TestResult::Fail("whole bulk-IN event not taken");
+    };
+    if first.code != 0x0e || first.params != [0x01, 0x09, 0xfc, 0x00] {
+        return TestResult::Fail("bulk-IN event decoded wrong");
+    }
+    if take_event(&mut bytes).is_some() || bytes != [0xff, 0x05, 0x06] {
+        return TestResult::Fail("partial bulk-IN event taken early or lost");
+    }
+    bytes.extend_from_slice(&[0x00, 0x09, 0xfc, 0x00]);
+    match take_event(&mut bytes) {
+        Some(event) if event.code == 0xff && event.params == [0x06, 0x00, 0x09, 0xfc, 0x00] => {}
+        _ => return TestResult::Fail("reassembled bulk-IN event wrong"),
+    }
+    if !bytes.is_empty() {
+        return TestResult::Fail("bulk-IN bytes left after the last event");
+    }
+
+    // ROM bootloader version, then an IML reply without SBE_TYPE.
+    let mut rom = alloc::vec![0x00u8];
+    rom.extend_from_slice(&[0x12, 4]);
+    rom.extend_from_slice(&0x001f_3700u32.to_le_bytes());
+    rom.extend_from_slice(&[0x1C, 1, 0x01, 0x2F, 1, 0x01]);
+    let Some(mut ver) = IntelVersionTlv::parse(&rom) else {
+        return TestResult::Fail("ROM version did not parse");
+    };
+    if ver.update(&[0x00, 0x1C, 1, 0x02]).is_none() || ver.img_type != 0x02 || ver.sbe_type != 0x01
+    {
+        return TestResult::Fail("later version reply did not merge over the earlier one");
+    }
+    if ver.update(&[0x01]).is_some() {
+        return TestResult::Fail("failed Read Version accepted");
+    }
+
+    let mut params = alloc::vec![0u8; 23];
+    params[4] = 0x10;
+    params[21] = 0x01;
+    match IntelBootParams::parse(&params) {
+        Some(boot) if boot.dev_revid == 0x10 && boot.limited_cce == 0x01 => {}
+        _ => return TestResult::Fail("boot params decoded wrong"),
+    }
+    if IntelBootParams::parse(&[0u8; 24]).is_some() {
+        return TestResult::Fail("boot params of the wrong length accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/btusb", smoke_btusb_intel_bootloader_plumbing);

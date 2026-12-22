@@ -94,6 +94,12 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    if !out_is_pipe {
+        if let Err(errno) = swapfile_check(output.ops.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     // kTLS `tls_sw_splice_read`: decrypted data records into a pipe.
     if !in_is_pipe && out_is_pipe {
         if let Some(sock) = socket_from_file_ops(input.ops.clone()) {

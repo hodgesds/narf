@@ -402,8 +402,9 @@ fn mremap_core_limited(
         let lpid = task_to_pid_raw(task).unwrap_or(task);
         let as_key = shm_as_key_ref(as_ref);
         shm_register_as_owner(as_key, lpid);
+        let quiesced = as_ref.quiesce_swap();
         let shm_transaction = shm_mapping_transaction(as_key);
-        let _shm_guard = shm_transaction.lock();
+        let shm_guard = shm_transaction.lock();
 
         // SAFETY: mremap_core holds an Arc-owned live address space; both
         // disjoint ranges were page/bounds validated above. Locked growth
@@ -564,6 +565,9 @@ fn mremap_core_limited(
                 if !shared_owner_managed {
                     shm_record_fixed_punch(as_key, new_addr, new_addr + new_len, lpid);
                 }
+                // The population may page in, and may sleep.
+                drop(shm_guard);
+                drop(quiesced);
                 as_ref.finish_relocation_population(eager_range);
             }
             Err(errno) => return Err(errno),
@@ -579,8 +583,9 @@ fn mremap_core_limited(
     let lpid = task_to_pid_raw(task).unwrap_or(task);
     let as_key = shm_as_key_ref(as_ref);
     shm_register_as_owner(as_key, lpid);
+    let quiesced = as_ref.quiesce_swap();
     let shm_transaction = shm_mapping_transaction(as_key);
-    let _shm_guard = shm_transaction.lock();
+    let shm_guard = shm_transaction.lock();
 
     let moved = mremap_transaction(
         as_ref,
@@ -896,6 +901,9 @@ fn mremap_core_limited(
         },
         |&(destination, _)| destination,
     )?;
+    // The population may page in, and may sleep.
+    drop(shm_guard);
+    drop(quiesced);
     as_ref.finish_relocation_population(moved.1);
     Ok(moved.0)
 }

@@ -94,7 +94,11 @@ pub fn flush_block_devices() -> (usize, usize) {
         .into_iter()
         .partition(|entry| entry.partno.is_none());
     for entry in disks.into_iter().chain(partitions) {
-        if !entry.dev.is_read_only() && devices.iter().all(|d| d.disk != entry.disk) {
+        // A disk in RAM has no cache to flush.
+        if !entry.dev.is_ram_backed()
+            && !entry.dev.is_read_only()
+            && devices.iter().all(|d| d.disk != entry.disk)
+        {
             devices.push(entry);
         }
     }

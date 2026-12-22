@@ -1207,8 +1207,13 @@ also consult upstream Linux GPL sources.
   plus data, raw patch flags 0/1/2 mean undone/progress/done, and events are
   polled through vendor EP0 request IN 1/value48 with the Linux 500us gap for
   empty replies. After download, endpoint reset options and WMT FUNC_CTRL
-  protocol enable must succeed before generic HCI Reset. Transfers retain
-  the original xHCI slot generation. For Realtek-quirk IDs the btrtl
+  protocol enable must succeed before generic HCI Reset. MT7663 (register
+  0x80000008, read first) and MT7668 (chip register) take Linux's legacy
+  path instead: WMT SEMAPHORE, and if unpatched FUNC_CTRL flag 3, the
+  `mt7663pr2h.bin` / `mt7668pr2h.bin` body past its 30-byte header in ≤250-byte chunks
+  flagged 1/2/3, WMT RST flag 4; then FUNC_CTRL flag 4 polled while the
+  function is starting (0x420), enable unless on (0x404), and the 0xFC7A
+  low-power setting. Transfers retain the original xHCI slot generation. For Realtek-quirk IDs the btrtl
   sequence (ROM version over 0xFC6D → security key id over 0xFC61 →
   epatch v1/v2 parse with the patch selected by ROM version + 1 and
   the file's project id verified against the product id's chip
