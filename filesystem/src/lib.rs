@@ -156,6 +156,7 @@ mod fs_mount_e2e_tests;
 mod hidraw_tests;
 mod memfs_tests;
 mod mqueuefs_tests;
+mod overlayfs_tests;
 mod page_cache_tests;
 mod posix_acl_tests;
 mod procsys_e2e_tests;
@@ -1041,6 +1042,36 @@ impl FsError {
         matches!(
             self,
             FsError::Io(_) | FsError::Interrupted | FsError::OutOfMemory
+        )
+    }
+
+    /// Whether a lookup that failed with this error says nothing about the
+    /// name: a walk failure, or a directory entry the filesystem refuses to
+    /// use (an overlay redirect the mount does not follow is `EPERM`, an
+    /// invalid one `EINVAL`) or cannot make out (a corrupt directory is
+    /// `EUCLEAN` or `EBADMSG`), or a server that does not answer (a FUSE
+    /// daemon that died is `ENOTCONN`). The system call returns it, rather than
+    /// `ENOENT` for a name that is not free.
+    pub fn stops_lookup(self) -> bool {
+        self.is_walk_failure()
+            || matches!(
+                self,
+                FsError::OperationNotPermitted
+                    | FsError::InvalidData
+                    | FsError::Corrupted
+                    | FsError::BadChecksum
+            )
+            || self.is_unanswered()
+    }
+
+    /// Whether whoever serves the filesystem gave no answer.
+    pub fn is_unanswered(self) -> bool {
+        matches!(
+            self,
+            FsError::NotConnected
+                | FsError::TransferTimedOut
+                | FsError::HostUnreachable
+                | FsError::RemoteIo
         )
     }
 }
@@ -3670,6 +3701,12 @@ pub trait DirOps: Send + Sync {
     /// handing back an fd that can never be linked. Default `false`;
     /// tmpfs/memfs overrides to `true`.
     fn supports_tmpfile(&self) -> bool {
+        false
+    }
+
+    /// Whether [`DirOps::rename_to`] here takes `RENAME_EXCHANGE`. An overlay
+    /// asks its upper before it copies anything up for an exchange.
+    fn supports_exchange(&self) -> bool {
         false
     }
 

@@ -826,6 +826,10 @@ pub trait DirOps {
 
 impl FsError {
     pub fn is_walk_failure(self) -> bool; // Io | Interrupted | OutOfMemory
+    // A walk failure, or an entry the filesystem refuses to use
+    // or cannot make out (OperationNotPermitted | InvalidData | Corrupted |
+    // BadChecksum): the syscall's answer, never ENOENT.
+    pub fn stops_lookup(self) -> bool;
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
@@ -981,9 +985,9 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   failure into `None` and are not used by the walk. A directory with no
   synchronous answer (FAT, exFAT, MINIX, UDF, SquashFS, ISO 9660, 9p, FUSE)
   returns `Err(Unsupported)` from the `try_*` forms rather than a miss.
-  Overlay lookups fail with a layer's walk failure (`is_walk_failure`)
-  instead of treating it as absence in that layer (`ovl_lookup_single`). The
-  syscall layer maps a walk failure on the path to its errno before any
+  Overlay lookups fail with any error of a layer that does not say the name is
+  absent, instead of treating it as absence there (`ovl_lookup_single`). The
+  syscall layer maps one on the path to its errno before any
   ENOENT/ENOTDIR classification, and `open` does not fall through to its
   directory or `O_CREAT` handling on one. That errno is the failing walk's
   own: the stat helpers (`stat_ino_path_dir_aware_ext` and its callers)
@@ -4186,9 +4190,45 @@ data, owner, mode, mtime, and supported xattrs. Copy-up never retargets an
 existing mapping: a VMA faults from the layer that was active when it was
 published (`mmap_pinned_file`, §3.6), matching Linux's pinned real file. Lower-file rename and hard
 link copy the source up first; unlink/rmdir/rename retain a whiteout whenever
-a lower object would otherwise reappear. With redirect directories disabled,
-renaming a lower or merged directory returns `FsError::CrossDevice` (EXDEV),
-matching Linux's default behavior.
+a lower object would otherwise reappear. A directory created or moved to where
+a lower one was deleted is marked opaque, so it starts without the lower one's
+contents.
+
+**Directory redirects** (`overlay_redirect.rs`) follow Linux's
+`redirect_dir=` modes. With `on`, renaming a lower or merged directory copies
+up the directory alone and stores where its lower part is in the upper
+directory's `trusted.overlay.redirect` xattr: the old name for a rename inside
+one directory, or a `/`-rooted path from the layer roots for one across
+directories. `RENAME_EXCHANGE` does the same for both sides. In every other
+mode, or when the redirect cannot be stored (a path over 256 bytes, an upper
+filesystem without xattrs), the rename returns `FsError::CrossDevice` (EXDEV)
+and the caller copies the tree. Lookup follows redirects in every layer except
+under `nofollow`, where a directory that needs one fails with `EPERM`; an
+invalid redirect fails with `EINVAL`. `follow` is the default and `off` means
+`follow`, as Linux builds by default. `OverlayRequest::resolve` settles
+`redirect_dir`, `metacopy` and `userxattr` against each other as
+`ovl_fs_params_verify` does, and refuses conflicts with `EINVAL`.
+
+All lookups of one directory share its upper-layer state (`UpperDir`) while
+any of them is held, so a directory handle opened before a rename follows the
+directory, and later copy-ups below it land under the new name. All lookups of
+one lower file share an `OverlayFile` the same way, so a handle from before a
+rename, an exchange or an unlink sees and makes the one copy: a copy-up after
+its name is gone is a file without a name. Everything that makes, renames or
+removes a name is serialised across the mount, and a lookup that overlaps a
+rename, a removal or the end of a copy-up is done again.
+
+`DirOps::supports_exchange` says whether a filesystem's `rename_to` takes
+`RENAME_EXCHANGE` (default `false`; memfs, exFAT, MINIX and FUSE say `true`, an
+overlay what its upper says). An overlay on an upper that does not returns
+`Unsupported` (EINVAL) for an exchange before it copies anything up.
+
+LINUX-GAP: an upper filesystem without xattrs is found out by the first rename
+that needs one, not at mount: lookup keeps following the lower layers'
+redirects there, where Linux falls back to `redirect_dir=nofollow`. A directory
+copied up keeps its owner and mode; its xattrs and times are not copied. With
+`metacopy=on`, renaming or linking a file whose upper part is metadata alone is
+`CrossDevice`, as NARF writes no redirect on files.
 
 NARF backing filesystems encode a whiteout as a hidden zero-length
 `.wh.<name>` file and opacity as `.wh..wh..opq`; these are internal storage
