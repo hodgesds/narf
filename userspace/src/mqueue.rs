@@ -878,7 +878,13 @@ pub(crate) fn mount_reference(
 /// `fd` was just opened with `O_TMPFILE` inside the directory `dir`:
 /// `d_tmpfile` names the inode `#<ino>` there and never links it, so the
 /// file reads `<dir>/#<ino> (deleted)`.
-pub(crate) fn register_fd_tmpfile(task: u64, fd: u32, dir: &str, mount_id: Option<u64>) {
+pub(crate) fn register_fd_tmpfile(
+    task: u64,
+    fd: u32,
+    dir: &str,
+    mount_id: Option<u64>,
+    parent: &Arc<dyn narf_filesystem::DirOps>,
+) {
     let opened = crate::fd::with_table(task, |t| {
         t.get(fd).map(|e| e.ops.clone()).zip(t.description(fd))
     })
@@ -887,22 +893,18 @@ pub(crate) fn register_fd_tmpfile(task: u64, fd: u32, dir: &str, mount_id: Optio
         let path = alloc::format!("{}/#{}", dir.trim_end_matches('/'), ops.ino());
         description.hold_mount(mount_reference(task, dir, mount_id).map(|(_, active)| active));
         description.opened_by(task);
-        crate::fd::names::bind_unlinked(&description, path, mount_id);
+        crate::fd::names::bind_unlinked(&description, path, mount_id, parent);
     }
 }
 
 /// `fd` was just opened through the `/proc/<pid>/fd` link of `source`, a file
-/// whose name is gone. `nd_jump_link` hands the open `source`'s own `f_path`,
+/// with no name, or one whose name is gone. `nd_jump_link` hands the open `source`'s own `f_path`,
 /// so the new file has the same name, still gone, on the same mount.
 pub(crate) fn register_fd_reopened(task: u64, fd: u32, source: &crate::fd::OpenFileDescription) {
-    let Some(name) = source.name().filter(|name| name.deleted) else {
-        return;
-    };
     let opened = crate::fd::with_table(task, |t| t.description(fd)).flatten();
     if let Some(description) = opened {
-        description.hold_mount(source.mount_reference());
         description.opened_by(task);
-        crate::fd::names::bind_unlinked(&description, String::from(&*name.path), name.mount_id);
+        crate::fd::names::bind_again(&description, source);
     }
 }
 
@@ -914,8 +916,7 @@ pub(crate) fn fd_name(task: u64, fd: u32) -> Option<crate::fd::names::FileName> 
 }
 
 /// The absolute path of the file behind `fd`: where it is now or, once its
-/// name has been removed, where it last was. Used by `landlock_add_rule` to
-/// turn a `parent_fd` back into a path, and by the `*at` syscalls.
+/// name has been removed, where it last was. Used by the `*at` syscalls.
 pub(crate) fn fd_path(task: u64, fd: u32) -> Option<String> {
     fd_name(task, fd).map(|name| String::from(&*name.path))
 }

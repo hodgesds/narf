@@ -2,57 +2,50 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Linux device-mapper control ABI for manual cryptsetup activation, and the
-//! mapping the kernel's boot unlock publishes for an encrypted root.
+//! Linux device-mapper: mapped devices and their control ABI, as
+//! `cryptsetup`, `dmsetup` and LVM drive it, and the mapping the kernel's
+//! boot unlock publishes for an encrypted root.
 //!
 //! Reference: Linux include/uapi/linux/dm-ioctl.h and drivers/md/dm-ioctl.c.
-//! The target is a bounded, single-segment `crypt` target with any cipher
-//! specification `narf_block::dm_crypt` takes (Linux's `crypt_ctr` syntax,
-//! checks and messages, including `:<size>:logon:<desc>` keyring keys).
-//! Userspace authenticates LUKS metadata and supplies the volume key. Raw
-//! table buffers and decoded keys are zeroized; status never returns
+//! Tables and their targets are `narf_block::dm`; `control` is the ioctl
+//! interface, `live` the block device of a mapping. For a `crypt` target
+//! userspace authenticates LUKS metadata and supplies the volume key: raw
+//! table buffers and decoded keys are zeroized, and status never returns
 //! volume-key bytes.
 //!
 //! [`activate_boot_root`] stands in for the initrd's `systemd-cryptsetup`:
 //! the boot-unlocked root becomes an ordinary active mapping (`dm-N`, the
 //! name and DM UUID cryptsetup would give it), so the installed system's
 //! cryptsetup sees the volume as already active and udev names it.
-use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
+use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     sync::Arc,
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use narf_block::{
-    dm_crypt::{self, errno, CtrError},
+    dm::{Table, TableDevice},
     encrypted::EncryptedBlockDevice,
     registry::{BlockDeviceSync, BlockIoError},
 };
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
-use zeroize::{Zeroize, Zeroizing};
 
-const HEADER: usize = 312;
-const MAX_REQUEST: usize = 1024 * 1024;
-const MAX_DEVICES: u32 = 256;
-const READONLY: u32 = 1;
-const SUSPENDED: u32 = 2;
-// libdevmapper sets this historical private bit before every request and
-// interprets the echoed bit as dm_info.exists. Linux leaves it untouched.
-const EXISTS: u32 = 1 << 2;
-const PERSISTENT: u32 = 1 << 3;
-const STATUS_TABLE: u32 = 1 << 4;
-const ACTIVE: u32 = 1 << 5;
-const INACTIVE: u32 = 1 << 6;
-const BUFFER_FULL: u32 = 1 << 8;
-const QUERY_INACTIVE: u32 = 1 << 12;
-const UUID_FLAG: u32 = 1 << 14;
-const SECURE: u32 = 1 << 15;
-const DEFERRED: u32 = 1 << 17;
-const VERSION: [u32; 3] = [4, 26, 0];
+mod control;
+mod live;
+
+pub use control::Control;
+use live::LiveDevice;
+
+/// Linux registers device-mapper dynamically; NARF uses the first number of
+/// the dynamic block range, as an ordinary Linux boot gets.
+const MAJOR: u32 = 253;
+/// `1 << MINORBITS`.
+const MAX_MINORS: u32 = 1 << 20;
 const MAX_NAME: usize = 128;
 const MAX_UUID: usize = 129;
 
@@ -78,120 +71,41 @@ pub const BOOT_ACTIVATION_COOKIE: u32 =
 // holding an IRQ-masking lock across allocation, callbacks, or backing I/O.
 static CONTROL: Mutex<()> = Mutex::new(());
 static DEVICES: IrqSafeSpinLock<Vec<Arc<Mapping>>> = IrqSafeSpinLock::new(Vec::new());
-static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+/// `dm-<minor>` for every minor ever used.
+static NAMES: IrqSafeSpinLock<BTreeMap<u32, &'static str>> = IrqSafeSpinLock::new(BTreeMap::new());
 /// Registry name of the mapping [`activate_boot_root`] published, while listed.
 static BOOT_ROOT: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
 /// Symlinks udev created in `/dev/mapper` (its `mapper/$env{DM_NAME}` link,
 /// written as a temporary name renamed into place). They shadow the
 /// synthesized link of the same name and are dropped with their mapping.
 static MAPPER_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+    IrqSafeSpinLock::new(BTreeMap::new());
 
-struct Table {
-    crypt: EncryptedBlockDevice,
-    backing: &'static str,
-    backing_dev: u64,
-    backing_id: narf_block::disk_policy::DevId,
-    length: u64,
-    read_only: bool,
-    discard: bool,
-    // Contains only public geometry and a redacted key placeholder.
-    status: String,
-}
-impl core::fmt::Debug for Table {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("DmCryptTable")
-            .field("backing", &self.backing)
-            .field("length", &self.length)
-            .finish_non_exhaustive()
-    }
-}
-struct LiveDevice {
-    active: IrqSafeSpinLock<Option<Arc<Table>>>,
-    removed: AtomicBool,
-}
-impl Default for LiveDevice {
-    fn default() -> Self {
-        Self {
-            active: IrqSafeSpinLock::new(None),
-            removed: AtomicBool::new(false),
-        }
-    }
-}
-impl core::fmt::Debug for LiveDevice {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("DmBlockDevice").finish_non_exhaustive()
-    }
-}
-impl LiveDevice {
-    fn table(&self) -> Result<Arc<Table>, BlockIoError> {
-        if self.removed.load(Ordering::Acquire) {
-            return Err(BlockIoError::DeviceRemoved);
-        }
-        self.active.lock().clone().ok_or(BlockIoError::DriverError)
-    }
-}
-impl BlockDeviceSync for LiveDevice {
-    fn lba_size(&self) -> u32 {
-        self.table().map_or(512, |t| t.crypt.lba_size())
-    }
-    fn capacity(&self) -> u64 {
-        self.table().map_or(0, |t| t.crypt.capacity())
-    }
-    fn is_read_only(&self) -> bool {
-        self.table()
-            .map_or(true, |t| t.read_only || t.crypt.is_read_only())
-    }
-    fn accounts_process_io(&self) -> bool {
-        self.table().is_ok_and(|t| t.crypt.accounts_process_io())
-    }
-    fn read(&self, lba: u64, count: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
-        self.table()?.crypt.read(lba, count, out)
-    }
-    fn write(&self, lba: u64, count: u16, data: &[u8]) -> Result<(), BlockIoError> {
-        let t = self.table()?;
-        if t.read_only {
-            return Err(BlockIoError::ReadOnly);
-        }
-        t.crypt.write(lba, count, data)
-    }
-    fn flush(&self) -> Result<(), BlockIoError> {
-        self.table()?.crypt.flush()
-    }
-    fn has_real_flush(&self) -> bool {
-        self.table().is_ok_and(|t| t.crypt.has_real_flush())
-    }
-    // A wrapper forwards the cache model with `flush`: a crypt table over a
-    // volatile-cache disk is a volatile-cache device (`dm_table_supports_flush`).
-    fn capabilities(&self) -> narf_block::registry::BlockCaps {
-        self.table()
-            .map_or_else(|_| Default::default(), |t| t.crypt.capabilities())
-    }
-    fn supports_trim(&self) -> bool {
-        self.table()
-            .is_ok_and(|t| t.discard && !t.read_only && t.crypt.supports_trim())
-    }
-    fn topology(&self) -> narf_block::BlockTopology {
-        self.table()
-            .map_or_else(|_| Default::default(), |t| t.crypt.topology())
-    }
-    fn trim(&self, lba: u64, count: u64) -> Result<(), BlockIoError> {
-        let t = self.table()?;
-        if t.read_only {
-            return Err(BlockIoError::ReadOnly);
-        }
-        if !t.discard {
-            return Err(BlockIoError::DriverError);
-        }
-        t.crypt.trim(lba, count)
-    }
-}
 struct Metadata {
     name: String,
     uuid: String,
     inactive: Option<Arc<Table>>,
-    event: u32,
+    /// `dmsetup setgeometry`, as `HDIO_GETGEO` reports it.
+    geometry: Geometry,
+    /// The disk's ADD uevent went out: a table has been loaded.
+    announced: bool,
+    /// Remove once nothing holds the device (`DMF_DEFERRED_REMOVE`).
+    deferred_remove: bool,
 }
+
+/// `struct hd_geometry`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Geometry {
+    /// Heads per cylinder.
+    pub heads: u8,
+    /// Sectors per track.
+    pub sectors: u8,
+    /// Cylinders.
+    pub cylinders: u16,
+    /// First sector.
+    pub start: u64,
+}
+
 struct Mapping {
     registry_name: &'static str,
     minor: u32,
@@ -200,6 +114,10 @@ struct Mapping {
     // live adapter has no reference back to Mapping, so this is not a cycle.
     guarded: Arc<dyn BlockDeviceSync>,
     metadata: IrqSafeSpinLock<Metadata>,
+    /// Held over a suspension or resume (`md->suspend_lock`), whose waits
+    /// must not hold up the other mappings: the I/O waited for may itself
+    /// wait for one of them to resume. Taken before [`CONTROL`].
+    suspending: Mutex<()>,
     /// DM_COOKIE of the resume uevent still to be emitted (0: none). Set only
     /// by [`activate_boot_root`]; sysfs takes it after the mapping's ADD.
     activation_cookie: AtomicU32,
@@ -211,7 +129,11 @@ impl Mapping {
             .min(i32::MAX as usize) as u32
     }
     fn dev(&self) -> u64 {
-        crate::devfs::linux_makedev(253, self.minor)
+        crate::devfs::linux_makedev(MAJOR, self.minor)
+    }
+    /// The mapping [`activate_boot_root`] published.
+    fn is_boot_root(&self) -> bool {
+        *BOOT_ROOT.lock() == Some(self.registry_name)
     }
 }
 
@@ -221,31 +143,44 @@ pub struct MappingInfo {
     pub name: String,
     pub uuid: String,
     pub suspended: bool,
-    pub backing: Option<&'static str>,
-    pub backing_id: Option<narf_block::disk_policy::DevId>,
+    /// The devices the active table maps, by registry name and the identity
+    /// of the registration they were opened on.
+    pub backings: Vec<(&'static str, narf_block::disk_policy::DevId)>,
 }
-pub fn mapping_info(name: &str) -> Option<MappingInfo> {
-    let map = DEVICES
+fn mapping(registry_name: &str) -> Option<Arc<Mapping>> {
+    DEVICES
         .lock()
         .iter()
-        .find(|m| m.registry_name == name)
-        .cloned()?;
+        .find(|m| m.registry_name == registry_name)
+        .cloned()
+}
+pub fn mapping_info(name: &str) -> Option<MappingInfo> {
+    let map = mapping(name)?;
+    let table = map.live.table();
+    let suspended = map.live.is_suspended();
     let md = map.metadata.lock();
-    let table = map.live.active.lock();
     Some(MappingInfo {
         name: md.name.clone(),
         uuid: md.uuid.clone(),
-        suspended: table.is_none(),
-        backing: table.as_ref().map(|t| t.backing),
-        backing_id: table.as_ref().map(|t| t.backing_id),
+        suspended,
+        backings: table.map_or_else(Vec::new, |t| {
+            t.devices().iter().map(|d| (d.name, d.id)).collect()
+        }),
     })
+}
+/// The geometry of mapped device `name` (`dm_blk_getgeo`), all zero until
+/// `dmsetup setgeometry` sets one.
+pub fn geometry(name: &str) -> Option<Geometry> {
+    let map = mapping(name)?;
+    let geometry = map.metadata.lock().geometry;
+    Some(geometry)
 }
 pub fn device_number(name: &str) -> Option<(u32, u32)> {
     DEVICES
         .lock()
         .iter()
         .find(|m| m.registry_name == name)
-        .map(|m| (253, m.minor))
+        .map(|m| (MAJOR, m.minor))
 }
 pub fn registry_name(alias: &str) -> Option<&'static str> {
     DEVICES
@@ -257,93 +192,6 @@ pub fn registry_name(alias: &str) -> Option<&'static str> {
 fn number(name: &str, minor: u32) -> u64 {
     let (major, minor) = crate::devfs_block::device_number(name, minor);
     crate::devfs::linux_makedev(major, minor)
-}
-fn u32_at(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
-}
-fn u64_at(b: &[u8], i: usize) -> u64 {
-    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
-}
-fn put32(b: &mut [u8], i: usize, v: u32) {
-    b[i..i + 4].copy_from_slice(&v.to_le_bytes());
-}
-fn put64(b: &mut [u8], i: usize, v: u64) {
-    b[i..i + 8].copy_from_slice(&v.to_le_bytes());
-}
-fn cstr(b: &[u8]) -> Result<&str, FsError> {
-    let n = b.iter().position(|b| *b == 0).ok_or(FsError::InvalidData)?;
-    core::str::from_utf8(&b[..n]).map_err(|_| FsError::InvalidData)
-}
-fn text_field(b: &mut [u8], i: usize, len: usize, s: &str) {
-    b[i..i + len].fill(0);
-    b[i..i + s.len()].copy_from_slice(s.as_bytes());
-}
-fn find(b: &[u8]) -> Result<Arc<Mapping>, FsError> {
-    let name = cstr(&b[48..176])?;
-    let uuid = cstr(&b[176..305])?;
-    if !name.is_empty() && !uuid.is_empty() {
-        return Err(FsError::InvalidData);
-    }
-    let dev = u64_at(b, 40);
-    DEVICES
-        .lock()
-        .iter()
-        .find(|m| {
-            let md = m.metadata.lock();
-            if !uuid.is_empty() {
-                md.uuid == uuid
-            } else if !name.is_empty() {
-                md.name == name
-            } else {
-                m.dev() == dev
-            }
-        })
-        .cloned()
-        .ok_or(FsError::NoDeviceAddress)
-}
-fn snapshot(map: &Mapping, b: &mut [u8], input_flags: u32) {
-    let md = map.metadata.lock();
-    let active = map.live.active.lock();
-    let table = if input_flags & QUERY_INACTIVE != 0 {
-        md.inactive.as_ref()
-    } else {
-        active.as_ref()
-    };
-    let mut flags = input_flags & EXISTS;
-    if active.is_some() {
-        flags |= ACTIVE;
-    } else {
-        flags |= SUSPENDED;
-    }
-    if md.inactive.is_some() {
-        flags |= INACTIVE;
-    }
-    if table.is_some_and(|t| t.read_only || t.crypt.is_read_only()) {
-        flags |= READONLY;
-    }
-    put32(b, 20, u32::from(table.is_some()));
-    put32(b, 24, map.open_count());
-    put32(b, 28, flags);
-    put32(b, 32, md.event);
-    put64(b, 40, map.dev());
-    text_field(b, 48, 128, &md.name);
-    text_field(b, 176, 129, &md.uuid);
-}
-fn append(b: &mut [u8], body: &[u8]) {
-    if b.len() - HEADER < body.len() {
-        let flags = u32_at(b, 28);
-        put32(b, 28, flags | BUFFER_FULL);
-        return;
-    }
-    b[HEADER..HEADER + body.len()].copy_from_slice(body);
-    put32(b, 12, (HEADER + body.len()) as u32);
-}
-fn selected_table(map: &Mapping, flags: u32) -> Option<Arc<Table>> {
-    if flags & QUERY_INACTIVE != 0 {
-        map.metadata.lock().inactive.clone()
-    } else {
-        map.live.active.lock().clone()
-    }
 }
 fn backing(spec: &str) -> Result<(narf_block::RegisteredBlockDevice, u64), FsError> {
     let requested = spec.strip_prefix("/dev/").unwrap_or(spec);
@@ -365,91 +213,6 @@ fn backing(spec: &str) -> Result<(narf_block::RegisteredBlockDevice, u64), FsErr
         })
         .ok_or(FsError::NoDevice)
 }
-fn load_table(map: &Mapping, b: &[u8], flags: u32) -> Result<Arc<Table>, FsError> {
-    if u32_at(b, 20) != 1 {
-        return Err(FsError::InvalidData);
-    }
-    let start = u32_at(b, 16) as usize;
-    let target = b
-        .get(start..)
-        .filter(|s| s.len() >= 41)
-        .ok_or(FsError::InvalidData)?;
-    if start < HEADER
-        || start % 8 != 0
-        || u64_at(target, 0) != 0
-        || cstr(&target[24..40])? != "crypt"
-    {
-        return Err(FsError::InvalidData);
-    }
-    let next = u32_at(target, 20) as usize;
-    if next != 0 && (next < 41 || next > target.len() || next % 8 != 0) {
-        return Err(FsError::InvalidData);
-    }
-    let params = cstr(&target[40..if next == 0 { target.len() } else { next }])?;
-    let length = u64_at(target, 8);
-    let read_only = flags & READONLY != 0;
-    // `dm_get_device`: the device argument, opened with the table's mode.
-    let lookup = |path: &str| {
-        let failed = |errno| CtrError::new(dm_crypt::DEVICE_LOOKUP, errno);
-        let (entry, dev) = backing(path).map_err(|_| failed(errno::ENODEV))?;
-        if entry.name == map.registry_name {
-            return Err(failed(errno::EINVAL));
-        }
-        if !read_only
-            && (entry.dev.is_read_only()
-                || !narf_block::disk_policy::write_allowed(map.registry_name))
-        {
-            return Err(failed(errno::EROFS));
-        }
-        Ok((entry.dev, (entry.name, entry.dev_id, dev)))
-    };
-    let (crypt, (name, backing_id, dev)) =
-        dm_crypt::crypt_ctr(params, length, lookup).map_err(|error| {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "device-mapper: table: 253:{}: crypt: {} (-{})",
-                map.minor,
-                error.message,
-                error.errno
-            );
-            ctr_fs_error(error)
-        })?;
-    let discard = crypt.table_info().features.allow_discards;
-    let status = crypt.table_status(&dev_text(dev));
-    Ok(Arc::new(Table {
-        crypt,
-        backing: name,
-        backing_dev: dev,
-        backing_id,
-        length,
-        read_only,
-        discard,
-        status,
-    }))
-}
-
-/// The ioctl error for a refused crypt table: Linux's errno where the
-/// filesystem error set has it, else `EINVAL`.
-fn ctr_fs_error(error: CtrError) -> FsError {
-    match error.errno {
-        errno::ENOENT => FsError::NotFound,
-        errno::ENOMEM => FsError::OutOfMemory,
-        errno::ENODEV => FsError::NoDevice,
-        errno::EROFS => FsError::ReadOnly,
-        errno::EACCES => FsError::PermissionDenied,
-        _ => FsError::InvalidData,
-    }
-}
-
-/// `major:minor` of a Linux `dev_t`, as `crypt_status` prints the device.
-fn dev_text(dev: u64) -> String {
-    format!(
-        "{}:{}",
-        ((dev >> 8) & 0xfff) as u32,
-        ((dev & 0xff) | ((dev >> 12) & 0xfffff00)) as u32
-    )
-}
 
 /// A DM name `dm_hash_insert` accepts and `/dev/mapper` can hold.
 fn valid_name(name: &str) -> bool {
@@ -467,7 +230,7 @@ fn publish(
     name: String,
     uuid: String,
     persistent: Option<u64>,
-    live: LiveDevice,
+    live: Arc<LiveDevice>,
     register: impl FnOnce(&'static str, Arc<dyn BlockDeviceSync>) -> Result<(), FsError>,
 ) -> Result<Arc<Mapping>, FsError> {
     let maps = DEVICES.lock().clone();
@@ -475,34 +238,31 @@ fn publish(
         let md = m.metadata.lock();
         md.name == name || (!uuid.is_empty() && md.uuid == uuid)
     }) {
-        return Err(FsError::AlreadyExists);
-    }
-    let minor = match persistent {
-        Some(dev) => {
-            if ((dev >> 8) & 0xfff) != 253 {
-                return Err(FsError::InvalidData);
-            }
-            ((dev & 0xff) | ((dev >> 12) & 0xfffff00)) as u32
-        }
-        None => (0..MAX_DEVICES)
-            .find(|n| !maps.iter().any(|m| m.minor == *n))
-            .ok_or(FsError::NoSpace)?,
-    };
-    if minor >= MAX_DEVICES || maps.iter().any(|m| m.minor == minor) {
+        // `dm_hash_insert`.
         return Err(FsError::Busy);
     }
-    let registry_name = {
-        let mut names = NAMES.lock();
-        while names.len() <= minor as usize {
-            let n = names.len();
-            names.push(Box::leak(format!("dm-{n}").into_boxed_str()));
+    let free = |n: u32| !maps.iter().any(|m| m.minor == n);
+    let minor = match persistent {
+        // `MINOR(huge_decode_dev())`: the major is not looked at.
+        Some(dev) => {
+            let minor = ((dev & 0xff) | ((dev >> 12) & 0xfffff00)) as u32;
+            if minor >= MAX_MINORS {
+                return Err(FsError::InvalidData);
+            }
+            if !free(minor) {
+                return Err(FsError::Busy);
+            }
+            minor
         }
-        names[minor as usize]
+        None => (0..MAX_MINORS).find(|n| free(*n)).ok_or(FsError::NoSpace)?,
     };
+    let registry_name = *NAMES
+        .lock()
+        .entry(minor)
+        .or_insert_with(|| Box::leak(format!("dm-{minor}").into_boxed_str()));
     if narf_block::find_block_device(registry_name).is_some() {
         return Err(FsError::AlreadyExists);
     }
-    let live = Arc::new(live);
     register(registry_name, live.clone())?;
     let guarded = narf_block::find_block_device(registry_name).ok_or(FsError::NoDevice)?;
     let map = Arc::new(Mapping {
@@ -514,8 +274,11 @@ fn publish(
             name,
             uuid,
             inactive: None,
-            event: 0,
+            geometry: Geometry::default(),
+            announced: false,
+            deferred_remove: false,
         }),
+        suspending: Mutex::new(()),
         activation_cookie: AtomicU32::new(0),
     });
     DEVICES.lock().push(map.clone());
@@ -525,12 +288,12 @@ fn publish(
 /// Remove `map` from the registry and the mapping list (DM_DEV_REMOVE once
 /// nothing holds it). I/O through a stale handle then fails.
 fn teardown(map: &Arc<Mapping>) {
-    map.live.removed.store(true, Ordering::Release);
     map.activation_cookie.store(0, Ordering::Release);
+    map.live.remove();
     narf_block::registry::unregister_block_device(map.registry_name);
     DEVICES.lock().retain(|m| !Arc::ptr_eq(m, map));
-    map.live.active.lock().take();
-    map.metadata.lock().inactive.take();
+    let inactive = map.metadata.lock().inactive.take();
+    drop(inactive);
     {
         let mut boot = BOOT_ROOT.lock();
         if *boot == Some(map.registry_name) {
@@ -572,7 +335,7 @@ pub fn luks_dm_uuid(
 /// The registry entry keeps exactly the backing partition's write authority
 /// (`register_encrypted_root`), so `narf.disks` decides writes as it did for
 /// the bare adapter. Its table is never replaced while it is registered:
-/// TABLE_LOAD and resume refuse an active mapping, and removal (refused
+/// TABLE_LOAD and suspension refuse this mapping, and removal (refused
 /// while mounted) unregisters it. No `allow_discards`: cryptsetup's default.
 ///
 /// The resume uevent (CHANGE with [`BOOT_ACTIVATION_COOKIE`]) follows the
@@ -593,22 +356,11 @@ pub fn activate_boot_root(
     if entry.name != backing_name {
         return Err(BlockIoError::DeviceRemoved);
     }
-    let params = crypt.dm_crypt_params();
-    let status = crypt.table_status(&dev_text(backing_dev));
-    let table = Arc::new(Table {
-        crypt,
-        backing: entry.name,
-        backing_dev,
-        backing_id: entry.dev_id,
-        length: params.length_sectors,
-        read_only: false,
-        discard: false,
-        status,
-    });
-    let live = LiveDevice {
-        active: IrqSafeSpinLock::new(Some(table.clone())),
-        removed: AtomicBool::new(false),
-    };
+    let device = TableDevice::new(entry.dev.clone(), entry.name, backing_dev, entry.dev_id);
+    let table = Arc::new(Table::from_crypt(crypt, device));
+    let live = LiveDevice::new();
+    live.bind(table.clone(), false)
+        .map_err(|_| BlockIoError::DriverError)?;
     let mut refused = BlockIoError::DriverError;
     let map = publish(
         name.to_string(),
@@ -616,14 +368,18 @@ pub fn activate_boot_root(
         None,
         live,
         |dm, view| {
-            narf_block::registry::register_encrypted_root(dm, entry.name, &table.crypt, view)
-                .map_err(|error| {
+            let crypt = table.as_crypt().ok_or(FsError::NoDevice)?;
+            narf_block::registry::register_encrypted_root(dm, entry.name, crypt, view).map_err(
+                |error| {
                     refused = error;
                     FsError::NoDevice
-                })
+                },
+            )
         },
     )
     .map_err(|_| refused)?;
+    // Its ADD goes out with the block coldplug, or from `dm_activated`.
+    map.metadata.lock().announced = true;
     map.activation_cookie
         .store(BOOT_ACTIVATION_COOKIE, Ordering::Release);
     *BOOT_ROOT.lock() = Some(map.registry_name);
@@ -635,11 +391,7 @@ pub fn activate_boot_root(
 
 /// Undo [`activate_boot_root`] for a root that then failed to mount.
 pub fn release_boot_root(registry_name: &str) {
-    let map = DEVICES
-        .lock()
-        .iter()
-        .find(|m| m.registry_name == registry_name)
-        .cloned();
+    let map = mapping(registry_name);
     if let Some(map) = map {
         teardown(&map);
     }
@@ -647,11 +399,7 @@ pub fn release_boot_root(registry_name: &str) {
 
 /// The resume uevent's DM_COOKIE still owed for `registry_name`, taken once.
 pub fn take_activation_cookie(registry_name: &str) -> Option<u32> {
-    let map = DEVICES
-        .lock()
-        .iter()
-        .find(|m| m.registry_name == registry_name)
-        .cloned()?;
+    let map = mapping(registry_name)?;
     let cookie = map.activation_cookie.swap(0, Ordering::AcqRel);
     (cookie != 0).then_some(cookie)
 }
@@ -678,301 +426,13 @@ fn forget_mapper_links(registry_name: &str) {
     });
 }
 
-/// Linux misc device 10:236; every command requires initial-namespace admin.
-#[derive(Debug)]
-pub struct Control;
-impl FileOps for Control {
-    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
-    }
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
-    }
-    fn stat(&self) -> Stat {
-        Stat {
-            size: 0,
-            blocks: 0,
-            mode: Mode {
-                file_type: FileType::Special,
-                perms: 0o600,
-            },
-            mtime_cycles: 0,
-        }
-    }
-    fn rdev(&self) -> u64 {
-        crate::devfs::linux_makedev(10, 236)
-    }
-    fn ino(&self) -> u64 {
-        crate::devfs::char_device_inode(self.rdev())
-    }
-    fn ioctl_user<'a>(
-        &'a self,
-        cmd: u32,
-        arg: u64,
-        ctx: &'a dyn IoctlContext,
-    ) -> FsFuture<'a, u64> {
-        Box::pin(async move {
-            if cmd & 0xffffff00 != 0xc138fd00 {
-                return Err(FsError::Unsupported);
-            }
-            if !crate::caller_capable(21) {
-                return Err(FsError::OperationNotPermitted);
-            }
-            let mut header = [0u8; HEADER];
-            ctx.read(arg, &mut header)?;
-            let requested_version = [u32_at(&header, 0), u32_at(&header, 4), u32_at(&header, 8)];
-            for (i, v) in VERSION.iter().enumerate() {
-                put32(&mut header, i * 4, *v);
-            }
-            ctx.write(arg, &header[..12])?;
-            if requested_version[0] != 4 || requested_version[1] > VERSION[1] {
-                return Err(FsError::InvalidData);
-            }
-            let size = u32_at(&header, 12) as usize;
-            if !(HEADER..=MAX_REQUEST).contains(&size) {
-                return Err(FsError::InvalidData);
-            }
-            let mut b = Zeroizing::new(vec![0u8; size]);
-            b[..HEADER].copy_from_slice(&header);
-            let flags = u32_at(&b, 28);
-            let copied = ctx.read(arg + HEADER as u64, &mut b[HEADER..]);
-            if flags & SECURE != 0 {
-                let zero = [0u8; 4096];
-                for offset in (0..size).step_by(zero.len()) {
-                    ctx.write(arg + offset as u64, &zero[..zero.len().min(size - offset)])?;
-                }
-            }
-            copied?;
-            let _guard = CONTROL.lock().await;
-            let result = dispatch(cmd as u8, &mut b, flags);
-            let response_flags = u32_at(&b, 28) & !SECURE;
-            put32(&mut b, 28, response_flags);
-            // Dispatch never copies input target parameters to its response.
-            // In particular failures still clear the secret-bearing tail.
-            let output = u32_at(&b, 12) as usize;
-            if result.is_err() {
-                b[HEADER..].zeroize();
-                put32(&mut b, 12, HEADER as u32);
-            }
-            ctx.write(arg, &b[..if result.is_ok() { output } else { HEADER }])?;
-            result.map(|_| 0)
-        })
-    }
-}
-fn dispatch(cmd: u8, b: &mut [u8], flags: u32) -> Result<(), FsError> {
-    // Capture TABLE_LOAD before wiping the output area. Other commands only
-    // inspect fixed header fields or one bounded string.
-    if cmd == 9 {
-        let map = find(b)?;
-        if map.live.active.lock().is_some() {
-            return Err(FsError::Busy);
-        }
-        let table = load_table(&map, b, flags)?;
-        map.metadata.lock().inactive = Some(table);
-        b[HEADER..].zeroize();
-        put32(b, 12, HEADER as u32);
-        put32(b, 16, HEADER as u32);
-        snapshot(&map, b, flags);
-        return Ok(());
-    }
-    let rename = if cmd == 5 {
-        let offset = u32_at(b, 16) as usize;
-        if offset < HEADER {
-            return Err(FsError::InvalidData);
-        }
-        Some(cstr(b.get(offset..).ok_or(FsError::InvalidData)?)?.to_string())
-    } else {
-        None
-    };
-    b[HEADER..].zeroize();
-    put32(b, 12, HEADER as u32);
-    put32(b, 16, HEADER as u32);
-    put32(b, 28, flags & EXISTS);
-    if flags & DEFERRED != 0 {
-        return Err(FsError::Unsupported);
-    }
-    match cmd {
-        0 => Ok(()),
-        2 => {
-            let maps = DEVICES.lock().clone();
-            let mut body = Vec::new();
-            for (i, map) in maps.iter().enumerate() {
-                let md = map.metadata.lock();
-                let start = body.len();
-                let length = (12 + md.name.len() + 1 + 7) & !7;
-                body.resize(start + length, 0);
-                put64(&mut body, start, map.dev());
-                if i + 1 < maps.len() {
-                    put32(&mut body, start + 8, length as u32);
-                }
-                body[start + 12..start + 12 + md.name.len()].copy_from_slice(md.name.as_bytes());
-            }
-            if body.is_empty() {
-                body.resize(16, 0);
-            }
-            append(b, &body);
-            Ok(())
-        }
-        3 => {
-            let name = cstr(&b[48..176])?.to_string();
-            let uuid = cstr(&b[176..305])?.to_string();
-            if !valid_name(&name) {
-                return Err(FsError::InvalidData);
-            }
-            let persistent = (flags & PERSISTENT != 0).then(|| u64_at(b, 40));
-            let map = publish(
-                name,
-                uuid,
-                persistent,
-                LiveDevice::default(),
-                |name, live| {
-                    narf_block::register_block_device(name, live);
-                    Ok(())
-                },
-            )?;
-            snapshot(&map, b, flags);
-            crate::sysfs::refresh_block_devices();
-            Ok(())
-        }
-        4 => {
-            let map = find(b)?;
-            // The registry and Mapping own two guard references; any more
-            // hold an open file, mounted filesystem, or another mapping.
-            if map.open_count() != 0 {
-                return Err(FsError::Busy);
-            }
-            teardown(&map);
-            Ok(())
-        }
-        5 => {
-            let map = find(b)?;
-            let rename = rename.ok_or(FsError::InvalidData)?;
-            let uuid = flags & UUID_FLAG != 0;
-            if rename.is_empty()
-                || (!uuid
-                    && (rename.contains('/') || matches!(rename.as_str(), "control" | "." | "..")))
-            {
-                return Err(FsError::InvalidData);
-            }
-            let maps = DEVICES.lock().clone();
-            if rename.len() >= if uuid { 129 } else { 128 } {
-                return Err(FsError::InvalidData);
-            }
-            if maps.iter().any(|m| {
-                let md = m.metadata.lock();
-                if uuid {
-                    md.uuid == rename
-                } else {
-                    md.name == rename
-                }
-            }) {
-                return Err(FsError::AlreadyExists);
-            }
-            {
-                let mut md = map.metadata.lock();
-                if uuid {
-                    if !md.uuid.is_empty() {
-                        return Err(FsError::InvalidData);
-                    }
-                    md.uuid = rename;
-                } else {
-                    md.name = rename;
-                }
-                md.event = md.event.wrapping_add(1);
-            }
-            if !uuid {
-                forget_mapper_links(map.registry_name);
-            }
-            snapshot(&map, b, flags);
-            crate::sysfs::refresh_block_devices();
-            Ok(())
-        }
-        6 => {
-            let map = find(b)?;
-            if flags & SUSPENDED != 0 {
-                if map.live.active.lock().is_some() {
-                    // Live suspension is not implemented. A mapping something
-                    // holds open (a mounted root) is in use; refusing it is
-                    // EBUSY, as for removal, never a simulated freeze.
-                    return Err(if map.open_count() != 0 {
-                        FsError::Busy
-                    } else {
-                        FsError::Unsupported
-                    });
-                }
-            } else {
-                let table = { map.metadata.lock().inactive.take() };
-                if let Some(table) = table {
-                    if map.live.active.lock().is_some() {
-                        return Err(FsError::Busy);
-                    }
-                    *map.live.active.lock() = Some(table);
-                    let mut md = map.metadata.lock();
-                    md.event = md.event.wrapping_add(1);
-                }
-            }
-            snapshot(&map, b, flags);
-            crate::sysfs::refresh_block_devices();
-            Ok(())
-        }
-        7 => {
-            let map = find(b)?;
-            snapshot(&map, b, flags);
-            Ok(())
-        }
-        10 => {
-            let map = find(b)?;
-            map.metadata.lock().inactive.take();
-            snapshot(&map, b, flags);
-            Ok(())
-        }
-        11 => {
-            let map = find(b)?;
-            let table = selected_table(&map, flags);
-            snapshot(&map, b, flags);
-            let mut body = vec![0u8; if table.is_some() { 16 } else { 8 }];
-            if let Some(t) = table {
-                put32(&mut body, 0, 1);
-                put64(&mut body, 8, t.backing_dev);
-            }
-            append(b, &body);
-            Ok(())
-        }
-        12 => {
-            let map = find(b)?;
-            let table = selected_table(&map, flags);
-            snapshot(&map, b, flags);
-            if let Some(table) = table {
-                let text = if flags & STATUS_TABLE != 0 {
-                    table.status.as_str()
-                } else {
-                    ""
-                };
-                let mut body = vec![0u8; (40 + text.len() + 1 + 7) & !7];
-                put64(&mut body, 8, table.length);
-                let len = body.len() as u32;
-                put32(&mut body, 20, len);
-                body[24..29].copy_from_slice(b"crypt");
-                body[40..40 + text.len()].copy_from_slice(text.as_bytes());
-                append(b, &body);
-            }
-            Ok(())
-        }
-        13 => {
-            let mut body = [0u8; 24];
-            put32(&mut body, 4, 1);
-            put32(&mut body, 8, 17);
-            body[16..21].copy_from_slice(b"crypt");
-            append(b, &body);
-            Ok(())
-        }
-        _ => Err(FsError::Unsupported),
-    }
-}
-
 #[doc(hidden)]
 pub(crate) fn __dispatch_for_test(cmd: u8, buffer: &mut [u8]) -> Result<(), FsError> {
-    dispatch(cmd, buffer, u32_at(buffer, 28))
+    let size = buffer.len();
+    if cmd == control::DEV_SUSPEND {
+        return crate::wait_sync(control::dev_suspend(buffer));
+    }
+    control::dispatch(cmd, buffer, size)
 }
 
 #[cfg(feature = "kernel-test")]

@@ -517,6 +517,17 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         }
     }
 
+    /// The slot of a directory entry can move with a rename, and another file
+    /// can get it. The locator belongs to the file, whichever slot it is in.
+    fn key(&self) -> narf_filesystem::InodeKey {
+        narf_filesystem::InodeKey {
+            dev: 0,
+            space: (self.entry_locator.as_ref())
+                .map_or(0, |locator| Arc::as_ptr(locator) as usize as u64),
+            ino: 1,
+        }
+    }
+
     /// `fat_fill_inode`'s mode: `fat_make_mode(sbi, de->attr, S_IRWXUGO)`
     /// for a directory, and the same for a file except under `showexec`,
     /// where a non-executable 8.3 extension starts at `S_IRUGO|S_IWUGO`.
@@ -1368,6 +1379,10 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
         self.inode_number()
     }
 
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.key()
+    }
+
     /// `fat_fill_inode`: `inode->i_uid = sbi->options.fs_uid; i_gid =
     /// sbi->options.fs_gid`. FAT stores no owner, so the mount's — the
     /// mounting task's unless `uid=`/`gid=` said otherwise. Reporting root
@@ -1566,6 +1581,10 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
 
     fn ino(&self) -> u64 {
         self.inode_number()
+    }
+
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.key()
     }
 
     /// The directory's own `fat_make_mode(..., S_IRWXUGO)` — `dmask`, not

@@ -272,6 +272,7 @@ impl BlockFile {
         const BLKDISCARD: u32 = 0x1277; // _IO(0x12,119), arg -> u64 range[2]
         const BLKSECDISCARD: u32 = 0x127D; // _IO(0x12,125), arg -> u64 range[2]
         const BLKZEROOUT: u32 = 0x127F; // _IO(0x12,127), arg -> u64 range[2]
+        const HDIO_GETGEO: u32 = 0x0301; // include/uapi/linux/hdreg.h, struct hd_geometry
 
         let capacity = self.byte_capacity();
         match cmd {
@@ -355,6 +356,21 @@ impl BlockFile {
                 Ok(0)
             }
             BLKRRPART | BLKPG => self.partition_ioctl(cmd, arg, ctx),
+            HDIO_GETGEO => {
+                // `dm_blk_getgeo`; no other device here reports a geometry.
+                let geometry = self
+                    .name
+                    .as_deref()
+                    .and_then(crate::device_mapper::geometry)
+                    .ok_or(FsError::NotATty)?;
+                let mut raw = [0u8; 16];
+                raw[0] = geometry.heads;
+                raw[1] = geometry.sectors;
+                raw[2..4].copy_from_slice(&geometry.cylinders.to_le_bytes());
+                raw[8..].copy_from_slice(&geometry.start.to_le_bytes());
+                ctx.write(arg, &raw)?;
+                Ok(0)
+            }
             BLKFLSBUF => {
                 // No buffer cache below us to flush; the write path is
                 // synchronous straight to the driver. Succeed as a no-op.

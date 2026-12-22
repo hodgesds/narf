@@ -2196,6 +2196,11 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
 fn ptrace_traceme(caller: u64) -> SyscallReturn {
     let process = crate::handlers::task_to_pid_raw(caller).unwrap_or(caller);
     let parent = crate::handlers::parent_of_get(process);
+    // `security_ptrace_traceme`, which comes before the check for a parent that
+    // is on its way out.
+    if parent.is_some_and(|parent| !crate::landlock::may_trace(parent, caller)) {
+        return errno_ret(EPERM);
+    }
     let wakes = {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {

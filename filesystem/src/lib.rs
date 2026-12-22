@@ -82,7 +82,7 @@ pub mod bpffs;
 pub mod caller;
 pub mod killable;
 pub mod sync_wait;
-pub use super_active::{flush_deactivations, sync_filesystem, SuperActive};
+pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
@@ -2993,11 +2993,13 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// If this file is a Landlock ruleset (from `landlock_create_ruleset`),
-    /// return its ruleset id. Used by `landlock_add_rule` /
-    /// `landlock_restrict_self` to resolve the fd. Default: `None`.
-    fn landlock_ruleset(&self) -> Option<u64> {
-        None
+    /// Which inode this is within its superblock ([`InodeKey`]).
+    fn inode_key(&self) -> InodeKey {
+        InodeKey {
+            dev: 0,
+            space: 0,
+            ino: self.ino(),
+        }
     }
 
     /// If this file is a filesystem context (from `fsopen` / `fspick`),
@@ -3183,6 +3185,29 @@ pub const POLL_WRNORM: u32 = 0x0100;
 /// (0x0080) stays absent: neither reports it for ordinary data.
 pub const POLL_WRBAND: u32 = 0x0200;
 
+/// Names one inode of a superblock: what Linux compares when it compares two
+/// `struct inode *` of the same `s_inodes`.
+///
+/// NARF's filesystems may build a new [`DirOps`] or [`FileOps`] object for
+/// every lookup, so the object's address does not name the inode. Every object
+/// for one inode reports the same key, and two inodes of one superblock never
+/// share one. An `ino` of 0 means the filesystem cannot tell its inodes apart;
+/// such a key names nothing.
+///
+/// A key names its inode for as long as an object for the inode exists. After
+/// that, a new inode may get the same key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InodeKey {
+    /// Tells apart the layers of a filesystem stacked on others, whose inode
+    /// numbers come from below (overlayfs); 0 elsewhere.
+    pub dev: u64,
+    /// The inode number space within the superblock: a btrfs subvolume, or
+    /// what tells an inode from an earlier one with the same number.
+    pub space: u64,
+    /// The inode number.
+    pub ino: u64,
+}
+
 /// Per-directory async op surface. `lookup` is synchronous because
 /// the only Stage-3 directory implementation (initramfs) is a flat
 /// in-memory map; Stage 4 backing-store directories will need an
@@ -3211,6 +3236,15 @@ pub trait DirOps: Send + Sync {
     /// directory.
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (self as *const Self as *const () as usize, 0, 0)
+    }
+
+    /// Which inode this directory is within its superblock ([`InodeKey`]).
+    fn inode_key(&self) -> InodeKey {
+        InodeKey {
+            dev: 0,
+            space: self.dcache_identity().1,
+            ino: self.ino(),
+        }
     }
 
     /// Whether this directory may be traversed from the VFS RCU dentry cache.
@@ -4835,8 +4869,9 @@ pub struct PinnedScope {
     pub stop_at_exe: bool,
 }
 
-/// A directory or file that a walk is meant to reach. It is kept, so that
-/// nothing else can take its address for as long as it is compared.
+/// A directory or file kept alive, so that nothing else can take its place
+/// while it is compared or named: what a walk is meant to reach, or what a
+/// superblock holds for a rule on it ([`SuperActive::hold_inode`]).
 #[derive(Clone)]
 pub enum HeldInode {
     Dir(Arc<dyn DirOps>),
@@ -4846,8 +4881,8 @@ pub enum HeldInode {
 impl core::fmt::Debug for HeldInode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Dir(dir) => write!(f, "HeldInode::Dir({})", dir.ino()),
-            Self::File(file) => write!(f, "HeldInode::File({})", file.ino()),
+            Self::Dir(dir) => write!(f, "HeldInode::Dir({:?})", dir.inode_key()),
+            Self::File(file) => write!(f, "HeldInode::File({:?})", file.inode_key()),
         }
     }
 }
@@ -5334,6 +5369,67 @@ async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Op
     }
 }
 
+/// The mount that `mount` is attached on (`mnt_parent`), `None` at the top of
+/// the mount tree.
+///
+/// The recorded parent, unless there is none recorded (attached before its
+/// covering mount existed, as boot assembly mounts /dev before /) or it is no
+/// longer in this table (a namespace copy whose parent id named the source
+/// table): then the covering mount is derived from the path, as the string
+/// routing does.
+fn mount_above(mounts: &dyn PinnedMountLookup, mount: &MountLink) -> Option<MountLink> {
+    mount
+        .parent
+        .and_then(|id| mounts.mount_by_id(id))
+        .or_else(|| mounts.covering_mount_of(&mount.path, mount.id))
+}
+
+/// Every directory on the way from `dir`, on `mount`, up to the root of the
+/// mount tree, `dir` first: the walk of `security/landlock/fs.c`'s
+/// `is_access_to_paths_allowed`, which steps from a mount's root to the parent
+/// of the directory it is attached at.
+///
+/// A mountpoint itself is hidden by its mount and is left out, as Linux's
+/// `jump_up` leaves it out. A directory that was moved out of the subtree a
+/// bind mount shows ("disconnected") is followed to the root of its own
+/// filesystem and then on from the mount's root.
+///
+/// `Err(NotFound)` when a rename or removal unhashed a directory on the way;
+/// the caller resolves its path again.
+pub fn ancestors_async<'a>(
+    dir: Arc<Dentry>,
+    mount: MountLink,
+    mounts: &'a dyn PinnedMountLookup,
+) -> FsFuture<'a, alloc::vec::Vec<(Arc<Dentry>, MountLink)>> {
+    Box::pin(async move {
+        let mut ancestors = alloc::vec::Vec::new();
+        // A mount is climbed out of once. Two mounts stacked at `/` each
+        // cover the other by path, so without this the walk could circle.
+        let mut left: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        let (mut current, mut mount) = (dir, mount);
+        loop {
+            ancestors.push((current.clone(), mount.clone()));
+            while Arc::ptr_eq(&current, &mount.root) {
+                left.push(mount.id);
+                let above = mount_above(mounts, &mount).filter(|above| !left.contains(&above.id));
+                let Some(above) = above else {
+                    return Ok(ancestors);
+                };
+                let Some(mountpoint) = mountpoint_for_follow_up(&mount, &above).await else {
+                    return Err(FsError::NotFound);
+                };
+                (current, mount) = (mountpoint, above);
+            }
+            current = match current.parent() {
+                Some(Some(parent)) => parent,
+                // The root of a filesystem that is not the root of its mount.
+                Some(None) => mount.root.clone(),
+                None => return Err(FsError::NotFound),
+            };
+        }
+    })
+}
+
 /// The `Ok(Some(..))` payload of [`follow_up_mount`]: the mountpoint
 /// dentry in the covering mount, the covering mount itself, and the
 /// re-seeded `..` chain from the mountpoint up to the pinned root.
@@ -5356,17 +5452,8 @@ async fn follow_up_mount(
     pinned_root: &PinnedStart,
     xdev: &XdevScope,
 ) -> Result<Option<FollowUpMount>, FsError> {
-    // The recorded parent, unless there is none recorded (attached
-    // before its covering mount existed, as boot assembly mounts
-    // /dev before /) or it is no longer in this table (a namespace
-    // copy whose parent id named the source table): derive the
-    // covering mount from the path, as the string routing does.
-    let parent = match current_mount.parent.and_then(|id| mounts.mount_by_id(id)) {
-        Some(parent) => parent,
-        None => match mounts.covering_mount_of(&current_mount.path, current_mount.id) {
-            Some(parent) => parent,
-            None => return Ok(None),
-        },
+    let Some(parent) = mount_above(mounts, current_mount) else {
+        return Ok(None);
     };
     xdev.cross(current_mount.id, parent.id)?;
     // Linux `follow_up`: the walk moves to the covering mount, onto the
@@ -7250,10 +7337,13 @@ impl fmt::Debug for Mount {
 /// `Mount`. The pinned walk's follow-down needs `id` + `root`; the
 /// `..`-up crossing (Linux `follow_up`) needs `mountpoint` + `parent`;
 /// rendering a walked dentry back to a host path needs `path`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MountLink {
     /// This attachment's mount id.
     pub id: u64,
+    /// The filesystem as this attachment shows it: a bind mount's starts at
+    /// the bound directory ([`FsInstance::show_root`]).
+    pub fs: Arc<dyn FsInstance>,
     /// Canonical root dentry of the attachment (`vfsmount::mnt_root`).
     pub root: Arc<Dentry>,
     /// The directory dentry the attachment is grafted at
@@ -7278,10 +7368,21 @@ pub struct MountLink {
     pub root_is_file: bool,
 }
 
+impl fmt::Debug for MountLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MountLink")
+            .field("id", &self.id)
+            .field("path", &self.path.as_str())
+            .field("fs", &self.fs.name())
+            .finish_non_exhaustive()
+    }
+}
+
 impl MountLink {
     fn from_mount(mount: &Mount) -> Self {
         Self {
             id: mount.id,
+            fs: Arc::clone(&mount.fs),
             root: mount.root.clone(),
             mountpoint: mount.mountpoint.clone(),
             parent: mount.parent,
@@ -8111,6 +8212,15 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     dedupe_superblocks(all)
 }
 
+/// The filesystems mounted, in any mount namespace, from the block device the
+/// registry calls `name`, each once (`bdev_freeze`'s superblock).
+pub fn filesystems_on_block_device(name: &str) -> Vec<Arc<dyn FsInstance>> {
+    narf_block::block_devices()
+        .iter()
+        .find(|entry| entry.name == name)
+        .map_or_else(Vec::new, |entry| super_active::filesystems_on(entry.dev_id))
+}
+
 /// The source strings of every mount in every mount namespace: which block
 /// devices are in use. A filesystem whose files outlive its last mount
 /// (`umount -l`) is in no table.
@@ -8464,61 +8574,6 @@ impl MountNamespace {
         let mount = self.store().lookup_covering_mount(parent_path)?;
         let dir = resolve_directory_cached(mount.root, &parent_path[mount.rel_start..])?;
         Some(f(&*mount.fs, dir, leaf))
-    }
-
-    /// Namespace-scoped twin of [`VfsRegistry::resolve_two_parents_absolute`],
-    /// for cross-DIRECTORY rename. Same contract: both parents must land on
-    /// the same mount (that same-mount check IS the EXDEV test), both routes
-    /// come from one immutable snapshot so a concurrent mount cannot move one
-    /// path out from under the other, and the RCU guard is released before
-    /// either filesystem walk or `f` because those operations may block on I/O.
-    ///
-    /// Without this, a cross-directory rename inside a private mount
-    /// namespace resolves against the global registry and fails, exactly as
-    /// same-directory rename did before `resolve_parent_absolute` gained a
-    /// namespace-aware twin.
-    pub fn resolve_two_parents_absolute<R, F>(&self, a: &str, b: &str, f: F) -> Option<R>
-    where
-        F: FnOnce(&dyn FsInstance, Arc<dyn DirOps>, &str, Arc<dyn DirOps>, &str) -> R,
-    {
-        fn split(abs: &str) -> Option<(&str, &str)> {
-            if abs.is_empty() || abs.as_bytes()[0] != b'/' {
-                return None;
-            }
-            let last = abs.rfind('/')?;
-            let leaf = &abs[last + 1..];
-            if leaf.is_empty() {
-                return None;
-            }
-            let parent = &abs[..last];
-            Some((if parent.is_empty() { "/" } else { parent }, leaf))
-        }
-        let (a_parent, a_leaf) = split(a)?;
-        let (b_parent, b_leaf) = split(b)?;
-        let guard = narf_rcu::pin();
-        let lookup = self.store().lookup.load(&guard);
-        let mounts = &lookup.as_ref()?.mounts;
-        let ma = covering_mount_lookup(mounts, a_parent)?;
-        let mb = covering_mount_lookup(mounts, b_parent)?;
-        if ma.id != mb.id {
-            return None;
-        }
-        let rel_start = |mount: &MountLookup, parent: &str| {
-            let suffix = &parent[mount.path.len()..];
-            parent.len() - suffix.strip_prefix('/').unwrap_or(suffix).len()
-        };
-        let fs = ma.fs.upgrade()?;
-        let root = ma.root.upgrade()?;
-        let a_rel_start = rel_start(ma, a_parent);
-        let b_rel_start = rel_start(mb, b_parent);
-        drop(guard);
-
-        let walk = |parent: &str, start: usize| -> Option<Arc<dyn DirOps>> {
-            resolve_directory_cached(root.clone(), &parent[start..])
-        };
-        let a_dir = walk(a_parent, a_rel_start)?;
-        let b_dir = walk(b_parent, b_rel_start)?;
-        Some(f(&*fs, a_dir, a_leaf, b_dir, b_leaf))
     }
 
     /// Mount identity and root membership in this namespace's visible view.
@@ -10645,64 +10700,6 @@ impl VfsRegistry {
         let mount = self.lookup_covering_mount(parent_path)?;
         let dir = resolve_directory_cached(mount.root, &parent_path[mount.rel_start..])?;
         Some(f(&*mount.fs, dir, leaf))
-    }
-
-    /// Resolve the parent directories of TWO absolute paths at once,
-    /// requiring both to land on the SAME mount, and hand both
-    /// `(dir, leaf)` pairs to `f`.
-    ///
-    /// This is what a cross-*directory* rename needs: `rename(2)` may
-    /// only move a name between directories of one filesystem, so the
-    /// same-mount check is the real `EXDEV` test. Returns `None` when
-    /// either path fails to resolve or the two live on different
-    /// mounts — the caller turns that into `-EXDEV`.
-    ///
-    /// Both routes come from one immutable registry snapshot so a concurrent
-    /// mount/unmount cannot move one path's mount out from under the other
-    /// between the two resolutions. Filesystem walks happen after unpinning.
-    pub fn resolve_two_parents_absolute<R, F>(&self, a: &str, b: &str, f: F) -> Option<R>
-    where
-        F: FnOnce(&dyn FsInstance, Arc<dyn DirOps>, &str, Arc<dyn DirOps>, &str) -> R,
-    {
-        fn split(abs: &str) -> Option<(&str, &str)> {
-            if abs.is_empty() || abs.as_bytes()[0] != b'/' {
-                return None;
-            }
-            let last = abs.rfind('/')?;
-            let leaf = &abs[last + 1..];
-            if leaf.is_empty() {
-                return None;
-            }
-            let parent = &abs[..last];
-            Some((if parent.is_empty() { "/" } else { parent }, leaf))
-        }
-        let (a_parent, a_leaf) = split(a)?;
-        let (b_parent, b_leaf) = split(b)?;
-
-        let guard = narf_rcu::pin();
-        let lookup = self.lookup.load(&guard);
-        let mounts = &lookup.as_ref()?.mounts;
-        let ma = covering_mount_lookup(mounts, a_parent)?;
-        let mb = covering_mount_lookup(mounts, b_parent)?;
-        if ma.id != mb.id {
-            return None;
-        }
-        let rel_start = |mount: &MountLookup, parent: &str| {
-            let suffix = &parent[mount.path.len()..];
-            parent.len() - suffix.strip_prefix('/').unwrap_or(suffix).len()
-        };
-        let fs = ma.fs.upgrade()?;
-        let root = ma.root.upgrade()?;
-        let a_rel_start = rel_start(ma, a_parent);
-        let b_rel_start = rel_start(mb, b_parent);
-        drop(guard);
-
-        let walk = |parent: &str, start: usize| -> Option<Arc<dyn DirOps>> {
-            resolve_directory_cached(root.clone(), &parent[start..])
-        };
-        let a_dir = walk(a_parent, a_rel_start)?;
-        let b_dir = walk(b_parent, b_rel_start)?;
-        Some(f(&*fs, a_dir, a_leaf, b_dir, b_leaf))
     }
 
     /// Number of mounts.

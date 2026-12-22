@@ -2792,8 +2792,8 @@ fn smoke_abi_proc2_prctl_securebits_unsupported_bits_is_eperm() -> TestResult {
         // condition [3] "no setting of unsupported bits":
         //     || (arg2 & ~(SECURE_ALL_LOCKS | SECURE_ALL_BITS))
         //             return -EPERM;
-        // SECURE_ALL_BITS is bits 0/2/4/6 and SECURE_ALL_LOCKS those
-        // shifted left one, so the union is exactly 0xFF. libcap reads
+        // SECURE_ALL_BITS is bits 0/2/4/6/8/10 and SECURE_ALL_LOCKS those
+        // shifted left one, so the union is exactly 0xFFF. libcap reads
         // EINVAL as "this kernel predates that securebit" and EPERM as
         // "you lack CAP_SETPCAP"; the second is the truthful answer.
         if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, 1 << 20)) != Some(EPERM) {

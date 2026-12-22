@@ -925,6 +925,10 @@ impl BlockDeviceSync for EncryptedBlockDevice {
     fn has_real_flush(&self) -> bool {
         self.inner.has_real_flush()
     }
+    /// The device's below.
+    fn held_back(&self) -> Option<crate::registry::HeldBack> {
+        self.inner.held_back()
+    }
     fn supports_trim(&self) -> bool {
         self.inner.supports_trim()
     }

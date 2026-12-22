@@ -35,6 +35,12 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // `security_socket_connect`.
+    let action = crate::landlock::TcpAction::Connect;
+    if let Err(errno) = crate::landlock::tcp_socket(task, &sock, &addr, action) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // A blocking connect parked on the handshake re-executes this syscall;
     // pick up its SO_SNDTIMEO deadline.
     let mut resumed = super::handler_sys_socket_recv::sock_timeo_take(ctx, &sock);

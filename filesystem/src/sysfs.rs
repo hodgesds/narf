@@ -1336,8 +1336,8 @@ struct BlockProjection {
     /// (`block_host::Placement::dir`).
     dir: String,
     number: (u32, u32),
-    backing: Option<&'static str>,
-    backing_id: Option<narf_block::disk_policy::DevId>,
+    /// What a device-mapper mapping is stacked on: names and registrations.
+    backings: Vec<(&'static str, narf_block::disk_policy::DevId)>,
 }
 
 // Serializes graph refreshes, never held by the block or device-mapper registries.
@@ -1389,8 +1389,7 @@ pub fn refresh_block_devices() {
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
                     number: crate::devfs_block::device_number(dev.name, dev.minor),
-                    backing: mapping.as_ref().and_then(|info| info.backing),
-                    backing_id: mapping.and_then(|info| info.backing_id),
+                    backings: mapping.map_or_else(Vec::new, |info| info.backings),
                 },
             )
         })
@@ -1414,28 +1413,26 @@ pub fn refresh_block_devices() {
         let same = replacement.is_some_and(|next| {
             next.id == previous.id && next.parent == previous.parent && next.dir == previous.dir
         });
-        let backing_changed = previous.backing.is_some_and(|backing| {
-            current.get(backing).map(|info| info.id) != published.get(backing).map(|info| info.id)
-        });
-        if !same
-            || backing_changed
-            || replacement.and_then(|next| next.backing) != previous.backing
-            || replacement.and_then(|next| next.backing_id) != previous.backing_id
-        {
-            if let Some(backing) = previous.backing {
-                if let Some(backing_info) = published.get(backing) {
-                    if let Some(holders) =
-                        block_node(&devices, &backing_info.dir, backing, backing_info.parent)
-                            .and_then(|node| node.get_child("holders"))
-                    {
-                        holders.remove_symlink(name);
-                    }
-                }
-                if let Some(slaves) = block_node(&devices, &previous.dir, name, previous.parent)
-                    .and_then(|node| node.get_child("slaves"))
-                {
-                    slaves.remove_symlink(backing);
-                }
+        // Drop the links to every backing this device no longer has, or
+        // whose registration was replaced.
+        for &(backing, id) in &previous.backings {
+            let kept = same
+                && replacement.is_some_and(|next| next.backings.contains(&(backing, id)))
+                && current.get(backing).is_some_and(|info| info.id == id);
+            if kept {
+                continue;
+            }
+            if let Some(holders) = published
+                .get(backing)
+                .and_then(|info| block_node(&devices, &info.dir, backing, info.parent))
+                .and_then(|node| node.get_child("holders"))
+            {
+                holders.remove_symlink(name);
+            }
+            if let Some(slaves) = block_node(&devices, &previous.dir, name, previous.parent)
+                .and_then(|node| node.get_child("slaves"))
+            {
+                slaves.remove_symlink(backing);
             }
         }
         if !same {
@@ -1596,30 +1593,28 @@ pub fn refresh_block_devices() {
         }
     }
     for (&name, projection) in &current {
-        let Some(backing) = projection.backing else {
-            continue;
-        };
-        let Some(backing_info) = current.get(backing) else {
-            continue;
-        };
-        if Some(backing_info.id) != projection.backing_id {
+        if projection.backings.is_empty() {
             continue;
         }
         let Some(mapped) = block_node(&devices, &projection.dir, name, projection.parent) else {
             continue;
         };
-        let Some(backing_node) =
-            block_node(&devices, &backing_info.dir, backing, backing_info.parent)
-        else {
-            continue;
-        };
         let slaves = get_or_create_child(&mapped, "slaves");
-        slaves.add_symlink(
-            backing,
-            block_host::rel_link(&slaves.path(), &backing_node.path()),
-        );
-        let holders = get_or_create_child(&backing_node, "holders");
-        holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
+        for &(backing, id) in &projection.backings {
+            let Some(backing_node) = current
+                .get(backing)
+                .filter(|info| info.id == id)
+                .and_then(|info| block_node(&devices, &info.dir, backing, info.parent))
+            else {
+                continue;
+            };
+            slaves.add_symlink(
+                backing,
+                block_host::rel_link(&slaves.path(), &backing_node.path()),
+            );
+            let holders = get_or_create_child(&backing_node, "holders");
+            holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
+        }
     }
     *published = current;
     populate_device_mapper_control(&root);
@@ -2439,6 +2434,34 @@ fn emit_dm_activation(kobj: &Kobject, registry_name: &str) {
         let cookie = format!("{cookie}");
         kobject_emit_uevent_env(kobj, UeventAction::Change, &[("DM_COOKIE", &cookie)]);
     }
+}
+
+/// Linux `dm_kobject_uevent`: announce `action` on mapping `registry_name`,
+/// with the ioctl's udev `cookie` unless 0, and `RESIZE=1` when the mapping
+/// changed size. Returns whether the device was there to announce.
+pub(crate) fn dm_uevent(
+    registry_name: &str,
+    action: UeventAction,
+    cookie: u32,
+    resized: bool,
+) -> bool {
+    let Some(kobj) = narf_block::block_devices()
+        .iter()
+        .find(|entry| entry.name == registry_name)
+        .and_then(block_kobject)
+    else {
+        return false;
+    };
+    let cookie = (cookie != 0).then(|| format!("{cookie}"));
+    let mut env = Vec::new();
+    if let Some(cookie) = &cookie {
+        env.push(("DM_COOKIE", cookie.as_str()));
+    }
+    if resized {
+        env.push(("RESIZE", "1"));
+    }
+    kobject_emit_uevent_env(&kobj, action, &env);
+    true
 }
 
 /// A boot-activated mapping `registry_name` was published. Before boot

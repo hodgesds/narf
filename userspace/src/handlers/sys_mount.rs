@@ -391,6 +391,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    // `path_mount` -> `security_sb_mount`.
+    if let Err(errno) = crate::landlock::change_mounts(current_task_id()) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
 
     // Propagation-only change (MS_SLAVE/MS_SHARED/MS_PRIVATE/MS_UNBINDABLE,
     // optionally |MS_REC) is dispatched AFTER target resolution below (it needs

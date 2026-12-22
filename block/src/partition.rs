@@ -515,6 +515,10 @@ impl BlockDeviceSync for PartitionBlockDevice {
     fn has_real_flush(&self) -> bool {
         self.parent.has_real_flush()
     }
+    /// The device's below.
+    fn held_back(&self) -> Option<crate::registry::HeldBack> {
+        self.parent.held_back()
+    }
     fn supports_trim(&self) -> bool {
         self.parent.supports_trim()
     }

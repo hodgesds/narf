@@ -2811,8 +2811,8 @@ pub enum Syscall {
     /// ruleset fd. Linux (x86_64=444, aarch64=444).
     LandlockCreateRuleset,
 
-    /// `landlock_add_rule(ruleset_fd, rule_type, rule_attr, flags)` — add a
-    /// path_beneath rule. Linux (x86_64=445, aarch64=445).
+    /// `landlock_add_rule(ruleset_fd, rule_type, rule_attr, flags)` — allow
+    /// something beneath a path or on a TCP port. Linux (x86_64=445, aarch64=445).
     LandlockAddRule,
 
     /// `landlock_restrict_self(ruleset_fd, flags)` — apply a ruleset to the
