@@ -5601,6 +5601,8 @@ mod sigframe {
         uc_link: u64,
         uc_stack_sp: u64,
         uc_stack_flags: i32,
+        /// A field, so that it is written as zeros.
+        _pad: u32,
         uc_stack_size: u64,
         uc_mcontext: McContext,
         uc_sigmask: u64,
@@ -5706,6 +5708,7 @@ mod sigframe {
                 uc_link: 0,
                 uc_stack_sp: params.altstack_sp,
                 uc_stack_flags: if want_altstack { 1 } else { 0 },
+                _pad: 0,
                 uc_stack_size: params.altstack_size,
                 uc_mcontext: McContext {
                     r8: state.r8,

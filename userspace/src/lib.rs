@@ -112,6 +112,7 @@ mod robust_list;
 mod rps_files;
 pub mod seccomp;
 pub mod select;
+pub mod signal_frame;
 pub mod socket;
 pub mod speculation;
 pub mod sud;

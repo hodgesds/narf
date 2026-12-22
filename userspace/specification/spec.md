@@ -1677,6 +1677,8 @@ Handlers, ptrace signal stops, sigwait and signalfd atomically select and dequeu
 instance with its queued payload. A stale selection does not manufacture an
 SI_USER delivery. Queue locks are released before writing a user signal frame;
 the dequeued instance cannot be consumed by another thread during that write.
+Trap code writes and reads that frame with `signal_frame::{write, write_bytes,
+read, read_bytes}`, which refuse a range that is not all user memory.
 If frame construction fails, the instance remains consumed and the task takes
 forced SIGSEGV, matching Linux `signal_setup_done` / `force_sigsegv`. A blocked
 or ignored SIGSEGV is reset to default and unblocked; failure to construct a
