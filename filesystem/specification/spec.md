@@ -250,7 +250,7 @@ options, creator uid/gid and whether this is the initial mount namespace.
 in the initial user namespace (EACCES without it). The interface version is
 Linux v6.8's, 4.48.0; a status asked for as an IMA measurement is EINVAL. The
 targets are those of `narf_block::dm` (block spec §3.10): `linear`, `striped`,
-`zero`, `error` and `crypt`.
+`zero`, `error`, `crypt` and `verity`.
 
 All 18 commands are implemented (`drivers/md/dm-ioctl.c`):
 
@@ -355,6 +355,9 @@ after that result remain untouched. `BLKCRYPTOIMPORTKEY`,
 `BLKCRYPTOGENERATEKEY` and `BLKCRYPTOPREPAREKEY` go to
 `narf_block::blk_crypto::ioctl` with the device's crypto profile (a
 partition's is its disk's; `EOPNOTSUPP` without one).
+
+A target may announce a condition of its own in a CHANGE uevent of the mapping
+(`EventSink::uevent`): `verity` names a corrupt block.
 
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`

@@ -2391,13 +2391,6 @@ pub(crate) fn dm_uevent(
     cookie: u32,
     resized: bool,
 ) -> bool {
-    let Some(kobj) = narf_block::block_devices()
-        .iter()
-        .find(|entry| entry.name == registry_name)
-        .and_then(block_kobject)
-    else {
-        return false;
-    };
     let cookie = (cookie != 0).then(|| format!("{cookie}"));
     let mut env = Vec::new();
     if let Some(cookie) = &cookie {
@@ -2406,7 +2399,24 @@ pub(crate) fn dm_uevent(
     if resized {
         env.push(("RESIZE", "1"));
     }
-    kobject_emit_uevent_env(&kobj, action, &env);
+    block_uevent(registry_name, action, &env)
+}
+
+/// Emit `action` with the variables `env` for the registered block device
+/// `registry_name`. Returns whether it was there.
+pub(crate) fn block_uevent(
+    registry_name: &str,
+    action: UeventAction,
+    env: &[(&str, &str)],
+) -> bool {
+    let Some(kobj) = narf_block::block_devices()
+        .iter()
+        .find(|entry| entry.name == registry_name)
+        .and_then(block_kobject)
+    else {
+        return false;
+    };
+    kobject_emit_uevent_env(&kobj, action, env);
     true
 }
 

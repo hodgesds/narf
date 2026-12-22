@@ -18,18 +18,18 @@ use crate::registry::{BlockCaps, BlockDeviceSync, BlockIoError};
 use crate::topology::BlockTopology;
 
 /// A disk in memory that can be told to fail, and records what reaches it.
-struct Disk {
-    bytes: IrqSafeSpinLock<Vec<u8>>,
+pub(super) struct Disk {
+    pub(super) bytes: IrqSafeSpinLock<Vec<u8>>,
     lbs: u32,
     topology: BlockTopology,
     trim: bool,
-    failing: AtomicBool,
+    pub(super) failing: AtomicBool,
     flushes: AtomicUsize,
     trims: IrqSafeSpinLock<Vec<(u64, u64)>>,
 }
 
 impl Disk {
-    fn new(sectors: usize, lbs: u32) -> Self {
+    pub(super) fn new(sectors: usize, lbs: u32) -> Self {
         Self {
             bytes: IrqSafeSpinLock::new(alloc::vec![0; sectors * 512]),
             lbs,
@@ -111,6 +111,15 @@ type Line<'a> = (u64, u64, &'a str, &'a str);
 
 /// `disks[n]` answers to `8:n`.
 fn build(disks: &[Arc<Disk>], lines: &[Line<'_>]) -> Result<Table, TableError> {
+    build_as(false, disks, lines)
+}
+
+/// [`build`], read-only or not.
+pub(super) fn build_as(
+    read_only: bool,
+    disks: &[Arc<Disk>],
+    lines: &[Line<'_>],
+) -> Result<Table, TableError> {
     let lookup = |path: &str| -> Result<Arc<TableDevice>, i32> {
         let index = path
             .strip_prefix("8:")
@@ -124,7 +133,7 @@ fn build(disks: &[Arc<Disk>], lines: &[Line<'_>]) -> Result<Table, TableError> {
             0,
         ))
     };
-    let mut builder = TableBuilder::new(false, &lookup);
+    let mut builder = TableBuilder::new(read_only, &lookup);
     for (begin, len, kind, params) in lines {
         builder.add_target(kind, *begin, *len, params)?;
     }

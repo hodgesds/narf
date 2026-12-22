@@ -648,6 +648,7 @@ pub fn install_task_id_lookup(lookup: TaskIdLookupFn) {
     // dm-crypt table keys given as `:<size>:logon:<desc>` (cryptsetup's
     // default for LUKS2) come from the keyring `add_key` fills.
     narf_block::dm_crypt::install_keyring_lookup(Some(crate::keyring::kernel_key_payload));
+    narf_block::dm::verity::install_restart(narf_power::system::reboot);
 }
 
 static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =
