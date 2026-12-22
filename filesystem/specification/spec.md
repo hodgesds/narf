@@ -138,8 +138,21 @@ A lookup of `/dev/input/eventN` returns the node without an evdev client;
 reader. Reads return whole 24-byte `struct input_event` records: `EAGAIN` (or
 a wait on the client's readiness) while the client's queue is empty, `EINVAL`
 below one record, `ENODEV` once the device is gone or the client revoked. The
-`EVIOC*` ioctls follow `evdev_do_ioctl`, with `EINVAL` for an unknown request;
-the force-feedback ones are not implemented.
+`EVIOC*` ioctls follow `evdev_do_ioctl`, with `EINVAL` for an unknown request.
+`EVIOCSFF` and `EVIOCRMFF` wait for the device's driver, and each close of the
+descriptor erases the effects the client uploaded (`FileOps::flush`,
+`evdev_flush`). A write to a hardware `eventN` may hold `EV_LED` and `EV_FF`
+records only.
+
+`/dev/uinput` follows `drivers/input/misc/uinput.c`. An open describes one
+device (`UI_SET_*BIT`, `UI_DEV_SETUP`, `UI_ABS_SETUP`, or a written `struct
+uinput_user_dev`), `UI_DEV_CREATE` registers it, and `UI_DEV_DESTROY` or the
+last close removes it. Writes are the device's events; those of a type or code
+it did not declare are dropped. Reads are what clients sent it: LED, sound and
+`EV_FF` play events, and `EV_UINPUT` for an effect upload or erase the process
+settles with `UI_BEGIN_FF_*` / `UI_END_FF_*` within 30 seconds. A read is
+`ENODEV` without a device and would-block, never 0 bytes, while nothing is
+queued.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its

@@ -34,26 +34,26 @@ const fn eviocsabs(axis: u16) -> u32 {
 
 /// A flat stretch of caller memory; an ioctl argument is an offset into it.
 /// Offset 0 is a real address here, so arguments start at [`ARG`].
-struct Memory(IrqSafeSpinLock<Vec<u8>>);
+pub(super) struct Memory(IrqSafeSpinLock<Vec<u8>>);
 
-const ARG: u64 = 64;
+pub(super) const ARG: u64 = 64;
 
 impl Memory {
-    fn new() -> Self {
-        Self(IrqSafeSpinLock::new(vec![0xaa; 1024]))
+    pub(super) fn new() -> Self {
+        Self(IrqSafeSpinLock::new(vec![0xaa; 2048]))
     }
 
-    fn put(&self, address: u64, bytes: &[u8]) {
+    pub(super) fn put(&self, address: u64, bytes: &[u8]) {
         let _ = self.write(address, bytes);
     }
 
-    fn get(&self, address: u64, len: usize) -> Vec<u8> {
+    pub(super) fn get(&self, address: u64, len: usize) -> Vec<u8> {
         let mut bytes = vec![0; len];
         let _ = self.read(address, &mut bytes);
         bytes
     }
 
-    fn get_u32(&self, address: u64) -> u32 {
+    pub(super) fn get_u32(&self, address: u64) -> u32 {
         let bytes = self.get(address, 4);
         u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
@@ -145,7 +145,32 @@ struct Client {
 }
 
 /// `(type, code, value)` of one record.
-type Record = (u16, u16, i32);
+pub(super) type Record = (u16, u16, i32);
+
+/// The `struct input_event`s in `buf`, without their times.
+pub(super) fn records(buf: &[u8]) -> Vec<Record> {
+    buf.chunks_exact(LINUX_INPUT_EVENT_SIZE)
+        .map(|r| {
+            (
+                u16::from_ne_bytes([r[16], r[17]]),
+                u16::from_ne_bytes([r[18], r[19]]),
+                i32::from_ne_bytes([r[20], r[21], r[22], r[23]]),
+            )
+        })
+        .collect()
+}
+
+/// `events` as `struct input_event`s for a write, their times zero.
+pub(super) fn packed(events: &[Record]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(events.len() * LINUX_INPUT_EVENT_SIZE);
+    for (type_, code, value) in events {
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&type_.to_ne_bytes());
+        bytes.extend_from_slice(&code.to_ne_bytes());
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    bytes
+}
 
 const SYN: Record = (0, 0, 0);
 const SYN_DROPPED: Record = (0, 3, 0);
@@ -162,16 +187,7 @@ impl Client {
     fn read(&self) -> Result<Vec<Record>, FsError> {
         let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE * 16];
         let n = wait_sync(self.file.read(0, &mut buf))?;
-        Ok(buf[..n]
-            .chunks_exact(LINUX_INPUT_EVENT_SIZE)
-            .map(|r| {
-                (
-                    u16::from_ne_bytes([r[16], r[17]]),
-                    u16::from_ne_bytes([r[18], r[19]]),
-                    i32::from_ne_bytes([r[20], r[21], r[22], r[23]]),
-                )
-            })
-            .collect())
+        Ok(records(&buf[..n]))
     }
 
     /// `EVIOCSMASK` with `codes` as the bytes of the mask.
@@ -208,14 +224,14 @@ impl Client {
 }
 
 /// Run a test body that reports its first broken expectation.
-fn run(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+pub(super) fn run(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     match body() {
         Ok(()) => TestResult::Pass,
         Err(what) => TestResult::Fail(what),
     }
 }
 
-fn check(holds: bool, what: &'static str) -> Result<(), &'static str> {
+pub(super) fn check(holds: bool, what: &'static str) -> Result<(), &'static str> {
     holds.then_some(()).ok_or(what)
 }
 
@@ -242,6 +258,9 @@ fn smoke_evdev_uapi_numbers() -> TestResult {
         check(uapi::EVIOCSKEYCODE == 0x4008_4504, "EVIOCSKEYCODE")?;
         check(uapi::EVIOCGKEYCODE_V2 == 0x8028_4504, "EVIOCGKEYCODE_V2")?;
         check(uapi::EVIOCSKEYCODE_V2 == 0x4028_4504, "EVIOCSKEYCODE_V2")?;
+        check(uapi::eviocsff(48) == 0x4030_4580, "EVIOCSFF")?;
+        check(uapi::EVIOCRMFF == 0x4004_4581, "EVIOCRMFF")?;
+        check(uapi::EVIOCGEFFECTS == 0x8004_4584, "EVIOCGEFFECTS")?;
         check(uapi::EVIOCGRAB == 0x4004_4590, "EVIOCGRAB")?;
         check(uapi::EVIOCREVOKE == 0x4004_4591, "EVIOCREVOKE")?;
         check(uapi::EVIOCGMASK == 0x8010_4592, "EVIOCGMASK")?;

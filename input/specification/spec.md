@@ -126,6 +126,22 @@ All code is derived strictly from the references below.
   behind an `0xE0` prefix, in a dense 512-entry table (atkbd); for HID
   keyboards over USB and I2C `usage page << 16 | usage`, one row per key
   usage, unmapped ones included.
+- `ff` force feedback: `ff::FfDevice` holds a device's effect slots (Linux
+  `struct ff_device`), given to `Router::register_device_with` in
+  `DeviceOutputs`. A slot belongs to the client that uploaded it
+  (`Reader::client_id`); only that client may replace or erase it, and any
+  client may play it with an `EV_FF` event. `upload` and `erase` run one at a
+  time per device and may wait on the `FfDriver`; `playback`, `set_gain` and
+  `set_autocenter` run with interrupts off and may not. A rumble on a device
+  that has only periodic effects is uploaded as a sine. `ff::Memless` is the
+  driver for hardware without effect memory: it applies delay, length,
+  repeat count, envelope and gain, mixes up to 16 effects and calls
+  `RumbleSink::rumble` with the motor levels whenever they change, from the
+  caller of `EV_FF` or from the timer. `FF_CONSTANT` is not offered there.
+- `evdev` output events: `DeviceOutputs::event` receives each LED and sound
+  change of the device as an `EvdevEvent` (Linux `input_dev::event`), beside
+  the bitmap hook below. `DeviceNode::dispatch_change` leaves out a key or
+  axis that already has the value reported.
 - `evdev` LED output surface: `DeviceCaps::ledbit` (declared via
   `add_led`) advertises `EV_LED` codes. The input core owns the
   per-device LED state (`DeviceNode::led_state`, the bitmap

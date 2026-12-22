@@ -389,6 +389,9 @@ impl ProcFile for InputDevicesFile {
             let _ = writeln!(out, "B: KEY={}", render_bitmap(&caps.keybit.words));
             let _ = writeln!(out, "B: REL={}", render_bitmap(&caps.relbit.words));
             let _ = writeln!(out, "B: ABS={}", render_bitmap(&caps.absbit.words));
+            if (caps.evbit & (1u32 << (evdev::EventType::Ff as u16))) != 0 {
+                let _ = writeln!(out, "B: FF={}", render_bitmap(&caps.ffbit.words));
+            }
             let _ = writeln!(out);
         }
 

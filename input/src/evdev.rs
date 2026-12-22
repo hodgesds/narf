@@ -30,11 +30,13 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::ff::FfDevice;
 
 // ── Wire-format event type ────────────────────────────────────────────────────
 
@@ -698,6 +700,9 @@ pub struct DeviceCaps {
     /// `struct input_dev`); keyboards set `MSC_SCAN` via
     /// [`DeviceCaps::add_msc`].
     pub mscbit: CapBitmap,
+    /// Supported force-feedback effects, waveforms and controls (`ffbit`),
+    /// the [`crate::ff::code`]s.
+    pub ffbit: CapBitmap,
     /// Per-axis absolute-range info (`min`/`max`/…), keyed by ABS code.
     /// Reported to userspace via `EVIOCGABS` — libinput needs a non-zero
     /// range to map an absolute pointer's position onto the output.
@@ -730,6 +735,7 @@ impl Default for DeviceCaps {
             sndbit: CapBitmap::new(),
             repbit: CapBitmap::new(),
             mscbit: CapBitmap::new(),
+            ffbit: CapBitmap::new(),
             abs_info: Vec::new(),
             evbit: 0,
             keymap: Keymap::new(),
@@ -822,6 +828,19 @@ impl DeviceCaps {
         self.evbit |= 1 << (EventType::Syn as u16);
     }
 
+    /// Declare support for `EV_FF` code `c`.
+    pub fn add_ff(&mut self, c: u16) {
+        self.ffbit.set(c);
+        self.declare_ff();
+    }
+
+    /// Declare the `EV_FF` type alone, as `input_ff_create` does whatever
+    /// the device's effects are.
+    pub(crate) fn declare_ff(&mut self) {
+        self.evbit |= 1 << (EventType::Ff as u16);
+        self.evbit |= 1 << (EventType::Syn as u16);
+    }
+
     /// Declare an `EV_ABS` axis `c` together with its range `info`. The range
     /// is what makes an absolute pointer usable: libinput maps the reported
     /// position onto the output using `min`/`max` from `EVIOCGABS`, and drops
@@ -851,8 +870,8 @@ impl DeviceCaps {
             EventType::Snd => self.sndbit.get(code),
             EventType::Rep => self.repbit.get(code),
             EventType::Msc => self.mscbit.get(code),
+            EventType::Ff => self.ffbit.get(code),
             EventType::Syn => true, // every device supports EV_SYN
-            _ => false,
         }
     }
 
@@ -875,6 +894,31 @@ impl DeviceCaps {
     /// Return `true` if the `INPUT_PROP_*` property `p` is declared.
     pub fn has_prop(&self, p: u16) -> bool {
         self.propbit.get(p)
+    }
+}
+
+/// Where a device's output events go: Linux `input_dev::event`, for a
+/// producer that wants them one by one rather than as an LED bitmap
+/// ([`DeviceNode::set_led_sink`]).
+pub trait OutputSink: Send + Sync {
+    /// An LED or sound of the device changed. May be called from an IRQ.
+    fn output(&self, ev: EvdevEvent);
+}
+
+/// The driver's half of a device that takes more than it gives.
+#[derive(Default)]
+pub struct DeviceOutputs {
+    pub event: Option<Arc<dyn OutputSink>>,
+    /// Made from the capabilities being registered, so that they agree.
+    pub ff: Option<FfDevice>,
+}
+
+impl core::fmt::Debug for DeviceOutputs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DeviceOutputs")
+            .field("event", &self.event.is_some())
+            .field("ff", &self.ff)
+            .finish()
     }
 }
 
@@ -1272,6 +1316,7 @@ pub struct DeviceNode {
     /// register a static function; pump-owned producers (I2C-HID)
     /// instead poll [`DeviceNode::led_state`] from their pump.
     led_sink: IrqSafeSpinLock<Option<fn(u16)>>,
+    outputs: DeviceOutputs,
 }
 
 impl core::fmt::Debug for DeviceNode {
@@ -1360,7 +1405,7 @@ pub fn request_sysrq(code: u16) {
 }
 
 impl DeviceNode {
-    fn new(id: DeviceId, mut caps: DeviceCaps) -> Self {
+    fn new(id: DeviceId, mut caps: DeviceCaps, outputs: DeviceOutputs) -> Self {
         let inner = DeviceNodeInner::new(&mut caps);
         Self {
             id,
@@ -1373,7 +1418,13 @@ impl DeviceNode {
             sysrq: SysrqState::new(),
             leds: AtomicU16::new(0),
             led_sink: IrqSafeSpinLock::new(None),
+            outputs,
         }
+    }
+
+    /// The device's force-feedback effects, if it has any to play.
+    pub fn ff(&self) -> Option<&FfDevice> {
+        self.outputs.ff.as_ref()
     }
 
     /// Current LED bitmap (`EVIOCGLED` state), indexed by `EV_LED`
@@ -1453,6 +1504,25 @@ impl DeviceNode {
         }
     }
 
+    /// Tell the producer which LED `cause`, an `EV_LED` event or a lock key,
+    /// just changed.
+    fn report_led(&self, cause: EvdevEvent, bitmap: u16, output: &dyn OutputSink) {
+        let code = match (cause.type_, cause.code) {
+            (EventType::Key, key::KEY_CAPSLOCK) => led::LED_CAPSL,
+            (EventType::Key, key::KEY_NUMLOCK) => led::LED_NUML,
+            (EventType::Key, key::KEY_SCROLLLOCK) => led::LED_SCROLLL,
+            (_, code) => code,
+        };
+        if self.caps.ledbit.get(code) {
+            output.output(EvdevEvent {
+                time: cause.time,
+                type_: EventType::Led,
+                code,
+                value: i32::from((bitmap >> code) & 1),
+            });
+        }
+    }
+
     /// Dispatch one evdev event to the node's ring and wake all readers.
     /// Called by drivers from IRQ context.
     ///
@@ -1471,12 +1541,26 @@ impl DeviceNode {
             // Linux's sysrq input handler swallows the command key.
             return true;
         }
+        if ev.type_ == EventType::Ff {
+            // `input_get_disposition`: "if (value >= 0)", on a device that
+            // has the type at all.
+            if ev.value < 0 || self.caps.evbit & (1 << (EventType::Ff as u16)) == 0 {
+                return true;
+            }
+            if let Some(ff) = self.ff() {
+                ff.event(ev.code, ev.value);
+            }
+        }
         // Input-core LED state update (EV_LED events and lock-key
         // presses) — done before the ring push so a reader woken by
         // this event already observes the new state via EVIOCGLED.
         let led_change = self.note_led_effect(ev.type_, ev.code, ev.value);
+        let mut sound_change = false;
         {
             let mut g = self.inner.lock();
+            if ev.type_ == EventType::Snd && self.caps.sndbit.get(ev.code) {
+                sound_change = g.state.snd.get(ev.code) != (ev.value != 0);
+            }
             g.state.note(ev);
             let full = g
                 .clients
@@ -1496,8 +1580,31 @@ impl DeviceNode {
             if let Some(sink) = *self.led_sink.lock() {
                 sink(bitmap);
             }
+            if let Some(output) = &self.outputs.event {
+                self.report_led(ev, bitmap, output.as_ref());
+            }
+        }
+        if sound_change {
+            if let Some(output) = &self.outputs.event {
+                output.output(ev);
+            }
         }
         true
+    }
+
+    /// [`DeviceNode::dispatch`] for a producer that reports everything it
+    /// has every time: a key or axis already at `ev.value` is left out, as
+    /// `input_event` does. Returns whether there was a change.
+    pub fn dispatch_change(&self, ev: EvdevEvent) -> bool {
+        let unchanged = {
+            let g = self.inner.lock();
+            match ev.type_ {
+                EventType::Key => g.state.key.get(ev.code) == (ev.value != 0),
+                EventType::Abs => g.state.abs.get(usize::from(ev.code)) == Some(&ev.value),
+                _ => false,
+            }
+        };
+        !unchanged && self.dispatch(ev)
     }
 
     /// Mark the device as removed. Future dispatches become no-ops;
@@ -1691,7 +1798,13 @@ pub struct Reader {
     node: Arc<DeviceNode>,
     slot: usize,
     readiness: Arc<Readiness>,
+    /// Names this open for good, where `slot` is reused: what uploaded force-
+    /// feedback effects are held under (Linux uses the `struct file`).
+    client_id: u64,
 }
+
+/// Source of [`Reader::client_id`].
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A grab request refused.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1719,7 +1832,13 @@ impl Reader {
             node,
             slot,
             readiness,
+            client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// An id no other open, past or present, has.
+    pub fn client_id(&self) -> u64 {
+        self.client_id
     }
 
     /// The device this reader is attached to.
@@ -1777,6 +1896,16 @@ impl Reader {
         }
         g.grab = Some(self.slot);
         Ok(())
+    }
+
+    /// `input_inject_event`: events from a client are ignored while another
+    /// one holds the grab.
+    pub fn is_grabbed_by_another(&self) -> bool {
+        self.node
+            .inner
+            .lock()
+            .grab
+            .is_some_and(|holder| holder != self.slot)
     }
 
     /// `EVIOCGRAB(0)`.
@@ -1889,6 +2018,11 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        // Closing a descriptor flushes its effects, which can wait; this is
+        // for in-kernel readers and whatever that left behind.
+        if let Some(ff) = self.node.ff() {
+            ff.abandon(self.client_id);
+        }
         self.node.release_client(self.slot);
         self.node.readers.fetch_sub(1, Ordering::AcqRel);
     }
@@ -1974,11 +2108,20 @@ impl Router {
     /// (driver) retains the `Arc` and calls `node.dispatch()` from
     /// its IRQ handler.
     pub fn register_device(&self, caps: DeviceCaps) -> (DeviceId, Arc<DeviceNode>) {
+        self.register_device_with(caps, DeviceOutputs::default())
+    }
+
+    /// [`Router::register_device`] for a device that takes output.
+    pub fn register_device_with(
+        &self,
+        caps: DeviceCaps,
+        outputs: DeviceOutputs,
+    ) -> (DeviceId, Arc<DeviceNode>) {
         let (id, node) = {
             let mut g = self.inner.lock();
             let id = DeviceId(g.next_id);
             g.next_id += 1;
-            let node = Arc::new(DeviceNode::new(id, caps));
+            let node = Arc::new(DeviceNode::new(id, caps, outputs));
             g.devices.push(Arc::clone(&node));
             (id, node)
         };

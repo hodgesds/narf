@@ -43,7 +43,7 @@
 //! ```
 //!
 //! `/dev/input/mice` (multiplexed mouse) is deferred to a later wave.
-//! The `EVIOC*` ioctls are in [`evdev_ioctl`].
+//! The `EVIOC*` ioctls are in [`evdev_ioctl`], `/dev/uinput` in [`uinput`].
 
 extern crate alloc;
 
@@ -53,7 +53,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem;
 
-use narf_input::evdev::{DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER};
+use narf_input::evdev::{DeviceCaps, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER};
+use narf_input::ff::FfDevice;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -61,6 +62,10 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext
 
 mod evdev_ioctl;
 pub(crate) mod evdev_tests;
+mod uinput;
+pub(crate) mod uinput_tests;
+
+pub use uinput::UinputControlFile;
 
 /// Owner and permission bits of one evdev node.
 #[derive(Clone, Copy)]
@@ -159,14 +164,20 @@ pub(crate) const LINUX_INPUT_EVENT_SIZE: usize = 24;
 /// too large, velocity ~3300× too small, and the pointer-accel curve would
 /// map it to ~0 px — input is read but the cursor never moves.
 fn pack_linux_event(ev: &EvdevEvent) -> [u8; LINUX_INPUT_EVENT_SIZE] {
+    pack_record(ev.time, ev.type_ as u16, ev.code, ev.value)
+}
+
+/// [`pack_linux_event`] for a type that is not a device's, which only
+/// `/dev/uinput` has.
+fn pack_record(time: u64, type_: u16, code: u16, value: i32) -> [u8; LINUX_INPUT_EVENT_SIZE] {
     let mut out = [0u8; LINUX_INPUT_EVENT_SIZE];
-    let tv_sec = (ev.time / 1_000_000_000) as i64;
-    let tv_usec = ((ev.time % 1_000_000_000) / 1_000) as i64;
+    let tv_sec = (time / 1_000_000_000) as i64;
+    let tv_usec = ((time % 1_000_000_000) / 1_000) as i64;
     out[0..8].copy_from_slice(&tv_sec.to_le_bytes());
     out[8..16].copy_from_slice(&tv_usec.to_le_bytes());
-    out[16..18].copy_from_slice(&(ev.type_ as u16).to_le_bytes());
-    out[18..20].copy_from_slice(&ev.code.to_le_bytes());
-    out[20..24].copy_from_slice(&ev.value.to_le_bytes());
+    out[16..18].copy_from_slice(&type_.to_le_bytes());
+    out[18..20].copy_from_slice(&code.to_le_bytes());
+    out[20..24].copy_from_slice(&value.to_le_bytes());
     out
 }
 
@@ -197,86 +208,9 @@ fn unpack_linux_event(buf: &[u8]) -> Option<EvdevEvent> {
     })
 }
 
-// ── User-pointer copy (uinput ioctls) ─────────────────────────────────────────────
-//
-// Mirrors the pattern in `devfs_pty.rs`: the SMAP/STAC bracket is opened
-// per access so a CPL=0 store into a user-only PTE doesn't fault once
-// CR4.SMAP=1.  See `[[project_user_cstr_page_safety]]`.
-
-/// Copy `dst.len()` bytes from the user buffer at `uptr`, for the uinput
-/// setup ioctls.
-///
-/// # Safety
-/// `uptr` must be a valid user-space pointer with at least `dst.len()`
-/// readable bytes, or null (rejected).
-#[cfg(target_arch = "x86_64")]
-unsafe fn copy_from_user_bytes(uptr: usize, dst: &mut [u8]) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees `uptr` is a valid readable user pointer
-    // of at least `dst.len()` bytes; `with_user_access` opens the SMAP
-    // window and the byte copy stays within that range.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::copy_nonoverlapping(uptr as *const u8, dst.as_mut_ptr(), dst.len());
-        });
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn copy_from_user_bytes(uptr: usize, dst: &mut [u8]) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees `uptr` is a valid readable user pointer
-    // of at least `dst.len()` bytes (no SMAP outside x86_64).
-    unsafe {
-        core::ptr::copy_nonoverlapping(uptr as *const u8, dst.as_mut_ptr(), dst.len());
-    }
-    Ok(())
-}
-
-/// Read a NUL-terminated user string of at most `max` bytes (the
-/// `UI_SET_PHYS` argument shape). Stops at the first NUL; a string
-/// with no NUL in `max` bytes is truncated, matching how the kernel
-/// bounds `strncpy_from_user` for this ioctl.
-fn read_user_c_string(uptr: usize, max: usize) -> Result<String, FsError> {
-    let mut out = Vec::new();
-    for i in 0..max {
-        let mut byte = [0u8; 1];
-        // SAFETY: `uptr + i` walks the caller's string one byte at a
-        // time and stops at its NUL; the caller (the ioctl layer) has
-        // validated `uptr` as a user pointer for this request.
-        unsafe { copy_from_user_bytes(uptr + i, &mut byte)? };
-        if byte[0] == 0 {
-            break;
-        }
-        out.push(byte[0]);
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Apply a `struct uinput_setup` image (92 bytes: `input_id` +
-/// `name[80]` + `ff_effects_max`) to `caps`. Pure over the byte image
-/// so kernel tests can pin the wire layout without a user pointer.
-fn apply_uinput_setup(caps: &mut DeviceCaps, setup: &[u8]) -> Result<(), FsError> {
-    if setup.len() < 92 {
-        return Err(FsError::InvalidData);
-    }
-    let le16 = |off: usize| u16::from_le_bytes([setup[off], setup[off + 1]]);
-    let name_bytes = &setup[8..88];
-    let stop = name_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(name_bytes.len());
-    let name = String::from_utf8_lossy(&name_bytes[..stop]).into_owned();
-    // Direct field assignment (not `set_identity`): a uinput setup
-    // carries no phys/uniq, so those keep whatever UI_SET_PHYS set.
-    caps.name = name;
-    caps.id = narf_input::evdev::InputId::new(le16(0), le16(2), le16(4), le16(6));
-    Ok(())
+/// Whether the device declares event type `type_`.
+fn has_type(caps: &DeviceCaps, type_: EventType) -> bool {
+    caps.evbit & (1 << (type_ as u16)) != 0
 }
 
 // ── EVIOC* ioctl decoding ─────────────────────────────────────────────────────
@@ -318,8 +252,8 @@ fn identity_bytes(value: &str, fallback: &str) -> Vec<u8> {
 
 /// Whether the underlying device was created by uinput or by a
 /// hardware driver. `write()` differs by kind: uinput files accept
-/// event injection; hardware files accept only the LED-output
-/// records of `write_hardware_led`. The kind also keys the
+/// event injection; hardware files accept only the output records
+/// of `write_hardware_led`. The kind also keys the
 /// `/dev/input/by-*` alias naming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -387,6 +321,15 @@ impl InputEventFile {
         })
     }
 
+    /// This client and the effects it can have uploaded.
+    fn force_feedback(&self) -> Option<(&Reader, &FfDevice)> {
+        let reader = self.reader.as_ref()?;
+        if !reader.is_valid() || reader.is_revoked() {
+            return None;
+        }
+        Some((reader, reader.node().ff()?))
+    }
+
     fn reader(&self) -> Result<&Reader, FsError> {
         // Only an O_PATH descriptor has no client, and the syscall layer
         // refuses I/O on those first.
@@ -445,7 +388,7 @@ impl FileOps for InputEventFile {
     /// consumed (Linux uinput is equally lenient).
     ///
     /// Hardware devices take the narrow exception in
-    /// [`Self::write_hardware_led`]: LED output records only.
+    /// [`Self::write_hardware_led`]: LED and force-feedback records only.
     /// Arbitrary input injection into a hardware device stays
     /// impossible — the pre-#768 blanket denial is preserved for
     /// everything except that one path. (Linux's own `evdev_write`
@@ -480,37 +423,42 @@ impl FileOps for InputEventFile {
         })
     }
 
-    /// The hardware-device write path: keyboard LED output, and
-    /// nothing else.
+    /// The hardware-device write path: what a client may send *to* a
+    /// device, keyboard LEDs and force feedback, and nothing else.
     ///
-    /// The buffer must consist *solely* of `EV_LED` records whose
-    /// codes the device declares in its ledbit. The whole buffer is
+    /// The buffer must consist solely of `EV_LED` records for LEDs the
+    /// device declares, and `EV_FF` records (play or stop an effect, set
+    /// the gain) for a device that has effects. The whole buffer is
     /// validated before any record is dispatched, so a denied write
-    /// changes no state. Anything else — an `EV_KEY` record above
-    /// all, a mixed buffer, an LED code the device does not declare,
-    /// an LED record for a device with no LED capability, or a
-    /// malformed length — is `PermissionDenied`, exactly as every
-    /// hardware write was before the LED path existed. Accepted
-    /// records flow through `ROUTER.dispatch`, which updates the
-    /// core LED bitmap and fires the producer's output hook (the
-    /// i8042 Set-LEDs exchange / I2C-HID Output report sync).
+    /// changes no state. Anything else — an `EV_KEY` record above all, a
+    /// mixed buffer, an LED code the device does not declare, or a
+    /// malformed length — is `PermissionDenied`. Accepted records flow
+    /// through `ROUTER.dispatch`, which updates the core LED bitmap,
+    /// plays the effects and fires the producer's output hook.
     fn write_hardware_led(&self, buf: &[u8]) -> Result<usize, FsError> {
         if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
             return Err(FsError::PermissionDenied);
         }
         let caps = ROUTER.caps(self.device_id).ok_or(FsError::NotFound)?;
-        let count = buf.len() / LINUX_INPUT_EVENT_SIZE;
-        let mut events = alloc::vec::Vec::with_capacity(count);
-        for i in 0..count {
-            let src = &buf[i * LINUX_INPUT_EVENT_SIZE..(i + 1) * LINUX_INPUT_EVENT_SIZE];
-            let ev = unpack_linux_event(src).ok_or(FsError::PermissionDenied)?;
-            if ev.type_ != EventType::Led || !caps.ledbit.get(ev.code) {
+        let mut events = Vec::with_capacity(buf.len() / LINUX_INPUT_EVENT_SIZE);
+        for record in buf.chunks_exact(LINUX_INPUT_EVENT_SIZE) {
+            let mut ev = unpack_linux_event(record).ok_or(FsError::PermissionDenied)?;
+            let allowed = match ev.type_ {
+                EventType::Led => caps.ledbit.get(ev.code),
+                EventType::Ff => has_type(&caps, EventType::Ff),
+                _ => false,
+            };
+            if !allowed {
                 return Err(FsError::PermissionDenied);
             }
+            // `input_inject_event` stamps events itself.
+            ev.time = narf_time::monotonic_ns();
             events.push(ev);
         }
-        for ev in events {
-            ROUTER.dispatch(self.device_id, ev);
+        if !self.reader()?.is_grabbed_by_another() {
+            for ev in events {
+                ROUTER.dispatch(self.device_id, ev);
+            }
         }
         Ok(buf.len())
     }
@@ -610,285 +558,22 @@ impl FileOps for InputEventFile {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        let result = self
-            .reader()
-            .and_then(|reader| evdev_ioctl::evdev_ioctl(reader, cmd, arg, context));
-        Box::pin(async move { result })
+        Box::pin(async move { evdev_ioctl::evdev_ioctl(self.reader()?, cmd, arg, context).await })
     }
-}
 
-// ── UinputControlFile (/dev/uinput) ────────────────────────────────────────────
-//
-// The userspace input-injection control device.  Tools like ydotool/wtype
-// open `/dev/uinput`, declare the device's capabilities via a sequence of
-// `UI_SET_*BIT` ioctls, then `UI_DEV_CREATE` to register a virtual device.
-// Afterwards they `write()` packed 24-byte Linux `input_event` records,
-// which are routed through `ROUTER.dispatch()` to whichever reader opened
-// the newly-created `/dev/input/eventN` node.
-//
-// Linux ref: `drivers/input/misc/uinput.c`, `include/uapi/linux/uinput.h`.
-
-use narf_input::evdev::{DeviceCaps, DeviceNode};
-
-/// uinput ioctl type byte (`'U'` = 0x55). `UINPUT_IOCTL_BASE` in
-/// `include/uapi/linux/uinput.h`.
-const UINPUT_TYPE: u32 = b'U' as u32; // 0x55
-
-/// uinput ioctl `nr` values. Ref: `include/uapi/linux/uinput.h`.
-const UI_DEV_CREATE: u32 = 1; // _IO('U', 1)
-const UI_DEV_DESTROY: u32 = 2; // _IO('U', 2)
-const UI_DEV_SETUP: u32 = 3; // _IOW('U', 3, struct uinput_setup)
-const UI_SET_EVBIT: u32 = 100; // _IOW('U', 100, int)
-const UI_SET_KEYBIT: u32 = 101; // _IOW('U', 101, int)
-const UI_SET_RELBIT: u32 = 102; // _IOW('U', 102, int)
-const UI_SET_ABSBIT: u32 = 103; // _IOW('U', 103, int)
-const UI_SET_MSCBIT: u32 = 104; // _IOW('U', 104, int)
-const UI_SET_LEDBIT: u32 = 105; // _IOW('U', 105, int)
-const UI_SET_SNDBIT: u32 = 106; // _IOW('U', 106, int)
-const UI_SET_SWBIT: u32 = 109; // _IOW('U', 109, int)
-const UI_SET_PHYS: u32 = 108; // _IOW('U', 108, char*)
-const UI_SET_PROPBIT: u32 = 110; // _IOW('U', 110, int)
-
-/// Mutable state behind the control file's lock.
-struct UinputInner {
-    /// Capabilities accumulated via `UI_SET_*BIT` before `UI_DEV_CREATE`.
-    caps: DeviceCaps,
-    /// `Some` once `UI_DEV_CREATE` has registered the virtual device with
-    /// `ROUTER`; `None` before creation or after `UI_DEV_DESTROY`.
-    created: Option<(DeviceId, Arc<DeviceNode>)>,
-}
-
-/// `/dev/uinput` — the userspace input-injection control device.
-///
-/// A single top-level character node (not a directory).  One open file
-/// owns one virtual input device for its lifetime: capability ioctls
-/// build up `DeviceCaps`, `UI_DEV_CREATE` registers it with `ROUTER`
-/// (so it appears as `/dev/input/eventN`), `write()` injects events, and
-/// `UI_DEV_DESTROY` tears it down.
-///
-/// State is held behind an `IrqSafeSpinLock`; the lock scope is kept tight
-/// and is never held across an `.await` (the ioctl path is synchronous and
-/// `write` only takes the lock to read the stored id, never across dispatch
-/// suspension — `dispatch` itself is synchronous).
-///
-/// Ref: `drivers/input/misc/uinput.c`.
-pub struct UinputControlFile {
-    inner: IrqSafeSpinLock<UinputInner>,
-}
-
-impl core::fmt::Debug for UinputControlFile {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let g = self.inner.lock();
-        f.debug_struct("UinputControlFile")
-            .field("created", &g.created.as_ref().map(|(id, _)| *id))
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for UinputControlFile {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl UinputControlFile {
-    /// Create a fresh, un-set-up control file (no device registered yet).
-    /// Each `open("/dev/uinput")` produces one of these.
-    pub fn new() -> Self {
-        Self {
-            inner: IrqSafeSpinLock::new(UinputInner {
-                caps: DeviceCaps::new(),
-                created: None,
-            }),
-        }
-    }
-}
-
-impl FileOps for UinputControlFile {
-    /// Inject events into the created virtual device.
-    ///
-    /// Mirrors `InputEventFile::write` for `UserDevice`: requires a device
-    /// to have been created (else `PermissionDenied`, as Linux returns
-    /// `-ENODEV` before `UI_DEV_CREATE`), requires `buf.len()` to be a
-    /// multiple of 24, and routes each unpacked record via `ROUTER.dispatch`.
-    ///
-    /// The stored `DeviceId` is read under the lock and the lock is dropped
-    /// before any dispatch loop — the lock is never held across `.await`.
-    ///
-    /// Ref: `uinput.c::uinput_write` → `uinput_inject_events`.
-    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+    /// `evdev_flush`: a client's force-feedback effects go with its
+    /// descriptor.
+    fn flush<'a>(&'a self, _lock_owner: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            // Snapshot the created device id under a tight lock, then release.
-            let id = {
-                let g = self.inner.lock();
-                match g.created.as_ref() {
-                    Some((id, _)) => *id,
-                    None => return Err(FsError::PermissionDenied),
-                }
-            };
-            if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
-                return Err(FsError::InvalidPath);
+            if let Some((reader, ff)) = self.force_feedback() {
+                ff.flush(reader.client_id()).await;
             }
-            let mut consumed = 0usize;
-            let count = buf.len() / LINUX_INPUT_EVENT_SIZE;
-            for i in 0..count {
-                let src = &buf[i * LINUX_INPUT_EVENT_SIZE..(i + 1) * LINUX_INPUT_EVENT_SIZE];
-                if let Some(ev) = unpack_linux_event(src) {
-                    ROUTER.dispatch(id, ev);
-                }
-                consumed += LINUX_INPUT_EVENT_SIZE;
-            }
-            Ok(consumed)
+            Ok(())
         })
     }
 
-    /// Reads drain pending force-feedback requests. NARF never synthesises
-    /// any, so this always comes back empty — but "empty" must NOT be
-    /// reported as a 0-byte read.
-    ///
-    /// `read() == 0` on a character device means END OF FILE: the reader
-    /// concludes the device went away and stops. Linux's uinput blocks an
-    /// empty read (or returns EAGAIN on an O_NONBLOCK fd) and only ever
-    /// returns 0 at a genuine hangup. The old comment here called EOF "the
-    /// safe answer"; it is the opposite — it is a phantom hangup, exactly
-    /// the bug that left the `foot` terminal blank when PtyMaster::read
-    /// returned 0 on an empty ring, and that broke GLib's dbus line-read
-    /// when a pipe did the same.
-    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // uinput has no end-of-file: an empty read waits for a force-feedback
-        // request. NARF synthesises none, so this is always would-block —
-        // deliberately, and matching Linux, where the wait is equally
-        // unbounded until a client uploads an effect. Reporting a hangup that
-        // did not happen is the worse failure: the reader tears the device
-        // down.
-        Box::pin(async move { Err(FsError::WouldBlock) })
-    }
-
-    /// An O_NONBLOCK reader must get EAGAIN, not a phantom EOF. `sys_read`
-    /// turns a 0-byte result into EAGAIN when this is set, which is what an
-    /// FF-aware client polling the control fd expects.
-    fn nonblock_read_eagain(&self) -> bool {
-        true
-    }
-
-    /// Stat: character device, mode 0660 (matches `/dev/uinput` on Linux,
-    /// owned by root:input, crw-rw----).  Major 10, minor 223 on Linux;
-    /// we report a generic Special node.
-    fn stat(&self) -> Stat {
-        Stat {
-            size: 0,
-            blocks: 0,
-            mode: Mode {
-                file_type: FileType::Special,
-                perms: 0o660,
-            },
-            mtime_cycles: 0,
-        }
-    }
-
-    fn rdev(&self) -> u64 {
-        crate::devfs::linux_makedev(10, 223)
-    }
-
-    fn ino(&self) -> u64 {
-        0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
-    }
-
-    /// uinput control ioctls.
-    ///
-    /// Decodes the `_IOC` word; only the `'U'` (0x55) type is handled.
-    /// `UI_SET_*BIT` arguments are passed by *value* (the keycode/axis
-    /// itself), not as a user pointer — so no user memory is dereferenced
-    /// for those.  Unknown `'U'` requests are accepted (return 0) to match
-    /// uinput's lenient setup contract; non-`'U'` types return `Unsupported`.
-    ///
-    /// Ref: `uinput.c::uinput_ioctl_handler`.
-    fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        if ioc::typ(cmd) != UINPUT_TYPE {
-            return Err(FsError::Unsupported);
-        }
-        let nr = ioc::nr(cmd);
-        let mut g = self.inner.lock();
-        match nr {
-            UI_DEV_CREATE => {
-                // Register the accumulated caps with ROUTER. Idempotent: if a
-                // device is already created, leave it in place (Linux returns
-                // -EINVAL on double-create, but accepting is harmless here).
-                if g.created.is_none() {
-                    let caps = g.caps.clone();
-                    let (id, node) = ROUTER.register_device(caps);
-                    g.created = Some((id, node));
-                }
-                Ok(0)
-            }
-            UI_DEV_DESTROY => {
-                if let Some((id, _node)) = g.created.take() {
-                    ROUTER.unregister_device(id);
-                }
-                // Reset caps so the same fd can build a fresh device.
-                g.caps = DeviceCaps::new();
-                Ok(0)
-            }
-            UI_SET_EVBIT => {
-                // EV_* type bit: the evbit is derived implicitly from the
-                // per-type SET_*BIT calls, so accept and no-op here.
-                let _ = arg;
-                Ok(0)
-            }
-            UI_SET_KEYBIT => {
-                // arg IS the keycode (passed by value, not a pointer).
-                g.caps.add_key(arg as u16);
-                Ok(0)
-            }
-            UI_SET_RELBIT => {
-                g.caps.add_rel(arg as u16);
-                Ok(0)
-            }
-            UI_SET_ABSBIT => {
-                g.caps.add_abs(arg as u16);
-                Ok(0)
-            }
-            UI_SET_PROPBIT => {
-                // arg IS the INPUT_PROP_* code (passed by value).
-                g.caps.add_prop(arg as u16);
-                Ok(0)
-            }
-            UI_SET_PHYS => {
-                // arg is a `char *` to the device's phys string.
-                let phys = read_user_c_string(arg, 128)?;
-                g.caps.phys = phys;
-                Ok(0)
-            }
-            UI_DEV_SETUP => {
-                // arg is a `struct uinput_setup *`: input_id + name[80]
-                // + ff_effects_max. The name/id land on the created
-                // device's identity instead of being discarded.
-                let mut setup = [0u8; 92];
-                // SAFETY: `arg` is the user `struct uinput_setup *`
-                // validated by the syscall layer before dispatch.
-                unsafe { copy_from_user_bytes(arg, &mut setup)? };
-                apply_uinput_setup(&mut g.caps, &setup)?;
-                Ok(0)
-            }
-            UI_SET_MSCBIT => {
-                // Accept; misc bits aren't modelled in DeviceCaps.
-                Ok(0)
-            }
-            UI_SET_LEDBIT => {
-                g.caps.add_led(arg as u16);
-                Ok(0)
-            }
-            UI_SET_SNDBIT => {
-                g.caps.add_snd(arg as u16);
-                Ok(0)
-            }
-            UI_SET_SWBIT => {
-                g.caps.add_sw(arg as u16);
-                Ok(0)
-            }
-            // uinput is lenient about unknown setup-style requests.
-            _ => Ok(0),
-        }
+    fn has_flush(&self) -> bool {
+        self.force_feedback().is_some()
     }
 }
 
@@ -1159,9 +844,8 @@ impl DirOps for DevInputDir {
 
 // ── Identity publication (issues #764/#769) ───────────────────────────────────
 // A registered device with a real transport identity must surface
-// by-id / by-path aliases that resolve to its event node, and a
-// uinput setup image must land its name/id on the caps.
-fn smoke_evdev_identity_aliases_and_uinput_setup() -> narf_kernel_test::TestResult {
+// by-id / by-path aliases that resolve to its event node.
+fn smoke_evdev_identity_aliases() -> narf_kernel_test::TestResult {
     use narf_input::evdev::{bus, prop, DeviceCaps, InputId, ROUTER};
     use narf_kernel_test::TestResult;
 
@@ -1226,29 +910,9 @@ fn smoke_evdev_identity_aliases_and_uinput_setup() -> narf_kernel_test::TestResu
         return TestResult::Fail("by-path touchpad alias missing");
     }
     ROUTER.unregister_device(id);
-
-    // uinput_setup wire image: input_id{0x1234,0x5678,0x9abc,0x0001} +
-    // name "Test Virtual Pad" + ff_effects_max.
-    let mut setup = [0u8; 92];
-    setup[0..2].copy_from_slice(&0x1234u16.to_le_bytes());
-    setup[2..4].copy_from_slice(&0x5678u16.to_le_bytes());
-    setup[4..6].copy_from_slice(&0x9abcu16.to_le_bytes());
-    setup[6..8].copy_from_slice(&0x0001u16.to_le_bytes());
-    setup[8..8 + 16].copy_from_slice(b"Test Virtual Pad");
-    let mut ucaps = DeviceCaps::new();
-    if apply_uinput_setup(&mut ucaps, &setup).is_err() {
-        return TestResult::Fail("uinput setup image rejected");
-    }
-    if ucaps.name != "Test Virtual Pad" || ucaps.id != InputId::new(0x1234, 0x5678, 0x9abc, 0x0001)
-    {
-        return TestResult::Fail("uinput setup name/id did not land on caps");
-    }
     TestResult::Pass
 }
-narf_kernel_test::kernel_test_in!(
-    "filesystem/devfs_input",
-    smoke_evdev_identity_aliases_and_uinput_setup
-);
+narf_kernel_test::kernel_test_in!("filesystem/devfs_input", smoke_evdev_identity_aliases);
 
 // ── USB identity publication (issue #874) ───────────────────────────────────
 // A USB HID device whose caps carry descriptor identity (BUS_USB +

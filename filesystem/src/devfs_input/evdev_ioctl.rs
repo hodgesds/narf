@@ -18,6 +18,7 @@ use narf_input::evdev::{
     key::KEY_MAX, mask_code_count, CapBitmap, DeviceCaps, EventClock, EventType, GrabError,
     KeymapSelector, Reader, EV_MAX,
 };
+use narf_input::ff::{FfDevice, FfEffect, FfError};
 use narf_input::{abs, AxisInfo};
 
 use super::{identity_bytes, ioc, EVIOC_TYPE};
@@ -39,12 +40,19 @@ pub(super) const EVIOCGKEYCODE: u32 = evioc(IOC_READ, 0x04, 8);
 pub(super) const EVIOCSKEYCODE: u32 = evioc(IOC_WRITE, 0x04, 8);
 pub(super) const EVIOCGKEYCODE_V2: u32 = evioc(IOC_READ, 0x04, KEYMAP_ENTRY_SIZE as u32);
 pub(super) const EVIOCSKEYCODE_V2: u32 = evioc(IOC_WRITE, 0x04, KEYMAP_ENTRY_SIZE as u32);
+pub(super) const EVIOCRMFF: u32 = evioc(IOC_WRITE, 0x81, 4);
+pub(super) const EVIOCGEFFECTS: u32 = evioc(IOC_READ, 0x84, 4);
 pub(super) const EVIOCGRAB: u32 = evioc(IOC_WRITE, 0x90, 4);
 pub(super) const EVIOCREVOKE: u32 = evioc(IOC_WRITE, 0x91, 4);
 pub(super) const EVIOCGMASK: u32 = evioc(IOC_READ, 0x92, INPUT_MASK_SIZE as u32);
 pub(super) const EVIOCSMASK: u32 = evioc(IOC_WRITE, 0x93, INPUT_MASK_SIZE as u32);
 pub(super) const EVIOCSCLOCKID: u32 = evioc(IOC_WRITE, 0xa0, 4);
 
+/// `EVIOCSFF`; sized like the ones below, but any size other than the
+/// struct's fails.
+pub(super) const fn eviocsff(len: u32) -> u32 {
+    evioc(IOC_WRITE, 0x80, len)
+}
 /// `EVIOCGNAME(len)`.
 pub(super) const fn eviocgname(len: u32) -> u32 {
     evioc(IOC_READ, 0x06, len)
@@ -151,7 +159,7 @@ fn write_bits(
 
 /// `evdev_ioctl_handler`: `-ENODEV` once the device is gone or this client
 /// revoked, before anything else.
-pub(super) fn evdev_ioctl(
+pub(super) async fn evdev_ioctl(
     reader: &Reader,
     cmd: u32,
     arg: u64,
@@ -160,6 +168,71 @@ pub(super) fn evdev_ioctl(
     if !reader.is_valid() || reader.is_revoked() {
         return Err(FsError::NoDevice);
     }
+    let ff = reader.node().ff();
+    match cmd {
+        EVIOCGEFFECTS => {
+            let effects = ff.map_or(0, FfDevice::max_effects) as i32;
+            write(ctx, arg, &effects.to_ne_bytes()).map(|()| 0)
+        }
+        EVIOCRMFF => {
+            // The argument is the id itself.
+            ff.ok_or(FsError::NotImplemented)?
+                .erase(arg as i32, reader.client_id())
+                .await
+                .map(|()| 0)
+                .map_err(ff_error)
+        }
+        EVIOCREVOKE => {
+            if arg != 0 {
+                return Err(FsError::InvalidData);
+            }
+            reader.revoke();
+            if let Some(ff) = ff {
+                ff.flush(reader.client_id()).await;
+            }
+            Ok(0)
+        }
+        _ if cmd & !(0x3fff << 16) == eviocsff(0) => upload_effect(reader, cmd, arg, ctx).await,
+        _ => plain_ioctl(reader, cmd, arg, ctx),
+    }
+}
+
+/// `EVIOCSFF`: upload a `struct ff_effect` and write back the slot it got.
+async fn upload_effect(
+    reader: &Reader,
+    cmd: u32,
+    arg: u64,
+    ctx: &dyn IoctlContext,
+) -> Result<u64, FsError> {
+    // `input_ff_effect_from_user`'s `-EINVAL` for a wrong size reaches the
+    // caller as `-EFAULT`.
+    if ioc::size(cmd) as usize != FfEffect::SIZE {
+        return Err(FsError::BadAddress);
+    }
+    let effect = FfEffect::from_bytes(read(ctx, arg)?);
+    let ff = reader.node().ff().ok_or(FsError::NotImplemented)?;
+    let id = ff
+        .upload(effect, reader.client_id())
+        .await
+        .map_err(ff_error)?;
+    let at = arg + FfEffect::ID_RANGE.start as u64;
+    write(ctx, at, &id.to_ne_bytes()).map(|()| 0)
+}
+
+fn ff_error(error: FfError) -> FsError {
+    match error {
+        FfError::NOT_SUPPORTED => FsError::NotImplemented,
+        FfError(errno) => crate::fuse_conn::errno_to_fs_error(-errno),
+    }
+}
+
+/// The requests that answer at once.
+fn plain_ioctl(
+    reader: &Reader,
+    cmd: u32,
+    arg: u64,
+    ctx: &dyn IoctlContext,
+) -> Result<u64, FsError> {
     match cmd {
         EVIOCGVERSION => write(ctx, arg, &EV_VERSION.to_ne_bytes()).map(|()| 0),
         EVIOCGID => {
@@ -184,13 +257,6 @@ pub(super) fn evdev_ioctl(
                 GrabError::Busy => FsError::Busy,
                 GrabError::NotHeld => FsError::InvalidData,
             })
-        }
-        EVIOCREVOKE => {
-            if arg != 0 {
-                return Err(FsError::InvalidData);
-            }
-            reader.revoke();
-            Ok(0)
         }
         EVIOCGMASK | EVIOCSMASK => event_mask(reader, cmd, arg, ctx),
         EVIOCSCLOCKID => {
@@ -436,8 +502,7 @@ fn capability_bits(
             Some(EventType::Led) => &caps.ledbit,
             Some(EventType::Snd) => &caps.sndbit,
             Some(EventType::Sw) => &caps.swbit,
-            // No device has force-feedback effects.
-            Some(EventType::Ff) => &types,
+            Some(EventType::Ff) => &caps.ffbit,
             _ => return Err(FsError::InvalidData),
         }
     };

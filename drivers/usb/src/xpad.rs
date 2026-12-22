@@ -6,20 +6,22 @@
 //   Original authors: Marko Friedemann
 // Modified for NARF. Attribution updated 2026-12-04.
 
-//! Xbox gamepad driver (xpad) — pure packet-decode and event-emit.
+//! Xbox gamepad driver (xpad).
 //!
 //! ## Scope
 //!
-//! Covers device-ID matching, per-type packet decode, force-feedback
-//! rumble encoding, and LED control for Xbox classic / 360 / 360
-//! Wireless / Xbox One controllers.  Input events are emitted onto the
-//! `narf_input` global ring.
+//! Covers device-ID matching, per-type packet decode, rumble, and LED
+//! control for Xbox classic / 360 / 360 Wireless / Xbox One controllers.
+//! Input events go to the pad's evdev node and the `narf_input` global
+//! ring.
 //!
-//! This file is deliberately self-contained; it owns no async tasks or
-//! USB transfer machinery.  The supervisor in `lib.rs` will feed raw
-//! interrupt-IN payloads to [`process_packet`] once hot-plug support
-//! lands.  All packet-level logic is exercised today through the unit
-//! smoke tests at the bottom of this file.
+//! The supervisor in `lib.rs` runs [`pump_all`], which decodes the reports
+//! that have arrived and sends the next queued output packet once the last
+//! one is out. Rumble comes in through the node's force feedback
+//! ([`narf_input::ff`]) and leaves through [`XpadOutput`].
+//!
+//! LINUX-GAP: a 360 Wireless Receiver takes four controllers; only the
+//! first is bound here.
 //!
 //! ## References
 //!
@@ -36,14 +38,20 @@
 
 #![allow(dead_code)]
 
-use narf_input::evdev::DeviceCaps;
-use narf_input::{abs, btn, push_global, AbsoluteEvent, ButtonEvent, InputEvent};
+use narf_input::evdev::{
+    bus, DeviceCaps, DeviceNode, DeviceOutputs, EvdevEvent, EventType, InputId,
+};
+use narf_input::ff::{Memless, RumbleSink};
+use narf_input::{abs, btn, push_global, AbsoluteEvent, AxisInfo, ButtonEvent, InputEvent};
 extern crate alloc;
+use crate::hid::identity::{resolve_usb_identity, BindTopology};
 use crate::hid::HidError;
 use crate::xhci::{EndpointConfig, EndpointKind, Xhci};
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── Mapping flags (xpad.c:80–86) ─────────────────────────────────────
@@ -128,13 +136,28 @@ pub const GIP_MOTOR_ALL: u8 = GIP_MOTOR_R | GIP_MOTOR_L | GIP_MOTOR_RT | GIP_MOT
 pub struct XpadBoundDevice {
     pub slot_id: u8,
     pub interrupt_in_dci: u8,
-    pub interrupt_out_dci: Option<u8>,
+    /// Where output packets go, on a pad with an interrupt OUT endpoint.
+    pub output: Option<Arc<XpadOutput>>,
     pub interface_num: u8,
     pub xtype: u8,
     pub mapping: u8,
+    /// Which controllers a wireless receiver has; `None` on a wired pad.
     pub receiver: IrqSafeSpinLock<Option<WirelessReceiver>>,
     pub evdev_id: narf_input::evdev::DeviceId,
     pub evdev_node: Arc<narf_input::evdev::DeviceNode>,
+}
+
+impl XpadBoundDevice {
+    /// Decode one interrupt-IN payload.
+    fn receive(&self, data: &[u8]) {
+        match self.receiver.lock().as_mut() {
+            Some(receiver) => {
+                // The interface bound is the receiver's first.
+                xpad360w_process_packet(receiver, 0, data, self.mapping, &self.evdev_node);
+            }
+            None => process_packet(data, self.xtype, self.mapping, data.len(), &self.evdev_node),
+        }
+    }
 }
 
 /// Global registry of bound xpad devices.
@@ -1109,59 +1132,134 @@ impl WirelessReceiver {
     }
 }
 
-/// Create standard Xbox gamepad evdev capabilities.
-pub fn xpad_evdev_caps() -> DeviceCaps {
+/// `KEY_RECORD`, what the Share button sends.
+const KEY_RECORD: u16 = 0xa7;
+
+/// What a pad of this type and mapping has (`xpad_init_input`,
+/// `xpad_set_up_abs`).
+pub fn xpad_evdev_caps(xtype: u8, mapping: u8) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
+    let axis = |min, max, fuzz, flat| AxisInfo {
+        min,
+        max,
+        fuzz,
+        flat,
+        res: 0,
+    };
 
-    // Buttons
-    caps.add_key(btn::BTN_SOUTH); // A
-    caps.add_key(btn::BTN_EAST); // B
-    caps.add_key(btn::BTN_NORTH); // X
-    caps.add_key(btn::BTN_WEST); // Y
-    caps.add_key(btn::BTN_C); // Black
-    caps.add_key(btn::BTN_Z); // White
-    caps.add_key(btn::BTN_TL);
-    caps.add_key(btn::BTN_TR);
-    caps.add_key(btn::BTN_TL2);
-    caps.add_key(btn::BTN_TR2);
-    caps.add_key(btn::BTN_START);
-    caps.add_key(btn::BTN_SELECT);
-    caps.add_key(btn::BTN_MODE);
-    caps.add_key(btn::BTN_THUMBL);
-    caps.add_key(btn::BTN_THUMBR);
+    if mapping & MAP_STICKS_TO_NULL == 0 {
+        for stick in [abs::ABS_X, abs::ABS_Y, abs::ABS_RX, abs::ABS_RY] {
+            caps.add_abs_info(stick, axis(-32768, 32767, 16, 128));
+        }
+    }
 
-    caps.add_key(btn::BTN_DPAD_UP);
-    caps.add_key(btn::BTN_DPAD_DOWN);
-    caps.add_key(btn::BTN_DPAD_LEFT);
-    caps.add_key(btn::BTN_DPAD_RIGHT);
+    for button in [
+        btn::BTN_SOUTH, // A
+        btn::BTN_EAST,  // B
+        btn::BTN_NORTH, // X
+        btn::BTN_WEST,  // Y
+        btn::BTN_START,
+        btn::BTN_SELECT,
+        btn::BTN_THUMBL,
+        btn::BTN_THUMBR,
+    ] {
+        caps.add_key(button);
+    }
+    if matches!(xtype, XTYPE_XBOX360 | XTYPE_XBOX360W | XTYPE_XBOXONE) {
+        for button in [btn::BTN_TL, btn::BTN_TR, btn::BTN_MODE] {
+            caps.add_key(button);
+        }
+        if mapping & MAP_SHARE_BUTTON != 0 {
+            caps.add_key(KEY_RECORD);
+        }
+    } else {
+        // Black and White.
+        caps.add_key(btn::BTN_C);
+        caps.add_key(btn::BTN_Z);
+    }
 
-    // Axes
-    caps.add_abs(abs::ABS_X);
-    caps.add_abs(abs::ABS_Y);
-    caps.add_abs(abs::ABS_Z);
-    caps.add_abs(abs::ABS_RX);
-    caps.add_abs(abs::ABS_RY);
-    caps.add_abs(abs::ABS_RZ);
-    caps.add_abs(abs::ABS_HAT0X);
-    caps.add_abs(abs::ABS_HAT0Y);
+    if mapping & MAP_DPAD_TO_BUTTONS != 0 {
+        for button in [
+            btn::BTN_DPAD_LEFT,
+            btn::BTN_DPAD_RIGHT,
+            btn::BTN_DPAD_UP,
+            btn::BTN_DPAD_DOWN,
+        ] {
+            caps.add_key(button);
+        }
+    }
+    // "historically xbox360w has mapped DPAD to buttons while xbox360 did
+    // not [...] we can not just switch back and have to support both
+    // behaviors."
+    if mapping & MAP_DPAD_TO_BUTTONS == 0 || xtype == XTYPE_XBOX360W {
+        caps.add_abs_info(abs::ABS_HAT0X, axis(-1, 1, 0, 0));
+        caps.add_abs_info(abs::ABS_HAT0Y, axis(-1, 1, 0, 0));
+    }
+
+    if mapping & MAP_TRIGGERS_TO_BUTTONS != 0 {
+        caps.add_key(btn::BTN_TL2);
+        caps.add_key(btn::BTN_TR2);
+    } else {
+        let max = if xtype == XTYPE_XBOXONE { 1023 } else { 255 };
+        caps.add_abs_info(abs::ABS_Z, axis(0, max, 0, 0));
+        caps.add_abs_info(abs::ABS_RZ, axis(0, max, 0, 0));
+    }
 
     caps
 }
 
 // ── Packet decode ─────────────────────────────────────────────────────
 
-/// Emit a button event onto the global input ring.
-#[inline(always)]
-fn emit_btn(code: u16, pressed: bool, node: &narf_input::evdev::DeviceNode) {
-    push_global(InputEvent::Button(ButtonEvent { code, pressed }));
-    narf_input::evdev::dispatch_key_to_node(node, code, pressed);
+/// One report being turned into events: what changed since the last one,
+/// under a single `SYN_REPORT`.
+struct Frame<'a> {
+    node: &'a DeviceNode,
+    time: u64,
+    changed: Cell<bool>,
 }
 
-/// Emit an absolute-axis event onto the global input ring.
-#[inline(always)]
-fn emit_abs(axis: u16, value: i32, node: &narf_input::evdev::DeviceNode) {
-    push_global(InputEvent::Absolute(AbsoluteEvent { axis, value }));
-    narf_input::evdev::dispatch_abs_to_node(node, axis, value);
+impl<'a> Frame<'a> {
+    fn new(node: &'a DeviceNode) -> Self {
+        Self {
+            node,
+            time: narf_time::monotonic_ns(),
+            changed: Cell::new(false),
+        }
+    }
+
+    fn emit(&self, type_: EventType, code: u16, value: i32) -> bool {
+        let changed = self.node.dispatch_change(EvdevEvent {
+            time: self.time,
+            type_,
+            code,
+            value,
+        });
+        if changed {
+            self.changed.set(true);
+        }
+        changed
+    }
+
+    /// `input_sync`; a report that changed nothing is no frame.
+    fn sync(&self) {
+        if self.changed.get() {
+            self.node.dispatch(EvdevEvent::syn_report(self.time));
+        }
+    }
+}
+
+/// Report a button to the pad's node and the global input ring.
+fn emit_btn(code: u16, pressed: bool, frame: &Frame<'_>) {
+    if frame.emit(EventType::Key, code, i32::from(pressed)) {
+        push_global(InputEvent::Button(ButtonEvent { code, pressed }));
+    }
+}
+
+/// Report an axis to the pad's node and the global input ring.
+fn emit_abs(axis: u16, value: i32, frame: &Frame<'_>) {
+    if frame.emit(EventType::Abs, axis, value) {
+        push_global(InputEvent::Absolute(AbsoluteEvent { axis, value }));
+    }
 }
 
 /// Read a little-endian i16 from a byte slice at the given offset.
@@ -1199,57 +1297,58 @@ fn read_le_u16(data: &[u8], offset: usize) -> u16 {
 ///   [4] A, [5] B, [6] X, [7] Y (analog 0–255 → treated as digital)
 ///   [8] Black, [9] White (analog)
 /// ```
-pub fn xpad_process_packet(data: &[u8], mapping: u8, node: &narf_input::evdev::DeviceNode) {
+pub fn xpad_process_packet(data: &[u8], mapping: u8, node: &DeviceNode) {
     if data.len() < 20 {
         return;
     }
+    let frame = &Frame::new(node);
 
     // Sticks — xpad.c:826–836
     if mapping & MAP_STICKS_TO_NULL == 0 {
-        emit_abs(abs::ABS_X, read_le_i16(data, 12) as i32, node);
-        emit_abs(abs::ABS_Y, !(read_le_i16(data, 14) as i32), node); // inverted
-        emit_abs(abs::ABS_RX, read_le_i16(data, 16) as i32, node);
-        emit_abs(abs::ABS_RY, !(read_le_i16(data, 18) as i32), node); // inverted
+        emit_abs(abs::ABS_X, read_le_i16(data, 12) as i32, frame);
+        emit_abs(abs::ABS_Y, !(read_le_i16(data, 14) as i32), frame); // inverted
+        emit_abs(abs::ABS_RX, read_le_i16(data, 16) as i32, frame);
+        emit_abs(abs::ABS_RY, !(read_le_i16(data, 18) as i32), frame); // inverted
     }
 
     // Triggers — xpad.c:839–845
     if mapping & MAP_TRIGGERS_TO_BUTTONS != 0 {
-        emit_btn(btn::BTN_TL2, data[10] != 0, node);
-        emit_btn(btn::BTN_TR2, data[11] != 0, node);
+        emit_btn(btn::BTN_TL2, data[10] != 0, frame);
+        emit_btn(btn::BTN_TR2, data[11] != 0, frame);
     } else {
-        emit_abs(abs::ABS_Z, data[10] as i32, node);
-        emit_abs(abs::ABS_RZ, data[11] as i32, node);
+        emit_abs(abs::ABS_Z, data[10] as i32, frame);
+        emit_abs(abs::ABS_RZ, data[11] as i32, frame);
     }
 
     // D-Pad — xpad.c:848–858
     if mapping & MAP_DPAD_TO_BUTTONS != 0 {
-        emit_btn(btn::BTN_DPAD_LEFT, data[2] & (1 << 2) != 0, node);
-        emit_btn(btn::BTN_DPAD_RIGHT, data[2] & (1 << 3) != 0, node);
-        emit_btn(btn::BTN_DPAD_UP, data[2] & (1 << 0) != 0, node);
-        emit_btn(btn::BTN_DPAD_DOWN, data[2] & (1 << 1) != 0, node);
+        emit_btn(btn::BTN_DPAD_LEFT, data[2] & (1 << 2) != 0, frame);
+        emit_btn(btn::BTN_DPAD_RIGHT, data[2] & (1 << 3) != 0, frame);
+        emit_btn(btn::BTN_DPAD_UP, data[2] & (1 << 0) != 0, frame);
+        emit_btn(btn::BTN_DPAD_DOWN, data[2] & (1 << 1) != 0, frame);
     } else {
         let hat_x = (data[2] & 0x08 != 0) as i32 - (data[2] & 0x04 != 0) as i32;
         let hat_y = (data[2] & 0x02 != 0) as i32 - (data[2] & 0x01 != 0) as i32;
-        emit_abs(abs::ABS_HAT0X, hat_x, node);
-        emit_abs(abs::ABS_HAT0Y, hat_y, node);
+        emit_abs(abs::ABS_HAT0X, hat_x, frame);
+        emit_abs(abs::ABS_HAT0Y, hat_y, frame);
     }
 
     // Start / Back / Thumb — xpad.c:862–865
-    emit_btn(btn::BTN_START, data[2] & (1 << 4) != 0, node);
-    emit_btn(btn::BTN_SELECT, data[2] & (1 << 5) != 0, node);
-    emit_btn(btn::BTN_THUMBL, data[2] & (1 << 6) != 0, node);
-    emit_btn(btn::BTN_THUMBR, data[2] & (1 << 7) != 0, node);
+    emit_btn(btn::BTN_START, data[2] & (1 << 4) != 0, frame);
+    emit_btn(btn::BTN_SELECT, data[2] & (1 << 5) != 0, frame);
+    emit_btn(btn::BTN_THUMBL, data[2] & (1 << 6) != 0, frame);
+    emit_btn(btn::BTN_THUMBR, data[2] & (1 << 7) != 0, frame);
 
     // A/B/X/Y (analog treated as digital) — xpad.c:868–875
-    emit_btn(btn::BTN_SOUTH, data[4] != 0, node); // A
-    emit_btn(btn::BTN_EAST, data[5] != 0, node); // B
-    emit_btn(btn::BTN_NORTH, data[6] != 0, node); // X
-    emit_btn(btn::BTN_WEST, data[7] != 0, node); // Y
+    emit_btn(btn::BTN_SOUTH, data[4] != 0, frame); // A
+    emit_btn(btn::BTN_EAST, data[5] != 0, frame); // B
+    emit_btn(btn::BTN_NORTH, data[6] != 0, frame); // X
+    emit_btn(btn::BTN_WEST, data[7] != 0, frame); // Y
 
     // Black / White — xpad.c:873–875
-    emit_btn(btn::BTN_C, data[8] != 0, node); // Black
-    emit_btn(btn::BTN_Z, data[9] != 0, node); // White
-    narf_input::evdev::dispatch_syn_report_to_node(node);
+    emit_btn(btn::BTN_C, data[8] != 0, frame); // Black
+    emit_btn(btn::BTN_Z, data[9] != 0, frame); // White
+    frame.sync();
 }
 
 /// Decode an Xbox 360 wired controller 20-byte report.
@@ -1270,12 +1369,7 @@ pub fn xpad_process_packet(data: &[u8], mapping: u8, node: &narf_input::evdev::D
 ///   [12..13] RY (i16 LE, inverted)
 ///   [14..19] reserved
 /// ```
-pub fn xpad360_process_packet(
-    data: &[u8],
-    mapping: u8,
-    is_wireless: bool,
-    node: &narf_input::evdev::DeviceNode,
-) {
+pub fn xpad360_process_packet(data: &[u8], mapping: u8, is_wireless: bool, node: &DeviceNode) {
     if data.len() < 14 {
         return;
     }
@@ -1283,54 +1377,55 @@ pub fn xpad360_process_packet(
     if data[0] != 0x00 {
         return;
     }
+    let frame = &Frame::new(node);
 
     // D-Pad — xpad.c:899–918
     if mapping & MAP_DPAD_TO_BUTTONS != 0 {
-        emit_btn(btn::BTN_DPAD_LEFT, data[2] & (1 << 2) != 0, node);
-        emit_btn(btn::BTN_DPAD_RIGHT, data[2] & (1 << 3) != 0, node);
-        emit_btn(btn::BTN_DPAD_UP, data[2] & (1 << 0) != 0, node);
-        emit_btn(btn::BTN_DPAD_DOWN, data[2] & (1 << 1) != 0, node);
+        emit_btn(btn::BTN_DPAD_LEFT, data[2] & (1 << 2) != 0, frame);
+        emit_btn(btn::BTN_DPAD_RIGHT, data[2] & (1 << 3) != 0, frame);
+        emit_btn(btn::BTN_DPAD_UP, data[2] & (1 << 0) != 0, frame);
+        emit_btn(btn::BTN_DPAD_DOWN, data[2] & (1 << 1) != 0, frame);
     }
     // Always emit hat for 360W or when not dpad-as-buttons — xpad.c:913–918
     if mapping & MAP_DPAD_TO_BUTTONS == 0 || is_wireless {
         let hat_x = (data[2] & 0x08 != 0) as i32 - (data[2] & 0x04 != 0) as i32;
         let hat_y = (data[2] & 0x02 != 0) as i32 - (data[2] & 0x01 != 0) as i32;
-        emit_abs(abs::ABS_HAT0X, hat_x, node);
-        emit_abs(abs::ABS_HAT0Y, hat_y, node);
+        emit_abs(abs::ABS_HAT0X, hat_x, frame);
+        emit_abs(abs::ABS_HAT0Y, hat_y, frame);
     }
 
     // Start / Back / Thumb — xpad.c:922–927
-    emit_btn(btn::BTN_START, data[2] & (1 << 4) != 0, node);
-    emit_btn(btn::BTN_SELECT, data[2] & (1 << 5) != 0, node);
-    emit_btn(btn::BTN_THUMBL, data[2] & (1 << 6) != 0, node);
-    emit_btn(btn::BTN_THUMBR, data[2] & (1 << 7) != 0, node);
+    emit_btn(btn::BTN_START, data[2] & (1 << 4) != 0, frame);
+    emit_btn(btn::BTN_SELECT, data[2] & (1 << 5) != 0, frame);
+    emit_btn(btn::BTN_THUMBL, data[2] & (1 << 6) != 0, frame);
+    emit_btn(btn::BTN_THUMBR, data[2] & (1 << 7) != 0, frame);
 
     // A/B/X/Y/LB/RB/Guide — xpad.c:930–936
-    emit_btn(btn::BTN_SOUTH, data[3] & (1 << 4) != 0, node); // A
-    emit_btn(btn::BTN_EAST, data[3] & (1 << 5) != 0, node); // B
-    emit_btn(btn::BTN_NORTH, data[3] & (1 << 6) != 0, node); // X
-    emit_btn(btn::BTN_WEST, data[3] & (1 << 7) != 0, node); // Y
-    emit_btn(btn::BTN_TL, data[3] & (1 << 0) != 0, node); // LB
-    emit_btn(btn::BTN_TR, data[3] & (1 << 1) != 0, node); // RB
-    emit_btn(btn::BTN_MODE, data[3] & (1 << 2) != 0, node); // Guide
-    narf_input::evdev::dispatch_syn_report_to_node(node);
+    emit_btn(btn::BTN_SOUTH, data[3] & (1 << 4) != 0, frame); // A
+    emit_btn(btn::BTN_EAST, data[3] & (1 << 5) != 0, frame); // B
+    emit_btn(btn::BTN_NORTH, data[3] & (1 << 6) != 0, frame); // X
+    emit_btn(btn::BTN_WEST, data[3] & (1 << 7) != 0, frame); // Y
+    emit_btn(btn::BTN_TL, data[3] & (1 << 0) != 0, frame); // LB
+    emit_btn(btn::BTN_TR, data[3] & (1 << 1) != 0, frame); // RB
+    emit_btn(btn::BTN_MODE, data[3] & (1 << 2) != 0, frame); // Guide
 
     // Sticks — xpad.c:938–950
     if mapping & MAP_STICKS_TO_NULL == 0 {
-        emit_abs(abs::ABS_X, read_le_i16(data, 6) as i32, node);
-        emit_abs(abs::ABS_Y, !read_le_i16(data, 8) as i32, node); // inverted
-        emit_abs(abs::ABS_RX, read_le_i16(data, 10) as i32, node);
-        emit_abs(abs::ABS_RY, !read_le_i16(data, 12) as i32, node); // inverted
+        emit_abs(abs::ABS_X, read_le_i16(data, 6) as i32, frame);
+        emit_abs(abs::ABS_Y, !read_le_i16(data, 8) as i32, frame); // inverted
+        emit_abs(abs::ABS_RX, read_le_i16(data, 10) as i32, frame);
+        emit_abs(abs::ABS_RY, !read_le_i16(data, 12) as i32, frame); // inverted
     }
 
     // Triggers — xpad.c:953–959
     if mapping & MAP_TRIGGERS_TO_BUTTONS != 0 {
-        emit_btn(btn::BTN_TL2, data[4] != 0, node);
-        emit_btn(btn::BTN_TR2, data[5] != 0, node);
+        emit_btn(btn::BTN_TL2, data[4] != 0, frame);
+        emit_btn(btn::BTN_TR2, data[5] != 0, frame);
     } else {
-        emit_abs(abs::ABS_Z, data[4] as i32, node);
-        emit_abs(abs::ABS_RZ, data[5] as i32, node);
+        emit_abs(abs::ABS_Z, data[4] as i32, frame);
+        emit_abs(abs::ABS_RZ, data[5] as i32, frame);
     }
+    frame.sync();
 }
 
 /// Wireless receiver packet dispatch result.
@@ -1363,7 +1458,7 @@ pub fn xpad360w_process_packet(
     slot: usize,
     data: &[u8],
     mapping: u8,
-    node: &narf_input::evdev::DeviceNode,
+    node: &DeviceNode,
 ) -> WirelessResult {
     if data.len() < 2 {
         return WirelessResult::NotData;
@@ -1409,22 +1504,17 @@ pub fn xpad360w_process_packet(
 ///   data[14..15] RX (i16 LE)
 ///   data[16..17] RY (i16 LE, inverted)
 /// ```
-pub fn xpadone_process_packet(
-    data: &[u8],
-    len: usize,
-    mapping: u8,
-    node: &narf_input::evdev::DeviceNode,
-) {
+pub fn xpadone_process_packet(data: &[u8], len: usize, mapping: u8, node: &DeviceNode) {
     if data.is_empty() {
         return;
     }
+    let frame = &Frame::new(node);
 
     match data[0] {
         GIP_CMD_VIRTUAL_KEY => {
             // Guide button virtual-key report — xpad.c:1062–1073
             if data.len() >= 5 {
-                emit_btn(btn::BTN_MODE, data[4] & 0x03 != 0, node);
-                narf_input::evdev::dispatch_syn_report_to_node(node);
+                emit_btn(btn::BTN_MODE, data[4] & 0x03 != 0, frame);
             }
         }
         GIP_CMD_INPUT => {
@@ -1433,49 +1523,49 @@ pub fn xpadone_process_packet(
                 return;
             }
             // Menu / View — xpad.c:1105–1106
-            emit_btn(btn::BTN_START, data[4] & (1 << 2) != 0, node);
-            emit_btn(btn::BTN_SELECT, data[4] & (1 << 3) != 0, node);
+            emit_btn(btn::BTN_START, data[4] & (1 << 2) != 0, frame);
+            emit_btn(btn::BTN_SELECT, data[4] & (1 << 3) != 0, frame);
 
             // A / B / X / Y — xpad.c:1114–1118
-            emit_btn(btn::BTN_SOUTH, data[4] & (1 << 4) != 0, node); // A
-            emit_btn(btn::BTN_EAST, data[4] & (1 << 5) != 0, node); // B
-            emit_btn(btn::BTN_NORTH, data[4] & (1 << 6) != 0, node); // X
-            emit_btn(btn::BTN_WEST, data[4] & (1 << 7) != 0, node); // Y
+            emit_btn(btn::BTN_SOUTH, data[4] & (1 << 4) != 0, frame); // A
+            emit_btn(btn::BTN_EAST, data[4] & (1 << 5) != 0, frame); // B
+            emit_btn(btn::BTN_NORTH, data[4] & (1 << 6) != 0, frame); // X
+            emit_btn(btn::BTN_WEST, data[4] & (1 << 7) != 0, frame); // Y
 
             // D-Pad — xpad.c:1121–1132
             if mapping & MAP_DPAD_TO_BUTTONS != 0 {
-                emit_btn(btn::BTN_DPAD_LEFT, data[5] & (1 << 2) != 0, node);
-                emit_btn(btn::BTN_DPAD_RIGHT, data[5] & (1 << 3) != 0, node);
-                emit_btn(btn::BTN_DPAD_UP, data[5] & (1 << 0) != 0, node);
-                emit_btn(btn::BTN_DPAD_DOWN, data[5] & (1 << 1) != 0, node);
+                emit_btn(btn::BTN_DPAD_LEFT, data[5] & (1 << 2) != 0, frame);
+                emit_btn(btn::BTN_DPAD_RIGHT, data[5] & (1 << 3) != 0, frame);
+                emit_btn(btn::BTN_DPAD_UP, data[5] & (1 << 0) != 0, frame);
+                emit_btn(btn::BTN_DPAD_DOWN, data[5] & (1 << 1) != 0, frame);
             } else {
                 let hat_x = (data[5] & 0x08 != 0) as i32 - (data[5] & 0x04 != 0) as i32;
                 let hat_y = (data[5] & 0x02 != 0) as i32 - (data[5] & 0x01 != 0) as i32;
-                emit_abs(abs::ABS_HAT0X, hat_x, node);
-                emit_abs(abs::ABS_HAT0Y, hat_y, node);
+                emit_abs(abs::ABS_HAT0X, hat_x, frame);
+                emit_abs(abs::ABS_HAT0Y, hat_y, frame);
             }
 
             // LB / RB / ThL / ThR — xpad.c:1134–1140
-            emit_btn(btn::BTN_TL, data[5] & (1 << 4) != 0, node);
-            emit_btn(btn::BTN_TR, data[5] & (1 << 5) != 0, node);
-            emit_btn(btn::BTN_THUMBL, data[5] & (1 << 6) != 0, node);
-            emit_btn(btn::BTN_THUMBR, data[5] & (1 << 7) != 0, node);
+            emit_btn(btn::BTN_TL, data[5] & (1 << 4) != 0, frame);
+            emit_btn(btn::BTN_TR, data[5] & (1 << 5) != 0, frame);
+            emit_btn(btn::BTN_THUMBL, data[5] & (1 << 6) != 0, frame);
+            emit_btn(btn::BTN_THUMBR, data[5] & (1 << 7) != 0, frame);
 
             // Sticks — xpad.c:1142–1154
             if mapping & MAP_STICKS_TO_NULL == 0 {
-                emit_abs(abs::ABS_X, read_le_i16(data, 10) as i32, node);
-                emit_abs(abs::ABS_Y, !read_le_i16(data, 12) as i32, node); // inverted
-                emit_abs(abs::ABS_RX, read_le_i16(data, 14) as i32, node);
-                emit_abs(abs::ABS_RY, !read_le_i16(data, 16) as i32, node); // inverted
+                emit_abs(abs::ABS_X, read_le_i16(data, 10) as i32, frame);
+                emit_abs(abs::ABS_Y, !read_le_i16(data, 12) as i32, frame); // inverted
+                emit_abs(abs::ABS_RX, read_le_i16(data, 14) as i32, frame);
+                emit_abs(abs::ABS_RY, !read_le_i16(data, 16) as i32, frame); // inverted
             }
 
             // Triggers — xpad.c:1156–1167
             if mapping & MAP_TRIGGERS_TO_BUTTONS != 0 {
-                emit_btn(btn::BTN_TL2, read_le_u16(data, 6) != 0, node);
-                emit_btn(btn::BTN_TR2, read_le_u16(data, 8) != 0, node);
+                emit_btn(btn::BTN_TL2, read_le_u16(data, 6) != 0, frame);
+                emit_btn(btn::BTN_TR2, read_le_u16(data, 8) != 0, frame);
             } else {
-                emit_abs(abs::ABS_Z, read_le_u16(data, 6) as i32, node);
-                emit_abs(abs::ABS_RZ, read_le_u16(data, 8) as i32, node);
+                emit_abs(abs::ABS_Z, read_le_u16(data, 6) as i32, frame);
+                emit_abs(abs::ABS_RZ, read_le_u16(data, 8) as i32, frame);
             }
 
             // Share button (Xbox Series / some third-party) — xpad.c:1107–1112
@@ -1486,29 +1576,20 @@ pub fn xpadone_process_packet(
                     len.wrapping_sub(18)
                 };
                 if off < data.len() {
-                    // KEY_RECORD = 0x1D3; emit as a button code
-                    emit_btn(0x1D3, data[off] & 0x01 != 0, node);
+                    emit_btn(KEY_RECORD, data[off] & 0x01 != 0, frame);
                 }
             }
         }
         _ => {} // Announce/Firmware/Auth handled at probe level
     }
-    if data[0] == GIP_CMD_INPUT {
-        narf_input::evdev::dispatch_syn_report_to_node(node);
-    }
+    frame.sync();
 }
 
 /// Route a raw interrupt-IN payload to the correct per-xtype decoder.
 ///
 /// `xtype` comes from the per-device `XpadDevice` entry or interface
 /// matching at probe time.
-pub fn process_packet(
-    data: &[u8],
-    xtype: u8,
-    mapping: u8,
-    len: usize,
-    node: &narf_input::evdev::DeviceNode,
-) {
+pub fn process_packet(data: &[u8], xtype: u8, mapping: u8, len: usize, node: &DeviceNode) {
     match xtype {
         XTYPE_XBOX360 => xpad360_process_packet(data, mapping, false, node),
         XTYPE_XBOXONE => xpadone_process_packet(data, len, mapping, node),
@@ -1518,13 +1599,138 @@ pub fn process_packet(
     }
 }
 
-// ── Force-feedback (rumble) encoding ─────────────────────────────────
+// ── Output packets ───────────────────────────────────────────────────
 
-/// Encoded rumble command ready to write to the interrupt-OUT endpoint.
-#[derive(Copy, Clone, Debug)]
-pub struct RumblePacket {
+/// One packet for the interrupt-OUT endpoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OutPacket {
     pub data: [u8; 13],
     pub len: usize,
+}
+
+impl OutPacket {
+    fn new(bytes: &[u8]) -> Self {
+        let mut data = [0u8; 13];
+        let len = bytes.len().min(data.len());
+        data[..len].copy_from_slice(&bytes[..len]);
+        Self { data, len }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+
+/// Asks a wireless receiver which controllers it has
+/// (`xpad_inquiry_pad_presence`).
+static WIRELESS_INQUIRY: &[u8] = &[0x08, 0x00, 0x0F, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// What waits for the interrupt-OUT endpoint, which takes one packet at a
+/// time (`xpad->out_packets`, `irq_out_active`).
+#[derive(Debug)]
+struct OutQueue {
+    /// Start-up packets, sent first and in order.
+    start: VecDeque<&'static [u8]>,
+    /// The newest motor levels, if they have not gone out. Levels overtaken
+    /// by newer ones never need to.
+    rumble: Option<(u16, u16)>,
+    /// Length of the packet the controller has now.
+    active: Option<usize>,
+    /// Xbox One packets are numbered as they leave (`odata_serial`).
+    serial: u8,
+}
+
+impl OutQueue {
+    fn new(start: VecDeque<&'static [u8]>) -> Self {
+        Self {
+            start,
+            rumble: None,
+            active: None,
+            serial: 0,
+        }
+    }
+
+    /// `xpad_prepare_next_out_packet`: the next packet to hand over, if the
+    /// endpoint is free for one.
+    fn next(&mut self, xtype: u8) -> Option<OutPacket> {
+        if self.active.is_some() {
+            return None;
+        }
+        let packet = if let Some(bytes) = self.start.pop_front() {
+            let mut packet = OutPacket::new(bytes);
+            if xtype == XTYPE_XBOXONE {
+                packet.data[2] = self.serial;
+                self.serial = self.serial.wrapping_add(1);
+            }
+            packet
+        } else {
+            let (strong, weak) = self.rumble.take()?;
+            encode_rumble(xtype, strong, weak, &mut self.serial)?
+        };
+        self.active = Some(packet.len);
+        Some(packet)
+    }
+}
+
+/// The interrupt-OUT side of a pad.
+#[derive(Debug)]
+pub struct XpadOutput {
+    controller: u8,
+    slot_id: u8,
+    /// Which device in that slot, so that a packet for an unplugged pad
+    /// never reaches its successor.
+    generation: u64,
+    dci: u8,
+    xtype: u8,
+    queue: IrqSafeSpinLock<OutQueue>,
+}
+
+impl XpadOutput {
+    /// `xpad_try_sending_next_out_packet`. A packet the controller refuses
+    /// is lost, as an URB that fails to submit is.
+    fn send_next(&self, queue: &mut OutQueue) {
+        while let Some(packet) = queue.next(self.xtype) {
+            let sent = crate::xhci::controller_by_id(self.controller)
+                .filter(|xhci| xhci.device_generation(self.slot_id) == Some(self.generation))
+                .is_some_and(|xhci| {
+                    xhci.arm_interrupt_out(self.slot_id, self.dci, packet.bytes())
+                        .is_ok()
+                });
+            if sent {
+                return;
+            }
+            queue.active = None;
+        }
+    }
+
+    /// Send whatever start-up packets were queued.
+    fn start(&self) {
+        self.send_next(&mut self.queue.lock());
+    }
+
+    /// `xpad_irq_out`: once the packet in flight is out, send the next.
+    fn pump(&self, xhci: &Xhci) {
+        // Only this takes `active` back, so it still holds after the poll.
+        let Some(len) = self.queue.lock().active else {
+            return;
+        };
+        if let Ok(None) = xhci.poll_interrupt_out(self.slot_id, self.dci, len as u32) {
+            return;
+        }
+        // Sent or failed, the packet is off the endpoint.
+        let mut queue = self.queue.lock();
+        queue.active = None;
+        self.send_next(&mut queue);
+    }
+}
+
+impl RumbleSink for XpadOutput {
+    /// `xpad_play_effect`.
+    fn rumble(&self, strong: u16, weak: u16) {
+        let mut queue = self.queue.lock();
+        queue.rumble = Some((strong, weak));
+        self.send_next(&mut queue);
+    }
 }
 
 /// Encode a rumble command for the given xtype.
@@ -1539,8 +1745,8 @@ pub fn encode_rumble(
     strong: u16,
     weak: u16,
     odata_serial: &mut u8,
-) -> Option<RumblePacket> {
-    let mut pkt = RumblePacket {
+) -> Option<OutPacket> {
+    let mut pkt = OutPacket {
         data: [0u8; 13],
         len: 0,
     };
@@ -1707,7 +1913,7 @@ mod tests {
 
         // Push to a fresh ring and verify counts change
         narf_input::__reset_global_ring_for_test();
-        let caps = super::xpad_evdev_caps();
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
         let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
         xpad360_process_packet(&data, 0, false, &node);
         // We expect at least one A-button event and one trigger/abs event
@@ -1753,7 +1959,7 @@ mod tests {
         let mut rx = WirelessReceiver::new();
         // data[0] bit3 set = presence change; data[1] bit7 = present
         let data = [0x08u8, 0x80, 0, 0, 0, 0];
-        let caps = super::xpad_evdev_caps();
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
         let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
         let result = xpad360w_process_packet(&mut rx, 0, &data, 0, &node);
         match result {
@@ -1782,7 +1988,7 @@ mod tests {
         data[4] = 0x00; // inner[0] = type valid
         data[7] = 1 << 4; // inner[3] = A button
         narf_input::__reset_global_ring_for_test();
-        let caps = super::xpad_evdev_caps();
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
         let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
         let result = xpad360w_process_packet(&mut rx, 1, &data, 0, &node);
         if result != WirelessResult::DataDecoded {
@@ -1816,7 +2022,7 @@ mod tests {
         data[0] = GIP_CMD_INPUT;
         data[4] = 1 << 4; // A
         narf_input::__reset_global_ring_for_test();
-        let caps = super::xpad_evdev_caps();
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
         let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
         xpadone_process_packet(&data, 18, 0, &node);
         let mut found_a = false;
@@ -1898,6 +2104,99 @@ mod tests {
     }
     kernel_test_in!("drivers/usb/xpad", smoke_xpad_rumble_360);
 
+    /// Start-up packets first and numbered, one packet on the endpoint at a
+    /// time, and of the rumbles that pile up behind it only the last.
+    fn smoke_xpad_output_queue() -> TestResult {
+        let start = VecDeque::from([XBOXONE_POWER_ON, XBOXONE_AUTH_DONE]);
+        let mut queue = OutQueue::new(start);
+        queue.rumble = Some((0x8000, 0x4000));
+        let Some(first) = queue.next(XTYPE_XBOXONE) else {
+            return TestResult::Fail("nothing to send");
+        };
+        if first.bytes() != XBOXONE_POWER_ON {
+            return TestResult::Fail("the power-on packet goes first, as number 0");
+        }
+        if queue.next(XTYPE_XBOXONE).is_some() {
+            return TestResult::Fail("a second packet while the first is out");
+        }
+        queue.active = None;
+        match queue.next(XTYPE_XBOXONE) {
+            Some(p) if p.data[0] == GIP_CMD_AUTHENTICATE && p.data[2] == 1 && p.len == 6 => {}
+            _ => return TestResult::Fail("the second start-up packet, as number 1"),
+        }
+        queue.rumble = Some((0xffff, 0x1000));
+        queue.active = None;
+        match queue.next(XTYPE_XBOXONE) {
+            Some(p) if p.data[0] == GIP_CMD_RUMBLE && p.data[2] == 2 && p.data[8] == 127 => {}
+            _ => return TestResult::Fail("then the newest rumble, as number 2"),
+        }
+        queue.active = None;
+        if queue.next(XTYPE_XBOXONE).is_some() || queue.active.is_some() {
+            return TestResult::Fail("an empty queue sends nothing");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xpad", smoke_xpad_output_queue);
+
+    /// A report is one frame holding what changed.
+    fn smoke_xpad_report_is_one_frame() -> TestResult {
+        use narf_input::evdev::ROUTER;
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
+        let (id, node) = ROUTER.register_device(caps);
+        let Some(reader) = ROUTER.open_reader(id) else {
+            return TestResult::Fail("no reader for a registered pad");
+        };
+        let mut data = [0u8; 20];
+        data[1] = 0x14;
+        data[3] = 1 << 4; // A
+        data[4] = 0x80; // LT
+                        // Sticks up by one count, which inverts to exactly 0.
+        data[8..10].copy_from_slice(&(-1i16).to_le_bytes());
+        data[12..14].copy_from_slice(&(-1i16).to_le_bytes());
+        xpad360_process_packet(&data, 0, false, &node);
+        xpad360_process_packet(&data, 0, false, &node);
+        let mut got = Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            got.push((ev.type_, ev.code, ev.value));
+        }
+        ROUTER.unregister_device(id);
+        let want = [
+            (EventType::Key, btn::BTN_SOUTH, 1),
+            (EventType::Abs, abs::ABS_Z, 0x80),
+            (EventType::Syn, 0, 0),
+        ];
+        if got != want {
+            return TestResult::Fail("the changes, one SYN_REPORT, and nothing for a repeat");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xpad", smoke_xpad_report_is_one_frame);
+
+    fn smoke_xpad_caps_follow_type_and_mapping() -> TestResult {
+        let wired = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
+        let stick = wired.abs_info(abs::ABS_X);
+        if stick.map(|i| (i.min, i.max, i.fuzz, i.flat)) != Some((-32768, 32767, 16, 128)) {
+            return TestResult::Fail("stick range");
+        }
+        if wired.keybit.get(btn::BTN_C) || !wired.keybit.get(btn::BTN_MODE) {
+            return TestResult::Fail("a 360 pad has a Guide button and no Black");
+        }
+        let one = super::xpad_evdev_caps(XTYPE_XBOXONE, MAP_SHARE_BUTTON);
+        if one.abs_info(abs::ABS_Z).map(|i| i.max) != Some(1023) || !one.keybit.get(KEY_RECORD) {
+            return TestResult::Fail("an Xbox One pad has 10-bit triggers and Share");
+        }
+        let dance = super::xpad_evdev_caps(XTYPE_XBOX, DANCEPAD_MAP_CONFIG);
+        if dance.abs_info(abs::ABS_X).is_some()
+            || dance.abs_info(abs::ABS_HAT0X).is_some()
+            || !dance.keybit.get(btn::BTN_DPAD_UP)
+            || !dance.keybit.get(btn::BTN_TL2)
+        {
+            return TestResult::Fail("a dance pad is all buttons");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xpad", smoke_xpad_caps_follow_type_and_mapping);
+
     // ── 8. LED: 360 pattern 6 (top-left on / rotate-ish) ─────────
 
     fn smoke_xpad_led_360() -> TestResult {
@@ -1951,7 +2250,7 @@ mod tests {
         data[0] = 0x00;
         data[2] = 0x01; // DUp bit
         narf_input::__reset_global_ring_for_test();
-        let caps = super::xpad_evdev_caps();
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
         let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
         xpad360_process_packet(&data, 0, false, &node);
         let mut found_hat_y = false;
@@ -1983,7 +2282,7 @@ mod tests {
         // Connect all 4 slots in sequence
         for slot in 0..4usize {
             let data = [0x08u8, 0x80, 0, 0, 0, 0];
-            let caps = super::xpad_evdev_caps();
+            let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
             let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
             let result = xpad360w_process_packet(&mut rx, slot, &data, 0, &node);
             match result {
@@ -2001,7 +2300,7 @@ mod tests {
         }
         // Disconnect slot 2
         let disc = [0x08u8, 0x00, 0, 0, 0, 0];
-        let caps = super::xpad_evdev_caps();
+        let caps = super::xpad_evdev_caps(XTYPE_XBOX360, 0);
         let (_, node) = narf_input::evdev::ROUTER.register_device(caps);
         let result = xpad360w_process_packet(&mut rx, 2, &disc, 0, &node);
         match result {
@@ -2152,12 +2451,23 @@ pub fn find_xpad_interface(cfg: &[u8]) -> Option<(u8, u8, EndpointConfig, Option
     None
 }
 
+/// The pad's node name: Linux's, by USB ID, not the product string.
+fn pad_name(vendor_id: u16, product_id: u16) -> &'static str {
+    let entry = lookup_device(vendor_id, product_id);
+    if entry.vendor == vendor_id && entry.product == product_id {
+        entry.name
+    } else {
+        "Generic X-Box pad"
+    }
+}
+
 pub async fn try_bind_xpad_already_addressed(
     xhci_dev: &Xhci,
     slot_id: u8,
     cfg: &[u8],
     vendor_id: u16,
     product_id: u16,
+    topo: BindTopology,
 ) -> Result<(), HidError> {
     let (interface_num, xtype, ep_in, ep_out) =
         find_xpad_interface(cfg).ok_or(HidError::NoInterruptIn)?;
@@ -2188,43 +2498,68 @@ pub async fn try_bind_xpad_already_addressed(
         .await
         .map_err(HidError::Xhci)?;
 
-    if xtype == XTYPE_XBOXONE {
-        for pkt in iter_init_packets(vendor_id, product_id) {
-            let _ = xhci_dev
-                .control_out(
-                    slot_id,
-                    0x21, // bmRequestType: Host-to-Device | Class | Interface
-                    0x09, // SET_REPORT
-                    0x0200,
-                    interface_num as u16,
-                    pkt.data,
-                )
-                .await;
-        }
+    let mapping = lookup_device(vendor_id, product_id).mapping;
+    let mut caps = xpad_evdev_caps(xtype, mapping);
+    if let Some(id) = resolve_usb_identity(xhci_dev, slot_id, topo.port, topo.hub_port, "").await {
+        // "x360w controllers and the receiver have different ids"
+        let product = if xtype == XTYPE_XBOX360W {
+            0x02a1
+        } else {
+            id.product
+        };
+        caps.set_identity(
+            pad_name(vendor_id, product_id),
+            &id.phys,
+            "",
+            InputId::new(bus::USB, id.vendor, product, id.version),
+        );
     }
 
     let interrupt_in_dci = (ep_in.ep_addr & 0x0F) * 2 + 1;
-    let interrupt_out_dci = ep_out.map(|ep| (ep.ep_addr & 0x0F) * 2);
+    let output = match (ep_out, xhci_dev.device_generation(slot_id)) {
+        (Some(ep), Some(generation)) => {
+            let start: VecDeque<&'static [u8]> = match xtype {
+                XTYPE_XBOXONE => iter_init_packets(vendor_id, product_id)
+                    .map(|packet| packet.data)
+                    .collect(),
+                XTYPE_XBOX360W => VecDeque::from([WIRELESS_INQUIRY]),
+                _ => VecDeque::new(),
+            };
+            Some(Arc::new(XpadOutput {
+                controller: xhci_dev.id(),
+                slot_id,
+                generation,
+                dci: (ep.ep_addr & 0x0F) * 2,
+                xtype,
+                queue: IrqSafeSpinLock::new(OutQueue::new(start)),
+            }))
+        }
+        _ => None,
+    };
 
     // Default to 64 bytes for max expected gamepad payload.
     xhci_dev
         .arm_interrupt_in(slot_id, interrupt_in_dci, 64)
         .map_err(HidError::Xhci)?;
 
-    let caps = xpad_evdev_caps();
-    let (evdev_id, evdev_node) = narf_input::evdev::ROUTER.register_device(caps);
-
-    let dev_info = lookup_device(vendor_id, product_id);
-    let mapping = dev_info.mapping;
+    // `xpad_init_ff`.
+    let ff = output
+        .as_ref()
+        .map(|output| Memless::attach(&mut caps, output.clone()));
+    let (evdev_id, evdev_node) =
+        narf_input::evdev::ROUTER.register_device_with(caps, DeviceOutputs { event: None, ff });
+    if let Some(output) = &output {
+        output.start();
+    }
 
     let bound_dev = Arc::new(XpadBoundDevice {
         slot_id,
         interrupt_in_dci,
-        interrupt_out_dci,
+        output,
         interface_num,
         xtype,
         mapping,
-        receiver: IrqSafeSpinLock::new(None),
+        receiver: IrqSafeSpinLock::new((xtype == XTYPE_XBOX360W).then(WirelessReceiver::new)),
         evdev_id,
         evdev_node,
     });
@@ -2268,12 +2603,15 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
         loop {
             match xhci_dev.poll_interrupt_in(pad.slot_id, pad.interrupt_in_dci, &mut buf) {
                 Ok(Some(len)) => {
-                    process_packet(&buf[..len], pad.xtype, pad.mapping, len, &pad.evdev_node);
+                    pad.receive(&buf[..len]);
                     total += 1;
                 }
                 Ok(None) => break,
                 Err(_) => break,
             }
+        }
+        if let Some(output) = &pad.output {
+            output.pump(xhci_dev);
         }
     }
     total
@@ -2281,7 +2619,7 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
 
 pub fn probe(
     device: alloc::sync::Arc<crate::device::USBDevice>,
-    _hub_port: Option<(u8, u8)>,
+    hub_port: Option<(u8, u8)>,
 ) -> Result<(), crate::class_registry::UsbProbeError> {
     // The probe is synchronous, but we need to do async xHCI requests to fetch
     // the config descriptor and bind. So we spawn a task to do that.
@@ -2305,6 +2643,10 @@ pub fn probe(
                 &full,
                 device.vendor_id(),
                 device.product_id(),
+                BindTopology {
+                    port: device.port(),
+                    hub_port,
+                },
             )
             .await;
         }

@@ -3284,6 +3284,9 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
     if has_abs {
         s.push_str(&format!("ABS={}\n", fmt_cap_bitmap(&caps.absbit.words)));
     }
+    if caps.evbit & (1 << (EventType::Ff as u16)) != 0 {
+        s.push_str(&format!("FF={}\n", fmt_cap_bitmap(&caps.ffbit.words)));
+    }
     // ID_INPUT* properties. On real Linux these are added by udev's
     // `input_id` builtin (reading the same capability bitmaps) and are
     // what libinput keys on to accept + classify a device. NARF has no
@@ -3330,6 +3333,11 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
         // position. Tagging it TOUCHSCREEN instead would route it through
         // touch handling and starve apps of pointer/click events.
         s.push_str("ID_INPUT_MOUSE=1\n");
+    } else if (narf_input::btn::BTN_TRIGGER..narf_input::btn::BTN_TOOL_PEN)
+        .any(|button| caps.keybit.get(button))
+    {
+        // udev's `input_id` looks for a joystick or gamepad button.
+        s.push_str("ID_INPUT_JOYSTICK=1\n");
     } else if has_abs {
         s.push_str("ID_INPUT_TOUCHSCREEN=1\n");
     } else if has_key {
