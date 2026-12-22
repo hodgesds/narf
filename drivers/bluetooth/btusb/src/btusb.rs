@@ -1511,9 +1511,11 @@ pub async fn try_bind_btusb_already_addressed(
     // setup because the Intel / MediaTek sequences issue HCI
     // commands; the QCA DFU sequence does not use the event endpoint
     // and is unaffected.)
-    if let Err(error) =
-        xhci_dev.arm_interrupt_in(slot_id, event_dci, eps.event_in.max_packet.min(257) as u32)
-    {
+    // Arm for a whole event (up to 255 parameter bytes), as every
+    // re-arm after a completion does: a transfer the size of one
+    // packet would cut a longer first reply short (Intel's TLV Read
+    // Version answer runs past 64 bytes).
+    if let Err(error) = xhci_dev.arm_interrupt_in(slot_id, event_dci, 257) {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
@@ -1564,6 +1566,8 @@ pub async fn try_bind_btusb_already_addressed(
                 slot_id,
                 eps.interface,
                 event_dci,
+                acl_in_dci,
+                acl_out_dci,
                 product_id,
             )
             .await

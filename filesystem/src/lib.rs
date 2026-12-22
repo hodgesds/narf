@@ -99,7 +99,9 @@ pub mod devfs_misc;
 pub mod devfs_ptp;
 pub mod devfs_pty;
 pub mod devfs_rtc;
+pub mod devfs_uhid;
 pub(crate) mod devfs_vt;
+pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
 pub mod dynamic_debug;
@@ -138,6 +140,7 @@ pub mod rw_refusal;
 pub mod securityfs;
 pub mod super_active;
 pub mod super_magic;
+pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
 pub mod uevent;
@@ -148,6 +151,7 @@ mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
 mod devfs_pty_tests;
+mod devfs_uhid_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
@@ -943,6 +947,11 @@ pub enum FsError {
     ///
     /// Maps to POSIX `EAGAIN`/`EWOULDBLOCK`.
     WouldBlock,
+    /// The operation could not be done as asked, and waiting for the file would
+    /// not help: `memory.reclaim` that found too little to free. Maps to
+    /// `EAGAIN` whether the caller blocks or not, unlike
+    /// [`FsError::WouldBlock`].
+    TryAgain,
     /// The device gave up on the work after its timeout: a GPU job that
     /// hung (Linux sets the job fence's error to `-ETIME`). Maps to `ETIME`.
     TimedOut,
@@ -1027,6 +1036,9 @@ pub enum FsError {
     /// (`fscrypt_require_key`, `FS_IOC_REMOVE_ENCRYPTION_KEY`). Linux
     /// returns `-ENOKEY`. Maps to `ENOKEY`.
     NoKey,
+    /// What the request would start is there already: a second device on one
+    /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
+    AlreadyStarted,
 }
 
 impl FsError {
@@ -1837,6 +1849,22 @@ pub trait FileOps: Send + Sync {
     /// initramfs and the virtiofs skeleton.
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize>;
 
+    /// More of a `write(2)` request that `buf` only points to: its address in
+    /// the caller's memory, and its size. `sys_write` fetches it and calls
+    /// [`Self::write_referring`] in place of [`Self::write`].
+    ///
+    /// Character devices with a structure for each write have this: uhid's
+    /// `UHID_CREATE` holds `__u8 __user *rd_data`.
+    fn write_refers_to(&self, _buf: &[u8]) -> Option<(u64, usize)> {
+        None
+    }
+
+    /// [`Self::write`] of a `buf` for which [`Self::write_refers_to`] named
+    /// `referred`. Returns how much of `buf` was taken.
+    fn write_referring<'a>(&'a self, buf: &'a [u8], _referred: &'a [u8]) -> FsFuture<'a, usize> {
+        self.write(0, buf)
+    }
+
     /// Whether this object takes a small read or write as a plain call:
     /// [`Self::read_now`] and [`Self::write_now`].
     ///
@@ -2191,6 +2219,33 @@ pub trait FileOps: Send + Sync {
     fn bmap<'a>(&'a self, _block: u64, _block_size: u32) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
+
+    /// The block device `swapon(2)` is to do its I/O on: the one
+    /// [`Self::bmap`]'s answers count on for a regular file, the device
+    /// itself for a block node. `None`, the default, refuses the file, as a
+    /// filesystem without `swap_activate` and `bmap` does on Linux. A
+    /// filesystem that answers must keep a file's blocks in place unless the
+    /// file is written, resized or removed.
+    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        None
+    }
+
+    /// The file is becoming a swap area: once this returned, and until
+    /// [`Self::unpin_blocks`], whatever would write to the file or take a
+    /// block from it fails with [`FsError::Busy`], and nothing of the kind is
+    /// still under way (Linux sets `S_SWAPFILE` under `inode_lock`). A store
+    /// to a page of a shared mapping that is not writable yet is refused too.
+    /// The caller keeps the file alive, and syncs it next, which makes the
+    /// writable pages of its mappings read-only. A filesystem that implements
+    /// [`Self::swap_device`] implements this too.
+    fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The file is a swap area no longer. Also called when
+    /// [`Self::pin_blocks`] failed or was not reached. Must not sleep: a
+    /// spinlock is held.
+    fn unpin_blocks(&self) {}
 
     fn setup_mapping<'a>(
         &'a self,
@@ -8076,6 +8131,41 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     // A lazily detached superblock with files still open is in no table.
     all.extend(super_active::active_filesystems());
     dedupe_superblocks(all)
+}
+
+/// The source strings of every mount in every mount namespace: which block
+/// devices are in use. A filesystem whose files outlive its last mount
+/// (`umount -l`) is in no table.
+pub fn mount_sources() -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut collect = |registry: &VfsRegistry| {
+        let mounts: Vec<_> = registry
+            .inner
+            .lock()
+            .iter()
+            .map(|mount| (mount.fs.clone(), mount.devname.clone()))
+            .collect();
+        for (fs, devname) in mounts {
+            if let Some(source) = fs
+                .show_devname()
+                .or_else(|| devname.as_deref().map(String::from))
+            {
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+    };
+    collect(&REGISTRY);
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    for ns in private {
+        collect(ns.store());
+    }
+    sources
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.

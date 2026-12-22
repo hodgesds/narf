@@ -508,6 +508,7 @@ async fn oom_reaper_kthread() {
 )))]
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
+    use narf_memory::memcg::MemcgStep;
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
@@ -539,6 +540,25 @@ async fn kswapd_kthread(node: usize) {
         let request_ticket = request.ticket;
         let mut explicit_remaining = requested;
 
+        // Memory cgroups at a limit first: the ticket completed below tells
+        // the task whose charge was refused to try again.
+        let mut requests = narf_memory::memcg::take_requests(node);
+        let mut total_freed = 0usize;
+        loop {
+            let step = requests.step();
+            // The node's own shortage does not wait for them.
+            if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
+                let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
+                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, 0, 1, goal));
+                narf_scheduler::yield_now().await;
+            }
+            match step {
+                MemcgStep::Done => break,
+                MemcgStep::Freed => narf_scheduler::yield_now().await,
+                MemcgStep::Wait(ms) => narf_time::sleep_ms(ms).await,
+            }
+        }
+
         // Batch floor scales with the online CPU count (concurrent allocators);
         // the low-watermark target also tracks the free-memory deficit.
         let cpu_floor =
@@ -549,7 +569,6 @@ async fn kswapd_kthread(node: usize) {
         // kills, so it is safe to run freely under the routine transient dips a
         // fork/vmalloc storm produces.
         let mut pass = 0;
-        let mut total_freed = 0usize;
         let mut zero_progress_passes = 0usize;
         // Once a node crosses low, keep balancing against its actual free-page
         // deficit until high. Gross eviction is not the stop condition because
@@ -910,6 +929,64 @@ fn sync_fb_console_to_active_scanout() {
             let con = FbConsole::new(fb, Pixel32::NARF_FG, Pixel32::NARF_BG);
             narf_graphics::install_fb_console(con);
         }
+    }
+}
+
+/// `_OSC` for every present ACPI PCI root (Linux `negotiate_os_control`):
+/// ask each root's firmware which PCIe features NARF may take over and
+/// record the answer in `narf_bus::pci_osc`, which the `pcieport`
+/// driver, the AER and hot-plug interrupt walks and ASPM/LTR setup
+/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug
+/// and DPC with firmware on that root. Under `pcie_ports=compat` the
+/// roots are still queried, asking for nothing, as Linux does to report
+/// support; `native` / `dpc-native` override firmware for the port
+/// services.
+fn negotiate_pci_osc() {
+    use narf_aml::pci_osc::OscOutcome;
+    let over = narf_bus::pci_osc::apply_cmdline_override();
+    let request = if over.compat {
+        0
+    } else {
+        narf_aml::pci_osc::NARF_REQUEST
+    };
+    let note = if over.compat {
+        ", port services off (pcie_ports=compat)"
+    } else if over.native {
+        ", port services overridden by pcie_ports=native"
+    } else if over.dpc_native {
+        ", except DPC (pcie_ports=dpc-native)"
+    } else {
+        ""
+    };
+    for root in narf_aml::pci_osc::pci_roots() {
+        let Some(osc) = narf_aml::pci_osc::negotiate_root(&root, request) else {
+            let _ = writeln!(
+                console::Writer,
+                "  acpi: {root}: can't evaluate _SEG or _BBN, root skipped"
+            );
+            continue;
+        };
+        narf_bus::pci_osc::record_root(narf_bus::pci_osc::RootGrant {
+            segment: osc.segment,
+            bus_start: osc.bus_start,
+            bus_end: osc.bus_end,
+            control: osc.outcome.control(),
+            os_controls: matches!(osc.outcome, OscOutcome::Granted(_)),
+        });
+        let _ = match osc.outcome {
+            OscOutcome::Granted(mask) => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: OS controls {mask:#x} \
+                 (domain {:04x} buses {:02x}-{:02x}){note}",
+                osc.segment,
+                osc.bus_start,
+                osc.bus_end
+            ),
+            other => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: platform retains control of PCIe features ({other:?}){note}"
+            ),
+        };
     }
 }
 
@@ -2394,6 +2471,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // is SPAWNED later (in `run_async_demo`), once the scheduler's ready
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
+            narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
 
             // The image's placement is NOT printed here.
             //
@@ -3248,6 +3326,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                         prt_total
                                     );
                                 }
+                                // _OSC per PCI root, before `pcieport`
+                                // probes at Stage::Device.
+                                negotiate_pci_osc();
                                 // Diagnostic 2: dump first few device
                                 // paths to see what we have.
                                 let mut shown = 0u32;
@@ -3638,6 +3719,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // live namespace can still consult the
                         // boot-time numbers.
                         narf_aml::capture_boot_snapshot();
+                        // _OSC per PCI root, as on x86_64, before
+                        // `pcieport` probes at Stage::Device.
+                        negotiate_pci_osc();
                     }
                     Err(e) => {
                         let _ = writeln!(console::Writer, "  aml: namespace parse failed: {e:?}");
@@ -5742,6 +5826,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // coldplug then sees `/sys/class/block/vblk0p1/uevent` with
             // DEVTYPE=partition and can satisfy fstab UUID .device units.
             narf_init::register(narf_init::Stage::Late, "sysfs-block-class", || {
+                // `zram_init`: the disks userspace expects to find, of size 0
+                // until it configures them.
+                let zram_disks = narf_boot::args()
+                    .value("zram.num_devices")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1);
+                narf_filesystem::devfs_zram::init(zram_disks);
                 narf_filesystem::sysfs::populate_block_class();
                 // Only the finished block projection is replayable. Earlier
                 // bring-up uevents can predate their completed sysfs object.
@@ -6853,8 +6944,8 @@ fn boot_userspace_init() {
     // reclaim can no longer hold the free pool above the emergency watermark.
     narf_userspace::oom::install();
     // Linux boots without swap until userspace explicitly enables an area.
-    // NARF has no swapon(2) path yet, so the bare `zram` boot flag is the
-    // explicit opt-in for its built-in compressed-RAM backend.
+    // The bare `zram` boot flag is an opt-in for memory's built-in
+    // compressed-RAM backend, for a boot without a swapon(8).
     if narf_boot::args().has_flag("zram") {
         narf_memory::install_default_swap_if_unset();
     }

@@ -364,6 +364,14 @@ pub trait InodeWritebackOps: Send + Sync {
     /// touches them in its cached inode and marks itself [`I_DIRTY_SYNC`]
     /// so `->write_inode` persists them.
     fn note_mapped_store(&self) {}
+
+    /// Whether a store through a mapping must not change this inode's data:
+    /// it is an active swap area (Linux `do_page_mkwrite`'s `IS_SWAPFILE`
+    /// test). The store is then a `SIGBUS`. Called as
+    /// [`Self::note_mapped_store`] is.
+    fn refuses_mapped_stores(&self) -> bool {
+        false
+    }
 }
 
 type HostPin = Arc<dyn InodeWritebackOps>;
@@ -584,6 +592,11 @@ impl WbInode {
         if let Some(ops) = self.ops.upgrade() {
             ops.note_mapped_store();
         }
+    }
+
+    /// See [`InodeWritebackOps::refuses_mapped_stores`].
+    pub fn refuses_mapped_stores(&self) -> bool {
+        (self.ops.upgrade()).is_some_and(|ops| ops.refuses_mapped_stores())
     }
 
     /// The last link to the inode went (`clear_nlink`, or `drop_nlink`

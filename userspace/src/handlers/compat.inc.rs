@@ -2723,7 +2723,7 @@ fn resolve_dir_dentry_absolute(
 /// Resolve a path to its file-shaped node in the current task's mount
 /// namespace. `follow_final` mirrors Linux's `LOOKUP_FOLLOW` choice for the
 /// chmod/chown families.
-fn resolve_file_absolute_ext(
+pub(crate) fn resolve_file_absolute_ext(
     path: &str,
     follow_final: bool,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
@@ -9435,13 +9435,18 @@ pub fn is_signal_pending(task_id: u64) -> bool {
 /// action. Keep `is_signal_pending` as the raw deliverability probe used by
 /// diagnostics and signal consumption; blocking waits use this filtered form.
 pub(crate) fn has_interrupting_signal(task_id: u64) -> bool {
+    has_interrupting_signal_except(task_id, 0)
+}
+
+/// [`has_interrupting_signal`], leaving out the signals in `except`.
+fn has_interrupting_signal_except(task_id: u64, except: u64) -> bool {
     if crate::jobctl::pending(task_id) {
         // A stop or trap to take: the call is interrupted, and restarts once it
         // is over (`signal_wake_up` from `task_set_jobctl_pending`).
         return true;
     }
     let pending = signal_pending_for_delivery(task_id);
-    let mut deliverable = pending & !signal_mask_of(task_id);
+    let mut deliverable = pending & !signal_mask_of(task_id) & !except;
     if deliverable != 0 && crate::ptrace::is_traced(task_id) {
         // Its tracer sees every signal, the ignored ones too.
         return true;
@@ -10361,6 +10366,34 @@ pub(crate) fn next_deliverable(task: u64, allowed: u64) -> Option<(u32, u64)> {
 /// OOM kill). Dying AT the fault is Linux's `VM_FAULT_SIGKILL` shape.
 pub fn current_task_fatal_signal_pending() -> bool {
     task_fatal_signal_pending(current_task_id())
+}
+
+/// The signals that the current task leaves for its `rt_sigtimedwait`.
+fn sigwait_reserved() -> u64 {
+    crate::user_task::current_user_task()
+        .map(|u| {
+            // SAFETY: in-flight task's poller-pinned UserTaskCtx; atomic load only.
+            unsafe {
+                (*u).sigwait_set.load(Ordering::Acquire)
+                    | (*u).sigwait_reserve.load(Ordering::Acquire)
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Whether a signal waits that the current task would take on its way to user
+/// mode (Linux `signal_pending`, without the ignored ones).
+pub fn current_task_signal_pending() -> bool {
+    has_interrupting_signal_except(current_task_id(), sigwait_reserved())
+}
+
+/// Whether the current task's whole process is exiting. One thread that leaves a
+/// process alone does not count: others may join it.
+pub fn current_process_exiting() -> bool {
+    crate::task::with_task_ref(current_task_id(), |t| {
+        t.group_exiting.load(Ordering::Acquire) || t.group_exec.is_exiting()
+    })
+    .unwrap_or(false)
 }
 
 /// [`current_task_fatal_signal_pending`] for an explicit task. The pending
@@ -16484,15 +16517,7 @@ fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     // BETWEEN consecutive sigtimedwaits, where the nop-handler sigreturn
     // chain would otherwise drain the waiter's queue (and eat stress-ng
     // --sigrt's shutdown marker).
-    let sigwait_reserved = crate::user_task::current_user_task()
-        .map(|u| {
-            // SAFETY: in-flight task's poller-pinned UserTaskCtx; atomic load only.
-            unsafe {
-                (*u).sigwait_set.load(Ordering::Acquire)
-                    | (*u).sigwait_reserve.load(Ordering::Acquire)
-            }
-        })
-        .unwrap_or(0);
+    let sigwait_reserved = sigwait_reserved();
     // SIGKILL(9)/SIGSTOP(19) are unblockable AND unwaitable: Linux never lets a
     // signal mask OR a sigtimedwait set/reservation swallow them. The mask
     // already strips them at sigprocmask time, but `sigwait_reserved` does not —
@@ -19628,6 +19653,9 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Mount, "mount", RawFnHandler(sys_mount));
     table.install_raw(Syscall::Umount2, "umount2", RawFnHandler(sys_umount2));
     table.install_raw(Syscall::Quotactl, "quotactl", RawFnHandler(sys_quotactl));
+    // x86_64 only: the variants have no aarch64 wire number.
+    table.install_raw(Syscall::Swapon, "swapon", RawFnHandler(sys_swapon));
+    table.install_raw(Syscall::Swapoff, "swapoff", RawFnHandler(sys_swapoff));
     table.install_raw(Syscall::Statfs, "statfs", RawFnHandler(sys_statfs));
     table.install_raw(Syscall::Fstatfs, "fstatfs", RawFnHandler(sys_fstatfs));
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
@@ -21044,6 +21072,7 @@ mod aio {
             let removed = with_task_ctxs(tid, |m| m.remove(&id));
             if let (Some(removed), Some(as_ref)) = (removed, current_address_space()) {
                 if let Some(page) = removed.libaio_guard_page {
+                    let _quiesced = as_ref.quiesce_swap();
                     let _ = as_ref.unmap_region(narf_memory::VirtAddr::new(page));
                 }
             }
@@ -21061,6 +21090,7 @@ mod aio {
         let removed = with_task_ctxs(tid, |m| m.remove(&ctx_id));
         if let Some(gone) = removed {
             if let (Some(page), Some(as_ref)) = (gone.libaio_guard_page, current_address_space()) {
+                let _quiesced = as_ref.quiesce_swap();
                 let _ = as_ref.unmap_region(narf_memory::VirtAddr::new(page));
             }
             aio_refund(gone.nr_events);
@@ -21142,6 +21172,9 @@ mod aio {
         // Clone ops out, then run the blocking write outside the lock — same
         // non-reentrant / park-with-lock-held hazard as do_pread.
         let ops = fd::with_table(tid, |t| t.get(fd_no).map(|e| e.ops.clone())).flatten();
+        if let Some(Err(errno)) = ops.as_ref().map(|ops| super::swapfile_check(ops.as_ref())) {
+            return -errno;
+        }
         let stamp = crate::mapped_file::write_stamp();
         let outcome = ops.as_ref().map(|ops| {
             poll_blocking(ops.write(offset, &kbuf))
@@ -22091,6 +22124,8 @@ mod handler_sys_stat_linux;
 mod handler_sys_statfs;
 #[path = "sys_statx.rs"]
 mod handler_sys_statx;
+#[path = "sys_swapon.rs"]
+mod handler_sys_swapon;
 #[path = "sys_symlink.rs"]
 mod handler_sys_symlink;
 #[path = "sys_symlinkat.rs"]
@@ -22462,6 +22497,7 @@ pub(crate) use {
     handler_sys_socketpair::sys_socketpair,
     handler_sys_splice::sys_splice,
     handler_sys_statfs::sys_statfs,
+    handler_sys_swapon::{device_holds_swap, sys_swapoff, sys_swapon},
     handler_sys_symlink::{symlink_absolute, sys_symlink},
     handler_sys_symlinkat::sys_symlinkat,
     handler_sys_sync::sys_sync,

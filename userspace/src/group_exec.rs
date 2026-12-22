@@ -125,6 +125,10 @@ impl GroupExec {
         self.state.load(Ordering::SeqCst) != IDLE
     }
 
+    pub(crate) fn is_exiting(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == EXITING
+    }
+
     /// Claim the group for an exit by `task`, as `do_group_exit` does under
     /// `siglock`. False if an exec by another thread came first: then the
     /// exec only ends `task`.

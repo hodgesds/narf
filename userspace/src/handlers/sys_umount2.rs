@@ -268,7 +268,13 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
             || propagated_unmount_busy(target.as_str())
             // A shared mapping of one of its files holds the mount, as
             // `vma->vm_file` does on Linux.
-            || device.is_some_and(crate::mapped_file::device_mapped))
+            || device.is_some_and(crate::mapped_file::device_mapped)
+            // And so does an active swap file: swapon keeps it open.
+            || device.is_some_and(|device| {
+                narf_filesystem::swapfile::any_file_on(device, |path| {
+                    path_at_or_under(path, target.as_str())
+                })
+            }))
     {
         ctx.set_return(fail(EBUSY));
         return;

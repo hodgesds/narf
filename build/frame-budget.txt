@@ -48,7 +48,6 @@ miniz_oxide::deflate::core::HuffmanOxide::optimize_table # compression workspace
 narf_drivers_wireless_ath11k::ath11k::iface::register_pci_netdev # driver probe/attach cold path; large bring-up state by value, runs once at bind
 narf_userspace::abi_test_support::with_memfs # kernel-test harness setup frame; test-only composition, not shipped behaviour
 narf_drivers_wireless_ath10k::ath10k::pci::boot_task::{{closure}} # probe/boot async state machine holding bmi, firmware image and boot session by value across download awaits; shrink by boxing the boot session or splitting stages
-<narf_filesystem::devfs_input::InputEventFile as narf_filesystem::FileOps>::ioctl # evdev ioctl dispatch inlining per-arm caps snapshot copies; shrink by splitting arms into helpers
 narf_drivers_net_ixgbe::ixgbe::Ixgbe::bring_up_with_config # driver probe/attach cold path; large bring-up state by value, runs once at bind
 <narf_drivers_wireless_core::future_heap::HeapFuture<F> as core::future::future::Future>::poll # poll inlines the heap-retained rtl8xxxu park/resume_parked state machine (29464 bytes, ci 50467393407); shrink by type-erasing the inner future or splitting the park stages
 aarch64 narf_drivers_wireless_rtw::rtw89::pci_reset::<impl narf_drivers_wireless_rtw::rtw89::startup::Startup>::claim_reset # driver probe/attach cold path; large bring-up state by value, runs once at bind (aarch64 frame only)

@@ -68,8 +68,10 @@ pub struct ZswapConfig {
     pub accept_threshold_percent: u8,
     /// `shrinker_enabled`: allow writeback demotion under pressure.
     pub shrinker_enabled: bool,
-    /// `exclusive_loads`: evict a cached page when it is faulted in
-    /// (Linux default), rather than keeping the compressed copy.
+    /// `exclusive_loads`: do not keep the compressed copy of a page that was
+    /// faulted in (Linux default). There is no swap cache here to keep one
+    /// for, so the copy always goes when the fault frees the slot, whatever
+    /// this says; until then another address space may still read it.
     pub exclusive_loads: bool,
 }
 
@@ -444,9 +446,6 @@ impl<B: SwapBackend> SwapBackend for ZswapBackend<B> {
                     .load(handle, out)
                     .map_err(|_| SwapError::SlotNotFound)?;
                 inner.stats.pool_loads += 1;
-                if inner.config.exclusive_loads {
-                    inner.evict(slot.raw());
-                }
                 return Ok(());
             }
         }
@@ -470,6 +469,11 @@ impl<B: SwapBackend> SwapBackend for ZswapBackend<B> {
             }
         }
         self.block.discard_batch(slots);
+    }
+
+    fn discard_range(&self, base: SwapSlot, slots: u64) {
+        // Slots nothing uses have no copy in the pool.
+        self.block.discard_range(base, slots);
     }
 
     fn reclaimable_pages(&self) -> usize {

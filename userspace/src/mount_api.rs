@@ -685,7 +685,8 @@ fn filesystem_reconfigure_options(context: &FsContext) -> String {
 ///
 /// LINUX-GAP: a read-write -> read-only transition does not run
 /// `sb_prepare_remount_readonly` (NARF does not count a superblock's
-/// writers), so it never answers -EBUSY for a file still open for write.
+/// writers), so of the files still open for write only an active swap file
+/// answers -EBUSY.
 pub(crate) fn reconfigure_super(
     fs: &Arc<dyn FsInstance>,
     sb_flags: u64,
@@ -695,6 +696,9 @@ pub(crate) fn reconfigure_super(
     use narf_filesystem::sb_flags as sb;
     if sb_mask & !sb::RMT_MASK != 0 {
         return Err(EINVAL);
+    }
+    if sb_mask & sb_flags & sb::RDONLY != 0 && narf_filesystem::swapfile::any_in(fs) {
+        return Err(EBUSY);
     }
     // Every disk filesystem's `->reconfigure` starts with `sync_filesystem`
     // (`fat_reconfigure`, `ext2_reconfigure`, `btrfs_reconfigure`, ext4 and

@@ -378,15 +378,16 @@ fn make_intel_synthetic_mmio(
 }
 
 fn smoke_intel_pch_recognises_bringup_hids() -> TestResult {
-    // The bring-up target group covers Tiger Lake → Meteor Lake.
-    // Guard against the table getting trimmed for any of them.
+    // Guard the per-community driver's HID list against getting
+    // trimmed. Names follow Linux's acpi_device_id tables; the tabled
+    // ones are probed by `intel_pinctrl` instead.
     for required in [
-        "INT34BB", // Tiger Lake
-        "INT3450", // Comet Lake / Cannon Lake-LP
-        "INT34C8", // Raptor Lake-S
-        "INT34C9", // Raptor Lake-P / Alder Lake-P
-        "INT37FF", // Meteor Lake
-        "INT3454", // Cannon Lake LP
+        "INT34BB", // Cannon Lake-LP
+        "INT3450", // Cannon Lake-H
+        "INT34C8", // Jasper Lake
+        "INT34C9", // not in Linux's pinctrl tables
+        "INT37FF", // not in Linux's pinctrl tables
+        "INT3454", // not in Linux's pinctrl tables
         "INT3452", // Apollo Lake
     ] {
         if !intel_recognised_hids().contains(&required) {
