@@ -666,11 +666,13 @@ fn try_route_gsi(gsi: u32, flags: u8, ctrls: alloc::vec::Vec<Arc<IntelPchGpio>>)
     // allocator and its handler (`gpio_gsi_bridge`) was installed just
     // above, before the GSI is unmasked — so once the IOAPIC routes
     // `gsi` to `vector`, any delivered interrupt has a valid handler to
-    // run. `polarity | trigger` are the canonical IOAPIC flag constants
-    // for the decoded `_CRS` ExtendedIrq flags.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe {
-        narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags);
+    // run. `ioapic_flags` are the canonical IOAPIC flag constants for
+    // the decoded `_CRS` ExtendedIrq flags.
+    let routed = unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags) };
+    if !routed {
+        let _ = narf_interrupts::remove_handler(vector, "intel-pch-gpio", vector as u64);
+        let _ = narf_interrupts::vector::free(vector);
+        GSI_MAPPING.lock().remove(&vector);
     }
 }
 

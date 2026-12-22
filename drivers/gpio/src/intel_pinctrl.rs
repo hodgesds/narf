@@ -46,7 +46,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use narf_interrupts::IrqStatus;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -483,7 +483,9 @@ impl GpioController for IntelPinctrl {
     }
 
     fn read_pin(&self, gpio: u16) -> Result<bool, GpioError> {
-        let pad = self.pad(gpio)?;
+        // Linux fails the request (and so the OpRegion read) for a pad
+        // another agent owns.
+        let pad = self.owned_pad(gpio)?;
         let addr = self.padcfg(pad, 0).ok_or(GpioError::InvalidPin)?;
         // SAFETY: PADCFG0 bounded to the community window by `reg`.
         let v = unsafe { narf_arch::mmio::read32(addr) };
@@ -607,18 +609,22 @@ impl GpioController for IntelPinctrl {
 /// Most Intel GPIO devices with a routed interrupt line.
 const MAX_ROUTED: usize = 4;
 
-/// A routed controller: lock-free, so the interrupt path never waits
-/// on task context and consumer handlers never run under a lock.
+/// A routed controller, found without a lock so the interrupt path
+/// never waits on task context. (`dispatch_irq` itself takes the
+/// controller's IRQ-safe register lock briefly, as Linux's raw spinlock,
+/// and calls consumer handlers with no lock held.)
 struct RoutedSlot {
     /// Leaked `Arc<IntelPinctrl>` (`Arc::into_raw`), null = free.
     ctrl: AtomicPtr<IntelPinctrl>,
     vector: AtomicU8,
+    gsi: AtomicU32,
 }
 
 static SLOTS: [RoutedSlot; MAX_ROUTED] = [const {
     RoutedSlot {
         ctrl: AtomicPtr::new(core::ptr::null_mut()),
         vector: AtomicU8::new(0),
+        gsi: AtomicU32::new(0),
     }
 }; MAX_ROUTED];
 
@@ -627,7 +633,8 @@ static SLOTS: [RoutedSlot; MAX_ROUTED] = [const {
 /// controller under the ACPI path and route its interrupt. Returns 1
 /// when a controller was registered.
 pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
-    if narf_aml::device_status(path).is_ok_and(|sta| sta & 1 == 0) {
+    // Present or functional (Linux `acpi_device_is_present`).
+    if narf_aml::device_status(path).is_ok_and(|sta| sta & 0b1001 == 0) {
         return 0;
     }
     let Some(res) = crate::intel_pch::decode_ctrl_crs(path) else {
@@ -679,8 +686,16 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
         return 0;
     }
     let ctrl = Arc::new(IntelPinctrl::new(String::from(path), soc, regs));
+    let registered: Arc<dyn GpioController> = ctrl.clone();
+    let kept = crate::registry::register_unique(registered.clone());
+    if !Arc::ptr_eq(&kept, &registered) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-pinctrl: {path}: a GPIO controller is already registered under this name"
+        );
+        return 0;
+    }
     ctrl.mask_all();
-    crate::registry::register_unique(ctrl.clone());
     let _ = writeln!(
         narf_console::Writer,
         "  intel-pinctrl: {path} ({hid}, {}): {live}/{} communities, {} GPIOs",
@@ -713,31 +728,58 @@ pub(crate) fn ioapic_flags(acpi_flags: u8) -> u32 {
 
 #[cfg(target_arch = "x86_64")]
 fn route_gsi(path: &str, gsi: u32, flags: u8, ctrl: Arc<IntelPinctrl>) {
-    let Some(slot) = SLOTS
+    // One IOAPIC entry per GSI: a second device on the same line would
+    // take the first one's entry over.
+    if SLOTS
         .iter()
-        .find(|s| s.ctrl.load(Ordering::Acquire).is_null())
-    else {
+        .any(|s| !s.ctrl.load(Ordering::Acquire).is_null() && s.gsi.load(Ordering::Acquire) == gsi)
+    {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-pinctrl: {path}: GSI {gsi} already routed to another GPIO device"
+        );
+        return;
+    }
+    let Ok(vector) = narf_interrupts::vector::alloc() else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-pinctrl: {path}: no interrupt vector free"
+        );
+        return;
+    };
+    let raw = Arc::into_raw(ctrl).cast_mut();
+    let Some(slot) = SLOTS.iter().find(|s| {
+        s.ctrl
+            .compare_exchange(
+                core::ptr::null_mut(),
+                raw,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }) else {
+        let _ = narf_interrupts::vector::free(vector);
+        // SAFETY: `raw` came from `Arc::into_raw` above and no slot took it.
+        drop(unsafe { Arc::from_raw(raw) });
         let _ = writeln!(
             narf_console::Writer,
             "  intel-pinctrl: {path}: more than {MAX_ROUTED} routed controllers"
         );
         return;
     };
-    let Ok(vector) = narf_interrupts::vector::alloc() else {
-        return;
-    };
+    // The handler isn't installed yet, so nothing can match this slot
+    // before its vector and GSI are set.
     slot.vector.store(vector, Ordering::Release);
-    let raw = Arc::into_raw(ctrl).cast_mut();
-    slot.ctrl.store(raw, Ordering::Release);
+    slot.gsi.store(gsi, Ordering::Release);
     narf_interrupts::install_handler_named(vector, "intel-pinctrl", u64::from(vector), on_vector);
     // SAFETY: `vector` is freshly allocated and its handler installed
     // above, before the GSI is routed and unmasked.
     let routed =
         unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, vector, 0, ioapic_flags(flags)) };
     if !routed {
+        slot.ctrl.store(core::ptr::null_mut(), Ordering::Release);
         let _ = narf_interrupts::remove_handler(vector, "intel-pinctrl", u64::from(vector));
         let _ = narf_interrupts::vector::free(vector);
-        slot.ctrl.store(core::ptr::null_mut(), Ordering::Release);
         // SAFETY: `raw` came from `Arc::into_raw` above and was taken
         // back out of the slot, which the handler no longer reaches.
         drop(unsafe { Arc::from_raw(raw) });
@@ -753,7 +795,7 @@ fn route_gsi(_path: &str, _gsi: u32, _flags: u8, _ctrl: Arc<IntelPinctrl>) {}
 
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn on_vector(cookie: u64) -> IrqStatus {
-    // IRQ context: no allocation, no locks.
+    // IRQ context: no allocation; slots are found without a lock.
     let mut handled = IrqStatus::None;
     for slot in &SLOTS {
         let ctrl = slot.ctrl.load(Ordering::Acquire);
