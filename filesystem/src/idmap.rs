@@ -21,7 +21,7 @@
 //! The wrappers forward every method, including `as_any` and the identities
 //! ([`DirOps::dcache_identity`], [`FileOps::mmap_backing_identity`]): a file
 //! is the same file through every mount of it. **A method added to one of the
-//! traits has to be forwarded here too.**
+//! traits, [`IoctlContext`] included, has to be forwarded here too.**
 //!
 //! LINUX-GAP: an access list entry for an id the mapping leaves out is left
 //! out of the list. It matches nobody either way, but Linux shows it with id
@@ -39,9 +39,9 @@ use crate::posix_acl::{
 use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, IoctlContext, MmapBacking,
-    MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry,
-    RemoteMm, ReservedFd, Stat,
+    FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InstallFdError, IoctlContext,
+    MmapBacking, MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind, ReadOptions,
+    ReaddirEntry, RemoteMm, ReservedFd, Stat,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -1343,6 +1343,30 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn process_id(&self) -> u32 {
         self.inner.process_id()
+    }
+
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+        self.inner.sync_file_fences(fd)
+    }
+
+    fn install_sync_file(
+        &self,
+        fences: Vec<Arc<dyn DrmFence>>,
+        report: &mut dyn FnMut(i32) -> Result<(), FsError>,
+    ) -> Result<i32, InstallFdError> {
+        self.inner.install_sync_file(fences, report)
+    }
+
+    fn restart_after(&self, repoll_ns: u64) -> bool {
+        self.inner.restart_after(repoll_ns)
+    }
+
+    fn restart_on(
+        &self,
+        repoll_ns: u64,
+        make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
+    ) -> bool {
+        self.inner.restart_on(repoll_ns, make_hint)
     }
 
     fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {

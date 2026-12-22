@@ -2241,8 +2241,8 @@ returns the filesystem below it and the map. A bind or clone keeps the mapping.
   directory that stores a node it is handed (`link_node`).
 - `FsInstance::user_ns` / `set_user_ns` hold the user namespace a filesystem
   was mounted from (`s_user_ns`), where it keeps one: tmpfs does.
-- A method added to `FileOps`, `DirOps` or `FsInstance` has to be forwarded in
-  `idmap.rs`.
+- A method added to `FileOps`, `DirOps`, `FsInstance` or `IoctlContext` has to be
+  forwarded in `idmap.rs`.
 
 LINUX-GAP: an ACL entry for an id without a counterpart is left out, where
 Linux shows it with id -1.

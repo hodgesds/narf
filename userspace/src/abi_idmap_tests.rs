@@ -149,10 +149,7 @@ fn create(path: &core::ffi::CStr) -> Option<i64> {
 }
 
 fn chown(path: &core::ffi::CStr, id: u32) -> Option<i64> {
-    call(
-        Syscall::Chown.raw(),
-        a2(path.as_ptr() as u64, u64::from(id), u64::from(id)),
-    )
+    call_chown(path.as_ptr() as u64, u64::from(id), u64::from(id))
 }
 
 /// Run `body` with a tmpfs at `/abi-idmap` that has the file `f`, and an empty
@@ -191,8 +188,8 @@ fn smoke_abi_idmap_mount_shows_and_stores_mapped_owners() -> TestResult {
             return Err("attaching an ID-mapped mount failed");
         }
         let map = mapping_fd()?;
-        if setattr(tree, MOUNT_ATTR_IDMAP, 0, map) != Some(EINVAL) {
-            return Err("the mount behind an fd cannot be ID-mapped once it is attached");
+        if setattr(tree, MOUNT_ATTR_IDMAP, 0, map) != Some(EPERM) {
+            return Err("a mount that was attached with a mapping cannot get another");
         }
         close(tree);
         if owners(c"/abi-idmap-to/f") != Some((FIRST, FIRST))
@@ -260,6 +257,20 @@ fn smoke_abi_idmap_refusals() -> TestResult {
             return Err("an attached mount cannot be ID-mapped");
         }
 
+        // Nor can the mount behind an fd once it is attached.
+        if attach(tree, c"/abi-idmap-to") != Some(0)
+            || setattr(tree, MOUNT_ATTR_IDMAP, 0, map) != Some(EINVAL)
+        {
+            return Err("a mount attached since its fd was made cannot be ID-mapped");
+        }
+        if call(
+            Syscall::Umount2.raw(),
+            a1(c"/abi-idmap-to".as_ptr() as u64, 0),
+        ) != Some(0)
+        {
+            return Err("unmounting the attached clone failed");
+        }
+
         // `FS_ALLOW_IDMAP`.
         if mount(c"ramfs", c"/abi-idmap-to") != Some(0) {
             return Err("mounting a ramfs failed");
@@ -316,10 +327,7 @@ kernel_test_in!("syscall_abi", smoke_abi_idmap_replaced_on_a_clone_only);
 fn smoke_abi_idmap_unmapped_owner_is_left_alone() -> TestResult {
     with_tmpfs(|| {
         if chown(c"/abi-idmap/f", 5000) != Some(0)
-            || call(
-                Syscall::Chmod.raw(),
-                a1(c"/abi-idmap/f".as_ptr() as u64, 0o600),
-            ) != Some(0)
+            || call_chmod(c"/abi-idmap/f".as_ptr() as u64, 0o600) != Some(0)
         {
             return Err("could not set up a file of another user");
         }
@@ -334,29 +342,29 @@ fn smoke_abi_idmap_unmapped_owner_is_left_alone() -> TestResult {
             c"/abi-idmap-to/f".as_ptr() as u64,
             c"/abi-idmap-to/g".as_ptr() as u64,
         );
-        if call(Syscall::Unlink.raw(), a0(f)) != Some(EOVERFLOW)
-            || call(Syscall::Rename.raw(), a1(f, g)) != Some(EOVERFLOW)
-            || call(Syscall::Link.raw(), a1(f, g)) != Some(EOVERFLOW)
-            || call(Syscall::Chmod.raw(), a1(f, 0o666)) != Some(EOVERFLOW)
+        if call_unlink(f) != Some(EOVERFLOW)
+            || call_rename(f, g) != Some(EOVERFLOW)
+            || call_link(f, g) != Some(EOVERFLOW)
+            || call_chmod(f, 0o666) != Some(EOVERFLOW)
         {
             return Err("a file whose owner the mount does not map was not EOVERFLOW");
         }
         const R_OK: u64 = 4;
         let opened = call(Syscall::Openat.raw(), a3(AT_FDCWD, f, 0, 0));
-        if opened != Some(EACCES) || call(Syscall::Access.raw(), a1(f, R_OK)) != Some(EACCES) {
+        if opened != Some(EACCES) || call_access(f, R_OK) != Some(EACCES) {
             return Err("no capability reaches a file whose owner the mount does not map");
         }
         if owners(c"/abi-idmap/f") != Some((5000, 5000)) {
             return Err("a refused call changed the file");
         }
         // Each of the two is replaced on its own (`chown_ok`, `chgrp_ok`).
-        if call(Syscall::Chown.raw(), a2(f, u64::from(FIRST), u64::MAX)) != Some(EOVERFLOW)
+        if call_chown(f, u64::from(FIRST), u64::MAX) != Some(EOVERFLOW)
             || chown(c"/abi-idmap-to/f", FIRST + 1) != Some(0)
             || owners(c"/abi-idmap/f") != Some((1, 1))
         {
             return Err("chown could not give the file an owner the mount maps");
         }
-        if call(Syscall::Unlink.raw(), a0(f)) != Some(0) {
+        if call_unlink(f) != Some(0) {
             return Err("unlinking a file with a mapped owner failed");
         }
         Ok(())

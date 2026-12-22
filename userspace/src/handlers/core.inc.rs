@@ -4838,6 +4838,8 @@ const SEEK_END: u64 = 2;
 fn unlink_errno(e: narf_filesystem::FsError) -> u64 {
     use narf_filesystem::FsError;
     let code: i64 = match e {
+        // An owner the mount, or an overlay's layer, does not map.
+        FsError::Overflow => -EOVERFLOW,
         FsError::NotFound => -ENOENT,    // may_delete_dentry: d_is_negative
         FsError::InvalidPath => -EISDIR, // may_delete_dentry: d_is_dir(victim)
         // `inode_permission(idmap, dir, MAY_WRITE | MAY_EXEC)`, whose two
@@ -4906,6 +4908,8 @@ fn bind_errno(e: narf_filesystem::FsError) -> u64 {
 fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
     use narf_filesystem::FsError;
     let code: i64 = match e {
+        // An owner the mount, or an overlay's layer, does not map.
+        FsError::Overflow => -EOVERFLOW,
         FsError::NotFound => -ENOENT,
         // ENOTEMPTY rather than the EBUSY `vfs_rmdir` uses for a mountpoint:
         // NARF's directory backends signal a non-empty victim as `Busy`, and
@@ -4943,6 +4947,8 @@ fn rmdir_errno(e: narf_filesystem::FsError) -> u64 {
 fn rename_errno(e: narf_filesystem::FsError) -> u64 {
     use narf_filesystem::FsError;
     let code: i64 = match e {
+        // An owner the mount, or an overlay's layer, does not map.
+        FsError::Overflow => -EOVERFLOW,
         FsError::NotFound => -ENOENT,
         // The backends (memfs `validate_replacement`, ext2's empty check)
         // report a non-empty destination DIRECTORY as `Busy`; `->rename`
@@ -5532,10 +5538,9 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
         return;
     }
     // `may_linkat`: "Inode writeback is not safe when the uid or gid are
-    // invalid." Only a file of an ID-mapped mount can have such an owner.
-    if current_fs_arc_at(&old_path).is_some_and(|fs| fs.idmapped().is_some())
-        && resolve_file_absolute_ext(&old_path, false)
-            .is_some_and(|file| narf_filesystem::has_unmapped_id(file.owners()))
+    // invalid."
+    if resolve_file_absolute_ext(&old_path, false)
+        .is_some_and(|file| narf_filesystem::has_unmapped_id(file.owners()))
     {
         ctx.set_return(errno_ret(EOVERFLOW));
         return;
@@ -5605,6 +5610,7 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
                 | narf_filesystem::FsError::Corrupted
                 | narf_filesystem::FsError::BadChecksum
                 | narf_filesystem::FsError::NoSpace
+                | narf_filesystem::FsError::Overflow
                 | narf_filesystem::FsError::Io(_)),
             ))) => ctx.set_return(SyscallReturn::ok((-copy_fs_errno(error)) as u64)),
             _ => ctx.set_return(errno_ret(EXDEV)),
@@ -5674,11 +5680,15 @@ fn link_fd_node_impl(task: u64, src_fd: u32, new_path: &str) -> i64 {
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -path_lookup_errno(new_path, None);
     };
-    // `do_linkat`: `if (old_path.mnt != path.mnt) return -EXDEV;`. The mounts
-    // themselves are not compared (LINUX-GAP), but the file must not get the
-    // other's ID mapping.
-    let target = current_fs_arc_at(dir_path).and_then(|fs| fs.idmapped());
-    if node.unmapped().is_some() != target.is_some() {
+    // `filename_create` reports a name that exists before all of these.
+    if namespace_node_kind(new_path).is_ok() {
+        return -EEXIST;
+    }
+    // `do_linkat`: `if (old_path.mnt != path.mnt) return -EXDEV;`. Two mounts
+    // of a filesystem may differ in their ID mapping.
+    if crate::mqueue::fd_mount_id(task, src_fd)
+        .is_some_and(|mount| current_mount_id_at(dir_path) != Some(mount))
+    {
         return -EXDEV;
     }
     // `may_linkat`, then `may_create`.

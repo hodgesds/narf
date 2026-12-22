@@ -457,9 +457,15 @@ fn set_detached_attr(
     };
     let before = match attr.idmap {
         IdmapChange::Keep => alloc::vec::Vec::new(),
-        // The fd's mount was attached: "already been visible in the filesystem
-        // hierarchy".
-        _ => with_mounts(|mounts| mounts.get(&mid).map(filesystems)).ok_or(EINVAL)?,
+        // An fd whose mount was attached since: "Mount already has an
+        // idmapping", or "already been visible in the filesystem hierarchy".
+        _ => match with_mounts(|mounts| mounts.get(&mid).map(filesystems)) {
+            Some(before) => before,
+            None if mount_object(file).is_some_and(|file| file.root().is_idmapped()) => {
+                return Err(EPERM);
+            }
+            None => return Err(EINVAL),
+        },
     };
     for fs in &before {
         can_idmap_mount(&attr.idmap, fs, replace)?;
@@ -512,9 +518,7 @@ fn set_detached_attr(
         }
     };
     if !replaced.is_empty() {
-        let file = file
-            .and_then(|file| file.as_any())
-            .and_then(|any| any.downcast_ref::<MountObjectFile>());
+        let file = mount_object(file);
         let fs = with_mounts(|mounts| mounts.get(&mid).map(|mount| mount.fs.clone()));
         if let (Some(file), Some(fs)) = (file, fs) {
             let root = MountRoot::of(&fs);
@@ -524,6 +528,10 @@ fn set_detached_attr(
     }
     drop(replaced);
     Ok(())
+}
+
+fn mount_object(file: Option<&dyn FileOps>) -> Option<&MountObjectFile> {
+    file?.as_any()?.downcast_ref()
 }
 
 /// Linux fdget: the operation owns a file reference even if another thread
@@ -793,6 +801,16 @@ enum MountRoot {
 }
 
 impl MountRoot {
+    /// Whether it shows its mount's ID mapping.
+    fn is_idmapped(&self) -> bool {
+        const INVALID: u32 = narf_filesystem::idmap::INVALID_ID;
+        match self {
+            // Every mapping leaves this id out, and nothing else does.
+            Self::Directory(dir) => !dir.can_own(INVALID, INVALID),
+            Self::File(file) => file.unmapped().is_some(),
+        }
+    }
+
     fn of(fs: &Arc<dyn FsInstance>) -> Self {
         fs.root_file()
             .map_or_else(|| Self::Directory(fs.root()), Self::File)
