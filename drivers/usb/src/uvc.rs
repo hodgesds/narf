@@ -1125,57 +1125,68 @@ pub fn parse_vc_control_units(vc_cs_blob: &[u8]) -> VcControlUnits {
     (ct, pu)
 }
 
-/// One descriptor-advertised control with its hardware-reported
-/// range, ready to install as a V4L2 [`ControlState`].
-#[derive(Debug)]
-pub struct BoundUvcControl {
-    pub id: narf_drivers_video::uvc::ControlId,
-    /// Payload length in bytes (1, 2, or 4) from GET_LEN.
-    pub len: u8,
-    pub state: narf_drivers_video::v4l2_ioctl::ControlState,
-}
+pub use crate::uvc_ctrl::BoundUvcControl;
 
-/// Issue one UVC GET_* control query and return the payload bytes.
-/// `None` on transfer failure or a short read — the caller skips
-/// that control rather than advertising a range it never read.
-async fn query_control<T: UvcTransport>(
-    transport: &T,
+/// The VideoControl interface's EP0 on a live (or fixture) transport, as the
+/// shared control code ([`crate::uvc_ctrl`]) addresses it.
+struct VcPipe<'t, T: UvcTransport> {
+    transport: &'t T,
     slot_id: u8,
     vc_iface: u8,
-    request: u8,
-    selector: u8,
-    unit_id: u8,
-    len: usize,
-) -> Option<Vec<u8>> {
-    use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value};
-    let mut buf = alloc::vec![0u8; len];
-    let n = transport
-        .control_in(
-            slot_id,
-            bm_request_type(request),
-            request,
-            w_value(selector),
-            w_index(unit_id, vc_iface),
-            &mut buf,
-        )
-        .await
-        .ok()?;
-    if n < len {
-        return None;
+}
+
+impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for VcPipe<'_, T> {
+    fn get<'a>(
+        &'a self,
+        request: u8,
+        selector: u8,
+        unit: u8,
+        buf: &'a mut [u8],
+    ) -> impl Future<Output = Result<usize, ()>> + Send + 'a {
+        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value};
+        async move {
+            self.transport
+                .control_in(
+                    self.slot_id,
+                    bm_request_type(request),
+                    request,
+                    w_value(selector),
+                    w_index(unit, self.vc_iface),
+                    buf,
+                )
+                .await
+                .map_err(|_| ())
+        }
     }
-    buf.truncate(n);
-    Some(buf)
+
+    fn set<'a>(
+        &'a self,
+        selector: u8,
+        unit: u8,
+        data: &'a [u8],
+    ) -> impl Future<Output = Result<(), ()>> + Send + 'a {
+        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value, SET_CUR};
+        async move {
+            self.transport
+                .control_out(
+                    self.slot_id,
+                    bm_request_type(SET_CUR),
+                    SET_CUR,
+                    w_value(selector),
+                    w_index(unit, self.vc_iface),
+                    data,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|_| ())
+        }
+    }
 }
 
 /// Query the hardware ranges for every control the PU/CT bitmaps
-/// advertise and build the V4L2 control list from them.
-///
-/// Per control, in order: GET_LEN (the 2-byte length answer, UVC 1.5
-/// §A.8 — the device itself reports the payload size, so no size is
-/// ever assumed), then GET_MIN / GET_MAX / GET_DEF / GET_CUR at that
-/// length, and GET_RES for the step (a failed GET_RES falls back to
-/// step 1, the V4L2 default step). Any failure, an unsupported
-/// length, or an inverted `[min, max]` range skips that control.
+/// advertise and build the V4L2 control list from them
+/// ([`crate::uvc_ctrl::query_controls`]: each control is read the way
+/// its V4L2 type needs, and one whose answers fail is skipped).
 /// Returns `(bound_controls, pu_unit_id, ct_unit_id)`.
 pub async fn query_uvc_controls<T: UvcTransport>(
     transport: &T,
@@ -1183,189 +1194,85 @@ pub async fn query_uvc_controls<T: UvcTransport>(
     vc_iface: u8,
     vc_cs_blob: &[u8],
 ) -> (Vec<BoundUvcControl>, u8, u8) {
-    use narf_drivers_video::uvc::control::{
-        decode_control_value, supported_controls, GET_CUR, GET_DEF, GET_LEN, GET_MAX, GET_MIN,
-        GET_RES,
-    };
     let (ct, pu) = parse_vc_control_units(vc_cs_blob);
     let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
     let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
-    let mut out = Vec::new();
-    for id in supported_controls(pu_bitmap, ct_bitmap) {
-        let Some((unit_id, selector)) =
-            narf_drivers_video::uvc::route_control(id, pu_unit_id, ct_unit_id)
-        else {
-            continue;
-        };
-        // GET_LEN answers a 2-byte little-endian length.
-        let len_bytes = match query_control(
-            transport, slot_id, vc_iface, GET_LEN, selector, unit_id, 2,
-        )
-        .await
-        {
-            Some(b) => b,
-            None => continue,
-        };
-        let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
-        if !matches!(len, 1 | 2 | 4) {
-            continue;
-        }
-        let (Some(min_b), Some(max_b), Some(def_b), Some(cur_b)) = (
-            query_control(
-                transport, slot_id, vc_iface, GET_MIN, selector, unit_id, len,
-            )
-            .await,
-            query_control(
-                transport, slot_id, vc_iface, GET_MAX, selector, unit_id, len,
-            )
-            .await,
-            query_control(
-                transport, slot_id, vc_iface, GET_DEF, selector, unit_id, len,
-            )
-            .await,
-            query_control(
-                transport, slot_id, vc_iface, GET_CUR, selector, unit_id, len,
-            )
-            .await,
-        ) else {
-            continue;
-        };
-        let (Some(min), Some(max), Some(def), Some(cur)) = (
-            decode_control_value(&min_b),
-            decode_control_value(&max_b),
-            decode_control_value(&def_b),
-            decode_control_value(&cur_b),
-        ) else {
-            continue;
-        };
-        if min > max {
-            continue;
-        }
-        // GET_RES (step); a device that cannot answer it gets step 1.
-        let step = query_control(
-            transport, slot_id, vc_iface, GET_RES, selector, unit_id, len,
-        )
-        .await
-        .and_then(|b| decode_control_value(&b))
-        .filter(|&s| s > 0)
-        .unwrap_or(1);
-        let value = cur.clamp(min, max);
-        out.push(BoundUvcControl {
-            id,
-            len: len as u8,
-            state: narf_drivers_video::v4l2_ioctl::ControlState {
-                id: id.v4l2_id(),
-                name: id.name(),
-                min,
-                max,
-                step,
-                default: def,
-                value,
-            },
-        });
-    }
-    (out, pu_unit_id, ct_unit_id)
+    let pipe = VcPipe {
+        transport,
+        slot_id,
+        vc_iface,
+    };
+    let bound =
+        crate::uvc_ctrl::query_controls(&pipe, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+    (bound, pu_unit_id, ct_unit_id)
+}
+
+/// The bound control for V4L2 id `id` on `/dev/video<node>`: the
+/// transfer target and the control's length and unit ids.
+fn bound_control_for(
+    node: usize,
+    id: u32,
+) -> Result<(narf_drivers_video::uvc::ControlId, u8, u8, u8, u8, u8), i64> {
+    let control_id = narf_drivers_video::uvc::ControlId::from_v4l2_id(id).ok_or(ERRNO_ENODEV)?;
+    let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+    let devices = UVC_DEVICES.lock();
+    let device = devices
+        .get(idx)
+        .filter(|device| !device.detached)
+        .ok_or(ERRNO_ENODEV)?;
+    let entry = device
+        .controls
+        .iter()
+        .find(|c| c.id == control_id)
+        .ok_or(ERRNO_ENODEV)?;
+    Ok((
+        control_id,
+        entry.len,
+        device.slot_id,
+        device.vc_iface,
+        device.pu_unit_id,
+        device.ct_unit_id,
+    ))
 }
 
 /// Transport-generic GET_CUR for one V4L2 control id on `/dev/video<node>`.
 /// Resolves the node to its bound device, routes the id through
 /// `route_control` to the owning unit/selector, and issues the
-/// hardware GET_CUR. Returns the device-reported value, or the
+/// hardware GET_CUR. Returns the device-reported value as the V4L2
+/// value (an auto-exposure mode bit becomes its menu index), or the
 /// positive Linux errno on failure.
 pub async fn control_get_with<T: UvcTransport>(
     transport: &T,
     node: usize,
     id: u32,
 ) -> Result<i32, i64> {
-    use narf_drivers_video::uvc::control::{decode_control_value, route_control, GET_CUR};
-    let control_id = narf_drivers_video::uvc::ControlId::from_v4l2_id(id).ok_or(ERRNO_ENODEV)?;
-    let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-    let (slot_id, vc_iface, pu_unit_id, ct_unit_id, len) = {
-        let devices = UVC_DEVICES.lock();
-        let device = devices
-            .get(idx)
-            .filter(|device| !device.detached)
-            .ok_or(ERRNO_ENODEV)?;
-        let entry = device
-            .controls
-            .iter()
-            .find(|c| c.id == control_id)
-            .ok_or(ERRNO_ENODEV)?;
-        (
-            device.slot_id,
-            device.vc_iface,
-            device.pu_unit_id,
-            device.ct_unit_id,
-            entry.len,
-        )
-    };
-    let (unit_id, selector) =
-        route_control(control_id, pu_unit_id, ct_unit_id).ok_or(ERRNO_ENODEV)?;
-    let buf = query_control(
+    let (control_id, len, slot_id, vc_iface, pu_unit_id, ct_unit_id) = bound_control_for(node, id)?;
+    let pipe = VcPipe {
         transport,
         slot_id,
         vc_iface,
-        GET_CUR,
-        selector,
-        unit_id,
-        len as usize,
-    )
-    .await
-    .ok_or(ERRNO_EIO)?;
-    decode_control_value(&buf).ok_or(ERRNO_EIO)
+    };
+    crate::uvc_ctrl::get_value(&pipe, control_id, len, pu_unit_id, ct_unit_id).await
 }
 
 /// Transport-generic SET_CUR for one V4L2 control id on `/dev/video<node>`.
-/// Same resolution as [`control_get_with`]; encodes the clamped
-/// value at the GET_LEN-reported length and returns the value the
-/// transfer carried (the device echoes nothing on SET_CUR, so the
-/// clamped value is the confirmed one).
+/// Same resolution as [`control_get_with`]; encodes the validated
+/// value (a menu index becomes the device's value) at the control's
+/// length and returns the value the transfer carried (the device
+/// echoes nothing on SET_CUR, so the sent value is the confirmed one).
 pub async fn control_set_with<T: UvcTransport>(
     transport: &T,
     node: usize,
     id: u32,
     value: i32,
 ) -> Result<i32, i64> {
-    use narf_drivers_video::uvc::control::{encode_control_value, route_control, SET_CUR};
-    let control_id = narf_drivers_video::uvc::ControlId::from_v4l2_id(id).ok_or(ERRNO_ENODEV)?;
-    let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-    let (slot_id, vc_iface, pu_unit_id, ct_unit_id, len) = {
-        let devices = UVC_DEVICES.lock();
-        let device = devices
-            .get(idx)
-            .filter(|device| !device.detached)
-            .ok_or(ERRNO_ENODEV)?;
-        let entry = device
-            .controls
-            .iter()
-            .find(|c| c.id == control_id)
-            .ok_or(ERRNO_ENODEV)?;
-        (
-            device.slot_id,
-            device.vc_iface,
-            device.pu_unit_id,
-            device.ct_unit_id,
-            entry.len,
-        )
+    let (control_id, len, slot_id, vc_iface, pu_unit_id, ct_unit_id) = bound_control_for(node, id)?;
+    let pipe = VcPipe {
+        transport,
+        slot_id,
+        vc_iface,
     };
-    let (unit_id, selector) =
-        route_control(control_id, pu_unit_id, ct_unit_id).ok_or(ERRNO_ENODEV)?;
-    let mut payload = [0u8; 4];
-    if !encode_control_value(value, len, &mut payload) {
-        return Err(ERRNO_EIO);
-    }
-    transport
-        .control_out(
-            slot_id,
-            narf_drivers_video::uvc::control::bm_request_type(SET_CUR),
-            SET_CUR,
-            narf_drivers_video::uvc::control::w_value(selector),
-            narf_drivers_video::uvc::control::w_index(unit_id, vc_iface),
-            &payload[..len as usize],
-        )
-        .await
-        .map_err(|_| ERRNO_EIO)?;
-    Ok(value)
+    crate::uvc_ctrl::set_value(&pipe, control_id, len, pu_unit_id, ct_unit_id, value).await
 }
 
 /// Transport-generic core of [`try_bind_video_already_addressed`]:
@@ -2593,10 +2500,11 @@ pub fn uvc_index_for_video_node(node: usize) -> Option<usize> {
 /// Build the desired VS PROBE payload for the S_FMT-committed format.
 ///
 /// The V4L2 format is mapped back through the format table retained at
-/// bind (the advertised `FmtEntry` table has no UVC indices). No
-/// frame-rate surface reaches STREAMON — `VIDIOC_S_PARM` is
-/// report-only in the V4L2 layer — so the frame's interval nearest
-/// 30 fps is requested, with the hint bit set for `dwFrameInterval`.
+/// bind (the advertised `FmtEntry` table has no UVC indices). The
+/// frame interval is the default one a node without `VIDIOC_S_PARM`
+/// uses (30 fps, snapped to what the frame supports); STREAMON uses
+/// [`desired_probe_commit_at`] with the node's own interval. The hint
+/// bit is set for `dwFrameInterval`.
 /// On UVC 1.1+ devices the 1.1+ fields are filled from the device
 /// record (VC-header clock; 1.0 payload-version declaration, retained
 /// as a #1225 design choice — see `VsProbeCommit::preferred_version`
@@ -2620,6 +2528,22 @@ pub(crate) fn desired_probe_commit(
     device: &UvcDevice,
     format: narf_drivers_video::v4l2_ioctl::PixFormat,
 ) -> Option<VsProbeCommit> {
+    desired_probe_commit_at(
+        device,
+        format,
+        narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL,
+    )
+}
+
+/// [`desired_probe_commit`] for a requested frame interval (100 ns
+/// units, the node's `VIDIOC_S_PARM` choice): `dwFrameInterval` is the
+/// interval the frame supports nearest it (Linux
+/// `uvc_try_frame_interval()`).
+pub(crate) fn desired_probe_commit_at(
+    device: &UvcDevice,
+    format: narf_drivers_video::v4l2_ioctl::PixFormat,
+    interval: u32,
+) -> Option<VsProbeCommit> {
     use narf_drivers_video::uvc::PixelFmt;
     let pixel = if format.fourcc == u32::from_le_bytes(*b"YUYV") {
         PixelFmt::Yuyv
@@ -2639,8 +2563,11 @@ pub(crate) fn desired_probe_commit(
         .formats
         .iter()
         .find(|candidate| candidate.pixel_fmt == pixel)?;
-    let (frame_index, frame_interval) =
-        stream_format.find_frame(format.width as u16, format.height as u16, 30)?;
+    let (frame_index, frame_interval) = stream_format.find_frame_for_interval(
+        format.width as u16,
+        format.height as u16,
+        interval,
+    )?;
     let v15 = device.uvc_version >= 0x0110;
     Some(VsProbeCommit {
         hint: 1,
@@ -2675,13 +2602,18 @@ pub async fn stream_start_with<T: UvcTransport>(
         return Err(ERRNO_EBUSY);
     }
     let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+    // The frame interval the node's VIDIOC_S_PARM chose (30 fps when
+    // the application set none), read without holding the UVC lock.
+    let interval = narf_drivers_video::devfs_bridge::get_device(node)
+        .map(|dev| dev.lock().frame_interval_100ns())
+        .unwrap_or(narf_drivers_video::v4l2_ioctl::DEFAULT_FRAME_INTERVAL);
     let desired = {
         let devices = UVC_DEVICES.lock();
         let device = devices
             .get(idx)
             .filter(|device| !device.detached)
             .ok_or(ERRNO_ENODEV)?;
-        desired_probe_commit(device, format).ok_or(ERRNO_EIO)?
+        desired_probe_commit_at(device, format, interval).ok_or(ERRNO_EIO)?
     };
     negotiate_and_activate_video_stream_with(transport, idx, desired)
         .await

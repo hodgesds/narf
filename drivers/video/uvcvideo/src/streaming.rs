@@ -105,6 +105,36 @@ impl FrameMode {
         false
     }
 
+    /// The supported frame interval (100 ns units) nearest `want`.
+    ///
+    /// Linux `uvc_try_frame_interval()` (`uvc_v4l2.c`): a discrete list
+    /// answers its closest entry; a continuous range clamps `want` into
+    /// `[min, max]` and rounds it to the nearest step. A frame with neither
+    /// answers its default interval.
+    pub fn nearest_interval(&self, want: u32) -> u32 {
+        if !self.frame_intervals.is_empty() {
+            return self
+                .frame_intervals
+                .iter()
+                .copied()
+                .min_by_key(|&iv| iv.abs_diff(want))
+                .unwrap_or(self.default_frame_interval);
+        }
+        if let (Some(min), Some(max)) = (self.continuous_min, self.continuous_max) {
+            if min <= max {
+                let clamped = want.clamp(min, max);
+                let step = self.continuous_step.unwrap_or(0);
+                if step == 0 {
+                    return clamped;
+                }
+                let steps = (u64::from(clamped - min) + u64::from(step) / 2) / u64::from(step);
+                let snapped = u64::from(min) + steps * u64::from(step);
+                return snapped.min(u64::from(max)) as u32;
+            }
+        }
+        self.default_frame_interval
+    }
+
     /// Best-effort "nearest supported interval" for the requested fps.
     ///
     /// Returns the first interval whose fps is ≥ requested fps, or
@@ -178,6 +208,22 @@ impl StreamFormat {
 
         let interval = best.nearest_interval_for_fps(fps);
         Some((best.frame_index, interval))
+    }
+
+    /// The frame mode for `(width, height)` and the supported interval
+    /// nearest `interval` (100 ns units), as `(frame_index, interval)`.
+    /// `None` when no frame has those dimensions.
+    pub fn find_frame_for_interval(
+        &self,
+        width: u16,
+        height: u16,
+        interval: u32,
+    ) -> Option<(u8, u32)> {
+        self.frames
+            .iter()
+            .filter(|f| f.width == width && f.height == height)
+            .map(|f| (f.frame_index, f.nearest_interval(interval)))
+            .min_by_key(|&(_, iv)| iv.abs_diff(interval))
     }
 }
 

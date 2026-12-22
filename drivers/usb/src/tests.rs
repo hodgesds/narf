@@ -10553,7 +10553,7 @@ fn uvc_fixture_config_blob() -> Vec<u8> {
 fn uvc_fixture_config_blob_versioned(bcd_uvc: u16, clock_hz: u32) -> Vec<u8> {
     // Alt 1 isochronous IN endpoint: attrs 0x01, wMaxPacketSize
     // 1024, interval 1.
-    uvc_fixture_config_blob_inner(bcd_uvc, clock_hz, 0x01, 0x0400, 1, false)
+    uvc_fixture_config_blob_inner(bcd_uvc, clock_hz, 0x01, 0x0400, 1, None, &[333_333])
 }
 
 /// Modelled 1.5 camera with a Camera Terminal (id 1) and a
@@ -10567,7 +10567,15 @@ fn uvc_fixture_config_blob_versioned(bcd_uvc: u16, clock_hz: u32) -> Vec<u8> {
 /// (D11). The D0/D12/D11 bits have no V4L2 integer mapping and
 /// must not be advertised.
 fn uvc_fixture_config_blob_with_controls() -> Vec<u8> {
-    uvc_fixture_config_blob_inner(0x0150, 48_000_000, 0x01, 0x0400, 1, true)
+    uvc_fixture_config_blob_inner(
+        0x0150,
+        48_000_000,
+        0x01,
+        0x0400,
+        1,
+        Some((0x14A9, 0x086E)),
+        &[333_333],
+    )
 }
 
 /// Bulk-only modelled camera: same descriptors as the isochronous
@@ -10578,7 +10586,7 @@ fn uvc_fixture_config_blob_with_controls() -> Vec<u8> {
 /// 512-byte packet size: STREAMON on this camera succeeds only
 /// through the bulk fallback, never through the isochronous gate.
 fn uvc_fixture_config_blob_bulk_only() -> Vec<u8> {
-    uvc_fixture_config_blob_inner(0x0100, 0x0047_9C40, 0x02, 0x0200, 0, false)
+    uvc_fixture_config_blob_inner(0x0100, 0x0047_9C40, 0x02, 0x0200, 0, None, &[333_333])
 }
 
 /// Stream-based modelled camera (#1334): same VC + endpoint layout
@@ -10623,7 +10631,8 @@ fn uvc_fixture_config_blob_inner(
     ep_attrs: u8,
     ep_max_packet: u16,
     ep_interval: u8,
-    with_controls: bool,
+    controls: Option<(u32, u16)>,
+    intervals: &[u32],
 ) -> Vec<u8> {
     let mut cfg = alloc::vec::Vec::new();
     // Configuration header (wTotalLength patched at the end).
@@ -10636,36 +10645,43 @@ fn uvc_fixture_config_blob_inner(
     vc_header[3..5].copy_from_slice(&bcd_uvc.to_le_bytes());
     vc_header[7..11].copy_from_slice(&clock_hz.to_le_bytes());
     cfg.extend_from_slice(&vc_header);
-    if with_controls {
+    if let Some((ct_controls, pu_controls)) = controls {
         // Camera Terminal (id 1, ITT_CAMERA 0x0201): focal lengths
-        // 0, bControlSize 3, bmControls 0x14A9, iTerminal 0.
+        // 0, bControlSize 3, bmControls (3 bytes), iTerminal 0.
+        let [c0, c1, c2, _] = ct_controls.to_le_bytes();
         cfg.extend_from_slice(&[
-            19, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0xA9, 0x14, 0x00, 0,
+            19, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, c0, c1, c2, 0,
         ]);
         // Processing Unit (id 2, source = terminal 1): max
-        // multiplier 0, bControlSize 2, bmControls 0x086E,
+        // multiplier 0, bControlSize 2, bmControls (2 bytes),
         // iProcessing 0.
-        cfg.extend_from_slice(&[11, 0x24, 0x05, 2, 1, 0, 0, 2, 0x6E, 0x08, 0]);
+        let [p0, p1] = pu_controls.to_le_bytes();
+        cfg.extend_from_slice(&[11, 0x24, 0x05, 2, 1, 0, 0, 2, p0, p1, 0]);
     }
     // Interface 1 alt 0: VideoStreaming, zero bandwidth.
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
-    // VS_INPUT_HEADER: 1 format, CS total 71, endpoint 0x81, terminal 1.
-    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 71, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    // VS_INPUT_HEADER: 1 format, CS total 67 + 4 per interval (71 for
+    // the usual single interval), endpoint 0x81, terminal 1.
+    let cs_total = 67 + 4 * intervals.len() as u8;
+    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, cs_total, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
     // VS_FORMAT_UNCOMPRESSED: index 1, 1 frame, YUY2 GUID, 16 bpp.
     cfg.extend_from_slice(&[27, 0x24, 0x04, 1, 1]);
     cfg.extend_from_slice(&crate::uvc::GUID_FORMAT_YUY2);
     cfg.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
-    // VS_FRAME_UNCOMPRESSED: index 1, 640×480, default + only interval
-    // 333333 (30 fps), max frame buffer 614400 bytes.
-    cfg.extend_from_slice(&[30, 0x24, 0x05, 1, 0]);
+    // VS_FRAME_UNCOMPRESSED: index 1, 640×480, default interval 333333
+    // (30 fps) and the discrete `intervals` (usually just 30 fps), max
+    // frame buffer 614400 bytes.
+    cfg.extend_from_slice(&[26 + 4 * intervals.len() as u8, 0x24, 0x05, 1, 0]);
     cfg.extend_from_slice(&640u16.to_le_bytes());
     cfg.extend_from_slice(&480u16.to_le_bytes());
     cfg.extend_from_slice(&0u32.to_le_bytes()); // dwMinBitRate
     cfg.extend_from_slice(&0u32.to_le_bytes()); // dwMaxBitRate
     cfg.extend_from_slice(&614_400u32.to_le_bytes());
     cfg.extend_from_slice(&333_333u32.to_le_bytes()); // default interval
-    cfg.push(1); // one discrete interval
-    cfg.extend_from_slice(&333_333u32.to_le_bytes());
+    cfg.push(intervals.len() as u8); // discrete intervals
+    for interval in intervals {
+        cfg.extend_from_slice(&interval.to_le_bytes());
+    }
     // Interface 1 alt 1: VideoStreaming, one IN endpoint (isochronous
     // in the versioned fixture, bulk in the bulk-only fixture).
     cfg.extend_from_slice(&[9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0]);
@@ -11679,15 +11695,17 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
         return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
     }
     // The bind-time query must have asked the device for every
-    // advertised control's length and range — 6 queries per control
-    // (GET_LEN + GET_MIN + GET_MAX + GET_RES + GET_DEF + GET_CUR).
+    // advertised control's length and value — 6 queries per integer
+    // control (GET_LEN + GET_MIN + GET_MAX + GET_RES + GET_DEF +
+    // GET_CUR) and 3 for the boolean focus-auto (GET_LEN + GET_DEF +
+    // GET_CUR: UVC defines no range for it).
     let log = transport.log();
     let get_ctls = log
         .iter()
         .filter(|x| matches!(x, FixtureXfer::GetControl { .. }))
         .count();
-    if get_ctls != 9 * 6 {
-        return TestResult::Fail("bind must query LEN+MIN+MAX+RES+DEF+CUR per control (54)");
+    if get_ctls != 8 * 6 + 3 {
+        return TestResult::Fail("bind must query 6 requests per integer control, 3 per boolean");
     }
     // Drive the real dispatch.
     let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
@@ -11758,6 +11776,209 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
 kernel_test_in!(
     "drivers/usb/uvc",
     smoke_uvc_v4l2_controls_from_descriptors_e2e
+);
+
+/// Menu and boolean controls and the frame rate, end to end against the
+/// modelled camera: auto exposure is read through GET_RES (no GET_MIN/MAX,
+/// which UVC does not define for it) and exposed as a V4L2 menu of the
+/// modes the camera offers; power-line frequency is a menu of its GET_MIN..
+/// GET_MAX items; the `*_AUTO`/priority controls are booleans read with
+/// GET_DEF/GET_CUR only. S_CTRL on the auto-exposure menu sends the
+/// camera's mode bit, not the menu index, and a mode the camera does not
+/// offer never reaches it. `VIDIOC_S_PARM` picks the frame interval the
+/// STREAMON PROBE asks for.
+fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let transport = Arc::new(FixtureTransport::new(false, false, Vec::new()));
+    let control =
+        |unit: u8, selector: u8, len: u8, (min, max, res): (i32, i32, i32), def: i32, cur: i32| {
+            FixtureControl {
+                unit,
+                selector,
+                len,
+                min,
+                max,
+                res,
+                def,
+                cur,
+            }
+        };
+    transport.set_control_table(alloc::vec![
+        // Processing Unit (id 2): brightness, power-line frequency
+        // (0..=3, UVC 1.5 adds auto), white-balance-temperature auto.
+        control(2, 0x02, 2, (-64, 64, 1), 0, 0),
+        control(2, 0x05, 1, (0, 3, 1), 1, 2),
+        control(2, 0x0B, 1, (0, 1, 1), 1, 1),
+        // Camera Terminal (id 1): auto-exposure mode with manual (D0)
+        // and aperture priority (D3) in its GET_RES bitmap, default
+        // aperture priority, current manual; auto-exposure priority.
+        control(1, 0x02, 1, (0, 255, 0x09), 8, 1),
+        control(1, 0x03, 1, (0, 1, 1), 0, 0),
+    ]);
+    *UVC_FIXTURE_TRANSPORT.lock() = Some(transport.clone());
+    // PU: brightness (D1), power line (D4), WB temperature auto (D10).
+    // CT: AE mode (D1), AE priority (D2). One YUYV 640x480 frame at 30,
+    // 15 and 10 fps.
+    let blob = uvc_fixture_config_blob_inner(
+        0x0150,
+        48_000_000,
+        0x01,
+        0x0400,
+        1,
+        Some((0x0006, 0x0412)),
+        &[333_333, 666_666, 1_000_000],
+    );
+    let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
+        &*transport,
+        7,
+        &blob,
+        None,
+    )) {
+        Ok(idx) => idx,
+        Err(_) => return TestResult::Fail("bind against the modelled camera failed"),
+    };
+    let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
+    if !narf_drivers_video::devfs_bridge::set_control_ops(node, uvc_fixture_control_ops()) {
+        return TestResult::Fail("installing fixture control hooks failed");
+    }
+    let Some(dev) = narf_drivers_video::devfs_bridge::get_device(node) else {
+        return TestResult::Fail("registered video device missing");
+    };
+    const BRIGHTNESS: u32 = 0x0098_0900;
+    const POWER_LINE: u32 = 0x0098_0918;
+    const WB_AUTO: u32 = 0x0098_090c;
+    const AE_MODE: u32 = 0x009a_0901;
+    const AE_PRIORITY: u32 = 0x009a_0903;
+    // (id, type, min, max, default, value, menu mask)
+    let listed: Vec<(u32, u32, i32, i32, i32, i32, u64)> = dev
+        .lock()
+        .controls
+        .iter()
+        .map(|c| {
+            (
+                c.id,
+                c.ctrl_type,
+                c.min,
+                c.max,
+                c.default,
+                c.value,
+                c.menu_mask,
+            )
+        })
+        .collect();
+    let expect: Vec<(u32, u32, i32, i32, i32, i32, u64)> = alloc::vec![
+        (BRIGHTNESS, 1, -64, 64, 0, 0, 0),
+        (POWER_LINE, 3, 0, 3, 1, 2, 0b1111),
+        (WB_AUTO, 2, 0, 1, 1, 1, 0),
+        // Aperture priority is V4L2 item 3, manual item 1.
+        (AE_MODE, 3, 1, 3, 3, 1, 0b1010),
+        (AE_PRIORITY, 2, 0, 1, 0, 0, 0),
+    ];
+    if listed != expect {
+        return TestResult::Fail("node must advertise the menus and booleans with their types");
+    }
+    let asked = |request: u8, unit: u8, selector: u8| {
+        transport.log().iter().any(|x| {
+            matches!(x, FixtureXfer::GetControl { request: r, unit: u, selector: s }
+                if *r == request && *u == unit && *s == selector)
+        })
+    };
+    if !asked(0x84, 1, 0x02) || asked(0x82, 1, 0x02) || asked(0x83, 1, 0x02) {
+        return TestResult::Fail("auto exposure must be read from GET_RES, never GET_MIN/MAX");
+    }
+    if asked(0x82, 2, 0x0B) || asked(0x82, 1, 0x03) {
+        return TestResult::Fail("boolean controls must not ask for a range");
+    }
+    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+    ));
+    let ctx = FixtureCtx::new();
+    let set = |id: u32, value: i32| {
+        ctx.put_u32(0, id);
+        ctx.put_i32(4, value);
+        fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 28, 8))
+    };
+    // Aperture priority (item 3) goes out as the camera's bit D3.
+    if set(AE_MODE, 3) != Ok(0) || ctx.get_i32(4) != 3 {
+        return TestResult::Fail("S_CTRL auto exposure = aperture priority should succeed");
+    }
+    if !transport
+        .log()
+        .iter()
+        .any(|x| matches!(x, FixtureXfer::SetControl(1, 0x02, p) if p.as_slice() == [8]))
+    {
+        return TestResult::Fail("auto exposure SET_CUR must carry the mode bit 0x08");
+    }
+    ctx.put_u32(0, AE_MODE);
+    ctx.put_i32(4, 0);
+    if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 27, 8)) != Ok(0) || ctx.get_i32(4) != 3 {
+        return TestResult::Fail("G_CTRL auto exposure must map the mode bit back to item 3");
+    }
+    // Shutter priority (item 2) is not offered: EINVAL, nothing sent.
+    let sets = || {
+        transport
+            .log()
+            .iter()
+            .filter(|x| matches!(x, FixtureXfer::SetControl(..)))
+            .count()
+    };
+    let before = sets();
+    if set(AE_MODE, 2) != Ok(fixture_eno(22)) || sets() != before {
+        return TestResult::Fail("an auto-exposure mode the camera lacks must not reach it");
+    }
+    if set(POWER_LINE, 3) != Ok(0)
+        || !transport
+            .log()
+            .iter()
+            .any(|x| matches!(x, FixtureXfer::SetControl(2, 0x05, p) if p.as_slice() == [3]))
+    {
+        return TestResult::Fail("power-line frequency = auto must reach SET_CUR");
+    }
+    if set(WB_AUTO, 9) != Ok(0)
+        || ctx.get_i32(4) != 1
+        || !transport
+            .log()
+            .iter()
+            .any(|x| matches!(x, FixtureXfer::SetControl(2, 0x0B, p) if p.as_slice() == [1]))
+    {
+        return TestResult::Fail("a boolean control must send 1 for any non-zero value");
+    }
+    // Frame rate: ask for 9 fps, which snaps to the camera's 10 fps.
+    for off in (0..204).step_by(4) {
+        ctx.put_u32(off, 0);
+    }
+    ctx.put_u32(0, 1);
+    ctx.put_u32(12, 1);
+    ctx.put_u32(16, 9);
+    if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 22, 204)) != Ok(0)
+        || ctx.get_u32(12) != 1
+        || ctx.get_u32(16) != 10
+    {
+        return TestResult::Fail("S_PARM 9 fps should report the camera's 10 fps");
+    }
+    let format = narf_drivers_video::v4l2_ioctl::PixFormat {
+        width: 640,
+        height: 480,
+        fourcc: u32::from_le_bytes(*b"YUYV"),
+    };
+    if narf_scheduler::block_on(crate::uvc::stream_start_with(&*transport, node, format)).is_err() {
+        return TestResult::Fail("STREAMON should succeed at 10 fps");
+    }
+    let probed = transport.log().iter().find_map(|x| match x {
+        FixtureXfer::SetCurProbe { payload } if payload.len() >= 8 => Some(u32::from_le_bytes([
+            payload[4], payload[5], payload[6], payload[7],
+        ])),
+        _ => None,
+    });
+    if probed != Some(1_000_000) {
+        return TestResult::Fail("the STREAMON PROBE must ask for the S_PARM interval (10 fps)");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_menu_controls_and_frame_rate_e2e
 );
 
 /// The bulk fallback's selection rules, pinned without hardware:

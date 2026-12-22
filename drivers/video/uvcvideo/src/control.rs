@@ -456,3 +456,209 @@ pub fn route_control(id: ControlId, pu_unit_id: u8, ct_unit_id: u8) -> Option<(u
     }
     Some((unit_id, selector))
 }
+
+// ── Control types and menus ──────────────────────────────────────────
+
+/// How a control presents itself to V4L2 (`v4l2_ctrl_type`).
+///
+/// Linux reference: the `uvc_ctrl_mappings[]` table in
+/// `drivers/media/usb/uvc/uvc_ctrl.c`, which gives every standard UVC
+/// control a V4L2 type: the `*_AUTO` / priority / privacy selectors are
+/// `V4L2_CTRL_TYPE_BOOLEAN`, power-line frequency and auto-exposure are
+/// `V4L2_CTRL_TYPE_MENU`, everything else `V4L2_CTRL_TYPE_INTEGER`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ControlKind {
+    Integer,
+    Boolean,
+    Menu,
+}
+
+/// `V4L2_CTRL_TYPE_INTEGER` (videodev2.h).
+pub const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
+/// `V4L2_CTRL_TYPE_BOOLEAN`.
+pub const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
+/// `V4L2_CTRL_TYPE_MENU`.
+pub const V4L2_CTRL_TYPE_MENU: u32 = 3;
+
+impl ControlKind {
+    /// The `v4l2_ctrl_type` value.
+    pub fn v4l2_type(self) -> u32 {
+        match self {
+            ControlKind::Integer => V4L2_CTRL_TYPE_INTEGER,
+            ControlKind::Boolean => V4L2_CTRL_TYPE_BOOLEAN,
+            ControlKind::Menu => V4L2_CTRL_TYPE_MENU,
+        }
+    }
+}
+
+/// `V4L2_CID_POWER_LINE_FREQUENCY` menu items (v4l2-ctrls-defs.c).
+pub const POWER_LINE_FREQUENCY_MENU: &[&str] = &["Disabled", "50 Hz", "60 Hz", "Auto"];
+/// `V4L2_CID_EXPOSURE_AUTO` menu items (v4l2-ctrls-defs.c), in V4L2 value
+/// order: `V4L2_EXPOSURE_AUTO`, `_MANUAL`, `_SHUTTER_PRIORITY`,
+/// `_APERTURE_PRIORITY`.
+pub const EXPOSURE_AUTO_MENU: &[&str] = &[
+    "Auto Mode",
+    "Manual Mode",
+    "Shutter Priority Mode",
+    "Aperture Priority Mode",
+];
+
+/// The UVC `bAutoExposureMode` bit for each [`EXPOSURE_AUTO_MENU`] item
+/// (UVC 1.5 §4.2.2.1.2: D0 manual, D1 auto, D2 shutter priority, D3
+/// aperture priority). Linux `exposure_auto_mapping` uses the same table.
+const AE_MODE_BITS: [i32; 4] = [2, 1, 4, 8];
+
+impl ControlId {
+    /// The control's V4L2 type.
+    pub fn kind(self) -> ControlKind {
+        match self {
+            ControlId::WhiteBalanceAuto
+            | ControlId::HueAuto
+            | ControlId::AutoFocus
+            | ControlId::AePriority
+            | ControlId::Privacy => ControlKind::Boolean,
+            ControlId::PowerLineFrequency | ControlId::AeMode => ControlKind::Menu,
+            _ => ControlKind::Integer,
+        }
+    }
+
+    /// The control's payload size in bytes from the UVC 1.5 control
+    /// tables (§4.2.2.1 camera terminal, §4.2.2.3 processing unit). Used
+    /// when a device does not answer GET_LEN, which UVC requires only for
+    /// extension units; Linux's `uvc_ctrls[]` likewise carries these sizes
+    /// instead of asking.
+    pub fn spec_len(self) -> u8 {
+        match self {
+            ControlId::ExposureTimeAbsolute => 4,
+            ControlId::WhiteBalanceAuto
+            | ControlId::HueAuto
+            | ControlId::AutoFocus
+            | ControlId::AePriority
+            | ControlId::Privacy
+            | ControlId::PowerLineFrequency
+            | ControlId::AeMode => 1,
+            _ => 2,
+        }
+    }
+
+    /// Menu item names, indexed by V4L2 value. Empty for non-menu controls.
+    pub fn menu_names(self) -> &'static [&'static str] {
+        match self {
+            ControlId::PowerLineFrequency => POWER_LINE_FREQUENCY_MENU,
+            ControlId::AeMode => EXPOSURE_AUTO_MENU,
+            _ => &[],
+        }
+    }
+
+    /// Translate a value read from the device (GET_CUR/GET_DEF) into the
+    /// V4L2 value. Only auto-exposure differs: the device reports one
+    /// `bAutoExposureMode` bit, V4L2 a menu index. `None` for a device
+    /// value with no V4L2 meaning (no bit, or several).
+    pub fn uvc_to_v4l2(self, raw: i32) -> Option<i32> {
+        match self {
+            ControlId::AeMode => AE_MODE_BITS
+                .iter()
+                .position(|&bit| bit == raw)
+                .map(|i| i as i32),
+            _ => Some(raw),
+        }
+    }
+
+    /// Translate a V4L2 value into the value SET_CUR carries. Inverse of
+    /// [`ControlId::uvc_to_v4l2`]; `None` for an auto-exposure index past
+    /// the menu.
+    pub fn v4l2_to_uvc(self, value: i32) -> Option<i32> {
+        match self {
+            ControlId::AeMode => usize::try_from(value)
+                .ok()
+                .and_then(|i| AE_MODE_BITS.get(i))
+                .copied(),
+            _ => Some(value),
+        }
+    }
+}
+
+/// The V4L2 menu mask of the auto-exposure modes a camera supports, from
+/// its GET_RES answer: for `CT_AE_MODE_CONTROL` UVC 1.5 §4.2.2.1.2 defines
+/// GET_RES as the bitmap of supported `bAutoExposureMode` values (there is
+/// no GET_MIN/GET_MAX). Bit *i* of the result is set when menu item *i* of
+/// [`EXPOSURE_AUTO_MENU`] is usable — Linux `uvc_ctrl_init_ctrl()` builds
+/// the same mask through `menu_mapping`.
+pub fn ae_mode_menu_mask(res_bitmap: i32) -> u64 {
+    let mut mask = 0u64;
+    for (i, &bit) in AE_MODE_BITS.iter().enumerate() {
+        if res_bitmap & bit != 0 {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+/// The V4L2 menu mask of the power-line-frequency settings in `[min, max]`
+/// (the device's GET_MIN/GET_MAX). UVC 1.1 defines 0..=2; UVC 1.5 adds 3
+/// (auto). Values past the menu are dropped.
+pub fn power_line_menu_mask(min: i32, max: i32) -> u64 {
+    let items = POWER_LINE_FREQUENCY_MENU.len() as i32;
+    let mut mask = 0u64;
+    for v in min.max(0)..=max.min(items - 1) {
+        mask |= 1 << v;
+    }
+    mask
+}
+
+/// A menu control's V4L2 `[minimum, maximum]`: its lowest and highest
+/// usable item (Linux `uvc_query_v4l2_ctrl()` reports the same, from
+/// `ffs`/`fls` of the menu mask). `None` for an empty mask.
+pub fn menu_range(mask: u64) -> Option<(i32, i32)> {
+    if mask == 0 {
+        return None;
+    }
+    Some((
+        mask.trailing_zeros() as i32,
+        63 - mask.leading_zeros() as i32,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_kinds_follow_linux_mappings() {
+        assert_eq!(ControlId::Brightness.kind(), ControlKind::Integer);
+        assert_eq!(ControlId::AutoFocus.kind(), ControlKind::Boolean);
+        assert_eq!(ControlId::Privacy.kind(), ControlKind::Boolean);
+        assert_eq!(ControlId::PowerLineFrequency.kind(), ControlKind::Menu);
+        assert_eq!(ControlId::AeMode.kind(), ControlKind::Menu);
+        assert_eq!(ControlKind::Menu.v4l2_type(), 3);
+        assert_eq!(ControlId::ExposureTimeAbsolute.spec_len(), 4);
+        assert_eq!(ControlId::Brightness.spec_len(), 2);
+        assert_eq!(ControlId::AeMode.spec_len(), 1);
+    }
+
+    #[test]
+    fn auto_exposure_maps_between_bits_and_menu_items() {
+        // Auto (V4L2 0) is UVC bit D1, manual (V4L2 1) is D0.
+        assert_eq!(ControlId::AeMode.uvc_to_v4l2(2), Some(0));
+        assert_eq!(ControlId::AeMode.uvc_to_v4l2(1), Some(1));
+        assert_eq!(ControlId::AeMode.uvc_to_v4l2(8), Some(3));
+        assert_eq!(ControlId::AeMode.uvc_to_v4l2(3), None);
+        assert_eq!(ControlId::AeMode.v4l2_to_uvc(0), Some(2));
+        assert_eq!(ControlId::AeMode.v4l2_to_uvc(2), Some(4));
+        assert_eq!(ControlId::AeMode.v4l2_to_uvc(4), None);
+        assert_eq!(ControlId::Brightness.v4l2_to_uvc(-7), Some(-7));
+        // A camera with manual + aperture priority (D0 | D3).
+        assert_eq!(ae_mode_menu_mask(0x09), 0b1010);
+        assert_eq!(menu_range(0b1010), Some((1, 3)));
+        assert_eq!(menu_range(0), None);
+    }
+
+    #[test]
+    fn power_line_mask_follows_the_device_range() {
+        assert_eq!(power_line_menu_mask(0, 2), 0b0111);
+        assert_eq!(power_line_menu_mask(0, 3), 0b1111);
+        assert_eq!(power_line_menu_mask(1, 9), 0b1110);
+        assert_eq!(ControlId::PowerLineFrequency.menu_names()[1], "50 Hz");
+        assert!(ControlId::Gain.menu_names().is_empty());
+    }
+}
