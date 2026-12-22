@@ -3631,6 +3631,52 @@ kernel_test_in!(
     smoke_abi_ioerrno_open_by_handle_at_needs_dac_read_search
 );
 
+/// `build_open_flags`: `if (flags & O_TRUNC) acc_mode |= MAY_WRITE;`.
+/// Truncating is writing, whatever the access mode, so a file that the task
+/// may only read keeps its contents.
+fn smoke_abi_ioerrno_open_trunc_needs_write_permission() -> TestResult {
+    const O_TRUNC: u64 = 0o1000;
+    const O_WRONLY: u64 = 1;
+    const UID: u32 = 957;
+    let result = with_memfs("/abi-otr", "otr", &[("f", b"data")], || {
+        let path = b"/abi-otr/f\0";
+        expect(
+            call(
+                Syscall::Fchmodat.raw(),
+                a2(AT_FDCWD, path.as_ptr() as u64, 0o644),
+            ),
+            0,
+            "chmod setup failed",
+        )?;
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_fsids(task, UID, UID);
+        crate::handlers::__test_set_caps(task, 0, 0);
+        for access in [0, O_WRONLY] {
+            expect(
+                call_open(path.as_ptr() as u64, access | O_TRUNC),
+                EACCES,
+                "open(O_TRUNC) of a file the task may not write was not EACCES",
+            )?;
+        }
+        let fd = u64::from(open_fd_flags(path, 0)?);
+        let mut buf = [0u8; 8];
+        expect(
+            call(
+                Syscall::Read.raw(),
+                a2(fd, buf.as_mut_ptr() as u64, buf.len() as u64),
+            ),
+            4,
+            "a refused open(O_TRUNC) emptied the file",
+        )
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_open_trunc_needs_write_permission
+);
+
 /// O_TMPFILE must mint the anonymous inode with the CREATING task's ownership
 /// (Linux `vfs_tmpfile` → `inode_init_owner`), not a hardcoded root:0600.
 ///
