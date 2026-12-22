@@ -3479,6 +3479,21 @@ metadata and lifecycle operations remain on the FUSE connection. Unknown
 IDs, non-zero backing-map flags/padding, and passthrough without successful
 capability negotiation are rejected.
 
+Both ioctls need `CAP_SYS_ADMIN` in the initial user namespace. A backing is
+an open regular file (`O_PATH` is `EBADF`, a directory `EISDIR`), and
+`FuseConnection::register_backing` keeps the access mode of its descriptor: a
+read or write that the descriptor would not allow is `EACCES` through every
+FUSE file on that backing. Linux opens the backing again with the server's
+credential instead.
+
+`FileOps::fs_stack_depth` and `DirOps::fs_stack_depth` are Linux's
+`s_stack_depth`: 0 for a filesystem that stores its files itself, the
+negotiated `max_stack_depth` for a FUSE connection with passthrough, and one
+more than its deepest layer for an overlay. Passthrough is negotiated only
+with a `max_stack_depth` from 1 to 2 (`FILESYSTEM_MAX_STACK_DEPTH`), fixed by
+the connection's first INIT, and a backing on a filesystem stacked that deep
+or deeper is `ELOOP`, so a file never backs itself.
+
 Dropping an initialized `FuseFs` sends exactly one forced `FUSE_DESTROY`
 request with an empty body, retires registered passthrough backings, and
 does not retain an unobserved reply slot. Failed INIT and already-disconnected

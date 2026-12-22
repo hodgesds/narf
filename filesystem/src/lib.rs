@@ -2013,6 +2013,15 @@ pub trait FileOps: Send + Sync {
         0
     }
 
+    /// Linux `file_inode(file)->i_sb->s_stack_depth`: how many filesystems lie
+    /// below the one this file is on. 0 for a filesystem that stores its files
+    /// itself; one that serves them from files of other filesystems reports
+    /// more than any of those, so that a file is never stacked on itself. A
+    /// wrapper of another file answers for that file.
+    fn fs_stack_depth(&self) -> u32 {
+        0
+    }
+
     /// The dentry name of a file created unlinked on a kernel-internal
     /// mount — Linux `alloc_file_pseudo(inode, mnt, name, ...)` outside
     /// anon_inodefs, e.g. `memfd:<name>` on `shm_mnt` or `secretmem`.
@@ -3279,6 +3288,11 @@ pub trait DirOps: Send + Sync {
     /// (its "you've hit a filesystem root" guard), so a constant 0 makes
     /// every temp subdir look like `/`. Mirrors [`FileOps::ino`].
     fn ino(&self) -> u64 {
+        0
+    }
+
+    /// [`FileOps::fs_stack_depth`] of the filesystem this directory is on.
+    fn fs_stack_depth(&self) -> u32 {
         0
     }
 

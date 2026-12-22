@@ -320,6 +320,10 @@ struct IdmappedFile {
 }
 
 impl DirOps for IdmappedDir {
+    fn fs_stack_depth(&self) -> u32 {
+        self.inner.fs_stack_depth()
+    }
+
     fn can_own(&self, uid: u32, gid: u32) -> bool {
         self.map
             .owners_from(uid, gid)
@@ -655,6 +659,10 @@ impl DirOps for IdmappedDir {
 }
 
 impl FileOps for IdmappedFile {
+    fn fs_stack_depth(&self) -> u32 {
+        self.inner.fs_stack_depth()
+    }
+
     fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
         Some(Arc::clone(&self.inner))
     }
