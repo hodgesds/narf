@@ -402,13 +402,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Test hook: age the running transaction past the commit
     /// interval, as if kjournald2's timer had been starved.
+    ///
+    /// The clock counts from reset, so in the first seconds after boot
+    /// (a kernel-test run of only the journal tests gets here within
+    /// five) the start cannot be put that far back: clamped to the epoch
+    /// it would not be aged at all. Wait, at most the interval and a
+    /// second, until it can be.
     #[doc(hidden)]
     pub(crate) fn __test_age_journal(&self) {
         if let Some(jbd) = self.jbd.as_ref() {
-            let started = now_ns()
-                .saturating_sub((COMMIT_INTERVAL_SECS + 1) * 1_000_000_000)
-                .max(1);
-            jbd.started_ns.store(started, Ordering::Relaxed);
+            let back = (COMMIT_INTERVAL_SECS + 1) * 1_000_000_000;
+            let mut now = now_ns();
+            while now <= back {
+                core::hint::spin_loop();
+                now = now_ns();
+            }
+            jbd.started_ns.store(now - back, Ordering::Relaxed);
         }
     }
 

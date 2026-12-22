@@ -1065,6 +1065,12 @@ const FS_BS: usize = 1024;
 const JOURNAL_AT: usize = 16;
 /// The root directory's block, which the journal rewrites.
 const ROOT_DIR_BLOCK: usize = 9;
+/// The block the allocator hands out first once a test marks block-bitmap
+/// bits `0..28` used. `s_first_data_block` is 1 on these 1 KiB blocks, so
+/// bit `n` is block `n + 1`: bits `0..28` are blocks 1..=28 (everything up
+/// to the journal's first twelve blocks, 16..=27, and one spare), and the
+/// first free bit, 28, is block 29.
+const FIRST_FREE_BLOCK: usize = 29;
 
 fn dir_block(name: &[u8]) -> Vec<u8> {
     let mut b = vec![0u8; FS_BS];
@@ -1787,9 +1793,9 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let mut image = ext3_image(false, 1, 0x8000 | 0o600);
     empty_log(&mut image);
-    // Make allocation possible: blocks 0..28 (superblock, descriptors,
-    // bitmaps, inode table, root dir, journal) and inodes 1..11 used,
-    // with free counts the allocator will trust.
+    // Make allocation possible: blocks 1..=28 (superblock, descriptors,
+    // bitmaps, inode table, root dir, journal; see `FIRST_FREE_BLOCK`)
+    // and inodes 1..11 used, with free counts the allocator will trust.
     for bit in 0..28usize {
         image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
     }
@@ -1816,10 +1822,12 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
     if run(file.write(0, b"ordered-data")).is_err() {
         return TestResult::Fail("allocating write failed");
     }
-    // Hold the file's data block (the first free block, 28) at the
-    // device, then start writeback: the folio goes under writeback
-    // and its write parks in flight, unlocked.
-    device.hold_from.store(28 * FS_BS as u64, Ordering::Release);
+    // Hold the file's data block (the first free block) at the device,
+    // then start writeback: the folio goes under writeback and its
+    // write parks in flight, unlocked.
+    device
+        .hold_from
+        .store((FIRST_FREE_BLOCK * FS_BS) as u64, Ordering::Release);
     let mut writeback = alloc::boxed::Box::pin(file.sync_file_range(0, u64::MAX, 2));
     if poll_once(&mut writeback).is_some() || !device.held.load(Ordering::Acquire) {
         return TestResult::Fail("the data write must be in flight at the gate");
@@ -1861,7 +1869,8 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
         Some(Err(_)) => return TestResult::Fail("commit failed after the data landed"),
         None => return TestResult::Fail("commit never finished after the data landed"),
     }
-    if &ram.snapshot()[28 * FS_BS..28 * FS_BS + 12] != b"ordered-data" {
+    let data = FIRST_FREE_BLOCK * FS_BS;
+    if &ram.snapshot()[data..data + 12] != b"ordered-data" {
         return TestResult::Fail("the ordered data must be on the device after the commit");
     }
     TestResult::Pass
@@ -1907,6 +1916,15 @@ fn smoke_ext4_orphan_drain_commits_between_transactions() -> TestResult {
     };
     if run(file.write(0, b"victim-data")).is_err() || run(root.unlink("victim")).is_err() {
         return TestResult::Fail("write or unlink failed");
+    }
+    // Commit the create, write and unlink: they fill no transaction (and
+    // nothing commits without a sync, as in Linux), and the eviction
+    // below is judged by the inode's bit on the device going away.
+    {
+        let _update = run(volume.lock_inode_updates_writeback());
+        if run(volume.journal_commit()).is_err() {
+            return TestResult::Fail("commit of the create failed");
+        }
     }
     // The last reference drops: the orphan queues for the next
     // inode update. Inode 13 is the first the allocator hands out
@@ -2064,19 +2082,22 @@ fn smoke_ext4_ordered_commit_skips_deleted_inode_data() -> TestResult {
         return TestResult::Fail("create failed");
     };
     // The allocating write puts the inode on the ordered list; its
-    // data block is the first free block, 28. Unlinking while the
+    // data block is the first free block. Unlinking while the
     // handle is held records it as an orphan in the same
     // transaction.
     if run(file.write(0, b"deleted-data")).is_err() || run(root.unlink("deleted")).is_err() {
         return TestResult::Fail("write or unlink failed");
     }
-    device.hold_from.store(28 * FS_BS as u64, Ordering::Release);
+    device
+        .hold_from
+        .store((FIRST_FREE_BLOCK * FS_BS) as u64, Ordering::Release);
     let mut commit = alloc::boxed::Box::pin(async {
         let _update = volume.lock_inode_updates_writeback().await;
         volume.journal_commit().await
     });
     let committed = poll_once(&mut commit);
-    let data_on_device = &ram.snapshot()[28 * FS_BS..28 * FS_BS + 12] == b"deleted-data";
+    let data = FIRST_FREE_BLOCK * FS_BS;
+    let data_on_device = &ram.snapshot()[data..data + 12] == b"deleted-data";
     device.hold_from.store(u64::MAX, Ordering::Release);
     match committed {
         Some(Ok(())) if !data_on_device => {}
