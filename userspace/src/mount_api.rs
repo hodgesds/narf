@@ -1793,6 +1793,8 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     // them back to the backing mount-table path before cloning the tree.
     let path = apply_chroot(&visible_path);
     // `clone_mnt`: the copy keeps the source mount's `mnt_devname` and flags.
+    // LINUX-GAP: when the directory is gone the copy is private, and is
+    // read-only for good if the superblock is now.
     let covering = || {
         current_fs_arc_at(&path).map(|fs| MountObject {
             fs,

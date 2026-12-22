@@ -6794,13 +6794,15 @@ pub fn install_initial_mount_namespace(task: u64) {
 /// path.
 pub fn install_mount_namespace(task: u64, ns: alloc::sync::Arc<narf_filesystem::MountNamespace>) {
     task_mount_ns_init();
-    ns.store().set_entered();
     let mut g = TASK_MOUNT_NS.lock();
     if let Some(m) = g.as_mut() {
-        if m.insert(task, ns).is_none() {
+        if m.insert(task, alloc::sync::Arc::clone(&ns)).is_none() {
             TASK_MOUNT_NS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
         }
     }
+    drop(g);
+    // Only now is the task found to be in it.
+    ns.store().set_entered();
 }
 
 fn remove_mount_namespace(task: u64) {

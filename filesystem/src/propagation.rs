@@ -123,6 +123,9 @@ impl Drop for PeerGroup {
         let mut next = self.master.lock().take();
         while let Some(group) = next.and_then(Arc::into_inner) {
             next = group.master.lock().take();
+            // Nothing in it owns anything any more, and dropping it would
+            // come back here.
+            core::mem::forget(group);
         }
     }
 }
@@ -255,6 +258,15 @@ impl MountPropagation {
                 left_out: self.left_out.clone(),
             },
             None => self.clone(),
+        }
+    }
+
+    /// The state of another mount like this one. What was left out on this
+    /// one says nothing of what is mounted on the other.
+    fn copied(&self) -> Self {
+        Self {
+            left_out: BTreeMap::new(),
+            ..self.clone()
         }
     }
 
@@ -800,7 +812,10 @@ impl Survey {
             (depth, !receiver.shared)
         });
         let mut by_group: BTreeMap<u64, Vec<MountPropagation>> = BTreeMap::new();
-        by_group.insert(site.group, states.to_vec());
+        by_group.insert(
+            site.group,
+            states.iter().map(MountPropagation::copied).collect(),
+        );
         for index in order {
             let receiver = &self.receivers[index];
             if receiver.spared {
@@ -967,6 +982,9 @@ fn insert_copies<'a>(
 /// moves down to the mountpoint, though that keeps the mount it is then on.
 /// Each site comes with the superblock of what was unmounted there
 /// ([`MountPropagation::left_out`]).
+///
+/// This is `propagate_umount` since Linux 6.17. Before, the mount below one
+/// that stays went as well, and what stayed moved to that one's mountpoint.
 fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) -> Vec<usize> {
     if sites.is_empty() {
         return victims.to_vec();
@@ -1536,7 +1554,7 @@ impl VfsRegistry {
         let mut mounts = self.inner.lock();
         let at = |path: &str| mounted_at(&mounts, path).ok_or(FsError::InvalidData);
         let (from, to) = (at(from)?, at(to)?);
-        let state = mounts[from].propagation.clone();
+        let state = mounts[from].propagation.copied();
         if mounts[from].fs.backing_identity() != mounts[to].fs.backing_identity()
             || below(&mounts[to].fs.show_root(), &mounts[from].fs.show_root()).is_none()
             || mounts[to].propagation.source().is_some()
@@ -1547,6 +1565,7 @@ impl VfsRegistry {
         // Only the group and master go across: `to` keeps its own flags.
         mounts[to].propagation = MountPropagation {
             unbindable: !state.is_shared() && mounts[to].propagation.unbindable,
+            left_out: core::mem::take(&mut mounts[to].propagation.left_out),
             ..state
         };
         drop(mounts);
@@ -1591,7 +1610,7 @@ impl VfsRegistry {
                     fs: Arc::clone(&mount.fs),
                     flags: mount.flags(),
                     devname: mount.devname.clone(),
-                    propagation: mount.propagation.clone(),
+                    propagation: mount.propagation.copied(),
                 }
             })
             .collect();
