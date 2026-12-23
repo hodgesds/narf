@@ -42,6 +42,7 @@ use super::journal;
 use super::metadata_csum;
 use super::superblock::{ExtFlavour, Superblock};
 
+pub mod dir_seq;
 mod extent_write;
 mod file_data;
 mod free_list;
@@ -434,6 +435,28 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// `test_dummy_encryption`: the policy new files in unencrypted
     /// directories inherit.
     pub(crate) dummy_encryption: Option<narf_filesystem::fscrypt::DummyPolicy>,
+    /// Set by the device registry once this volume is the device's mount;
+    /// cleared when the last-unmount teardown has finished, so no other
+    /// volume is built over the device before then (`registry.rs`).
+    registration: IrqSafeSpinLock<Option<super::registry::Registration>>,
+    /// Tasks writing ordered data ahead of a commit
+    /// ([`Self::prewrite_ordered`]). Their writeback takes
+    /// `inode_update_lock` per folio; it must not run the commit they are
+    /// preparing under the lock (see `lock_inode_updates_locked`).
+    prewriting: core::sync::atomic::AtomicUsize,
+    /// Changes to directories' entries, so a lookup or readdir that one
+    /// overlapped reads again (`dir_seq.rs`).
+    dir_changes: dir_seq::DirChanges,
+}
+
+/// Counts a task in [`Ext2Volume::prewrite_ordered`], also when its future
+/// is dropped part-way.
+struct Prewriting<'a>(&'a core::sync::atomic::AtomicUsize);
+
+impl Drop for Prewriting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// One filesystem block retained either directly from the unified folio cache
@@ -1038,6 +1061,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             dev,
             fscrypt: narf_filesystem::fscrypt::Keyring::new(),
             dummy_encryption,
+            registration: IrqSafeSpinLock::new(None),
+            prewriting: core::sync::atomic::AtomicUsize::new(0),
+            dir_changes: dir_seq::DirChanges::default(),
         });
         // `ext4_setup_system_zone`, before the root inode is read.
         volume.setup_system_zone().await?;
@@ -1428,10 +1454,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `byte_off`. Internally serialises on the volume's scratch
     /// buffer + cap.
     ///
-    /// A filesystem block the running journal transaction holds is read from
-    /// its copy there (`jbd.rs`): the device has the committed state.
+    /// A filesystem block the running or committing journal transaction
+    /// holds is read from its copy there (`jbd.rs`): the device has the
+    /// checkpointed state.
     pub async fn read_byte_range(&self, byte_off: u64, dst: &mut [u8]) -> Result<(), FsError> {
-        if !self.has_running_blocks() {
+        if !self.has_journaled_blocks() {
             return self.read_device(byte_off, dst).await;
         }
         let bs = self.block_size() as u64;
@@ -1754,6 +1781,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let table_byte_off = gd.inode_table * bs;
         let inode_byte_off = table_byte_off + (index as u64) * inode_size as u64;
         let mut buf = vec![0u8; inode_size];
+        let mut before = None;
         if fresh {
             if inode_size >= 130 {
                 let extra = self
@@ -1764,6 +1792,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         } else {
             self.read_byte_range(inode_byte_off, &mut buf).await?;
+            before = Some(buf.clone());
         }
         let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(inode.blocks)?;
         // `ext4_update_inode`: the first file past 2 GiB turns the volume's
@@ -1792,14 +1821,32 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if inode_no == super::EXT2_ROOT_INO {
             *self.root_inode.lock() = Some(*inode);
         }
+        // `ext4_do_update_inode`'s `need_datasync`, widened to every field
+        // a read of the data depends on: size, block count, flags, the
+        // block map or extent root.
+        let datasync = before.is_none_or(|old| {
+            [4..8, 28..36, 40..100, 108..112, 116..118]
+                .into_iter()
+                .any(|field| old[field.clone()] != buf[field])
+        });
         // The cached in-memory inode is the one every holder of this inode
         // reads; keep it identical to what was just written. The upgrade's
         // icache guard is released before the node is touched or dropped.
         let live = self.icache_get(inode_no);
         if let Some(node) = live {
             node.set_cached_inode(*inode);
+            node.note_transaction(self.journal_running_tid(), datasync);
         }
         Ok(())
+    }
+
+    /// An extent node of `inode_no` below the root changed (an allocation,
+    /// a split, an unwritten extent converted): `fdatasync` must commit it
+    /// (`ext4_update_inode_fsync_trans(handle, inode, 1)`).
+    pub(crate) fn note_block_map(&self, inode_no: u32) {
+        if let Some(node) = self.icache_get(inode_no) {
+            node.note_transaction(self.journal_running_tid(), true);
+        }
     }
 
     /// The live node of `inode_no`, if any (no I/O).
@@ -1928,8 +1975,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// `ext4_jbd2_inode_add_write`: `node`'s buffered data must be on the
-    /// device before the running transaction commits. The caller has the
-    /// node's queued flag ([`super::node::Ext2Node::queue_ordered`]).
+    /// device before the running transaction commits. The caller has just
+    /// started the node's ordered range
+    /// ([`super::node::Ext2Node::queue_ordered_range`]).
     pub(crate) fn ordered_add(&self, node: Weak<super::node::Ext2Node<B>>) {
         self.ordered.lock().push(node);
     }
@@ -1953,6 +2001,49 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         }
         result
+    }
+
+    /// Write the ordered data queued so far, before taking
+    /// `inode_update_lock` for a commit: kjournald2 commits without holding
+    /// up new handles, and the data is the bulk of a commit's I/O. The
+    /// commit's own pass under the lock then writes only what was dirtied
+    /// meanwhile. Writing ordered data early is always safe: it lands in
+    /// blocks only the uncommitted transaction references.
+    pub(crate) async fn prewrite_ordered(&self) {
+        let _counted = self.claim_prewrite();
+        self.prewrite_ordered_nodes().await;
+    }
+
+    /// Count the caller as writing ordered data ahead of a commit, until
+    /// the guard drops.
+    fn claim_prewrite(&self) -> Prewriting<'_> {
+        self.prewriting
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        Prewriting(&self.prewriting)
+    }
+
+    /// Whether a task is writing ordered data ahead of a commit: the
+    /// commit is that task's to make once the data is on the device.
+    pub(crate) fn prewriting(&self) -> bool {
+        self.prewriting.load(core::sync::atomic::Ordering::SeqCst) != 0
+    }
+
+    /// [`Self::prewrite_ordered`] for a caller that has claimed it.
+    async fn prewrite_ordered_nodes(&self) {
+        let nodes: Vec<_> = self
+            .ordered
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for node in nodes {
+            node.prewrite_ordered().await;
+        }
+    }
+
+    /// Whether the running transaction has ordered data queued.
+    fn has_ordered(&self) -> bool {
+        !self.ordered.lock().is_empty()
     }
 
     /// Whether a live node holds an inode whose last link is gone (Linux's
@@ -2011,12 +2102,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.is_read_only() {
             return Ok(());
         }
-        let _update = self.inode_update_lock.lock().await;
+        self.prewrite_ordered().await;
+        let update = self.inode_update_lock.lock().await;
         self.drain_orphans_locked().await?;
         // `ext4_sync_file` / `ext4_sync_fs` on a journaled filesystem:
         // commit the running transaction (its commit flushes everything
-        // before it), then flush the device.
-        self.journal_commit().await?;
+        // before it; one committing already is waited for), then flush the
+        // device. Other operations go on during the commit's I/O.
+        self.journal_commit_released(update).await?;
         self.device.flush_result().await.map_err(FsError::Io)
     }
 
@@ -2048,17 +2141,45 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) async fn lock_inode_updates(
         &self,
     ) -> Result<narf_lib::mutex::MutexGuard<'_, ()>, FsError> {
-        let guard = self.inode_update_lock.lock().await;
-        // The freeze check is after the lock, not before it: a writer
-        // that queued here before a remount read-only froze the volume
-        // must still be refused, or it would start a transaction after
-        // `mark_clean` cleared `RECOVER` and strand it. A writer that
-        // already holds the lock when the freeze lands is waited out by
-        // the remount's sync, which takes the raw lock below.
-        if self.is_frozen() {
-            return Err(FsError::ReadOnly);
+        let mut prewritten = false;
+        loop {
+            let guard = self.inode_update_lock.lock().await;
+            // The freeze check is after the lock, not before it: a writer
+            // that queued here before a remount read-only froze the volume
+            // must still be refused, or it would start a transaction after
+            // `mark_clean` cleared `RECOVER` and strand it. A writer that
+            // already holds the lock when the freeze lands is waited out by
+            // the remount's sync, which takes the raw lock below.
+            if self.is_frozen() {
+                return Err(FsError::ReadOnly);
+            }
+            // A full or aged transaction is committed below before this
+            // operation starts. Its ordered data goes first, with the lock
+            // let go, so the writers queued behind this one wait for the
+            // commit's metadata only. One writer does it, claimed under the
+            // lock; the others go on meanwhile without committing (see
+            // `lock_inode_updates_locked`). Once per call: the lock is
+            // retaken and the freeze checked again, and what was dirtied
+            // meanwhile is the commit's to write.
+            if !prewritten
+                && !self.prewriting()
+                && !self.journal_committing()
+                && (self.journal_due() || self.journal_aged())
+                && self.has_ordered()
+            {
+                let claim = self.claim_prewrite();
+                drop(guard);
+                self.prewrite_ordered_nodes().await;
+                drop(claim);
+                prewritten = true;
+                continue;
+            }
+            // A commit made with the lock let go: take it again, and check
+            // the freeze again.
+            if let Some(guard) = self.lock_inode_updates_locked(guard).await {
+                return Ok(guard);
+            }
         }
-        Ok(self.lock_inode_updates_locked(guard).await)
     }
 
     /// [`Self::lock_inode_updates`] for writeback and the commit timer:
@@ -2068,14 +2189,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// freeze. It still refuses nothing on a read-only mount either;
     /// the writes themselves fail there, as before.
     pub(crate) async fn lock_inode_updates_writeback(&self) -> narf_lib::mutex::MutexGuard<'_, ()> {
-        let guard = self.inode_update_lock.lock().await;
-        self.lock_inode_updates_locked(guard).await
+        loop {
+            let guard = self.inode_update_lock.lock().await;
+            if let Some(guard) = self.lock_inode_updates_locked(guard).await {
+                return guard;
+            }
+        }
     }
 
+    /// Whether the next operation commits the running transaction before
+    /// it starts: full or aged, unless a task is writing ordered data
+    /// ahead of a commit or another transaction is committing (the commit
+    /// is theirs to make or to wait for); held twice its limit, always.
+    fn commit_before_operation(&self, aged: bool) -> bool {
+        if !self.journaling() {
+            return false;
+        }
+        let wanted = self.journal_due() || (aged && self.journal_aged());
+        (wanted && !self.prewriting() && !self.journal_committing()) || self.journal_overfull()
+    }
+
+    /// Under `guard`: commit a full or aged transaction, release queued
+    /// orphans, commit again if that filled it. `None` when a commit let
+    /// the lock go for its I/O: the caller takes it again and comes back.
     async fn lock_inode_updates_locked<'a>(
         &'a self,
         guard: narf_lib::mutex::MutexGuard<'a, ()>,
-    ) -> narf_lib::mutex::MutexGuard<'a, ()> {
+    ) -> Option<narf_lib::mutex::MutexGuard<'a, ()>> {
         // Commit a full or aged transaction before draining orphans
         // into it, not only after: the drain is unbounded work (every
         // unlinked node a dcache sweep just dropped), and starting it
@@ -2088,16 +2228,40 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // and every block it freed — for the whole delete.
         // A failed commit aborts the journal and makes the volume
         // read-only; the operation then fails with EROFS.
-        if self.journal_due() || self.journal_aged() {
-            let _ = self.journal_commit().await;
+        // While a task writes ordered data ahead of a commit, its own
+        // writeback takes this lock per folio: committing here would write
+        // that very data under the lock, which the early write is there to
+        // avoid. The task commits once it is done; meanwhile only a
+        // transaction at twice its limit commits, so the log still cannot
+        // be outgrown. The same while another transaction commits: this
+        // one is not committed early behind it, unless it is that full.
+        // The commit lets the lock go for its I/O, so the writers queued
+        // behind this one run in the next transaction meanwhile; this one
+        // comes back for the lock. A failed commit does not: it takes the
+        // lock and goes on, and its writes fail.
+        if self.commit_before_operation(true) {
+            return self.commit_released_or_relock(guard).await;
         }
         // An unrelated mutation can proceed if orphan cleanup fails. Sync
         // instead calls the fallible drain directly and reports the failure.
         let _ = self.drain_orphans_locked().await;
-        if self.journal_due() {
-            let _ = self.journal_commit().await;
+        if self.commit_before_operation(false) {
+            return self.commit_released_or_relock(guard).await;
         }
-        guard
+        Some(guard)
+    }
+
+    /// [`Self::journal_commit_released`] for `lock_inode_updates_locked`:
+    /// `None` once it committed, the lock retaken by the caller; after a
+    /// failure, the lock retaken here, so the caller does not try again.
+    async fn commit_released_or_relock<'a>(
+        &'a self,
+        guard: narf_lib::mutex::MutexGuard<'a, ()>,
+    ) -> Option<narf_lib::mutex::MutexGuard<'a, ()>> {
+        match self.journal_commit_released(guard).await {
+            Ok(()) => None,
+            Err(_) => Some(self.inode_update_lock.lock().await),
+        }
     }
 
     /// Whether an unlinked inode is queued for release (its last node
@@ -3990,6 +4154,72 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         "ext2"
     }
 
+    /// `ext4_statfs`. `f_blocks` leaves out the overhead
+    /// (`ext4_calculate_overhead`: everything before `s_first_data_block`,
+    /// each group's superblock backup, descriptor and reserved-GDT blocks,
+    /// bitmaps and inode table, and the internal journal), which is the
+    /// mount's system zone. The free counts are the superblock's, which
+    /// every allocation and free keeps current through the running
+    /// transaction. `f_bavail` holds back `s_r_blocks_count` and, on an
+    /// extent-mapped filesystem, `ext4_calculate_resv_clusters`' 2% (at
+    /// most 4096 clusters), as Linux reports it.
+    fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
+        alloc::boxed::Box::pin(async move {
+            let mut sb = [0u8; 1024];
+            self.read_byte_range(1024, &mut sb).await?;
+            let le32 = |off: usize| {
+                u64::from(u32::from_le_bytes(
+                    sb[off..off + 4].try_into().expect("four-byte field"),
+                ))
+            };
+            let sb_info = &self.superblock;
+            let bigalloc = sb_info.feature_ro_compat & super::superblock::ro_compat::BIGALLOC != 0;
+            // `EXT4_C2B`: the free and reserved counts are in clusters.
+            let cluster_bits = if bigalloc {
+                le32(0x1c).saturating_sub(u64::from(sb_info.log_block_size)) as u32
+            } else {
+                0
+            };
+            let c2b = |clusters: u64| clusters.checked_shl(cluster_bits).unwrap_or(u64::MAX);
+            let total = sb_info.total_blocks();
+            let overhead = if bigalloc {
+                // Recomputed only without bigalloc; with it Linux trusts
+                // `s_overhead_clusters` unless it is past the block count.
+                let stored = c2b(le32(0x248));
+                if stored > total {
+                    0
+                } else {
+                    stored
+                }
+            } else {
+                u64::from(sb_info.first_data_block)
+                    + self
+                        .system_zone
+                        .lock()
+                        .iter()
+                        .map(|range| range.count)
+                        .sum::<u64>()
+            };
+            let free = c2b((le32(0x158) << 32) | le32(0x0c));
+            let reserved = (le32(0x154) << 32) | le32(0x08);
+            let resv = if sb_info.uses_extents() {
+                c2b(((total >> cluster_bits) / 50).min(4096))
+            } else {
+                0
+            };
+            Ok(narf_filesystem::FsStat {
+                blocks: total.saturating_sub(overhead),
+                blocks_free: free,
+                blocks_available: free.saturating_sub(reserved.saturating_add(resv)),
+                files: le32(0x00),
+                files_free: le32(0x10),
+                block_size: sb_info.block_size(),
+                name_len: 255,
+                fragment_size: sb_info.block_size(),
+            })
+        })
+    }
+
     /// `ext2_statfs`: `buf->f_fsid = uuid_to_fsid(es->s_uuid)`, the two
     /// little-endian halves of the UUID XORed.
     fn statfs_fsid(&self) -> Option<u64> {
@@ -4071,6 +4301,27 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
     }
 }
 
+impl<B: BlockDevice + 'static> Ext2Volume<B> {
+    /// Record that the device registry published this volume. Its
+    /// teardown then runs under [`super::registry::MOUNT_LOCK`] and clears
+    /// `registered` when done.
+    pub(crate) fn register(&self, registered: super::registry::Registration) {
+        *self.registration.lock() = Some(registered);
+    }
+}
+
+/// Clears a volume's registration when dropped: after its teardown, or on
+/// a path that writes nothing.
+struct Deregister(Option<super::registry::Registration>);
+
+impl Drop for Deregister {
+    fn drop(&mut self) {
+        if let Some(registered) = self.0.take() {
+            registered.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
     /// The last reference went away: `ext4_put_super` marks the
     /// filesystem clean after everything is on the device. The VFS
@@ -4095,6 +4346,9 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
     /// read-only before this, so that path does not rely on Drop.
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
+        // Every return below deregisters; the teardown that writes does so
+        // only once its writes are done, under the registry's lock.
+        let deregister = Deregister(self.registration.lock().take());
         // `fscrypt_destroy_keyring`: every master key and key derived from
         // it is wiped with the superblock.
         self.fscrypt.clear();
@@ -4116,8 +4370,17 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
         }
         let this: &Self = self;
         let marked = narf_filesystem::wait_sync(async move {
+            // `generic_shutdown_super` runs under `s_umount`: no new mount
+            // of the device is built until this volume's final superblock
+            // write is on the device.
+            let _serial = match deregister.0 {
+                Some(_) => Some(super::registry::MOUNT_LOCK.lock().await),
+                None => None,
+            };
             let _ = this.device.flush_result().await;
-            this.mark_clean().await
+            let marked = this.mark_clean().await;
+            drop(deregister);
+            marked
         });
         if marked.is_err() {
             use core::fmt::Write as _;

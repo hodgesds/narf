@@ -16,7 +16,7 @@ path = "src/main.rs"
 libc = "0.2"
 narf-block = { path = "../../block" }
 narf-console = { path = "../../console" }
-narf-drivers-fs-ext2 = { path = "../../drivers/fs/ext2" }
+narf-drivers-fs-ext2 = { path = "../../drivers/fs/ext2", features = ["test-hooks"] }
 narf-filesystem = { path = "../../filesystem" }
 narf-lib = { path = "../../lib" }
 narf-memory = { path = "../../memory" }

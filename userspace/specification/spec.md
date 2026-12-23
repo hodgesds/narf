@@ -2048,7 +2048,16 @@ normalization; an empty path never aliases the current directory. Linux path
 and descriptor failures return their specific errno rather than a bare `-1`:
 in particular `openat(2)` reports `EFAULT`, `EMFILE`, and mapped filesystem
 errors. Descriptor allocation precedes path lookup and creation, so `EMFILE`
-publishes neither a file descriptor nor an `O_CREAT` inode. `newfstatat(2)`
+publishes neither a file descriptor nor an `O_CREAT` inode. The path walk holds
+no parent lock across the filesystem call, as Linux's `lookup_open` and
+`do_renameat2` hold `i_rwsem`, so a name another task makes in between reaches
+the filesystem, which decides under its own lock. An `O_CREAT` open without
+`O_EXCL` whose create finds the name taken walks again and opens that file
+(at most twice, then `EEXIST`); with `O_EXCL` it is `EEXIST`.
+`renameat2(RENAME_NOREPLACE)` hands the flag to the filesystem's `rename_to`,
+whose refusal (`AlreadyExists`, or `Busy` from memfs, overlayfs and FUSE) is
+`EEXIST`; a filesystem without flags keeps the walk's check and a plain
+rename. `newfstatat(2)`
 distinguishes `EFAULT`, `ENOENT`, `EBADF`,
 `ENOTDIR`, and invalid flag `EINVAL`.
 `execve(2)`/`execveat(2)` reject directory images (including the installed-root

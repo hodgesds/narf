@@ -261,7 +261,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             inode.generation,
             bytes,
         );
-        self.write_block(block, bytes).await
+        self.write_block(block, bytes).await?;
+        self.note_block_map(inode_no);
+        Ok(())
     }
 
     /// Allocate a block at or after `goal` in `goal`'s group, falling back

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use narf_filesystem::{DirOps, FileOps, FsError};
+use narf_filesystem::{DirOps, FileOps, FsError, FsInstance};
 
 use crate::host::block_on;
 use crate::model::{join, parent, Model, Node};
@@ -115,6 +115,8 @@ pub struct Workload {
     rng: Rng,
     pub model: Model,
     root: Arc<dyn DirOps>,
+    /// The filesystem's block size (`f_bsize`).
+    block_size: usize,
     pub trace: Vec<String>,
     pub counts: std::collections::BTreeMap<&'static str, usize>,
     serial: u64,
@@ -141,11 +143,13 @@ fn name_of(path: &str) -> &str {
 }
 
 impl Workload {
-    pub fn new(seed: u64, model: Model, root: Arc<dyn DirOps>) -> Self {
+    pub fn new(seed: u64, model: Model, fs: &Arc<dyn FsInstance>) -> Self {
+        let block_size = block_on(fs.statfs()).expect("statfs").block_size as usize;
         Self {
             rng: Rng::new(seed),
             model,
-            root,
+            root: fs.root(),
+            block_size,
             trace: Vec::new(),
             counts: Default::default(),
             serial: 0,
@@ -461,18 +465,35 @@ impl Workload {
                 remove_after,
             } => {
                 let value = self.rng.bytes(value_len);
-                block_on(async {
+                let block_size = self.block_size;
+                let (fits, accepted) = block_on(async {
                     let f = dir_at(&root, parent(&path))
                         .await?
                         .lookup_async(name_of(&path))
                         .await?;
-                    f.set_xattr("user.narf_workload", &value, 0).await?;
+                    // `ext4_xattr_set_entry` without `ea_inode`: a value the
+                    // inode cannot hold must fit an external block beside
+                    // its header (32 bytes), its entry (`EXT4_XATTR_LEN` of
+                    // "narf_workload": 32) and the end marker (4), or the
+                    // set is ENOSPC. The workload sets one name per file,
+                    // so an empty block is the room it has.
+                    let fits = 32 + value_len.next_multiple_of(4) + 32 + 4 <= block_size;
+                    match f.set_xattr("user.narf_workload", &value, 0).await {
+                        Err(FsError::NoSpace) if !fits => return Ok((false, false)),
+                        result => result?,
+                    }
                     if remove_after {
                         f.remove_xattr("user.narf_workload").await?;
                     }
-                    Ok::<(), FsError>(())
+                    Ok::<_, FsError>((fits, true))
                 })
                 .map_err(|e| fs("xattr", &path, e))?;
+                if accepted && !fits {
+                    return Err(format!(
+                        "xattr {path}: a {value_len}-byte value was accepted, \
+                         Linux returns ENOSPC without ea_inode"
+                    ));
+                }
             }
             Op::Fallocate {
                 path,

@@ -2067,8 +2067,13 @@ fn open_impl(
         mnt_len,
         create_mode,
         reservation,
+        0,
     );
 }
+
+/// How many times an `O_CREAT` open without `O_EXCL` walks again after its
+/// create found the name taken by another task's (`open_impl_reserved`).
+const OPEN_CREATE_REWALKS: u8 = 2;
 
 /// Continue an `open(2)` transaction after its descriptor number has been
 /// reserved. A proc-fd magic link may re-enter this path with its target;
@@ -2084,6 +2089,7 @@ fn open_impl_reserved(
     mnt_len: usize,
     create_mode: u32,
     mut reservation: fd::FdReservation,
+    create_rewalks: u8,
 ) {
     // A trailing slash makes the final component a directory lookup
     // (`open_last_lookups`: `if (nd->last.name[nd->last.len]) nd->flags |=
@@ -2127,6 +2133,10 @@ fn open_impl_reserved(
     // dangling link is EEXIST rather than a file created at its target.
     const O_EXCL: u64 = 0o200;
     let excl_create = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+    // What the caller passed, kept for an O_CREAT without O_EXCL whose
+    // create loses to another task's (see the create below).
+    let mut rewalk = (flags & O_CREAT != 0 && !excl_create && mnt_len == 0)
+        .then(|| (path_owned_raw.clone(), start.clone()));
     // O_DIRECTORY or a trailing slash: the final object must be a directory
     // (`do_open`: `if ((nd->flags & LOOKUP_DIRECTORY) && !d_can_lookup(...))
     // return -ENOTDIR;`).
@@ -2250,7 +2260,17 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(EACCES));
                 return;
             }
-            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
+            open_impl_reserved(
+                ctx,
+                target,
+                start,
+                flags,
+                0,
+                0,
+                create_mode,
+                reservation,
+                create_rewalks,
+            );
             return;
         }
 
@@ -2352,7 +2372,17 @@ fn open_impl_reserved(
                 target
             };
             let start = WalkStart::at(&target, proc_task_link_inode(task, probe));
-            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
+            open_impl_reserved(
+                ctx,
+                target,
+                start,
+                flags,
+                0,
+                0,
+                create_mode,
+                reservation,
+                create_rewalks,
+            );
             return;
         }
     }
@@ -2892,6 +2922,33 @@ fn open_impl_reserved(
                 }
                 Some(Some(Err(narf_filesystem::FsError::QuotaExceeded))) => {
                     ctx.set_return(errno_ret(EDQUOT));
+                    return;
+                }
+                // The name was taken after the walk missed it: another task
+                // created it. `lookup_open` creates with the parent locked,
+                // so without O_EXCL it finds that file and opens it; here
+                // the walk holds nothing, so it is redone and finds the file
+                // (O_TRUNC, permissions and the rest as for any existing
+                // file). Bounded: losing again needs the name removed and
+                // created again in between.
+                Some(Some(Err(
+                    narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists,
+                ))) if create_rewalks < OPEN_CREATE_REWALKS => {
+                    if let Some((raw, start)) = rewalk.take() {
+                        open_impl_reserved(
+                            ctx,
+                            raw,
+                            start,
+                            flags,
+                            mnt_ptr,
+                            mnt_len,
+                            create_mode,
+                            reservation,
+                            create_rewalks + 1,
+                        );
+                        return;
+                    }
+                    ctx.set_return(errno_ret(EEXIST));
                     return;
                 }
                 Some(Some(Err(error))) => {
@@ -5444,6 +5501,8 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         // An owner the mount, or an overlay's layer, does not map.
         FsError::Overflow => -EOVERFLOW,
         FsError::NotFound => -ENOENT,
+        // A backend's RENAME_NOREPLACE refusal (`do_renameat2`'s EEXIST).
+        FsError::AlreadyExists => -EEXIST,
         // The backends (memfs `validate_replacement`, ext2's empty check)
         // report a non-empty destination DIRECTORY as `Busy`; `->rename`
         // answers that with -ENOTEMPTY. It used to read EEXIST, an errno
@@ -5976,8 +6035,19 @@ fn unix_path_final_node_exists_depth(path: &str, depth: usize) -> bool {
 /// does not walk the paths again: they could lead to other directories by now.
 /// A move across mounts is a genuine `EXDEV` and every caller falls back to
 /// copy+unlink on it.
-fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &RenameSide) -> i64 {
-    use crate::errno::wire::{EISDIR, ENOENT, ENOTDIR, EXDEV};
+///
+/// With `noreplace` (`RENAME_NOREPLACE`, already checked by `rename_impl`
+/// with nothing locked) the backend decides again under its own lock, and
+/// the `link_node` fallback never clears a name that appeared since.
+fn cross_dir_rename(
+    old_abs: &str,
+    old: &RenameSide,
+    new_abs: &str,
+    new: &RenameSide,
+    noreplace: bool,
+) -> i64 {
+    use crate::errno::wire::{EEXIST, EISDIR, ENOENT, ENOTDIR, EXDEV};
+    const RENAME_NOREPLACE: u32 = 1;
     let (old_dir, old_leaf) = (&*old.parent, old.leaf.as_str());
     let (new_dir, new_leaf) = (&*new.parent, new.leaf.as_str());
     let old_is_dir = old_dir.lookup_dir(old_leaf).is_some();
@@ -6009,9 +6079,17 @@ fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &Rename
             Ok(()) => 0,
             Err(error) => rename_errno(error) as i64,
         };
-    match poll_blocking(old_dir.rename_to(old_leaf, new_dir, new_leaf, 0)) {
+    let flags = if noreplace { RENAME_NOREPLACE } else { 0 };
+    match poll_blocking(old_dir.rename_to(old_leaf, new_dir, new_leaf, flags)) {
         Some(Ok(())) => return sync_both(),
         Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
+        // The backend's RENAME_NOREPLACE refusal (`Busy` or `AlreadyExists`,
+        // as in `rename_impl`).
+        Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists))
+            if noreplace =>
+        {
+            return EEXIST
+        }
         Some(Err(e)) => return rename_errno(e) as i64,
     }
     // Directories would need a DirOps-shaped `link_node` the
@@ -6027,10 +6105,14 @@ fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &Rename
     // POSIX rename REPLACES an existing destination; `link_node`
     // refuses to (linkat never clobbers), so clear the target
     // first. Best-effort: if it isn't there, the unlink fails
-    // harmlessly and link_node succeeds.
-    let _ = poll_blocking(new_dir.unlink(new_leaf));
+    // harmlessly and link_node succeeds. RENAME_NOREPLACE clears
+    // nothing, and `link_node`'s refusal is its EEXIST.
+    if !noreplace {
+        let _ = poll_blocking(new_dir.unlink(new_leaf));
+    }
     match poll_blocking(new_dir.link_node(new_leaf, node)) {
         Some(Ok(())) => {}
+        Some(Err(narf_filesystem::FsError::Busy)) if noreplace => return EEXIST,
         // A filesystem that can't adopt a foreign node (read-only
         // or block-backed) still owes the caller EXDEV so it
         // copy+unlinks instead.

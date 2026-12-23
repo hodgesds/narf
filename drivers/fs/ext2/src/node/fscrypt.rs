@@ -217,8 +217,22 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// The entry `name` names in this directory: its on-disk name, inode
     /// number and file type. With the key or without, as fscrypt allows
     /// lookups both ways.
+    ///
+    /// No lock is held (Linux holds the directory's `i_rwsem` shared): a
+    /// lookup a change to this directory overlapped is made again
+    /// (`Ext2Volume::dir_read`). Not to be called with `inode_update_lock`
+    /// held: the changes under it look names up with `dir_lookup`.
     pub(crate) async fn find_entry(&self, name: &str) -> Result<(Vec<u8>, u32, u8), FsError> {
+        self.volume
+            .dir_read(self.inode_no, || self.find_entry_once(name))
+            .await
+    }
+
+    /// [`Self::find_entry`], once, whatever changes meanwhile.
+    async fn find_entry_once(&self, name: &str) -> Result<(Vec<u8>, u32, u8), FsError> {
         let inode = self.load_inode().await?;
+        #[cfg(feature = "test-hooks")]
+        crate::volume::dir_seq::test_hooks::dir_read_pause_point(self.inode_no).await;
         let crypt = self.crypt_state_for(&inode).await?;
         match Self::disk_name(name, &crypt)? {
             DiskName::Exact(bytes) => {

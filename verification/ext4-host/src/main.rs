@@ -12,12 +12,17 @@
 //! ext4-host-rw` is the usual entry point; see `--help`.
 
 mod check;
+mod concurrency;
+mod create_race;
 mod dev;
+mod dir_race;
+mod dx_lookup;
 mod fixture;
 mod host;
 mod model;
 mod narf;
 mod rng;
+mod stall;
 mod workload;
 
 use std::path::{Path, PathBuf};
@@ -36,7 +41,8 @@ USAGE: narf-ext4-host [OPTIONS]
   --seeds N         seeds per scenario (default 2)
   --ops N           operations per run (default 1500)
   --scenario LIST   comma-separated subset of: baseline,lifecycle,gate,uninit,
-                    htree,extents,replay,crash,reuse,abort,orphan
+                    htree,extents,replay,crash,reuse,abort,orphan,concurrency,
+                    stall,dirrace,dxlookup,createrace
                     (default all)
   --workdir DIR     scratch directory (default target/ext4-host)
   --keep            keep the images of passing runs
@@ -145,7 +151,8 @@ fn baseline(o: &Opts, seed: u64) -> Result<String, String> {
     let model = Model::load_host(&fx.tree);
     let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
-    let mut w = Workload::new(seed, model, fs.root());
+    check_statfs(&fx.image, &fs).map_err(|e| format!("at mount: {e}"))?;
+    let mut w = Workload::new(seed, model, &fs);
     w.run(&Params {
         ops: o.ops,
         roots: vec!["/work".into()],
@@ -153,6 +160,8 @@ fn baseline(o: &Opts, seed: u64) -> Result<String, String> {
         max_file: 256 * 1024,
     })?;
     host::block_on(fs.root().syncfs()).map_err(|e| format!("final syncfs: {e:?}"))?;
+    check_statfs(&fx.image, &fs).map_err(|e| format!("after the workload: {e}"))?;
+    check_links(&fx.image, &fs.root(), &w.model)?;
     // The workload's directory handles hold the volume: let go of them too,
     // so the last unmount marks the filesystem clean.
     let (model, counts) = (w.model.clone(), format!("{:?}", w.counts));
@@ -178,6 +187,90 @@ fn sb_field(image: &Path, name: &str) -> String {
         .get(name)
         .cloned()
         .unwrap_or_default()
+}
+
+/// `statfs` against what Linux's `ext4_statfs` reports for the same
+/// on-disk state, from `dumpe2fs -h`: the block count less mke2fs's
+/// recorded overhead (which Linux recomputes to the same value), the
+/// superblock's free counts, and `f_bavail` less the root reserve and
+/// `ext4_calculate_resv_clusters`' min(2%, 4096) blocks.
+fn check_statfs(image: &Path, fs: &Arc<dyn narf_filesystem::FsInstance>) -> Result<(), String> {
+    let st = host::block_on(fs.statfs()).map_err(|e| format!("statfs: {e:?}"))?;
+    let field = |name: &str| -> Result<u64, String> {
+        sb_field(image, name)
+            .parse()
+            .map_err(|_| format!("dumpe2fs has no numeric {name:?}"))
+    };
+    let total = field("Block count")?;
+    let free = field("Free blocks")?;
+    let want = narf_filesystem::FsStat {
+        blocks: total - field("Overhead clusters")?,
+        blocks_free: free,
+        blocks_available: free
+            .saturating_sub(field("Reserved block count")? + (total / 50).min(4096)),
+        files: field("Inode count")?,
+        files_free: field("Free inodes")?,
+        block_size: field("Block size")? as u32,
+        name_len: 255,
+        fragment_size: field("Block size")? as u32,
+    };
+    if st != want {
+        return Err(format!("statfs {st:?}, Linux reports {want:?}"));
+    }
+    Ok(())
+}
+
+/// `st_nlink` of a sample of directories (2 + subdirectories) and files
+/// against the on-disk `i_links_count` (`ext4_iget` → `set_nlink`).
+fn check_links(
+    image: &Path,
+    root: &Arc<dyn narf_filesystem::DirOps>,
+    model: &Model,
+) -> Result<(), String> {
+    let mut dirs = vec!["/".to_string()];
+    dirs.extend(
+        model
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, model::Node::Dir))
+            .map(|(p, _)| p.clone())
+            .take(24),
+    );
+    let files = model
+        .nodes
+        .iter()
+        .filter(|(_, n)| matches!(n, model::Node::File(_)))
+        .map(|(p, _)| p.clone())
+        .take(8);
+    for (path, is_dir) in dirs
+        .into_iter()
+        .map(|p| (p, true))
+        .chain(files.map(|p| (p, false)))
+    {
+        let attrs = host::block_on(async {
+            if is_dir {
+                Ok(narf::dir_at(root, &path).await?.inode_attrs())
+            } else {
+                let (dir, name) = path.rsplit_once('/').expect("absolute path");
+                Ok::<_, narf_filesystem::FsError>(
+                    narf::dir_at(root, dir)
+                        .await?
+                        .lookup_async(name)
+                        .await?
+                        .inode_attrs(),
+                )
+            }
+        })
+        .map_err(|e| format!("lookup {path}: {e:?}"))?;
+        let want = check::links(image, &path).ok_or_else(|| format!("debugfs stat {path}"))?;
+        if !attrs.tracked || attrs.nlink != want {
+            return Err(format!(
+                "{path}: st_nlink {} (tracked {}), on disk {want}",
+                attrs.nlink, attrs.tracked
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn debugfs_w(image: &Path, cmd: &str) {
@@ -241,7 +334,7 @@ fn lifecycle(o: &Opts, seed: u64) -> Result<String, String> {
                 "mounted: needs_recovery/orphan_present not set: {features}"
             ));
         }
-        let mut w = Workload::new(seed, model, fs.root());
+        let mut w = Workload::new(seed, model, &fs);
         w.run(&Params {
             ops: o.ops / 4,
             roots: vec!["/work".into()],
@@ -460,7 +553,8 @@ fn htree(o: &Opts, seed: u64) -> Result<String, String> {
     let model = Model::load_host(&fx.tree);
     let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
-    let mut w = Workload::new(seed, model, fs.root());
+    check_statfs(&fx.image, &fs).map_err(|e| format!("1 KiB blocks at mount: {e}"))?;
+    let mut w = Workload::new(seed, model, &fs);
     // Mostly creates into the indexed /usr/lib, with the usual mix around.
     w.run(&Params {
         ops: o.ops * 3,
@@ -740,6 +834,47 @@ enum CutModel {
     DropVolatile,
 }
 
+/// Whether e2fsck's repair `line` is its own doing: e2fsprogs' orphan pass
+/// (`release_inode_blocks`) releases the external xattr block of an orphan
+/// it only truncates, as of one it deletes, and pass 1 then corrects that
+/// inode's `i_blocks` by the block it dropped. The kernel's orphan cleanup
+/// (`ext4_orphan_cleanup` → `ext4_truncate`) keeps the xattrs, and `e2fsck
+/// -fn` finds the cut itself consistent. Only that exact fix is excused: an
+/// orphan e2fsck truncated, short by one block, which held an xattr block
+/// in the cut (`raw`, before e2fsck touched it).
+fn orphan_xattr_fix(line: &str, text: &str, raw: &Path, block_size: u32) -> bool {
+    let Some(rest) = line.trim().strip_prefix("Inode ") else {
+        return false;
+    };
+    let Some((ino, rest)) = rest.split_once(", i_blocks is ") else {
+        return false;
+    };
+    let Some((had, rest)) = rest.split_once(", should be ") else {
+        return false;
+    };
+    let Some((want, _)) = rest.split_once('.') else {
+        return false;
+    };
+    let (Ok(had), Ok(want)) = (had.parse::<u64>(), want.parse::<u64>()) else {
+        return false;
+    };
+    if had != want + u64::from(block_size / 512)
+        || !text.contains(&format!("Truncating orphaned inode {ino} "))
+    {
+        return false;
+    }
+    let stat = std::process::Command::new("debugfs")
+        .args(["-R", &format!("stat <{ino}>")])
+        .arg(raw)
+        .output()
+        .expect("run debugfs stat");
+    String::from_utf8_lossy(&stat.stdout)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("File ACL: "))
+        .and_then(|acl| acl.split_whitespace().next()?.parse::<u64>().ok())
+        .is_some_and(|acl| acl != 0)
+}
+
 /// `log[..cut]` applied to `image` under `model`.
 fn apply_cut(image: &Path, log: &[dev::Ev], cut: usize, model: CutModel) {
     use std::os::unix::fs::FileExt;
@@ -855,7 +990,7 @@ fn crash_one(
         hot_dirs: Vec::new(),
         max_file: 64 * 1024,
     };
-    let mut w = Workload::new(seed, model, fs.root());
+    let mut w = Workload::new(seed, model, &fs);
     w.run(&params)?;
     let mut rng = rng::Rng::new(seed ^ 0x5eed);
     let marker: Vec<u8> = (0..20_000).map(|_| rng.next() as u8).collect();
@@ -952,15 +1087,25 @@ fn crash_one(
             // e2fsck's optional optimizations ("extent tree could be
             // shorter. Optimize?") are not repairs: Linux leaves such trees
             // too, and `e2fsck -fn` does not count them.
-            let repaired = text
+            let repairs: Vec<&str> = text
                 .lines()
-                .any(|l| (l.contains("Fix?") || l.contains("? yes")) && !l.contains("Optimize?"));
-            if fsck.status.code() != Some(0) || repaired {
-                return Err(format!(
-                    "cut {cut}/{} {model:?}: e2fsck -fy had to repair ({:?}):\n{text}",
-                    log.len(),
-                    fsck.status.code()
-                ));
+                .filter(|l| (l.contains("Fix?") || l.contains("? yes")) && !l.contains("Optimize?"))
+                .collect();
+            if fsck.status.code() != Some(0) || !repairs.is_empty() {
+                // The cut as it was before e2fsck touched it, to reproduce.
+                let failed = dir.join("fail-cut.img");
+                std::fs::copy(&base, &failed).unwrap();
+                apply_cut(&failed, &log, cut, model);
+                let own = |l: &&str| orphan_xattr_fix(l, &text, &failed, block_size);
+                if fsck.status.code() == Some(1) && !repairs.is_empty() && repairs.iter().all(own) {
+                    std::fs::remove_file(&failed).unwrap();
+                } else {
+                    return Err(format!(
+                        "cut {cut}/{} {model:?}: e2fsck -fy had to repair ({:?}):\n{text}",
+                        log.len(),
+                        fsck.status.code()
+                    ));
+                }
             }
             let (code, out) = check::e2fsck(&image);
             if code != 0 {
@@ -1709,7 +1854,7 @@ fn main() {
     host::init();
     std::fs::create_dir_all(&o.workdir).unwrap();
     type Scenario = fn(&Opts, u64) -> Result<String, String>;
-    let all: [(&str, Scenario); 11] = [
+    let all: [(&str, Scenario); 16] = [
         ("baseline", baseline),
         ("lifecycle", lifecycle),
         ("gate", gate),
@@ -1721,6 +1866,11 @@ fn main() {
         ("reuse", reuse),
         ("abort", abort),
         ("orphan", orphan),
+        ("concurrency", concurrency::run),
+        ("stall", stall::run),
+        ("dirrace", dir_race::run),
+        ("dxlookup", dx_lookup::run),
+        ("createrace", create_race::run),
     ];
     let mut failed = 0;
     for (name, run) in all {

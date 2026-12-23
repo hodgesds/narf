@@ -112,24 +112,38 @@ pub fn init() {
             );
         }
         narf_scheduler::init();
+        // No flusher runs here and no timer ends a pause, so a writer
+        // `balance_dirty_pages` throttled would wait forever. Every
+        // operation's own sync, fsync and unmount write the data out, as
+        // the harness intends; dirty memory is left unthrottled.
+        narf_filesystem::writeback::dirty_throttle::set_dirty_bytes(1 << 40)
+            .expect("vm.dirty_bytes");
+        narf_filesystem::writeback::dirty_throttle::set_dirty_background_bytes(1 << 40)
+            .expect("vm.dirty_background_bytes");
     });
 }
 
+/// How long [`block_on`] lets a future stay pending before it calls it hung.
+const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Poll `f` to completion on this thread. Every block I/O the driver issues
-/// completes synchronously (`SyncBlock`), so a pending poll only ever means
-/// "yielded"; re-polling is the whole executor. A future that never finishes
+/// completes synchronously (`SyncBlock`), so a pending poll means "yielded",
+/// or, in a scenario that runs threads, "waiting for a lock another thread
+/// holds" (for as long as that thread's held device write lasts);
+/// re-polling is the whole executor. A future still pending after [`HANG`]
 /// (one waiting for a task nobody runs) is a harness bug: fail loudly.
 pub fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
     let mut cx = Context::from_waker(Waker::noop());
+    let started = std::time::Instant::now();
     let mut spins = 0u64;
     loop {
         if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
             return v;
         }
         spins += 1;
-        if spins == 50_000_000 {
-            panic!("future still pending after {spins} polls (waiting on an unrun task?)");
+        if spins % (1 << 20) == 0 && started.elapsed() >= HANG {
+            panic!("future still pending after {HANG:?} (waiting on an unrun task?)");
         }
         std::hint::spin_loop();
     }
