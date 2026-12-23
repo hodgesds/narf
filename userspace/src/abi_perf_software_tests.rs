@@ -111,6 +111,19 @@ impl TestIrq {
         );
     }
 
+    /// [`Self::fire`] on an idle CPU: no task is current when the timer
+    /// expires.
+    fn fire_idle(&self, fd: u32) {
+        narf_lib::sync::without_interrupts(|| {
+            // The test task owns `fd`, so this comes before it stops being
+            // current.
+            assert!(crate::perf_event::expire_software_clock_for_test(fd));
+            set_task(0);
+            narf_interrupts::on_irq_with_user_state(self.0, 0x1234_5678, None);
+            set_task(FAKE_TASK);
+        });
+    }
+
     fn fire_state(&self, fd: u32, state: narf_interrupts::InterruptedUserState) {
         narf_lib::sync::without_interrupts(|| {
             assert!(crate::perf_event::expire_software_clock_for_test(fd));
@@ -792,7 +805,8 @@ fn smoke_perf_exclude_idle_software_clock() -> TestResult {
             type_: PERF_TYPE_SOFTWARE,
             size: core::mem::size_of::<PerfEventAttr>() as u32,
             config: PERF_COUNT_SW_CPU_CLOCK,
-            sample_period_or_freq: 1_000_000_000,
+            // An hour: it must not expire on its own during the test.
+            sample_period_or_freq: 3_600_000_000_000,
             sample_type: PERF_SAMPLE_IP,
             flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_IDLE,
             ..PerfEventAttr::default()
@@ -825,11 +839,8 @@ fn smoke_perf_exclude_idle_software_clock() -> TestResult {
         {
             return Err("exclude_idle enable failed");
         }
-        // Idle context: no current task.
-        set_task(0);
-        irq.fire(fd, false);
+        irq.fire_idle(fd);
         crate::perf_event::drain_irq_samples();
-        set_task(FAKE_TASK);
         if read_word(frames[0], 1024) != 0 {
             return Err("exclude_idle admitted an idle-context sample");
         }
