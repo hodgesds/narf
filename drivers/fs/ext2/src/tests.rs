@@ -3728,6 +3728,194 @@ kernel_test_in!(
     smoke_ext4_extent_write_converts_unwritten
 );
 
+/// Deleting a file whose block map or `i_file_acl` is damaged frees nothing
+/// through the damage: an extent node must pass `__ext4_ext_check`, a block
+/// an indirect map names must lie in the data zone, and an xattr block must
+/// be one. Each is recorded as a filesystem error instead.
+fn smoke_ext4_delete_of_damaged_file_frees_nothing() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    const NODE: usize = 20 * 1024;
+    // An extent node header, then one entry: the logical key and the block.
+    fn node(image: &mut [u8], at: usize, max: u16, depth: u16, key: u32, block: u32) {
+        put_u16(image, at, 0xF30A);
+        put_u16(image, at + 2, 1);
+        put_u16(image, at + 4, max);
+        put_u16(image, at + 6, depth);
+        put_u32(image, at + 12, key);
+        let len_or_block = if depth == 0 { 1 } else { block };
+        put_u32(image, at + 16, len_or_block);
+        put_u32(image, at + 20, if depth == 0 { block } else { 0 });
+    }
+    type Damage = fn(&mut [u8]);
+    let cases: [(&str, bool, Damage); 7] = [
+        ("a leaf that runs into its sibling's range", true, |i| {
+            node(i, INODE + 40, 4, 1, 0, 20);
+            put_u16(i, INODE + 42, 2);
+            put_u32(i, INODE + 64, 1);
+            put_u32(i, INODE + 68, 21);
+            put_u32(i, INODE + 72, 0);
+            node(i, NODE, 84, 0, 0, 30);
+            put_u32(i, NODE + 16, 2);
+            node(i, NODE + 1024, 84, 0, 1, 33);
+        }),
+        ("a leaf that does not start at its index key", true, |i| {
+            node(i, INODE + 40, 4, 1, 0, 20);
+            node(i, NODE, 84, 0, 5, 30);
+        }),
+        ("a leaf with an extent in the inode table", true, |i| {
+            node(i, INODE + 40, 4, 1, 0, 20);
+            node(i, NODE, 84, 0, 0, 6);
+        }),
+        ("an index node that names itself", true, |i| {
+            node(i, INODE + 40, 4, 2, 0, 20);
+            node(i, NODE, 84, 1, 0, 20);
+        }),
+        ("a direct pointer to the inode table", false, |i| {
+            put_u32(i, INODE + 40, 6);
+        }),
+        (
+            "an indirect block with a pointer to the bitmap",
+            false,
+            |i| {
+                put_u32(i, INODE + 40, 0);
+                put_u32(i, INODE + 40 + 12 * 4, 20);
+                put_u32(i, NODE, 30);
+                put_u32(i, NODE + 4, 3);
+            },
+        ),
+        ("an i_file_acl naming a data block", false, |i| {
+            put_u32(i, INODE + 104, 30);
+        }),
+    ];
+    // Each deleted with nothing holding it, and with its release left to the
+    // last user, which later changes must not run again.
+    for ((what, extents, damage), held) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let mut image = if extents {
+            build_ext4_extent_image(b"x")
+        } else {
+            build_ext2_image(b"x")
+        };
+        damage(&mut image);
+        // Blocks 20 and 21 (nodes) and 30 to 33 (another file's) are in use.
+        image[3 * 1024 + 2] |= 0x18;
+        image[3 * 1024 + 3] |= 0xE0;
+        image[3 * 1024 + 4] |= 0x01;
+        set_free_counts(&mut image, 64, 32);
+        let device = RamBlockDevice::from_image(512, image);
+        let volume = match poll_once(crate::volume::Ext2Volume::mount(
+            device.clone(),
+            narf_lib::id::DomainId::DRIVER_0,
+        )) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail(what),
+        };
+        let before = device.snapshot();
+        let root = volume.root();
+        let node = match poll_once(root.lookup_async("data")) {
+            Some(Ok(node)) => held.then_some(node),
+            _ => return TestResult::Fail(what),
+        };
+        if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+            return TestResult::Fail(what);
+        }
+        drop(node);
+        for _ in 0..2 {
+            if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+                return TestResult::Fail("a damaged file must not fail later syncs");
+            }
+        }
+        let after = device.snapshot();
+        // The xattr case still frees the file's own block 10.
+        let own = if what.contains("acl") { 0x02 } else { 0 };
+        let kept = |at: usize, but: u8| before[at] & !but == after[at] & !but;
+        if !(0..8).all(|i| kept(3 * 1024 + i, if i == 1 { own } else { 0 })) {
+            return TestResult::Fail(what);
+        }
+        if after[1024 + 58] & 0x02 == 0 || volume.orphans_queued() {
+            return TestResult::Fail("damage found by a delete must be recorded as an error");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_delete_of_damaged_file_frees_nothing
+);
+
+/// Moving extents checks every node it will change before it writes one: a
+/// damaged later leaf leaves the leaves before it as they were.
+fn smoke_ext4_shift_checks_all_nodes_first() -> TestResult {
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    fn header(image: &mut [u8], at: usize, entries: u16, max: u16, depth: u16) {
+        for (i, v) in [0xF30A, entries, max, depth].into_iter().enumerate() {
+            put_u16(image, at + i * 2, v);
+        }
+    }
+    let mut image = build_ext4_extent_image(b"x");
+    put_u32(&mut image, INODE + 4, 4 * 1024); // i_size
+    put_u32(&mut image, INODE + 28, 12); // i_blocks: four data, two nodes
+    header(&mut image, INODE + 40, 2, 4, 1);
+    for (i, (key, block)) in [(0u32, 20u32), (2, 21)].into_iter().enumerate() {
+        put_u32(&mut image, INODE + 52 + i * 12, key);
+        put_u32(&mut image, INODE + 56 + i * 12, block);
+        put_u32(&mut image, INODE + 60 + i * 12, 0);
+    }
+    // Leaf 20 maps blocks 0 and 1 apart; leaf 21 says 3, not 2.
+    header(&mut image, 20 * 1024, 2, 84, 0);
+    for (i, block) in [30u32, 32].into_iter().enumerate() {
+        put_u32(&mut image, 20 * 1024 + 12 + i * 12, i as u32);
+        put_u32(&mut image, 20 * 1024 + 16 + i * 12, 1);
+        put_u32(&mut image, 20 * 1024 + 20 + i * 12, block);
+    }
+    header(&mut image, 21 * 1024, 1, 84, 0);
+    put_u32(&mut image, 21 * 1024 + 12, 3);
+    put_u32(&mut image, 21 * 1024 + 16, 1);
+    put_u32(&mut image, 21 * 1024 + 20, 34);
+    image[3 * 1024 + 2] |= 0x18;
+    image[3 * 1024 + 3] |= 0xA0;
+    image[3 * 1024 + 4] |= 0x02;
+    set_free_counts(&mut image, 64, 32);
+    let device = narf_block::ram::RamBlockDevice::from_image(512, image);
+    let (_volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let before = device.snapshot();
+    const INSERT_RANGE: u32 = 0x20;
+    if !matches!(
+        poll_once(file.fallocate(INSERT_RANGE, 1024, 1024)),
+        Some(Err(narf_filesystem::FsError::Corrupted))
+    ) {
+        return TestResult::Fail("a shift over a damaged leaf must be EFSCORRUPTED");
+    }
+    if device.snapshot()[20 * 1024..22 * 1024] != before[20 * 1024..22 * 1024] {
+        return TestResult::Fail("a refused shift left part of the tree moved");
+    }
+    // The same with the last leaf sound, but mapping the last logical block:
+    // the shift has nowhere to move it.
+    let mut image = before;
+    let last = u32::MAX - 1;
+    put_u32(&mut image, INODE + 64, last);
+    put_u32(&mut image, 21 * 1024 + 12, last);
+    let device = narf_block::ram::RamBlockDevice::from_image(512, image);
+    let (_volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let before = device.snapshot();
+    if !matches!(
+        poll_once(file.fallocate(INSERT_RANGE, 1024, 1024)),
+        Some(Err(narf_filesystem::FsError::InvalidData))
+    ) || device.snapshot()[20 * 1024..22 * 1024] != before[20 * 1024..22 * 1024]
+    {
+        return TestResult::Fail("a shift past the last logical block must be EINVAL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_shift_checks_all_nodes_first);
+
 /// `data=ordered` for an unwritten-extent conversion in an external
 /// leaf block: converting it changes neither `i_blocks` nor the inode
 /// root, so an allocation-only ordered queue missed it and a journal
@@ -8173,6 +8361,15 @@ fn smoke_ext4_zero_range_zeroes_and_keeps_allocation() -> TestResult {
     }
     if file.stat().size != 12 * BS || file.stat().blocks < grown + 2 * sectors {
         return TestResult::Fail("KEEP_SIZE zero range moved i_size or did not allocate");
+    }
+    // Past the largest file size: EFBIG, also where i_size would stay.
+    for mode in [ZERO_RANGE, ZERO_RANGE | KEEP_SIZE, 0, KEEP_SIZE] {
+        if !matches!(
+            poll_once(file.fallocate(mode, 0xFFFF_FFFE * BS, BS)),
+            Some(Err(narf_filesystem::FsError::FileTooLarge))
+        ) {
+            return TestResult::Fail("fallocate past the largest file size must be EFBIG");
+        }
     }
     let mut tail = alloc::vec![0xffu8; 3 * BS as usize];
     if !matches!(poll_once(file.read(9 * BS, &mut tail)), Some(Ok(n)) if n == tail.len())

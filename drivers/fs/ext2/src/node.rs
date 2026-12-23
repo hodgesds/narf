@@ -658,15 +658,8 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         if !self.volume.extent_mapped(&inode) {
             return Err(FsError::Unsupported);
         }
-        // `inode_newsize_ok`: past `s_maxbytes` is EFBIG.
-        let new_size = if !keep_size && end > inode.size {
-            if end > self.volume.max_file_size() {
-                return Err(FsError::FileTooLarge);
-            }
-            Some(end)
-        } else {
-            None
-        };
+        self.check_allocation_end(&inode, end)?;
+        let new_size = (!keep_size && end > inode.size).then_some(end);
         self.write_back_dirty_locked(first_page, end_page).await?;
         self.mapping.remove_range(first_page, end_page);
         let result = self
@@ -681,6 +674,16 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let persisted = self.volume.write_inode(inode_no, &inode).await;
         self.mapping.remove_range(first_page, end_page);
         result.and(persisted)
+    }
+
+    /// `vfs_fallocate`: past `s_maxbytes` is EFBIG, also for blocks that
+    /// `FALLOC_FL_KEEP_SIZE` leaves past EOF. A file that is larger already
+    /// (made by Linux) can still have its holes filled.
+    fn check_allocation_end(&self, inode: &Inode, end: u64) -> Result<(), FsError> {
+        if end > self.volume.max_file_size().max(inode.size) {
+            return Err(FsError::FileTooLarge);
+        }
+        Ok(())
     }
 
     async fn zero_range_blocks(
@@ -1835,16 +1838,8 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             if inode.is_dir() || inode.is_special() {
                 return Err(FsError::InvalidPath);
             }
-            // `ext4_do_fallocate` -> `inode_newsize_ok`: past `s_maxbytes` is
-            // EFBIG.
-            let new_size = if mode & KEEP_SIZE == 0 && end > inode.size {
-                if end > self.volume.max_file_size() {
-                    return Err(FsError::FileTooLarge);
-                }
-                Some(end)
-            } else {
-                None
-            };
+            self.check_allocation_end(&inode, end)?;
+            let new_size = (mode & KEEP_SIZE == 0 && end > inode.size).then_some(end);
             let bs = self.volume.block_size() as u64;
             let allocated = self
                 .volume

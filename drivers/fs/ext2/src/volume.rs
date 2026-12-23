@@ -2902,6 +2902,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Free block `block_no` (absolute 1-based).
     pub async fn free_block(&self, block_no: u64) -> Result<(), FsError> {
+        self.check_freeable(block_no, 1).await?;
         let _allocation = self.allocation_lock.lock().await;
         let bpg = self.superblock.blocks_per_group as u64;
         let first_block = self.superblock.first_data_block as u64;
@@ -3556,6 +3557,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         for slot in first.min(N_DIRECT as u64)..direct_end {
             let slot = slot as usize;
             if inode.block[slot] != 0 {
+                self.check_mapped_block(inode, u64::from(inode.block[slot]))
+                    .await?;
                 deferred.push(u64::from(inode.block[slot]));
                 inode.block[slot] = 0;
                 freed = freed.saturating_add(spb);
@@ -3574,6 +3577,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if root != 0 && first < tree_end && end > base {
                 let (empty, sub) = self
                     .blockmap_free_branch(
+                        inode,
                         root,
                         level,
                         first.saturating_sub(base),
@@ -3594,12 +3598,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(freed)
     }
 
+    /// `ext4_clear_blocks` / `ext4_free_branches`: a block a map names is
+    /// freed, or read as the next level of the map, only when it lies in
+    /// the data zone ([`Self::check_block_validity`]).
+    async fn check_mapped_block(&self, inode: &Inode, block: u64) -> Result<(), FsError> {
+        self.check_block_validity(inode, block).await.map(|_| ())
+    }
+
     /// Free the entries of the `level`-deep indirect block `block` that map
     /// relative logical blocks `start..end`. Returns whether the block now
     /// maps nothing (the caller frees it) and the sectors released below it;
     /// a block that keeps entries is written back.
     fn blockmap_free_branch<'a>(
         &'a self,
+        inode: &'a Inode,
         block: u64,
         level: u32,
         start: u64,
@@ -3610,6 +3622,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let spb = (self.block_size() / 512) as u32;
             let p = self.pointers_per_block() as u64;
             let child_span = p.saturating_pow(level - 1);
+            let limits = self.extent_limits(inode.ino);
+            self.check_mapped_block(inode, block).await?;
             let mut buf = vec![0u8; self.block_size()];
             self.read_block(block, &mut buf).await?;
             let mut freed = 0u32;
@@ -3630,10 +3644,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 }
                 let child = u64::from(ptr);
                 let empty = if level == 1 {
+                    if !limits.block_valid(child, 1) {
+                        self.check_mapped_block(inode, child).await?;
+                    }
                     true
                 } else {
                     let (empty, sub) = self
                         .blockmap_free_branch(
+                            inode,
                             child,
                             level - 1,
                             start.saturating_sub(child_first),

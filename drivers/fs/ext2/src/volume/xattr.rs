@@ -411,20 +411,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let block_no = u64::from(le32(&raw, 104)) | (u64::from(le16(&raw, 118)) << 32);
         let (block, block_refcount) = if block_no != 0 {
-            let mut buf = vec![0u8; self.block_size()];
-            self.read_block(block_no, &mut buf).await?;
-            if le32(&buf, 0) != XATTR_MAGIC || le32(&buf, 8) != 1 {
-                return Err(corrupt());
-            }
-            if self.superblock.has_metadata_csum()
-                && le32(&buf, 16) != self.xattr_block_csum(block_no, &buf)
-            {
-                return Err(corrupt());
-            }
-            (
-                parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?,
-                le32(&buf, 4),
-            )
+            self.read_xattr_block(block_no).await?
         } else {
             (Vec::new(), 0)
         };
@@ -436,6 +423,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             block,
             block_refcount,
         })
+    }
+
+    /// The entries and `h_refcount` of xattr block `block_no`, checked as
+    /// `ext4_xattr_check_block` checks it.
+    async fn read_xattr_block(&self, block_no: u64) -> Result<(Vec<XEntry>, u32), FsError> {
+        let mut buf = vec![0u8; self.block_size()];
+        self.read_block(block_no, &mut buf).await?;
+        if le32(&buf, 0) != XATTR_MAGIC || le32(&buf, 8) != 1 {
+            return Err(corrupt());
+        }
+        if self.superblock.has_metadata_csum()
+            && le32(&buf, 16) != self.xattr_block_csum(block_no, &buf)
+        {
+            return Err(corrupt());
+        }
+        Ok((
+            parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?,
+            le32(&buf, 4),
+        ))
     }
 
     /// `ext4_xattr_block_csum`: crc32c(seed, le64 block number, block with
@@ -474,12 +480,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Drop this inode's reference to its xattr block: free it, or just
     /// decrement a shared block's refcount (`ext4_xattr_release_block`).
-    async fn release_xattr_block(&self, block_no: u64) -> Result<(), FsError> {
-        let mut buf = vec![0u8; self.block_size()];
-        self.read_block(block_no, &mut buf).await?;
-        let refcount = le32(&buf, 4);
-        if le32(&buf, 0) == XATTR_MAGIC && refcount > 1 {
-            let entries = parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?;
+    /// The block is given as [`Self::read_xattr_block`] read it.
+    async fn release_xattr_block(
+        &self,
+        block_no: u64,
+        (entries, refcount): (Vec<XEntry>, u32),
+    ) -> Result<(), FsError> {
+        if refcount > 1 {
             self.write_xattr_block(block_no, &entries, refcount - 1)
                 .await
         } else {
@@ -670,7 +677,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // go. A failure here leaks it (or leaves a shared refcount one
         // high); the attribute set itself is already stored.
         if let Some(old) = release_old {
-            self.release_xattr_block(old).await?;
+            let block = self.read_xattr_block(old).await?;
+            self.release_xattr_block(old, block).await?;
         }
         Ok(())
     }
@@ -684,6 +692,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if block_no == 0 {
             return Ok(());
         }
+        // `ext4_xattr_delete_inode` lets go only of a block that is an xattr
+        // block (`ext4_xattr_check_block`): a damaged `i_file_acl` can name
+        // any other file's block.
+        let block = match self.read_xattr_block(block_no).await {
+            Ok(block) => block,
+            Err(error) => {
+                self.fs_error(super::sb_state::ErrorSite {
+                    func: "ext4_xattr_delete_inode",
+                    ino: inode_no,
+                    block: block_no,
+                    errno: 0,
+                })
+                .await;
+                return Err(match error {
+                    FsError::InvalidData => FsError::Corrupted,
+                    error => error,
+                });
+            }
+        };
         // Clear the slot's pointer before releasing the block, as
         // `xattr_store` does: a crash between the two then leaks the
         // block instead of leaving `i_file_acl` naming a freed one.
@@ -691,7 +718,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         raw[118..120].fill(0);
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut raw);
         self.write_byte_range(raw_off, &raw).await?;
-        self.release_xattr_block(block_no).await
+        self.release_xattr_block(block_no, block).await
     }
 
     /// `listxattr`: NUL-separated names, `system.posix_acl_*` included.
