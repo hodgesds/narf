@@ -7910,25 +7910,94 @@ fn cred_ns_capable(
     target: &crate::namespaces::UserNamespace,
     cap: u32,
 ) -> bool {
-    if u64::from(cap) > CAP_LAST_CAP {
-        return false;
+    let cred = CapCred {
+        user_ns: cred_ns.id(),
+        user_ns_level: cred_ns.level(),
+        euid: cred_euid,
+        effective,
+    };
+    cred.ns_capable(target, cap)
+}
+
+/// What `cap_capable` goes by of a credential. A copy keeps neither the
+/// credential nor its user namespace, so it may be dropped under any lock. The
+/// id of a namespace is never used again.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CapCred {
+    #[cfg(feature = "container")]
+    user_ns: u64,
+    #[cfg(feature = "container")]
+    user_ns_level: u32,
+    #[cfg(feature = "container")]
+    euid: u32,
+    effective: u64,
+}
+
+impl CapCred {
+    /// Of `task`, as it is now.
+    pub(crate) fn of(task: u64) -> Self {
+        crate::cred::read(task, |cred| Self {
+            #[cfg(feature = "container")]
+            user_ns: cred.user_ns_id(),
+            #[cfg(feature = "container")]
+            user_ns_level: cred.user_ns.as_ref().map_or(0, |ns| ns.level()),
+            #[cfg(feature = "container")]
+            euid: cred.ids.euid,
+            effective: cred.caps.effective,
+        })
     }
-    let mut cursor = Some(target);
-    while let Some(ns) = cursor {
-        if ns.id() == cred_ns.id() {
-            return effective & (1u64 << cap) != 0;
-        }
-        if ns.level() <= cred_ns.level() {
+
+    #[cfg(feature = "container")]
+    fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+        if u64::from(cap) > CAP_LAST_CAP {
             return false;
         }
-        // Ownership confers authority only from the direct parent. A deeper
-        // namespace on a sibling branch must not pass merely by sharing a UID.
-        if ns.parent().is_some_and(|p| p.id() == cred_ns.id()) && ns.owner_uid() == cred_euid {
-            return true;
+        let mut cursor = Some(target);
+        while let Some(ns) = cursor {
+            if ns.id() == self.user_ns {
+                return self.effective & (1u64 << cap) != 0;
+            }
+            if ns.level() <= self.user_ns_level {
+                return false;
+            }
+            // Ownership confers authority only from the direct parent. A deeper
+            // namespace on a sibling branch must not pass merely by sharing a UID.
+            if ns.parent().is_some_and(|p| p.id() == self.user_ns) && ns.owner_uid() == self.euid {
+                return true;
+            }
+            cursor = ns.parent().map(|parent| &**parent);
         }
-        cursor = ns.parent().map(|parent| &**parent);
+        false
     }
-    false
+
+    /// `ns_capable(__task_cred(target)->user_ns, CAP_SYS_PTRACE)`.
+    pub(crate) fn may_ptrace(self, target: u64) -> bool {
+        #[cfg(feature = "container")]
+        {
+            self.ns_capable(
+                &crate::namespaces::current_user_ns(target),
+                CAP_SYS_PTRACE,
+            )
+        }
+        #[cfg(not(feature = "container"))]
+        {
+            let _ = target;
+            self.effective & (1u64 << CAP_SYS_PTRACE) != 0
+        }
+    }
+
+    /// `ns_capable(target->mm->user_ns, CAP_SYS_PTRACE)`: what it takes to look
+    /// into a program that is not dumpable.
+    pub(crate) fn may_ptrace_mm(self, target: u64) -> bool {
+        #[cfg(feature = "container")]
+        {
+            self.ns_capable(&crate::proc_task::mm_user_ns(target), CAP_SYS_PTRACE)
+        }
+        #[cfg(not(feature = "container"))]
+        {
+            self.may_ptrace(target)
+        }
+    }
 }
 
 /// [`task_ns_capable`] for the current task.
@@ -8740,6 +8809,10 @@ pub(crate) struct ExecCred {
     secureexec: bool,
     /// `BINPRM_FLAGS_ENFORCE_NONDUMP`, set by `would_dump`.
     enforce_nondump: bool,
+    /// How many levels above the task's user namespace `would_dump` put the
+    /// one of the new mm (`bprm->mm->user_ns`).
+    #[cfg(feature = "container")]
+    mm_ns_above: u32,
 }
 
 /// `fs/exec.c::bprm_fill_uid` — the set-user-ID / set-group-ID half of
@@ -8840,30 +8913,11 @@ fn cred_in_group_p(task: u64, cur: UidGid, gid: u32) -> bool {
 }
 
 /// `kernel/capability.c::ptracer_capable(current, new->user_ns)`: "an absent
-/// tracer adds no restrictions"; a present one must hold CAP_SYS_PTRACE over
-/// the exec'ing task's user namespace.
-///
-/// LINUX-GAP: Linux asks this of `tsk->ptracer_cred`, the tracer's
-/// credential SNAPSHOTTED at attach time. NARF's ptrace registry records the
-/// tracer's identity only, so the tracer's CURRENT capabilities are asked —
-/// a tracer that dropped CAP_SYS_PTRACE after attaching is treated as
-/// incapable (stricter), one that gained it after attaching as capable.
+/// tracer adds no restrictions"; a present one must have had CAP_SYS_PTRACE over
+/// the exec'ing task's user namespace when it became the tracer
+/// (`tsk->ptracer_cred`). What it may do now does not count.
 fn exec_ptracer_capable(task: u64) -> bool {
-    let Some(tracer) = crate::ptrace::tracer_task_of(task) else {
-        return true;
-    };
-    #[cfg(feature = "container")]
-    {
-        task_ns_capable(
-            tracer,
-            &crate::namespaces::current_user_ns(task),
-            CAP_SYS_PTRACE,
-        )
-    }
-    #[cfg(not(feature = "container"))]
-    {
-        cap_effective(tracer, CAP_SYS_PTRACE)
-    }
+    crate::ptrace::ptracer_cred_of(task).is_none_or(|tracer| tracer.may_ptrace(task))
 }
 
 /// `security/commoncap.c::cap_bprm_creds_from_file`, on EVERY exec, with
@@ -8995,10 +9049,8 @@ fn cap_bprm_creds_from_file(
 /// or `ptrace` anyway.
 ///
 /// LINUX-GAP: Linux also runs this on the ELF interpreter
-/// (`load_elf_binary`) and walks `mm->user_ns` up to a namespace privileged
-/// over the inode; NARF's loader opens the interpreter itself and an
-/// address space carries no user namespace, so only the main binary is
-/// checked.
+/// (`load_elf_binary`); NARF's loader opens the interpreter itself, so only
+/// the main binary is checked.
 fn would_dump(task: u64, file: &dyn narf_filesystem::FileOps) -> bool {
     let (uid, gid) = file.owners();
     node_permission(
@@ -9015,6 +9067,34 @@ fn would_dump(task: u64, file: &dyn narf_filesystem::FileOps) -> bool {
         },
     )
     .is_err()
+}
+
+/// The other half of `would_dump`, for a file that the task may not read: how
+/// far up from its user namespace is the first one that maps the file's owners?
+/// CAP_SYS_PTRACE there is what it takes to look into the program.
+///
+/// ```text
+/// /* Ensure mm->user_ns contains the executable */
+/// user_ns = old = bprm->mm->user_ns;
+/// while ((user_ns != &init_user_ns) &&
+///        !privileged_wrt_inode_uidgid(user_ns, idmap, inode))
+///         user_ns = user_ns->parent;
+/// ```
+#[cfg(feature = "container")]
+fn mm_ns_above(task: u64, file: &dyn narf_filesystem::FileOps) -> u32 {
+    let (uid, gid) = file.owners();
+    let mut ns = crate::namespaces::current_user_ns(task);
+    let mut above = 0;
+    while !ns.is_initial()
+        && (ns.translate_uid_from_host(uid).is_none() || ns.translate_gid_from_host(gid).is_none())
+    {
+        let Some(parent) = ns.parent().cloned() else {
+            break;
+        };
+        ns = parent;
+        above += 1;
+    }
+    above
 }
 
 /// `bprm_creds_from_file` + `would_dump`: the credential an exec of `file`
@@ -9040,11 +9120,14 @@ pub(crate) fn exec_prepare_credentials(
         fcaps = get_file_caps(task, file, mount_path, &old_caps)?;
     }
     let secureexec = cap_bprm_creds_from_file(task, old, old_caps, &mut ids, &mut caps, fcaps);
+    let unreadable = file.filter(|&f| would_dump(task, f));
     Ok(ExecCred {
         ids,
         caps,
         secureexec,
-        enforce_nondump: file.is_some_and(|f| would_dump(task, f)),
+        enforce_nondump: unreadable.is_some(),
+        #[cfg(feature = "container")]
+        mm_ns_above: unreadable.map_or(0, |f| mm_ns_above(task, f)),
     })
 }
 
@@ -9277,6 +9360,19 @@ pub(crate) fn exec_commit_credentials(task: u64, cred: &ExecCred) {
         committed.caps = cred.caps;
         committed.keys.leave_program();
     });
+    // `mm_init(mm, current, current_user_ns())`, and `would_dump`: before the
+    // new dumpable flag, which is judged over this namespace.
+    #[cfg(feature = "container")]
+    {
+        let mut ns = crate::namespaces::current_user_ns(task);
+        for _ in 0..cred.mm_ns_above {
+            let Some(parent) = ns.parent().cloned() else {
+                break;
+            };
+            ns = parent;
+        }
+        crate::proc_task::set_mm_user_ns(task, ns);
+    }
     crate::proc_task::set_dumpable_of_image(task, dumpable);
     modify_prctl(task, |s| {
         if clear_pdeath {
@@ -20497,8 +20593,21 @@ pub(crate) const CAP_SYS_PTRACE: u32 = 19;
 /// if (ptrace_has_cap(tcred->user_ns, mode))   goto ok;
 /// return -EPERM;
 /// ok:
-/// if (mm && get_dumpable(mm) != SUID_DUMP_USER && !ptrace_has_cap(..))
+/// if (mm && get_dumpable(mm) != SUID_DUMP_USER &&
+///     !ptrace_has_cap(mm->user_ns, mode))
 ///         return -EPERM;
+/// return security_ptrace_access_check(task, mode);
+/// ```
+///
+/// and in `cap_ptrace_access_check`, which that begins with:
+///
+/// ```text
+/// caller_caps = mode & PTRACE_MODE_FSCREDS ? &cred->cap_effective
+///                                          : &cred->cap_permitted;
+/// if (cred->user_ns == child_cred->user_ns &&
+///     cap_issubset(child_cred->cap_permitted, *caller_caps))   return 0;
+/// if (ns_capable(child_cred->user_ns, CAP_SYS_PTRACE))         return 0;
+/// return -EPERM;
 /// ```
 ///
 /// NARF had NO equivalent: `PTRACE_ATTACH` checked that the pid existed,
@@ -20542,45 +20651,77 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     if same_thread_group(caller, target) {
         return true;
     }
-    // `ptrace_has_cap`, consulted twice below. Capability over the whole
-    // system, not over a namespace: NARF's ptrace tables are keyed on the
-    // outer pid, so an inner-namespace tracer has already been translated
-    // by the time it reaches here.
-    let c = read_uidgid(caller);
-    let privileged = if creds == PtraceCreds::Access && !issecure(caller, SECURE_NO_SETUID_FIXUP) {
-        #[cfg(feature = "container")]
-        let initial_ns = crate::namespaces::current_user_ns(caller).is_initial();
-        #[cfg(not(feature = "container"))]
-        let initial_ns = true;
-        let permitted = read_caps(caller).permitted & (1u64 << CAP_SYS_PTRACE) != 0;
-        initial_ns && c.uid == 0 && permitted
-    } else {
-        task_capable(caller, CAP_SYS_PTRACE)
-    };
-    let t = read_uidgid(target);
+    // For `ptrace_has_cap`, which is asked about the user namespace of the
+    // target or of its mm.
+    let mut cred = CapCred::of(caller);
+    let c = PtraceSubject::of(caller);
+    if creds == PtraceCreds::Access && !issecure(caller, SECURE_NO_SETUID_FIXUP) {
+        // `access_override_creds`.
+        let is_root = uid_from_user(caller, 0) == Some(c.ids.uid);
+        cred.effective = if is_root { c.permitted } else { 0 };
+    }
+    let t = PtraceSubject::of(target);
     // `if (mode & PTRACE_MODE_FSCREDS) { caller_uid = cred->fsuid; ... }
     //  else { caller_uid = cred->uid; ... }`
     let (caller_uid, caller_gid) = match creds {
-        PtraceCreds::Real | PtraceCreds::Access => (c.uid, c.gid),
-        PtraceCreds::Fs => (c.fsuid, c.fsgid),
+        PtraceCreds::Real | PtraceCreds::Access => (c.ids.uid, c.ids.gid),
+        PtraceCreds::Fs => (c.ids.fsuid, c.ids.fsgid),
     };
-    let same_user = caller_uid == t.euid
-        && caller_uid == t.suid
-        && caller_uid == t.uid
-        && caller_gid == t.egid
-        && caller_gid == t.sgid
-        && caller_gid == t.gid;
-    if !same_user && !privileged {
+    let same_user = caller_uid == t.ids.euid
+        && caller_uid == t.ids.suid
+        && caller_uid == t.ids.uid
+        && caller_gid == t.ids.egid
+        && caller_gid == t.ids.sgid
+        && caller_gid == t.ids.gid;
+    if !same_user && !cred.may_ptrace(target) {
         return false;
     }
     // The `ok:` label. Reached by EITHER route, so a same-user caller is
     // still refused a non-dumpable target — that is the whole point of the
     // flag, and it is why this is not folded into the branch above.
-    if !crate::proc_task::dumpable(target) && !privileged {
+    if !crate::proc_task::dumpable(target) && !cred.may_ptrace_mm(target) {
         return false;
     }
-    // `security_ptrace_access_check`.
+    // `security_ptrace_access_check`: `cap_ptrace_access_check` first.
+    let caps = match creds {
+        PtraceCreds::Real => c.permitted,
+        PtraceCreds::Fs | PtraceCreds::Access => cred.effective,
+    };
+    if !t.is_covered_by(&c, caps) && !cred.may_ptrace(target) {
+        return false;
+    }
     crate::landlock::may_trace(caller, target)
+}
+
+/// What the ptrace checks compare of the credentials of the two tasks.
+struct PtraceSubject {
+    ids: UidGid,
+    permitted: u64,
+    user_ns: u64,
+}
+
+impl PtraceSubject {
+    fn of(task: u64) -> Self {
+        crate::cred::read(task, |cred| Self {
+            ids: cred.ids,
+            permitted: cred.caps.permitted,
+            user_ns: cred.user_ns_id(),
+        })
+    }
+
+    /// Whether this one, to be traced, can do nothing that `tracer` with `caps`
+    /// cannot. The capabilities of another user namespace say nothing here.
+    fn is_covered_by(&self, tracer: &Self, caps: u64) -> bool {
+        self.user_ns == tracer.user_ns && self.permitted & !caps == 0
+    }
+}
+
+/// `cap_ptrace_traceme`: whether `parent` may become the tracer of `child`,
+/// which asks for it.
+pub(crate) fn may_be_traced_by(child: u64, parent: u64) -> bool {
+    let tracer = PtraceSubject::of(parent);
+    PtraceSubject::of(child).is_covered_by(&tracer, tracer.permitted)
+        || CapCred::of(parent).may_ptrace(child)
 }
 
 fn read_uidgid(task: u64) -> UidGid {

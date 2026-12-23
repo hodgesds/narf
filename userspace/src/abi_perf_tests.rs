@@ -2223,6 +2223,97 @@ kernel_test_in!(
     smoke_abi_perf_inherited_software_clock_survives_thread_exit
 );
 
+/// `begin_new_exec` calls `perf_event_exit_task` for a program that is not
+/// dumpable: an event keeps the count it has and sees nothing of the task from
+/// then on, whether it was opened on the task or inherited by it. An exec of any
+/// other program changes nothing.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable() -> TestResult {
+    const CHILD: u64 = 0x5045_5246_4360;
+    use crate::handlers::__test_account_cpu_ns;
+    use crate::perf_event::{event_tracks_task_for_test, on_exec, on_fork};
+    use crate::proc_task::set_dumpable_of_image;
+    let marks = |task| crate::perf_event::__test_perf_switch_gates(task).2;
+    with_setup(|| {
+        crate::task::release_task(CHILD);
+        let _child = crate::task::Task::new_registered(CHILD, CHILD);
+        let marked = [marks(FAKE_TASK), marks(CHILD)];
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_TASK_CLOCK,
+            flags: PERF_ATTR_FLAG_INHERIT,
+            ..PerfEventAttr::default()
+        };
+        let fd = call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+        );
+        let fd = match fd {
+            Some(fd) if fd >= 0 => fd as u32,
+            _ => return Err("task-clock event open failed"),
+        };
+        let count = || {
+            let mut raw = [0u8; 8];
+            let read = call(
+                Syscall::Read.raw(),
+                a2(fd.into(), raw.as_mut_ptr() as u64, 8),
+            );
+            (read == Some(8)).then(|| u64::from_ne_bytes(raw))
+        };
+        // Whether the count of the event goes up with the time of `task`.
+        let counts = |task| {
+            let before = count();
+            __test_account_cpu_ns(task, 1_000_000) && count() != before
+        };
+        let follows = |task| event_tracks_task_for_test(fd, task);
+        let result = (|| {
+            on_fork(FAKE_TASK, CHILD, FAKE_TASK, CHILD);
+            on_exec(FAKE_TASK, &[], &[], "/test");
+            on_exec(CHILD, &[], &[], "/test");
+            if ![FAKE_TASK, CHILD]
+                .into_iter()
+                .all(|task| follows(task) && counts(task))
+            {
+                return Err("an ordinary exec ended the event");
+            }
+            set_dumpable_of_image(CHILD, false);
+            let before = count();
+            on_exec(CHILD, &[], &[], "/test");
+            if count() != before || follows(CHILD) || counts(CHILD) {
+                return Err("an inherited event followed its task into a private program");
+            }
+            if !follows(FAKE_TASK) || !counts(FAKE_TASK) {
+                return Err("an exec of the child ended the event of its parent");
+            }
+            set_dumpable_of_image(FAKE_TASK, false);
+            let before = count();
+            on_exec(FAKE_TASK, &[], &[], "/test");
+            if before.is_none() || count() != before || follows(FAKE_TASK) || counts(FAKE_TASK) {
+                return Err("an event followed its task into a private program");
+            }
+            if [marks(FAKE_TASK), marks(CHILD)] != marked {
+                return Err("an event that ended left its task marked");
+            }
+            Ok(())
+        })();
+        set_dumpable_of_image(FAKE_TASK, true);
+        let _ = call(Syscall::Close.raw(), a0(fd.into()));
+        crate::handlers::__test_reset_cpu_times_for(FAKE_TASK);
+        crate::task::release_task(CHILD);
+        result?;
+        if [marks(FAKE_TASK), marks(CHILD)] != marked {
+            return Err("closing an event that had ended unmarked a task again");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable
+);
+
 #[cfg(target_arch = "aarch64")]
 fn smoke_abi_perf_pmuv3_overflow_record() -> TestResult {
     with_setup(|| {

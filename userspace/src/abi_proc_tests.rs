@@ -4851,7 +4851,7 @@ fn smoke_abi_proc_exe_fd_image_pins_source_before_fd_reuse() -> TestResult {
             .mount(
                 &auth,
                 "/exe-fd-source",
-                MemFs::with_seeds(
+                MemFs::with_programs(
                     "exe-fd-source",
                     &[
                         ("original", &original_bytes),

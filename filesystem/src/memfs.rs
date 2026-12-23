@@ -4327,12 +4327,24 @@ impl MemFs {
     /// contents)` pair becomes a regular file at the FS's root with
     /// `contents` bytes. Names must not contain `/`.
     pub fn with_seeds(name: &'static str, seeds: &[(&str, &[u8])]) -> Self {
+        Self::seeded(name, seeds, DEFAULT_PERMS)
+    }
+
+    /// [`MemFs::with_seeds`] for files that are to be executed: programs,
+    /// scripts and interpreters, mode 0755.
+    pub fn with_programs(name: &'static str, programs: &[(&str, &[u8])]) -> Self {
+        Self::seeded(name, programs, 0o755)
+    }
+
+    fn seeded(name: &'static str, seeds: &[(&str, &[u8])], perms: u16) -> Self {
         let fs = Self::new(name);
         {
             let mut g = fs.root.entries.lock();
             for (n, c) in seeds {
-                let f =
-                    Arc::new(MemFile::new(&fs.superblock, c).expect("unlimited MemFs seed inode"));
+                let f = Arc::new(
+                    MemFile::new_with_attrs(&fs.superblock, c, perms, 0, 0)
+                        .expect("unlimited MemFs seed inode"),
+                );
                 g.insert((*n).to_string(), Entry::File(f))
                     .expect("a seeded MemFs root has free readdir offsets");
             }

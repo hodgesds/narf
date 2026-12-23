@@ -1294,6 +1294,8 @@ pub fn unmap_mapping_range(file: &dyn FileOps, new_len: u64) -> Result<(), FsErr
 mode as one create operation when the backend supports it. The default adapts
 legacy backends by creating first and applying both metadata updates; tmpfs /
 `MemFs` initialises the inode and its quota charge atomically before insertion.
+`MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
+0755: `execve` refuses a file without an x bit to everybody.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and

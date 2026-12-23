@@ -62,16 +62,16 @@ pub(crate) fn task_mm(task: u64) -> Option<narf_memory::MmUser> {
 ///
 /// The tracer relationship is `ptrace_check_attach`'s, which `sys_ptrace`
 /// has already enforced for every PEEK/POKE request.
-pub(crate) fn ptrace_access_vm(tracer: u64, tracee: u64, addr: u64, buf: RemoteBuf<'_>) -> usize {
+pub(crate) fn ptrace_access_vm(tracee: u64, addr: u64, buf: RemoteBuf<'_>) -> usize {
     let write = matches!(buf, RemoteBuf::Write(_));
     let Some(mm) = task_mm(tracee) else {
         return 0;
     };
     // `ptracer_capable(tsk, mm->user_ns)` asks whether the tracer held
-    // CAP_SYS_PTRACE when it attached (`tsk->ptracer_cred`); NARF keeps no
-    // attach-time credential snapshot, so the tracer's current capability
-    // stands in for it.
-    if !crate::proc_task::dumpable(tracee) && !task_capable(tracer, CAP_SYS_PTRACE) {
+    // CAP_SYS_PTRACE when it attached (`tsk->ptracer_cred`).
+    if !crate::proc_task::dumpable(tracee)
+        && !crate::ptrace::ptracer_cred_of(tracee).is_some_and(|cred| cred.may_ptrace_mm(tracee))
+    {
         return 0;
     }
     let access = RemoteAccess {

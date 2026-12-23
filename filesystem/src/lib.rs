@@ -1871,8 +1871,9 @@ pub trait FileOps: Send + Sync {
 
     /// Whether a change of the owner or the mode is for the filesystem's server
     /// to allow, which gets it with the caller's ids, and not for the VFS
-    /// (`ATTR_FORCE` in `fuse_setattr`). For a directory [`DirOps::mode_check`]
-    /// says so.
+    /// (`ATTR_FORCE` in `fuse_setattr`). Such a file may also be executed as
+    /// soon as one execute bit is set (`fuse_permission`). For a directory
+    /// [`DirOps::mode_check`] says so.
     fn setattr_forced(&self) -> bool {
         false
     }

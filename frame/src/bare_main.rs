@@ -7393,7 +7393,7 @@ fn boot_userspace_init() {
     if !rootfs_init {
         use narf_filesystem::{bootstrap_mount_authority, registry, MemFs};
         let auth = bootstrap_mount_authority();
-        let fs = MemFs::with_seeds(
+        let fs = MemFs::with_programs(
             "bin",
             &[
                 ("echo", narf_verification::NARF_COREUTIL_ECHO_ELF),
@@ -8161,7 +8161,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
             // when musl-gcc was absent at build time). liba/libb let
             // dso_smoke exercise a real DT_NEEDED chain (main → libb → liba
             // → libc), loaded by ld-musl via file-backed mmap.
-            let lib_fs = MemFs::with_seeds(
+            let lib_fs = MemFs::with_programs(
                 "lib",
                 &[
                     ("ld-musl-x86_64.so.1", narf_verification::NARF_LD_MUSL),
@@ -8224,7 +8224,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
                 b"NAME=\"NARF-Container\"\nID=narf-container\nPRETTY_NAME=\"NARF OCI Container\"\n";
             let oci_fs = MemFs::with_seeds("oci", &[("config.json", OCI_CONFIG_JSON)]);
             let _ = registry().mount(&auth, "/oci", oci_fs);
-            let rootfs = MemFs::with_seeds(
+            let rootfs = MemFs::with_programs(
                 "ocirootfs",
                 &[("init", narf_verification::NARF_OCI_SMOKE_ELF)],
             );
@@ -8238,7 +8238,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
             // process.rs), so the contained process loads *this* loader,
             // not the host's /lib — the container is self-contained.
             if !narf_verification::NARF_LD_MUSL.is_empty() {
-                let lib = MemFs::with_seeds(
+                let lib = MemFs::with_programs(
                     "ocilib",
                     &[("ld-musl-x86_64.so.1", narf_verification::NARF_LD_MUSL)],
                 );
