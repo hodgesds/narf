@@ -160,8 +160,9 @@ impl Vulnerability {
         if let (Self::StoreBypass, Some(line)) = (self, store_bypass_unconditional(ssb)) {
             return line;
         }
-        // The kernel mitigation was deselected (`mitigations=off`, or the
-        // user-to-kernel vector), and this CPU indeed runs without it:
+        // The kernel mitigation was deselected (`mitigations=off`, or both
+        // the user-to-kernel and guest-to-host vectors), and this CPU
+        // indeed runs without it:
         // Linux's `spectre_v2_strings[SPECTRE_V2_NONE]`, with its IBPB and
         // STIBP states.
         if matches!(self, Self::SpectreV2)
@@ -184,8 +185,8 @@ impl Vulnerability {
             Self::SpectreV2 if controls.auto_ibrs && controls.stibp => {
                 "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n"
             }
-            // STIBP was deselected (the user-to-user vector, or
-            // `no_cross_thread`).
+            // STIBP was deselected (both the user-to-user and
+            // guest-to-guest vectors, or `no_cross_thread`).
             Self::SpectreV2 if controls.auto_ibrs && !selected.spectre_v2.stibp => {
                 "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: disabled\n"
             }
@@ -468,13 +469,13 @@ fn smoke_sysfs_spectre_v2_follows_mitigations() -> narf_kernel_test::TestResult 
             "Vulnerable; IBPB: disabled; STIBP: disabled\n",
         ),
         (none, system(false, false, false), "Not affected\n"),
-        // mitigations=auto,no_user_kernel: STIBP stays.
+        // mitigations=auto,no_user_kernel,no_guest_host: STIBP stays.
         (
             stibp_only,
             system(false, true, true),
             "Vulnerable; IBPB: disabled; STIBP: always-on\n",
         ),
-        // mitigations=auto,no_user_user or auto,no_cross_thread.
+        // mitigations=auto,no_cross_thread, or no_user_user,no_guest_guest.
         (
             auto_ibrs,
             system(true, false, true),

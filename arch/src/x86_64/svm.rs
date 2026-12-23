@@ -40,6 +40,9 @@
 #![allow(dead_code)]
 
 use crate::x86_64::cpuid::cpuid;
+use crate::x86_64::guest_spec::{
+    clear_guest_registers, fill_return_stack, GuestEntry, VcpuTag, ENTER_FILL_RSB,
+};
 use crate::x86_64::msr::{rdmsr, wrmsr, IA32_EFER};
 
 /// `MSR_VM_CR` — SVM control/lock MSR (APM Vol. 2 §15.4).
@@ -1792,6 +1795,8 @@ pub struct Vcpu {
     pub l1d_flush_count: u64,
     pending_io: Option<IoExit>,
     xsave: Option<XsaveAreas>,
+    /// This vCPU's name for the IBPB between vCPUs.
+    tag: VcpuTag,
 }
 
 impl Vcpu {
@@ -1832,6 +1837,7 @@ impl Vcpu {
             l1d_flush_count: 0,
             pending_io: None,
             xsave,
+            tag: VcpuTag::allocate(),
         })
     }
 
@@ -1858,7 +1864,10 @@ impl Vcpu {
     /// host XCR0 restored. DR0-DR3/DR5 are protected by the
     /// DR intercepts, not swapped. Guest SPEC_CTRL is swapped
     /// by hardware through the VMCB field under V_SPEC_CTRL
-    /// (see section header).
+    /// (see section header). The speculation barriers are
+    /// `guest_spec::GuestEntry`'s: IBPB when this CPU ran another vCPU
+    /// last, and after the exit the return stack is filled and
+    /// legacy IBRS written again before host interrupts open.
     ///
     /// # Safety
     /// CPL 0, SVM enabled on this CPU via
@@ -1873,6 +1882,9 @@ impl Vcpu {
             return;
         }
         self.exit_count += 1;
+        // SAFETY: CPL 0 and pinned to this CPU per the caller
+        // contract; TSC_AUX is never swapped (RDTSCP exits).
+        let entry = unsafe { GuestEntry::begin(self.tag) };
         let mut host_xcr0 = 0u64;
         let xsave = self.xsave.filter(|x| x.host_mask != 0);
         if let Some(x) = xsave {
@@ -1889,9 +1901,9 @@ impl Vcpu {
         // SAFETY: VMCB/host-VMCB pages and enable state per
         // caller contract. The assembly saves/restores host
         // callee-saved registers itself, swaps guest GPRs
-        // through GuestRegs, and brackets VMRUN with
-        // CLGI/STGI so no host interrupt is recognized in the
-        // window where guest state is partially loaded.
+        // through GuestRegs, and clears GIF before VMRUN so no
+        // host interrupt is recognized in the window where
+        // guest state is partially loaded; STGI follows below.
         unsafe {
             core::arch::asm!(
                 "push rbx",
@@ -1900,11 +1912,12 @@ impl Vcpu {
                 "push r13",
                 "push r14",
                 "push r15",
+                "push rcx",
                 "push {regs}",
                 "push {vmcb}",
                 "push {host}",
                 // [rsp]=host_vmcb_pa, [rsp+8]=vmcb_pa,
-                // [rsp+16]=regs pointer.
+                // [rsp+16]=regs pointer, [rsp+24]=ENTER_* flags.
                 "mov rax, [rsp]",
                 "vmsave rax",
                 "mov r11, [rsp + 16]",
@@ -1927,12 +1940,19 @@ impl Vcpu {
                 "vmload rax",
                 "vmrun rax",
                 // #VMEXIT: host RAX/RSP/RIP restored from
-                // HSAVE, guest RAX saved into the VMCB.
+                // HSAVE, guest RAX saved into the VMCB. Fill
+                // the return stack before anything returns;
+                // the fence keeps a mispredicted skip from
+                // running on.
+                "test byte ptr [rsp + 24], {fill_rsb}",
+                "jz 2f",
+                fill_return_stack!("rax"),
+                "2:",
+                "lfence",
                 "mov rax, [rsp + 8]",
                 "vmsave rax",
                 "mov rax, [rsp]",
                 "vmload rax",
-                "stgi",
                 "mov rax, [rsp + 16]",
                 "mov [rax], rbx",
                 "mov [rax + 8], rcx",
@@ -1948,7 +1968,8 @@ impl Vcpu {
                 "mov [rax + 88], r13",
                 "mov [rax + 96], r14",
                 "mov [rax + 104], r15",
-                "add rsp, 24",
+                clear_guest_registers!(),
+                "add rsp, 32",
                 "pop r15",
                 "pop r14",
                 "pop r13",
@@ -1958,8 +1979,9 @@ impl Vcpu {
                 regs = in(reg) &mut self.regs as *mut GuestRegs,
                 vmcb = in(reg) self.vmcb_pa,
                 host = in(reg) self.host_vmcb_pa,
+                fill_rsb = const ENTER_FILL_RSB,
                 out("rax") _,
-                out("rcx") _,
+                inout("rcx") entry.asm_flags() => _,
                 out("rdx") _,
                 out("rsi") _,
                 out("rdi") _,
@@ -1969,6 +1991,13 @@ impl Vcpu {
                 out("r11") _,
             );
         }
+        // SAFETY: CPL 0, on the CPU `begin` ran on; GIF is clear.
+        unsafe { entry.finish() };
+        // SAFETY: SVM is enabled on this CPU per the caller
+        // contract; this ends the interrupt-free region the
+        // assembly opened with CLGI, with all host state it
+        // swapped restored.
+        unsafe { core::arch::asm!("stgi", options(nostack, preserves_flags)) };
         if let Some(x) = xsave {
             // SAFETY: mirror of the entry swap; guest XCR0 is
             // still loaded, so saving with it is exact.
