@@ -5123,6 +5123,11 @@ pub fn __reset_queues_for_test() {
     policy::__reset_balance_state_for_test();
     eevdf::__reset_idle_bypass_for_test();
     user_policy::reset_for_test();
+    // The installed policy is part of the fresh state too: reinstall
+    // the boot default so a smoke that installed (or restored to) a
+    // non-default policy cannot leak it into the next smoke. A smoke
+    // that needs a specific policy installs it after resetting.
+    policy::reinstall_default_for_test();
 }
 
 /// Test-only hook: build a scheduler waker for a synthetic parked waiter.
