@@ -257,6 +257,11 @@ impl Jbd {
         }
     }
 
+    /// The journal has aborted ([`Ext2Volume::journal_abort`]).
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_active(&self, on: bool) {
         self.active.store(on, Ordering::Release);
     }

@@ -1609,6 +1609,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             if cmd != super::fitrim::FITRIM {
                 return self.ioctl(cmd, arg as usize);
             }
+            super::fitrim::check_permitted()?;
             let mut image = [0u8; super::fitrim::FSTRIM_RANGE_LEN];
             context.read(arg, &mut image)?;
             let range = super::fitrim::FstrimRange::decode(&image)?;
@@ -2115,6 +2116,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             if cmd != super::fitrim::FITRIM {
                 return Err(FsError::Unsupported);
             }
+            super::fitrim::check_permitted()?;
             if out_size < super::fitrim::FSTRIM_RANGE_LEN {
                 return Err(FsError::InvalidData);
             }

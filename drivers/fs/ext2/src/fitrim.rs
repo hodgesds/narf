@@ -36,6 +36,18 @@ use narf_filesystem::FsError;
 /// Linux FITRIM ioctl number — `_IOWR('X', 121, struct fstrim_range)`.
 pub const FITRIM: u32 = 0xC018_5879;
 
+/// `ext4_ioctl`'s first test for FITRIM: `capable(CAP_SYS_ADMIN)`, else
+/// EPERM. A discard reaches the whole device's free space, whoever can open
+/// a file on it.
+pub fn check_permitted() -> Result<(), FsError> {
+    const CAP_SYS_ADMIN: u32 = 21;
+    if narf_filesystem::caller_capable(CAP_SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(FsError::OperationNotPermitted)
+    }
+}
+
 /// Wire size of `struct fstrim_range`: three little-endian `u64`s.
 pub const FSTRIM_RANGE_LEN: usize = 24;
 

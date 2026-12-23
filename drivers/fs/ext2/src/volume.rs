@@ -2911,13 +2911,29 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///   group is trimmed on that, without writing it out.
     ///
     /// FITRIM writes no filesystem metadata, so it is allowed on a
-    /// read-only volume. No `CAP_SYS_ADMIN` gate is enforced here:
-    /// the ioctl seam carries no credential (see the PR body).
+    /// read-only volume, but only with bitmaps that say what is free: a
+    /// journal that was not loaded (`noload`, or on another device) may
+    /// hold files they do not show yet, which is EROFS as in `ext4_ioctl`,
+    /// and one that aborted leaves them ahead of the disk. A `bigalloc`
+    /// bitmap counts clusters, which this scan does not read. The caller
+    /// checks `CAP_SYS_ADMIN` ([`super::fitrim::check_permitted`]).
     pub async fn fitrim(&self, start: u64, len: u64, minlen: u64) -> Result<u64, FsError> {
-        if !self.device.supports(BlockFeature::Discard) {
+        use super::superblock::{compat::HAS_JOURNAL, ro_compat::BIGALLOC};
+        if !self.device.supports(BlockFeature::Discard)
+            || self.superblock.feature_ro_compat & BIGALLOC != 0
+        {
             return Err(FsError::Unsupported);
         }
-        if self.journaling() {
+        // The feature, not `has_journal()`: that is false for a journal on
+        // another device.
+        let journal_unknown = || {
+            self.superblock.feature_compat & HAS_JOURNAL != 0
+                && self.jbd.as_ref().is_none_or(jbd::Jbd::is_aborted)
+        };
+        if journal_unknown() {
+            return Err(FsError::ReadOnly);
+        }
+        if self.journaling() && !self.is_read_only() {
             // A block freed in the running transaction is still the old
             // file's until the commit: discarding it first would lose it.
             let _update = self.inode_update_lock.lock().await;
@@ -2942,6 +2958,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let lbs = u64::from(self.device.logical_block_size());
         let mut trimmed: u64 = 0;
         let _allocation = self.allocation_lock.lock().await;
+        // Again under the lock every free takes: from here on an abort
+        // leaves the blocks freed but not committed held.
+        if journal_unknown() {
+            return Err(FsError::ReadOnly);
+        }
         let bpg = self.superblock.blocks_per_group as u64;
         let first_block = self.superblock.first_data_block as u64;
         for gi in 0..self.group_descs.len() {
@@ -2962,25 +2983,31 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // they are, and a read-only volume still trims. The
             // descriptor is re-read: the mount-time snapshot's flags
             // do not follow an allocation that initialized the group.
-            // A computed bitmap disagreeing with the descriptor's free
-            // count is untrusted bits, like a checksum failure: abort
-            // rather than discard on it.
+            // A bitmap, computed or read, that disagrees with the
+            // descriptor's free count is untrusted bits, like a checksum
+            // failure: abort rather than discard on it.
             let current = self.current_group_desc(gi).await?;
             let bitmap = if uninit::has_group_desc_csum(&self.superblock)
                 && current.flags & super::group_desc::BG_BLOCK_UNINIT != 0
             {
-                let bitmap = uninit::init_block_bitmap(&self.superblock, gi as u32, &current)
-                    .ok_or(FsError::Corrupted)?;
-                if uninit::free_bits(&bitmap, bits_in_group as u32) != current.free_blocks_count {
-                    return Err(FsError::Corrupted);
-                }
-                bitmap
+                uninit::init_block_bitmap(&self.superblock, gi as u32, &current)
+                    .ok_or(FsError::Corrupted)?
             } else {
                 let mut bitmap = vec![0u8; bs as usize];
                 self.read_block(current.block_bitmap, &mut bitmap).await?;
-                self.verify_bitmap(gi, BitmapKind::Block, &bitmap).await?;
+                self.verify_bitmap(gi, BitmapKind::Block, &bitmap)
+                    .await
+                    .map_err(|error| match error {
+                        FsError::InvalidData => FsError::BadChecksum,
+                        error => error,
+                    })?;
                 bitmap
             };
+            // `ext4_mb_generate_buddy`: ext2 and ext3 bitmaps carry no
+            // checksum, so this is what tells a damaged one.
+            if uninit::free_bits(&bitmap, bits_in_group as u32) != current.free_blocks_count {
+                return Err(FsError::Corrupted);
+            }
             let bit_is_free = |block: u64| -> bool {
                 let bit = (block - group_first) as usize;
                 bit < bits_in_group as usize
