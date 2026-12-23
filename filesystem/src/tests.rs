@@ -3941,7 +3941,6 @@ fn smoke_fs_fuse_makes_socket_nodes() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileType, FsInstance};
     use alloc::sync::Arc;
-    use core::future::Future;
     use core::mem::size_of;
     use core::task::{Context, Poll, Waker};
 
@@ -4006,7 +4005,6 @@ fn smoke_fs_fuse_checks_the_node_it_is_given() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FsError, FsInstance};
     use alloc::sync::Arc;
-    use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
     for (nodeid, node_type) in [(0, S_IFSOCK), (FUSE_ROOT_ID, S_IFSOCK), (2, S_IFREG)] {
