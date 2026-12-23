@@ -4994,11 +4994,13 @@ kernel_test_in!(
 
 /// `may_delete` checks a directory that the filesystem has to wait for like any
 /// other, and nothing is removed after a lookup that did not say whose it is.
+/// Where a server is asked for each name, one that it did not have is not
+/// removed either.
 fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use narf_filesystem::{DirEntry, DirOps, FileOps, FsError, FsFuture, FsInstance};
+    use narf_filesystem::{DirEntry, DirOps, FileOps, FsError, FsFuture, FsInstance, ModeCheck};
 
     struct Sub {
         owner: u32,
@@ -5019,6 +5021,7 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
     /// is interrupted.
     struct Top {
         removed: AtomicUsize,
+        served: bool,
     }
     impl DirOps for Top {
         fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
@@ -5052,7 +5055,18 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
         fn dir_owners(&self) -> (u32, u32) {
             (0, 0)
         }
+        fn mode_check(&self) -> ModeCheck {
+            if self.served {
+                ModeCheck::Cached
+            } else {
+                ModeCheck::Vfs
+            }
+        }
         fn rmdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {
+            self.removed.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+        fn unlink<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {
             self.removed.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(()) })
         }
@@ -5072,29 +5086,48 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
 
     with_setup(|| {
         const MOUNT: &str = "/rmdir-waits";
+        const SERVED: &str = "/rmdir-served";
         const EINTR: i64 = -4;
         let top = Arc::new(Top {
             removed: AtomicUsize::new(0),
+            served: false,
+        });
+        let server = Arc::new(Top {
+            removed: AtomicUsize::new(0),
+            served: true,
         });
         let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
         let root = Arc::clone(&top);
         let handle = registry()
             .mount(&auth, MOUNT, Fs { root })
             .map_err(|_| "could not mount the test filesystem")?;
+        let root = Arc::clone(&server);
+        let Ok(served) = registry().mount(&auth, SERVED, Fs { root }) else {
+            let _ = registry().unmount(&handle, MOUNT);
+            return Err("could not mount the second test filesystem");
+        };
         crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
         crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
         let theirs = call_rmdir(b"/rmdir-waits/theirs\0".as_ptr() as u64);
-        let slow = call_rmdir(b"/rmdir-waits/slow\0".as_ptr() as u64);
+        let slow = [&top, &server].map(|dir| crate::handlers::entry_owner(&**dir, "slow"));
         let refused = top.removed.load(Ordering::Relaxed);
         let mine = call_rmdir(b"/rmdir-waits/mine\0".as_ptr() as u64);
+        let absent = [
+            call_rmdir(b"/rmdir-served/absent\0".as_ptr() as u64),
+            call_unlink(b"/rmdir-served/absent\0".as_ptr() as u64),
+        ];
         crate::handlers::__test_uidgid_reset();
         crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
         let _ = registry().unmount(&handle, MOUNT);
+        let _ = registry().unmount(&served, SERVED);
+        if absent != [Some(ENOENT); 2] || server.removed.load(Ordering::Relaxed) != 0 {
+            return Err("a server was asked to remove a name that it did not have");
+        }
         if theirs != Some(EPERM) {
             return Err("rmdir of another user's directory in a sticky one is not EPERM");
         }
-        if slow != Some(EINTR) {
-            return Err("rmdir after an interrupted lookup is not EINTR");
+        if slow != [Err(EINTR); 2] {
+            return Err("an interrupted lookup of the victim is not EINTR");
         }
         if refused != 0 {
             return Err("a refused rmdir reached the filesystem");

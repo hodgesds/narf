@@ -21280,8 +21280,7 @@ pub(crate) fn may_delete_in(
 /// permission answer about a victim that does not exist. A lookup that says
 /// nothing about the name (`stops_lookup`) is the error of the whole call, a
 /// negative errno: `may_delete` cannot run on a victim that nobody has seen.
-/// So is any failure where the filesystem has to ask for each name (FUSE),
-/// because by the time of the removal the name may be there.
+/// So is a server's refusal to look the name up.
 ///
 /// The flags ride along so `unlink` can enforce the privileged-victim
 /// refusal from this same leaf lookup (#2901 D4) instead of a second
@@ -21321,6 +21320,7 @@ pub(crate) fn entry_owner(
             let (uid, gid) = sub.dir_owners();
             Ok(Some((uid, gid, 0)))
         }
+        Err(FsError::NotFound) => Ok(None),
         Err(error) if error.stops_lookup() || dir.mode_check() != ModeCheck::Vfs => {
             Err(-copy_fs_errno(error))
         }

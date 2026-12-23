@@ -236,12 +236,13 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkS
         Some(Err(narf_filesystem::FsError::TooManyLinks)) => ctx.set_return(errno_ret(EMLINK)),
         Some(Err(narf_filesystem::FsError::Corrupted)) => ctx.set_return(errno_ret(EUCLEAN)),
         Some(Err(narf_filesystem::FsError::BadChecksum)) => ctx.set_return(errno_ret(EBADMSG)),
-        // The server's own answer, or none (FUSE, network filesystems).
+        // What else a server may answer, or no answer (FUSE).
         Some(Err(error))
             if error.is_unanswered()
                 || matches!(
                     error,
                     narf_filesystem::FsError::Interrupted
+                        | narf_filesystem::FsError::OutOfMemory
                         | narf_filesystem::FsError::InvalidData
                         | narf_filesystem::FsError::NameTooLong
                 ) =>

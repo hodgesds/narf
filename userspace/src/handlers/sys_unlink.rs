@@ -146,6 +146,11 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             parent.ino(),
             leaf,
         );
+        if victim.is_none() && parent.mode_check() != narf_filesystem::ModeCheck::Vfs {
+            // Nobody checked the removal of what may be there by now: a
+            // server is not asked to remove a name that it did not have.
+            return (was_socket, Some(Err(narf_filesystem::FsError::NotFound)));
+        }
         removed_from = Some(alloc::sync::Arc::clone(&parent));
         let outcome = match poll_blocking(parent.unlink(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.

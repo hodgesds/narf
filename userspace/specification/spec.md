@@ -632,7 +632,8 @@ that have not; a daemon that is gone is ENOTCONN. Without FUSE_POSIX_ACL no ACL
 is asked for, and `O_TMPFILE` on a daemon without FUSE_TMPFILE is EOPNOTSUPP.
 The mount listings show `user_id`, `group_id`, `default_permissions`,
 `allow_other` and `max_read` as given (`fuse_show_options`), a remount ignores
-them, and sync(2) asks nothing of the daemon. Owners in what the daemon says are
+them (LINUX-GAP: Linux refuses them from fsconfig(2), EINVAL), and sync(2) sends
+the daemon no FUSE_SYNCFS. Owners in what the daemon says are
 kernel-global ids (LINUX-GAP: Linux takes them as the mounter's user namespace
 has them), and without `default_permissions` stat(2) of a directory shows the
 attributes it has rather than ask for new ones (LINUX-GAP). The overlay

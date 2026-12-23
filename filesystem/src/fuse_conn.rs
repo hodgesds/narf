@@ -1286,8 +1286,8 @@ impl FuseConnection {
             .await
     }
 
-    /// `fuse_sync_fs`. A mount from user space sends nothing (`fc->sync_fs` is
-    /// for virtiofs alone): sync(2) must not wait for whoever serves it.
+    /// `fuse_sync_fs`. A `/dev/fuse` mount sends nothing (`fc->sync_fs` is not
+    /// set for it): whoever serves it must not hold sync(2) up with this.
     pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
         if self.access.get().is_some() {
             return Ok(());
@@ -3502,8 +3502,9 @@ impl FsInstance for FuseFs {
             .map_or_else(String::new, FuseAccess::show_options)
     }
 
-    /// `fuse_parse_param` ignores the options of a remount, which mount(8) takes
-    /// from the mount listing.
+    /// `fuse_parse_param` ignores the options of a mount(2) remount, which
+    /// mount(8) takes from the mount listing. LINUX-GAP: `fsconfig(2)` on an
+    /// `fspick(2)` context gets EINVAL for them, and here ignores them too.
     fn reconfigure(&self, _options: &str) -> Result<(), FsError> {
         Ok(())
     }

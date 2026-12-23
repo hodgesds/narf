@@ -93,8 +93,11 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
                 refused = Some(errno);
                 return None;
             }
-        } else if crate::landlock::restricts_files(task) {
-            // Nobody checked the removal of what may be there by now.
+        } else if crate::landlock::restricts_files(task)
+            || parent.mode_check() != narf_filesystem::ModeCheck::Vfs
+        {
+            // Nobody checked the removal of what may be there by now: a
+            // server is not asked to remove a name that it did not have.
             refused = Some(-ENOENT);
             return None;
         }
