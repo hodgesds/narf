@@ -43,7 +43,7 @@ fn cgroup(_r: &MountRequest<'_>) -> Built {
             let flags = crate::cgroupfs::root_flags::parse(_r.options)?;
             crate::cgroupfs::root_flags::apply(flags);
         }
-        Ok(Arc::new(crate::CgroupFs::new()))
+        Ok(Arc::new(crate::CgroupFs::for_mounter()))
     }
     #[cfg(not(feature = "cgroup"))]
     {
