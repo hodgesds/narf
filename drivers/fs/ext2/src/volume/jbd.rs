@@ -860,8 +860,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `needs_barrier`). Unlike `sync_metadata` this neither commits other
     /// files' work for nothing nor drains the orphan list.
     pub(crate) async fn journal_complete(&self, tid: u32) -> Result<(), FsError> {
+        self.check_not_aborted()?;
         if self.is_read_only() {
-            return Ok(());
+            // Looked at again: an error stops the mount and then makes it
+            // read-only, perhaps since the test above.
+            return self.check_not_aborted();
         }
         let Some(jbd) = self.jbd.as_ref() else {
             return self.sync_metadata().await;
@@ -955,6 +958,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         jbd.set_active(true);
         if timer && !jbd.timer_started.swap(true, Ordering::AcqRel) {
             self.spawn_commit_timer();
+        }
+        Ok(())
+    }
+
+    /// EIO once an error has stopped this mount from writing, for `fsync`
+    /// (`ext4_sync_file` after `ext4_forced_shutdown`) and `syncfs`. What was
+    /// not on disk by then is lost, so no sync may succeed: neither the
+    /// changes of an aborted transaction nor, without a journal, data still
+    /// in the page cache.
+    pub(crate) fn check_not_aborted(&self) -> Result<(), FsError> {
+        let aborted = |jbd: &Jbd| jbd.aborted.load(Ordering::Acquire);
+        if self.shut_down.load(Ordering::Acquire) || self.jbd.as_ref().is_some_and(aborted) {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
         }
         Ok(())
     }
