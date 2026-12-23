@@ -701,7 +701,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                         .write_directory_block(parent_inode_no, parent_inode, leaf_phys, &mut leaf)
                         .await;
                 }
-                splice::InsertResult::Exists => return Err(FsError::InvalidPath),
+                // `ext4_find_dest_de`: -EEXIST.
+                splice::InsertResult::Exists => return Err(FsError::Busy),
                 splice::InsertResult::Corrupt => return Err(FsError::Corrupted),
                 splice::InsertResult::NoRoom => {}
             }
@@ -802,7 +803,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             };
             match splice::insert_entry(dest, target, name, file_type) {
                 splice::InsertResult::Ok { .. } => {}
-                splice::InsertResult::Exists => return Err(FsError::InvalidPath),
+                // `ext4_find_dest_de`: -EEXIST.
+                splice::InsertResult::Exists => return Err(FsError::Busy),
                 _ => return Err(FsError::Corrupted),
             }
             self.write_directory_block(dir_no, dir, dest_phys, dest)
@@ -971,8 +973,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                         .await?;
                     return Ok(());
                 }
+                // `ext4_find_dest_de`: -EEXIST.
                 splice::InsertResult::Exists => {
-                    return Err(FsError::InvalidPath);
+                    return Err(FsError::Busy);
                 }
                 splice::InsertResult::Corrupt => {
                     return Err(FsError::Io(narf_block::BlockError::IOError));
@@ -1150,6 +1153,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
+    /// `filename_create`'s EEXIST, decided again under the update lock the
+    /// caller holds. The VFS looks the name up before it calls in, but
+    /// holds nothing across the call as Linux holds the parent's
+    /// `i_rwsem`, so another task may have added the name since. Every
+    /// directory change holds the update lock, so the answer stands until
+    /// the new name is in. Without it the insert saw a duplicate only in
+    /// the block it wrote: one in another block got a second dirent.
+    /// `Busy` is the "exists" every VFS create path reports as EEXIST.
+    async fn check_name_free(&self, dir_no: u32, dir: &Inode, name: &[u8]) -> Result<(), FsError> {
+        match self.dir_lookup(dir_no, dir, name).await {
+            Ok(_) => Err(FsError::Busy),
+            Err(FsError::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// `EXT4_DIR_LINK_MAX`: `dir` cannot take another subdirectory. At
     /// `EXT4_LINK_MAX` links it is full, unless `dir_nlink` lets an indexed
     /// directory go on with a link count of 1.
@@ -1188,13 +1207,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
-        // Check the whole directory under the mutation lock. A block with
-        // space for this entry may precede the one already holding its name.
-        match self.dir_lookup(parent_inode_no, &parent_inode, name).await {
-            Ok(_) => return Err(FsError::Busy),
-            Err(FsError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
+        self.check_name_free(parent_inode_no, &parent_inode, name)
+            .await?;
         let now = Ext2Volume::<B>::now_secs();
         let new_ino = self.alloc_inode().await?;
         if new_inode.is_regular() {
@@ -1268,6 +1282,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !parent.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        // `filename_create`'s EEXIST precedes `ext4_mkdir`'s EMLINK.
+        self.check_name_free(parent_inode_no, &parent, name).await?;
         // `ext4_mkdir`: a parent at its link limit takes no subdirectory.
         if self.dir_link_max(&parent) {
             return Err(FsError::TooManyLinks);
@@ -1481,13 +1497,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if target.is_dir() {
             return Err(FsError::InvalidPath);
         }
-        // `link(2)` onto an existing name is EEXIST (`filename_create`);
-        // `dir_insert` itself would add a duplicate dirent.
-        match self.dir_lookup(parent_inode_no, &parent_inode, name).await {
-            Ok(_) => return Err(FsError::Busy),
-            Err(FsError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
+        // `link(2)` onto an existing name is EEXIST (`filename_create`).
+        self.check_name_free(parent_inode_no, &parent_inode, name)
+            .await?;
         // `ext4_link`.
         if target.links_count >= EXT4_LINK_MAX {
             return Err(FsError::TooManyLinks);
@@ -1777,6 +1789,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if target.is_empty() {
             return Err(FsError::InvalidPath);
         }
+        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
+        if !parent_inode.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        // `filename_create`'s EEXIST precedes `ext4_symlink`'s checks.
+        self.check_name_free(parent_inode_no, &parent_inode, name)
+            .await?;
         // `fscrypt_prepare_symlink`, before any inode exists: the target and
         // its NUL must fit in one block (-ENAMETOOLONG); encrypted, its
         // padded ciphertext with the length prefix and NUL must.
@@ -1871,12 +1890,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // The dirent is the commit; before it, the inode is cleared, then
         // a slow symlink's block is freed (it leaked before).
-        let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
-        if !parent_inode.is_dir() {
-            self.drop_new_crypt_context(new_ino, crypt_ctx).await;
-            self.discard_new_inode(new_ino, slow_block).await;
-            return Err(FsError::InvalidPath);
-        }
         if let Err(e) = self
             .dir_insert(
                 parent_inode_no,

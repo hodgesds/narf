@@ -427,6 +427,15 @@ A device without `BlockFeature::Discard` fails the ioctl with
     `count` is `ERR_BAD_DX_DIR`, not a read past the block.
   - LINUX-GAP: a no-key lookup in an encrypted directory still scans
     linearly (Linux decodes the dirhash from the no-key name and probes).
+- **A new name is checked under the update lock** (`dir_mut.rs`,
+  `filename_create`). The VFS looks a name up before it calls the driver
+  but, unlike Linux with the parent's `i_rwsem`, holds nothing across the
+  call. So `create`, `mkdir`, `symlink` and `link` each look the name up
+  again under the update lock every directory change holds: a name that
+  exists is EEXIST (`Busy`), before anything is allocated, and before
+  `mkdir`'s EMLINK and `symlink`'s ENAMETOOLONG as in Linux. A duplicate
+  the insert meets in the block it writes is EEXIST as well
+  (`ext4_find_dest_de`).
 - **Namespace changes keep a no-journal-safe order** (`dir_mut.rs`).
   - A new inode is written before its dirent, which is the commit. A
     failure before it clears the inode slot, then frees its data block.

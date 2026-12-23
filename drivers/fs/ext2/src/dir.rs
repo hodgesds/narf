@@ -65,7 +65,8 @@ pub mod splice {
         /// No room in this block — caller must extend the directory
         /// (allocate a new logical block) and try again.
         NoRoom,
-        /// Name already present — caller surfaces `FsError::AlreadyExists`.
+        /// Name already present in this block — callers surface EEXIST
+        /// (`FsError::Busy`), as `ext4_find_dest_de` does.
         Exists,
         /// The block bytes are malformed (e.g. rec_len = 0). Caller
         /// surfaces I/O error.

@@ -3066,6 +3066,126 @@ kernel_test_in!(
     smoke_ext4_htree_lookup_follows_only_continued_leaves
 );
 
+/// [`build_ext2_image`] with a two-block root: block 0 (physical 9) keeps
+/// ".", ".." and "data" with room to spare, and block 1 (physical 11)
+/// holds only "late", a second link to inode 12. An insert that looks for
+/// a duplicate only in the block it writes adds "late" again to block 0.
+fn build_ext2_name_in_later_block_image() -> Vec<u8> {
+    const BS: usize = 1024;
+    const INODE_SIZE: usize = 128;
+    let mut img = build_ext2_image(b"later block");
+    let root_off = 5 * BS + INODE_SIZE;
+    put_u32(&mut img, root_off + 4, (2 * BS) as u32);
+    put_u32(&mut img, root_off + 28, (2 * BS / 512) as u32);
+    put_u32(&mut img, root_off + 44, 11); // i_block[1]
+    put_u16(&mut img, 5 * BS + 11 * INODE_SIZE + 26, 2); // inode 12's links
+    img[3 * BS + 1] |= 1 << 3; // block 11 in use
+    let late = 11 * BS;
+    put_u32(&mut img, late, 12);
+    put_u16(&mut img, late + 4, BS as u16);
+    img[late + 6] = 4;
+    img[late + 7] = ftype::REGULAR;
+    img[late + 8..late + 12].copy_from_slice(b"late");
+    set_free_counts(&mut img, 64, 32);
+    img
+}
+
+/// `filename_create`'s EEXIST is decided again under the update lock. The
+/// VFS looks a new name up before it calls the filesystem but holds no
+/// lock across the call, so a name another task created in between
+/// reaches the driver: each call here is that call. mkdir and symlink
+/// never looked, and added a second "late" to the first block with room;
+/// in an indexed directory they found the name only in the leaf they
+/// wrote, and answered EINVAL/EPERM there instead of EEXIST.
+fn smoke_ext2_create_refuses_a_name_another_task_added() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let root = crate::EXT2_ROOT_INO;
+    let device = RamBlockDevice::from_image(512, build_ext2_name_in_later_block_image());
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("later-block fixture did not mount"),
+    };
+    let listed = |name: &str| {
+        poll_once(volume.root().enumerate_async(0, 64))
+            .and_then(Result::ok)
+            .map(|entries| entries.iter().filter(|(n, _)| n == name).count())
+    };
+    if listed("late") != Some(1) {
+        return TestResult::Fail("fixture: late must be listed once");
+    }
+    // EEXIST (`Busy`), and the root still lists the name once.
+    let refused = |result: Option<Result<(), FsError>>| {
+        matches!(result, Some(Err(FsError::Busy))) && listed("late") == Some(1)
+    };
+    if !refused(poll_once(volume.dir_create_directory(root, b"late", 0o755)).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "mkdir of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_create_symlink(root, b"late", b"data")).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "symlink of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_create_regular(root, b"late", 0o644)).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "create of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_hardlink(root, b"late", 12))) {
+        return TestResult::Fail(
+            "link of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    // Positive control: a free name is created, once.
+    if !matches!(
+        poll_once(volume.dir_create_directory(root, b"fresh", 0o755)),
+        Some(Ok(_))
+    ) || listed("fresh") != Some(1)
+    {
+        return TestResult::Fail("mkdir of a free name failed beside the refused ones");
+    }
+
+    // An indexed directory: "data" lives in the leaf its hash selects.
+    let image = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("HTREE fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.dir_create_directory(root, b"data", 0o755)),
+        Some(Err(FsError::Busy))
+    ) {
+        return TestResult::Fail("mkdir of a name in an indexed directory was not EEXIST");
+    }
+    if !matches!(
+        poll_once(volume.dir_create_symlink(root, b"data", b"x")),
+        Some(Err(FsError::Busy))
+    ) {
+        return TestResult::Fail("symlink of a name in an indexed directory was not EEXIST");
+    }
+    let found = poll_once(volume.read_inode(root))
+        .and_then(Result::ok)
+        .and_then(|dir| poll_once(volume.dir_lookup(root, &dir, b"data")).and_then(Result::ok));
+    if !matches!(found, Some((12, _))) {
+        return TestResult::Fail("the refused creates changed what data names");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_create_refuses_a_name_another_task_added
+);
+
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
 /// positions, so a leaf split between two reads — which moves the upper
 /// half of the leaf's hashes to a new block and packs the rest to the front
@@ -6193,9 +6313,9 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext2_inode_flags_htree_roundtrip);
 // ── Item 2: RENAME_NOREPLACE ──────────────────────────────────────
 
 fn smoke_ext2_rename_noreplace_dest_exists_rejected() -> TestResult {
-    // Simulate the collision check: inserting the same name twice in a
-    // directory block should return InsertResult::Exists, which
-    // dir_rename translates to InvalidPath.
+    // The block-level collision check: inserting the same name twice in a
+    // directory block returns InsertResult::Exists, which `dir_insert`
+    // reports as EEXIST (`Busy`, `ext4_find_dest_de`).
     use crate::dir::ftype;
     use crate::dir::splice;
 
