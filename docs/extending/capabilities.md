@@ -212,7 +212,7 @@ holds a debug capability; user pointers pass through. `Redact::reveal()`
 `security/src/posture.rs`
 
 ```rust
-pub enum Posture { Native, Isolate }         // :17 — KPTI policy
+pub enum Posture { Native, Vulnerable }      // :22 — Meltdown without KPTI
 pub struct PostureReport {                    // :47 — boot-time hardening snapshot
     pub smep, smap, cet_shstk, cet_ibt, pac_addr, pac_generic, mte: AtomicBool,
     pub kpti: AtomicU8, pub kaslr, canary, w_xor_x, ro_after_init: AtomicBool,

@@ -198,6 +198,83 @@ or without SSBD; on a Zen `LS_CFG` core, through the core's count) only when
 they differ. A re-applied policy restores the running task's bit before it
 returns. An unarmed CPU records requests and writes nothing.
 
+### CPU flaws (x86_64)
+
+`x86_64::cpu_bugs::CpuFacts::read()` samples what decides a CPU's flaws
+(model, `IA32_ARCH_CAPABILITIES`, the AMD immunity bits), on that CPU.
+`CpuFacts::bugs()` is Linux's `cpu_set_bug_bits` with its model tables: a
+flaw of a whole class of CPUs is assumed unless the model or an immunity bit
+rules it out, one of single models only where the model is listed.
+`CpuBugs::names()` is the `bugs` line of `/proc/cpuinfo`. Not modelled:
+`old_microcode`, which needs Linux's list of microcode revisions, and errata
+that are not speculation flaws (`sysret_ss_attrs`, `null_seg` and others).
+
+`CpuFacts::mitigation(bug, ibrs)` is the status of a flaw the CPU has, in the
+words of Linux's `bugs.c`. NARF's own mitigations are those of Spectre v2 and
+Speculative Store Bypass, above. The others are `Vulnerable`, except where
+the hardware or its microcode is seen to help without the kernel:
+
+| flaw | not `Vulnerable` when | reads |
+|---|---|---|
+| `tsx_async_abort` | TSX is not enumerated | `Mitigation: TSX disabled` |
+| `srbds` | `MDS_NO`, no TSX and no MMIO Stale Data | `Mitigation: TSX disabled` |
+| `srbds`, `gather_data_sampling` | `IA32_MCU_OPT_CTRL` shows the microcode mitigation on | `Mitigation: Microcode`, with ` (locked)` where it is |
+| `srbds`, `gather_data_sampling` | under a hypervisor | `Unknown: Dependent on hypervisor status` |
+| `retbleed` | Intel, enhanced IBRS enumerated and IBRS verified set | `Mitigation: Enhanced IBRS` |
+| `itlb_multihit` | the CPU has no VMX | `KVM: Mitigation: VMX unsupported` |
+
+Without the microcode for them, `srbds` and `gather_data_sampling` read
+`Vulnerable: No microcode`; `itlb_multihit` reads `Processor vulnerable`;
+`mds` carries Linux's SMT suffix. An Intel CPU whose IBRS is the legacy
+control (`CpuFacts::legacy_ibrs`) is `Vulnerable` to Spectre v2 whatever
+`SPEC_CTRL` holds, because that control protects the kernel only when every
+kernel entry writes it. The boot CPU logs one line for each of its flaws
+that Linux logs, under Linux's prefix, e.g. `MDS: Vulnerable`, after its
+policy is applied, and `Meltdown: Vulnerable`, for which Linux has no such
+line.
+
+`kpti::detect()` reports the Meltdown part alone: `Posture::Native` on a CPU
+without the flaw, `Posture::Vulnerable` on one with it. The boot log's
+`KPTI=` and `narf_security::posture::REPORT` carry it.
+
+### Page-table isolation (x86_64, not implemented)
+
+Meltdown is closed only by running user mode on a page table without the
+kernel's mappings. That is a change to every entry path and to the address
+space, not a switch. It needs:
+
+- **Two roots per address space.** `new_user_pml4` allocates one PML4 whose
+  upper half is the kernel's. Isolation needs a second one that shares the
+  user half and holds only the entry area. Linux allocates the pair as 8 KiB
+  so that one bit of CR3 selects the half; every store to a user PML4 slot is
+  made in both, and the kernel's copy is no-execute.
+- **An entry area.** What the CPU reads before the switch must be mapped in
+  the user root on every CPU: the IDT, that CPU's GDT, TSS and IST stacks,
+  the entry and exit text, the scratch the `syscall` entry uses, and a small
+  trampoline stack. `TSS.rsp0` and `gs:[8]` name the task's kernel stack
+  today; they would name the trampoline, and entry would copy the frame to
+  the task's stack after the switch. Nothing secret may live in the area.
+- **A CR3 write on every way in and out.** `syscall`, the compat entries,
+  `int 0x80`, interrupts and exceptions switch when they come from user mode,
+  and the exits switch back last. NMI, #MC and #DB can arrive between the
+  two, with either root live: they must save the CR3 they found and put it
+  back, as they do for the GS base. `trap_entry.S` and `syscall.rs`
+  already save and restore CR3 for the PCID domain enforcer, and the two
+  uses have to be ordered.
+- **TLB rules for two contexts.** With PCID each address space needs a user
+  and a kernel tag (`allocate_process_context` hands out one), a flush has to
+  reach both, and the one for the inactive tag is deferred to the return to
+  user mode. Without PCID every crossing flushes. No kernel mapping may be
+  global, except the entry area.
+- **Selection and proof.** The boot CPU selects it from
+  `CpuBug::Meltdown`, `mitigations=` and `pti=`/`nopti` before the first user
+  address space exists; an unaffected CPU keeps the single root. `meltdown`
+  then reads `Mitigation: PTI`. A test must walk the user root and find
+  nothing of the kernel but the entry area.
+
+The buffer-sampling flaws are separate from it: they need `VERW` on every
+return to user mode and before idle, on the same exits.
+
 ### System sleep (x86_64)
 
 A sleep loses the speculation controls on the boot CPU: firmware
@@ -499,6 +576,8 @@ crypto consumer needs them.
 | `lam_supported_path_x86_64`   | `supported()` non-panicking      |
 | `uintr_supported_path_x86_64` | `supported()` non-panicking      |
 | `keylocker_caps_x86_64`       | shape coherent                   |
+| `cpu_bugs_match_linux`        | flaws per model as Linux lists   |
+| `cpu_bug_status_claims_only_what_is_there` | `Vulnerable` unless hardware helps |
 
 ## 8. Out of scope (v0.1)
 

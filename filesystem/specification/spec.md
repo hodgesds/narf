@@ -2660,11 +2660,12 @@ read-only vulnerability attributes. For `spectre_v2` and
 `spec_store_bypass`, each read samples the online CPU mask and the controls
 verified by the most recent per-CPU policy transition. A common verified
 AutoIBRS configuration reports the mechanism, STIBP and IBPB policy.
-Where `mitigations=` deselected the kernel mitigation and the CPUs run
-without it, `spectre_v2` reads Linux's
-`Vulnerable; IBPB: disabled; STIBP: disabled` (or `STIBP: always-on` while
-STIBP is still selected), and `Not affected` on a CPU without the flaw; a
-deselected STIBP reads `STIBP: disabled` rather than `unverified`.
+Where the CPUs are known to run without a kernel mitigation (`mitigations=`
+or `speculation_control` deselected it, they have no such control, or only
+Intel's legacy IBRS, which NARF does not write on kernel entry), `spectre_v2`
+reads Linux's `Vulnerable; IBPB: disabled; STIBP: disabled` (or
+`STIBP: always-on` while STIBP is set), and `Not affected` on a CPU without
+the flaw; a deselected STIBP reads `STIBP: disabled` rather than `unverified`.
 `spec_store_bypass` carries Linux's `ssb_strings[]` for the system's
 Speculative Store Bypass mode (`arch/specification/cpu-security.md`):
 `Not affected` on a CPU without the flaw, `Vulnerable` when nothing mitigates
@@ -2674,12 +2675,19 @@ every online CPU's baseline, and
 `... via prctl and seccomp` when every online CPU's task switch is verified
 and armed. Other outcomes
 describe the known state or report unknown, including mixed or unverified
-online CPUs. The remaining attributes report `Not affected` only when
-the per-CPU telemetry snapshots establish hardware immunity across every
+online CPUs. The remaining attributes follow the per-CPU telemetry
+snapshots. As soon as one online CPU has the flaw, by Linux's own rules, the
+attribute carries Linux's string for what is done about it, which is
+`Vulnerable` unless the hardware or its microcode helps without the kernel
+(`arch/specification/cpu-security.md`, "CPU flaws"); where CPUs differ the
+least mitigated one answers. They report `Not affected` only when
+the snapshots establish hardware immunity across every
 online CPU. These checks use the x86 architecture, applicable vendor
 classifications and enumerated hardware immunity bits. The pinned worker
 samples IA32_ARCH_CAPABILITIES on CPUs advertising it. Missing evidence,
-unassessed vulnerabilities and unverified mitigations report `Unknown`.
+unassessed vulnerabilities (`old_microcode`) and models on neither of
+Linux's lists report `Unknown`, where Linux takes an unlisted model to be
+unaffected.
 
 On aarch64, each online CPU records its MIDR, ID registers, CLIDR and
 firmware SMCCC workaround answers from a pinned task at the boot populate
@@ -2749,7 +2757,9 @@ On x86 a pinned power task snapshots CPUID once on its owning CPU,
 including identity, address widths, CLFLUSH size and Linux feature names.
 The long-mode flag supplies the x86-64 operating mode to `lscpu`. AVX-family
 flags require OSXSAVE and enabled XMM/YMM state. Unavailable address widths
-and CLFLUSH sizes are omitted.
+and CLFLUSH sizes are omitted. The `bugs` line lists the CPU's speculation
+flaws under Linux's names, mitigated or not; Linux's other errata are not
+listed.
 
 `/proc/cpuinfo` emits one record per online logical CPU, preserving sparse
 CPU IDs. `install_cpu_frequency_hook(fn(u32) -> Option<u64>)` supplies cached

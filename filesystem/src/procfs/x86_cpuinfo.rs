@@ -6,22 +6,8 @@
 
 use alloc::string::String;
 use core::fmt::Write;
-use narf_arch::x86_64::{cpuid::cpuid, ident, xsave::read_xcr0};
+use narf_arch::x86_64::{cpu_bugs::CpuFacts, cpuid::cpuid, ident, xsave::read_xcr0};
 use narf_lib::{percpu, sync::IrqSafeSpinLock};
-
-/// Hardware evidence used by Linux vulnerability reporting. A fault reading
-/// an advertised capability MSR remains distinct from a known zero value.
-#[derive(Clone, Copy)]
-pub(crate) struct VulnerabilityFacts {
-    pub vendor: ident::Vendor,
-    pub family: u16,
-    pub hypervisor: bool,
-    pub rtm: bool,
-    pub arch_caps: Option<u64>,
-    pub btc_no: bool,
-    pub srso_no: bool,
-    pub tsa_no: bool,
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct CpuInfo {
@@ -39,10 +25,8 @@ pub(super) struct CpuInfo {
     clflush_bytes: u32,
     avx_usable: bool,
     avx512_usable: bool,
-    arch_caps: Option<u64>,
-    btc_no: bool,
-    srso_no: bool,
-    tsa_no: bool,
+    /// What the CPU's flaws follow from.
+    facts: CpuFacts,
 }
 
 static INFO: [IrqSafeSpinLock<Option<CpuInfo>>; percpu::MAX_CPUS] =
@@ -80,16 +64,10 @@ pub fn record_current_cpu_info() {
             } else {
                 (0, 0, 0, 0)
             };
-            let (address_sizes, ext8_ebx, _, _) = if max_ext >= 0x8000_0008 {
-                cpuid(0x8000_0008, 0)
+            let address_sizes = if max_ext >= 0x8000_0008 {
+                cpuid(0x8000_0008, 0).0
             } else {
-                (0, 0, 0, 0)
-            };
-            let amd = matches!(id.vendor, ident::Vendor::Amd | ident::Vendor::Hygon);
-            let (ext21_eax, _, ext21_ecx, _) = if amd && max_ext >= 0x8000_0021 {
-                cpuid(0x8000_0021, 0)
-            } else {
-                (0, 0, 0, 0)
+                0
             };
             // AVX-512 needs the opmask + ZMM_Hi + Hi16 group in XCR0 on
             // top of the AVX state: all three bits, never a partial group
@@ -117,17 +95,7 @@ pub fn record_current_cpu_info() {
                 },
                 avx_usable,
                 avx512_usable,
-                // CPUID.7:EDX[29] enumerates IA32_ARCH_CAPABILITIES.
-                // As in Linux x86_read_arch_cap_msr(), sample it only on
-                // this CPU. A VMM may advertise the MSR and fault its read.
-                arch_caps: if leaf7_edx & (1 << 29) != 0 {
-                    narf_arch::x86_64::msr::rdmsr_or_gp(0x10a).ok()
-                } else {
-                    Some(0)
-                },
-                btc_no: amd && ext8_ebx & (1 << 29) != 0,
-                srso_no: ext21_eax & (1 << 29) != 0,
-                tsa_no: ext21_ecx & 0b110 == 0b110,
+                facts: CpuFacts::read(),
             }
         };
         *slot = Some(sample);
@@ -138,19 +106,9 @@ pub(super) fn get(cpu: u32) -> Option<CpuInfo> {
     *INFO.get(cpu as usize)?.lock()
 }
 
-pub(crate) fn vulnerability_facts(cpu: usize) -> Option<VulnerabilityFacts> {
-    let info = INFO.get(cpu)?.lock();
-    let sample = info.as_ref()?;
-    Some(VulnerabilityFacts {
-        vendor: sample.id.vendor,
-        family: sample.id.family,
-        hypervisor: sample.leaf1_ecx & (1 << 31) != 0,
-        rtm: sample.leaf7_ebx & (1 << 11) != 0,
-        arch_caps: sample.arch_caps,
-        btc_no: sample.btc_no,
-        srso_no: sample.srso_no,
-        tsa_no: sample.tsa_no,
-    })
+/// What `cpu` recorded about its flaws; `None` until it has.
+pub(crate) fn vulnerability_facts(cpu: usize) -> Option<CpuFacts> {
+    INFO.get(cpu)?.lock().as_ref().map(|sample| sample.facts)
 }
 
 /// `NCAPINTS`: Linux's capability words.
@@ -361,6 +319,12 @@ impl CpuInfo {
             out.push(' ');
             out.push_str(name);
         }
+        // Linux prints the CPU's flaws whether or not they are mitigated.
+        out.push_str("\nbugs\t\t:");
+        for name in self.facts.bugs().names() {
+            out.push(' ');
+            out.push_str(name);
+        }
         out.push('\n');
     }
 }
@@ -451,10 +415,7 @@ fn smoke_lscpu_cpuid_fields() -> narf_kernel_test::TestResult {
         clflush_bytes: 64,
         avx_usable: false,
         avx512_usable: false,
-        arch_caps: Some(0),
-        btc_no: false,
-        srso_no: false,
-        tsa_no: false,
+        facts: CpuFacts::read(),
     };
     let mut out = String::new();
     sample.write_fields(&mut out);
@@ -463,6 +424,26 @@ fn smoke_lscpu_cpuid_fields() -> narf_kernel_test::TestResult {
         || !out.contains("clflush size\t: 64\n")
     {
         return TestResult::Fail("lscpu CPUID feature or address-size decoding is wrong");
+    }
+    // The bugs line names the CPU's flaws, after the flags.
+    sample.facts.vendor = ident::Vendor::Intel;
+    sample.facts.family = 6;
+    sample.facts.model = 0x3F;
+    sample.facts.rtm = false;
+    sample.facts.hypervisor = false;
+    sample.facts.arch_caps = Some(0);
+    sample.facts.auto_ibrs = false;
+    sample.facts.amd_ibpb = false;
+    sample.facts.amd_ssb_no = false;
+    sample.facts.btc_no = false;
+    out.clear();
+    sample.write_fields(&mut out);
+    if !out.ends_with(
+        "flags\t\t: sse2 lm vmx\nbugs\t\t: cpu_meltdown spectre_v1 spectre_v2 \
+         spec_store_bypass l1tf mds swapgs itlb_multihit mmio_stale_data spectre_v2_user \
+         vmscape\n",
+    ) {
+        return TestResult::Fail("cpuinfo does not list the CPU's flaws");
     }
     sample.avx_usable = true;
     sample.address_sizes = 0;
@@ -537,10 +518,7 @@ fn smoke_cpu_modalias_features() -> narf_kernel_test::TestResult {
         clflush_bytes: 0,
         avx_usable: false,
         avx512_usable: false,
-        arch_caps: Some(0),
-        btc_no: false,
-        srso_no: false,
-        tsa_no: false,
+        facts: CpuFacts::read(),
     };
     let want = "cpu:type:x86,ven0002fam0019mod0074:feature:,0000,001A,003D,0094,00C2\n";
     if format_modalias(&sample.id, &sample.capability_words()) != want {

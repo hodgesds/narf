@@ -1140,6 +1140,36 @@ fn setup_pcid_domains() {
     );
 }
 
+/// Log the boot CPU's flaws, one line each with what is done about it, as
+/// Linux's `cpu_select_mitigations` does. Speculative Store Bypass, and a
+/// Spectre v2 mitigation that was deselected, are logged where they are
+/// selected; a selected one that this CPU does not have is logged here, once
+/// the CPU's policy is applied.
+///
+/// Its own frame: `_start_rust`'s stays on the boot stack.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn log_cpu_flaws() {
+    use narf_arch::x86_64::{
+        cpu_bugs::{CpuBug, CpuFacts},
+        spec_ctrl,
+    };
+    let facts = CpuFacts::read();
+    // A CPU without any speculation control publishes none.
+    let controls =
+        narf_arch::speculation::x86_controls(narf_arch::narf_arch_cpu_id()).unwrap_or_default();
+    if facts.bugs().has(CpuBug::SpectreV2)
+        && spec_ctrl::spectre_v2_status().kernel
+        && !controls.auto_ibrs
+        && (!controls.ibrs || facts.legacy_ibrs())
+    {
+        let _ = writeln!(console::Writer, "Spectre V2 : Vulnerable");
+    }
+    for (flaw, status) in facts.boot_report(controls.ibrs) {
+        let _ = writeln!(console::Writer, "{flaw}: {status}");
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // Status-panel diag: first non-firmware phase. set_phase is a
@@ -1499,8 +1529,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 ),
             );
         }
-        // KPTI detect — Renoir + Phoenix come back Posture::Native and
-        // we skip the dual-CR3 dance entirely. Log the decision once.
+        // Meltdown: Renoir + Phoenix come back Posture::Native. There is no
+        // page-table isolation, so a CPU with the flaw is Vulnerable.
         let pti = kpti::detect();
         let _ = writeln!(
             console::Writer,
@@ -1511,6 +1541,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             pti,
             speculation_state,
         );
+        log_cpu_flaws();
 
         // Initialise the global stack canary from RDRAND/RDSEED.
         // Subsequent stack-protected functions will see a real value
@@ -1527,7 +1558,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             p.kpti.store(
                 match pti {
                     kpti::Posture::Native => narf_security::posture::Posture::Native.as_byte(),
-                    kpti::Posture::Isolate => narf_security::posture::Posture::Isolate.as_byte(),
+                    kpti::Posture::Vulnerable => {
+                        narf_security::posture::Posture::Vulnerable.as_byte()
+                    }
                 },
                 Ordering::Release,
             );

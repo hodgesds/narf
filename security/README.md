@@ -16,8 +16,9 @@ silicon-and-software combination once, in one place, for anyone to read.
 Three concerns live here. The first is the **boot-time posture report**:
 the security-init path fills in a single summary describing which
 hardening floors are mandatory and which optional enables are active —
-including the KPTI posture (native single-page-table operation on
-Meltdown-immune parts versus page-table isolation on vulnerable Intel).
+including the KPTI posture (native single-page-table operation, which is
+safe on Meltdown-immune parts and reported as vulnerable on the others:
+page-table isolation is not implemented).
 Observability can then report "which knobs are live" without each
 subsystem rediscovering its own state at runtime. The second is
 **pointer redaction**: rather than Linux's system-wide `kptr_restrict`
