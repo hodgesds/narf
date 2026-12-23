@@ -196,6 +196,24 @@ impl Dentry {
         Some((parent, name))
     }
 
+    /// Whether the two, on one mount, are at the same place in it, by the names
+    /// they have or had last ([`Self::looked_up_in`]).
+    pub(crate) fn is_at_the_path_of(&self, other: &Self) -> bool {
+        let mut up = (self.looked_up_in(), other.looked_up_in());
+        loop {
+            up = match &up {
+                (Some((a, name_a)), Some((b, name_b))) if name_a == name_b => {
+                    if Arc::ptr_eq(a, b) {
+                        return true;
+                    }
+                    (a.looked_up_in(), b.looked_up_in())
+                }
+                (None, None) => return true,
+                _ => return false,
+            };
+        }
+    }
+
     fn directory_ref(&self) -> Option<&dyn DirOps> {
         match &self.target {
             DentryTarget::Positive { directory, .. } => directory.as_deref(),

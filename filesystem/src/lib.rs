@@ -5607,12 +5607,14 @@ async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Op
 /// no mountpoint recorded either: without this no walk could leave it.
 async fn mountpoint_component(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentry>> {
     match pathwalk::cached_child(parent, name) {
-        Some(cached) if !cached.is_negative() => return Some(cached),
-        Some(_) => return attach_placeholder(parent, name, None),
+        Some(cached) if cached.is_negative() => return attach_placeholder(parent, name, None),
+        // A stat caches a directory in its shape as a file only, and that has no
+        // children: then the filesystem is asked for the directory.
+        Some(cached) if cached.directory().is_some() => return Some(cached),
         None if parent.is_mountpoint_placeholder() => {
             return attach_placeholder(parent, name, None);
         }
-        None => {}
+        _ => {}
     }
     let parent_dir = parent.directory()?;
     if !parent_dir.admits_caller() {
@@ -5634,7 +5636,8 @@ async fn mountpoint_component(parent: &Arc<Dentry>, name: &str) -> Option<Arc<De
                     .unwrap_or_else(|| pathwalk::reference_directory(parent, name, directory)),
             );
         }
-        Err(FsError::NotFound) => {}
+        // `InvalidPath`: there is something else than a directory.
+        Err(FsError::NotFound | FsError::InvalidPath) => {}
         // Only the synchronous lookup knows directories here.
         Err(FsError::Unsupported) => return attach_child_dentry(parent, name, None),
         Err(_) => return None,
@@ -5748,33 +5751,79 @@ async fn follow_up_mount(
     let Some(mountpoint) = mountpoint_for_follow_up(current_mount, &parent).await else {
         return Ok(None);
     };
-    let chain = seed_parent_chain(&mountpoint, &pinned_root.dentry)
-        .into_iter()
-        .map(|d| (d, parent.clone()))
-        .collect();
+    let chain = seed_parent_chain(&mountpoint, &parent, pinned_root);
+    // Looked up again by the mount's path, which names the old place after a
+    // rename above it. If that is not below the pinned root, it says nothing of
+    // where the mount is, and must not lead out of the root.
+    let recorded = (current_mount.mountpoint.as_ref()).is_some_and(|at| !at.is_dropped());
+    let below_root = parent.id != pinned_root.mount.id
+        || Arc::ptr_eq(&pinned_root.dentry, &parent.root)
+        || is_pinned_root(chain.first().unwrap_or(&mountpoint), &parent, pinned_root);
+    if !recorded && !below_root {
+        return Ok(None);
+    }
+    let chain = chain.into_iter().map(|d| (d, parent.clone())).collect();
     Ok(Some((mountpoint, parent, chain)))
 }
 
-/// Seed a `..` parent chain from `from`'s parents up to `bound`
-/// (inclusive): `pop()` yields the immediate parent first, `bound`
-/// last, so `..` from `bound` finds an empty chain and is a no-op.
+/// Whether `dentry`, on `mount`, is the directory `root` is pinned at
+/// (`path_equal(&nd->path, &nd->root)`).
+///
+/// In Linux one directory has one dentry. Here it can have several: on a
+/// filesystem outside the dcache every walk makes its own, and on the others
+/// an evicted one is replaced. So two dentries of one mount are also the same
+/// directory when they are one inode, or have one path.
+fn is_pinned_root(dentry: &Dentry, mount: &MountLink, root: &PinnedStart) -> bool {
+    if core::ptr::eq(dentry, Arc::as_ptr(&root.dentry)) {
+        return true;
+    }
+    // The root of a mount does have just one.
+    if mount.id != root.mount.id
+        || Arc::ptr_eq(&root.dentry, &root.mount.root)
+        || core::ptr::eq(dentry, Arc::as_ptr(&mount.root))
+    {
+        return false;
+    }
+    let one_inode = !dentry.is_mountpoint_placeholder()
+        && !root.dentry.is_mountpoint_placeholder()
+        && match (dentry.directory(), root.dentry.directory()) {
+            (Some(a), Some(b)) => HeldInode::Dir(a).is(&HeldInode::Dir(b)),
+            _ => false,
+        };
+    one_inode || dentry.is_at_the_path_of(&root.dentry)
+}
+
+/// Seed a `..` parent chain from the parents of `from`, on `mount`, up to the
+/// pinned `root` (inclusive): `pop()` yields the immediate parent first, the
+/// root last, so `..` from the root finds an empty chain and is a no-op.
 /// Stops at a tree root (no parent) or an unhashed/stale dentry — the
 /// chain is then short, and `..` clamps early rather than climbing
 /// through a dentry that may already be dead. Empty when `from` IS
-/// `bound`.
-fn seed_parent_chain(from: &Dentry, bound: &Dentry) -> alloc::vec::Vec<Arc<Dentry>> {
-    if core::ptr::eq(from, bound) {
-        return alloc::vec::Vec::new();
-    }
+/// the pinned root.
+fn seed_parent_chain(
+    from: &Dentry,
+    mount: &MountLink,
+    root: &PinnedStart,
+) -> alloc::vec::Vec<Arc<Dentry>> {
+    let bound = Arc::as_ptr(&root.dentry);
     let mut chain: alloc::vec::Vec<Arc<Dentry>> = alloc::vec::Vec::new();
+    if core::ptr::eq(from, bound) {
+        return chain;
+    }
+    let mut at_bound = false;
     let mut cursor = from.parent();
     while let Some(Some(d)) = cursor {
-        let at_bound = core::ptr::eq(Arc::as_ptr(&d), bound);
-        chain.push(d.clone());
-        if at_bound {
-            break;
+        at_bound = core::ptr::eq(Arc::as_ptr(&d), bound);
+        cursor = if at_bound { None } else { d.parent() };
+        chain.push(d);
+    }
+    if !at_bound {
+        // Not under the pinned root, or under another dentry of it.
+        if is_pinned_root(from, mount, root) {
+            chain.clear();
+        } else if let Some(at) = chain.iter().position(|d| is_pinned_root(d, mount, root)) {
+            chain.truncate(at + 1);
         }
-        cursor = d.parent();
     }
     chain.reverse();
     chain
@@ -5875,7 +5924,7 @@ pub fn resolve_pinned_async<'a>(
         let mut current = start.dentry.clone();
         let mut current_mount = start.mount.clone();
         let mut parent_chain: alloc::vec::Vec<(Arc<Dentry>, MountLink)> =
-            seed_parent_chain(&start.dentry, &pinned_root.dentry)
+            seed_parent_chain(&start.dentry, &start.mount, &pinned_root)
                 .into_iter()
                 .map(|d| (d, start.mount.clone()))
                 .collect();
@@ -5909,7 +5958,7 @@ pub fn resolve_pinned_async<'a>(
                 // would climb out of the root.
                 let mut follow_ups = 0;
                 loop {
-                    if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&pinned_root.dentry)) {
+                    if is_pinned_root(&current, &current_mount, &pinned_root) {
                         // No-op at the pinned root (POSIX) — unless the
                         // walk is `RESOLVE_BENEATH`, which refuses it.
                         if scope.beneath {
@@ -7271,11 +7320,13 @@ pub struct Mount {
     /// trusting the placeholder. A mountpoint the dcache does not hold
     /// (or later evicts) is likewise matched by path
     /// ([`VfsRegistry::mount_at_child`]). Recorded by
-    /// [`VfsRegistry::mountpoint_for_attach`].
+    /// [`VfsRegistry::mountpoint_for_attach`], and dropped when a mount is
+    /// slid in beneath this one ([`Placement::Beneath`]).
     mountpoint: Option<Arc<Dentry>>,
     /// The covering mount's id at attach time — Linux's
     /// `mnt_parent->mnt_id`. `None` for the initial/root mount and
-    /// for an attachment made before its covering mount existed.
+    /// for an attachment made before its covering mount existed, until
+    /// that one is slid in beneath it.
     parent: Option<u64>,
     pub handle: Cap<MountPoint, Write>,
     id: u64,
@@ -7946,7 +7997,8 @@ enum Placement {
     /// BENEATH the mounts it already made below the mountpoint: the root at
     /// `/` after /dev, /proc and /sys, the installed root at /mnt after its
     /// ESP at /mnt/boot. Those stay on top, as a Linux initramfs keeps them
-    /// by moving them onto the new root before it switches to it.
+    /// by moving them onto the new root before it switches to it, and the new
+    /// mount becomes the parent of those that are attached on it from then on.
     Beneath,
 }
 
@@ -9895,12 +9947,25 @@ fn attach_placeholder(
     if !parent.is_mountpoint_placeholder() {
         // Re-check under the guard: an entry created since the first
         // lookup is the real mountpoint, not a placeholder.
-        if let Ok(directory) = parent_dir.try_lookup_dir(name) {
+        let directory = parent_dir.try_lookup_dir(name);
+        if let Ok(directory) = directory {
             return Some(pathwalk::reference_directory(parent, name, directory));
         }
-        if let Ok(file) = parent_dir.try_lookup(name) {
+        let file = parent_dir.try_lookup(name);
+        if let Ok(file) = file {
             let file_type = file.stat().mode.file_type;
             return Some(pathwalk::reference_file(parent, name, file, file_type));
+        }
+        if matches!(directory, Err(FsError::Unsupported))
+            || matches!(file, Err(FsError::Unsupported))
+        {
+            // Nothing says that the name is still absent, so the placeholder
+            // stays out of the cache.
+            return Some(pathwalk::reference_mountpoint_placeholder(
+                parent,
+                name,
+                mountpoint_placeholder_dir(),
+            ));
         }
     }
     if let Some(file) = leaf_fs.and_then(|fs| fs.root_file()) {

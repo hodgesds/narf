@@ -2356,7 +2356,10 @@ with `CrossDevice` on leaving the measured mount
 (`PinnedScope.xdev_mount`, defaulting to the start mount). Under
 `PinnedScope.beneath` (`RESOLVE_BENEATH`) a `..` at the pinned root
 and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
-`in_root`, `nd_jump_root`). Proc-fd
+`in_root`, `nd_jump_root`). The pinned root is the directory, not one
+dentry of it: on a filesystem outside the dcache, or after an eviction, a
+walk reaches it through another, and two dentries of one mount with the
+same inode or the same path are the same directory. Proc-fd
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
 `PinnedScope.stop_at_exe` asks for it) instead of being spelled.
@@ -2390,10 +2393,10 @@ covering mount by path when no parent is recorded in the table
 mountpoint when none was recorded or the recorded one was dropped. It
 waits for the covering filesystem's asynchronous lookups there: a disk
 filesystem answers no other, so attaching on one may record no
-mountpoint. Known limits: renaming an ancestor
-of a mountpoint does not update mount paths (the string funnel and
-the consult then disagree about where the mount is, as they did for
-real mountpoints), and a placeholder shared by several namespaces
+mountpoint, and each `..` from its root asks the filesystem again.
+Known limits: renaming an ancestor of a mountpoint does not update
+mount paths (the string funnel and the consult then disagree about
+where the mount is, as they did for real mountpoints), and a placeholder shared by several namespaces
 invalidated by one namespace's unmount is re-crossed by the others
 through the consult rather than by identity.
 
@@ -2434,7 +2437,9 @@ The kernel's own assembly of the initial tree (`mount`, `mount_arc*`,
 `bind_mount`) goes beneath the mounts already made below its mountpoint —
 the initramfs at `/` after `/dev`, `/proc` and `/sys`, the installed root at
 `/mnt` after its ESP at `/mnt/boot` — the result a Linux initramfs reaches by
-moving those mounts onto the new root. A mountinfo parent is the mount
+moving those mounts onto the new root. Mounts that are now attached on the new
+one get it as their recorded parent, and no recorded mountpoint, so that a walk
+finds them by path from it. A mountinfo parent is the mount
 attached at or above the mountpoint just before it.
 
 `propagation` is mount propagation (`fs/pnode.c`) over every mount table: the
