@@ -152,7 +152,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             }
         }
     }
-    access_path(ctx, walked, mode, follow && !dir_named, eaccess);
+    access_path(ctx, walked, mode, follow || dir_named, eaccess);
 }
 
 /// `access_override_creds`: the walk goes by the real ids, but for AT_EACCESS.
@@ -174,7 +174,7 @@ fn access_path(
     // LOOKUP_FOLLOW: go on along the final link before the node-level
     // lookups below, which do not follow a final symlink.
     let walked = if follow {
-        match path.follow() {
+        match path.follow_to_open_file(false) {
             Ok(walked) => walked,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -192,7 +192,10 @@ fn access_path(
     let path = if walked.follows(follow) {
         let task = current_task_id();
         let creds = access_creds(eaccess);
-        match visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds)) {
+        let landing = walked.fd_landing(creds).or_else(|| {
+            visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds))
+        });
+        match landing {
             Some(ProcFdLanding::Object(file)) => {
                 access_file(ctx, &file, mode, eaccess);
                 return;

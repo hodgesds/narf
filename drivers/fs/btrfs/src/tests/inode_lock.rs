@@ -224,3 +224,140 @@ kernel_test_in!(
     "drivers/fs/btrfs",
     smoke_btrfs_truncates_of_one_file_serialize
 );
+
+/// A rename out of a directory into its parent and an rmdir of that
+/// directory, both waiting for the parent, with the directory's inode number
+/// below the parent's. The rmdir locks parent then child; the rename has to
+/// as well (`lock_two_directories`), whatever the numbers are, or each ends
+/// up holding what the other waits for.
+fn rename_up_against_rmdir() -> Result<(), &'static str> {
+    use narf_filesystem::{DirOps, FsInstance};
+    let vol = mount_sparse(FIXTURE_FST_SPARSE).map_err(|_| "fixture did not mount")?;
+    let root = vol.root();
+    let done = |r: Option<Result<Arc<dyn DirOps>, FsError>>| {
+        r.and_then(|r| r.ok())
+            .ok_or("setting the directories up failed")
+    };
+    let child = done(poll_once(root.mkdir("child")))?;
+    let parent = done(poll_once(root.mkdir("parent")))?;
+    if child.ino() >= parent.ino() {
+        return Err("the child does not have the lower inode number");
+    }
+    if !matches!(poll_once(child.create("f")), Some(Ok(_)))
+        || !matches!(
+            poll_once(root.rename_to("child", &*parent, "child", 0)),
+            Some(Ok(()))
+        )
+    {
+        return Err("moving the child under the parent failed");
+    }
+    let child = done(poll_once(parent.lookup_dir_async("child")))?;
+    let inode = poll_once(vol.load_inode(parent.ino()))
+        .and_then(|r| r.ok())
+        .ok_or("the parent's inode did not load")?;
+    let anchor = vol.mmap_anchor(vol.fs_tree_id(), parent.ino(), inode);
+    let held = poll_once(anchor.content_lock.lock()).ok_or("the parent is locked")?;
+    let mut rmdir = parent.rmdir("child");
+    let mut rename = child.rename_to("f", &*parent, "f", 0);
+    let (mut removed, mut renamed) = (None, None);
+    for _ in 0..8 {
+        removed = removed.or_else(|| poll_step(&mut rmdir));
+        renamed = renamed.or_else(|| poll_step(&mut rename));
+    }
+    if removed.is_some() || renamed.is_some() {
+        return Err("an operation did not wait for the locked parent");
+    }
+    drop(held);
+    for _ in 0..1 << 16 {
+        removed = removed.or_else(|| poll_step(&mut rmdir));
+        renamed = renamed.or_else(|| poll_step(&mut rename));
+        if removed.is_some() && renamed.is_some() {
+            break;
+        }
+    }
+    match (removed, renamed) {
+        // Whichever came first: the rmdir found the file still there, or the
+        // directory empty.
+        (Some(Err(FsError::Busy)) | Some(Ok(())), Some(Ok(()))) => Ok(()),
+        (None, None) => Err("a rename into the parent and an rmdir deadlocked"),
+        _ => Err("a rename into the parent or the rmdir beside it failed"),
+    }
+}
+
+fn smoke_btrfs_rename_up_against_rmdir() -> TestResult {
+    match rename_up_against_rmdir() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rename_up_against_rmdir);
+
+/// A rename from one directory into its sibling and a rename of the one
+/// sibling over the other, started together. Each locks both siblings: the
+/// first as parents, the second as the names it moves. Taken in different
+/// orders, each ended up holding what the other waits for.
+fn sibling_renames(first_up: bool) -> Result<(), &'static str> {
+    use narf_filesystem::{DirOps, FsInstance};
+    let vol = mount_sparse(FIXTURE_FST_SPARSE).map_err(|_| "fixture did not mount")?;
+    let root = vol.root();
+    let done = |r: Option<Result<Arc<dyn DirOps>, FsError>>| {
+        r.and_then(|r| r.ok())
+            .ok_or("setting the directories up failed")
+    };
+    let low = done(poll_once(root.mkdir("low")))?;
+    let high = done(poll_once(root.mkdir("high")))?;
+    if low.ino() >= high.ino() {
+        return Err("the directories are not numbered as they were made");
+    }
+    // Out of the higher number into the lower: the file's rename locks the
+    // higher first, against the number order of the directories' own rename.
+    if !matches!(poll_once(high.create("f")), Some(Ok(_))) {
+        return Err("create failed");
+    }
+    let inode = poll_once(vol.load_inode(low.ino()))
+        .and_then(|r| r.ok())
+        .ok_or("the lower directory's inode did not load")?;
+    let anchor = vol.mmap_anchor(vol.fs_tree_id(), low.ino(), inode);
+    let held = poll_once(anchor.content_lock.lock()).ok_or("the directory is locked")?;
+    let mut inner = high.rename_to("f", &*low, "f", 0);
+    let mut outer = root.rename("low", "high");
+    let (mut moved, mut replaced) = (None, None);
+    for _ in 0..8 {
+        if first_up {
+            replaced = replaced.or_else(|| poll_step(&mut outer));
+        }
+        moved = moved.or_else(|| poll_step(&mut inner));
+        replaced = replaced.or_else(|| poll_step(&mut outer));
+    }
+    if moved.is_some() || replaced.is_some() {
+        return Err("a rename did not wait for the locked directory");
+    }
+    drop(held);
+    for _ in 0..1 << 16 {
+        moved = moved.or_else(|| poll_step(&mut inner));
+        replaced = replaced.or_else(|| poll_step(&mut outer));
+        if moved.is_some() && replaced.is_some() {
+            break;
+        }
+    }
+    match (moved, replaced) {
+        // The file left first, and the emptied directory was replaced; or its
+        // directory was still full, and the file left after.
+        (Some(Ok(())), Some(Ok(()) | Err(FsError::Busy))) => Ok(()),
+        (None, None) => Err("a rename between two directories and one of them deadlocked"),
+        _ => Err("one of two renames of sibling directories failed"),
+    }
+}
+
+fn smoke_btrfs_sibling_directory_renames_do_not_deadlock() -> TestResult {
+    for first_up in [false, true] {
+        if let Err(why) = sibling_renames(first_up) {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_sibling_directory_renames_do_not_deadlock
+);

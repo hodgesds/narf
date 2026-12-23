@@ -18,6 +18,7 @@ pub mod cache_topology;
 pub mod cet;
 pub mod confidential;
 pub mod cpu;
+pub mod cpu_bugs;
 pub mod cpu_validate;
 pub mod cpuid;
 pub mod cr;

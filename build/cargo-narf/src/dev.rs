@@ -4218,6 +4218,22 @@ fn encode_cpio_newc(entries: &[(&str, &[u8])]) -> Vec<u8> {
     encode_cpio_newc_with_modes(&entries)
 }
 
+/// [`encode_cpio_newc`] for the initramfs of a bootable image, which has the
+/// programs too: at the top, in `bin`, and the ELF interpreter in `lib`. Those
+/// are executable.
+fn encode_boot_initramfs(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let is_program =
+        |name: &str| !name.contains('/') || name.starts_with("bin/") || name.starts_with("lib/ld-");
+    let entries = entries
+        .iter()
+        .map(|(name, data)| {
+            let mode = if is_program(name) { 0o100755 } else { 0o100644 };
+            (*name, *data, mode)
+        })
+        .collect::<Vec<_>>();
+    encode_cpio_newc_with_modes(&entries)
+}
+
 /// Parse `XTASK_STAGE_BIN=/host/path[:guest/path]` for `run-interactive`.
 ///
 /// The boot-init fixture mounts baked filesystems over a handful of rootfs
@@ -4285,6 +4301,20 @@ mod cpio_tests {
     fn explicitly_executable_entries_keep_their_mode() {
         let archive = encode_cpio_newc_with_modes(&[("bin/tool", b"elf", 0o100755)]);
         assert_eq!(first_mode(&archive), 0o100755);
+    }
+
+    #[test]
+    fn boot_initramfs_programs_are_executable() {
+        for (name, mode) in [
+            ("init", 0o100755),
+            ("bin/cat", 0o100755),
+            ("lib/ld-musl-x86_64.so.1", 0o100755),
+            ("lib/modules/narf_test_module.ko", 0o100644),
+            ("lib/firmware/blob", 0o100644),
+        ] {
+            let archive = encode_boot_initramfs(&[(name, b"data")]);
+            assert_eq!(first_mode(&archive), mode, "{name}");
+        }
     }
 
     #[test]
@@ -17766,7 +17796,7 @@ fn image_cmd(args: &BuildArgs) -> Result<()> {
     for (path, bytes) in &fw_initramfs {
         cpio_entries.push((path.as_str(), bytes.as_slice()));
     }
-    let cpio = encode_cpio_newc(&cpio_entries);
+    let cpio = encode_boot_initramfs(&cpio_entries);
     let cpio_path = boot_dir.join("initramfs.cpio");
     std::fs::write(&cpio_path, &cpio)
         .with_context(|| format!("writing initramfs CPIO to {}", cpio_path.display()))?;
@@ -19832,6 +19862,13 @@ fn host_test_cmd() -> Result<()> {
 /// and taints locals bound from `dma_addr()`, following `let y = x + …`
 /// aliases transitively. The CPU-side spelling is `cpu_ptr` / `cpu_mut_ptr`
 /// / `_at`.
+///
+/// Two spellings are NOT the tainted local and must not be read as it: a
+/// pattern constructor (`let Some(init)` binds `init`, not `Some`) and a
+/// path segment or field sharing the local's name (`core::ptr::…` is not
+/// a local called `ptr`). Reading either as the local flagged AHCI's
+/// boxed-controller reference and its MMIO volatile accesses, neither of
+/// which is a device address.
 #[cfg(test)]
 mod dma_addr_source_guard {
     use std::path::{Path, PathBuf};
@@ -19870,14 +19907,20 @@ mod dma_addr_source_guard {
     }
 
     /// Whole-identifier search: `phys` must not match inside `rx_phys`.
+    /// A path segment (`core::ptr::…`) or field (`self.ptr`) that happens
+    /// to share a tainted local's name is not that local, so those
+    /// occurrences do not count; a bare `ptr` still does.
     fn mentions(hay: &str, ident: &str) -> bool {
         let mut from = 0;
         while let Some(i) = hay[from..].find(ident) {
             let a = from + i;
             let b = a + ident.len();
-            let before_ok = a == 0 || !hay[..a].chars().next_back().is_some_and(is_ident_char);
+            let before = &hay[..a];
+            let before_ok = a == 0 || !before.chars().next_back().is_some_and(is_ident_char);
             let after_ok = b >= hay.len() || !hay[b..].chars().next().is_some_and(is_ident_char);
-            if before_ok && after_ok {
+            let path_or_field =
+                before.ends_with("::") || (before.ends_with('.') && !before.ends_with(".."));
+            if before_ok && after_ok && !path_or_field {
                 return true;
             }
             from = b;
@@ -19885,12 +19928,76 @@ mod dma_addr_source_guard {
         false
     }
 
-    /// `let NAME = ...` — the bound identifier, if this is a binding.
+    /// The identifier a `let` binds, if this is a binding.
+    ///
+    /// A pattern's constructor is not a binding: `let Some(init) = …`
+    /// binds `init`, and tainting `Some` instead flagged every later
+    /// `Some(d) => &**d as *const Ahci` in the file. So scan the pattern
+    /// (the part before `=`) for its first binding-shaped identifier —
+    /// lowercase or `_`-led, per Rust naming convention — skipping
+    /// constructors and `mut`/`ref`. A lone uppercase name is still a
+    /// plain binding (`let PHYS = …`), not a constructor, when nothing
+    /// but a type annotation follows it. A tuple/slice pattern binds
+    /// several names and the first is not necessarily the device one
+    /// (`let (cpu, bus, len) = (cpu_ptr, dma_addr, len)`), so it binds
+    /// nothing here rather than guessing.
     fn bound_name(stmt: &str) -> Option<&str> {
         let rest = stmt.trim_start().strip_prefix("let ")?;
         let rest = rest.strip_prefix("mut ").unwrap_or(rest);
-        let name = rest.split(|c: char| !is_ident_char(c)).next()?;
-        (!name.is_empty()).then_some(name)
+        if rest.starts_with(['(', '[']) {
+            return None;
+        }
+        let pattern = rest.split('=').next().unwrap_or(rest);
+        let mut from = 0;
+        while from < pattern.len() {
+            let start = pattern[from..].find(|c: char| c.is_alphabetic() || c == '_')? + from;
+            let end = pattern[start..]
+                .find(|c: char| !is_ident_char(c))
+                .map_or(pattern.len(), |i| start + i);
+            let name = &pattern[start..end];
+            from = end;
+            if matches!(name, "mut" | "ref" | "_") {
+                continue;
+            }
+            if name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_')
+            {
+                return Some(name);
+            }
+            // Uppercase: a constructor (`Some(…)`, `Foo { … }`) unless it
+            // is the whole pattern, optionally with a type annotation.
+            let after = pattern[end..].trim_start();
+            if after.is_empty() || after.starts_with(':') {
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn bound_name_reads_the_binding_not_the_constructor() {
+        assert_eq!(bound_name("let phys = buf"), Some("phys"));
+        assert_eq!(bound_name("let mut g = slot.lock()"), Some("g"));
+        assert_eq!(
+            bound_name("let Some(init) = &self._init_dma else"),
+            Some("init")
+        );
+        assert_eq!(bound_name("let Ok(phys) = alloc()"), Some("phys"));
+        assert_eq!(bound_name("let (cpu, bus, len) = triple"), None);
+        assert_eq!(bound_name("let PHYS = phys"), Some("PHYS"));
+        assert_eq!(bound_name("let Ok(()) = flush()"), None);
+        assert_eq!(bound_name("phys = other"), None);
+    }
+
+    #[test]
+    fn mentions_ignores_path_segments_and_fields() {
+        assert!(mentions("(ptr + off)", "ptr"));
+        assert!(mentions("..ptr", "ptr"));
+        assert!(!mentions("core::ptr::read_volatile(x)", "ptr"));
+        assert!(!mentions("self.ptr", "ptr"));
+        assert!(!mentions("rx_phys", "phys"));
     }
 
     #[test]

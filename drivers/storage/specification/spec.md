@@ -97,13 +97,97 @@ All driver code is derived strictly from the references below.
   `drivers/nvmem/core.c` (GPL-2.0, in `nvmem.rs`), the
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
-  "no GPL source" note above covers the other drivers only.
+  "no GPL source" note above covers the other drivers only (and not
+  ata_piix, the SCSI layer and PVSCSI below).
 - **Devicetree `mtd/partitions/fixed-partitions.yaml`** and
   **`mtd/mtd-physmap.yaml`** bindings.
+
+### ata_piix and SCSI disk layer (`core::scsi_cmd`, `core::scsi_disk`) with PVSCSI
+
+- **Linux v6.8** `drivers/ata/ata_piix.c`, `libata-core.c`,
+  `libata-eh.c`, `libata-sff.c`, `libata-scsi.c`, `include/linux/ata.h`
+  (GPL-2.0-or-later): credited derived work — timing tables, port maps,
+  taskfile and bus-master protocols, transfer-mode selection, quirks and
+  error recovery.
+- **T13 ATA/ATAPI-7**, **SFF-8038i** — IDENTIFY words, taskfile protocols
+  and the bus-master register layout.
+
+- **Linux v6.8** `drivers/scsi/scsi_lib.c`, `drivers/scsi/scsi_error.c`,
+  `drivers/scsi/sd.c`, `include/scsi/scsi_proto.h` (GPL-2.0): credited
+  derived work — command timeouts, sense and host-status dispositions,
+  cache, FUA and discard rules.
+- **Linux v6.8** `drivers/scsi/vmw_pvscsi.c`, `drivers/scsi/vmw_pvscsi.h`
+  (GPL-2.0-only): credited derived work.
+- **T10 SPC-4 / SBC-3** — CDB, mode page, VPD page and sense layouts.
 
 ## Scope
 
 ### Landed
+- **SCSI disk layer** (`core::scsi_disk`): a host driver implements
+  `ScsiHost` — `limits()`, `dma()`, `submit(ScsiCmd) -> BoxedScsi`,
+  `execute(&ScsiCmd) -> ScsiResult` — and hands each logical unit to
+  `ScsiDisk::attach()` and `publish()`. The layer discovers capacity
+  (READ CAPACITY 16, then 10), write cache, write protection and DPOFUA
+  (MODE SENSE), limits, rotation and provisioning (VPD B0h/B1h/B2h);
+  serves `BlockDeviceSync` through bounce buffers and `BlockQueue`,
+  including `submit_sg`, from caller memory; emulates FUA by a cache
+  drain where DPOFUA is absent; and discards by UNMAP or WRITE SAME(16).
+  Contract: a host completes each command exactly once, reports a
+  timed-out command only after the device can no longer touch its memory,
+  and treats a dropped `submit` future as a request to cancel — the
+  command's `Payload` stays referenced until the device is done with it.
+  `ScsiHost::unit_changed` reports unit attentions; the host answers by
+  calling `revalidate()` from process context. A CD-ROM (peripheral type
+  5) attaches the same way and is published as `sr<N>`: read-only,
+  removable, 2048-byte blocks, no commands queued to an empty drive.
+  A `ScsiBlock` belongs to the medium that was in the drive when it was
+  made: once that medium is gone, every read, write, flush and discard of
+  it, and every further chunk or retry of one under way, fails.
+  `spawn_media_monitor()` runs the one task that asks published drives for
+  media events (`GET EVENT STATUS NOTIFICATION`, else TEST UNIT READY),
+  revalidates a changed one, registers it again under its name with a new
+  `ScsiBlock`, and replaces its partitions by those of the new medium; the
+  storage facade starts it at `Stage::Late` (`scsi-media-monitor`) when a
+  driver that can have such drives probed.
+- **SCSI units** (`core::scsi_unit`): `publish()` also registers every disk and
+  CD-ROM drive as a SCSI logical unit (`narf_block::scsi_device`), for
+  `/dev/sg*` and `SG_IO`, and `publish_other()` a unit of another type (tape,
+  changer), which has nothing else. `ScsiDisk::pass_through` sends such a
+  command once and passes its outcome on with the sense bytes as they came; it
+  takes note of a unit attention and rereads the disk after a MODE SELECT. A
+  host sends them with `execute_long()`, which lets other tasks run however
+  long the command may take and enforces its timeout without help from another
+  task, and offers `reset()` for `SG_SCSI_RESET`. A command moves 512 KiB at
+  most.
+- **Waiting for a lock across a command** (`core::req_gate`): a holder that
+  spins for the device takes `KeepCpu` before the lock, so that it is neither
+  preempted nor has a task polled on top of it, and whoever waits for the lock
+  calls `give_way()`, which yields unless the caller keeps the CPU itself. The
+  bounce buffers of `ScsiDisk`, the ata_piix channel and the PVSCSI error
+  recovery work like that.
+- **ATA disks as SCSI units** (`core::satl`): libata's SCSI translation over an
+  `AtaPort`, shared by `ahci` and `ata_piix`.
+- **IDENTIFY decoders** (`core::ata_id`): size, strings, topology, features,
+  TRIM payload and the flush choice, shared by `ahci` (which re-exports
+  them) and `ata_piix`.
+- **ata_piix** (x86_64): every function of Linux's `piix_pci_tbl` in native,
+  legacy or mixed mode; PIO, multiword and Ultra DMA timing per drive, cable
+  detection and laptop overrides, SATA port maps and SIDPR presence; one
+  command per channel, completed by interrupt (INTx, or ISA IRQ 14/15) with
+  a poll for lost ones; ATA read, write, flush, TRIM and packet commands;
+  timeouts, channel reset, retry with slow-down, and the check that the
+  device behind a reset channel is still the same; suspend, resume and
+  shutdown. Its disks are SCSI units through `satl` (commands of 64 KiB at
+  most, by PIO on a disk without DMA) and its packet devices by PACKET. The
+  write cache is reported as it is, also after a user switched it, and a disk
+  put to sleep is reset when next used. At shutdown a user's command is given
+  up after 10 s, and the caches are written. Built in only.
+- **PVSCSI** (`pvscsi`): request/completion/message rings, 256 or 1024
+  commands of up to 128 segments (four of them only for synchronous callers, as
+  a queued one keeps its slot until its task has run), request-kick coalescing where
+  the device offers it, MSI-X / MSI / INTx with a polled fallback,
+  hot-plug, abort → device → bus → adapter reset escalation, suspend,
+  resume and shutdown. Built in only.
 - **MTD core** (`mtd`): the `mtd_info` model (`MtdInfo` over a
   driver's `MtdOps`: read with ECC report, write, erase, OOB, bad
   blocks, lock/unlock, sync) with `mtdcore.c`'s bounds, read-only,
@@ -371,7 +455,7 @@ All driver code is derived strictly from the references below.
   `AhciError::AhciEnableFailed`.
   Every ATA disk and every ATAPI drive is also a SCSI logical unit
   (`narf_block::scsi_device`), for `/dev/sg*` and `SG_IO`: an ATA disk through
-  `satl`, which is libata's SCSI translation (INQUIRY with its pages, MODE
+  `core::satl`, which is libata's SCSI translation (INQUIRY with its pages, MODE
   SENSE/SELECT, READ/WRITE/VERIFY, SYNCHRONIZE CACHE, START STOP UNIT, ATA
   PASS-THROUGH 12 and 16), an ATAPI drive by PACKET. Their commands take the port as the
   block layer's do, in turn. A command moves 128 KiB at most. Not translated: zoned disks, command duration
@@ -472,6 +556,13 @@ All driver code is derived strictly from the references below.
   smoke tests independent of MMIO.
 
 ### Out of scope (deferred)
+- ata_piix: the 82450NX host-bridge errata, 4 KiB-sector PIO blocks
+  (`READ MULTIPLE`), hot-plug of SATA drives.
+- SCSI disk layer: LUNs other than 0, peripheral types other than
+  disks and CD-ROMs, CD writing, tray control and audio, protection information (T10 PI), persistent
+  reservations, zoned devices. `megaraid`,
+  `mpt3sas`, `smartpqi`, `virtio-scsi` and `usb-storage` keep their own
+  SCSI paths.
 - 3.3 V High-Speed 50 MHz switch (the follow-on to the UHS-I work
   in #838); CMD6 driver-strength / current-limit selection (cards
   stay at default strength); re-tuning (Capabilities retuning modes

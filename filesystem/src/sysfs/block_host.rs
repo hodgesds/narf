@@ -27,6 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use narf_block::scsi::PDT_CD_DVD;
 use narf_block::scsi_device::{self, ScsiInfo};
 use narf_bus::PcieAddr;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -104,6 +105,8 @@ pub struct AtaDisk {
     pub print_id: u32,
     /// The port's `port_no` attribute: its index on the host, from 1.
     pub port_no: u32,
+    /// The device on the port: 1 for the slave of a parallel channel.
+    pub devno: u32,
     /// `host<host_no>` (from [`alloc_ata_ports`]).
     pub host_no: u32,
     /// IDENTIFY model (words 27–46) and firmware revision (words 23–26).
@@ -118,6 +121,9 @@ pub struct AtaDisk {
 pub enum DiskHost {
     Virtio(VirtioDevice),
     Ata(AtaDisk),
+    /// The logical unit a SCSI disk or CD-ROM drive is. The same as is given
+    /// to [`scsi_device::add`], with [`ScsiInfo::disk`] set.
+    Scsi(ScsiInfo),
 }
 
 static NVME_CONTROLLERS: IrqSafeSpinLock<BTreeMap<u32, NvmeController>> =
@@ -205,7 +211,9 @@ fn virtual_placement() -> Placement {
     }
 }
 
-fn pci_path(pci: PcieAddr) -> String {
+/// The directory of a PCI function below `/sys/devices`
+/// ([`ScsiInfo::sysfs_parent`] of what is on a SCSI host adapter).
+pub fn pci_path(pci: PcieAddr) -> String {
     format!("{}/{}", pci_host_name(pci), pci_slot_name(pci))
 }
 
@@ -218,11 +226,21 @@ fn virtio_dir(v: &VirtioDevice) -> String {
 }
 
 fn scsi_device_dir(a: &AtaDisk) -> String {
-    let h = a.host_no;
+    let (h, t) = (a.host_no, a.devno);
     format!(
-        "{}/ata{}/host{h}/target{h}:0:0/{h}:0:0:0",
+        "{}/ata{}/host{h}/target{h}:0:{t}/{h}:0:{t}:0",
         pci_path(a.pci),
         a.print_id
+    )
+}
+
+/// The directory of a logical unit.
+fn scsi_dir(info: &ScsiInfo) -> String {
+    let (h, c, t) = (info.host_no, info.channel, info.id);
+    format!(
+        "{}/host{h}/target{h}:{c}:{t}/{}",
+        info.sysfs_parent,
+        info.name()
     )
 }
 
@@ -259,6 +277,13 @@ pub(super) fn placement(entry: &narf_block::RegisteredBlockDevice) -> Placement 
                 device: Some(dev),
             }
         }
+        Some(DiskHost::Scsi(info)) => {
+            let dev = scsi_dir(&info);
+            Placement {
+                dir: format!("{dev}/block"),
+                device: Some(dev),
+            }
+        }
         None => match nvme_controller_of(entry) {
             Some(c) => {
                 let dev = nvme_dir(&c);
@@ -281,6 +306,11 @@ pub(super) fn materialize(entry: &narf_block::RegisteredBlockDevice) {
     match host {
         Some(DiskHost::Virtio(v)) => materialize_virtio(&v),
         Some(DiskHost::Ata(a)) => materialize_ata(&a),
+        Some(DiskHost::Scsi(info)) => {
+            if let Some(sdev) = materialize_scsi(&info) {
+                let _ = get_or_create_child(&sdev, "block");
+            }
+        }
         None => {
             if let Some(c) = nvme_controller_of(entry) {
                 materialize_nvme(&c);
@@ -575,7 +605,10 @@ pub(crate) fn materialize_scsi(info: &ScsiInfo) -> Option<Arc<Kobject>> {
         Some("/sys/bus/scsi"),
     );
     bus_links(&target, "scsi", None);
-    let driver = info.disk.is_some().then_some("sd");
+    let driver = info.disk.is_some().then_some(match info.kind {
+        PDT_CD_DVD => "sr",
+        _ => "sd",
+    });
     let modalias = format!("scsi:t-0x{:02x}", info.kind);
     // `scsi_bus_uevent` adds the modalias after DRIVER.
     let mut uevent = String::from("DEVTYPE=scsi_device\n");
@@ -601,13 +634,7 @@ pub(crate) fn scsi_kobject(info: &ScsiInfo) -> Option<Arc<Kobject>> {
     if info.sysfs_parent.is_empty() {
         return None;
     }
-    let (h, c, t) = (info.host_no, info.channel, info.id);
-    let path = format!(
-        "{}/host{h}/target{h}:{c}:{t}/{}",
-        info.sysfs_parent,
-        info.name()
-    );
-    lookup(&devices_dir(), &path)
+    lookup(&devices_dir(), &scsi_dir(info))
 }
 
 /// Take a SCSI device's directories away, and its host's with the last device
@@ -631,8 +658,10 @@ pub(crate) fn dematerialize_scsi(info: &ScsiInfo) {
         if let Some(devices) = bus.get_child("devices") {
             devices.remove_symlink(name);
         }
-        if let Some(sd) = bus.get_child("drivers").and_then(|d| d.get_child("sd")) {
-            sd.remove_symlink(name);
+        for driver in ["sd", "sr"] {
+            if let Some(driver) = bus.get_child("drivers").and_then(|d| d.get_child(driver)) {
+                driver.remove_symlink(name);
+            }
         }
     };
     unlink(&name);
@@ -672,6 +701,7 @@ fn materialize_ata(a: &AtaDisk) {
     };
     let mut info = ScsiInfo {
         host_no: a.host_no,
+        id: a.devno,
         // `ata_scsiop_inq_std`: SPC-3, or what the device says it is.
         version: 5,
         vendor: *b"ATA     ",
@@ -834,6 +864,7 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
             pci: addr(0x14),
             print_id: 901,
             port_no: 2,
+            devno: 0,
             host_no: 900,
             model: String::from("NARF SATA fixture model"),
             firmware: String::from("FW01"),
@@ -850,6 +881,29 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
             ..Default::default()
         },
     );
+    let mut unit = ScsiInfo {
+        host_no: 902,
+        id: 3,
+        lun: 1,
+        version: 5,
+        vendor: *b"QEMU    ",
+        product: *b"QEMU HARDDISK   ",
+        revision: *b"2.5+",
+        proc_name: "vmw_pvscsi",
+        disk: Some(String::from("smoke-scsi")),
+        sysfs_parent: pci_path(addr(0x15)),
+        ..Default::default()
+    };
+    set_disk_host("smoke-scsi", DiskHost::Scsi(unit.clone()));
+    register_block_device("smoke-scsi", fixture());
+    unit.host_no = 903;
+    unit.id = 1;
+    unit.lun = 0;
+    unit.kind = PDT_CD_DVD;
+    unit.disk = Some(String::from("smoke-sr"));
+    unit.sysfs_parent = publish_ata_port(addr(0x16), 902, 2);
+    set_disk_host("smoke-sr", DiskHost::Scsi(unit.clone()));
+    register_block_device("smoke-sr", fixture());
     super::refresh_block_devices();
     let result = (|| -> Result<(), &'static str> {
         let root = get_root();
@@ -960,6 +1014,49 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
         {
             return Err("SATA disk must sit under libata's SCSI device");
         }
+        let sdev = lookup(
+            &devices,
+            "pcifffe:15/fffe:15:03.0/host902/target902:0:3/902:0:3:1",
+        )
+        .ok_or("native scsi device node")?;
+        let disk = sdev
+            .get_child("block")
+            .and_then(|b| b.get_child("smoke-scsi"))
+            .ok_or("disk under native scsi device")?;
+        if disk.get_symlink("device").as_deref() != Some("../../../902:0:3:1")
+            || show(&sdev, "vendor") != "QEMU    \n"
+            || show(&sdev, "model") != "QEMU HARDDISK   \n"
+            || show(&sdev, "rev") != "2.5+\n"
+            || !show(&sdev, "uevent").contains("DRIVER=sd\n")
+        {
+            return Err("a SCSI disk must hang off its adapter's host");
+        }
+        let sdev = lookup(
+            &devices,
+            "pcifffe:16/fffe:16:03.0/ata902/host903/target903:0:1/903:0:1:0",
+        )
+        .ok_or("packet device node")?;
+        if sdev
+            .get_child("block")
+            .and_then(|b| b.get_child("smoke-sr"))
+            .is_none()
+            || show(&sdev, "type") != "5\n"
+            || show(&sdev, "modalias") != "scsi:t-0x05\n"
+            || !show(&sdev, "uevent").contains("DRIVER=sr\n")
+        {
+            return Err("a CD-ROM drive must hang off its ATA port's host");
+        }
+        dematerialize_scsi(&unit);
+        if scsi_kobject(&unit).is_some()
+            || root
+                .get_child("bus")
+                .and_then(|b| b.get_child("scsi"))
+                .and_then(|b| b.get_child("drivers"))
+                .and_then(|d| d.get_child("sr"))
+                .is_some_and(|sr| sr.get_symlink("903:0:1:0").is_some())
+        {
+            return Err("a drive that is gone must leave nothing behind");
+        }
         // Withdrawing the controller re-homes nothing by itself; the next
         // refresh moves its namespaces back to the virtual tree.
         unpublish_nvme_controller(247);
@@ -976,6 +1073,8 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
     unpublish_nvme_controller(247);
     clear_disk_host("smoke-vda");
     clear_disk_host("smoke-sda");
+    clear_disk_host("smoke-scsi");
+    clear_disk_host("smoke-sr");
     __restore_for_test(snap);
     super::__reset_for_test();
     match result {

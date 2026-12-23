@@ -1591,3 +1591,92 @@ kernel_test_in!(
     "drivers/fs/btrfs/treelog",
     smoke_btrfs_replace_device_keeps_writers_out
 );
+
+/// An `fsync` of a file reached through a nested subvolume's directory, as a
+/// path walk from the mount root reaches it, makes that file durable: its
+/// changes are in the nested tree, not in the mounted one. (It used to look
+/// for them in the mounted tree, find none, and return.)
+fn fsync_in_a_nested_subvolume_is_durable() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    if !matches!(
+        poll_once(crate::write::create_subvolume(
+            &vol,
+            format::FIRST_FREE_OBJECTID,
+            "child",
+            false,
+        )),
+        Some(Ok(_))
+    ) {
+        return Err("subvolume creation failed");
+    }
+    sync(&vol)?;
+    let child = |vol: &Vol| match poll_once(vol.root().lookup_dir_async("child")) {
+        Some(Ok(dir)) => Ok(dir),
+        _ => Err("the nested subvolume did not resolve"),
+    };
+    let file = create(&child(&vol)?, "inner.bin")?;
+    let model = pattern(9000, 41);
+    put(&file, 0, &model)?;
+    fsync(&file)?;
+    let crashed = mount(&crash_image(&device))?;
+    let found = match poll_once(child(&crashed)?.lookup_async("inner.bin")) {
+        Some(Ok(file)) => file,
+        _ => return Err("a file fsynced in a nested subvolume is gone after a crash"),
+    };
+    if read_all(&found, model.len() + 4096).as_deref() != Some(&model[..]) {
+        return Err("a file fsynced in a nested subvolume lost its content in a crash");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_fsync_in_a_nested_subvolume_is_durable() -> TestResult {
+    test(fsync_in_a_nested_subvolume_is_durable())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_in_a_nested_subvolume_is_durable
+);
+
+/// Two files fsynced under one name, one after the other, the first deleted
+/// in between — an editor saving over a file whose inode number is above its
+/// replacement's. Replay goes by inode number, so with both in the log the
+/// deleted one would get the name last. The second fsync has to give the
+/// name to the file it was called on.
+fn fsync_of_a_replacement_keeps_the_name() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let root = vol.root();
+    // The lower number, under another name, and committed as such.
+    let replacement = create(&root, "draft")?;
+    let model = pattern(5000, 51);
+    put(&replacement, 0, &model)?;
+    let old = create(&root, "saved")?;
+    sync(&vol)?;
+    if old.ino() <= replacement.ino() {
+        return Err("the replaced file does not have the higher inode number");
+    }
+    put(&old, 0, &pattern(5000, 52))?;
+    fsync(&old)?;
+    if log_root(&device) == 0 {
+        return Err("the first fsync did not log");
+    }
+    if !matches!(poll_once(root.rename("draft", "saved")), Some(Ok(()))) {
+        return Err("rename over the logged file failed");
+    }
+    fsync(&replacement)?;
+    let crashed = mount(&crash_image(&device))?;
+    let file = lookup(&crashed, "saved")?;
+    if file.ino() != replacement.ino() {
+        return Err("log replay gave the name back to the replaced file");
+    }
+    holds(&crashed, &file, &model)
+}
+
+fn smoke_btrfs_fsync_of_a_replacement_keeps_the_name() -> TestResult {
+    test(fsync_of_a_replacement_keeps_the_name())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_of_a_replacement_keeps_the_name
+);

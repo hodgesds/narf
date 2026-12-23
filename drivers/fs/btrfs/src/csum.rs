@@ -75,6 +75,83 @@ pub async fn read_checked<B: BlockDevice + 'static>(
         .map(|(bytes, _)| bytes)
 }
 
+/// The stored checksums of a run of sectors ([`find_csums`]).
+struct SectorCsums {
+    /// Checksum `i` at `i * csum_bytes`; zero where `present[i]` is false.
+    bytes: Vec<u8>,
+    present: Vec<bool>,
+}
+
+/// The checksums of every sector of `[start, end)` (both sector aligned), in
+/// one walk of the csum tree. An item covers up to a leaf of sectors, so the
+/// lookup a sector used to make found the same item each time.
+async fn find_csums<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    csum_root: u64,
+    start: u64,
+    end: u64,
+    sectorsize: u64,
+) -> Result<SectorCsums, FsError> {
+    let csum_bytes = crate::checksum::size(vol.csum_type())?;
+    let sectors = usize::try_from((end - start) / sectorsize).map_err(|_| FsError::InvalidData)?;
+    let mut out = SectorCsums {
+        bytes: alloc::vec![0; sectors.checked_mul(csum_bytes).ok_or(FsError::InvalidData)?],
+        present: alloc::vec![false; sectors],
+    };
+    let mut fill = |key: &BtrfsKey, body: &[u8]| -> Result<(), FsError> {
+        if body.len() % csum_bytes != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let covered = (body.len() / csum_bytes) as u64 * sectorsize;
+        let from = key.offset.max(start);
+        let to = key
+            .offset
+            .checked_add(covered)
+            .ok_or(FsError::InvalidData)?
+            .min(end);
+        if from >= to {
+            return Ok(());
+        }
+        if (from - key.offset) % sectorsize != 0 || (from - start) % sectorsize != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let n = ((to - from) / sectorsize) as usize;
+        let src = ((from - key.offset) / sectorsize) as usize * csum_bytes;
+        let slot = ((from - start) / sectorsize) as usize;
+        out.bytes[slot * csum_bytes..(slot + n) * csum_bytes]
+            .copy_from_slice(&body[src..src + n * csum_bytes]);
+        out.present[slot..slot + n].fill(true);
+        Ok(())
+    };
+    let is_csum = |key: &BtrfsKey| {
+        key.objectid == format::EXTENT_CSUM_OBJECTID && key.item_type == format::EXTENT_CSUM_KEY
+    };
+    // The item at or before `start` may reach into the range, or cover it.
+    let next = BtrfsKey::new(
+        format::EXTENT_CSUM_OBJECTID,
+        format::EXTENT_CSUM_KEY,
+        start.saturating_add(1),
+    );
+    if let Some((key, body)) = crate::btree::last_before(vol, csum_root, &next).await? {
+        if is_csum(&key) {
+            fill(&key, &body)?;
+            let covered = (body.len() / csum_bytes) as u64 * sectorsize;
+            if key.offset.saturating_add(covered) >= end {
+                return Ok(out);
+            }
+        }
+    }
+    let mut cursor = crate::btree::Cursor::seek(vol, csum_root, &next).await?;
+    while let Some((key, body)) = cursor.current()? {
+        if !is_csum(&key) || key.offset >= end {
+            break;
+        }
+        fill(&key, body)?;
+        cursor.advance().await?;
+    }
+    Ok(out)
+}
+
 /// The ordinary checked read, also reporting whether every sector actually
 /// had a checksum. Missing checksums are valid for nodatasum or newly staged
 /// data, but those bytes must not populate a cache of verified windows.
@@ -99,28 +176,52 @@ pub(crate) async fn read_checked_for_cache<B: BlockDevice + 'static>(
         .checked_mul(sectorsize)
         .ok_or(FsError::InvalidData)?;
     let total = usize::try_from(end - start).map_err(|_| FsError::InvalidData)?;
-    let mut checked = Vec::with_capacity(total);
+    let csum_type = vol.csum_type();
+    let csum_bytes = crate::checksum::size(csum_type)?;
+    let sums = find_csums(vol, csum_root, start, end, sectorsize).await?;
+    // One read of the whole range, each sector then checked in memory (Linux
+    // `btrfs_submit_bio` / `btrfs_check_read_bio`). A sector that fails, or
+    // every sector if the read did, goes through the per-sector path, which
+    // tries the other copies, counts the error and repairs the bad copy.
+    let bulk = vol.read_logical_first_copy(start, total).await;
+    if matches!(bulk, Err(FsError::Interrupted)) {
+        return Err(FsError::Interrupted);
+    }
+    let have_bulk = bulk.is_ok();
+    let mut checked = match bulk {
+        Ok(bytes) => bytes,
+        Err(_) => crate::databuf::zeroed(total)?,
+    };
+    let step = sectorsize as usize;
     let mut fully_verified = true;
-    let mut sector = start;
-    while sector < end {
-        let bytes = match find_csum(vol, csum_root, sector, sectorsize).await? {
-            Some(stored) => {
-                let owner = owner.map(|(ino, file_off)| {
-                    (ino, file_off.saturating_add(sector).saturating_sub(logical))
-                });
-                vol.read_logical_checked(sector, sectorsize as usize, &stored, owner)
-                    .await?
+    let slots = checked.chunks_exact_mut(step).zip(&sums.present);
+    for (i, (bytes, &present)) in slots.enumerate() {
+        let sector = start + i as u64 * sectorsize;
+        if !present {
+            fully_verified = false;
+            if !have_bulk {
+                bytes.copy_from_slice(&vol.read_logical(sector, step).await?);
             }
-            None => {
-                fully_verified = false;
-                vol.read_logical(sector, sectorsize as usize).await?
-            }
-        };
-        checked.extend_from_slice(&bytes);
-        sector += sectorsize;
+            continue;
+        }
+        let stored = &sums.bytes[i * csum_bytes..(i + 1) * csum_bytes];
+        if have_bulk && crate::checksum::verify(csum_type, bytes, stored)? {
+            continue;
+        }
+        let owner = owner
+            .map(|(ino, file_off)| (ino, file_off.saturating_add(sector).saturating_sub(logical)));
+        let good = vol
+            .read_logical_checked(sector, step, stored, owner)
+            .await?;
+        bytes.copy_from_slice(&good);
     }
     let offset = usize::try_from(logical - start).map_err(|_| FsError::InvalidData)?;
-    Ok((checked[offset..offset + len].to_vec(), fully_verified))
+    // Trim to the request in place: an aligned read moves nothing.
+    checked.truncate(offset + len);
+    if offset != 0 {
+        checked.drain(..offset);
+    }
+    Ok((checked, fully_verified))
 }
 
 /// Verify that every physical `sectorsize` block of a file's regular extents

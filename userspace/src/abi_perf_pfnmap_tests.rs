@@ -91,14 +91,13 @@ fn with_ring(body: impl FnOnce(u64, u64) -> Result<(), &'static str>) -> TestRes
 fn peek(addr: u64, byte: &mut u8) -> usize {
     crate::handlers::ptrace_access_vm(
         FAKE_TASK,
-        FAKE_TASK,
         addr,
         RemoteBuf::Read(core::slice::from_mut(byte)),
     )
 }
 
 fn poke(addr: u64, byte: u8) -> usize {
-    crate::handlers::ptrace_access_vm(FAKE_TASK, FAKE_TASK, addr, RemoteBuf::Write(&[byte]))
+    crate::handlers::ptrace_access_vm(FAKE_TASK, addr, RemoteBuf::Write(&[byte]))
 }
 
 fn madvise(addr: u64, pages: u64, advice: u64) -> Option<i64> {

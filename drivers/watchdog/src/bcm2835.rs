@@ -49,11 +49,8 @@
 //!   remainder, not half-wired.
 //! - `timeout-sec` DT property / heartbeat parameter: the class
 //!   trait arms explicitly via `set_timeout`; probe does not arm.
-//!   A watchdog the firmware left running stays running (status
-//!   reports it) until something pets or stops it — same hazard
-//!   Linux handles by pinging on registration; NARF has no
-//!   watchdog userspace yet, so nothing here disarms firmware
-//!   state behind the operator's back.
+//!   A watchdog the firmware left running is kept alive by
+//!   [`crate::dev`] until userspace opens it.
 //! - PM clocks / power domains: no clock framework (#1052).
 
 extern crate alloc;
@@ -64,7 +61,7 @@ use alloc::sync::Arc;
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::class::{WatchdogDevice, WatchdogError, WatchdogStatus};
+use crate::class::{WatchdogDevice, WatchdogError, WatchdogInfo, WatchdogStatus};
 
 /// The watchdog compatible this driver claims (see module docs
 /// for why the PM compatibles are not claimed).
@@ -222,7 +219,7 @@ impl<I: Mmio32> Bcm2835Watchdog<I> {
 
 impl<I: Mmio32> WatchdogDevice for Bcm2835Watchdog<I> {
     fn name(&self) -> &str {
-        "watchdog0"
+        "bcm2835-wdt"
     }
 
     fn set_timeout(&self, secs: u32) -> Result<(), WatchdogError> {
@@ -247,6 +244,16 @@ impl<I: Mmio32> WatchdogDevice for Bcm2835Watchdog<I> {
         // Linux `bcm2835_wdt_stop`.
         self.io.write32(PM_RSTC, PM_PASSWORD | PM_RSTC_RESET);
         *self.timeout.lock() = None;
+    }
+
+    fn info(&self) -> WatchdogInfo {
+        WatchdogInfo {
+            min_timeout: MIN_TIMEOUT_SECS,
+            max_timeout: MAX_TIMEOUT_SECS,
+            timeout: MAX_TIMEOUT_SECS,
+            timeleft: true,
+            ..WatchdogInfo::new("Broadcom BCM2835 Watchdog timer")
+        }
     }
 
     fn status(&self) -> WatchdogStatus {

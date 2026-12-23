@@ -1044,6 +1044,9 @@ pub fn panic_sink(info: &core::panic::PanicInfo<'_>) -> ! {
         f(msg);
     }
 
+    // Every screen has the message; a hypervisor may stop the machine here.
+    run_panic_notifiers();
+
     // Last: the persistent-log sink. It may touch storage and is the only
     // step that can stall, so the message is already on every screen.
     run_persist_hook(Some(msg));
@@ -1077,6 +1080,41 @@ pub type PersistHook = fn(Option<&[u8]>);
 
 /// Stored as `PersistHook as usize`, like [`FB_HOOK`].
 static PERSIST_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Told that the kernel died: Linux's `panic_notifier_list`. Runs on the
+/// dying CPU with the others stopped, so it must neither wait for a lock nor
+/// allocate. The machine may be gone once it returns.
+pub type PanicNotifier = fn();
+
+/// Each stored as `PanicNotifier as usize`; 0 = free.
+static PANIC_NOTIFIERS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+
+/// Add a panic notifier; adding one again changes nothing. `false` when the
+/// table is full.
+pub fn register_panic_notifier(notifier: PanicNotifier) -> bool {
+    let new = notifier as usize;
+    PANIC_NOTIFIERS.iter().any(|slot| {
+        match slot.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(taken) => taken == new,
+        }
+    })
+}
+
+/// Run the panic notifiers, each once: one that panics itself is not run
+/// again. Called by [`panic_sink`] and by the fatal CPU exception handlers,
+/// after the report is out.
+pub fn run_panic_notifiers() {
+    for slot in &PANIC_NOTIFIERS {
+        let f = slot.swap(0, Ordering::AcqRel);
+        if f != 0 {
+            // SAFETY: only `register_panic_notifier` stores non-zero values,
+            // each a `PanicNotifier as usize`.
+            let f: PanicNotifier = unsafe { core::mem::transmute(f) };
+            f();
+        }
+    }
+}
 
 /// Panic-time "stop the other CPUs" callback (`smp_send_stop`), installed by
 /// the interrupt layer that can send the NMIs. Returns the (targeted,

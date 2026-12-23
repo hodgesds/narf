@@ -54,7 +54,7 @@ each gated by config and runtime sysctl. NARF makes the equivalent guarantees
 | `copy_to_user` / `copy_from_user` discipline; forgetting it is a silent vuln on non-SMAP CPUs | runtime check per call | `with_user_access(|| ...)` bracket; forgetting it is a **type error** — user pointers are `unsafe`-deref + cap-gated | same HW cost (STAC..CLAC); compile-time guarantee |
 | RWX mappings allowed; W^X enforced by SELinux/AppArmor policy | runtime check + policy lookup | W^X **absolute at `mmap`**; RW→RX requires a named revocable `CAP_JIT` | type-level rejection; no per-syscall page walk |
 | `%pK` pointer redaction is a sysctl (`kptr_restrict`); audit varies by distro | runtime | `redact_pointer` is **cap-gated** by default; `Cap<KernelDebug>` reveals | one cap check |
-| KPTI on by default on Intel parts (paid fleet-wide) | 5–30% syscall tax | **Skipped on AMD silicon** + on Intel parts with `IA32_ARCH_CAPABILITIES.RDCL_NO`; gated per-CPU at boot | zero on immune parts |
+| KPTI on by default on Intel parts (paid fleet-wide) | 5–30% syscall tax | **Not implemented**: not needed on AMD silicon or on Intel parts with `IA32_ARCH_CAPABILITIES.RDCL_NO`; older Intel parts are reported `Vulnerable` at boot and in sysfs | zero, and no protection on affected parts |
 | LSM hooks for permission checks (each driver wires in a hook) | runtime cred-chain walk | `Cap<T, Right>` presence; **O(1)** stack-local move | constant time |
 | KCFI / IBT (Clang CFI) | per indirect call cost | Intel CET shadow stacks + IBT, ARM PAC for forward + backward edge | HW-enforced, near-free |
 | Refcount overflow saturate (Linux's `refcount_t`) | runtime saturate-check | Rust's `Arc<T>` uses **checked** refcount + panics on overflow | language-level guarantee |
@@ -67,7 +67,6 @@ On equivalent silicon:
 
 | Workload | Linux | NARF | Why |
 | --- | --- | --- | --- |
-| Syscall throughput on AMD Zen+ | KPTI tax (~10–30% on syscall-heavy) | No KPTI tax | NARF gates KPTI per-vendor; AMD parts don't have Meltdown, so no PTI |
 | Driver↔driver call | Function call (no isolation) | One MSR write (PKS) or one CR3 (PCID) | Same call-graph, hardware boundary |
 | Driver→userspace data path | `copy_to_user` per byte | Narf-Ring ownership transfer (zero copy) | Move semantics; no memcpy |
 | TLB pressure across domain crossings | N/A — no isolation | None on PKS/MTE; PCID-preserve flag on CR3 keeps hot PCIDs warm | Single MSR; INVPCID rarely needed |

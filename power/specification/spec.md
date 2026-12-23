@@ -2433,6 +2433,27 @@ Software Visibility and
 link retraining in `pci_dev_wait`, the poll list's bridge check,
 `pci_restore_bars`, and the PCIe parts of `pci_save_state`.
 
+### 3.5b PCI interrupt pins
+
+```rust
+// narf_power::pci_intx — Linux pdev->irq with request_irq(.., IRQF_SHARED, ..)
+impl Intx {
+    pub fn request(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
+        name: &'static str, cookie: u64, handler: SyncHandler) -> Option<Intx>;
+    pub fn vector(&self) -> u8;
+}   // Drop is free_irq
+```
+
+`Intx::request` resolves the function's pin (x86_64: `_PRT` through
+`pci_acpi::acpi_pci_irq_lookup`; aarch64: the host bridge's `interrupt-map`),
+joins or creates the `narf_interrupts::shared_intx::SharedLine` of that line,
+installs `handler`, and clears Interrupt Disable in the command register. The
+handler runs whichever sharer raised the line, so it returns
+`IrqStatus::None` when its own device is quiet. A line that an older driver
+routed outside the registry is joined on its vector when its trigger and
+polarity match and it has a handler; an exclusive (`oneshot::Line`) owner is
+refused.
+
 ### 3.6 System transitions
 
 ```rust

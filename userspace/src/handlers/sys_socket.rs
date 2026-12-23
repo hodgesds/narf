@@ -391,7 +391,13 @@ pub(super) fn validate_socket_create(
                 _ => Err(ESOCKTNOSUPPORT),
             }
         }
-        AF_BYPASS => Ok((domain, kind, raw_proto as u32)),
+        AF_BYPASS => {
+            // The same frames and queues as AF_XDP, so the same authority.
+            if !task_net_raw_capable(task) {
+                return Err(EPERM);
+            }
+            Ok((domain, kind, raw_proto as u32))
+        }
         _ => Err(EAFNOSUPPORT),
     }
 }

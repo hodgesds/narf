@@ -3075,6 +3075,148 @@ kernel_test_in!(
     smoke_abi_proc2_ptrace_attach_honours_dumpable
 );
 
+/// Run `body` with two processes of user 1000, each without capabilities.
+fn with_two_processes(
+    body: impl FnOnce(u64, u64) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    const FIRST: u64 = 0xB420;
+    const SECOND: u64 = 0xB421;
+    for id in [FIRST, SECOND] {
+        crate::task::release_task(id);
+        let _ = crate::task::Task::new_registered(id, id);
+        crate::handlers::register_task_to_pid(id, id);
+        crate::handlers::register_pid_task_mapping(id, id);
+        crate::handlers::__test_set_all_ids(id, 1000, 1000);
+        crate::handlers::__test_set_caps(id, 0, 0);
+    }
+    crate::ptrace::ptrace_init();
+    let result = body(FIRST, SECOND);
+    crate::ptrace::ptrace_init();
+    set_task(FAKE_TASK);
+    for id in [FIRST, SECOND] {
+        crate::task::release_task(id);
+    }
+    result
+}
+
+const NET_ADMIN: u64 = 1 << 12;
+const SYS_ADMIN: u64 = 1 << 21;
+const SYS_PTRACE: u64 = 1 << crate::handlers::CAP_SYS_PTRACE;
+
+/// `cap_ptrace_access_check`: being the same user is not enough to trace a
+/// process that has a capability the tracer does not have. PTRACE_ATTACH goes
+/// by what the tracer is permitted, the /proc files by what is effective.
+fn smoke_abi_proc2_ptrace_attach_compares_capabilities() -> TestResult {
+    use crate::handlers::{ptrace_may_access_mode, PtraceCreds};
+    const PTRACE_ATTACH: u64 = 16;
+    with_setup(|| {
+        // (permitted to the target; effective and permitted of the tracer; may
+        // it attach, may it with PTRACE_MODE_FSCREDS)
+        for (target_caps, effective, permitted, attach, fscreds) in [
+            (0, 0, 0, true, true),
+            (NET_ADMIN, 0, 0, false, false),
+            (NET_ADMIN, NET_ADMIN, NET_ADMIN, true, true),
+            (NET_ADMIN, 0, NET_ADMIN, true, false),
+            (NET_ADMIN | SYS_ADMIN, NET_ADMIN, NET_ADMIN, false, false),
+            (NET_ADMIN, SYS_PTRACE, SYS_PTRACE, true, true),
+            (NET_ADMIN, 0, SYS_PTRACE, false, false),
+        ] {
+            with_two_processes(|tracer, target| {
+                crate::handlers::__test_set_caps(target, 0, target_caps);
+                crate::handlers::__test_set_caps(tracer, effective, permitted);
+                if ptrace_may_access_mode(tracer, target, PtraceCreds::Fs) != fscreds {
+                    return Err("PTRACE_MODE_FSCREDS did not go by the effective capabilities");
+                }
+                set_task(tracer);
+                let ret = call(Syscall::Ptrace.raw(), a3(PTRACE_ATTACH, target, 0, 0));
+                if ret != Some(if attach { 0 } else { EPERM }) {
+                    return Err("PTRACE_ATTACH did not go by the permitted capabilities");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_proc2_ptrace_attach_compares_capabilities
+);
+
+/// `cap_ptrace_traceme` asks the same about the parent, and `ptracer_cred` is
+/// the credential of the child, which made the link.
+fn smoke_abi_proc2_ptrace_traceme_compares_capabilities() -> TestResult {
+    use crate::handlers::CapCred;
+    const PTRACE_TRACEME: u64 = 0;
+    with_setup(|| {
+        for (child_caps, parent_caps, wanted) in [
+            (0, 0, 0),
+            (NET_ADMIN, 0, EPERM),
+            (NET_ADMIN, NET_ADMIN, 0),
+            (NET_ADMIN, SYS_PTRACE, 0),
+        ] {
+            with_two_processes(|parent, child| {
+                crate::handlers::__test_set_caps(child, child_caps, child_caps);
+                crate::handlers::__test_set_caps(parent, parent_caps, parent_caps);
+                crate::handlers::__test_parent_of_set(child, parent);
+                set_task(child);
+                if call(Syscall::Ptrace.raw(), a0(PTRACE_TRACEME)) != Some(wanted) {
+                    return Err("PTRACE_TRACEME did not compare the capabilities of the parent");
+                }
+                let kept = (wanted == 0).then(|| CapCred::of(child));
+                if crate::ptrace::ptracer_cred_of(child) != kept {
+                    return Err("PTRACE_TRACEME did not keep the credential of the child");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_proc2_ptrace_traceme_compares_capabilities
+);
+
+/// Capabilities count in the user namespace they are held in. For a target that
+/// is not dumpable, that is the one of its mm.
+#[cfg(feature = "container")]
+fn smoke_abi_proc2_ptrace_access_goes_by_the_user_namespace() -> TestResult {
+    use crate::handlers::{ptrace_may_access_mode, PtraceCreds};
+    use crate::namespaces::{global_user, UserNamespace, __test_setns_user};
+    use crate::proc_task::{set_dumpable, set_mm_user_ns};
+    with_setup(|| {
+        with_two_processes(|tracer, target| {
+            let inner = UserNamespace::new_child(global_user(), 4000);
+            let may = || ptrace_may_access_mode(tracer, target, PtraceCreds::Real);
+            crate::handlers::__test_set_caps(tracer, !0, !0);
+            __test_setns_user(tracer, inner.clone());
+            if may() {
+                return Err("capabilities in a user namespace reached a process outside of it");
+            }
+            __test_setns_user(target, inner.clone());
+            crate::handlers::__test_set_all_ids(target, 1001, 1001);
+            if !may() {
+                return Err("CAP_SYS_PTRACE did not reach another user of the same namespace");
+            }
+            set_dumpable(target, false);
+            if may() {
+                return Err("a private program of the outer namespace could be looked into");
+            }
+            set_mm_user_ns(target, inner);
+            if !may() {
+                return Err("a private program of the namespace itself was out of reach");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_proc2_ptrace_access_goes_by_the_user_namespace
+);
+
 /// exec resets dumpability in BOTH directions.
 ///
 /// `begin_new_exec` (`/usr/src/linux/fs/exec.c:1205`) clears the flag when

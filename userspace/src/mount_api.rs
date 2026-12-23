@@ -591,7 +591,10 @@ fn build_fs_from_source(
             initial_namespace: crate::handlers::current_mount_namespace().is_none(),
             read_only,
         })
-        .inspect(|fs| fs.set_user_ns(crate::handlers::ns_owner_for(current_task_id())))
+        .inspect(|fs| {
+            let owner = crate::handlers::new_superblock_owner(fs_type);
+            narf_filesystem::super_owner::record(fs, owner);
+        })
 }
 
 /// Errors from filesystem construction/attachment are independent of the ABI.
@@ -668,9 +671,11 @@ fn filesystem_reconfigure_options(context: &FsContext) -> String {
 }
 
 /// `fs/super.c::reconfigure_super`, shared by `fsconfig(CMD_RECONFIGURE)`
-/// and `mount(2)`'s `MS_REMOUNT` (`do_remount`), in its order:
+/// (`vfs_cmd_reconfigure`) and `mount(2)`'s `MS_REMOUNT` (`do_remount`), with
+/// the question both ask first, in their order:
 ///
 /// ```text
+/// if (!ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)) return -EPERM;
 /// if (fc->sb_flags_mask & ~MS_RMT_MASK) return -EINVAL;
 /// ...
 /// if (fc->ops->reconfigure) { retval = fc->ops->reconfigure(fc); ... }
@@ -684,6 +689,10 @@ fn filesystem_reconfigure_options(context: &FsContext) -> String {
 /// which NARF's filesystems report as `FsError::Unsupported` from
 /// `reconfigure`. Errors are positive errno values.
 ///
+/// The superblock is the same one behind every mount of it, in whichever mount
+/// namespace, so the capability is one over its owner. That of the mount
+/// namespace's owner (`may_mount`) is about the mounts in there alone.
+///
 /// LINUX-GAP: a read-write -> read-only transition does not run
 /// `sb_prepare_remount_readonly` (NARF does not count a superblock's
 /// writers), so of the files still open for write only an active swap file
@@ -695,6 +704,9 @@ pub(crate) fn reconfigure_super(
     fs_options: &str,
 ) -> Result<(), i64> {
     use narf_filesystem::sb_flags as sb;
+    if !crate::handlers::superblock_admin(&**fs) {
+        return Err(EPERM);
+    }
     if sb_mask & !sb::RMT_MASK != 0 {
         return Err(EINVAL);
     }
@@ -829,6 +841,7 @@ impl Drop for FsContextFile {
         // Never run filesystem destruction under the context registry lock.
         let context = with_contexts(|contexts| contexts.remove(&self.id));
         drop(context);
+        narf_filesystem::super_owner::release_unused();
     }
 }
 
@@ -844,6 +857,7 @@ impl Drop for MountObjectFile {
         // Attached mounts have already transferred their references to the
         // namespace; abandoned detached trees must release theirs here.
         drop(mount);
+        narf_filesystem::super_owner::release_unused();
     }
 }
 
@@ -1098,13 +1112,6 @@ fn can_idmap_mount(
     fs: &Arc<dyn FsInstance>,
     replace: bool,
 ) -> Result<(), i64> {
-    let owner = fs.user_ns();
-    #[cfg(feature = "container")]
-    let owner = (owner.as_ref()).and_then(|owner| {
-        owner
-            .as_any()
-            .downcast_ref::<crate::namespaces::UserNamespace>()
-    });
     match change {
         IdmapChange::Keep => return Ok(()),
         IdmapChange::Clear => {}
@@ -1112,7 +1119,7 @@ fn can_idmap_mount(
         // doesn't make sense so block that."
         #[cfg(feature = "container")]
         IdmapChange::Set(ns) => {
-            if owner.is_some_and(|owner| owner.id() == ns.id()) {
+            if fs.user_ns().is_some_and(|owner| owner.ns_id() == ns.id()) {
                 return Err(EINVAL);
             }
         }
@@ -1127,14 +1134,7 @@ fn can_idmap_mount(
     }
     // "We're not controlling the superblock." Without this a container could
     // make files of the host its own through a mapping.
-    #[cfg(feature = "container")]
-    let controls = match owner {
-        Some(owner) => crate::handlers::ns_capable(owner, crate::handlers::CAP_SYS_ADMIN),
-        None => crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN),
-    };
-    #[cfg(not(feature = "container"))]
-    let controls = owner.is_none() && crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN);
-    if !controls {
+    if !crate::handlers::superblock_admin(&**fs) {
         return Err(EPERM);
     }
     Ok(())
