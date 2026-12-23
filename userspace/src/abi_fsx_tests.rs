@@ -3608,6 +3608,89 @@ kernel_test_in!(
     smoke_abi_fsx_mount_fuse_publishes_without_init_reply
 );
 
+/// `fuse_backing_open` and `fuse_backing_close`: only CAP_SYS_ADMIN may use
+/// them, on a connection with passthrough, and only an open regular file on a
+/// filesystem that is not stacked too deep can be a backing.
+fn smoke_abi_fsx_fuse_backing_checks() -> TestResult {
+    use narf_filesystem::fuse_conn::DevFuse;
+    let result = with_memfs("/abi-fbk", "fbk", &[("f", b"data")], || {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("no FUSE connection")?;
+        let task = crate::handlers::current_task_id();
+        let entry = crate::fd::FdEntry {
+            ops: dev,
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        };
+        let fuse = crate::fd::install(task, entry).ok_or("could not install a /dev/fuse fd")?;
+        let open = |path: &core::ffi::CStr, flags: u32| match call_open(
+            path.as_ptr() as u64,
+            u64::from(flags),
+        ) {
+            Some(fd) if fd >= 0 => Ok(fd as i32),
+            _ => Err("open failed"),
+        };
+        let register = |fd: i32, flags: u32| {
+            let mut map = [0u8; 16];
+            map[..4].copy_from_slice(&fd.to_ne_bytes());
+            map[4..8].copy_from_slice(&flags.to_ne_bytes());
+            let command = u64::from(DevFuse::DEV_IOC_BACKING_OPEN);
+            call(
+                Syscall::Ioctl.raw(),
+                a2(u64::from(fuse), command, map.as_ptr() as u64),
+            )
+        };
+        let unregister = |id: i64| {
+            let id = id as i32;
+            let command = u64::from(DevFuse::DEV_IOC_BACKING_CLOSE);
+            call(
+                Syscall::Ioctl.raw(),
+                a2(u64::from(fuse), command, &id as *const i32 as u64),
+            )
+        };
+
+        let file = open(c"/abi-fbk/f", 0)?;
+        let path_only = open(c"/abi-fbk/f", crate::fd::O_PATH)?;
+        let directory = open(c"/abi-fbk", 0)?;
+        if register(file, 0) != Some(EPERM) || unregister(1) != Some(EPERM) {
+            return Err("a connection without passthrough must answer EPERM");
+        }
+        conn.__test_negotiate_passthrough(1);
+        for (fd, flags, expected) in [
+            (file, 1, EINVAL),
+            (-1, 0, EBADF),
+            (path_only, 0, EBADF),
+            (directory, 0, EISDIR),
+            (fuse as i32, 0, EINVAL),
+        ] {
+            if register(fd, flags) != Some(expected) {
+                return Err("FUSE_DEV_IOC_BACKING_OPEN took what it must refuse");
+            }
+        }
+        let id = match register(file, 0) {
+            Some(id) if id > 0 => id,
+            _ => return Err("an open regular file could not be registered"),
+        };
+        if unregister(0) != Some(EINVAL) || unregister(id + 1) != Some(ENOENT) {
+            return Err("closing an id that is not registered has the wrong errno");
+        }
+        crate::handlers::__test_set_caps(task, 0, 0);
+        crate::handlers::__test_set_fsids(task, 961, 961);
+        if register(file, 0) != Some(EPERM) || unregister(id) != Some(EPERM) {
+            return Err("backing files need CAP_SYS_ADMIN");
+        }
+        crate::handlers::__test_set_caps(task, u64::MAX, u64::MAX);
+        if unregister(id) != Some(0) {
+            return Err("the registered backing could not be closed");
+        }
+        Ok(())
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_backing_checks);
+
 // ── umount2 ───────────────────────────────────────────────────────────
 //
 // Linux umount2(2): arg0 = NUL-terminated target, arg1 = MNT_* flags. The

@@ -413,6 +413,15 @@ falls back to the `io_submit`/`io_getevents` syscall path. The input/output
 `aio_context_t` word must be zero on entry, is nonzero on success, and the
 context page is removed by `io_destroy(2)` or address-space teardown.
 
+An iocb names its file as the positional system calls do (`fget`): an `O_PATH`
+descriptor is not open, PREAD/PREADV need a descriptor opened for reading and
+PWRITE/PWRITEV one opened for writing, and the transfer is the body `pread64`,
+`pwrite64`, `preadv` and `pwritev` run, with its `rw_verify_area` offset rule,
+`RLIMIT_FSIZE`, seal and swap-file checks. FSYNC/FDSYNC are `fsync(2)` and
+`fdatasync(2)`. `aio_resfd` must be an eventfd (`-EINVAL` otherwise, `-EBADF`
+when it is not open); a request that names it or its file wrongly does no I/O.
+These errors are reported in the request's `io_event.res`.
+
 `uname(2)` presents the Linux compatibility identity: `sysname` is `Linux`,
 while the NARF build identity remains visible in the release and version
 fields. This lets Linux services select their normal code paths without
@@ -1355,6 +1364,15 @@ syscall returns their byte count. Vector copies advance across iovecs without
 allocating a payload staging vector. Fanotify removes a selected event on a copy fault as Linux does, but
 reserves its object-fd numbers invisibly and publishes those fds only after the
 complete metadata copy succeeds; EFAULT therefore cannot leak an object fd.
+
+A fanotify event's descriptor is of the object that was marked, taken when
+`fanotify_mark` found it in the caller's mount namespace and allowed it to be
+read; no path is looked up again. A mark holds that inode without keeping its
+superblock active, so an unmount goes ahead and later events of the mark carry
+no descriptor. Only regular files and directories get one. A group made with
+`FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged caller can
+make, always reads `FAN_NOFD`; the information records Linux appends are not
+implemented.
 
 Each fd slot references a separate shared open-file-description object for
 file position and mutable status flags. `dup*`, `F_DUPFD`, fork inheritance,
@@ -2597,7 +2615,10 @@ relaxation for a caller privileged over the mount is not offered.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
 open permission and flag handling, while anonymous descriptors retain a live
-reference to their object. `O_NOFOLLOW` preserves the final devtmpfs link and
+reference to their object. A regular file, directory or device node whose name
+is gone, or that never had one, is reopened as an object too, and is asked for
+its inode permissions, a writable mount, the device controller and its inode
+flags like any other open. `O_NOFOLLOW` preserves the final devtmpfs link and
 `RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`.
 A followed proc-fd link lands on the descriptor's file for the path `stat`
 family and `access(2)` too (`stat("/dev/stdin")` with standard input a pipe
@@ -3520,10 +3541,10 @@ whoever's job that is.
   so the bytes join each overlapped page and its snapshot together and file,
   page and snapshot agree on the last writer. The wait for the lock is
   killable like the write itself; a killed write finishes, lock and report
-  included, in the background. The out-of-lock transfers — `copy_file_range`
-  fallback, `sendfile`/`splice` sink, the AIO `io_submit` PWRITE/PWRITEV and
-  eventfd-resfd helpers — fold their bytes in afterwards with a stamp taken
-  before the write: the bytes join the snapshot unless a batch held or wrote
+  included, in the background. An AIO `io_submit` PWRITE/PWRITEV is the same
+  operation. The out-of-lock transfers — the `copy_file_range` fallback and
+  the `sendfile`/`splice` sink — fold their bytes in afterwards with a stamp
+  taken before the write: the bytes join the snapshot unless a batch held or wrote
   the page after the stamp, in which case the page is left dirty and is
   written again; and while such a write is in flight, a batch that completes
   does not settle a page it wrote (call it clean, list it for reuse, free it)
@@ -3545,7 +3566,7 @@ whoever's job that is.
   file reference under them — an entry that may hold a file's last
   reference is parked and dropped at the next point that holds no lock
   (`munmap`, teardown, the flusher, every sync).
-- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, the AIO PREAD helper, a
+- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, kernel AIO reads, a
   private file fault, an eager private mapping and the `execve` image reads
   take, for every cached page in range, the bytes that differ from its
   snapshot, so they see a `MAP_SHARED` store that has not been written back.
@@ -3604,7 +3625,7 @@ whoever's job that is.
 - A background write error is reported to the first `fsync`/`msync` caller of
   the file, not once to every open file description (`errseq_t` keeps a
   cursor per `struct file`).
-- The out-of-lock write paths (AIO, `copy_file_range` fallback,
+- The out-of-lock write paths (`copy_file_range` fallback,
   `sendfile`/`splice` sink) are not ordered against a batch, a truncate or a
   hole punch of the same file. Their bytes are never lost (a racing batch's
   older image is rewritten by the next pass), but the file may hold the

@@ -1244,6 +1244,48 @@ fn pty_peer_path(task: u64, master_fd: u32, pty_id: u32) -> Option<alloc::string
     own.or_else(|| under(&alloc::format!("{dir}/pts")))
 }
 
+/// `fs/fuse/backing.c::fuse_backing_open` for the `struct fuse_backing_map`
+/// `map`:
+///
+/// ```text
+/// if (!fc->passthrough || !capable(CAP_SYS_ADMIN))      -EPERM
+/// if (map->flags || map->padding)                       -EINVAL
+/// file = fget(map->fd);                                 -EBADF
+/// if (!d_is_reg(...))                                   -EISDIR / -EINVAL
+/// if (backing_sb->s_stack_depth >= fc->max_stack_depth) -ELOOP
+/// ```
+///
+/// Linux opens the file again for each FUSE file with the credential kept
+/// here. NARF reads and writes the registered file itself, so it keeps to the
+/// access this descriptor was opened for. The error is a positive errno.
+fn fuse_backing_open(
+    task: u64,
+    conn: &narf_filesystem::fuse_conn::FuseConnection,
+    map: &[u8; 16],
+) -> Result<i32, i64> {
+    use narf_filesystem::FsError;
+    if !conn.passthrough() || !capable(CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
+    // `flags` and `padding`.
+    if map[4..].iter().any(|&byte| byte != 0) {
+        return Err(EINVAL);
+    }
+    let backing_fd = u32::from_ne_bytes(map[..4].try_into().unwrap());
+    let backing = copy_fd_endpoint(task, backing_fd).ok_or(EBADF)?;
+    if backing.ops.stat().mode.file_type == narf_filesystem::FileType::Dir {
+        return Err(EISDIR);
+    }
+    let (readable, writable) = (backing.readable(), backing.writable());
+    conn.register_backing(backing.ops, readable, writable)
+        .map_err(|error| match error {
+            FsError::Unsupported => EPERM,
+            FsError::SymlinkLoop => ELOOP,
+            FsError::NoSpace => ENOSPC,
+            _ => EINVAL,
+        })
+}
+
 // `drivers/tty/pty.c::ptm_open_peer` ends in `FD_ADD`, which is
 // `FD_PREPARE` + `fd_publish` over `get_unused_fd_flags`: a descriptor table
 // at RLIMIT_NOFILE is -EMFILE (the shared `errno::EMFILE`). These arms only
@@ -1646,25 +1688,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EFAULT));
             return;
         }
-        let backing_fd = i32::from_ne_bytes(map[0..4].try_into().unwrap());
-        let flags = u32::from_ne_bytes(map[4..8].try_into().unwrap());
-        let padding = u64::from_ne_bytes(map[8..16].try_into().unwrap());
-        if backing_fd < 0 || flags != 0 || padding != 0 {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        }
-        let backing =
-            fd::with_table(task, |t| t.get(backing_fd as u32).map(|e| e.ops.clone())).flatten();
-        let Some(backing) = backing else {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        };
-        match conn.register_backing(backing) {
+        match fuse_backing_open(task, &conn, &map) {
             Ok(id) => ctx.set_return(SyscallReturn::ok(id as u64)),
-            Err(narf_filesystem::FsError::Unsupported) => {
-                ctx.set_return(errno_ret(EOPNOTSUPP));
-            }
-            Err(_) => ctx.set_return(errno_ret(EINVAL)),
+            Err(errno) => ctx.set_return(errno_ret(errno)),
         }
         return;
     }
@@ -1679,9 +1705,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EFAULT));
             return;
         }
-        let id = i32::from_ne_bytes(id_bytes);
-        match conn.unregister_backing(id) {
+        // `fuse_backing_close`: `if (!fc->passthrough || !capable(CAP_SYS_ADMIN))`.
+        if !conn.passthrough() || !capable(CAP_SYS_ADMIN) {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        match conn.unregister_backing(i32::from_ne_bytes(id_bytes)) {
             Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
+            Err(narf_filesystem::FsError::NotFound) => ctx.set_return(errno_ret(ENOENT)),
             Err(_) => ctx.set_return(errno_ret(EINVAL)),
         }
         return;

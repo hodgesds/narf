@@ -81,6 +81,11 @@ impl EventFd {
 }
 
 impl FileOps for EventFd {
+    /// Lets `eventfd_ctx_fdget` callers tell an eventfd from any other file.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn signal_eventfd(&self) -> bool {
         // Linux fs/eventfd.c eventfd_signal_mask permits ULLONG_MAX.
         // A saturated kernel signal is still a readable/error wake.

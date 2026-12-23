@@ -61,6 +61,34 @@ struct FuseReplySlot {
     interrupted: bool,
 }
 
+/// A file the server registered for passthrough (`struct fuse_backing`), with
+/// the access its descriptor was opened for.
+#[derive(Clone)]
+pub(crate) struct FuseBacking {
+    pub(crate) file: Arc<dyn FileOps>,
+    readable: bool,
+    writable: bool,
+}
+
+impl FuseBacking {
+    async fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if !self.readable {
+            return Err(FsError::PermissionDenied);
+        }
+        self.file.read(offset, buf).await
+    }
+
+    async fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        if !self.writable {
+            return Err(FsError::PermissionDenied);
+        }
+        self.file.write(offset, buf).await
+    }
+}
+
+/// `FuseConnection::max_stack_depth` before FUSE_INIT has decided it.
+const STACK_DEPTH_UNDECIDED: u32 = u32::MAX;
+
 type PollState = (Arc<AtomicU32>, Arc<AtomicBool>);
 type PendingPoll = (u64, Arc<AtomicU32>, Arc<AtomicBool>);
 
@@ -156,7 +184,12 @@ pub struct FuseConnection {
     no_flush: AtomicBool,
     no_syncfs: AtomicBool,
     next_backing_id: AtomicU32,
-    backing_files: IrqSafeSpinLock<BTreeMap<i32, Arc<dyn FileOps>>>,
+    backing_files: IrqSafeSpinLock<BTreeMap<i32, FuseBacking>>,
+    /// `fuse_conn::max_stack_depth`: every backing file is on a filesystem
+    /// stacked less deep than this, and this connection's files count as
+    /// stacked this deep. 0 without passthrough. The first FUSE_INIT decides
+    /// it for good, because the backings already registered rely on it.
+    max_stack_depth: AtomicU32,
     notify_cache: IrqSafeSpinLock<BTreeMap<(u64, u64), Vec<u8>>>,
     notify_epoch: AtomicU64,
 }
@@ -211,6 +244,7 @@ impl FuseConnection {
             no_syncfs: AtomicBool::new(false),
             next_backing_id: AtomicU32::new(1),
             backing_files: IrqSafeSpinLock::new(BTreeMap::new()),
+            max_stack_depth: AtomicU32::new(STACK_DEPTH_UNDECIDED),
             notify_cache: IrqSafeSpinLock::new(BTreeMap::new()),
             notify_epoch: AtomicU64::new(0),
         }
@@ -375,15 +409,83 @@ impl FuseConnection {
         }
     }
 
-    pub fn register_backing(&self, file: Arc<dyn FileOps>) -> Result<i32, FsError> {
-        if self.negotiated_flags() & FUSE_PASSTHROUGH == 0 {
+    /// `fc->passthrough`: FUSE_INIT negotiated passthrough.
+    pub fn passthrough(&self) -> bool {
+        self.negotiated_flags() & FUSE_PASSTHROUGH != 0
+    }
+
+    /// `sb->s_stack_depth` of the superblocks this connection serves. Not
+    /// known before FUSE_INIT, so until then it is the deepest there can be.
+    fn stack_depth(&self) -> u32 {
+        match self.max_stack_depth.load(Ordering::Acquire) {
+            STACK_DEPTH_UNDECIDED => FILESYSTEM_MAX_STACK_DEPTH,
+            depth => depth,
+        }
+    }
+
+    /// `process_init_reply`: passthrough needs the server to say how deep a
+    /// stack it allows, within what the kernel allows. Returns whether this
+    /// connection has passthrough.
+    fn decide_stack_depth(&self, flags: u64, max_stack_depth: u32) -> bool {
+        let asked = flags & FUSE_PASSTHROUGH != 0;
+        let depth = if asked && max_stack_depth <= FILESYSTEM_MAX_STACK_DEPTH {
+            max_stack_depth
+        } else {
+            0
+        };
+        let decided = match self.max_stack_depth.compare_exchange(
+            STACK_DEPTH_UNDECIDED,
+            depth,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => depth,
+            Err(earlier) => earlier,
+        };
+        asked && decided != 0
+    }
+
+    /// Negotiate passthrough without a server.
+    #[doc(hidden)]
+    pub fn __test_negotiate_passthrough(&self, max_stack_depth: u32) {
+        if self.decide_stack_depth(FUSE_PASSTHROUGH, max_stack_depth) {
+            self.negotiated_flags
+                .fetch_or(FUSE_PASSTHROUGH, Ordering::AcqRel);
+        }
+    }
+
+    /// `fuse_backing_open` after its descriptor and capability checks: let
+    /// OPEN replies name `file`, for no more access than `readable` and
+    /// `writable`, the mode it was opened with, allow.
+    ///
+    /// Only a regular file has reads and writes to pass through. A file on a
+    /// filesystem stacked as deep as this one is refused
+    /// ([`FsError::SymlinkLoop`], -ELOOP): its reads could lead back here.
+    pub fn register_backing(
+        &self,
+        file: Arc<dyn FileOps>,
+        readable: bool,
+        writable: bool,
+    ) -> Result<i32, FsError> {
+        if !self.passthrough() {
             return Err(FsError::Unsupported);
+        }
+        if file.stat().mode.file_type != FileType::File {
+            return Err(FsError::InvalidData);
+        }
+        if file.fs_stack_depth() >= self.stack_depth() {
+            return Err(FsError::SymlinkLoop);
         }
         let id = self.next_backing_id.fetch_add(1, Ordering::AcqRel);
         if id == 0 || id > i32::MAX as u32 {
             return Err(FsError::NoSpace);
         }
-        self.backing_files.lock().insert(id as i32, file);
+        let backing = FuseBacking {
+            file,
+            readable,
+            writable,
+        };
+        self.backing_files.lock().insert(id as i32, backing);
         Ok(id as i32)
     }
 
@@ -391,21 +493,19 @@ impl FuseConnection {
         if id <= 0 {
             return Err(FsError::InvalidData);
         }
-        self.backing_files
-            .lock()
-            .remove(&id)
-            .map(|_| ())
-            .ok_or(FsError::InvalidData)
+        // Dropped off the lock: it may be the file's last reference.
+        let removed = self.backing_files.lock().remove(&id);
+        removed.map(|_| ()).ok_or(FsError::NotFound)
     }
 
-    fn backing(&self, id: i32) -> Option<Arc<dyn FileOps>> {
+    fn backing(&self, id: i32) -> Option<FuseBacking> {
         self.backing_files.lock().get(&id).cloned()
     }
 
     pub(crate) fn backing_for_open(
         &self,
         reply: &FuseOpenOut,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<FuseBacking>, FsError> {
         if reply.open_flags & FOPEN_PASSTHROUGH == 0 {
             return Ok(None);
         }
@@ -1462,7 +1562,7 @@ pub struct FuseFile {
     noflush: AtomicBool,
     /// Opened `O_TMPFILE | O_EXCL`: never to be linked.
     exclusive_tmpfile: AtomicBool,
-    passthrough: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+    passthrough: IrqSafeSpinLock<Option<FuseBacking>>,
     poll_kh: u64,
     poll_registered: Arc<AtomicBool>,
     readiness: Arc<AtomicU32>,
@@ -1525,6 +1625,10 @@ impl FuseFile {
 }
 
 impl FileOps for FuseFile {
+    fn fs_stack_depth(&self) -> u32 {
+        self.conn.stack_depth()
+    }
+
     fn forbid_first_link(&self) {
         self.exclusive_tmpfile.store(true, Ordering::Relaxed);
     }
@@ -2526,6 +2630,10 @@ impl FuseDir {
 }
 
 impl DirOps for FuseDir {
+    fn fs_stack_depth(&self) -> u32 {
+        self.conn.stack_depth()
+    }
+
     fn ino(&self) -> u64 {
         self.nodeid
     }
@@ -2997,12 +3105,15 @@ impl FuseFs {
             return Err(FsError::Unsupported);
         }
         let minor = core::cmp::min(out.minor, FUSE_KERNEL_MINOR_VERSION);
-        let flags = (u64::from(out.flags) & FUSE_SUPPORTED_INIT_FLAGS)
+        let mut flags = (u64::from(out.flags) & FUSE_SUPPORTED_INIT_FLAGS)
             | if out.flags & FuseInitFlag::InitExt as u32 != 0 {
                 ((out.flags2 as u64) << 32) & FUSE_SUPPORTED_INIT_FLAGS
             } else {
                 0
             };
+        if !self.conn.decide_stack_depth(flags, out.max_stack_depth) {
+            flags &= !FUSE_PASSTHROUGH;
+        }
         let max_write = core::cmp::max(out.max_write, 4096);
         let max_pages = if flags & FuseInitFlag::MaxPages as u64 != 0 {
             core::cmp::max(out.max_pages, 1)

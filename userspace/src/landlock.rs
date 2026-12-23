@@ -457,7 +457,7 @@ pub(crate) fn is_at(dir: &dyn DirOps, path: &str, file: &dyn FileOps) -> bool {
 
 /// Whether an open file is on a mount that no path leads to, whatever name it
 /// was opened by.
-fn is_internal(file: &dyn FileOps) -> bool {
+pub(crate) fn is_internal(file: &dyn FileOps) -> bool {
     use narf_filesystem::inode_id::PseudoFs;
     if file.anon_name().is_some() || file.internal_name().is_some() || is_namespace(file) {
         return true;

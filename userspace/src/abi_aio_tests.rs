@@ -18,6 +18,8 @@ const IO_EVENT_SIZE: usize = 32;
 
 const IOCB_CMD_PREAD: u16 = 0;
 const IOCB_CMD_PWRITE: u16 = 1;
+const IOCB_CMD_FSYNC: u16 = 2;
+const IOCB_CMD_FDSYNC: u16 = 3;
 const IOCB_CMD_NOOP: u16 = 6;
 const IOCB_CMD_PREADV: u16 = 7;
 const IOCB_CMD_PWRITEV: u16 = 8;
@@ -52,10 +54,39 @@ fn decode_event(b: &[u8]) -> (u64, u64, i64, i64) {
 }
 
 fn open_fd(path: &[u8]) -> Result<u32, &'static str> {
-    match call_open(path.as_ptr() as u64, 0) {
+    open_with(path, crate::fd::O_RDWR)
+}
+
+fn open_with(path: &[u8], flags: u32) -> Result<u32, &'static str> {
+    match call_open(path.as_ptr() as u64, u64::from(flags)) {
         Some(fd) if fd >= 0 => Ok(fd as u32),
         _ => Err("open failed"),
     }
+}
+
+/// One `struct iovec`.
+fn one_iovec(base: u64, len: u64) -> [u8; 16] {
+    let mut iov = [0u8; 16];
+    iov[0..8].copy_from_slice(&base.to_le_bytes());
+    iov[8..16].copy_from_slice(&len.to_le_bytes());
+    iov
+}
+
+/// Submit one iocb and reap its completion; the `io_event.res`.
+fn run_one(ctx: u64, iocb: &[u8; IOCB_SIZE]) -> Result<i64, &'static str> {
+    let list = [iocb.as_ptr() as u64];
+    if call(Syscall::IoSubmit.raw(), a2(ctx, 1, list.as_ptr() as u64)) != Some(1) {
+        return Err("io_submit of one iocb should return 1");
+    }
+    let mut event = [0u8; IO_EVENT_SIZE];
+    if call(
+        Syscall::IoGetevents.raw(),
+        a3(ctx, 1, 1, event.as_mut_ptr() as u64),
+    ) != Some(1)
+    {
+        return Err("io_getevents should reap the one completion");
+    }
+    Ok(decode_event(&event).2)
 }
 
 /// io_setup(nr_events, &ctx_id) → 0 and a non-zero ctx id written out.
@@ -359,7 +390,7 @@ kernel_test_in!("syscall_abi", smoke_abi_aio_submit_unknown_ctx);
 // ── PREADV / PWRITEV (iovec opcodes) ────────────────────────────────
 //
 // aio_buf carries the iovec-array pointer and aio_nbytes the iovcnt (the
-// PREADV/PWRITEV arms of execute_iocb). Two segments prove the gather/
+// `preadv`/`pwritev` body). Two segments prove the gather/
 // scatter accumulates across iov entries.
 fn smoke_abi_aio_pwritev_preadv_roundtrip() -> TestResult {
     with_memfs("/aiov", "aiov", &[("f", b"")], || {
@@ -427,7 +458,7 @@ kernel_test_in!("syscall_abi", smoke_abi_aio_pwritev_preadv_roundtrip);
 // ── IOCB_FLAG_RESFD → completion bumps the eventfd ──────────────────
 //
 // A submitted iocb with IOCB_FLAG_RESFD names an eventfd in aio_resfd;
-// its synchronous completion must bump that eventfd by 1 (signal_resfd),
+// its synchronous completion must bump that eventfd by 1,
 // so a userspace read(efd, .., 8) sees the count.
 fn smoke_abi_aio_resfd_bumps_eventfd() -> TestResult {
     with_memfs("/aird", "aird", &[("f", b"")], || {
@@ -645,3 +676,153 @@ fn smoke_abi_aio_pgetevents_sigset_rules() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_aio_pgetevents_sigset_rules);
+
+// ── the descriptor's access mode decides what a request may do ──────
+//
+// `aio_read`/`aio_write`: `if (!(file->f_mode & FMODE_READ)) return -EBADF;`
+// and the FMODE_WRITE twin, on a file from `fget`, which does not see an
+// `O_PATH` descriptor.
+fn smoke_abi_aio_honours_access_mode() -> TestResult {
+    with_memfs("/aiom", "aiom", &[("f", b"seed")], || {
+        let ctx = io_setup(8)?;
+        let reader = open_with(b"/aiom/f\0", 0)?;
+        let writer = open_with(b"/aiom/f\0", crate::fd::O_WRONLY)?;
+        let path_only = open_with(b"/aiom/f\0", crate::fd::O_PATH)?;
+
+        let payload = *b"SEED";
+        let mut buf = [0u8; 4];
+        let write_iov = one_iovec(payload.as_ptr() as u64, 4);
+        let read_base = buf.as_mut_ptr() as u64;
+        let read_iov = one_iovec(read_base, 4);
+        let request = |opcode: u16, fd: u32| {
+            let (addr, len) = match opcode {
+                IOCB_CMD_PWRITE => (payload.as_ptr() as u64, 4),
+                IOCB_CMD_PWRITEV => (write_iov.as_ptr() as u64, 1),
+                IOCB_CMD_PREAD => (read_base, 4),
+                _ => (read_iov.as_ptr() as u64, 1),
+            };
+            make_iocb(1, opcode, fd, addr, len, 0)
+        };
+
+        for opcode in [IOCB_CMD_PWRITE, IOCB_CMD_PWRITEV] {
+            for fd in [reader, path_only] {
+                if run_one(ctx, &request(opcode, fd))? != EBADF {
+                    return Err("a write needs a descriptor opened for writing");
+                }
+            }
+        }
+        for opcode in [IOCB_CMD_PREAD, IOCB_CMD_PREADV] {
+            for fd in [writer, path_only] {
+                if run_one(ctx, &request(opcode, fd))? != EBADF {
+                    return Err("a read needs a descriptor opened for reading");
+                }
+            }
+            if run_one(ctx, &request(opcode, reader))? != 4 {
+                return Err("a read through a read-only descriptor should succeed");
+            }
+        }
+        if &buf != b"seed" {
+            return Err("the refused writes must leave the file as it was");
+        }
+        for opcode in [IOCB_CMD_PWRITE, IOCB_CMD_PWRITEV] {
+            if run_one(ctx, &request(opcode, writer))? != 4 {
+                return Err("a write through a write-only descriptor should succeed");
+            }
+        }
+        if run_one(ctx, &request(IOCB_CMD_PREAD, reader))? != 4 || &buf != b"SEED" {
+            return Err("the permitted writes must reach the file");
+        }
+        let _ = call(Syscall::IoDestroy.raw(), a0(ctx));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_aio_honours_access_mode);
+
+/// `aio_fsync` on a file from `fget`: an `O_PATH` descriptor is -EBADF, a
+/// pipe has no fsync, and a regular file is synced.
+fn smoke_abi_aio_fsync_checks_the_file() -> TestResult {
+    with_memfs("/aios", "aios", &[("f", b"seed")], || {
+        let ctx = io_setup(8)?;
+        let file = open_with(b"/aios/f\0", 0)?;
+        let path_only = open_with(b"/aios/f\0", crate::fd::O_PATH)?;
+        let mut pipe = [0i32; 2];
+        if call(Syscall::Pipe2.raw(), a1(pipe.as_mut_ptr() as u64, 0)) != Some(0) {
+            return Err("pipe2 failed");
+        }
+        for opcode in [IOCB_CMD_FSYNC, IOCB_CMD_FDSYNC] {
+            for (fd, expected) in [(file, 0), (path_only, EBADF), (pipe[1] as u32, EINVAL)] {
+                if run_one(ctx, &make_iocb(1, opcode, fd, 0, 0, 0))? != expected {
+                    return Err("an fsync request must answer as fsync(2) does");
+                }
+            }
+        }
+        let _ = call(Syscall::IoDestroy.raw(), a0(ctx));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_aio_fsync_checks_the_file);
+
+/// `eventfd_ctx_fdget`: only an eventfd is told of a completion, and a
+/// request that names anything else is refused before it transfers a byte.
+fn smoke_abi_aio_resfd_must_be_an_eventfd() -> TestResult {
+    with_memfs("/aire", "aire", &[("f", b"seed"), ("g", b"others")], || {
+        let ctx = io_setup(8)?;
+        let target = open_fd(b"/aire/f\0")?;
+        let other = open_fd(b"/aire/g\0")?;
+        let payload = *b"SEED";
+        for (resfd, expected) in [(other, EINVAL), (4242, EBADF)] {
+            let mut iocb = make_iocb(1, IOCB_CMD_PWRITE, target, payload.as_ptr() as u64, 4, 0);
+            iocb[56..60].copy_from_slice(&IOCB_FLAG_RESFD.to_le_bytes());
+            iocb[60..64].copy_from_slice(&resfd.to_le_bytes());
+            if run_one(ctx, &iocb)? != expected {
+                return Err("aio_resfd must name an open eventfd");
+            }
+        }
+        for (fd, content) in [(target, &b"seed"[..]), (other, &b"others"[..])] {
+            let mut buf = [0u8; 16];
+            let read = run_one(
+                ctx,
+                &make_iocb(1, IOCB_CMD_PREAD, fd, buf.as_mut_ptr() as u64, 16, 0),
+            )?;
+            if read != content.len() as i64 || &buf[..content.len()] != content {
+                return Err("a refused request must change neither file");
+            }
+        }
+        let _ = call(Syscall::IoDestroy.raw(), a0(ctx));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_aio_resfd_must_be_an_eventfd);
+
+/// `rw_verify_area`: a negative position, and one the length carries past
+/// `LLONG_MAX`, are -EINVAL for every transfer, whatever backs the file.
+fn smoke_abi_aio_checks_the_offset() -> TestResult {
+    with_setup(|| {
+        let ctx = io_setup(8)?;
+        let fd = match call(Syscall::MemfdCreate.raw(), a1(c"aio".as_ptr() as u64, 0)) {
+            Some(fd) if fd >= 0 => fd as u32,
+            _ => return Err("memfd_create failed"),
+        };
+        let mut buf = *b"data";
+        let base = buf.as_mut_ptr() as u64;
+        let iov = one_iovec(base, 4);
+        for offset in [-1i64, -4, i64::MIN, i64::MAX - 1] {
+            for (opcode, buf, len) in [
+                (IOCB_CMD_PWRITE, base, 4),
+                (IOCB_CMD_PWRITEV, iov.as_ptr() as u64, 1),
+                (IOCB_CMD_PREAD, base, 4),
+                (IOCB_CMD_PREADV, iov.as_ptr() as u64, 1),
+            ] {
+                if run_one(ctx, &make_iocb(1, opcode, fd, buf, len, offset))? != EINVAL {
+                    return Err("an offset outside the file range must be -EINVAL");
+                }
+            }
+        }
+        if run_one(ctx, &make_iocb(1, IOCB_CMD_PWRITE, fd, base, 4, 0))? != 4 {
+            return Err("a write at a valid offset should succeed");
+        }
+        let _ = call(Syscall::IoDestroy.raw(), a0(ctx));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_aio_checks_the_offset);
