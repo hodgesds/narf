@@ -1152,6 +1152,7 @@ pub trait FileOps {
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
+    fn prepare_shared_mmap(&self, offset: u64, len: usize) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
     fn mmap_fault_async(&self, offset: u64) -> FsFuture<'_, u64>;
@@ -1556,7 +1557,13 @@ or a device error; only Unsupported from mmap_backing selects generic file
 fallback. A `MAP_SHARED` `mmap` asks `mmap_shared_backing`, which adds the
 mapping's `PROT_*` bits (as `validate_mmap` left them) for a provider whose
 `f_op->mmap` reads `vm_flags`, as Linux `perf_mmap` does to make a ring
-without `VM_WRITE` overwrite; the default calls `mmap_backing`. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
+without `VM_WRITE` overwrite; the default calls `mmap_backing`. Before it asks,
+it awaits `prepare_shared_mmap`: device memory whose clear or move is still
+pending, which Linux waits for in the first fault. A failed wait fails the
+`mmap` (`EAGAIN` for `TimedOut`); a backing refused as `Busy` while
+`prepare_shared_mmap` has something to wait for again is waited for again, and
+is asked for once more when it has nothing. LINUX-GAP: no signal ends the wait,
+which a fatal one does in Linux's fault. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
 including after fd close, fork and mapping splits: the syscall layer asks once,
 at `mmap`, and records the write and exec limits in the mapping. For a
 `MAP_SHARED` mapping it asks `mmap_shared_max_prot`, which adds the mapping's
@@ -3697,8 +3704,8 @@ Linux UAPI error precedence survives the `FileOps` boundary.
 `FileOps::drm_prime_import_file(dma_buf)` are the type-erased VFS handoff for
 per-open DRM GEM namespaces. The syscall layer owns descriptor allocation;
 the DRM file owns handle lookup/import and may recover its driver-specific
-dma-buf through `FileOps::as_any`. Drivers without a per-open implementation
-return `Unsupported` and retain the card-global compatibility hook.
+dma-buf through `FileOps::as_any`. An export of a handle the open does not hold
+is `NotFound` (`ENOENT`), as is one from a file without an implementation.
 
 `FileOps::drm_execbuf_fence()` hands the descriptor-owning syscall layer the
 exact driver-owned completion object from the calling task's successful DRM

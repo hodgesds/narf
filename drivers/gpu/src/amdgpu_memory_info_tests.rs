@@ -27,7 +27,12 @@ impl Drop for Registered {
 #[derive(Debug)]
 struct NoClear;
 impl gem::VramClear for NoClear {
-    fn clear(&self, _: u64, _: u64) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+    fn clear(
+        &self,
+        _: u64,
+        _: u64,
+        _: Arc<dyn Send + Sync>,
+    ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
         Err(FsError::Unsupported)
     }
 }

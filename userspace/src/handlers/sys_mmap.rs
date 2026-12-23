@@ -513,7 +513,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // `pgoff = off >> PAGE_SHIFT` and so caps it at 2^52. The sum with
     // `len >> PAGE_SHIFT` (also <= 2^52) cannot wrap an unsigned long. Only
     // the raw-pgoff entry points (mmap2/mmap_pgoff) can reach it, and NARF
-    // exposes none.
+    // exposes none. A file's byte range can still end past 2^64: the file
+    // checks below refuse that (`file_mmap_ok`).
 
     // Semantic failures must precede MAP_FIXED replacement: an invalid new
     // mapping never destroys the old one on Linux.
@@ -631,6 +632,15 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         .is_err()
     {
         ctx.set_return(errno_ret(EAGAIN));
+        return;
+    }
+    // `if (!file_mmap_ok(file, inode, pgoff, len)) return -EOVERFLOW;`, ahead
+    // of the switch: the byte range `[offset, offset + len)` that a file or a
+    // driver is given below does not wrap.
+    // LINUX-GAP: a regular file's range is not held to its `s_maxbytes`, and a
+    // `FOP_UNSIGNED_OFFSET` file (DRM, `/dev/mem`) is held to this too.
+    if file.is_some() && offset.checked_add(len).is_none() {
+        ctx.set_return(errno_ret(EOVERFLOW));
         return;
     }
     // do_mmap's `switch (flags & MAP_TYPE)` — for both the file and the
@@ -1166,12 +1176,42 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 crate::mapped_file::revoke_device_frames,
             );
             crate::mapped_file::install_device_refault_wait();
-            let backing = match ops.mmap_shared_backing(offset, len as usize, prot) {
-                Ok(backing) => Some(backing),
-                Err(narf_filesystem::FsError::Unsupported) => None,
-                Err(error) => {
-                    ctx.set_return(errno_ret(copy_fs_errno(error)));
-                    return;
+            let mut asked_again = false;
+            let backing = loop {
+                // Device memory still being cleared or moved is not the
+                // caller's to see yet: wait, as Linux's first fault does.
+                // LINUX-GAP: that fault waits without a limit and a fatal
+                // signal ends it. This wait gives up after the provider's
+                // limit, as EAGAIN, and no signal ends it sooner.
+                if let Some(ready) = ops.prepare_shared_mmap(offset, len as usize) {
+                    match poll_blocking(ready) {
+                        Some(Ok(())) => {}
+                        Some(Err(narf_filesystem::FsError::TimedOut)) => {
+                            ctx.set_return(errno_ret(EAGAIN));
+                            return;
+                        }
+                        Some(Err(error)) => {
+                            ctx.set_return(errno_ret(copy_fs_errno(error)));
+                            return;
+                        }
+                        None => {
+                            ctx.set_return(errno_ret(EIO));
+                            return;
+                        }
+                    }
+                }
+                match ops.mmap_shared_backing(offset, len as usize, prot) {
+                    Ok(backing) => break Some(backing),
+                    Err(narf_filesystem::FsError::Unsupported) => break None,
+                    // More such work was queued since the wait. It may be
+                    // done again already: ask once more then.
+                    Err(narf_filesystem::FsError::Busy)
+                        if ops.prepare_shared_mmap(offset, len as usize).is_some()
+                            || !core::mem::replace(&mut asked_again, true) => {}
+                    Err(error) => {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
+                    }
                 }
             };
             if let Some(narf_filesystem::MmapBacking {
@@ -2404,6 +2444,84 @@ mod tests {
     }
     kernel_test_in!("userspace", smoke_mmap_file_switch_order);
 
+    /// `file_mmap_ok`: a file range that ends past 2^64 is EOVERFLOW, whatever
+    /// its mapping type, and maps nothing. The same descriptor maps from its
+    /// start.
+    fn smoke_mmap_refuses_a_wrapping_file_range() -> TestResult {
+        const BASE: u64 = 0x0000_3890_0000_0000;
+        const LAST_PAGE: u64 = u64::MAX & !0xfff;
+        const MAP_SHARED: u64 = 0x01;
+        const MAP_PRIVATE: u64 = 0x02;
+        const MAP_FIXED: u64 = 0x10;
+
+        // SAFETY: the test owns this user root until it removes every VMA
+        // below.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+        crate::fd::__test_reset();
+        let Some(fd) = crate::fd::install(
+            TASK,
+            crate::fd::FdEntry {
+                ops: Arc::new(TestFile {
+                    bytes: IrqSafeSpinLock::new(vec![0; 4096]),
+                    writes: AtomicUsize::new(0),
+                }),
+                offset: 0,
+                flags: 0,
+                status_flags: crate::fd::O_RDWR,
+            },
+        ) else {
+            crate::fd::__test_reset();
+            *USER_AS.lock() = None;
+            return TestResult::Fail("could not install a test file descriptor");
+        };
+        let invoke = |offset: u64, len: u64, flags: u64| {
+            let mut ctx = TestCtx {
+                args: SyscallArgs {
+                    arg0: BASE,
+                    arg1: len,
+                    arg2: 3, // PROT_READ | PROT_WRITE
+                    arg3: flags | MAP_FIXED,
+                    arg4: u64::from(fd),
+                    arg5: offset,
+                },
+                ret: None,
+            };
+            sys_mmap(&mut ctx);
+            ctx.ret
+                .filter(|ret| ret.status == SyscallReturn::OK)
+                .map(|ret| ret.value as i64)
+        };
+        let shared = invoke(LAST_PAGE, 4096, MAP_SHARED);
+        let two_pages = invoke(LAST_PAGE - 4096, 8192, MAP_SHARED);
+        let private = invoke(LAST_PAGE, 4096, MAP_PRIVATE);
+        let no_type = invoke(LAST_PAGE, 4096, 0);
+        let mapped = aspace.perms_covering(VirtAddr::new(BASE), 4096).is_some();
+        let from_start = invoke(0, 4096, MAP_SHARED);
+        let _ = aspace.unmap_region(VirtAddr::new(BASE));
+        crate::mapped_file::unmap_current(BASE);
+        crate::fd::__test_reset();
+        *USER_AS.lock() = None;
+
+        if [shared, two_pages, private, no_type] != [Some(-EOVERFLOW); 4] {
+            return TestResult::Fail("a file range past 2^64 was not refused with EOVERFLOW");
+        }
+        if mapped {
+            return TestResult::Fail("a refused file range left a mapping");
+        }
+        if from_start != Some(BASE as i64) {
+            return TestResult::Fail("the file did not map from its start");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace", smoke_mmap_refuses_a_wrapping_file_range);
+
     /// A shared mapping's backing as a driver's `f_op->mmap` prepares it,
     /// noting whether the address space's SysV mapping transaction was free
     /// while it ran.
@@ -2517,6 +2635,146 @@ mod tests {
         "userspace",
         smoke_mmap_fixed_shared_backing_outside_sysv_transaction
     );
+
+    /// Device memory whose clear lands after `steps` waits, or whose wait
+    /// fails: `mmap_shared_backing` refuses it as `Busy` until then, and
+    /// `late` times more with nothing left to wait for.
+    struct PendingBackingProbe {
+        steps: AtomicUsize,
+        late: AtomicUsize,
+        fails: Option<FsError>,
+        calls: AtomicUsize,
+    }
+
+    impl FileOps for PendingBackingProbe {
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::ReadOnly) })
+        }
+
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 4096,
+                blocks: 8,
+                mode: Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+
+        fn prepare_shared_mmap<'a>(
+            &'a self,
+            _offset: u64,
+            _len: usize,
+        ) -> Option<FsFuture<'a, ()>> {
+            if self.steps.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            Some(Box::pin(async move {
+                if let Some(error) = self.fails {
+                    return Err(error);
+                }
+                self.steps.fetch_sub(1, Ordering::Relaxed);
+                Ok(())
+            }))
+        }
+
+        fn mmap_shared_backing(
+            &self,
+            _offset: u64,
+            _len: usize,
+            _prot: u32,
+        ) -> Result<narf_filesystem::MmapBacking, FsError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.steps.load(Ordering::Relaxed) != 0 {
+                return Err(FsError::Busy);
+            }
+            if self.late.load(Ordering::Relaxed) != 0 {
+                self.late.fetch_sub(1, Ordering::Relaxed);
+                return Err(FsError::Busy);
+            }
+            // Past the wait: the refusal the caller sees tells it was reached.
+            Err(FsError::InvalidData)
+        }
+    }
+
+    /// A shared mapping waits for device memory that is still being cleared
+    /// or moved, again when more such work follows, and never reports it as
+    /// EBUSY, not even when the work ends between the refusal and the next
+    /// wait. Memory that stays busy with nothing to wait for is EBUSY. A wait
+    /// that fails is the mmap's error (EAGAIN when it took too long), and the
+    /// pages are not asked for.
+    fn smoke_mmap_shared_waits_for_pending_device_memory() -> TestResult {
+        const BASE: u64 = 0x0000_3790_0000_0000;
+        const MAP_SHARED: u64 = 0x01;
+        const MAP_FIXED: u64 = 0x10;
+
+        // SAFETY: the test owns this user root and maps nothing it keeps.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+
+        let run = |steps: usize, late: usize, fails: Option<FsError>| {
+            crate::fd::__test_reset();
+            let probe = Arc::new(PendingBackingProbe {
+                steps: AtomicUsize::new(steps),
+                late: AtomicUsize::new(late),
+                fails,
+                calls: AtomicUsize::new(0),
+            });
+            let fd = crate::fd::install(
+                TASK,
+                crate::fd::FdEntry {
+                    ops: Arc::clone(&probe) as Arc<dyn FileOps>,
+                    offset: 0,
+                    flags: 0,
+                    status_flags: crate::fd::O_RDWR,
+                },
+            )?;
+            let errno = mmap_errno(SyscallArgs {
+                arg0: BASE,
+                arg1: 4096,
+                arg2: 3, // PROT_READ | PROT_WRITE
+                arg3: MAP_SHARED | MAP_FIXED,
+                arg4: u64::from(fd),
+                ..SyscallArgs::default()
+            });
+            Some((errno, probe.calls.load(Ordering::Relaxed)))
+        };
+        let idle = run(0, 0, None);
+        let waited = run(1, 0, None);
+        let waited_twice = run(2, 0, None);
+        let done_meanwhile = run(1, 1, None);
+        let busy = run(0, 2, None);
+        let lost = run(1, 0, Some(FsError::NoDevice));
+        let too_long = run(1, 0, Some(FsError::TimedOut));
+        let _ = aspace.unmap_region(VirtAddr::new(BASE));
+        crate::mapped_file::unmap_current(BASE);
+        crate::fd::__test_reset();
+        *USER_AS.lock() = None;
+
+        if idle != Some((Some(EINVAL), 1)) {
+            return TestResult::Fail("device memory with nothing pending was not asked for once");
+        }
+        if waited != Some((Some(EINVAL), 1)) || waited_twice != Some((Some(EINVAL), 2)) {
+            return TestResult::Fail("a shared mapping did not wait for pending device memory");
+        }
+        if done_meanwhile != Some((Some(EINVAL), 2)) || busy != Some((Some(EBUSY), 2)) {
+            return TestResult::Fail("memory busy with nothing to wait for");
+        }
+        if lost != Some((Some(ENODEV), 0)) || too_long != Some((Some(EAGAIN), 0)) {
+            return TestResult::Fail("a failed wait was not the mmap's error");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace", smoke_mmap_shared_waits_for_pending_device_memory);
 
     fn smoke_mmap_fixed_noreplace_is_non_destructive() -> TestResult {
         const BASE: u64 = 0x0000_3300_0000_0000;

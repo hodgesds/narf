@@ -745,7 +745,8 @@ The checks follow `ksys_mmap_pgoff` and `do_mmap`: the offset, the
 descriptor and `MAP_HUGETLB`; the zero length; `READ_IMPLIES_EXEC`; the
 length's rounding; `get_unmapped_area` (the fixed address's range,
 alignment, floor and `MAP_FIXED_NOREPLACE`, or a free gap); `MAP_LOCKED`'s
-privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); the mapping
+privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); a file range that
+ends past 2^64 (`file_mmap_ok`, `EOVERFLOW`); the mapping
 type (`EINVAL`; an anonymous mapping has no `MAP_SHARED_VALIDATE`); for a
 file, `MAP_SHARED_VALIDATE` with a flag outside `LEGACY_MAP_MASK`
 (`EOPNOTSUPP`; `MAP_SHARED` drops such flags), the access mode (`EACCES`),
