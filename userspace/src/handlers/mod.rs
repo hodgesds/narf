@@ -60,6 +60,12 @@ include!("core.inc.rs");
 include!("compat.inc.rs");
 include!("sched_policy.inc.rs");
 
+mod checked_path;
+pub(crate) use checked_path::{
+    is_walked, walk_empty_path, walk_fd_link, walk_literal_path, walk_path, walk_path_at,
+    CheckedPath,
+};
+
 pub(crate) mod mount_types;
 mod overlay_cred;
 pub(crate) mod remote_vm;

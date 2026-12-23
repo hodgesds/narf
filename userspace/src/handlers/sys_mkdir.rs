@@ -20,15 +20,22 @@ pub(crate) fn sys_mkdir(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    mkdir_path(ctx, &path, args.arg1 as u32);
+    mkdir_path(ctx, &path, WalkStart::default(), args.arg1 as u32);
 }
 
-pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
+/// `start` is where the walk of `raw_path` starts: see [`walk_path`].
+pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkStart, mode: u32) {
     if raw_path.is_empty() {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    let path = resolve_from_pin(current_task_id(), raw_path);
+    let path = match walk_path(current_task_id(), raw_path, start) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // Normalise trailing slashes; `mkdir("/")` (or any path that resolves
     // to the root) always already exists.
     let path_ref: &str = {

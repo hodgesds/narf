@@ -132,8 +132,12 @@ uses guarded user copies before publishing the handler's PC/SP/LR. `rt_sigreturn
 snapshots the user frame once and validates user addresses, alignment, context
 records and EL0-only PSTATE before restoring GPR/FP state. It never restores
 kernel domain-control state from user memory. The existing NARF non-restorer
-signal entry remains separate. A syscall already rewound for a blocking park
-uses restart-pending signal delivery; completed syscalls are not restarted.
+signal entry remains separate. On both architectures a signal frame is written
+and read back with a check of the whole range, by `narf_userspace::signal_frame`
+or by the restorer-based aarch64 code itself: one that is not in user memory is
+refused, and the task takes a forced SIGSEGV. A syscall already rewound for a
+blocking park uses restart-pending signal delivery; completed syscalls are not
+restarted.
 Both architectures' frame writers obtain the pre-handler signal mask from
 `narf_userspace::signal_mask_for_delivery` and publish it in `uc_sigmask`.
 The userspace sigreturn layer imports the user-edited mask with guarded access

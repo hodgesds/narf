@@ -2192,8 +2192,10 @@ fn smoke_abi_fdio_pipe_buf_atomicity() -> TestResult {
         }
         let rd = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
         let wr = i32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]) as u64;
-        // Fill the pipe to capacity (64 KiB) with 4 KiB atomic chunks.
-        let chunk = [0x5Au8; 4096];
+        // Fill the pipe to capacity (64 KiB) with 4 KiB atomic chunks. The buffers
+        // are on the heap, or this frame would head the longest call path of the
+        // image (`build/frame-worst-path.txt`).
+        let chunk = alloc::vec![0x5Au8; 4096];
         for _ in 0..16 {
             if call(
                 Syscall::Write.raw(),
@@ -2228,7 +2230,7 @@ fn smoke_abi_fdio_pipe_buf_atomicity() -> TestResult {
         }
         // Large writes also need a free page slot; an offset at the head
         // cannot be reused as tail space (Linux fs/pipe.c::pipe_write).
-        let big = [0xA5u8; 8192];
+        let big = alloc::vec![0xA5u8; 8192];
         if call(
             Syscall::Write.raw(),
             a2(wr, big.as_ptr() as u64, big.len() as u64),
@@ -2236,7 +2238,7 @@ fn smoke_abi_fdio_pipe_buf_atomicity() -> TestResult {
         {
             return Err("large write reused an occupied head slot");
         }
-        let mut rest = [0u8; 4096 - 50];
+        let mut rest = alloc::vec![0u8; 4096 - 50];
         if call(
             Syscall::Read.raw(),
             a2(rd, rest.as_mut_ptr() as u64, rest.len() as u64),

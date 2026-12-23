@@ -413,6 +413,15 @@ falls back to the `io_submit`/`io_getevents` syscall path. The input/output
 `aio_context_t` word must be zero on entry, is nonzero on success, and the
 context page is removed by `io_destroy(2)` or address-space teardown.
 
+An iocb names its file as the positional system calls do (`fget`): an `O_PATH`
+descriptor is not open, PREAD/PREADV need a descriptor opened for reading and
+PWRITE/PWRITEV one opened for writing, and the transfer is the body `pread64`,
+`pwrite64`, `preadv` and `pwritev` run, with its `rw_verify_area` offset rule,
+`RLIMIT_FSIZE`, seal and swap-file checks. FSYNC/FDSYNC are `fsync(2)` and
+`fdatasync(2)`. `aio_resfd` must be an eventfd (`-EINVAL` otherwise, `-EBADF`
+when it is not open); a request that names it or its file wrongly does no I/O.
+These errors are reported in the request's `io_event.res`.
+
 `uname(2)` presents the Linux compatibility identity: `sysname` is `Linux`,
 while the NARF build identity remains visible in the release and version
 fields. This lets Linux services select their normal code paths without
@@ -1356,6 +1365,15 @@ allocating a payload staging vector. Fanotify removes a selected event on a copy
 reserves its object-fd numbers invisibly and publishes those fds only after the
 complete metadata copy succeeds; EFAULT therefore cannot leak an object fd.
 
+A fanotify event's descriptor is of the object that was marked, taken when
+`fanotify_mark` found it in the caller's mount namespace and allowed it to be
+read; no path is looked up again. A mark holds that inode without keeping its
+superblock active, so an unmount goes ahead and later events of the mark carry
+no descriptor. Only regular files and directories get one. A group made with
+`FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged caller can
+make, always reads `FAN_NOFD`; the information records Linux appends are not
+implemented.
+
 Each fd slot references a separate shared open-file-description object for
 file position and mutable status flags. `dup*`, `F_DUPFD`, fork inheritance,
 and `SCM_RIGHTS` alias that object, while `FD_CLOEXEC` remains per descriptor;
@@ -1710,6 +1728,8 @@ Handlers, ptrace signal stops, sigwait and signalfd atomically select and dequeu
 instance with its queued payload. A stale selection does not manufacture an
 SI_USER delivery. Queue locks are released before writing a user signal frame;
 the dequeued instance cannot be consumed by another thread during that write.
+Trap code writes and reads that frame with `signal_frame::{write, write_bytes,
+read, read_bytes}`, which refuse a range that is not all user memory.
 If frame construction fails, the instance remains consumed and the task takes
 forced SIGSEGV, matching Linux `signal_setup_done` / `force_sigsegv`. A blocked
 or ignored SIGSEGV is reset to default and unblocked; failure to construct a
@@ -2012,7 +2032,8 @@ caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
 root and reaches a separately mounted `/usr`. An interpreter that cannot be
 resolved fails the `execve` with `ENOENT`; one on a `noexec` mount fails it
-with `EACCES` (`do_open_execat`'s `path_noexec`).
+with `EACCES` (`do_open_execat`'s `path_noexec`), and a walk to it that is refused
+or cannot be carried out with its own errno (`EACCES`, `ELOOP`, `EIO`).
 The chmod/chown syscall families resolve relative `*at` paths through a real
 directory fd, reject invalid flags and dirfd shapes with Linux errnos, and
 follow the final symlink unless `AT_SYMLINK_NOFOLLOW` selects the link inode.
@@ -2555,16 +2576,40 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
-`open(2)`, `openat(2)`, `openat2(2)`, `link(2)`, `linkat(2)`, `chdir(2)` and
-`chroot(2)` need search permission on every directory their walk looks a name
-up in, symlinks included, and answer `EACCES`
-(`resolve_from_pin_searchable`). The walk records the directories
-(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. Nothing
-above the directory of `dirfd`, the working directory or the target of a
-`/proc` magic link is checked, since Linux does not walk there; NARF reaches a
-`dirfd` and a magic link's target by name, and leaves the way unchecked only
-when the name leads to the object held. The check is on the walk; `open` and
-`link` then look the resolved path up again.
+Every system call that takes a path needs search permission on every directory
+its walk looks a name up in, symlinks included, and answers `EACCES`, for a name
+that is not there too (`walk_path`, `walk_path_at`; `resolve_dir_from_pin_searchable`
+for `chdir(2)` and `chroot(2)`). The walk records the directories
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. `access(2)`
+without `AT_EACCESS` searches with the caller's real ids and what capabilities go
+with them, and follows another process's `/proc/<pid>/fd/N` by them, at the end of
+a symlink as well. A name that ends in `/`, `/.` or `/..` is followed first and
+then has to be a directory, so that `ENOTDIR` or `ENOENT` is told only to a caller
+who may go where a symlink leads. `execve(2)` checks the way to a `#!` interpreter
+and to a `PT_INTERP` one alike. Nothing above the directory of `dirfd`, the working directory or the
+target of a `/proc` magic link is checked, since Linux does not walk there; NARF
+reaches a `dirfd` and a magic link's target by name, and a working directory too
+once the dcache has let go of its dentry or one above it (`search_by_name`), and
+leaves the way unchecked only when the name leads to the object held. A copied
+mount namespace takes the root and the working directory of the task that made it
+along to the copies of their mounts (`move_fs_paths_into_copy`), so that its walks
+start there. Walks that the kernel makes for itself (usermode helpers, the program started at boot, core files) are not
+checked here.
+The result is a `CheckedPath`: the path, and the directory and last component
+the walk ended at, listed under the task while the value lives. Lookups by name
+(`current_resolve_absolute`, `current_resolve_parent_absolute`,
+`resolve_parent_dir_async`, `resolve_dir_absolute`) find it there and go on from
+that directory, so that a directory or symlink that is put in the way after the
+check is not used; a path whose middle was missing stays missing, and a directory
+found in the place of the one walked to is refused (`HeldInode::is_another`).
+The flags, id, filesystem and superblock reference of the mount
+(`current_mount_flags_at`, `current_mount_identity_at`, `current_fs_arc_at`,
+`mount_reference_at`) are those of the one the walk ended on, with the flags it
+has now; whether something is mounted on a last component that is no directory
+only the mount table says. Landlock finds the directories above by a walk of its
+own, which has to end at the inode that the call uses. The calls that change the
+mount table, which is keyed by path, keep the path alone: the value holds a
+reference on the superblock, whose shutdown would wait for it.
 `linkat(2)` checks the directory that gains the name alike for a source named
 by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
 name, a read-only mount, a source on another mount, write and search
@@ -2583,10 +2628,15 @@ Opening a directory other than with `O_PATH` needs read permission on it
 caller's own `/proc/<pid>/fd`. `O_CREAT` of a name that is not there is `EROFS`
 on a read-only mount, before write permission on the directory is asked, and
 an existing file still opens there for reading. `bind(2)` of a pathname
-`AF_UNIX` address asks for its node what `mknod(2)` does: `EROFS` on a
-read-only mount, then Landlock, then write and search permission on the
-directory (`EACCES`), all before the socket's own `EINVAL` for one that is
-bound already. A core file is not written to a read-only mount.
+`AF_UNIX` address asks for its node what `mknod(2)` does: the walk to the
+directory (`ENOENT`, `ENOTDIR`, `EACCES`), `EADDRINUSE` for a name that is taken,
+`EROFS` on a read-only mount, then Landlock, then write and search permission on
+the directory (`EACCES`), all before the socket's own `EINVAL` for one that is
+bound already. The socket is registered under the node that was made there,
+whatever its pathname leads to by then. `connect(2)` and `sendto(2)` to a pathname need write permission
+on what is there as well (`EACCES`), ahead of `ECONNREFUSED` and `EPROTOTYPE`; a
+send to the connected peer looks nothing up. A core file is not written to a
+read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
@@ -2595,7 +2645,10 @@ relaxation for a caller privileged over the mount is not offered.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
 open permission and flag handling, while anonymous descriptors retain a live
-reference to their object. `O_NOFOLLOW` preserves the final devtmpfs link and
+reference to their object. A regular file, directory or device node whose name
+is gone, or that never had one, is reopened as an object too, and is asked for
+its inode permissions, a writable mount, the device controller and its inode
+flags like any other open. `O_NOFOLLOW` preserves the final devtmpfs link and
 `RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`.
 A followed proc-fd link lands on the descriptor's file for the path `stat`
 family and `access(2)` too (`stat("/dev/stdin")` with standard input a pipe
@@ -2627,9 +2680,8 @@ outside the caller's root comes back marked host-anchored instead.
 `openat2`'s `RESOLVE_*` scope checks are dentry / mount-id comparisons against the scope root pin (`ResolveScope.root_pin`):
 BENEATH / IN_ROOT is dentry ancestry, NO_XDEV is the mount id unchanged
 from the dirfd's mount. A pin whose mount was unmounted falls back to
-the legacy string funnel (`resolve_cwd_path`), and downstream VFS calls
-still take host strings and re-resolve them — a remaining TOCTOU window
-a follow-up lane closes by threading the dentry through.
+the legacy string funnel (`resolve_cwd_path`). Downstream VFS calls take host
+strings; for a `CheckedPath` they start where its walk ended (see above).
 Executable magic-link stat follows Linux's retained `mm->exe_file` object
 (`kernel/fork.c::get_task_exe_file`, `fs/proc/base.c::proc_exe_link` and
 `proc_pid_get_link`, `fs/namei.c::nd_jump_link`; reference HEAD
@@ -3518,10 +3570,10 @@ whoever's job that is.
   so the bytes join each overlapped page and its snapshot together and file,
   page and snapshot agree on the last writer. The wait for the lock is
   killable like the write itself; a killed write finishes, lock and report
-  included, in the background. The out-of-lock transfers — `copy_file_range`
-  fallback, `sendfile`/`splice` sink, the AIO `io_submit` PWRITE/PWRITEV and
-  eventfd-resfd helpers — fold their bytes in afterwards with a stamp taken
-  before the write: the bytes join the snapshot unless a batch held or wrote
+  included, in the background. An AIO `io_submit` PWRITE/PWRITEV is the same
+  operation. The out-of-lock transfers — the `copy_file_range` fallback and
+  the `sendfile`/`splice` sink — fold their bytes in afterwards with a stamp
+  taken before the write: the bytes join the snapshot unless a batch held or wrote
   the page after the stamp, in which case the page is left dirty and is
   written again; and while such a write is in flight, a batch that completes
   does not settle a page it wrote (call it clean, list it for reuse, free it)
@@ -3543,7 +3595,7 @@ whoever's job that is.
   file reference under them — an entry that may hold a file's last
   reference is parked and dropped at the next point that holds no lock
   (`munmap`, teardown, the flusher, every sync).
-- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, the AIO PREAD helper, a
+- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, kernel AIO reads, a
   private file fault, an eager private mapping and the `execve` image reads
   take, for every cached page in range, the bytes that differ from its
   snapshot, so they see a `MAP_SHARED` store that has not been written back.
@@ -3602,7 +3654,7 @@ whoever's job that is.
 - A background write error is reported to the first `fsync`/`msync` caller of
   the file, not once to every open file description (`errseq_t` keeps a
   cursor per `struct file`).
-- The out-of-lock write paths (AIO, `copy_file_range` fallback,
+- The out-of-lock write paths (`copy_file_range` fallback,
   `sendfile`/`splice` sink) are not ordered against a batch, a truncate or a
   hole punch of the same file. Their bytes are never lost (a racing batch's
   older image is rewritten by the next pass), but the file may hold the

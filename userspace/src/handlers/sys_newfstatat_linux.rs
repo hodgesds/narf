@@ -126,7 +126,8 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
         // empty name against the anchor, so AT_FDCWD stats the cwd and any
         // other negative value is `path_init`'s fdget failure.
         if dirfd == linux_compat::AT_FDCWD {
-            stat_linux_path(ctx, ".", stat_out, follow_final);
+            let start = WalkStart::cwd(current_task_id());
+            stat_linux_path(ctx, ".", start, stat_out, follow_final);
         } else {
             ctx.set_return(errno_ret(EBADF));
         }
@@ -152,7 +153,7 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
     // runtime journal and subsequently validates directory entries through
     // `newfstatat(parent_fd, "system.journal", AT_SYMLINK_NOFOLLOW)`; treating
     // that name as cwd-relative made it lose the file it had just created.
-    let effective = match resolve_at_path(current_task_id(), dirfd as i64, &raw) {
+    let (effective, start) = match resolve_at_path_from(current_task_id(), dirfd as i64, &raw) {
         Ok(path) => path,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -164,5 +165,5 @@ pub(crate) fn sys_newfstatat_linux(ctx: &mut dyn TrapContext) {
     // `newfstatat(AT_FDCWD, "/missing", NULL, 0)` is -ENOENT. (This file
     // carried a LINUX-GAP saying the opposite until the shared helper was
     // reordered.)
-    stat_linux_path(ctx, &effective, stat_out, follow_final);
+    stat_linux_path(ctx, &effective, start, stat_out, follow_final);
 }

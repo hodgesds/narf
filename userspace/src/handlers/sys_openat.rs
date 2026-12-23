@@ -62,16 +62,18 @@ pub(crate) fn openat_path(
     // to the same detached mount, exactly like Linux's fd_reopen helper.
     if dirfd >= 0 && path_str == "." {
         let mount = fd::with_table(task, |t| {
-            t.get(dirfd as u32)
-                .and_then(|entry| entry.ops.mount_object_id().map(|_| entry.ops.clone()))
+            let ops = &t.get(dirfd as u32)?.ops;
+            ops.mount_object_id()?;
+            Some((ops.clone(), t.description(dirfd as u32)?))
         })
         .flatten();
-        if let Some(ops) = mount {
+        if let Some((ops, source)) = mount {
             // `O_PATH` opens nothing (`do_dentry_open`).
             let denied = if flags & crate::fd::O_PATH as u64 != 0 {
                 Ok(0)
             } else {
-                crate::landlock::detached_open(task, &*ops)
+                may_reopen(task, &*ops, &source, flags)
+                    .and_then(|()| crate::landlock::detached_open(task, &*ops))
             };
             let denied = match denied {
                 Ok(denied) => denied,

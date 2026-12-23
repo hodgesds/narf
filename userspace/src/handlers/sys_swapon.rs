@@ -41,7 +41,7 @@ fn open_area(name: u64) -> Result<(alloc::string::String, Arc<dyn FileOps>), i64
     if kind == FileType::Dir {
         return Err(EISDIR);
     }
-    let path = resolve_vfs_symlink_path(&found.path, true).unwrap_or(found.path);
+    let path = found.path;
     let ops = resolve_file_absolute_ext(&path, true).ok_or(ENOENT)?;
     let device = matches!(kind, FileType::Block | FileType::Special);
     // A device node on a read-only mount may be opened for writing. A mount
@@ -97,7 +97,7 @@ fn open_area(name: u64) -> Result<(alloc::string::String, Arc<dyn FileOps>), i64
     {
         return Err(EACCES);
     }
-    Ok((path, ops))
+    Ok((path.into_path(), ops))
 }
 
 /// The registered block devices that a claim on the block node `device`

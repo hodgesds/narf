@@ -35,24 +35,33 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
             return;
         }
     }
+    match write_at(task, &endpoint, ptr, requested, offset) {
+        Ok(written) => ctx.set_return(SyscallReturn::ok(written as u64)),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
+    }
+}
+
+/// `vfs_write(file, buf, count, &pos)` with a position of the caller's own:
+/// everything after `ksys_pwrite64`'s FMODE_PWRITE test. An `io_submit(2)`
+/// PWRITE is the same transfer, so it runs here too. The result is the bytes
+/// written or a positive errno.
+pub(super) fn write_at(
+    task: u64,
+    endpoint: &super::CopyFdEndpoint,
+    ptr: u64,
+    requested: usize,
+    offset: u64,
+) -> Result<usize, i64> {
     if !endpoint.writable() {
-        ctx.set_return(errno_ret(EBADF));
-        return;
+        return Err(EBADF);
     }
-    if let Err(errno) = validate_rw_user_range(ptr, requested) {
-        ctx.set_return(errno_ret(errno as i64));
-        return;
-    }
+    validate_rw_user_range(ptr, requested).map_err(|errno| errno as i64)?;
     // vfs_write -> rw_verify_area: offset + count past LLONG_MAX is -EINVAL
     // (`pwrite(fd, buf, 1, INT64_MAX)`), checked on the uncapped count.
-    if let Err(errno) = rw_verify_area_file(endpoint.ops.as_ref(), offset, requested) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
+    rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
     if count == 0 {
-        ctx.set_return(SyscallReturn::ok(0));
-        return;
+        return Ok(0);
     }
 
     // Bounded chunks, as in `sys_write` — see the note in `sys_pread64` for
@@ -62,17 +71,10 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
     let mut offset = offset;
     // RLIMIT_FSIZE against the EXPLICIT offset — pwrite never appends, so
     // there is no i_size to consult.
-    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
-    let count = match fsize_check_write(task, offset, count, || endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File) {
-        Ok(c) => c,
-        Err(errno) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
+    swapfile_check(endpoint.ops.as_ref())?;
+    let count = fsize_check_write(task, offset, count, || {
+        endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
+    })?;
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
         // SAFETY: the complete source range passed validate_rw_user_range;
@@ -81,8 +83,7 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
             Ok(bytes) => bytes,
             Err(errno) => {
                 if total == 0 {
-                    ctx.set_return(errno_ret(errno as i64));
-                    return;
+                    return Err(errno as i64);
                 }
                 break;
             }
@@ -95,38 +96,31 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
         let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
         {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
-            Err(crate::killable_wait::Killed) => {
-                ctx.set_return(errno_ret(EINTR));
-                return;
-            }
+            Err(crate::killable_wait::Killed) => return Err(EINTR),
         };
         let written = match outcome {
             Ok(0) => break,
             Ok(n) if n <= payload.len() => n,
             Ok(_) => {
                 if total == 0 {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
+                    return Err(EINVAL);
                 }
                 break;
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
-                ctx.set_return(errno_ret(EAGAIN));
-                return;
+                return Err(EAGAIN);
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 raise_signal_pending(task, 13); // SIGPIPE even after a prefix
                 if total == 0 {
-                    ctx.set_return(errno_ret(EPIPE));
-                    return;
+                    return Err(EPIPE);
                 }
                 break;
             }
             Err(error) => {
                 if total == 0 {
-                    ctx.set_return(errno_ret(copy_fs_errno(error)));
-                    return;
+                    return Err(copy_fs_errno(error));
                 }
                 break;
             }
@@ -141,5 +135,5 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
     if total != 0 {
         crate::mqueue::notify_modify_description(&endpoint.description);
     }
-    ctx.set_return(SyscallReturn::ok(total as u64));
+    Ok(total)
 }

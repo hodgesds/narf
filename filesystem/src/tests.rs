@@ -4359,6 +4359,10 @@ static FUSE_OPEN_ENOSYS_COUNT: core::sync::atomic::AtomicU8 = core::sync::atomic
 static FUSE_OPENDIR_ENOSYS_COUNT: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
+/// Node `FUSE_BACKED_NODE + id` is a file the emulated daemon opens onto the
+/// passthrough backing `id`.
+const FUSE_BACKED_NODE: u64 = 0x1000;
+
 fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     use crate::fuse::*;
     let hdr: FuseInHeader = pod_from_bytes(req)?;
@@ -4403,7 +4407,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                 max_pages: 32,
                 map_alignment: 0,
                 flags2: init.flags2,
-                max_stack_depth: 0,
+                max_stack_depth: 1,
                 request_timeout: 1,
                 unused: [0; 11],
             };
@@ -4413,14 +4417,22 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         1 => {
             let name_len = body.iter().position(|&b| b == 0).unwrap_or(body.len());
             let name = core::str::from_utf8(&body[..name_len]).unwrap_or("");
-            if hdr.nodeid == FUSE_ROOT_ID && (name == "hello" || name == "sym") {
+            // `backed-1` and `backed-2` open onto the backing with that id.
+            let nodeid = match name {
+                "hello" => Some(2),
+                "sym" => Some(5),
+                "backed-1" => Some(FUSE_BACKED_NODE + 1),
+                "backed-2" => Some(FUSE_BACKED_NODE + 2),
+                _ => None,
+            };
+            if let (FUSE_ROOT_ID, Some(nodeid)) = (hdr.nodeid, nodeid) {
                 let mut attr = file_attr;
                 if name == "sym" {
                     attr.mode = S_IFLNK | 0o777;
                     attr.size = 5;
                 }
                 let out = FuseEntryOut {
-                    nodeid: if name == "sym" { 5 } else { 2 },
+                    nodeid,
                     generation: 1,
                     attr,
                     ..Default::default()
@@ -4452,10 +4464,11 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                 }
                 return Some(fuse_reply(unique, -38, &[]));
             }
+            let backing = hdr.nodeid.saturating_sub(FUSE_BACKED_NODE);
             let out = FuseOpenOut {
                 fh: 0x42,
-                open_flags: 0,
-                padding: 0,
+                open_flags: if backing != 0 { FOPEN_PASSTHROUGH } else { 0 },
+                padding: backing as u32,
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&out)))
         }
@@ -5996,7 +6009,7 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             return;
         }
         let backing: Arc<dyn FileOps> = Arc::new(Backing);
-        let id = match client_conn.register_backing(Arc::clone(&backing)) {
+        let id = match client_conn.register_backing(Arc::clone(&backing), true, true) {
             Ok(id) => id,
             Err(_) => {
                 DONE.store(3, Ordering::Relaxed);
@@ -6009,7 +6022,7 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             padding: id as u32,
         };
         match client_conn.backing_for_open(&open) {
-            Ok(Some(found)) if Arc::ptr_eq(&found, &backing) => {}
+            Ok(Some(found)) if Arc::ptr_eq(&found.file, &backing) => {}
             _ => {
                 DONE.store(4, Ordering::Relaxed);
                 return;
@@ -6038,6 +6051,97 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_passthrough_backing_registry);
+
+/// A passthrough file gives no more access than the descriptor its server
+/// registered had, and no file is stacked on itself: a connection's own files
+/// are too deep to back it.
+fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::overlayfs::OverlayFs;
+    use crate::{FileOps, FsError, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static DONE: AtomicU8 = AtomicU8::new(0);
+
+    async fn check(conn: &FuseConnection, fs: &FuseFs) -> Result<(), u8> {
+        let store = MemFs::with_seeds("fuse-backing", &[("f", b"back")]);
+        let backing: Arc<dyn FileOps> = store.root().lookup("f").ok_or(2)?;
+        // No connection may be a backing's before its depth is known.
+        let early = FuseFs::new("fuse-early", Arc::new(FuseConnection::new()));
+        if early.root().fs_stack_depth() != 2 {
+            return Err(3);
+        }
+        fs.init().await.map_err(|_| 4)?;
+        // The server of these tests opens `backed-<id>` onto backing `id`.
+        for (id, writable) in [(1, false), (2, true)] {
+            if conn.register_backing(Arc::clone(&backing), true, writable) != Ok(id) {
+                return Err(5);
+            }
+        }
+        let root = fs.root();
+        let read_only = root.lookup_async("backed-1").await.map_err(|_| 6)?;
+        let mut buf = [0u8; 8];
+        if read_only.read(0, &mut buf).await != Ok(4) || &buf[..4] != b"back" {
+            return Err(7);
+        }
+        if read_only.write(0, b"BACK").await != Err(FsError::PermissionDenied) {
+            return Err(8);
+        }
+        let read_write = root.lookup_async("backed-2").await.map_err(|_| 6)?;
+        if read_write.write(0, b"BA").await != Ok(2)
+            || read_only.read(0, &mut buf).await != Ok(4)
+            || &buf[..4] != b"BAck"
+        {
+            return Err(9);
+        }
+        if conn.register_backing(read_write, true, true) != Err(FsError::SymlinkLoop) {
+            return Err(10);
+        }
+        let overlay = OverlayFs::new_read_only("fuse-overlay", alloc::vec![store.root()]);
+        let second = OverlayFs::new_read_only("fuse-overlay", alloc::vec![overlay.root()]);
+        if overlay.root().fs_stack_depth() != 1 || second.root().fs_stack_depth() != 2 {
+            return Err(11);
+        }
+        // Only a depth within the kernel's limit gives passthrough.
+        for depth in [0, 3] {
+            let other = FuseConnection::new();
+            other.__test_negotiate_passthrough(depth);
+            if other.passthrough() {
+                return Err(12);
+            }
+        }
+        Ok(())
+    }
+
+    DONE.store(0, Ordering::Relaxed);
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-passthrough", Arc::clone(&conn)));
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon(Arc::clone(&conn), &DONE);
+    narf_scheduler::spawn(async move {
+        let outcome = check(&conn, &fs).await.err().unwrap_or(1);
+        DONE.store(outcome, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+
+    match DONE.load(Ordering::Relaxed) {
+        1 => TestResult::Pass,
+        2 => TestResult::Fail("no backing file"),
+        3 => TestResult::Fail("a connection without FUSE_INIT must count as deepest"),
+        4 => TestResult::Fail("FUSE_INIT failed"),
+        5 => TestResult::Fail("a stored regular file could not be registered"),
+        6 => TestResult::Fail("lookup of a passthrough file failed"),
+        7 => TestResult::Fail("a passthrough read did not reach the backing file"),
+        8 => TestResult::Fail("a write went through a backing registered read-only"),
+        9 => TestResult::Fail("a write through a writable backing was lost"),
+        10 => TestResult::Fail("a connection's own file was accepted as its backing"),
+        11 => TestResult::Fail("an overlay is not one deeper than its layers"),
+        12 => TestResult::Fail("passthrough was negotiated without a valid depth"),
+        _ => TestResult::Fail("passthrough tasks never completed"),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_passthrough_access_and_depth);
 
 fn smoke_fs_fuse_destroy_after_init() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
@@ -8292,7 +8396,7 @@ fn smoke_pinned_walk_follows_down_to_the_topmost_overmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != upper_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "upper")
     {
         return TestResult::Fail("the walk did not reach the topmost mount at /dir");
     }
@@ -8331,7 +8435,7 @@ fn smoke_pinned_walk_pivot_preserves_the_covered_mount() -> TestResult {
         return TestResult::Fail("walk into the old mount did not complete");
     };
     if ns.mount_id_at("/dir/oldroot/dir") != Some(walk.mount.id)
-        || !matches!(walk.target, Some(PinnedTarget::Leaf { ref name }) if name == "original")
+        || !matches!(walk.target, Some(PinnedTarget::Leaf { ref name, .. }) if name == "original")
     {
         return TestResult::Fail("old root's directory crossed into the new root's overmount");
     }
@@ -8365,7 +8469,7 @@ fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> T
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
         || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
     {
         return TestResult::Fail("`..` from the mount root did not land beside its mountpoint");
@@ -8419,7 +8523,8 @@ fn smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount() -> TestResult 
         Some(walk)
             if walk.error.is_none()
                 && walk.mount.id == inner_id
-                && matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "f") => {}
+                && matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "f") => {
+        }
         _ => return TestResult::Fail("NO_XDEV refused a path on the dirfd's own mount"),
     }
     let past_it = pinned_walk_scoped(
@@ -8518,7 +8623,7 @@ fn smoke_pinned_walk_crosses_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not cross the fresh mountpoint");
     }
@@ -8573,7 +8678,7 @@ fn smoke_pinned_walk_negative_dentry_does_not_shadow_fresh_mount() -> TestResult
             return TestResult::Fail("the post-mount walk did not complete");
         };
         let target_ok = if leaf {
-            matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+            matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
         } else {
             matches!(&walk.target, Some(PinnedTarget::Directory))
         };
@@ -8637,7 +8742,7 @@ fn smoke_pinned_walk_fresh_mountpoint_namespace_isolation() -> TestResult {
         return TestResult::Fail("the owning walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the owning namespace stopped crossing after mkdir");
     }
@@ -8679,7 +8784,7 @@ fn smoke_pinned_walk_deep_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not reach the deep fresh mount");
     }
@@ -8721,7 +8826,7 @@ fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != upper_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "upper")
     {
         return TestResult::Fail("the walk did not reach the topmost fresh mount");
     }
@@ -8736,7 +8841,7 @@ fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != lower_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "lower")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "lower")
     {
         return TestResult::Fail("the walk did not reach the revealed fresh mount");
     }
@@ -8781,7 +8886,7 @@ fn smoke_pinned_walk_dotdot_and_no_xdev_at_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
         || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
     {
         return TestResult::Fail("`..` from a fresh mount root did not land beside it");
@@ -8828,7 +8933,7 @@ fn smoke_pinned_walk_moved_fresh_mount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not reach the moved fresh mount");
     }
@@ -8879,7 +8984,7 @@ fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
         return TestResult::Fail("the snapshot walk did not complete");
     };
     if walk.mount.id != snap_sub.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the snapshot walk did not cross the fresh mountpoint");
     }
@@ -8895,7 +9000,7 @@ fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
         return TestResult::Fail("the snapshot `..` walk did not complete");
     };
     if walk.mount.id != snap_root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
     {
         return TestResult::Fail("snapshot `..` did not land beside the fresh mountpoint");
     }
@@ -8921,7 +9026,7 @@ fn smoke_pinned_walk_fresh_file_bind_mount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "freshfile")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "freshfile")
     {
         return TestResult::Fail("the fresh file bind did not classify as a leaf");
     }
@@ -9005,7 +9110,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != dev.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not cross into the orphan mount");
     }
@@ -9013,7 +9118,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
         return TestResult::Fail("the `..` walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
     {
         return TestResult::Fail("`..` from the orphan mount did not land beside it");
     }

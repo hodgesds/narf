@@ -23,6 +23,7 @@ aarch64 <alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Dro
 <narf_drivers_wireless_rtw::rtw88::ht::Request as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_filesystem::overlayfs::UpperDir as core::ops::drop::Drop>::drop # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 x86_64 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
+<narf_userspace::keyring::key::Key as core::ops::drop::Drop>::drop # frees nested keyrings in a loop; depth is one, since the links of each are taken before it drops
 <narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
 alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values
 blake3::compress_subtree_wide # BLAKE3 subtree hashing; depth is the chunk tree height, O(log n) in input length
@@ -95,8 +96,8 @@ narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge
 narf_scheduler::enqueue_on # wake-list enqueue re-entry; depth is the nested wake chain on this CPU
 narf_time::timerqueue::check # red-black timer tree validation; depth is tree height, O(log n)
 narf_userspace::handlers::stat_ino_path_dir_aware_depth # pathname component walk with explicit depth parameter; depth is path component count
-narf_userspace::handlers::unix_path_final_node_exists_depth # pathname component walk with explicit depth parameter; depth is path component count
 narf_userspace::handlers::unix_socket_path_key_depth # pathname component walk with explicit depth parameter; depth is path component count
+narf_userspace::keyring::ring::Walk::descend # keyring search; depth is capped at MAX_DEPTH (6), as Linux's KEYRING_SEARCH_MAX_DEPTH
 narf_wifi_fixtures::ap_rsn::SaeAp::step # SAE fixture state-machine step re-entry; depth is the fixture exchange round count
 narf_wireless::association::JoinPlan::cancel # join-plan tree cancellation; depth is plan nesting
 serde_json::value::de::<impl serde_core::de::Deserializer for serde_json::map::Map<alloc::string::String,serde_json::value::Value>>::deserialize_any # serde_json value nesting under its default recursion limit

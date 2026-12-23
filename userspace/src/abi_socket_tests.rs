@@ -5522,9 +5522,9 @@ kernel_test_in!(
 /// every Type=notify service (systemd-udevd, systemd-userdbd, dbus-broker,
 /// logind, …) times out.
 fn smoke_abi_socket_notify_path_dgram_epollin_deliver() -> TestResult {
-    with_setup(|| {
+    with_memfs("/run-notify", "run", &[], || {
         let rx = open_unix(SOCK_DGRAM)?;
-        let (addr, alen) = unix_sockaddr(b"/run/systemd/notify-test");
+        let (addr, alen) = unix_sockaddr(b"/run-notify/notify-test");
         if call(
             Syscall::SocketBind.raw(),
             a2(rx, addr.as_ptr() as u64, alen),
