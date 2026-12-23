@@ -34,20 +34,22 @@ fn try_raw_region_backing(
     Ok(backing)
 }
 
-/// Linux `path_noexec(&file->f_path)` for the file `fd` names: its mount is
-/// `noexec` (`MNT_NOEXEC`), or its superblock is (`SB_I_NOEXEC`). An
+/// Linux `path_noexec(&file->f_path)` for the file `ops` that is open as
+/// `description` (`None` if it was closed meanwhile): its mount is `noexec`
+/// (`MNT_NOEXEC`), or its superblock is (`SB_I_NOEXEC`). An
 /// `anon_inodefs` file (perf events, eventfd, io_uring, bpf maps) and a
 /// `memfd_secret` file are on such a superblock. A file opened by path is on
 /// the superblock its description holds ([`narf_filesystem::SuperActive`])
 /// and the mount it was opened through (`FileName::mount_id`); a mount no
 /// longer in the namespace is looked up by the file's path instead.
-fn mmap_path_noexec(ops: &dyn narf_filesystem::FileOps, fd: i32) -> bool {
+pub(crate) fn path_noexec(
+    ops: &dyn narf_filesystem::FileOps,
+    description: Option<&fd::OpenFileDescription>,
+) -> bool {
     if ops.anon_name().is_some() || ops.internal_name().as_deref() == Some("secretmem") {
         return true;
     }
-    let Some(description) = fd::with_table(current_task_id(), |table| table.description(fd as u32))
-        .flatten()
-    else {
+    let Some(description) = description else {
         return false;
     };
     if description
@@ -468,9 +470,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
     // `path_noexec(&file->f_path)`, decided once for the mapping: it refuses
     // `PROT_EXEC` below and clears the mapping's `VM_MAYEXEC`.
-    let noexec = file
-        .as_ref()
-        .is_some_and(|(ops, _)| mmap_path_noexec(&**ops, fd));
+    let noexec = file.as_ref().is_some_and(|(ops, _)| {
+        let description =
+            fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten();
+        path_noexec(&**ops, description.as_deref())
+    });
     // `mm/mmap.c::do_mmap`:
     //
     // ```text

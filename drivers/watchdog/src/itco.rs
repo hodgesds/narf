@@ -6,8 +6,9 @@
 //!
 //! The driver programs the TCO register block whose base comes from
 //! the ACPI WDDT (`narf_acpi::WddtInfo::base`). It is intentionally
-//! narrow: timer programming, pet, halt, and status. It never
-//! touches SMI routing, NO_REBOOT, or the SMBus message registers.
+//! narrow: timer programming, pet, halt, status, and the NO_REBOOT
+//! bit without which an expired timer resets nothing. It never
+//! touches SMI routing or the SMBus message registers.
 //!
 //! ## Pinned register map
 //!
@@ -29,7 +30,8 @@
 //!   before TCO_RLD was written; with NO_REBOOT clear the platform
 //!   reboots after the second timeout). |
 //! | TCO1_CNT | +0x08  | u16   | Linux stop path: bit 11 (0x0800)
-//!   TCO_TMR_HLT, 1 = timer disabled. |
+//!   TCO_TMR_HLT, 1 = timer disabled; version 6 only: bit 0
+//!   NO_REBOOT (`update_no_reboot_bit_cnt`). |
 //! | TCO2_CNT | +0x0a  | u16   | EDC TCTL2: OS_POLICY bits 5:4,
 //!   SMB_ALERT_DISABLE bit 3, INTRD_SEL bits 2:1. Documented, not
 //!   programmed by this driver. |
@@ -39,10 +41,10 @@
 //!
 //! ## Deliberate omissions (see the crate spec §8)
 //!
-//! - NO_REBOOT: the v6 TCO1_CNT bit position is not pinned to a
-//!   citable source, so the driver never reads or writes it and
-//!   reports `no_reboot_control: false`. Expiry behaviour on
-//!   NO_REBOOT-set firmware therefore follows firmware policy.
+//! - TCO versions 1 and 3 to 5 (before ICH6; Atom; Skylake and Kaby
+//!   Lake) keep NO_REBOOT elsewhere. Without control of it nobody can
+//!   say whether an expiry resets the machine, so no device is
+//!   registered there.
 //! - SMI_EN / TCO_EN (ACPIBASE + 0x30, bit 13 in Linux vendor
 //!   support): BIOS/vendor territory; the driver never touches SMI
 //!   routing, so a BIOS that clears the watchdog via SMI keeps
@@ -53,7 +55,9 @@
 
 use alloc::sync::Arc;
 
-use crate::class::{WatchdogDevice, WatchdogError, WatchdogStatus};
+use narf_bus::MmioRegion;
+
+use crate::class::{WatchdogDevice, WatchdogError, WatchdogInfo, WatchdogStatus};
 
 /// Port-I/O backend for the TCO block. Production uses the x86
 /// I/O-port instructions; the fixture implements the documented
@@ -117,6 +121,10 @@ const TCO_TMR: u16 = 0x12;
 const STS1_TIMEOUT: u16 = 0x0008;
 /// TCO2_STS bit 1: second-timeout latch.
 const STS2_SECOND_TO: u8 = 0x02;
+/// TCO1_CNT bit 0, version 6: 1 = the second timeout resets nothing.
+const CNT1_NO_REBOOT: u16 = 0x0001;
+/// GCS bit 5, version 2: the same.
+const GCS_NO_REBOOT: u32 = 0x0000_0020;
 /// TCO1_CNT bit 11: 1 = timer halted.
 const CNT1_TMR_HLT: u16 = 0x0800;
 
@@ -154,6 +162,16 @@ fn tick_range(info: &narf_acpi::WddtInfo) -> (u16, u16) {
     (TICK_MIN, TICK_MAX)
 }
 
+/// Where the chipset keeps NO_REBOOT (`iTCO_wdt_no_reboot_bit_setup`).
+#[derive(Debug)]
+pub enum NoReboot {
+    /// In TCO1_CNT: TCO version 6.
+    Control,
+    /// In the General Control and Status register, which this region
+    /// holds: TCO version 2.
+    Gcs(MmioRegion),
+}
+
 /// Intel TCO watchdog device over a [`PortIo`] backend.
 #[derive(Debug)]
 pub struct ItcoWatchdog<P: PortIo> {
@@ -161,6 +179,7 @@ pub struct ItcoWatchdog<P: PortIo> {
     io: P,
     tick_lo: u16,
     tick_hi: u16,
+    no_reboot: NoReboot,
 }
 
 impl<P: PortIo> ItcoWatchdog<P> {
@@ -169,7 +188,11 @@ impl<P: PortIo> ItcoWatchdog<P> {
     /// base outside the 16-bit I/O-port space (the WDDT record
     /// carries no address-space ID, so a large base cannot be a
     /// TCO I/O block and must fail safe rather than be truncated).
-    pub fn probe_from_info(info: narf_acpi::WddtInfo, io: P) -> Option<Arc<Self>> {
+    pub fn probe_from_info(
+        info: narf_acpi::WddtInfo,
+        io: P,
+        no_reboot: NoReboot,
+    ) -> Option<Arc<Self>> {
         if info.base == 0 || info.base > u16::MAX as u64 {
             return None;
         }
@@ -179,7 +202,44 @@ impl<P: PortIo> ItcoWatchdog<P> {
             io,
             tick_lo,
             tick_hi,
+            no_reboot,
         }))
+    }
+
+    /// Let the second timeout reset the machine, or not
+    /// (`update_no_reboot_bit`). `false`: the bit did not take, as when a
+    /// board strap or the firmware holds it.
+    pub fn allow_reset(&self, allow: bool) -> bool {
+        match &self.no_reboot {
+            NoReboot::Control => {
+                let old = self.read_cnt1();
+                let new = if allow {
+                    old & !CNT1_NO_REBOOT
+                } else {
+                    old | CNT1_NO_REBOOT
+                };
+                if new != old {
+                    self.io.write_u16(self.base + TCO1_CNT, new);
+                }
+                (self.read_cnt1() ^ new) & CNT1_NO_REBOOT == 0
+            }
+            NoReboot::Gcs(gcs) => {
+                // SAFETY: the region is the one 32-bit register, and this
+                // device is the only one to write it.
+                unsafe {
+                    let old = gcs.read32(0);
+                    let new = if allow {
+                        old & !GCS_NO_REBOOT
+                    } else {
+                        old | GCS_NO_REBOOT
+                    };
+                    if new != old {
+                        gcs.write32(0, new);
+                    }
+                    (gcs.read32(0) ^ new) & GCS_NO_REBOOT == 0
+                }
+            }
+        }
     }
 
     /// The TCO block base this device was probed at.
@@ -236,13 +296,18 @@ impl<P: PortIo> ItcoWatchdog<P> {
 
 impl<P: PortIo> WatchdogDevice for ItcoWatchdog<P> {
     fn name(&self) -> &str {
-        "watchdog0"
+        "iTCO_wdt"
     }
 
     fn set_timeout(&self, secs: u32) -> Result<(), WatchdogError> {
         let ticks = secs_to_ticks(secs).ok_or(WatchdogError::InvalidTimeout)?;
         if ticks < self.tick_lo || ticks > self.tick_hi {
             return Err(WatchdogError::InvalidTimeout);
+        }
+        // Asked at every start (`iTCO_wdt_start`): firmware may have set
+        // it again, and a timer that cannot reset must not look armed.
+        if !self.allow_reset(true) {
+            return Err(WatchdogError::NoReset);
         }
         // Order matters: clear any latched first-timeout, program
         // the reload value, un-halt, then reload so the countdown
@@ -264,6 +329,22 @@ impl<P: PortIo> WatchdogDevice for ItcoWatchdog<P> {
 
     fn stop(&self) {
         self.set_halt();
+        // "To prevent later reboots, just for sure" (`iTCO_wdt_stop`).
+        self.allow_reset(false);
+    }
+
+    fn info(&self) -> WatchdogInfo {
+        // The whole seconds `secs_to_ticks` maps into the tick range.
+        let min_timeout = (u32::from(self.tick_lo) - 1) * 3 / 5 + 1;
+        let max_timeout = u32::from(self.tick_hi) * 3 / 5;
+        let info = WatchdogInfo::new("iTCO_wdt");
+        WatchdogInfo {
+            min_timeout,
+            max_timeout,
+            timeout: info.timeout.min(max_timeout).max(min_timeout),
+            timeleft: true,
+            ..info
+        }
     }
 
     fn status(&self) -> WatchdogStatus {
@@ -277,18 +358,31 @@ impl<P: PortIo> WatchdogDevice for ItcoWatchdog<P> {
             second_timeout: sts2 & STS2_SECOND_TO != 0,
             // ~0.6s per tick, truncated: secs = count * 3 / 5.
             timeleft_secs: (count as u32 * 3) / 5,
-            // NO_REBOOT is never touched: its v6 bit position is
-            // unpinned, so the driver cannot claim control of it.
-            no_reboot_control: false,
+            no_reboot_control: true,
         }
     }
 }
 
 /// Probe the iTCO device from the boot-parsed WDDT (x86_64 only).
-/// Returns `None` when no WDDT was parsed or its base is unusable;
+/// Returns `None` when no WDDT was parsed, its base is unusable, or
+/// nothing would come of an expiry: the chipset's NO_REBOOT bit is
+/// out of reach or cannot be cleared (`iTCO_wdt_probe`). The timer is
+/// halted, whatever the firmware left counting;
 /// probe itself performs no register writes.
 #[cfg(target_arch = "x86_64")]
 pub fn probe_from_wddt() -> Option<Arc<ItcoWatchdog<RealPortIo>>> {
     let info = narf_acpi::wddt_info()?;
-    ItcoWatchdog::probe_from_info(info, RealPortIo)
+    let Some(no_reboot) = crate::itco_pci::no_reboot() else {
+        narf_console::write_str("  iTCO_wdt: no access to this chipset's NO_REBOOT flag\n");
+        return None;
+    };
+    let dev = ItcoWatchdog::probe_from_info(info, RealPortIo, no_reboot)?;
+    if !dev.allow_reset(true) {
+        narf_console::write_str(
+            "  iTCO_wdt: unable to reset NO_REBOOT flag, device disabled by hardware/BIOS\n",
+        );
+        return None;
+    }
+    dev.stop();
+    Some(dev)
 }

@@ -394,6 +394,19 @@ pub(crate) fn commit(task: u64, change: impl FnOnce(&mut Cred)) {
 }
 
 impl Cred {
+    /// Tells `user_ns` from every other user namespace.
+    pub(crate) fn user_ns_id(&self) -> u64 {
+        #[cfg(feature = "container")]
+        {
+            use crate::namespaces::init_ns_id;
+            (self.user_ns.as_ref()).map_or(init_ns_id::USER, |ns| ns.id())
+        }
+        #[cfg(not(feature = "container"))]
+        {
+            0
+        }
+    }
+
     /// The test in `commit_creds`.
     fn is_left_by(&self, next: &Self) -> bool {
         let ids = |cred: &Self| {

@@ -600,6 +600,15 @@ mod tests {
             if backend.read(slots[0], &mut out).is_err() || out.iter().any(|&b| b != 1) {
                 return TestResult::Fail("pool fault-in wrong");
             }
+            // The copy stays until its slot is freed: after a fork another
+            // address space may still read it.
+            if backend.stats().pool_pages != 3 {
+                return TestResult::Fail("a load evicted the cached copy");
+            }
+            backend.discard(slots[0]);
+            if backend.stats().pool_pages != 2 {
+                return TestResult::Fail("freeing a slot kept its cached copy");
+            }
             // Bulk demote the remaining cached pages to the block
             // tier; slot identity unchanged.
             if backend.writeback_batch(16) != 2 {

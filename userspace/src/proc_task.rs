@@ -19,12 +19,16 @@ use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, Ordering};
 
 use narf_filesystem::procfs::{ProcPriority, ProcTaskOps};
 use narf_filesystem::FsError;
+#[cfg(feature = "container")]
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::MmUser;
 
 use crate::handlers::{
     capable, current_address_space, current_task_id, proc_pid_to_tid, ptrace_may_access_mode,
     PtraceCreds, CAP_SYS_ADMIN,
 };
+#[cfg(feature = "container")]
+use crate::namespaces::UserNamespace;
 
 const CAP_SYS_RESOURCE: u32 = 24;
 const CAP_AUDIT_CONTROL: u32 = 30;
@@ -52,6 +56,11 @@ pub(crate) struct ProcessSettings {
     /// `get_dumpable(mm) == SUID_DUMP_USER`. There is no `fs.suid_dumpable`, so
     /// the only other value is SUID_DUMP_DISABLE.
     dumpable: AtomicBool,
+    /// `mm->user_ns`: the one the program was started in, or an outer one if
+    /// its file belongs there (`would_dump`). It takes CAP_SYS_PTRACE there to
+    /// look into a program that is not dumpable. `None` for the initial one.
+    #[cfg(feature = "container")]
+    mm_user_ns: IrqSafeSpinLock<Option<Arc<UserNamespace>>>,
 }
 
 impl Default for ProcessSettings {
@@ -61,6 +70,8 @@ impl Default for ProcessSettings {
             oom_score_adj_min: AtomicI16::new(0),
             coredump_filter: AtomicU32::new(COREDUMP_FILTER_DEFAULT),
             dumpable: AtomicBool::new(true),
+            #[cfg(feature = "container")]
+            mm_user_ns: IrqSafeSpinLock::new(None),
         }
     }
 }
@@ -79,6 +90,18 @@ impl ProcessSettings {
         );
         self.dumpable
             .store(other.dumpable.load(Ordering::Relaxed), Ordering::Relaxed);
+        #[cfg(feature = "container")]
+        {
+            let user_ns = other.mm_user_ns.lock().clone();
+            self.set_mm_user_ns(user_ns);
+        }
+    }
+
+    #[cfg(feature = "container")]
+    fn set_mm_user_ns(&self, user_ns: Option<Arc<UserNamespace>>) {
+        let old = core::mem::replace(&mut *self.mm_user_ns.lock(), user_ns);
+        // Outside the lock: it may be the last reference.
+        drop(old);
     }
 
     fn set_oom_score_adj(&self, value: i16, minimum: bool) {
@@ -265,6 +288,25 @@ pub(crate) fn set_dumpable(task: u64, dumpable: bool) {
 /// [`set_dumpable`] in an exec. The new mm is this process's alone.
 pub(crate) fn set_dumpable_of_image(task: u64, dumpable: bool) {
     settings(task, |s| s.dumpable.store(dumpable, Ordering::Release));
+}
+
+/// `mm->user_ns` of the program that `task` runs.
+#[cfg(feature = "container")]
+pub(crate) fn mm_user_ns(task: u64) -> Arc<UserNamespace> {
+    settings(task, |s| s.mm_user_ns.lock().clone())
+        .flatten()
+        .unwrap_or_else(crate::namespaces::global_user)
+}
+
+/// The new mm of an exec of `task` belongs to `user_ns`.
+#[cfg(feature = "container")]
+pub(crate) fn set_mm_user_ns(task: u64, user_ns: Arc<UserNamespace>) {
+    let Some(process) = crate::group_exec::of(task) else {
+        return;
+    };
+    process
+        .settings
+        .set_mm_user_ns((!user_ns.is_initial()).then_some(user_ns));
 }
 
 /// `effective_prio`, with what a PI futex lends: `p->prio` and its parts.

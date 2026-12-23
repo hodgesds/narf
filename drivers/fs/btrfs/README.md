@@ -101,10 +101,10 @@ real laptop's btrfs root looks like.
   mount of an already-mounted fsid, whichever subvolume it selects, is a view
   (`BtrfsVolume`) over one shared `VolCore`. The core holds the devices, the
   superblock, the node cache, the running transaction and its allocator, the
-  pinned extents, the staged superblock and one commit timer (`registry`). A
-  batch belongs to one subvolume: an operation through a mount of another
-  subvolume first commits it, so two subvolume mounts write through one
-  transaction stream. Mounts of the same subvolume share its live root. A
+  pinned extents, the staged superblock and one commit timer (`registry`). One
+  batch takes operations of every subvolume; two trees that share blocks (a
+  subvolume and its snapshot) commit it first when both would change one
+  extent's references. Mounts of the same subvolume share its live root. A
   mounted subvolume cannot be deleted (`Busy`). A read-only view of a
   writable core refuses writes, and a read-write mount of a read-only core
   makes it writable unless a member device or the feature set forbids that.
@@ -150,21 +150,19 @@ real laptop's btrfs root looks like.
 - Legacy `BTRFS_IOC_SNAP_CREATE` and `BTRFS_IOC_SNAP_CREATE_V2`, including
   writable/read-only snapshots selected by source directory fd. Snapshot
   ancestry is recorded through `parent_uuid`; source data, metadata, UUID/root
-  refs and the destination entry commit atomically. A snapshot outside its source
-  is an **O(1)-metadata shared-root operation**: both root items name the same
-  tree block and the extent tree gains one ordered inline `TREE_BLOCK_REF`;
-  descendant metadata and data remain implicit. The first mutation of either side lazily
-  materialises a private metadata tree and converts its payload references into
-  ordered `EXTENT_DATA_REF`s, so subsequent source/snapshot writes COW
-  independently. If the destination directory is inside the source being
-  snapshotted, the transaction must also preserve the pre-insertion namespace;
-  that edge case atomically rehomes the live source and is O(tree metadata).
+  refs and the destination entry commit atomically. As in Linux
+  (`btrfs_copy_root`), the snapshot gets a copy of the source's root block and
+  takes one reference on each of its children (each data extent, when the root
+  is a leaf); everything below stays shared. A later write to either side
+  un-shares only the blocks on its own path (`backref.rs`,
+  `update_ref_for_cow`).
 - Legacy `BTRFS_IOC_SNAP_DESTROY` and V2 deletion by name or subvolume id.
   The parent namespace, root refs/item, UUID index, checksums, extent tree and
-  free-space tree update in one transaction. A still-shared tree is detached by
-  dropping only its root ref. The final holder walks and reclaims the old tree;
+  free-space tree update in one transaction. The tree is walked and reclaimed;
   shared data loses only the deleted root's backref and is reclaimed with its
-  checksum/free space only after the final reference disappears.
+  checksum/free space only after the final reference disappears. A tree that
+  still shares metadata blocks with another — a snapshot, or a subvolume that
+  has one — is refused as `Unsupported` until those blocks are un-shared.
   A target that still owns nested subvolumes returns `Busy`/`ENOTEMPTY`; deleting
   those children first and retrying removes the hierarchy bottom-up.
 - **statfs** reports total/free blocks (free approximated from the superblock's
@@ -184,8 +182,6 @@ than mis-read:
   extent-tree-v2 and stripe-tree) refuse every mount. As in Linux
   `btrfs_check_features`, a compat_ro flag the writer does not maintain (for
   example verity) allows a read-only mount and refuses a read-write one.
-- Mutations reached by traversing a child subvolume from its parent (mount that
-  child explicitly to write it).
 - A symlink target larger than Linux's inline item bound (Btrfs has no regular-
   extent symlink representation); a `rename`/`link` across subvolumes/volumes,
   or a `rename` that overwrites a non-empty-directory target.

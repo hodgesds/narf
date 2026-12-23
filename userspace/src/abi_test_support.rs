@@ -265,8 +265,11 @@ pub fn teardown() {
     // CAP_SYS_ADMIN, and only the aarch64 link order happened to put a
     // capability-dropping case before it.
     crate::handlers::__test_caps_reset();
-    // A change of ids leaves the process private to root.
+    // A change of ids leaves the process private to root, and an exec in a user
+    // namespace leaves its memory to that one.
     crate::proc_task::set_dumpable_of_image(FAKE_TASK, true);
+    #[cfg(feature = "container")]
+    crate::proc_task::set_mm_user_ns(FAKE_TASK, crate::namespaces::global_user());
     // Seccomp state is per task and outlives the case the same way: a case
     // that enters strict mode or installs a filter would hand the next case
     // a confined subject (PR_GET_SECCOMP != 0, and EINVAL/EBUSY on any mode
@@ -931,8 +934,29 @@ pub fn with_memfs(
     body: impl FnOnce() -> Result<(), &'static str>,
 ) -> TestResult {
     setup();
+    with_mounted(mount, MemFs::with_seeds(fs_name, seeds), body)
+}
+
+/// [`with_memfs`] for files that `body` executes, which have mode 0755.
+pub fn with_programs(
+    mount: &'static str,
+    fs_name: &'static str,
+    programs: &[(&str, &[u8])],
+    body: impl FnOnce() -> Result<(), &'static str>,
+) -> TestResult {
+    setup();
+    with_mounted(mount, MemFs::with_programs(fs_name, programs), body)
+}
+
+/// The rest of [`with_memfs`], after the setup. Inlined, so that the frame of
+/// a test body stays where `build/frame-budget.txt` expects it.
+#[inline(always)]
+fn with_mounted(
+    mount: &'static str,
+    fs: MemFs,
+    body: impl FnOnce() -> Result<(), &'static str>,
+) -> TestResult {
     let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
-    let fs = MemFs::with_seeds(fs_name, seeds);
     let made = narf_filesystem::__test_ensure_mount_target_tracked(mount);
     let handle = match registry().mount(&auth, mount, fs) {
         Ok(h) => h,

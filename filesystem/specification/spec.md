@@ -1294,6 +1294,8 @@ pub fn unmap_mapping_range(file: &dyn FileOps, new_len: u64) -> Result<(), FsErr
 mode as one create operation when the backend supports it. The default adapts
 legacy backends by creating first and applying both metadata updates; tmpfs /
 `MemFs` initialises the inode and its quota charge atomically before insertion.
+`MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
+0755: `execve` refuses a file without an x bit to everybody.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
@@ -2064,8 +2066,9 @@ replayed.
 ### 3.3.5 SCSI generic (`/dev/sg<N>`, `SG_IO`; `filesystem/src/{scsi_generic,scsi_ioctl}.rs`)
 
 Linux `drivers/scsi/{sg.c,scsi_ioctl.c}` for every logical unit in
-`narf_block::scsi_device`: SATA disks and ATAPI drives (`drivers/storage/ahci`,
-through a translation like libata's), USB storage and virtio-scsi.
+`narf_block::scsi_device`: ATA disks and ATAPI drives (`drivers/storage/ahci`
+and `ata_piix`, through a translation like libata's), PVSCSI, USB storage and
+virtio-scsi.
 
 - **Node.** Char major 21, listed in `/proc/devices` as `21 sg`; the lowest
   free minor, which stays taken until a removed device's last open file is
@@ -2365,7 +2368,11 @@ walk reaches it through another, and two dentries of one mount with the
 same inode or the same path are the same directory. Proc-fd
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
-`PinnedScope.stop_at_exe` asks for it) instead of being spelled.
+`PinnedScope.stop_at_exe` asks for it) instead of being spelled. A
+followed `/proc/<pid>` link of either kind, `root` and `cwd` included, stops
+the walk with `SymlinkLoop` under `PinnedScope.no_magiclinks` and with
+`CrossDevice` under `PinnedScope.no_jumps` (`nd_jump_link`). A symlink that is
+mounted on the last component is a `Leaf` that no walk follows.
 A caller that owes `may_lookup` passes a `PinnedSearch`: the walk records
 every directory it looks a component up in, and the caller checks them after
 it, before it uses the result. `PinnedSearch::start_at` says that the next
@@ -2501,8 +2508,8 @@ returns the filesystem below it and the map. A bind or clone keeps the mapping.
   these owners.
 - `FileOps::unmapped` returns the node below the mount's view of it, for a
   directory that stores a node it is handed (`link_node`).
-- `FsInstance::user_ns` / `set_user_ns` hold the user namespace a filesystem
-  was mounted from (`s_user_ns`), where it keeps one: tmpfs does.
+- Making one takes CAP_SYS_ADMIN over the superblock's owner
+  (`FsInstance::user_ns`, §3.5.2).
 - A method added to `FileOps`, `DirOps`, `FsInstance` or `IoctlContext` has to be
   forwarded in `idmap.rs`.
 
@@ -2653,11 +2660,12 @@ read-only vulnerability attributes. For `spectre_v2` and
 `spec_store_bypass`, each read samples the online CPU mask and the controls
 verified by the most recent per-CPU policy transition. A common verified
 AutoIBRS configuration reports the mechanism, STIBP and IBPB policy.
-Where `mitigations=` deselected the kernel mitigation and the CPUs run
-without it, `spectre_v2` reads Linux's
-`Vulnerable; IBPB: disabled; STIBP: disabled` (or `STIBP: always-on` while
-STIBP is still selected), and `Not affected` on a CPU without the flaw; a
-deselected STIBP reads `STIBP: disabled` rather than `unverified`.
+Where the CPUs are known to run without a kernel mitigation (`mitigations=`
+or `speculation_control` deselected it, they have no such control, or only
+Intel's legacy IBRS, which NARF does not write on kernel entry), `spectre_v2`
+reads Linux's `Vulnerable; IBPB: disabled; STIBP: disabled` (or
+`STIBP: always-on` while STIBP is set), and `Not affected` on a CPU without
+the flaw; a deselected STIBP reads `STIBP: disabled` rather than `unverified`.
 `spec_store_bypass` carries Linux's `ssb_strings[]` for the system's
 Speculative Store Bypass mode (`arch/specification/cpu-security.md`):
 `Not affected` on a CPU without the flaw, `Vulnerable` when nothing mitigates
@@ -2667,12 +2675,19 @@ every online CPU's baseline, and
 `... via prctl and seccomp` when every online CPU's task switch is verified
 and armed. Other outcomes
 describe the known state or report unknown, including mixed or unverified
-online CPUs. The remaining attributes report `Not affected` only when
-the per-CPU telemetry snapshots establish hardware immunity across every
+online CPUs. The remaining attributes follow the per-CPU telemetry
+snapshots. As soon as one online CPU has the flaw, by Linux's own rules, the
+attribute carries Linux's string for what is done about it, which is
+`Vulnerable` unless the hardware or its microcode helps without the kernel
+(`arch/specification/cpu-security.md`, "CPU flaws"); where CPUs differ the
+least mitigated one answers. They report `Not affected` only when
+the snapshots establish hardware immunity across every
 online CPU. These checks use the x86 architecture, applicable vendor
 classifications and enumerated hardware immunity bits. The pinned worker
 samples IA32_ARCH_CAPABILITIES on CPUs advertising it. Missing evidence,
-unassessed vulnerabilities and unverified mitigations report `Unknown`.
+unassessed vulnerabilities (`old_microcode`) and models on neither of
+Linux's lists report `Unknown`, where Linux takes an unlisted model to be
+unaffected.
 
 On aarch64, each online CPU records its MIDR, ID registers, CLIDR and
 firmware SMCCC workaround answers from a pinned task at the boot populate
@@ -2742,7 +2757,9 @@ On x86 a pinned power task snapshots CPUID once on its owning CPU,
 including identity, address widths, CLFLUSH size and Linux feature names.
 The long-mode flag supplies the x86-64 operating mode to `lscpu`. AVX-family
 flags require OSXSAVE and enabled XMM/YMM state. Unavailable address widths
-and CLFLUSH sizes are omitted.
+and CLFLUSH sizes are omitted. The `bugs` line lists the CPU's speculation
+flaws under Linux's names, mitigated or not; Linux's other errata are not
+listed.
 
 `/proc/cpuinfo` emits one record per online logical CPU, preserving sparse
 CPU IDs. `install_cpu_frequency_hook(fn(u32) -> Option<u64>)` supplies cached
@@ -2897,6 +2914,14 @@ as `generic_shutdown_super` ignores them.
 - A remount (`mount(MS_REMOUNT)`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) runs
   `sync_filesystem` before the filesystem's reconfigure, as every Linux disk
   filesystem's `->reconfigure` does.
+- `FsInstance::user_ns()` is the user namespace the superblock belongs to
+  (`sb->s_user_ns`), `None` for the initial one. The mount system calls tell
+  `super_owner::record(fs, owner)` when they have made a filesystem, and it does
+  not change: a second `record`, or one for a filesystem that is mounted
+  already, has no effect. It goes by `FsInstance::backing_identity`, so binds,
+  clones, ID-mapped views and namespace copies answer the same. The record holds
+  the namespace until the filesystem is gone; whoever may have dropped the last
+  reference to one calls `super_owner::release_unused`.
 
 Every file mapping is one: those `mmap(2)` makes, the private copies
 `MAP_POPULATE` and `MAP_LOCKED` read at once (which keep their file-owner

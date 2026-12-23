@@ -147,6 +147,8 @@ pub mod power_service;
 /// Intel DTT — Dynamic Tuning Technology processor thermal device.
 #[cfg(target_arch = "x86_64")]
 pub mod proc_thermal;
+/// QEMU's pvpanic device: the kernel's last word to the hypervisor.
+pub mod pvpanic;
 /// Regulator framework (#1053): the top-level `narf-regulator`
 /// crate, sibling to `narf-clk`, re-exported here where the
 /// framework core first landed.
@@ -296,6 +298,7 @@ pub fn register_initcalls() {
         tpm::try_init_default();
         InitResult::Ok
     });
+    pvpanic::register_initcalls();
     // `pmc_core_probe` (Intel TGL/ADL/RPL): PWRMBASE and `pmc_core/`.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Device, "intel-pmc-core", || {

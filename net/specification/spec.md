@@ -908,7 +908,10 @@ re-inserted (`vlan_reinsert`), so `install_rx_handler` fixtures keep seeing
 wire bytes; the bytes-only entries are unchanged. The stack honours the
 metadata as Linux does: the bypass claims see `queue` (a socket bound to
 another queue of the interface does not take the frame, `xsk_rcv_check`;
-`classifier::classify_on` / `classify_after_xdp_on`); AF_PACKET hooks
+`classifier::classify_on` / `classify_after_xdp_on`, which also take the
+device's network namespace: `XdpSocket::bind_in(net_ns_id, name, queue)` finds
+the device there, and the socket's flow claim matches, and its software transmit
+(`iface::send_on_in`) uses, a device in that namespace only); AF_PACKET hooks
 (`raw_sock::netif_receive_meta`) see the hardware tag as `skb->vlan_tci`
 without re-parsing the frame, `SKF_AD_QUEUE` reads `queue + 1`
 (`skb->queue_mapping`), `SKF_AD_RXHASH` reads `rx_hash`, and
@@ -2006,7 +2009,11 @@ first send, and expose Linux `SOL_NETLINK` membership and feature-option
 round trips. Group membership is not limited to the legacy 32-bit
 `sockaddr_nl.nl_groups` mask; `NETLINK_ADD_MEMBERSHIP`,
 `NETLINK_DROP_MEMBERSHIP`, and `NETLINK_LIST_MEMBERSHIPS` retain and report
-the full group-number bitmap. Explicit port IDs are unique within each netlink protocol.
+the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
+CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
+families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
+route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
+(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol.
 When `NETLINK_PKTINFO` is enabled, `recvmsg` emits a `SOL_NETLINK` /
 `NETLINK_PKTINFO` control message whose `nl_pktinfo.group` identifies the
 multicast group of the datagram actually dequeued (zero for unicast replies).

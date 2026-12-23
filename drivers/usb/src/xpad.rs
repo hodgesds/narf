@@ -1959,7 +1959,6 @@ pub fn iter_init_packets(
 
 // ── Unit smoke tests ─────────────────────────────────────────────────
 
-#[cfg(target_arch = "x86_64")]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};

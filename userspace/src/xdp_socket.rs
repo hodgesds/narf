@@ -160,6 +160,8 @@ pub enum XdpOpError {
     RingsNotCreated,
     BindFailed,
     AccessDenied,
+    /// The socket's network namespace has no such device.
+    NoDevice,
 }
 
 // ── setsockopt dispatch ────────────────────────────────────────────
@@ -392,11 +394,17 @@ pub fn handle_ring_setup_named(
     Ok(())
 }
 
-/// Apply `bind(2)` with a sockaddr_xdp body. Registers a default
+/// Apply `bind(2)` with a sockaddr_xdp body for a socket of `net_ns_id`; the
+/// device is that namespace's (`xsk_bind`: `dev_get_by_index(sock_net(sk),
+/// ...)`, `ENODEV` without one). Registers a default
 /// (wildcard) flow claim against the socket's kernel-side handle
 /// and marks the socket bound. A more specific claim can be added
 /// later via `setsockopt(SOL_XDP, XDP_OPTIONS)` once that lands.
-pub fn handle_bind(state: &XdpSocketState, addr: &SockAddrXdp) -> Result<(), XdpOpError> {
+pub fn handle_bind(
+    state: &XdpSocketState,
+    net_ns_id: u64,
+    addr: &SockAddrXdp,
+) -> Result<(), XdpOpError> {
     if addr.flags & !6 != 0 || addr.flags & 6 == 6 {
         return Err(XdpOpError::InvalidArg);
     }
@@ -413,6 +421,10 @@ pub fn handle_bind(state: &XdpSocketState, addr: &SockAddrXdp) -> Result<(), Xdp
         Ok(s) => s.to_string(),
         Err(_) => return Err(XdpOpError::InvalidArg),
     };
+    // Before anything that reports on the device or its queues.
+    if narf_net::iface::lookup_in(net_ns_id, &iface_str).is_none() {
+        return Err(XdpOpError::NoDevice);
+    }
     let parts_owned = state.kernel_parts.lock().is_some();
     if !parts_owned {
         return Err(XdpOpError::RingsNotCreated);
@@ -448,7 +460,7 @@ pub fn handle_bind(state: &XdpSocketState, addr: &SockAddrXdp) -> Result<(), Xdp
         committed: false,
     };
     kernel_socket
-        .bind(iface_str.clone(), addr.queue_id)
+        .bind_in(net_ns_id, iface_str.clone(), addr.queue_id)
         .map_err(|_| XdpOpError::BindFailed)?;
     if addr.flags & 4 != 0 {
         narf_net::bypass::classifier::reserve_native(
@@ -562,7 +574,7 @@ pub fn try_completion(state: &XdpSocketState) -> Result<Option<UmemSlot>, XdpOpE
 /// Kick TX processing on `send` / `sendto` / `sendmsg` / `poll` (`xsk_sendmsg`).
 /// For native zero-copy queues (`XDP_ZEROCOPY`), triggers the NIC's `kick_xsk`
 /// hook; for software-bound queues, drains queued TX descriptors through
-/// `narf_net::iface::send_on` and publishes completion descriptors.
+/// `narf_net::iface::send_on_in` and publishes completion descriptors.
 pub fn kick_tx(state: &XdpSocketState) -> Result<(), XdpOpError> {
     if !state.bound.load(Ordering::Acquire) {
         return Err(XdpOpError::BindFailed);
@@ -586,7 +598,7 @@ pub fn kick_tx(state: &XdpSocketState) -> Result<(), XdpOpError> {
             let len = (slot.len as usize).min(bytes.len());
             let payload = bytes[..len].to_vec();
             drop(bytes);
-            if narf_net::iface::send_on(&iface, &payload).is_ok() {
+            if narf_net::iface::send_on_in(socket.net_ns_id(), &iface, &payload).is_ok() {
                 let _ = socket.push_completion(slot);
             }
         }
@@ -706,8 +718,10 @@ pub fn close(state: &XdpSocketState) {
 /// Parse either a standard Linux 16-byte `struct sockaddr_xdp` (14-byte body:
 /// `sxdp_flags: u16`, `sxdp_ifindex: u32`, `sxdp_queue_id: u32`,
 /// `sxdp_shared_umem_fd: u32`) or NARF's 24-byte `SockAddrXdp` (22-byte body:
-/// `flags: u16`, `queue_id: u32`, `iface_name: [u8; 16]`).
-pub fn parse_sockaddr_xdp(body: &[u8]) -> Option<SockAddrXdp> {
+/// `flags: u16`, `queue_id: u32`, `iface_name: [u8; 16]`). An ifindex is one of
+/// `net_ns_id`, the socket's network namespace: `NoDevice` when it has none
+/// such.
+pub fn parse_sockaddr_xdp(net_ns_id: u64, body: &[u8]) -> Result<SockAddrXdp, XdpOpError> {
     if body.len() >= 22 {
         let name_slice = &body[6..22];
         let nul_pos = name_slice
@@ -719,7 +733,7 @@ pub fn parse_sockaddr_xdp(body: &[u8]) -> Option<SockAddrXdp> {
             let queue_id = u32::from_ne_bytes([body[2], body[3], body[4], body[5]]);
             let mut iface_name = [0u8; 16];
             iface_name.copy_from_slice(name_slice);
-            return Some(SockAddrXdp {
+            return Ok(SockAddrXdp {
                 flags,
                 queue_id,
                 iface_name,
@@ -734,25 +748,23 @@ pub fn parse_sockaddr_xdp(body: &[u8]) -> Option<SockAddrXdp> {
         // `XDP_SHARED_UMEM` (flag 1) is not yet supported; non-shared binds ignore `sxdp_shared_umem_fd`.
         if flags & 1 != 0 {
             let _ = shared_umem_fd;
-            return None;
+            return Err(XdpOpError::InvalidArg);
         }
-        let name = if ifindex == 1 {
-            String::from("lo")
-        } else {
-            narf_net::iface::by_index_in(0, ifindex)?.name
-        };
+        let name = narf_net::iface::by_index_in(net_ns_id, ifindex)
+            .ok_or(XdpOpError::NoDevice)?
+            .name;
         if name.len() >= 16 {
-            return None;
+            return Err(XdpOpError::InvalidArg);
         }
         let mut iface_name = [0u8; 16];
         iface_name[..name.len()].copy_from_slice(name.as_bytes());
-        return Some(SockAddrXdp {
+        return Ok(SockAddrXdp {
             flags,
             queue_id,
             iface_name,
         });
     }
-    None
+    Err(XdpOpError::InvalidArg)
 }
 
 /// Parse a 24-, 28-, or 32-byte `struct xdp_umem_reg` body into the typed shape.
@@ -846,7 +858,7 @@ mod tests {
             ..SockAddrXdp::default()
         };
         addr.iface_name[..iface.0.len()].copy_from_slice(iface.0.as_bytes());
-        if handle_bind(&state, &addr) != Err(XdpOpError::BindFailed) {
+        if handle_bind(&state, 0, &addr) != Err(XdpOpError::BindFailed) {
             return TestResult::Fail("failed restart reported success");
         }
         let socket = state.kernel_parts.lock().as_ref().unwrap().socket.clone();

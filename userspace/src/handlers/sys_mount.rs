@@ -99,6 +99,8 @@ fn remount(target: &str, flags: u64, mnt_flags: u64, data: &str) -> Result<(), i
         let (set, clear, fs_options) = crate::mount_api::split_monolithic_options(data);
         sb_flags = (sb_flags | set) & !clear;
         sb_mask |= set | clear;
+        // LINUX-GAP: a parameter the filesystem does not know is -EINVAL there
+        // before the caller's authority over the superblock is asked about.
         crate::mount_api::reconfigure_super(&fs, sb_flags, sb_mask, &fs_options)?;
     }
     // `set_mount_attributes`.
@@ -700,10 +702,13 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     };
     ctx.set_return(match fs_type.init(&request) {
         Ok(fs) => {
-            fs.set_user_ns(ns_owner_for(current_task_id()));
+            narf_filesystem::super_owner::record(&fs, new_superblock_owner(&fs_type));
             match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {
                 Ok(_) => SyscallReturn::ok(0),
-                Err(error) => mount_attach_errno(error),
+                Err(error) => {
+                    narf_filesystem::super_owner::release_unused();
+                    mount_attach_errno(error)
+                }
             }
         }
         Err(error) => mount_attach_errno(error),

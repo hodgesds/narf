@@ -324,8 +324,8 @@ mod x86_64 {
         };
         let at = va(race.base, 0);
         // SAFETY: the fixture's live root; the hardware fault path.
-        if unsafe { race.space.demand_alloc_page(at) } != Ok(()) {
-            hook_fail("a fault on an in-flight victim did not wait for the batch");
+        if unsafe { race.space.demand_alloc_page(at) } != Err(AddressSpaceError::InSwap) {
+            hook_fail("a fault that cannot wait for the batch did not fail");
         }
         if !unmapped(&race.space, at) {
             hook_fail("a fault during the pending write mapped the page");
@@ -359,9 +359,10 @@ mod x86_64 {
 
     /// A fault on a page whose swap entry is committed but whose backend
     /// write is still pending neither reads the unwritten slot nor maps the
-    /// page: it returns for a retry and leaves the batch alone, which then
-    /// completes. The retried fault after publication reads the written slot
-    /// back. A remote read in the window does not keep the page.
+    /// page. It waits for the batch; here, where the batch waits for it, it
+    /// gives up and fails, and leaves the batch alone, which then completes.
+    /// A second fault after publication reads the written slot back. A remote
+    /// read in the window does not keep the page.
     fn smoke_swap_out_fault_during_pending_write_waits() -> TestResult {
         const BASE: u64 = 0x0000_0080_3120_0000;
         if let Err(result) = swap_ready() {
@@ -386,14 +387,14 @@ mod x86_64 {
         if swapped != Ok(2) {
             return TestResult::Fail("the waiting fault or remote read disturbed the batch");
         }
-        // SAFETY: the fixture's live root; the retried fault.
+        // SAFETY: the fixture's live root; the second fault.
         if unsafe { space.demand_alloc_page(VirtAddr::new(BASE)) }.is_err()
             || !shows(&space, VirtAddr::new(BASE), 0x71)
         {
-            return TestResult::Fail("the retried fault did not read the written slot");
+            return TestResult::Fail("the second fault did not read the written slot");
         }
         if crate::swap_stats().pages_in <= PAGES_IN_BEFORE.load(Ordering::SeqCst) {
-            return TestResult::Fail("the retried fault did not page in");
+            return TestResult::Fail("the second fault did not page in");
         }
         if !fault_all(&space, BASE, 2) || !shows(&space, va(BASE, 1), 0x72) {
             return TestResult::Fail("the other page did not fault back");
