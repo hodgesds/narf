@@ -39,6 +39,11 @@ struct Run {
     task: TaskTimes,
     /// Change of the CPU columns, summed over every online CPU.
     cpus: CpuTimes,
+    /// Interrupt time on the CPU(s) this task ran user code on. Only that
+    /// time could have interrupted the task: the all-CPU `irq` sum counts
+    /// handlers on other CPUs, which Linux's `IRQ_TIME_ACCOUNTING` never
+    /// charges to (or removes from) a task they did not interrupt.
+    task_irq_ns: u64,
     wall_ns: u64,
     switches: u64,
     pid: u64,
@@ -53,11 +58,12 @@ impl Run {
         let us = |ns: u64| ns / 1_000;
         let _ = writeln!(
             narf_console::Writer,
-            "cputime[{label}]: task utime={}us stime={}us wall={}us; cpus user={}us \
-             system={}us irq={}us softirq={}us idle={}us; ctxt +{}",
+            "cputime[{label}]: task utime={}us stime={}us wall={}us task-irq={}us; \
+             cpus user={}us system={}us irq={}us softirq={}us idle={}us; ctxt +{}",
             us(self.task.utime_ns),
             us(self.task.stime_ns),
             us(self.wall_ns),
+            us(self.task_irq_ns),
             us(self.cpus.user),
             us(self.cpus.system),
             us(self.cpus.irq),
@@ -68,13 +74,22 @@ impl Run {
     }
 }
 
-fn sum_cpus() -> CpuTimes {
+/// Every online CPU's columns, indexed by CPU.
+fn per_cpu() -> Vec<CpuTimes> {
+    (0..narf_lib::percpu::MAX_CPUS)
+        .map(|cpu| {
+            if narf_lib::smp::is_online(cpu as u32) {
+                narf_scheduler::cpu_times(cpu)
+            } else {
+                CpuTimes::default()
+            }
+        })
+        .collect()
+}
+
+fn sum_cpus(cpus: &[CpuTimes]) -> CpuTimes {
     let mut sum = CpuTimes::default();
-    for cpu in 0..narf_lib::percpu::MAX_CPUS {
-        if !narf_lib::smp::is_online(cpu as u32) {
-            continue;
-        }
-        let t = narf_scheduler::cpu_times(cpu);
+    for t in cpus {
         sum.user += t.user;
         sum.nice += t.nice;
         sum.system += t.system;
@@ -237,7 +252,7 @@ fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run
     let cputime =
         narf_scheduler::user_task_cputime(id).ok_or("user task has no CPU-time accumulator")?;
 
-    let before = sum_cpus();
+    let before = per_cpu();
     let switches = narf_scheduler::nr_context_switches();
     let t0 = narf_time::monotonic_ns();
     {
@@ -246,7 +261,17 @@ fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run
         narf_scheduler::run_until_empty();
     }
     let wall_ns = narf_time::monotonic_ns() - t0;
-    let after = sum_cpus();
+    let after = per_cpu();
+    // Only this program runs user code during the run, so a CPU whose user
+    // column grew is a CPU the task ran on (more than one only if it
+    // migrated); interrupt time elsewhere never interrupted it.
+    let task_irq_ns = before
+        .iter()
+        .zip(&after)
+        .map(|(before, after)| delta(*after, *before))
+        .filter(|cpu| cpu.user > MS)
+        .map(|cpu| cpu.irq)
+        .sum();
     let switches = narf_scheduler::nr_context_switches() - switches;
 
     // SAFETY: restore the live harness root before user mappings go.
@@ -279,7 +304,8 @@ fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run
     }
     Ok(Run {
         task,
-        cpus: delta(after, before),
+        cpus: delta(sum_cpus(&after), sum_cpus(&before)),
+        task_irq_ns,
         wall_ns,
         switches,
         pid,
@@ -458,16 +484,19 @@ fn smoke_cputime_timer_irqs_are_irq_time() -> TestResult {
         Err(why) => return TestResult::Fail(why),
     };
     run.report("timer-irq");
-    if run.cpus.irq < 50_000 {
+    if run.task_irq_ns < 50_000 {
         return TestResult::Fail("timer interrupts during the loop left no irq time");
     }
     // IRQ_TIME_ACCOUNTING: the handler's time is removed from the task it
     // interrupted. Charging it as well would make the task's time plus the
-    // interrupt time exceed the wall time the run took.
-    if run.task.total_ns() + run.cpus.irq > run.wall_ns + run.wall_ns / 20 + 2 * MS {
+    // interrupt time exceed the wall time the run took. The interrupt time
+    // is the task's own CPU's: summing every CPU's `irq` column (seconds of
+    // it on a 16-CPU guest whose other CPUs field their own ticks) charges
+    // this task for handlers that never interrupted it.
+    if run.task.total_ns() + run.task_irq_ns > run.wall_ns + run.wall_ns / 20 + 2 * MS {
         return TestResult::Fail("interrupt time was also charged to the interrupted task");
     }
-    if run.task.utime_ns * 2 < run.wall_ns.saturating_sub(run.cpus.irq) {
+    if run.task.utime_ns * 2 < run.wall_ns.saturating_sub(run.task_irq_ns) {
         return TestResult::Fail("an interrupted user loop lost its user time");
     }
     TestResult::Pass
