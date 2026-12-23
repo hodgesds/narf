@@ -48,12 +48,19 @@ fn usb4_cm_pm_state_checked_fanout() -> TestResult {
     // Phase 1 — CM registered, no tunnels: the fan-out proceeds and
     // the paired resume is clean. This is the state the old blanket
     // veto made indistinguishable from a busy CM.
+    // Both halves are counted, so the CM confirms its devices even
+    // though it has nothing to replay.
+    let before = transitions();
     let report = suspend_all_devices();
     if !report.ok() || cm_outcome(&report) != Some(Ok(())) {
         return TestResult::Fail("registered CM with no tunnels vetoed suspend");
     }
+    let asleep = transitions();
     if !resume_all_devices().ok() {
         return TestResult::Fail("resume fan-out failed with no tunnels");
+    }
+    if asleep == before || transitions() == asleep {
+        return TestResult::Fail("a sleep without tunnels went unnoticed");
     }
 
     // Phase 2 — live tunnels, activated and published through the

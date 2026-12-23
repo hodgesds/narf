@@ -10,8 +10,8 @@ use super::{
     retimer::{self, Retimer},
     ring::{Error, Ring},
 };
-use alloc::vec::Vec;
-use core::fmt::Write as _;
+use alloc::{boxed::Box, vec::Vec};
+use core::{fmt::Write as _, future::Future, pin::Pin};
 use narf_lib::sync::IrqSafeSpinLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +121,11 @@ impl Router {
             1 | 2 => Some(4),
             _ => None,
         }
+    }
+    /// The device's unique id, when one could be read — what tells
+    /// one device from another at the same route.
+    pub fn uid(&self) -> Option<u64> {
+        self.identity.as_ref().and_then(|identity| identity.uid)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,11 +322,10 @@ async fn read_identity(ctl: &mut impl Config, route: u64) -> Option<super::drom:
     if total != 0 && image.len() >= total {
         image.truncate(total);
         if let Ok(mut identity) = super::drom::parse(&image) {
-            // USB4 DROMs carry no header UID; Linux reads it
-            // from ROUTER_CS_7 instead.
-            if identity.uid.is_none() {
-                identity.uid = uid;
-            }
+            // A USB4 router's UID is the one in ROUTER_CS_7; a DROM
+            // header supplies it only when the register did not
+            // (Linux `tb_drom_parse_v1`: `if (!sw->uid)`).
+            identity.uid = uid.or(identity.uid);
             return Some(identity);
         }
     }
@@ -1137,6 +1141,124 @@ async fn resume_scan<R: Link>(
         }
     }
 }
+/// Whether the router now at a route is the device that was there
+/// before. A changed UID is another device. A UID that could not be read,
+/// then or now, is no proof either way: across a sleep, where a swap
+/// raises no unplug event, it counts as a change (Linux `tb_switch_resume`: "We don't
+/// have any way to confirm this was the same device"); otherwise the
+/// link has been up all along and the device stands.
+fn same_device(was: &Router, now: &Router, resumed: bool) -> bool {
+    match (was.uid(), now.uid()) {
+        (Some(was), Some(now)) => was == now,
+        _ => !resumed,
+    }
+}
+
+/// Remove the router at `root` and everything behind it, with all that
+/// was recorded for those devices: the snapshots, the sysfs directories
+/// (first, so no write to them can still approve the route), the
+/// authorization, and the tunnels waiting to be replayed. Whatever is at
+/// the route next starts as a new device. Live tunnels are the caller's
+/// to tear down.
+fn forget_routers(current: &mut Domain, root: u64) {
+    current.routers.retain(|r| !in_subtree(r.route, root));
+    {
+        let mut domains = DOMAINS.lock();
+        domains.retain(|d| d.id != current.id);
+        domains.push(current.clone());
+    }
+    super::sysfs::publish_domain(current);
+    super::security::forget_subtree(current.id, root);
+    super::tunnel::forget_subtree_records(current.id, root);
+}
+
+/// Check the scan result `next` against `current` before anything
+/// `current`'s devices were granted applies to it, and return the
+/// topology to go on with. As Linux `tb_switch_resume` marks a switch
+/// whose UID changed unplugged and `tb_scan_port` then adds the new one,
+/// a device that is not the one recorded at its route is removed with
+/// its subtree and tunnels, and scanned again as new. A router with no
+/// predecessor in `current` starts without authorization. `resumed` says
+/// a device may have been exchanged since `current` was confirmed: the
+/// system may have slept, or an unplug event is still to be handled.
+async fn confirm_routers(
+    ctl: &mut impl Config,
+    controls: u32,
+    current: &mut Domain,
+    mut next: Domain,
+    tunnels: &mut Vec<super::tunnel::Tunnel>,
+    resumed: bool,
+) -> Result<Domain, Error> {
+    // Every round but the last removes a router from `current`, so this
+    // ends.
+    loop {
+        let mut replaced = Vec::new();
+        // The host router cannot be exchanged.
+        for router in next.routers.iter_mut().filter(|r| r.route != 0) {
+            let Some(was) = current.routers.iter().find(|r| r.route == router.route) else {
+                continue;
+            };
+            if !same_device(was, router, resumed) {
+                replaced.push(router.route);
+            } else if router.uid().is_none() {
+                // Keep what is known, so a later scan still compares
+                // with this device.
+                router.identity.clone_from(&was.identity);
+            }
+        }
+        if replaced.is_empty() {
+            break;
+        }
+        for root in replaced {
+            let _ = writeln!(
+                narf_console::Writer,
+                "usb4: domain {}: route {root:#x}: device changed; scanning it as new",
+                current.id
+            );
+            forget_routers(current, root);
+            let mut index = 0;
+            while index < tunnels.len() {
+                let t = &tunnels[index].display;
+                if in_subtree(t.input.route, root) || in_subtree(t.output.route, root) {
+                    tunnels[index].teardown(ctl, current).await?;
+                    tunnels.remove(index);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        next = scan(ctl, current.id, controls, current).await?;
+    }
+    let confirmed: Vec<u64> = next
+        .routers
+        .iter()
+        .map(|r| r.route)
+        .filter(|route| current.routers.iter().any(|r| r.route == *route))
+        .collect();
+    super::security::prune_absent(current.id, &confirmed);
+    if resumed {
+        super::security::hold_unproven(current.id);
+    }
+    Ok(next)
+}
+
+/// [`confirm_routers`] for `run`, which awaits it in two places: its
+/// future holds a whole scan, so it is built in this frame and kept on
+/// the heap.
+#[inline(never)]
+fn confirm_routers_boxed<'a>(
+    ctl: &'a mut Control,
+    controls: u32,
+    current: &'a mut Domain,
+    next: Domain,
+    tunnels: &'a mut Vec<super::tunnel::Tunnel>,
+    resumed: bool,
+) -> Pin<Box<impl Future<Output = Result<Domain, Error>> + 'a>> {
+    Box::pin(confirm_routers(
+        ctl, controls, current, next, tunnels, resumed,
+    ))
+}
+
 pub(crate) async fn run(
     id: u32,
     controls: u32,
@@ -1150,6 +1272,8 @@ pub(crate) async fn run(
     let mut tunnels = Vec::new();
     let mut xd = super::xdomain::Engine::new(id, controls);
     let mut xd_identified = false;
+    // The power-transition count `current` was last confirmed at.
+    let mut confirmed_at = super::pm::transitions();
     let result = async {
         loop {
             // Tunnel suspend/replay service (#1035): the device-PM
@@ -1171,7 +1295,20 @@ pub(crate) async fn run(
                 // across suspend is recovered first (`resume_scan`,
                 // #2033); this hooks into the existing resume path
                 // — no second resume path is invented.
+                // Each device is confirmed first: a replacement
+                // gets neither the approval nor the tunnels of the
+                // device it replaced.
+                let transitions = super::pm::transitions();
                 let next = resume_scan(ctl, id, controls, &current, recover).await?;
+                // A refused suspend is replayed without a sleep.
+                // Unplug events that arrived while the fabric was
+                // quiesced are handled only after the replay.
+                let resumed =
+                    transitions != confirmed_at || ctl.events.iter().any(|event| event.unplug);
+                let next =
+                    confirm_routers_boxed(ctl, controls, &mut current, next, &mut tunnels, resumed)
+                        .await?;
+                confirmed_at = transitions;
                 let changed = next != current;
                 current = next;
                 if changed {
@@ -1179,6 +1316,9 @@ pub(crate) async fn run(
                     domains.retain(|d| d.id != id);
                     domains.push(current.clone());
                 }
+                // Withdraw the directory of a device that is gone, so
+                // that a later one at its route gets a new one.
+                super::sysfs::publish_domain(&current);
                 super::tunnel::service_pm_resume(ctl, &current, &mut tunnels).await?;
             }
             if matches!(
@@ -1215,13 +1355,12 @@ pub(crate) async fn run(
                         compose_downstream(event.route, route_depth(event.route), event.port)
                     });
                 if let Some(root) = subtree {
-                    current.routers.retain(|r| !in_subtree(r.route, root));
                     // Authorization is keyed by route, so the
                     // detached subtree's entries go with it: a
                     // replacement at the same route must not
                     // inherit the previous device's PCIe
                     // authorization (#3749).
-                    super::security::forget_subtree(id, root);
+                    forget_routers(&mut current, root);
                 }
                 let mut index = 0;
                 while index < tunnels.len() {
@@ -1238,7 +1377,25 @@ pub(crate) async fn run(
                     }
                 }
             }
+            // A domain that slept with no tunnels to quiesce gets no
+            // replay request, so its devices are confirmed here.
+            let transitions = super::pm::transitions();
             let next = scan(ctl, id, controls, &current).await?;
+            let next = confirm_routers_boxed(
+                ctl,
+                controls,
+                &mut current,
+                next,
+                &mut tunnels,
+                transitions != confirmed_at,
+            )
+            .await?;
+            if super::pm::transitions() != transitions {
+                // The system slept during the scan, so part of it may
+                // describe the devices from before.
+                continue;
+            }
+            confirmed_at = transitions;
             let changed = next != current;
             current = next;
             super::tunnel::reconcile(ctl, &current, &mut tunnels, controls).await?;
@@ -1294,7 +1451,11 @@ pub(crate) async fn run(
             let deadline = narf_time::Deadline::after_ms(1000);
             loop {
                 ctl.poll_events()?;
-                if !ctl.events.is_empty() || deadline.expired() {
+                // After a sleep the devices are confirmed at once.
+                if !ctl.events.is_empty()
+                    || deadline.expired()
+                    || super::pm::transitions() != confirmed_at
+                {
                     break;
                 }
                 ctl.ring.wait(20).await;
@@ -1326,7 +1487,7 @@ pub(crate) async fn run(
     result
 }
 
-fn in_subtree(route: u64, root: u64) -> bool {
+pub(crate) fn in_subtree(route: u64, root: u64) -> bool {
     let depth = route_depth(root);
     if depth == 0 {
         return true;
@@ -1472,6 +1633,320 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/topology",
         usb4_router_config_pcie_bit_follows_grant
+    );
+
+    const CONFIRM_DOMAIN: u32 = 0x7b75;
+    const CONFIRM_UID: u32 = 0x5a11_0001;
+
+    /// A host and one device with a PCIe adapter each, driven through
+    /// the scan, confirm and reconcile steps of `run`.
+    struct ConfirmFixture {
+        model: Model,
+        current: Domain,
+        tunnels: Vec<super::super::tunnel::Tunnel>,
+    }
+    impl ConfirmFixture {
+        fn new() -> Self {
+            Self::forget();
+            let mut m = Model::default();
+            for route in [0u64, 1] {
+                m.put(route, 0, CfgSpace::Switch, 0, 0x1234_1022);
+                m.put(
+                    route,
+                    0,
+                    CfgSpace::Switch,
+                    1,
+                    (2 << 14) | ((route as u32) << 8),
+                );
+                m.put(route, 0, CfgSpace::Switch, 4, 1 << 29);
+                m.put(route, 0, CfgSpace::Switch, 6, (1 << 24) | (1 << 25));
+                for number in 1..=2 {
+                    m.put(route, number, CfgSpace::Port, 4, 64 << 20);
+                    m.put(route, number, CfgSpace::Port, 5, 15 | (15 << 11));
+                }
+                m.put(route, 1, CfgSpace::Port, 1, 8);
+                m.put(route, 1, CfgSpace::Port, 2, 1);
+                m.put(route, 1, CfgSpace::Port, 8, 1 << 8);
+                m.put(route, 1, CfgSpace::Port, 9, 2 << 26);
+                m.put(route, 2, CfgSpace::Port, 1, 32);
+                m.put(route, 2, CfgSpace::Port, 2, 0x100101 + route as u32);
+                m.put(route, 2, CfgSpace::Port, 32, 4 << 8);
+            }
+            let mut fixture = Self {
+                model: m,
+                current: Domain {
+                    id: CONFIRM_DOMAIN,
+                    routers: Vec::new(),
+                },
+                tunnels: Vec::new(),
+            };
+            fixture.set_uid(CONFIRM_UID);
+            fixture
+        }
+        /// Drop everything the fixture publishes.
+        fn forget() {
+            super::super::sysfs::unpublish_domain(CONFIRM_DOMAIN);
+            super::super::security::forget_domain(CONFIRM_DOMAIN);
+            // The suspend verdict covers every domain, so start from
+            // empty registries as the other fixtures do.
+            super::super::tunnel::forget_domain(CONFIRM_DOMAIN);
+            super::super::tunnel::forget_domain(u32::MAX);
+            super::super::tunnel::__reset_orphaned_for_test();
+            super::super::tunnel::__reset_pm_for_test();
+            DOMAINS.lock().retain(|d| d.id != CONFIRM_DOMAIN);
+        }
+        fn set_uid(&mut self, uid: u32) {
+            self.model.put(1, 0, CfgSpace::Switch, 7, uid);
+        }
+        fn scan(&mut self, resumed: bool) -> Result<(), Error> {
+            self.current = narf_scheduler::block_on_spin(async {
+                let next = scan(&mut self.model, CONFIRM_DOMAIN, 7, &self.current).await?;
+                confirm_routers(
+                    &mut self.model,
+                    7,
+                    &mut self.current,
+                    next,
+                    &mut self.tunnels,
+                    resumed,
+                )
+                .await
+            })?;
+            Ok(())
+        }
+        fn reconcile(&mut self) -> Result<(), Error> {
+            narf_scheduler::block_on_spin(super::super::tunnel::reconcile(
+                &mut self.model,
+                &self.current,
+                &mut self.tunnels,
+                7,
+            ))
+        }
+        fn authorize(&self) -> bool {
+            super::super::security::authorize_device(CONFIRM_DOMAIN, 1)
+        }
+        fn authorized(&self) -> bool {
+            super::super::security::device_auth(CONFIRM_DOMAIN, 1).authorized
+        }
+        /// The device is in the snapshot, with this UID.
+        fn present(&self, uid: Option<u32>) -> bool {
+            self.current
+                .routers
+                .iter()
+                .any(|r| r.route == 1 && r.uid() == uid.map(u64::from))
+        }
+        /// Publish the snapshot in sysfs and return the device's node.
+        fn publish(&self) -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> {
+            super::super::sysfs::publish_domain(&self.current);
+            narf_filesystem::sysfs::get_root()
+                .get_child("bus")?
+                .get_child("thunderbolt")?
+                .get_child("devices")?
+                .get_child(&super::super::sysfs::device_name(CONFIRM_DOMAIN, 1))
+        }
+        /// Quiesce the tunnels for suspend and latch their replay, with
+        /// the UID at route 1 changed to `uid` in between.
+        fn sleep(&mut self, uid: u32) -> bool {
+            use super::super::tunnel::{pm_on_resume, pm_on_suspend, service_pm_suspend};
+            let quiesced = pm_on_suspend().is_err()
+                && narf_scheduler::block_on_spin(service_pm_suspend(
+                    &mut self.model,
+                    &self.current,
+                    &mut self.tunnels,
+                ))
+                .is_ok()
+                && self.tunnels.is_empty()
+                && pm_on_suspend().is_ok();
+            self.set_uid(uid);
+            quiesced && pm_on_resume().is_ok()
+        }
+        fn replay(&mut self) -> Result<(), Error> {
+            narf_scheduler::block_on_spin(super::super::tunnel::service_pm_resume(
+                &mut self.model,
+                &self.current,
+                &mut self.tunnels,
+            ))
+        }
+    }
+
+    /// Across a sleep an approval and its PCIe tunnel come back only for
+    /// the device they were given to. One with another UID, or whose UID
+    /// can no longer be read, is scanned as a new, unapproved device and
+    /// can be approved like any other.
+    fn usb4_resume_confirms_device_before_replay() -> TestResult {
+        fn run(uid: u32, same: bool) -> Result<(), &'static str> {
+            let mut f = ConfirmFixture::new();
+            if f.scan(false).is_err() || !f.present(Some(CONFIRM_UID)) || !f.authorize() {
+                return Err("device not enumerated and approved");
+            }
+            if f.reconcile().is_err() || f.tunnels.len() != 1 {
+                return Err("approved device got no PCIe tunnel");
+            }
+            if !f.sleep(uid) {
+                return Err("tunnel not quiesced for suspend");
+            }
+            if f.scan(true).is_err() || f.replay().is_err() {
+                return Err("resume failed");
+            }
+            if !f.present((uid != 0).then_some(uid)) {
+                return Err("device missing after resume");
+            }
+            if f.authorized() != same || f.tunnels.len() != usize::from(same) {
+                return Err("approval or tunnel does not follow the device");
+            }
+            // The next pass agrees, and an approval given now counts.
+            if f.scan(false).is_err() || f.reconcile().is_err() {
+                return Err("pass after resume failed");
+            }
+            if f.tunnels.len() != usize::from(same) {
+                return Err("next pass changed the verdict");
+            }
+            if !f.authorize() || f.reconcile().is_err() || f.tunnels.len() != 1 {
+                return Err("device cannot be approved after resume");
+            }
+            Ok(())
+        }
+        for (uid, same) in [(CONFIRM_UID, true), (CONFIRM_UID + 1, false), (0, false)] {
+            let result = run(uid, same);
+            ConfirmFixture::forget();
+            if let Err(message) = result {
+                return TestResult::Fail(message);
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_resume_confirms_device_before_replay
+    );
+
+    /// While the link stays up a UID that briefly cannot be read costs a
+    /// device nothing, but a different one ends its approval and its live
+    /// tunnel. An approval recorded before a device was first scanned is
+    /// not for that device.
+    fn usb4_scan_confirms_device_without_sleep() -> TestResult {
+        fn run() -> Result<(), &'static str> {
+            let mut f = ConfirmFixture::new();
+            if !f.authorize() || f.scan(false).is_err() || f.authorized() {
+                return Err("a new device started approved");
+            }
+            if !f.authorize() || f.reconcile().is_err() || f.tunnels.len() != 1 {
+                return Err("approved device got no PCIe tunnel");
+            }
+            f.set_uid(0);
+            if f.scan(false).is_err()
+                || !f.present(Some(CONFIRM_UID))
+                || !f.authorized()
+                || f.tunnels.len() != 1
+            {
+                return Err("an unread UID was taken for another device");
+            }
+            f.set_uid(CONFIRM_UID + 1);
+            if f.scan(false).is_err() || !f.present(Some(CONFIRM_UID + 1)) {
+                return Err("replacement not scanned");
+            }
+            if f.authorized()
+                || !f.tunnels.is_empty()
+                || f.model.get(0, 2, CfgSpace::Port, 32) & (1 << 31) != 0
+            {
+                return Err("replacement kept the approval or the tunnel");
+            }
+            Ok(())
+        }
+        let result = run();
+        ConfirmFixture::forget();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_scan_confirms_device_without_sleep
+    );
+
+    /// While the link stays up, a device whose UID could not be read at
+    /// first and can be a pass later is still the same device: it keeps
+    /// its approval and its tunnel, and is known by that UID from then on.
+    fn usb4_late_uid_keeps_approval_and_tunnel() -> TestResult {
+        fn run() -> Result<(), &'static str> {
+            let mut f = ConfirmFixture::new();
+            f.set_uid(0);
+            if f.scan(false).is_err() || !f.present(None) || !f.authorize() {
+                return Err("device without a UID not enumerated and approved");
+            }
+            if f.reconcile().is_err() || f.tunnels.len() != 1 {
+                return Err("approved device got no PCIe tunnel");
+            }
+            f.set_uid(CONFIRM_UID);
+            if f.scan(false).is_err() || !f.present(Some(CONFIRM_UID)) {
+                return Err("late UID not recorded");
+            }
+            if !f.authorized() || f.tunnels.len() != 1 {
+                return Err("a late UID cost the device its approval or tunnel");
+            }
+            Ok(())
+        }
+        let result = run();
+        ConfirmFixture::forget();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_late_uid_keeps_approval_and_tunnel
+    );
+
+    /// A sysfs node speaks for the device it was published for. One held
+    /// from before a sleep neither approves nor stages a key for the
+    /// device that took the route; the replacement's own node does.
+    fn usb4_held_sysfs_node_ends_with_its_device() -> TestResult {
+        fn run() -> Result<(), &'static str> {
+            let mut f = ConfirmFixture::new();
+            if f.scan(false).is_err() {
+                return Err("device not enumerated");
+            }
+            let Some(held) = f.publish() else {
+                return Err("device not published");
+            };
+            if held.attr_store("authorized", b"1\n") != Some(Ok(())) || !f.authorized() {
+                return Err("device cannot be approved through its node");
+            }
+            f.set_uid(CONFIRM_UID + 1);
+            if f.scan(true).is_err() || !f.present(Some(CONFIRM_UID + 1)) {
+                return Err("replacement not scanned");
+            }
+            let Some(fresh) = f.publish() else {
+                return Err("replacement not published");
+            };
+            if held.attr_store("authorized", b"1\n").is_some()
+                || held.attr_store("key", b"\n").is_some()
+                || f.authorized()
+            {
+                return Err("the old node still acts on the route");
+            }
+            if fresh.attr_store("authorized", b"1\n") != Some(Ok(())) || !f.authorized() {
+                return Err("replacement cannot be approved through its node");
+            }
+            super::super::sysfs::unpublish_domain(CONFIRM_DOMAIN);
+            if fresh.attr_store("authorized", b"1\n").is_some()
+                || fresh.attr_store("key", b"\n").is_some()
+            {
+                return Err("a node outlived its domain");
+            }
+            Ok(())
+        }
+        let result = run();
+        ConfirmFixture::forget();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_held_sysfs_node_ends_with_its_device
     );
 
     /// Router configuration writes ROUTER_CS_4 the way Linux

@@ -262,6 +262,20 @@ pub fn replay_failures() -> Vec<TunnelInfo> {
         .collect()
 }
 
+/// Drop the replay records and failures of every tunnel with an end in
+/// the subtree at `root`: the devices they were built for are gone, and
+/// `reconcile` sets up what a replacement needs.
+pub(crate) fn forget_subtree_records(domain: u32, root: u64) {
+    let kept = |t: &TunnelInfo| {
+        !super::topology::in_subtree(t.input.route, root)
+            && !super::topology::in_subtree(t.output.route, root)
+    };
+    if let Some(state) = PM_DOMAINS.lock().iter_mut().find(|d| d.domain == domain) {
+        state.records.retain(kept);
+        state.failures.retain(kept);
+    }
+}
+
 #[doc(hidden)]
 pub fn __reset_pm_for_test() {
     PM_DOMAINS.lock().clear();

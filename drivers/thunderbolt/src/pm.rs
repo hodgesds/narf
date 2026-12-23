@@ -73,6 +73,9 @@
 //! - Returns `DriverError` when replay failures are outstanding at
 //!   call time, so a failed replay is named in the fan-out report;
 //!   the same call re-queues the failed tunnels for one retry.
+//! - Counts as a power transition, as every admitted suspend does
+//!   ([`transitions`]): the CM compares each device's UID with the one
+//!   it recorded before anything granted to that device applies again.
 //!
 //! Complete contract (`dev_pm_ops.complete`; Linux `nhi_complete` ->
 //! `tb_domain_complete` -> `tb_complete`, run by `dpm_complete` at the
@@ -86,7 +89,19 @@
 //!   replays are re-queued, exactly as the resume above does. After a
 //!   resume it finds nothing left to do.
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use narf_power::device_pm::DeviceSuspendError;
+
+/// Admitted suspends and resumes so far; see [`transitions`].
+static TRANSITIONS: AtomicU32 = AtomicU32::new(0);
+
+/// How many times the CM has been let go to sleep or woken. While the
+/// count stands still the links stayed powered and a detached device
+/// raised an unplug event; once it moves, a device may have been
+/// exchanged unseen (`topology::confirm_routers`).
+pub(crate) fn transitions() -> u32 {
+    TRANSITIONS.load(Ordering::Acquire)
+}
 
 /// Registration name in the device-PM registry. The fan-out report
 /// attributes outcomes to this name; fixtures pin the literal.
@@ -125,10 +140,14 @@ fn suspend() -> Result<(), DeviceSuspendError> {
     if super::xdomain::live_link_count() > 0 {
         return Err(DeviceSuspendError::Busy);
     }
-    super::tunnel::pm_on_suspend()
+    super::tunnel::pm_on_suspend()?;
+    TRANSITIONS.fetch_add(1, Ordering::Release);
+    Ok(())
 }
 
 fn resume() -> Result<(), DeviceSuspendError> {
+    // Before the replay is latched, so the CM sees both.
+    TRANSITIONS.fetch_add(1, Ordering::Release);
     super::tunnel::pm_on_resume()
 }
 

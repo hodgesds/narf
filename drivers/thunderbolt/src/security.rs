@@ -311,13 +311,14 @@ impl BootAcl {
 // route strings are meaningful only within their domain, and a
 // route names a position in the tree, not a device identity — so
 // authorization must not survive the device leaving that position.
-// Three invalidation paths keep it honest: `prune_absent` on every
-// reconcile pass drops entries for routers no longer present,
-// `forget_subtree` on an unplug event drops the detached subtree
-// before a replacement at the same route is scanned, and
-// `forget_domain` on CM exit drops the whole domain. (Once DROM /
-// unique_id identity lands, entries can key on the device instead;
-// the invalidation paths stay correct either way.)
+// These invalidation paths keep it honest: `topology::confirm_routers`
+// compares every scanned device's UID with the one recorded at its
+// route and calls `forget_subtree` for one that changed, as an unplug
+// event does for the detached subtree, before the replacement is
+// scanned; it and every reconcile pass call `prune_absent` to drop
+// entries no confirmed router backs; `hold_unproven` withdraws an
+// approval that a sleep left unproven; and `forget_domain` on CM exit
+// drops the whole domain.
 
 /// Software-CM `boot_acl` slot count. Linux renders the full
 /// list with unused slots empty so userspace can tell how many
@@ -538,6 +539,24 @@ pub(crate) fn forget_subtree(domain: u32, root: u64) {
     }
 }
 
+/// Under `secure`, withdraw the approval of every device with a key
+/// after a sleep. There a UID is not enough: the device must answer a
+/// challenge before it is approved again, and this CM cannot send one
+/// yet (see [`authorize_device`]). The key is kept, so it must be cleared
+/// before a plain approval works. The other levels go by the UID alone,
+/// as Linux's software CM does.
+pub(crate) fn hold_unproven(domain: u32) {
+    if let Some(state) = DOMAINS
+        .lock()
+        .iter_mut()
+        .find(|d| d.domain == domain && d.level == SecurityLevel::Secure)
+    {
+        for (_, auth) in state.devices.iter_mut() {
+            auth.authorized &= auth.key.is_none();
+        }
+    }
+}
+
 /// Drop the domain's whole security state on CM exit. A later
 /// CM for the same domain starts again at [`SOFTWARE_CM_LEVEL`]
 /// with nothing authorized.
@@ -701,6 +720,44 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/security",
         tb_boot_acl_full_list_semantics
+    );
+
+    /// After a sleep, `secure` holds a device whose approval rests on
+    /// a key until it is approved again; a device without a key, and
+    /// the `user` level, go by the UID and keep theirs.
+    fn tb_key_approval_is_held_after_sleep() -> TestResult {
+        let domain = 0x5ec1;
+        forget_domain(domain);
+        let key = "5a".repeat(32);
+        let mut held = [false; 2];
+        for (level, held) in [SecurityLevel::Secure, SecurityLevel::User]
+            .into_iter()
+            .zip(&mut held)
+        {
+            set_security_level(domain, level);
+            if !authorize_device(domain, 1)
+                || !authorize_device(domain, 2)
+                || stage_key(domain, 1, &key).is_err()
+            {
+                forget_domain(domain);
+                return TestResult::Fail("tb: authorize or key staging refused");
+            }
+            hold_unproven(domain);
+            *held = !admits_tunnel(domain, Protocol::Pcie, 1);
+            if !admits_tunnel(domain, Protocol::Pcie, 2) || device_auth(domain, 1).key.is_none() {
+                forget_domain(domain);
+                return TestResult::Fail("tb: keyless approval or the key itself was dropped");
+            }
+            forget_domain(domain);
+        }
+        if held != [true, false] {
+            return TestResult::Fail("tb: key approval not held exactly under secure");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/security",
+        tb_key_approval_is_held_after_sleep
     );
 
     fn tb_authorization_enforcement_state() -> TestResult {
