@@ -663,6 +663,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if inode_no == super::super::EXT2_ROOT_INO {
             *self.root_inode.lock() = Some(inode);
         }
+        self.note_inode_write(inode_no);
         if let Some(node) = self.icache_get(inode_no) {
             node.set_cached_inode(inode);
         }

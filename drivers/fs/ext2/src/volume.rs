@@ -341,6 +341,9 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// evicted when its last `Arc` drops (`Ext2Node::drop` removes its own
     /// entry). Never held while a node is dropped or across an `.await`.
     icache: IrqSafeSpinLock<BTreeMap<u32, Weak<super::node::Ext2Node<B>>>>,
+    /// Writes of inodes, counted per bucket of inode numbers
+    /// ([`Self::note_inode_write`]).
+    inode_writes: [core::sync::atomic::AtomicU64; 64],
     /// Unlinked inodes whose last node has dropped and which are not yet
     /// released (Linux's deferred `iput_final`), each with the cached
     /// inode its node dropped with: a write after unlink defers its inode
@@ -1035,6 +1038,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             bdi,
             ordered: IrqSafeSpinLock::new(Vec::new()),
             icache: IrqSafeSpinLock::new(BTreeMap::new()),
+            inode_writes: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
             orphans: IrqSafeSpinLock::new(Vec::new()),
             orphans_state: IrqSafeSpinLock::new(orphan::Orphans::default()),
             large_file: core::sync::atomic::AtomicBool::new(
@@ -1818,6 +1822,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Linux only marks the inode dirty here. Whoever writes it back dirties
         // the table, and is charged for that (`Ext2Node::write_inode`).
         self.write_metadata(inode_byte_off, &buf).await?;
+        self.note_inode_write(inode_no);
         if inode_no == super::EXT2_ROOT_INO {
             *self.root_inode.lock() = Some(*inode);
         }
@@ -1877,18 +1882,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// Linux `iget_locked`: the one in-memory inode for `inode_no`, reading
-    /// it from disk only when no node is live.
+    /// it from disk only when no node is live. A damaged one is recorded as
+    /// a filesystem error.
     pub async fn iget(&self, inode_no: u32) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
-        if let Some(node) = self.icache_get(inode_no) {
-            return Ok(node);
-        }
-        let inode = self.read_inode(inode_no).await?;
-        // `__ext4_iget`: an inode with no links that nothing holds open is
-        // deleted or was never allocated (ESTALE), and `ext4_lookup` turns a
-        // name pointing at one into EFSCORRUPTED. Orphan recovery, which
-        // must read such inodes, uses `read_inode` directly. The boot
-        // loader inode is never linked and is let through, as Linux does.
-        if inode.links_count == 0 && inode_no != EXT4_BOOT_LOADER_INO {
+        let found = self.iget_unrecorded(inode_no).await;
+        self.record_bad_inode(inode_no, found).await
+    }
+
+    /// Record the damage [`Self::iget_unrecorded`] found in `inode_no`.
+    pub(crate) async fn record_bad_inode<T>(
+        &self,
+        inode_no: u32,
+        found: Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        if matches!(found, Err(FsError::Corrupted)) {
             self.fs_error(sb_state::ErrorSite {
                 func: "iget",
                 ino: inode_no,
@@ -1896,6 +1903,51 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 errno: 0,
             })
             .await;
+        }
+        found
+    }
+
+    /// [`Self::iget`] for a lookup that has not yet checked that its
+    /// directory stayed the same: an inode freed since its name was read
+    /// looks damaged, and is not.
+    pub(crate) async fn iget_unrecorded(
+        &self,
+        inode_no: u32,
+    ) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
+        loop {
+            if let Some(node) = self.icache_get(inode_no) {
+                return Ok(node);
+            }
+            let stamp = self.inode_write_stamp(inode_no);
+            let inode = self.read_good_inode(inode_no).await?;
+            if let Some(node) = self.iget_if(inode_no, inode, Some(stamp)) {
+                return Ok(node);
+            }
+        }
+    }
+
+    fn inode_write_stamp(&self, inode_no: u32) -> u64 {
+        self.inode_writes[inode_no as usize % 64].load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Inode `inode_no` was written, before its writer looks for a live node
+    /// to refresh. [`Self::iget`] reads without a lock and puts its copy in
+    /// the cache only when no write came after the read began: an inode freed
+    /// and used again in between would otherwise live on as the old file.
+    pub(crate) fn note_inode_write(&self, inode_no: u32) {
+        self.inode_writes[inode_no as usize % 64]
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Read inode `inode_no` and check it as `__ext4_iget` does.
+    async fn read_good_inode(&self, inode_no: u32) -> Result<Inode, FsError> {
+        let inode = self.read_inode(inode_no).await?;
+        // `__ext4_iget`: an inode with no links that nothing holds open is
+        // deleted or was never allocated (ESTALE), and `ext4_lookup` turns a
+        // name pointing at one into EFSCORRUPTED. Orphan recovery, which
+        // must read such inodes, uses `read_inode` directly. The boot
+        // loader inode is never linked and is let through, as Linux does.
+        if inode.links_count == 0 && inode_no != EXT4_BOOT_LOADER_INO {
             return Err(FsError::Corrupted);
         }
         // `__ext4_iget`'s "bogus i_mode": a linked inode must be one of
@@ -1904,39 +1956,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             inode.mode & 0xF000,
             0x1000 | 0x2000 | 0x4000 | 0x6000 | 0x8000 | 0xA000 | 0xC000
         ) {
-            self.fs_error(sb_state::ErrorSite {
-                func: "iget",
-                ino: inode_no,
-                block: 0,
-                errno: 0,
-            })
-            .await;
             return Err(FsError::Corrupted);
         }
         // `__ext4_iget` on a fast symlink outside orphan recovery: the
         // target lives in `i_block`, so `i_size` must be 1..=59 with no NUL
         // before it and a NUL at it.
         if inode.is_fast_symlink(self.block_size() as u32) && !fast_symlink_ok(&inode) {
-            self.fs_error(sb_state::ErrorSite {
-                func: "iget",
-                ino: inode_no,
-                block: 0,
-                errno: 0,
-            })
-            .await;
             return Err(FsError::Corrupted);
         }
-        Ok(self.iget_with(inode_no, inode))
+        Ok(inode)
     }
 
     /// [`Self::iget`] when the caller has just read or written `inode`. A
     /// node that became live meanwhile wins (its cached inode was refreshed
     /// by the write funnel), so two racing lookups still share one node.
-    pub(crate) fn iget_with(
+    pub(crate) fn iget_with(&self, inode_no: u32, inode: Inode) -> Arc<super::node::Ext2Node<B>> {
+        self.iget_if(inode_no, inode, None)
+            .expect("no stamp to fail")
+    }
+
+    /// [`Self::iget_with`], or `None` when the inode was written since
+    /// `stamp` was taken.
+    fn iget_if(
         &self,
         inode_no: u32,
         mut inode: Inode,
-    ) -> Arc<super::node::Ext2Node<B>> {
+        stamp: Option<u64>,
+    ) -> Option<Arc<super::node::Ext2Node<B>>> {
         inode.ino = inode_no;
         let volume = self
             .self_weak
@@ -1944,11 +1990,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .expect("ext2 iget on a volume being dropped");
         let mut icache = self.icache.lock();
         if let Some(node) = icache.get(&inode_no).and_then(Weak::upgrade) {
-            return node;
+            return Some(node);
+        }
+        if stamp.is_some_and(|stamp| stamp != self.inode_write_stamp(inode_no)) {
+            return None;
         }
         let node = super::node::Ext2Node::new_cached(volume, inode_no, inode);
         icache.insert(inode_no, Arc::downgrade(&node));
-        node
+        Some(node)
     }
 
     /// The writeback state of a new in-memory inode of `inode_no`, whose
