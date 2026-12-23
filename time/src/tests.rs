@@ -1457,3 +1457,38 @@ fn smoke_ntp_second_timer_drains_adjtime() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("time/ntp", smoke_ntp_second_timer_drains_adjtime);
+
+/// The offset of the virtual counter comes from reads that need not catch the
+/// physical counter standing still: at 1 GHz two reads of it always differ.
+/// The closest reads count, and an offset they cannot tell from none is none.
+fn smoke_virtual_counter_offset_from_moving_counter() -> TestResult {
+    let read = |before: u64, virt: u64, after: u64| crate::CounterReads {
+        before,
+        virt,
+        after,
+    };
+    let offset =
+        |reads: &[crate::CounterReads]| crate::virtual_counter_offset(reads.iter().copied());
+    if offset(&[read(1_000, 1_020, 1_040), read(2_000, 2_010, 2_020)]) != 0 {
+        return TestResult::Fail("counters that agree got an offset");
+    }
+    // The virtual counter runs 5000 ticks behind the physical one. The
+    // second reads are the closest and exact in the middle.
+    let behind = 0u64.wrapping_sub(5_000);
+    let reads = [
+        read(10_000, 5_090, 10_100),
+        read(20_000, 15_005, 20_010),
+        read(30_000, 25_001, 30_040),
+    ];
+    if offset(&reads) != behind {
+        return TestResult::Fail("the closest reads did not give the offset");
+    }
+    // A counter seen standing still gives the offset exactly.
+    if offset(&[read(100, 107, 110), read(200, 1_200, 200)]) != 1_000 {
+        return TestResult::Fail("equal physical reads did not give the exact offset");
+    }
+    // This machine's own counters, whatever they are, give an answer.
+    let _ = crate::user_counter_epoch();
+    TestResult::Pass
+}
+kernel_test_in!("time", smoke_virtual_counter_offset_from_moving_counter);
