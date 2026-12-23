@@ -5524,6 +5524,110 @@ kernel_test_in!(
     smoke_ext2_unlink_fast_symlink_skips_block_walk
 );
 
+/// A device node's `i_block` is its device number, a FIFO's is unused: the
+/// node reports its type and `st_rdev`, refuses data operations, and its last
+/// unlink releases the inode and no block (`ext4_can_truncate`).
+fn smoke_ext2_special_inodes_own_no_blocks() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileType, FsInstance};
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    // The device number 0:10 reads as a pointer to block 10, in use here;
+    // 259:300 is past 8 + 8 bits, so it sits in the second word.
+    let wide = 0x0010_0000 | (259 << 8) | (300 & 0xFF);
+    let cases = [
+        (
+            0x2000u16,
+            [10u32, 0],
+            ftype::CHRDEV,
+            FileType::Special,
+            10u64,
+        ),
+        (0x6000, [10, 0], ftype::BLKDEV, FileType::Block, 10),
+        (
+            0x6000,
+            [0, wide],
+            ftype::BLKDEV,
+            FileType::Block,
+            u64::from(wide),
+        ),
+        (0x1000, [10, 0], ftype::FIFO, FileType::Fifo, 0),
+        (0xC000, [10, 0], ftype::SOCK, FileType::Socket, 0),
+    ];
+    for (mode, words, dirent, kind, rdev) in cases {
+        let mut image = build_ext2_image(b"");
+        put_u32(&mut image, 1024 + 96, 0x2); // INCOMPAT_FILETYPE
+        put_u16(&mut image, INODE, mode | 0o644);
+        put_u32(&mut image, INODE + 40, words[0]);
+        put_u32(&mut image, INODE + 44, words[1]);
+        image[9 * 1024 + 24 + 7] = dirent;
+        set_free_counts(&mut image, 64, 32);
+        let device = RamBlockDevice::from_image(512, image);
+        let used = count_used_blocks(&device.snapshot());
+        let (volume, node) = match mount_ext4_data(device.clone()) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        if node.stat().mode.file_type != kind || node.rdev() != rdev {
+            return TestResult::Fail("a special inode reports the wrong type or st_rdev");
+        }
+        let root = volume.root();
+        let linked = poll_once(root.link("data", "alias"));
+        let listed = poll_once(root.readdir_async(0, 16));
+        let types: Vec<_> = match (linked, listed) {
+            (Some(Ok(())), Some(Ok(entries))) => entries
+                .iter()
+                .filter(|e| e.name == "data" || e.name == "alias")
+                .map(|e| e.file_type)
+                .collect(),
+            _ => return TestResult::Fail("linking or listing a special inode failed"),
+        };
+        if types != [kind, kind] {
+            return TestResult::Fail("readdir reports the wrong type for a special inode");
+        }
+        let mut buf = [0u8; 16];
+        // A FIFO opens on the one buffer its openers share, the rest not.
+        let opens = match (node.fifo_shared(), node.fifo_shared()) {
+            (Some(a), Some(b)) => kind == FileType::Fifo && alloc::sync::Arc::ptr_eq(&a, &b),
+            _ => {
+                kind != FileType::Fifo
+                    && matches!(
+                        node.open_instance_checked(false),
+                        Err(narf_filesystem::FsError::NoDeviceAddress)
+                    )
+            }
+        };
+        if !opens {
+            return TestResult::Fail("a special inode opens as if it were a file");
+        }
+        if !matches!(poll_once(node.read(0, &mut buf)), Some(Err(_)))
+            || !matches!(poll_once(node.write(0, b"not data")), Some(Err(_)))
+            || !matches!(poll_once(node.truncate(4096)), Some(Err(_)))
+            || !matches!(poll_once(node.bmap(0, 1024)), Some(Err(_)))
+            || node.swap_device().is_some()
+        {
+            return TestResult::Fail("a special inode accepted a data operation");
+        }
+        drop(node);
+        for name in ["data", "alias"] {
+            if !matches!(poll_once(root.unlink(name)), Some(Ok(()))) {
+                return TestResult::Fail("unlink of a special inode failed");
+            }
+        }
+        if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+            return TestResult::Fail("syncfs failed");
+        }
+        let after = device.snapshot();
+        if count_used_blocks(&after) != used {
+            return TestResult::Fail("unlinking a special inode freed the block its rdev names");
+        }
+        if after[4 * 1024 + 1] & 0b1000 != 0 {
+            return TestResult::Fail("unlinking a special inode kept its inode");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext2_special_inodes_own_no_blocks);
+
 // ── VFS-layer symlink hardening ────────────────────────────────────────
 // The fast/slow round-trip tests above call `read_symlink_target` directly on
 // the volume. These exercise the FileOps/VFS surface every real path walk and
