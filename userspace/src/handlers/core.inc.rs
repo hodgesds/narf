@@ -5444,6 +5444,8 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         // An owner the mount, or an overlay's layer, does not map.
         FsError::Overflow => -EOVERFLOW,
         FsError::NotFound => -ENOENT,
+        // A backend's RENAME_NOREPLACE refusal (`do_renameat2`'s EEXIST).
+        FsError::AlreadyExists => -EEXIST,
         // The backends (memfs `validate_replacement`, ext2's empty check)
         // report a non-empty destination DIRECTORY as `Busy`; `->rename`
         // answers that with -ENOTEMPTY. It used to read EEXIST, an errno
@@ -5976,8 +5978,19 @@ fn unix_path_final_node_exists_depth(path: &str, depth: usize) -> bool {
 /// does not walk the paths again: they could lead to other directories by now.
 /// A move across mounts is a genuine `EXDEV` and every caller falls back to
 /// copy+unlink on it.
-fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &RenameSide) -> i64 {
-    use crate::errno::wire::{EISDIR, ENOENT, ENOTDIR, EXDEV};
+///
+/// With `noreplace` (`RENAME_NOREPLACE`, already checked by `rename_impl`
+/// with nothing locked) the backend decides again under its own lock, and
+/// the `link_node` fallback never clears a name that appeared since.
+fn cross_dir_rename(
+    old_abs: &str,
+    old: &RenameSide,
+    new_abs: &str,
+    new: &RenameSide,
+    noreplace: bool,
+) -> i64 {
+    use crate::errno::wire::{EEXIST, EISDIR, ENOENT, ENOTDIR, EXDEV};
+    const RENAME_NOREPLACE: u32 = 1;
     let (old_dir, old_leaf) = (&*old.parent, old.leaf.as_str());
     let (new_dir, new_leaf) = (&*new.parent, new.leaf.as_str());
     let old_is_dir = old_dir.lookup_dir(old_leaf).is_some();
@@ -6009,9 +6022,17 @@ fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &Rename
             Ok(()) => 0,
             Err(error) => rename_errno(error) as i64,
         };
-    match poll_blocking(old_dir.rename_to(old_leaf, new_dir, new_leaf, 0)) {
+    let flags = if noreplace { RENAME_NOREPLACE } else { 0 };
+    match poll_blocking(old_dir.rename_to(old_leaf, new_dir, new_leaf, flags)) {
         Some(Ok(())) => return sync_both(),
         Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
+        // The backend's RENAME_NOREPLACE refusal (`Busy` or `AlreadyExists`,
+        // as in `rename_impl`).
+        Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists))
+            if noreplace =>
+        {
+            return EEXIST
+        }
         Some(Err(e)) => return rename_errno(e) as i64,
     }
     // Directories would need a DirOps-shaped `link_node` the
@@ -6027,10 +6048,14 @@ fn cross_dir_rename(old_abs: &str, old: &RenameSide, new_abs: &str, new: &Rename
     // POSIX rename REPLACES an existing destination; `link_node`
     // refuses to (linkat never clobbers), so clear the target
     // first. Best-effort: if it isn't there, the unlink fails
-    // harmlessly and link_node succeeds.
-    let _ = poll_blocking(new_dir.unlink(new_leaf));
+    // harmlessly and link_node succeeds. RENAME_NOREPLACE clears
+    // nothing, and `link_node`'s refusal is its EEXIST.
+    if !noreplace {
+        let _ = poll_blocking(new_dir.unlink(new_leaf));
+    }
     match poll_blocking(new_dir.link_node(new_leaf, node)) {
         Some(Ok(())) => {}
+        Some(Err(narf_filesystem::FsError::Busy)) if noreplace => return EEXIST,
         // A filesystem that can't adopt a foreign node (read-only
         // or block-backed) still owes the caller EXDEV so it
         // copy+unlinks instead.

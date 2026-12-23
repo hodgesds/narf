@@ -1540,10 +1540,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// Rename `old_name` in `old_parent_inode_no` to `new_name` in
-    /// `new_parent_inode_no`. Implements `RENAME_NOREPLACE` semantics:
-    /// fails with `FsError::InvalidPath` when the destination already
-    /// exists (Linux `fs/ext4/namei.c::ext4_rename` with
-    /// `RENAME_NOREPLACE`).
+    /// `new_parent_inode_no` (Linux `fs/ext4/namei.c::ext4_rename`),
+    /// replacing an existing `new_name`. With `noreplace`
+    /// (`RENAME_NOREPLACE`) an existing `new_name` is `AlreadyExists`
+    /// (EEXIST) instead, decided under the update lock as `do_renameat2`
+    /// decides it with both parents locked: the VFS's own unlocked look
+    /// cannot see a name created after it.
     ///
     /// Cross-directory moves of directories adjust link counts on both
     /// parents and rewrite the target's `..` entry.
@@ -1553,6 +1555,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         old_name: &[u8],
         new_parent_inode_no: u32,
         new_name: &[u8],
+        noreplace: bool,
     ) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
@@ -1567,7 +1570,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut target = self.authoritative_inode(target_ino).await?;
         let is_dir = target.is_dir();
 
-        // RENAME_NOREPLACE: fail if the destination already exists.
         let new_parent_probe = if old_parent_inode_no == new_parent_inode_no {
             old_parent
         } else {
@@ -1578,8 +1580,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // An existing destination is REPLACED, not rejected. POSIX and
         // Linux both require plain rename(2) to swap the name atomically;
-        // only renameat2(RENAME_NOREPLACE) refuses, and the syscall layer
-        // already enforces that itself (returning the correct EEXIST).
+        // only renameat2(RENAME_NOREPLACE) refuses.
         //
         // This is Qt QSaveFile's every-write path: write a temp beside the
         // target, then rename it ONTO the existing target. Refusing broke
@@ -1588,6 +1589,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .dir_lookup(new_parent_inode_no, &new_parent_probe, new_name)
             .await
         {
+            // `do_renameat2` refuses before `vfs_rename`'s same-inode
+            // no-op: a name onto itself, or onto another of its links, is
+            // EEXIST too.
+            Ok(_) if noreplace => return Err(FsError::AlreadyExists),
             Ok((victim_ino, _)) => {
                 // Renaming a name onto ITSELF is a documented no-op that
                 // must leave the file intact.

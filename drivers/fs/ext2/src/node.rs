@@ -2439,7 +2439,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// ancestry); `dir_rename` moves the dirent, replaces a victim (an empty
     /// directory only), and rebalances link counts and a moved directory's
     /// `..`. Without this every cross-directory move on ext2/ext4 fell back to
-    /// EXDEV (directories) or a link+unlink emulation (files).
+    /// EXDEV (directories) or a link+unlink emulation (files). A
+    /// `RENAME_NOREPLACE` rename comes here within one directory too, so the
+    /// flag reaches `dir_rename`.
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,
@@ -2465,19 +2467,12 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let old_parent = self.state.lock().inode_no;
             let new_node = self.volume.iget(new_parent).await?;
             let (old_disk, new_disk) = self.prepare_rename(old_name, &new_node, new_name).await?;
-            if flags & RENAME_NOREPLACE != 0 {
-                let new_parent_inode = self.volume.read_inode(new_parent).await?;
-                if self
-                    .volume
-                    .dir_lookup(new_parent, &new_parent_inode, &new_disk)
-                    .await
-                    .is_ok()
-                {
-                    return Err(FsError::AlreadyExists);
-                }
-            }
+            // RENAME_NOREPLACE is decided under the update lock: a look
+            // here, before it, missed a name created in between and the
+            // rename replaced it.
+            let noreplace = flags & RENAME_NOREPLACE != 0;
             self.volume
-                .dir_rename(old_parent, &old_disk, new_parent, &new_disk)
+                .dir_rename(old_parent, &old_disk, new_parent, &new_disk, noreplace)
                 .await
         })
     }
@@ -2496,7 +2491,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let parent_ino = self.state.lock().inode_no;
             let (old_disk, new_disk) = self.prepare_rename(old_name, self, new_name).await?;
             self.volume
-                .dir_rename(parent_ino, &old_disk, parent_ino, &new_disk)
+                .dir_rename(parent_ino, &old_disk, parent_ino, &new_disk, false)
                 .await
         })
     }

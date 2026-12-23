@@ -435,7 +435,10 @@ A device without `BlockFeature::Discard` fails the ioctl with
   exists is EEXIST (`Busy`), before anything is allocated, and before
   `mkdir`'s EMLINK and `symlink`'s ENAMETOOLONG as in Linux. A duplicate
   the insert meets in the block it writes is EEXIST as well
-  (`ext4_find_dest_de`).
+  (`ext4_find_dest_de`). `RENAME_NOREPLACE` is decided the same way, by
+  `dir_rename` under the lock: an existing new name is `AlreadyExists`
+  (EEXIST), even one naming the source's inode, as `do_renameat2` refuses
+  before `vfs_rename`'s same-inode no-op.
 - **Namespace changes keep a no-journal-safe order** (`dir_mut.rs`).
   - A new inode is written before its dirent, which is the commit. A
     failure before it clears the inode slot, then frees its data block.

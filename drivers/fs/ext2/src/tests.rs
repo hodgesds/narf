@@ -3186,6 +3186,91 @@ kernel_test_in!(
     smoke_ext2_create_refuses_a_name_another_task_added
 );
 
+/// `RENAME_NOREPLACE` is decided under the update lock, as `do_renameat2`
+/// decides it with both parents locked. The rename here waits for that
+/// lock while another task, holding it, files the target name; the rename
+/// must then refuse (EEXIST). The check used to run before the lock, so
+/// the rename replaced the new name and dropped a link of its inode.
+fn smoke_ext2_rename_noreplace_sees_a_name_made_while_it_waited() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const RENAME_NOREPLACE: u32 = 1;
+    let root_ino = crate::EXT2_ROOT_INO;
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"noreplace"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("ext2 fixture did not mount"),
+    };
+    let Some(Ok(src)) = poll_once(volume.dir_create_regular(root_ino, b"src", 0o644)) else {
+        return TestResult::Fail("could not create src");
+    };
+    let look = |name: &[u8]| {
+        poll_once(async {
+            let dir = volume.authoritative_inode(root_ino).await?;
+            volume.dir_lookup(root_ino, &dir, name).await
+        })
+        .and_then(Result::ok)
+        .map(|(ino, _)| ino)
+    };
+    let root = volume.root();
+    // The other task holds the update lock ...
+    let Some(Ok(update)) = poll_once(volume.lock_inode_updates()) else {
+        return TestResult::Fail("could not take the update lock");
+    };
+    let mut rename = root.rename_to("src", &*root, "t", RENAME_NOREPLACE);
+    if poll_once(&mut rename).is_some() {
+        return TestResult::Fail("the rename finished without the update lock");
+    }
+    // ... and files "t", a second link to "data" (inode 12), under it.
+    let filed = poll_once(async {
+        let mut dir = volume.authoritative_inode(root_ino).await?;
+        let mut data = volume.authoritative_inode(12).await?;
+        data.links_count += 1;
+        volume.write_inode(12, &data).await?;
+        volume
+            .dir_insert(root_ino, &mut dir, b"t", 12, data.mode)
+            .await
+    });
+    if !matches!(filed, Some(Ok(()))) {
+        return TestResult::Fail("could not file t under the lock");
+    }
+    drop(update);
+    match poll_once(&mut rename) {
+        Some(Err(FsError::AlreadyExists)) => {}
+        Some(Ok(())) => {
+            return TestResult::Fail(
+                "RENAME_NOREPLACE replaced a name created while it waited for the lock",
+            )
+        }
+        _ => return TestResult::Fail("RENAME_NOREPLACE did not finish with EEXIST"),
+    }
+    drop(rename);
+    let links = poll_once(volume.authoritative_inode(12))
+        .and_then(Result::ok)
+        .map(|inode| inode.links_count);
+    if look(b"t") != Some(12) || look(b"src") != Some(src) || links != Some(2) {
+        return TestResult::Fail("the refused rename changed a name or a link count");
+    }
+    // Positive control: with no name in the way the same rename moves src.
+    if !matches!(
+        poll_once(root.rename_to("src", &*root, "u", RENAME_NOREPLACE)),
+        Some(Ok(()))
+    ) || look(b"u") != Some(src)
+        || look(b"src").is_some()
+    {
+        return TestResult::Fail("RENAME_NOREPLACE onto a free name did not move src");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_rename_noreplace_sees_a_name_made_while_it_waited
+);
+
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
 /// positions, so a leaf split between two reads — which moves the upper
 /// half of the leaf's hashes to a new block and packs the rest to the front
@@ -5044,7 +5129,7 @@ fn smoke_ext2_rename_across_dirs() -> TestResult {
         Some(Ok((i, _))) => i,
         _ => return TestResult::Fail("dir_lookup destdir failed"),
     };
-    if poll_once(volume.dir_rename(root_ino, b"data", dest_ino, b"data"))
+    if poll_once(volume.dir_rename(root_ino, b"data", dest_ino, b"data", false))
         .and_then(|r| r.ok())
         .is_none()
     {

@@ -444,7 +444,11 @@ fn rename_impl(
 
     // Both paths must split into the same parent directory for
     // `DirOps::rename`; a differing parent goes through `cross_dir_rename`.
-    // RENAME_NOREPLACE was decided above, so from here it is a plain rename.
+    // RENAME_NOREPLACE was checked above with nothing locked, so a name
+    // created since would be replaced: the flag goes to the backend, which
+    // decides it again under its own lock (`do_renameat2` checks the new
+    // dentry with both parents locked). A backend without flags keeps the
+    // unlocked answer.
     if parent_of_abs(old_path) != parent_of_abs(new_path) {
         // Different parent directories. That is only EXDEV when the two
         // parents are on different MOUNTS — within one filesystem Linux
@@ -454,7 +458,7 @@ fn rename_impl(
         // file lands in a different directory a blanket EXDEV surfaces to
         // the user as "Invalid cross-device link" / "Disk full?" and the
         // config or cache is never written.
-        let ret = cross_dir_rename(old_path, &old_side, new_path, &new_side);
+        let ret = cross_dir_rename(old_path, &old_side, new_path, &new_side, noreplace);
         if ret == 0 {
             crate::fd::names::renamed(
                 &open_file_name(old_path),
@@ -465,7 +469,20 @@ fn rename_impl(
         }
         return ret;
     }
-    let outcome = poll_blocking(old_side.parent.rename(&old_side.leaf, &new_side.leaf));
+    let plain = || poll_blocking(old_side.parent.rename(&old_side.leaf, &new_side.leaf));
+    let outcome = if noreplace {
+        match poll_blocking(old_side.parent.rename_to(
+            &old_side.leaf,
+            &*new_side.parent,
+            &new_side.leaf,
+            RENAME_NOREPLACE,
+        )) {
+            Some(Err(narf_filesystem::FsError::Unsupported)) => plain(),
+            outcome => outcome,
+        }
+    } else {
+        plain()
+    };
     match outcome {
         Some(Ok(())) => {
             // `IS_DIRSYNC(dir)`: the move commits before returning.
@@ -492,6 +509,13 @@ fn rename_impl(
         // implement is EINVAL, while a flagless one is `vfs_rename`'s
         // `if (!old_dir->i_op->rename) return -EPERM;`.
         Some(Err(narf_filesystem::FsError::Unsupported)) if flags != 0 => -EINVAL,
+        // The backend's RENAME_NOREPLACE refusal: memfs, overlayfs and FUSE
+        // report it as `Busy`, the disk filesystems as `AlreadyExists`.
+        Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists))
+            if noreplace =>
+        {
+            -EEXIST
+        }
         Some(Err(e)) => rename_errno(e) as i64,
         // The backend never completed the future — treat as the source
         // having vanished, as the old parent-re-resolution path did.
