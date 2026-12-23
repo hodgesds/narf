@@ -1085,7 +1085,8 @@ pub extern "C" fn rust_aarch64_unimpl(frame: &TrapFrame) -> ! {
 // ── TrapContext impl for the SVC path ──────────────────────────────
 
 use narf_userspace::{
-    SigDeliveryParams, SyscallArgs, SyscallReturn, TrapContext, SA_ONSTACK, SA_RESTART, SA_SIGINFO,
+    signal_frame, SigDeliveryParams, SyscallArgs, SyscallReturn, TrapContext, SA_ONSTACK,
+    SA_RESTART, SA_SIGINFO,
 };
 
 /// aarch64 `TrapContext` wrapper around a live SVC-trap frame.
@@ -1349,7 +1350,7 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
         //     `regs->pc - 4` in `do_signal` when SA_RESTART is set.
         //
         //   * SA_ONSTACK: altstack top = sp + size; grows downward.
-        //     User SP (SP_EL0) is read via inline asm. No red-zone
+        //     User SP is the frame's `sp_el0`. No red-zone
         //     on AArch64 (the ABI does not define one for the kernel
         //     SVC entry point); we push the frame directly at
         //     SP_EL0 - frame_size.
@@ -1383,18 +1384,9 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
             8 + (core::mem::size_of::<AArch64SigContext>() as u64)
         };
 
-        // Read user SP from SP_EL0 (held by hardware after EL1 trap).
-        let user_sp: u64;
-        // SAFETY: mrs SP_EL0 at EL1 is unconditionally valid with no
-        // side effects (Arm ARM DDI0487 D7.2.138).
-        // SAFETY: Valid memory or trusted environment
-        unsafe {
-            core::arch::asm!(
-                "mrs {v}, SP_EL0",
-                v = out(reg) user_sp,
-                options(nostack, preserves_flags),
-            );
-        }
+        // Not the register itself: a system call that waited can have run
+        // other tasks (see `save_user_state`).
+        let user_sp = self.frame.sp_el0;
 
         let stack_top = if (params.flags & SA_ONSTACK) != 0 && params.altstack_sp != 0 {
             params.altstack_sp.wrapping_add(params.altstack_size)
@@ -1417,8 +1409,8 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
         };
 
         if want_siginfo {
-            let siginfo_vaddr = new_sp + 8;
-            let uctx_vaddr = siginfo_vaddr + 128;
+            let siginfo_vaddr = new_sp.wrapping_add(8);
+            let uctx_vaddr = siginfo_vaddr.wrapping_add(128);
 
             let uctx = AArch64UContext {
                 uc_flags: 0,
@@ -1429,6 +1421,7 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
                 } else {
                     0
                 },
+                _pad: 0,
                 uc_stack_size: params.altstack_size,
                 uc_mcontext: AArch64MContext {
                     fault_address: params.si_addr,
@@ -1474,18 +1467,15 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
                 uc_sigmask: narf_userspace::signal_mask_for_delivery(),
             };
 
-            // SAFETY: user stack is mapped in the active EL1 page tables
-            // (we are in an EL1 synchronous-exception handler on behalf
-            // of the EL0 task; the fault address used to demarcate
-            // demand-paged pages is below the trap-frame). Writes to
-            // fresh pages surface via the translation-fault handler
-            // registered in rust_aarch64_sync_dispatch above.
-            // SAFETY: Valid memory or trusted environment
-            unsafe {
-                core::ptr::write_volatile(new_sp as *mut u64, fallback_return);
-                let info = params.siginfo_bytes();
-                core::ptr::copy_nonoverlapping(info.as_ptr(), siginfo_vaddr as *mut u8, 128);
-                core::ptr::write_volatile(uctx_vaddr as *mut AArch64UContext, uctx);
+            // SAFETY: the exception handler runs on behalf of the EL0 task, in
+            // its address space; `new_sp` may be any address.
+            let written = unsafe {
+                signal_frame::write(new_sp, &fallback_return)
+                    && signal_frame::write_bytes(siginfo_vaddr, &params.siginfo_bytes())
+                    && signal_frame::write(uctx_vaddr, &uctx)
+            };
+            if !written {
+                return false;
             }
 
             // Update user SP via MSR so eret enters the handler at
@@ -1507,7 +1497,7 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
             true
         } else {
             // Classic 1-arg path: [fallback_return][AArch64SigContext].
-            let ctx_vaddr = new_sp + 8;
+            let ctx_vaddr = new_sp.wrapping_add(8);
             let ctx = AArch64SigContext {
                 x: [
                     self.frame.x0,
@@ -1550,9 +1540,15 @@ impl<'a> TrapContext for Aarch64TrapContext<'a> {
             };
 
             // SAFETY: see SA_SIGINFO branch.
+            let written = unsafe {
+                signal_frame::write(new_sp, &fallback_return)
+                    && signal_frame::write(ctx_vaddr, &ctx)
+            };
+            if !written {
+                return false;
+            }
+            // SAFETY: msr SP_EL0 at EL1 is unconditionally valid.
             unsafe {
-                core::ptr::write_volatile(new_sp as *mut u64, fallback_return);
-                core::ptr::write_volatile(ctx_vaddr as *mut AArch64SigContext, ctx);
                 core::arch::asm!(
                     "msr SP_EL0, {v}",
                     v = in(reg) new_sp,
@@ -1629,7 +1625,9 @@ pub struct AArch64UContext {
     pub uc_stack_sp: u64,
     pub uc_stack_flags: i32,
     // 4-byte hole so uc_stack_size aligns to 8 bytes (matches
-    // Linux `stack_t` layout on 64-bit).
+    // Linux `stack_t` layout on 64-bit). A field, so that it is written as
+    // zeros.
+    pub _pad: u32,
     pub uc_stack_size: u64,
     pub uc_mcontext: AArch64MContext,
     pub uc_sigmask: u64,
@@ -1873,9 +1871,11 @@ fn smoke_aarch64_trap_frame(elr: u64) -> TrapFrame {
 /// by 4 bytes (AArch64 SVC is a W32 instruction) when the flag is set
 /// and the outer trap is a restartable syscall.
 fn smoke_aarch64_sa_restart_rewinds_elr() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = Aarch64SmokeStack::new();
     const POST_TRAP_ELR: u64 = 0xABCD_0000_1234_5678;
     let mut frame = smoke_aarch64_trap_frame(POST_TRAP_ELR);
+    frame.sp_el0 = stack.top();
 
     let params = SigDeliveryParams {
         handler: 0xDEAD_BEEF,
@@ -1958,9 +1958,11 @@ kernel_test_in!("aarch64", smoke_aarch64_sa_restart_rewinds_elr);
 /// SA_ONSTACK with a valid altstack: frame must be placed within the
 /// altstack region, not on the user SP.
 fn smoke_aarch64_sa_onstack_uses_altstack() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let user_stack = Aarch64SmokeStack::new();
     let altstack = Aarch64SmokeStack::new();
     let mut frame = smoke_aarch64_trap_frame(0xDEAD_F00D);
+    frame.sp_el0 = user_stack.top();
 
     let params = SigDeliveryParams {
         handler: 0xBABE_FACE,
@@ -2029,6 +2031,72 @@ fn smoke_aarch64_sa_onstack_uses_altstack() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("aarch64", smoke_aarch64_sa_onstack_uses_altstack);
+
+/// `setup_rt_frame` asks `access_ok` about the frame: it does not go to memory
+/// that is not the program's, whatever SP_EL0 or the alternate stack says.
+fn smoke_aarch64_signal_frame_stays_in_user_memory() -> TestResult {
+    const FILL: u8 = 0xA5;
+    const PC: u64 = 0x0040_1000;
+    let mut stack = Aarch64SmokeStack::new();
+    stack.bytes.fill(FILL);
+    // Both layouts without a restorer, and an alternate stack.
+    for flags in [0, SA_SIGINFO, SA_ONSTACK] {
+        let params = SigDeliveryParams {
+            handler: 0x0040_2000,
+            restorer: 0,
+            signum: 10,
+            flags,
+            altstack_sp: stack.base(),
+            altstack_size: stack.len(),
+            restartable_syscall: false,
+            prerewound_syscall: false,
+            si_raw: None,
+            si_code: 0,
+            si_addr: 0,
+            si_value: 0,
+            si_pid: 0,
+            si_uid: 0,
+        };
+        let mut frame = smoke_aarch64_trap_frame(PC);
+        frame.sp_el0 = stack.top();
+        let prior_sp: u64;
+        // SAFETY: SP_EL0 may be read and written at EL1 while EL0 is not
+        // executing.
+        unsafe {
+            core::arch::asm!(
+                "mrs {p}, SP_EL0",
+                "msr SP_EL0, {n}",
+                p = out(reg) prior_sp,
+                n = in(reg) stack.top(),
+                options(nostack, preserves_flags),
+            );
+        }
+        let delivered = Aarch64TrapContext::from_svc(&mut frame).deliver_signal(&params);
+        let left_sp: u64;
+        // SAFETY: as above.
+        unsafe {
+            core::arch::asm!(
+                "mrs {v}, SP_EL0",
+                "msr SP_EL0, {p}",
+                v = out(reg) left_sp,
+                p = in(reg) prior_sp,
+                options(nostack, preserves_flags),
+            );
+        }
+        if delivered || frame.elr != PC || left_sp != stack.top() {
+            return TestResult::Fail("a signal frame was built outside user memory");
+        }
+        // SAFETY: in the buffer. Volatile, as nothing else says that it can
+        // have changed.
+        let intact = (0..stack.len())
+            .all(|at| unsafe { ((stack.base() + at) as *const u8).read_volatile() } == FILL);
+        if !intact {
+            return TestResult::Fail("a refused signal frame was written outside user memory");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aarch64", smoke_aarch64_signal_frame_stays_in_user_memory);
 
 /// Every EL0 synchronous exception class routes to the signal Linux raises
 /// (`el0t_64_sync_handler`). aarch64 used to send every unhealed EL0 fault to
@@ -2113,9 +2181,11 @@ kernel_test_in!(
 /// x2 = &ucontext; siginfo prefix bytes + mcontext.pc match the
 /// params we passed in.
 fn smoke_aarch64_sa_siginfo_sets_three_args() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = Aarch64SmokeStack::new();
     const POST_TRAP_ELR: u64 = 0xFEED_FACE_C0DE_BABE;
     let mut frame = smoke_aarch64_trap_frame(POST_TRAP_ELR);
+    frame.sp_el0 = stack.top();
 
     let params = SigDeliveryParams {
         handler: 0xCAFE_F00D,

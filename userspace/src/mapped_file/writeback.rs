@@ -557,7 +557,7 @@ pub(crate) fn read_epoch() -> ReadEpoch {
 }
 
 /// "No writeback batch has completed since" — taken by a write that runs
-/// outside the file's writeback lock (AIO, the `copy_file_range` fallback,
+/// outside the file's writeback lock (the `copy_file_range` fallback,
 /// a splice/sendfile sink) before it writes, and handed to
 /// [`super::note_file_written`] after. While it is alive, a batch that
 /// completes keeps the pages it wrote listed instead of settling them: the

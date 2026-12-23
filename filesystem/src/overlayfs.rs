@@ -202,6 +202,14 @@ impl Drop for Changing<'_> {
 }
 
 impl OverlayMount {
+    /// `ovl_get_layers`, `ovl_get_upper`: one deeper than the deepest layer.
+    fn stack_depth(&self) -> u32 {
+        let lowers = self.root_lowers.iter().map(|lower| &lower.dir);
+        let layers = self.upper.iter().chain(lowers);
+        let deepest = layers.map(|dir| dir.fs_stack_depth()).max().unwrap_or(0);
+        deepest.saturating_add(1)
+    }
+
     fn changing(&self) -> Changing<'_> {
         self.changes.fetch_add(1, Ordering::AcqRel);
         Changing(self)
@@ -1957,6 +1965,10 @@ const NO_INODE_KEY: InodeKey = InodeKey {
 };
 
 impl DirOps for OverlayDir {
+    fn fs_stack_depth(&self) -> u32 {
+        self.mount.stack_depth()
+    }
+
     fn can_own(&self, uid: u32, gid: u32) -> bool {
         // `ovl_create_or_link` makes it in the upper layer, whose mount may
         // have an ID mapping. Asking with an id that is none is how such a
@@ -2719,6 +2731,10 @@ impl OverlayFile {
 impl FileOps for OverlayFile {
     fn admits_caller(&self) -> bool {
         self.mount.admitted
+    }
+
+    fn fs_stack_depth(&self) -> u32 {
+        self.mount.stack_depth()
     }
 
     /// `ovl_copyflags` from the real inode.

@@ -163,6 +163,9 @@ pub enum FuseInitFlag {
 }
 
 pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
+/// Linux `FILESYSTEM_MAX_STACK_DEPTH`: the deepest filesystem stack, and so the
+/// largest `max_stack_depth` a passthrough server may ask for.
+pub const FILESYSTEM_MAX_STACK_DEPTH: u32 = 2;
 pub const FUSE_REQUEST_TIMEOUT: u64 = 1 << 42;
 /// The server has nothing to do when a descriptor of this file is closed.
 pub const FOPEN_NOFLUSH: u32 = 1 << 5;
