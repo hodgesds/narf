@@ -169,8 +169,8 @@ pub(crate) fn sys_listdir(ctx: &mut dyn TrapContext) {
     let dir = resolve_dir_absolute(&path);
     // Listing a directory takes the right to open it.
     if let Some(dir) = &dir {
-        if !dir_read_permitted(&**dir, current_task_id()) {
-            ctx.set_return(fail(EACCES));
+        if let Err(error) = dir_read_permitted(&**dir, current_task_id()) {
+            ctx.set_return(fail(copy_fs_errno(error)));
             return;
         }
         let open = crate::landlock::OpenFor {

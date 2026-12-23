@@ -611,7 +611,41 @@ The Linux ABI installation registers the linked FAT aliases, ext2/3/4,
 btrfs, SquashFS, exFAT, MINIX, ISO9660 and UDF constructors. Filesystem-owned
 constructors parse their options; overlay, FUSE and mqueue adapters retain
 access to the calling task's namespace or descriptors. FUSE subtype lookup is
-registry metadata and its INIT exchange still runs asynchronously. The overlay
+registry metadata and its INIT exchange still runs asynchronously. A FUSE
+mount needs `fd`, `rootmode`, `user_id` and `group_id` (`fuse_fill_super`,
+EINVAL otherwise); the ids are translated through the mounter's user namespace.
+Without `allow_other` only a task whose real, effective and saved ids are all
+`user_id` and `group_id` may use the mount, and with it every task in the
+mounter's user namespace (`fuse_allow_current_process`). Anybody else, root
+included, gets EACCES ahead of every other permission check and without a
+request to the daemon: from path walks through the mount, open, access, stat,
+attribute changes, ioctl, directory changes, listxattr, and reading or writing
+`user.*` xattrs, by path and by descriptor. A statx whose mask names none of
+`STATX_ALL` succeeds and tells only `st_dev` and what the mount knows
+(`fuse_getattr`), an `O_PATH` open through `/proc/<pid>/fd` is not refused,
+statfs succeeds with zeroes and FUSE_SUPER_MAGIC, and reads and writes of a
+file already open go on. An admitted caller opens, truncates and executes a
+file as the owner and mode that the daemon reports for it allow. In a directory
+the daemon decides (`fuse_permission`), unless the mount has
+`default_permissions`: the VFS then checks no mode for searching, listing or
+changing it, chdir(2), chroot(2) and access(2) ask with FUSE_ACCESS, and a
+daemon without that request allows everything. access(2) of a file takes both,
+the mode and FUSE_ACCESS, which carries the caller's real ids but for
+`AT_EACCESS`. chmod and chown are the daemon's to allow too: FUSE_SETATTR goes
+out without an owner check (`ATTR_FORCE`), and mkdir(2) hands FUSE_MKDIR the
+mode and the umask. `user.*` xattrs are always checked by the mode. With
+`default_permissions` the VFS goes by the owner and mode for directories as
+well, and checks the owner for a chmod or chown. It asks for a directory's with
+FUSE_GETATTR when they have expired, and once more before it refuses by ones
+that have not; a daemon that is gone is ENOTCONN. Without FUSE_POSIX_ACL no ACL
+is asked for, and `O_TMPFILE` on a daemon without FUSE_TMPFILE is EOPNOTSUPP.
+The mount listings show `user_id`, `group_id`, `default_permissions`,
+`allow_other` and `max_read` as given (`fuse_show_options`), a remount ignores
+them (LINUX-GAP: Linux refuses them from fsconfig(2), EINVAL), and sync(2) sends
+the daemon no FUSE_SYNCFS. Owners in what the daemon says are
+kernel-global ids (LINUX-GAP: Linux takes them as the mounter's user namespace
+has them), and without `default_permissions` stat(2) of a directory shows the
+attributes it has rather than ask for new ones (LINUX-GAP). The overlay
 adapter looks its layers up as the caller (EACCES below a directory that may not
 be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
 a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),
@@ -2033,7 +2067,7 @@ absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
 root and reaches a separately mounted `/usr`. An interpreter that cannot be
 resolved fails the `execve` with `ENOENT`; one on a `noexec` mount fails it
 with `EACCES` (`do_open_execat`'s `path_noexec`), and a walk to it that is refused
-or cannot be carried out with its own errno (`EACCES`, `ELOOP`, `EIO`).
+or cannot be carried out with its own errno (`EACCES`, `ELOOP`, `EIO`, `ENOTCONN`).
 The chmod/chown syscall families resolve relative `*at` paths through a real
 directory fd, reject invalid flags and dirfd shapes with Linux errnos, and
 follow the final symlink unless `AT_SYMLINK_NOFOLLOW` selects the link inode.
@@ -2580,7 +2614,11 @@ Every system call that takes a path needs search permission on every directory
 its walk looks a name up in, symlinks included, and answers `EACCES`, for a name
 that is not there too (`walk_path`, `walk_path_at`; `resolve_dir_from_pin_searchable`
 for `chdir(2)` and `chroot(2)`). The walk records the directories
-(`PinnedSearch`) and the syscall checks mode, ACL and capabilities. `access(2)`
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities
+(`dir_permitted`). A FUSE directory is searched by the rules of its mount: the
+walk ends with `EACCES` at one that does not admit the caller, without a request
+to the daemon, also where it goes on from a `CheckedPath`; and where the daemon
+is gone, the walk fails with `ENOTCONN` and not with `EACCES`. `access(2)`
 without `AT_EACCESS` searches with the caller's real ids and what capabilities go
 with them, and follows another process's `/proc/<pid>/fd/N` by them, at the end of
 a symlink as well. A name that ends in `/`, `/.` or `/..` is followed first and

@@ -1449,6 +1449,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
     const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
     if cmd == FS_IOC_GETFLAGS {
+        // `fuse_priv_ioctl_prepare`.
+        if !ops.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let flags = ops.inode_flags();
         // SAFETY: the UAPI argument is a single `int`; copy_to_user
         // range-validates the four bytes.
@@ -1467,6 +1472,19 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         }
         let requested = u32::from_ne_bytes(raw);
+        // `vfs_fileattr_set` -> `may_fileattr_set` requires ownership:
+        // "Verify that we are the owner or have CAP_FOWNER".
+        let (uid, gid) = ops.owners();
+        if !inode_owner_or_capable(task, uid, gid) {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        // Then `vfs_fileattr_get` of the old flags, and with it
+        // `fuse_priv_ioctl_prepare`.
+        if !ops.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let current = ops.inode_flags();
         // `fileattr_set_prepare`:
         //
@@ -1484,13 +1502,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         if (requested ^ current) & narf_filesystem::FS_PRIVILEGED_FL != 0
             && !capable(CAP_LINUX_IMMUTABLE)
         {
-            ctx.set_return(errno_ret(EPERM));
-            return;
-        }
-        // `vfs_fileattr_set` -> `may_fileattr_set` requires ownership:
-        // "Verify that we are the owner or have CAP_FOWNER".
-        let (uid, gid) = ops.owners();
-        if !inode_owner_or_capable(task, uid, gid) {
             ctx.set_return(errno_ret(EPERM));
             return;
         }
@@ -2530,6 +2541,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             const BTRFS_IOC_TREE_SEARCH: u32 = 0xd000_9411;
             if cmd == BTRFS_IOC_TREE_SEARCH && !task_capable(task, CAP_SYS_ADMIN) {
                 ctx.set_return(errno_ret(EPERM));
+                return;
+            }
+            // `fuse_ioctl_common`.
+            if !ops.admits_caller() {
+                ctx.set_return(errno_ret(EACCES));
                 return;
             }
             match poll_blocking(ops.ioctl_async(cmd, arg as u64, &input, out_size)) {

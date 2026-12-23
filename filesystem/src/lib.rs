@@ -730,11 +730,15 @@ pub fn has_unmapped_id((uid, gid): (u32, u32)) -> bool {
 /// This is a different failure from [`AclDecision::Malformed`], which is
 /// an ACL that DECODED but whose entry sequence is corrupt (`-EIO`).
 pub async fn acl_of_file(file: &dyn FileOps, ty: AclType) -> Result<Option<PosixAcl>, FsError> {
+    // See [`FileOps::access_acl_present`].
+    if ty == AclType::Access && file.access_acl_present() == Some(false) {
+        return Ok(None);
+    }
     match file.get_xattr(ty.xattr_name()).await {
         Ok(raw) => PosixAcl::from_xattr(&raw),
-        // No such attribute, or a filesystem with no xattr store: both are
-        // "no ACL on this inode".
-        Err(FsError::NotFound) | Err(FsError::Unsupported) => Ok(None),
+        // No such attribute (a server's word for it is `ENODATA`), or a
+        // filesystem with no xattr store: both are "no ACL on this inode".
+        Err(FsError::NotFound | FsError::NoData | FsError::Unsupported) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -753,7 +757,7 @@ pub async fn acl_of_dir(dir: &dyn DirOps, ty: AclType) -> Result<Option<PosixAcl
     }
     match dir.get_xattr(ty.xattr_name()).await {
         Ok(raw) => PosixAcl::from_xattr(&raw),
-        Err(FsError::NotFound) | Err(FsError::Unsupported) => Ok(None),
+        Err(FsError::NotFound | FsError::NoData | FsError::Unsupported) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1860,6 +1864,24 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// [`DirOps::admits_caller`] for a file.
+    fn admits_caller(&self) -> bool {
+        true
+    }
+
+    /// Whether a change of the owner or the mode is for the filesystem's server
+    /// to allow, which gets it with the caller's ids, and not for the VFS
+    /// (`ATTR_FORCE` in `fuse_setattr`). For a directory [`DirOps::mode_check`]
+    /// says so.
+    fn setattr_forced(&self) -> bool {
+        false
+    }
+
+    /// [`DirOps::access_acl_present`] for a file.
+    fn access_acl_present(&self) -> Option<bool> {
+        None
+    }
+
     /// Signal an eventfd from a kernel producer, including the overflow
     /// sentinel reserved to kernel signals. Other file types return false.
     fn signal_eventfd(&self) -> bool {
@@ -2199,8 +2221,11 @@ pub trait FileOps: Send + Sync {
         InodeAttrs::default()
     }
 
-    /// Ask the backing filesystem to authorize Linux R_OK/W_OK/X_OK bits.
-    fn access<'a>(&'a self, _mask: u32) -> FsFuture<'a, ()> {
+    /// Ask the backing filesystem to authorize Linux R_OK/W_OK/X_OK bits, on top
+    /// of the VFS's check of the mode. `real_ids` is access(2) without
+    /// `AT_EACCESS`, which asks for the caller's real ids
+    /// (`access_override_creds`).
+    fn access<'a>(&'a self, _mask: u32, _real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
@@ -3282,11 +3307,54 @@ pub struct InodeKey {
     pub ino: u64,
 }
 
+/// Who says what a directory's mode allows a caller that the filesystem admits
+/// ([`DirOps::admits_caller`]). Only FUSE leaves the default (`fuse_permission`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ModeCheck {
+    /// The VFS, by the owners, the mode and the ACL (`generic_permission`).
+    Vfs,
+    /// The VFS, by what a server said they are, which still holds. It refuses
+    /// nobody before [`DirOps::refresh_mode`] has fetched them again.
+    Cached,
+    /// The VFS, once [`DirOps::refresh_mode`] has fetched them.
+    Refresh,
+    /// The filesystem's server, for each request it gets. The VFS lets
+    /// everything through.
+    Server,
+}
+
 /// Per-directory async op surface. `lookup` is synchronous because
 /// the only Stage-3 directory implementation (initramfs) is a flat
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// Whether the filesystem lets the calling task use it at all, whatever
+    /// the mode and the capabilities say (`fuse_allow_current_process`; only
+    /// FUSE has such a rule). The VFS asks ahead of every other permission
+    /// check, for searching a directory and for reading or changing an inode's
+    /// attributes, and a `false` is `EACCES`. I/O on an open file does not ask.
+    /// A directory or file that shows another one's inode has to forward it.
+    fn admits_caller(&self) -> bool {
+        true
+    }
+
+    /// Who checks the mode. To be forwarded like [`Self::admits_caller`].
+    fn mode_check(&self) -> ModeCheck {
+        ModeCheck::Vfs
+    }
+
+    /// Bring [`Self::dir_owners`] and [`Self::dir_mode`] up to date, where
+    /// [`Self::mode_check`] asks for it.
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// [`FileOps::access`] for a directory, `Unsupported` unless
+    /// [`Self::mode_check`] is [`ModeCheck::Server`].
+    fn dir_access<'a>(&'a self, _mask: u32, _real_ids: bool) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
     /// Whether something can be made here that `uid` and `gid` own
     /// (`fsuidgid_has_mapping`). Only an ID-mapped mount ([`idmap`]) has ids
     /// it cannot store.
@@ -3721,6 +3789,18 @@ pub trait DirOps: Send + Sync {
     /// Create a new empty subdirectory named `name`.
     fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::mkdir`] where it is a server that gives the new directory its
+    /// owner and mode (`fuse_mkdir`): `mode` is the one asked for, less `umask`.
+    /// `None` leaves both to be set after a [`Self::mkdir`].
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        _name: &'a str,
+        _mode: u16,
+        _umask: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        None
     }
 
     /// Remove the empty subdirectory named `name`.
@@ -4209,6 +4289,16 @@ pub struct FsDqInfo {
 
 // ── Path resolution ────────────────────────────────────────────────
 
+/// The part of `may_lookup` that a walk has to ask itself: a filesystem that
+/// does not admit the caller is not asked for a name either.
+fn may_search(dir: &dyn DirOps) -> Result<(), FsError> {
+    if dir.admits_caller() {
+        Ok(())
+    } else {
+        Err(FsError::PermissionDenied)
+    }
+}
+
 /// Resolve a slash-separated relative path against `root`. Stage-3
 /// rules (per spec §4):
 ///
@@ -4279,6 +4369,7 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
                 pathwalk::FastDirectory::Retry => {}
             }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*current_dir)?;
             let token = pathwalk::lookup_token(&current, prev);
             match current_dir.try_lookup_dir(prev) {
                 Ok(d) => {
@@ -4324,6 +4415,7 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
         pathwalk::FastFile::Retry => {}
     }
     let current_dir = current.directory().ok_or(FsError::NotFound)?;
+    may_search(&*current_dir)?;
     let token = pathwalk::lookup_token(&current, leaf);
     let file = match current_dir.try_lookup(leaf) {
         Ok(file) => file,
@@ -4406,6 +4498,7 @@ fn resolve_directory_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<Dentry>
             pathwalk::FastDirectory::Retry => {}
         }
         let directory = current.directory().ok_or(FsError::NotFound)?;
+        may_search(&*directory)?;
         let token = pathwalk::lookup_token(&current, component);
         let next = match directory.try_lookup_dir(component) {
             Ok(next) => next,
@@ -4480,6 +4573,7 @@ pub fn resolve_directory_dentry_async<'a>(
                 pathwalk::FastDirectory::Retry => {}
             }
             let directory = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*directory)?;
             let token = pathwalk::lookup_token(&current, component);
             let next = match directory.lookup_dir_async(component).await {
                 Ok(directory) => directory,
@@ -4757,6 +4851,7 @@ async fn walk_file<'a>(
                 }
             }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*current_dir)?;
             let file_token = pathwalk::lookup_token(&current, &seg);
             let f_result = current_dir.lookup_async(&seg).await;
             let f = match f_result {
@@ -5122,6 +5217,11 @@ impl PinnedSearch {
         } else {
             self.dirs.append(&mut self.skipped);
         }
+    }
+
+    /// Whether the component noted last is on the way to what is held.
+    fn on_exempt_way(&self) -> bool {
+        self.exempt > 0 || self.arrived()
     }
 
     /// The walk is about to look a component up in `dir`.
@@ -5817,8 +5917,15 @@ pub fn resolve_pinned_async<'a>(
             // fall through to the reference walk, which misses in
             // the covering filesystem and reports NotFound without
             // publishing a negative over the placeholder.
-            if pathwalk::cached_child(&current, &seg)
-                .is_some_and(|cached| cached.is_mountpoint_placeholder())
+            //
+            // The same table is all there is to ask on the way to an object
+            // the caller holds, where the way leads through a filesystem that
+            // does not admit it.
+            let table_only = search.as_deref().is_some_and(PinnedSearch::on_exempt_way)
+                && (current.directory()).is_some_and(|dir| !dir.admits_caller());
+            if table_only
+                || pathwalk::cached_child(&current, &seg)
+                    .is_some_and(|cached| cached.is_mountpoint_placeholder())
             {
                 match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
                     Some(Ok(MountChildCross::Directory(root, link))) => {
@@ -6336,6 +6443,11 @@ pub fn resolve_pinned_async<'a>(
                     None,
                 );
             };
+            if !current_dir.admits_caller() {
+                remaining.push_front(seg);
+                let error = Some(FsError::PermissionDenied);
+                return outcome(current, current_mount, remaining, error, None);
+            }
             let file_token = pathwalk::lookup_token(&current, &seg);
             let f_result = current_dir.lookup_async(&seg).await;
             let f = match f_result {

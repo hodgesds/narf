@@ -121,6 +121,10 @@ impl Place {
 
     /// The directory that the last component is in, and that component. `None`
     /// if there is no such directory.
+    ///
+    /// The walk of `.` has not searched it. So whoever looks the name up there
+    /// asks [`DirOps::admits_caller`] first, as the resolvers of
+    /// `narf_filesystem` do.
     pub(super) fn parent(&self) -> Option<(Arc<dyn DirOps>, &str)> {
         match &self.end {
             End::Name { dir, name }
@@ -367,7 +371,8 @@ impl core::ops::Deref for CheckedPath {
 /// A final symlink is not followed ([`CheckedPath::follow`]). The last component
 /// need not be there, nor what comes before it: the lookup of the path then says
 /// what is wrong. Errors are negative errnos: `-EACCES`, `-ELOOP`, or that of a
-/// filesystem that could not answer.
+/// filesystem that could not answer. A filesystem that does not admit the caller
+/// ([`DirOps::admits_caller`]) is `-EACCES` before it is asked for a name.
 pub(crate) fn walk_path(task: u64, path: &str, start: WalkStart) -> Result<CheckedPath, i64> {
     walk_path_as(task, path, start, PtraceCreds::Fs)
 }

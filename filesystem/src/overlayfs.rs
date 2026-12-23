@@ -172,6 +172,11 @@ struct OverlayMount {
     upper: Option<Arc<dyn DirOps>>,
     /// The lower layers' roots, where a [`Redirect::FromRoot`] starts.
     root_lowers: Vec<Layer>,
+    /// Whether every layer admits the mounter ([`DirOps::admits_caller`]).
+    /// Whoever uses the overlay, its layers are used with the mounter's
+    /// credential (`ovl_permission`, `ovl_override_creds`). The overlay's own
+    /// mode check is the VFS's, whatever a layer's [`DirOps::mode_check`] is.
+    admitted: bool,
     /// Held while a directory is copied up or a name is created, renamed or
     /// removed, so none of them sees a name, or an [`UpperDir`]'s place in the
     /// tree, change under it.
@@ -920,8 +925,12 @@ impl OverlayFs {
         opts: OverlayOpts,
         access: LayerAccess,
     ) -> (Arc<OverlayMount>, Arc<UpperDir>) {
+        let admitted = (upper.iter())
+            .chain(root_lowers.iter().map(|lower| &lower.dir))
+            .all(|dir| dir.admits_caller());
         let mount = Arc::new(OverlayMount {
             opts,
+            admitted,
             upper: upper.clone(),
             root_lowers,
             layout: Mutex::new(()),
@@ -1968,6 +1977,10 @@ impl DirOps for OverlayDir {
             && (self.mount.upper.as_ref()).is_none_or(|upper| upper.can_own(uid, gid))
     }
 
+    fn admits_caller(&self) -> bool {
+        self.mount.admitted
+    }
+
     fn ino(&self) -> u64 {
         self.upper_dir().map_or_else(
             || self.lowers.first().map_or(0, |lower| lower.dir.ino()),
@@ -2716,6 +2729,10 @@ impl OverlayFile {
 }
 
 impl FileOps for OverlayFile {
+    fn admits_caller(&self) -> bool {
+        self.mount.admitted
+    }
+
     fn fs_stack_depth(&self) -> u32 {
         self.mount.stack_depth()
     }
@@ -2817,8 +2834,12 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.ensure_copied_up().await?.remove_xattr(name).await })
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.active().access(mask).await })
+    fn access_acl_present(&self) -> Option<bool> {
+        self.active().access_acl_present()
+    }
+
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().access(mask, real_ids).await })
     }
 
     fn get_lock<'a>(&'a self, owner: u64, lock: FileLock) -> FsFuture<'a, FileLock> {

@@ -342,9 +342,11 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
 /// `EACCES` ("that exists, and is not a BPF object") from `ENOENT`.
 fn path_exists(path: &str) -> bool {
     current_resolve_parent_absolute(path, |_fs, dir, leaf| {
-        poll_blocking(dir.lookup_async(leaf))
-            .map(|r| r.is_ok())
-            .unwrap_or(false)
+        // Opening what is there is `EACCES` then, as anything behind it is.
+        !dir.admits_caller()
+            || poll_blocking(dir.lookup_async(leaf))
+                .map(|r| r.is_ok())
+                .unwrap_or(false)
             || poll_blocking(dir.lookup_dir_async(leaf))
                 .map(|r| r.is_ok())
                 .unwrap_or(false)

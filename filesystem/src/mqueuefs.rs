@@ -325,16 +325,6 @@ impl FileOps for MqueueFile {
         (self.queue.owner, self.queue.group)
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            // The generic VFS access hook lacks caller credentials.  Queue
-            // descriptors are checked with credentials in `open`; pathname
-            // access remains permissive until Accessor is threaded here.
-            let _ = mask;
-            Ok(())
-        })
-    }
-
     fn poll_readiness(&self) -> u32 {
         let state = self.queue.state.lock();
         let mut ready = 0;

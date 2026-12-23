@@ -97,7 +97,19 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
     let mut refused = None;
     let mut removed_from = None;
     let outcome = current_resolve_parent_absolute(path, |fs, parent, leaf| {
-        if let Some((victim_uid, victim_gid, victim_flags)) = entry_owner(&*parent, leaf) {
+        // `may_lookup`, ahead of the victim's lookup.
+        if !parent.admits_caller() {
+            refused = Some(-EACCES);
+            return (false, None);
+        }
+        let victim = match entry_owner(&*parent, leaf) {
+            Ok(victim) => victim,
+            Err(errno) => {
+                refused = Some(errno);
+                return (false, None);
+            }
+        };
+        if let Some((victim_uid, victim_gid, victim_flags)) = victim {
             // `may_delete`: `if (check_sticky(..) || IS_APPEND(inode) ||
             // IS_IMMUTABLE(inode) || ...) return -EPERM;` — an immutable
             // or append-only file cannot be removed, which is what makes
@@ -134,6 +146,11 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             parent.ino(),
             leaf,
         );
+        if victim.is_none() && parent.mode_check() != narf_filesystem::ModeCheck::Vfs {
+            // Nobody checked the removal of what may be there by now: a
+            // server is not asked to remove a name that it did not have.
+            return (was_socket, Some(Err(narf_filesystem::FsError::NotFound)));
+        }
         removed_from = Some(alloc::sync::Arc::clone(&parent));
         let outcome = match poll_blocking(parent.unlink(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.

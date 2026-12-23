@@ -1364,6 +1364,14 @@ fn dump_to_file(
         return;
     }
 
+    // `may_lookup`, which comes ahead of any lookup in the directory.
+    if !parent.admits_caller() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} may not create core file in target directory; skipping core dump"
+        );
+        return;
+    }
     if crate::handlers::mnt_want_write(&path).is_err() {
         let _ = writeln!(
             narf_console::Writer,
@@ -1376,7 +1384,14 @@ fn dump_to_file(
     // the crashing task's credentials: without write permission on the
     // directory there is no core, and nothing of anyone else's is removed
     // from it.
-    if let Some((victim_uid, victim_gid, _)) = crate::handlers::entry_owner(&*parent, &leaf) {
+    let Ok(old_core) = crate::handlers::entry_owner(&*parent, &leaf) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} cannot tell whether there is a core file; skipping core dump"
+        );
+        return;
+    };
+    if let Some((victim_uid, victim_gid, _)) = old_core {
         if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err()
             || crate::landlock::path_remove(task, &path, &*parent, false).is_err()
         {

@@ -1709,9 +1709,7 @@ fn search_by_name(
     }
     let host = resolve_cwd_path(task, path);
     let above_root = path_components(&resolve_cwd_path(task, "/"));
-    if !path_searchable_below(&host, above_root, task, creds) {
-        return Err(-EACCES);
-    }
+    path_searchable_below(&host, above_root, task, creds).map_err(|error| -copy_fs_errno(error))?;
     Ok((host, new_search(0, None), None))
 }
 
@@ -1726,9 +1724,7 @@ fn may_search_all(
     for dentry in &search.dirs {
         // A mountpoint that exists in the mount table alone has no inode.
         if let Some(dir) = dentry.directory() {
-            if !dir_permitted(&*dir, task, MAY_SEARCH, creds) {
-                return Err(-EACCES);
-            }
+            dir_permitted(&*dir, task, MAY_SEARCH, creds).map_err(|error| -copy_fs_errno(error))?;
         }
     }
     if search.refused {
@@ -1977,6 +1973,11 @@ fn resolve_vfs_symlink_path_fast(
     let mut current_dir = root.directory()?;
     for (index, component) in components.iter().enumerate() {
         let is_final = index + 1 == components.len();
+        // Not searchable: nothing to expand, and the caller's own walk says
+        // why.
+        if !current_dir.admits_caller() {
+            return Some(alloc::string::String::from(expanded));
+        }
 
         // NOFOLLOW single-component lookup: `lookup_async` returns the raw
         // node so a symlink is SEEN, not followed. `resolve_async_nofollow`
@@ -2096,6 +2097,9 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
         .and_then(Result::ok)?;
         (parent.directory()?, mount_id)
     };
+    if !parent.admits_caller() {
+        return None;
+    }
 
     let resolved = if let Some(node) = parent.lookup(leaf) {
         Some(Ok(node))
@@ -3229,20 +3233,20 @@ pub(crate) fn looked_up_permission(
     request: narf_filesystem::AccessRequest,
 ) -> Result<(), i64> {
     let is_dir = found.stat.mode.file_type == narf_filesystem::FileType::Dir;
+    let check = |file: Option<&dyn narf_filesystem::FileOps>, perms, (uid, gid)| {
+        node_permission(task, file, perms, uid, gid, is_dir, request)
+    };
     let file = if is_dir {
+        if let Some(dir) = resolve_dir_absolute(&found.path) {
+            let permitted = || check(None, dir.dir_mode(), dir.dir_owners()).is_ok();
+            return dir_inode_permission(&*dir, permitted).map_err(copy_fs_errno);
+        }
         None
     } else {
         resolve_file_absolute_ext(&found.path, follow)
     };
-    node_permission(
-        task,
-        file.as_deref(),
-        found.stat.mode.perms,
-        found.uid,
-        found.gid,
-        is_dir,
-        request,
-    )
+    let owners = (found.uid, found.gid);
+    check(file.as_deref(), found.stat.mode.perms, owners)
 }
 
 /// `path_permission(&file->f_path, mask)` on a file that is already found:
@@ -3465,8 +3469,18 @@ type PathStat = (
 /// The mount facts retained with an executable object. An unknown mount
 /// ID remains distinct from absence of a retained executable landing.
 type RetainedMountIdentity = (Option<u64>, bool);
-/// Metadata and, when a magic link changed the landed-on object, its mount.
-type PathStatWithMount = (PathStat, Option<RetainedMountIdentity>);
+
+/// What a path stat learns of the object it lands on besides the metadata.
+#[derive(Default)]
+struct StatLanding {
+    /// The metadata is for a caller of stat(2), so what a directory shows is
+    /// brought up to date first ([`update_dir_attributes`]).
+    getattr: bool,
+    mount: Option<RetainedMountIdentity>,
+    /// The filesystem does not admit the caller. The object is there all the
+    /// same: only `vfs_getattr` asks this, not the lookup.
+    refused: bool,
+}
 
 /// On failure, the error the path's lookup failed with (Linux
 /// `filename_lookup`'s): a walk that could not be carried out (EIO, EINTR,
@@ -3477,16 +3491,21 @@ fn stat_ino_path_dir_aware_ext(
     path: &str,
     follow_final: bool,
 ) -> Result<PathStat, narf_filesystem::FsError> {
-    stat_ino_path_dir_aware_with_mount(path, follow_final).map(|(stat, _)| stat)
+    stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut StatLanding::default())
 }
 
-fn stat_ino_path_dir_aware_with_mount(
+/// The lookup of `vfs_statx`: [`stat_ino_path_dir_aware_ext`], with what
+/// `vfs_getattr` and `vfs_statx_path` then need to know.
+fn stat_path_landing(
     path: &str,
     follow_final: bool,
-) -> Result<PathStatWithMount, narf_filesystem::FsError> {
-    let mut retained_mount = None;
-    let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut retained_mount)?;
-    Ok((stat, retained_mount))
+) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
+    let mut landing = StatLanding {
+        getattr: true,
+        ..Default::default()
+    };
+    let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
+    Ok((stat, landing))
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -3497,7 +3516,7 @@ fn stat_ino_path_dir_aware_depth(
     path: &str,
     follow_final: bool,
     depth: u8,
-    retained_mount: &mut Option<RetainedMountIdentity>,
+    found: &mut StatLanding,
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
@@ -3516,9 +3535,17 @@ fn stat_ino_path_dir_aware_depth(
         if let Some(landing) = landing {
             return match landing {
                 ProcFdLanding::Path(host) => {
-                    stat_ino_path_dir_aware_depth(&host, false, depth + 1, retained_mount)
+                    stat_ino_path_dir_aware_depth(&host, false, depth + 1, found)
                 }
-                ProcFdLanding::Object(ops) => Ok(path_stat_of(&*ops)),
+                ProcFdLanding::Object(ops) => {
+                    found.refused = !ops.admits_caller();
+                    if found.getattr && !found.refused {
+                        if let Some(dir) = ops.as_dir() {
+                            update_dir_attributes(&*dir)?;
+                        }
+                    }
+                    Ok(path_stat_of(&*ops))
+                }
                 ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
@@ -3567,7 +3594,8 @@ fn stat_ino_path_dir_aware_depth(
                             return None;
                         }
                     }
-                    *retained_mount = Some((target.mount_id, target.mount_root));
+                    found.mount = Some((target.mount_id, target.mount_root));
+                    found.refused = !target.ops.admits_caller();
                     return Some(path_stat_of(&*target.ops));
                 }
                 Err(error) => {
@@ -3590,12 +3618,16 @@ fn stat_ino_path_dir_aware_depth(
                 root, rel, true,
             ))
             .and_then(|result| result.map_err(|error| first = Some(error)).ok())
-            .map(|target| path_stat_of(&*target));
+            .map(|target| {
+                found.refused = !target.admits_caller();
+                path_stat_of(&*target)
+            });
         }
         if checked_path::is_replaced(path, &ops) {
             first = Some(narf_filesystem::FsError::NotFound);
             return None;
         }
+        found.refused = !ops.admits_caller();
         let (uid, gid) = ops.owners();
         Some((stat, ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs()))
     })
@@ -3640,16 +3672,15 @@ fn stat_ino_path_dir_aware_depth(
         if let Some(target) = proc_task_link_target(current_task_id(), probe) {
             let host = apply_chroot(&target);
             if host != probe && depth < MAX_STAT_RETRY {
-                return retried(stat_ino_path_dir_aware_depth(
-                    &host,
-                    true,
-                    depth + 1,
-                    retained_mount,
-                ));
+                return retried(stat_ino_path_dir_aware_depth(&host, true, depth + 1, found));
             }
         }
     }
     if let Some(dir) = resolve_dir_absolute(path) {
+        found.refused = !dir.admits_caller();
+        if found.getattr && !found.refused {
+            update_dir_attributes(&*dir)?;
+        }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();
         // A directory has a real mtime on any filesystem that tracks one;
@@ -3743,7 +3774,7 @@ fn stat_ino_path_dir_aware_depth(
                     &expanded,
                     follow_final,
                     depth + 1,
-                    retained_mount,
+                    found,
                 ));
             }
         }
@@ -3761,6 +3792,10 @@ struct DirFdFile {
 }
 
 impl narf_filesystem::FileOps for DirFdFile {
+    fn admits_caller(&self) -> bool {
+        self.dir.admits_caller()
+    }
+
     fn ino(&self) -> u64 {
         // Forward the backing directory's real inode so fstat(2) on an
         // open dir fd matches a path-based stat of the same directory —
@@ -4576,7 +4611,7 @@ fn do_execve_resolved(
                 }
             };
         let stat = ops.stat();
-        if stat.mode.file_type != narf_filesystem::FileType::File {
+        if stat.mode.file_type != narf_filesystem::FileType::File || !ops.admits_caller() {
             return Err(-EACCES);
         }
         // `security_file_open` for a file opened with `__FMODE_EXEC`.

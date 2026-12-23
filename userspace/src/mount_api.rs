@@ -907,6 +907,36 @@ impl FileOps for MountObjectFile {
         }
     }
 
+    fn admits_caller(&self) -> bool {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.admits_caller(),
+            MountRoot::File(file) => file.admits_caller(),
+        }
+    }
+
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async move {
+            match self.root() {
+                MountRoot::Directory(dir) => dir.dir_access(mask, real_ids).await,
+                MountRoot::File(file) => file.access(mask, real_ids).await,
+            }
+        })
+    }
+
+    fn setattr_forced(&self) -> bool {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.mode_check() == narf_filesystem::ModeCheck::Server,
+            MountRoot::File(file) => file.setattr_forced(),
+        }
+    }
+
+    fn access_acl_present(&self) -> Option<bool> {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.access_acl_present(),
+            MountRoot::File(file) => file.access_acl_present(),
+        }
+    }
+
     fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {
         match self.root() {
             MountRoot::Directory(dir) => Some(dir),
