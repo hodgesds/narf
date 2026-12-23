@@ -3634,9 +3634,9 @@ fn mount_fuse_on(
     call(
         Syscall::Mount.raw(),
         SyscallArgs {
-            arg0: b"/dev/fuse\0".as_ptr() as u64,
+            arg0: c"/dev/fuse".as_ptr() as u64,
             arg1: target.as_ptr() as u64,
-            arg2: b"fuse\0".as_ptr() as u64,
+            arg2: c"fuse".as_ptr() as u64,
             arg3: 0,
             arg4: data.as_ptr() as u64,
             ..Default::default()
@@ -3856,12 +3856,12 @@ fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
 
     // Root, with a descriptor that the mounting user opened.
     fn refused_by_descriptor(root: &[u8], fd: u64) -> Result<(), &'static str> {
-        let name = b"user.narf\0".as_ptr() as u64;
+        let name = c"user.narf".as_ptr() as u64;
         let value = [1u8; 1];
         let mut flags = [0u8; 4];
         let flags = flags.as_mut_ptr() as u64;
         let mut stx = [0u8; 256];
-        let empty = b"\0".as_ptr() as u64;
+        let empty = c"".as_ptr() as u64;
         for (result, why) in [
             (
                 call(
@@ -3987,7 +3987,7 @@ fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
         // With the server gone, a call that gets as far as asking it is
         // ENOTCONN.
         conn.disconnect();
-        let child = b"/abi-fuse-mine/new\0".as_ptr() as u64;
+        let child = c"/abi-fuse-mine/new".as_ptr() as u64;
         let root = root.as_ptr() as u64;
         for (result, why) in [
             (
@@ -4105,7 +4105,7 @@ fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
             },
         )
         .ok_or("could not install the file")?;
-        let empty = b"\0".as_ptr() as u64;
+        let empty = c"".as_ptr() as u64;
         let args = a3(u64::from(fd), empty, W_OK, AT_EMPTY_PATH);
         if call(Syscall::Faccessat2.raw(), args) != Some(EACCES) {
             return Err("access(W_OK) by another user is not EACCES for a file with mode 0644");
@@ -4161,7 +4161,7 @@ fn smoke_abi_fsx_fuse_default_permissions_without_a_server() -> TestResult {
             if fuse_root_calls(root) != [Some(ENOTCONN); 2] {
                 return Err("stat or open of the root without a server is not ENOTCONN");
             }
-            let child = b"/abi-fuse-gone/new\0".as_ptr() as u64;
+            let child = c"/abi-fuse-gone/new".as_ptr() as u64;
             let root = root.as_ptr() as u64;
             for (result, why) in [
                 (

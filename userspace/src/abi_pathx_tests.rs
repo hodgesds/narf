@@ -5108,13 +5108,13 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
         };
         crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
         crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
-        let theirs = call_rmdir(b"/rmdir-waits/theirs\0".as_ptr() as u64);
+        let theirs = call_rmdir(c"/rmdir-waits/theirs".as_ptr() as u64);
         let slow = [&top, &server].map(|dir| crate::handlers::entry_owner(&**dir, "slow"));
         let refused = top.removed.load(Ordering::Relaxed);
-        let mine = call_rmdir(b"/rmdir-waits/mine\0".as_ptr() as u64);
+        let mine = call_rmdir(c"/rmdir-waits/mine".as_ptr() as u64);
         let absent = [
-            call_rmdir(b"/rmdir-served/absent\0".as_ptr() as u64),
-            call_unlink(b"/rmdir-served/absent\0".as_ptr() as u64),
+            call_rmdir(c"/rmdir-served/absent".as_ptr() as u64),
+            call_unlink(c"/rmdir-served/absent".as_ptr() as u64),
         ];
         crate::handlers::__test_uidgid_reset();
         crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
