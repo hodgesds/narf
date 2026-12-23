@@ -103,6 +103,17 @@ impl<'a> Iterator for PropIter<'a> {
     type Item = (&'a str, &'a [u8]);
 }
 
+/// `walk_with_translation` hands its callback the bus of the visited node.
+/// `translate` takes a `reg` or `ranges` parent address up through every
+/// ancestor's `ranges` (`of_translate_address`; a bus without the property
+/// refuses). `translate_dma` takes the parent address of a `dma-ranges` up
+/// through every ancestor's `dma-ranges` (`of_translate_dma_address`; a bus
+/// without the property passes it through).
+impl Translator<'_> {
+    pub fn translate(&self, addr: u64) -> Option<u64>;
+    pub fn translate_dma(&self, addr: u64) -> Option<u64>;
+}
+
 /// Convenience helpers atop `walk_nodes`:
 
 /// Capacity of the owned buffer `chosen_bootargs` returns. Matches
@@ -260,6 +271,7 @@ pub fn rmem_cell(blob: &[u8], consumer: PropIter<'_>, id: &str) -> Result<RmemCe
 | `smoke_fdt_header_rejects_reserve_past_total_and_overlap` | reserve map past `totalsize`, overlapping struct/strings blocks rejected (#1302) |
 | `smoke_fdt_reserved_memory_static_ranges` | `/reserved-memory` static range + flags |
 | `smoke_fdt_interrupts_extended_multiple_domains` | mixed interrupt domains decoded |
+| `smoke_fdt_translate_dma_address` | DMA addresses through `dma-ranges`: absent property, nested windows, outside a window |
 | `smoke_fdt_pci_intx_interrupt_map_matches_linux` | QEMU virt slot/pin rotation, mask wrap, domain/pin refusal, nested nexus and level-low refusal |
 | `smoke_fdt_dma_coherent_inheritance` | nearest `dma-coherent`/`dma-noncoherent` wins, default, dma-mem unresolved |
 | `smoke_fdt_pci_host_bridge_dma_coherence` | PCI inherits the host bridge, domain/ambiguity rules |
