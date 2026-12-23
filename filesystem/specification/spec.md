@@ -1151,6 +1151,7 @@ pub trait FileOps {
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
+    fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
     fn mmap_fault_async(&self, offset: u64) -> FsFuture<'_, u64>;
@@ -1522,8 +1523,10 @@ the backing object's lock; overlay forwards the operation to its active file.
 device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
 Its default FileOps implementation delegates to the existing ioctl hook;
-overlay forwards it to the active file. Drivers never dereference process
-addresses themselves.
+overlay forwards it to the active file of a special file, and refuses one on a
+regular file that was in a lower layer when it was looked up, as
+`ovl_file_operations` has no ioctl handler.
+Drivers never dereference process addresses themselves.
 
 A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
 caller passed it and copies through `uaccess`:
@@ -3009,6 +3012,11 @@ cache lookup and writeback for that VMA names the pinned object, whose
 forwarding target changes over time — overlayfs at copy-up — returns the file
 current at publication; the switch affects only mappings created afterwards.
 Linux pins the real file in the VMA the same way (`ovl_mmap`).
+Before it pins the file of a `MAP_SHARED` mapping of a descriptor open for
+writing, which stores may reach now or after an `mprotect`, the syscall layer
+awaits `prepare_shared_writable_mmap`: overlayfs copies a lower file up there,
+and the `mmap` fails when that does. Linux makes this copy at `open(2)`
+(`ovl_open`).
 
 Ordinary unlocked generic shared mappings are demand-backed: VMA publication
 records absent page slots and first access resolves the canonical cache page.
@@ -4379,12 +4387,13 @@ consume whiteouts from every layer, and stop below an opaque directory.
 
 Writable overlays lazily copy missing upper parent directories before the
 first descendant mutation. Regular-file copy-up is chunked and preserves
-data, owner, mode, mtime, and supported xattrs. Copy-up never retargets an
-existing mapping: a VMA faults from the layer that was active when it was
-published (`mmap_pinned_file`, §3.6), matching Linux's pinned real file. Lower-file rename and hard
-link copy the source up first; unlink/rmdir/rename retain a whiteout whenever
-a lower object would otherwise reappear. A directory created or moved to where
-a lower one was deleted is marked opaque, so it starts without the lower one's
+data, owner, mode, mtime (unless the upper layer cannot store one), and
+supported xattrs. Copy-up never retargets an existing mapping: a VMA faults
+from the layer that was active when it was published (`mmap_pinned_file`,
+§3.6), matching Linux's pinned real file. Lower-file rename and hard link copy
+the source up first; unlink/rmdir/rename retain a whiteout whenever a lower
+object would otherwise reappear. A directory created or moved to where a lower
+one was deleted is marked opaque, so it starts without the lower one's
 contents.
 
 **The mounter's credentials** (`overlay_access.rs`). The VFS checks the caller

@@ -283,8 +283,14 @@ fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
 impl OpenFileDescription {
     /// This description is about to ask for a lock of its own on `file`, the
     /// file it has open, so its last close has to look for one.
+    ///
+    /// The key of an overlay file changes when it is copied up. A lock under
+    /// the old key is one that nobody would find again, so it goes.
     pub(crate) fn note_lock(&self, file: locks::FileKey) {
-        *self.locked_file.lock() = Some(file);
+        let previous = self.locked_file.lock().replace(file);
+        if let Some(previous) = previous.filter(|previous| *previous != file) {
+            locks::remove_description(previous, self.lock_owner());
+        }
     }
 
     /// Hold `active`, the superblock of the mount this file was opened

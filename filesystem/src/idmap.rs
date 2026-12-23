@@ -1160,6 +1160,10 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_pinned_file(Arc::clone(&self.inner))
     }
 
+    fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        self.inner.prepare_shared_writable_mmap()
+    }
+
     fn mmap_backing_identity(&self) -> usize {
         self.inner.mmap_backing_identity()
     }

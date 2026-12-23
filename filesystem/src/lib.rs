@@ -2719,6 +2719,16 @@ pub trait FileOps: Send + Sync {
         own
     }
 
+    /// What a `mmap(2)` whose pages may be stored to does before it takes the
+    /// file ([`FileOps::mmap_pinned_file`]): one that is `MAP_SHARED` and of a
+    /// descriptor open for writing, whatever its `prot`, which an `mprotect`
+    /// may change. overlayfs copies a lower file up, so that no store reaches
+    /// the lower layer. When it fails, so does the `mmap`. `None`, the default,
+    /// does nothing. A wrapper of another file asks that file.
+    fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
     /// Stable identity of the object whose direct mmap pages this operation
     /// exposes. Wrappers which forward `mmap_fault` and `truncate` to another
     /// file must forward this too, so truncation can find their VMA owners.
