@@ -548,6 +548,9 @@ kernel_test_in!(
 fn smoke_abi_readdir_proc_fd_survives_close() -> TestResult {
     use core::fmt::Write as _;
     with_setup(|| {
+        // The hooks are installed after the tests have run.
+        let _before = narf_filesystem::procfs::__TestTaskHooks::save();
+        narf_filesystem::procfs::set_fd_list_hook(crate::handlers::proc_fd_list);
         let mut opened = Vec::new();
         for _ in 0..40 {
             match openat(AT_FDCWD, "/", O_DIRECTORY, 0) {

@@ -2365,7 +2365,11 @@ walk reaches it through another, and two dentries of one mount with the
 same inode or the same path are the same directory. Proc-fd
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
-`PinnedScope.stop_at_exe` asks for it) instead of being spelled.
+`PinnedScope.stop_at_exe` asks for it) instead of being spelled. A
+followed `/proc/<pid>` link of either kind, `root` and `cwd` included, stops
+the walk with `SymlinkLoop` under `PinnedScope.no_magiclinks` and with
+`CrossDevice` under `PinnedScope.no_jumps` (`nd_jump_link`). A symlink that is
+mounted on the last component is a `Leaf` that no walk follows.
 A caller that owes `may_lookup` passes a `PinnedSearch`: the walk records
 every directory it looks a component up in, and the caller checks them after
 it, before it uses the result. `PinnedSearch::start_at` says that the next

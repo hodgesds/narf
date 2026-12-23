@@ -103,6 +103,10 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
+    let nameless = matches!(
+        pinned.as_ref().and_then(|p| p.target.as_ref()),
+        Some(narf_filesystem::PinnedTarget::MagicLink { .. })
+    );
     // The walk did not fully resolve to a directory. Keep the string
     // classification for the errno, in the same order as before.
     let resolved = pinned
@@ -167,10 +171,18 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         return;
     }
     // Dual-write (Refs #3177): pin the resolved root dentry alongside
-    // the string root. A root that does not resolve to a dentry (a
-    // symlink the walk could not expand, a racing rename) installs the
-    // string only and leaves the root pin as it is.
-    let pin = resolve_dir_dentry_absolute(&resolved);
+    // the string root. One that does not resolve to a dentry (a racing
+    // rename) is gone: walks start at the pin, and would go on from the old
+    // root.
+    //
+    // So is a removed directory that a descriptor's link leads to. Linux does
+    // make it the root, and the task finds nothing any more. Here a root needs
+    // a name, and what the link reads is none.
+    let pin = resolve_dir_dentry_absolute(&resolved).filter(|_| !nameless);
+    if pin.is_none() {
+        ctx.set_return(errno_ret(ENOENT));
+        return;
+    }
     set_root_dir(task, resolved, pin);
     ctx.set_return(SyscallReturn::ok(0));
 }

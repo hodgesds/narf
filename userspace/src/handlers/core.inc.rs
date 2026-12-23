@@ -2068,8 +2068,13 @@ fn open_impl(
         create_mode,
         reservation,
         0,
+        0,
     );
 }
+
+/// How many `/proc/<pid>` links one open jumps along by starting over at what
+/// they lead to. Linux counts them with the symlinks; here each takes a frame.
+const OPEN_JUMPS: u8 = 4;
 
 /// How many times an `O_CREAT` open without `O_EXCL` walks again after its
 /// create found the name taken by another task's (`open_impl_reserved`).
@@ -2090,6 +2095,7 @@ fn open_impl_reserved(
     create_mode: u32,
     mut reservation: fd::FdReservation,
     create_rewalks: u8,
+    jumps: u8,
 ) {
     // A trailing slash makes the final component a directory lookup
     // (`open_last_lookups`: `if (nd->last.name[nd->last.len]) nd->flags |=
@@ -2176,34 +2182,44 @@ fn open_impl_reserved(
     // target, so the refusal belongs here rather than in the resolver.
     // ELOOP, matching the flag's sibling `RESOLVE_NO_SYMLINKS`: what the
     // caller hit was a link it asked not to traverse.
-    if proc_magic_path
+    //
+    // The walk under the scope refuses it as well, and first asks what
+    // `proc_pid_get_link` does: whether the caller may follow the link.
+    let refused_magic = proc_magic_path
         && current_resolve_scope().is_some_and(|s| s.no_magiclinks)
-        && proc_path_crosses_magic_link(task, &path_owned, follow_final)
+        && proc_path_crosses_magic_link(task, &path_owned, follow_final);
+    // A scope is enforced by the second walk, which this does without.
+    let mut fast_create = if mnt_len == 0
+        && !proc_magic_path
+        && flags & O_CREAT != 0
+        && flags & 0o400000 == 0
+        && current_resolve_scope().is_none()
     {
-        ctx.set_return(errno_ret(ELOOP)); // -ELOOP
-        return;
-    }
-    let mut fast_create =
-        if mnt_len == 0 && !proc_magic_path && flags & O_CREAT != 0 && flags & 0o400000 == 0 {
-            resolve_create_fast(&path_owned)
-        } else {
-            None
-        };
+        resolve_create_fast(&path_owned)
+    } else {
+        None
+    };
     let fast_create_mount_id = fast_create.as_ref().map(FastCreateResolution::mount_id);
+    // A walk that followed what it met and is at a symlink all the same landed
+    // on that by the link of a descriptor, which leads no further.
+    let mut landed_on_link = false;
     let path_owned = if fast_create.is_some() {
         path_owned
-    } else if mnt_len == 0 && !proc_magic_path {
+    } else if mnt_len == 0 && (!proc_magic_path || current_resolve_scope().is_some()) {
         // Under an `openat2` scope the second walk is the one that enforces
         // it, and it is made for a final link that is not followed as well.
         let expanded = if current_resolve_scope().is_some() {
             path_owned.expand(follow_final)
         } else if follow_final {
-            path_owned.follow()
+            path_owned.follow_to_open_file(false)
         } else {
             Ok(path_owned)
         };
         match expanded {
-            Ok(resolved) => resolved,
+            Ok(resolved) => {
+                landed_on_link = follow_final && resolved.ends_at_symlink();
+                resolved
+            }
             Err(errno) => {
                 pressure_ns_diag::report("open-scope", errno, &path_owned_raw, flags, None);
                 ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -2212,6 +2228,16 @@ fn open_impl_reserved(
         }
     } else {
         path_owned
+    };
+    if refused_magic {
+        ctx.set_return(errno_ret(ELOOP)); // -ELOOP
+        return;
+    }
+    let follow_final = follow_final && !landed_on_link;
+    let flags = if landed_on_link {
+        flags | O_NOFOLLOW
+    } else {
+        flags
     };
     let path: &str = &path_owned;
 
@@ -2226,7 +2252,7 @@ fn open_impl_reserved(
     // it and calling `open_impl` again would let a CLONE_FILES sibling steal
     // the lowest free number while this task is resolving the target.
     let proc_fd_magic = if mnt_len == 0 && follow_final {
-        parse_proc_fd_magic_link(task, path)
+        parse_proc_fd_magic_link(task, path).or_else(|| path_owned.fd_link())
     } else {
         None
     };
@@ -2245,14 +2271,65 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(EACCES)); // -EACCES
             return;
         }
-        // An `O_PATH` open asks no permission of the file, but a walk to it by
-        // name does of the filesystem it is on.
-        let by_object = flags & u64::from(crate::fd::O_PATH) != 0
-            && fd::with_table(owner, |table| Some(table.get(n)?.ops.clone()))
-                .flatten()
-                .is_some_and(|ops| !ops.admits_caller());
-        let named = fd_path_for_task(owner, n).filter(|p| p.starts_with('/'));
-        if let Some(target) = named.filter(|_| !by_object) {
+        let source = fd::with_table(owner, |table| {
+            Some((table.get(n)?.ops.clone(), table.description(n)?))
+        })
+        .flatten();
+        let Some((ops, source)) = source else {
+            // A stale proc fd link is a dangling link, not EBADF from an
+            // operation on a caller-supplied descriptor.
+            ctx.set_return(errno_ret(ENOENT));
+            return;
+        };
+        // The walk under a scope refuses the links that it meets. This one was
+        // not there yet.
+        if let Some(scope) = current_resolve_scope() {
+            let errno = if scope.no_symlinks {
+                ELOOP
+            } else {
+                crate::errno::wire::EXDEV
+            };
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+        let opath = flags & u64::from(crate::fd::O_PATH) != 0;
+        // `open_last_lookups` and `do_open`: nothing is created here, but a
+        // creating open takes no directory.
+        let kind = ops.stat().mode.file_type;
+        let is_dir = kind == narf_filesystem::FileType::Dir || ops.as_dir().is_some();
+        if flags & O_CREAT != 0 && !opath && (is_dir || trailing_slash) {
+            ctx.set_return(errno_ret(EISDIR));
+            return;
+        }
+        if want_dir && !is_dir {
+            ctx.set_return(errno_ret(ENOTDIR));
+            return;
+        }
+        // One that was opened with `O_PATH | O_NOFOLLOW`. The walk ends there,
+        // which may be the very link that led to it, and `may_open` takes none.
+        let is_link = kind == narf_filesystem::FileType::Symlink;
+        if is_link && !opath {
+            ctx.set_return(errno_ret(ELOOP));
+            return;
+        }
+        let named = linked_fd_path(task, owner, n).filter(|target| {
+            // An `O_PATH` open asks no permission of the file, but a walk to
+            // it by name does of the filesystem it is on.
+            let admitted = !opath || ops.admits_caller();
+            // What is mounted on such a link has its name, which leads to the
+            // descriptor and not to the file.
+            admitted && (is_link || proc_fd_link_owner(task, target).is_none())
+        });
+        if let Some(target) = named {
+            if jumps == OPEN_JUMPS {
+                ctx.set_return(errno_ret(ELOOP));
+                return;
+            }
+            // Not across the recursion: the file may be closed meanwhile.
+            drop((ops, source));
+            let flags = (flags & !O_CREAT)
+                | if want_dir { 0o200000 } else { 0 }
+                | if is_link { O_NOFOLLOW } else { 0 };
             // `nd_jump_link` lands on the file: there is no way to it.
             let start = WalkStart::at(&target, fd_inode(owner, n));
             // Asked again with the file in hand, as below.
@@ -2270,6 +2347,7 @@ fn open_impl_reserved(
                 create_mode,
                 reservation,
                 create_rewalks,
+                jumps + 1,
             );
             return;
         }
@@ -2278,23 +2356,9 @@ fn open_impl_reserved(
         // filesystem pathname to walk. The proc magic link therefore obtains
         // another reference to the same object, with a fresh per-open
         // description and the caller's requested status/fd flags.
-        let source = fd::with_table(owner, |table| {
-            Some((table.get(n)?.ops.clone(), table.description(n)?))
-        })
-        .flatten();
-        let Some((ops, source)) = source else {
-            // A stale proc fd link is a dangling link, not EBADF from an
-            // operation on a caller-supplied descriptor.
-            ctx.set_return(errno_ret(ENOENT));
-            return;
-        };
-        if by_object && want_dir && ops.as_dir().is_none() {
-            ctx.set_return(errno_ret(ENOTDIR));
-            return;
-        }
         // A file with no name, or whose name is gone, is still an inode with a
         // mode, on a mount.
-        if flags & u64::from(crate::fd::O_PATH) == 0 {
+        if !opath {
             if let Err(errno) = may_reopen(task, &*ops, &source, flags) {
                 ctx.set_return(errno_ret(errno));
                 return;
@@ -2307,7 +2371,7 @@ fn open_impl_reserved(
             return;
         }
         // An `O_PATH` open has no `security_file_open`.
-        if flags & crate::fd::O_PATH as u64 == 0 {
+        if !opath {
             match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
                 Ok(denied) => reservation.deny_landlock(denied),
                 Err(errno) => {
@@ -2358,14 +2422,16 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(ELOOP)); // -ELOOP
                 return;
             }
-            // A target that re-enters as the same host path would recurse
-            // forever. No current link can produce one (a root, cwd or exe is
-            // never itself a `/proc/<pid>/{root,cwd,exe}` path), so this is a
-            // guard against a future one, not a live case.
-            if apply_chroot(&target) == probe {
+            // What has the name of the target by now may lead back here.
+            if jumps == OPEN_JUMPS || apply_chroot(&target) == probe {
                 ctx.set_return(errno_ret(ELOOP)); // -ELOOP
                 return;
             }
+            // A program from outside the root reads like one that is inside.
+            let target = visible_path_of(task, probe)
+                .and_then(|link| proc_exe_magic_target(task, link))
+                .filter(|exe| exe.starts_with(HOST_ANCHORED))
+                .unwrap_or(target);
             let target = if trailing_slash {
                 alloc::format!("{}/", target.trim_end_matches('/'))
             } else {
@@ -2382,6 +2448,7 @@ fn open_impl_reserved(
                 create_mode,
                 reservation,
                 create_rewalks,
+                jumps + 1,
             );
             return;
         }
@@ -2945,6 +3012,7 @@ fn open_impl_reserved(
                             create_mode,
                             reservation,
                             create_rewalks + 1,
+                            jumps,
                         );
                         return;
                     }
@@ -5213,7 +5281,7 @@ fn stat_linux_path(
         }
     }
     let walked = if follow_final && !dir_named {
-        match walked.follow_for_stat() {
+        match walked.follow_to_open_file(true) {
             Ok(walked) => walked,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -5224,14 +5292,14 @@ fn stat_linux_path(
         walked
     };
     let path: &str = &walked;
-    let follow_final = walked.follows(follow_final);
+    let follow_final = walked.follows(follow_final || dir_named);
     // `resolve_absolute` splits an absolute path into (mount, rel).
     // For a path that IS the mount point itself (`/bin`, `/dev`,
     // `/tmp`, …) rel is empty and `resolve(_, "")` rejects with
     // InvalidPath. busybox `ls /bin` lands here, so synthesise a
     // directory-shaped stat for the mount root.
     // `fuse_getattr` refuses after the lookup.
-    let found = match stat_path_landing(path, follow_final) {
+    let found = match stat_walked(&walked, follow_final) {
         Ok((_, landing)) if landing.refused => Err(narf_filesystem::FsError::PermissionDenied),
         found => found,
     };

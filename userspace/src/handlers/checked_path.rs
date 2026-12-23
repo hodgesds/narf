@@ -91,6 +91,13 @@ impl Place {
             (None, []) if walked.error == Some(FsError::InvalidPath) => {
                 Self::directory(dir, &walked.mount)?
             }
+            // No walk follows a symlink that is mounted on the name. The lookup
+            // of the object does.
+            (Some(PinnedTarget::Leaf { symlink: true, .. }), _)
+                if table_mount_identity_at(bare(path)).is_some_and(|(_, is_root)| is_root) =>
+            {
+                return None;
+            }
             (Some(PinnedTarget::Leaf { name, .. }), _) | (None, [name]) => End::Name {
                 dir,
                 name: name.clone(),
@@ -429,7 +436,13 @@ pub(crate) fn walk_literal_path(
         return Ok((walked, false));
     }
     // What the link leads to is not told before the way there is allowed.
-    let walked = walked.follow()?;
+    let walked = walked.follow_to_open_file(false)?;
+    if let Some(ProcFdLanding::Object(ops)) = walked.fd_landing(creds) {
+        if ops.as_dir().is_none() {
+            return Err(-ENOTDIR);
+        }
+        return Ok((walked, true));
+    }
     match stat_ino_path_dir_aware_ext(&walked, walked.follows(true)) {
         Ok((stat, ..)) if stat.mode.file_type == FileType::Dir => Ok((walked, true)),
         Ok(_) => Err(-ENOTDIR),
@@ -502,18 +515,75 @@ impl CheckedPath {
 
     /// `LOOKUP_FOLLOW`: go on along a final symlink. The way it leads is checked
     /// like the way to it.
+    ///
+    /// `-ENOENT` where that is the link of a descriptor whose file has lost its
+    /// name. Linux does find the file, but whoever calls this goes on by the
+    /// path, which is that of the link: see [`Self::follow_to_open_file`].
     pub(crate) fn follow(self) -> Result<Self, i64> {
-        self.follow_to(false)
+        self.follow_to_open_file(false)?.with_a_name()
     }
 
     /// [`Self::follow`] for a call that describes what it finds: it stops at a
     /// `/proc/<pid>/exe` link, which leads to the running file and not to
     /// whatever has its name.
     pub(crate) fn follow_for_stat(self) -> Result<Self, i64> {
-        self.follow_to(true)
+        self.follow_to_open_file(true)?.with_a_name()
     }
 
-    fn follow_to(self, stop_at_exe: bool) -> Result<Self, i64> {
+    /// The descriptor whose link the walk ended at: `(owning task, N)`.
+    pub(crate) fn fd_link(&self) -> Option<(u64, u32)> {
+        let walked = self.walked.as_deref()?;
+        match &walked.target {
+            Some(PinnedTarget::MagicLink { name }) if walked.remaining.is_empty() => {
+                proc_fd_link_in(&walked.dir, name)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the walk ended at a symlink, which it did not follow. One that is
+    /// mounted there does not count: the lookup of the object follows that.
+    pub(crate) fn ends_at_symlink(&self) -> bool {
+        let target = self.walked.as_deref().map(|walked| &walked.target);
+        matches!(target, Some(Some(PinnedTarget::Leaf { symlink: true, .. })))
+            && !table_mount_identity_at(bare(&self.path)).is_some_and(|(_, is_root)| is_root)
+    }
+
+    /// Where [`Self::fd_link`] leads.
+    pub(crate) fn fd_landing(&self, creds: PtraceCreds) -> Option<ProcFdLanding> {
+        let (owner, n) = self.fd_link()?;
+        fd_link_landing(current_task_id(), owner, n, creds)
+    }
+
+    /// `-ENOENT` at the link of a descriptor whose file has lost its name. Apart,
+    /// for the sake of the stack.
+    #[inline(never)]
+    pub(crate) fn with_a_name(self) -> Result<Self, i64> {
+        let lost = |walked: &PinnedResolved| {
+            let Some(PinnedTarget::MagicLink { name }) = &walked.target else {
+                return false;
+            };
+            let open_file = proc_fd_link_in(&walked.dir, name).and_then(|(owner, n)| {
+                crate::fd::with_table(owner, |table| {
+                    Some((table.get(n)?.ops.clone(), table.description(n)?))
+                })
+                .flatten()
+            });
+            // A pipe or a socket never had one.
+            open_file.is_some_and(|(ops, description)| {
+                internal_file_path(&*ops).is_some() || description.name().is_some()
+            })
+        };
+        if self.walked.as_deref().is_some_and(lost) {
+            return Err(-ENOENT);
+        }
+        Ok(self)
+    }
+
+    /// [`Self::follow`] for a call that knows a path which is still the link of
+    /// a descriptor, and acts on the open file. `stop_at_exe` is what
+    /// [`Self::follow_for_stat`] is about.
+    pub(crate) fn follow_to_open_file(self, stop_at_exe: bool) -> Result<Self, i64> {
         match self.landing(stop_at_exe)? {
             Landing::Here => Ok(self),
             Landing::There(path) => Ok(*path),
@@ -522,7 +592,7 @@ impl CheckedPath {
     }
 
     /// Where the final link leads, by the dentries of the walk. Apart from
-    /// [`Self::follow_to`], and boxed, for the sake of the stack: exec follows
+    /// [`Self::follow_to_open_file`], and boxed, for the sake of the stack: exec follows
     /// the link of an interpreter far down on it.
     #[inline(never)]
     fn landing(&self, stop_at_exe: bool) -> Result<Landing, i64> {
@@ -558,14 +628,9 @@ impl CheckedPath {
                 // The mount is gone, or the directory was moved.
                 return Ok(Landing::Unknown);
             };
-            if matches!(found.target, Some(PinnedTarget::MagicLink { .. })) {
-                jump_magic_link(task, &found, true, scope, 1, Some(&mut search), creds)
-                    .or(Some(found))
-            } else {
-                Some(found)
-            }
+            jump_magic_link(task, &found, true, scope, Some(&mut search), creds).or(Some(found))
         } else {
-            jump_magic_link(task, walked, true, scope, 1, Some(&mut search), creds)
+            jump_magic_link(task, walked, true, scope, Some(&mut search), creds)
         };
         may_search_all(task, &mut search, creds)?;
         refused_walk(resolved.as_ref())?;
