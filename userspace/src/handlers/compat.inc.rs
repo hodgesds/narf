@@ -1133,6 +1133,7 @@ fn pinned_scope_from(
         no_xdev: sc.no_xdev,
         xdev_mount: sc.xdev_mount,
         no_magiclinks: sc.no_magiclinks,
+        no_jumps: sc.no_xdev || sc.is_scoped(),
         // Set by the scoped walk that starts at the scope root; the other
         // walks are not bounded by it.
         beneath: false,
@@ -1295,6 +1296,17 @@ fn exempt_below(search: Option<&mut narf_filesystem::PinnedSearch>, path: &str, 
     }
 }
 
+/// The descriptor that the link `name` in the directory `dir` stands for, if
+/// that is the `fd` directory of a task: `(owning task, N)`. By the directory
+/// and not by its path, as a procfs may be mounted anywhere.
+fn proc_fd_link_in(dir: &narf_filesystem::Dentry, name: &str) -> Option<(u64, u32)> {
+    let dir = dir.directory()?;
+    let fds = dir
+        .as_any()?
+        .downcast_ref::<narf_filesystem::procfs::pid_ext::ProcFdDir>()?;
+    Some((proc_pid_to_tid(fds.thread()), name.parse().ok()?))
+}
+
 /// The jump half of a proc-fd magic link the pinned walk stopped at:
 /// resolve the fd's path string through the pinned walk from the global
 /// root (L5 records the dentry at open time and makes this exact), with
@@ -1303,6 +1315,9 @@ fn exempt_below(search: Option<&mut narf_filesystem::PinnedSearch>, path: &str, 
 /// link cannot be spelled in the caller's view, in which case the caller
 /// falls back to the rendered link path itself.
 ///
+/// The way may lead through further links of that kind, which are followed as
+/// well, up to [`SYMLOOP_MAX`] of them: then the walk ends with `SymlinkLoop`.
+///
 /// `creds` are the ids the walk goes by, which may not be enough to follow the
 /// link of another process.
 fn jump_magic_link(
@@ -1310,81 +1325,79 @@ fn jump_magic_link(
     resolved: &PinnedResolved,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
-    depth: u32,
     mut search: Option<&mut narf_filesystem::PinnedSearch>,
     creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
-    let PinnedResolved {
-        dir,
-        mount,
-        target,
-        remaining,
-        ..
-    } = resolved;
-    let name = match target {
-        Some(narf_filesystem::PinnedTarget::MagicLink { name }) => name,
-        _ => return None,
-    };
-    let mut host_link = render_dentry_dir(dir, mount)?;
-    push_host_component(&mut host_link, name);
-    let visible = visible_path_of(task, &host_link)?;
-    let held = match search.as_deref_mut() {
-        None => None,
-        Some(search) => {
-            let (owner, n) = proc_fd_link_owner(task, visible)?;
-            // `proc_pid_get_link`: `proc_fd_access_allowed`.
-            if !may_follow_proc_fd(task, owner, creds) {
-                search.refused = true;
-                return None;
-            }
-            fd_inode(owner, n)
+    let mut jump = magic_link_jump(task, resolved, follow_final, search.as_deref_mut(), creds)?;
+    let mut jumps = 1;
+    // Not by recursion: who calls decides how many there are.
+    loop {
+        let (path, follow) = jump;
+        let mut next = resolve_host_pinned(task, &path, follow, scope, search.as_deref_mut())?;
+        let Some(further) = magic_link_jump(task, &next, follow, search.as_deref_mut(), creds)
+        else {
+            return Some(next);
+        };
+        if jumps == SYMLOOP_MAX {
+            next.target = None;
+            next.error = Some(narf_filesystem::FsError::SymlinkLoop);
+            return Some(next);
         }
+        jump = further;
+        jumps += 1;
+    }
+}
+
+/// Where the magic link that `resolved` ended at leads, with what comes after
+/// it, in host coordinates, and whether the last component of that is to be
+/// followed. `None` if it ended at none, or at one of a file without a path.
+fn magic_link_jump(
+    task: u64,
+    resolved: &PinnedResolved,
+    follow_final: bool,
+    search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
+) -> Option<(alloc::string::String, bool)> {
+    let Some(narf_filesystem::PinnedTarget::MagicLink { name }) = &resolved.target else {
+        return None;
     };
-    let target_path = match proc_fd_landing_as(task, visible, creds) {
-        Some(ProcFdLanding::Path(path)) => path,
-        // A pathless descriptor, or no such descriptor: no jump.
-        _ => return None,
+    let (owner, n) = proc_fd_link_in(&resolved.dir, name)?;
+    // `proc_pid_get_link`: `proc_fd_access_allowed`.
+    if !may_follow_proc_fd(task, owner, creds) {
+        if let Some(search) = search {
+            search.refused = true;
+        }
+        return None;
+    }
+    let Some(ProcFdLanding::Path(mut path)) = open_file_landing(owner, n) else {
+        return None;
     };
     // Linux lands on the file; only what follows the link is walked.
-    if let Some((search, held)) = search.as_deref_mut().zip(held) {
-        search.start_at(path_components(&target_path), held);
+    if let Some(search) = search {
+        if let Some(held) = fd_inode(owner, n) {
+            search.start_at(path_components(&path), held);
+        }
+    }
+    for comp in &resolved.remaining {
+        push_host_component(&mut path, comp);
     }
     // `nd_jump_link` lands on the file, which may be a symlink opened with
     // `O_PATH | O_NOFOLLOW`.
-    let follow_final = follow_final && !remaining.is_empty();
-    let mut jumped = target_path;
-    for comp in remaining {
-        push_host_component(&mut jumped, comp);
-    }
-    resolve_host_pinned_depth(task, &jumped, follow_final, scope, depth, search, creds)
+    Some((path, follow_final && !resolved.remaining.is_empty()))
 }
 
-/// [`resolve_host_pinned`] with a magic-jump depth budget, so a chain
-/// of fd links (a directory fd opened on `/proc/self/fd/N`) cannot
-/// recurse without bound. Mirrors the old string expander's jump cap.
-fn resolve_host_pinned_depth(
+/// [`resolve_host_pinned`], and on through the magic links on the way.
+fn resolve_host_through_links(
     task: u64,
     host_path: &str,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
-    depth: u32,
     mut search: Option<&mut narf_filesystem::PinnedSearch>,
     creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
-    if depth >= SYMLOOP_MAX as u32 {
-        return None;
-    }
     let resolved =
         resolve_host_pinned(task, host_path, follow_final, scope, search.as_deref_mut())?;
-    if matches!(
-        resolved.target,
-        Some(narf_filesystem::PinnedTarget::MagicLink { .. })
-    ) {
-        let depth = depth + 1;
-        return jump_magic_link(task, &resolved, follow_final, scope, depth, search, creds)
-            .or(Some(resolved));
-    }
-    Some(resolved)
+    jump_magic_link(task, &resolved, follow_final, scope, search, creds).or(Some(resolved))
 }
 
 /// Resolve a user-view path through the pinned walk: relative paths
@@ -1398,20 +1411,16 @@ pub(crate) fn resolve_from_pin_dentry(
     path: &str,
     follow_final: bool,
 ) -> Option<PinnedResolved> {
-    resolve_from_pin_dentry_depth(task, path, follow_final, 0, None, PtraceCreds::Fs)
+    resolve_from_pin_through_links(task, path, follow_final, None, PtraceCreds::Fs)
 }
 
-fn resolve_from_pin_dentry_depth(
+fn resolve_from_pin_through_links(
     task: u64,
     path: &str,
     follow_final: bool,
-    depth: u32,
     mut search: Option<&mut narf_filesystem::PinnedSearch>,
     creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
-    if depth >= SYMLOOP_MAX as u32 {
-        return None;
-    }
     let scope = current_resolve_scope();
     let walker_scope = pinned_scope_from(&scope, false);
     let root_pin = root_pin(task).or_else(|| initial_fs_path(task))?;
@@ -1478,15 +1487,7 @@ fn resolve_from_pin_dentry_depth(
         walker_scope,
         search.as_deref_mut(),
     )?;
-    if matches!(
-        resolved.target,
-        Some(narf_filesystem::PinnedTarget::MagicLink { .. })
-    ) {
-        let (scope, depth) = (walker_scope, depth + 1);
-        return jump_magic_link(task, &resolved, follow_final, scope, depth, search, creds)
-            .or(Some(resolved));
-    }
-    Some(resolved)
+    jump_magic_link(task, &resolved, follow_final, walker_scope, search, creds).or(Some(resolved))
 }
 
 /// The pinned funnel: every syscall path resolution goes through here
@@ -1608,26 +1609,33 @@ fn walk_from_pin_searchable(
     if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
         let base = base.trim_start_matches(HOST_ANCHORED);
         let mut search = new_search(path_components(base), start.held.clone());
-        let resolved = resolve_host_pinned(task, host, false, Default::default(), Some(&mut search));
+        let scope = Default::default();
+        let search_ref = Some(&mut search);
+        // A scope is for the second walk to enforce, which has to meet the links.
+        let scoped = current_resolve_scope().is_some();
+        let resolved = if scoped {
+            resolve_host_pinned(task, host, false, scope, search_ref)
+        } else {
+            resolve_host_through_links(task, host, false, scope, search_ref, creds)
+        };
         let Some(resolved) = resolved else {
             return search_by_name(task, path, start, false, creds);
         };
         may_search_all(task, &mut search, creds)?;
-        // `..` after a link leads elsewhere than its spelling, and it is the
-        // way walked that was checked.
-        let next = search_after(&resolved);
-        let normal = normalize_abs(host);
-        return Ok(if normal == resolved.host_path {
-            (normal, next, Some(resolved))
-        } else if path_has_dotdot(host) {
-            (resolved.host_path.clone(), next, Some(resolved))
-        } else {
+        if scoped {
             let next = new_search(path_components(base), start.held);
-            (normal, next, Some(resolved))
-        });
+            let way = if path_has_dotdot(host) {
+                alloc::string::String::from(host)
+            } else {
+                normalize_abs(host)
+            };
+            return Ok((way, next, Some(resolved)));
+        }
+        let next = search_after(&resolved);
+        return Ok((resolved.host_path.clone(), next, Some(resolved)));
     }
     let mut search = new_search(path_components(base), start.held.clone());
-    let resolved = resolve_from_pin_dentry_depth(task, path, false, 0, Some(&mut search), creds);
+    let resolved = resolve_from_pin_through_links(task, path, false, Some(&mut search), creds);
     if let Some(resolved) = resolved {
         may_search_all(task, &mut search, creds)?;
         let next = search_after(&resolved);
@@ -1693,12 +1701,11 @@ fn search_by_name(
     };
     let scope = pinned_scope_from(&current_resolve_scope(), false);
     let mut search = new_search(components, held);
-    let walked = resolve_host_pinned_depth(
+    let walked = resolve_host_through_links(
         task,
         &spelled,
         follow_final,
         scope,
-        0,
         Some(&mut search),
         creds,
     );
@@ -1741,7 +1748,7 @@ pub(crate) fn resolve_dir_from_pin_searchable(
 ) -> Result<Option<PinnedResolved>, i64> {
     let creds = PtraceCreds::Fs;
     let mut search = new_search(0, None);
-    let resolved = resolve_from_pin_dentry_depth(task, path, true, 0, Some(&mut search), creds);
+    let resolved = resolve_from_pin_through_links(task, path, true, Some(&mut search), creds);
     may_search_all(task, &mut search, creds)?;
     if resolved.is_some() {
         return Ok(resolved);
@@ -1844,6 +1851,11 @@ pub(crate) struct ResolveScope {
 }
 
 impl ResolveScope {
+    /// Whether a walk under it differs from any other.
+    pub(crate) fn restricts(&self) -> bool {
+        self.no_symlinks || self.no_magiclinks || self.no_xdev || self.is_scoped()
+    }
+
     fn is_scoped(&self) -> bool {
         self.beneath || self.in_root
     }
@@ -2216,7 +2228,13 @@ fn resolve_vfs_symlink_path_impl(
         path
     };
 
-    let expanded = normalize_abs(path);
+    // Under a scope the walk is the one to judge a `..`, and what it leads out
+    // of: that may be a link which was not to be followed.
+    let expanded = if scope.is_some() && path_has_dotdot(path) {
+        alloc::string::String::from(path)
+    } else {
+        normalize_abs(path)
+    };
 
     // Dentry-based scope checks (Refs #3177): `RESOLVE_BENEATH` /
     // `RESOLVE_IN_ROOT` compare the resolved dentry against the scope root
@@ -2345,7 +2363,7 @@ fn resolve_vfs_symlink_path_impl(
             }
         }
         let link = &resolved;
-        let jumped = jump_magic_link(task, link, follow_final, walker_scope, 0, search, creds);
+        let jumped = jump_magic_link(task, link, follow_final, walker_scope, search, creds);
         return match jumped {
             Some(jumped) => finish(jumped),
             None => finish(resolved),
@@ -2996,14 +3014,14 @@ pub(crate) fn proc_fd_magic_target(
 }
 
 /// The path, in the view of `task`, of the file that descriptor `fd` of `owner`
-/// names: `owner` may have another root. `None` for a file without a path
-/// there.
+/// names: `owner` may have another root, and the file may be outside that of
+/// `task`, where it is [`HOST_ANCHORED`]. `None` for a file without a path.
 fn linked_fd_path(task: u64, owner: u64, fd: u32) -> Option<alloc::string::String> {
-    if owner == task {
-        return fd_path_for_task(task, fd).filter(|path| path.starts_with('/'));
-    }
     let name = crate::mqueue::fd_name(owner, fd).filter(|name| !name.deleted)?;
-    visible_path_of(task, &name.path).map(alloc::string::String::from)
+    Some(match visible_path_of(task, &name.path) {
+        Some(path) => alloc::string::String::from(path),
+        None => alloc::format!("{HOST_ANCHORED}{}", name.path),
+    })
 }
 
 /// `proc_pid_get_link`'s `proc_fd_access_allowed`: whether `task` may follow
@@ -3014,26 +3032,46 @@ fn may_follow_proc_fd(task: u64, owner: u64, creds: PtraceCreds) -> bool {
 
 /// The descriptor a `/proc/self/fd/N`, `/proc/thread-self/fd/N` or
 /// `/proc/<pid>/fd/N` link (caller view) refers to: `(owning task, N)`.
-/// `self` and `thread-self` are the caller, whose thread shares the
-/// process's table; a pid is resolved in the caller's pid namespace
-/// (`find_task_by_vpid`), the namespace NARF's procfs lists pids in. That is
-/// how `self` reads once resolved: a dirfd opened through `self/fd/` is
-/// `/proc/<caller's own-namespace pid>/fd`. A pid that names no task there
-/// is not a link to anything; the ordinary walk then reports it.
+/// See [`proc_dir_task`] for the tasks. A pid that names no task is not a link
+/// to anything; the ordinary walk then reports it.
 fn proc_fd_link_owner(task: u64, user_path: &str) -> Option<(u64, u32)> {
     let n = parse_proc_self_fd(user_path)?;
-    if user_path.starts_with("/proc/self/fd/")
-        || user_path.starts_with("/proc/thread-self/fd/")
-    {
-        return Some((task, n));
+    let (who, _) = user_path.strip_prefix("/proc/")?.split_once("/fd/")?;
+    Some((proc_dir_task(task, who)?, n))
+}
+
+/// The task that `/proc/<who>` is about, for a caller `task`: `self`,
+/// `thread-self`, `<pid>` or `<pid>/task/<tid>`.
+///
+/// `self` and `thread-self` are the caller, whose thread shares the
+/// process's table; a pid is resolved in the caller's pid namespace
+/// (`find_task_by_vpid`), the namespace NARF's procfs lists pids in. A walk
+/// leaves neither of the two words: it goes on along `<pid>` and
+/// `<pid>/task/<tid>`, of the caller's own.
+fn proc_dir_task(task: u64, who: &str) -> Option<u64> {
+    let find = |nr: &str| find_task_by_vpid(task, nr.parse::<i32>().ok()?);
+    let Some((process, thread)) = who.split_once("/task/") else {
+        return match who {
+            "self" | "thread-self" => Some(task),
+            pid => find(pid),
+        };
+    };
+    let process = match process {
+        "self" => task,
+        pid => find(pid)?,
+    };
+    // `proc_task_lookup`: `same_thread_group(leader, task)`.
+    find(thread).filter(|&thread| same_thread_group(process, thread))
+}
+
+/// Whether `who` in `/proc/<who>/` has the form of a task's directory:
+/// [`proc_dir_task`].
+fn is_proc_task_dir(who: &str) -> bool {
+    let is_pid = |nr: &str| nr.parse::<u64>().is_ok();
+    match who.split_once("/task/") {
+        Some((process, thread)) => (process == "self" || is_pid(process)) && is_pid(thread),
+        None => matches!(who, "self" | "thread-self") || is_pid(who),
     }
-    let pid = user_path
-        .strip_prefix("/proc/")?
-        .split_once('/')?
-        .0
-        .parse::<i32>()
-        .ok()?;
-    Some((find_task_by_vpid(task, pid)?, n))
 }
 
 /// Where FOLLOWING a proc-fd magic link lands. `proc_fd_link` hands
@@ -3068,9 +3106,20 @@ pub(crate) fn proc_fd_landing_as(
     creds: PtraceCreds,
 ) -> Option<ProcFdLanding> {
     let (owner, n) = proc_fd_link_owner(task, user_path)?;
+    fd_link_landing(task, owner, n, creds)
+}
+
+/// [`proc_fd_landing_as`] of the link of descriptor `n` of `owner`.
+fn fd_link_landing(task: u64, owner: u64, n: u32, creds: PtraceCreds) -> Option<ProcFdLanding> {
     if !may_follow_proc_fd(task, owner, creds) {
         return Some(ProcFdLanding::Refused);
     }
+    open_file_landing(owner, n)
+}
+
+/// Where the open file of descriptor `n` of `owner` is. The caller may follow
+/// the link ([`may_follow_proc_fd`]).
+fn open_file_landing(owner: u64, n: u32) -> Option<ProcFdLanding> {
     let (ops, name) = crate::fd::with_table(owner, |table| {
         Some((
             table.get(n)?.ops.clone(),
@@ -3109,21 +3158,30 @@ enum SetattrTarget {
 /// that is no entry of the directory, and the ordinary walk reports ENOENT for
 /// it as Linux's lookup does. `Err(-EACCES)` when the caller may not follow the
 /// link.
-fn proc_fd_jump(task: u64, path: &str) -> Result<Option<SetattrTarget>, i64> {
-    let Some(user_path) = visible_path_of(task, path) else {
-        return Ok(None);
-    };
-    let own = user_path
-        .strip_prefix("/proc/self/fd/")
-        .or_else(|| user_path.strip_prefix("/proc/thread-self/fd/"));
-    match own {
-        Some(n) => Ok(n
-            .parse::<u32>()
-            .ok()
-            .filter(|&n| fd::with_table(task, |t| t.get(n).is_some()).unwrap_or(false))
-            .map(SetattrTarget::Own)),
-        None => Ok(walk_fd_link(task, user_path)?.map(SetattrTarget::Path)),
+fn proc_fd_jump(task: u64, path: &CheckedPath) -> Result<Option<SetattrTarget>, i64> {
+    let user_path = visible_path_of(task, path);
+    if let Some(user_path) = user_path {
+        if let Some(target) = walk_fd_link(task, user_path)? {
+            return Ok(Some(SetattrTarget::Path(target)));
+        }
     }
+    // A file of the caller's own that has no path. `/proc/self` is the leader
+    // of its threads, which mostly have one table.
+    let open_file =
+        |task, n| fd::with_table(task, |table| Some(table.get(n)?.ops.clone())).flatten();
+    // A link in another procfs than `/proc` is one all the same.
+    let nameless = |&(owner, n): &(u64, u32)| {
+        matches!(open_file_landing(owner, n), Some(ProcFdLanding::Object(_)))
+    };
+    Ok(path
+        .fd_link()
+        .filter(nameless)
+        .or_else(|| proc_fd_link_owner(task, user_path?))
+        .filter(|&(owner, n)| {
+            let files = open_file(owner, n).zip(open_file(task, n));
+            files.is_some_and(|(a, b)| alloc::sync::Arc::ptr_eq(&a, &b))
+        })
+        .map(|(_, n)| SetattrTarget::Own(n)))
 }
 
 /// The object that a chmod or chown by name is about. Errors are negative
@@ -3143,8 +3201,11 @@ fn resolve_setattr_at(
     }
     // A link such as /var/run -> ../run can select a different mount.
     // Expand it before inode lookup and the target mount's write check.
-    let path = path.follow()?;
-    Ok(proc_fd_jump(task, &path)?.unwrap_or(SetattrTarget::Path(path)))
+    let path = path.follow_to_open_file(false)?;
+    if let Some(jump) = proc_fd_jump(task, &path)? {
+        return Ok(jump);
+    }
+    path.with_a_name().map(SetattrTarget::Path)
 }
 
 /// A node found by [`user_path_lookup`].
@@ -3508,6 +3569,41 @@ fn stat_path_landing(
     Ok((stat, landing))
 }
 
+/// [`stat_path_landing`] of a path that was walked: the link of a descriptor is
+/// one in any procfs, wherever that is mounted.
+fn stat_walked(
+    walked: &CheckedPath,
+    follow_final: bool,
+) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
+    let landing = walked.fd_landing(PtraceCreds::Fs).filter(|_| follow_final);
+    match landing {
+        Some(ProcFdLanding::Object(ops)) => {
+            let mut landing = StatLanding {
+                getattr: true,
+                ..Default::default()
+            };
+            let stat = stat_open_file(&*ops, &mut landing)?;
+            Ok((stat, landing))
+        }
+        Some(ProcFdLanding::Refused) => Err(narf_filesystem::FsError::PermissionDenied),
+        _ => stat_path_landing(walked, follow_final),
+    }
+}
+
+/// The metadata of an open file that a walk landed on.
+fn stat_open_file(
+    ops: &dyn narf_filesystem::FileOps,
+    found: &mut StatLanding,
+) -> Result<PathStat, narf_filesystem::FsError> {
+    found.refused = !ops.admits_caller();
+    if found.getattr && !found.refused {
+        if let Some(dir) = ops.as_dir() {
+            update_dir_attributes(&*dir)?;
+        }
+    }
+    Ok(path_stat_of(ops))
+}
+
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
 /// once and the rewrite is idempotent, so one retry is always enough; the
 /// counter is what makes that a property of the code rather than of the
@@ -3537,15 +3633,7 @@ fn stat_ino_path_dir_aware_depth(
                 ProcFdLanding::Path(host) => {
                     stat_ino_path_dir_aware_depth(&host, false, depth + 1, found)
                 }
-                ProcFdLanding::Object(ops) => {
-                    found.refused = !ops.admits_caller();
-                    if found.getattr && !found.refused {
-                        if let Some(dir) = ops.as_dir() {
-                            update_dir_attributes(&*dir)?;
-                        }
-                    }
-                    Ok(path_stat_of(&*ops))
-                }
+                ProcFdLanding::Object(ops) => stat_open_file(&*ops, found),
                 ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
@@ -5133,12 +5221,13 @@ pub(crate) fn exec_commit(
     }
     // Commit perf enable_on_exec and PERF_RECORD_COMM only after both the new
     // image and its Linux comm name have been published.
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, &cur_path);
+    let shown = cur_path.trim_start_matches(HOST_ANCHORED);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
     drop(inodes);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
-    set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
+    set_proc_image_mappings(task, &new_proc.loaded_mappings, shown);
 
     // `exec_task_namespaces`: the program goes into the time namespace that
     // the old one had for its children, and nothing has run in its memory yet.
@@ -5458,9 +5547,12 @@ pub(crate) fn proc_exe_magic_target(task: u64, path: &str) -> Option<alloc::stri
 /// link (caller view) refers to.
 fn proc_exe_link_owner(task: u64, path: &str) -> Option<u64> {
     let rest = path.strip_prefix("/proc/")?;
-    let (who, tail) = rest.split_once('/')?;
+    let (who, tail) = rest.rsplit_once('/')?;
     if tail != "exe" {
         return None;
+    }
+    if who.contains("/task/") {
+        return proc_dir_task(task, who);
     }
     Some(match who {
         "self" | "thread-self" => task,
@@ -5477,23 +5569,14 @@ fn proc_exe_magic_inode(task: u64, path: &str) -> Option<narf_filesystem::HeldIn
         .map(|exe| narf_filesystem::HeldInode::of_file(exe.ops))
 }
 
-/// Parse `/proc/self/fd/<N>`, `/proc/thread-self/fd/<N>` or
-/// `/proc/<pid>/fd/<N>` → the fd number `N`. These are the magic symlinks
-/// glibc's fexecve / systemd's spawn execve.
+/// Parse `/proc/self/fd/<N>`, `/proc/thread-self/fd/<N>`,
+/// `/proc/<pid>/fd/<N>` or `/proc/<pid>/task/<tid>/fd/<N>` → the fd number
+/// `N`. These are the magic symlinks glibc's fexecve / systemd's spawn execve.
 pub(crate) fn parse_proc_self_fd(path: &str) -> Option<u32> {
-    let rest = if let Some(r) = path
-        .strip_prefix("/proc/self/fd/")
-        .or_else(|| path.strip_prefix("/proc/thread-self/fd/"))
-    {
-        r
-    } else {
-        let r = path.strip_prefix("/proc/")?;
-        let (pid, tail) = r.split_once("/fd/")?;
-        if pid.parse::<u64>().is_err() {
-            return None;
-        }
-        tail
-    };
+    let (who, rest) = path.strip_prefix("/proc/")?.split_once("/fd/")?;
+    if !is_proc_task_dir(who) {
+        return None;
+    }
     // Reject a trailing sub-path (e.g. /proc/self/fd/3/foo) — only the bare fd.
     if rest.is_empty() || rest.contains('/') {
         return None;
@@ -5550,13 +5633,10 @@ fn proc_task_link_path(task: u64, host_path: &str) -> bool {
     let Some(rest) = visible.strip_prefix("/proc/") else {
         return false;
     };
-    let Some((who, leaf)) = rest.split_once('/') else {
+    let Some((who, leaf)) = rest.rsplit_once('/') else {
         return false;
     };
-    if !matches!(leaf, "root" | "cwd" | "exe") {
-        return false;
-    }
-    who == "self" || who == "thread-self" || who.parse::<u64>().is_ok()
+    matches!(leaf, "root" | "cwd" | "exe") && is_proc_task_dir(who)
 }
 
 /// The pathname a `/proc/<pid>/{root,cwd,exe}` magic link points at, for a
@@ -5616,11 +5696,8 @@ fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::H
     use narf_filesystem::procfs::pid_ext::PidExtField;
     let (who, leaf) = visible_path_of(task, host_path)?
         .strip_prefix("/proc/")?
-        .split_once('/')?;
-    let owner = match who {
-        "self" | "thread-self" => task,
-        pid => find_task_by_vpid(task, pid.parse::<i32>().ok()?)?,
-    };
+        .rsplit_once('/')?;
+    let owner = proc_dir_task(task, who)?;
     let field = match leaf {
         "root" => PidExtField::Root,
         "cwd" => PidExtField::Cwd,
@@ -10896,7 +10973,7 @@ fn proc_image_mappings_snapshot(task: u64) -> Option<Arc<alloc::vec::Vec<ProcIma
 }
 
 fn proc_absolute_path(task: u64, path: &str) -> alloc::string::String {
-    if path.starts_with('/') {
+    if path.starts_with('/') || path.starts_with(HOST_ANCHORED) {
         alloc::string::String::from(path)
     } else {
         let mut absolute = cwd_of(task);
@@ -11118,7 +11195,8 @@ fn proc_exe_node_landing(
 pub fn proc_exe_path(pid: u64) -> Option<alloc::string::String> {
     crate::proc_identity::read(proc_pid_to_tid(pid), |state| state.exe.clone())
         .flatten()
-        .map(|exe| exe.as_ref().clone())
+        // Of a file outside the root it was started in.
+        .map(|exe| alloc::string::String::from(exe.trim_start_matches(HOST_ANCHORED)))
 }
 
 /// `/proc/[pid]/cwd` hook — rendered from the target's pwd pin

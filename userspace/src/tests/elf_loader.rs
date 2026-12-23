@@ -20,6 +20,12 @@ fn smoke_userspace_parse_proc_self_fd() -> TestResult {
     if p("/proc/1234/fd/7") != Some(7) {
         return TestResult::Fail("/proc/<pid>/fd/7 should parse to 7");
     }
+    if p("/proc/1234/task/1235/fd/7") != Some(7) || p("/proc/thread-self/fd/7") != Some(7) {
+        return TestResult::Fail("a thread's fd link should parse");
+    }
+    if p("/proc/1234/cwd/fd/7").is_some() {
+        return TestResult::Fail("a directory below cwd must not parse as a thread's");
+    }
     if p("/proc/self/fd/3/foo").is_some() {
         return TestResult::Fail("a trailing sub-path must not parse");
     }

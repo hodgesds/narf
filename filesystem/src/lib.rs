@@ -5076,6 +5076,11 @@ pub struct PinnedScope {
     /// `RESOLVE_NO_MAGICLINKS` — a proc-fd magic link stops the walk
     /// instead of jumping to the fd's file.
     pub no_magiclinks: bool,
+    /// `nd_jump_link` of a walk with `RESOLVE_NO_XDEV`, `RESOLVE_BENEATH` or
+    /// `RESOLVE_IN_ROOT` — a `/proc/<pid>` link leads out of it and stops it
+    /// with `CrossDevice`. Under `RESOLVE_NO_XDEV` Linux follows one that
+    /// stays on the mount it is on; this refuses that as well.
+    pub no_jumps: bool,
     /// `RESOLVE_BENEATH` — the walk may not leave the pinned root: a `..`
     /// at it (`follow_dotdot`'s `in_root`) and an absolute symlink
     /// (`nd_jump_root`) stop it with `CrossDevice` (`-EXDEV`), where
@@ -5264,7 +5269,8 @@ pub enum PinnedTarget {
     Directory,
     /// A non-directory leaf: [`PinnedWalk::dir`] is its parent, `name`
     /// the leaf spelling the caller asked for. `symlink` says that it is a
-    /// symlink, which the walk was not to follow.
+    /// symlink, which the walk was not to follow, or that one is mounted
+    /// there, which no walk follows.
     Leaf {
         name: alloc::string::String,
         symlink: bool,
@@ -5551,6 +5557,31 @@ impl XdevScope {
             self.armed.store(true, Relaxed);
         }
         Ok(())
+    }
+}
+
+impl PinnedScope {
+    /// Why a walk may not go through a magic link, if it may not
+    /// (`nd_jump_link`).
+    fn refused_jump(&self) -> Option<FsError> {
+        if self.no_magiclinks {
+            Some(FsError::SymlinkLoop)
+        } else if self.no_jumps {
+            Some(FsError::CrossDevice)
+        } else {
+            None
+        }
+    }
+}
+
+/// The last component `name` of a walk, on which a file is mounted. That may be
+/// a symlink: a bind mount of `/proc/<pid>/exe` is one.
+fn mounted_leaf(name: &str, mount: &MountLink) -> PinnedTarget {
+    let symlink =
+        (mount.fs.root_file()).is_some_and(|file| file.stat().mode.file_type == FileType::Symlink);
+    PinnedTarget::Leaf {
+        name: alloc::string::String::from(name),
+        symlink,
     }
 }
 
@@ -6070,17 +6101,14 @@ pub fn resolve_pinned_async<'a>(
                         current_mount = link;
                         continue;
                     }
-                    Some(Ok(MountChildCross::File(_))) => {
+                    Some(Ok(MountChildCross::File(link))) => {
                         if is_final {
                             return outcome(
                                 current,
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &link)),
                             );
                         }
                         remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
@@ -6306,17 +6334,14 @@ pub fn resolve_pinned_async<'a>(
                                     current_mount = link;
                                     continue;
                                 }
-                                Some(Ok(MountChildCross::File(_))) => {
+                                Some(Ok(MountChildCross::File(link))) => {
                                     if is_final {
                                         return outcome(
                                             current,
                                             current_mount,
                                             remaining,
                                             None,
-                                            Some(PinnedTarget::Leaf {
-                                                name: seg.clone().into_owned(),
-                                                symlink: false,
-                                            }),
+                                            Some(mounted_leaf(&seg, &link)),
                                         );
                                     }
                                     remaining.push_front(alloc::borrow::Cow::Owned(
@@ -6429,10 +6454,7 @@ pub fn resolve_pinned_async<'a>(
                                     current_mount,
                                     remaining,
                                     None,
-                                    Some(PinnedTarget::Leaf {
-                                        name: seg.clone().into_owned(),
-                                        symlink: false,
-                                    }),
+                                    Some(mounted_leaf(&seg, &next_mount)),
                                 );
                             }
                             return outcome(
@@ -6493,16 +6515,13 @@ pub fn resolve_pinned_async<'a>(
                                     Some(PinnedTarget::Directory),
                                 );
                             }
-                            Some(Ok(MountChildCross::File(_))) => {
+                            Some(Ok(MountChildCross::File(link))) => {
                                 return outcome(
                                     current,
                                     current_mount,
                                     remaining,
                                     None,
-                                    Some(PinnedTarget::Leaf {
-                                        name: seg.clone().into_owned(),
-                                        symlink: false,
-                                    }),
+                                    Some(mounted_leaf(&seg, &link)),
                                 );
                             }
                             Some(Err(error)) => {
@@ -6778,10 +6797,7 @@ pub fn resolve_pinned_async<'a>(
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &next_mount)),
                             );
                         }
                         return outcome(
@@ -6808,16 +6824,13 @@ pub fn resolve_pinned_async<'a>(
                                 Some(PinnedTarget::Directory),
                             );
                         }
-                        Some(Ok(MountChildCross::File(_))) => {
+                        Some(Ok(MountChildCross::File(link))) => {
                             return outcome(
                                 current,
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &link)),
                             );
                         }
                         Some(Err(error)) => {
@@ -6903,22 +6916,21 @@ pub fn resolve_pinned_async<'a>(
                 // spliced): the readlink text describes the fd's file
                 // and for a pathless descriptor names nothing, so the
                 // walk stops here and the caller jumps to the fd's own
-                // file (`nd_jump_link`). Under `RESOLVE_NO_MAGICLINKS`
-                // the link is a refusal, not a jump.
-                if f.as_any()
-                    .and_then(|node| node.downcast_ref::<procfs::pid_ext::ProcFdFile>())
-                    .is_some()
-                {
-                    if scope.no_magiclinks {
-                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                        return outcome(
-                            current,
-                            current_mount,
-                            remaining,
-                            Some(FsError::SymlinkLoop),
-                            None,
-                        );
-                    }
+                // file (`nd_jump_link`). Under a scope that forbids it the
+                // link is a refusal, not a jump, as are the
+                // `/proc/<pid>/{root,cwd,exe}` links, whose text is walked.
+                let is_fd_link =
+                    (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::ProcFdFile>());
+                let is_magic = is_fd_link
+                    || (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::PidExtFile>());
+                if let Some(refused) = scope.refused_jump().filter(|_| is_magic) {
+                    // `proc_pid_get_link` asks whether the caller may follow it
+                    // before it jumps, and reading it asks the same.
+                    let error = f.read(0, &mut [0u8; 1]).await.err().unwrap_or(refused);
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(current, current_mount, remaining, Some(error), None);
+                }
+                if is_fd_link {
                     return outcome(
                         current,
                         current_mount,
@@ -7002,6 +7014,10 @@ pub fn resolve_pinned_async<'a>(
                 // A magic link's readlink text is not a pathname — stop
                 // here so the caller jumps to the fd's own file.
                 if is_magic_link_target(target) {
+                    if let Some(refused) = scope.refused_jump() {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(refused), None);
+                    }
                     return outcome(
                         current,
                         current_mount,

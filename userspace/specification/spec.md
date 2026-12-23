@@ -2701,7 +2701,12 @@ reference to their object. A regular file, directory or device node whose name
 is gone, or that never had one, is reopened as an object too, and is asked for
 its inode permissions, a writable mount, the device controller and its inode
 flags like any other open. `O_NOFOLLOW` preserves the final devtmpfs link and
-`RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`.
+`RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`, and
+`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT` and `RESOLVE_NO_XDEV` with `EXDEV`, also
+where the link is not the last component and where the open may create a file.
+The jump ends at the open file: one that is a symlink itself, opened with
+`O_PATH | O_NOFOLLOW`, is not followed further and fails a plain open with
+`ELOOP`.
 A followed proc-fd link lands on the descriptor's file for the path `stat`
 family and `access(2)` too (`stat("/dev/stdin")` with standard input a pipe
 describes the pipe), and a proc-fd link that is NOT the last component is
