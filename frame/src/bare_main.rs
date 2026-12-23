@@ -1540,6 +1540,17 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
+    // The same canary on arm64, from RNDR where the CPU has it. Only the boot
+    // CPU runs, and this function, which never returns, is the only one with
+    // the initial value in its frame.
+    #[cfg(target_arch = "aarch64")]
+    {
+        canary::init_global_canary();
+        narf_security::posture::REPORT
+            .canary
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
     // Stage 2 feature probe. Print what the CPU supports; gate
     // per-feature enables on explicit CPUID presence so the kernel
     // boots on pre-PKS / pre-UIPI hardware (with degraded behaviour
