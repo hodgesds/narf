@@ -492,11 +492,11 @@ fn rx_handler_with(
     // queue sees only that queue's frames (`xsk_rcv_check`).
     let (verdict, len) = if native {
         (
-            crate::bypass::classifier::classify_after_xdp_on(bypass_iface, frame, queue),
+            crate::bypass::classifier::classify_after_xdp_on(net_ns_id, bypass_iface, frame, queue),
             frame.len(),
         )
     } else {
-        crate::bypass::classifier::classify_on(bypass_iface, frame, queue)
+        crate::bypass::classifier::classify_on(net_ns_id, bypass_iface, frame, queue)
     };
     match verdict {
         crate::bypass::classifier::Verdict::Consumed => return,
