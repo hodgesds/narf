@@ -69,7 +69,7 @@ fn smoke_detached_clone_reroots_inode_and_descendants() -> TestResult {
     check(|| {
         let (base, sub_ino) = fixture()?;
         let selected = base
-            .clone_relative("sub", true, false)
+            .clone_relative("sub", CloneFor::Detached, true, false)
             .map_err(|_| "subtree lookup failed")?;
         if selected.fs.root().ino() != sub_ino
             || selected.fs.show_root() != "/sub"
@@ -87,7 +87,7 @@ fn smoke_detached_clone_reroots_inode_and_descendants() -> TestResult {
             return Err("selected directory does not expose its own file");
         }
         let leaf = selected
-            .clone_relative("mounted/child-marker", true, false)
+            .clone_relative("mounted/child-marker", CloneFor::Detached, true, false)
             .map_err(|_| "descendant mount lookup failed")?;
         let file = leaf.fs.root_file().ok_or("file clone became a directory")?;
         let descriptor = MountObjectFile::new(u64::MAX, MountRoot::of(&leaf.fs));
@@ -99,12 +99,21 @@ fn smoke_detached_clone_reroots_inode_and_descendants() -> TestResult {
         {
             return Err("detached file fd does not describe its selected inode");
         }
-        if leaf.clone_relative(".", false, false).err() != Some(ENOTDIR)
-            || leaf.clone_relative("", false, false).is_err()
+        if leaf
+            .clone_relative(".", CloneFor::Detached, false, false)
+            .err()
+            != Some(ENOTDIR)
+            || leaf
+                .clone_relative("", CloneFor::Detached, false, false)
+                .is_err()
         {
             return Err("file-root empty path and directory traversal were confused");
         }
-        if base.clone_relative("missing", false, false).err() != Some(ENOENT) {
+        if base
+            .clone_relative("missing", CloneFor::Detached, false, false)
+            .err()
+            != Some(ENOENT)
+        {
             return Err("noncloning missing lookup succeeded with an ancestor");
         }
         Ok(())
@@ -115,19 +124,48 @@ kernel_test_in!(
     smoke_detached_clone_reroots_inode_and_descendants
 );
 
+/// Without OPEN_TREE_CLONE the fd is for a place, and has every mount there. A
+/// clone has no unbindable one, and is refused without one locked in place.
+fn smoke_detached_place_keeps_every_mount() -> TestResult {
+    check(|| {
+        let (mut base, _) = fixture()?;
+        base.descendants[0]
+            .propagation
+            .change(MntPropagation::Unbindable);
+        let below = |base: &MountObject, purpose, recursive| {
+            base.clone_relative("sub", purpose, recursive, false)
+                .map(|mount| mount.descendants.len())
+        };
+        if below(&base, CloneFor::Walk, false) != Ok(1)
+            || below(&base, CloneFor::Detached, true) != Ok(0)
+        {
+            return Err("an unbindable mount is not on the place, or is in a clone of it");
+        }
+        base.descendants[0].flags = mnt_flags::LOCKED;
+        if below(&base, CloneFor::Walk, false) != Ok(1)
+            || below(&base, CloneFor::Detached, true) != Err(EPERM)
+            || below(&base, CloneFor::Detached, false) != Err(EINVAL)
+        {
+            return Err("a clone was made without a mount that is locked in place");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/mount", smoke_detached_place_keeps_every_mount);
+
 fn smoke_detached_clone_walks_links_and_checks_dot_components() -> TestResult {
     check(|| {
         let (base, sub_ino) = fixture()?;
         for path in ["relative", "sub/../sub", "../../sub"] {
             let selected = base
-                .clone_relative(path, false, false)
+                .clone_relative(path, CloneFor::Detached, false, false)
                 .map_err(|_| "directory link/dot lookup failed")?;
             if selected.fs.root().ino() != sub_ino || !selected.descendants.is_empty() {
                 return Err("detached lookup escaped its root or changed selected inode");
             }
         }
         let symlink = base
-            .clone_relative("relative", false, true)
+            .clone_relative("relative", CloneFor::Detached, false, true)
             .map_err(|_| "nofollow lookup failed")?;
         if symlink.fs.root_file().map(|f| f.stat().mode.file_type)
             != Some(narf_filesystem::FileType::Symlink)
@@ -135,7 +173,11 @@ fn smoke_detached_clone_walks_links_and_checks_dot_components() -> TestResult {
             return Err("nofollow described the link target");
         }
         for path in ["sub/marker/.", "sub/marker/..", "sub/marker/"] {
-            if base.clone_relative(path, false, false).err() != Some(ENOTDIR) {
+            if base
+                .clone_relative(path, CloneFor::Detached, false, false)
+                .err()
+                != Some(ENOTDIR)
+            {
                 return Err("dot normalization traversed a regular file");
             }
         }
@@ -162,7 +204,7 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
             .ok_or("caller absolute link creation failed")?;
         let mut root_calls = 0;
         let selected = base
-            .clone_relative_with_root("absolute", false, false, || {
+            .clone_relative_with_root("absolute", CloneFor::Detached, false, false, || {
                 root_calls += 1;
                 Ok(MountObject {
                     fs: host.clone(),
@@ -181,7 +223,7 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
             return Err("absolute link used detached root instead of caller root");
         }
         let link = base
-            .clone_relative_with_root("absolute", false, true, || Err(EIO))
+            .clone_relative_with_root("absolute", CloneFor::Detached, false, true, || Err(EIO))
             .map_err(|_| "nofollow unexpectedly consulted caller root")?;
         if link.fs.root_file().map(|f| f.stat().mode.file_type)
             != Some(narf_filesystem::FileType::Symlink)

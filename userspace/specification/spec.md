@@ -532,6 +532,25 @@ Mounts and unmounts propagate between peer groups and to slaves as
 bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
 shared mount, a move of a tree holding an unbindable mount onto a shared one,
 and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
+In a mount namespace of another user namespace than the one it was copied from,
+the mounts it was made with are locked (narf-filesystem §3, `propagation`).
+Clearing a `ro`, `nosuid`, `nodev` or `noexec` that such a mount had, or
+changing its access time policy, is `EPERM` from `mount(MS_REMOUNT)` and
+`mount_setattr`, which changes nothing then. `EINVAL` are `umount2` and a move
+of such a mount, a `pivot_root` to one, and a bind,
+`open_tree(OPEN_TREE_CLONE)` or overlay layer of a directory with one at or
+below it, unless the clone is recursive. An fd of `open_tree` without
+`OPEN_TREE_CLONE` has every mount below its directory, so the same holds for a
+clone made from it. LINUX-GAP: `move_mount` from such an fd attaches a copy,
+with all that is locked below, where Linux moves the mount itself. A new proc or
+sysfs there is `EPERM` from `mount(2)` and
+`fsmount(2)` unless one in the namespace, also outside the caller's root,
+already shows all of it, with nothing locked over a part of it but on the
+directories made to be mounted on (`mount_too_revealing`); it is read-only if
+that one is for good. What `pivot_root` left outside the new root is not in the
+namespace. Renaming a directory with such a mount below it is `EBUSY`
+(LINUX-GAP: there the mount goes along). A bind keeps the `MNT_*` flags of its
+source, whatever flags are given with `MS_BIND`.
 A detached mount keeps the group, the `MNT_*` flags and the source of the mount
 it was cloned from, and `mount_setattr` changes them at once, with
 `AT_RECURSIVE` on every mount of the tree. `MOUNT_ATTR_IDMAP` gives a detached

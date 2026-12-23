@@ -7314,6 +7314,7 @@ fn boot_userspace_init() {
             let _ = narf_userspace::task::release_task(tid.raw());
             return false;
         }
+        narf_filesystem::registry().leave_outside(root);
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
         #[cfg(feature = "cgroup")]
         narf_filesystem::cgroupfs::attach_to_root(pid.raw());

@@ -3295,11 +3295,13 @@ fn bwrap_openat2(
 /// list the mount points `bind_mount()` would remount for `root`: the topmost
 /// mount AT `root`, then every mount below it by parent id, skipping one a
 /// later sibling covers (bubblewrap's `parse_mountinfo` / `collect_mounts`).
+/// Each comes with the `MS_*` flags its options name (`decode_mountoptions`),
+/// which the remount restates: some may be locked.
 #[cfg(all(feature = "container", target_arch = "x86_64"))]
 fn bwrap_mount_tab(
     proc_fd: u64,
     root: &str,
-) -> Result<alloc::vec::Vec<alloc::string::String>, &'static str> {
+) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, &'static str> {
     use alloc::vec::Vec;
     use core::fmt::Write as _;
     const O_CLOEXEC: u64 = 0o2_000_000;
@@ -3325,8 +3327,22 @@ fn bwrap_mount_tab(
     }
     let _ = call(Syscall::Close.raw(), a0(fd));
     let text = core::str::from_utf8(&text).map_err(|_| "mountinfo is not UTF-8")?;
-    // (id, parent id, mount point) per line, in file order.
-    let lines: Vec<(u64, u64, &str)> = text
+    let decode = |options: &str| -> u64 {
+        const FLAGS: [(&str, u64); 7] = [
+            ("ro", 0x1),
+            ("nosuid", 0x2),
+            ("nodev", 0x4),
+            ("noexec", 0x8),
+            ("noatime", 0x400),
+            ("nodiratime", 0x800),
+            ("relatime", 1 << 21),
+        ];
+        (FLAGS.iter())
+            .filter(|(name, _)| options.split(',').any(|option| option == *name))
+            .fold(0, |flags, (_, flag)| flags | *flag)
+    };
+    // (id, parent id, mount point, flags) per line, in file order.
+    let lines: Vec<(u64, u64, &str, u64)> = text
         .lines()
         .filter_map(|line| {
             let mut f = line.split(' ');
@@ -3334,14 +3350,14 @@ fn bwrap_mount_tab(
             let parent = f.next()?.parse().ok()?;
             let _devno = f.next()?;
             let _mnt_root = f.next()?;
-            Some((id, parent, f.next()?))
+            Some((id, parent, f.next()?, decode(f.next()?)))
         })
         .collect();
-    let Some(top) = lines.iter().rposition(|(_, _, path)| *path == root) else {
+    let Some(top) = lines.iter().rposition(|(_, _, path, _)| *path == root) else {
         let _ = writeln!(narf_console::Writer, "userns-bwrap: mountinfo:\n{text}");
         return Err("bind_mount: the destination is not in /proc/self/mountinfo");
     };
-    let mut out = alloc::vec![alloc::string::String::from(root)];
+    let mut out = alloc::vec![(alloc::string::String::from(root), lines[top].3)];
     let mut stack = alloc::vec![lines[top].0];
     while let Some(parent) = stack.pop() {
         let children: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].1 == parent).collect();
@@ -3353,7 +3369,7 @@ fn bwrap_mount_tab(
                     || (path.starts_with(later) && path.as_bytes().get(later.len()) == Some(&b'/'))
             });
             if !covered {
-                out.push(alloc::string::String::from(path));
+                out.push((alloc::string::String::from(path), lines[i].3));
             }
             stack.push(lines[i].0);
         }
@@ -3781,14 +3797,14 @@ fn bwrap_replay(build: BwrapBuild, child: u64, proc_fd: u64) -> Result<(), &'sta
                 &alloc::format!("/oldroot/proc/self/fd/{dest}"),
                 "/newroot",
             )?;
-            for path in bwrap_mount_tab(proc_fd, "/newroot")? {
+            for (path, current) in bwrap_mount_tab(proc_fd, "/newroot")? {
                 let target = alloc::format!("{path}\0");
                 mount(
                     "mount(none, <bound mount>, MS_BIND|MS_REMOUNT|MS_NOSUID|MS_NODEV)",
                     c"none".as_ptr() as u64,
                     target.as_ptr() as u64,
                     0,
-                    MS_NOSUID | MS_NODEV | MS_REMOUNT | MS_BIND | MS_SILENT,
+                    current | MS_NOSUID | MS_NODEV | MS_REMOUNT | MS_BIND | MS_SILENT,
                 )?;
             }
         }

@@ -84,24 +84,29 @@ struct OverlayLayer {
 }
 
 impl OverlayLayer {
+    /// `clone_private_mount`: `InvalidData` where something is locked in place
+    /// at or below `path`, as the layer does not show what is mounted there.
     fn new(
         path: alloc::string::String,
         dir: Arc<dyn narf_filesystem::DirOps>,
         mount: &narf_filesystem::MountLink,
-    ) -> Self {
+    ) -> Result<Self, FsError> {
+        if current_has_locked_children(mount.id, &path) {
+            return Err(FsError::InvalidData);
+        }
         let read_only = mount.flags & narf_filesystem::mnt_flags::READONLY != 0
             || narf_filesystem::sb_flags::of(&mount.fs) & narf_filesystem::sb_flags::RDONLY != 0;
-        Self {
+        Ok(Self {
             path,
             dir,
             read_only,
-        }
+        })
     }
 }
 
 /// The directory at `path`, no link followed, with its mount. Which mount that
 /// is can change at any time, so its flags are looked up by its id.
-fn overlay_layer_at(path: &str) -> Option<OverlayLayer> {
+fn overlay_layer_at(path: &str) -> Result<OverlayLayer, FsError> {
     let (dir, mount_id) =
         current_resolve_absolute_with_root_identity(path, |fs, root, rel, (mount_id, _)| {
             if rel.is_empty() && fs.root_file().is_some() {
@@ -111,12 +116,14 @@ fn overlay_layer_at(path: &str) -> Option<OverlayLayer> {
                 .and_then(Result::ok)?;
             Some((dentry.directory()?, mount_id))
         })
-        .flatten()?;
+        .flatten()
+        .ok_or(FsError::NotFound)?;
     let mount = match current_mount_namespace() {
         Some(ns) => ns.mount_by_id(mount_id),
         None => narf_filesystem::registry().mount_by_id(mount_id),
-    }?;
-    Some(OverlayLayer::new(path.into(), dir, &mount))
+    }
+    .ok_or(FsError::NotFound)?;
+    OverlayLayer::new(path.into(), dir, &mount)
 }
 
 /// The directory a layer option names, looked up as the mounter
@@ -132,7 +139,7 @@ fn overlay_layer(path: &str, checked: bool) -> Result<OverlayLayer, FsError> {
     let pinned = resolve_dir_from_pin_searchable(task, path).map_err(walk_error)?;
     if let Some(resolved) = pinned {
         if let Some(dir) = (resolved.target_dentry()).and_then(|dentry| dentry.directory()) {
-            return Ok(OverlayLayer::new(resolved.host_path, dir, &resolved.mount));
+            return OverlayLayer::new(resolved.host_path, dir, &resolved.mount);
         }
     }
     // By its path, for a task without a root to walk from.
@@ -142,7 +149,7 @@ fn overlay_layer(path: &str, checked: bool) -> Result<OverlayLayer, FsError> {
     let walked = walk_path(task, path, WalkStart::default())
         .and_then(CheckedPath::follow)
         .map_err(walk_error)?;
-    overlay_layer_at(&walked).ok_or(FsError::NotFound)
+    overlay_layer_at(&walked)
 }
 
 fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {

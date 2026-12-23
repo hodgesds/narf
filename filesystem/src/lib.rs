@@ -7446,6 +7446,62 @@ pub mod mnt_flags {
     pub const ATIME_MASK: u64 = NOATIME | NODIRATIME | RELATIME;
     /// The bits a syscall path actually tests. See `note_mnt_flags`.
     pub const ENFORCED_MASK: u64 = READONLY | NOSUID | NODEV | NOEXEC | NOSYMFOLLOW;
+    /// `MNT_USER_SETTABLE_MASK` — what a remount and `mount_setattr` replace.
+    /// They leave the bits below as they are.
+    pub const USER_SETTABLE_MASK: u64 = ENFORCED_MASK | ATIME_MASK;
+
+    /// `MNT_LOCK_ATIME` — the atime policy cannot be changed.
+    pub const LOCK_ATIME: u64 = 1 << 18;
+    /// `MNT_LOCK_NOEXEC` — [`NOEXEC`] cannot be cleared.
+    pub const LOCK_NOEXEC: u64 = 1 << 19;
+    /// `MNT_LOCK_NOSUID` — [`NOSUID`] cannot be cleared.
+    pub const LOCK_NOSUID: u64 = 1 << 20;
+    /// `MNT_LOCK_NODEV` — [`NODEV`] cannot be cleared.
+    pub const LOCK_NODEV: u64 = 1 << 21;
+    /// `MNT_LOCK_READONLY` — [`READONLY`] cannot be cleared.
+    pub const LOCK_READONLY: u64 = 1 << 22;
+    /// `MNT_LOCKED` — the mount stays on the one it is on: what it covers is
+    /// not for the owner of this mount namespace to see. It goes only together
+    /// with that one, and no copy of that one is made without it.
+    pub const LOCKED: u64 = 1 << 23;
+    /// Not a flag of Linux's, and shown to nobody: the entry stays in the table
+    /// for who still holds it, but is no mount of the namespace any more
+    /// ([`super::VfsRegistry::attach_old_root`]). A copy of the namespace keeps
+    /// it; a bind or clone, which is a mount of its own, does not.
+    pub const LEFT_BEHIND: u64 = 1 << 24;
+
+    /// Each restriction, and the bit that locks it.
+    const LOCKS: [(u64, u64); 4] = [
+        (READONLY, LOCK_READONLY),
+        (NODEV, LOCK_NODEV),
+        (NOSUID, LOCK_NOSUID),
+        (NOEXEC, LOCK_NOEXEC),
+    ];
+
+    /// `lock_mnt_tree`: the flags of a mount with `flags` in a mount namespace
+    /// of another user namespace than it was made in. `in_place` is for all but
+    /// the root of the tree that came there.
+    pub(crate) fn locked(flags: u64, in_place: bool) -> u64 {
+        let mut locked = flags | LOCK_ATIME;
+        for (restriction, lock) in LOCKS {
+            if flags & restriction != 0 {
+                locked |= lock;
+            }
+        }
+        if in_place {
+            locked |= LOCKED;
+        }
+        locked
+    }
+
+    /// `can_change_locked_flags`: whether a mount with `flags` may get `new`.
+    /// Linux answers `EPERM` where it may not.
+    pub fn may_change(flags: u64, new: u64) -> bool {
+        LOCKS
+            .iter()
+            .all(|(restriction, lock)| flags & lock == 0 || new & restriction != 0)
+            && (flags & LOCK_ATIME == 0 || (flags ^ new) & ATIME_MASK == 0)
+    }
 
     /// Render the set the way `/proc/mounts` does: `rw` or `ro` first,
     /// then each restriction that is on. `show_mountinfo` and `show_vfsmnt`
@@ -7670,6 +7726,11 @@ impl Mount {
     /// This mount's `MNT_*` flags.
     pub fn flags(&self) -> u64 {
         self.flags.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `IS_MNT_LOCKED` ([`mnt_flags::LOCKED`]).
+    fn is_locked(&self) -> bool {
+        self.flags() & mnt_flags::LOCKED != 0
     }
 
     /// The mount's own options in `/proc/mounts` and mountinfo
@@ -8210,6 +8271,9 @@ pub struct VfsRegistry {
     pivots: IrqSafeSpinLock<Vec<PivotedRoot>>,
     /// Whether a task has been in the namespace ([`VfsRegistry::entered`]).
     entered: core::sync::atomic::AtomicBool,
+    /// The id of the user namespace that the mount namespace belongs to
+    /// ([`MountNamespace::owner`]), 0 for the initial one.
+    user_ns: u64,
 }
 
 /// One `pivot_root`: the old root's tree at `old_root`, minus the new root's
@@ -8239,6 +8303,7 @@ static REGISTRY: VfsRegistry = VfsRegistry {
     mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
     pivots: IrqSafeSpinLock::new(Vec::new()),
     entered: core::sync::atomic::AtomicBool::new(true),
+    user_ns: 0,
 };
 
 static NEXT_MOUNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -8810,7 +8875,8 @@ impl MountNamespace {
         owner: Option<Arc<dyn NsOwner>>,
     ) -> Arc<Self> {
         let user_ns = |owner: Option<&Arc<dyn NsOwner>>| owner.map_or(0, |owner| owner.ns_id());
-        let same_user_ns = user_ns(source_owner) == user_ns(owner.as_ref());
+        let owner_id = user_ns(owner.as_ref());
+        let same_user_ns = user_ns(source_owner) == owner_id;
         // Fresh ids for every copy, allocated first so parent ids can
         // be remapped old -> new: a copy's `parent` names the covering
         // mount's copy in THIS namespace, as `copy_mnt_ns` rewires
@@ -8819,9 +8885,11 @@ impl MountNamespace {
             .iter()
             .map(|mount| (mount.id, alloc_mount_id()))
             .collect();
+        let on = propagation::parents(mounts.iter().map(|mount| mount.path.as_str()));
         let copied: Vec<Mount> = mounts
             .iter()
-            .map(|m| Mount {
+            .zip(on)
+            .map(|(m, on)| Mount {
                 path: m.path.clone(),
                 fs: m.fs.clone(),
                 root: m.root.clone(),
@@ -8835,7 +8903,15 @@ impl MountNamespace {
                 id: new_ids[&m.id],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
-                flags: core::sync::atomic::AtomicU64::new(m.flags()),
+                // In another user namespace they are locked, and so is each
+                // mount to the one it is on (`lock_mnt_tree`).
+                // LINUX-GAP: the first one is on nothing. On Linux it is on the
+                // rootfs, and locked to that.
+                flags: core::sync::atomic::AtomicU64::new(if same_user_ns {
+                    m.flags()
+                } else {
+                    mnt_flags::locked(m.flags(), on.is_some())
+                }),
                 // Propagation: a copy in the same user namespace is a peer of
                 // a shared mount, and a slave of the same master as a slave
                 // (`clone_mnt`). This is what makes a service sandbox's /run
@@ -8858,7 +8934,6 @@ impl MountNamespace {
             })
             .collect();
         let id = alloc_mount_ns_id();
-        let owner_id = owner.as_ref().map_or(0, |o| o.ns_id());
         let lookup = RcuAtomic::new(MountLookupTable::from_mounts(&copied));
         // Registration happens AFTER the `Arc` exists: the tree holds a weak
         // handle, and there is nothing to downgrade until the object is built.
@@ -8874,6 +8949,7 @@ impl MountNamespace {
                 // attachment exists in this table.
                 pivots: IrqSafeSpinLock::new(Vec::new()),
                 entered: core::sync::atomic::AtomicBool::new(false),
+                user_ns: owner_id,
             }),
         });
         ns_tree_add(
@@ -9150,26 +9226,14 @@ impl MountNamespace {
         q.iter().rev().find(|m| m.path == path).map(Mount::flags)
     }
 
-    /// Replace the `MNT_*` flags of the mount at exactly `path` — Linux's
-    /// `do_reconfigure_mnt`, which changes an existing attachment rather
-    /// than creating one.
-    pub fn set_flags_at(&self, path: &str, flags: u64) -> bool {
-        let q = self.store().inner.lock();
-        let Some(mount) = q.iter().rev().find(|m| m.path == path) else {
-            return false;
-        };
-        mount
-            .flags
-            .store(flags, core::sync::atomic::Ordering::Release);
-        note_mnt_flags(flags);
-        self.store()
-            .mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        // A remount's changed options are a mountinfo change (Linux
-        // `do_reconfigure_mnt` → `touch_mnt_namespace`).
-        notify_mount_change();
-        true
+    /// [`VfsRegistry::change_flags_at`] in this namespace's table.
+    pub fn change_flags_at(
+        &self,
+        path: &str,
+        recursive: bool,
+        change: &dyn Fn(u64) -> u64,
+    ) -> Result<(), FsError> {
+        self.store().change_flags_at(path, recursive, change)
     }
 
     /// Namespace-scoped `do_change_type` — see
@@ -9311,10 +9375,9 @@ impl MountNamespace {
         self.store().share_group(from, to)
     }
 
-    /// [`VfsRegistry::pivot_would_propagate`] in this namespace's table.
-    pub fn pivot_would_propagate(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
-        self.store()
-            .pivot_would_propagate(old_root, new_root, put_old)
+    /// [`VfsRegistry::pivot_is_refused`] in this namespace's table.
+    pub fn pivot_is_refused(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
+        self.store().pivot_is_refused(old_root, new_root, put_old)
     }
 
     /// [`VfsRegistry::attach_old_root`] in this namespace's table.
@@ -10416,21 +10479,57 @@ impl VfsRegistry {
         q.iter().rev().find(|m| m.path == path).map(Mount::flags)
     }
 
-    /// Replace the `MNT_*` flags of the mount at exactly `path`.
+    /// Replace the `MNT_*` flags of the mount at exactly `path`. `false` when
+    /// there is none, or one with flags that are locked.
     pub fn set_flags_at(&self, path: &str, flags: u64) -> bool {
-        let q = self.inner.lock();
-        let Some(mount) = q.iter().rev().find(|m| m.path == path) else {
-            return false;
+        self.change_flags_at(path, false, &|_| flags).is_ok()
+    }
+
+    /// `do_reconfigure_mnt`, `mount_setattr_prepare` and
+    /// `mount_setattr_commit`: give the topmost mount at `path` and, when
+    /// `recursive`, every mount below it the flags `change` makes of its own.
+    ///
+    /// `NotFound` when nothing is mounted at `path`, and
+    /// `OperationNotPermitted` when that would clear a flag that is locked on
+    /// one of them ([`mnt_flags::may_change`]). No mount has changed then.
+    pub fn change_flags_at(
+        &self,
+        path: &str,
+        recursive: bool,
+        change: &dyn Fn(u64) -> u64,
+    ) -> Result<(), FsError> {
+        let mounts = self.inner.lock();
+        let top = (mounts.iter())
+            .rposition(|mount| mount.path == path)
+            .ok_or(FsError::NotFound)?;
+        let changed = if recursive {
+            propagation::subtree_of(&mounts, top)
+        } else {
+            alloc::vec![top]
         };
-        mount
-            .flags
-            .store(flags, core::sync::atomic::Ordering::Release);
-        note_mnt_flags(flags);
+        if !(changed.iter())
+            .map(|&index| mounts[index].flags())
+            .all(|flags| mnt_flags::may_change(flags, change(flags)))
+        {
+            return Err(FsError::OperationNotPermitted);
+        }
+        for index in changed {
+            let mount = &mounts[index];
+            let flags = mount.flags();
+            let settable = mnt_flags::USER_SETTABLE_MASK;
+            let next = (flags & !settable) | (change(flags) & settable);
+            mount
+                .flags
+                .store(next, core::sync::atomic::Ordering::Release);
+            note_mnt_flags(next);
+        }
         self.mountinfo_generation
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
+        drop(mounts);
+        // A remount's changed options are a mountinfo change (Linux
+        // `do_reconfigure_mnt` → `touch_mnt_namespace`).
         notify_mount_change();
-        true
+        Ok(())
     }
 
     /// Mount identity and hierarchy in attachment order.
@@ -10514,6 +10613,14 @@ impl VfsRegistry {
     /// The copies are appended in attachment order, the old root first, so
     /// a later lazy unmount of `put_old` takes all of them.
     ///
+    /// A lock on the old root ([`mnt_flags::LOCKED`]) goes over to the new one,
+    /// which is where the old one was; the old one can then be unmounted.
+    ///
+    /// Every entry that is not in the new root is [`mnt_flags::LEFT_BEHIND`]
+    /// from then on: the originals, and whatever is outside the old root, as
+    /// the kernel's own mounts are for a root below them.
+    /// LINUX-GAP: there, mounts outside the old root stay in the namespace.
+    ///
     /// Returns the mount id of the old root's attachment at `put_old`.
     pub fn attach_old_root(
         &self,
@@ -10573,7 +10680,7 @@ impl VfsRegistry {
             })
         };
         let mut originals = Vec::new();
-        let root_copy = match bind_root {
+        let mut root_copy = match bind_root {
             Some((fs, devname, active)) => Mount {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
@@ -10613,6 +10720,13 @@ impl VfsRegistry {
                 root_copy
             }
         };
+        if root_copy.is_locked() {
+            *root_copy.flags.get_mut() &= !mnt_flags::LOCKED;
+            if let Some(top) = new_top {
+                let flags = &q[top].flags;
+                flags.fetch_or(mnt_flags::LOCKED, core::sync::atomic::Ordering::AcqRel);
+            }
+        }
         let root_id = root_copy.id;
         // Below-root copies keep their internal mountpoint dentries,
         // but their parent ids must name the COPIES, not the
@@ -10644,6 +10758,13 @@ impl VfsRegistry {
         // propagation, or what the copy receives would appear there again.
         for mount in (q.iter_mut()).filter(|mount| id_map.contains_key(&mount.id)) {
             mount.propagation = propagation::MountPropagation::default();
+        }
+        for (index, mount) in q.iter().enumerate() {
+            if !in_new_root(index, mount) {
+                mount
+                    .flags
+                    .fetch_or(mnt_flags::LEFT_BEHIND, core::sync::atomic::Ordering::AcqRel);
+            }
         }
         q.push(root_copy);
         q.extend(below);

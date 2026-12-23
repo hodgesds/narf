@@ -15,7 +15,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::propagation::{CloneFor, MountPropagation, PropagationInfo};
 use crate::{
-    bootstrap_mount_authority, FsError, FsInstance, MemFs, MntPropagation, MountNamespace, NsOwner,
+    bootstrap_mount_authority, mnt_flags, FsError, FsInstance, MemFs, MntPropagation,
+    MountNamespace, NsOwner,
 };
 
 type Outcome = Result<(), &'static str>;
@@ -721,4 +722,235 @@ fn smoke_propagation_unmount_takes_only_copies() -> TestResult {
 kernel_test_in!(
     "filesystem/propagation",
     smoke_propagation_unmount_takes_only_copies
+);
+
+/// `lock_mnt_tree` of what a namespace in another user namespace is made with.
+fn other_user_ns_keeps_mounts_in_place() -> Outcome {
+    let host = shared_ns()?;
+    mount(&host, "/s/over", "prop-over")?;
+    let container = host.snapshot_owned_by(Some(Arc::new(OtherUserNs)));
+    // A copy for the same user namespace is locked as the one it is of.
+    let nested = container.snapshot_owned_by(Some(Arc::new(OtherUserNs)));
+    let locked = |mount: &crate::propagation::TreeMount| mount.flags & mnt_flags::LOCKED != 0;
+    for ns in [&container, &nested] {
+        let refused = [
+            ns.unmount("/s/over"),
+            ns.unmount_tree("/s"),
+            ns.move_mount("/s/over", "/moved"),
+        ];
+        if !refused
+            .iter()
+            .all(|refused| matches!(refused, Err(FsError::InvalidData)))
+        {
+            return Err("a locked mount could be taken from its place");
+        }
+        if !matches!(
+            ns.clone_mount_tree("/s", false, CloneFor::Bind),
+            Err(FsError::InvalidData)
+        ) {
+            return Err("a mount was cloned without the one locked on it");
+        }
+        let tree = ns
+            .clone_mount_tree("/s", true, CloneFor::Bind)
+            .map_err(|_| "a locked tree could not be cloned whole")?;
+        if tree.len() != 2 || locked(&tree[0]) || !locked(&tree[1]) {
+            return Err("a clone of a locked tree is not locked below its root");
+        }
+        mount(ns, "/own", "prop-own")?;
+        if !ns.pivot_is_refused("/", "/s", "/s") || ns.pivot_is_refused("/", "/own", "/own") {
+            return Err("a pivot to a locked root is not what is refused");
+        }
+        if ns.move_mount("/own", "/moved").is_err() || ns.unmount("/moved").is_err() {
+            return Err("the namespace's own mount could not be moved and unmounted");
+        }
+        // Left out of a recursive clone, it would not be in its place either.
+        ns.change_propagation_at("/s/over", MntPropagation::Unbindable, false);
+        if !matches!(
+            ns.clone_mount_tree("/s", true, CloneFor::Bind),
+            Err(FsError::OperationNotPermitted)
+        ) {
+            return Err("an unbindable mount was left out though it is locked");
+        }
+    }
+    // The host is free to do as before, and that takes no lock away.
+    if host.unmount("/s/over").is_err() || has(&host, "/s/over") {
+        return Err("the host could not unmount its own mount");
+    }
+    if !has(&container, "/s/over") || !has(&nested, "/s/over") {
+        return Err("an unmount by the host uncovered what a lock covers");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_other_user_ns_keeps_mounts_in_place() -> TestResult {
+    report(other_user_ns_keeps_mounts_in_place())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_other_user_ns_keeps_mounts_in_place
+);
+
+/// `lock_mnt_tree` of a tree that propagates: it can be unmounted, but only as
+/// a whole, by the namespace that got it and by the one it comes from.
+fn propagated_tree_is_locked_below_its_root() -> Outcome {
+    let host = shared_ns()?;
+    let one = host.snapshot_owned_by(Some(Arc::new(OtherUserNs)));
+    let two = host.snapshot_owned_by(Some(Arc::new(OtherUserNs)));
+    let peer = host.snapshot();
+    mount(&host, "/from", "prop-from")?;
+    mount(&host, "/from/in", "prop-in")?;
+    if host.move_mount("/from", "/s/to").is_err() {
+        return Err("moving a tree onto a shared mount failed");
+    }
+    for ns in [&one, &two, &peer] {
+        if !has(ns, "/s/to/in") {
+            return Err("a moved tree did not propagate");
+        }
+    }
+    if !matches!(one.unmount("/s/to/in"), Err(FsError::InvalidData)) {
+        return Err("a mount of a propagated tree could be taken from its place");
+    }
+    if one.unmount_tree("/s/to").is_err() || has(&one, "/s/to/in") {
+        return Err("a propagated tree could not be unmounted");
+    }
+    if peer.unmount("/s/to/in").is_err() || has(&host, "/s/to/in") {
+        return Err("a tree is locked in a namespace of the same user namespace");
+    }
+    if !has(&two, "/s/to/in") {
+        return Err("an unmount took a mount without the one it is locked to");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_tree_is_locked_below_its_root() -> TestResult {
+    report(propagated_tree_is_locked_below_its_root())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_tree_is_locked_below_its_root
+);
+
+/// An unmount of a whole tree takes its copies, locked as they are.
+fn unmount_takes_a_locked_tree_whole() -> Outcome {
+    let host = shared_ns()?;
+    let container = host.snapshot_owned_by(Some(Arc::new(OtherUserNs)));
+    mount(&host, "/from", "prop-from")?;
+    mount(&host, "/from/in", "prop-in")?;
+    if host.move_mount("/from", "/s/to").is_err() || !has(&container, "/s/to/in") {
+        return Err("a moved tree did not propagate");
+    }
+    if host.unmount_tree("/s/to").is_err() || has(&container, "/s/to") {
+        return Err("an unmount of a tree did not take its copy");
+    }
+    if has(&container, "/s/to/in") {
+        return Err("an unmount of a tree left a mount of its copy behind");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_unmount_takes_a_locked_tree_whole() -> TestResult {
+    report(unmount_takes_a_locked_tree_whole())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_unmount_takes_a_locked_tree_whole
+);
+
+/// `path_pivot_root`: the lock of the old root holds the new one, and the old
+/// one can be unmounted from where it was put.
+fn pivot_hands_the_lock_over() -> Outcome {
+    let host = MountNamespace::from_mounts(&[], None, None);
+    mount(&host, "/", "prop-root")?;
+    mount(&host, "/system", "prop-system")?;
+    mount(&host, "/system/data", "prop-data")?;
+    let container = host.snapshot_owned_by(Some(Arc::new(OtherUserNs)));
+    mount(&container, "/system/new", "prop-new")?;
+    if container
+        .attach_old_root("/system", "/system/new", "/system/new/old")
+        .is_err()
+    {
+        return Err("attaching the old root failed");
+    }
+    // What stays at the old paths is marked, here and in a copy of the
+    // namespace; what was moved and what is made from it is not.
+    let left_behind = |ns: &MountNamespace, path: &str| {
+        (ns.mount_flags_exact(path)).is_some_and(|flags| flags & mnt_flags::LEFT_BEHIND != 0)
+    };
+    for ns in [&container, &container.snapshot()] {
+        if !["/", "/system", "/system/data"]
+            .iter()
+            .all(|path| left_behind(ns, path))
+        {
+            return Err("a mount outside the new root still counts as one");
+        }
+        if ["/system/new", "/system/new/old", "/system/new/old/data"]
+            .iter()
+            .any(|path| left_behind(ns, path))
+        {
+            return Err("a mount in the new root does not count as one");
+        }
+        let clone = ns
+            .clone_mount_tree("/system/data", true, CloneFor::Bind)
+            .map_err(|_| "a mount outside the new root could not be cloned")?;
+        if clone[0].flags & mnt_flags::LEFT_BEHIND != 0 {
+            return Err("a clone does not count as a mount");
+        }
+    }
+    if !matches!(
+        container.unmount_tree("/system/new"),
+        Err(FsError::InvalidData)
+    ) {
+        return Err("the new root does not have the lock of the old one");
+    }
+    if !matches!(
+        container.unmount("/system/new/old/data"),
+        Err(FsError::InvalidData)
+    ) {
+        return Err("a mount below the old root lost its lock");
+    }
+    if container.unmount_tree("/system/new/old").is_err() {
+        return Err("the old root could not be unmounted");
+    }
+    Ok(())
+}
+
+fn smoke_propagation_pivot_hands_the_lock_over() -> TestResult {
+    report(pivot_hands_the_lock_over())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_pivot_hands_the_lock_over
+);
+
+/// What is mounted outside the root of the first process counts as no mount,
+/// also in a copy of the namespace.
+fn mounts_outside_the_first_root_do_not_count() -> Outcome {
+    let host = MountNamespace::from_mounts(&[], None, None);
+    for path in ["/", "/proc", "/mnt2", "/mnt", "/mnt/proc"] {
+        mount(&host, path, "prop-left")?;
+    }
+    host.store().leave_outside("/mnt/");
+    for ns in [&host, &host.snapshot()] {
+        for (path, outside) in [
+            ("/", true),
+            ("/proc", true),
+            ("/mnt2", true),
+            ("/mnt", false),
+            ("/mnt/proc", false),
+        ] {
+            let flags = ns.mount_flags_exact(path).ok_or("a mount is missing")?;
+            if (flags & mnt_flags::LEFT_BEHIND != 0) != outside {
+                return Err("the wrong mounts count as outside the first root");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn smoke_propagation_mounts_outside_the_first_root_do_not_count() -> TestResult {
+    report(mounts_outside_the_first_root_do_not_count())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_mounts_outside_the_first_root_do_not_count
 );

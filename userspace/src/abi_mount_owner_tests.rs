@@ -4,8 +4,9 @@
 
 //! Linux syscall ABI conformance — which filesystem types the owner of a user
 //! namespace may mount (`mount_capable`, `FS_USERNS_MOUNT`), whose superblocks
-//! it may reconfigure (`sb->s_user_ns`), and whose set-user-ID files an exec
-//! honours (`mnt_may_suid`).
+//! it may reconfigure (`sb->s_user_ns`), whose set-user-ID files an exec
+//! honours (`mnt_may_suid`), and what it may not do to the mounts it was given
+//! (`MNT_LOCKED`, `MNT_LOCK_*`, `mount_too_revealing`).
 
 use alloc::sync::Arc;
 use core::ffi::CStr;
@@ -22,12 +23,25 @@ const CLONE_NEWIPC: u64 = 0x0800_0000;
 const CLONE_NEWUSER: u64 = 0x1000_0000;
 const CLONE_NEWNET: u64 = 0x4000_0000;
 const MS_RDONLY: u64 = 1;
+const MS_NOSUID: u64 = 1 << 1;
+const MS_NODEV: u64 = 1 << 2;
+const MS_NOEXEC: u64 = 1 << 3;
 const MS_REMOUNT: u64 = 1 << 5;
+const MS_NOATIME: u64 = 1 << 10;
 const MS_BIND: u64 = 1 << 12;
+const MS_MOVE: u64 = 1 << 13;
+const MS_REC: u64 = 1 << 14;
 const MNT_DETACH: u64 = 2;
 const FSCONFIG_SET_FLAG: u64 = 0;
 const FSCONFIG_CMD_CREATE: u64 = 6;
 const FSCONFIG_CMD_RECONFIGURE: u64 = 7;
+const OPEN_TREE_CLONE: u64 = 1;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const O_PATH: u64 = 0o10_000_000;
+const AT_RECURSIVE: u64 = 0x8000;
+const MOVE_MOUNT_F_EMPTY_PATH: u64 = 4;
+const MOUNT_ATTR_RDONLY: u64 = 1;
+const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
 
 const TARGET: &CStr = c"/abi-mount-owner";
 /// Registered by the cases with no owner named, as every driver does.
@@ -90,6 +104,8 @@ fn as_namespace_owner(body: impl FnOnce() -> Result<(), &'static str>) -> TestRe
             "/abi-mount-owner",
             "/abi-mount-owner-a",
             "/abi-mount-owner-b",
+            "/abi-mount-owner-proc",
+            "/abi-mount-owner-sys",
         ]);
         narf_filesystem::register_fs_type(FileSystemType::new("abi-mount-owner-fs", build_fixture));
         BUILDS.store(0, Ordering::Relaxed);
@@ -99,6 +115,12 @@ fn as_namespace_owner(body: impl FnOnce() -> Result<(), &'static str>) -> TestRe
             unshare(CLONE_NEWNS)?;
             if mount(FIXTURE, c"") != Some(0) || BUILDS.load(Ordering::Relaxed) != 1 {
                 return Err("the host could not mount a type without an owner");
+            }
+            // What shows all of proc and sysfs in the namespace.
+            if mount_at(c"/abi-mount-owner-proc", c"proc", 0, c"") != Some(0)
+                || mount_at(c"/abi-mount-owner-sys", c"sysfs", 0, c"") != Some(0)
+            {
+                return Err("the host could not mount proc and sysfs");
             }
             drop_to_unprivileged_uid()?;
             unshare(CLONE_NEWUSER | CLONE_NEWNS)?;
@@ -247,8 +269,16 @@ fn smoke_abi_mount_owner_reconfigures_its_own_superblocks() -> TestResult {
                 c"newinstance,mode=620",
             ),
         ];
-        root_mount_points(&["/abi-mount-owner", host[0].1, host[1].1]);
+        root_mount_points(&[
+            "/abi-mount-owner",
+            "/abi-mount-owner-sys",
+            host[0].1,
+            host[1].1,
+        ]);
         unshare(CLONE_NEWNS)?;
+        if mount_at(c"/abi-mount-owner-sys", c"sysfs", 0, c"") != Some(0) {
+            return Err("the host could not mount sysfs");
+        }
         for (target, _, fs_type, data) in host {
             if mount_at(target, fs_type, 0, data) != Some(0) {
                 return Err("the host could not mount its filesystems");
@@ -432,7 +462,6 @@ fn smoke_abi_mount_owner_exec_honours_whose_set_id_bits() -> TestResult {
     const OWNER: u32 = 4200;
     const CALLER: u32 = 1200;
     const CAP_NET_RAW: u64 = 1 << 13;
-    const AT_EMPTY_PATH: u64 = 0x1000;
     const NOSUID: u64 = narf_filesystem::mnt_flags::NOSUID;
 
     struct Case {
@@ -617,3 +646,421 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_mount_owner_exec_honours_whose_set_id_bits
 );
+
+/// `mount(source, target, NULL, flags, NULL)`.
+fn bind_or_move(source: &CStr, target: &CStr, flags: u64) -> Option<i64> {
+    call(
+        Syscall::Mount.raw(),
+        a4(source.as_ptr() as u64, target.as_ptr() as u64, 0, flags, 0),
+    )
+}
+
+fn umount(target: &CStr, flags: u64) -> Option<i64> {
+    call(Syscall::Umount2.raw(), a1(target.as_ptr() as u64, flags))
+}
+
+fn open_tree(dir: u64, path: &CStr, flags: u64) -> Option<i64> {
+    call(
+        Syscall::OpenTree.raw(),
+        a2(dir, path.as_ptr() as u64, flags),
+    )
+}
+
+/// `mount_setattr(dir, path, flags, { attr_set, attr_clr })`.
+fn mount_setattr(dir: u64, path: &CStr, flags: u64, set: u64, clear: u64) -> Option<i64> {
+    let attr = [set, clear, 0, 0];
+    call(
+        Syscall::MountSetattr.raw(),
+        a4(
+            dir,
+            path.as_ptr() as u64,
+            flags,
+            attr.as_ptr() as u64,
+            core::mem::size_of_val(&attr) as u64,
+        ),
+    )
+}
+
+fn check(ok: bool, msg: &'static str) -> Result<(), &'static str> {
+    if ok {
+        Ok(())
+    } else {
+        Err(msg)
+    }
+}
+
+/// `lock_mnt_tree`: the mounts that a namespace of another user namespace was
+/// made with stay on each other there, in every copy of them. Its owner has the
+/// tree as a whole, and what it mounts itself.
+fn smoke_abi_mount_owner_mounts_stay_in_place() -> TestResult {
+    const PLACE: &CStr = c"/abi-mount-owner/dir";
+    const COPY: &CStr = c"/abi-mount-owner-b";
+    const COPIED_PLACE: &CStr = c"/abi-mount-owner-b/dir";
+    const UP: &CStr = c"/abi-mount-owner/up";
+    const BELOW_UP: &CStr = c"/abi-mount-owner/up/dir";
+    with_setup(|| {
+        root_mount_points(&[
+            "/abi-mount-owner",
+            "/abi-mount-owner-a",
+            "/abi-mount-owner-b",
+        ]);
+        unshare(CLONE_NEWNS)?;
+        check(
+            mount(c"tmpfs", c"") == Some(0)
+                && [PLACE, UP, BELOW_UP, c"/abi-mount-owner/free"]
+                    .iter()
+                    .all(|dir| call_mkdir(dir.as_ptr() as u64, 0o755) == Some(0))
+                && mount_at(PLACE, c"tmpfs", 0, c"") == Some(0)
+                && mount_at(BELOW_UP, c"tmpfs", 0, c"") == Some(0),
+            "the host could not mount one tmpfs on another",
+        )?;
+        drop_to_unprivileged_uid()?;
+        unshare(CLONE_NEWUSER | CLONE_NEWNS)?;
+
+        for target in [PLACE, TARGET] {
+            check(
+                umount(target, 0) == Some(EINVAL) && umount(target, MNT_DETACH) == Some(EINVAL),
+                "umount2 of a mount of the host's is not EINVAL",
+            )?;
+            check(
+                bind_or_move(target, COPY, MS_MOVE) == Some(EINVAL),
+                "a move of a mount of the host's is not EINVAL",
+            )?;
+        }
+        let moved = call(
+            Syscall::MoveMount.raw(),
+            a4(
+                AT_FDCWD,
+                PLACE.as_ptr() as u64,
+                AT_FDCWD,
+                COPY.as_ptr() as u64,
+                0,
+            ),
+        );
+        check(
+            moved == Some(EINVAL),
+            "move_mount of a mount of the host's is not EINVAL",
+        )?;
+        check(
+            bind_or_move(TARGET, COPY, MS_BIND) == Some(EINVAL)
+                && open_tree(AT_FDCWD, TARGET, OPEN_TREE_CLONE) == Some(EINVAL),
+            "a clone without a mount that is locked in place is not EINVAL",
+        )?;
+        check(
+            mount_at(
+                COPY,
+                c"overlay",
+                0,
+                c"lowerdir=/abi-mount-owner:/abi-mount-owner-a",
+            ) == Some(EINVAL),
+            "an overlay layer without a mount that is locked in place is not EINVAL",
+        )?;
+
+        // The place itself, and the whole tree.
+        check(
+            bind_or_move(PLACE, COPY, MS_BIND) == Some(0) && umount(COPY, 0) == Some(0),
+            "the owner of the namespace could not bind one mount and unmount that",
+        )?;
+        check(
+            bind_or_move(TARGET, COPY, MS_BIND | MS_REC) == Some(0),
+            "the owner of the namespace could not bind the tree",
+        )?;
+        check(
+            umount(COPIED_PLACE, MNT_DETACH) == Some(EINVAL),
+            "a bind of the tree let go of a mount in it",
+        )?;
+        check(
+            umount(COPY, MNT_DETACH) == Some(0),
+            "the owner of the namespace could not unmount its bind of the tree",
+        )?;
+
+        // The same with a detached clone.
+        let whole = OPEN_TREE_CLONE | AT_RECURSIVE;
+        let tree = open_tree(AT_FDCWD, TARGET, whole).filter(|fd| *fd >= 0);
+        let tree = tree.ok_or("the owner of the namespace could not clone the tree")? as u64;
+        check(
+            open_tree(tree, c"", AT_EMPTY_PATH | OPEN_TREE_CLONE) == Some(EINVAL),
+            "a clone of a detached tree without a mount locked in it is not EINVAL",
+        )?;
+        check(
+            open_tree(tree, c"", AT_EMPTY_PATH | whole).is_some_and(|fd| fd >= 0),
+            "a detached tree could not be cloned whole",
+        )?;
+        let attached = call(
+            Syscall::MoveMount.raw(),
+            a4(
+                tree,
+                c"".as_ptr() as u64,
+                AT_FDCWD,
+                COPY.as_ptr() as u64,
+                MOVE_MOUNT_F_EMPTY_PATH,
+            ),
+        );
+        check(
+            attached == Some(0)
+                && umount(COPIED_PLACE, 0) == Some(EINVAL)
+                && umount(COPY, MNT_DETACH) == Some(0),
+            "an attached clone of the tree is not as a bind of it",
+        )?;
+
+        // An fd that is no clone is for the place with all that is on it.
+        let dir = call_open(TARGET.as_ptr() as u64, O_PATH).filter(|fd| *fd >= 0);
+        let dir = dir.ok_or("a mount of the host's could not be opened")? as u64;
+        let held = open_tree(dir, c"", AT_EMPTY_PATH).filter(|fd| *fd >= 0);
+        let held = held.ok_or("open_tree of an open directory failed")? as u64;
+        let again = open_tree(held, c".", 0).filter(|fd| *fd >= 0);
+        let again = again.ok_or("open_tree below an fd of its own failed")? as u64;
+        for fd in [held, again] {
+            check(
+                open_tree(fd, c"", AT_EMPTY_PATH | OPEN_TREE_CLONE) == Some(EINVAL),
+                "a clone of an open place without a mount locked in it is not EINVAL",
+            )?;
+            check(
+                open_tree(fd, c"", AT_EMPTY_PATH | whole).is_some_and(|fd| fd >= 0),
+                "an open place could not be cloned whole",
+            )?;
+        }
+
+        // Its own mounts, also on one that is locked.
+        check(
+            mount_at(PLACE, c"tmpfs", 0, c"") == Some(0)
+                && bind_or_move(PLACE, COPY, MS_MOVE) == Some(0)
+                && umount(COPY, 0) == Some(0),
+            "the owner of the namespace could not move and unmount its own mount",
+        )?;
+
+        // Whoever does it, the way to the place stays.
+        become_host_root();
+        let rename = |from: &CStr| {
+            call(
+                Syscall::Renameat2.raw(),
+                a4(
+                    AT_FDCWD,
+                    from.as_ptr() as u64,
+                    AT_FDCWD,
+                    c"/abi-mount-owner/other".as_ptr() as u64,
+                    0,
+                ),
+            )
+        };
+        check(
+            rename(UP) == Some(EBUSY),
+            "a directory above a mount that is locked in place was renamed",
+        )?;
+        check(
+            rename(c"/abi-mount-owner/free") == Some(0),
+            "a directory with nothing mounted below it was not renamed",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mount_owner_mounts_stay_in_place);
+
+/// `can_change_locked_flags`: what a mount of the host's forbids, it forbids in
+/// a namespace of another user namespace and in every copy made there.
+fn smoke_abi_mount_owner_mount_flags_are_kept() -> TestResult {
+    const HOST: &CStr = c"/abi-mount-owner-a";
+    const COPY: &CStr = c"/abi-mount-owner-b";
+    const FLAGS: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    with_setup(|| {
+        root_mount_points(&[
+            "/abi-mount-owner",
+            "/abi-mount-owner-a",
+            "/abi-mount-owner-b",
+        ]);
+        unshare(CLONE_NEWNS)?;
+        check(
+            mount_at(HOST, c"tmpfs", FLAGS, c"") == Some(0),
+            "the host could not mount a read-only tmpfs",
+        )?;
+        drop_to_unprivileged_uid()?;
+        unshare(CLONE_NEWUSER | CLONE_NEWNS)?;
+        let flags = |path| crate::handlers::current_mount_flags_exact(path).unwrap_or(0);
+
+        for target in [HOST, COPY] {
+            if target == COPY {
+                check(
+                    bind_or_move(HOST, COPY, MS_BIND) == Some(0),
+                    "the owner of the namespace could not bind a mount",
+                )?;
+            }
+            for dropped in [MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC] {
+                check(
+                    remount(target, MS_BIND | (FLAGS & !dropped), c"") == Some(EPERM),
+                    "a remount that drops a flag of the host's is not EPERM",
+                )?;
+            }
+            check(
+                remount(target, FLAGS & !MS_RDONLY, c"") == Some(EPERM),
+                "a remount of the filesystem that drops a flag of the host's is not EPERM",
+            )?;
+            check(
+                remount(target, MS_BIND | FLAGS | MS_NOATIME, c"") == Some(EPERM),
+                "a remount that changes the access time policy is not EPERM",
+            )?;
+            check(
+                mount_setattr(AT_FDCWD, target, 0, 0, MOUNT_ATTR_RDONLY) == Some(EPERM),
+                "mount_setattr that drops a flag of the host's is not EPERM",
+            )?;
+            // The flags as they are, and one more.
+            check(
+                remount(target, MS_BIND | FLAGS, c"") == Some(0)
+                    && mount_setattr(AT_FDCWD, target, 0, MOUNT_ATTR_NOSYMFOLLOW, 0) == Some(0)
+                    && mount_setattr(AT_FDCWD, target, 0, 0, MOUNT_ATTR_NOSYMFOLLOW) == Some(0),
+                "the owner of the namespace could not restrict a mount further",
+            )?;
+        }
+        // Nor is any mount of a tree changed when one may not be.
+        let root = c"/";
+        check(
+            mount_setattr(
+                AT_FDCWD,
+                root,
+                AT_RECURSIVE,
+                MOUNT_ATTR_NOSYMFOLLOW,
+                MOUNT_ATTR_RDONLY,
+            ) == Some(EPERM)
+                && flags("/") & narf_filesystem::mnt_flags::NOSYMFOLLOW == 0,
+            "a refused mount_setattr of a tree changed a mount in it",
+        )?;
+        let clone = open_tree(AT_FDCWD, HOST, OPEN_TREE_CLONE).filter(|fd| *fd >= 0);
+        let clone = clone.ok_or("the owner of the namespace could not clone a mount")? as u64;
+        check(
+            mount_setattr(clone, c"", AT_EMPTY_PATH, 0, MOUNT_ATTR_RDONLY) == Some(EPERM),
+            "mount_setattr of a detached clone dropped a flag of the host's",
+        )?;
+
+        // Its own mount.
+        check(
+            mount_at(TARGET, c"tmpfs", FLAGS, c"") == Some(0)
+                && remount(TARGET, MS_BIND, c"") == Some(0)
+                && flags("/abi-mount-owner") & narf_filesystem::mnt_flags::READONLY == 0,
+            "the owner of the namespace could not remount its own mount",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mount_owner_mount_flags_are_kept);
+
+/// Where the cases of `mount_too_revealing` mount theirs, in their root.
+const NEW: &CStr = c"/new";
+
+/// `fsmount` of a new sysfs.
+fn fsmount_sysfs() -> Option<i64> {
+    let context = call(Syscall::Fsopen.raw(), a1(c"sysfs".as_ptr() as u64, 0))?;
+    if context < 0 || create(context) != Some(0) {
+        return None;
+    }
+    call(Syscall::Fsmount.raw(), a2(context as u64, 0, 0))
+}
+
+/// Run `body` as the owner of a user, mount and network namespace whose root
+/// the host pivoted into: a tmpfs with a sysfs mounted at /sys with `flags`,
+/// and something mounted at `over` in that. The host's own mounts, a sysfs
+/// among them, are left behind.
+fn beside_sysfs(
+    flags: u64,
+    over: Option<&str>,
+    body: fn() -> Result<(), &'static str>,
+) -> TestResult {
+    const OLD: &CStr = c"/abi-mount-owner/old";
+    const SYS: &CStr = c"/abi-mount-owner/sys";
+    with_setup(|| {
+        root_mount_points(&["/abi-mount-owner", "/abi-mount-owner-sys"]);
+        unshare(CLONE_NEWNS)?;
+        check(
+            mount_at(c"/abi-mount-owner-sys", c"sysfs", 0, c"") == Some(0)
+                && mount(c"tmpfs", c"") == Some(0)
+                && [OLD, SYS, c"/abi-mount-owner/new"]
+                    .iter()
+                    .all(|dir| call_mkdir(dir.as_ptr() as u64, 0o755) == Some(0))
+                && mount_at(SYS, c"sysfs", flags, c"") == Some(0),
+            "the host could not make a root with a sysfs",
+        )?;
+        if let Some(over) = over {
+            let fs = Arc::new(MemFs::new("abi-mount-owner-fs"));
+            let auth = bootstrap_mount_authority();
+            crate::handlers::current_mount_arc(&auth, over, fs)
+                .map_err(|_| "the host could not mount on a sysfs")?;
+        }
+        let pivoted = call(
+            Syscall::PivotRoot.raw(),
+            a1(TARGET.as_ptr() as u64, OLD.as_ptr() as u64),
+        );
+        check(
+            pivoted == Some(0) && umount(c"/old", MNT_DETACH) == Some(0),
+            "the host could not pivot into the root",
+        )?;
+        drop_to_unprivileged_uid()?;
+        unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET)?;
+        body()
+    })
+}
+
+/// `mount_too_revealing`: a new sysfs in a mount namespace of another user
+/// namespace shows no more than one that is there.
+fn smoke_abi_mount_owner_new_sysfs_shows_no_more() -> TestResult {
+    beside_sysfs(0, Some("/abi-mount-owner/sys/kernel"), || {
+        check(
+            mount_at(NEW, c"sysfs", 0, c"") == Some(EPERM) && fsmount_sysfs() == Some(EPERM),
+            "a new sysfs beside one with a part covered is not EPERM",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mount_owner_new_sysfs_shows_no_more);
+
+/// Sysfs has directories that are there to be mounted on.
+fn smoke_abi_mount_owner_new_sysfs_beside_a_whole_one() -> TestResult {
+    beside_sysfs(0, Some("/abi-mount-owner/sys/fs/cgroup"), || {
+        check(
+            mount_at(NEW, c"sysfs", 0, c"") == Some(0) && fsmount_sysfs().is_some_and(|fd| fd >= 0),
+            "a new sysfs beside one that shows all was refused",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mount_owner_new_sysfs_beside_a_whole_one
+);
+
+fn smoke_abi_mount_owner_new_sysfs_beside_a_read_only_one() -> TestResult {
+    beside_sysfs(MS_RDONLY, None, || {
+        check(
+            mount_at(NEW, c"sysfs", 0, c"") == Some(EPERM),
+            "a writable sysfs beside a read-only one is not EPERM",
+        )?;
+        check(
+            mount_at(NEW, c"sysfs", MS_RDONLY, c"") == Some(0)
+                && remount(NEW, MS_BIND, c"") == Some(EPERM),
+            "a read-only sysfs beside a read-only one is not read-only for good",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mount_owner_new_sysfs_beside_a_read_only_one
+);
+
+/// `mnt_already_visible` looks in the whole mount namespace, wherever the
+/// caller's root is.
+fn smoke_abi_mount_owner_new_sysfs_in_a_chroot() -> TestResult {
+    with_setup(|| {
+        root_mount_points(&["/abi-mount-owner", "/abi-mount-owner-sys"]);
+        unshare(CLONE_NEWNS)?;
+        check(
+            mount_at(c"/abi-mount-owner-sys", c"sysfs", 0, c"") == Some(0)
+                && mount(c"tmpfs", c"") == Some(0)
+                && call_mkdir(c"/abi-mount-owner/new".as_ptr() as u64, 0o755) == Some(0),
+            "the host could not make a root without a sysfs",
+        )?;
+        drop_to_unprivileged_uid()?;
+        unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET)?;
+        check(
+            crate::handlers::install_root_dir(FAKE_TASK, "/abi-mount-owner"),
+            "entering a root failed",
+        )?;
+        check(
+            mount_at(NEW, c"sysfs", 0, c"") == Some(0) && fsmount_sysfs().is_some_and(|fd| fd >= 0),
+            "a new sysfs was refused though one outside the root shows all",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mount_owner_new_sysfs_in_a_chroot);
