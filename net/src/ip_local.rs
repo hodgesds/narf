@@ -64,6 +64,29 @@ pub fn is_loopback(dst: [u8; 4]) -> bool {
     dst[0] == 127
 }
 
+/// The loopback martians of `ip_route_input_slow`, with `route_localnet` at
+/// its default of 0: 127.0.0.0/8 as source or destination of a packet that
+/// did not arrive on a loopback device. Such a packet is neither delivered
+/// nor forwarded. Linux skips the check for what the host sent itself
+/// because that skb already carries a route; here everything the host sends
+/// to itself is received on its namespace's `lo`. An unnamed ingress is the
+/// primary NIC, never `lo`.
+#[inline]
+pub(crate) fn is_loopback_martian(iface_in: &str, src: [u8; 4], dst: [u8; 4]) -> bool {
+    (is_loopback(src) || is_loopback(dst)) && iface_in != "lo"
+}
+
+/// The IPv6 counterpart, from `ip6_rcv_core`: `::1` never appears outside a
+/// node (RFC 4291 §2.5.3), so a packet with it is dropped unless it arrived on
+/// a loopback device. A v4-mapped source would reach a dual-stack socket as an
+/// IPv4 peer and is dropped on any device.
+#[inline]
+pub(crate) fn is_loopback_martian6(iface_in: &str, src: &[u8; 16], dst: &[u8; 16]) -> bool {
+    use crate::ipv6::addrs::LOOPBACK;
+    const V4_MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+    src[..12] == V4_MAPPED || ((*src == LOOPBACK || *dst == LOOPBACK) && iface_in != "lo")
+}
+
 /// True iff `dst` is the directed broadcast of `(addr, mask)` — same network,
 /// all host bits set. A /31 or /32 has no host bits and so no directed
 /// broadcast (RFC 3021).
@@ -106,7 +129,9 @@ pub fn is_broadcast_or_multicast_on(iface_name: &str, dst: [u8; 4]) -> bool {
 ///
 /// Mirrors the `RTN_LOCAL` / `RTN_BROADCAST` / `RTN_MULTICAST` outcomes of
 /// `ip_route_input_noref()`. Everything else would be forwarded or dropped;
-/// with no forwarding plane, NARF drops.
+/// with no forwarding plane, NARF drops. The caller has already dropped
+/// loopback martians (`is_loopback_martian`), so a 127.0.0.0/8 destination
+/// here came through `lo`.
 pub fn deliver_locally_in(net_ns_id: u64, dst: [u8; 4]) -> bool {
     // Broadcast and multicast are delivered locally in Linux too —
     // `ip_route_input_slow` returns RTN_BROADCAST/RTN_MULTICAST and

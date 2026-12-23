@@ -395,6 +395,158 @@ kernel_test_in!(
     smoke_cov_ipv4_options_and_padding_delimit_payload
 );
 
+// ── Loopback addresses belong to `lo` (`ip_route_input_slow`) ──
+
+const LO_LOCAL: [u8; 4] = [10, 0, 79, 15];
+const LO_PEER: [u8; 4] = [10, 0, 79, 2];
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+/// Receive `packet` on the device named `iface`.
+fn receive_on(iface: &str, packet: &[u8]) {
+    crate::tcp_stack::rx_handler(iface, &mut eth_wrap(packet));
+}
+
+fn udp_packet(src: [u8; 4], dst: [u8; 4], dport: u16) -> Vec<u8> {
+    let udp = udp_datagram(src, dst, 30_200, dport, b"lo");
+    ipv4_packet(src, dst, IP_PROTO_UDP, 64, 0, &[], &udp)
+}
+
+/// How many datagrams `sock` has queued; empties the queue.
+fn udp_queued(sock: &alloc::sync::Arc<crate::udp_sock::UdpSocket>) -> usize {
+    let mut buf = [0u8; 8];
+    let mut n = 0;
+    while crate::udp_sock::udp_recv(sock, &mut buf).is_ok() {
+        n += 1;
+    }
+    n
+}
+
+// UDP, TCP and ICMP packets with a 127.0.0.0/8 source or destination are
+// dropped on an ordinary device; the same packets on `lo`, and ordinary
+// packets on the device, are delivered.
+fn smoke_cov_ipv4_loopback_addresses_only_on_lo() -> TestResult {
+    use crate::udp_sock::{udp_bind, udp_close, SocketAddrV4};
+    const IFACE: &str = "cov-lo1";
+    const UDP_PORT: u16 = 30_210;
+    const TCP_PORT: u16 = 31_020;
+    cov_reset_iface(IFACE, LO_LOCAL, LO_PEER);
+    let Ok(sock) = udp_bind(SocketAddrV4::new([0; 4], UDP_PORT), Default::default()) else {
+        return TestResult::Fail("setup: UDP bind failed");
+    };
+    let Ok(listener) = crate::tcp::core::listen([0; 4], TCP_PORT, 8) else {
+        udp_close(&sock);
+        return TestResult::Fail("setup: listen failed");
+    };
+    let half_open = || crate::tcp::core::__with_tcb(listener, |t| t.syn_queue_len);
+    let syn = |src: [u8; 4], dst: [u8; 4], sport: u16| {
+        let seg = tcp_segment(
+            src,
+            dst,
+            sport,
+            TCP_PORT,
+            0x2000_0000,
+            0,
+            crate::pkt_tcp::FLAG_SYN,
+            &[],
+        );
+        ipv4_packet(src, dst, IP_PROTO_TCP, 64, 0, &[], &seg)
+    };
+    let mut echo = [8u8, 0, 0, 0, 0x4c, 0x4f, 0, 1];
+    let sum = ip_checksum(&echo);
+    echo[2..4].copy_from_slice(&sum.to_be_bytes());
+    let echo_to = |dst| ipv4_packet(LO_PEER, dst, IP_PROTO_ICMP, 64, 0, &[], &echo);
+    let echo_replies = || {
+        cov_drain_ipv4()
+            .iter()
+            .filter(|p| icmp_type_of(p) == Some(0))
+            .count()
+    };
+
+    let result = (|| {
+        for (src, dst) in [
+            (LO_PEER, LOOPBACK),
+            (LO_PEER, [127, 9, 8, 7]),
+            (LOOPBACK, LO_LOCAL),
+            (LOOPBACK, LOOPBACK),
+            (LOOPBACK, [255; 4]),
+        ] {
+            receive_on(IFACE, &udp_packet(src, dst, UDP_PORT));
+            receive_on(IFACE, &syn(src, dst, 51_200));
+            // A frame that names no device did not arrive on `lo` either.
+            receive_on("", &udp_packet(src, dst, UDP_PORT));
+        }
+        if udp_queued(&sock) != 0 {
+            return TestResult::Fail("UDP with a loopback address was delivered from a device");
+        }
+        if half_open() != Some(0) {
+            return TestResult::Fail("a SYN with a loopback address opened from a device");
+        }
+        receive_on(IFACE, &echo_to(LOOPBACK));
+        if echo_replies() != 0 {
+            return TestResult::Fail("an echo request to 127.0.0.1 from a device was answered");
+        }
+
+        receive_on(IFACE, &udp_packet(LO_PEER, LO_LOCAL, UDP_PORT));
+        receive_on(IFACE, &syn(LO_PEER, LO_LOCAL, 51_201));
+        if udp_queued(&sock) != 1 || half_open() != Some(1) {
+            return TestResult::Fail("an ordinary packet on the device was not delivered");
+        }
+        receive_on(IFACE, &echo_to(LO_LOCAL));
+        if echo_replies() != 1 {
+            return TestResult::Fail("an ordinary echo request was not answered");
+        }
+        for (src, dst) in [
+            (LOOPBACK, LOOPBACK),
+            (LOOPBACK, [127, 9, 8, 7]),
+            (LOOPBACK, LO_LOCAL),
+            (LO_LOCAL, LOOPBACK),
+        ] {
+            receive_on("lo", &udp_packet(src, dst, UDP_PORT));
+            if udp_queued(&sock) != 1 {
+                return TestResult::Fail("a datagram the host sent itself on lo was dropped");
+            }
+        }
+        TestResult::Pass
+    })();
+    udp_close(&sock);
+    crate::tcp::core::remove_tcb(listener);
+    crate::iface::unregister(IFACE);
+    cov_drain();
+    result
+}
+kernel_test_in!(
+    "net/coverage/ipv4",
+    smoke_cov_ipv4_loopback_addresses_only_on_lo
+);
+
+// Another namespace's own `lo` carries its loopback traffic.
+fn smoke_cov_ipv4_loopback_on_namespace_lo() -> TestResult {
+    use crate::udp_sock::{udp_bind_in, udp_close, SocketAddrV4};
+    const NS: u64 = 0x6c6f_0079;
+    const PORT: u16 = 30_211;
+    crate::create_network_namespace(NS);
+    crate::iface::change_namespace_loopback(NS, crate::iface::LoopbackChange::Link(true));
+    let queued = match (
+        udp_bind_in(NS, SocketAddrV4::new(LOOPBACK, PORT), Default::default()),
+        crate::iface::lookup_in(NS, "lo"),
+    ) {
+        (Ok(sock), Some(lo)) => {
+            let _ = lo.xmit(&eth_wrap(&udp_packet(LOOPBACK, LOOPBACK, PORT)));
+            let n = udp_queued(&sock);
+            udp_close(&sock);
+            Some(n)
+        }
+        _ => None,
+    };
+    crate::release_network_namespace(NS);
+    match queued {
+        Some(1) => TestResult::Pass,
+        Some(_) => TestResult::Fail("127.0.0.1 traffic on a namespace's own lo was dropped"),
+        None => TestResult::Fail("setup: no lo or no socket in the namespace"),
+    }
+}
+kernel_test_in!("net/coverage/ipv4", smoke_cov_ipv4_loopback_on_namespace_lo);
+
 // ═══════════════════════════════════════════════════════════════════════════
 // ICMPv4
 // ═══════════════════════════════════════════════════════════════════════════
@@ -488,6 +640,29 @@ fn icmp_type_of(pkt: &[u8]) -> Option<u8> {
     let ihl = ((pkt[0] & 0x0F) as usize) * 4;
     (pkt[9] == IP_PROTO_ICMP && pkt.len() > ihl).then(|| pkt[ihl])
 }
+
+// A router does not forward a packet with a loopback source.
+fn smoke_cov_fwd_loopback_source_dropped() -> TestResult {
+    fwd_setup();
+    let packet = |src| {
+        let udp = udp_datagram(src, FWD_DST, 30_003, 30_004, b"transit");
+        ipv4_packet(src, FWD_DST, IP_PROTO_UDP, 64, 0, &[], &udp)
+    };
+    let ordinary = fwd_inject(&packet(FWD_SRC));
+    let loopback = fwd_inject(&packet(LOOPBACK));
+    fwd_teardown();
+    if ordinary.len() != 1 {
+        return TestResult::Fail("control: an ordinary packet was not forwarded");
+    }
+    if !loopback.is_empty() {
+        return TestResult::Fail("a packet with a loopback source was forwarded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/ip_forward",
+    smoke_cov_fwd_loopback_source_dropped
+);
 
 // RFC 1812 §5.2.2: a router validates the header checksum. The forward path
 // recomputes the checksum on the way out, so skipping the check would

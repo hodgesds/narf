@@ -1892,6 +1892,10 @@ fn rx_frame_l2_at_csum(
     if frame_after_eth.len() < IPV6_HDR_LEN + ip.payload_length as usize {
         return false;
     }
+    // `ip6_rcv_core`, before anything looks at the payload.
+    if crate::ip_local::is_loopback_martian6(iface, &ip.src_ip, &ip.dst_ip) {
+        return false;
+    }
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;

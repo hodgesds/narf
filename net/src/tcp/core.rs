@@ -6202,13 +6202,29 @@ fn process_in_state(
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
-        handle_rst(arc, hdr);
+        handle_rst(arc, hdr, payload.len());
         return;
     }
 
-    // ── PAWS (RFC 7323 §5.3) ──
+    // ── `tcp_check_req`, then PAWS (RFC 7323 §5.3) ──
+    //
+    // A half-open child judges the acknowledgement number first: a segment
+    // that fails here changes nothing, `ts_recent` included.
     {
         let t = arc.lock();
+        match check_req(&t, hdr, payload.len()) {
+            ReqCheck::Pass => {}
+            ReqCheck::Reset => {
+                drop(t);
+                send_rst(arc, hdr.acknowledgement, 0, false);
+                return;
+            }
+            ReqCheck::Ack => {
+                drop(t);
+                send_ack(arc, 0);
+                return;
+            }
+        }
         if let Some((tsv, _)) = parsed.timestamps {
             // `tcp_validate_incoming` reaches PAWS through `tcp_paws_discard`,
             // which passes TCP_PAWS_WINDOW — a one-tick replay tolerance, so
@@ -6256,8 +6272,61 @@ fn process_in_state(
     }
 }
 
-fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader) {
+/// [`check_req`]'s verdict on a segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReqCheck {
+    /// Process the segment.
+    Pass,
+    /// It acknowledges something we never sent: answer with a reset and
+    /// keep the half-open child for the segment that completes it.
+    Reset,
+    /// It lies outside the window the SYN-ACK advertised: answer with an ACK
+    /// and drop it.
+    Ack,
+}
+
+/// Linux `tcp_check_req` (`net/ipv4/tcp_minisocks.c`), the checks a segment
+/// for a listener's half-open child must pass before it can complete, reset
+/// or otherwise change it. Shared by IPv4 and IPv6. Only the exact
+/// acknowledgement of our SYN-ACK (`snt_isn + 1`) passes; a segment with no
+/// ACK flag is left to [`handle_in_syn_received`], which ignores it. The
+/// caller never answers a RST, whatever the verdict.
+fn check_req(t: &Tcb, hdr: &TcpHeader, payload_len: usize) -> ReqCheck {
+    if t.state != TcpState::SynReceived || !t.in_syn_queue {
+        return ReqCheck::Pass;
+    }
+    // "Check for pure retransmitted SYN": the SYN-ACK timer answers it.
+    if hdr.flags & (FLAG_SYN | FLAG_ACK | FLAG_RST) == FLAG_SYN && hdr.sequence == t.irs {
+        return ReqCheck::Pass;
+    }
+    if hdr.flags & FLAG_ACK != 0 && hdr.acknowledgement != t.iss.wrapping_add(1) {
+        return ReqCheck::Reset;
+    }
+    // `tcp_in_window` against the unscaled window of the SYN-ACK
+    // (`tcp_synack_window`).
+    let seq = hdr.sequence;
+    let end_seq = seq
+        .wrapping_add(payload_len as u32)
+        .wrapping_add(u32::from(hdr.flags & FLAG_SYN != 0))
+        .wrapping_add(u32::from(hdr.flags & FLAG_FIN != 0));
+    let win_end = t.rcv_nxt.wrapping_add(u32::from(u16::MAX));
+    if seq == t.rcv_nxt
+        || (seq_gt(end_seq, t.rcv_nxt) && seq_lt(seq, win_end))
+        || (seq == win_end && seq == end_seq)
+    {
+        ReqCheck::Pass
+    } else {
+        ReqCheck::Ack
+    }
+}
+
+fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) {
     let t = arc.lock();
+    // A half-open child of a listener takes a reset only from a segment
+    // `tcp_check_req` accepts.
+    if check_req(&t, hdr, payload_len) != ReqCheck::Pass {
+        return;
+    }
     // SYN-SENT (RFC 9293 §3.10.7.3, `tcp_rcv_synsent_state_process`): a
     // reset counts only when it acknowledges our SYN.
     if t.state == TcpState::SynSent
@@ -6405,7 +6474,12 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
     }
     {
         let mut t = arc.lock();
-        if !seq_geq(hdr.acknowledgement, t.iss.wrapping_add(1)) {
+        // Nothing but our SYN is outstanding, so only its exact
+        // acknowledgement establishes; anything else is reset
+        // (`tcp_rcv_state_process`, TCP_SYN_RECV).
+        if hdr.acknowledgement != t.iss.wrapping_add(1) {
+            drop(t);
+            send_rst(arc, hdr.acknowledgement, 0, false);
             return;
         }
         t.snd_una = hdr.acknowledgement;
