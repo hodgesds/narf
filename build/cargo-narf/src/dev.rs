@@ -55,6 +55,7 @@ mod embedded_census;
 mod ext4_host;
 mod ext4_interop;
 mod frame_budget;
+mod guest_cpus;
 mod hibernate_e2e;
 mod http3_smoke;
 mod kallsyms;
@@ -8687,6 +8688,11 @@ fn run_boot(
     let qemu = args.arch.qemu_bin();
     let mut cmd = Command::new(qemu);
     cmd.args(qemu_boot_args(args, &kernel)?);
+    // Asked where the CPUs are if the guest has to be killed.
+    let control = gate_exit.then(guest_cpus::Socket::new).flatten();
+    if let Some(control) = &control {
+        cmd.args(control.qemu_args());
+    }
     // Kernel-test boots are extremely verbose. Capture their serial stream so
     // a passing gate prints only its summary; retain a bounded diagnostic tail
     // for failures and timeouts. Interactive `run` keeps streaming normally.
@@ -8780,6 +8786,12 @@ fn run_boot(
         };
         if let Some(reason) = reason {
             let cpu_state = format_cpu_activity(cpu_activity);
+            if let Some(control) = &control {
+                match control.report() {
+                    Ok(cpus) => println!("cargo narf: the guest's CPUs before the kill:\n{cpus}"),
+                    Err(e) => println!("cargo narf: the guest's CPUs are not known: {e:#}"),
+                }
+            }
             child.kill()?;
             child.wait()?;
             let serial = serial_reader
