@@ -4349,7 +4349,7 @@ fn mknod_create(
     // S_IFDIR never reaches here: `may_mknod` rejected it with -EPERM above,
     // as Linux does. mkdir(2) is the only way to create a directory.
     // The created node handle, so the requested mode can be persisted below.
-    let node: Option<Arc<dyn narf_filesystem::FileOps>> = if fmt == S_IFCHR || fmt == S_IFBLK {
+    let node = if fmt == S_IFCHR || fmt == S_IFBLK {
         // A char/block device node (udev coldplug creating /dev/<name>). Route
         // to the directory's `mknod` so a devfs parent materialises a node that
         // stats as the right special device with st_rdev == dev. Filesystems

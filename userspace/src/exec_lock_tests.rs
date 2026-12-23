@@ -12,7 +12,6 @@ use crate::abi_tid_lookup_tests::{
     with_groups, GROUP_PID, LEADER_TASK, OTHER_PID, OTHER_TASK, SIB_TASK, SIB_TID,
 };
 use crate::ptrace::{is_task_traced, PTRACE_ATTACH, PTRACE_SEIZE, PTRACE_TRACEME};
-use narf_filesystem::procfs::ProcTaskOps as _;
 use narf_filesystem::FsError;
 
 /// What [`call`] says of a call that set no result.
