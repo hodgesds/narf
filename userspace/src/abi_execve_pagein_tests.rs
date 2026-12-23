@@ -652,7 +652,7 @@ fn smoke_execve_fs_interp_not_relocated_nor_slurped() -> TestResult {
     }
     // A memfs ld.so mounted ONLY in the private namespace.
     let interp = build_interp_elf();
-    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_seeds(
+    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_programs(
         "pxld",
         &[("ld.so", interp.as_slice())],
     ));
@@ -808,7 +808,7 @@ fn smoke_execve_fs_interp_segments_hold_the_mount() -> TestResult {
         return finish(TestResult::Fail("unshare(CLONE_NEWNS) failed"));
     }
     let interp = build_interp_elf();
-    let files = narf_filesystem::MemFs::with_seeds("pxld", &[("ld.so", interp.as_slice())]);
+    let files = narf_filesystem::MemFs::with_programs("pxld", &[("ld.so", interp.as_slice())]);
     let fs = Arc::new(SyncCountFs {
         root: Arc::new(SyncCountDir {
             files: narf_filesystem::FsInstance::root(&files),

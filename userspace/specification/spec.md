@@ -1869,7 +1869,14 @@ threads of its process are not traced. `PTRACE_SEIZE` attaches without stopping
 the thread; `addr` must be 0 and `data` hold only option bits, or it fails with
 `EIO`, and `PTRACE_O_SUSPEND_SECCOMP` needs `CAP_SYS_ADMIN` (`EPERM`).
 `PTRACE_SETOPTIONS`, on x86_64 also by its old number `PTRACE_OLDSETOPTIONS`,
-is `EINVAL` with an unknown bit. `PTRACE_ATTACH` sends
+is `EINVAL` with an unknown bit. A process of the same user can be traced only
+if the tracer has every capability it has, in the same user namespace; otherwise
+it takes CAP_SYS_PTRACE in the user namespace of the tracee, and also in that of
+its program (`mm->user_ns`) if that is not dumpable (`__ptrace_may_access`,
+`cap_ptrace_access_check`). `PTRACE_TRACEME` asks the same about the parent.
+What a later exec of the tracee and the tracer's access to its memory go by is
+the credential of whoever made the link, at that time (`ptracer_cred`).
+`PTRACE_ATTACH` sends
 SIGSTOP. A traced thread does not stop with its process: it traps. A thread of
 `PTRACE_SEIZE` reports that trap as `PTRACE_EVENT_STOP` with the stop signal, or
 with SIGTRAP when the process is not stopped (any more); one of `PTRACE_ATTACH`
@@ -2066,7 +2073,12 @@ rename. `newfstatat(2)`
 distinguishes `EFAULT`, `ENOENT`, `EBADF`,
 `ENOTDIR`, and invalid flag `EINVAL`.
 `execve(2)`/`execveat(2)` reject directory images (including the installed-root
-mount itself) and other non-regular images with `EACCES`. Executable lookup
+mount itself) and other non-regular images with `EACCES`, and so a file that the
+caller may not execute (`do_open_execat`'s MAY_EXEC): its mode or ACL decides,
+and a capability overrides that only for a file with at least one x bit. This
+holds for the interpreter of a script, for `PT_INTERP`, and for an image named by
+a descriptor, which must not be on a `noexec` mount either. A memfd has mode
+0777, or 0666 with `MFD_NOEXEC_SEAL`. Executable lookup
 preserves `ENOENT`, `ENOTDIR`, `ELOOP` and mapped filesystem errors; a directory
 reported as `InvalidPath` by the file-only resolver must not become `EIO`.
 Executable paths follow absolute and intermediate symlinks through the caller's
@@ -3125,7 +3137,9 @@ made on and to the current task's events whose CPU is -1 or that CPU, each
 only while its state is at least INACTIVE (`perf_iterate_ctx`): enabled, and
 not a pinned group in ERROR. `execve` enables its `enable_on_exec` events
 and removes its `remove_on_exec` ones before it makes the COMM and MMAP
-records (`perf_event_exec`). `FORK`
+records (`perf_event_exec`). A program that is not dumpable, like one that gives
+its user other ids, ends every event on the task as its exit would
+(`perf_event_exit_task`): each keeps its count. `FORK`
 and `EXIT` (one per exiting thread) go to every event that asked for COMM,
 MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
 Variable records are eight-byte aligned;

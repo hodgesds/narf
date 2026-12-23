@@ -3295,7 +3295,7 @@ fn smoke_userspace_execve_loads_elf_then_bails_without_user_ctx() -> TestResult 
             .mount(
                 &auth,
                 "/execve-load",
-                MemFs::with_seeds("execve-load", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-load", &[("init", elf.as_slice())]),
             )
             .ok()
     };
@@ -3360,7 +3360,7 @@ fn smoke_userspace_execve_absolute_links_cross_mounts() -> TestResult {
             }
         }
         let elf = build_minimal_elf_for_execve();
-        let executable = MemFs::with_seeds("execve-real", &[("prog", &elf)]);
+        let executable = MemFs::with_programs("execve-real", &[("prog", &elf)]);
         let target_mount = match registry().mount(&auth, "/execve-real", executable) {
             Ok(handle) => handle,
             Err(_) => return TestResult::Fail("cannot mount execve target"),
@@ -3432,7 +3432,7 @@ kernel_test_in!(
 fn smoke_userspace_execve_interp_through_absolute_link_in_root() -> TestResult {
     // ENOSYS is the fixture's bail after a complete load (no user context to
     // return into); ENOENT is the interpreter lookup failing.
-    match execve_in_lib64_link_root(0) {
+    match execve_in_lib64_link_root(0, 0o755) {
         Ok(ret) if ret == Some(errno_ret(ENOSYS)) => TestResult::Pass,
         Ok(ret) if ret == Some(errno_ret(ENOENT)) => {
             TestResult::Fail("PT_INTERP via /lib64 -> /usr/lib missed the task root")
@@ -3452,7 +3452,7 @@ kernel_test_in!(
 /// `load_elf_binary` returns it from the execve.
 #[cfg(target_arch = "x86_64")]
 fn smoke_userspace_execve_interp_on_a_noexec_mount_is_eacces() -> TestResult {
-    match execve_in_lib64_link_root(narf_filesystem::mnt_flags::NOEXEC) {
+    match execve_in_lib64_link_root(narf_filesystem::mnt_flags::NOEXEC, 0o755) {
         Ok(ret) if ret == Some(errno_ret(EACCES)) => TestResult::Pass,
         Ok(_) => TestResult::Fail("an interpreter on a noexec mount was not refused with EACCES"),
         Err(why) => TestResult::Fail(why),
@@ -3464,12 +3464,31 @@ kernel_test_in!(
     smoke_userspace_execve_interp_on_a_noexec_mount_is_eacces
 );
 
+/// `open_exec` wants the execute permission for the interpreter as for the
+/// image. Without an x bit nobody has it, root included.
+#[cfg(target_arch = "x86_64")]
+fn smoke_userspace_execve_interp_without_an_x_bit_is_eacces() -> TestResult {
+    match execve_in_lib64_link_root(0, 0o644) {
+        Ok(ret) if ret == Some(errno_ret(EACCES)) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("an interpreter without an x bit was not refused with EACCES"),
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "userspace/exec-interp",
+    smoke_userspace_execve_interp_without_an_x_bit_is_eacces
+);
+
 /// Build the glycin-shaped sandbox root — `prog` (PT_INTERP
 /// `/lib64/ld-narf-interp.so`) and `lib64 -> /usr/lib` on one filesystem, the
-/// interpreter on a second mounted at its `usr` with `usr_flags` — root the
-/// task there and `execve("/prog")`. Returns what the execve returned.
+/// interpreter with `perms` on a second mounted at its `usr` with `usr_flags` —
+/// root the task there and `execve("/prog")`. Returns what the execve returned.
 #[cfg(target_arch = "x86_64")]
-fn execve_in_lib64_link_root(usr_flags: u64) -> Result<Option<SyscallReturn>, &'static str> {
+fn execve_in_lib64_link_root(
+    usr_flags: u64,
+    perms: u16,
+) -> Result<Option<SyscallReturn>, &'static str> {
     use narf_filesystem::{bootstrap_mount_authority, registry, FsInstance, MemFs};
     const ROOT: &str = "/execve-interp-root";
     const USR: &str = "/execve-interp-root/usr";
@@ -3511,7 +3530,7 @@ fn execve_in_lib64_link_root(usr_flags: u64) -> Result<Option<SyscallReturn>, &'
     // The sandbox root: the dynamic program, `lib64 -> /usr/lib`, and the
     // `usr` directory the /usr mount covers. /usr holds the interpreter.
     let prog = build_pt_interp_elf("/lib64/ld-narf-interp.so");
-    let sandbox = MemFs::with_seeds("execve-interp-root", &[("prog", &prog)]);
+    let sandbox = MemFs::with_programs("execve-interp-root", &[("prog", &prog)]);
     let usr = MemFs::new("execve-interp-usr");
     let staged = (|| {
         let root = sandbox.root();
@@ -3535,8 +3554,12 @@ fn execve_in_lib64_link_root(usr_flags: u64) -> Result<Option<SyscallReturn>, &'
         };
         let bytes = interp_elf();
         match crate::handlers::poll_blocking(file.write(0, &bytes)) {
-            Some(Ok(n)) if n == bytes.len() => Ok(()),
-            _ => Err("cannot write the interpreter"),
+            Some(Ok(n)) if n == bytes.len() => {}
+            _ => return Err("cannot write the interpreter"),
+        }
+        match crate::handlers::poll_blocking(file.set_perms(perms)) {
+            Some(Ok(())) => Ok(()),
+            _ => Err("cannot set the interpreter's mode"),
         }
     })();
     if let Err(why) = staged {
@@ -3630,7 +3653,7 @@ fn execve_staged(mount_point: &'static str, elf: &[u8]) -> Option<crate::syscall
         .mount(
             &auth,
             mount_point,
-            MemFs::with_seeds(mount_point, &[("init", elf)]),
+            MemFs::with_programs(mount_point, &[("init", elf)]),
         )
         .ok();
     let path = alloc::format!("{mount_point}/init\0");
@@ -3911,7 +3934,7 @@ fn smoke_userspace_execve_does_not_leak_pid() -> TestResult {
             .mount(
                 &auth,
                 "/execve-pid-leak",
-                MemFs::with_seeds("execve-pid-leak", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-pid-leak", &[("init", elf.as_slice())]),
             )
             .ok()
     };
@@ -4020,7 +4043,7 @@ fn smoke_userspace_execve_divergence_frees_address_space() -> TestResult {
             .mount(
                 &auth,
                 "/execve-as-leak",
-                MemFs::with_seeds("execve-as-leak", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-as-leak", &[("init", elf.as_slice())]),
             )
             .ok()
     };

@@ -4610,10 +4610,8 @@ fn do_execve_resolved(
                     return Err(-errno);
                 }
             };
+        may_exec_inode(current_task_id(), &*ops).map_err(|errno| -errno)?;
         let stat = ops.stat();
-        if stat.mode.file_type != narf_filesystem::FileType::File || !ops.admits_caller() {
-            return Err(-EACCES);
-        }
         // `security_file_open` for a file opened with `__FMODE_EXEC`.
         let open = crate::landlock::OpenFor {
             read: true,
@@ -5633,6 +5631,47 @@ fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::H
     proc_link_inode(tid, field)
 }
 
+/// What `do_open_execat` asks of the file it has found (`may_open` with
+/// MAY_EXEC): it is a regular file, and the task may execute it by its mode and
+/// ACL. A capability overrides those only for a file with at least one x bit.
+/// Errors are POSITIVE errnos.
+#[inline(never)]
+pub(crate) fn may_exec_inode(
+    task: u64,
+    file: &dyn narf_filesystem::FileOps,
+) -> Result<(), i64> {
+    let is_regular =
+        |mode: narf_filesystem::Mode| mode.file_type == narf_filesystem::FileType::File;
+    if !file.admits_caller() || !is_regular(file.stat().mode) {
+        return Err(EACCES);
+    }
+    // Some filesystems know the mode only once the inode is read.
+    let mode = match poll_io_to_completion(file.stat_async()) {
+        Some(Ok(stat)) => stat.mode,
+        Some(Err(error)) => return Err(copy_fs_errno(error)),
+        None => return Err(EIO),
+    };
+    if !is_regular(mode) {
+        return Err(EACCES);
+    }
+    // `fuse_permission` without `default_permissions`: whose x bit it is does
+    // not matter, the server decides when the file is opened.
+    if file.setattr_forced() {
+        return if mode.perms & 0o111 != 0 {
+            Ok(())
+        } else {
+            Err(EACCES)
+        };
+    }
+    let (uid, gid) = file.owners();
+    let request = narf_filesystem::AccessRequest {
+        read: false,
+        write: false,
+        exec: true,
+    };
+    node_permission(task, Some(file), mode.perms, uid, gid, false, request)
+}
+
 /// Read an entire open fd's contents into a Vec (for `execveat(fd,"",
 /// AT_EMPTY_PATH)` on a pathless fd such as a memfd). Returns None if the fd
 /// isn't open, isn't readable, or is empty.
@@ -5651,6 +5690,10 @@ pub(crate) fn read_fd_image(
     let Some((ops, description)) = opened else {
         return Ok(None);
     };
+    if path_noexec(&*ops, Some(&description)) {
+        return Err(EACCES);
+    }
+    may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
     Ok(read_file_image(ops, &description))
 }
@@ -22150,7 +22193,7 @@ mod handler_sys_mlock2;
 mod handler_sys_mlockall;
 #[path = "sys_mmap.rs"]
 mod handler_sys_mmap;
-pub(crate) use handler_sys_mmap::{load_file_demand_page, user_fixed_floor};
+pub(crate) use handler_sys_mmap::{load_file_demand_page, path_noexec, user_fixed_floor};
 #[path = "sys_mount.rs"]
 mod handler_sys_mount;
 #[path = "sys_mount_for_test.rs"]
