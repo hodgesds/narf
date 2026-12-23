@@ -344,6 +344,15 @@ pub(crate) struct CheckedPath {
     listed: Option<Listed>,
 }
 
+/// Where the final link of a [`CheckedPath`] leads.
+enum Landing {
+    /// No link, or one that stands for an object without a path.
+    Here,
+    There(Box<CheckedPath>),
+    /// The dentries of the walk do not say: [`CheckedPath::expand`] walks again.
+    Unknown,
+}
+
 impl core::ops::Deref for CheckedPath {
     type Target = str;
     fn deref(&self) -> &str {
@@ -500,9 +509,21 @@ impl CheckedPath {
     }
 
     fn follow_to(self, stop_at_exe: bool) -> Result<Self, i64> {
+        match self.landing(stop_at_exe)? {
+            Landing::Here => Ok(self),
+            Landing::There(path) => Ok(*path),
+            Landing::Unknown => self.expand(true),
+        }
+    }
+
+    /// Where the final link leads, by the dentries of the walk. Apart from
+    /// [`Self::follow_to`], and boxed, for the sake of the stack: exec follows
+    /// the link of an interpreter far down on it.
+    #[inline(never)]
+    fn landing(&self, stop_at_exe: bool) -> Result<Landing, i64> {
         let task = current_task_id();
         let Some(walked) = &self.walked else {
-            return self.expand(true);
+            return Ok(Landing::Unknown);
         };
         let link = match &walked.target {
             Some(PinnedTarget::Leaf {
@@ -510,7 +531,7 @@ impl CheckedPath {
                 symlink: true,
             }) => Some(name.clone()),
             Some(PinnedTarget::MagicLink { .. }) => None,
-            _ => return Ok(self),
+            _ => return Ok(Landing::Here),
         };
         let scope = narf_filesystem::PinnedScope {
             stop_at_exe,
@@ -520,7 +541,7 @@ impl CheckedPath {
         let mut search = new_search(0, None);
         let resolved = if let Some(link) = link {
             let Some(bound) = root_pin(task).or_else(|| initial_fs_path(task)) else {
-                return self.expand(true);
+                return Ok(Landing::Unknown);
             };
             let dir = FsPath {
                 dentry: Arc::clone(&walked.dir),
@@ -530,7 +551,7 @@ impl CheckedPath {
             let found = run_pinned_walk(dir, bound, &link, true, scope, Some(&mut search));
             let Some(found) = found else {
                 // The mount is gone, or the directory was moved.
-                return self.expand(true);
+                return Ok(Landing::Unknown);
             };
             if matches!(found.target, Some(PinnedTarget::MagicLink { .. })) {
                 jump_magic_link(task, &found, true, scope, 1, Some(&mut search), creds)
@@ -545,11 +566,12 @@ impl CheckedPath {
         refused_walk(resolved.as_ref())?;
         let Some(resolved) = resolved else {
             // A descriptor without a path: the link stands for its object.
-            return Ok(self);
+            return Ok(Landing::Here);
         };
         let path = resolved.host_path.clone();
         let search = search_after(&resolved);
-        Ok(Self::new(task, path, search, Some(resolved), creds))
+        let there = Self::new(task, path, search, Some(resolved), creds);
+        Ok(Landing::There(Box::new(there)))
     }
 
     /// [`Self::follow`] by way of a second walk along the path, which is also
@@ -560,15 +582,24 @@ impl CheckedPath {
         let search = Some(&mut self.search);
         let resolved = resolve_vfs_symlink_path_impl(&self.path, follow, false, search, self.creds);
         may_search_all(task, &mut self.search, self.creds)?;
+        Self::expanded(task, resolved, self.creds)
+    }
+
+    /// The end of [`Self::expand`], off the stack of the walk.
+    #[inline(never)]
+    fn expanded(
+        task: u64,
+        resolved: Result<(String, Option<PinnedResolved>), i64>,
+        creds: PtraceCreds,
+    ) -> Result<Self, i64> {
         let (path, walked) = resolved?;
         refused_walk(walked.as_ref())?;
-        let search = new_search(0, None);
         let place = walked.as_ref().and_then(|walked| Place::of(&path, walked));
         Ok(Self {
             path,
             walked: walked.map(Box::new),
-            search,
-            creds: self.creds,
+            search: new_search(0, None),
+            creds,
             listed: place.map(|place| Listed::new(task, place)),
         })
     }
