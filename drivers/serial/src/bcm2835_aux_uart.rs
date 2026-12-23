@@ -139,8 +139,9 @@ const RX_DRAIN_MAX: usize = 64;
 /// baud = clock / (8 * (divisor + 1)), rounded to the
 /// nearest divisor as Linux's 8250 core rounds. `None`
 /// when unrepresentable (zero clock/baud, baud above
-/// clock/8, or a divisor wider than the 16-bit
-/// register).
+/// clock/4, which rounds to no step at all, or a
+/// divisor wider than the 16-bit register), where
+/// Linux clips the baud to the supported range.
 pub fn divisor_for(clock_hz: u32, baud: u32) -> Option<u16> {
     if clock_hz == 0 || baud == 0 {
         return None;
