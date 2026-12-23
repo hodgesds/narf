@@ -288,6 +288,93 @@ kernel_test_in!(
     smoke_signal_ptrace_owns_only_its_pending_instance
 );
 
+/// A tracer that answers every forced SIGSEGV with a signal whose frame cannot
+/// be written either is asked again and again, on the same kernel stack.
+#[cfg(feature = "kernel-test")]
+fn smoke_signal_replaced_segv_keeps_the_kernel_stack() -> TestResult {
+    const SIG: u32 = 10;
+    const TRAPS: usize = 8;
+
+    struct Fixture;
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            crate::ptrace::__test_answer_traps(0, 0);
+            crate::ptrace::__test_set_tracer(FAKE_TASK, None);
+            crate::jobctl::__test_reset(FAKE_TASK);
+        }
+    }
+
+    /// No frame can be written. Notes how deep the stack is at each try.
+    #[derive(Default)]
+    struct Frame {
+        args: SyscallArgs,
+        depths: alloc::vec::Vec<usize>,
+    }
+    impl TrapContext for Frame {
+        fn args(&self) -> &SyscallArgs {
+            &self.args
+        }
+        fn set_return(&mut self, _: SyscallReturn) {}
+        fn user_rsp(&self) -> u64 {
+            0
+        }
+        fn rip(&self) -> u64 {
+            0
+        }
+        fn set_rip(&mut self, _: u64) {}
+        fn redirect_to_kernel(&mut self, _: u64, _: u64) -> bool {
+            false
+        }
+        fn returning_to_user(&self) -> bool {
+            true
+        }
+        #[inline(never)]
+        fn deliver_signal(&mut self, _: &crate::SigDeliveryParams) -> bool {
+            let here = 0u8;
+            self.depths
+                .push(core::hint::black_box(&here) as *const u8 as usize);
+            false
+        }
+    }
+
+    with_setup(|| {
+        if call(Syscall::Sigaction.raw(), a1(u64::from(SIG), 0x400000)) != Some(0) {
+            return Err("cannot install a handler");
+        }
+        let shared = crate::handlers::shared_pending_key(FAKE_TASK);
+        if crate::handlers::__test_queue_signal(shared, SIG, -1, 1, 1).is_none() {
+            return Err("cannot queue a signal");
+        }
+        crate::ptrace::__test_set_tracer(FAKE_TASK, Some(FAKE_TASK + 1));
+        let _fixture = Fixture;
+        crate::ptrace::__test_answer_traps(SIG, TRAPS);
+        let mut ctx = Frame::default();
+        if !crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE) {
+            return Err("the signal was not delivered");
+        }
+        // The first trap was for the queued signal, the others for a SIGSEGV.
+        // The one after the last answer stays.
+        if ctx.depths.len() != TRAPS || !crate::ptrace::is_task_ptrace_stopped(FAKE_TASK) {
+            return Err("the tracer was not asked about each forced SIGSEGV");
+        }
+        let captured =
+            crate::ptrace::__test_last_siginfo(FAKE_TASK).ok_or("the last trap has no siginfo")?;
+        if captured[0..4] != 11i32.to_ne_bytes() {
+            return Err("the last trap is not for a SIGSEGV");
+        }
+        let forced = &ctx.depths[1..];
+        if forced.iter().any(|depth| depth.abs_diff(forced[0]) > 256) {
+            return Err("every forced SIGSEGV took more of the kernel stack");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "userspace/signals",
+    smoke_signal_replaced_segv_keeps_the_kernel_stack
+);
+
 // ── Kill ────────────────────────────────────────────────────────────
 // sys_kill(pid, sig): sig>=32 → invalid_op(); else ORs the pending bit
 // and returns ok(0). FAKE_TASK targeting itself is reachable.
