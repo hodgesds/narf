@@ -332,7 +332,15 @@ pub(super) fn validate_socket_create(
             Ok((domain, kind, raw_proto as u32))
         }
         AF_BLUETOOTH => {
-            // `bt_sock_create`: protocol outside [0, BT_MAX_PROTO) → -EINVAL;
+            // `bt_sock_create`: the controllers belong to the initial network
+            // namespace, and the family exists only there.
+            #[cfg(feature = "container")]
+            if crate::namespaces::current_net_ns(task)
+                .is_some_and(|ns| ns.id() != crate::namespaces::initial_net_ns_id())
+            {
+                return Err(EAFNOSUPPORT);
+            }
+            // Protocol outside [0, BT_MAX_PROTO) → -EINVAL;
             // an unregistered protocol → -EPROTONOSUPPORT. Then the per-proto
             // `create`: `hci_sock_create` accepts only SOCK_RAW → otherwise
             // -ESOCKTNOSUPPORT. HCI, L2CAP, SCO and RFCOMM are registered;

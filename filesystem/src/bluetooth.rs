@@ -15,28 +15,31 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 extern crate alloc;
 use alloc::vec::Vec;
 
-/// Handler shape: one mgmt command frame in, zero or more reply frames out.
-pub type MgmtHandler = fn(&[u8]) -> Vec<Vec<u8>>;
+/// Handler shape: one mgmt command frame and whether the socket it came from is
+/// trusted (`HCI_SOCK_TRUSTED`) in, zero or more reply frames out.
+pub type MgmtHandler = fn(&[u8], bool) -> Vec<Vec<u8>>;
 
 // Stored as `MgmtHandler as usize`; 0 means "not installed".
 static MGMT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the mgmt command handler (`narf_bluetooth::mgmt::handle`). Called
+/// Install the mgmt command handler (`narf_bluetooth::mgmt::handle_from`). Called
 /// once during Bluetooth bring-up.
 pub fn install_mgmt_handler(f: MgmtHandler) {
     MGMT_HANDLER.store(f as usize, Ordering::Release);
 }
 
 /// Dispatch a mgmt command frame to the installed handler, returning its
-/// reply frames. `None` if no Bluetooth stack has registered a handler.
-pub fn mgmt_handle(command: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// reply frames. `trusted` says whether the socket was bound with
+/// `CAP_NET_ADMIN`; the handler answers any other one with the read-only
+/// commands alone. `None` if no Bluetooth stack has registered a handler.
+pub fn mgmt_handle(command: &[u8], trusted: bool) -> Option<Vec<Vec<u8>>> {
     let h = MGMT_HANDLER.load(Ordering::Acquire);
     if h == 0 {
         return None;
     }
     // SAFETY: only ever stored as `MgmtHandler as usize` by install_mgmt_handler.
     let f: MgmtHandler = unsafe { core::mem::transmute::<usize, MgmtHandler>(h) };
-    Some(f(command))
+    Some(f(command, trusted))
 }
 
 /// Raw/user HCI channel hooks: send a type-prefixed HCI packet to a
@@ -166,6 +169,25 @@ pub fn install_mgmt_event_sink(sink: MgmtEventSink) -> Option<MgmtEventSink> {
         // SAFETY: only ever stored as `MgmtEventSink as usize`.
         Some(unsafe { core::mem::transmute::<usize, MgmtEventSink>(prev) })
     }
+}
+
+/// Whether the mgmt event `opcode` goes to untrusted sockets too: Linux
+/// `mgmt_untrusted_events` (net/bluetooth/mgmt.c), which tell that an adapter
+/// or its settings, class or name changed. Every other event names remote
+/// devices or carries keys, and goes to trusted sockets only.
+pub fn mgmt_event_untrusted(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        // INDEX_ADDED, INDEX_REMOVED, NEW_SETTINGS, CLASS_OF_DEV_CHANGED,
+        // LOCAL_NAME_CHANGED.
+        0x0004..=0x0008
+            // UNCONF_INDEX_ADDED/REMOVED, NEW_CONFIG_OPTIONS,
+            // EXT_INDEX_ADDED/REMOVED.
+            | 0x001d..=0x0021
+            // EXT_INFO_CHANGED, EXP_FEATURE_CHANGED.
+            | 0x0025
+            | 0x0027
+    )
 }
 
 /// Deliver an already-framed mgmt event to every subscribed mgmt socket.

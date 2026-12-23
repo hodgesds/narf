@@ -310,6 +310,33 @@ pub const HCI_CHANNEL_LOGGING: u16 = 4;
 /// `sockaddr_hci.hci_dev` sentinel meaning "no specific controller" — used by
 /// the mgmt/monitor channels (include/net/bluetooth/hci_sock.h).
 pub const HCI_DEV_NONE: u16 = 0xffff;
+/// HCI packet types on a raw socket (include/net/bluetooth/hci.h).
+const HCI_COMMAND_PKT: u8 = 0x01;
+const HCI_EVENT_PKT: u8 = 0x04;
+/// `sizeof(struct hci_ufilter)`: a 32-bit packet type mask, a 64-bit event
+/// mask, a 16-bit opcode and padding.
+const HCI_FILTER_LEN: usize = 16;
+/// Messages that wait unread on one HCI socket; any more are dropped.
+const HCI_RX_LIMIT: usize = 256;
+/// `hci_sec_filter` (net/bluetooth/hci_sock.c): the packet types, the events
+/// and, by command group and in-group number, the commands that a raw HCI
+/// socket may use without `CAP_NET_RAW`. The commands query the controller,
+/// look for devices or read the state of a link.
+const HCI_SEC_TYPE_MASK: u32 = 0x10;
+const HCI_SEC_EVENT_MASK: u64 = 0x0000_b00c_1000_d9fe;
+const HCI_SEC_OCF_MASK: [[u32; 4]; 6] = [
+    [0, 0, 0, 0],
+    // OGF_LINK_CTL
+    [0xbe00_0006, 0x0000_0001, 0, 0],
+    // OGF_LINK_POLICY
+    [0x0000_5200, 0, 0, 0],
+    // OGF_HOST_CTL
+    [0xaab0_0200, 0x2b40_2aaa, 0x0522_0154, 0],
+    // OGF_INFO_PARAM
+    [0x0000_02be, 0, 0, 0],
+    // OGF_STATUS_PARAM
+    [0x0000_00ea, 0, 0, 0],
+];
 
 /// `sockaddr_nl` body (the bytes after the 2-byte `nl_family`) identifying
 /// the KERNEL as a uevent's sender: `nl_pad=0`, `nl_pid=0` (kernel),
@@ -1875,11 +1902,14 @@ enum SocketState {
     Bluetooth {
         dev: u16,
         channel: u16,
+        /// `HCI_SOCK_TRUSTED`: `bind` ran with `CAP_NET_ADMIN`. A mgmt socket
+        /// without it may only read adapter information.
+        trusted: bool,
         replies: VecDeque<Vec<u8>>,
-        /// Raw `struct hci_filter` from setsockopt(SOL_HCI, HCI_FILTER).
-        /// `None` passes every event (a lenient default); `Some` applies the
-        /// type + event-code masks on recv.
-        filter: Option<Vec<u8>>,
+        /// `struct hci_filter` from setsockopt(SOL_HCI, HCI_FILTER), which
+        /// decides what the `RAW` channel receives. It starts out empty and
+        /// lets nothing through.
+        filter: [u8; HCI_FILTER_LEN],
     },
     /// Connection-oriented AF_BLUETOOTH protocols (L2CAP/RFCOMM/SCO; the
     /// protocol is `self.protocol`). `bound` holds the raw sockaddr body set
@@ -2507,8 +2537,9 @@ impl SocketFile {
             SocketState::Bluetooth {
                 dev: HCI_DEV_NONE,
                 channel: HCI_CHANNEL_RAW,
+                trusted: false,
                 replies: VecDeque::new(),
-                filter: None,
+                filter: [0; HCI_FILTER_LEN],
             }
         } else if domain == AF_BLUETOOTH {
             // L2CAP / RFCOMM / SCO — connection-oriented protocol family.
@@ -4642,6 +4673,7 @@ impl FileOps for SocketFile {
                 SocketOpResult::Ok(n) => Ok(n as usize),
                 SocketOpResult::Err(SockError::WouldBlock) => Err(FsError::WouldBlock),
                 SocketOpResult::Err(SockError::Pipe) => Err(FsError::BrokenPipe),
+                SocketOpResult::Err(SockError::PermDenied) => Err(FsError::OperationNotPermitted),
                 SocketOpResult::Err(_) => Err(FsError::Unsupported),
                 _ => Err(FsError::Unsupported),
             }
@@ -4789,6 +4821,9 @@ impl FileOps for SocketFile {
             const HCIGETDEVINFO: u32 = 0x8004_48d3;
             match cmd {
                 HCIDEVUP | HCIDEVDOWN => {
+                    if !crate::handlers::capable(crate::handlers::CAP_NET_ADMIN) {
+                        return Err(FsError::OperationNotPermitted);
+                    }
                     if narf_filesystem::bluetooth::hci_dev_power(arg as u16, cmd == HCIDEVUP) {
                         return Ok(0);
                     }
@@ -5114,6 +5149,9 @@ impl FileOps for SocketFile {
         }
         if self.domain == AF_NETLINK && !self.netlink_user_inbox.lock().is_empty() {
             return narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+        }
+        if self.domain == AF_BLUETOOTH {
+            self.collect_hci_packets();
         }
         let bits = self.readiness_bits_for_state(&self.state.lock());
         self.ktls_poll_adjust(bits)
@@ -6630,24 +6668,41 @@ impl SocketFile {
     }
 
     /// `bind(sockaddr_hci)` — select the HCI device + channel. Mirrors the
-    /// range checks in `hci_sock_bind`: a malformed address or an unknown
-    /// channel is -EINVAL.
+    /// checks in `hci_sock_bind`: a malformed address or an unknown channel is
+    /// -EINVAL, then a channel the caller has no capability for is -EPERM. The
+    /// controllers belong to the host, so the checks are `capable()`.
     fn bind_bluetooth(&self, addr: &SockAddr) -> SocketOpResult {
         if addr.family != AF_BLUETOOTH || addr.body.len() < 4 {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
         let dev = u16::from_le_bytes([addr.body[0], addr.body[1]]);
         let channel = u16::from_le_bytes([addr.body[2], addr.body[3]]);
-        match channel {
-            HCI_CHANNEL_RAW | HCI_CHANNEL_USER => {}
+        let trusted = crate::handlers::capable(crate::handlers::CAP_NET_ADMIN);
+        let permitted = match channel {
+            // Any user may bind it; the security filter bounds what it does.
+            HCI_CHANNEL_RAW => true,
+            // The user channel names the controller it takes over.
+            HCI_CHANNEL_USER if dev == HCI_DEV_NONE => {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            }
+            HCI_CHANNEL_USER => trusted,
             // Device-independent channels (mgmt/monitor/logging) carry the
             // controller index in-band, so they bind with HCI_DEV_NONE.
             HCI_CHANNEL_CONTROL | HCI_CHANNEL_MONITOR | HCI_CHANNEL_LOGGING => {
                 if dev != HCI_DEV_NONE {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                match channel {
+                    // Untrusted users get the restricted mgmt interface.
+                    HCI_CHANNEL_CONTROL => true,
+                    HCI_CHANNEL_MONITOR => crate::handlers::capable(crate::handlers::CAP_NET_RAW),
+                    _ => trusted,
+                }
             }
             _ => return SocketOpResult::Err(SockError::InvalidArg),
+        };
+        if !permitted {
+            return SocketOpResult::Err(SockError::PermDenied);
         }
         // Binding the monitor channel replays a NEW_INDEX packet per
         // controller (btmon's initial adapter list).
@@ -6662,11 +6717,17 @@ impl SocketFile {
                 SocketState::Bluetooth {
                     dev: d,
                     channel: c,
+                    trusted: t,
                     replies,
                     ..
                 } => {
+                    // What is queued was meant for the old binding.
+                    if (*d, *c) != (dev, channel) {
+                        replies.clear();
+                    }
                     *d = dev;
                     *c = channel;
+                    *t = trusted;
                     replies.extend(replay);
                     SocketOpResult::Ok(0)
                 }
@@ -6680,7 +6741,8 @@ impl SocketFile {
     }
 
     /// Fan an asynchronous mgmt event (INDEX_ADDED / NEW_SETTINGS) out to every
-    /// open mgmt socket (HCI_CHANNEL_CONTROL). Installed into the filesystem
+    /// open mgmt socket (HCI_CHANNEL_CONTROL); one that is not trusted gets
+    /// only the events meant for it. Installed into the filesystem
     /// broker so the native stack can publish without depending on this crate.
     fn broadcast_bluetooth_mgmt(event: &[u8]) {
         let targets: Vec<Arc<Self>> = {
@@ -6688,19 +6750,99 @@ impl SocketFile {
             sockets.retain(|weak| weak.strong_count() != 0);
             sockets.iter().filter_map(Weak::upgrade).collect()
         };
+        let untrusted_too = matches!(
+            event,
+            [lo, hi, ..] if narf_filesystem::bluetooth::mgmt_event_untrusted(
+                u16::from_le_bytes([*lo, *hi])
+            )
+        );
         let mut delivered = false;
         for socket in targets {
             let mut state = socket.state.lock();
             if let SocketState::Bluetooth {
-                channel, replies, ..
+                channel,
+                trusted,
+                replies,
+                ..
             } = &mut *state
             {
-                if *channel == HCI_CHANNEL_CONTROL && replies.len() < 256 {
+                if *channel == HCI_CHANNEL_CONTROL
+                    && (*trusted || untrusted_too)
+                    && replies.len() < HCI_RX_LIMIT
+                {
                     replies.push_back(event.to_vec());
                     delivered = true;
                 }
             }
         }
+        if delivered {
+            narf_net::readiness::notify(0);
+        }
+    }
+
+    /// Move what the controller of this raw or user socket has queued to the
+    /// sockets bound to it, this one included. The mgmt and monitor channels
+    /// name no controller.
+    fn collect_hci_packets(&self) {
+        let dev = match &*self.state.lock() {
+            SocketState::Bluetooth { dev, .. } => *dev,
+            _ => HCI_DEV_NONE,
+        };
+        if dev != HCI_DEV_NONE {
+            Self::distribute_hci_packets(dev);
+        }
+    }
+
+    /// Give every raw and user socket of controller `dev` its own copy of the
+    /// next packets the controller has queued (`hci_send_to_sock`), a raw
+    /// socket only of those its filter takes. A packet that no socket takes is
+    /// gone. One caller moves packets at a time, so that each socket gets them
+    /// in order; another one finds them in its queue after the wake.
+    fn distribute_hci_packets(dev: u16) {
+        static MOVING: AtomicBool = AtomicBool::new(false);
+        if MOVING.swap(true, Ordering::Acquire) {
+            return;
+        }
+        let packets: Vec<Vec<u8>> =
+            core::iter::from_fn(|| narf_filesystem::bluetooth::hci_drain(dev))
+                .take(64)
+                .collect();
+        let mut delivered = false;
+        if !packets.is_empty() {
+            let targets: Vec<Arc<Self>> = BLUETOOTH_SOCKETS
+                .lock()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            for socket in targets {
+                let mut state = socket.state.lock();
+                let SocketState::Bluetooth {
+                    dev: bound,
+                    channel,
+                    filter,
+                    replies,
+                    ..
+                } = &mut *state
+                else {
+                    continue;
+                };
+                if *bound != dev {
+                    continue;
+                }
+                for packet in &packets {
+                    let wanted = match *channel {
+                        HCI_CHANNEL_USER => true,
+                        HCI_CHANNEL_RAW => Self::hci_filter_passes(filter, packet),
+                        _ => false,
+                    };
+                    if wanted && replies.len() < HCI_RX_LIMIT {
+                        replies.push_back(packet.clone());
+                        delivered = true;
+                    }
+                }
+            }
+        }
+        MOVING.store(false, Ordering::Release);
         if delivered {
             narf_net::readiness::notify(0);
         }
@@ -6718,13 +6860,15 @@ impl SocketFile {
             SocketOp::Bind { addr } => self.bind_bluetooth(&addr),
             SocketOp::GetSockName => SocketOpResult::Addr(self.bluetooth_sockaddr()),
             SocketOp::GetPeerName => SocketOpResult::Err(SockError::NotConnected),
-            // SOL_HCI(0) / HCI_FILTER(2): store the raw struct hci_filter for
-            // the raw/user channel recv path. Other options fall through to the
+            // SOL_HCI(0) / HCI_FILTER(2): store the struct hci_filter for the
+            // raw channel recv path, cut down to the security filter for a
+            // caller without CAP_NET_RAW. Other options fall through to the
             // generic handler.
             SocketOp::SetSockOpt { level, name, value } if level == 0 && name == 2 => {
+                let net_raw = crate::handlers::capable(crate::handlers::CAP_NET_RAW);
                 let mut state = self.state.lock();
                 if let SocketState::Bluetooth { filter, .. } = &mut *state {
-                    *filter = Some(value.to_vec());
+                    *filter = Self::hci_filter_update(*filter, value, net_raw);
                     SocketOpResult::Ok(0)
                 } else {
                     SocketOpResult::Err(SockError::InvalidArg)
@@ -6733,19 +6877,27 @@ impl SocketFile {
             SocketOp::SetSockOpt { level, name, value } => {
                 self.handle_setsockopt(level, name, value)
             }
-            SocketOp::GetSockOpt { level, name, buf } => self.handle_getsockopt(level, name, buf),
-            SocketOp::Recv { buf, flags } => {
-                let (channel, dev, filter) = match &*self.state.lock() {
+            // `hci_sock_getsockopt`: only a raw socket has a filter to report.
+            SocketOp::GetSockOpt { level, name, buf } if level == 0 && name == 2 => {
+                match &*self.state.lock() {
                     SocketState::Bluetooth {
-                        channel,
-                        dev,
+                        channel: HCI_CHANNEL_RAW,
                         filter,
                         ..
-                    } => (*channel, *dev, filter.clone()),
-                    _ => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                let message = if channel == HCI_CHANNEL_CONTROL || channel == HCI_CHANNEL_MONITOR {
-                    // mgmt / monitor: drain the per-socket reply/event queue.
+                    } => {
+                        let n = buf.len().min(HCI_FILTER_LEN);
+                        buf[..n].copy_from_slice(&filter[..n]);
+                        SocketOpResult::OptValue { n }
+                    }
+                    _ => SocketOpResult::Err(SockError::BadFdState),
+                }
+            }
+            SocketOp::GetSockOpt { level, name, buf } => self.handle_getsockopt(level, name, buf),
+            SocketOp::Recv { buf, flags } => {
+                // Raw/user: the controller's packets come through the
+                // socket's own queue, like mgmt and monitor messages.
+                self.collect_hci_packets();
+                let message = {
                     let mut state = self.state.lock();
                     match &mut *state {
                         SocketState::Bluetooth { replies, .. } => {
@@ -6757,22 +6909,6 @@ impl SocketFile {
                         }
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }
-                } else {
-                    // Raw/user: drain the controller's HCI events, skipping any
-                    // the socket's filter rejects (bounded to avoid spinning).
-                    let mut found = None;
-                    for _ in 0..64 {
-                        match narf_filesystem::bluetooth::hci_drain(dev) {
-                            Some(pkt) => {
-                                if Self::hci_filter_passes(filter.as_deref(), &pkt) {
-                                    found = Some(pkt);
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    found
                 };
                 match message {
                     Some(message) => {
@@ -6793,8 +6929,13 @@ impl SocketFile {
                 }
             }
             SocketOp::Send { buf, .. } => {
-                let channel = match &*self.state.lock() {
-                    SocketState::Bluetooth { channel, .. } => *channel,
+                let (channel, dev, trusted) = match &*self.state.lock() {
+                    SocketState::Bluetooth {
+                        channel,
+                        dev,
+                        trusted,
+                        ..
+                    } => (*channel, *dev, *trusted),
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
                 if channel == HCI_CHANNEL_CONTROL {
@@ -6806,22 +6947,32 @@ impl SocketFile {
                     // The native BT stack (narf-bluetooth) installs the mgmt
                     // handler via the filesystem broker at boot; without it the
                     // channel accepts commands but produces no reply.
-                    if let Some(replies) = narf_filesystem::bluetooth::mgmt_handle(buf) {
+                    if let Some(replies) = narf_filesystem::bluetooth::mgmt_handle(buf, trusted) {
                         let mut state = self.state.lock();
                         if let SocketState::Bluetooth { replies: queue, .. } = &mut *state {
-                            queue.extend(replies);
+                            let room = HCI_RX_LIMIT.saturating_sub(queue.len());
+                            queue.extend(replies.into_iter().take(room));
                         }
                     }
                     // Wake any poller parked on this fd; recv drains the queue.
                     narf_net::readiness::notify(0);
                     SocketOpResult::Ok(buf.len() as u64)
                 } else {
+                    // `hci_sock_sendmsg`: no HCI packet is shorter than 4 bytes.
+                    if buf.len() < 4 {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    // `bind` checked the user channel; a raw socket may send
+                    // the commands of the security filter, and anything else
+                    // with CAP_NET_RAW.
+                    if channel == HCI_CHANNEL_RAW
+                        && !Self::hci_sec_command(buf)
+                        && !crate::handlers::capable(crate::handlers::CAP_NET_RAW)
+                    {
+                        return SocketOpResult::Err(SockError::PermDenied);
+                    }
                     // Raw/user channel: forward the type-prefixed HCI packet to
                     // the bound controller's transport.
-                    let dev = match &*self.state.lock() {
-                        SocketState::Bluetooth { dev, .. } => *dev,
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
                     let _ = narf_filesystem::bluetooth::hci_send(dev, buf);
                     SocketOpResult::Ok(buf.len() as u64)
                 }
@@ -6831,29 +6982,63 @@ impl SocketFile {
         }
     }
 
+    /// Whether `packet` is a command that `hci_sec_filter` lets a raw socket
+    /// send without CAP_NET_RAW. The opcode is a 6-bit group and a 10-bit
+    /// number in it, of which the filter looks at the low 7 bits.
+    fn hci_sec_command(packet: &[u8]) -> bool {
+        let &[HCI_COMMAND_PKT, lo, hi, ..] = packet else {
+            return false;
+        };
+        let opcode = u16::from_le_bytes([lo, hi]);
+        let (ogf, ocf) = (usize::from(opcode >> 10), usize::from(opcode & 0x7f));
+        HCI_SEC_OCF_MASK
+            .get(ogf)
+            .is_some_and(|mask| mask[ocf >> 5] & (1u32 << (ocf & 31)) != 0)
+    }
+
+    /// setsockopt(SOL_HCI, HCI_FILTER): `value` over the filter `old`, of which
+    /// a short value replaces only the start. Without CAP_NET_RAW (`net_raw`)
+    /// the result takes no more than `hci_sec_filter` does.
+    fn hci_filter_update(
+        old: [u8; HCI_FILTER_LEN],
+        value: &[u8],
+        net_raw: bool,
+    ) -> [u8; HCI_FILTER_LEN] {
+        let mut filter = old;
+        let n = value.len().min(HCI_FILTER_LEN);
+        filter[..n].copy_from_slice(&value[..n]);
+        if !net_raw {
+            let (types, events) = Self::hci_filter_masks(&filter);
+            filter[..4].copy_from_slice(&(types & HCI_SEC_TYPE_MASK).to_le_bytes());
+            filter[4..12].copy_from_slice(&(events & HCI_SEC_EVENT_MASK).to_le_bytes());
+        }
+        filter
+    }
+
+    /// The packet type mask and the event mask of a `struct hci_filter`.
+    fn hci_filter_masks(f: &[u8; HCI_FILTER_LEN]) -> (u32, u64) {
+        (
+            u32::from_le_bytes([f[0], f[1], f[2], f[3]]),
+            u64::from_le_bytes([f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]]),
+        )
+    }
+
     /// Apply a `struct hci_filter` to a type-prefixed HCI packet: pass when the
     /// packet type is set in `type_mask` and (for events) the event code is set
-    /// in `event_mask`. `None`/short filter passes everything. Mirrors Linux
-    /// `hci_sock.c` `hci_test_bit` checks in `hci_sock_recvmsg`.
-    fn hci_filter_passes(filter: Option<&[u8]>, pkt: &[u8]) -> bool {
-        let Some(f) = filter else { return true };
-        if f.len() < 4 || pkt.is_empty() {
-            return true;
-        }
-        let type_mask = u32::from_le_bytes([f[0], f[1], f[2], f[3]]);
-        let ptype = pkt[0] as u32;
-        if ptype < 32 && type_mask & (1 << ptype) == 0 {
+    /// in `event_mask`. Like `is_filtered_packet` in `hci_sock.c`, a type or
+    /// code past the end of its mask is looked up by its low bits.
+    fn hci_filter_passes(filter: &[u8; HCI_FILTER_LEN], pkt: &[u8]) -> bool {
+        let (types, events) = Self::hci_filter_masks(filter);
+        let Some(&ptype) = pkt.first() else {
+            return false;
+        };
+        if types & (1u32 << (ptype & 31)) == 0 {
             return false;
         }
-        // Event packets (0x04): also gate on the 64-bit event-code mask.
-        if pkt[0] == 0x04 && pkt.len() >= 2 && f.len() >= 12 {
-            let event_mask = u64::from_le_bytes(f[4..12].try_into().unwrap_or([0; 8]));
-            let code = pkt[1] as u64;
-            if code < 64 && event_mask & (1 << code) == 0 {
-                return false;
-            }
-        }
-        true
+        ptype != HCI_EVENT_PKT
+            || pkt
+                .get(1)
+                .is_some_and(|code| events & (1u64 << (code & 63)) != 0)
     }
 
     /// Connection-oriented AF_BLUETOOTH dispatcher (L2CAP/RFCOMM/SCO). bind
@@ -16496,6 +16681,65 @@ kernel_test_in!(
     "userspace/socket",
     smoke_socket_mutation_ioctl_needs_net_admin
 );
+
+/// `hci_sec_filter`: what a raw HCI socket may ask for and send without
+/// CAP_NET_RAW.
+fn smoke_socket_hci_security_filter() -> TestResult {
+    const EMPTY: [u8; HCI_FILTER_LEN] = [0; HCI_FILTER_LEN];
+    let update = |value: &[u8], net_raw| SocketFile::hci_filter_update(EMPTY, value, net_raw);
+    let passes = SocketFile::hci_filter_passes;
+    // Command Complete (0x0e), Link Key Notification (0x18), ACL data, and a
+    // vendor event past the end of the 64-bit mask.
+    let complete = [HCI_EVENT_PKT, 0x0e, 0x01, 0x00];
+    let link_key = [HCI_EVENT_PKT, 0x18, 0x01, 0x00];
+    let vendor = [HCI_EVENT_PKT, 0xff, 0x01, 0x00];
+    let acl = [0x02, 0x00, 0x00, 0x00];
+
+    if passes(&EMPTY, &complete) {
+        return TestResult::Fail("a socket that set no filter received an event");
+    }
+    let everything = update(&[0xff; HCI_FILTER_LEN], true);
+    if ![complete, link_key, vendor, acl]
+        .iter()
+        .all(|packet| passes(&everything, packet))
+    {
+        return TestResult::Fail("the filter of a CAP_NET_RAW caller was cut down");
+    }
+    let bounded = update(&[0xff; HCI_FILTER_LEN], false);
+    if !passes(&bounded, &complete) {
+        return TestResult::Fail("Command Complete must pass without CAP_NET_RAW");
+    }
+    if [link_key, vendor, acl]
+        .iter()
+        .any(|packet| passes(&bounded, packet))
+    {
+        return TestResult::Fail("the security filter let a restricted packet through");
+    }
+    // A short value sets the start of the filter and leaves the rest empty.
+    if passes(&update(&[0xff; 4], false), &complete) {
+        return TestResult::Fail("a short filter passed an event it does not name");
+    }
+
+    // Inquiry, Read Local Name, Read BD_ADDR, Read RSSI.
+    for opcode in [0x0401u16, 0x0c14, 0x1009, 0x1405] {
+        let [lo, hi] = opcode.to_le_bytes();
+        if !SocketFile::hci_sec_command(&[HCI_COMMAND_PKT, lo, hi, 0]) {
+            return TestResult::Fail("a query command was refused");
+        }
+    }
+    // Create Connection, Reset, a LE and a vendor command.
+    for opcode in [0x0405u16, 0x0c03, 0x200b, 0xfc01] {
+        let [lo, hi] = opcode.to_le_bytes();
+        if SocketFile::hci_sec_command(&[HCI_COMMAND_PKT, lo, hi, 0]) {
+            return TestResult::Fail("a control command passed the security filter");
+        }
+    }
+    if SocketFile::hci_sec_command(&acl) {
+        return TestResult::Fail("ACL data passed the security filter");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_socket_hci_security_filter);
 
 fn smoke_unregistered_netlink_kernel_send_is_refused() -> TestResult {
     let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, 31);
