@@ -2284,6 +2284,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             Some(inode) => inode,
             None => self.read_inode(inode_no).await?,
         };
+        // Older orphans released since the node dropped have left the list
+        // this inode's `i_dtime` links into; it is written while its blocks
+        // go, and must not name one of them.
+        if let Some(next) = self.next_orphan(inode_no) {
+            inode.dtime = next;
+        }
         // Linked again while open (`linkat` of an `O_TMPFILE`): it lives on,
         // off the orphan record.
         if inode.links_count != 0 {
