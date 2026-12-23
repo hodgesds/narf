@@ -1711,6 +1711,17 @@ fn default_policy_boxed() -> Box<dyn Scheduler> {
     }
 }
 
+/// Reinstall the boot-default policy, displacing whatever a test
+/// installed. `__reset_queues_for_test` calls this so each smoke
+/// starts from the policy the box booted with (`eevdf` unless a
+/// `sched_policy=` boot arg chose otherwise) instead of inheriting
+/// the previous smoke's install — a leaked `class` restore used to
+/// make the next smoke's boot-default assertion fail, and a leaked
+/// custom policy silently redefined every later dispatch.
+pub(crate) fn reinstall_default_for_test() {
+    let _ = install_boxed_policy(default_policy_boxed());
+}
+
 pub(crate) fn install_default_if_unset() {
     if CPU_SCHEDULERS.iter().all(|slot| slot.lock().is_some()) {
         return;
