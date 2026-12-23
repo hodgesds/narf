@@ -74,8 +74,8 @@ pub const fn layout(stack_top: u64, fp_bytes: u64) -> Layout {
     let rsp = (fpstate.wrapping_sub(FRAME_BYTES) & !0xF).wrapping_sub(8);
     Layout {
         rsp,
-        uc: rsp + 8,
-        info: rsp + 8 + UCONTEXT_BYTES,
+        uc: rsp.wrapping_add(8),
+        info: rsp.wrapping_add(8 + UCONTEXT_BYTES),
         fpstate,
     }
 }
