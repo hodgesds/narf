@@ -401,6 +401,10 @@ fn smoke_abi_path_fstatfs_reroots_chrooted_fd_path() -> TestResult {
                 alloc::sync::Arc::new(narf_filesystem::SysFs::new()),
             )
             .map_err(|_| "visible sysfs mount setup failed")?;
+        // The new root is a directory, as `chroot` asks for.
+        let root = registry()
+            .mount(&auth, "/abi-statfs-root", MemFs::new("statfs-root"))
+            .map_err(|_| "root mount setup failed")?;
         let rooted = registry()
             .mount(
                 &auth,
@@ -433,6 +437,7 @@ fn smoke_abi_path_fstatfs_reroots_chrooted_fd_path() -> TestResult {
         })();
         crate::handlers::__test_root_dir_reset();
         let _ = registry().unmount(&rooted, "/abi-statfs-root/abi-statfs-visible");
+        let _ = registry().unmount(&root, "/abi-statfs-root");
         let _ = registry().unmount(&visible, "/abi-statfs-visible");
         result
     })

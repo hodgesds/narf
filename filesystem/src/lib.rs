@@ -5591,10 +5591,67 @@ async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Op
             // This never publishes a negative dentry for the name.
             let mut current = covering.root.clone();
             for component in rel.split('/').filter(|c| !c.is_empty()) {
-                current = attach_child_dentry(&current, component, None)?;
+                current = mountpoint_component(&current, component).await?;
             }
             Some(current)
         }
+    }
+}
+
+/// The child `name` of `parent` on the way to a mountpoint: the entry that the
+/// filesystem has there, or a placeholder. `None` when the filesystem could not
+/// say.
+///
+/// [`attach_child_dentry`] for a caller that can wait. A disk filesystem
+/// answers no synchronous lookup, and `/dev`, mounted before the root was, has
+/// no mountpoint recorded either: without this no walk could leave it.
+async fn mountpoint_component(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentry>> {
+    match pathwalk::cached_child(parent, name) {
+        Some(cached) if !cached.is_negative() => return Some(cached),
+        Some(_) => return attach_placeholder(parent, name, None),
+        None if parent.is_mountpoint_placeholder() => {
+            return attach_placeholder(parent, name, None);
+        }
+        None => {}
+    }
+    let parent_dir = parent.directory()?;
+    if !parent_dir.admits_caller() {
+        // Not asked for a name. Nor does the placeholder go into the cache, as
+        // there may be such a name.
+        let dir = mountpoint_placeholder_dir();
+        return Some(pathwalk::reference_mountpoint_placeholder(
+            parent, name, dir,
+        ));
+    }
+    let token = pathwalk::lookup_token(parent, name);
+    match parent_dir.lookup_dir_async(name).await {
+        Ok(directory) => {
+            return Some(
+                token
+                    .and_then(|token| {
+                        pathwalk::cache_directory(parent, name, token, directory.clone())
+                    })
+                    .unwrap_or_else(|| pathwalk::reference_directory(parent, name, directory)),
+            );
+        }
+        Err(FsError::NotFound) => {}
+        // Only the synchronous lookup knows directories here.
+        Err(FsError::Unsupported) => return attach_child_dentry(parent, name, None),
+        Err(_) => return None,
+    }
+    match parent_dir.lookup_async(name).await {
+        Ok(file) => {
+            let file_type = file.stat().mode.file_type;
+            Some(
+                token
+                    .and_then(|token| {
+                        pathwalk::cache_file(parent, name, token, file.clone(), file_type)
+                    })
+                    .unwrap_or_else(|| pathwalk::reference_file(parent, name, file, file_type)),
+            )
+        }
+        Err(FsError::NotFound) => attach_placeholder(parent, name, None),
+        Err(_) => None,
     }
 }
 
@@ -9816,6 +9873,17 @@ fn attach_child_dentry(
             Err(_) => return None,
         }
     }
+    attach_placeholder(parent, name, leaf_fs)
+}
+
+/// [`attach_child_dentry`] once the covering filesystem is known not to have
+/// the name.
+fn attach_placeholder(
+    parent: &Arc<Dentry>,
+    name: &str,
+    leaf_fs: Option<&dyn FsInstance>,
+) -> Option<Arc<Dentry>> {
+    let parent_dir = parent.directory()?;
     // Absent in the covering filesystem: synthesise the placeholder,
     // invalidating any negative entry for the name first.
     let guard = pathwalk::begin_mountpoint_attach(parent_dir.as_ref(), name);

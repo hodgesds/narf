@@ -2386,8 +2386,11 @@ descended (and, as a final component, stands) as a placeholder
 directory on the covering mount. Crossing into a file-rooted mount
 classifies as a leaf, not a directory. Follow-up derives the
 covering mount by path when no parent is recorded in the table
-(boot-order orphans) and rebuilds the placeholder chain when the
-recorded mountpoint was dropped. Known limits: renaming an ancestor
+(boot-order orphans) and rebuilds the chain of dentries down to the
+mountpoint when none was recorded or the recorded one was dropped. It
+waits for the covering filesystem's asynchronous lookups there: a disk
+filesystem answers no other, so attaching on one may record no
+mountpoint. Known limits: renaming an ancestor
 of a mountpoint does not update mount paths (the string funnel and
 the consult then disagree about where the mount is, as they did for
 real mountpoints), and a placeholder shared by several namespaces
