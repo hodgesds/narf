@@ -1200,6 +1200,14 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn euid(&self) -> Option<u32>;   // current_euid()
+fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
+fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
+fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
+pub trait NetNs: Send + Sync + Debug {
+    fn id(&self) -> u64;                 // 0: initial namespace
+    fn capable(&self, cap: u32) -> bool; // ns_capable(net->user_ns, cap), now
+}
 fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
     -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
@@ -4156,9 +4164,17 @@ removed, new ones created with `added(dev, n)` run for each
 (`rx_queue_add_kobject` → `rx_queue_default_mask`); other `queues/`
 entries are not touched. Ethernet
 interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
-also controls them through sockets, ioctl, and rtnetlink); `/dev/net/tun` is
-reserved for a future implemented TUN/TAP backend and is not synthesized as an
-inert device.
+also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
+(`devfs_misc::DevTun`, mode 0666) makes a file per open, which keeps the
+opener's network namespace (`IoctlContext::net_ns`). The device core is reached
+through `install_tun_hooks(TunHooks { set_iff, detach, read, write,
+set_persist, set_owner_group, readable })`: `set_iff(name, flags,
+&TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
+who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
+device by that id until its last close calls `detach(id)`. A file without a
+device answers EBADFD, a second `TUNSETIFF` EEXIST; `TUNSETOWNER` and
+`TUNSETGROUP` take ids of the caller's user namespace (`make_kuid`, EINVAL
+without a mapping).
 The bounded boot udev replay begins at the first completed late device
 projection and never advances past already-queued ADD events when another
 projection completes. This lets independently registered DRM and block

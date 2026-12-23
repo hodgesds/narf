@@ -278,6 +278,7 @@ mod abi_timens_tests;
 mod abi_timer_signal_tests;
 mod abi_truncate_unmap_tests;
 mod abi_tstamp_tests;
+mod abi_tun_tests;
 mod abi_uaccess_tests;
 mod abi_udev_protocol_tests;
 mod abi_udp_gso_tests;

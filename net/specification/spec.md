@@ -724,9 +724,11 @@ under the registry lock and invokes it after releasing the lock, matching the
 re-entry rules of `register`.
 
 Removing an interface also discards its IPv4 address, mask, gateway and DNS
-binding, along with its UDP socket state and pending ARP work. Re-registering
-the same name starts without the removed device's binding; another
-interface's configuration is unaffected.
+binding, along with its UDP socket state and pending ARP work. Its IPv4 and
+IPv6 addresses, the routes out of it, its IPv6 neighbours, routers and packets
+waiting for one, and its bridge port (`br_device_event`) go too. Re-registering
+the same name starts without any of these; another interface's configuration is
+unaffected.
 
 `retire_for_rebind(name)` handles a driver recovery that Linux performs
 without unregistering the `net_device` (mac80211 `ieee80211_restart_hw`). It
@@ -3114,6 +3116,25 @@ nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
 registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/macvlan/vxlan kinds).
+
+### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
+
+`tun_set_iff(name, flags, &TunCaller) -> (id, name)` runs under `rtnl_lock` in
+the network namespace the tun file was opened in. A device of that namespace is
+attached to: -EBUSY with `IFF_TUN_EXCL`, -EINVAL for another kind or another
+`IFF_MULTI_QUEUE`, -EPERM when it was given to a user or group the caller is not
+(`tun_not_capable`; CAP_NET_ADMIN over the namespace passes, and a device given
+to nobody has no limit), -EBUSY when a single-queue device has its file, -E2BIG
+past 256 files. Otherwise the device is created, which needs CAP_NET_ADMIN
+(-EPERM) and a name `dev_valid_name` takes (-EINVAL); interface names are unique
+across namespaces, so one in use elsewhere is -EEXIST. `tun_detach(id)` ends an
+attachment: with the last one the queued packets go, and the device too unless
+`tun_set_persist` kept it; a kept device has no carrier until a file attaches
+again. The devices of a network namespace are deleted with it. `RTNLGRP_LINK`
+gets an `RTM_NEWLINK` for a device created and an `RTM_DELLINK` for one removed.
+
+`iface::try_register*` refuse a `%d` template whose name would pass `IFNAMSIZ`
+with -ENFILE.
 
 ### CAN devices and PF_CAN (`can`, Linux `net/can`, `drivers/net/can`)
 

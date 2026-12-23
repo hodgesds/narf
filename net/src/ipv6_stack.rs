@@ -596,6 +596,17 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     PMTU.lock().retain(|(ns, _), _| *ns != net_ns_id);
 }
 
+/// Drop the packets that wait for a neighbour on an interface that is
+/// unregistered.
+pub(crate) fn remove_interface(iface_name: &str) {
+    PENDING_UDP6
+        .lock()
+        .retain(|packet| packet.iface != iface_name);
+    PENDING_ICMP6
+        .lock()
+        .retain(|packet| packet.iface != iface_name);
+}
+
 #[doc(hidden)]
 pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16]) -> bool {
     queue_udp6(PendingUdp6 {

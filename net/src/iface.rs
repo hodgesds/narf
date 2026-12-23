@@ -1315,16 +1315,17 @@ pub fn register_loopback_iface() {
 /// pattern the name `dev_alloc_name` chose. Drivers address their device by
 /// the returned name afterwards.
 pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
-    register_infallible(register_inner(name, mac, send, None, None, 0))
+    register_infallible(register_inner(name, mac, send, None, None, 0, false))
 }
 
 /// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
 /// the next free index, another one that index (`dev_index_reserve`:
 /// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
 /// `NETDEV_REGISTER` notifier's errno unregisters the new device again
-/// (`unregister_netdevice_queue`) and is returned.
+/// (`unregister_netdevice_queue`) and is returned. A `%d` pattern with no
+/// unit number left that fits in `IFNAMSIZ` is -ENFILE (`__dev_alloc_name`).
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
-    register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
+    register_inner(name, mac, send, None, None, ifindex, true).map_err(|(_, e)| e)
 }
 
 /// The name a registration gave, also when a `NETDEV_REGISTER` notifier
@@ -1355,6 +1356,7 @@ pub fn register_with_driver(
         None,
         Some((driver, driver_version, bus_info)),
         0,
+        false,
     ))
 }
 
@@ -1374,6 +1376,7 @@ pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCt
         Some((cookie, send)),
         None,
         0,
+        false,
     ))
 }
 
@@ -1393,6 +1396,7 @@ pub fn try_register_with_context(
         Some((cookie, send)),
         None,
         ifindex,
+        true,
     )
     .map_err(|(_, e)| e)
 }
@@ -1427,7 +1431,9 @@ fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
 
 /// `register_netdevice`. `Err` carries the name with the errno of a
 /// refused registration (`ifindex` taken: no device was made; a
-/// `NETDEV_REGISTER` veto: the device was unregistered again).
+/// `NETDEV_REGISTER` veto: the device was unregistered again). `fallible`
+/// callers report the errno; a pattern whose name would not fit in
+/// `IFNAMSIZ` is refused for them only, as the others go on using the name.
 fn register_inner(
     name: &str,
     mac: [u8; 6],
@@ -1435,9 +1441,12 @@ fn register_inner(
     send_context: Option<(u64, SendCtxFn)>,
     driver_info: Option<(&'static str, Option<&'static str>, String)>,
     requested_ifindex: u32,
+    fallible: bool,
 ) -> Result<String, (String, i32)> {
     const EBUSY: i32 = 16;
     const EINVAL: i32 = 22;
+    const ENFILE: i32 = 23;
+    const IFNAMSIZ: usize = 16;
     let _capture = monitor::PUBLISH.lock();
     let enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
@@ -1459,6 +1468,9 @@ fn register_inner(
     let name = {
         let mut reserved = RESERVED.lock();
         let name = alloc_name(v, &reserved, name, Some(mac));
+        if fallible && enumerated_name && name.len() >= IFNAMSIZ {
+            return Err((name, ENFILE));
+        }
         // Registering a reserved name consumes the reservation.
         reserved.retain(|held| *held != name);
         name
@@ -1716,7 +1728,19 @@ pub fn unregister(name: &str) -> bool {
             crate::xps::netdev_xps_release(old.ifindex);
             crate::macsec::netdev_unregister(old);
         }
+        // `br_device_event` NETDEV_UNREGISTER.
+        if let Some(bridge) = crate::bridge::bridge_of_port(name) {
+            let _ = crate::bridge::remove_port(&bridge, name);
+        }
         crate::ipv4::remove_interface_binding(name);
+        // `inetdev_destroy` / `addrconf_ifdown`: addresses, routes and
+        // neighbours.
+        crate::ifaddr::remove_interface(name);
+        crate::route::remove_interface(name);
+        crate::ipv6::addrs::remove_interface(name);
+        crate::ipv6::route::remove_interface(name);
+        crate::ipv6::ndp::remove_interface(name);
+        crate::ipv6_stack::remove_interface(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);

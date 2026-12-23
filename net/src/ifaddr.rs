@@ -157,6 +157,14 @@ pub fn iface_del_addr(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
     }
 }
 
+/// Forget the addresses of an interface that is unregistered. Its connected
+/// routes go with [`crate::route::remove_interface`].
+pub(crate) fn remove_interface(iface_name: &str) {
+    IFACE_ADDRS
+        .lock()
+        .retain(|addrs| addrs.iface_name != iface_name);
+}
+
 /// Return a snapshot of all IPv4 addresses on the named interface.
 pub fn iface_addrs(iface_name: &str) -> Vec<IfaceAddr> {
     let g = IFACE_ADDRS.lock();

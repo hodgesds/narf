@@ -1242,6 +1242,17 @@ pub trait RemoteMm: Send + Sync + core::fmt::Debug {
     fn identity(&self) -> u64;
 }
 
+/// The network namespace of an ioctl's or an open's caller
+/// ([`IoctlContext::net_ns`]), kept by a file that belongs to it (Linux
+/// `get_net(current->nsproxy->net_ns)`).
+pub trait NetNs: Send + Sync + core::fmt::Debug {
+    /// Its id in the network layer; 0 is the initial namespace.
+    fn id(&self) -> u64;
+    /// Linux `ns_capable(net->user_ns, cap)` for the task that is calling
+    /// now, which need not be the one that opened the file.
+    fn capable(&self, cap: u32) -> bool;
+}
+
 /// `read(2)` and `write(2)` of a file whose requests hold pointers to other
 /// memory of the caller's, like `/dev/sg*`: it gets the caller's buffer as it
 /// is, and the memory through `context`. Both return a count, or an errno;
@@ -1284,6 +1295,30 @@ pub trait IoctlContext: Sync {
     /// key claim is recorded for. `None` when the context has no task
     /// credentials (no claim then matches).
     fn fsuid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_euid()`, as an id of the initial user namespace. `None`
+    /// when the context has no task credentials.
+    fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
+    /// one of its supplementary groups. Fail-closed default.
+    fn in_egroup(&self, _gid: u32) -> bool {
+        false
+    }
+    /// Linux `make_kuid(current_user_ns(), uid)`: the caller's `uid` as an
+    /// id of the initial user namespace; `None` for one with no mapping.
+    fn make_kuid(&self, _uid: u32) -> Option<u32> {
+        None
+    }
+    /// Linux `make_kgid(current_user_ns(), gid)`; see [`Self::make_kuid`].
+    fn make_kgid(&self, _gid: u32) -> Option<u32> {
+        None
+    }
+    /// The calling task's network namespace. `None` when the context has no
+    /// task.
+    fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         None
     }
     /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by

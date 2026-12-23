@@ -253,6 +253,12 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
         .retain(|route| route.net_ns_id != net_ns_id);
 }
 
+/// Drop every route out of an interface that is unregistered (Linux
+/// `fib_flush` after `fib_sync_down_dev`).
+pub(crate) fn remove_interface(iface_name: &str) {
+    ROUTE_TABLE.lock().retain(|route| route.iface != iface_name);
+}
+
 /// Re-home every route whose egress device is being moved to another network
 /// namespace. Called in the same interface-admin transaction as ownership.
 pub(crate) fn move_iface_routes(iface_name: &str, net_ns_id: u64) {

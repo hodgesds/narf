@@ -1269,11 +1269,7 @@ pub fn unshare_uts(task: u64) {
 /// Install a fresh per-task net namespace (just `lo`).
 pub fn unshare_net(task: u64) {
     let fresh = NetNamespace::new_with_loopback_in(user_ns_of(task));
-    ensure_net_table();
-    let mut g = NET_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, fresh);
-    }
+    setns_net(task, fresh);
 }
 
 /// Install a fresh per-task IPC namespace.
@@ -1302,10 +1298,13 @@ pub fn setns_uts(task: u64, ns: Arc<UtsNamespace>) {
 
 pub fn setns_net(task: u64, ns: Arc<NetNamespace>) {
     ensure_net_table();
-    let mut g = NET_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, ns);
-    }
+    // Dropped after the table's lock is released: the last reference to a
+    // namespace unregisters the devices that go with it.
+    let old = NET_BY_TASK
+        .lock()
+        .as_mut()
+        .and_then(|map| map.insert(task, ns));
+    drop(old);
 }
 
 pub fn setns_ipc(task: u64, ns: Arc<IpcNamespace>) {
@@ -1313,9 +1312,12 @@ pub fn setns_ipc(task: u64, ns: Arc<IpcNamespace>) {
 }
 
 fn setns_initial_net(task: u64) {
-    if let Some(map) = NET_BY_TASK.lock().as_mut() {
-        map.remove(&task);
-    }
+    // Dropped after the table's lock is released, as in `setns_net`.
+    let old = NET_BY_TASK
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&task));
+    drop(old);
 }
 
 fn setns_initial_ipc(task: u64) {
@@ -1330,9 +1332,7 @@ pub fn release_task(task: u64) {
     if let Some(map) = UTS_BY_TASK.lock().as_mut() {
         map.remove(&task);
     }
-    if let Some(map) = NET_BY_TASK.lock().as_mut() {
-        map.remove(&task);
-    }
+    setns_initial_net(task);
     if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
         map.remove(&task);
     }
@@ -2373,7 +2373,8 @@ pub fn install_held_ns(caller: u64, outer_pid: u64, held: &HeldNs, nstype: u64) 
 #[doc(hidden)]
 pub fn __test_reset_all() {
     *UTS_BY_TASK.lock() = None;
-    *NET_BY_TASK.lock() = None;
+    let nets = NET_BY_TASK.lock().take();
+    drop(nets);
     for shard in &IPC_BY_TASK {
         *shard.namespaces.lock() = None;
     }

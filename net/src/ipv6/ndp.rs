@@ -646,3 +646,9 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     NEIGH.lock().retain(|entry| entry.net_ns_id != net_ns_id);
     ROUTERS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
 }
+
+/// Forget the neighbours and routers of an interface that is unregistered.
+pub(crate) fn remove_interface(iface: &str) {
+    NEIGH.lock().retain(|entry| entry.neigh.iface != iface);
+    ROUTERS.lock().retain(|entry| entry.router.iface != iface);
+}
