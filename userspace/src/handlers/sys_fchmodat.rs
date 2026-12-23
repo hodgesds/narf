@@ -113,13 +113,16 @@ fn fchmodat_common(ctx: &mut dyn TrapContext, flags: u64) {
             ctx.set_return(errno_ret(errno));
             return;
         }
-        let (uid, gid) = file.owners();
+        let owners = file.owners();
         let is_symlink = file.stat().mode.file_type == narf_filesystem::FileType::Symlink;
         let (iflags, forced) = (file.inode_flags(), setattr_forced(&*file));
-        if let Err(errno) = chmod_setattr_check(task, iflags, is_symlink, uid, gid, forced) {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
+        let mode = match chmod_setattr_check(task, iflags, is_symlink, owners, forced, mode) {
+            Ok(mode) => mode,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
         match poll_blocking(file.set_perms(mode)) {
             Some(Ok(())) => {
                 crate::mqueue::notify_attrib(&path, file.as_dir().is_some());
@@ -160,12 +163,15 @@ fn chmod_dir(
         ctx.set_return(errno_ret(errno));
         return;
     }
-    let (uid, gid) = dir.dir_owners();
+    let owners = dir.dir_owners();
     let (iflags, forced) = (path_inode_flags(path), dir_setattr_forced(&*dir));
-    if let Err(errno) = chmod_setattr_check(task, iflags, false, uid, gid, forced) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
+    let mode = match chmod_setattr_check(task, iflags, false, owners, forced, mode) {
+        Ok(mode) => mode,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     match poll_blocking(dir.set_dir_mode_async(mode)) {
         Some(Ok(())) => {
             crate::mqueue::notify_attrib(path, true);

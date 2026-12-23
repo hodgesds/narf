@@ -2113,9 +2113,14 @@ the parent directory's group when that directory is setgid. A filesystem that
 keeps no per-inode owners (devtmpfs links, sysfs) leaves its own; a failure
 to record the owner removes the new link and reports the error.
 Legacy `fchmodat` always uses zero flags; `fchmodat2` supports
-`AT_EMPTY_PATH`, including `AT_FDCWD` naming cwd. Chmod preserves all `07777`
-mode bits. Chown preserves a field requested as `(uid_t)-1` and clears setuid
-and setgid on non-directories. Successful disk-backed metadata calls return
+`AT_EMPTY_PATH`, including `AT_FDCWD` naming cwd. Chmod stores all `07777`
+mode bits, except setgid for a caller who is neither in the file's group nor
+holds `CAP_FSETID` over the file (`setattr_prepare`); where a FUSE server decides
+it gets the mode as asked. Chown preserves a field requested as `(uid_t)-1` and
+clears setuid and setgid on non-directories; a setgid bit without group execute
+stays on a disk filesystem for a member of the old group or a `CAP_FSETID` holder
+(`setattr_should_drop_sgid`). `mknod(2)` of a name that exists is `EEXIST`,
+whatever is there. Successful disk-backed metadata calls return
 only after persistence; failures do not emit an attribute notification.
 Credential-based authorization of these mutations is not yet enforced by the
 Linux-compatibility shim; capability-based filesystem authority remains the

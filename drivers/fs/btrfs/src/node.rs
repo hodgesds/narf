@@ -16,8 +16,8 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsQuotaInherit, FsStat, FsStatx, FsStatxTimestamp, Mode, ReaddirEntry, Stat, DIR_POS_FIRST,
-    DIR_POS_MAX,
+    FsQuotaInherit, FsStat, FsStatx, FsStatxTimestamp, Mode, NewDirAttrs, ReaddirEntry, Stat,
+    DIR_POS_FIRST, DIR_POS_MAX,
 };
 
 use crate::btree;
@@ -59,6 +59,13 @@ pub(crate) const BTRFS_IOC_QUOTA_RESCAN_WAIT: u32 = 0x0000_942e;
 pub(crate) const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
 /// Attach the new subvolume's level-0 qgroup to inherited parent qgroups.
 pub(crate) const BTRFS_SUBVOL_QGROUP_INHERIT: u64 = 1 << 2;
+
+/// The root directory of a new subvolume where no caller is known.
+pub(crate) const SUBVOL_ROOT_ATTRS: NewDirAttrs = NewDirAttrs {
+    perms: 0o755,
+    uid: 0,
+    gid: 0,
+};
 
 fn parse_qgroup_inherit(
     input: &[u8],
@@ -690,11 +697,13 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         }
     }
 
+    /// `new_dir` is for the root directory of a subvolume that `cmd` makes.
     fn ioctl_async_impl<'a>(
         &'a self,
         cmd: u32,
         input: &'a [u8],
         out_size: usize,
+        new_dir: NewDirAttrs,
     ) -> FsFuture<'a, FsIoctlReply> {
         Box::pin(async move {
             if crate::info_ioctl::handles(cmd) {
@@ -849,6 +858,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                             name,
                             readonly,
                             inherit.clone(),
+                            new_dir,
                         )
                         .await
                     )?;
@@ -1537,7 +1547,7 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.ioctl_async_impl(cmd, input, out_size)
+        self.ioctl_async_impl(cmd, input, out_size, SUBVOL_ROOT_ATTRS)
     }
 
     fn statx_async<'a>(&'a self, _flags: u32, _mask: u32) -> FsFuture<'a, FsStatx> {
@@ -1803,7 +1813,17 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        self.ioctl_async_impl(cmd, input, out_size)
+        self.ioctl_async_impl(cmd, input, out_size, SUBVOL_ROOT_ATTRS)
+    }
+
+    fn ioctl_new_dir_async<'a>(
+        &'a self,
+        cmd: u32,
+        _arg: u64,
+        input: &'a [u8],
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        self.ioctl_async_impl(cmd, input, 0, attrs)
     }
 
     fn snapshot_async<'a>(

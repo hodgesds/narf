@@ -125,6 +125,7 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
         };
         match poll_blocking(file.set_owners(uid, gid)) {
             Some(Ok(())) => {
+                chown_drop_sgid(task, &*file, (old_uid, old_gid));
                 crate::mqueue::notify_attrib(&path, file.as_dir().is_some());
                 ctx.set_return(SyscallReturn::ok(0));
             }

@@ -399,6 +399,33 @@ pub(crate) mod info_ioctl {
   `min_transid` skipped. `CAP_SYS_ADMIN` is checked by the syscall layer
   (`EPERM`). `BTRFS_IOC_TREE_SEARCH_V2` is not served (`ENOTTY`).
 
+`DirOps::ioctl_async` and `DirOps::snapshot_async` carry no credential, so the
+syscall layer (`btrfs_ioctl_permission`, `btrfs_snapshot_permission` in
+`userspace/src/handlers/sys_ioctl.rs`) decides who may use the ioctls that
+change subvolumes, in the order of `fs/btrfs/ioctl.c`. All of them, and those
+that change quotas, are `EROFS` through a read-only mount: that is the mount
+the file was opened on, in whichever mount namespace it is. Once the system has
+had a restricted mount, one that is mounted nowhere any more counts as
+read-only. A file on another filesystem gets `ENOTTY` (`EOPNOTSUPP` for a
+snapshot) and the request goes no further, except to a FUSE server.
+
+- `BTRFS_IOC_SUBVOL_CREATE`, `_V2`: write and search permission on the
+  directory (`EACCES`). The root directory gets its owner and mode in the commit
+  that makes the subvolume (`DirOps::ioctl_new_dir_async`): the caller's
+  filesystem uid and gid, and 0777 without the umask, which a default access
+  list of the directory narrows further. Unlike a directory from `mkdir(2)` it
+  takes neither group nor setgid bit from a setgid directory, and no access list
+  (`btrfs_new_subvol_inode`, `btrfs_create_new_inode`).
+- `BTRFS_IOC_SNAP_CREATE`, `_V2`: the owner of the source or `CAP_FOWNER`
+  over it (`EPERM`), then as for a new subvolume.
+- `BTRFS_IOC_SUBVOL_SETFLAGS`: the owner of the subvolume or `CAP_FOWNER` over
+  it (`EPERM`).
+- `BTRFS_IOC_SNAP_DESTROY`, `_V2`: what `rmdir(2)` asks of the directory, and
+  `CAP_SYS_ADMIN` (`EPERM`). On a mount with `user_subvol_rm_allowed` write and
+  search permission on the subvolume does instead, unless it is named by its id.
+  The driver is then given the id of the subvolume that this was checked on, not
+  the name.
+
 `/sys/fs/btrfs/<fsid>/` (`src/sysfs.rs`; Linux `fs/btrfs/sysfs.c`),
 registered by the mount that opens the filesystem, through the existing
 `narf_filesystem::sysfs` kobject calls:

@@ -768,6 +768,10 @@ boot). `sync(2)` and the emergency sync of a forced orderly power-off
 (`narf_power::orderly::emergency_sync`) use it; `reboot(2)` does not sync
 (userspace has). `sync_all::runs()` counts the passes started.
 
+`mount_flags_of(id: u64) -> Option<u64>` gives the `MNT_*` flags of the mount `id`
+in whichever mount namespace it is. `None` means that it is mounted nowhere, also
+where files on it are still open.
+
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
 short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
@@ -2109,6 +2113,13 @@ pub struct FsQuotaInherit {
     pub limit: [u64; 5],
 }
 
+/// What the root directory of a new subvolume is born with.
+pub struct NewDirAttrs {
+    pub perms: u16,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 pub trait DirOps {
     fn dir_owners(&self) -> (u32, u32);
     fn set_dir_owners(&self, uid: u32, gid: u32);
@@ -2852,6 +2863,7 @@ what the target had.
 ```rust
 pub struct SuperActive; // one per superblock, shared through Arc
 impl SuperActive {
+    pub fn filesystem(&self) -> Option<&Arc<dyn FsInstance>>; // None once shut down
     pub fn sb_noexec(&self) -> bool; // SB_I_NOEXEC: super_magic::sb_noexec(fs.magic())
 }
 pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError>;
@@ -2926,6 +2938,8 @@ pub trait DirOps: Send + Sync {
     async fn fsync(&self, data_only: bool) -> Result<(), FsError>;
     async fn syncfs(&self) -> Result<(), FsError>;
     async fn ioctl_async(&self, cmd: u32, arg: u64, input: &[u8], out_size: usize)
+        -> Result<FsIoctlReply, FsError>;
+    async fn ioctl_new_dir_async(&self, cmd: u32, arg: u64, input: &[u8], attrs: NewDirAttrs)
         -> Result<FsIoctlReply, FsError>;
     async fn snapshot_async(
         &self,
@@ -3656,6 +3670,12 @@ FUSE maps file ioctls to restricted `FUSE_IOCTL`,
 copies no more than the encoded `_IOC_SIZE`, rejects oversized replies,
 and rejects `FUSE_IOCTL_RETRY`; daemon-selected retry iovecs are reserved
 for the separately privileged CUSE unrestricted-ioctl contract.
+
+`DirOps::ioctl_new_dir_async` is `ioctl_async` for a request that makes a
+directory (`BTRFS_IOC_SUBVOL_CREATE`, `_V2`). The syscall layer passes the owner
+and the mode, and the filesystem stores them with the directory itself; an
+ID-mapped mount translates the owner first (`EOVERFLOW` for one that it does not
+map). The default ignores them and calls `ioctl_async`.
 
 `DirOps::snapshot_async` receives a source directory already resolved from the
 calling process's fd table. This keeps process-local descriptor lookup in the

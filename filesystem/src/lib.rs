@@ -1527,6 +1527,15 @@ pub struct FsQuotaInherit {
     pub limit: [u64; 5],
 }
 
+/// What the root directory of a new subvolume is born with, worked out by the
+/// syscall layer (`btrfs_new_subvol_inode`, `posix_acl_create`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewDirAttrs {
+    pub perms: u16,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FsStatxTimestamp {
     pub seconds: i64,
@@ -3679,6 +3688,20 @@ pub trait DirOps: Send + Sync {
         _out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::ioctl_async`] for a request without output that makes a
+    /// directory below this one, which is to be born with `attrs` (a btrfs
+    /// subvolume). The default is for a filesystem that has no such request, or
+    /// whose server decides what it makes.
+    fn ioctl_new_dir_async<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        _attrs: NewDirAttrs,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        self.ioctl_async(cmd, arg, input, 0)
     }
 
     /// [`FileOps::ioctl_user`] for an open directory descriptor: guarded
@@ -8693,6 +8716,21 @@ pub fn mount_sources() -> Vec<String> {
         collect(ns.store());
     }
     sources
+}
+
+/// [`VfsRegistry::flags_of`] for the attachment `id` in whichever mount
+/// namespace it is, for a file that is used in another one than it was opened
+/// in. `None` where it is mounted nowhere.
+pub fn mount_flags_of(id: u64) -> Option<u64> {
+    if let Some(flags) = REGISTRY.flags_of(id) {
+        return Some(flags);
+    }
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    private.iter().find_map(|ns| ns.store().flags_of(id))
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.

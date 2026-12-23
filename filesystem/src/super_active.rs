@@ -195,6 +195,11 @@ impl SuperActive {
         self.identity == fs.backing_identity()
     }
 
+    /// The filesystem of this superblock; `None` once it is shut down.
+    pub fn filesystem(&self) -> Option<&Arc<dyn FsInstance>> {
+        self.inner.as_ref().map(|inner| &inner.fs)
+    }
+
     /// Linux `sb->s_iflags & SB_I_NOEXEC` of this superblock
     /// ([`crate::super_magic::sb_noexec`]); false once it is shut down.
     pub fn sb_noexec(&self) -> bool {
