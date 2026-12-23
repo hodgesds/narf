@@ -113,6 +113,9 @@ impl Translator<'_> {
     /// [`Self::translate`]. A bus that declares no `dma-ranges` passes DMA
     /// through unchanged, as an empty one does: unlike `ranges`, its absence
     /// is no refusal (the `dma-ranges` exception in `of_translate_one`).
+    /// `None` when a declared one does not cover the address, or a bus uses
+    /// more than two address cells. The walk goes up the tree: a "dma-mem"
+    /// parent that a node names in `interconnects` is not followed.
     pub fn translate_dma(&self, addr: u64) -> Option<u64> {
         self.translate_through(self.dma_ranges, true, addr)
     }
