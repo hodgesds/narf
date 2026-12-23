@@ -8128,10 +8128,11 @@ kernel_test_in!(
 
 #[cfg(feature = "native-ring")]
 fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
-    // Spawn installs an empty table; the creator installs bootstrap
-    // caps (slots 0..16); dispatch-side lookup resolves against the
-    // owning task only. An unknown task, an empty position, and a
-    // task whose slot has dropped all fail closed as Revoked.
+    // Spawn populates the six-cap bootstrap set (slots 0..6); the
+    // creator installs further bootstrap caps (slots 6..16);
+    // dispatch-side lookup resolves against the owning task only.
+    // An unknown task, an empty position, and a task whose slot
+    // has dropped all fail closed as Revoked.
     use narf_capabilities::{Cap, CapError, CapKind, CapSlot, CapType, Grant, Read, Rights};
     struct TestObj;
     impl CapType for TestObj {
@@ -8143,11 +8144,11 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
     let grant: Cap<TestObj, Grant> = Cap::bootstrap();
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
 
-    // Empty table: any presentation fails closed.
+    // First unpopulated bootstrap position: presentation fails closed.
     let g = grant.slot();
-    let probe = CapSlot::new(g.generation, 0, g.rights, g.type_tag);
+    let probe = CapSlot::new(g.generation, 6, g.rights, g.type_tag);
     if crate::lookup_task_cap(id, probe) != Err(CapError::Revoked) {
-        return TestResult::Fail("empty task table resolved a cap");
+        return TestResult::Fail("unpopulated bootstrap position resolved a cap");
     }
     // Unknown task: Revoked, never a panic or a global-table hit.
     if crate::lookup_task_cap(crate::TaskId(u64::MAX), probe) != Err(CapError::Revoked) {
@@ -8155,33 +8156,34 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
     }
     // Install into the bootstrap region, in order.
     match crate::install_task_bootstrap_cap(id, &grant) {
-        Ok(0) => {}
-        _ => return TestResult::Fail("grant bootstrap install did not land at slot 0"),
+        Ok(6) => {}
+        _ => return TestResult::Fail("grant bootstrap install did not land at slot 6"),
     }
     match crate::install_task_bootstrap_cap(id, &read) {
-        Ok(1) => {}
-        _ => return TestResult::Fail("read bootstrap install did not land at slot 1"),
+        Ok(7) => {}
+        _ => return TestResult::Fail("read bootstrap install did not land at slot 7"),
     }
     // Own-table lookup resolves to the stored global object identity.
     let r = read.slot();
-    let presented = CapSlot::new(r.generation, 1, r.rights, r.type_tag);
+    let presented = CapSlot::new(r.generation, 7, r.rights, r.type_tag);
     match crate::lookup_task_cap(id, presented) {
         Ok(entry) if entry.index == r.index && entry.generation == r.generation => {}
         Ok(_) => return TestResult::Fail("lookup resolved the wrong object"),
         Err(_) => return TestResult::Fail("own-table lookup failed"),
     }
     // Wrong type tag against the stored entry: TypeMismatch.
-    let forged = CapSlot::new(r.generation, 1, r.rights, CapKind::Domain as u32);
+    let forged = CapSlot::new(r.generation, 7, r.rights, CapKind::Domain as u32);
     if crate::lookup_task_cap(id, forged) != Err(CapError::TypeMismatch) {
         return TestResult::Fail("type-forged lookup did not report TypeMismatch");
     }
     // Over-claimed rights: RightsTooWeak.
-    let greedy = CapSlot::new(r.generation, 1, r.rights | Grant::BITS, r.type_tag);
+    let greedy = CapSlot::new(r.generation, 7, r.rights | Grant::BITS, r.type_tag);
     if crate::lookup_task_cap(id, greedy) != Err(CapError::RightsTooWeak) {
         return TestResult::Fail("rights-overclaim lookup did not report RightsTooWeak");
     }
-    // The 17th bootstrap install is CapTableFull (16-slot region).
-    for _ in 2..16 {
+    // Fill the rest of the 16-slot bootstrap region; the next
+    // install past slot 15 is CapTableFull.
+    for _ in 8..16 {
         let filler: Cap<TestObj, Read> = Cap::bootstrap();
         if crate::install_task_bootstrap_cap(id, &filler).is_err() {
             return TestResult::Fail("bootstrap fill failed before slot 16");
@@ -8189,7 +8191,7 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
     }
     let extra: Cap<TestObj, Read> = Cap::bootstrap();
     if crate::install_task_bootstrap_cap(id, &extra) != Err(CapError::CapTableFull) {
-        return TestResult::Fail("17th bootstrap install did not report CapTableFull");
+        return TestResult::Fail("bootstrap install past slot 15 did not report CapTableFull");
     }
     // Drain the task: final slot drop unregisters the table, so a
     // later lookup fails closed instead of resolving a dead table.
@@ -8229,8 +8231,8 @@ fn smoke_scheduler_task_cap_transfer_between_tasks() -> TestResult {
     crate::install_task_bootstrap_cap(sender, &read).unwrap();
     let g = grant.slot();
     let r = read.slot();
-    let grant_presented = CapSlot::new(g.generation, 0, g.rights, g.type_tag);
-    let read_presented = CapSlot::new(r.generation, 1, r.rights, r.type_tag);
+    let grant_presented = CapSlot::new(g.generation, 6, g.rights, g.type_tag);
+    let read_presented = CapSlot::new(r.generation, 7, r.rights, r.type_tag);
 
     let at = match crate::transfer_task_cap(sender, receiver, grant_presented, read_presented) {
         Ok(at) => at,
