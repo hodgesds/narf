@@ -607,37 +607,47 @@ impl Channel {
         }
     }
 
-    /// Reset until every known device answers again; the last attempt gives
-    /// up on those that do not. With `scan`, new ones are taken in.
-    fn restart(&self, st: &mut State, scan: bool) {
+    /// Reset until every known device answers again, giving up on those that
+    /// do not. With `scan`, new ones are taken in.
+    fn restart(&self, st: &mut State, mut scan: bool) {
+        while let Err(culprit) = self.reset_rounds(st, scan) {
+            let Some(dev) = culprit else {
+                // The channel cannot be reset.
+                self.give_up(st, 0);
+                self.give_up(st, 1);
+                return;
+            };
+            // Its neighbour may do better without it.
+            self.give_up(st, dev);
+            if st.units.iter().flatten().all(|u| u.gone) {
+                return;
+            }
+            scan = false;
+        }
+    }
+
+    /// One reset after another, each with more patience, until one leaves
+    /// every device ready. `Err`: none did, for want of the named device if
+    /// it was the only trouble at the end.
+    fn reset_rounds(&self, st: &mut State, scan: bool) -> Result<(), Option<u8>> {
         for u in st.units.iter_mut().flatten() {
             u.asleep = false;
         }
+        let sata = self.info.model.is_sata();
+        let mut culprit = None;
         for (i, timeout) in RESET_TIMEOUTS_MS.iter().enumerate() {
             let last = i + 1 == RESET_TIMEOUTS_MS.len();
-            let sata = self.info.model.is_sata();
-            match self.engine.reset(self.info.slave, sata, *timeout) {
-                Ok(classes) if self.identify_all(st, classes, scan, last) => {
+            culprit = None;
+            if let Ok(classes) = self.engine.reset(self.info.slave, sata, *timeout) {
+                if self.identify_all(st, classes, scan, last) {
                     match self.set_modes(st) {
-                        Ok(()) => return,
-                        Err(dev) if last => {
-                            // Its neighbour may do better without it.
-                            self.give_up(st, dev);
-                            if st.units.iter().flatten().any(|u| !u.gone) {
-                                self.restart(st, false);
-                            }
-                            return;
-                        }
-                        Err(_) => {}
+                        Ok(()) => return Ok(()),
+                        Err(dev) => culprit = Some(dev),
                     }
                 }
-                _ => {}
             }
         }
-        // The channel cannot be reset.
-        for dev in 0..2 {
-            self.give_up(st, dev);
-        }
+        Err(culprit)
     }
 
     fn give_up(&self, st: &mut State, dev: u8) {

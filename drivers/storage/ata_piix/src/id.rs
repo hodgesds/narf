@@ -205,20 +205,33 @@ const QUIRKS: &[(&str, &str, Quirks)] = &[
 
 /// Shell-style match with `*` and `[…]` sets, as the table uses
 /// (Linux `glob_match`).
-pub fn glob(pat: &[u8], s: &[u8]) -> bool {
-    match pat {
-        [] => s.is_empty(),
-        [b'*', rest @ ..] => (0..=s.len()).any(|i| glob(rest, &s[i..])),
-        [b'[', rest @ ..] => {
-            let Some(end) = rest.iter().position(|&c| c == b']') else {
-                return false;
-            };
-            match s {
-                [c, tail @ ..] if rest[..end].contains(c) => glob(&rest[end + 1..], tail),
-                _ => false,
+pub fn glob(mut pat: &[u8], mut s: &[u8]) -> bool {
+    // After the last `*`: the rest of the pattern, and the text it was last
+    // tried on. A mismatch lets the `*` take one byte more.
+    let mut star: Option<(&[u8], &[u8])> = None;
+    loop {
+        let next = match (pat, s) {
+            ([], []) => return true,
+            ([b'*', rest @ ..], _) => {
+                star = Some((rest, s));
+                Some((rest, s))
             }
-        }
-        [p, rest @ ..] => matches!(s, [c, tail @ ..] if c == p && glob(rest, tail)),
+            ([b'[', rest @ ..], [c, tail @ ..]) => rest
+                .iter()
+                .position(|&b| b == b']')
+                .filter(|&end| rest[..end].contains(c))
+                .map(|end| (&rest[end + 1..], tail)),
+            ([p, rest @ ..], [c, tail @ ..]) if p == c => Some((rest, tail)),
+            _ => None,
+        };
+        (pat, s) = match (next, star) {
+            (Some(next), _) => next,
+            (None, Some((rest, [_, tail @ ..]))) => {
+                star = Some((rest, tail));
+                (rest, tail)
+            }
+            (None, _) => return false,
+        };
     }
 }
 

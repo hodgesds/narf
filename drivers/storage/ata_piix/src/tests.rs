@@ -210,6 +210,7 @@ fn smoke_ata_piix_identify() -> TestResult {
     kt_assert!(q("SAMSUNG CD-ROM SN-124", "N001").no_dma);
     kt_assert!(!q("SAMSUNG CD-ROM SN-124", "N002").no_dma);
     kt_assert!(q("M88V29ANYTHING", "").no_trim && q("Config  Disk", "").disable);
+    kt_assert!(id::glob(b"*ab[cd]*e", b"aabdxe") && !id::glob(b"*ab[cd]*e", b"abab"));
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_identify);
@@ -306,7 +307,8 @@ struct Drive {
     /// A unit attention or medium state to report first.
     attention: Option<[u8; 3]>,
     medium: bool,
-    /// Transfer modes it was told, and the highest it accepts.
+    /// Transfer modes it was told, and the highest it accepts; 0: it hangs
+    /// when told one.
     modes: Vec<u8>,
     top_mode: u8,
     regs: [u8; 8],
@@ -523,6 +525,7 @@ impl Bus {
                 let id = d.id.to_vec();
                 self.drq(Phase::In(id, 512))
             }
+            0xEF if feature == 3 && d.top_mode == 0 => {}
             0xEF if feature == 3 && r[2] <= d.top_mode => {
                 d.modes.push(r[2]);
                 self.end(0)
@@ -1003,6 +1006,36 @@ fn smoke_ata_piix_model_pio() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_pio);
+
+fn smoke_ata_piix_model_give_up() -> TestResult {
+    if !dma_is_physical() {
+        return SKIP;
+    }
+    let mute = || {
+        let mut d = drive(false);
+        d.top_mode = 0;
+        d
+    };
+    // A disk that hangs when told its mode does not cost its neighbour.
+    let Some((_, ch)) = rig([Some(mute()), Some(drive(false))]) else {
+        return TestResult::Fail("channel setup failed");
+    };
+    kt_assert!(ch.is_gone(0) && !ch.is_gone(1));
+    let Some(d) = Disk::new(&ch, 1) else {
+        return TestResult::Fail("the working disk must be there");
+    };
+    let x = pattern(3, 4 * 512);
+    let mut r = alloc::vec![0u8; x.len()];
+    kt_assert_eq!((d.write(5, 4, &x), d.read(5, 4, &mut r)), (Ok(()), Ok(())));
+    kt_assert!(r == x);
+    // Nor do two of them go on for ever.
+    let Some((_, ch)) = rig([Some(mute()), Some(mute())]) else {
+        return TestResult::Fail("channel setup failed");
+    };
+    kt_assert!(ch.is_gone(0) && ch.is_gone(1));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_give_up);
 
 /// What packet commands report that move less than there is room for, or fail
 /// after they moved it.
