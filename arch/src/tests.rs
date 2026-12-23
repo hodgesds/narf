@@ -7693,7 +7693,8 @@ fn smoke_smap_caps_and_bracket() -> TestResult {
 kernel_test_in!("arch/smap", smoke_smap_caps_and_bracket);
 
 #[cfg(target_arch = "x86_64")]
-fn smoke_kpti_detect_immune_or_isolate() -> TestResult {
+fn smoke_kpti_detect_immune_or_vulnerable() -> TestResult {
+    use crate::x86_64::cpu_bugs::{CpuBug, CpuFacts};
     use crate::x86_64::ident::{self, Vendor};
     use crate::x86_64::kpti::{self, Posture};
     let p = kpti::detect();
@@ -7701,11 +7702,284 @@ fn smoke_kpti_detect_immune_or_isolate() -> TestResult {
     if matches!(id.vendor, Vendor::Amd | Vendor::Hygon) && p != Posture::Native {
         return TestResult::Fail("AMD/Hygon reported as needing KPTI — should be immune");
     }
-    let _ = matches!(p, Posture::Native | Posture::Isolate);
+    if (p == Posture::Vulnerable) != CpuFacts::read().bugs().has(CpuBug::Meltdown) {
+        return TestResult::Fail("the KPTI posture disagrees with the CPU's flaws");
+    }
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
-kernel_test_in!("arch/kpti", smoke_kpti_detect_immune_or_isolate);
+kernel_test_in!("arch/kpti", smoke_kpti_detect_immune_or_vulnerable);
+
+/// A family 6 Intel CPU at `model` with no immunity enumerated, on bare
+/// metal, with AVX and a random-number instruction and without TSX.
+#[cfg(target_arch = "x86_64")]
+fn intel_facts(model: u16, stepping: u8) -> crate::x86_64::cpu_bugs::CpuFacts {
+    crate::x86_64::cpu_bugs::CpuFacts {
+        vendor: crate::x86_64::ident::Vendor::Intel,
+        family: 6,
+        model,
+        stepping,
+        hypervisor: false,
+        vmx: true,
+        avx: true,
+        rtm: false,
+        rng: true,
+        atom: false,
+        srbds_ctrl: false,
+        bhi_ctrl: false,
+        arch_caps: Some(0),
+        mcu_opt_ctrl: None,
+        auto_ibrs: false,
+        amd_ibpb: false,
+        amd_ibpb_ret: false,
+        amd_ssb_no: false,
+        btc_no: false,
+        srso_no: false,
+        tsa_no: false,
+    }
+}
+
+/// A CPU's flaws are Linux's `cpu_set_bug_bits`: each row is the `bugs` line
+/// Linux 7.1 prints for a CPU with those facts.
+#[cfg(target_arch = "x86_64")]
+fn smoke_cpu_bugs_match_linux() -> TestResult {
+    use crate::x86_64::cpu_bugs::{
+        CpuFacts, ARCH_CAP_IBRS_ALL, ARCH_CAP_MDS_NO, ARCH_CAP_PSCHANGE_MC_NO, ARCH_CAP_RDCL_NO,
+        ARCH_CAP_TAA_NO,
+    };
+    use crate::x86_64::ident::Vendor;
+    let zen4 = CpuFacts {
+        vendor: Vendor::Amd,
+        family: 0x19,
+        auto_ibrs: true,
+        amd_ibpb: true,
+        amd_ibpb_ret: true,
+        btc_no: true,
+        ..intel_facts(0x61, 2)
+    };
+    let rows: [(CpuFacts, &[&str]); 7] = [
+        // Broadwell-X: every flaw that Intel CPUs before 2018 share.
+        (
+            CpuFacts {
+                rtm: true,
+                ..intel_facts(0x4F, 1)
+            },
+            &[
+                "cpu_meltdown",
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "l1tf",
+                "mds",
+                "swapgs",
+                "taa",
+                "itlb_multihit",
+                "mmio_stale_data",
+                "spectre_v2_user",
+                "vmscape",
+            ],
+        ),
+        // Coffee Lake with TSX off.
+        (
+            intel_facts(0x9E, 0xa),
+            &[
+                "cpu_meltdown",
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "l1tf",
+                "mds",
+                "swapgs",
+                "itlb_multihit",
+                "srbds",
+                "mmio_stale_data",
+                "retbleed",
+                "gds",
+                "spectre_v2_user",
+                "vmscape",
+            ],
+        ),
+        // Ice Lake-X, which has none of the 2018 flaws.
+        (
+            CpuFacts {
+                arch_caps: Some(
+                    ARCH_CAP_RDCL_NO
+                        | ARCH_CAP_IBRS_ALL
+                        | ARCH_CAP_MDS_NO
+                        | ARCH_CAP_PSCHANGE_MC_NO
+                        | ARCH_CAP_TAA_NO,
+                ),
+                ..intel_facts(0x6A, 6)
+            },
+            &[
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "swapgs",
+                "mmio_stale_data",
+                "eibrs_pbrsb",
+                "gds",
+                "bhi",
+                "spectre_v2_user",
+                "its",
+                "its_native_only",
+            ],
+        ),
+        // Goldmont Plus: Meltdown without L1TF or MDS.
+        (
+            CpuFacts {
+                avx: false,
+                ..intel_facts(0x7A, 1)
+            },
+            &[
+                "cpu_meltdown",
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "rfds",
+                "spectre_v2_user",
+            ],
+        ),
+        // Bonnell, which does not speculate.
+        (intel_facts(0x1C, 2), &[]),
+        // Zen 4, and Zen 4 with the immunity bits of later microcode.
+        (
+            zen4,
+            &[
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "srso",
+                "spectre_v2_user",
+                "tsa",
+                "vmscape",
+            ],
+        ),
+        (
+            CpuFacts {
+                hypervisor: true,
+                amd_ssb_no: true,
+                srso_no: true,
+                tsa_no: true,
+                ..zen4
+            },
+            &["spectre_v1", "spectre_v2", "spectre_v2_user"],
+        ),
+    ];
+    for (facts, want) in rows {
+        if !facts.bugs().names().eq(want.iter().copied()) {
+            return TestResult::Fail("a CPU's flaws are not the ones Linux lists for it");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/cpu-bugs", smoke_cpu_bugs_match_linux);
+
+/// A flaw nothing mitigates reads `Vulnerable`; a mitigation is reported
+/// only where the hardware or its microcode is seen to provide it.
+#[cfg(target_arch = "x86_64")]
+fn smoke_cpu_bug_status_claims_only_what_is_there() -> TestResult {
+    use crate::x86_64::cpu_bugs::{
+        CpuBug, CpuFacts, ARCH_CAP_GDS_CTRL, ARCH_CAP_IBRS_ALL, ARCH_CAP_TSX_CTRL_MSR,
+    };
+    let old = CpuFacts {
+        rtm: true,
+        ..intel_facts(0x5E, 3)
+    };
+    for bug in [
+        CpuBug::Meltdown,
+        CpuBug::SpectreV1,
+        CpuBug::L1tf,
+        CpuBug::Mds,
+        CpuBug::Taa,
+        CpuBug::MmioStaleData,
+        CpuBug::Retbleed,
+        CpuBug::Srso,
+        CpuBug::Rfds,
+        CpuBug::Its,
+        CpuBug::Tsa,
+        CpuBug::Vmscape,
+    ] {
+        // Legacy IBRS set once does not protect the kernel.
+        if old.mitigation(bug, false) != "Vulnerable" || old.mitigation(bug, true) != "Vulnerable" {
+            return TestResult::Fail("an unmitigated flaw does not read Vulnerable");
+        }
+    }
+    let microcode = |ctrl: Option<u64>| CpuFacts {
+        srbds_ctrl: true,
+        arch_caps: Some(ARCH_CAP_GDS_CTRL),
+        mcu_opt_ctrl: ctrl,
+        ..old
+    };
+    let guest = CpuFacts {
+        hypervisor: true,
+        ..old
+    };
+    let eibrs = CpuFacts {
+        arch_caps: Some(ARCH_CAP_IBRS_ALL),
+        ..old
+    };
+    let tsx_off = CpuFacts {
+        rtm: false,
+        arch_caps: Some(ARCH_CAP_TSX_CTRL_MSR),
+        ..old
+    };
+    for (facts, bug, ibrs, want) in [
+        (old, CpuBug::Srbds, false, "Vulnerable: No microcode"),
+        (old, CpuBug::Gds, false, "Vulnerable: No microcode"),
+        (
+            microcode(Some(0)),
+            CpuBug::Srbds,
+            false,
+            "Mitigation: Microcode",
+        ),
+        (
+            microcode(Some(0)),
+            CpuBug::Gds,
+            false,
+            "Mitigation: Microcode",
+        ),
+        (
+            microcode(Some(1 << 5)),
+            CpuBug::Gds,
+            false,
+            "Mitigation: Microcode (locked)",
+        ),
+        // Switched off, and unreadable.
+        (microcode(Some(1)), CpuBug::Srbds, false, "Vulnerable"),
+        (microcode(Some(1 << 4)), CpuBug::Gds, false, "Vulnerable"),
+        (microcode(None), CpuBug::Srbds, false, "Vulnerable"),
+        (
+            guest,
+            CpuBug::Gds,
+            false,
+            "Unknown: Dependent on hypervisor status",
+        ),
+        (eibrs, CpuBug::Retbleed, true, "Mitigation: Enhanced IBRS"),
+        (eibrs, CpuBug::Retbleed, false, "Vulnerable"),
+        (tsx_off, CpuBug::Taa, false, "Mitigation: TSX disabled"),
+        (old, CpuBug::ItlbMultihit, false, "Processor vulnerable"),
+    ] {
+        if facts.mitigation(bug, ibrs) != want {
+            return TestResult::Fail("a flaw's status does not follow what the CPU enumerates");
+        }
+    }
+    // The boot log names what is open, and nothing the CPU does not have.
+    if !old
+        .boot_report(false)
+        .any(|line| line == ("Meltdown", "Vulnerable"))
+        || old.boot_report(false).any(|(prefix, _)| prefix == "ITS")
+    {
+        return TestResult::Fail("the boot log does not name the CPU's flaws");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "arch/cpu-bugs",
+    smoke_cpu_bug_status_claims_only_what_is_there
+);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_cet_caps_probe_consistent() -> TestResult {

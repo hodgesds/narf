@@ -67,7 +67,7 @@ unsafe fn write_gdt(gdt: *mut u64, tss_base: u64) {
     //   low:  type=0x9 (available 64-bit TSS), P=1, limit=sizeof(TSS)-1,
     //         base[31:0] stitched in.
     //   high: base[63:32] in the low 32 bits.
-    let tss_limit = (core::mem::size_of::<Tss>() - 1) as u64;
+    let tss_limit = u64::from(TSS_LIMIT);
     let tss_lo: u64 = (tss_limit & 0xFFFF)
         | ((tss_base & 0x00FF_FFFF) << 16)
         | (0x9 << 40)                     // type: available 64-bit TSS
@@ -126,6 +126,22 @@ struct Tss {
     _reserved3: u16,
     io_map_base: u16,
 }
+
+/// Segment limit of every CPU's TSS: the 104 bytes above and nothing after
+/// them, so no I/O permission bitmap.
+const TSS_LIMIT: u16 = (core::mem::size_of::<Tss>() - 1) as u16;
+
+/// `io_map_base` of a TSS without an I/O permission bitmap (Linux
+/// `IO_BITMAP_OFFSET_INVALID`): past the segment limit, so that `in` and `out`
+/// at CPL 3 raise #GP for every port. An offset within the limit would name
+/// the TSS's own fields. NARF has no `ioperm` or `iopl`, so no task has a
+/// bitmap.
+const IO_BITMAP_OFFSET_INVALID: u16 = TSS_LIMIT + 1;
+const _: () = {
+    assert!(core::mem::size_of::<Tss>() == 104);
+    assert!(core::mem::offset_of!(Tss, io_map_base) == 102);
+    assert!(IO_BITMAP_OFFSET_INVALID > TSS_LIMIT);
+};
 
 impl core::fmt::Debug for Tss {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -192,7 +208,7 @@ static mut TSS: Tss = Tss {
     ist: [0; 7],
     _reserved2: 0,
     _reserved3: 0,
-    io_map_base: 0,
+    io_map_base: IO_BITMAP_OFFSET_INVALID,
 };
 
 /// The BSP's GDT: `GDT_ENTRIES` (16) × 8 bytes in Linux's layout (see the
@@ -405,6 +421,19 @@ pub(super) fn ist_top_of(cpu: usize, ist: u8) -> Option<u64> {
     })
 }
 
+/// `cpu`'s I/O permission bitmap offset as its TSS holds it; None for a CPU
+/// that has not installed its TSS.
+#[cfg(feature = "kernel-test")]
+fn io_map_base_of(cpu: usize) -> Option<u16> {
+    let tss = TSS_PTRS.get(cpu)?.load(Ordering::Acquire);
+    if tss.is_null() {
+        return None;
+    }
+    // SAFETY: a published TSS is never freed; the field is read unaligned as
+    // `Tss` is packed.
+    Some(unsafe { core::ptr::addr_of!((*tss).io_map_base).read_unaligned() })
+}
+
 /// Move this CPU's IST stacks (NMI, #DF, #MC, #VC, #DB) onto guarded
 /// `KernelStack`s (Linux keeps them in `cpu_entry_area` with guard pages), so
 /// an IST handler that overflows faults instead of running into the next
@@ -593,6 +622,10 @@ pub unsafe fn init_ap() -> (u64, u64) {
             .add(4 /* offset of rsp0 */)
             .cast::<u64>()
             .write_unaligned(rsp0_top);
+
+        // No I/O permission bitmap: the zeroed block would place one inside
+        // the TSS.
+        core::ptr::addr_of_mut!((*block).tss.io_map_base).write_unaligned(IO_BITMAP_OFFSET_INVALID);
 
         // This AP's dedicated hardirq stack top (for `gs:[24]`).
         let irq_top = core::ptr::addr_of_mut!((*block).irq_stack)
@@ -807,3 +840,34 @@ fn smoke_ist_stacks_are_distinct_and_guarded() -> TestResult {
 }
 #[cfg(feature = "kernel-test")]
 kernel_test_in!("frame/x86_64", smoke_ist_stacks_are_distinct_and_guarded);
+
+/// Every CPU's TSS places its I/O permission bitmap past the limit its TSS
+/// descriptor sets, so user mode has access to no port.
+#[cfg(feature = "kernel-test")]
+fn smoke_no_tss_carries_an_io_bitmap() -> TestResult {
+    let mut checked = 0;
+    for cpu in 0..narf_lib::percpu::MAX_CPUS {
+        let Some(offset) = io_map_base_of(cpu) else {
+            continue; // not brought up
+        };
+        let gdt = segments::cpu_gdt(cpu);
+        if gdt.is_null() {
+            return TestResult::Fail("a CPU with a TSS published no GDT");
+        }
+        // SAFETY: a published GDT has GDT_ENTRIES descriptors and is never
+        // freed; index 8 is below that.
+        let desc = unsafe { core::ptr::read_volatile(gdt.add(segments::GDT_ENTRY_TSS)) };
+        let limit = (desc & 0xFFFF) | (((desc >> 48) & 0xF) << 16);
+        // Granularity set would scale the limit by a page.
+        if desc & (1 << 55) != 0 || u64::from(offset) <= limit {
+            return TestResult::Fail("an I/O permission bitmap lies within a CPU's TSS");
+        }
+        checked += 1;
+    }
+    if checked == 0 {
+        return TestResult::Fail("no CPU has a TSS");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("frame/x86_64", smoke_no_tss_carries_an_io_bitmap);
