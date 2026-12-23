@@ -819,7 +819,7 @@ fn navi48_dark_sst_modes_use_link_and_joint_display_admission() -> TestResult {
     assert!(sst::dark_modes(&soc, &paths, &device, 8, &[one; 4]).is_empty());
     assert!(sst::dark_modes(
         &dml::Soc {
-            dispclk_max_khz: 30_000,
+            dispclk_max_khz: 18_000,
             ..soc
         },
         &paths,
@@ -1826,12 +1826,22 @@ fn navi48_mst_admits_dark_connector_modes() -> TestResult {
     assert!(dark_mst_modes(&soc, caps, &edid, 1, &[]).is_empty());
     assert!(dark_mst_modes(&soc, caps, &edid, 0, &[]).is_empty());
     assert!(dark_mst_modes(&soc, caps, &[], u16::MAX, &[]).is_empty());
-    // Too slow even for 720p split across two ODM pipes.
+    // 30 MHz still carries 720p split across four ODM pipes: only the
+    // active width must divide, not its blank/sync boundaries (#3373).
+    // 18 MHz is too slow even for that.
     let slow = dml::Soc {
         dispclk_max_khz: 30_000,
         ..soc
     };
-    assert!(dark_mst_modes(&slow, caps, &edid, u16::MAX, &[]).is_empty());
+    assert_eq!(
+        widths(dark_mst_modes(&slow, caps, &edid, u16::MAX, &[])),
+        [1280]
+    );
+    let slower = dml::Soc {
+        dispclk_max_khz: 18_000,
+        ..soc
+    };
+    assert!(dark_mst_modes(&slower, caps, &edid, u16::MAX, &[]).is_empty());
 
     let sink = crate::dp_mst_mgr::Sink { branch: 0, port: 1 };
     let mut lit = super::super::select_mst(0, caps, &[(sink, edid_2160p(), u16::MAX)], &|_| None);

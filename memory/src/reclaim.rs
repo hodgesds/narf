@@ -420,6 +420,46 @@ pub fn under_low_watermark_node_zone(node: usize, zone: Zone) -> bool {
     low != 0 && (crate::frame::node_zone_free(node, zone) as u64) < low
 }
 
+/// Test-only hook: drive NUMA `node` under its `low` watermark by
+/// installing a raw `low` band just above the node's free pages in
+/// every zone it has RAM in, returning the displaced band for
+/// [`__test_restore_watermark_lows`]. The public sizing knobs cannot
+/// express this state: `init_watermarks`/`set_min_free_pages` clamp
+/// `min` to the floor/ceiling band, so on a machine with more free
+/// pages than the ceiling their `low` can never exceed free — a test
+/// that "drives the node under low" through them asserts a pressure
+/// state that does not exist. Only `low` moves; `min`, `high`, the
+/// recorded totals, and the scale factor keep their live values, so
+/// restoring the returned band restores the exact prior state.
+#[doc(hidden)]
+pub fn __test_drive_node_under_low_watermark(node: usize) -> [u64; NUM_ZONES] {
+    let mut saved = [0u64; NUM_ZONES];
+    for zone in [Zone::Dma32, Zone::Normal] {
+        saved[zone.index()] = WMARK_LOW[zone.index()].load(Ordering::Relaxed);
+        let node_total = crate::frame::node_zone_total(node, zone) as u64;
+        let zone_total = crate::frame::zone_total(zone) as u64;
+        if node_total == 0 || zone_total == 0 {
+            continue;
+        }
+        // The node's share of `low` is `low * node_total / zone_total`;
+        // size `low` so that share lands one page above the node's
+        // free pages in this zone, and no higher.
+        let node_free = crate::frame::node_zone_free(node, zone) as u64;
+        let low = (node_free + 1).saturating_mul(zone_total) / node_total + 1;
+        WMARK_LOW[zone.index()].store(low, Ordering::Relaxed);
+    }
+    saved
+}
+
+/// Test-only hook: restore the raw `low` band displaced by
+/// [`__test_drive_node_under_low_watermark`].
+#[doc(hidden)]
+pub fn __test_restore_watermark_lows(saved: [u64; NUM_ZONES]) {
+    for zone in [Zone::Dma32, Zone::Normal] {
+        WMARK_LOW[zone.index()].store(saved[zone.index()], Ordering::Relaxed);
+    }
+}
+
 /// Pages NUMA `node`'s kswapd should reclaim to lift every zone back
 /// to its share of the `high` watermark (`0` once all zones are
 /// at/above their shares).
