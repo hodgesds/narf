@@ -530,6 +530,10 @@ The kernel has the two timelines that Linux has:
   `CNTVCT_EL0` on aarch64) where `now_cycles()` was 0, so that `local_clock()`
   is `cycles_to_ns(user counter - user_counter_epoch())`: what perf's user page
   publishes as `time_zero` / `time_cycles` (Linux `arch_perf_update_userpage`).
+  On aarch64 the kernel reads `CNTPCT_EL0`, and the difference between the two
+  is taken from a few reads of both. It is exact when the counter is slow enough
+  to stand still across them, and otherwise good to the time they take; an
+  offset smaller than that reads as none.
 
 The two drift apart; a value of one is never compared with a value of the other.
 Both may be read in any context. An NMI that interrupts a re-anchor on its own CPU
