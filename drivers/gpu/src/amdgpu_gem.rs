@@ -1995,8 +1995,8 @@ async fn create_async(state: &GemState, arg: usize) -> Result<u64, FsError> {
                     }
                 }
                 match placed? {
-                    Placed::Vram(object) => object,
-                    Placed::System => {
+                    Some(object) => object,
+                    None => {
                         drop(gate);
                         system = Some(GemPlacement::new_system(req.byte_len)?);
                         continue;
@@ -2866,15 +2866,6 @@ fn parse_create(arg: usize) -> Result<CreateRequest, FsError> {
     })
 }
 
-/// What [`place_vram`] decided for a buffer.
-enum Placed {
-    /// In VRAM, zeroed (or its clear queued).
-    Vram(GemObject),
-    /// System memory: no VRAM was asked for, the card has no heap, or the
-    /// heap is full and the buffer may fall back to GTT.
-    System,
-}
-
 /// VRAM first where the buffer may live there and the card has a heap —
 /// past the BAR for a buffer the CPU never touches, where there is room —
 /// then GTT if it is also allowed (Linux's placement order). A full
@@ -2882,16 +2873,20 @@ enum Placed {
 /// (`evict_visible_locked`). `NoSpace` for a VRAM-only DISCARDABLE buffer
 /// that still does not fit: amdgpu_bo_create gives ordinary VRAM-preferred
 /// buffers the GTT fallback, those not.
+///
+/// `Some` is a buffer in VRAM, zeroed (or its clear queued). `None` means system
+/// memory: no VRAM was asked for, the card has no heap, or the heap is full and
+/// the buffer may fall back to GTT.
 fn place_vram(
     state: &GemState,
     req: &CreateRequest,
     gate: Option<&PlacementGuard>,
-) -> Result<Placed, FsError> {
+) -> Result<Option<GemObject>, FsError> {
     let heap = (req.domains & uapi::AMDGPU_GEM_DOMAIN_VRAM as u64 != 0)
         .then(|| state.card.and_then(vram_heap))
         .flatten();
     let Some(heap) = heap else {
-        return Ok(Placed::System);
+        return Ok(None);
     };
     let framebuffer_address = |address: u64| {
         address
@@ -2936,7 +2931,7 @@ fn place_vram(
         // sets for every buffer), as an async SDMA fill: only the engine
         // reaches this range.
         object.cleared_by(unmapped.clear.clear(address, size, reservation)?);
-        return Ok(Placed::Vram(object));
+        return Ok(Some(object));
     }
     let reserve = || reserve_visible(&heap, state.card, req.flags, req.byte_len, req.align);
     let reservation = reserve().or_else(|error| {
@@ -2951,7 +2946,7 @@ fn place_vram(
         {
             Err(FsError::NoSpace)
         } else {
-            Ok(Placed::System)
+            Ok(None)
         };
     };
     let reservation = Arc::new(reservation);
@@ -2989,7 +2984,7 @@ fn place_vram(
             unsafe { core::ptr::write_bytes(map.virt as *mut u8, 0, size as usize) };
         }
     }
-    Ok(Placed::Vram(object))
+    Ok(Some(object))
 }
 
 /// GEM_CREATE with everything under the caller's admission (the
@@ -3007,8 +3002,8 @@ fn create_locked(
     }
     let req = parse_create(arg)?;
     let object = match place_vram(state, &req, gate)? {
-        Placed::Vram(object) => object,
-        Placed::System => req.object(state.card, GemPlacement::new_system(req.byte_len)?),
+        Some(object) => object,
+        None => req.object(state.card, GemPlacement::new_system(req.byte_len)?),
     };
     finish_create(state, arg, object)
 }
