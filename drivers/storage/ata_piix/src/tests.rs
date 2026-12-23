@@ -933,6 +933,12 @@ fn smoke_ata_piix_model_errors() -> TestResult {
         .as_ref()
         .map(|d| d.data[512..1024].to_vec());
     let mut r = alloc::vec![0u8; 512];
+    // A command that has ended is not overdue, whoever failed to notice.
+    let resets = bus.lock().resets;
+    ch.engine.__set_time_divisor_for_test(0);
+    kt_assert_eq!(d.read(1, 1, &mut r), Ok(()));
+    kt_assert_eq!(bus.lock().resets, resets);
+    ch.engine.__set_time_divisor_for_test(200);
     // Each of these resets the channel and is retried through.
     for m in [Mishap::Crc, Mishap::Hang, Mishap::HostBus, Mishap::Short] {
         let resets = bus.lock().resets;

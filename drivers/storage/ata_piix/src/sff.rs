@@ -307,6 +307,7 @@ impl Engine {
     }
 
     #[cfg(feature = "kernel-test")]
+    /// Shorten every deadline; by 0: they have all passed.
     #[doc(hidden)]
     pub fn __set_time_divisor_for_test(&self, by: u64) {
         self.time_divisor.store(by, Ordering::Relaxed);
@@ -314,7 +315,10 @@ impl Engine {
 
     fn deadline(&self, ms: u64) -> Deadline {
         #[cfg(feature = "kernel-test")]
-        let ms = ms.div_ceil(self.time_divisor.load(Ordering::Relaxed));
+        let ms = match self.time_divisor.load(Ordering::Relaxed) {
+            0 => 0,
+            by => ms.div_ceil(by),
+        };
         Deadline::after_ms(ms)
     }
 
@@ -795,7 +799,7 @@ impl Engine {
             }
         }
         let mut look = Deadline::after_us(LOST_IRQ_US);
-        let _ = self.wait_until(
+        let done = self.wait_until(
             || {
                 if look.expired() {
                     self.service();
@@ -805,6 +809,10 @@ impl Engine {
             },
             deadline,
         );
+        if !done {
+            // Only the interrupt may be missing (`ata_sff_lost_interrupt`).
+            self.service();
+        }
         let ended = {
             let mut w = self.wait.lock();
             if *w == Wait::Dma {
