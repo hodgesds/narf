@@ -3756,9 +3756,8 @@ pub trait DirOps: Send + Sync {
 
     /// Create an S_IFSOCK node named `name` (the inode Linux materialises
     /// for a pathname AF_UNIX `bind()`), with the given permission bits.
-    /// Default: unsupported — filesystems that can't hold a socket inode
-    /// leave the bound path invisible (`bind` still succeeds; connection
-    /// routing is independent of this node). tmpfs/memfs override it.
+    /// Default: unsupported — `bind` to a pathname on a filesystem that can't
+    /// hold a socket inode fails with EPERM.
     fn create_socket<'a>(&'a self, _name: &'a str, _perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }

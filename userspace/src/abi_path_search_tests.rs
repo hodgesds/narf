@@ -27,6 +27,7 @@ const O_DIRECTORY: u64 = 0o200_000;
 const AF_UNIX: u64 = 1;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
+const SOCK_NONBLOCK: u64 = 0o4000;
 const UNPRIVILEGED: u32 = 957;
 
 type Outcome = Result<(), &'static str>;
@@ -93,6 +94,23 @@ fn unix_socket(kind: u64) -> Option<u64> {
 fn bind(fd: u64, path: &CStr) -> Option<i64> {
     let (addr, len) = unix_addr(path);
     call(Syscall::SocketBind.raw(), a2(fd, addr.as_ptr() as u64, len))
+}
+
+/// A new socket that listens at `path`. Its `accept` does not wait.
+fn listen_at(path: &CStr) -> Option<u64> {
+    let fd = unix_socket(SOCK_STREAM | SOCK_NONBLOCK)?;
+    let listening =
+        bind(fd, path) == Some(0) && call(Syscall::SocketListen.raw(), a1(fd, 8)) == Some(0);
+    if !listening {
+        close(fd as i64);
+        return None;
+    }
+    Some(fd)
+}
+
+/// Take a connection and close it.
+fn accept(fd: u64) -> Option<i64> {
+    closed(call(Syscall::SocketAccept.raw(), a2(fd, 0, 0)))
 }
 
 /// `bind` of a new socket, which is closed again.
@@ -711,6 +729,717 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_path_search_bind_needs_the_directory
 );
+
+/// `unix_bind_bsd`: a filesystem that does not make the node fails the bind,
+/// and nothing is reached by the name.
+fn smoke_abi_path_search_bind_needs_the_node() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use narf_filesystem::{
+        bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FsError, FsFuture,
+        FsInstance,
+    };
+
+    struct Root(FsError);
+    impl DirOps for Root {
+        fn ino(&self) -> u64 {
+            1
+        }
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn create_socket<'a>(
+            &'a self,
+            _name: &'a str,
+            _perms: u16,
+        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+            Box::pin(async move { Err(self.0) })
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+    }
+
+    struct Fs(Arc<Root>);
+    impl FsInstance for Fs {
+        fn root(&self) -> Arc<dyn DirOps> {
+            self.0.clone()
+        }
+        fn name(&self) -> &str {
+            "no-sockets"
+        }
+    }
+
+    const MOUNT: &str = "/pn";
+    with_setup(|| {
+        for (error, expected) in [
+            (FsError::Unsupported, EPERM),
+            (FsError::NoSpace, ENOSPC),
+            (FsError::AlreadyExists, EADDRINUSE),
+        ] {
+            let auth = bootstrap_mount_authority();
+            let made = narf_filesystem::__test_ensure_mount_target_tracked(MOUNT);
+            let mounted = registry().mount(&auth, MOUNT, Fs(Arc::new(Root(error))));
+            let results = mounted.ok().map(|handle| {
+                let results = (bind_new(c"/pn/s"), connect(c"/pn/s"));
+                let _ = registry().unmount(&handle, MOUNT);
+                results
+            });
+            narf_filesystem::__test_remove_mount_target(&made);
+            let Some((bound, connected)) = results else {
+                return Err("fixture: mount failed");
+            };
+            if bound != Some(expected) {
+                return Err("bind(2) must fail as the filesystem does");
+            }
+            if connected != Some(ENOENT) {
+                return Err("a bind(2) that failed left its name behind");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_path_search_bind_needs_the_node);
+
+/// A listener belongs to its inode: one with the same `sun_path` in another
+/// directory leaves its name and its queue alone.
+fn smoke_abi_path_search_listeners_with_one_name() -> TestResult {
+    with_tmpfs("/ps", "size=1M", || {
+        if !mkdir(c"/ps/a", 0o777) || !mkdir(c"/ps/b", 0o777) {
+            return Err("fixture: mkdir failed");
+        }
+        let listen_in = |directory: &CStr| {
+            if call(Syscall::Chdir.raw(), a0(ptr(directory))) != Some(0) {
+                return None;
+            }
+            listen_at(c"s")
+        };
+        let first = listen_in(c"/ps/a");
+        let queued = connect(c"/ps/a/s");
+        let second = listen_in(c"/ps/b");
+        let later = connect(c"/ps/a/s");
+        let _ = call(Syscall::Chdir.raw(), a0(ptr(c"/")));
+        let (Some(first), Some(second)) = (first, second) else {
+            return Err("fixture: could not listen by a relative name");
+        };
+        if queued != Some(0) {
+            return Err("fixture: connect failed");
+        }
+        let by_second = accept(second);
+        let by_first = [accept(first), accept(first), accept(first)];
+        close(first as i64);
+        close(second as i64);
+        if later != Some(0) {
+            return Err("a second listener took the name of the first");
+        }
+        if by_second != Some(EAGAIN) || by_first != [Some(0), Some(0), Some(EAGAIN)] {
+            return Err("a connection must wait for the listener that it was made to");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_path_search_listeners_with_one_name);
+
+/// The name is the socket's from bind(2) on, and connections are taken from
+/// listen(2) on.
+fn smoke_abi_path_search_bound_before_listening() -> TestResult {
+    with_tmpfs("/ps", "size=1M", || {
+        let fd = unix_socket(SOCK_STREAM).ok_or("fixture: socket failed")?;
+        if bind(fd, c"/ps/s") != Some(0) {
+            return Err("fixture: bind failed");
+        }
+        let bound = (connect(c"/ps/s"), sendto(c"/ps/s"));
+        let listening = call(Syscall::SocketListen.raw(), a1(fd, 8));
+        let connected = connect(c"/ps/s");
+        close(fd as i64);
+        let gone = (connect(c"/ps/s"), sendto(c"/ps/s"));
+        if bound != (Some(ECONNREFUSED), Some(EPROTOTYPE)) {
+            return Err("a bound socket that does not listen was not found as one");
+        }
+        if listening != Some(0) || connected != Some(0) {
+            return Err("a socket that listens at its pathname was not reached");
+        }
+        if gone != (Some(ECONNREFUSED), Some(ECONNREFUSED)) {
+            return Err("the name of a closed socket still led to it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_path_search_bound_before_listening);
+
+/// A socket belongs to its inode, which its number alone does not name: two
+/// subvolumes of btrfs number theirs alike.
+fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use narf_filesystem::{
+        bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FileType, FsError,
+        FsFuture, FsInstance, InodeKey, Mode, Stat,
+    };
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    struct Node {
+        space: u64,
+    }
+    impl FileOps for Node {
+        fn ino(&self) -> u64 {
+            257
+        }
+        fn inode_key(&self) -> InodeKey {
+            InodeKey {
+                dev: 0,
+                space: self.space,
+                ino: self.ino(),
+            }
+        }
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode {
+                    file_type: FileType::Socket,
+                    perms: 0o755,
+                },
+                mtime_cycles: 0,
+            }
+        }
+        fn set_owners<'a>(&'a self, _uid: u32, _gid: u32) -> FsFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A subvolume with room for the name `s`.
+    struct Subvolume {
+        space: u64,
+        socket: IrqSafeSpinLock<Option<Arc<Node>>>,
+    }
+    impl Subvolume {
+        fn new(space: u64) -> Arc<Self> {
+            Arc::new(Self {
+                space,
+                socket: IrqSafeSpinLock::new(None),
+            })
+        }
+    }
+    impl DirOps for Subvolume {
+        fn ino(&self) -> u64 {
+            256
+        }
+        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+            let socket = self.socket.lock().clone().filter(|_| name == "s")?;
+            Some(socket)
+        }
+        fn create_socket<'a>(
+            &'a self,
+            _name: &'a str,
+            _perms: u16,
+        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+            let node = Arc::new(Node { space: self.space });
+            *self.socket.lock() = Some(Arc::clone(&node));
+            Box::pin(async move { Ok(node as Arc<dyn FileOps>) })
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+    }
+
+    struct Root {
+        a: Arc<Subvolume>,
+        b: Arc<Subvolume>,
+    }
+    impl DirOps for Root {
+        fn ino(&self) -> u64 {
+            1
+        }
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+            match name {
+                "a" => Some(self.a.clone()),
+                "b" => Some(self.b.clone()),
+                _ => None,
+            }
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+    }
+
+    struct Fs(Arc<Root>);
+    impl FsInstance for Fs {
+        fn root(&self) -> Arc<dyn DirOps> {
+            self.0.clone()
+        }
+        fn name(&self) -> &str {
+            "two-subvolumes"
+        }
+    }
+
+    const MOUNT: &str = "/pn";
+    with_setup(|| {
+        let auth = bootstrap_mount_authority();
+        let made = narf_filesystem::__test_ensure_mount_target_tracked(MOUNT);
+        let fs = Fs(Arc::new(Root {
+            a: Subvolume::new(5),
+            b: Subvolume::new(256),
+        }));
+        let outcome = match registry().mount(&auth, MOUNT, fs) {
+            Err(_) => Err("fixture: mount failed"),
+            Ok(handle) => {
+                let first = listen_at(c"/pn/a/s");
+                let second = listen_at(c"/pn/b/s");
+                let connected = connect(c"/pn/a/s");
+                let by_first = [first, first].map(|fd| fd.and_then(accept));
+                let by_second = second.and_then(accept);
+                let connected_other = connect(c"/pn/b/s");
+                let by_second_then = second.and_then(accept);
+                // A bound socket does not keep the filesystem mounted.
+                let unmounted = registry().unmount(&handle, MOUNT).is_ok();
+                for fd in [first, second].into_iter().flatten() {
+                    close(fd as i64);
+                }
+                if first.is_none() || second.is_none() {
+                    Err("two nodes with one inode number could not both be bound to")
+                } else if connected != Some(0) || by_first != [Some(0), Some(EAGAIN)] {
+                    Err("a connection did not reach the socket at its pathname")
+                } else if by_second != Some(EAGAIN) {
+                    Err("a connection reached another inode with the same number")
+                } else if connected_other != Some(0) || by_second_then != Some(0) {
+                    Err("the second of two nodes with one inode number was not reached")
+                } else if !unmounted {
+                    Err("a bound socket kept its filesystem from being unmounted")
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        narf_filesystem::__test_remove_mount_target(&made);
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_path_search_sockets_with_one_inode_number
+);
+
+/// The server of a FUSE filesystem with room for the name `s`. Once the kernel
+/// has forgotten the node of that name, it gets another number, as libfuse gives
+/// it one.
+struct FuseServer {
+    conn: alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    /// The type and permissions of `s`, 0 until it is made.
+    mode: u32,
+    nodeid: u64,
+    /// The references that the kernel has to the node.
+    lookups: u64,
+}
+
+static FUSE_SERVER: narf_lib::sync::IrqSafeSpinLock<Option<FuseServer>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+impl FuseServer {
+    fn attr(&self, nodeid: u64) -> narf_filesystem::fuse::FuseAttr {
+        use narf_filesystem::fuse::{FuseAttr, FUSE_ROOT_ID, S_IFDIR};
+        FuseAttr {
+            ino: nodeid,
+            mode: if nodeid == FUSE_ROOT_ID {
+                S_IFDIR | 0o755
+            } else {
+                self.mode
+            },
+            nlink: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Another reference to `s`.
+    fn entry(&mut self) -> alloc::vec::Vec<u8> {
+        use narf_filesystem::fuse::{pod_as_bytes, FuseEntryOut};
+        if self.lookups == 0 {
+            self.nodeid += 1;
+        }
+        self.lookups += 1;
+        pod_as_bytes(&FuseEntryOut {
+            nodeid: self.nodeid,
+            attr: self.attr(self.nodeid),
+            ..Default::default()
+        })
+    }
+
+    fn answer(&mut self, request: &[u8]) {
+        use core::mem::size_of;
+        use narf_filesystem::fuse::{
+            pod_as_bytes, pod_from_bytes, FuseAttrOut, FuseBatchForgetIn, FuseForgetOne,
+            FuseInHeader, FuseMknodIn, FuseOpcode, FuseOutHeader,
+        };
+        const NO_ENTRY: i32 = -2;
+        const NOT_IMPLEMENTED: i32 = -38;
+
+        let Some(header) = pod_from_bytes::<FuseInHeader>(request) else {
+            return;
+        };
+        let body = &request[size_of::<FuseInHeader>()..];
+        let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+        // The kernel puts what it forgets into batches, which have no answer.
+        if is(FuseOpcode::BatchForget) {
+            let entries = body.get(size_of::<FuseBatchForgetIn>()..).unwrap_or(&[]);
+            for entry in entries.chunks_exact(size_of::<FuseForgetOne>()) {
+                if let Some(entry) = pod_from_bytes::<FuseForgetOne>(entry) {
+                    if entry.nodeid == self.nodeid {
+                        self.lookups = self.lookups.saturating_sub(entry.nlookup);
+                    }
+                }
+            }
+            return;
+        }
+        let result = if is(FuseOpcode::Mknod) {
+            self.mode = pod_from_bytes::<FuseMknodIn>(body).map_or(0, |input| input.mode);
+            Ok(self.entry())
+        } else if is(FuseOpcode::Lookup) {
+            if self.mode != 0 && body == b"s\0" {
+                Ok(self.entry())
+            } else {
+                Err(NO_ENTRY)
+            }
+        } else if is(FuseOpcode::Getattr) {
+            Ok(pod_as_bytes(&FuseAttrOut {
+                attr: self.attr(header.nodeid),
+                ..Default::default()
+            }))
+        } else {
+            Err(NOT_IMPLEMENTED)
+        };
+        let (error, body) = match result {
+            Ok(body) => (0, body),
+            Err(error) => (error, alloc::vec::Vec::new()),
+        };
+        let mut reply = pod_as_bytes(&FuseOutHeader {
+            len: (size_of::<FuseOutHeader>() + body.len()) as u32,
+            error,
+            unique: header.unique,
+        });
+        reply.extend_from_slice(&body);
+        // One to a request that is not waited for is refused.
+        let _ = self.conn.complete_reply(&reply);
+    }
+}
+
+/// Answer what [`FUSE_SERVER`] was asked, while a system call waits for it.
+fn serve_fuse() {
+    let mut server = FUSE_SERVER.lock();
+    let Some(server) = server.as_mut() else {
+        return;
+    };
+    while let Some(request) = server.conn.dequeue_request() {
+        server.answer(&request);
+    }
+}
+
+/// A socket has its node for as long as it is bound (`u->path`), also where the
+/// filesystem numbers a node anew once nobody has it.
+fn smoke_abi_path_search_socket_keeps_its_fuse_node() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_filesystem::fuse::FUSE_ROOT_ID;
+    use narf_filesystem::fuse_conn::{FuseConnection, FuseFs};
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+
+    static SERVES: AtomicBool = AtomicBool::new(false);
+    const MOUNT: &str = "/pn";
+    with_setup(|| {
+        let conn = Arc::new(FuseConnection::new());
+        *FUSE_SERVER.lock() = Some(FuseServer {
+            conn: Arc::clone(&conn),
+            mode: 0,
+            nodeid: FUSE_ROOT_ID,
+            lookups: 0,
+        });
+        if !SERVES.swap(true, Ordering::AcqRel) {
+            narf_scheduler::sleep_pumps::register(serve_fuse);
+        }
+        let auth = bootstrap_mount_authority();
+        let made = narf_filesystem::__test_ensure_mount_target_tracked(MOUNT);
+        let outcome = match registry().mount(&auth, MOUNT, FuseFs::new("fuse", conn)) {
+            Err(_) => Err("fixture: mount failed"),
+            Ok(handle) => {
+                let listener = listen_at(c"/pn/s");
+                let connected = [connect(c"/pn/s"), connect(c"/pn/s")];
+                let accepted = [listener, listener].map(|fd| fd.and_then(accept));
+                let taken = bind_new(c"/pn/s");
+                if let Some(fd) = listener {
+                    close(fd as i64);
+                }
+                let gone = connect(c"/pn/s");
+                let _ = registry().unmount(&handle, MOUNT);
+                if listener.is_none() {
+                    Err("a socket could not be bound on a FUSE filesystem")
+                } else if connected != [Some(0); 2] || accepted != [Some(0); 2] {
+                    Err("a socket on a FUSE filesystem was not reached by its pathname")
+                } else if taken != Some(EADDRINUSE) || gone != Some(ECONNREFUSED) {
+                    Err("the node of a socket on a FUSE filesystem is not there")
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        narf_filesystem::__test_remove_mount_target(&made);
+        let server = FUSE_SERVER.lock().take();
+        drop(server);
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_path_search_socket_keeps_its_fuse_node
+);
+
+/// When something is mounted on the name of a socket.
+#[derive(Clone, Copy, PartialEq)]
+enum Moment {
+    /// While bind(2) checks the directory.
+    Check,
+    /// While bind(2) makes the node.
+    Creation,
+    /// While connect(2) or sendto(2) checks the node.
+    Reach,
+}
+
+/// A socket is the inode that its name leads to in the directory that the call
+/// found, and not one that is mounted on the name in the meantime.
+fn smoke_abi_path_search_socket_with_a_mount_on_its_name() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_filesystem::{
+        bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FileType, FsError,
+        FsFuture, FsInstance, InodeKey, Mode, Stat,
+    };
+
+    const MOUNT: &str = "/pn";
+    const SOCKET: &str = "/pn/s";
+    const OTHER: &str = "/ps/other";
+
+    struct Shared {
+        /// The inode of `s`.
+        inode: InodeKey,
+        moment: Moment,
+        exists: AtomicBool,
+        reached: AtomicBool,
+        mounted: AtomicBool,
+    }
+    impl Shared {
+        /// Mount the other socket on the name, the first time it is `moment`.
+        fn at(&self, moment: Moment) {
+            if self.moment != moment || self.reached.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let mounted = registry().bind_mount(&bootstrap_mount_authority(), OTHER, SOCKET);
+            self.mounted.store(mounted.is_ok(), Ordering::Release);
+        }
+    }
+
+    struct Node(Arc<Shared>);
+    impl FileOps for Node {
+        fn ino(&self) -> u64 {
+            self.0.inode.ino
+        }
+        fn inode_key(&self) -> InodeKey {
+            self.0.inode
+        }
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode {
+                    file_type: FileType::Socket,
+                    perms: 0o755,
+                },
+                mtime_cycles: 0,
+            }
+        }
+        fn set_owners<'a>(&'a self, _uid: u32, _gid: u32) -> FsFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        // The check of the permissions asks for the ACL.
+        fn get_xattr<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Vec<u8>> {
+            self.0.at(Moment::Reach);
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+    }
+
+    struct Root(Arc<Shared>);
+    impl DirOps for Root {
+        fn ino(&self) -> u64 {
+            1
+        }
+        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+            if name != "s" || !self.0.exists.load(Ordering::Acquire) {
+                return None;
+            }
+            Some(Arc::new(Node(Arc::clone(&self.0))))
+        }
+        // `may_create` asks.
+        fn can_own(&self, _uid: u32, _gid: u32) -> bool {
+            self.0.at(Moment::Check);
+            true
+        }
+        fn create_socket<'a>(
+            &'a self,
+            _name: &'a str,
+            _perms: u16,
+        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+            self.0.exists.store(true, Ordering::Release);
+            self.0.at(Moment::Creation);
+            let node = Arc::new(Node(Arc::clone(&self.0)));
+            Box::pin(async move { Ok(node as Arc<dyn FileOps>) })
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+    }
+
+    struct Fs(Arc<Root>);
+    impl FsInstance for Fs {
+        fn root(&self) -> Arc<dyn DirOps> {
+            self.0.clone()
+        }
+        fn name(&self) -> &str {
+            "mounted-on"
+        }
+    }
+
+    /// Run `body` with `/pn/s` on such a filesystem.
+    fn with_name(shared: &Arc<Shared>, body: impl FnOnce() -> Outcome) -> Outcome {
+        let auth = bootstrap_mount_authority();
+        let made = narf_filesystem::__test_ensure_mount_target_tracked(MOUNT);
+        let fs = Fs(Arc::new(Root(Arc::clone(shared))));
+        let outcome = match registry().mount(&auth, MOUNT, fs) {
+            Err(_) => Err("fixture: mount failed"),
+            Ok(handle) => {
+                let outcome = body();
+                let mounted = shared.mounted.load(Ordering::Acquire);
+                if mounted {
+                    let _ = registry().unmount(&handle, SOCKET);
+                }
+                let _ = registry().unmount(&handle, MOUNT);
+                if mounted {
+                    outcome
+                } else {
+                    Err("fixture: nothing was mounted on the name")
+                }
+            }
+        };
+        narf_filesystem::__test_remove_mount_target(&made);
+        outcome
+    }
+
+    with_tmpfs("/ps", "size=1M", || {
+        let receiver = unix_socket(SOCK_DGRAM).ok_or("fixture: socket failed")?;
+        let bound = bind(receiver, c"/ps/other");
+        let other = crate::handlers::current_resolve_absolute(OTHER, |_, root, rel| {
+            narf_filesystem::resolve_dentry(root, rel)
+                .ok()
+                .map(|file| file.inode_key())
+        })
+        .flatten()
+        .filter(|_| bound == Some(0));
+        let shared = |inode: InodeKey, moment: Moment| {
+            Arc::new(Shared {
+                inode,
+                moment,
+                exists: AtomicBool::new(moment == Moment::Reach),
+                reached: AtomicBool::new(false),
+                mounted: AtomicBool::new(false),
+            })
+        };
+        let reached = other.ok_or("fixture: bind failed").and_then(|other| {
+            with_name(&shared(other, Moment::Reach), || {
+                if sendto(c"/pn/s") != Some(ECONNREFUSED) {
+                    return Err("a datagram went to another socket than was checked");
+                }
+                if sendto(c"/pn/s") != Some(1) {
+                    return Err("a socket was not reached by a name that it is mounted on");
+                }
+                Ok(())
+            })
+        });
+        // Its node stays, for others to be bound to by mistake.
+        close(receiver as i64);
+        reached?;
+        let other = other.ok_or("fixture: bind failed")?;
+        let unnumbered = InodeKey {
+            dev: 0,
+            space: 0,
+            ino: 0,
+        };
+        for (inode, moment, expected) in [
+            (other, Moment::Check, 0),
+            (unnumbered, Moment::Creation, EADDRINUSE),
+        ] {
+            with_name(&shared(inode, moment), || {
+                let fd = unix_socket(SOCK_DGRAM).ok_or("fixture: socket failed")?;
+                let bound = bind(fd, c"/pn/s");
+                let sent = sendto(c"/ps/other");
+                close(fd as i64);
+                if sent != Some(ECONNREFUSED) {
+                    return Err("a socket was bound to an inode that it did not make");
+                }
+                if bound != Some(expected) {
+                    return Err("bind(2) under a new mount gave the wrong result");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_path_search_socket_with_a_mount_on_its_name
+);
+
+/// `unix_find_bsd`: what is not a socket refuses, once the caller was allowed to
+/// write to it.
+fn smoke_abi_path_search_connect_to_a_file() -> TestResult {
+    with_tmpfs("/ps", "size=1M", || {
+        if !create(c"/ps/f") || call_chmod(ptr(c"/ps/f"), 0o644) != Some(0) {
+            return Err("fixture: could not make the file");
+        }
+        let reach = || (connect(c"/ps/f"), sendto(c"/ps/f"));
+        if reach() != (Some(ECONNREFUSED), Some(ECONNREFUSED)) {
+            return Err("a file that is no socket must be -ECONNREFUSED");
+        }
+        if as_other_user(reach) != (Some(EACCES), Some(EACCES)) {
+            return Err("a file that the caller may not write to must be -EACCES");
+        }
+        if !mkdir(c"/ps/d", 0o755) {
+            return Err("fixture: mkdir failed");
+        }
+        let reach = || (connect(c"/ps/d"), sendto(c"/ps/d"));
+        if reach() != (Some(ECONNREFUSED), Some(ECONNREFUSED)) {
+            return Err("a directory must be -ECONNREFUSED");
+        }
+        if as_other_user(reach) != (Some(EACCES), Some(EACCES)) {
+            return Err("a directory that the caller may not write to must be -EACCES");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_path_search_connect_to_a_file);
 
 /// `do_mount` looks its target up before it asks who may mount.
 fn smoke_abi_path_search_mount_target() -> TestResult {

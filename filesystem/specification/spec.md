@@ -1300,6 +1300,9 @@ mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
 the inode quota charge before publishing the node; overlayfs forwards all
 attributes to its upper directory. The default adapts legacy socket creators
 by applying ownership to the returned inode and propagating metadata errors.
+FUSE sends `FUSE_MKNOD` with the type and the mode and leaves the owner to the
+server; a reply with no node id, that of the root, or a node of another type is
+`EIO`. An error fails the `bind(2)` that asked for the node.
 
 `FileOps::read_with_options` receives a `ReadOptions { nonblocking }` snapshot
 for one invocation. The default delegates to `read`, preserving ordinary files.
