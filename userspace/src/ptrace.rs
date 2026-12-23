@@ -51,7 +51,7 @@
 use crate::errno::to_ret as errno_ret;
 use crate::errno::*;
 use crate::exec_lock::{CredGuard, Interrupted};
-use crate::handlers::{copy_from_user, copy_to_user, current_task_id};
+use crate::handlers::{copy_from_user, copy_to_user, current_task_id, CapCred};
 use crate::jobctl;
 use crate::syscall::{SyscallReturn, TrapContext};
 use alloc::collections::BTreeMap;
@@ -411,6 +411,10 @@ impl RegView {
 pub struct Tracee {
     /// `parent`: the thread that traces it, by its outer thread id.
     pub tracer: u64,
+    /// `ptracer_cred`: of whoever made the link, at that time. It is the
+    /// tracer for an attach and the thread itself for PTRACE_TRACEME, so
+    /// neither gains anything here from what the other one is or becomes.
+    pub(crate) tracer_cred: CapCred,
     /// `ptrace`'s option bits (PTRACE_SETOPTIONS, or PTRACE_SEIZE's).
     pub options: u64,
     /// `SYSCALL_TRACE`: PTRACE_SYSCALL resumed it, so it traps at the entry and
@@ -798,10 +802,17 @@ pub fn get_task_tracer(child_pid: u64) -> Option<u64> {
 }
 
 /// The TASK id of the tracer of `task` (a task id), if it is traced —
-/// `current->ptrace` plus the tracer, which the exec credential step needs
-/// for `ptracer_capable`.
+/// `current->ptrace` plus the tracer.
 pub(crate) fn tracer_task_of(task: u64) -> Option<u64> {
     get_task_tracer(tid_to_pid(task)).map(pid_to_tid)
+}
+
+/// `task->ptracer_cred` of `task` (a task id), if it is traced.
+pub(crate) fn ptracer_cred_of(task: u64) -> Option<CapCred> {
+    if !any_tracees() {
+        return None;
+    }
+    with_row(tid_to_pid(task), |row| row.tracer_cred)
 }
 
 /// The threads (task ids, by the key the registry has them under) that a
@@ -840,6 +851,7 @@ pub fn __test_set_tracer(tracee: u64, tracer: Option<u64>) {
         let pid = crate::handlers::task_to_pid_raw(tracee).unwrap_or(tracee);
         let _ = crate::task::Task::new_registered(tracee, pid);
     }
+    let tracer_cred = tracer.map(CapCred::of).unwrap_or_default();
     let wakes = {
         let mut g = PTRACE_STATE.lock();
         let r = g.get_or_insert_with(PtraceRegistry::default);
@@ -849,6 +861,7 @@ pub fn __test_set_tracer(tracee: u64, tracer: Option<u64>) {
             Some(t) => {
                 let row = Tracee {
                     tracer: tid_to_pid(t),
+                    tracer_cred,
                     view: RegView::USER,
                     ..Tracee::default()
                 };
@@ -1685,6 +1698,7 @@ pub fn attach_new_child(
         };
         let row = Tracee {
             tracer: parent.tracer,
+            tracer_cred: parent.tracer_cred,
             options: parent.options,
             view: RegView::USER,
             ..Tracee::default()
@@ -2237,9 +2251,14 @@ fn ptrace_traceme(caller: u64) -> Result<SyscallReturn, Interrupted> {
     let parent = crate::handlers::parent_of_get(process);
     // `security_ptrace_traceme`, which comes before the check for a parent that
     // is on its way out.
-    if parent.is_some_and(|parent| !crate::landlock::may_trace(parent, caller)) {
+    let refused = |parent| {
+        !crate::handlers::may_be_traced_by(caller, parent)
+            || !crate::landlock::may_trace(parent, caller)
+    };
+    if parent.is_some_and(refused) {
         return Ok(errno_ret(EPERM));
     }
+    let tracer_cred = CapCred::of(caller);
     let wakes = {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
@@ -2255,6 +2274,7 @@ fn ptrace_traceme(caller: u64) -> Result<SyscallReturn, Interrupted> {
         };
         let row = Tracee {
             tracer: tid_to_pid(parent),
+            tracer_cred,
             view: RegView::USER,
             ..Tracee::default()
         };
@@ -2327,6 +2347,7 @@ fn ptrace_attach(
         return Ok(errno_ret(EPERM));
     }
     let key = tid_to_pid(task);
+    let tracer_cred = CapCred::of(caller);
     let (trapping, wakes) = {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
@@ -2338,6 +2359,7 @@ fn ptrace_attach(
         }
         let row = Tracee {
             tracer: tid_to_pid(caller),
+            tracer_cred,
             options,
             view: RegView::USER,
             ..Tracee::default()
@@ -2416,8 +2438,7 @@ fn ptrace_request(
             // EFAULT. The bytes come from the tracee's region table through
             // `access_remote`, which sees a PROT_NONE page's data too.
             let mut word = [0u8; core::mem::size_of::<u64>()];
-            let copied =
-                crate::handlers::ptrace_access_vm(caller, task, addr, RemoteBuf::Read(&mut word));
+            let copied = crate::handlers::ptrace_access_vm(task, addr, RemoteBuf::Read(&mut word));
             if copied != word.len() {
                 return errno_ret(EIO);
             }
@@ -2429,8 +2450,7 @@ fn ptrace_request(
             // crossing into an unwritable page is written up to that page and
             // still reports EIO, as Linux's short copy does.
             let bytes = data.to_ne_bytes();
-            let copied =
-                crate::handlers::ptrace_access_vm(caller, task, addr, RemoteBuf::Write(&bytes));
+            let copied = crate::handlers::ptrace_access_vm(task, addr, RemoteBuf::Write(&bytes));
             if copied == bytes.len() {
                 ok(0)
             } else {

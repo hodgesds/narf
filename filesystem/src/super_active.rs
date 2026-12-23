@@ -303,6 +303,7 @@ async fn run(shutdown: Shutdown) {
         bdi.unregister_and_wait().await;
     }
     drop(shutdown);
+    crate::super_owner::release_unused();
     SHUTDOWNS.fetch_add(1, Ordering::AcqRel);
 }
 

@@ -168,9 +168,10 @@ pub enum ProcessLoadError {
     /// real code. execve maps this to -ENOENT (Linux semantics).
     InterpUnavailable,
     /// `open_exec` of the `PT_INTERP` interpreter failed with this (positive)
-    /// errno, which is execve's: EACCES on a `noexec` mount (`path_noexec`) or
-    /// behind a directory that the caller may not search, and that of a walk
-    /// which could not be carried out.
+    /// errno, which is execve's: EACCES for a file that the caller may not
+    /// execute, on a `noexec` mount (`path_noexec`) or behind a directory that
+    /// the caller may not search, and that of a walk which could not be carried
+    /// out.
     InterpRefused(i64),
     StackAllocFailed,
     StackMapFailed,
@@ -486,7 +487,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             // With a root given it is a helper, which the kernel starts.
             let is_own = root.is_none();
             if is_own {
-                if let Err(errno) = crate::landlock::file_open(task, &resolved, file, open) {
+                let allowed = crate::handlers::may_exec_inode(task, &*opened.0)
+                    .and_then(|()| crate::landlock::file_open(task, &resolved, file, open));
+                if let Err(errno) = allowed {
                     interp_refused = Some(errno);
                     return None;
                 }

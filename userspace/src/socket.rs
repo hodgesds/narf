@@ -2133,6 +2133,28 @@ fn vlan_ioctl_error(errno: i32) -> FsError {
     }
 }
 
+/// Copy in the ethtool request whose command word, read once and checked by
+/// the caller, is `word`. `copy` fills a buffer from the start of the user's
+/// command struct: first the command's fixed header, then the whole request
+/// the header sizes. That memory stays shared with the program between the
+/// copies, so each keeps `word`, as `__dev_ethtool` keeps `ethcmd`: the
+/// command that runs is the one that was checked.
+pub(crate) fn copy_ethtool_request(
+    word: [u8; 4],
+    mut copy: impl FnMut(&mut [u8]) -> Result<(), FsError>,
+) -> Result<alloc::vec::Vec<u8>, FsError> {
+    let header_len =
+        narf_net::ethtool::header_size(u32::from_ne_bytes(word)).ok_or(FsError::Unsupported)?;
+    let mut request = alloc::vec![0u8; header_len];
+    copy(&mut request)?;
+    request[..word.len()].copy_from_slice(&word);
+    let size = narf_net::ethtool::request_size(&request).map_err(|_| FsError::InvalidPath)?;
+    request.resize(size, 0);
+    copy(&mut request)?;
+    request[..word.len()].copy_from_slice(&word);
+    Ok(request)
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -2821,18 +2843,12 @@ impl SocketFile {
                 Ok(0)
             }
             _ => {
-                let header_len =
-                    narf_net::ethtool::header_size(ethcmd).ok_or(FsError::Unsupported)?;
-                let mut request = alloc::vec![0u8;header_len];
-                // SAFETY: guarded user copy validates the bounded command header.
-                unsafe { crate::handlers::copy_from_user(&mut request, data) }
-                    .map_err(|_| FsError::BadAddress)?;
-                let size =
-                    narf_net::ethtool::request_size(&request).map_err(|_| FsError::InvalidPath)?;
-                request.resize(size, 0);
-                // SAFETY: codec bounds every variable-length request to 64 KiB.
-                unsafe { crate::handlers::copy_from_user(&mut request, data) }
-                    .map_err(|_| FsError::BadAddress)?;
+                let mut request = copy_ethtool_request(word, |request| {
+                    // SAFETY: guarded user copy; the codec bounds every
+                    // variable-length request to 64 KiB.
+                    unsafe { crate::handlers::copy_from_user(request, data) }
+                        .map_err(|_| FsError::BadAddress)
+                })?;
                 let result = match narf_net::ethtool::dev_ethtool_ioctl(name, &mut request) {
                     Ok(result) => result,
                     Err((e, copied)) => {
@@ -3062,11 +3078,31 @@ impl SocketFile {
         })
     }
 
+    /// Whether the calling task may change this socket's multicast groups:
+    /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_RECV)`, asked by
+    /// `netlink_bind` for a non-zero `nl_groups` and by `netlink_setsockopt`
+    /// for both membership options. Of the families NARF implements, those
+    /// below register with that flag; every other one needs CAP_NET_ADMIN over the socket's network
+    /// namespace. Audit has the flag too, and `audit_multicast_bind` then
+    /// asks a socket that joins (`join`) for `capable(CAP_AUDIT_READ)`.
+    fn netlink_groups_allowed(&self, join: bool) -> bool {
+        const CAP_AUDIT_READ: u32 = 37;
+        let task = crate::handlers::current_task_id();
+        match self.protocol {
+            NETLINK_ROUTE | NETLINK_SOCK_DIAG | NETLINK_KOBJECT_UEVENT | NETLINK_GENERIC => true,
+            NETLINK_AUDIT => !join || crate::handlers::task_capable(task, CAP_AUDIT_READ),
+            _ => self.task_net_admin(task),
+        }
+    }
+
     fn bind_netlink(&self, addr: &SockAddr) -> SocketOpResult {
         let (requested, groups) = match Self::netlink_addr(addr) {
             Some(v) => v,
             None => return SocketOpResult::Err(SockError::InvalidArg),
         };
+        if groups != 0 && !self.netlink_groups_allowed(true) {
+            return SocketOpResult::Err(SockError::PermDenied);
+        }
         // `netlink_bind`: an already-bound socket may bind again only to its
         // own portid (updating its groups); any other nl_pid is EINVAL.
         let current = self.netlink_portid.load(Ordering::Acquire);
@@ -8325,7 +8361,7 @@ impl SocketFile {
     /// send-then-recv on the same fd (sd-netlink, libnl) get their dump back.
     fn dispatch_netlink_route(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
-            // bind(sockaddr_nl{family=16, pid, groups}) — accept any.
+            // bind(sockaddr_nl{family=16, pid, groups}).
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
             SocketOp::Send { buf, addr, .. } => {
@@ -8911,7 +8947,7 @@ impl SocketFile {
     /// EAGAIN, exactly like a quiet hardware monitor.
     fn dispatch_netlink(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
-            // bind(sockaddr_nl{family=16, pid, groups}) — accept any.
+            // bind(sockaddr_nl{family=16, pid, groups}).
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
             // udev clients never send on the monitor; accept + discard.
@@ -9074,16 +9110,23 @@ impl SocketFile {
                 if addr.family != AF_BYPASS && addr.family != AF_XDP {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                let parsed = match crate::xdp_socket::parse_sockaddr_xdp(&addr.body) {
-                    Some(p) => p,
-                    None => return SocketOpResult::Err(SockError::InvalidArg),
+                let net_ns_id = self.net_ns_id();
+                let parsed = match crate::xdp_socket::parse_sockaddr_xdp(net_ns_id, &addr.body) {
+                    Ok(p) => p,
+                    Err(crate::xdp_socket::XdpOpError::NoDevice) => {
+                        return SocketOpResult::Err(SockError::NoDevice)
+                    }
+                    Err(_) => return SocketOpResult::Err(SockError::InvalidArg),
                 };
                 if parsed.flags & 4 != 0 && !self.task_net_admin(crate::handlers::current_task_id())
                 {
                     return SocketOpResult::Err(SockError::PermDenied);
                 }
-                match crate::xdp_socket::handle_bind(&state_arc, &parsed) {
+                match crate::xdp_socket::handle_bind(&state_arc, net_ns_id, &parsed) {
                     Ok(()) => SocketOpResult::Ok(0),
+                    Err(crate::xdp_socket::XdpOpError::NoDevice) => {
+                        SocketOpResult::Err(SockError::NoDevice)
+                    }
                     Err(_) => SocketOpResult::Err(SockError::InvalidArg),
                 }
             }
@@ -9202,6 +9245,9 @@ impl SocketFile {
             let flag = value != 0;
             match name {
                 NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
+                    if !self.netlink_groups_allowed(name == NETLINK_ADD_MEMBERSHIP) {
+                        return SocketOpResult::Err(SockError::PermDenied);
+                    }
                     if value == 0 {
                         return SocketOpResult::Err(SockError::InvalidArg);
                     }

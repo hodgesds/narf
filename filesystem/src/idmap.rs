@@ -40,8 +40,8 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, NsOwner,
-    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, PrivatePfnMap,
+    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -1507,14 +1507,6 @@ impl IoctlContext for IdmappedContext<'_> {
 impl FsInstance for IdmappedFs {
     fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<IdMap>)> {
         Some((Arc::clone(&self.inner), Arc::clone(&self.map)))
-    }
-
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.inner.user_ns()
-    }
-
-    fn set_user_ns(&self, owner: Option<Arc<dyn NsOwner>>) {
-        self.inner.set_user_ns(owner)
     }
 
     fn root(&self) -> Arc<dyn DirOps> {

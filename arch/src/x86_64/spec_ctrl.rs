@@ -570,7 +570,7 @@ pub fn parse_ssb_cmdline<'a>(tokens: impl Iterator<Item = &'a str>) -> SsbCmdlin
 /// Intel family 6 models Linux lists as `NO_SPECULATION`: in-order Atoms
 /// with none of the speculation flaws. Families 4 and 5, which the same
 /// list names, cannot run long mode.
-fn no_speculation(vendor: Vendor, family: u16, model: u16) -> bool {
+pub(crate) fn no_speculation(vendor: Vendor, family: u16, model: u16) -> bool {
     // Bonnell, Bonnell-MID, Saltwell-MID, Saltwell-tablet, Saltwell.
     vendor == Vendor::Intel && family == 6 && matches!(model, 0x1C | 0x26 | 0x27 | 0x35 | 0x36)
 }

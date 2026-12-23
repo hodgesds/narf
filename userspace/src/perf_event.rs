@@ -2225,9 +2225,10 @@ const PERF_SAMPLE_SUPPORTED: u64 = PERF_SAMPLE_IP
     | PERF_SAMPLE_AUX
     | PERF_SAMPLE_WEIGHT_STRUCT;
 
-/// [`PerfEventFile::target_task`] of an event whose task is gone while another
-/// has its id: the main thread of a process that another thread's exec
-/// replaced. No task has this id.
+/// [`PerfEventFile::target_task`] of an event whose task context is gone while a
+/// task has its id: the main thread of a process that another thread's exec
+/// replaced, or one that went on to a program that is not dumpable
+/// ([`end_task_ctx`]). No task has this id.
 const DEAD_TASK: u64 = u64::MAX - 1;
 
 struct InheritedTaskState {
@@ -4719,6 +4720,9 @@ pub(crate) fn exec_image_inodes(
 ///
 /// Events are owned by the monitoring process but keyed by the target task,
 /// matching the way the upstream perf CLI opens events for its stopped child.
+///
+/// The credential of the new program is in place, and whether it is dumpable.
+/// No event follows the task into one that is not.
 pub(crate) fn on_exec(
     task: u64,
     mappings: &[crate::process::LoadedMapping],
@@ -4731,6 +4735,9 @@ pub(crate) fn on_exec(
     }
     let (pid, tid) = perf_task_identity(task);
     let comm = crate::handlers::proc_comm_of(task);
+    let dumpable = crate::proc_task::dumpable(task);
+    let parent = crate::handlers::parent_of_get(u64::from(pid));
+    let parent_pid = parent.map_or(0, |parent| perf_task_identity(parent).0);
     let cpu = narf_lib::percpu::current_cpu();
     let mut registry = PERF_EVENT_REGISTRY.lock();
     // perf_event_exec (perf_event_remove_on_exec, perf_event_enable_on_exec)
@@ -4758,7 +4765,9 @@ pub(crate) fn on_exec(
         let Some(event) = weak.upgrade() else {
             return false;
         };
-        if event.takes_sideband(task, cpu) {
+        // The new image is mapped after `begin_new_exec` has ended the task's
+        // context.
+        if event.takes_sideband(task, cpu) && (dumpable || !event.owns_task_ctx(task)) {
             for (index, loaded) in mappings.iter().enumerate() {
                 let mapping = PerfMapping {
                     pid,
@@ -4781,6 +4790,69 @@ pub(crate) fn on_exec(
         }
         true
     });
+    // `begin_new_exec`: "Disable monitoring for regular users when executing
+    // setuid binaries. Must wait until new credentials are committed".
+    if !dumpable {
+        end_task_ctx(&registry, task, parent_pid);
+    }
+}
+
+/// `perf_event_exit_task` for the current task `task`, which goes on without
+/// its perf context: every event on it is in PERF_EVENT_STATE_EXIT from now on,
+/// with the count it has, and no copy that the task inherited is left. The
+/// events of others that inherited one go on.
+fn end_task_ctx(registry: &[Weak<PerfEventFile>], task: u64, parent_pid: u32) {
+    let cpu = narf_lib::percpu::current_cpu();
+    let (pid, tid) = perf_task_identity(task);
+    switch_task_events(registry, task, false, cpu);
+    for event in registry.iter().filter_map(Weak::upgrade) {
+        if event.takes_sideband(task, cpu) && event.takes_task_records() {
+            let _ = event.task_record(PERF_RECORD_EXIT, pid, parent_pid, tid, parent_pid);
+        }
+        if event.target_task() == u64::MAX || !event.owns_task_ctx(task) {
+            continue;
+        }
+        if let Some(clock) = &event.software_clock {
+            clock.retire(task);
+        }
+        // A reader of the software clocks sees all of this or nothing.
+        let mut inherited = event.inherited_tasks.lock();
+        let registered = event.registered.load(Ordering::Acquire);
+        if event.target_task() == task {
+            if event.is_task_software_clock() && !inherited.target_software_retired {
+                inherited.retired_software_ns = inherited
+                    .retired_software_ns
+                    .wrapping_add(event.selected_task_time(task));
+                inherited.target_software_retired = true;
+            }
+            if registered {
+                perf_task_filter_add(DEAD_TASK);
+                perf_task_filter_remove(task);
+            }
+            event.target_task.store(DEAD_TASK, Ordering::Release);
+            if event.attr.type_ == PERF_TYPE_BREAKPOINT {
+                breakpoint_slot_release(task);
+            }
+            event.exited.store(true, Ordering::Release);
+        }
+        if let Some(index) = inherited.live.iter().position(|&live| live == task) {
+            if event.is_task_software_clock() {
+                inherited.retired_software_ns = inherited
+                    .retired_software_ns
+                    .wrapping_add(event.selected_task_time(task));
+            }
+            inherited.live.swap_remove(index);
+            if registered {
+                perf_task_filter_remove(task);
+            }
+        }
+        drop(inherited);
+        event.wakeup();
+    }
+    // A cgroup event is not the task's and counts on.
+    if CGROUP_PERF_EVENTS.load(Ordering::Acquire) != 0 {
+        switch_task_events(registry, task, true, cpu);
+    }
 }
 
 /// Perf records use Linux process/thread IDs. Keep scheduler TaskIds only for

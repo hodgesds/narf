@@ -2047,10 +2047,13 @@ kernel_test_in!(
 );
 
 /// A traced task gains nothing from a set-user-ID binary unless its tracer
-/// holds CAP_SYS_PTRACE (`cap_bprm_creds_from_file`'s
+/// held CAP_SYS_PTRACE (`cap_bprm_creds_from_file`'s
 /// `!ptracer_capable(current, new->user_ns)` downgrade: without CAP_SETUID
 /// the euid falls back to the real uid). Otherwise an unprivileged
 /// debugger would own a root process the moment it exec'd `su`.
+///
+/// That is asked of `ptracer_cred`, the credential from when the tracer
+/// attached, whatever it has become since.
 ///
 /// The downgraded exec is still `secureexec`: `id_changed` is computed
 /// before the downgrade and never recomputed.
@@ -2062,16 +2065,30 @@ fn smoke_abi_fsx_setuid_exec_under_unprivileged_tracer() -> TestResult {
         let task = crate::handlers::current_task_id();
         let path = "/abi-traced/prog";
         let cpath = b"/abi-traced/prog\0";
-        for (tracer_caps, want_euid, msg) in [
+        for (at_attach, at_exec, want_euid, msg) in [
             (
+                0u64,
                 0u64,
                 CALLER,
                 "a tracer without CAP_SYS_PTRACE let a set-user-ID exec raise euid",
             ),
             (
-                !0u64,
+                !0,
+                !0,
                 OWNER,
                 "a CAP_SYS_PTRACE tracer suppressed a set-user-ID transition",
+            ),
+            (
+                0,
+                !0,
+                CALLER,
+                "a tracer that got CAP_SYS_PTRACE after it attached let a set-user-ID exec raise euid",
+            ),
+            (
+                !0,
+                0,
+                OWNER,
+                "a tracer that attached with CAP_SYS_PTRACE suppressed a set-user-ID transition",
             ),
         ] {
             creds_reset();
@@ -2085,8 +2102,9 @@ fn smoke_abi_fsx_setuid_exec_under_unprivileged_tracer() -> TestResult {
                 return Err("staging the set-user-ID binary failed");
             }
             drop_to(CALLER, CALLER)?;
-            crate::handlers::__test_set_caps(TRACER, tracer_caps, tracer_caps);
+            crate::handlers::__test_set_caps(TRACER, at_attach, at_attach);
             crate::ptrace::__test_set_tracer(task, Some(TRACER));
+            crate::handlers::__test_set_caps(TRACER, at_exec, at_exec);
             let secure = crate::handlers::__test_exec_credentials(task, path);
             crate::ptrace::__test_set_tracer(task, None);
             let (_, euid, _) = current_resuid()?;

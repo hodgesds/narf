@@ -708,10 +708,10 @@ kernel_test_in!("sysfs_e2e/power_supply", smoke_power_supply_battery_and_ac);
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 8 — watchdog sysfs: identity + state + kick-counter via kobject
 //
-// The DevWatchdog FileOps live in narf-power (which depends on
+// The watchdog core lives in narf-drivers-watchdog (which depends on
 // narf-filesystem, so cannot be imported here). We test the same
 // sysfs surface by wiring the kobject attrs directly — the same closure
-// pattern the watchdog_bridge uses.
+// pattern `narf_drivers_watchdog::dev` uses.
 //
 // Linux ref: Documentation/watchdog/watchdog-kernel-api.rst
 //   /sys/class/watchdog/watchdog0/identity  — driver name string

@@ -2068,8 +2068,13 @@ fn open_impl(
         create_mode,
         reservation,
         0,
+        0,
     );
 }
+
+/// How many `/proc/<pid>` links one open jumps along by starting over at what
+/// they lead to. Linux counts them with the symlinks; here each takes a frame.
+const OPEN_JUMPS: u8 = 4;
 
 /// How many times an `O_CREAT` open without `O_EXCL` walks again after its
 /// create found the name taken by another task's (`open_impl_reserved`).
@@ -2090,6 +2095,7 @@ fn open_impl_reserved(
     create_mode: u32,
     mut reservation: fd::FdReservation,
     create_rewalks: u8,
+    jumps: u8,
 ) {
     // A trailing slash makes the final component a directory lookup
     // (`open_last_lookups`: `if (nd->last.name[nd->last.len]) nd->flags |=
@@ -2176,34 +2182,44 @@ fn open_impl_reserved(
     // target, so the refusal belongs here rather than in the resolver.
     // ELOOP, matching the flag's sibling `RESOLVE_NO_SYMLINKS`: what the
     // caller hit was a link it asked not to traverse.
-    if proc_magic_path
+    //
+    // The walk under the scope refuses it as well, and first asks what
+    // `proc_pid_get_link` does: whether the caller may follow the link.
+    let refused_magic = proc_magic_path
         && current_resolve_scope().is_some_and(|s| s.no_magiclinks)
-        && proc_path_crosses_magic_link(task, &path_owned, follow_final)
+        && proc_path_crosses_magic_link(task, &path_owned, follow_final);
+    // A scope is enforced by the second walk, which this does without.
+    let mut fast_create = if mnt_len == 0
+        && !proc_magic_path
+        && flags & O_CREAT != 0
+        && flags & 0o400000 == 0
+        && current_resolve_scope().is_none()
     {
-        ctx.set_return(errno_ret(ELOOP)); // -ELOOP
-        return;
-    }
-    let mut fast_create =
-        if mnt_len == 0 && !proc_magic_path && flags & O_CREAT != 0 && flags & 0o400000 == 0 {
-            resolve_create_fast(&path_owned)
-        } else {
-            None
-        };
+        resolve_create_fast(&path_owned)
+    } else {
+        None
+    };
     let fast_create_mount_id = fast_create.as_ref().map(FastCreateResolution::mount_id);
+    // A walk that followed what it met and is at a symlink all the same landed
+    // on that by the link of a descriptor, which leads no further.
+    let mut landed_on_link = false;
     let path_owned = if fast_create.is_some() {
         path_owned
-    } else if mnt_len == 0 && !proc_magic_path {
+    } else if mnt_len == 0 && (!proc_magic_path || current_resolve_scope().is_some()) {
         // Under an `openat2` scope the second walk is the one that enforces
         // it, and it is made for a final link that is not followed as well.
         let expanded = if current_resolve_scope().is_some() {
             path_owned.expand(follow_final)
         } else if follow_final {
-            path_owned.follow()
+            path_owned.follow_to_open_file(false)
         } else {
             Ok(path_owned)
         };
         match expanded {
-            Ok(resolved) => resolved,
+            Ok(resolved) => {
+                landed_on_link = follow_final && resolved.ends_at_symlink();
+                resolved
+            }
             Err(errno) => {
                 pressure_ns_diag::report("open-scope", errno, &path_owned_raw, flags, None);
                 ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -2212,6 +2228,16 @@ fn open_impl_reserved(
         }
     } else {
         path_owned
+    };
+    if refused_magic {
+        ctx.set_return(errno_ret(ELOOP)); // -ELOOP
+        return;
+    }
+    let follow_final = follow_final && !landed_on_link;
+    let flags = if landed_on_link {
+        flags | O_NOFOLLOW
+    } else {
+        flags
     };
     let path: &str = &path_owned;
 
@@ -2226,7 +2252,7 @@ fn open_impl_reserved(
     // it and calling `open_impl` again would let a CLONE_FILES sibling steal
     // the lowest free number while this task is resolving the target.
     let proc_fd_magic = if mnt_len == 0 && follow_final {
-        parse_proc_fd_magic_link(task, path)
+        parse_proc_fd_magic_link(task, path).or_else(|| path_owned.fd_link())
     } else {
         None
     };
@@ -2245,14 +2271,65 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(EACCES)); // -EACCES
             return;
         }
-        // An `O_PATH` open asks no permission of the file, but a walk to it by
-        // name does of the filesystem it is on.
-        let by_object = flags & u64::from(crate::fd::O_PATH) != 0
-            && fd::with_table(owner, |table| Some(table.get(n)?.ops.clone()))
-                .flatten()
-                .is_some_and(|ops| !ops.admits_caller());
-        let named = fd_path_for_task(owner, n).filter(|p| p.starts_with('/'));
-        if let Some(target) = named.filter(|_| !by_object) {
+        let source = fd::with_table(owner, |table| {
+            Some((table.get(n)?.ops.clone(), table.description(n)?))
+        })
+        .flatten();
+        let Some((ops, source)) = source else {
+            // A stale proc fd link is a dangling link, not EBADF from an
+            // operation on a caller-supplied descriptor.
+            ctx.set_return(errno_ret(ENOENT));
+            return;
+        };
+        // The walk under a scope refuses the links that it meets. This one was
+        // not there yet.
+        if let Some(scope) = current_resolve_scope() {
+            let errno = if scope.no_symlinks {
+                ELOOP
+            } else {
+                crate::errno::wire::EXDEV
+            };
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+        let opath = flags & u64::from(crate::fd::O_PATH) != 0;
+        // `open_last_lookups` and `do_open`: nothing is created here, but a
+        // creating open takes no directory.
+        let kind = ops.stat().mode.file_type;
+        let is_dir = kind == narf_filesystem::FileType::Dir || ops.as_dir().is_some();
+        if flags & O_CREAT != 0 && !opath && (is_dir || trailing_slash) {
+            ctx.set_return(errno_ret(EISDIR));
+            return;
+        }
+        if want_dir && !is_dir {
+            ctx.set_return(errno_ret(ENOTDIR));
+            return;
+        }
+        // One that was opened with `O_PATH | O_NOFOLLOW`. The walk ends there,
+        // which may be the very link that led to it, and `may_open` takes none.
+        let is_link = kind == narf_filesystem::FileType::Symlink;
+        if is_link && !opath {
+            ctx.set_return(errno_ret(ELOOP));
+            return;
+        }
+        let named = linked_fd_path(task, owner, n).filter(|target| {
+            // An `O_PATH` open asks no permission of the file, but a walk to
+            // it by name does of the filesystem it is on.
+            let admitted = !opath || ops.admits_caller();
+            // What is mounted on such a link has its name, which leads to the
+            // descriptor and not to the file.
+            admitted && (is_link || proc_fd_link_owner(task, target).is_none())
+        });
+        if let Some(target) = named {
+            if jumps == OPEN_JUMPS {
+                ctx.set_return(errno_ret(ELOOP));
+                return;
+            }
+            // Not across the recursion: the file may be closed meanwhile.
+            drop((ops, source));
+            let flags = (flags & !O_CREAT)
+                | if want_dir { 0o200000 } else { 0 }
+                | if is_link { O_NOFOLLOW } else { 0 };
             // `nd_jump_link` lands on the file: there is no way to it.
             let start = WalkStart::at(&target, fd_inode(owner, n));
             // Asked again with the file in hand, as below.
@@ -2270,6 +2347,7 @@ fn open_impl_reserved(
                 create_mode,
                 reservation,
                 create_rewalks,
+                jumps + 1,
             );
             return;
         }
@@ -2278,23 +2356,9 @@ fn open_impl_reserved(
         // filesystem pathname to walk. The proc magic link therefore obtains
         // another reference to the same object, with a fresh per-open
         // description and the caller's requested status/fd flags.
-        let source = fd::with_table(owner, |table| {
-            Some((table.get(n)?.ops.clone(), table.description(n)?))
-        })
-        .flatten();
-        let Some((ops, source)) = source else {
-            // A stale proc fd link is a dangling link, not EBADF from an
-            // operation on a caller-supplied descriptor.
-            ctx.set_return(errno_ret(ENOENT));
-            return;
-        };
-        if by_object && want_dir && ops.as_dir().is_none() {
-            ctx.set_return(errno_ret(ENOTDIR));
-            return;
-        }
         // A file with no name, or whose name is gone, is still an inode with a
         // mode, on a mount.
-        if flags & u64::from(crate::fd::O_PATH) == 0 {
+        if !opath {
             if let Err(errno) = may_reopen(task, &*ops, &source, flags) {
                 ctx.set_return(errno_ret(errno));
                 return;
@@ -2307,7 +2371,7 @@ fn open_impl_reserved(
             return;
         }
         // An `O_PATH` open has no `security_file_open`.
-        if flags & crate::fd::O_PATH as u64 == 0 {
+        if !opath {
             match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
                 Ok(denied) => reservation.deny_landlock(denied),
                 Err(errno) => {
@@ -2358,14 +2422,16 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(ELOOP)); // -ELOOP
                 return;
             }
-            // A target that re-enters as the same host path would recurse
-            // forever. No current link can produce one (a root, cwd or exe is
-            // never itself a `/proc/<pid>/{root,cwd,exe}` path), so this is a
-            // guard against a future one, not a live case.
-            if apply_chroot(&target) == probe {
+            // What has the name of the target by now may lead back here.
+            if jumps == OPEN_JUMPS || apply_chroot(&target) == probe {
                 ctx.set_return(errno_ret(ELOOP)); // -ELOOP
                 return;
             }
+            // A program from outside the root reads like one that is inside.
+            let target = visible_path_of(task, probe)
+                .and_then(|link| proc_exe_magic_target(task, link))
+                .filter(|exe| exe.starts_with(HOST_ANCHORED))
+                .unwrap_or(target);
             let target = if trailing_slash {
                 alloc::format!("{}/", target.trim_end_matches('/'))
             } else {
@@ -2382,6 +2448,7 @@ fn open_impl_reserved(
                 create_mode,
                 reservation,
                 create_rewalks,
+                jumps + 1,
             );
             return;
         }
@@ -2945,6 +3012,7 @@ fn open_impl_reserved(
                             create_mode,
                             reservation,
                             create_rewalks + 1,
+                            jumps,
                         );
                         return;
                     }
@@ -5196,7 +5264,7 @@ fn stat_linux_path(
         }
     }
     let walked = if follow_final && !dir_named {
-        match walked.follow_for_stat() {
+        match walked.follow_to_open_file(true) {
             Ok(walked) => walked,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -5207,14 +5275,14 @@ fn stat_linux_path(
         walked
     };
     let path: &str = &walked;
-    let follow_final = walked.follows(follow_final);
+    let follow_final = walked.follows(follow_final || dir_named);
     // `resolve_absolute` splits an absolute path into (mount, rel).
     // For a path that IS the mount point itself (`/bin`, `/dev`,
     // `/tmp`, …) rel is empty and `resolve(_, "")` rejects with
     // InvalidPath. busybox `ls /bin` lands here, so synthesise a
     // directory-shaped stat for the mount root.
     // `fuse_getattr` refuses after the lookup.
-    let found = match stat_path_landing(path, follow_final) {
+    let found = match stat_walked(&walked, follow_final) {
         Ok((_, landing)) if landing.refused => Err(narf_filesystem::FsError::PermissionDenied),
         found => found,
     };
@@ -7825,25 +7893,94 @@ fn cred_ns_capable(
     target: &crate::namespaces::UserNamespace,
     cap: u32,
 ) -> bool {
-    if u64::from(cap) > CAP_LAST_CAP {
-        return false;
+    let cred = CapCred {
+        user_ns: cred_ns.id(),
+        user_ns_level: cred_ns.level(),
+        euid: cred_euid,
+        effective,
+    };
+    cred.ns_capable(target, cap)
+}
+
+/// What `cap_capable` goes by of a credential. A copy keeps neither the
+/// credential nor its user namespace, so it may be dropped under any lock. The
+/// id of a namespace is never used again.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CapCred {
+    #[cfg(feature = "container")]
+    user_ns: u64,
+    #[cfg(feature = "container")]
+    user_ns_level: u32,
+    #[cfg(feature = "container")]
+    euid: u32,
+    effective: u64,
+}
+
+impl CapCred {
+    /// Of `task`, as it is now.
+    pub(crate) fn of(task: u64) -> Self {
+        crate::cred::read(task, |cred| Self {
+            #[cfg(feature = "container")]
+            user_ns: cred.user_ns_id(),
+            #[cfg(feature = "container")]
+            user_ns_level: cred.user_ns.as_ref().map_or(0, |ns| ns.level()),
+            #[cfg(feature = "container")]
+            euid: cred.ids.euid,
+            effective: cred.caps.effective,
+        })
     }
-    let mut cursor = Some(target);
-    while let Some(ns) = cursor {
-        if ns.id() == cred_ns.id() {
-            return effective & (1u64 << cap) != 0;
-        }
-        if ns.level() <= cred_ns.level() {
+
+    #[cfg(feature = "container")]
+    fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+        if u64::from(cap) > CAP_LAST_CAP {
             return false;
         }
-        // Ownership confers authority only from the direct parent. A deeper
-        // namespace on a sibling branch must not pass merely by sharing a UID.
-        if ns.parent().is_some_and(|p| p.id() == cred_ns.id()) && ns.owner_uid() == cred_euid {
-            return true;
+        let mut cursor = Some(target);
+        while let Some(ns) = cursor {
+            if ns.id() == self.user_ns {
+                return self.effective & (1u64 << cap) != 0;
+            }
+            if ns.level() <= self.user_ns_level {
+                return false;
+            }
+            // Ownership confers authority only from the direct parent. A deeper
+            // namespace on a sibling branch must not pass merely by sharing a UID.
+            if ns.parent().is_some_and(|p| p.id() == self.user_ns) && ns.owner_uid() == self.euid {
+                return true;
+            }
+            cursor = ns.parent().map(|parent| &**parent);
         }
-        cursor = ns.parent().map(|parent| &**parent);
+        false
     }
-    false
+
+    /// `ns_capable(__task_cred(target)->user_ns, CAP_SYS_PTRACE)`.
+    pub(crate) fn may_ptrace(self, target: u64) -> bool {
+        #[cfg(feature = "container")]
+        {
+            self.ns_capable(
+                &crate::namespaces::current_user_ns(target),
+                CAP_SYS_PTRACE,
+            )
+        }
+        #[cfg(not(feature = "container"))]
+        {
+            let _ = target;
+            self.effective & (1u64 << CAP_SYS_PTRACE) != 0
+        }
+    }
+
+    /// `ns_capable(target->mm->user_ns, CAP_SYS_PTRACE)`: what it takes to look
+    /// into a program that is not dumpable.
+    pub(crate) fn may_ptrace_mm(self, target: u64) -> bool {
+        #[cfg(feature = "container")]
+        {
+            self.ns_capable(&crate::proc_task::mm_user_ns(target), CAP_SYS_PTRACE)
+        }
+        #[cfg(not(feature = "container"))]
+        {
+            self.may_ptrace(target)
+        }
+    }
 }
 
 /// [`task_ns_capable`] for the current task.
@@ -7990,7 +8127,9 @@ pub(crate) enum SetnsVerdict {
 ///   would have their clocks jump.
 /// - mount adds `!ns_capable(user_ns, CAP_SYS_CHROOT)`. Joining a mount
 ///   namespace relocates the caller's root, so it demands the capability that
-///   governs exactly that, not just CAP_SYS_ADMIN.
+///   governs exactly that, not just CAP_SYS_ADMIN. Then `if (fs->users != 1)
+///   return -EINVAL;`: a task that shares the caller's root and working
+///   directory (`CLONE_FS`) stays in its own namespace.
 /// - user has no caller-namespace check at all, and instead rejects
 ///   re-entering the namespace it is already in:
 ///
@@ -8003,7 +8142,9 @@ pub(crate) enum SetnsVerdict {
 ///   That EINVAL is a security rule, not a tidiness one. `userns_install`
 ///   ends in `set_cred_user_ns`, which grants a FULL capability set; without
 ///   this check a task that had dropped its capabilities could re-enter its
-///   own namespace to get them all back.
+///   own namespace to get them all back. The same goes for a caller whose
+///   thread group is not empty, or whose `current->fs->users != 1`: the
+///   capabilities are for its own root and working directory.
 #[cfg(feature = "container")]
 pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs) -> SetnsVerdict {
     use crate::namespaces::HeldNs;
@@ -8052,6 +8193,10 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
         if !thread_group_empty(caller) {
             return SetnsVerdict::Einval;
         }
+        // `if (current->fs->users != 1) return -EINVAL;`
+        if fs_shared(caller) {
+            return SetnsVerdict::Einval;
+        }
         // No caller-namespace check for this flavour.
         return if target_admin {
             SetnsVerdict::Ok
@@ -8080,6 +8225,10 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
             _ => true,
         };
         if !pid_relation_ok {
+            return SetnsVerdict::Einval;
+        }
+        // `mntns_install`, after the capabilities too.
+        if matches!(held, HeldNs::Mnt(_)) && fs_shared(caller) {
             return SetnsVerdict::Einval;
         }
         SetnsVerdict::Ok
@@ -8187,6 +8336,72 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
         let _ = fs_type;
         capable(CAP_SYS_ADMIN)
     }
+}
+
+/// `fc->user_ns` of a new instance of `fs_type`, the namespace that
+/// [`mount_capable`] asked and that owns the superblock from then on
+/// (`sget_fc`); `None` for the initial one. A type whose mounts all show one
+/// superblock (`fc->global`: sysfs, cgroup) is the host's, whoever mounts it.
+pub(crate) fn new_superblock_owner(
+    fs_type: &narf_filesystem::FileSystemType,
+) -> Option<Arc<dyn narf_filesystem::NsOwner>> {
+    #[cfg(feature = "container")]
+    {
+        use narf_filesystem::MountOwner;
+        let task = current_task_id();
+        let owner = match fs_type.owner {
+            MountOwner::Host | MountOwner::Net | MountOwner::Cgroup => return None,
+            MountOwner::User => crate::namespaces::current_user_ns(task),
+            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+        };
+        if owner.is_initial() {
+            return None;
+        }
+        Some(owner)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        // Every namespace is the host's.
+        let _ = fs_type;
+        None
+    }
+}
+
+/// `ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)`: whether the current task
+/// administers the superblock of `fs`, whichever mount of it `fs` stands for.
+pub(crate) fn superblock_admin(fs: &dyn narf_filesystem::FsInstance) -> bool {
+    let Some(owner) = fs.user_ns() else {
+        return capable(CAP_SYS_ADMIN);
+    };
+    #[cfg(feature = "container")]
+    {
+        owner
+            .as_any()
+            .downcast_ref::<crate::namespaces::UserNamespace>()
+            .is_some_and(|user_ns| ns_capable(user_ns, CAP_SYS_ADMIN))
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        // Nothing is owned by another namespace than the initial one.
+        let _ = owner;
+        false
+    }
+}
+
+/// `in_userns(owner, ns)`: `ns` is `owner` or a namespace below it.
+#[cfg(feature = "container")]
+fn in_user_ns(
+    mut ns: Arc<crate::namespaces::UserNamespace>,
+    owner: &dyn narf_filesystem::NsOwner,
+) -> bool {
+    while ns.id() != owner.ns_id() {
+        let Some(parent) = ns.parent().cloned() else {
+            return false;
+        };
+        ns = parent;
+    }
+    true
 }
 
 /// `capable()` for an explicit task — authority over the HOST.
@@ -8655,6 +8870,48 @@ pub(crate) struct ExecCred {
     secureexec: bool,
     /// `BINPRM_FLAGS_ENFORCE_NONDUMP`, set by `would_dump`.
     enforce_nondump: bool,
+    /// How many levels above the task's user namespace `would_dump` put the
+    /// one of the new mm (`bprm->mm->user_ns`).
+    #[cfg(feature = "container")]
+    mm_ns_above: u32,
+}
+
+/// `fs/namespace.c::mnt_may_suid`: whether an execve by `task` honours the
+/// set-user-ID and set-group-ID bits and the capabilities of a file on the
+/// mount `mount_id`.
+///
+/// ```text
+/// return !(mnt->mnt_flags & MNT_NOSUID) && check_mnt(real_mount(mnt)) &&
+///        current_in_userns(mnt->mnt_sb->s_user_ns);
+/// ```
+///
+/// "Foreign mounts (accessed via fchdir or through /proc symlinks) are
+/// unconditionally treated as nosuid", and so are filesystems of a user
+/// namespace that `task` is not in: who may write such bits there answers for
+/// the ids of that namespace alone. The mount is the one the file was opened
+/// on (`file->f_path.mnt`). Mount ids are not used again, so `check_mnt` is
+/// that `task`'s mount namespace has it. `None`, a file on no mount, is one
+/// that only the kernel has mounted (a memfd).
+fn mnt_may_suid(task: u64, mount_id: Option<u64>) -> bool {
+    let Some(mount) = mount_id.and_then(|id| mount_link_for_task(task, id)) else {
+        return false;
+    };
+    if mount.flags & narf_filesystem::mnt_flags::NOSUID != 0 {
+        return false;
+    }
+    let Some(owner) = mount.fs.user_ns() else {
+        // Every user namespace is the initial one or below it.
+        return true;
+    };
+    #[cfg(feature = "container")]
+    {
+        in_user_ns(crate::namespaces::current_user_ns(task), &*owner)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        let _ = owner;
+        false
+    }
 }
 
 /// `fs/exec.c::bprm_fill_uid` — the set-user-ID / set-group-ID half of
@@ -8680,9 +8937,8 @@ pub(crate) struct ExecCred {
 /// `file` is the file the exec actually maps — for a `#!` script that is
 /// the INTERPRETER (`bprm_creds_from_file` reads `bprm->file`, which
 /// `exec_binprm` has swapped for the interpreter), so a script's own bits
-/// confer nothing while a set-user-ID interpreter's do. `mount_path` is the
-/// absolute path that file was resolved at, AFTER the caller's chroot has
-/// been applied, because that is the path the mount table is keyed by.
+/// confer nothing while a set-user-ID interpreter's do. The caller asks
+/// [`mnt_may_suid`].
 ///
 /// It used to take the caller's path and resolve it again, WITHOUT the
 /// chroot. On a chrooted distro root (NARF runs CachyOS's systemd chrooted
@@ -8692,22 +8948,7 @@ pub(crate) struct ExecCred {
 ///
 /// S_ISGID without S_IXGRP is the mandatory-locking marker, not a privilege
 /// request, which is why the group arm tests both bits.
-fn bprm_fill_uid(
-    task: u64,
-    file: &dyn narf_filesystem::FileOps,
-    mount_path: &str,
-    new: &mut UidGid,
-) {
-    // `mnt_may_suid`. LINUX-GAP: its other two terms — the mount belongs to
-    // the caller's mount namespace (`check_mnt`) and the superblock's user
-    // namespace is one the caller is in (`current_in_userns(s_user_ns)`) —
-    // are not tested: NARF resolves by path in the caller's own namespace,
-    // and only tmpfs says which user namespace it was mounted from.
-    if narf_filesystem::any_restricted_mounts()
-        && current_mount_flags_at(mount_path) & narf_filesystem::mnt_flags::NOSUID != 0
-    {
-        return;
-    }
+fn bprm_fill_uid(task: u64, file: &dyn narf_filesystem::FileOps, new: &mut UidGid) {
     if read_prctl(task).no_new_privs {
         return;
     }
@@ -8755,30 +8996,11 @@ fn cred_in_group_p(task: u64, cur: UidGid, gid: u32) -> bool {
 }
 
 /// `kernel/capability.c::ptracer_capable(current, new->user_ns)`: "an absent
-/// tracer adds no restrictions"; a present one must hold CAP_SYS_PTRACE over
-/// the exec'ing task's user namespace.
-///
-/// LINUX-GAP: Linux asks this of `tsk->ptracer_cred`, the tracer's
-/// credential SNAPSHOTTED at attach time. NARF's ptrace registry records the
-/// tracer's identity only, so the tracer's CURRENT capabilities are asked —
-/// a tracer that dropped CAP_SYS_PTRACE after attaching is treated as
-/// incapable (stricter), one that gained it after attaching as capable.
+/// tracer adds no restrictions"; a present one must have had CAP_SYS_PTRACE over
+/// the exec'ing task's user namespace when it became the tracer
+/// (`tsk->ptracer_cred`). What it may do now does not count.
 fn exec_ptracer_capable(task: u64) -> bool {
-    let Some(tracer) = crate::ptrace::tracer_task_of(task) else {
-        return true;
-    };
-    #[cfg(feature = "container")]
-    {
-        task_ns_capable(
-            tracer,
-            &crate::namespaces::current_user_ns(task),
-            CAP_SYS_PTRACE,
-        )
-    }
-    #[cfg(not(feature = "container"))]
-    {
-        cap_effective(tracer, CAP_SYS_PTRACE)
-    }
+    crate::ptrace::ptracer_cred_of(task).is_none_or(|tracer| tracer.may_ptrace(task))
 }
 
 /// `security/commoncap.c::cap_bprm_creds_from_file`, on EVERY exec, with
@@ -8910,10 +9132,8 @@ fn cap_bprm_creds_from_file(
 /// or `ptrace` anyway.
 ///
 /// LINUX-GAP: Linux also runs this on the ELF interpreter
-/// (`load_elf_binary`) and walks `mm->user_ns` up to a namespace privileged
-/// over the inode; NARF's loader opens the interpreter itself and an
-/// address space carries no user namespace, so only the main binary is
-/// checked.
+/// (`load_elf_binary`); NARF's loader opens the interpreter itself, so only
+/// the main binary is checked.
 fn would_dump(task: u64, file: &dyn narf_filesystem::FileOps) -> bool {
     let (uid, gid) = file.owners();
     node_permission(
@@ -8932,10 +9152,40 @@ fn would_dump(task: u64, file: &dyn narf_filesystem::FileOps) -> bool {
     .is_err()
 }
 
+/// The other half of `would_dump`, for a file that the task may not read: how
+/// far up from its user namespace is the first one that maps the file's owners?
+/// CAP_SYS_PTRACE there is what it takes to look into the program.
+///
+/// ```text
+/// /* Ensure mm->user_ns contains the executable */
+/// user_ns = old = bprm->mm->user_ns;
+/// while ((user_ns != &init_user_ns) &&
+///        !privileged_wrt_inode_uidgid(user_ns, idmap, inode))
+///         user_ns = user_ns->parent;
+/// ```
+#[cfg(feature = "container")]
+fn mm_ns_above(task: u64, file: &dyn narf_filesystem::FileOps) -> u32 {
+    let (uid, gid) = file.owners();
+    let mut ns = crate::namespaces::current_user_ns(task);
+    let mut above = 0;
+    while !ns.is_initial()
+        && (ns.translate_uid_from_host(uid).is_none() || ns.translate_gid_from_host(gid).is_none())
+    {
+        let Some(parent) = ns.parent().cloned() else {
+            break;
+        };
+        ns = parent;
+        above += 1;
+    }
+    above
+}
+
 /// `bprm_creds_from_file` + `would_dump`: the credential an exec of `file`
 /// will install, without installing it. `file` is `None` for an image with
 /// no file behind it (an anonymous memfd handed to `execveat`), which has
 /// no set-id bits to honour but still gets the capability recomputation.
+/// `mount_id` is the mount the file was opened on, `None` for one on no mount,
+/// and `mount_path` its path, for the attributes kept by path.
 ///
 /// `Err` is the positive errno the exec fails with: `get_file_caps` refused
 /// the file's `security.capability` (malformed, or a legacy binary the
@@ -8944,27 +9194,31 @@ pub(crate) fn exec_prepare_credentials(
     task: u64,
     file: Option<&dyn narf_filesystem::FileOps>,
     mount_path: &str,
+    mount_id: Option<u64>,
 ) -> Result<ExecCred, i64> {
     let old = read_uidgid(task);
     let old_caps = read_caps(task);
     let mut ids = old;
     let mut caps = old_caps;
     let mut fcaps = None;
-    if let Some(file) = file {
-        bprm_fill_uid(task, file, mount_path, &mut ids);
+    if let Some(file) = file.filter(|_| mnt_may_suid(task, mount_id)) {
+        bprm_fill_uid(task, file, &mut ids);
         fcaps = get_file_caps(task, file, mount_path, &old_caps)?;
     }
     let secureexec = cap_bprm_creds_from_file(task, old, old_caps, &mut ids, &mut caps, fcaps);
+    let unreadable = file.filter(|&f| would_dump(task, f));
     Ok(ExecCred {
         ids,
         caps,
         secureexec,
-        enforce_nondump: file.is_some_and(|f| would_dump(task, f)),
+        enforce_nondump: unreadable.is_some(),
+        #[cfg(feature = "container")]
+        mm_ns_above: unreadable.map_or(0, |f| mm_ns_above(task, f)),
     })
 }
 
 /// `security/commoncap.c::get_file_caps`: the file capabilities an exec of
-/// `file` grants, `None` when it grants none.
+/// `file` grants, `None` when it grants none. The caller asks [`mnt_may_suid`].
 ///
 /// ```text
 /// if (!file_caps_enabled) return 0;
@@ -8995,12 +9249,6 @@ fn get_file_caps(
     old_caps: &Caps,
 ) -> Result<Option<crate::file_caps::FileCapsGrant>, i64> {
     if !crate::file_caps::enabled() {
-        return Ok(None);
-    }
-    // `mnt_may_suid`, as `bprm_fill_uid` reads it.
-    if narf_filesystem::any_restricted_mounts()
-        && current_mount_flags_at(mount_path) & narf_filesystem::mnt_flags::NOSUID != 0
-    {
         return Ok(None);
     }
     let Some(raw) = exec_file_caps_xattr(file, mount_path)? else {
@@ -9192,6 +9440,19 @@ pub(crate) fn exec_commit_credentials(task: u64, cred: &ExecCred) {
         committed.caps = cred.caps;
         committed.keys.leave_program();
     });
+    // `mm_init(mm, current, current_user_ns())`, and `would_dump`: before the
+    // new dumpable flag, which is judged over this namespace.
+    #[cfg(feature = "container")]
+    {
+        let mut ns = crate::namespaces::current_user_ns(task);
+        for _ in 0..cred.mm_ns_above {
+            let Some(parent) = ns.parent().cloned() else {
+                break;
+            };
+            ns = parent;
+        }
+        crate::proc_task::set_mm_user_ns(task, ns);
+    }
     crate::proc_task::set_dumpable_of_image(task, dumpable);
     modify_prctl(task, |s| {
         if clear_pdeath {
@@ -9384,7 +9645,8 @@ pub fn __test_bprm_fill_uid(task: u64, path: &str) -> (u32, u32, u32, u64) {
 pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
-    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path) else {
+    let mount_id = current_mount_id_at(&mount_path);
+    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id) else {
         return false;
     };
     exec_commit_credentials(task, &cred);
@@ -9397,7 +9659,8 @@ pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
 pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64> {
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
-    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path)?;
+    let mount_id = current_mount_id_at(&mount_path);
+    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id)?;
     exec_commit_credentials(task, &cred);
     Ok(cred.secureexec)
 }
@@ -10035,7 +10298,9 @@ fn xattr_errno(error: narf_filesystem::FsError) -> Option<i64> {
         | FsError::OperationNotSupported
         | FsError::NotConnected
         | FsError::Interrupted
-        | FsError::OutOfMemory => -copy_fs_errno(error),
+        | FsError::OutOfMemory
+        // `btrfs_setxattr`: names sharing one hash fill their item.
+        | FsError::Overflow => -copy_fs_errno(error),
         _ => XE_IO,
     })
 }
@@ -20444,8 +20709,21 @@ pub(crate) const CAP_SYS_PTRACE: u32 = 19;
 /// if (ptrace_has_cap(tcred->user_ns, mode))   goto ok;
 /// return -EPERM;
 /// ok:
-/// if (mm && get_dumpable(mm) != SUID_DUMP_USER && !ptrace_has_cap(..))
+/// if (mm && get_dumpable(mm) != SUID_DUMP_USER &&
+///     !ptrace_has_cap(mm->user_ns, mode))
 ///         return -EPERM;
+/// return security_ptrace_access_check(task, mode);
+/// ```
+///
+/// and in `cap_ptrace_access_check`, which that begins with:
+///
+/// ```text
+/// caller_caps = mode & PTRACE_MODE_FSCREDS ? &cred->cap_effective
+///                                          : &cred->cap_permitted;
+/// if (cred->user_ns == child_cred->user_ns &&
+///     cap_issubset(child_cred->cap_permitted, *caller_caps))   return 0;
+/// if (ns_capable(child_cred->user_ns, CAP_SYS_PTRACE))         return 0;
+/// return -EPERM;
 /// ```
 ///
 /// NARF had NO equivalent: `PTRACE_ATTACH` checked that the pid existed,
@@ -20489,45 +20767,77 @@ pub(crate) fn ptrace_may_access_mode(caller: u64, target: u64, creds: PtraceCred
     if same_thread_group(caller, target) {
         return true;
     }
-    // `ptrace_has_cap`, consulted twice below. Capability over the whole
-    // system, not over a namespace: NARF's ptrace tables are keyed on the
-    // outer pid, so an inner-namespace tracer has already been translated
-    // by the time it reaches here.
-    let c = read_uidgid(caller);
-    let privileged = if creds == PtraceCreds::Access && !issecure(caller, SECURE_NO_SETUID_FIXUP) {
-        #[cfg(feature = "container")]
-        let initial_ns = crate::namespaces::current_user_ns(caller).is_initial();
-        #[cfg(not(feature = "container"))]
-        let initial_ns = true;
-        let permitted = read_caps(caller).permitted & (1u64 << CAP_SYS_PTRACE) != 0;
-        initial_ns && c.uid == 0 && permitted
-    } else {
-        task_capable(caller, CAP_SYS_PTRACE)
-    };
-    let t = read_uidgid(target);
+    // For `ptrace_has_cap`, which is asked about the user namespace of the
+    // target or of its mm.
+    let mut cred = CapCred::of(caller);
+    let c = PtraceSubject::of(caller);
+    if creds == PtraceCreds::Access && !issecure(caller, SECURE_NO_SETUID_FIXUP) {
+        // `access_override_creds`.
+        let is_root = uid_from_user(caller, 0) == Some(c.ids.uid);
+        cred.effective = if is_root { c.permitted } else { 0 };
+    }
+    let t = PtraceSubject::of(target);
     // `if (mode & PTRACE_MODE_FSCREDS) { caller_uid = cred->fsuid; ... }
     //  else { caller_uid = cred->uid; ... }`
     let (caller_uid, caller_gid) = match creds {
-        PtraceCreds::Real | PtraceCreds::Access => (c.uid, c.gid),
-        PtraceCreds::Fs => (c.fsuid, c.fsgid),
+        PtraceCreds::Real | PtraceCreds::Access => (c.ids.uid, c.ids.gid),
+        PtraceCreds::Fs => (c.ids.fsuid, c.ids.fsgid),
     };
-    let same_user = caller_uid == t.euid
-        && caller_uid == t.suid
-        && caller_uid == t.uid
-        && caller_gid == t.egid
-        && caller_gid == t.sgid
-        && caller_gid == t.gid;
-    if !same_user && !privileged {
+    let same_user = caller_uid == t.ids.euid
+        && caller_uid == t.ids.suid
+        && caller_uid == t.ids.uid
+        && caller_gid == t.ids.egid
+        && caller_gid == t.ids.sgid
+        && caller_gid == t.ids.gid;
+    if !same_user && !cred.may_ptrace(target) {
         return false;
     }
     // The `ok:` label. Reached by EITHER route, so a same-user caller is
     // still refused a non-dumpable target — that is the whole point of the
     // flag, and it is why this is not folded into the branch above.
-    if !crate::proc_task::dumpable(target) && !privileged {
+    if !crate::proc_task::dumpable(target) && !cred.may_ptrace_mm(target) {
         return false;
     }
-    // `security_ptrace_access_check`.
+    // `security_ptrace_access_check`: `cap_ptrace_access_check` first.
+    let caps = match creds {
+        PtraceCreds::Real => c.permitted,
+        PtraceCreds::Fs | PtraceCreds::Access => cred.effective,
+    };
+    if !t.is_covered_by(&c, caps) && !cred.may_ptrace(target) {
+        return false;
+    }
     crate::landlock::may_trace(caller, target)
+}
+
+/// What the ptrace checks compare of the credentials of the two tasks.
+struct PtraceSubject {
+    ids: UidGid,
+    permitted: u64,
+    user_ns: u64,
+}
+
+impl PtraceSubject {
+    fn of(task: u64) -> Self {
+        crate::cred::read(task, |cred| Self {
+            ids: cred.ids,
+            permitted: cred.caps.permitted,
+            user_ns: cred.user_ns_id(),
+        })
+    }
+
+    /// Whether this one, to be traced, can do nothing that `tracer` with `caps`
+    /// cannot. The capabilities of another user namespace say nothing here.
+    fn is_covered_by(&self, tracer: &Self, caps: u64) -> bool {
+        self.user_ns == tracer.user_ns && self.permitted & !caps == 0
+    }
+}
+
+/// `cap_ptrace_traceme`: whether `parent` may become the tracer of `child`,
+/// which asks for it.
+pub(crate) fn may_be_traced_by(child: u64, parent: u64) -> bool {
+    let tracer = PtraceSubject::of(parent);
+    PtraceSubject::of(child).is_covered_by(&tracer, tracer.permitted)
+        || CapCred::of(parent).may_ptrace(child)
 }
 
 fn read_uidgid(task: u64) -> UidGid {
@@ -20947,18 +21257,12 @@ fn fuse_caller_in_user_ns(owner: Option<&dyn narf_filesystem::NsOwner>) -> bool 
     {
         owner.is_none_or(|owner| {
             let task = current_task_id();
-            let mut ns = if crate::umh::walks_as_kernel(task) {
+            let ns = if crate::umh::walks_as_kernel(task) {
                 crate::namespaces::global_user()
             } else {
                 crate::namespaces::current_user_ns(task)
             };
-            while ns.id() != owner.ns_id() {
-                let Some(parent) = ns.parent().cloned() else {
-                    return false;
-                };
-                ns = parent;
-            }
-            true
+            in_user_ns(ns, owner)
         })
     }
     // There is only the initial one.
