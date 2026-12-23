@@ -1764,10 +1764,14 @@ SI_USER delivery. Queue locks are released before writing a user signal frame;
 the dequeued instance cannot be consumed by another thread during that write.
 Trap code writes and reads that frame with `signal_frame::{write, write_bytes,
 read, read_bytes}`, which refuse a range that is not all user memory.
-If frame construction fails, the instance remains consumed and the task takes
+If frame construction fails for a pending signal, or for one that a tracer put
+in the place of another, the instance remains consumed and the task takes
 forced SIGSEGV, matching Linux `signal_setup_done` / `force_sigsegv`. A blocked
 or ignored SIGSEGV is reset to default and unblocked; failure to construct a
-SIGSEGV frame resets its disposition to default rather than retrying it.
+SIGSEGV frame resets its disposition to default rather than retrying it. A
+tracer may replace that SIGSEGV by a signal whose frame fails as well, any
+number of times; each forced SIGSEGV is then a round of a loop, on a kernel
+stack that does not grow.
 Ptrace captures queued siginfo from that owned instance and preserves later
 private/shared instances. Synchronous fault and forced seccomp stops carry
 their supplied siginfo without consuming an unrelated pending signal.

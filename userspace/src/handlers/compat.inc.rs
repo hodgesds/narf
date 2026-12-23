@@ -16730,13 +16730,16 @@ fn signal_delivery_with(
     delivered
 }
 
-/// What the default action of a signal left to do.
+/// How [`dispatch_signal`] went.
 enum Dispatched {
     /// The thread runs a handler or is gone: the return goes ahead.
     Done,
     /// The signal was dropped, or the thread stopped and went on: look for
     /// more.
     Again,
+    /// The handler's frame could not be written, and the signal is gone: the
+    /// thread is to take a SIGSEGV ([`force_signal_frame_fault`]).
+    NoFrame,
 }
 
 /// `get_signal`, the loop: the stops and traps the running thread has to take,
@@ -16852,6 +16855,10 @@ fn signal_delivery_loop(
         match dispatch_signal(ctx, task, signum, src, info, syscall_no, prerewound) {
             Dispatched::Done => return true,
             Dispatched::Again => continue,
+            Dispatched::NoFrame => {
+                force_signal_frame_fault(ctx, signum);
+                return true;
+            }
         }
     }
 }
@@ -17014,12 +17021,15 @@ fn dispatch_signal(
         purge_sigqueue(src, signum);
         return Dispatched::Again;
     }
-    let _ = deliver_to_handler(ctx, task, signum, action, info, syscall_no, prerewound);
-    Dispatched::Done
+    if deliver_to_handler(ctx, task, signum, action, info, syscall_no, prerewound) {
+        Dispatched::Done
+    } else {
+        Dispatched::NoFrame
+    }
 }
 
 /// `handle_signal`: build the frame of `action`'s handler for `signum` with
-/// `info`.
+/// `info`. False if it could not be written.
 fn deliver_to_handler(
     ctx: &mut dyn TrapContext,
     task: u64,
@@ -17062,7 +17072,7 @@ fn deliver_to_handler(
         // Linux signal_setup_done -> force_sigsegv: this instance is already
         // consumed. Retrying a peeked payload is not safe against another
         // consumer, and an unwritable frame must not silently lose a signal.
-        return force_signal_frame_fault(ctx, signum);
+        return false;
     }
     // The frame builder just converted a restart-pending syscall to a
     // completed -EINTR (prerewound + no SA_RESTART keep). The re-execution
@@ -17145,8 +17155,16 @@ fn finish_signal_delivery(task: u64, signum: u32, flags: u32) {
 /// Linux force_sigsegv: a failed SIGSEGV frame is fatal; an ignored or
 /// blocked SIGSEGV also becomes default/unblocked so bad stacks cannot evade
 /// termination. A usable SIGSEGV handler may recover using its altstack.
-fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bool {
+fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) {
     let task = current_task_id();
+    reset_unusable_sigsegv(task, failed_signal);
+    if !sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo::default())) {
+        terminate_current_task(ctx, task, SIGSEGV, true);
+    }
+}
+
+/// The disposition half of [`force_signal_frame_fault`].
+fn reset_unusable_sigsegv(task: u64, failed_signal: u32) {
     let mask = signal_mask_of(task);
     let blocked = mask & sig_bit(SIGSEGV) != 0;
     let ignored = sigaction_lookup_full(task, SIGSEGV as usize)
@@ -17159,11 +17177,6 @@ fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bo
     if blocked {
         set_signal_mask_for_task(task, mask & !sig_bit(SIGSEGV));
     }
-    if sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo::default())) {
-        return true;
-    }
-    terminate_current_task(ctx, task, SIGSEGV, true);
-    true
 }
 
 // ── Synchronous-signal delivery for CPU exceptions ────────────────
@@ -17279,7 +17292,6 @@ pub fn sync_signal_hook() -> Option<SyncSignalHook> {
 ///
 /// Returns `false` (no rewrite) when:
 ///   - the vector has no signal mapping (e.g. #NMI)
-///   - the arch's `deliver_signal` rejects the rewrite
 ///
 /// Returns `true` when:
 ///   - a sigaction handler was installed and the frame was rewritten
@@ -17314,6 +17326,37 @@ pub fn sync_signal_hook() -> Option<SyncSignalHook> {
 ///                                 si_addr = trapping RIP.
 ///   #BP (3)         → SIGTRAP, si_code = TRAP_BRKPT (1),
 ///                                 si_addr = trapping RIP.
+///
+/// A tracer may put another signal in the place of the fault's, and that one's
+/// frame may be as impossible to write. The SIGSEGV for that is forced in the
+/// next round of a loop: Linux queues it (`force_sigsegv`), and `get_signal`
+/// takes it. The tracer may do the same to every one of them, so a call from
+/// here for each would use up the kernel stack.
+pub fn default_sync_signal_delivery(
+    ctx: &mut dyn TrapContext,
+    vector: u64,
+    info: SyncFaultInfo,
+) -> bool {
+    let (mut vector, mut info) = (vector, info);
+    loop {
+        match deliver_sync_signal(ctx, vector, info) {
+            SyncDelivery::Answered(handled) => return handled,
+            SyncDelivery::NoFrame(failed) => {
+                reset_unusable_sigsegv(current_task_id(), failed);
+                (vector, info) = (13, SyncFaultInfo::default());
+            }
+        }
+    }
+}
+
+/// How one round of [`default_sync_signal_delivery`] went.
+enum SyncDelivery {
+    /// It is over, and this is what it returns.
+    Answered(bool),
+    /// The frame of this signal, which the tracer chose, could not be written.
+    NoFrame(u32),
+}
+
 #[cfg(target_arch = "x86_64")]
 fn dump_fatal_x86_address_space(fault_va: u64) {
     use core::fmt::Write;
@@ -17432,11 +17475,11 @@ impl Drop for FatalDiagnosticGuard {
 }
 
 /// `(si_code, si_addr)` of the signal a user CPU exception raises (see the
-/// table above `dump_fatal_x86_address_space`).
+/// table above [`default_sync_signal_delivery`]).
 fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
     match vector {
         // The si_code of an x86 #DB is DR6's reason (`get_si_code`), which
-        // `default_sync_signal_delivery` puts in its place.
+        // `deliver_sync_signal` puts in its place.
         1 => (2 /* TRAP_TRACE */, info.addr),
         // BUS_ADRERR (2): "nonexistent physical address" — the page is
         // mapped, but the file behind it could not supply it.
@@ -17525,11 +17568,12 @@ pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Op
     None
 }
 
-pub fn default_sync_signal_delivery(
+/// One round of [`default_sync_signal_delivery`].
+fn deliver_sync_signal(
     ctx: &mut dyn TrapContext,
     vector: u64,
     info: SyncFaultInfo,
-) -> bool {
+) -> SyncDelivery {
     // An x86 #DB says why it trapped in DR6, read first (`exc_debug_user`):
     // a step, a hardware breakpoint, an icebp, or nothing that raises a
     // signal.
@@ -17537,7 +17581,7 @@ pub fn default_sync_signal_delivery(
     let db_code = if vector == 1 {
         match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
-            None => return true,
+            None => return SyncDelivery::Answered(true),
         }
     } else {
         None
@@ -17552,7 +17596,7 @@ pub fn default_sync_signal_delivery(
     } else {
         match vector_to_signum(vector) {
             Some(s) => s,
-            None => return false,
+            None => return SyncDelivery::Answered(false),
         }
     };
     // A tracer sees the fault's own siginfo at the signal-delivery stop
@@ -17572,7 +17616,8 @@ pub fn default_sync_signal_delivery(
     // jumped to address 1, which faulted again).
     let forced = force_sig_action(task, signum, false);
     let traced = match trace_forced_signal(ctx, task, signum, ptrace_info, crate::ptrace::At::User) {
-        ForcedTrace::Done => return true,
+        ForcedTrace::Done => return SyncDelivery::Answered(true),
+        ForcedTrace::NoFrame(failed) => return SyncDelivery::NoFrame(failed),
         ForcedTrace::Deliver(info) => info,
     };
     let action = match forced {
@@ -17726,13 +17771,13 @@ pub fn default_sync_signal_delivery(
                 DefaultAction::Terminate => {
                     terminate_current_task(ctx, task, signum, false);
                     // Caller treats `true` as "we handled it, don't panic."
-                    return true;
+                    return SyncDelivery::Answered(true);
                 }
                 DefaultAction::CoreDump => {
                     terminate_current_task(ctx, task, signum, true);
-                    return true;
+                    return SyncDelivery::Answered(true);
                 }
-                _ => return false,
+                _ => return SyncDelivery::Answered(false),
             }
         }
     };
@@ -17772,7 +17817,7 @@ pub fn default_sync_signal_delivery(
             params.altstack_sp != 0,
         );
         finish_signal_delivery(task, signum, action.flags);
-        return true;
+        return SyncDelivery::Answered(true);
     }
     // The handler's signal frame couldn't be placed — `deliver_signal` only
     // fails here when the target user stack is unwritable, i.e. it overflowed
@@ -17783,7 +17828,7 @@ pub fn default_sync_signal_delivery(
     // the whole system down for one runaway user task. Terminate the task so
     // the kernel survives.
     terminate_current_task(ctx, task, signum, false);
-    true
+    SyncDelivery::Answered(true)
 }
 
 /// The `last_siginfo` of a ptrace notification stop (`ptrace_do_notify`):
@@ -17873,6 +17918,8 @@ enum ForcedTrace {
     Deliver([u8; 128]),
     /// The tracer cancelled it, or replaced it and the other signal was taken.
     Done,
+    /// The tracer replaced it by this signal, whose frame could not be written.
+    NoFrame(u32),
 }
 
 /// `ptrace_signal` for the signal `signum` with `info`, which the running thread
@@ -17898,8 +17945,10 @@ fn trace_forced_signal(
                 ..SigDeliveryParams::default()
             };
             params.set_siginfo_bytes(&info);
-            let _ = dispatch_signal(ctx, task, signr, task, params, SYSCALL_NUM_NONE, false);
-            ForcedTrace::Done
+            match dispatch_signal(ctx, task, signr, task, params, SYSCALL_NUM_NONE, false) {
+                Dispatched::Done | Dispatched::Again => ForcedTrace::Done,
+                Dispatched::NoFrame => ForcedTrace::NoFrame(signr),
+            }
         }
     }
 }
@@ -18046,6 +18095,7 @@ pub(crate) fn force_sigsys_seccomp(
         let at = crate::ptrace::At::Returned(u64::from(nr));
         match trace_forced_signal(ctx, task, SIGSYS, ptrace_info, at) {
             ForcedTrace::Done => return,
+            ForcedTrace::NoFrame(failed) => return force_signal_frame_fault(ctx, failed),
             ForcedTrace::Deliver(info) => info,
         }
     };
