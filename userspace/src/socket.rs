@@ -12251,7 +12251,7 @@ impl SocketFile {
     }
 
     /// `tcp_recvmsg_locked` with MSG_OOB: a listener is ENOTCONN; otherwise
-    /// `tcp_recv_urg` finds no urgent byte (NARF carries none) → EINVAL.
+    /// `tcp_recv_urg` that finds no urgent byte is EINVAL.
     /// `recv(MSG_OOB)` on an INET stream: consume the ring's urgent
     /// byte (peek with MSG_PEEK), or the no-urgent-byte error.
     fn recv_urgent(&self, buf: &mut [u8], flags: u32) -> SocketOpResult {
@@ -12273,11 +12273,16 @@ impl SocketFile {
                 Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
             };
         }
+        // The error looks at the state again, so the guard of this look, which
+        // lives as long as the `match`, has to be gone before it is made.
         let rx = match &*self.state.lock() {
             SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
-                rx.clone()
+                Some(rx.clone())
             }
-            _ => return SocketOpResult::Err(self.inet_stream_oob_recv_error()),
+            _ => None,
+        };
+        let Some(rx) = rx else {
+            return SocketOpResult::Err(self.inet_stream_oob_recv_error());
         };
         if buf.is_empty() {
             return SocketOpResult::Received { n: 0, peer: None };
