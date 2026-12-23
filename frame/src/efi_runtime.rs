@@ -1081,14 +1081,29 @@ mod tests {
     /// contained the same way.
     fn smoke_efi_guard_contains_general_protection() -> TestResult {
         let _cpu = narf_scheduler::preempt_disable();
+        let _ = core::fmt::Write::write_fmt(
+            &mut narf_console::Writer,
+            format_args!(
+                "probe: anchor recover_firmware_fault={:#x}\n",
+                super::recover_firmware_fault as usize
+            ),
+        );
         let fw = match FakeFirmware::map(&load_from(0x8000_0000_0000_0000)) {
             Ok(fw) => fw,
             Err(r) => return r,
         };
+        let _ = core::fmt::Write::write_fmt(
+            &mut narf_console::Writer,
+            format_args!("probe: mapped at {:#x}\n", fw.va),
+        );
         let mut call = Call { va: fw.va, ret: 0 };
         if guard::call(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) {
             return TestResult::Fail("a firmware #GP was not contained");
         }
+        let _ = core::fmt::Write::write_fmt(
+            &mut narf_console::Writer,
+            format_args!("probe: contained\n"),
+        );
         let (vector, rip, _) = guard::last_fault();
         if vector != 13 || rip != fw.va + 10 {
             return TestResult::Fail("recorded fault does not match the firmware #GP");

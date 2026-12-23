@@ -8687,6 +8687,12 @@ fn run_boot(
     let qemu = args.arch.qemu_bin();
     let mut cmd = Command::new(qemu);
     cmd.args(qemu_boot_args(args, &kernel)?);
+    let probe_sock = std::env::temp_dir().join(format!("narf-probe-{}", std::process::id()));
+    if gate_exit {
+        let _ = std::fs::remove_file(&probe_sock);
+        cmd.arg("-qmp");
+        cmd.arg(format!("unix:{},server,nowait", probe_sock.display()));
+    }
     // Kernel-test boots are extremely verbose. Capture their serial stream so
     // a passing gate prints only its summary; retain a bounded diagnostic tail
     // for failures and timeouts. Interactive `run` keeps streaming normally.
@@ -8780,6 +8786,11 @@ fn run_boot(
         };
         if let Some(reason) = reason {
             let cpu_state = format_cpu_activity(cpu_activity);
+            if gate_exit {
+                if let Err(e) = probe_registers(&probe_sock) {
+                    println!("probe: {e}");
+                }
+            }
             child.kill()?;
             child.wait()?;
             let serial = serial_reader
@@ -8805,6 +8816,40 @@ fn run_boot(
         started.elapsed().as_secs()
     );
     Ok(BootOutcome::Exited { status, serial })
+}
+
+/// Print every CPU's registers and the top of its stack.
+fn probe_registers(sock: &Path) -> Result<()> {
+    let mut s = std::os::unix::net::UnixStream::connect(sock)?;
+    s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut ask = |line: &str| -> Result<String> {
+        s.write_all(line.as_bytes())?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = s.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(String::from_utf8_lossy(&out)
+            .replace("\\r", "")
+            .replace("\\n", "\n"))
+    };
+    ask("{\"execute\":\"qmp_capabilities\"}\n")?;
+    let hmp = |c: String| {
+        format!("{{\"execute\":\"human-monitor-command\",\"arguments\":{{\"command-line\":\"{c}\"}}}}\n")
+    };
+    for cpu in 0..16 {
+        ask(&hmp(format!("cpu {cpu}")))?;
+        let regs = ask(&hmp("info registers".into()))?;
+        println!("probe: cpu {cpu}\n{regs}");
+        let sp = regs.split("RSP=").nth(1).and_then(|r| r.get(..16));
+        if let Some(sp) = sp {
+            println!("probe: stack\n{}", ask(&hmp(format!("x/160gx 0x{sp}")))?);
+        }
+    }
+    Ok(())
 }
 
 /// Boot the kernel under QEMU. When `gate_exit` is set (the `test`
