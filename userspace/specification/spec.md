@@ -148,7 +148,9 @@ the descriptor mode is the only authority (no `CAP_SYS_TIME`):
 `pc_clock_adjtime` requires one only for modes ≠ 0; offsets/times/frequency
 modes are validated and copied through guarded user access. The PHC is independent of system time. `SO_TXTIME` and
 `SCM_TXTIME` propagate hardware launch times (and `SO_PRIORITY` queue selection)
-onto outbound `AF_PACKET` frames. `AF_XDP` (44) and `AF_BYPASS` (45) expose
+onto outbound `AF_PACKET` frames. `AF_XDP` (44) and `AF_BYPASS` (45) need
+CAP_NET_RAW over the network namespace to open, bind to that namespace's
+devices only (`ENODEV` for another's), and expose
 UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,
 `XDP_MMAP_OFFSETS`, `XDP_STATISTICS`, and `mmap` of RX/TX/FILL/COMPLETION rings)
 and direct queue binding through `XDP_ZEROCOPY` (flag 4), with network

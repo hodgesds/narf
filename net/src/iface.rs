@@ -2212,6 +2212,34 @@ pub fn send_on(iface_name: &str, frame: &[u8]) -> Result<(), ()> {
     result
 }
 
+/// [`send_on`] for the device named `iface_name` in `net_ns_id`; `Err` when
+/// that namespace has no such device.
+pub fn send_on_in(net_ns_id: u64, iface_name: &str, frame: &[u8]) -> Result<(), ()> {
+    if net_ns_id != 0 && iface_name == "lo" {
+        let lo = namespace_loopback_snapshot(net_ns_id).ok_or(())?;
+        return if lo.link_up {
+            lo.xmit_direct(frame)
+        } else {
+            Err(())
+        };
+    }
+    let send = {
+        let g = IFACES.lock();
+        let v = g.as_ref().ok_or(())?;
+        let e = v
+            .iter()
+            .find(|e| e.net_ns_id == net_ns_id && e.name == iface_name)
+            .ok_or(())?;
+        if e.link_layer != LinkLayer::Ethernet {
+            return Err(());
+        }
+        send_dispatch(e)
+    };
+    let result = send.call(frame, crate::TxMeta::plain());
+    record_tx_result(iface_name, frame.len(), result.is_ok());
+    result
+}
+
 /// Send a frame out the interface at synthetic `ifindex`.
 ///
 /// The ifindex space matches the rtnetlink dump responder's: index 1 is the
