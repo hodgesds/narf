@@ -474,6 +474,16 @@ pub(crate) fn fs_unshare(task: u64) {
     }
 }
 
+/// `current->fs->users != 1`: another task has the same root and working
+/// directory as `task`, and would go where `task` takes them. Only `task` itself
+/// can change the answer from false to true, by a clone.
+#[cfg(feature = "container")]
+pub(crate) fn fs_shared(task: u64) -> bool {
+    let key = fs_key(task);
+    let guard = FS_USERS.lock();
+    (guard.as_ref()).is_some_and(|users| fs_users(users, key) > 1)
+}
+
 /// Task exit: drop `task`'s use of its fs_struct, and its root/cwd with the
 /// last user (`exit_fs` → `free_fs_struct`).
 fn fs_release(task: u64) {
@@ -4931,7 +4941,10 @@ fn do_execve_resolved(
     // the set-user-ID file's owner.)
     let exec_cred = {
         let mount_path = exec_mount_path.unwrap_or_else(|| resolve_from_pin(task, &cur_path));
-        match exec_prepare_credentials(task, exec_file.as_deref(), &mount_path) {
+        // `bprm->file->f_path.mnt`: for a descriptor's own file, the mount it
+        // was opened on, and not one that a path leads to now.
+        let mount_id = exe_identity.as_ref().and_then(|exe| exe.mount_id);
+        match exec_prepare_credentials(task, exec_file.as_deref(), &mount_path, mount_id) {
             Ok(cred) => cred,
             // `security_bprm_creds_from_file` failed (`get_file_caps`):
             // the exec fails before anything is loaded.

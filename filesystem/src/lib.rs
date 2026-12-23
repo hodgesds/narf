@@ -143,6 +143,7 @@ pub mod scsi_ioctl;
 pub mod securityfs;
 pub mod super_active;
 pub mod super_magic;
+pub mod super_owner;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
@@ -171,6 +172,7 @@ mod propagation_tests;
 mod random_e2e_tests;
 mod scsi_generic_tests;
 mod securityfs_tests;
+mod super_owner_tests;
 mod sysfs_dmi_tests;
 mod sysfs_e2e_tests;
 mod sysfs_tests;
@@ -4012,16 +4014,13 @@ pub trait FsInstance: Send + Sync + 'static {
         None
     }
 
-    /// `sb->s_user_ns`: the user namespace this filesystem was mounted from.
-    /// `None` is the initial one.
+    /// `sb->s_user_ns`: the user namespace the superblock belongs to, as
+    /// [`super_owner::record`] was told when it was made. `None` is the initial
+    /// one. The same for every view of the superblock, as
+    /// [`Self::backing_identity`] is.
     fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        None
+        super_owner::of(self.backing_identity())
     }
-
-    /// Record [`FsInstance::user_ns`] of a filesystem just made. Only one that
-    /// can be mounted from another user namespace, and be ID-mapped, needs to
-    /// keep it.
-    fn set_user_ns(&self, _owner: Option<Arc<dyn NsOwner>>) {}
 
     /// Root directory. Path resolution starts here for any path under
     /// the mount.
@@ -9578,9 +9577,6 @@ impl fmt::Debug for BindMount {
 }
 
 impl FsInstance for BindMount {
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.source.user_ns()
-    }
     fn root(&self) -> Arc<dyn DirOps> {
         self.root.clone()
     }
@@ -9696,9 +9692,6 @@ impl fmt::Debug for FileMount {
 }
 
 impl FsInstance for FileMount {
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.source.user_ns()
-    }
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(EmptyDir)
     }

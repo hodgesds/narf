@@ -8144,7 +8144,9 @@ pub(crate) enum SetnsVerdict {
 ///   would have their clocks jump.
 /// - mount adds `!ns_capable(user_ns, CAP_SYS_CHROOT)`. Joining a mount
 ///   namespace relocates the caller's root, so it demands the capability that
-///   governs exactly that, not just CAP_SYS_ADMIN.
+///   governs exactly that, not just CAP_SYS_ADMIN. Then `if (fs->users != 1)
+///   return -EINVAL;`: a task that shares the caller's root and working
+///   directory (`CLONE_FS`) stays in its own namespace.
 /// - user has no caller-namespace check at all, and instead rejects
 ///   re-entering the namespace it is already in:
 ///
@@ -8157,7 +8159,9 @@ pub(crate) enum SetnsVerdict {
 ///   That EINVAL is a security rule, not a tidiness one. `userns_install`
 ///   ends in `set_cred_user_ns`, which grants a FULL capability set; without
 ///   this check a task that had dropped its capabilities could re-enter its
-///   own namespace to get them all back.
+///   own namespace to get them all back. The same goes for a caller whose
+///   thread group is not empty, or whose `current->fs->users != 1`: the
+///   capabilities are for its own root and working directory.
 #[cfg(feature = "container")]
 pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs) -> SetnsVerdict {
     use crate::namespaces::HeldNs;
@@ -8206,6 +8210,10 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
         if !thread_group_empty(caller) {
             return SetnsVerdict::Einval;
         }
+        // `if (current->fs->users != 1) return -EINVAL;`
+        if fs_shared(caller) {
+            return SetnsVerdict::Einval;
+        }
         // No caller-namespace check for this flavour.
         return if target_admin {
             SetnsVerdict::Ok
@@ -8234,6 +8242,10 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
             _ => true,
         };
         if !pid_relation_ok {
+            return SetnsVerdict::Einval;
+        }
+        // `mntns_install`, after the capabilities too.
+        if matches!(held, HeldNs::Mnt(_)) && fs_shared(caller) {
             return SetnsVerdict::Einval;
         }
         SetnsVerdict::Ok
@@ -8341,6 +8353,72 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
         let _ = fs_type;
         capable(CAP_SYS_ADMIN)
     }
+}
+
+/// `fc->user_ns` of a new instance of `fs_type`, the namespace that
+/// [`mount_capable`] asked and that owns the superblock from then on
+/// (`sget_fc`); `None` for the initial one. A type whose mounts all show one
+/// superblock (`fc->global`: sysfs, cgroup) is the host's, whoever mounts it.
+pub(crate) fn new_superblock_owner(
+    fs_type: &narf_filesystem::FileSystemType,
+) -> Option<Arc<dyn narf_filesystem::NsOwner>> {
+    #[cfg(feature = "container")]
+    {
+        use narf_filesystem::MountOwner;
+        let task = current_task_id();
+        let owner = match fs_type.owner {
+            MountOwner::Host | MountOwner::Net | MountOwner::Cgroup => return None,
+            MountOwner::User => crate::namespaces::current_user_ns(task),
+            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+        };
+        if owner.is_initial() {
+            return None;
+        }
+        Some(owner)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        // Every namespace is the host's.
+        let _ = fs_type;
+        None
+    }
+}
+
+/// `ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)`: whether the current task
+/// administers the superblock of `fs`, whichever mount of it `fs` stands for.
+pub(crate) fn superblock_admin(fs: &dyn narf_filesystem::FsInstance) -> bool {
+    let Some(owner) = fs.user_ns() else {
+        return capable(CAP_SYS_ADMIN);
+    };
+    #[cfg(feature = "container")]
+    {
+        owner
+            .as_any()
+            .downcast_ref::<crate::namespaces::UserNamespace>()
+            .is_some_and(|user_ns| ns_capable(user_ns, CAP_SYS_ADMIN))
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        // Nothing is owned by another namespace than the initial one.
+        let _ = owner;
+        false
+    }
+}
+
+/// `in_userns(owner, ns)`: `ns` is `owner` or a namespace below it.
+#[cfg(feature = "container")]
+fn in_user_ns(
+    mut ns: Arc<crate::namespaces::UserNamespace>,
+    owner: &dyn narf_filesystem::NsOwner,
+) -> bool {
+    while ns.id() != owner.ns_id() {
+        let Some(parent) = ns.parent().cloned() else {
+            return false;
+        };
+        ns = parent;
+    }
+    true
 }
 
 /// `capable()` for an explicit task — authority over the HOST.
@@ -8815,6 +8893,44 @@ pub(crate) struct ExecCred {
     mm_ns_above: u32,
 }
 
+/// `fs/namespace.c::mnt_may_suid`: whether an execve by `task` honours the
+/// set-user-ID and set-group-ID bits and the capabilities of a file on the
+/// mount `mount_id`.
+///
+/// ```text
+/// return !(mnt->mnt_flags & MNT_NOSUID) && check_mnt(real_mount(mnt)) &&
+///        current_in_userns(mnt->mnt_sb->s_user_ns);
+/// ```
+///
+/// "Foreign mounts (accessed via fchdir or through /proc symlinks) are
+/// unconditionally treated as nosuid", and so are filesystems of a user
+/// namespace that `task` is not in: who may write such bits there answers for
+/// the ids of that namespace alone. The mount is the one the file was opened
+/// on (`file->f_path.mnt`). Mount ids are not used again, so `check_mnt` is
+/// that `task`'s mount namespace has it. `None`, a file on no mount, is one
+/// that only the kernel has mounted (a memfd).
+fn mnt_may_suid(task: u64, mount_id: Option<u64>) -> bool {
+    let Some(mount) = mount_id.and_then(|id| mount_link_for_task(task, id)) else {
+        return false;
+    };
+    if mount.flags & narf_filesystem::mnt_flags::NOSUID != 0 {
+        return false;
+    }
+    let Some(owner) = mount.fs.user_ns() else {
+        // Every user namespace is the initial one or below it.
+        return true;
+    };
+    #[cfg(feature = "container")]
+    {
+        in_user_ns(crate::namespaces::current_user_ns(task), &*owner)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        let _ = owner;
+        false
+    }
+}
+
 /// `fs/exec.c::bprm_fill_uid` — the set-user-ID / set-group-ID half of
 /// `bprm_creds_from_file`, applied to the proposed credential `new`.
 ///
@@ -8838,9 +8954,8 @@ pub(crate) struct ExecCred {
 /// `file` is the file the exec actually maps — for a `#!` script that is
 /// the INTERPRETER (`bprm_creds_from_file` reads `bprm->file`, which
 /// `exec_binprm` has swapped for the interpreter), so a script's own bits
-/// confer nothing while a set-user-ID interpreter's do. `mount_path` is the
-/// absolute path that file was resolved at, AFTER the caller's chroot has
-/// been applied, because that is the path the mount table is keyed by.
+/// confer nothing while a set-user-ID interpreter's do. The caller asks
+/// [`mnt_may_suid`].
 ///
 /// It used to take the caller's path and resolve it again, WITHOUT the
 /// chroot. On a chrooted distro root (NARF runs CachyOS's systemd chrooted
@@ -8850,22 +8965,7 @@ pub(crate) struct ExecCred {
 ///
 /// S_ISGID without S_IXGRP is the mandatory-locking marker, not a privilege
 /// request, which is why the group arm tests both bits.
-fn bprm_fill_uid(
-    task: u64,
-    file: &dyn narf_filesystem::FileOps,
-    mount_path: &str,
-    new: &mut UidGid,
-) {
-    // `mnt_may_suid`. LINUX-GAP: its other two terms — the mount belongs to
-    // the caller's mount namespace (`check_mnt`) and the superblock's user
-    // namespace is one the caller is in (`current_in_userns(s_user_ns)`) —
-    // are not tested: NARF resolves by path in the caller's own namespace,
-    // and only tmpfs says which user namespace it was mounted from.
-    if narf_filesystem::any_restricted_mounts()
-        && current_mount_flags_at(mount_path) & narf_filesystem::mnt_flags::NOSUID != 0
-    {
-        return;
-    }
+fn bprm_fill_uid(task: u64, file: &dyn narf_filesystem::FileOps, new: &mut UidGid) {
     if read_prctl(task).no_new_privs {
         return;
     }
@@ -9101,6 +9201,8 @@ fn mm_ns_above(task: u64, file: &dyn narf_filesystem::FileOps) -> u32 {
 /// will install, without installing it. `file` is `None` for an image with
 /// no file behind it (an anonymous memfd handed to `execveat`), which has
 /// no set-id bits to honour but still gets the capability recomputation.
+/// `mount_id` is the mount the file was opened on, `None` for one on no mount,
+/// and `mount_path` its path, for the attributes kept by path.
 ///
 /// `Err` is the positive errno the exec fails with: `get_file_caps` refused
 /// the file's `security.capability` (malformed, or a legacy binary the
@@ -9109,14 +9211,15 @@ pub(crate) fn exec_prepare_credentials(
     task: u64,
     file: Option<&dyn narf_filesystem::FileOps>,
     mount_path: &str,
+    mount_id: Option<u64>,
 ) -> Result<ExecCred, i64> {
     let old = read_uidgid(task);
     let old_caps = read_caps(task);
     let mut ids = old;
     let mut caps = old_caps;
     let mut fcaps = None;
-    if let Some(file) = file {
-        bprm_fill_uid(task, file, mount_path, &mut ids);
+    if let Some(file) = file.filter(|_| mnt_may_suid(task, mount_id)) {
+        bprm_fill_uid(task, file, &mut ids);
         fcaps = get_file_caps(task, file, mount_path, &old_caps)?;
     }
     let secureexec = cap_bprm_creds_from_file(task, old, old_caps, &mut ids, &mut caps, fcaps);
@@ -9132,7 +9235,7 @@ pub(crate) fn exec_prepare_credentials(
 }
 
 /// `security/commoncap.c::get_file_caps`: the file capabilities an exec of
-/// `file` grants, `None` when it grants none.
+/// `file` grants, `None` when it grants none. The caller asks [`mnt_may_suid`].
 ///
 /// ```text
 /// if (!file_caps_enabled) return 0;
@@ -9163,12 +9266,6 @@ fn get_file_caps(
     old_caps: &Caps,
 ) -> Result<Option<crate::file_caps::FileCapsGrant>, i64> {
     if !crate::file_caps::enabled() {
-        return Ok(None);
-    }
-    // `mnt_may_suid`, as `bprm_fill_uid` reads it.
-    if narf_filesystem::any_restricted_mounts()
-        && current_mount_flags_at(mount_path) & narf_filesystem::mnt_flags::NOSUID != 0
-    {
         return Ok(None);
     }
     let Some(raw) = exec_file_caps_xattr(file, mount_path)? else {
@@ -9565,7 +9662,8 @@ pub fn __test_bprm_fill_uid(task: u64, path: &str) -> (u32, u32, u32, u64) {
 pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
-    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path) else {
+    let mount_id = current_mount_id_at(&mount_path);
+    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id) else {
         return false;
     };
     exec_commit_credentials(task, &cred);
@@ -9578,7 +9676,8 @@ pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
 pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64> {
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
-    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path)?;
+    let mount_id = current_mount_id_at(&mount_path);
+    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id)?;
     exec_commit_credentials(task, &cred);
     Ok(cred.secureexec)
 }
@@ -21141,18 +21240,12 @@ fn fuse_caller_in_user_ns(owner: Option<&dyn narf_filesystem::NsOwner>) -> bool 
     {
         owner.is_none_or(|owner| {
             let task = current_task_id();
-            let mut ns = if crate::umh::walks_as_kernel(task) {
+            let ns = if crate::umh::walks_as_kernel(task) {
                 crate::namespaces::global_user()
             } else {
                 crate::namespaces::current_user_ns(task)
             };
-            while ns.id() != owner.ns_id() {
-                let Some(parent) = ns.parent().cloned() else {
-                    return false;
-                };
-                ns = parent;
-            }
-            true
+            in_user_ns(ns, owner)
         })
     }
     // There is only the initial one.
