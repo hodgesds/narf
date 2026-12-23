@@ -1859,7 +1859,8 @@ process stopped and tells the parent. SIGCONT takes back pending stop signals an
 ends the stop whether the process blocks, ignores or handles it, and the next
 thread of the process to look at its signals tells the parent
 (`SIGNAL_CLD_MASK`). A stopped thread takes no signal but SIGKILL, which ends
-any stop or trap. A stop signal other than SIGSTOP does not stop a process of an
+any stop or trap, and which a thread takes before every other pending signal
+(`get_signal`). A stop signal other than SIGSTOP does not stop a process of an
 orphaned process group. A thread that exits while its process stops counts as
 stopped, a thread created then stops too, and an exec ends the stop.
 Tracing is per thread: `ptrace(2)` takes any thread id, a thread's tracer waits
