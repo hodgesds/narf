@@ -20,14 +20,14 @@ mod smokes {
     use alloc::vec::Vec;
     use core::fmt::Debug;
 
-    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
-    use crate::class::__reset_for_test as wd_reset;
     use crate::class::{
         register_watchdog, unregister_watchdog, watchdog_device, watchdog_devices, WatchdogDevice,
+        WatchdogError,
     };
-    use crate::itco::{ItcoWatchdog, PortIo};
+    use crate::itco::{ItcoWatchdog, NoReboot, PortIo};
 
     // ── Fake TCO block ────────────────────────────────────────────
 
@@ -45,6 +45,8 @@ mod smokes {
         count: u16,
         expired_once: bool,
         writes: Vec<Write>,
+        /// CNT1 bits that a strap holds at one.
+        stuck: u16,
     }
 
     /// Fake TCO block. Register behaviour follows EDC ID 834819:
@@ -82,6 +84,7 @@ mod smokes {
                     count: 0,
                     expired_once: false,
                     writes: Vec::new(),
+                    stuck: 0,
                 }),
             }
         }
@@ -227,6 +230,7 @@ mod smokes {
                     s.regs[0x06] &= !val as u8;
                 }
                 0x08 => {
+                    let val = val | s.stuck;
                     s.regs[0x08] = (val & 0xff) as u8;
                     s.regs[0x09] = (val >> 8) as u8;
                 }
@@ -258,8 +262,12 @@ mod smokes {
 
     fn dev(base: u16) -> (Arc<FakeTco>, Arc<ItcoWatchdog<FakePort>>) {
         let fake = Arc::new(FakeTco::new(base));
-        let itco = ItcoWatchdog::probe_from_info(wddt(base as u64, 0, 0), FakePort(fake.clone()))
-            .expect("probe with a valid base");
+        let itco = ItcoWatchdog::probe_from_info(
+            wddt(base as u64, 0, 0),
+            FakePort(fake.clone()),
+            NoReboot::Control,
+        )
+        .expect("probe with a valid base");
         (fake, itco)
     }
 
@@ -292,24 +300,26 @@ mod smokes {
     // ── 1. Registry add / remove / lookup ──────────────────────────
 
     fn smoke_registry_add_remove_lookup() -> TestResult {
-        wd_reset();
+        if watchdog_device("iTCO_wdt").is_some() {
+            return TestResult::Skip("this machine has the device");
+        }
+        let others = watchdog_devices().len();
         let (_fake, itco) = dev(0x0400);
         register_watchdog(itco.clone());
-        if watchdog_device("watchdog0").is_none() {
+        if watchdog_device("iTCO_wdt").is_none() {
             return TestResult::Fail("registered device not found by name");
         }
-        if watchdog_devices().len() != 1 {
+        if watchdog_devices().len() != others + 1 {
             return TestResult::Fail("registry snapshot length wrong");
         }
         register_watchdog(itco);
-        if watchdog_devices().len() != 1 {
+        if watchdog_devices().len() != others + 1 {
             return TestResult::Fail("duplicate name did not replace");
         }
-        unregister_watchdog("watchdog0");
-        if watchdog_device("watchdog0").is_some() {
+        unregister_watchdog("iTCO_wdt");
+        if watchdog_device("iTCO_wdt").is_some() {
             return TestResult::Fail("unregistered device still found");
         }
-        wd_reset();
         TestResult::Pass
     }
     kernel_test_in!("drivers/watchdog", smoke_registry_add_remove_lookup);
@@ -318,16 +328,25 @@ mod smokes {
 
     fn smoke_probe_rejects_bad_base() -> TestResult {
         let fake = FakeTco::new(0x0400);
-        if ItcoWatchdog::probe_from_info(wddt(0, 0, 0), FakePort(Arc::new(fake))).is_some() {
+        if ItcoWatchdog::probe_from_info(wddt(0, 0, 0), FakePort(Arc::new(fake)), NoReboot::Control)
+            .is_some()
+        {
             return TestResult::Fail("zero base probed");
         }
         let fake = FakeTco::new(0x0400);
-        if ItcoWatchdog::probe_from_info(wddt(0x1_0000, 0, 0), FakePort(Arc::new(fake))).is_some() {
+        if ItcoWatchdog::probe_from_info(
+            wddt(0x1_0000, 0, 0),
+            FakePort(Arc::new(fake)),
+            NoReboot::Control,
+        )
+        .is_some()
+        {
             return TestResult::Fail("out-of-port-space base probed");
         }
         let fake = Arc::new(FakeTco::new(0x0400));
-        let got = ItcoWatchdog::probe_from_info(wddt(0x0400, 0, 0), FakePort(fake))
-            .expect("valid base must probe");
+        let got =
+            ItcoWatchdog::probe_from_info(wddt(0x0400, 0, 0), FakePort(fake), NoReboot::Control)
+                .expect("valid base must probe");
         if got.base() != 0x0400 || got.tick_range() != (2, 1023) {
             return TestResult::Fail("probe base/range mismatch");
         }
@@ -394,8 +413,12 @@ mod smokes {
         // WDDT bounds [100, 200] ticks: 30s (50) too small,
         // 90s (150) fine, 150s (250) too big.
         let fake = Arc::new(FakeTco::new(0x0400));
-        let bounded =
-            ItcoWatchdog::probe_from_info(wddt(0x0400, 100, 200), FakePort(fake)).expect("probe");
+        let bounded = ItcoWatchdog::probe_from_info(
+            wddt(0x0400, 100, 200),
+            FakePort(fake),
+            NoReboot::Control,
+        )
+        .expect("probe");
         if bounded.set_timeout(30).is_ok()
             || bounded.set_timeout(150).is_ok()
             || bounded.set_timeout(90).is_err()
@@ -404,10 +427,26 @@ mod smokes {
         }
         // Degenerate WDDT ranges fall back to the EDC range.
         let fake = Arc::new(FakeTco::new(0x0400));
-        let fallback =
-            ItcoWatchdog::probe_from_info(wddt(0x0400, 500, 100), FakePort(fake)).expect("probe");
+        let fallback = ItcoWatchdog::probe_from_info(
+            wddt(0x0400, 500, 100),
+            FakePort(fake),
+            NoReboot::Control,
+        )
+        .expect("probe");
         if fallback.tick_range() != (2, 1023) {
             return TestResult::Fail("inverted WDDT range did not fall back");
+        }
+        // The limits userspace is told are the ones enforced.
+        for dev in [&itco, &bounded] {
+            let i = dev.info();
+            if dev.set_timeout(i.min_timeout - 1).is_ok()
+                || dev.set_timeout(i.min_timeout).is_err()
+                || dev.set_timeout(i.max_timeout).is_err()
+                || dev.set_timeout(i.max_timeout + 1).is_ok()
+                || dev.set_timeout(i.timeout).is_err()
+            {
+                return TestResult::Fail("advertised limits differ from the enforced ones");
+            }
         }
         TestResult::Pass
     }
@@ -504,9 +543,6 @@ mod smokes {
         if !st.timed_out || !st.second_timeout {
             return TestResult::Fail("preset status bits not reported");
         }
-        if st.no_reboot_control {
-            return TestResult::Fail("driver claims NO_REBOOT control it lacks");
-        }
         fake.set_sts(0x0000, 0x00);
         let st = itco.status();
         if st.timed_out || st.second_timeout {
@@ -552,4 +588,106 @@ mod smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/watchdog", smoke_disarmed_status);
+
+    // ── 11. NO_REBOOT ──────────────────────────────────────────────
+
+    const FAKE_NO_REBOOT: u16 = 0x0001;
+
+    fn smoke_no_reboot_in_control() -> TestResult {
+        let (fake, itco) = dev(0x0400);
+        fake.write_u16(0x0408, FAKE_TMR_HLT | FAKE_NO_REBOOT);
+        kt_assert_eq!(itco.set_timeout(30), Ok(()));
+        kt_assert_eq!(fake.cnt1(), 0);
+        // Stopped, an expiry left over must not reset either.
+        itco.stop();
+        kt_assert_eq!(fake.cnt1(), FAKE_TMR_HLT | FAKE_NO_REBOOT);
+        // A bit that a strap holds: refuse, and leave the timer halted.
+        fake.state.lock().stuck = FAKE_NO_REBOOT;
+        kt_assert!(!itco.allow_reset(true));
+        kt_assert_eq!(itco.set_timeout(30), Err(WatchdogError::NoReset));
+        kt_assert!(!itco.status().armed);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/watchdog", smoke_no_reboot_in_control);
+
+    fn smoke_no_reboot_in_gcs() -> TestResult {
+        // Memory stands in for the chipset's register.
+        let gcs = alloc::boxed::Box::new(core::sync::atomic::AtomicU32::new(0x0010_0024));
+        let region = narf_bus::MmioRegion {
+            phys: narf_memory::PhysAddr::new(0),
+            virt: core::ptr::from_ref(&*gcs) as u64,
+            len: 4,
+            kind: narf_bus::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        };
+        let fake = Arc::new(FakeTco::new(0x0400));
+        let port = FakePort(fake.clone());
+        let Some(itco) =
+            ItcoWatchdog::probe_from_info(wddt(0x0400, 0, 0), port, NoReboot::Gcs(region))
+        else {
+            return TestResult::Fail("probe with a valid base");
+        };
+        let now = || gcs.load(core::sync::atomic::Ordering::SeqCst);
+        kt_assert_eq!((itco.set_timeout(30), now()), (Ok(()), 0x0010_0004));
+        kt_assert_eq!(fake.cnt1(), 0);
+        itco.stop();
+        kt_assert_eq!(now(), 0x0010_0024);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/watchdog", smoke_no_reboot_in_gcs);
+
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_itco_versions() -> TestResult {
+        use crate::itco_pci::{version, Version};
+        kt_assert_eq!(version(0x8086, 0x2918), Some(Version::V2));
+        kt_assert_eq!(version(0x8086, 0x1C5F), Some(Version::V2));
+        kt_assert_eq!(version(0x8086, 0xA323), Some(Version::V6));
+        // Sunrise Point (version 4), and somebody else's 0x2918.
+        kt_assert_eq!(version(0x8086, 0xA123), None);
+        kt_assert_eq!(version(0x1022, 0x2918), None);
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("drivers/watchdog", smoke_itco_versions);
+
+    /// The TCO timer of QEMU's `q35` chipset: it counts, takes a reload and
+    /// a stop. QEMU has no WDDT, so the block's address comes from the
+    /// chipset (PMBASE + 0x60) and the driver has not bound it.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_itco_live() -> TestResult {
+        use narf_capabilities::{Cap, Write as CapWrite};
+        const NONE: TestResult = TestResult::Skip("not QEMU's ICH9 chipset");
+        let lpc = narf_bus::devices().into_iter().find(|d| {
+            (d.id.vendor, d.id.device, d.id.subsystem_vendor) == (0x8086, 0x2918, 0x1AF4)
+        });
+        let Some(lpc) = lpc else { return NONE };
+        let cap = Cap::<narf_bus::BusDeviceCap, CapWrite>::bootstrap();
+        let pmbase = narf_bus::pci::read_config32(&cap, &lpc, 0x40).unwrap_or(0) & 0xFF80;
+        let Some(no_reboot) = crate::itco_pci::no_reboot().filter(|_| pmbase != 0) else {
+            return NONE;
+        };
+        let info = wddt(u64::from(pmbase) + 0x60, 0, 0);
+        let Some(itco) = ItcoWatchdog::probe_from_info(info, crate::itco::RealPortIo, no_reboot)
+        else {
+            return TestResult::Fail("the chipset's TCO block was refused");
+        };
+        // 600 s: far longer than this test, which must not reset the machine.
+        kt_assert_eq!(itco.set_timeout(600), Ok(()));
+        let left = || itco.status().timeleft_secs;
+        let counted = narf_scheduler::responsive_spin_until(
+            || left() < 599,
+            narf_time::Deadline::after_ms(10_000),
+        );
+        let low = left();
+        itco.pet();
+        let high = left();
+        let armed = itco.status().armed;
+        itco.stop();
+        kt_assert!(armed && !itco.status().armed);
+        kt_assert!(counted && high > low);
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("drivers/watchdog", smoke_itco_live);
 }

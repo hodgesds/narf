@@ -54,6 +54,14 @@ settings and passwords are published in the firmware-attributes class
 sysman for Dell; see
 [Firmware attributes](specification/firmware-attributes.md).
 
+`pvpanic` serves virtual machines: it tells QEMU that the kernel died, so
+the host can restart or dump the guest. It binds the PCI function
+(`-device pvpanic-pci`), the ISA port that ACPI describes as `QEMU0001`
+(`-device pvpanic`) and the `qemu,pvpanic-mmio` devicetree node, raises the
+event through `narf_console::register_panic_notifier`, and has Linux's
+`capability` and `events` attributes in sysfs. It is a credited derived work
+of Linux v6.8 `drivers/misc/pvpanic/`.
+
 Much of the crate is inherently x86-specific. The embedded
 controller reaches its registers through x86 I/O ports, the Intel
 management-engine and chipset features only appear on Intel PCHs, and

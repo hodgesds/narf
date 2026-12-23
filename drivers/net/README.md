@@ -10,6 +10,7 @@ Network device drivers. Exports frames via the `HwNic` trait and the
 
 | driver | scope | notes |
 |---|---|---|
+| `e100` | Intel 8255x (EtherExpress PRO/100) and ICH LAN, 10/100 Mbps | credited derived work of Linux `e100.c`: command-block and receive rings, INTx, MII link, filters, `ethtool` operations, Wake-on-LAN, suspend/resume. Built in only. |
 | `e1000` | Intel 8254x family | clean-room from public Intel datasheet; TX + RX descriptor rings, polled. |
 | `e1000e` | Intel 8257x family | shares the `e1000` core, extension VID/DIDs. |
 | `igc` | Intel I225 / I226 family — 2.5 GbE | Per-function multi-queue MSI-X/RSS, checked checksum/SCTP/TSO/VLAN offloads, jumbo RX, ethtool controls/stats, pause/EEE/WoL, PHC/packet timestamps, native TSN/MAC Merge and XDP/direct UMEM, PCI recovery/removal, PM and a functional copy-mode `.ko`. Linux reference: `~/git/linux` at `ecd997b0189a`. Physical I225-V acceptance remains open; see the [driver contract](specification/spec.md#3-public-interface). |
@@ -56,6 +57,7 @@ check; successful enumeration alone does not validate hardware traffic.
   x86-only infra.
 - PCI matching via `narf_bus::register_pci_driver`. DMA via
   `narf-io::alloc_coherent`. Locks via `narf-lib::sync::IrqSafeSpinLock`.
-- All NIC drivers in this directory are clean-room — register layouts
+- Except for `e100`, a credited derived work of its Linux counterpart, all
+  built-in NIC drivers in this directory are clean-room — register layouts
   and command formats come from public datasheets / PRMs only, never
   from a GPL Linux source.
