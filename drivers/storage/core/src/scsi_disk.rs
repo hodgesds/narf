@@ -29,7 +29,6 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use core::task::{Context, Poll, Waker};
 
 use narf_block::scsi as t10;
 use narf_block::scsi_device::ResetScope;
@@ -41,8 +40,8 @@ use narf_io::sg::Segment;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::sleep_pumps::{block_nested, NestedBlock};
 
+use crate::req_gate::{give_way, KeepCpu};
 use crate::scsi_cmd::{
     self as cmd, disposition, BlockLimits, CapacityExt, DataDir, Disposition, Failure, HostStatus,
     Payload, Provisioning, ScsiCmd, ScsiResult, UnitChange,
@@ -103,22 +102,10 @@ pub trait ScsiHost: Send + Sync {
     /// spinlock held.
     fn execute(&self, cmd: &ScsiCmd) -> ScsiResult;
     /// [`Self::execute`] for a command that may take as long as a user says:
-    /// other tasks run while it is waited for.
+    /// a host that can lets other tasks run while it is waited for. Its
+    /// timeout holds without help from any other task.
     fn execute_long(&self, cmd: &ScsiCmd) -> ScsiResult {
-        if !self.queued() {
-            return self.execute(cmd);
-        }
-        let mut f = self.submit(cmd.clone());
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(r) = f.as_mut().poll(&mut cx) {
-                return r;
-            }
-            if !narf_scheduler::cooperative_yield() {
-                // Nothing to give way to.
-                pause(1);
-            }
-        }
+        self.execute(cmd)
     }
     /// Wait while an [`Self::execute_long`] keeps the host from others. Called
     /// before something is taken that other tasks may spin for.
@@ -858,21 +845,21 @@ impl ScsiDisk {
 
     fn take_bounce(&self) -> Bounce<'_> {
         loop {
-            // Before the lease: a task polled on top of its holder's wait
-            // could want the buffer the holder cannot give back.
-            let nested = block_nested();
+            let cpu = KeepCpu::new();
             if let Some(b) = self.bounce.lock().pop() {
                 return Bounce {
                     disk: self,
                     buf: Some(b),
-                    _nested: nested,
+                    _cpu: cpu,
                 };
             }
-            drop(nested);
-            let _ = narf_scheduler::responsive_spin_until(
-                || !self.bounce.lock().is_empty(),
-                narf_time::Deadline::after_ms(1000),
-            );
+            drop(cpu);
+            if !give_way() {
+                let _ = narf_scheduler::responsive_spin_until(
+                    || !self.bounce.lock().is_empty(),
+                    narf_time::Deadline::after_ms(1000),
+                );
+            }
         }
     }
 
@@ -1005,7 +992,7 @@ enum SyncData<'a> {
 struct Bounce<'a> {
     disk: &'a ScsiDisk,
     buf: Option<Arc<DmaBuffer>>,
-    _nested: NestedBlock,
+    _cpu: KeepCpu,
 }
 
 impl Bounce<'_> {

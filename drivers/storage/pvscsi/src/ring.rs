@@ -271,6 +271,13 @@ pub fn result_of(e: &Completion, data_len: u64, rw: bool, sense: &[u8]) -> ScsiR
     } else {
         short(e.data_len)
     };
+    // A command that failed short of its data. (Linux says `DID_ERROR`, and
+    // leaves the sense data for `SG_IO` to find.)
+    if status == t10::STATUS_CHECK_CONDITION
+        && matches!(e.host_status, BTSTAT_DATARUN | BTSTAT_DATA_UNDERRUN)
+    {
+        return ScsiResult::check(short(e.data_len), sense);
+    }
     let host = match e.host_status {
         _ if linked => HostStatus::Ok,
         // A reply shorter than the buffer (INQUIRY, MODE SENSE) is how those

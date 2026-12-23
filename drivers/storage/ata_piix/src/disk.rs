@@ -206,8 +206,8 @@ impl satl::AtaPort for Port {
     fn max_transfer(&self) -> u32 {
         XFER_BYTES as u32
     }
-    fn identity_changed(&self, id: &[u8; 512]) {
-        self.channel.set_identity(self.dev, id);
+    fn identity_changed(&self, _id: &[u8; 512]) {
+        self.channel.renew_identity(self.dev);
     }
 }
 
@@ -318,7 +318,9 @@ impl PacketHost {
                     ..ScsiResult::host(HostStatus::Ok)
                 }
             }
-            Packet::Check(sense) => ScsiResult::check(len as u32, sense.as_slice()),
+            Packet::Check { sense, moved } => {
+                ScsiResult::check((len - moved.min(len)) as u32, sense.as_slice())
+            }
             Packet::TooLong => ScsiResult::host(HostStatus::Error),
             Packet::Reset { timed_out: true } => ScsiResult::host(HostStatus::TimedOut),
             Packet::Reset { timed_out: false } => ScsiResult::host(HostStatus::Error),

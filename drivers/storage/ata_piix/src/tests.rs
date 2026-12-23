@@ -11,13 +11,16 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_block::scsi_device::{host_status, ScsiData, ScsiResult, ScsiTransport};
 use narf_block::{BlockDeviceSync, BlockIoError};
 use narf_drivers_storage_core::satl::Satl;
-use narf_drivers_storage_core::scsi_disk::{AttachError, ScsiBlock, ScsiDisk};
+use narf_drivers_storage_core::scsi_cmd::{DataDir, HostStatus, ScsiCmd};
+use narf_drivers_storage_core::scsi_disk::{AttachError, ScsiBlock, ScsiDisk, ScsiHost};
 use narf_io::DmaDevice;
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
@@ -341,6 +344,14 @@ struct Bus {
     resets: usize,
     control: u8,
     irq: bool,
+    /// The error that a packet command ends with after its data.
+    after_data: u8,
+    /// IDENTIFY DEVICE fails.
+    anonymous: bool,
+    /// The depth of disabled preemption that the last command came with.
+    preempt: u32,
+    /// Done while a command that never ends is waited for.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Cable2(Arc<IrqSafeSpinLock<Bus>>);
@@ -356,6 +367,7 @@ impl Bus {
 
     fn end(&mut self, error: u8) {
         self.phase = Phase::Idle;
+        let error = error | core::mem::take(&mut self.after_data);
         if let Some(d) = self.cur() {
             d.regs[usize::from(reg::ERROR)] = error;
             d.status = st::DRDY | if error != 0 { st::ERR } else { 0 };
@@ -373,8 +385,9 @@ impl Bus {
         }
     }
 
-    /// Walk the descriptor table, moving `data` to or from memory.
-    fn walk(&self, data: &mut [u8], to_memory: bool) -> usize {
+    /// Walk the descriptor table, moving `data` to or from memory. False if
+    /// there was more in the table.
+    fn walk(&self, data: &mut [u8], to_memory: bool) -> bool {
         let mut done = 0;
         for i in 0..512u64 {
             let at = u64::from(self.prd) + 8 * i;
@@ -402,17 +415,19 @@ impl Bus {
             }
             done += k;
             if n >> 31 != 0 || done == data.len() {
-                break;
+                return n >> 31 != 0 && k == len;
             }
         }
-        done
+        false
     }
 
     fn start_dma(&mut self) {
         let to_memory = self.bm_cmd & bm::TO_MEMORY != 0;
         match core::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::DmaIn(mut v) if to_memory => {
-                self.walk(&mut v, true);
+                if !self.walk(&mut v, true) {
+                    self.bm_status |= bm::ACTIVE;
+                }
                 self.end(0);
             }
             Phase::DmaOut(at, len) if !to_memory => {
@@ -446,6 +461,7 @@ impl Bus {
         };
         let r = d.regs;
         let (packet, feature) = (d.packet, r[1]);
+        self.preempt = narf_scheduler::preempt_count();
         d.status = st::BSY;
         self.log.push((
             sel,
@@ -498,6 +514,7 @@ impl Bus {
             return self.drq(phase);
         }
         match c {
+            0xEC if self.anonymous => self.end(er::ABRT),
             0xEC if !packet => {
                 let id = d.id.to_vec();
                 self.drq(Phase::In(id, 512))
@@ -605,6 +622,13 @@ impl Bus {
                     }
                 }
             },
+            // READ CD, of the user data in each sector.
+            0xBE => {
+                let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]) as usize;
+                let n = usize::from(u16::from_be_bytes([cdb[7], cdb[8]]));
+                reply = d.data[lba * 2048..(lba + n) * 2048].to_vec();
+                None
+            }
             _ => fail(d, [5, 0x20, 0]),
         };
         if let Some(e) = error {
@@ -669,6 +693,14 @@ impl Io for Cable2 {
         }
     }
     fn alt_status(&self) -> u8 {
+        let meanwhile = {
+            let mut b = self.0.lock();
+            let hung = b.log.last().is_some_and(|(_, c)| *c == 0xF7);
+            b.meanwhile.take_if(|_| hung)
+        };
+        if let Some(f) = meanwhile {
+            f();
+        }
         self.0.lock().cur().map_or(0, |d| d.status)
     }
     fn control(&self, v: u8) {
@@ -787,6 +819,10 @@ fn rig(drives: [Option<Drive>; 2]) -> Option<(Shared, Arc<Channel>)> {
         resets: 0,
         control: 0,
         irq: false,
+        after_data: 0,
+        anonymous: false,
+        preempt: 0,
+        meanwhile: None,
     }));
     let host = Arc::new(Host::new(Box::new(Space::new()), 0, DmaDevice::coherent()));
     let info = ChannelInfo {
@@ -967,6 +1003,72 @@ fn smoke_ata_piix_model_pio() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_pio);
+
+/// What packet commands report that move less than there is room for, or fail
+/// after they moved it.
+fn smoke_ata_piix_model_short_packets() -> TestResult {
+    if !dma_is_physical() {
+        return SKIP;
+    }
+    let Some((bus, ch)) = rig([None, Some(drive(true))]) else {
+        return TestResult::Fail("channel setup failed");
+    };
+    let host = Arc::new(PacketHost::new(&ch, DmaDevice::coherent()));
+    let Ok(cd) = ScsiDisk::attach(host.clone(), 1, 0) else {
+        return TestResult::Fail("the model's CD-ROM did not attach");
+    };
+    let b = ScsiBlock::new(cd);
+    let depth = narf_scheduler::preempt_count();
+    let mut r = alloc::vec![0u8; 2048];
+    kt_assert_eq!(b.read(3, 1, &mut r), Ok(()));
+    // One for the channel, one for the bounce buffer: a task that took this
+    // CPU over could spin for either.
+    kt_assert_eq!(bus.lock().preempt, depth + 2);
+    kt_assert_eq!(narf_scheduler::preempt_count(), depth);
+
+    // Data that the drive had some trouble with is data.
+    let want = r.clone();
+    r.fill(0);
+    let recovered = |bus: &Shared| {
+        let mut b = bus.lock();
+        b.after_data = 1 << 4;
+        if let Some(d) = b.drives[1].as_mut() {
+            d.sense = [1, 0x17, 1];
+        }
+    };
+    recovered(&bus);
+    let reads = bus.lock().log.len();
+    kt_assert_eq!(b.read(3, 1, &mut r), Ok(()));
+    kt_assert!(r == want);
+    // The read and REQUEST SENSE, no second try.
+    kt_assert_eq!(bus.lock().log.len(), reads + 2);
+
+    // READ CD of sector 3 into more than it needs: by DMA, which does not
+    // tell how much came, and by PIO, which does.
+    let Ok(buf) = narf_io::alloc_coherent(8192, DomainId::DRIVER_0) else {
+        return TestResult::Fail("alloc");
+    };
+    let buf = Arc::new(buf);
+    for (len, op, resid) in [(2352, 0x1A0, 0), (4096, 0xA0, 2048)] {
+        let cdb = [0xBE, 0, 0, 0, 0, 3, 0, 0, 1, 0x10, 0, 0];
+        let c = ScsiCmd::new(1, 0, &cdb, 1_000).with_buffer(DataDir::In, &buf, len);
+        // SAFETY: no command has the buffer.
+        unsafe { core::ptr::write_bytes(buf.cpu_mut_ptr::<u8>(), 0, 8192) };
+        let r = host.execute_long(&c);
+        kt_assert_eq!((r.host, r.status, r.resid), (HostStatus::Ok, 0, resid));
+        kt_assert_eq!(bus.lock().log.last().copied(), Some((1, op)));
+        // Other tasks may have run meanwhile.
+        kt_assert_eq!(bus.lock().preempt, depth);
+        // SAFETY: the command is over.
+        let got = unsafe { core::slice::from_raw_parts(buf.cpu_ptr::<u8>(), len) };
+        kt_assert!(got[..2048] == want[..] && got[2048..].iter().all(|b| *b == 0));
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/ata_piix",
+    smoke_ata_piix_model_short_packets
+);
 
 fn smoke_ata_piix_model_cdrom() -> TestResult {
     if !dma_is_physical() {
@@ -1183,6 +1285,65 @@ kernel_test_in!(
     "drivers/storage/ata_piix",
     smoke_ata_piix_model_pass_through
 );
+
+/// Neither a user's setting nor their command keeps a cache from the medium.
+fn smoke_ata_piix_model_shutdown() -> TestResult {
+    if !dma_is_physical() {
+        return SKIP;
+    }
+    let Some((bus, ch)) = rig([Some(drive(false)), None]) else {
+        return TestResult::Fail("channel setup failed");
+    };
+    let port = Port {
+        channel: Arc::clone(&ch),
+        dev: 0,
+    };
+    let (Some(a), Some(d)) = (
+        ch.identity(0).map(|id| Satl::new(port, id)),
+        Disk::new(&ch, 0),
+    ) else {
+        return TestResult::Fail("the disk must be there");
+    };
+    let flushes = || {
+        let b = bus.lock();
+        let flush = |(_, c): &&(usize, u16)| matches!(*c, 0xE7 | 0xEA);
+        b.log.iter().filter(flush).count()
+    };
+    // The cache comes on, and the disk does not say so.
+    for (sub, anonymous) in [(0x82, false), (0x02, true)] {
+        bus.lock().anonymous = anonymous;
+        let set = pass(3, false, &[(4, sub), (14, 0xEF)]);
+        kt_assert_eq!(a.execute(&set, ScsiData::None, 1_000).host, 0);
+    }
+    kt_assert!(ch.write_cache(0));
+    bus.lock().anonymous = false;
+    kt_assert_eq!((ch.quiesce(false), flushes()), (Ok(()), 1));
+    ch.resume();
+    let mut r = [0u8; 512];
+    kt_assert_eq!(d.read(0, 1, &mut r), Ok(()));
+
+    // The machine goes down during a command that never ends. The wait here
+    // is on top of the command's own, so this shutdown cannot win; one from
+    // another task finds the channel free once the command was given up.
+    ch.__set_quiesce_patience_for_test(20);
+    let lost = Arc::new(AtomicBool::new(false));
+    let (going, seen) = (Arc::clone(&ch), Arc::clone(&lost));
+    bus.lock().meanwhile = Some(Box::new(move || {
+        seen.store(going.quiesce(true).is_err(), Ordering::Release);
+    }));
+    let resets = bus.lock().resets;
+    let start = narf_time::monotonic_ns();
+    let hung = a.execute(&pass(3, false, &[(14, 0xF7)]), ScsiData::None, u32::MAX);
+    kt_assert_eq!(hung.host, host_status::DID_TIME_OUT);
+    kt_assert!(lost.load(Ordering::Acquire));
+    kt_assert!(narf_time::monotonic_ns() - start < 10_000_000_000);
+    kt_assert_eq!(bus.lock().resets, resets + 1);
+    // Nothing gets in between.
+    kt_assert!(d.read(0, 1, &mut r).is_err());
+    kt_assert_eq!((ch.quiesce(true), flushes()), (Ok(()), 2));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_shutdown);
 
 // ── live, on QEMU's device ────────────────────────────────────────
 

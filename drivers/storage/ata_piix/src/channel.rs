@@ -25,17 +25,17 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_block::scsi_device::ScsiData;
 use narf_drivers_storage_core::ata_id::{self, AtaFeatures};
+use narf_drivers_storage_core::req_gate::{give_way, KeepCpu};
 use narf_drivers_storage_core::satl::{self, AtaEnd, AtaFailure};
 use narf_drivers_storage_core::scsi_cmd::{RawSense, SENSE_BYTES};
 use narf_io::{DmaBuffer, DmaDevice, IoError};
 use narf_lib::id::DomainId;
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::sleep_pumps::{block_nested, nested_blocked, NestedBlock};
 use narf_time::Deadline;
 
 use crate::chip::{self, Cable, ChannelInfo, Config, DriveTiming, Mode};
@@ -58,6 +58,9 @@ const XFER_MODE_TIMEOUT_MS: u64 = 15_000;
 const STANDBY_TIMEOUT_MS: u64 = 15_000;
 /// How long a user's command may hold up a suspend or shutdown.
 const QUIESCE_PATIENCE_MS: u64 = 10_000;
+/// How long the channel may take to get rid of one at shutdown: a reset, and
+/// a disk that spins up.
+const HURRY_MS: u64 = 15_000;
 /// How long a holder that lets other tasks run may go without a sign of life
 /// before a wait that has its CPU gives up.
 const LOST_HOLDER_MS: u64 = 2_000;
@@ -165,12 +168,11 @@ struct State {
     units: [Option<Unit>; 2],
 }
 
-/// Exclusive use of the channel. While it lasts, waits on this CPU poll no
-/// other task that might want it.
+/// Exclusive use of the channel.
 struct Held<'a> {
     st: MutexGuard<'a, State>,
     /// Always there but during [`Channel::patiently`].
-    nested: Option<NestedBlock>,
+    cpu: Option<KeepCpu>,
 }
 
 /// One of [`Channel::waiting`].
@@ -216,7 +218,11 @@ pub struct DiskFacts {
 pub enum Packet {
     /// Bytes moved.
     Good(usize),
-    Check(RawSense),
+    Check {
+        sense: RawSense,
+        /// Bytes moved nevertheless.
+        moved: usize,
+    },
     /// The device takes no commands of that length.
     TooLong,
     /// The channel had to be reset.
@@ -251,6 +257,9 @@ pub struct Channel {
     waiting: AtomicU32,
     /// Which disks have their write cache on, for those who must not wait.
     write_cache: [AtomicBool; 2],
+    /// The machine goes down.
+    closing: AtomicBool,
+    quiesce_patience_ms: AtomicU64,
 }
 
 impl core::fmt::Debug for Channel {
@@ -362,8 +371,15 @@ fn dma_packet(cdb: &[u8; 16], len: usize) -> bool {
         // READ and WRITE (10) and (12).
         0x28 | 0x2A => usize::from(u16::from_be_bytes([cdb[7], cdb[8]])),
         0xA8 | 0xAA => u32::from_be_bytes([cdb[6], cdb[7], cdb[8], cdb[9]]) as usize,
-        // READ CD: blocks of several sizes.
-        0xBE => return len % 2 == 0,
+        // READ CD: blocks of several sizes, with a length that drives cope
+        // with (`ata_check_atapi_dma`).
+        0xBE => {
+            let blocks = u32::from_be_bytes([0, cdb[6], cdb[7], cdb[8]]) as usize;
+            return len % 16 == 0
+                && blocks != 0
+                && len % blocks == 0
+                && matches!(len / blocks, 2048..=2744);
+        }
         _ => return false,
     };
     [512, 2048]
@@ -470,6 +486,8 @@ impl Channel {
             }),
             waiting: AtomicU32::new(0),
             write_cache: [const { AtomicBool::new(false) }; 2],
+            closing: AtomicBool::new(false),
+            quiesce_patience_ms: AtomicU64::new(QUIESCE_PATIENCE_MS),
         })
     }
 
@@ -493,15 +511,10 @@ impl Channel {
                 if long && self.waiting.load(Ordering::Acquire) != 0 && !theirs.expired() {
                     return false;
                 }
-                // Before the lock: a task polled on top of its holder's wait
-                // could want it.
-                let nested = block_nested();
+                let cpu = KeepCpu::new();
                 match self.state.try_lock() {
                     Some(st) => {
-                        held = Some(Held {
-                            st,
-                            nested: Some(nested),
-                        });
+                        held = Some(Held { st, cpu: Some(cpu) });
                         true
                     }
                     None => {
@@ -516,9 +529,8 @@ impl Channel {
             if !long && waiting.is_none() {
                 waiting = Some(Waiting::new(&self.waiting));
             }
-            // The holder may be a task that is to run on this CPU. A caller
-            // that blocks nested waits has something others may spin for.
-            let yielded = !nested_blocked() && narf_scheduler::cooperative_yield();
+            // The holder may be a task that is to run on this CPU.
+            let yielded = give_way();
             if !yielded && narf_scheduler::responsive_spin_until(attempt, Deadline::after_ms(10)) {
                 return held;
             }
@@ -536,23 +548,22 @@ impl Channel {
     /// than waits: the caller may run on top of the thread that resumes it.
     fn hold_open(&self, long: bool) -> Option<Held<'_>> {
         self.hold_until(None, long)
-            .filter(|h| h.st.gate == Gate::Open)
+            .filter(|h| h.st.gate == Gate::Open && !self.closing.load(Ordering::Acquire))
     }
 
     /// Wait while a user's command is under way, so that [`Self::hold`] need
     /// not where it cannot let other tasks run.
     pub fn make_way(&self) {
-        while self.engine.is_patient() && narf_scheduler::cooperative_yield() {}
+        while self.engine.is_patient() && give_way() {}
     }
 
     /// Run `f`, which sends one command that may take as long as a user says:
     /// other tasks run while it is waited for.
     fn patiently<R>(&self, h: &mut Held<'_>, f: impl FnOnce(&State) -> R) -> R {
-        // It belongs to this CPU, which the task may leave.
-        h.nested = None;
+        h.cpu = None;
         self.engine.set_patient(true);
         let r = f(&h.st);
-        h.nested = Some(block_nested());
+        h.cpu = Some(KeepCpu::new());
         self.engine.set_patient(false);
         r
     }
@@ -1143,15 +1154,24 @@ impl Channel {
             .map(|u| *u.id)
     }
 
-    /// The disk at `dev` answers IDENTIFY DEVICE with `id` now.
-    pub fn set_identity(&self, dev: u8, id: &Id) {
-        let Some(mut h) = self.hold() else { return };
-        if let Some(u) = h.st.units[usize::from(dev)]
+    /// Ask the disk at `dev` again what it is: a setting has changed. Two may
+    /// change one at the same time, so an answer counts only as long as the
+    /// channel is held.
+    pub fn renew_identity(&self, dev: u8) {
+        let Some(mut h) = self.hold_open(false) else {
+            return;
+        };
+        let Some(u) = h.st.units[usize::from(dev)]
             .as_mut()
-            .filter(|u| u.same_device(Class::Ata, id) && !u.gone)
-        {
-            self.note_id(dev, id);
-            *u.id = *id;
+            .filter(|u| u.class == Class::Ata && !u.gone && !u.asleep)
+        else {
+            return;
+        };
+        if let Ok((class, id)) = self.read_id(dev, Class::Ata) {
+            if u.same_device(class, &id) {
+                self.note_id(dev, &id);
+                u.id = id;
+            }
         }
     }
 
@@ -1299,13 +1319,15 @@ impl Channel {
             return Packet::TooLong;
         }
         let bus = |a: u64| u32::try_from(a).ok();
+        let len = match &buf {
+            Some((Buf::Read(b), _)) => b.len(),
+            Some((Buf::Write(b), _)) => b.len(),
+            None => 0,
+        };
         let data = match buf {
             None => PacketData::None,
             Some((b, at)) => {
-                let (len, write) = match &b {
-                    Buf::Read(b) => (b.len(), false),
-                    Buf::Write(b) => (b.len(), true),
-                };
+                let write = matches!(b, Buf::Write(_));
                 match bus(at) {
                     Some(at) if u.dma.is_some() && dma_packet(cdb, len) => {
                         PacketData::Dma {
@@ -1331,13 +1353,21 @@ impl Channel {
             send()
         };
         let f = match ended {
+            // READ CD: blocks smaller than there is room for. How much of
+            // them came the engine does not tell; Linux says all.
+            Ok(0) if cdb[0] == 0xBE => return Packet::Good(len),
             Ok(n) => return Packet::Good(n),
             Err(f) => f,
         };
         if !f.needs_reset() {
             // CHECK CONDITION; the device keeps the reason until asked.
             match self.request_sense(dev, cdb_len) {
-                Ok(s) => return Packet::Check(s),
+                Ok(sense) => {
+                    return Packet::Check {
+                        sense,
+                        moved: f.moved,
+                    }
+                }
                 Err(f) => {
                     self.recover(&mut h.st, dev, &f, false);
                     return Packet::Reset {
@@ -1372,9 +1402,18 @@ impl Channel {
     /// suspend, its heads parked. `Err`: a cache could not be drained; the
     /// channel runs on unless it is `closing`.
     pub fn quiesce(&self, closing: bool) -> Result<(), ()> {
-        // Nobody's command holds up a suspend for longer than this.
-        let limit = Deadline::after_ms(QUIESCE_PATIENCE_MS);
-        let mut h = self.hold_until(Some(limit), false).ok_or(())?;
+        if closing {
+            self.closing.store(true, Ordering::Release);
+        }
+        let hold = |ms| self.hold_until(Some(Deadline::after_ms(ms)), false);
+        let mut held = hold(self.quiesce_patience_ms.load(Ordering::Relaxed));
+        if held.is_none() && closing {
+            // There is no later, and a user's command matters less than the
+            // caches.
+            self.engine.hurry();
+            held = hold(HURRY_MS);
+        }
+        let mut h = held.ok_or(())?;
         if h.st.gate != Gate::Open {
             return Ok(());
         }
@@ -1388,7 +1427,7 @@ impl Channel {
                 continue;
             };
             let f = ata_id::identify_ata_features(&u.id);
-            if let (true, Some(ext)) = (f.write_cache_enabled, ata_id::flush_ext_choice(&f)) {
+            if let (true, Some(ext)) = (self.write_cache(dev), ata_id::flush_ext_choice(&f)) {
                 ok &= FLUSH_TIMEOUTS_MS
                     .iter()
                     .any(|t| match self.flush_once(dev, ext, *t) {
@@ -1436,6 +1475,12 @@ impl Channel {
         }
         self.restart(&mut h.st, false);
         h.st.gate = Gate::Open;
+    }
+
+    #[cfg(feature = "kernel-test")]
+    #[doc(hidden)]
+    pub fn __set_quiesce_patience_for_test(&self, ms: u64) {
+        self.quiesce_patience_ms.store(ms, Ordering::Relaxed);
     }
 
     #[cfg(feature = "kernel-test")]

@@ -115,6 +115,9 @@ fn smoke_pvscsi_completion_status() -> TestResult {
     let cc = ring::result_of(&e(0, 2, 0), 0, false, &s);
     kt_assert_eq!(cc.sense.map(|s| s.key), Some(6));
     kt_assert_eq!(ring::result_of(&e(0, 8, 0), 0, false, &s).sense, None);
+    // QEMU says "overrun" of every data command that fails.
+    let cc = ring::result_of(&e(0x12, 2, 100), 512, true, &s);
+    kt_assert_eq!((cc.sense.map(|s| s.key), cc.resid), (Some(6), 412));
     kt_assert_eq!(of(e(0, 0x22, 0), false).host, HostStatus::Reset);
     TestResult::Pass
 }
@@ -152,6 +155,8 @@ struct Dev {
     /// Commands other than ring setup, and every CDB opcode, in order.
     commands: Vec<u32>,
     ops: Vec<u8>,
+    /// The least depth of disabled preemption a recovery command came with.
+    preempt: u32,
 }
 
 struct Model(IrqSafeSpinLock<Dev>);
@@ -223,6 +228,10 @@ impl Dev {
     }
 
     fn check(&mut self, d: &[u8; 128], context: u64, s: [u8; 3]) {
+        self.check_with(0, d, context, s);
+    }
+
+    fn check_with(&mut self, host: u16, d: &[u8; 128], context: u64, s: [u8; 3]) {
         let sense = u64::from_le_bytes(d[24..32].try_into().unwrap_or([0; 8]));
         let mut b = [0u8; 18];
         b[0] = 0x70;
@@ -232,7 +241,13 @@ impl Dev {
         b[13] = s[2];
         // SAFETY: the driver's sense buffer holds 96 bytes.
         unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), mem::<u8>(sense), b.len()) };
-        self.post(context, 0, 2, 0);
+        self.post(context, host, 2, 0);
+    }
+
+    /// The command just written is one of error recovery.
+    fn recovery(&mut self) {
+        self.commands.push(self.cmd);
+        self.preempt = self.preempt.min(narf_scheduler::preempt_count());
     }
 
     fn reply(&mut self, d: &[u8; 128], context: u64, bytes: &mut [u8]) {
@@ -271,7 +286,7 @@ impl Dev {
         if media && !self.inject.is_empty() {
             let (host, scsi, sense) = self.inject.remove(0);
             return if scsi == 2 {
-                self.check(d, context, sense)
+                self.check_with(host, d, context, sense)
             } else {
                 self.post(context, host, scsi, 0)
             };
@@ -330,8 +345,8 @@ impl Dev {
                 poke(self.word(state::CMP_LOG2), log2);
             }
             (ring::CMD_ABORT_CMD, 4) => {
-                self.commands.push(self.cmd);
                 let ctx = u64::from(w[0]) | u64::from(w[1]) << 32;
+                self.recovery();
                 if !self.faults.ignore_abort {
                     if let Some(i) = self.held.iter().position(|&c| c == ctx) {
                         self.held.swap_remove(i);
@@ -340,7 +355,7 @@ impl Dev {
                 }
             }
             (ring::CMD_RESET_DEVICE, 3) => {
-                self.commands.push(self.cmd);
+                self.recovery();
                 self.partial_reset();
             }
             _ => {}
@@ -381,7 +396,7 @@ impl Regs for ModelRegs {
                     d.held.clear();
                     d.state = 0;
                 } else if val == ring::CMD_RESET_BUS {
-                    d.commands.push(val);
+                    d.recovery();
                     d.partial_reset();
                 }
             }
@@ -406,6 +421,7 @@ fn model() -> Option<(Arc<Model>, Arc<Adapter>)> {
         held: Vec::new(),
         commands: Vec::new(),
         ops: Vec::new(),
+        preempt: u32::MAX,
     })));
     let a = Adapter::bring_up(
         Box::new(ModelRegs(Arc::clone(&m))),
@@ -472,6 +488,11 @@ fn smoke_pvscsi_model_disk() -> TestResult {
     m.0.lock().inject = alloc::vec![(0, 2, [6, 0x29, 0]), (0x25, 0, [0; 3]), (0, 0x40, [0; 3])];
     kt_assert_eq!(b.read(7, 1, &mut r), Ok(()));
     kt_assert!(m.0.lock().inject.is_empty());
+    // So is a unit attention that QEMU calls an overrun.
+    m.0.lock().inject = alloc::vec![(0x12, 2, [6, 0x29, 0])];
+    kt_assert_eq!(b.read(7, 1, &mut r), Ok(()));
+    m.0.lock().inject = alloc::vec![(0x12, 2, [3, 0x11, 0])];
+    kt_assert_eq!(b.read(7, 1, &mut r), Err(BlockIoError::DriverError));
     // An unrecovered read error is not.
     m.0.lock().inject = alloc::vec![(0, 2, [3, 0x11, 0])];
     kt_assert_eq!(b.read(7, 1, &mut r), Err(BlockIoError::DriverError));
@@ -524,27 +545,74 @@ fn smoke_pvscsi_model_timeouts() -> TestResult {
             ],
         ),
     ] {
-        {
-            let mut d = m.0.lock();
-            d.faults = Faults {
-                hang: Some(0x28),
-                ignore_abort,
-                ignore_partial_reset,
-                refuse_sync: false,
+        // A user's command ends in time too, although it goes through the
+        // queue: the monitor may be who sent it, so nobody else sees to it.
+        for long in [false, true] {
+            {
+                let mut d = m.0.lock();
+                d.faults = Faults {
+                    hang: Some(0x28),
+                    ignore_abort,
+                    ignore_partial_reset,
+                    refuse_sync: false,
+                };
+                d.commands.clear();
+            }
+            let c = read_cmd(&buf, 10);
+            let r = if long {
+                host.execute_long(&c)
+            } else {
+                host.execute(&c)
             };
-            d.commands.clear();
+            drop(c);
+            kt_assert_eq!(r, timed_out);
+            kt_assert_eq!(m.0.lock().commands.clone(), want);
+            kt_assert_eq!(a.free_slots(), a.depth());
+            kt_assert_eq!(Arc::strong_count(&buf), 1);
         }
-        kt_assert_eq!(host.execute(&read_cmd(&buf, 10)), timed_out);
-        kt_assert_eq!(m.0.lock().commands.clone(), want);
-        kt_assert_eq!(a.free_slots(), a.depth());
-        kt_assert_eq!(Arc::strong_count(&buf), 1);
         // The adapter works again.
         m.0.lock().faults = Faults::default();
         kt_assert_eq!(host.execute(&read_cmd(&buf, 1000)).host, HostStatus::Ok);
     }
+    // Whoever recovers kept the CPU: a task that took it over could spin for
+    // the right to recover.
+    let depth = narf_scheduler::preempt_count();
+    kt_assert!(m.0.lock().preempt > depth);
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/pvscsi", smoke_pvscsi_model_timeouts);
+
+/// A command that never ends keeps a shutdown from no disk's cache.
+fn smoke_pvscsi_model_shutdown() -> TestResult {
+    if !dma_is_physical() {
+        return TestResult::Skip("the device model needs physical DMA addresses");
+    }
+    let Some((m, a)) = model() else {
+        return TestResult::Fail("bring-up on the model failed");
+    };
+    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_0) else {
+        return TestResult::Fail("alloc");
+    };
+    let buf = Arc::new(buf);
+    let host: Arc<dyn ScsiHost> = Arc::new(Host(Arc::clone(&a)));
+    let Ok(disk) = ScsiDisk::attach(Arc::clone(&host), 0, 0) else {
+        return TestResult::Fail("the model's disk did not attach");
+    };
+    a.__adopt_for_test(disk);
+    m.0.lock().faults.hang = Some(0x28);
+    let mut hung = host.submit(read_cmd(&buf, 60_000));
+    kt_assert!(poll_once(&mut hung).is_pending());
+    m.0.lock().ops.clear();
+    kt_assert!(a.__shutdown_for_test(20));
+    kt_assert_eq!(m.0.lock().ops.clone(), alloc::vec![0x35]);
+    kt_assert_eq!(
+        poll_once(&mut hung),
+        Poll::Ready(ScsiResult::host(HostStatus::Reset))
+    );
+    kt_assert_eq!(host.execute(&read_cmd(&buf, 10)).host, HostStatus::Offline);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/pvscsi", smoke_pvscsi_model_shutdown);
 
 fn poll_once<F: Future + ?Sized>(f: &mut Pin<Box<F>>) -> Poll<F::Output> {
     f.as_mut().poll(&mut Context::from_waker(Waker::noop()))
@@ -569,16 +637,21 @@ fn smoke_pvscsi_model_queue() -> TestResult {
         ignore_abort: true,
         ..Default::default()
     };
-    let mut held: Vec<_> = (0..a.depth())
+    let (depth, spare) = (a.queue_depth(), a.depth() - a.queue_depth());
+    kt_assert_eq!(host.limits().queue_depth as usize, depth);
+    let mut held: Vec<_> = (0..depth)
         .map(|_| host.submit(read_cmd(&buf, 60_000)))
         .collect();
     for f in &mut held {
         kt_assert!(poll_once(f).is_pending());
     }
-    kt_assert_eq!((a.in_flight(), a.free_slots()), (a.depth(), 0));
+    kt_assert_eq!((a.in_flight(), a.free_slots()), (depth, spare));
     let mut extra = host.submit(read_cmd(&buf, 60_000));
     kt_assert!(poll_once(&mut extra).is_pending());
-    kt_assert_eq!(a.in_flight(), a.depth());
+    kt_assert_eq!(a.in_flight(), depth);
+    // A synchronous command does not depend on the queue's.
+    let ready = ScsiCmd::new(0, 0, &[0; 6], 1000);
+    kt_assert_eq!(host.execute(&ready).host, HostStatus::Ok);
 
     // Dropping a submission asks for an abort but frees nothing the device
     // may still write to.
@@ -589,7 +662,7 @@ fn smoke_pvscsi_model_queue() -> TestResult {
         m.0.lock().commands.clone(),
         alloc::vec![ring::CMD_ABORT_CMD]
     );
-    kt_assert_eq!((a.in_flight(), a.free_slots()), (a.depth(), 0));
+    kt_assert_eq!((a.in_flight(), a.free_slots()), (depth, spare));
     // The future's own reference went; the slot's stayed.
     kt_assert_eq!(Arc::strong_count(&buf), pinned - 1);
 

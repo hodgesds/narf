@@ -19,6 +19,7 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use narf_drivers_storage_core::req_gate::give_way;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::Deadline;
 
@@ -133,6 +134,8 @@ pub struct Fault {
     pub error: u8,
     /// It behaved as an empty position does.
     pub no_device: bool,
+    /// Bytes that a packet command moved all the same.
+    pub moved: usize,
 }
 
 impl Fault {
@@ -142,6 +145,7 @@ impl Fault {
             status,
             error: 0,
             no_device: false,
+            moved: 0,
         }
     }
     pub fn needs_reset(&self) -> bool {
@@ -238,6 +242,8 @@ pub struct Engine {
     patient: AtomicBool,
     /// Counts the looks of such a wait.
     looks: AtomicU32,
+    /// Such waits are over.
+    hurry: AtomicBool,
     /// Tests shorten every timeout by this.
     #[cfg(feature = "kernel-test")]
     time_divisor: core::sync::atomic::AtomicU64,
@@ -294,6 +300,7 @@ impl Engine {
             done: AtomicBool::new(false),
             patient: AtomicBool::new(false),
             looks: AtomicU32::new(0),
+            hurry: AtomicBool::new(false),
             #[cfg(feature = "kernel-test")]
             time_divisor: core::sync::atomic::AtomicU64::new(1),
         }
@@ -363,10 +370,10 @@ impl Engine {
         self.patient.load(Ordering::Acquire)
     }
 
-    /// The channel's owner says so. It must hold no [`NestedBlock`] of its
-    /// own meanwhile.
+    /// The channel's owner says so. It must hold no [`KeepCpu`] of its own
+    /// meanwhile.
     ///
-    /// [`NestedBlock`]: narf_scheduler::sleep_pumps::NestedBlock
+    /// [`KeepCpu`]: narf_drivers_storage_core::req_gate::KeepCpu
     pub fn set_patient(&self, on: bool) {
         self.patient.store(on, Ordering::Release);
     }
@@ -376,6 +383,11 @@ impl Engine {
         self.looks.load(Ordering::Acquire)
     }
 
+    /// Take what a patient wait waits for as overdue, from now on.
+    pub fn hurry(&self) {
+        self.hurry.store(true, Ordering::Release);
+    }
+
     /// Wait for `done`, until `deadline` at most.
     fn wait_until(&self, mut done: impl FnMut() -> bool, deadline: Deadline) -> bool {
         if !self.is_patient() {
@@ -383,14 +395,14 @@ impl Engine {
         }
         loop {
             self.looks.fetch_add(1, Ordering::AcqRel);
-            let late = deadline.expired();
+            let late = deadline.expired() || self.hurry.load(Ordering::Acquire);
             if done() {
                 return true;
             }
             if late {
                 return false;
             }
-            if !narf_scheduler::cooperative_yield() {
+            if !give_way() {
                 // Nothing to give way to. A task polled on top of this wait
                 // could want the channel.
                 let _nested = narf_scheduler::sleep_pumps::block_nested();
@@ -546,12 +558,13 @@ impl Engine {
     ) -> Result<bool, Fault> {
         let deadline = self.deadline(timeout_ms);
         if let Data::Dma { write, prd } = data {
-            return self.run_dma(write, prd, false, deadline, |e| {
+            let (whole, end) = self.run_dma(write, prd, false, deadline, |e| {
                 e.load(dev, tf, true);
                 e.io.write(reg::COMMAND, tf.command);
                 e.settle();
                 Ok(())
-            });
+            })?;
+            return end.map(|()| whole);
         }
         self.load(dev, tf, false);
         self.io.write(reg::COMMAND, tf.command);
@@ -664,11 +677,12 @@ impl Engine {
             Ok(())
         };
         if let PacketData::Dma { write, prd, .. } = data {
-            let whole = self.run_dma(write, prd, true, deadline, |e| {
+            let (whole, end) = self.run_dma(write, prd, true, deadline, |e| {
                 e.load(dev, &tf, true);
                 send_cdb(e)
             })?;
-            return Ok(if whole { len } else { 0 });
+            let moved = if whole { len } else { 0 };
+            return end.map(|()| moved).map_err(|f| Fault { moved, ..f });
         }
         self.load(dev, &tf, false);
         send_cdb(self)?;
@@ -699,8 +713,9 @@ impl Engine {
             self.packet_block(&mut data, &mut moved, n);
             self.settle();
         }
-        self.finish(true, deadline)?;
-        Ok(moved)
+        self.finish(true, deadline)
+            .map(|()| moved)
+            .map_err(|f| Fault { moved, ..f })
     }
 
     /// One DRQ block of `n` bytes: what fits the buffer goes there, the
@@ -746,8 +761,8 @@ impl Engine {
         *moved = (*moved).min(before + n);
     }
 
-    /// Run a DMA command: `issue` starts it at the device. False when the
-    /// device ended it well but before the table did.
+    /// Run a DMA command: `issue` starts it at the device. What the device
+    /// says of it, once it has ended it, and whether the table ended too.
     fn run_dma(
         &self,
         write: bool,
@@ -755,7 +770,7 @@ impl Engine {
         packet: bool,
         deadline: Deadline,
         issue: impl FnOnce(&Self) -> Result<(), Fault>,
-    ) -> Result<bool, Fault> {
+    ) -> Result<(bool, Result<(), Fault>), Fault> {
         self.done.store(false, Ordering::Relaxed);
         let mut cmd = self.io.dma_command() & !(bm::TO_MEMORY | bm::START);
         if !write {
@@ -811,8 +826,7 @@ impl Engine {
         if host & bm::ERR != 0 && !self.ignore_dma_err {
             return Err(Fault::new(Cause::HostBus, dev));
         }
-        self.judge(dev, packet)?;
-        Ok(host & bm::ACTIVE == 0)
+        Ok((host & bm::ACTIVE == 0, self.judge(dev, packet)))
     }
 
     // ── reset ─────────────────────────────────────────────────────

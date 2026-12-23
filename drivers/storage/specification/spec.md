@@ -156,8 +156,15 @@ All driver code is derived strictly from the references below.
   command once and passes its outcome on with the sense bytes as they came; it
   takes note of a unit attention and rereads the disk after a MODE SELECT. A
   host sends them with `execute_long()`, which lets other tasks run however
-  long the command may take, and offers `reset()` for `SG_SCSI_RESET`. A
-  command moves 512 KiB at most.
+  long the command may take and enforces its timeout without help from another
+  task, and offers `reset()` for `SG_SCSI_RESET`. A command moves 512 KiB at
+  most.
+- **Waiting for a lock across a command** (`core::req_gate`): a holder that
+  spins for the device takes `KeepCpu` before the lock, so that it is neither
+  preempted nor has a task polled on top of it, and whoever waits for the lock
+  calls `give_way()`, which yields unless the caller keeps the CPU itself. The
+  bounce buffers of `ScsiDisk`, the ata_piix channel and the PVSCSI error
+  recovery work like that.
 - **ATA disks as SCSI units** (`core::satl`): libata's SCSI translation over an
   `AtaPort`, shared by `ahci` and `ata_piix`.
 - **IDENTIFY decoders** (`core::ata_id`): size, strings, topology, features,
@@ -173,9 +180,11 @@ All driver code is derived strictly from the references below.
   shutdown. Its disks are SCSI units through `satl` (commands of 64 KiB at
   most, by PIO on a disk without DMA) and its packet devices by PACKET. The
   write cache is reported as it is, also after a user switched it, and a disk
-  put to sleep is reset when next used. Built in only.
+  put to sleep is reset when next used. At shutdown a user's command is given
+  up after 10 s, and the caches are written. Built in only.
 - **PVSCSI** (`pvscsi`): request/completion/message rings, 256 or 1024
-  queued commands of up to 128 segments, request-kick coalescing where
+  commands of up to 128 segments (four of them only for synchronous callers, as
+  a queued one keeps its slot until its task has run), request-kick coalescing where
   the device offers it, MSI-X / MSI / INTx with a polled fallback,
   hot-plug, abort → device → bus → adapter reset escalation, suspend,
   resume and shutdown. Built in only.

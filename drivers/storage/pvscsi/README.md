@@ -14,13 +14,14 @@ also emulated by QEMU (`-device pvscsi`). Derived from Linux v6.8
 
 Disks are found on LUN 0 of each target and published by the shared SCSI disk
 layer (`narf_drivers_storage_core::scsi_disk`) as `scsi<N>`, with partitions as
-`scsi<N>p<M>`. Requests are queued up to the ring size (256 or 1024 commands)
-with up to 128 segments each.
+`scsi<N>p<M>`. Requests are queued up to the ring size (256 or 1024 commands,
+of which four are kept for synchronous callers) with up to 128 segments each.
 
 A command that overruns its deadline is aborted; if the abort does not end it,
 the driver resets the device, then the bus, then the adapter. Suspend and
 shutdown drain in-flight commands and every disk's write cache first; suspend is
-refused if a cache cannot be drained.
+refused if a cache cannot be drained, and shutdown ends commands that take too
+long, for the sake of the caches.
 
 Built in only (`[drivers.storage] pvscsi = "y" | "n"`): there is no `.ko`.
 CD-ROM drives are published as `sr<N>`; other peripheral types (tape,

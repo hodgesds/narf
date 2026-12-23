@@ -33,7 +33,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_block::scsi_device::{self, host_status, ResetScope, ScsiData, ScsiDevice};
-use narf_drivers_storage_core::req_gate::ReqGate;
+use narf_drivers_storage_core::req_gate::{give_way, KeepCpu, ReqGate};
 use narf_drivers_storage_core::scsi_cmd::{
     is_rw, test_unit_ready, HostStatus, Payload, ScsiCmd, ScsiResult, UnitChange, SENSE_BYTES,
 };
@@ -55,7 +55,11 @@ const RECOVERY_STEP_MS: u64 = 2_000;
 const POLL_SLICE_MS: u64 = 250;
 /// The monitor's idle period.
 const MONITOR_PERIOD_MS: u64 = 1_000;
-/// How long suspend waits for outstanding commands.
+/// Slots that queued commands leave to synchronous ones. A queued command
+/// keeps its slot until its task looks at the outcome, which that task cannot
+/// as long as a synchronous caller has its CPU.
+const RESERVED: usize = 4;
+/// How long suspend and shutdown wait for outstanding commands.
 const DRAIN_MS: u64 = 10_000;
 /// How long a unit may take to say that it is there.
 const PROBE_MS: u32 = 5_000;
@@ -156,6 +160,12 @@ impl Hw {
     }
 }
 
+/// Exclusive use of the error recovery ([`Adapter::recovery`]).
+struct Recovery<'a> {
+    _gate: ReqGate<'a>,
+    _cpu: KeepCpu,
+}
+
 /// Why a command was not posted.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Refused {
@@ -194,6 +204,7 @@ pub struct Adapter {
     /// Serialises error recovery.
     recovery: AtomicBool,
     recovery_step_ms: AtomicU64,
+    drain_ms: AtomicU64,
     /// Targets whose parameters a unit attention reported changed.
     stale: [AtomicU64; (MAX_TARGETS / 64) as usize],
     /// The target population may have changed: scan again.
@@ -318,6 +329,7 @@ impl Adapter {
             req_threshold: AtomicBool::new(false),
             recovery: AtomicBool::new(false),
             recovery_step_ms: AtomicU64::new(RECOVERY_STEP_MS),
+            drain_ms: AtomicU64::new(DRAIN_MS),
             stale: [const { AtomicU64::new(0) }; (MAX_TARGETS / 64) as usize],
             rescan: AtomicBool::new(false),
             disks: IrqSafeSpinLock::new(Vec::new()),
@@ -349,6 +361,11 @@ impl Adapter {
     /// Commands at the device.
     pub fn in_flight(&self) -> usize {
         self.hw.lock().in_flight()
+    }
+
+    /// How many commands [`ScsiHost::submit`] takes at a time.
+    pub fn queue_depth(&self) -> usize {
+        self.depth() - RESERVED
     }
 
     /// Free command slots.
@@ -451,12 +468,13 @@ impl Adapter {
             return Err(Refused::Never);
         }
         self.sweep();
+        let reserved = if waker.is_some() { RESERVED } else { 0 };
         let slot = {
             let mut hw = self.hw.lock();
             let refused = match hw.gate {
                 Gate::Closed => return Err(Refused::Never),
                 Gate::Suspended if !pm => Some(Refused::Suspended),
-                _ if hw.free.is_empty() => Some(Refused::Full),
+                _ if hw.free.len() <= reserved => Some(Refused::Full),
                 _ => None,
             };
             if let Some(r) = refused {
@@ -714,27 +732,48 @@ impl Adapter {
 
     // ── error recovery ────────────────────────────────────────────
 
-    fn is_in_flight(&self, slot: u16) -> bool {
-        self.hw.lock().slots[usize::from(slot)].state == SlotState::InFlight
-    }
-
-    /// Wait up to `ms` for `slot` to complete.
-    fn wait_done(&self, slot: u16, ms: u64) -> bool {
+    /// Wait up to `ms` until `slot` is out of the state that `waiting` names.
+    fn wait_while(&self, slot: u16, ms: u64, waiting: impl Fn(&Slot) -> bool) -> bool {
         narf_scheduler::responsive_spin_until(
             || {
                 if self.completions_pending() {
                     self.process_completions();
                 }
-                !self.is_in_flight(slot)
+                !waiting(&self.hw.lock().slots[usize::from(slot)])
             },
             narf_time::Deadline::after_ms(ms),
         )
     }
 
-    /// End the overdue command in `slot`, by the mildest means that works.
-    /// On return it is no longer in flight. Process context, no lock held.
+    /// Wait up to `ms` for the caller's own `slot` to complete.
+    fn wait_done(&self, slot: u16, ms: u64) -> bool {
+        self.wait_while(slot, ms, |s| s.state == SlotState::InFlight)
+    }
+
+    /// The right to recover commands.
+    fn recovery(&self) -> Recovery<'_> {
+        loop {
+            let cpu = KeepCpu::new();
+            if let Some(gate) = ReqGate::try_acquire(&self.recovery) {
+                return Recovery {
+                    _gate: gate,
+                    _cpu: cpu,
+                };
+            }
+            drop(cpu);
+            if !give_way() {
+                let _ = narf_scheduler::responsive_spin_until(
+                    || !self.recovery.load(Ordering::Acquire),
+                    narf_time::Deadline::after_ms(1),
+                );
+            }
+        }
+    }
+
+    /// End the command in `slot` if it is overdue, by the mildest means that
+    /// works. Process context, no lock held.
     fn recover(&self, slot: u16) {
-        let _g = ReqGate::acquire(&self.recovery);
+        let _g = self.recovery();
         // Several overdue commands may queue here; an earlier recovery may
         // have ended this one, even reused its slot.
         self.process_completions();
@@ -754,15 +793,21 @@ impl Adapter {
             "  pvscsi: command timed out on target {target}, aborting"
         );
         let step = self.recovery_step_ms.load(Ordering::Relaxed);
-        if self.wait_done(slot, step) {
+        // The mark goes with the command: another may get the slot meanwhile.
+        let ended = || {
+            self.wait_while(slot, step, |s| {
+                s.state == SlotState::InFlight && s.timed_out
+            })
+        };
+        if ended() {
             return;
         }
         self.reset_step(ring::CMD_RESET_DEVICE, &ring::reset_device_words(target));
-        if self.wait_done(slot, step) {
+        if ended() {
             return;
         }
         self.reset_step(ring::CMD_RESET_BUS, &[]);
-        if self.wait_done(slot, step) {
+        if ended() {
             return;
         }
         let _ = writeln!(narf_console::Writer, "  pvscsi: resetting the adapter");
@@ -782,7 +827,7 @@ impl Adapter {
     /// and `pvscsi_host_reset` do for `SG_SCSI_RESET`. What is in flight there
     /// ends with a reset status, and whoever sent it tries again.
     fn reset(&self, target: u32, scope: ResetScope) -> bool {
-        let _g = ReqGate::acquire(&self.recovery);
+        let _g = self.recovery();
         if self.hw.lock().gate != Gate::Open {
             return false;
         }
@@ -871,12 +916,45 @@ impl Adapter {
                 }
             }
         };
-        if !self.wait_done(slot, c.timeout_ms) {
-            // `recover` checks the slot's own deadline, set a moment before
-            // this wait's.
-            self.recover(slot);
+        let mut ms = c.timeout_ms;
+        loop {
+            if !self.wait_done(slot, ms) {
+                self.recover(slot);
+            }
+            if let Some(r) = self.take(slot) {
+                return r;
+            }
+            // By the clock that `recover` reads, it is not overdue yet.
+            ms = 1;
         }
-        self.take(slot).expect("a recovered command is done")
+    }
+
+    /// Perform `c` through the queue and let other tasks run meanwhile.
+    fn execute_yielding(self: &Arc<Self>, c: &ScsiCmd) -> ScsiResult {
+        let mut f = core::pin::pin!(Submit {
+            adapter: Arc::clone(self),
+            cmd: c.clone(),
+            slot: None,
+            slice: None,
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut look = narf_time::Deadline::after_ms(POLL_SLICE_MS);
+        loop {
+            if let Poll::Ready(r) = f.as_mut().poll(&mut cx) {
+                return r;
+            }
+            if look.expired() {
+                // The monitor sees to that too, unless it is the caller.
+                self.recover_overdue();
+                look = narf_time::Deadline::after_ms(POLL_SLICE_MS);
+            }
+            if !give_way() {
+                let _ = narf_scheduler::responsive_spin_until(
+                    || self.completions_pending(),
+                    narf_time::Deadline::after_ms(1),
+                );
+            }
+        }
     }
 
     // ── targets ───────────────────────────────────────────────────
@@ -1056,15 +1134,21 @@ impl Adapter {
     /// drained; the adapter runs on.
     fn quiesce(&self, to: Gate) -> Result<(), ()> {
         self.hw.lock().gate = Gate::Suspended;
-        let drained = narf_scheduler::responsive_spin_until(
+        let mut drained = narf_scheduler::responsive_spin_until(
             || {
                 if self.completions_pending() {
                     self.process_completions();
                 }
                 self.in_flight() == 0
             },
-            narf_time::Deadline::after_ms(DRAIN_MS),
+            narf_time::Deadline::after_ms(self.drain_ms.load(Ordering::Relaxed)),
         );
+        if !drained && to == Gate::Closed {
+            // There is no later. What is still under way, a user's command
+            // most likely, matters less than the caches.
+            self.host_reset();
+            drained = self.in_flight() == 0;
+        }
         let disks = self.disks.lock().clone();
         let flushed = drained
             && disks.iter().all(|p| {
@@ -1193,7 +1277,7 @@ impl ScsiHost for Host {
             // Linux `max_sectors = 0xffff`.
             max_transfer_bytes: 0xFFFF * 512,
             dma_alignment: 1,
-            queue_depth: self.0.depth() as u32,
+            queue_depth: self.0.queue_depth() as u32,
         }
     }
     fn dma(&self) -> &DmaDevice {
@@ -1212,6 +1296,9 @@ impl ScsiHost for Host {
     }
     fn execute(&self, cmd: &ScsiCmd) -> ScsiResult {
         self.0.execute_inner(cmd, false)
+    }
+    fn execute_long(&self, cmd: &ScsiCmd) -> ScsiResult {
+        self.0.execute_yielding(cmd)
     }
     fn reset(&self, target: u32, scope: ResetScope) -> bool {
         self.0.reset(target, scope)
@@ -1361,6 +1448,17 @@ impl Adapter {
     }
     pub fn __set_recovery_step_for_test(&self, ms: u64) {
         self.recovery_step_ms.store(ms, Ordering::Relaxed);
+    }
+    /// Take in a disk that [`Self::scan`] did not find.
+    pub fn __adopt_for_test(&self, disk: Arc<ScsiDisk>) {
+        self.disks.lock().push(Published {
+            disk,
+            name: "model",
+        });
+    }
+    pub fn __shutdown_for_test(&self, drain_ms: u64) -> bool {
+        self.drain_ms.store(drain_ms, Ordering::Relaxed);
+        self.quiesce(Gate::Closed).is_ok()
     }
     pub fn __suspend_for_test(&self) -> bool {
         self.quiesce(Gate::Suspended).is_ok()
