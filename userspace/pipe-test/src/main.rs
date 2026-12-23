@@ -867,7 +867,7 @@ fn file_pages_and_faults() {
                     0,
                 ],
             );
-            yes("create splice file", f >= 0);
+            eq("create splice file", f.min(0), 0);
             f as usize
         } else {
             memfd()

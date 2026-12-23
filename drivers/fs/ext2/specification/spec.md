@@ -40,7 +40,13 @@ registered constructor with a block source and options, then attach its returned
 The constructor takes the whole `MountRequest`:
 - **One volume per device** (`registry::mount`, Linux `get_tree_bdev`). A
   second mount of the same device shares the first one's volume; one that
-  would change its read-only state fails with EBUSY.
+  would change its read-only state fails with EBUSY. Lookup-or-create runs
+  under `registry::MOUNT_LOCK` (Linux `sget_fc` + `grab_super`): concurrent
+  first mounts build one volume, and a mount that finds the device's last
+  volume dropped but still tearing down waits for that teardown, which runs
+  under the same lock, before building a new one. `registry::mount_async`
+  and `mount_with_options_async` are the awaitable forms of `mount` and
+  `mount_with_options`.
 - **A read-only request** (`MS_RDONLY`, or `ro` in the data) mounts without
   writing a byte.
 - **A read-write request the volume cannot honour** fails as Linux's does:
@@ -105,7 +111,16 @@ A device without `BlockFeature::Discard` fails the ioctl with
   batch and the next leaf does not continue a hash, and the end is
   `EXT4_HTREE_EOF_32BIT << 32`, below the VFS's mount positions (Linux's
   64-bit end is `LLONG_MAX`). A leaf split moves records but no hash, so a
-  listing that spans one skips nothing. An unusable root (`ERR_BAD_DX_DIR`)
+  listing that spans one skips nothing. Within one read neither a lookup
+  (`find_entry`) nor a readdir holds a lock (Linux holds the directory's
+  `i_rwsem` shared): every change to a directory's entries (`dir_insert`,
+  `dir_delete`, `dir_setent`, `set_dotdot`) marks it changing while it
+  runs; a read that finds one running waits for it on `inode_update_lock`,
+  a read one overlapped is made again, and the fourth holds that lock
+  (`Ext2Volume::dir_read`, `volume/dir_seq.rs`). A split moves a leaf's
+  upper half to a block past the size the read copied, which it would
+  otherwise miss (`ENOENT`, cached as a negative dentry) or take for an
+  index out of bounds (`EUCLEAN`). An unusable root (`ERR_BAD_DX_DIR`)
   falls back to the linear read. Unlike Linux, a one-block unindexed
   directory on a `dir_index` volume stays linear (`is_dx_dir` hashes it
   too, because `make_indexed_dir` later indexes it, which NARF does not:
@@ -168,7 +183,9 @@ A device without `BlockFeature::Discard` fails the ioctl with
   spin-polling a folio owned by another task. `fsync` writes back dirty pages
   and flushes the device cache. `truncate` first publishes the smaller size
   and revokes every mapped page wholly beyond it, then zeroes the new last
-  block's tail in the cache and on disk (`block_truncate_page`) and drops
+  block's tail in the cache and on the device (`block_truncate_page`): with
+  a journal as ordered data of the running transaction, which a shrinking
+  truncate does not commit by itself; without one in place. It then drops
   every page past the new EOF (`truncate_inode_pages`); directories are read
   through the block-device mapping, where `dir_mut` maintains them.
 - **Root metadata is real inode metadata.** Mount loads inode 2 and every
@@ -212,13 +229,32 @@ A device without `BlockFeature::Discard` fails the ioctl with
 - **Metadata goes through the journal** on a journaled read-write mount
   (`volume/jbd.rs`; `fs/jbd2/commit.c`, `checkpoint.c`, `data=ordered`):
   - A metadata write lands in the running transaction (whole blocks, the
-    latest copy of each), which every read consults first. The device keeps
-    the committed state until the commit.
-  - File data and the zero-fill of freshly allocated blocks go to the
-    device directly, inside the operation that writes them, so they are on
-    the device before the commit that references them.
+    latest copy of each). Every read consults it first, then the
+    committing transaction's copies, then the device, which keeps the
+    checkpointed state until a commit's checkpoint.
+  - The zero-fill of freshly allocated blocks goes to the device inside
+    the operation that allocates them. File data is buffered: a write that
+    allocates blocks, or makes an unwritten extent written, adds its byte
+    range to the running transaction's ordered-data list
+    (`ext4_jbd2_inode_add_write`), and the commit writes those pages and
+    waits for them before its commit block. An overwrite of blocks already
+    mapped orders nothing, as in Linux: another file's commit never writes
+    its pages.
+  - Whoever commits a full or aged transaction (the first writer to find
+    it so, `fsync`, `syncfs`, the 5 s timer) first writes its ordered data
+    with `inode_update_lock` released, as kjournald2 commits without
+    holding up new handles; other writers go on meanwhile and do not
+    commit, unless the transaction reaches twice its limit. The commit
+    under the lock then writes only what was dirtied since.
   - Each metadata operation holds `inode_update_lock`, which is the jbd2
-    handle: a commit runs only between operations. Writeback data I/O
+    handle: a commit takes its snapshot only between operations (the
+    ordered data, then the running transaction becomes the committing one
+    and an empty one starts). The commit's log and checkpoint I/O runs with
+    the lock let go, when committed before an operation, by `fsync`,
+    `syncfs` or the timer: operations go on in the next transaction
+    meanwhile, as beside kjournald2. One transaction commits at a time;
+    the next is committed early behind it only at twice its limit, and that
+    waits for it. Writeback data I/O
     is not a metadata operation: a folio's blocks are resolved under
     the lock, then written to the device with no volume lock held
     (Linux `->writepages` locking), so data I/O never stalls metadata.
@@ -228,14 +264,27 @@ A device without `BlockFeature::Discard` fails the ioctl with
     block with FUA, checkpoints (writes every block home, flushes) and
     moves the log tail past it (FUA).
   - It happens when an operation starts and the transaction is at its
-    limit (a quarter of the log, at most 4 MiB), on `fsync`/`syncfs`,
-    every 5 s (`JBD2_DEFAULT_MAX_COMMIT_AGE`), and at remount read-only and
-    unmount.
+    limit (a quarter of the log, at most 4 MiB), on `syncfs`, every 5 s
+    (`JBD2_DEFAULT_MAX_COMMIT_AGE`), and at remount read-only and unmount.
+    `fsync` of a directory or special file commits too (`ext4_force_commit`).
+  - `fsync` of a regular file commits only the transaction that last
+    changed its inode (`i_sync_tid`), `fdatasync` only the last that
+    changed its size, block map or an extent's written state
+    (`i_datasync_tid`), and only while that transaction is still running
+    (`ext4_fsync_journal`, `jbd2_complete_transaction`); otherwise either
+    writes the file's dirty pages and flushes the device, with no commit.
+    An inode read in starts out waiting for the running transaction, as
+    `ext4_iget` sets both tids.
   - The journal features are ext4's (`ext4_set_journal_csum_feature_set`:
     csum v3 under `metadata_csum`, none without; 64-bit tags on a 64-bit
     filesystem). A v1 journal superblock cannot carry them: EINVAL.
   - Blocks freed in a transaction are not allocated again before it
     commits, and `fitrim` skips them.
+  - A superblock write past the journal (mount state, error records)
+    waits for a commit's log and checkpoint I/O and patches the running and
+    committing copies, so no commit logs or checkpoints an older superblock
+    over it. A commit maps its log blocks before that I/O, so a damaged
+    journal map records its error without waiting on the commit itself.
   - A failed commit write aborts the journal (`jbd2_journal_abort`): the
     volume goes read-only, `RECOVER` stays set, and nothing more is
     written; the next mount recovers the last committed state. So does a
@@ -244,9 +293,11 @@ A device without `BlockFeature::Discard` fails the ioctl with
     is recorded, so the failed operation's partial changes never commit.
   - Whole device sectors go out several per request, so a journal block
     (a commit block above all) is one write, as Linux submits it.
-  - LINUX-GAPs: one transaction at a time, committed and checkpointed in
-    one go (no committing/running overlap, no lazy checkpoint, so no
-    revoke records are ever needed); `commit=` is accepted but the interval
+  - LINUX-GAPs: a commit is checkpointed before the next starts (no lazy
+    checkpoint, so no revoke records are ever needed); a commit in the
+    middle of an operation (a truncate or orphan cleanup split across
+    transactions) and those of remount and unmount keep the lock for their
+    I/O; `commit=` is accepted but the interval
     stays 5 s; an operation larger than the whole log fails with ENOSPC
     (Linux splits large truncates across transactions, an orphan record
     holding the inode in between); fast commits are not written.
@@ -357,6 +408,37 @@ A device without `BlockFeature::Discard` fails the ioctl with
     the inode; after it the error is recorded.
   - LINUX-GAP: a full one-block linear directory grows linearly; it is not
     converted to an index (`make_indexed_dir`).
+- **HTREE lookups read the index, not the directory** (`dir_mut.rs`,
+  `ext4_dx_find_entry`). A name in an indexed directory is looked for in
+  the leaf `dx_probe` chooses for its hash, then in each next leaf whose
+  index hash continues that hash (the low bit, `ext4_htree_next_block`),
+  and nowhere else: a cold lookup reads the index levels and one leaf.
+  `dir_lookup` and `dir_locate` (the entry a delete or rename changes)
+  share it. `.` and `..` are looked for in the first block only.
+  - A name filed in a leaf its hash does not reach is `NotFound`, as in
+    Linux, which does not scan an indexed directory for a name the index
+    misses.
+  - `ERR_BAD_DX_DIR` (a bad root or node, also a record that fails
+    `__ext4_check_dir_entry` in a searched leaf) is logged and the
+    directory is scanned linearly. A searched block past `i_size`, a hole,
+    a failed read or checksum fails the lookup.
+  - Nodes read stepping to a continuing leaf are checked as `dx_probe`
+    checks the nodes on its path (Linux does not check them), so a bad
+    `count` is `ERR_BAD_DX_DIR`, not a read past the block.
+  - LINUX-GAP: a no-key lookup in an encrypted directory still scans
+    linearly (Linux decodes the dirhash from the no-key name and probes).
+- **A new name is checked under the update lock** (`dir_mut.rs`,
+  `filename_create`). The VFS looks a name up before it calls the driver
+  but, unlike Linux with the parent's `i_rwsem`, holds nothing across the
+  call. So `create`, `mkdir`, `symlink` and `link` each look the name up
+  again under the update lock every directory change holds: a name that
+  exists is EEXIST (`Busy`), before anything is allocated, and before
+  `mkdir`'s EMLINK and `symlink`'s ENAMETOOLONG as in Linux. A duplicate
+  the insert meets in the block it writes is EEXIST as well
+  (`ext4_find_dest_de`). `RENAME_NOREPLACE` is decided the same way, by
+  `dir_rename` under the lock: an existing new name is `AlreadyExists`
+  (EEXIST), even one naming the source's inode, as `do_renameat2` refuses
+  before `vfs_rename`'s same-inode no-op.
 - **Namespace changes keep a no-journal-safe order** (`dir_mut.rs`).
   - A new inode is written before its dirent, which is the commit. A
     failure before it clears the inode slot, then frees its data block.

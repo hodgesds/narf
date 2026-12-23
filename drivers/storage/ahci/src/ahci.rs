@@ -409,8 +409,10 @@ pub struct Ahci {
     /// controller and the resume handler revalidating it (#932).
     /// The block surface refuses I/O with `DeviceRemoved` while set.
     suspended: AtomicBool,
-    /// A command from outside the block layer on each port ([`Guest`]).
-    guests: [IrqSafeSpinLock<Guest>; 32],
+    /// A command from outside the block layer on each of the 32 ports
+    /// ([`Guest`]). On the heap: they are most of an `Ahci`, which probe has on
+    /// its stack until it is installed.
+    guests: alloc::boxed::Box<[IrqSafeSpinLock<Guest>]>,
     /// The ports whose device was sent to sleep (`ATA_DFLAG_SLEEPING`).
     asleep: AtomicU32,
     /// How many block requests wait for each port while a [`Guest`] has it.
@@ -1021,7 +1023,7 @@ impl Ahci {
             xfer: IrqSafeSpinLock::new(None),
             disks: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             suspended: AtomicBool::new(false),
-            guests: core::array::from_fn(|_| IrqSafeSpinLock::new(Guest::None)),
+            guests: (0..32).map(|_| IrqSafeSpinLock::new(Guest::None)).collect(),
             asleep: AtomicU32::new(0),
             waiting: [const { AtomicU32::new(0) }; 32],
             irq_vector: 0,

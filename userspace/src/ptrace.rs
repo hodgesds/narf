@@ -1182,6 +1182,11 @@ pub(crate) fn ptrace_stop(
         }
     }
     if !crate::user_task::stop_sleep(ctx, jobctl::TRACED) {
+        #[cfg(feature = "kernel-test")]
+        if let Some(signum) = __test_next_answer() {
+            jobctl::resume(task, signum);
+            return leave_trap(ctx, task, key);
+        }
         // No stack to sleep on, as in the test harness: the trap stays for
         // the caller to look at.
         return Resumed {
@@ -1212,6 +1217,25 @@ fn leave_trap(ctx: &mut dyn TrapContext, task: u64, key: u64) -> Resumed {
         info,
         regs,
     }
+}
+
+/// The signal and the number of traps left of [`__test_answer_traps`].
+#[cfg(feature = "kernel-test")]
+static TEST_ANSWERS: IrqSafeSpinLock<(u32, usize)> = IrqSafeSpinLock::new((0, 0));
+
+/// Test-only: the next `traps` traps that have no stack to sleep on end at
+/// once, as if the tracer resumed the thread with `signum`.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_answer_traps(signum: u32, traps: usize) {
+    *TEST_ANSWERS.lock() = (signum, traps);
+}
+
+#[cfg(feature = "kernel-test")]
+fn __test_next_answer() -> Option<u32> {
+    let mut answers = TEST_ANSWERS.lock();
+    let (signum, left) = *answers;
+    *answers = (signum, left.checked_sub(1)?);
+    Some(signum)
 }
 
 /// Test-only: the running thread, whose trap stayed for want of a stack to

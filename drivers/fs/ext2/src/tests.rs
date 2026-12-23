@@ -2586,6 +2586,16 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext4_extent_max_len_is_initialized);
 /// fixture. Logical block zero is the checksummed index root and logical block
 /// one is a classic checksummed leaf containing the original entries.
 fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
+    build_ext4_metadata_csum_htree_fixture_blocks(2)
+}
+
+/// [`build_ext4_metadata_csum_htree_fixture`] with `dir_blocks` directory
+/// blocks (2..=8) at blocks `9..9 + dir_blocks`: the root, the leaf with
+/// the original entries, then empty checksummed leaves the index does not
+/// name yet. The file's data moves to block `9 + dir_blocks`.
+fn build_ext4_metadata_csum_htree_fixture_blocks(
+    dir_blocks: usize,
+) -> Result<Vec<u8>, &'static str> {
     const BS: usize = 1024;
     const SB: usize = BS;
     const GDT: usize = 2 * BS;
@@ -2594,24 +2604,30 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
     const ROOT_INODE: usize = ITABLE + INODE_SIZE;
     const FILE_INODE: usize = ITABLE + 11 * INODE_SIZE;
 
+    if !(2..=8).contains(&dir_blocks) {
+        return Err("HTREE fixture takes 2..=8 directory blocks");
+    }
+    let file_block = 9 + dir_blocks;
     let mut image = build_ext4_extent_image(b"htree-data");
 
-    // Move the regular file from block 10 to 11 so blocks 9..10 can be the
-    // root directory's contiguous two-block extent.
-    image.copy_within(10 * BS..11 * BS, 11 * BS);
-    image[10 * BS..11 * BS].fill(0);
-    put_u32(&mut image, FILE_INODE + 60, 11);
-    image[3 * BS + 1] |= 1 << 3; // block 11 is allocated
+    // Move the regular file from block 10 past the directory so blocks
+    // 9..file_block can be the root directory's contiguous extent.
+    image.copy_within(10 * BS..11 * BS, file_block * BS);
+    image[10 * BS..file_block * BS].fill(0);
+    put_u32(&mut image, FILE_INODE + 60, file_block as u32);
+    for block in 11..=file_block {
+        image[3 * BS + block / 8] |= 1 << (block % 8);
+    }
     set_free_counts(&mut image, 64, 32);
 
-    put_u32(&mut image, ROOT_INODE + 4, (2 * BS) as u32);
-    put_u32(&mut image, ROOT_INODE + 28, (2 * BS / 512) as u32);
+    put_u32(&mut image, ROOT_INODE + 4, (dir_blocks * BS) as u32);
+    put_u32(&mut image, ROOT_INODE + 28, (dir_blocks * BS / 512) as u32);
     put_u32(
         &mut image,
         ROOT_INODE + 32,
         super::inode::I_FLAGS_EXTENTS | super::inode::I_FLAGS_INDEX,
     );
-    put_u16(&mut image, ROOT_INODE + 56, 2); // extent length
+    put_u16(&mut image, ROOT_INODE + 56, dir_blocks as u16); // extent length
 
     // Preserve the original linear directory as HTREE leaf block 1.
     image.copy_within(9 * BS..10 * BS, 10 * BS);
@@ -2622,6 +2638,12 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
     image[leaf_tail + 6] = 0;
     image[leaf_tail + 7] = 0xde;
     put_u32(&mut image, leaf_tail + 8, 0);
+    // Later leaves: one empty record, then the same tail.
+    for block in 11..file_block {
+        let leaf = &mut image[block * BS..(block + 1) * BS];
+        put_u16(leaf, 4, (BS - 12) as u16);
+        leaf[BS - 12..BS].copy_from_slice(&[0, 0, 0, 0, 12, 0, 0, 0xde, 0, 0, 0, 0]);
+    }
 
     // Build the HTREE root. Entry zero's hash word is the `(limit, count)`
     // overlay; its block word points at logical directory block 1.
@@ -2662,17 +2684,20 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
         put_u32(&mut image, SB + 236 + i * 4, *word);
     }
     put_u32(&mut image, SB + 624, 0x4d3c_2b1a);
-    put_u32(&mut image, SB + 12, 52); // 64 total - blocks 0..=11
+    let free = (64 - 1 - file_block) as u32; // 64 total - blocks 0..=file_block
+    put_u32(&mut image, SB + 12, free);
     put_u32(&mut image, SB + 16, 29);
-    put_u16(&mut image, GDT + 12, 52);
+    put_u16(&mut image, GDT + 12, free as u16);
     put_u16(&mut image, GDT + 14, 29);
 
     let sb = Superblock::parse(&image[SB..SB + 1024]).ok_or("HTREE superblock parse")?;
     if sb.hash_seed != [1, 2, 3, 4] {
         return Err("HTREE hash seed did not parse");
     }
-    write_directory_block_checksum(&sb, 2, 0, &mut image[10 * BS..11 * BS])
-        .ok_or("HTREE leaf checksum")?;
+    for block in 10..file_block {
+        write_directory_block_checksum(&sb, 2, 0, &mut image[block * BS..(block + 1) * BS])
+            .ok_or("HTREE leaf checksum")?;
+    }
     write_htree_block_checksum(&sb, 2, 0, &mut image[9 * BS..10 * BS])
         .ok_or("HTREE root checksum")?;
     let block_bitmap = image[3 * BS..3 * BS + 8].to_vec();
@@ -2924,6 +2949,326 @@ fn smoke_ext4_htree_lookup_fails_on_a_bad_index_block() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_htree_lookup_fails_on_a_bad_index_block
+);
+
+/// `ext4_dx_find_entry` searches the leaf the name's hash selects, then
+/// each next leaf whose index hash continues that hash
+/// (`ext4_htree_next_block`: the low bit marks a run of equal hashes split
+/// across leaves), and no other leaf. A name filed in a leaf the index does
+/// not route its hash to is not found, though a linear scan would find it;
+/// a continued leaf that cannot be read fails the lookup. `.` and `..` are
+/// found in the first block.
+fn smoke_ext4_htree_lookup_follows_only_continued_leaves() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    use crate::htree::{ext4fs_dirhash, hash_version, lookup_hash_version};
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let fixture = match build_ext4_metadata_csum_htree_fixture_blocks(3) {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let (root, leaf2) = (9 * BS, 11 * BS);
+    let (sb, generation) = {
+        let device = RamBlockDevice::from_image(512, fixture.clone());
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("three-block HTREE fixture did not mount"),
+        };
+        match poll_once(volume.read_inode(crate::EXT2_ROOT_INO)) {
+            Some(Ok(inode)) => (volume.superblock, inode.generation),
+            _ => return TestResult::Fail("root inode read failed"),
+        }
+    };
+    let version = lookup_hash_version(hash_version::TEA, sb.hash_unsigned());
+    let hash = |name: &[u8]| ext4fs_dirhash(name, version, &sb.hash_seed).map(|h| h.hash);
+    let Some(data) = hash(b"data") else {
+        return TestResult::Fail("no hash for data");
+    };
+    // A name hashing above "data", with room above its hash.
+    let Some((moved, moved_hash)) = (0..64)
+        .map(|i| alloc::format!("moved{i}"))
+        .filter_map(|name| hash(name.as_bytes()).map(|h| (name, h)))
+        .find(|&(_, h)| h > data && h < 0xffff_fff0)
+    else {
+        return TestResult::Fail("no candidate name hashes above data");
+    };
+    let moved = moved.as_bytes();
+    // The fixture with root entry 1 = (`entry_hash`, logical `entry_block`)
+    // and `moved` (inode 12, a regular file) filed in logical block 2.
+    let image_with = |entry_hash: u32, entry_block: u32| -> Option<Vec<u8>> {
+        let mut image = fixture.clone();
+        put_u16(&mut image, root + 34, 2);
+        put_u32(&mut image, root + 40, entry_hash);
+        put_u32(&mut image, root + 44, entry_block);
+        put_u32(&mut image, leaf2, 12);
+        image[leaf2 + 6] = moved.len() as u8;
+        image[leaf2 + 7] = ftype::REGULAR;
+        image[leaf2 + 8..leaf2 + 8 + moved.len()].copy_from_slice(moved);
+        write_directory_block_checksum(&sb, 2, generation, &mut image[leaf2..leaf2 + BS])?;
+        write_htree_block_checksum(&sb, 2, generation, &mut image[root..root + BS])?;
+        Some(image)
+    };
+    let lookup = |image: &Option<Vec<u8>>, name: &[u8]| {
+        let device = RamBlockDevice::from_image(512, image.clone()?);
+        let volume = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0))?.ok()?;
+        let dir = poll_once(volume.read_inode(crate::EXT2_ROOT_INO))?.ok()?;
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &dir, name))
+    };
+    let found =
+        |r: Option<Result<(u32, u8), FsError>>, ino: u32| matches!(r, Some(Ok((i, _))) if i == ino);
+
+    // The index routes `moved`'s hash to logical 2.
+    let direct = image_with(moved_hash, 2);
+    // Logical 2 continues the hash that starts in logical 1.
+    let continued = image_with(moved_hash | 1, 2);
+    // Logical 2 starts a higher hash: `moved` is filed in the wrong leaf.
+    let misfiled = image_with(moved_hash + 2, 2);
+    // The continuing leaf lies past `i_size`.
+    let past_size = image_with(moved_hash | 1, 5);
+    for image in [&direct, &continued, &misfiled, &past_size] {
+        if image.is_none() {
+            return TestResult::Fail("could not sign a three-block HTREE image");
+        }
+        if !found(lookup(image, b"data"), 12) {
+            return TestResult::Fail("data, in the leaf its hash selects, was not found");
+        }
+    }
+    if !found(lookup(&direct, moved), 12) {
+        return TestResult::Fail("a name in the leaf its hash selects was not found");
+    }
+    if !found(lookup(&continued, moved), 12) {
+        return TestResult::Fail("a name in a leaf continuing its hash was not found");
+    }
+    if !matches!(lookup(&misfiled, moved), Some(Err(FsError::NotFound))) {
+        return TestResult::Fail(
+            "a name in a leaf its hash does not reach was found: the lookup scanned the directory",
+        );
+    }
+    match lookup(&past_size, moved) {
+        Some(Err(FsError::NotFound)) | Some(Ok(_)) | None => {
+            return TestResult::Fail("a continued leaf past i_size must fail the lookup")
+        }
+        Some(Err(_)) => {}
+    }
+    if !found(lookup(&misfiled, b"."), crate::EXT2_ROOT_INO)
+        || !found(lookup(&misfiled, b".."), crate::EXT2_ROOT_INO)
+    {
+        return TestResult::Fail(". and .. must be found in the first block");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_lookup_follows_only_continued_leaves
+);
+
+/// [`build_ext2_image`] with a two-block root: block 0 (physical 9) keeps
+/// ".", ".." and "data" with room to spare, and block 1 (physical 11)
+/// holds only "late", a second link to inode 12. An insert that looks for
+/// a duplicate only in the block it writes adds "late" again to block 0.
+fn build_ext2_name_in_later_block_image() -> Vec<u8> {
+    const BS: usize = 1024;
+    const INODE_SIZE: usize = 128;
+    let mut img = build_ext2_image(b"later block");
+    let root_off = 5 * BS + INODE_SIZE;
+    put_u32(&mut img, root_off + 4, (2 * BS) as u32);
+    put_u32(&mut img, root_off + 28, (2 * BS / 512) as u32);
+    put_u32(&mut img, root_off + 44, 11); // i_block[1]
+    put_u16(&mut img, 5 * BS + 11 * INODE_SIZE + 26, 2); // inode 12's links
+    img[3 * BS + 1] |= 1 << 3; // block 11 in use
+    let late = 11 * BS;
+    put_u32(&mut img, late, 12);
+    put_u16(&mut img, late + 4, BS as u16);
+    img[late + 6] = 4;
+    img[late + 7] = ftype::REGULAR;
+    img[late + 8..late + 12].copy_from_slice(b"late");
+    set_free_counts(&mut img, 64, 32);
+    img
+}
+
+/// `filename_create`'s EEXIST is decided again under the update lock. The
+/// VFS looks a new name up before it calls the filesystem but holds no
+/// lock across the call, so a name another task created in between
+/// reaches the driver: each call here is that call. mkdir and symlink
+/// never looked, and added a second "late" to the first block with room;
+/// in an indexed directory they found the name only in the leaf they
+/// wrote, and answered EINVAL/EPERM there instead of EEXIST.
+fn smoke_ext2_create_refuses_a_name_another_task_added() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let root = crate::EXT2_ROOT_INO;
+    let device = RamBlockDevice::from_image(512, build_ext2_name_in_later_block_image());
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("later-block fixture did not mount"),
+    };
+    let listed = |name: &str| {
+        poll_once(volume.root().enumerate_async(0, 64))
+            .and_then(Result::ok)
+            .map(|entries| entries.iter().filter(|(n, _)| n == name).count())
+    };
+    if listed("late") != Some(1) {
+        return TestResult::Fail("fixture: late must be listed once");
+    }
+    // EEXIST (`Busy`), and the root still lists the name once.
+    let refused = |result: Option<Result<(), FsError>>| {
+        matches!(result, Some(Err(FsError::Busy))) && listed("late") == Some(1)
+    };
+    if !refused(poll_once(volume.dir_create_directory(root, b"late", 0o755)).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "mkdir of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_create_symlink(root, b"late", b"data")).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "symlink of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_create_regular(root, b"late", 0o644)).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "create of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_hardlink(root, b"late", 12))) {
+        return TestResult::Fail(
+            "link of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    // Positive control: a free name is created, once.
+    if !matches!(
+        poll_once(volume.dir_create_directory(root, b"fresh", 0o755)),
+        Some(Ok(_))
+    ) || listed("fresh") != Some(1)
+    {
+        return TestResult::Fail("mkdir of a free name failed beside the refused ones");
+    }
+
+    // An indexed directory: "data" lives in the leaf its hash selects.
+    let image = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("HTREE fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.dir_create_directory(root, b"data", 0o755)),
+        Some(Err(FsError::Busy))
+    ) {
+        return TestResult::Fail("mkdir of a name in an indexed directory was not EEXIST");
+    }
+    if !matches!(
+        poll_once(volume.dir_create_symlink(root, b"data", b"x")),
+        Some(Err(FsError::Busy))
+    ) {
+        return TestResult::Fail("symlink of a name in an indexed directory was not EEXIST");
+    }
+    let found = poll_once(volume.read_inode(root))
+        .and_then(Result::ok)
+        .and_then(|dir| poll_once(volume.dir_lookup(root, &dir, b"data")).and_then(Result::ok));
+    if !matches!(found, Some((12, _))) {
+        return TestResult::Fail("the refused creates changed what data names");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_create_refuses_a_name_another_task_added
+);
+
+/// `RENAME_NOREPLACE` is decided under the update lock, as `do_renameat2`
+/// decides it with both parents locked. The rename here waits for that
+/// lock while another task, holding it, files the target name; the rename
+/// must then refuse (EEXIST). The check used to run before the lock, so
+/// the rename replaced the new name and dropped a link of its inode.
+fn smoke_ext2_rename_noreplace_sees_a_name_made_while_it_waited() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const RENAME_NOREPLACE: u32 = 1;
+    let root_ino = crate::EXT2_ROOT_INO;
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"noreplace"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("ext2 fixture did not mount"),
+    };
+    let Some(Ok(src)) = poll_once(volume.dir_create_regular(root_ino, b"src", 0o644)) else {
+        return TestResult::Fail("could not create src");
+    };
+    let look = |name: &[u8]| {
+        poll_once(async {
+            let dir = volume.authoritative_inode(root_ino).await?;
+            volume.dir_lookup(root_ino, &dir, name).await
+        })
+        .and_then(Result::ok)
+        .map(|(ino, _)| ino)
+    };
+    let root = volume.root();
+    // The other task holds the update lock ...
+    let Some(Ok(update)) = poll_once(volume.lock_inode_updates()) else {
+        return TestResult::Fail("could not take the update lock");
+    };
+    let mut rename = root.rename_to("src", &*root, "t", RENAME_NOREPLACE);
+    if poll_once(&mut rename).is_some() {
+        return TestResult::Fail("the rename finished without the update lock");
+    }
+    // ... and files "t", a second link to "data" (inode 12), under it.
+    let filed = poll_once(async {
+        let mut dir = volume.authoritative_inode(root_ino).await?;
+        let mut data = volume.authoritative_inode(12).await?;
+        data.links_count += 1;
+        volume.write_inode(12, &data).await?;
+        volume
+            .dir_insert(root_ino, &mut dir, b"t", 12, data.mode)
+            .await
+    });
+    if !matches!(filed, Some(Ok(()))) {
+        return TestResult::Fail("could not file t under the lock");
+    }
+    drop(update);
+    match poll_once(&mut rename) {
+        Some(Err(FsError::AlreadyExists)) => {}
+        Some(Ok(())) => {
+            return TestResult::Fail(
+                "RENAME_NOREPLACE replaced a name created while it waited for the lock",
+            )
+        }
+        _ => return TestResult::Fail("RENAME_NOREPLACE did not finish with EEXIST"),
+    }
+    drop(rename);
+    let links = poll_once(volume.authoritative_inode(12))
+        .and_then(Result::ok)
+        .map(|inode| inode.links_count);
+    if look(b"t") != Some(12) || look(b"src") != Some(src) || links != Some(2) {
+        return TestResult::Fail("the refused rename changed a name or a link count");
+    }
+    // Positive control: with no name in the way the same rename moves src.
+    if !matches!(
+        poll_once(root.rename_to("src", &*root, "u", RENAME_NOREPLACE)),
+        Some(Ok(()))
+    ) || look(b"u") != Some(src)
+        || look(b"src").is_some()
+    {
+        return TestResult::Fail("RENAME_NOREPLACE onto a free name did not move src");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_rename_noreplace_sees_a_name_made_while_it_waited
 );
 
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
@@ -4784,7 +5129,7 @@ fn smoke_ext2_rename_across_dirs() -> TestResult {
         Some(Ok((i, _))) => i,
         _ => return TestResult::Fail("dir_lookup destdir failed"),
     };
-    if poll_once(volume.dir_rename(root_ino, b"data", dest_ino, b"data"))
+    if poll_once(volume.dir_rename(root_ino, b"data", dest_ino, b"data", false))
         .and_then(|r| r.ok())
         .is_none()
     {
@@ -6053,9 +6398,9 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext2_inode_flags_htree_roundtrip);
 // ── Item 2: RENAME_NOREPLACE ──────────────────────────────────────
 
 fn smoke_ext2_rename_noreplace_dest_exists_rejected() -> TestResult {
-    // Simulate the collision check: inserting the same name twice in a
-    // directory block should return InsertResult::Exists, which
-    // dir_rename translates to InvalidPath.
+    // The block-level collision check: inserting the same name twice in a
+    // directory block returns InsertResult::Exists, which `dir_insert`
+    // reports as EEXIST (`Busy`, `ext4_find_dest_de`).
     use crate::dir::ftype;
     use crate::dir::splice;
 
@@ -6643,6 +6988,94 @@ fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_icache_one_node_per_inode);
+
+/// Directory reads take no lock and check afterwards that no change to the
+/// directory overlapped them (`volume/dir_seq.rs`; Linux keeps them apart
+/// with the directory's `i_rwsem`). A read stamp is refused while a change
+/// runs and goes stale once one ran; a change to another directory leaves
+/// it alone. A lookup that finds a change running waits for it on
+/// `inode_update_lock`, which the change holds, then finds the name. The
+/// host harness's `dirrace` scenario races real leaf splits against
+/// lookups and readdir.
+fn smoke_ext4_dir_read_retries_overlapped_changes() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::testing;
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, testing::hard_link_image(b"one inode"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let dir = crate::EXT2_ROOT_INO;
+    let Some(stamp) = volume.dir_read_stamp(dir) else {
+        return TestResult::Fail("an idle directory must give a read stamp");
+    };
+    if !volume.dir_read_unchanged(dir, stamp) {
+        return TestResult::Fail("a read no change overlapped must pass its check");
+    }
+    {
+        let _other = volume.dir_change(dir + 1);
+        if volume.dir_read_stamp(dir).is_none() || !volume.dir_read_unchanged(dir, stamp) {
+            return TestResult::Fail(
+                "a change to another directory must not fail this one's reads",
+            );
+        }
+    }
+    {
+        let _change = volume.dir_change(dir);
+        if volume.dir_read_stamp(dir).is_some() {
+            return TestResult::Fail("no read may be stamped while its directory is changing");
+        }
+        if volume.dir_read_unchanged(dir, stamp) {
+            return TestResult::Fail("a read a running change overlapped must fail its check");
+        }
+    }
+    if volume.dir_read_unchanged(dir, stamp) {
+        return TestResult::Fail("a read a finished change overlapped must fail its check");
+    }
+    if volume.dir_read_stamp(dir).is_none() {
+        return TestResult::Fail("a directory must be readable once its change has ended");
+    }
+
+    let root = volume.root();
+    let Some(update) = poll_once(volume.inode_update_lock.lock()) else {
+        return TestResult::Fail("the idle volume's update lock was held");
+    };
+    let change = volume.dir_change(dir);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut lookup = root.lookup_async("data");
+    for _ in 0..4 {
+        if lookup.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail(
+                "a lookup must wait for a running change on inode_update_lock",
+            );
+        }
+    }
+    drop(change);
+    drop(update);
+    let mut found = None;
+    for _ in 0..1000 {
+        if let Poll::Ready(r) = lookup.as_mut().poll(&mut cx) {
+            found = Some(r);
+            break;
+        }
+    }
+    match found {
+        Some(Ok(node)) if node.ino() == u64::from(testing::FILE_INO) => TestResult::Pass,
+        Some(Ok(_)) => TestResult::Fail("the locked lookup found the wrong inode"),
+        Some(Err(_)) => TestResult::Fail("the locked lookup failed"),
+        None => TestResult::Fail("the lookup never finished once the change let go of the lock"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_dir_read_retries_overlapped_changes
+);
 
 /// `write(2)` updates the cached page in place (Linux
 /// `generic_perform_write` copies into the page-cache folio) and dirties

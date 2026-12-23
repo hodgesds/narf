@@ -1151,6 +1151,7 @@ pub trait FileOps {
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
+    fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
     fn mmap_fault_async(&self, offset: u64) -> FsFuture<'_, u64>;
@@ -1522,8 +1523,10 @@ the backing object's lock; overlay forwards the operation to its active file.
 device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
 Its default FileOps implementation delegates to the existing ioctl hook;
-overlay forwards it to the active file. Drivers never dereference process
-addresses themselves.
+overlay forwards it to the active file of a special file, and refuses one on a
+regular file that was in a lower layer when it was looked up, as
+`ovl_file_operations` has no ioctl handler.
+Drivers never dereference process addresses themselves.
 
 A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
 caller passed it and copies through `uaccess`:
@@ -2357,7 +2360,10 @@ with `CrossDevice` on leaving the measured mount
 (`PinnedScope.xdev_mount`, defaulting to the start mount). Under
 `PinnedScope.beneath` (`RESOLVE_BENEATH`) a `..` at the pinned root
 and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
-`in_root`, `nd_jump_root`). Proc-fd
+`in_root`, `nd_jump_root`). The pinned root is the directory, not one
+dentry of it: on a filesystem outside the dcache, or after an eviction, a
+walk reaches it through another, and two dentries of one mount with the
+same inode or the same path are the same directory. Proc-fd
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
 `PinnedScope.stop_at_exe` asks for it) instead of being spelled.
@@ -2387,11 +2393,14 @@ descended (and, as a final component, stands) as a placeholder
 directory on the covering mount. Crossing into a file-rooted mount
 classifies as a leaf, not a directory. Follow-up derives the
 covering mount by path when no parent is recorded in the table
-(boot-order orphans) and rebuilds the placeholder chain when the
-recorded mountpoint was dropped. Known limits: renaming an ancestor
-of a mountpoint does not update mount paths (the string funnel and
-the consult then disagree about where the mount is, as they did for
-real mountpoints), and a placeholder shared by several namespaces
+(boot-order orphans) and rebuilds the chain of dentries down to the
+mountpoint when none was recorded or the recorded one was dropped. It
+waits for the covering filesystem's asynchronous lookups there: a disk
+filesystem answers no other, so attaching on one may record no
+mountpoint, and each `..` from its root asks the filesystem again.
+Known limits: renaming an ancestor of a mountpoint does not update
+mount paths (the string funnel and the consult then disagree about
+where the mount is, as they did for real mountpoints), and a placeholder shared by several namespaces
 invalidated by one namespace's unmount is re-crossed by the others
 through the consult rather than by identity.
 
@@ -2432,7 +2441,9 @@ The kernel's own assembly of the initial tree (`mount`, `mount_arc*`,
 `bind_mount`) goes beneath the mounts already made below its mountpoint —
 the initramfs at `/` after `/dev`, `/proc` and `/sys`, the installed root at
 `/mnt` after its ESP at `/mnt/boot` — the result a Linux initramfs reaches by
-moving those mounts onto the new root. A mountinfo parent is the mount
+moving those mounts onto the new root. Mounts that are now attached on the new
+one get it as their recorded parent, and no recorded mountpoint, so that a walk
+finds them by path from it. A mountinfo parent is the mount
 attached at or above the mountpoint just before it.
 
 `propagation` is mount propagation (`fs/pnode.c`) over every mount table: the
@@ -3010,6 +3021,11 @@ cache lookup and writeback for that VMA names the pinned object, whose
 forwarding target changes over time — overlayfs at copy-up — returns the file
 current at publication; the switch affects only mappings created afterwards.
 Linux pins the real file in the VMA the same way (`ovl_mmap`).
+Before it pins the file of a `MAP_SHARED` mapping of a descriptor open for
+writing, which stores may reach now or after an `mprotect`, the syscall layer
+awaits `prepare_shared_writable_mmap`: overlayfs copies a lower file up there,
+and the `mmap` fails when that does. Linux makes this copy at `open(2)`
+(`ovl_open`).
 
 Ordinary unlocked generic shared mappings are demand-backed: VMA publication
 records absent page slots and first access resolves the canonical cache page.
@@ -4380,12 +4396,13 @@ consume whiteouts from every layer, and stop below an opaque directory.
 
 Writable overlays lazily copy missing upper parent directories before the
 first descendant mutation. Regular-file copy-up is chunked and preserves
-data, owner, mode, mtime, and supported xattrs. Copy-up never retargets an
-existing mapping: a VMA faults from the layer that was active when it was
-published (`mmap_pinned_file`, §3.6), matching Linux's pinned real file. Lower-file rename and hard
-link copy the source up first; unlink/rmdir/rename retain a whiteout whenever
-a lower object would otherwise reappear. A directory created or moved to where
-a lower one was deleted is marked opaque, so it starts without the lower one's
+data, owner, mode, mtime (unless the upper layer cannot store one), and
+supported xattrs. Copy-up never retargets an existing mapping: a VMA faults
+from the layer that was active when it was published (`mmap_pinned_file`,
+§3.6), matching Linux's pinned real file. Lower-file rename and hard link copy
+the source up first; unlink/rmdir/rename retain a whiteout whenever a lower
+object would otherwise reappear. A directory created or moved to where a lower
+one was deleted is marked opaque, so it starts without the lower one's
 contents.
 
 **The mounter's credentials** (`overlay_access.rs`). The VFS checks the caller

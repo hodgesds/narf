@@ -1059,6 +1059,17 @@ impl Journal {
         blocks.div_ceil(per_descriptor) + blocks + revokes.div_ceil(per_revoke) + 1
     }
 
+    /// The `count` log blocks from `head`, wrapping at the end of the log:
+    /// where [`Self::encode_transaction`] lays out a transaction of
+    /// [`Self::transaction_blocks`] blocks from `head`.
+    pub fn log_blocks(&self, head: u32, count: usize) -> impl Iterator<Item = u32> + '_ {
+        (0..count).scan(head, move |at, _| {
+            let block = *at;
+            *at = self.wrap(*at + 1);
+            Some(block)
+        })
+    }
+
     fn csum_size(&self) -> usize {
         if self.sb.has_csum_v2or3() {
             TAIL_BYTES

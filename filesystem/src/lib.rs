@@ -730,11 +730,15 @@ pub fn has_unmapped_id((uid, gid): (u32, u32)) -> bool {
 /// This is a different failure from [`AclDecision::Malformed`], which is
 /// an ACL that DECODED but whose entry sequence is corrupt (`-EIO`).
 pub async fn acl_of_file(file: &dyn FileOps, ty: AclType) -> Result<Option<PosixAcl>, FsError> {
+    // See [`FileOps::access_acl_present`].
+    if ty == AclType::Access && file.access_acl_present() == Some(false) {
+        return Ok(None);
+    }
     match file.get_xattr(ty.xattr_name()).await {
         Ok(raw) => PosixAcl::from_xattr(&raw),
-        // No such attribute, or a filesystem with no xattr store: both are
-        // "no ACL on this inode".
-        Err(FsError::NotFound) | Err(FsError::Unsupported) => Ok(None),
+        // No such attribute (a server's word for it is `ENODATA`), or a
+        // filesystem with no xattr store: both are "no ACL on this inode".
+        Err(FsError::NotFound | FsError::NoData | FsError::Unsupported) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -753,7 +757,7 @@ pub async fn acl_of_dir(dir: &dyn DirOps, ty: AclType) -> Result<Option<PosixAcl
     }
     match dir.get_xattr(ty.xattr_name()).await {
         Ok(raw) => PosixAcl::from_xattr(&raw),
-        Err(FsError::NotFound) | Err(FsError::Unsupported) => Ok(None),
+        Err(FsError::NotFound | FsError::NoData | FsError::Unsupported) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1860,6 +1864,24 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// [`DirOps::admits_caller`] for a file.
+    fn admits_caller(&self) -> bool {
+        true
+    }
+
+    /// Whether a change of the owner or the mode is for the filesystem's server
+    /// to allow, which gets it with the caller's ids, and not for the VFS
+    /// (`ATTR_FORCE` in `fuse_setattr`). For a directory [`DirOps::mode_check`]
+    /// says so.
+    fn setattr_forced(&self) -> bool {
+        false
+    }
+
+    /// [`DirOps::access_acl_present`] for a file.
+    fn access_acl_present(&self) -> Option<bool> {
+        None
+    }
+
     /// Signal an eventfd from a kernel producer, including the overflow
     /// sentinel reserved to kernel signals. Other file types return false.
     fn signal_eventfd(&self) -> bool {
@@ -2199,8 +2221,11 @@ pub trait FileOps: Send + Sync {
         InodeAttrs::default()
     }
 
-    /// Ask the backing filesystem to authorize Linux R_OK/W_OK/X_OK bits.
-    fn access<'a>(&'a self, _mask: u32) -> FsFuture<'a, ()> {
+    /// Ask the backing filesystem to authorize Linux R_OK/W_OK/X_OK bits, on top
+    /// of the VFS's check of the mode. `real_ids` is access(2) without
+    /// `AT_EACCESS`, which asks for the caller's real ids
+    /// (`access_override_creds`).
+    fn access<'a>(&'a self, _mask: u32, _real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
@@ -2692,6 +2717,16 @@ pub trait FileOps: Send + Sync {
         own: alloc::sync::Arc<dyn FileOps>,
     ) -> alloc::sync::Arc<dyn FileOps> {
         own
+    }
+
+    /// What a `mmap(2)` whose pages may be stored to does before it takes the
+    /// file ([`FileOps::mmap_pinned_file`]): one that is `MAP_SHARED` and of a
+    /// descriptor open for writing, whatever its `prot`, which an `mprotect`
+    /// may change. overlayfs copies a lower file up, so that no store reaches
+    /// the lower layer. When it fails, so does the `mmap`. `None`, the default,
+    /// does nothing. A wrapper of another file asks that file.
+    fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        None
     }
 
     /// Stable identity of the object whose direct mmap pages this operation
@@ -3282,11 +3317,54 @@ pub struct InodeKey {
     pub ino: u64,
 }
 
+/// Who says what a directory's mode allows a caller that the filesystem admits
+/// ([`DirOps::admits_caller`]). Only FUSE leaves the default (`fuse_permission`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ModeCheck {
+    /// The VFS, by the owners, the mode and the ACL (`generic_permission`).
+    Vfs,
+    /// The VFS, by what a server said they are, which still holds. It refuses
+    /// nobody before [`DirOps::refresh_mode`] has fetched them again.
+    Cached,
+    /// The VFS, once [`DirOps::refresh_mode`] has fetched them.
+    Refresh,
+    /// The filesystem's server, for each request it gets. The VFS lets
+    /// everything through.
+    Server,
+}
+
 /// Per-directory async op surface. `lookup` is synchronous because
 /// the only Stage-3 directory implementation (initramfs) is a flat
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// Whether the filesystem lets the calling task use it at all, whatever
+    /// the mode and the capabilities say (`fuse_allow_current_process`; only
+    /// FUSE has such a rule). The VFS asks ahead of every other permission
+    /// check, for searching a directory and for reading or changing an inode's
+    /// attributes, and a `false` is `EACCES`. I/O on an open file does not ask.
+    /// A directory or file that shows another one's inode has to forward it.
+    fn admits_caller(&self) -> bool {
+        true
+    }
+
+    /// Who checks the mode. To be forwarded like [`Self::admits_caller`].
+    fn mode_check(&self) -> ModeCheck {
+        ModeCheck::Vfs
+    }
+
+    /// Bring [`Self::dir_owners`] and [`Self::dir_mode`] up to date, where
+    /// [`Self::mode_check`] asks for it.
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// [`FileOps::access`] for a directory, `Unsupported` unless
+    /// [`Self::mode_check`] is [`ModeCheck::Server`].
+    fn dir_access<'a>(&'a self, _mask: u32, _real_ids: bool) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
     /// Whether something can be made here that `uid` and `gid` own
     /// (`fsuidgid_has_mapping`). Only an ID-mapped mount ([`idmap`]) has ids
     /// it cannot store.
@@ -3721,6 +3799,18 @@ pub trait DirOps: Send + Sync {
     /// Create a new empty subdirectory named `name`.
     fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::mkdir`] where it is a server that gives the new directory its
+    /// owner and mode (`fuse_mkdir`): `mode` is the one asked for, less `umask`.
+    /// `None` leaves both to be set after a [`Self::mkdir`].
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        _name: &'a str,
+        _mode: u16,
+        _umask: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        None
     }
 
     /// Remove the empty subdirectory named `name`.
@@ -4209,6 +4299,16 @@ pub struct FsDqInfo {
 
 // ── Path resolution ────────────────────────────────────────────────
 
+/// The part of `may_lookup` that a walk has to ask itself: a filesystem that
+/// does not admit the caller is not asked for a name either.
+fn may_search(dir: &dyn DirOps) -> Result<(), FsError> {
+    if dir.admits_caller() {
+        Ok(())
+    } else {
+        Err(FsError::PermissionDenied)
+    }
+}
+
 /// Resolve a slash-separated relative path against `root`. Stage-3
 /// rules (per spec §4):
 ///
@@ -4279,6 +4379,7 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
                 pathwalk::FastDirectory::Retry => {}
             }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*current_dir)?;
             let token = pathwalk::lookup_token(&current, prev);
             match current_dir.try_lookup_dir(prev) {
                 Ok(d) => {
@@ -4324,6 +4425,7 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
         pathwalk::FastFile::Retry => {}
     }
     let current_dir = current.directory().ok_or(FsError::NotFound)?;
+    may_search(&*current_dir)?;
     let token = pathwalk::lookup_token(&current, leaf);
     let file = match current_dir.try_lookup(leaf) {
         Ok(file) => file,
@@ -4406,6 +4508,7 @@ fn resolve_directory_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<Dentry>
             pathwalk::FastDirectory::Retry => {}
         }
         let directory = current.directory().ok_or(FsError::NotFound)?;
+        may_search(&*directory)?;
         let token = pathwalk::lookup_token(&current, component);
         let next = match directory.try_lookup_dir(component) {
             Ok(next) => next,
@@ -4480,6 +4583,7 @@ pub fn resolve_directory_dentry_async<'a>(
                 pathwalk::FastDirectory::Retry => {}
             }
             let directory = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*directory)?;
             let token = pathwalk::lookup_token(&current, component);
             let next = match directory.lookup_dir_async(component).await {
                 Ok(directory) => directory,
@@ -4757,6 +4861,7 @@ async fn walk_file<'a>(
                 }
             }
             let current_dir = current.directory().ok_or(FsError::NotFound)?;
+            may_search(&*current_dir)?;
             let file_token = pathwalk::lookup_token(&current, &seg);
             let f_result = current_dir.lookup_async(&seg).await;
             let f = match f_result {
@@ -5122,6 +5227,11 @@ impl PinnedSearch {
         } else {
             self.dirs.append(&mut self.skipped);
         }
+    }
+
+    /// Whether the component noted last is on the way to what is held.
+    fn on_exempt_way(&self) -> bool {
+        self.exempt > 0 || self.arrived()
     }
 
     /// The walk is about to look a component up in `dir`.
@@ -5491,10 +5601,70 @@ async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Op
             // This never publishes a negative dentry for the name.
             let mut current = covering.root.clone();
             for component in rel.split('/').filter(|c| !c.is_empty()) {
-                current = attach_child_dentry(&current, component, None)?;
+                current = mountpoint_component(&current, component).await?;
             }
             Some(current)
         }
+    }
+}
+
+/// The child `name` of `parent` on the way to a mountpoint: the entry that the
+/// filesystem has there, or a placeholder. `None` when the filesystem could not
+/// say.
+///
+/// [`attach_child_dentry`] for a caller that can wait. A disk filesystem
+/// answers no synchronous lookup, and `/dev`, mounted before the root was, has
+/// no mountpoint recorded either: without this no walk could leave it.
+async fn mountpoint_component(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentry>> {
+    match pathwalk::cached_child(parent, name) {
+        Some(cached) if cached.is_negative() => return attach_placeholder(parent, name, None),
+        // A stat caches a directory in its shape as a file only, and that has no
+        // children: then the filesystem is asked for the directory.
+        Some(cached) if cached.directory().is_some() => return Some(cached),
+        None if parent.is_mountpoint_placeholder() => {
+            return attach_placeholder(parent, name, None);
+        }
+        _ => {}
+    }
+    let parent_dir = parent.directory()?;
+    if !parent_dir.admits_caller() {
+        // Not asked for a name. Nor does the placeholder go into the cache, as
+        // there may be such a name.
+        let dir = mountpoint_placeholder_dir();
+        return Some(pathwalk::reference_mountpoint_placeholder(
+            parent, name, dir,
+        ));
+    }
+    let token = pathwalk::lookup_token(parent, name);
+    match parent_dir.lookup_dir_async(name).await {
+        Ok(directory) => {
+            return Some(
+                token
+                    .and_then(|token| {
+                        pathwalk::cache_directory(parent, name, token, directory.clone())
+                    })
+                    .unwrap_or_else(|| pathwalk::reference_directory(parent, name, directory)),
+            );
+        }
+        // `InvalidPath`: there is something else than a directory.
+        Err(FsError::NotFound | FsError::InvalidPath) => {}
+        // Only the synchronous lookup knows directories here.
+        Err(FsError::Unsupported) => return attach_child_dentry(parent, name, None),
+        Err(_) => return None,
+    }
+    match parent_dir.lookup_async(name).await {
+        Ok(file) => {
+            let file_type = file.stat().mode.file_type;
+            Some(
+                token
+                    .and_then(|token| {
+                        pathwalk::cache_file(parent, name, token, file.clone(), file_type)
+                    })
+                    .unwrap_or_else(|| pathwalk::reference_file(parent, name, file, file_type)),
+            )
+        }
+        Err(FsError::NotFound) => attach_placeholder(parent, name, None),
+        Err(_) => None,
     }
 }
 
@@ -5591,33 +5761,79 @@ async fn follow_up_mount(
     let Some(mountpoint) = mountpoint_for_follow_up(current_mount, &parent).await else {
         return Ok(None);
     };
-    let chain = seed_parent_chain(&mountpoint, &pinned_root.dentry)
-        .into_iter()
-        .map(|d| (d, parent.clone()))
-        .collect();
+    let chain = seed_parent_chain(&mountpoint, &parent, pinned_root);
+    // Looked up again by the mount's path, which names the old place after a
+    // rename above it. If that is not below the pinned root, it says nothing of
+    // where the mount is, and must not lead out of the root.
+    let recorded = (current_mount.mountpoint.as_ref()).is_some_and(|at| !at.is_dropped());
+    let below_root = parent.id != pinned_root.mount.id
+        || Arc::ptr_eq(&pinned_root.dentry, &parent.root)
+        || is_pinned_root(chain.first().unwrap_or(&mountpoint), &parent, pinned_root);
+    if !recorded && !below_root {
+        return Ok(None);
+    }
+    let chain = chain.into_iter().map(|d| (d, parent.clone())).collect();
     Ok(Some((mountpoint, parent, chain)))
 }
 
-/// Seed a `..` parent chain from `from`'s parents up to `bound`
-/// (inclusive): `pop()` yields the immediate parent first, `bound`
-/// last, so `..` from `bound` finds an empty chain and is a no-op.
+/// Whether `dentry`, on `mount`, is the directory `root` is pinned at
+/// (`path_equal(&nd->path, &nd->root)`).
+///
+/// In Linux one directory has one dentry. Here it can have several: on a
+/// filesystem outside the dcache every walk makes its own, and on the others
+/// an evicted one is replaced. So two dentries of one mount are also the same
+/// directory when they are one inode, or have one path.
+fn is_pinned_root(dentry: &Dentry, mount: &MountLink, root: &PinnedStart) -> bool {
+    if core::ptr::eq(dentry, Arc::as_ptr(&root.dentry)) {
+        return true;
+    }
+    // The root of a mount does have just one.
+    if mount.id != root.mount.id
+        || Arc::ptr_eq(&root.dentry, &root.mount.root)
+        || core::ptr::eq(dentry, Arc::as_ptr(&mount.root))
+    {
+        return false;
+    }
+    let one_inode = !dentry.is_mountpoint_placeholder()
+        && !root.dentry.is_mountpoint_placeholder()
+        && match (dentry.directory(), root.dentry.directory()) {
+            (Some(a), Some(b)) => HeldInode::Dir(a).is(&HeldInode::Dir(b)),
+            _ => false,
+        };
+    one_inode || dentry.is_at_the_path_of(&root.dentry)
+}
+
+/// Seed a `..` parent chain from the parents of `from`, on `mount`, up to the
+/// pinned `root` (inclusive): `pop()` yields the immediate parent first, the
+/// root last, so `..` from the root finds an empty chain and is a no-op.
 /// Stops at a tree root (no parent) or an unhashed/stale dentry — the
 /// chain is then short, and `..` clamps early rather than climbing
 /// through a dentry that may already be dead. Empty when `from` IS
-/// `bound`.
-fn seed_parent_chain(from: &Dentry, bound: &Dentry) -> alloc::vec::Vec<Arc<Dentry>> {
-    if core::ptr::eq(from, bound) {
-        return alloc::vec::Vec::new();
-    }
+/// the pinned root.
+fn seed_parent_chain(
+    from: &Dentry,
+    mount: &MountLink,
+    root: &PinnedStart,
+) -> alloc::vec::Vec<Arc<Dentry>> {
+    let bound = Arc::as_ptr(&root.dentry);
     let mut chain: alloc::vec::Vec<Arc<Dentry>> = alloc::vec::Vec::new();
+    if core::ptr::eq(from, bound) {
+        return chain;
+    }
+    let mut at_bound = false;
     let mut cursor = from.parent();
     while let Some(Some(d)) = cursor {
-        let at_bound = core::ptr::eq(Arc::as_ptr(&d), bound);
-        chain.push(d.clone());
-        if at_bound {
-            break;
+        at_bound = core::ptr::eq(Arc::as_ptr(&d), bound);
+        cursor = if at_bound { None } else { d.parent() };
+        chain.push(d);
+    }
+    if !at_bound {
+        // Not under the pinned root, or under another dentry of it.
+        if is_pinned_root(from, mount, root) {
+            chain.clear();
+        } else if let Some(at) = chain.iter().position(|d| is_pinned_root(d, mount, root)) {
+            chain.truncate(at + 1);
         }
-        cursor = d.parent();
     }
     chain.reverse();
     chain
@@ -5718,7 +5934,7 @@ pub fn resolve_pinned_async<'a>(
         let mut current = start.dentry.clone();
         let mut current_mount = start.mount.clone();
         let mut parent_chain: alloc::vec::Vec<(Arc<Dentry>, MountLink)> =
-            seed_parent_chain(&start.dentry, &pinned_root.dentry)
+            seed_parent_chain(&start.dentry, &start.mount, &pinned_root)
                 .into_iter()
                 .map(|d| (d, start.mount.clone()))
                 .collect();
@@ -5752,7 +5968,7 @@ pub fn resolve_pinned_async<'a>(
                 // would climb out of the root.
                 let mut follow_ups = 0;
                 loop {
-                    if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&pinned_root.dentry)) {
+                    if is_pinned_root(&current, &current_mount, &pinned_root) {
                         // No-op at the pinned root (POSIX) — unless the
                         // walk is `RESOLVE_BENEATH`, which refuses it.
                         if scope.beneath {
@@ -5817,8 +6033,15 @@ pub fn resolve_pinned_async<'a>(
             // fall through to the reference walk, which misses in
             // the covering filesystem and reports NotFound without
             // publishing a negative over the placeholder.
-            if pathwalk::cached_child(&current, &seg)
-                .is_some_and(|cached| cached.is_mountpoint_placeholder())
+            //
+            // The same table is all there is to ask on the way to an object
+            // the caller holds, where the way leads through a filesystem that
+            // does not admit it.
+            let table_only = search.as_deref().is_some_and(PinnedSearch::on_exempt_way)
+                && (current.directory()).is_some_and(|dir| !dir.admits_caller());
+            if table_only
+                || pathwalk::cached_child(&current, &seg)
+                    .is_some_and(|cached| cached.is_mountpoint_placeholder())
             {
                 match cross_mount_child(mounts, &current, &current_mount, &seg, &xdev) {
                     Some(Ok(MountChildCross::Directory(root, link))) => {
@@ -6336,6 +6559,11 @@ pub fn resolve_pinned_async<'a>(
                     None,
                 );
             };
+            if !current_dir.admits_caller() {
+                remaining.push_front(seg);
+                let error = Some(FsError::PermissionDenied);
+                return outcome(current, current_mount, remaining, error, None);
+            }
             let file_token = pathwalk::lookup_token(&current, &seg);
             let f_result = current_dir.lookup_async(&seg).await;
             let f = match f_result {
@@ -7102,11 +7330,13 @@ pub struct Mount {
     /// trusting the placeholder. A mountpoint the dcache does not hold
     /// (or later evicts) is likewise matched by path
     /// ([`VfsRegistry::mount_at_child`]). Recorded by
-    /// [`VfsRegistry::mountpoint_for_attach`].
+    /// [`VfsRegistry::mountpoint_for_attach`], and dropped when a mount is
+    /// slid in beneath this one ([`Placement::Beneath`]).
     mountpoint: Option<Arc<Dentry>>,
     /// The covering mount's id at attach time — Linux's
     /// `mnt_parent->mnt_id`. `None` for the initial/root mount and
-    /// for an attachment made before its covering mount existed.
+    /// for an attachment made before its covering mount existed, until
+    /// that one is slid in beneath it.
     parent: Option<u64>,
     pub handle: Cap<MountPoint, Write>,
     id: u64,
@@ -7777,7 +8007,8 @@ enum Placement {
     /// BENEATH the mounts it already made below the mountpoint: the root at
     /// `/` after /dev, /proc and /sys, the installed root at /mnt after its
     /// ESP at /mnt/boot. Those stay on top, as a Linux initramfs keeps them
-    /// by moving them onto the new root before it switches to it.
+    /// by moving them onto the new root before it switches to it, and the new
+    /// mount becomes the parent of those that are attached on it from then on.
     Beneath,
 }
 
@@ -9704,6 +9935,17 @@ fn attach_child_dentry(
             Err(_) => return None,
         }
     }
+    attach_placeholder(parent, name, leaf_fs)
+}
+
+/// [`attach_child_dentry`] once the covering filesystem is known not to have
+/// the name.
+fn attach_placeholder(
+    parent: &Arc<Dentry>,
+    name: &str,
+    leaf_fs: Option<&dyn FsInstance>,
+) -> Option<Arc<Dentry>> {
+    let parent_dir = parent.directory()?;
     // Absent in the covering filesystem: synthesise the placeholder,
     // invalidating any negative entry for the name first.
     let guard = pathwalk::begin_mountpoint_attach(parent_dir.as_ref(), name);
@@ -9715,12 +9957,25 @@ fn attach_child_dentry(
     if !parent.is_mountpoint_placeholder() {
         // Re-check under the guard: an entry created since the first
         // lookup is the real mountpoint, not a placeholder.
-        if let Ok(directory) = parent_dir.try_lookup_dir(name) {
+        let directory = parent_dir.try_lookup_dir(name);
+        if let Ok(directory) = directory {
             return Some(pathwalk::reference_directory(parent, name, directory));
         }
-        if let Ok(file) = parent_dir.try_lookup(name) {
+        let file = parent_dir.try_lookup(name);
+        if let Ok(file) = file {
             let file_type = file.stat().mode.file_type;
             return Some(pathwalk::reference_file(parent, name, file, file_type));
+        }
+        if matches!(directory, Err(FsError::Unsupported))
+            || matches!(file, Err(FsError::Unsupported))
+        {
+            // Nothing says that the name is still absent, so the placeholder
+            // stays out of the cache.
+            return Some(pathwalk::reference_mountpoint_placeholder(
+                parent,
+                name,
+                mountpoint_placeholder_dir(),
+            ));
         }
     }
     if let Some(file) = leaf_fs.and_then(|fs| fs.root_file()) {

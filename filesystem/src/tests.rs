@@ -5465,7 +5465,7 @@ fn smoke_fs_fuse_mutations() -> TestResult {
             || file.get_xattr("user.foo").await != Ok(b"bar".to_vec())
             || file.list_xattr().await != Ok(b"user.foo\0".to_vec())
             || file.remove_xattr("user.foo").await.is_err()
-            || file.access(6).await.is_err()
+            || file.access(6, false).await != Err(crate::FsError::Unsupported)
             || file
                 .set_lock(
                     7,
@@ -6323,6 +6323,463 @@ fn smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn() -> TestResult {
 kernel_test_in!(
     "filesystem/fuse-portal",
     smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn
+);
+
+fn smoke_fs_fuse_mount_options() -> TestResult {
+    use crate::fuse_conn::FuseMountOptions;
+    use crate::FsError;
+
+    let all = "rw,fd=7,rootmode=40000,user_id=1000,group_id=0x64,max_read=131072";
+    let expected = FuseMountOptions {
+        fd: 7,
+        user_id: 1000,
+        group_id: 100,
+        default_permissions: false,
+        allow_other: false,
+        max_read: Some(131_072),
+    };
+    if FuseMountOptions::parse(all) != Ok(expected) {
+        return TestResult::Fail("the options of an ordinary mount were misread");
+    }
+    let shared = alloc::format!("{all},default_permissions,allow_other,user_id=5");
+    if FuseMountOptions::parse(&shared)
+        != Ok(FuseMountOptions {
+            user_id: 5,
+            default_permissions: true,
+            allow_other: true,
+            ..expected
+        })
+    {
+        return TestResult::Fail("allow_other or a repeated option was misread");
+    }
+    for bad in [
+        "",
+        "rootmode=40000,user_id=0,group_id=0",
+        "fd=7,user_id=0,group_id=0",
+        "fd=7,rootmode=40000,group_id=0",
+        "fd=7,rootmode=40000,user_id=0",
+        // Not octal, and not a file type.
+        "fd=7,rootmode=48000,user_id=0,group_id=0",
+        "fd=7,rootmode=755,user_id=0,group_id=0",
+        "fd=7,rootmode=40000,user_id=-1,group_id=0",
+        "fd=7,rootmode=40000,user_id,group_id=0",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,max_read=lots",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,blksize=512",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,allow_other=1",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,default_permissions=1",
+    ] {
+        if FuseMountOptions::parse(bad) != Err(FsError::InvalidData) {
+            return TestResult::Fail("a missing or malformed option was accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_mount_options);
+
+/// `fuse_allow_current_process`, by the ids and the user namespace of the
+/// caller, and that a refused walk does not reach the daemon.
+fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
+    use crate::fuse_conn::{
+        FuseAccess, FuseCaller, FuseCallerProvider, FuseConnection, FuseFs, FuseMountOptions,
+        __test_swap_caller_provider,
+    };
+    use crate::{FsError, FsInstance, FsStat, NsOwner};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+    static UID: AtomicU32 = AtomicU32::new(0);
+    static SUID: AtomicU32 = AtomicU32::new(0);
+    static GID: AtomicU32 = AtomicU32::new(0);
+    static IN_USER_NS: AtomicU8 = AtomicU8::new(1);
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    static CALLER: FuseCallerProvider = FuseCallerProvider { ids, in_user_ns };
+
+    fn ids() -> FuseCaller {
+        let uid = UID.load(Ordering::Relaxed);
+        FuseCaller {
+            uids: [uid, uid, SUID.load(Ordering::Relaxed)],
+            gids: [GID.load(Ordering::Relaxed); 3],
+        }
+    }
+    fn in_user_ns(_: Option<&dyn NsOwner>) -> bool {
+        IN_USER_NS.load(Ordering::Relaxed) != 0
+    }
+    fn become_ids(uid: u32, suid: u32, gid: u32) {
+        UID.store(uid, Ordering::Relaxed);
+        SUID.store(suid, Ordering::Relaxed);
+        GID.store(gid, Ordering::Relaxed);
+    }
+    let mounted = |allow_other| {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-access", Arc::clone(&conn)).with_access(FuseAccess {
+            user_id: 1000,
+            group_id: 100,
+            options: FuseMountOptions {
+                fd: 7,
+                user_id: 1000,
+                group_id: 100,
+                default_permissions: false,
+                allow_other,
+                max_read: None,
+            },
+            user_ns: None,
+        });
+        (conn, Arc::new(fs))
+    };
+    let run = || -> Result<(), &'static str> {
+        IN_USER_NS.store(1, Ordering::Relaxed);
+        OUTCOME.store(0, Ordering::Relaxed);
+        let (conn, fs) = mounted(false);
+        for (uid, suid, gid, admitted) in [
+            (0, 0, 0, false),
+            (2000, 2000, 100, false),
+            (1000, 0, 100, false),
+            (1000, 1000, 0, false),
+            (1000, 1000, 100, true),
+        ] {
+            become_ids(uid, suid, gid);
+            if fs.root().admits_caller() != admitted {
+                return Err("the wrong caller was admitted without allow_other");
+            }
+        }
+
+        // Root, refused: a walk does not ask the daemon, nor does statfs.
+        become_ids(0, 0, 0);
+        if !matches!(
+            crate::procfs::poll_once(crate::resolve_async(fs.root(), "hello")),
+            Some(Err(FsError::PermissionDenied))
+        ) || !matches!(
+            crate::resolve(fs.root(), "hello"),
+            Err(FsError::PermissionDenied)
+        ) {
+            return Err("a walk into the filesystem was not refused");
+        }
+        if !matches!(
+            crate::procfs::poll_once(fs.statfs()),
+            Some(Ok(stat)) if stat == FsStat::default()
+        ) {
+            return Err("statfs by a stranger does not succeed with zeroes");
+        }
+        if conn.dequeue_request().is_some() {
+            return Err("a refused call reached the daemon");
+        }
+
+        // The mounter gets through.
+        become_ids(1000, 1000, 100);
+        narf_scheduler::__reset_queues_for_test();
+        spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+        let client = Arc::clone(&fs);
+        narf_scheduler::spawn(async move {
+            let found = client.init().await.is_ok()
+                && matches!(
+                    crate::resolve_async(client.root(), "hello").await,
+                    Ok(file) if file.admits_caller()
+                );
+            OUTCOME.store(if found { 1 } else { 2 }, Ordering::Relaxed);
+        });
+        narf_scheduler::run_until_empty();
+        if OUTCOME.load(Ordering::Relaxed) != 1 {
+            return Err("the mounter's walk failed");
+        }
+
+        // An ID-mapped mount shows the same filesystem.
+        let fs_dyn: Arc<dyn FsInstance> = fs;
+        let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
+        let mapped = crate::idmap::IdmappedFs::mapped(&fs_dyn, map);
+        if !mapped.root().admits_caller() {
+            return Err("an ID-mapped mount refused the mounter");
+        }
+        become_ids(0, 0, 0);
+        if mapped.root().admits_caller() {
+            return Err("an ID-mapped mount admitted a stranger");
+        }
+
+        let (_conn, fs) = mounted(true);
+        if !fs.root().admits_caller() {
+            return Err("allow_other refused somebody in the mounter's user namespace");
+        }
+        IN_USER_NS.store(0, Ordering::Relaxed);
+        become_ids(1000, 1000, 100);
+        if fs.root().admits_caller() {
+            return Err("allow_other admitted a caller from outside the user namespace");
+        }
+        Ok(())
+    };
+    let saved = __test_swap_caller_provider(Some(&CALLER));
+    let outcome = run();
+    __test_swap_caller_provider(saved);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/fuse-portal",
+    smoke_fs_fuse_admits_the_mounter_or_allow_other
+);
+
+/// `fuse_permission`: whose check it is with and without
+/// `default_permissions`, what a directory's attributes are then, and
+/// `fuse_show_options`.
+fn smoke_fs_fuse_default_permissions() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode,
+        FuseSetattrIn, FATTR_GID, FATTR_MODE, FATTR_UID, S_IFDIR,
+    };
+    use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
+    use crate::{FsError, FsInstance, ModeCheck};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    /// The root is 1000:100's with mode 1770, for as long as anybody may care,
+    /// but for what a FUSE_SETATTR changes. There is no FUSE_ACCESS.
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        let mut attr = FuseAttr {
+            ino: 1,
+            mode: S_IFDIR | 0o1770,
+            nlink: 2,
+            uid: 1000,
+            gid: 100,
+            ..Default::default()
+        };
+        if header.opcode == FuseOpcode::Setattr as u32 {
+            let body = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+            let change: FuseSetattrIn = pod_from_bytes(body)?;
+            if change.valid & FATTR_MODE != 0 {
+                attr.mode = change.mode;
+            }
+            if change.valid & FATTR_UID != 0 {
+                attr.uid = change.uid;
+            }
+            if change.valid & FATTR_GID != 0 {
+                attr.gid = change.gid;
+            }
+        } else if header.opcode != FuseOpcode::Getattr as u32 {
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let out = FuseAttrOut {
+            attr_valid: u64::MAX,
+            attr,
+            ..Default::default()
+        };
+        Some(fuse_reply(header.unique, 0, &pod_as_bytes(&out)))
+    }
+    let mounted = |options: FuseMountOptions| {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-modes", Arc::clone(&conn)).with_access(FuseAccess {
+            user_id: 1000,
+            group_id: 100,
+            options,
+            user_ns: None,
+        });
+        (conn, fs)
+    };
+
+    let plain = FuseMountOptions {
+        fd: 7,
+        user_id: 1000,
+        group_id: 100,
+        default_permissions: false,
+        allow_other: false,
+        max_read: None,
+    };
+    let bare = FuseFs::new("fuse-modes", Arc::new(FuseConnection::new()));
+    if bare.root().mode_check() != ModeCheck::Vfs || !bare.show_options().is_empty() {
+        return TestResult::Fail("a filesystem that nobody mounted has the options of one");
+    }
+
+    let (conn, fs) = mounted(plain);
+    if fs.show_options() != ",user_id=1000,group_id=100" {
+        return TestResult::Fail("the options of a plain mount are not fuse_show_options'");
+    }
+    let root = fs.root();
+    if root.mode_check() != ModeCheck::Server {
+        return TestResult::Fail("the VFS checks modes without default_permissions");
+    }
+    // Shown through an ID mapping, it is the same server that decides.
+    let fs: Arc<dyn FsInstance> = Arc::new(fs);
+    let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let mapped = crate::idmap::IdmappedFs::mapped(&fs, map);
+    if mapped.root().mode_check() != ModeCheck::Server {
+        return TestResult::Fail("the VFS checks modes on an ID-mapped mount");
+    }
+    // A server without FUSE_ACCESS allows everything, and is asked once.
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let dir = Arc::clone(&root);
+    narf_scheduler::spawn(async move {
+        let allowed = dir.dir_access(2, true).await == Ok(());
+        OUTCOME.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a server without FUSE_ACCESS refused an access");
+    }
+    if !matches!(
+        crate::procfs::poll_once(root.dir_access(2, true)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("FUSE_ACCESS was sent again to a server without it");
+    }
+
+    let (conn, fs) = mounted(FuseMountOptions {
+        default_permissions: true,
+        allow_other: true,
+        max_read: Some(512),
+        ..plain
+    });
+    if fs.show_options()
+        != ",user_id=1000,group_id=100,default_permissions,allow_other,max_read=4096"
+    {
+        return TestResult::Fail("the options shown are not fuse_show_options'");
+    }
+    let root = fs.root();
+    if root.mode_check() != ModeCheck::Refresh {
+        return TestResult::Fail("default_permissions goes by attributes that nobody fetched");
+    }
+    if !matches!(
+        crate::procfs::poll_once(root.dir_access(2, true)),
+        Some(Err(FsError::Unsupported))
+    ) {
+        return TestResult::Fail("the server was to be asked for access with default_permissions");
+    }
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let dir = Arc::clone(&root);
+    narf_scheduler::spawn(async move {
+        let fetched = dir.refresh_mode().await == Ok(())
+            && dir.mode_check() == ModeCheck::Cached
+            && dir.dir_mode() == 0o1770
+            && dir.dir_owners() == (1000, 100);
+        // chmod and chown go to the server, and what it answers is shown.
+        let changed = dir.set_dir_mode_async(0o700).await == Ok(())
+            && dir.dir_mode() == 0o700
+            && dir.set_dir_owners_async(5, 6).await == Ok(())
+            && dir.dir_owners() == (5, 6);
+        let outcome = match (fetched, changed) {
+            (true, true) => 1,
+            (true, false) => 3,
+            (false, _) => 2,
+        };
+        OUTCOME.store(outcome, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    match OUTCOME.load(Ordering::Relaxed) {
+        1 => {}
+        3 => return TestResult::Fail("a change of the root's owner or mode was not the server's"),
+        _ => return TestResult::Fail("default_permissions does not go by the server's attributes"),
+    }
+    // Without a server there is nothing to go by.
+    conn.disconnect();
+    match crate::procfs::poll_once(root.refresh_mode()) {
+        Some(Err(FsError::NotConnected)) => TestResult::Pass,
+        _ => TestResult::Fail("the attributes of a disconnected filesystem were fetched"),
+    }
+}
+kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_default_permissions);
+
+/// A walk goes through the directories of a FUSE mount, and each is there for
+/// the search check: `lookup_async` leaves a directory to `lookup_dir_async`. A
+/// remount takes the options it is shown, and syncing asks nothing.
+fn smoke_fs_fuse_walks_through_directories() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseOpcode, S_IFDIR,
+        S_IFREG,
+    };
+    use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    /// `/sub` is node 2, `/sub/f` node 3, and FUSE_LOOKUP all there is.
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode != FuseOpcode::Lookup as u32 {
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let name = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let (nodeid, mode) = match (header.nodeid, name) {
+            (1, b"sub\0") => (2, S_IFDIR | 0o700),
+            (2, b"f\0") => (3, S_IFREG | 0o644),
+            _ => return Some(fuse_reply(header.unique, -2, &[])),
+        };
+        let entry = FuseEntryOut {
+            nodeid,
+            generation: 1,
+            attr: FuseAttr {
+                ino: nodeid,
+                mode,
+                nlink: 1,
+                uid: 1000,
+                gid: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Some(fuse_reply(header.unique, 0, &pod_as_bytes(&entry)))
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-nested", Arc::clone(&conn)).with_access(FuseAccess {
+        user_id: 1000,
+        group_id: 100,
+        options: FuseMountOptions {
+            fd: 7,
+            user_id: 1000,
+            group_id: 100,
+            default_permissions: true,
+            allow_other: true,
+            max_read: None,
+        },
+        user_ns: None,
+    });
+    if fs.reconfigure(&fs.show_options()) != Ok(()) {
+        return TestResult::Fail("a remount refused the options that the mount shows");
+    }
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let root = fs.root();
+    narf_scheduler::spawn(async move {
+        let as_file = matches!(root.lookup_async("sub").await, Err(FsError::NotFound));
+        let owners = root
+            .lookup_dir_async("sub")
+            .await
+            .map(|dir| dir.dir_owners());
+        let start = crate::Dentry::root(Arc::clone(&root));
+        let below = crate::resolve_async_dentry_ext(start, "sub/f", true).await;
+        let outcome = match (as_file, owners, below.map(|file| file.ino())) {
+            (true, Ok((1000, 100)), Ok(3)) => 1,
+            (true, Ok((1000, 100)), _) => 3,
+            _ => 2,
+        };
+        OUTCOME.store(outcome, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    match OUTCOME.load(Ordering::Relaxed) {
+        1 => {}
+        3 => return TestResult::Fail("a file below a directory of a FUSE mount was not found"),
+        _ => return TestResult::Fail("a directory of a FUSE mount was not found as one"),
+    }
+    if !matches!(
+        crate::procfs::poll_once(conn.request_syncfs()),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("syncing a mount from user space waits for its server");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fuse-portal",
+    smoke_fs_fuse_walks_through_directories
 );
 
 fn smoke_fs_fuse_sysfs_connection_controls() -> TestResult {
@@ -9058,7 +9515,7 @@ fn smoke_pinned_walk_covered_fresh_mount_stays_covered() -> TestResult {
     }
     // Overmount the ancestor: the deep mount is covered and must not
     // be reached through the overmount by path equality.
-    if ns.mount_arc(&auth, "/a", upper).is_err() {
+    if ns.mount_arc_on_top(&auth, "/a", upper, 0, None).is_err() {
         return TestResult::Fail("overmounting the ancestor failed");
     }
     let Some(upper_id) = ns.mount_id_at("/a") else {
@@ -9087,7 +9544,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
     use alloc::sync::Arc;
     // Boot assembly order: /dev before /, so the /dev mount records
-    // no parent and no mountpoint.
+    // no mountpoint, and a parent only once the root is there.
     let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let dev: Arc<dyn FsInstance> =
@@ -9127,6 +9584,339 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
 kernel_test_in!(
     "filesystem/pinned_walk",
     smoke_pinned_walk_mount_attached_before_covering_root
+);
+
+/// A directory of a disk or network filesystem: it answers no synchronous
+/// lookup, and says so.
+struct DiskDir {
+    inner: alloc::sync::Arc<dyn crate::DirOps>,
+    /// Whether the dcache holds its entries, as those of a disk filesystem; a
+    /// network filesystem makes a new handle for each lookup.
+    cached: bool,
+}
+impl crate::DirOps for DiskDir {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+    fn rcu_walkable(&self) -> bool {
+        self.cached
+    }
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        if self.cached {
+            self.inner.dcache_identity()
+        } else {
+            (core::ptr::from_ref(self).addr(), 0, 0)
+        }
+    }
+    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+        None
+    }
+    fn lookup_dir(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+        None
+    }
+    fn try_lookup(
+        &self,
+        _name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::FileOps>, crate::FsError> {
+        Err(crate::FsError::Unsupported)
+    }
+    fn try_lookup_dir(
+        &self,
+        _name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::DirOps>, crate::FsError> {
+        Err(crate::FsError::Unsupported)
+    }
+    fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
+        alloc::boxed::Box::new(core::iter::empty())
+    }
+    fn lookup_async<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::FileOps>> {
+        self.inner.lookup_async(name)
+    }
+    fn lookup_dir_async<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::DirOps>> {
+        alloc::boxed::Box::pin(async move {
+            let inner = match self.inner.lookup_dir_async(name).await {
+                // What several filesystems say of a name that is no directory.
+                Err(crate::FsError::NotFound) if self.inner.lookup(name).is_some() => {
+                    return Err(crate::FsError::InvalidPath);
+                }
+                found => found?,
+            };
+            let cached = self.cached;
+            Ok(alloc::sync::Arc::new(DiskDir { inner, cached })
+                as alloc::sync::Arc<dyn crate::DirOps>)
+        })
+    }
+}
+
+struct DiskFs {
+    inner: crate::MemFs,
+    cached: bool,
+}
+impl crate::FsInstance for DiskFs {
+    fn root(&self) -> alloc::sync::Arc<dyn crate::DirOps> {
+        alloc::sync::Arc::new(DiskDir {
+            inner: crate::FsInstance::root(&self.inner),
+            cached: self.cached,
+        })
+    }
+    fn name(&self) -> &str {
+        "disk"
+    }
+}
+
+/// The way up from a mount leads through the filesystem it is on, also when that
+/// answers no synchronous lookup: from `/dev`, mounted before a root on a disk
+/// was, and from mounts on a file and below a directory of that root.
+fn smoke_mounts_on_a_disk_root_can_be_left() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
+    use alloc::sync::Arc;
+    for cached in [true, false] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("disk-root", &[("file", b"")]);
+        let Some(Ok(sub)) = poll_once_resolve(disk.root().mkdir("sub")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let disk = Arc::new(DiskFs {
+            inner: disk,
+            cached,
+        });
+        // The kernel's own mounts, which go beneath those made before.
+        let table = ns.store();
+        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        if table.mount_arc(&auth, "/dev", memfs("disk-dev")).is_err()
+            || table.mount_arc(&auth, "/", disk).is_err()
+            || table.mount_arc(&auth, "/file", memfs("disk-file")).is_err()
+            || table
+                .mount_arc(&auth, "/sub/deep", memfs("disk-deep"))
+                .is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let Some(root) = mount_at("/") else {
+            return TestResult::Fail("no root mount");
+        };
+        let ways = [("/dev", None), ("/file", None), ("/sub/deep", Some(&sub))];
+        for (path, between) in ways {
+            let Some(mount) = mount_at(path).filter(|mount| mount.path == path) else {
+                return TestResult::Fail("a mount is not there");
+            };
+            let walk = crate::ancestors_async(mount.root.clone(), mount.clone(), &*ns);
+            let Some(Ok(above)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("no way up from a mount on a disk root");
+            };
+            let [first, middle @ .., last] = above.as_slice() else {
+                return TestResult::Fail("the way up ended on the mount itself");
+            };
+            if first.1.id != mount.id || last.1.id != root.id || !Arc::ptr_eq(&last.0, &root.root) {
+                return TestResult::Fail("the way up does not end at the root");
+            }
+            // Without the mountpoint itself, which the mount hides.
+            let middle = middle
+                .iter()
+                .map(|(dir, _)| dir.directory().map(|dir| dir.ino()));
+            if !middle.eq(between.map(|dir| Some(dir.ino()))) {
+                return TestResult::Fail("wrong directories on the way up");
+            }
+        }
+
+        let Some(dev) = mount_at("/dev") else {
+            return TestResult::Fail("no mount at /dev");
+        };
+        let Some(walk) = pinned_walk(&ns, &dev, dev.root.clone(), &root, "../sub") else {
+            return TestResult::Fail("the walk did not complete");
+        };
+        if walk.mount.id != root.id || !matches!(walk.target, Some(PinnedTarget::Directory)) {
+            return TestResult::Fail(".. from /dev did not lead into the root filesystem");
+        }
+        // A name that the filesystem does have is no placeholder afterwards.
+        let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "sub/none") else {
+            return TestResult::Fail("the walk back did not complete");
+        };
+        let reached = walk.dir.directory().map(|dir| dir.ino());
+        if reached != Some(sub.ino()) || walk.dir.is_mountpoint_placeholder() {
+            return TestResult::Fail("a directory of the disk was replaced by a placeholder");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_mounts_on_a_disk_root_can_be_left
+);
+
+/// `..` stops at the root of the task (`path_equal(&nd->path, &nd->root)`), also
+/// where the filesystem gives each walk another dentry for that directory: from
+/// a directory below it, and from the root of a mount below it.
+fn smoke_dotdot_stops_at_a_root_with_another_dentry() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedStart};
+    use alloc::sync::Arc;
+    for cached in [true, false] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("jail-disk", &[]);
+        let Some(Ok(jail)) = poll_once_resolve(disk.root().mkdir("jail")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let Some(Ok(_)) = poll_once_resolve(jail.mkdir("dir")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let disk = Arc::new(DiskFs {
+            inner: disk,
+            cached,
+        });
+        let deep: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("jail-deep", &[]));
+        let table = ns.store();
+        if table.mount_arc(&auth, "/", disk).is_err()
+            || table.mount_arc(&auth, "/jail/dir/deep", deep).is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let (Some(root), Some(deep)) = (mount_at("/"), mount_at("/jail/dir/deep")) else {
+            return TestResult::Fail("a mount is not there");
+        };
+        let from_top = |path| {
+            pinned_walk(&ns, &root, root.root.clone(), &root, path)
+                .filter(|walk| walk.remaining.is_empty())
+                .map(|walk| PinnedStart {
+                    dentry: walk.dir,
+                    mount: walk.mount,
+                })
+        };
+        let (Some(pin), Some(dir)) = (from_top("jail"), from_top("jail/dir")) else {
+            return TestResult::Fail("a directory was not found");
+        };
+        if cached {
+            // For want of room, or because the name changed for a while.
+            let Some(top) = root.root.directory() else {
+                return TestResult::Fail("the root is no directory");
+            };
+            drop(crate::pathwalk::begin_path_mutation(&*top, &["jail"]));
+        }
+        let deep = PinnedStart {
+            dentry: deep.root.clone(),
+            mount: deep,
+        };
+        for (start, path) in [
+            (&dir, ".."),
+            (&dir, "../.."),
+            (&deep, "../.."),
+            (&deep, "../../.."),
+            (&deep, "../../../dir/../.."),
+        ] {
+            let walk = crate::resolve_pinned_async(
+                start.clone(),
+                pin.clone(),
+                path,
+                true,
+                crate::PinnedScope::default(),
+                &*ns,
+                None,
+            );
+            let Some(Ok(walk)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("the walk did not complete");
+            };
+            let reached = walk.dir.directory().map(|dir| dir.ino());
+            if walk.mount.id != root.id || reached != Some(jail.ino()) {
+                return TestResult::Fail(".. did not stop at the root of the task");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_stops_at_a_root_with_another_dentry
+);
+
+/// The kernel mounts `/tmp` and the like before the root. A mount on top of one
+/// of those is found by a walk, and led out of, whether or not the root has a
+/// directory there.
+fn smoke_pinned_walk_mount_stacked_on_one_made_before_the_root() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    for with_dirs in [false, true] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("stack-root", &[("marker", b"")]);
+        if with_dirs {
+            let Some(Ok(_)) = poll_once_resolve(disk.root().mkdir("tmp")) else {
+                return TestResult::Fail("mkdir failed");
+            };
+        }
+        let table = ns.store();
+        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        if table
+            .mount_arc(&auth, "/tmp", memfs("stack-first"))
+            .is_err()
+            || table
+                .mount_arc(&auth, "/mnt/boot", memfs("stack-boot"))
+                .is_err()
+            || table.mount_arc(&auth, "/", Arc::new(disk)).is_err()
+            || table.mount_arc(&auth, "/mnt", memfs("stack-mnt")).is_err()
+            || table
+                .mount_arc(&auth, "/tmp", memfs("stack-second"))
+                .is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let Some(root) = mount_at("/") else {
+            return TestResult::Fail("no root mount");
+        };
+        for (path, missing, up) in [
+            ("/tmp", "tmp/missing", "../marker"),
+            ("/mnt/boot", "mnt/boot/missing", "../../marker"),
+        ] {
+            let Some(mount) = mount_at(path).filter(|mount| mount.path == path) else {
+                return TestResult::Fail("a mount is not there");
+            };
+            let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, missing) else {
+                return TestResult::Fail("the walk down did not complete");
+            };
+            if walk.mount.id != mount.id || walk.remaining != ["missing"] {
+                return TestResult::Fail("the walk did not reach the mount on top");
+            }
+            let Some(walk) = pinned_walk(&ns, &mount, mount.root.clone(), &root, up) else {
+                return TestResult::Fail("the walk up did not complete");
+            };
+            if walk.mount.id != root.id || !walk.remaining.is_empty() {
+                return TestResult::Fail("the walk up did not reach the root");
+            }
+            let way = crate::ancestors_async(mount.root.clone(), mount, &*ns);
+            let Some(Ok(above)) = poll_once_resolve(way) else {
+                return TestResult::Fail("no way up from the mount");
+            };
+            if above.last().is_none_or(|(_, on)| on.id != root.id) {
+                return TestResult::Fail("the way up does not end at the root");
+            }
+        }
+
+        // They outlive the mount that was slid in beneath them.
+        let Some(second) = mount_at("/tmp") else {
+            return TestResult::Fail("no mount at /tmp");
+        };
+        if table.mount_arc(&auth, "/", memfs("stack-over")).is_err() || ns.unmount("/").is_err() {
+            return TestResult::Fail("mounting another root for a while failed");
+        }
+        let walk = pinned_walk(&ns, &root, root.root.clone(), &root, "tmp/missing");
+        if walk.is_none_or(|walk| walk.mount.id != second.id) {
+            return TestResult::Fail("the mount on top was lost with the other root");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_mount_stacked_on_one_made_before_the_root
 );
 
 // Fd-install primitive (`IoctlContext::reserve_fd` +

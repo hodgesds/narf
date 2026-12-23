@@ -294,10 +294,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// would make those durable while the bitmaps and descriptors they
     /// describe are still only in the log — a power cut then leaves e2fsck
     /// a superblock whose free counts disagree with the bitmaps. Instead
-    /// `f` is applied again to the running copy
-    /// ([`Ext2Volume::patch_running_sb`]), so the transaction's checkpoint
+    /// `f` is applied again to the running and committing copies
+    /// ([`Ext2Volume::patch_running_sb`]), so each transaction's commit
     /// keeps both its counters and this update.
+    ///
+    /// A commit's log and checkpoint I/O runs without `inode_update_lock`
+    /// or `allocation_lock`; this waits for it (`sb_lock`, taken first so
+    /// the allocators are not held up meanwhile), or the commit would
+    /// checkpoint the superblock copy it logged over this write, or leave
+    /// recovery one to replay over it.
     pub(crate) async fn sb_update(&self, mut f: impl FnMut(&mut [u8])) -> Result<(), FsError> {
+        let _commit = self.lock_sb_against_commit().await;
         let _guard = self.allocation_lock.lock().await;
         let mut bytes = [0u8; 1024];
         self.read_device(1024, &mut bytes).await?;

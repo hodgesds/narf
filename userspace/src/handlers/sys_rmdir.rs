@@ -71,7 +71,19 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
     let mut refused = None;
     let mut removed_from = None;
     let outcome = current_resolve_parent_absolute(path, |_fs, parent, leaf| {
-        if let Some((victim_uid, victim_gid, _)) = entry_owner(&*parent, leaf) {
+        // `may_lookup`, ahead of the victim's lookup.
+        if !parent.admits_caller() {
+            refused = Some(-EACCES);
+            return None;
+        }
+        let victim = match entry_owner(&*parent, leaf) {
+            Ok(victim) => victim,
+            Err(errno) => {
+                refused = Some(errno);
+                return None;
+            }
+        };
+        if let Some((victim_uid, victim_gid, _)) = victim {
             // `security_path_rmdir`.
             if let Err(errno) = crate::landlock::path_remove(task, path, &*parent, true) {
                 refused = Some(-errno);
@@ -81,8 +93,11 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
                 refused = Some(errno);
                 return None;
             }
-        } else if crate::landlock::restricts_files(task) {
-            // Nobody checked the removal of what may be there by now.
+        } else if crate::landlock::restricts_files(task)
+            || parent.mode_check() != narf_filesystem::ModeCheck::Vfs
+        {
+            // Nobody checked the removal of what may be there by now: a
+            // server is not asked to remove a name that it did not have.
             refused = Some(-ENOENT);
             return None;
         }

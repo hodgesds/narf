@@ -1683,6 +1683,9 @@ pub fn resolve_exec_file(
         poll_io_to_completion(found).and_then(|r| r.ok())
     })
     .flatten()?;
+    if !file.admits_caller() {
+        return None;
+    }
     // `open_exec` goes through `->open`: the directory the file was found
     // in checks it (`fscrypt_file_open`, see `DirOps::check_open_child`).
     // A refusal fails the load as a missing file does.

@@ -62,29 +62,53 @@ pub fn calc_load(load: u64, exp: u64, active: u64) -> u64 {
     newload / FIXED_1
 }
 
-/// `fixed_power_int`: `x^n` in fixed point with `frac_bits` fraction bits,
-/// rounding each product.
-fn fixed_power_int(mut x: u64, frac_bits: u32, mut n: u64) -> u64 {
-    let mut result = 1u64 << frac_bits;
+/// Fraction bits carried through the bulk exponentiation in
+/// [`calc_load_n`]. The 11-bit `FSHIFT` quantum is too coarse once the
+/// decay factor is raised to a power: each rounded product moves the
+/// bulk result by whole `FIXED_1` units (18 of them over 12 windows at
+/// `EXP_5`), where carrying 32 fraction bits keeps it within the
+/// per-window rounding the stepped form accumulates.
+const BULK_FRAC_BITS: u32 = 32;
+
+/// `fixed_power_int`: `x^n` in fixed point with [`BULK_FRAC_BITS`]
+/// fraction bits, rounding each product. `x` arrives in `FSHIFT` fixed
+/// point and is widened exactly; products are `u128` so the widened
+/// operands cannot overflow.
+fn fixed_power_int(exp: u64, mut n: u64) -> u64 {
+    let mut x = (exp.min(FIXED_1) as u128) << (BULK_FRAC_BITS - FSHIFT);
+    let mut result: u128 = 1 << BULK_FRAC_BITS;
+    let round: u128 = 1 << (BULK_FRAC_BITS - 1);
     if n != 0 {
         loop {
             if n & 1 != 0 {
-                result = (result.saturating_mul(x) + (1 << (frac_bits - 1))) >> frac_bits;
+                result = (result * x + round) >> BULK_FRAC_BITS;
             }
             n >>= 1;
             if n == 0 {
                 break;
             }
-            x = (x.saturating_mul(x) + (1 << (frac_bits - 1))) >> frac_bits;
+            x = (x * x + round) >> BULK_FRAC_BITS;
         }
     }
-    result
+    result as u64
 }
 
-/// `calc_load_n`: `n` decay steps at the same `active`, in one.
+/// `calc_load_n`: `n` decay steps at the same `active`, in one. The
+/// decay factor is exponentiated at [`BULK_FRAC_BITS`] precision and
+/// applied in `u128`, so the bulk form tracks `n` stepped
+/// [`calc_load`] windows to their accumulated rounding instead of
+/// straying by the 11-bit quantum. One window is `calc_load` itself
+/// (the widened factor is exact and the rising-average round-up is
+/// the same ceiling), and none changes nothing.
 #[inline]
 pub fn calc_load_n(load: u64, exp: u64, active: u64, n: u64) -> u64 {
-    calc_load(load, fixed_power_int(exp, FSHIFT, n), active)
+    let decay = fixed_power_int(exp, n) as u128;
+    let unit: u128 = 1 << BULK_FRAC_BITS;
+    let mut newload = load as u128 * decay + active as u128 * (unit - decay);
+    if active >= load {
+        newload += unit - 1;
+    }
+    (newload / unit) as u64
 }
 
 /// The runnable count as `calc_global_load` samples it, `FIXED_1` units.

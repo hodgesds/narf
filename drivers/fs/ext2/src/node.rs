@@ -92,9 +92,19 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// place on the superblock's dirty-inode lists). `mapping` is built over
     /// it, so dirtying a page dirties the inode.
     wb: Arc<WbInode>,
-    /// On the running transaction's ordered-data list
-    /// (`Ext2Volume::ordered_add`).
-    ordered: core::sync::atomic::AtomicBool,
+    /// The bytes of this inode the running transaction's ordered-data list
+    /// holds (`jbd2_inode`'s `i_dirty_start..=i_dirty_end`), or `None`
+    /// while it is not on the list (`Ext2Volume::ordered_add`).
+    ordered: IrqSafeSpinLock<Option<(u64, u64)>>,
+    /// The last journal transaction that changed this inode (`i_sync_tid`),
+    /// and the last that changed what its data reads back as: size, block
+    /// map, an extent's written state (`i_datasync_tid`). `fsync` and
+    /// `fdatasync` wait for that one transaction only.
+    sync_tid: core::sync::atomic::AtomicU32,
+    datasync_tid: core::sync::atomic::AtomicU32,
+    /// Block-map changes recorded against this inode
+    /// ([`Self::note_transaction`] with `datasync`).
+    remaps: core::sync::atomic::AtomicU64,
     /// Its last link went while this node was live (Linux: `i_nlink == 0`
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
@@ -137,12 +147,19 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Arc::new_cyclic(|self_weak: &Weak<Self>| {
             let ops: Weak<dyn InodeWritebackOps> = self_weak.clone();
             let wb = volume.new_wb_inode(inode_no, ops);
+            // `ext4_iget`: an inode read in may have changed in the running
+            // transaction under a node since dropped, so it starts out
+            // waiting for that one.
+            let tid = volume.journal_running_tid();
             Self {
                 inode_no,
                 self_weak: self_weak.clone(),
                 mapping: FileMapping::with_host(wb.clone()),
                 wb,
-                ordered: core::sync::atomic::AtomicBool::new(false),
+                ordered: IrqSafeSpinLock::new(None),
+                sync_tid: core::sync::atomic::AtomicU32::new(tid),
+                datasync_tid: core::sync::atomic::AtomicU32::new(tid),
+                remaps: core::sync::atomic::AtomicU64::new(0),
                 orphaned: core::sync::atomic::AtomicBool::new(false),
                 swapfile: core::sync::atomic::AtomicBool::new(false),
                 crypt: IrqSafeSpinLock::new(None),
@@ -154,6 +171,29 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 volume,
             }
         })
+    }
+
+    /// `ext4_update_inode_fsync_trans`: this inode changed in transaction
+    /// `tid`, after the change landed in it; `datasync` when the change is
+    /// one `fdatasync` must make durable.
+    pub(crate) fn note_transaction(&self, tid: u32, datasync: bool) {
+        use core::sync::atomic::Ordering;
+        // Only forward: tids wrap, so compare as jbd2's `tid_gt` does.
+        let raise = |slot: &core::sync::atomic::AtomicU32| {
+            let _ = slot.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                ((tid.wrapping_sub(held) as i32) > 0).then_some(tid)
+            });
+        };
+        raise(&self.sync_tid);
+        if datasync {
+            raise(&self.datasync_tid);
+            self.remaps.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// How many block-map changes have been recorded against this inode.
+    pub(crate) fn remaps(&self) -> u64 {
+        self.remaps.load(core::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the inode's release waits for this node's drop.
@@ -278,7 +318,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             atime_ns: inode.map_or(0, |i| i.atime_ns()),
             ctime_ns: inode.map_or(0, |i| i.ctime_ns()),
             mtime_ns: inode.map_or(0, |i| i.mtime_ns()),
-            ..Default::default()
+            // `ext4_iget` → `set_nlink(i_links_count)`: 0 for an unlinked
+            // file still open, 1 for a directory past `dir_nlink`'s limit.
+            nlink: inode.map_or(0, |i| u32::from(i.links_count)),
+            tracked: inode.is_some(),
         }
     }
 
@@ -478,8 +521,21 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     }
 
     /// `block_truncate_page` + `truncate_inode_partial_folio`: zero the
-    /// bytes from `new_size` to the end of its page in the cache and write
-    /// the block(s) of that page from `new_size` on to the disk.
+    /// bytes from `new_size` to the end of its page in the cache, and on
+    /// the device the rest of the block holding `new_size`, so a later
+    /// extension reads zeros there rather than the old bytes.
+    ///
+    /// With a journal that block, when mapped, becomes dirty in the cache
+    /// and ordered data of the running transaction
+    /// (`__ext4_block_zero_page_range`: `mark_buffer_dirty` +
+    /// `ext4_jbd2_inode_add_write`), so it is on the device before the new
+    /// size commits. Written in place instead, it needed that size
+    /// committed first, a forced commit per truncate, or a crash could
+    /// leave the old size over zeroed bytes; Linux leaves that window open
+    /// only to writeback racing the commit, as for any overwrite. A size
+    /// on a block boundary, or a hole under it, leaves nothing to zero on
+    /// the device. Without a journal there is no commit to order it by:
+    /// the page is written from `new_size` on at once.
     async fn zero_tail_after(&self, inode: &mut Inode, new_size: u64) -> Result<(), FsError> {
         let in_page = (new_size % PAGE_SIZE as u64) as usize;
         if in_page == 0 {
@@ -493,6 +549,15 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             }
         };
         folio.zero(in_page, PAGE_SIZE - in_page);
+        if self.volume.journaling() {
+            let bs = self.volume.block_size() as u64;
+            if new_size % bs != 0 && self.volume.map_block(inode, new_size / bs).await? != 0 {
+                self.mapping.mark_dirty(page);
+                let start = page * PAGE_SIZE as u64;
+                self.queue_ordered_range(start, start + PAGE_SIZE as u64 - 1);
+            }
+            return Ok(());
+        }
         let inode_no = self.inode_no;
         let key = self.contents_key().await?;
         self.volume
@@ -828,15 +893,58 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Some((start, end))
     }
 
-    /// `ext4_jbd2_inode_add_write`: blocks were allocated, or an unwritten
-    /// extent converted, under data this inode only has in its page
-    /// cache. On a journaled volume the running transaction now
-    /// references them, so the data must reach the device before it
-    /// commits.
+    /// `ext4_jbd2_inode_add_write` over the whole file.
     pub(crate) fn queue_ordered(&self) {
-        use core::sync::atomic::Ordering;
-        if self.volume.journaling() && !self.ordered.swap(true, Ordering::AcqRel) {
+        self.queue_ordered_range(0, u64::MAX);
+    }
+
+    /// `ext4_jbd2_inode_add_write(handle, inode, start, len)`: blocks were
+    /// allocated, or an unwritten extent converted, under bytes
+    /// `start..=end` that this inode only has in its page cache. On a
+    /// journaled volume the running transaction now references them, so
+    /// that data must reach the device before it commits. The inode's
+    /// range grows to cover every such write of the transaction.
+    pub(crate) fn queue_ordered_range(&self, start: u64, end: u64) {
+        if !self.volume.journaling() {
+            return;
+        }
+        let first = {
+            let mut range = self.ordered.lock();
+            let first = range.is_none();
+            *range = Some(range.map_or((start, end), |(lo, hi)| (lo.min(start), hi.max(end))));
+            first
+        };
+        if first {
             self.volume.ordered_add(self.self_weak.clone());
+        }
+    }
+
+    /// The ordered-data range, for writing it ahead of the commit.
+    fn ordered_range(&self) -> Option<(u64, u64)> {
+        *self.ordered.lock()
+    }
+
+    /// `journal_submit_data_buffers` started early, without
+    /// `inode_update_lock`: write this inode's ordered range through
+    /// ordinary writeback and wait for it, so the commit's own pass under
+    /// the lock finds it clean. A failed page stays recorded on the
+    /// mapping, for that pass and for `fsync`.
+    pub(crate) async fn prewrite_ordered(&self) {
+        let Some((start, end)) = self.ordered_range() else {
+            return;
+        };
+        if self
+            .cached_inode()
+            .is_some_and(|inode| inode.links_count == 0)
+        {
+            return;
+        }
+        let page = PAGE_SIZE as u64;
+        let result = writeback::filemap_fdatawrite_range(&self.wb, start, end).await;
+        if !matches!(result, Err(FsError::Io(_))) {
+            self.mapping
+                .wait_writeback_range(start / page, (end / page).saturating_add(1))
+                .await;
         }
     }
 
@@ -845,8 +953,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// write is recorded on the mapping for `fsync` and also returned, so
     /// the commit can honour `data_err=abort`.
     pub(crate) async fn write_ordered_data(&self) -> Result<(), FsError> {
-        self.ordered
-            .store(false, core::sync::atomic::Ordering::Release);
+        let Some((start, end)) = self.ordered.lock().take() else {
+            return Ok(());
+        };
+        let page = PAGE_SIZE as u64;
+        let (first_page, end_page) = (start / page, (end / page).saturating_add(1));
         // An inode whose last link is gone needs no ordered data:
         // the transaction being committed either deletes it or
         // records it as an orphan, and a crash leaves orphan
@@ -866,10 +977,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .cached_inode()
             .is_some_and(|inode| inode.links_count == 0)
         {
-            self.mapping.wait_writeback_range(0, u64::MAX).await;
+            self.mapping
+                .wait_writeback_range(first_page, end_page)
+                .await;
             return Ok(());
         }
-        let mut wbc = WritebackControl::sync_range(0, u64::MAX);
+        let mut wbc = WritebackControl::sync_range(start, end);
         // A failed page is recorded on the mapping for `fsync` to report.
         let written = self.writepages_locked(&mut wbc).await;
         // `journal_finish_inode_data_buffers` (`filemap_fdatawait`): a
@@ -883,7 +996,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // would leave the committed file pointing at stale bytes.
         // The in-flight writer needs no volume lock to finish, so
         // waiting here under `inode_update_lock` cannot deadlock it.
-        self.mapping.wait_writeback_range(0, u64::MAX).await;
+        self.mapping
+            .wait_writeback_range(first_page, end_page)
+            .await;
         // A folio that was already in flight when the commit started
         // reports only through the mapping; surface that too, then put
         // it back so the next `fsync` still reports it once.
@@ -1075,6 +1190,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             return Err(FsError::InvalidPath);
         }
         let before = inode;
+        let remaps = self.remaps();
         let result = self.write_file(&mut inode, offset, buf).await;
         // A modifying write updates mtime and ctime (Linux `file_modified`
         // -> `file_update_time`): even an in-place overwrite over blocks
@@ -1095,19 +1211,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             || inode.size != before.size
             || inode.ctime != before.ctime
             || inode.mtime != before.mtime;
-        if wrote > 0 {
-            // `data=ordered` at inode granularity: queue on every buffered
-            // write, not only an allocating one. Converting an unwritten
-            // extent in an external leaf block changes neither `i_blocks`
-            // nor the inode's root, so `allocated` misses it, yet the
-            // running transaction now makes the block's contents file
-            // data — committing it before the dirty page is written
-            // exposes the zero-fill (or stale bytes) after a crash,
-            // where Linux's `ext4_jbd2_inode_add_write` orders the data
-            // of every buffer the write allocated or converted. The
-            // queue is deduplicated per transaction, and the commit
-            // writes this inode's dirty pages either way once queued.
-            self.queue_ordered();
+        // `data=ordered` for what this write allocated or converted
+        // (`ext4_map_blocks` adds a new mapping's range to the
+        // transaction): the running transaction now makes those blocks
+        // file data, so committing it before the dirty pages are written
+        // would expose the zero-fill (or stale bytes) after a crash. An
+        // unwritten extent converted in an external leaf changes neither
+        // `i_blocks` nor the inode's root; the leaf write records it in
+        // `remaps`. A plain overwrite of written blocks orders nothing:
+        // the committed block map already names them, so a commit — say,
+        // another file's `fsync` — has no reason to write those pages.
+        if wrote > 0 && (allocated || self.remaps() != remaps) {
+            self.queue_ordered_range(offset, offset + wrote as u64 - 1);
         }
         // On a journaled volume the inode goes to the journal with the
         // write, so the metadata is ordered against the data. On a
@@ -1422,17 +1537,45 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     }
 
     /// `ext4_sync_file`: write this inode's dirty pages in the range and
-    /// wait for them (`file_write_and_wait_range`), persist the inode
-    /// itself, then commit the journal and flush the device's volatile
-    /// cache so data and inode are durable. The inode step is not
-    /// optional: on a non-journaled volume an allocating write defers
-    /// size and block map to writeback, and writing the pages alone
-    /// leaves the on-disk inode pointing at the old tree.
-    fn fsync_range<'a>(&'a self, start: u64, end: u64, _data_only: bool) -> FsFuture<'a, ()> {
+    /// wait for them (`file_write_and_wait_range`), then make the inode
+    /// durable and flush the device's volatile cache.
+    ///
+    /// Without a journal the inode step is `sync_inode_metadata`: an
+    /// allocating write defers size and block map to writeback, and writing
+    /// the pages alone leaves the on-disk inode pointing at the old tree.
+    /// Then everything commits, as for a directory or other non-regular
+    /// file (`ext4_force_commit`).
+    ///
+    /// A journaled regular file's inode changes are in the journal already
+    /// (`ext4_fsync_journal`): only the transaction that last changed it —
+    /// for `fdatasync`, the last that changed its size or block map — has
+    /// to commit, and none does when it has. The exception is an mmap
+    /// store's times, which fault context leaves `I_DIRTY_SYNC` for
+    /// `->write_inode`; that is written first, and only when dirty, so the
+    /// flusher's pass over this inode is not waited out for nothing.
+    fn fsync_range<'a>(&'a self, start: u64, end: u64, data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            use core::sync::atomic::Ordering;
             writeback::filemap_write_and_wait_range(&self.wb, start, end).await?;
-            writeback::sync_inode_metadata(&self.wb, true).await?;
-            self.volume.sync_metadata().await
+            let regular = self.cached_inode().is_some_and(|inode| inode.is_regular());
+            if !self.volume.journaling() || !regular {
+                writeback::sync_inode_metadata(&self.wb, true).await?;
+                return self.volume.sync_metadata().await;
+            }
+            let pending = if data_only {
+                I_DIRTY_DATASYNC
+            } else {
+                I_DIRTY_SYNC | I_DIRTY_DATASYNC
+            };
+            if self.wb.state() & pending != 0 {
+                writeback::sync_inode_metadata(&self.wb, true).await?;
+            }
+            let tid = if data_only {
+                self.datasync_tid.load(Ordering::SeqCst)
+            } else {
+                self.sync_tid.load(Ordering::SeqCst)
+            };
+            self.volume.journal_complete(tid).await
         })
     }
 
@@ -1747,13 +1890,15 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     return Err(error);
                 }
             }
-            // A linked shrink is recorded on the orphan
-            // list before any block is freed, with the new
-            // i_size committed first (#3587, Linux
-            // ext4_truncate): a crash mid-free is finished
-            // to i_size by orphan_cleanup at the next
-            // mount, instead of leaving freed blocks still
-            // mapped. Growing needs no record.
+            // A linked shrink is recorded on the orphan list, with the new
+            // i_size, before any block is freed (#3587, Linux
+            // `ext4_setattr` -> `ext4_orphan_add`): in the transaction of
+            // the first frees, or an earlier one when a large truncate
+            // commits between chunks, so a crash mid-free is finished to
+            // i_size by orphan_cleanup at the next mount instead of leaving
+            // freed blocks still mapped. Nothing has to commit first: the
+            // tail zeroing below is ordered data of the same transaction.
+            // Growing needs no record.
             let orphaned = len < old_size && inode.links_count != 0;
             if orphaned {
                 inode.size = new_size;
@@ -1762,10 +1907,6 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     return Err(error);
                 }
                 if let Err(error) = self.volume.write_inode(inode_no, &inode).await {
-                    self.set_cached_inode(inode);
-                    return Err(error);
-                }
-                if let Err(error) = self.volume.journal_commit().await {
                     self.set_cached_inode(inode);
                     return Err(error);
                 }
@@ -1780,11 +1921,10 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 inode.size = new_size;
             }
             if len < old_size {
-                // `ext2_setsize` -> `block_truncate_page`: zero the rest of
-                // the block holding the new EOF, in the cache and on disk,
-                // so a later extension reads zeros there rather than the old
-                // bytes. Done before the size shrinks in the cached inode so
-                // the page still fills with the pre-truncate contents.
+                // `ext2_setsize` / `ext4_truncate` -> `block_truncate_page`:
+                // zero the rest of the block holding the new EOF. Done
+                // before the size shrinks in the cached inode so the page
+                // still fills with the pre-truncate contents.
                 if let Err(error) = self.zero_tail_after(&mut inode, len).await {
                     self.set_cached_inode(inode);
                     return Err(error);
@@ -2147,93 +2287,15 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// is read in hash order from hash positions instead, as
     /// `ext4_dx_readdir` reads it: a leaf split moves records, so their
     /// offsets do not last (`Ext2Volume::dx_readdir`).
+    ///
+    /// No lock is held (Linux holds the directory's `i_rwsem` shared): a
+    /// read a change to this directory overlapped is made again
+    /// (`Ext2Volume::dir_read`).
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
-        Box::pin(async move {
-            let inode = self.load_inode().await?;
-            let from = if pos <= DIR_POS_FIRST { 0 } else { pos };
-            let mut out: Vec<ReaddirEntry> = Vec::new();
-            if max == 0 {
-                return Ok(out);
-            }
-            let crypt = self.crypt_state_for(&inode).await?;
-            let encrypted = !matches!(crypt, Crypt::Plain);
-            let mut crypt_error = None;
-            let mut unknown_types = Vec::new();
-            let mut push = |name: &str, ino: u32, ft: u8, next: u64| {
-                let file_type = match ft {
-                    ftype::DIR => FileType::Dir,
-                    ftype::SYMLINK => FileType::Symlink,
-                    ftype::SOCK => FileType::Socket,
-                    ftype::REGULAR => FileType::File,
-                    // Without the filetype feature the record carries only
-                    // the inode number and name length.
-                    ftype::UNKNOWN => {
-                        unknown_types.push((out.len(), ino));
-                        FileType::File
-                    }
-                    _ => FileType::File,
-                };
-                out.push(ReaddirEntry {
-                    name: String::from(name),
-                    file_type,
-                    next,
-                });
-                out.len() < max
-            };
-            let indexed =
-                self.volume.superblock.feature_compat & compat::DIR_INDEX != 0 && inode.is_htree();
-            let hashed = if indexed {
-                self.volume
-                    .dx_readdir(self.inode_no, &inode, pos, max, encrypted)
-                    .await?
-            } else {
-                None
-            };
-            match hashed {
-                Some(names) => {
-                    for (name, next) in names {
-                        let shown = match Self::user_name(
-                            &crypt,
-                            &name.name,
-                            (name.hash.hash, name.hash.minor),
-                        ) {
-                            Ok(shown) => shown,
-                            Err(error) => return Err(error),
-                        };
-                        if let Some(shown) = shown {
-                            if !push(&shown, name.inode, name.file_type, next) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                // `ext4_readdir` of an encrypted directory read linearly:
-                // no-key names carry a zero dirhash.
-                None if encrypted => {
-                    self.walk_dir_raw_from(
-                        &inode,
-                        from,
-                        |raw, ino, ft, next| match Self::user_name(&crypt, raw, (0, 0)) {
-                            Ok(Some(shown)) => push(&shown, ino, ft, next),
-                            Ok(None) => true,
-                            Err(error) => {
-                                crypt_error = Some(error);
-                                false
-                            }
-                        },
-                    )
-                    .await?
-                }
-                None => self.walk_dir_from(&inode, from, push).await?,
-            }
-            if let Some(error) = crypt_error {
-                return Err(error);
-            }
-            for (index, ino) in unknown_types {
-                out[index].file_type = Self::inode_file_type(&self.volume.read_inode(ino).await?);
-            }
-            Ok(out)
-        })
+        Box::pin(
+            self.volume
+                .dir_read(self.inode_no, move || self.readdir_once(pos, max)),
+        )
     }
 
     fn dir_mode(&self) -> u16 {
@@ -2377,7 +2439,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// ancestry); `dir_rename` moves the dirent, replaces a victim (an empty
     /// directory only), and rebalances link counts and a moved directory's
     /// `..`. Without this every cross-directory move on ext2/ext4 fell back to
-    /// EXDEV (directories) or a link+unlink emulation (files).
+    /// EXDEV (directories) or a link+unlink emulation (files). A
+    /// `RENAME_NOREPLACE` rename comes here within one directory too, so the
+    /// flag reaches `dir_rename`.
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,
@@ -2403,19 +2467,12 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let old_parent = self.state.lock().inode_no;
             let new_node = self.volume.iget(new_parent).await?;
             let (old_disk, new_disk) = self.prepare_rename(old_name, &new_node, new_name).await?;
-            if flags & RENAME_NOREPLACE != 0 {
-                let new_parent_inode = self.volume.read_inode(new_parent).await?;
-                if self
-                    .volume
-                    .dir_lookup(new_parent, &new_parent_inode, &new_disk)
-                    .await
-                    .is_ok()
-                {
-                    return Err(FsError::AlreadyExists);
-                }
-            }
+            // RENAME_NOREPLACE is decided under the update lock: a look
+            // here, before it, missed a name created in between and the
+            // rename replaced it.
+            let noreplace = flags & RENAME_NOREPLACE != 0;
             self.volume
-                .dir_rename(old_parent, &old_disk, new_parent, &new_disk)
+                .dir_rename(old_parent, &old_disk, new_parent, &new_disk, noreplace)
                 .await
         })
     }
@@ -2434,7 +2491,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let parent_ino = self.state.lock().inode_no;
             let (old_disk, new_disk) = self.prepare_rename(old_name, self, new_name).await?;
             self.volume
-                .dir_rename(parent_ino, &old_disk, parent_ino, &new_disk)
+                .dir_rename(parent_ino, &old_disk, parent_ino, &new_disk, false)
                 .await
         })
     }
@@ -2500,6 +2557,94 @@ const XATTR_CREATE: u32 = 1;
 const XATTR_REPLACE: u32 = 2;
 
 impl<B: BlockDevice + 'static> Ext2Node<B> {
+    /// [`DirOps::readdir_async`], once, whatever changes meanwhile.
+    async fn readdir_once(&self, pos: u64, max: usize) -> Result<Vec<ReaddirEntry>, FsError> {
+        let inode = self.load_inode().await?;
+        #[cfg(feature = "test-hooks")]
+        crate::volume::dir_seq::test_hooks::dir_read_pause_point(self.inode_no).await;
+        let from = if pos <= DIR_POS_FIRST { 0 } else { pos };
+        let mut out: Vec<ReaddirEntry> = Vec::new();
+        if max == 0 {
+            return Ok(out);
+        }
+        let crypt = self.crypt_state_for(&inode).await?;
+        let encrypted = !matches!(crypt, Crypt::Plain);
+        let mut crypt_error = None;
+        let mut unknown_types = Vec::new();
+        let mut push = |name: &str, ino: u32, ft: u8, next: u64| {
+            let file_type = match ft {
+                ftype::DIR => FileType::Dir,
+                ftype::SYMLINK => FileType::Symlink,
+                ftype::SOCK => FileType::Socket,
+                ftype::REGULAR => FileType::File,
+                // Without the filetype feature the record carries only
+                // the inode number and name length.
+                ftype::UNKNOWN => {
+                    unknown_types.push((out.len(), ino));
+                    FileType::File
+                }
+                _ => FileType::File,
+            };
+            out.push(ReaddirEntry {
+                name: String::from(name),
+                file_type,
+                next,
+            });
+            out.len() < max
+        };
+        let indexed =
+            self.volume.superblock.feature_compat & compat::DIR_INDEX != 0 && inode.is_htree();
+        let hashed = if indexed {
+            self.volume
+                .dx_readdir(self.inode_no, &inode, pos, max, encrypted)
+                .await?
+        } else {
+            None
+        };
+        match hashed {
+            Some(names) => {
+                for (name, next) in names {
+                    let shown = match Self::user_name(
+                        &crypt,
+                        &name.name,
+                        (name.hash.hash, name.hash.minor),
+                    ) {
+                        Ok(shown) => shown,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(shown) = shown {
+                        if !push(&shown, name.inode, name.file_type, next) {
+                            break;
+                        }
+                    }
+                }
+            }
+            // `ext4_readdir` of an encrypted directory read linearly:
+            // no-key names carry a zero dirhash.
+            None if encrypted => {
+                self.walk_dir_raw_from(&inode, from, |raw, ino, ft, next| {
+                    match Self::user_name(&crypt, raw, (0, 0)) {
+                        Ok(Some(shown)) => push(&shown, ino, ft, next),
+                        Ok(None) => true,
+                        Err(error) => {
+                            crypt_error = Some(error);
+                            false
+                        }
+                    }
+                })
+                .await?
+            }
+            None => self.walk_dir_from(&inode, from, push).await?,
+        }
+        if let Some(error) = crypt_error {
+            return Err(error);
+        }
+        for (index, ino) in unknown_types {
+            out[index].file_type = Self::inode_file_type(&self.volume.read_inode(ino).await?);
+        }
+        Ok(out)
+    }
+
     async fn xattr_get(&self, name: &str) -> Result<Vec<u8>, FsError> {
         use super::volume::xattr;
         let (index, suffix) = xattr::split_name(name).ok_or(FsError::Unsupported)?;

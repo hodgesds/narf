@@ -17,6 +17,9 @@ path = "src/lib.rs"
 # ext2/ext3 names and the root-mount ext factory stay built-in:
 # module types are never root candidates. Off in normal builds.
 ext4-module-only = []
+# Pause points for the host harness (`narf-ext4-host`,
+# `volume::dir_seq::test_hooks`). Never in a kernel build.
+test-hooks = []
 
 [dependencies]
 narf-lib          = { path = "../../../lib" }

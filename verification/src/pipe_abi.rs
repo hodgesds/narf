@@ -92,6 +92,8 @@ fn smoke_pipe_linux_abi_userspace() -> TestResult {
     let id = pending.task_id();
     narf_userspace::handlers::register_pid_task_mapping(pid, id.raw());
     pending.spawn();
+    // As `mmget` does, so that the exit leaves the result page mapped.
+    let user = address_space.mmget_not_zero();
     narf_scheduler::run_until_empty();
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the harness root remains live throughout this smoke.
@@ -106,13 +108,15 @@ fn smoke_pipe_linux_abi_userspace() -> TestResult {
     let exited = narf_userspace::task::task_has_exited(id.raw());
     let result = address_space
         .lookup(narf_memory::VirtAddr::new(0x0000_5001_0000_0000))
-        .expect("result mapping remains live")
-        .backing_at(0);
-    // SAFETY: address_space retains the current (possibly COW-split) result
-    // frame after the task exits.
+        .map(|region| region.backing_at(0));
     // Only the fixture's final success path writes this marker. An early
     // exit, signal, assertion, or panic cannot be mistaken for success.
-    let completed = unsafe { result.kernel_ptr::<u64>().read_volatile() };
+    let completed = result.map(|result| {
+        // SAFETY: `user` keeps the current (possibly COW-split) result frame
+        // after the task exits.
+        unsafe { result.kernel_ptr::<u64>().read_volatile() }
+    });
+    drop(user);
     narf_scheduler::__test_clear_published_address_space(id);
     narf_scheduler::__reset_queues_for_test();
     narf_userspace::task::release_task(id.raw());
@@ -124,7 +128,9 @@ fn smoke_pipe_linux_abi_userspace() -> TestResult {
     narf_userspace::handlers::__test_reset_task_id_lookup();
     if !exited {
         TestResult::Fail("pipe userspace fixture did not exit")
-    } else if completed != 0x5049_5045_5041_5353 {
+    } else if completed.is_none() {
+        TestResult::Fail("pipe userspace fixture left no result (see pipe-abi FAIL)")
+    } else if completed != Some(0x5049_5045_5041_5353) {
         TestResult::Fail("pipe userspace fixture failed (see pipe-abi FAIL)")
     } else {
         TestResult::Pass

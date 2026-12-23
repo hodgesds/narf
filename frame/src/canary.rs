@@ -75,9 +75,17 @@ pub const X86_64_CANARY_OFFSET: u64 = 0x28;
 /// function call. If init is skipped, the static initialiser
 /// (`0xDEAD_C0DE_DEAD_C0DE`) leaves a constant in place — better than
 /// a zero, but trivial for an attacker who can read the kernel image.
+///
+/// Never again after that: a protected function that a CPU is in, or that a
+/// task is parked in, has the old value in its frame, and would end in
+/// [`__stack_chk_fail`].
 pub fn init_global_canary() {
-    let v = fresh_value();
-    __stack_chk_guard.store(v, Ordering::Release);
+    seed(&__stack_chk_guard);
+}
+
+/// Store a fresh canary in `guard`.
+fn seed(guard: &AtomicU64) {
+    guard.store(fresh_value(), Ordering::Release);
 }
 
 /// Pull a fresh 64-bit canary value. Routes through
@@ -184,13 +192,20 @@ kernel_test_in!(
 
 fn smoke_canary_init_moves_off_sentinel() -> TestResult {
     let sentinel = 0xDEAD_C0DE_DEAD_C0DE;
-    init_global_canary();
-    let v = current_global();
+    // Not the live guard, which the functions that the other CPUs are in
+    // still compare with ([`init_global_canary`]).
+    let guard = AtomicU64::new(sentinel);
+    seed(&guard);
+    let v = guard.load(Ordering::Acquire);
     if v == sentinel {
-        return TestResult::Fail("global canary still at sentinel after init");
+        return TestResult::Fail("canary still at sentinel after init");
     }
     if v & 0xFF != 0 {
-        return TestResult::Fail("global canary low byte should be cleared");
+        return TestResult::Fail("canary low byte should be cleared");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if current_global() == sentinel {
+        return TestResult::Fail("boot left the global canary at the sentinel");
     }
     TestResult::Pass
 }

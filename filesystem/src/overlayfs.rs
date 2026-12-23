@@ -172,6 +172,11 @@ struct OverlayMount {
     upper: Option<Arc<dyn DirOps>>,
     /// The lower layers' roots, where a [`Redirect::FromRoot`] starts.
     root_lowers: Vec<Layer>,
+    /// Whether every layer admits the mounter ([`DirOps::admits_caller`]).
+    /// Whoever uses the overlay, its layers are used with the mounter's
+    /// credential (`ovl_permission`, `ovl_override_creds`). The overlay's own
+    /// mode check is the VFS's, whatever a layer's [`DirOps::mode_check`] is.
+    admitted: bool,
     /// Held while a directory is copied up or a name is created, renamed or
     /// removed, so none of them sees a name, or an [`UpperDir`]'s place in the
     /// tree, change under it.
@@ -920,8 +925,12 @@ impl OverlayFs {
         opts: OverlayOpts,
         access: LayerAccess,
     ) -> (Arc<OverlayMount>, Arc<UpperDir>) {
+        let admitted = (upper.iter())
+            .chain(root_lowers.iter().map(|lower| &lower.dir))
+            .all(|dir| dir.admits_caller());
         let mount = Arc::new(OverlayMount {
             opts,
+            admitted,
             upper: upper.clone(),
             root_lowers,
             layout: Mutex::new(()),
@@ -1968,6 +1977,10 @@ impl DirOps for OverlayDir {
             && (self.mount.upper.as_ref()).is_none_or(|upper| upper.can_own(uid, gid))
     }
 
+    fn admits_caller(&self) -> bool {
+        self.mount.admitted
+    }
+
     fn ino(&self) -> u64 {
         self.upper_dir().map_or_else(
             || self.lowers.first().map_or(0, |lower| lower.dir.ino()),
@@ -2495,6 +2508,17 @@ impl OverlayFile {
         self.copied_up().unwrap_or_else(|| Arc::clone(&self.lower))
     }
 
+    /// The file that takes an ioctl: only a special file, whose driver does.
+    /// `ovl_file_operations` has no `.unlocked_ioctl`, and a filesystem's own
+    /// ioctl could change the lower file. LINUX-GAP: a file that was in the
+    /// upper layer when it was looked up is that layer's own, and takes them.
+    fn ioctl_file(&self) -> Result<Arc<dyn FileOps>, FsError> {
+        match self.lower.stat().mode.file_type {
+            FileType::File => Err(FsError::Unsupported),
+            _ => Ok(self.active()),
+        }
+    }
+
     async fn copy_regular_data(
         lower: &dyn FileOps,
         upper: &dyn FileOps,
@@ -2709,13 +2733,21 @@ impl OverlayFile {
             None
         };
         if mtime_ns.is_some() {
-            upper.set_times(None, mtime_ns)?;
+            match upper.set_times_async(None, mtime_ns).await {
+                // ext4 cannot store one yet, and `utimensat` lets that pass too.
+                Ok(()) | Err(FsError::Unsupported) => {}
+                Err(error) => return Err(error),
+            }
         }
         self.copy_xattrs(upper, owners).await
     }
 }
 
 impl FileOps for OverlayFile {
+    fn admits_caller(&self) -> bool {
+        self.mount.admitted
+    }
+
     fn fs_stack_depth(&self) -> u32 {
         self.mount.stack_depth()
     }
@@ -2817,8 +2849,12 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.ensure_copied_up().await?.remove_xattr(name).await })
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.active().access(mask).await })
+    fn access_acl_present(&self) -> Option<bool> {
+        self.active().access_acl_present()
+    }
+
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().access(mask, real_ids).await })
     }
 
     fn get_lock<'a>(&'a self, owner: u64, lock: FileLock) -> FsFuture<'a, FileLock> {
@@ -2917,7 +2953,7 @@ impl FileOps for OverlayFile {
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        self.active().ioctl(cmd, arg)
+        self.ioctl_file()?.ioctl(cmd, arg)
     }
 
     fn ioctl_user<'a>(
@@ -2926,7 +2962,7 @@ impl FileOps for OverlayFile {
         arg: u64,
         context: &'a dyn crate::IoctlContext,
     ) -> FsFuture<'a, u64> {
-        Box::pin(async move { self.active().ioctl_user(cmd, arg, context).await })
+        Box::pin(async move { self.ioctl_file()?.ioctl_user(cmd, arg, context).await })
     }
 
     fn ioctl_async<'a>(
@@ -2936,7 +2972,11 @@ impl FileOps for OverlayFile {
         input: &'a [u8],
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
-        Box::pin(async move { self.active().ioctl_async(cmd, arg, input, out_size).await })
+        Box::pin(async move {
+            self.ioctl_file()?
+                .ioctl_async(cmd, arg, input, out_size)
+                .await
+        })
     }
 
     fn mmap_is_ram(&self) -> bool {
@@ -2957,6 +2997,27 @@ impl FileOps for OverlayFile {
 
     fn mmap_backing_identity(&self) -> usize {
         self.active().mmap_backing_identity()
+    }
+
+    /// The copy that Linux makes when the file is opened to write (`ovl_open`).
+    ///
+    /// LINUX-GAP: the open itself makes none here. A descriptor open for
+    /// writing shows the lower file until something changes the file or maps
+    /// it like this, so the errors of a copy-up come then, and a shared
+    /// mapping that a reader made since the open stays on the lower file.
+    fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        if self.lower.stat().mode.file_type != FileType::File {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let file = self.ensure_copied_up().await?;
+            // The upper layer may be an overlay as well.
+            let next = file.prepare_shared_writable_mmap();
+            match next {
+                Some(prepared) => prepared.await,
+                None => Ok(()),
+            }
+        }))
     }
 
     /// Pin whichever layer is active at publication. A later copy-up (a

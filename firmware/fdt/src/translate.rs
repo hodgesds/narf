@@ -103,7 +103,32 @@ impl Translator<'_> {
     /// `None` when some ancestor has no `ranges`, no `ranges` entry
     /// covers the address, or a bus uses more than two address cells.
     pub fn translate(&self, addr: u64) -> Option<u64> {
-        let depth = self.cells.len().min(self.ranges.len());
+        self.translate_through(self.ranges, false, addr)
+    }
+
+    /// Translate a DMA address on the visited node's parent bus into a CPU
+    /// physical address, through every ancestor's `dma-ranges` (Linux
+    /// `of_translate_dma_address`). This is how the parent addresses of a
+    /// node's own `dma-ranges` are read; its `reg` and `ranges` go through
+    /// [`Self::translate`]. A bus that declares no `dma-ranges` passes DMA
+    /// through unchanged, as an empty one does: unlike `ranges`, its absence
+    /// is no refusal (the `dma-ranges` exception in `of_translate_one`).
+    /// `None` when a declared one does not cover the address, or a bus uses
+    /// more than two address cells. The walk goes up the tree: a "dma-mem"
+    /// parent that a node names in `interconnects` is not followed.
+    pub fn translate_dma(&self, addr: u64) -> Option<u64> {
+        self.translate_through(self.dma_ranges, true, addr)
+    }
+
+    /// The walk of [`Self::translate`] over the ancestors' `windows`. A bus
+    /// without the property passes an address through or refuses it.
+    fn translate_through(
+        &self,
+        windows: &[Option<&[u8]>],
+        absent_passes: bool,
+        addr: u64,
+    ) -> Option<u64> {
+        let depth = self.cells.len().min(windows.len());
         if depth == 0 {
             return None;
         }
@@ -117,7 +142,11 @@ impl Translator<'_> {
             if na == 0 || na > 2 || pna == 0 || pna > 2 {
                 return None;
             }
-            let ranges = self.ranges[i]?;
+            let ranges = match windows[i] {
+                Some(ranges) => ranges,
+                None if absent_passes => &[],
+                None => return None,
+            };
             if !ranges.is_empty() {
                 a = map_through(ranges, a, na, ns, pna)?;
             }

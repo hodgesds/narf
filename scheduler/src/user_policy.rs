@@ -1682,10 +1682,10 @@ mod tests {
     // SCHED_DEADLINE sits above SCHED_FIFO 99, orders by earliest
     // absolute deadline, throttles on CBS runtime exhaustion (with an
     // overrun record), and replenishes at the absolute deadline. The
-    // reservations are in millions of cycles: the CBS server arms
-    // against the real clock, so a deadline a few thousand cycles out
+    // reservations are in billions of cycles: the CBS server arms
+    // against the real clock, so a deadline a few million cycles out
     // has already replenished by the time the fixture asserts the
-    // throttle.
+    // throttle on a slow or emulated CPU.
     fn smoke_user_deadline_preempts_fifo99_throttles_and_replenishes() -> TestResult {
         crate::__reset_queues_for_test();
         let grant = authority();
@@ -1694,8 +1694,8 @@ mod tests {
         let late = slot();
         let early = slot();
         configure(&fifo, UserPolicy::Fifo, 99, &grant);
-        configure_dl(&late, 1_000_000, 9_000_000, 10_000_000, &grant);
-        configure_dl(&early, 1_000_000, 2_000_000, 10_000_000, &grant);
+        configure_dl(&late, 1_000_000_000, 9_000_000_000, 10_000_000_000, &grant);
+        configure_dl(&early, 1_000_000_000, 2_000_000_000, 10_000_000_000, &grant);
         let fifo_id = fifo.id;
         let late_id = late.id;
         let early_id = early.id;
@@ -1708,7 +1708,7 @@ mod tests {
             Some(deadline) => deadline,
             None => return TestResult::Fail("DL server did not arm on dispatch view"),
         };
-        charge(&early, cpu, 1_000_000);
+        charge(&early, cpu, 1_000_000_000);
         if budget_view(&early, narf_time::now_cycles()).eligibility != BudgetEligibility::Throttled
         {
             return TestResult::Fail("exhausted DL runtime did not throttle");
@@ -1721,7 +1721,7 @@ mod tests {
         if late.id != late_id {
             return TestResult::Fail("throttled DL task blocked the next DL task");
         }
-        charge(&late, cpu, 1_000_000);
+        charge(&late, cpu, 1_000_000_000);
         q.push_back(late);
         let fifo = pick(&mut q);
         if fifo.id != fifo_id {
@@ -1733,8 +1733,8 @@ mod tests {
         let early = q.iter().find(|slot| slot.id == early_id).unwrap();
         let view = budget_view(early, abs_deadline);
         if view.eligibility != BudgetEligibility::Eligible
-            || view.remaining_cycles != 1_000_000
-            || view.replenish_at_cycles != Some(abs_deadline + 10_000_000)
+            || view.remaining_cycles != 1_000_000_000
+            || view.replenish_at_cycles != Some(abs_deadline + 10_000_000_000)
         {
             return TestResult::Fail("DL runtime did not replenish at its deadline");
         }

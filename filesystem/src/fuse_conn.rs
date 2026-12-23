@@ -33,15 +33,18 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use core::task::Waker;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::fuse::*;
 use crate::{
     DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, Mode, Stat, POLL_IN, POLL_OUT,
+    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, Mode, ModeCheck, NsOwner, Stat, POLL_IN,
+    POLL_OUT,
 };
 
 /// A completed reply from the daemon: the `error` field of the
@@ -130,6 +133,183 @@ pub fn __test_reset_request_context_provider() {
     REQUEST_CONTEXT_PROVIDER.store(0, Ordering::Release);
 }
 
+/// The ids of the calling task's credential, kernel-global.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FuseCaller {
+    /// `uid`, `euid` and `suid`.
+    pub uids: [u32; 3],
+    /// `gid`, `egid` and `sgid`.
+    pub gids: [u32; 3],
+}
+
+/// What `fuse_allow_current_process` asks about the calling task.
+#[derive(Debug)]
+pub struct FuseCallerProvider {
+    pub ids: fn() -> FuseCaller,
+    /// `current_in_userns`, with the owner of the connection's user namespace
+    /// (`None` for the initial one).
+    pub in_user_ns: fn(Option<&dyn NsOwner>) -> bool,
+}
+
+static CALLER_PROVIDER: AtomicPtr<FuseCallerProvider> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn install_caller_provider(provider: &'static FuseCallerProvider) {
+    CALLER_PROVIDER.store(core::ptr::from_ref(provider).cast_mut(), Ordering::Release);
+}
+
+/// `None` where there are no user tasks: the caller is the kernel then, whose
+/// credential is root's in the initial user namespace.
+fn caller_provider() -> Option<&'static FuseCallerProvider> {
+    // SAFETY: the slot is null or holds a `&'static FuseCallerProvider`, and
+    // nothing writes through it.
+    unsafe { CALLER_PROVIDER.load(Ordering::Acquire).as_ref() }
+}
+
+/// Install `provider`, or none, and return the one it replaces.
+#[doc(hidden)]
+pub fn __test_swap_caller_provider(
+    provider: Option<&'static FuseCallerProvider>,
+) -> Option<&'static FuseCallerProvider> {
+    let old = caller_provider();
+    let new = provider.map_or(core::ptr::null_mut(), |provider| {
+        core::ptr::from_ref(provider).cast_mut()
+    });
+    CALLER_PROVIDER.store(new, Ordering::Release);
+    old
+}
+
+/// How a mounted filesystem is used, and by whom: `fuse_conn`'s `user_id`,
+/// `group_id`, `allow_other`, `default_permissions`, `max_read` and `user_ns`.
+#[derive(Clone, Debug)]
+pub struct FuseAccess {
+    /// `options.user_id` and `options.group_id` as kernel-global ids.
+    pub user_id: u32,
+    pub group_id: u32,
+    /// The options as the mounter gave them.
+    pub options: FuseMountOptions,
+    /// The mounter's user namespace; `None` for the initial one.
+    pub user_ns: Option<Arc<dyn NsOwner>>,
+}
+
+impl FuseAccess {
+    /// `fuse_allow_current_process`: with `allow_other` everybody in the
+    /// mounter's user namespace, else (`fuse_permissible_uidgid`) only a task
+    /// that is the mounter in its real, effective and saved ids. No capability
+    /// makes up for that, so root is refused like anybody else: the server
+    /// sees, and can hold up, whatever the caller does in the filesystem.
+    fn admits_caller(&self) -> bool {
+        let provider = caller_provider();
+        if self.options.allow_other {
+            let owner = self.user_ns.as_deref();
+            return provider.map_or(owner.is_none(), |provider| (provider.in_user_ns)(owner));
+        }
+        let caller = provider.map_or_else(FuseCaller::default, |provider| (provider.ids)());
+        caller.uids.iter().all(|&uid| uid == self.user_id)
+            && caller.gids.iter().all(|&gid| gid == self.group_id)
+    }
+
+    /// `fuse_show_options`. The ids are printed as the mounter's user
+    /// namespace has them, which is how they were given.
+    fn show_options(&self) -> String {
+        let options = &self.options;
+        let mut shown =
+            alloc::format!(",user_id={},group_id={}", options.user_id, options.group_id);
+        if options.default_permissions {
+            shown.push_str(",default_permissions");
+        }
+        if options.allow_other {
+            shown.push_str(",allow_other");
+        }
+        if let Some(max_read) = options.max_read {
+            // `fuse_fill_super_common` takes no less than a page.
+            shown.push_str(&alloc::format!(",max_read={}", max_read.max(4096)));
+        }
+        shown
+    }
+}
+
+/// The mount options of `fuse_parse_param` that a mount needs or acts on. The
+/// ids are the mounter's, not translated yet.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FuseMountOptions {
+    /// The `/dev/fuse` descriptor.
+    pub fd: u32,
+    pub user_id: u32,
+    pub group_id: u32,
+    /// The VFS checks modes, and not the server.
+    pub default_permissions: bool,
+    pub allow_other: bool,
+    pub max_read: Option<u32>,
+}
+
+impl FuseMountOptions {
+    /// Read a comma-separated option string. As in `fuse_fill_super`, `fd`,
+    /// `rootmode`, `user_id` and `group_id` have to be there; a value that
+    /// does not parse is `EINVAL` too. The last of a repeated option counts.
+    /// Options that say nothing about access are left to the caller.
+    pub fn parse(options: &str) -> Result<Self, FsError> {
+        let (mut fd, mut rootmode, mut user_id, mut group_id) = (None, None, None, None);
+        let (mut default_permissions, mut allow_other, mut max_read) = (false, false, None);
+        for option in options.split(',').map(str::trim) {
+            let (key, value) = match option.split_once('=') {
+                Some((key, value)) => (key, Some(value.trim())),
+                None => (option, None),
+            };
+            match key {
+                "fd" => fd = Some(param_u32(value, 0)?),
+                "rootmode" => rootmode = Some(param_u32(value, 8)?),
+                "user_id" => user_id = Some(param_u32(value, 0)?),
+                "group_id" => group_id = Some(param_u32(value, 0)?),
+                "max_read" => max_read = Some(param_u32(value, 0)?),
+                "allow_other" | "default_permissions" if value.is_some() => {
+                    return Err(FsError::InvalidData);
+                }
+                "default_permissions" => default_permissions = true,
+                "allow_other" => allow_other = true,
+                // Only for `fuseblk`.
+                "blksize" => return Err(FsError::InvalidData),
+                _ => {}
+            }
+        }
+        // `fuse_valid_type`.
+        let valid = |mode: u32| {
+            [
+                S_IFREG, S_IFDIR, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK,
+            ]
+            .contains(&(mode & S_IFMT))
+        };
+        match (fd, rootmode, user_id, group_id) {
+            (Some(fd), Some(rootmode), Some(user_id), Some(group_id)) if valid(rootmode) => {
+                Ok(Self {
+                    fd,
+                    user_id,
+                    group_id,
+                    default_permissions,
+                    allow_other,
+                    max_read,
+                })
+            }
+            _ => Err(FsError::InvalidData),
+        }
+    }
+}
+
+/// `fs_param_is_u32`: `kstrtouint` of an option's value. Base 0 takes the base
+/// from the prefix (`0x`, `0`, or none for decimal).
+fn param_u32(value: Option<&str>, base: u32) -> Result<u32, FsError> {
+    let value = value.ok_or(FsError::InvalidData)?;
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"));
+    let (digits, base) = match (base, hex) {
+        (0, Some(hex)) => (hex, 16),
+        (0, None) if value.starts_with('0') => (value, 8),
+        (0, None) => (value, 10),
+        _ => (value, base),
+    };
+    u32::from_str_radix(digits, base).map_err(|_| FsError::InvalidData)
+}
+
 /// Shared queue object connecting the kernel VFS to a userspace FUSE
 /// daemon. One is minted per `open("/dev/fuse")`.
 ///
@@ -142,6 +322,9 @@ pub fn __test_reset_request_context_provider() {
 ///   callers can fail with `ENOTCONN`/`Unsupported` instead of hanging.
 pub struct FuseConnection {
     connection_id: u64,
+    /// Set by the mount that takes the connection into use. A filesystem that
+    /// has none admits everybody.
+    access: OnceLock<FuseAccess>,
     sysfs_registered: AtomicBool,
     pending: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// Requests that the daemon has and whose callers got a signal, to tell it
@@ -183,6 +366,7 @@ pub struct FuseConnection {
     no_opendir: AtomicBool,
     no_flush: AtomicBool,
     no_syncfs: AtomicBool,
+    no_access: AtomicBool,
     next_backing_id: AtomicU32,
     backing_files: IrqSafeSpinLock<BTreeMap<i32, FuseBacking>>,
     /// `fuse_conn::max_stack_depth`: every backing file is on a filesystem
@@ -214,6 +398,7 @@ impl FuseConnection {
     pub fn new() -> Self {
         FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            access: OnceLock::new(),
             sysfs_registered: AtomicBool::new(false),
             pending: IrqSafeSpinLock::new(VecDeque::new()),
             interrupts: IrqSafeSpinLock::new(VecDeque::new()),
@@ -242,6 +427,7 @@ impl FuseConnection {
             no_opendir: AtomicBool::new(false),
             no_flush: AtomicBool::new(false),
             no_syncfs: AtomicBool::new(false),
+            no_access: AtomicBool::new(false),
             next_backing_id: AtomicU32::new(1),
             backing_files: IrqSafeSpinLock::new(BTreeMap::new()),
             max_stack_depth: AtomicU32::new(STACK_DEPTH_UNDECIDED),
@@ -253,6 +439,19 @@ impl FuseConnection {
     fn alloc_unique(&self) -> u64 {
         self.next_unique
             .fetch_add(FUSE_REQ_ID_STEP, Ordering::Relaxed)
+    }
+
+    /// `fuse_allow_current_process`: whether the calling task may use the
+    /// filesystem ([`FuseAccess`]).
+    pub fn admits_caller(&self) -> bool {
+        self.access.get().is_none_or(FuseAccess::admits_caller)
+    }
+
+    /// Whether the server alone decides what an admitted caller may do
+    /// (`fuse_permission` without `default_permissions`). For a filesystem
+    /// without a [`FuseAccess`] the VFS goes by the mode.
+    fn server_decides(&self) -> bool {
+        (self.access.get()).is_some_and(|access| !access.options.default_permissions)
     }
 
     /// True until the daemon closes its `/dev/fuse` fd.
@@ -568,9 +767,19 @@ impl FuseConnection {
     /// Encode `fuse_in_header` + `body` for `opcode`/`nodeid`, enqueue it,
     /// and register an empty reply slot. Returns the request's `unique`.
     fn submit(&self, opcode: FuseOpcode, nodeid: u64, body: &[u8]) -> u64 {
+        self.submit_as(request_context(), opcode, nodeid, body)
+    }
+
+    /// [`Self::submit`] for a caller that `context` describes.
+    fn submit_as(
+        &self,
+        context: FuseRequestContext,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: &[u8],
+    ) -> u64 {
         let unique = self.alloc_unique();
         let total = core::mem::size_of::<FuseInHeader>() + body.len();
-        let context = request_context();
         let hdr = FuseInHeader {
             len: total as u32,
             opcode: opcode as u32,
@@ -1130,6 +1339,7 @@ impl FuseConnection {
     /// connection, which `missing` (`fc->no_flush`, `fc->no_syncfs`) records.
     async fn request_optional(
         self: &Arc<Self>,
+        context: FuseRequestContext,
         missing: &AtomicBool,
         opcode: FuseOpcode,
         nodeid: u64,
@@ -1141,7 +1351,7 @@ impl FuseConnection {
         if !self.is_connected() {
             return Err(FsError::NotConnected);
         }
-        let unique = self.submit(opcode, nodeid, &body);
+        let unique = self.submit_as(context, opcode, nodeid, &body);
         let reply = self.await_reply(opcode, unique).await?;
         match reply.error {
             0 => Ok(()),
@@ -1153,10 +1363,44 @@ impl FuseConnection {
         }
     }
 
-    pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
-        let body = pod_as_bytes(&FuseSyncfsIn::default());
-        self.request_optional(&self.no_syncfs, FuseOpcode::Syncfs, FUSE_ROOT_ID, body)
+    /// `fuse_access`, which `fuse_permission` leaves out with
+    /// `default_permissions`. With `real_ids` the server is asked about the
+    /// caller's real ids (`access_override_creds`).
+    async fn request_access(
+        self: &Arc<Self>,
+        nodeid: u64,
+        mask: u32,
+        real_ids: bool,
+    ) -> Result<(), FsError> {
+        if !self.server_decides() {
+            return Err(FsError::Unsupported);
+        }
+        let mut context = request_context();
+        if let Some(provider) = caller_provider().filter(|_| real_ids) {
+            let caller = (provider.ids)();
+            context.uid = caller.uids[0];
+            context.gid = caller.gids[0];
+        }
+        let body = pod_as_bytes(&FuseAccessIn { mask, padding: 0 });
+        self.request_optional(context, &self.no_access, FuseOpcode::Access, nodeid, body)
             .await
+    }
+
+    /// `fuse_sync_fs`. A `/dev/fuse` mount sends nothing (`fc->sync_fs` is not
+    /// set for it): whoever serves it must not hold sync(2) up with this.
+    pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
+        if self.access.get().is_some() {
+            return Ok(());
+        }
+        let body = pod_as_bytes(&FuseSyncfsIn::default());
+        self.request_optional(
+            request_context(),
+            &self.no_syncfs,
+            FuseOpcode::Syncfs,
+            FUSE_ROOT_ID,
+            body,
+        )
+        .await
     }
 
     async fn await_reply(
@@ -1625,6 +1869,20 @@ impl FuseFile {
 }
 
 impl FileOps for FuseFile {
+    fn admits_caller(&self) -> bool {
+        self.conn.admits_caller()
+    }
+
+    fn setattr_forced(&self) -> bool {
+        self.conn.server_decides()
+    }
+
+    /// Without FUSE_POSIX_ACL the server is not asked for one
+    /// (`fuse_get_inode_acl`).
+    fn access_acl_present(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn fs_stack_depth(&self) -> u32 {
         self.conn.stack_depth()
     }
@@ -1879,6 +2137,7 @@ impl FileOps for FuseFile {
             });
             self.conn
                 .request_optional(
+                    request_context(),
                     &self.conn.no_flush,
                     FuseOpcode::Flush,
                     self.attr.nodeid,
@@ -1983,16 +2242,11 @@ impl FileOps for FuseFile {
         })
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.conn
-                .request(
-                    FuseOpcode::Access,
-                    self.attr.nodeid,
-                    pod_as_bytes(&FuseAccessIn { mask, padding: 0 }),
-                )
+                .request_access(self.attr.nodeid, mask, real_ids)
                 .await
-                .map(|_| ())
         })
     }
 
@@ -2357,6 +2611,31 @@ impl Drop for FuseFile {
 pub struct FuseDir {
     conn: Arc<FuseConnection>,
     nodeid: u64,
+    /// What the server said last; `None` for a root it was not asked about.
+    attr: IrqSafeSpinLock<Option<DirAttr>>,
+}
+
+/// The attributes that a directory shows and that the check of its mode reads.
+#[derive(Copy, Clone, Debug)]
+struct DirAttr {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    /// How long they hold (`fuse_inode::i_time`).
+    valid: narf_time::Deadline,
+}
+
+impl DirAttr {
+    fn new(attr: &FuseAttr, valid_secs: u64, valid_nsecs: u32) -> Self {
+        // Asking again after an hour does no harm where a server says forever.
+        let valid_ns = valid_secs.min(3600) * 1_000_000_000 + u64::from(valid_nsecs);
+        DirAttr {
+            mode: attr.mode,
+            uid: attr.uid,
+            gid: attr.gid,
+            valid: narf_time::Deadline::after_ns(valid_ns),
+        }
+    }
 }
 
 impl core::fmt::Debug for FuseDir {
@@ -2582,10 +2861,60 @@ impl FuseDir {
     }
 
     fn dir_from_entry(&self, out: FuseEntryOut) -> Arc<dyn DirOps> {
+        let attr = DirAttr::new(&out.attr, out.attr_valid, out.attr_valid_nsec);
         Arc::new(FuseDir {
             conn: Arc::clone(&self.conn),
             nodeid: out.nodeid,
+            attr: IrqSafeSpinLock::new(Some(attr)),
         }) as Arc<dyn DirOps>
+    }
+
+    /// The attributes, for a filesystem that has a [`FuseAccess`].
+    fn shown_attr(&self) -> Option<DirAttr> {
+        self.conn.access.get()?;
+        *self.attr.lock()
+    }
+
+    /// Take over what the server says the directory is: the reply to
+    /// FUSE_GETATTR and FUSE_SETATTR (`fuse_change_attributes`).
+    fn attr_from_reply(&self, reply: &[u8]) -> Result<(), FsError> {
+        let out: FuseAttrOut = pod_from_bytes(reply).ok_or(FsError::InvalidData)?;
+        if out.attr.mode & S_IFMT != S_IFDIR {
+            return Err(FsError::InvalidData);
+        }
+        let attr = DirAttr::new(&out.attr, out.attr_valid, out.attr_valid_nsec);
+        *self.attr.lock() = Some(attr);
+        Ok(())
+    }
+
+    /// `fuse_do_setattr`.
+    async fn setattr(&self, input: FuseSetattrIn) -> Result<(), FsError> {
+        let reply = self
+            .conn
+            .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
+            .await?;
+        self.attr_from_reply(&reply)
+    }
+
+    /// `fuse_mkdir`.
+    async fn make_dir(
+        &self,
+        name: &str,
+        mode: u16,
+        umask: u16,
+    ) -> Result<Arc<dyn DirOps>, FsError> {
+        let prefix = pod_as_bytes(&FuseMkdirIn {
+            mode: S_IFDIR | u32::from(mode),
+            umask: u32::from(umask),
+        });
+        let reply = self
+            .named_request(FuseOpcode::Mkdir, &prefix, &[name])
+            .await?;
+        let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
+        if entry.attr.mode & S_IFMT != S_IFDIR {
+            return Err(FsError::InvalidData);
+        }
+        Ok(self.dir_from_entry(entry))
     }
 
     async fn named_request(
@@ -2607,9 +2936,8 @@ impl FuseDir {
         self.conn.request(opcode, self.nodeid, body).await
     }
 
-    /// FUSE_LOOKUP: resolve `name` under this directory into a
-    /// [`NodeAttr`].
-    async fn lookup_attr(&self, name: &str) -> Result<NodeAttr, FsError> {
+    /// FUSE_LOOKUP: resolve `name` under this directory.
+    async fn lookup_entry(&self, name: &str) -> Result<FuseEntryOut, FsError> {
         // LOOKUP body is the NUL-terminated child name.
         let mut body = Vec::with_capacity(name.len() + 1);
         body.extend_from_slice(name.as_bytes());
@@ -2618,7 +2946,12 @@ impl FuseDir {
             .conn
             .request(FuseOpcode::Lookup, self.nodeid, body)
             .await?;
-        let out: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
+        pod_from_bytes(&reply).ok_or(FsError::InvalidData)
+    }
+
+    /// [`Self::lookup_entry`] as a [`NodeAttr`].
+    async fn lookup_attr(&self, name: &str) -> Result<NodeAttr, FsError> {
+        let out = self.lookup_entry(name).await?;
         Ok(NodeAttr {
             nodeid: out.nodeid,
             size: out.attr.size,
@@ -2630,6 +2963,76 @@ impl FuseDir {
 }
 
 impl DirOps for FuseDir {
+    fn admits_caller(&self) -> bool {
+        self.conn.admits_caller()
+    }
+
+    fn mode_check(&self) -> ModeCheck {
+        if self.conn.access.get().is_none() {
+            ModeCheck::Vfs
+        } else if self.conn.server_decides() {
+            ModeCheck::Server
+        } else if self.attr.lock().is_none_or(|attr| attr.valid.expired()) {
+            ModeCheck::Refresh
+        } else {
+            ModeCheck::Cached
+        }
+    }
+
+    /// `fuse_perm_getattr`.
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let body = pod_as_bytes(&FuseGetattrIn::default());
+            let reply = self
+                .conn
+                .request(FuseOpcode::Getattr, self.nodeid, body)
+                .await?;
+            self.attr_from_reply(&reply)
+        })
+    }
+
+    fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.conn.request_access(self.nodeid, mask, real_ids).await })
+    }
+
+    /// As for a file: no FUSE_POSIX_ACL.
+    fn access_acl_present(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn dir_mode(&self) -> u16 {
+        self.shown_attr()
+            .map_or(0o755, |attr| (attr.mode & 0o7777) as u16)
+    }
+
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.setattr(FuseSetattrIn {
+                valid: FATTR_MODE,
+                mode: S_IFDIR | u32::from(perms),
+                ..Default::default()
+            })
+            .await
+        })
+    }
+
+    fn dir_owners(&self) -> (u32, u32) {
+        self.shown_attr()
+            .map_or((0, 0), |attr| (attr.uid, attr.gid))
+    }
+
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.setattr(FuseSetattrIn {
+                valid: FATTR_UID | FATTR_GID,
+                uid,
+                gid,
+                ..Default::default()
+            })
+            .await
+        })
+    }
+
     fn fs_stack_depth(&self) -> u32 {
         self.conn.stack_depth()
     }
@@ -2658,7 +3061,8 @@ impl DirOps for FuseDir {
         Box::pin(async move {
             let attr = self.lookup_attr(name).await?;
             if attr.file_type() == FileType::Dir {
-                return Err(FsError::InvalidPath);
+                // No file: a walk goes on with `lookup_dir_async`.
+                return Err(FsError::NotFound);
             }
             let poll_kh = self.conn.alloc_unique();
             Ok(Arc::new(FuseFile {
@@ -2681,14 +3085,11 @@ impl DirOps for FuseDir {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            let attr = self.lookup_attr(name).await?;
-            if attr.file_type() != FileType::Dir {
+            let entry = self.lookup_entry(name).await?;
+            if entry.attr.mode & S_IFMT != S_IFDIR {
                 return Err(FsError::NotFound);
             }
-            Ok(Arc::new(FuseDir {
-                conn: Arc::clone(&self.conn),
-                nodeid: attr.nodeid,
-            }) as Arc<dyn DirOps>)
+            Ok(self.dir_from_entry(entry))
         })
     }
 
@@ -2804,20 +3205,18 @@ impl DirOps for FuseDir {
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        Box::pin(async move {
-            let prefix = pod_as_bytes(&FuseMkdirIn {
-                mode: S_IFDIR | 0o755,
-                umask: 0,
-            });
-            let reply = self
-                .named_request(FuseOpcode::Mkdir, &prefix, &[name])
-                .await?;
-            let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-            if entry.attr.mode & S_IFMT != S_IFDIR {
-                return Err(FsError::InvalidData);
-            }
-            Ok(self.dir_from_entry(entry))
-        })
+        Box::pin(async move { self.make_dir(name, 0o755, 0).await })
+    }
+
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        name: &'a str,
+        mode: u16,
+        umask: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        Some(Box::pin(
+            async move { self.make_dir(name, mode, umask).await },
+        ))
     }
 
     fn mknod<'a>(
@@ -3039,6 +3438,7 @@ pub struct FuseFs {
     /// `fuse`, or `fuse.<subtype>` (`show_type` appends `sb->s_subtype`).
     fs_type: String,
     conn: Arc<FuseConnection>,
+    root: Arc<FuseDir>,
     /// This superblock has left the connection's mount count, at its
     /// shutdown ([`FsInstance::kill_sb`]) or, never shut down, at drop.
     removed: AtomicBool,
@@ -3068,12 +3468,27 @@ impl FuseFs {
             subtype => alloc::format!("fuse.{subtype}"),
         };
         conn.add_mount();
+        let root = Arc::new(FuseDir {
+            conn: Arc::clone(&conn),
+            nodeid: FUSE_ROOT_ID,
+            attr: IrqSafeSpinLock::new(None),
+        });
         FuseFs {
             name,
             fs_type,
             conn,
+            root,
             removed: AtomicBool::new(false),
         }
+    }
+
+    /// Restrict who may use the filesystem, as a mount from user space does.
+    /// One the kernel sets up itself is open to all, as
+    /// `virtio_fs_ctx_set_defaults` sets `allow_other`. A connection keeps
+    /// what its first mount gave it.
+    pub fn with_access(self, access: FuseAccess) -> Self {
+        let _ = self.conn.access.set(access);
+        self
     }
 
     /// The shared connection, e.g. so a caller can drive the daemon side.
@@ -3188,10 +3603,21 @@ impl FsInstance for FuseFs {
     }
 
     fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(FuseDir {
-            conn: Arc::clone(&self.conn),
-            nodeid: FUSE_ROOT_ID,
-        }) as Arc<dyn DirOps>
+        Arc::clone(&self.root) as Arc<dyn DirOps>
+    }
+
+    fn show_options(&self) -> String {
+        self.conn
+            .access
+            .get()
+            .map_or_else(String::new, FuseAccess::show_options)
+    }
+
+    /// `fuse_parse_param` ignores the options of a mount(2) remount, which
+    /// mount(8) takes from the mount listing. LINUX-GAP: `fsconfig(2)` on an
+    /// `fspick(2)` context gets EINVAL for them, and here ignores them too.
+    fn reconfigure(&self, _options: &str) -> Result<(), FsError> {
+        Ok(())
     }
 
     fn name(&self) -> &str {
@@ -3214,8 +3640,13 @@ impl FsInstance for FuseFs {
         crate::super_magic::FUSE_SUPER_MAGIC
     }
 
+    /// `fuse_statfs`: a caller that may not use the filesystem gets the magic
+    /// number and zeroes, and the server is not asked.
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         Box::pin(async move {
+            if !self.conn.admits_caller() {
+                return Ok(FsStat::default());
+            }
             let reply = self
                 .conn
                 .request(FuseOpcode::Statfs, FUSE_ROOT_ID, Vec::new())

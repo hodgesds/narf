@@ -40,8 +40,8 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, NsOwner, PrivatePfnMap, QuotaKind,
-    ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NsOwner, PrivatePfnMap,
+    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -330,6 +330,22 @@ impl DirOps for IdmappedDir {
             .is_ok_and(|(uid, gid)| self.inner.can_own(uid, gid))
     }
 
+    fn admits_caller(&self) -> bool {
+        self.inner.admits_caller()
+    }
+
+    fn mode_check(&self) -> ModeCheck {
+        self.inner.mode_check()
+    }
+
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.inner.refresh_mode()
+    }
+
+    fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        self.inner.dir_access(mask, real_ids)
+    }
+
     fn ino(&self) -> u64 {
         self.inner.ino()
     }
@@ -551,6 +567,16 @@ impl DirOps for IdmappedDir {
         Box::pin(async move { Ok(self.dir(self.inner.mkdir(name).await?)) })
     }
 
+    fn mkdir_with_mode<'a>(
+        &'a self,
+        name: &'a str,
+        mode: u16,
+        umask: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        let made = self.inner.mkdir_with_mode(name, mode, umask)?;
+        Some(Box::pin(async move { Ok(self.dir(made.await?)) }))
+    }
+
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         self.inner.rmdir(name)
     }
@@ -665,6 +691,18 @@ impl FileOps for IdmappedFile {
 
     fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
         Some(Arc::clone(&self.inner))
+    }
+
+    fn admits_caller(&self) -> bool {
+        self.inner.admits_caller()
+    }
+
+    fn setattr_forced(&self) -> bool {
+        self.inner.setattr_forced()
+    }
+
+    fn access_acl_present(&self) -> Option<bool> {
+        self.inner.access_acl_present()
     }
 
     fn signal_eventfd(&self) -> bool {
@@ -870,8 +908,8 @@ impl FileOps for IdmappedFile {
         self.inner.inode_attrs()
     }
 
-    fn access<'a>(&'a self, mask: u32) -> FsFuture<'a, ()> {
-        self.inner.access(mask)
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        self.inner.access(mask, real_ids)
     }
 
     fn forbid_first_link(&self) {
@@ -1120,6 +1158,10 @@ impl FileOps for IdmappedFile {
     ) -> alloc::sync::Arc<dyn FileOps> {
         // The mapping needs no owners.
         self.inner.mmap_pinned_file(Arc::clone(&self.inner))
+    }
+
+    fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        self.inner.prepare_shared_writable_mmap()
     }
 
     fn mmap_backing_identity(&self) -> usize {

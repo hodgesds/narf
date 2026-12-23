@@ -1065,6 +1065,12 @@ const FS_BS: usize = 1024;
 const JOURNAL_AT: usize = 16;
 /// The root directory's block, which the journal rewrites.
 const ROOT_DIR_BLOCK: usize = 9;
+/// The block the allocator hands out first once a test marks block-bitmap
+/// bits `0..28` used. `s_first_data_block` is 1 on these 1 KiB blocks, so
+/// bit `n` is block `n + 1`: bits `0..28` are blocks 1..=28 (everything up
+/// to the journal's first twelve blocks, 16..=27, and one spare), and the
+/// first free bit, 28, is block 29.
+const FIRST_FREE_BLOCK: usize = 29;
 
 fn dir_block(name: &[u8]) -> Vec<u8> {
     let mut b = vec![0u8; FS_BS];
@@ -1747,9 +1753,18 @@ impl BlockDevice for GatedDataRam {
         if matches!(req.op, BlockOp::Write { .. }) && byte >= self.hold_from.load(Ordering::Acquire)
         {
             self.held.store(true, Ordering::Release);
-            // Park until the test releases the gate (it polls this
-            // future again after clearing `hold_from`).
-            core::future::pending::<()>().await;
+            // Park until the test releases the gate: every poll looks at
+            // `hold_from` again, so the write goes ahead once the test
+            // clears it and polls on. (`pending()` never woke at all, and
+            // the test's `run` of the held writeback spun forever.)
+            core::future::poll_fn(|_| {
+                if byte >= self.hold_from.load(Ordering::Acquire) {
+                    core::task::Poll::Pending
+                } else {
+                    core::task::Poll::Ready(())
+                }
+            })
+            .await;
         }
         self.inner.submit(req).await
     }
@@ -1778,9 +1793,9 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let mut image = ext3_image(false, 1, 0x8000 | 0o600);
     empty_log(&mut image);
-    // Make allocation possible: blocks 0..28 (superblock, descriptors,
-    // bitmaps, inode table, root dir, journal) and inodes 1..11 used,
-    // with free counts the allocator will trust.
+    // Make allocation possible: blocks 1..=28 (superblock, descriptors,
+    // bitmaps, inode table, root dir, journal; see `FIRST_FREE_BLOCK`)
+    // and inodes 1..11 used, with free counts the allocator will trust.
     for bit in 0..28usize {
         image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
     }
@@ -1807,10 +1822,12 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
     if run(file.write(0, b"ordered-data")).is_err() {
         return TestResult::Fail("allocating write failed");
     }
-    // Hold the file's data block (the first free block, 28) at the
-    // device, then start writeback: the folio goes under writeback
-    // and its write parks in flight, unlocked.
-    device.hold_from.store(28 * FS_BS as u64, Ordering::Release);
+    // Hold the file's data block (the first free block) at the device,
+    // then start writeback: the folio goes under writeback and its
+    // write parks in flight, unlocked.
+    device
+        .hold_from
+        .store((FIRST_FREE_BLOCK * FS_BS) as u64, Ordering::Release);
     let mut writeback = alloc::boxed::Box::pin(file.sync_file_range(0, u64::MAX, 2));
     if poll_once(&mut writeback).is_some() || !device.held.load(Ordering::Acquire) {
         return TestResult::Fail("the data write must be in flight at the gate");
@@ -1825,16 +1842,35 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
             "the commit checkpointed metadata before its ordered data reached the device",
         );
     }
-    // Release the gate: writeback finishes, then the commit may.
+    // Release the gate: writeback finishes, then the commit may. They are
+    // two tasks: writeback retakes `inode_update_lock` for its next folio
+    // while the commit holds it waiting for the data, so poll both in
+    // turn, as an executor would, rather than one to completion first.
     device.hold_from.store(u64::MAX, Ordering::Release);
-    if run(writeback).is_err() {
-        return TestResult::Fail("writeback failed after the gate opened");
+    let (mut written, mut committed) = (None, None);
+    for _ in 0..1_000_000 {
+        if written.is_none() {
+            written = poll_once(&mut writeback);
+        }
+        if committed.is_none() {
+            committed = poll_once(&mut commit);
+        }
+        if written.is_some() && committed.is_some() {
+            break;
+        }
     }
-    match run(commit) {
-        Ok(()) => {}
-        Err(_) => return TestResult::Fail("commit failed after the data landed"),
+    match written {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return TestResult::Fail("writeback failed after the gate opened"),
+        None => return TestResult::Fail("writeback never finished after the gate opened"),
     }
-    if &ram.snapshot()[28 * FS_BS..28 * FS_BS + 12] != b"ordered-data" {
+    match committed {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return TestResult::Fail("commit failed after the data landed"),
+        None => return TestResult::Fail("commit never finished after the data landed"),
+    }
+    let data = FIRST_FREE_BLOCK * FS_BS;
+    if &ram.snapshot()[data..data + 12] != b"ordered-data" {
         return TestResult::Fail("the ordered data must be on the device after the commit");
     }
     TestResult::Pass
@@ -1842,6 +1878,112 @@ fn smoke_ext4_ordered_commit_waits_inflight_data() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_ordered_commit_waits_inflight_data
+);
+
+/// `jbd2_journal_commit_transaction` beside new handles: a commit takes its
+/// snapshot under `inode_update_lock`, then writes the log and checkpoint
+/// with the lock let go. Operations meanwhile go into the next transaction,
+/// and read the committing copies, which the device does not have yet.
+fn smoke_ext4_commit_io_lets_operations_run() -> TestResult {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    let ram = RamBlockDevice::from_image(512, image);
+    let device = Arc::new(GatedDataRam {
+        inner: ram.clone(),
+        hold_from: AtomicU64::new(u64::MAX),
+        held: AtomicBool::new(false),
+    });
+    let Ok(volume) = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    if !volume.journaling() {
+        return TestResult::Fail("a read-write mount must journal");
+    }
+    let block = |byte: u8| vec![byte; FS_BS];
+    let on_device = |n: usize| ram.snapshot()[n * FS_BS..(n + 1) * FS_BS].to_vec();
+    if run(volume.write_block(60, &block(0x5A))).is_err()
+        || run(volume.write_block(61, &block(0x5C))).is_err()
+    {
+        return TestResult::Fail("journaled write failed");
+    }
+    // Hold every write from the log on (the journal superblock, its first
+    // block, comes first), then commit as an operation does before it
+    // starts: the commit parks on its first log write.
+    device
+        .hold_from
+        .store((JOURNAL_AT * FS_BS) as u64, Ordering::Release);
+    let mut commit = alloc::boxed::Box::pin(async {
+        let update = volume.lock_inode_updates_writeback().await;
+        volume.journal_commit_released(update).await
+    });
+    if poll_once(&mut commit).is_some() || !device.held.load(Ordering::Acquire) {
+        return TestResult::Fail("the commit must be held at its log write");
+    }
+    if !volume.journal_committing() || volume.has_running_blocks() {
+        return TestResult::Fail("the snapshot must have made the transaction the committing one");
+    }
+    {
+        let mut next = alloc::boxed::Box::pin(volume.lock_inode_updates_writeback());
+        let Some(_update) = poll_once(&mut next) else {
+            return TestResult::Fail("an operation waited for another commit's log write");
+        };
+        if run(volume.write_block(60, &block(0x6B))).is_err() {
+            return TestResult::Fail("a write during the commit failed");
+        }
+        let mut read = vec![0u8; FS_BS];
+        if run(volume.read_block(61, &mut read)).is_err() || read != block(0x5C) {
+            return TestResult::Fail(
+                "a block the commit has not checkpointed must read its committing copy",
+            );
+        }
+        if run(volume.read_block(60, &mut read)).is_err() || read != block(0x6B) {
+            return TestResult::Fail("a block written during the commit must read its new copy");
+        }
+        if on_device(60) != vec![0u8; FS_BS] || on_device(61) != vec![0u8; FS_BS] {
+            return TestResult::Fail("nothing may reach home while the log write is held");
+        }
+    }
+    device.hold_from.store(u64::MAX, Ordering::Release);
+    let mut committed = None;
+    for _ in 0..1_000_000 {
+        committed = poll_once(&mut commit);
+        if committed.is_some() {
+            break;
+        }
+    }
+    match committed {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return TestResult::Fail("the commit failed after the gate opened"),
+        None => return TestResult::Fail("the commit never finished after the gate opened"),
+    }
+    if volume.journal_committing() || on_device(61) != block(0x5C) || on_device(60) != block(0x5A) {
+        return TestResult::Fail("the commit must checkpoint its own copies");
+    }
+    // The write made during the commit is the next transaction's.
+    if !volume.has_running_blocks() {
+        return TestResult::Fail(
+            "the write made during the commit must stay in the running transaction",
+        );
+    }
+    let mut read = vec![0u8; FS_BS];
+    if run(volume.read_block(60, &mut read)).is_err() || read != block(0x6B) {
+        return TestResult::Fail("the commit must not undo a write made during it");
+    }
+    {
+        let _update = run(volume.lock_inode_updates_writeback());
+        if run(volume.journal_commit()).is_err() {
+            return TestResult::Fail("the next commit failed");
+        }
+    }
+    if on_device(60) != block(0x6B) {
+        return TestResult::Fail("the next commit must checkpoint the write made during the first");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_commit_io_lets_operations_run
 );
 
 /// A mass delete must not drain every queued orphan into one
@@ -1880,6 +2022,15 @@ fn smoke_ext4_orphan_drain_commits_between_transactions() -> TestResult {
     };
     if run(file.write(0, b"victim-data")).is_err() || run(root.unlink("victim")).is_err() {
         return TestResult::Fail("write or unlink failed");
+    }
+    // Commit the create, write and unlink: they fill no transaction (and
+    // nothing commits without a sync, as in Linux), and the eviction
+    // below is judged by the inode's bit on the device going away.
+    {
+        let _update = run(volume.lock_inode_updates_writeback());
+        if run(volume.journal_commit()).is_err() {
+            return TestResult::Fail("commit of the create failed");
+        }
     }
     // The last reference drops: the orphan queues for the next
     // inode update. Inode 13 is the first the allocator hands out
@@ -2037,19 +2188,22 @@ fn smoke_ext4_ordered_commit_skips_deleted_inode_data() -> TestResult {
         return TestResult::Fail("create failed");
     };
     // The allocating write puts the inode on the ordered list; its
-    // data block is the first free block, 28. Unlinking while the
+    // data block is the first free block. Unlinking while the
     // handle is held records it as an orphan in the same
     // transaction.
     if run(file.write(0, b"deleted-data")).is_err() || run(root.unlink("deleted")).is_err() {
         return TestResult::Fail("write or unlink failed");
     }
-    device.hold_from.store(28 * FS_BS as u64, Ordering::Release);
+    device
+        .hold_from
+        .store((FIRST_FREE_BLOCK * FS_BS) as u64, Ordering::Release);
     let mut commit = alloc::boxed::Box::pin(async {
         let _update = volume.lock_inode_updates_writeback().await;
         volume.journal_commit().await
     });
     let committed = poll_once(&mut commit);
-    let data_on_device = &ram.snapshot()[28 * FS_BS..28 * FS_BS + 12] == b"deleted-data";
+    let data = FIRST_FREE_BLOCK * FS_BS;
+    let data_on_device = &ram.snapshot()[data..data + 12] == b"deleted-data";
     device.hold_from.store(u64::MAX, Ordering::Release);
     match committed {
         Some(Ok(())) if !data_on_device => {}

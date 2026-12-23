@@ -308,3 +308,89 @@ fn smoke_fdt_dma_ranges() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("firmware/fdt", smoke_fdt_dma_ranges);
+
+/// A DMA address goes up through the ancestors' `dma-ranges`, not their
+/// `ranges` (Linux `of_translate_dma_address`): a bus without the property
+/// passes it through, where `ranges` would refuse it; nested windows add up;
+/// and an address outside a declared window has no translation.
+fn smoke_fdt_translate_dma_address() -> TestResult {
+    let two = be(&[2]);
+    let one = be(&[1]);
+    // The Pi 4's `/scb`: peripherals only, no RAM and no `dma-ranges`.
+    let scb_ranges = be(&[0, 0x7c00_0000, 0, 0xfc00_0000, 0x0380_0000]);
+    let outer_dma = be(&[0x8000_0000, 0, 0x2000_0000, 0x4000_0000]);
+    let inner_dma = be(&[0x4000_0000, 0x9000_0000, 0x1000_0000]);
+    let blob = build_rooted(
+        &[("#address-cells", &two[..]), ("#size-cells", &one[..])],
+        &[
+            TreeNode {
+                name: "scb",
+                props: &[
+                    ("#address-cells", &two[..]),
+                    ("#size-cells", &one[..]),
+                    ("ranges", &scb_ranges[..]),
+                ],
+                children: &[TreeNode {
+                    name: "pcie",
+                    props: &[],
+                    children: &[],
+                }],
+            },
+            TreeNode {
+                name: "outer",
+                props: &[
+                    ("#address-cells", &one[..]),
+                    ("#size-cells", &one[..]),
+                    ("dma-ranges", &outer_dma[..]),
+                ],
+                children: &[TreeNode {
+                    name: "inner",
+                    props: &[
+                        ("#address-cells", &one[..]),
+                        ("#size-cells", &one[..]),
+                        ("dma-ranges", &inner_dma[..]),
+                    ],
+                    children: &[TreeNode {
+                        name: "leaf",
+                        props: &[],
+                        children: &[],
+                    }],
+                }],
+            },
+        ],
+    );
+    let mut seen = 0u32;
+    let mut wrong = None;
+    fdt::walk_with_translation(&blob, |path, _props, _cells, tr| {
+        match path.last_segment() {
+            "pcie" => {
+                if tr.translate_dma(0) != Some(0)
+                    || tr.translate_dma(0x4000_0000) != Some(0x4000_0000)
+                {
+                    wrong = Some("a bus without dma-ranges did not pass DMA through");
+                }
+                if tr.translate(0).is_some() || tr.translate(0x7c00_0000) != Some(0xfc00_0000) {
+                    wrong = Some("a reg address did not go through ranges");
+                }
+            }
+            "leaf" => {
+                if tr.translate_dma(0x4000_1000) != Some(0x3000_1000) {
+                    wrong = Some("nested dma-ranges did not add up");
+                }
+                if tr.translate_dma(0x5000_0000).is_some() {
+                    wrong = Some("an address outside dma-ranges was translated");
+                }
+            }
+            _ => return,
+        }
+        seen += 1;
+    });
+    if let Some(why) = wrong {
+        return TestResult::Fail(why);
+    }
+    if seen != 2 {
+        return TestResult::Fail("walker missed a node");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("firmware/fdt", smoke_fdt_translate_dma_address);
