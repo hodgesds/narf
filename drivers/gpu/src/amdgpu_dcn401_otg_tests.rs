@@ -1628,10 +1628,11 @@ kernel_test_in!(
 /// horizontal timing; each OPP formats its half and blanks it at its own
 /// offset (dcn20_blank_pixel_data per slice); each segment's DSC
 /// compresses its half with half the slices, fed from its own OPP, under
-/// one OPTC DSC configuration. Retirement stops both DSCs. Odd horizontal
-/// timing, 4:2:0 halves of a split pixel pair, a self-combine and lines
-/// past two memories are refused. A 4:2:0 right half's OPP takes one extra
-/// left-edge pixel for its chroma filter.
+/// one OPTC DSC configuration. Retirement stops both DSCs. An active
+/// width that does not divide by two, 4:2:0 halves of a split pixel pair,
+/// a self-combine and lines past two memories are refused (blank/sync
+/// boundaries need not divide, #3373). A 4:2:0 right half's OPP takes
+/// one extra left-edge pixel for its chroma filter.
 fn dcn401_odm_combines_two_opps_with_split_dsc() -> TestResult {
     odm_split_dsc_on(0, 3)
 }
@@ -1777,7 +1778,7 @@ fn odm_split_dsc_on(pipe: u8, odm: u8) -> TestResult {
     }
     // Refusals, with no writes.
     let mut odd = narrow;
-    odd.timing.h_sync_width = 33;
+    odd.timing.h_active = 3841; // does not divide by two
     let mut wide = narrow;
     (wide.timing.h_active, wide.timing.h_total) = (8320, 8500);
     let mut ycbcr = narrow;
@@ -1822,9 +1823,9 @@ kernel_test_in!(
 /// horizontal timing (four pixels per transfer); each OPP blanks its own
 /// segment at its offset; each segment's DSC compresses its segment with
 /// its share of the slices (twelve on three pipes). Retirement stops every
-/// segment's DSC. A horizontal boundary not divisible by four, a line past
+/// segment's DSC. An active width not divisible by four, a line past
 /// the segments' memories, a repeated pipe and slices that do not split
-/// are refused.
+/// are refused (blank/sync boundaries need not divide, #3373).
 fn dcn401_odm_combines_three_and_four_opps() -> TestResult {
     use crate::amdgpu_dsc::DscConfig;
     let r = |e: &Engine<Fake>, at: u64| e.io.regs.get(&at).copied().unwrap_or(0);
@@ -1971,7 +1972,7 @@ fn dcn401_odm_combines_three_and_four_opps() -> TestResult {
     }
     // Refusals, with no writes.
     let mut quarter = uneven;
-    quarter.timing.h_total = 5282; // not divisible by four
+    quarter.timing.h_active = 5122; // not divisible by four
     let mut wide = uneven;
     (wide.timing.h_active, wide.timing.h_total) = (12_800, 13_000);
     let twelve_on_four = Request {
