@@ -106,37 +106,28 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // against the mount list either way: the flag changed nothing, and
     // unmounting through a symlink (how /etc/mtab-era tooling and
     // `/dev/shm`-style aliases spell a mount) was -EINVAL.
-    //
-    // The hops run in the task's OWN view and are re-rooted once at the end,
-    // because a symlink's stored target is a name in that view: following it
-    // in host space would escape a chroot through its own links.
     let task = current_task_id();
-    let mut visible = resolve_from_pin_user(task, target_raw.as_str());
-    if flags & UMOUNT_NOFOLLOW == 0 {
-        for _ in 0..SYMLOOP_MAX {
-            let probe = apply_chroot(visible.trim_end_matches('/'));
-            let Some(link) = resolve_final_symlink_target(&probe) else {
-                break;
-            };
-            visible = if link.starts_with('/') {
-                resolve_from_pin_user(task, &link)
-            } else {
-                // A relative target resolves against the link's directory.
-                let dir = visible
-                    .trim_end_matches('/')
-                    .rsplit_once('/')
-                    .map(|(dir, _)| dir)
-                    .unwrap_or("");
-                resolve_from_pin_user(task, &alloc::format!("{}/{}", dir, link))
-            };
-        }
-    }
-    let target = {
-        let t = apply_chroot(&visible);
-        if t.len() > 1 {
-            alloc::string::String::from(t.trim_end_matches('/'))
+    let walked = walk_path(task, &target_raw, WalkStart::default()).and_then(|path| {
+        if flags & UMOUNT_NOFOLLOW == 0 {
+            path.follow()
         } else {
-            t
+            Ok(path)
+        }
+    });
+    let target = match walked {
+        // Only the path is kept. The walk holds a reference on the superblock
+        // it ended in, and the shutdown of that would wait for the walk to go.
+        Ok(walked) => {
+            let path = walked.into_path();
+            if path.len() > 1 {
+                alloc::string::String::from(path.trim_end_matches('/'))
+            } else {
+                path
+            }
+        }
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
         }
     };
 

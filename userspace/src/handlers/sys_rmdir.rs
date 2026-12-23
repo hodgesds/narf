@@ -25,7 +25,13 @@ pub(crate) fn sys_rmdir(ctx: &mut dyn TrapContext) {
         return;
     }
     let last = LastComponent::of(&path);
-    let path = resolve_from_pin(current_task_id(), &path);
+    let path = match walk_path(current_task_id(), &path, WalkStart::default()) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     rmdir_absolute(ctx, &path, last);
 }
 

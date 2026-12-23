@@ -37,5 +37,5 @@ pub(crate) fn sys_readlink(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    readlink_impl(ctx, raw, buf_ptr, buf_len);
+    readlink_impl(ctx, raw, WalkStart::default(), buf_ptr, buf_len);
 }

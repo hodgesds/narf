@@ -50,14 +50,13 @@ pub(crate) fn sys_symlinkat(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
-    let joined = match resolve_at_path(task, newdirfd, &link_str) {
-        Ok(p) => p,
-        Err(e) => {
-            ctx.set_return(SyscallReturn::ok(e as u64));
+    let last = LastComponent::of(&link_str);
+    let link_path = match walk_path_at(task, newdirfd, &link_str) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    let last = LastComponent::of(&link_str);
-    let link_path = resolve_from_pin(task, &joined);
     symlink_absolute(ctx, &target_str, &link_path, last);
 }

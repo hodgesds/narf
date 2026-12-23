@@ -55,33 +55,5 @@ pub(crate) fn sys_renameat(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-
-    let task = current_task_id();
-    let old_path = match resolve_at_path(task, old_dirfd, &old_str) {
-        Ok(p) => p,
-        Err(e) => {
-            ctx.set_return(SyscallReturn::ok(e as u64));
-            return;
-        }
-    };
-    let new_path = match resolve_at_path(task, new_dirfd, &new_str) {
-        Ok(p) => p,
-        Err(e) => {
-            ctx.set_return(SyscallReturn::ok(e as u64));
-            return;
-        }
-    };
-
-    // Apply the caller's chroot exactly as `sys_rename` does for the cwd
-    // form, so a chrooted process renames inside its own namespace.
-    let old_path = resolve_from_pin(task, &old_path);
-    let new_path = resolve_from_pin(task, &new_path);
-    rename_absolute(
-        ctx,
-        &old_path,
-        &new_path,
-        LastComponent::of(&old_str),
-        LastComponent::of(&new_str),
-        0,
-    );
+    rename_at(ctx, (old_dirfd, &old_str), (new_dirfd, &new_str), 0);
 }

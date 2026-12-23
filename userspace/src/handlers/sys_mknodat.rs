@@ -55,13 +55,13 @@ pub(crate) fn sys_mknodat(ctx: &mut dyn TrapContext) {
     // Resolve a relative pathname against the dirfd (absolute paths and
     // AT_FDCWD pass through). EBADF / ENOTDIR come straight back, matching
     // `openat`/`mkdirat`, rather than being resolved against the cwd.
-    let path = match resolve_at_path(current_task_id(), args.arg0 as i64, &raw) {
+    let (path, start) = match resolve_at_path_from(current_task_id(), args.arg0 as i64, &raw) {
         Ok(p) => p,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    let ret = mknod_common(&path, args.arg2, args.arg3);
+    let ret = mknod_common(&path, start, args.arg2, args.arg3);
     ctx.set_return(ret);
 }
