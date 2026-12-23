@@ -260,15 +260,15 @@ fn cell(value: &[u8], index: usize) -> Option<u32> {
 
 /// Decode one PCI `ranges`/`dma-ranges` entry: child address is the
 /// PCI binding's 3 cells (`phys.hi` space code + 64-bit address),
-/// then the parent address (`parent_cells` cells, translated to a
-/// CPU address by `translator`), then the 2-cell size. Returns
+/// then the parent address (`parent_cells` cells, which `to_cpu` turns
+/// into a CPU address), then the 2-cell size. Returns
 /// `(pci_addr, cpu_addr, size, prefetchable, mem64)` for memory
 /// spaces, `None` for I/O space or a malformed entry.
 fn decode_range_entry(
     value: &[u8],
     at: usize,
     parent_cells: u32,
-    translator: &fdt::Translator<'_>,
+    to_cpu: impl Fn(u64) -> Option<u64>,
 ) -> Option<(u64, u64, u64, bool, bool)> {
     let hi = cell(value, at)?;
     // PCI Bus Binding §2.2.1.1: phys.hi bits 25:24 space code
@@ -287,7 +287,7 @@ fn decode_range_entry(
     if size == 0 {
         return None;
     }
-    let cpu = translator.translate(cpu_bus)?;
+    let cpu = to_cpu(cpu_bus)?;
     Some((pci, cpu, size, hi & (1 << 30) != 0, space == 0x3))
 }
 
@@ -382,7 +382,8 @@ fn parse_props(
             continue;
         }
         let (pci, cpu, size, prefetchable, mem64) =
-            decode_range_entry(ranges, at, cells.address, translator).ok_or(Error::BadRanges)?;
+            decode_range_entry(ranges, at, cells.address, |bus| translator.translate(bus))
+                .ok_or(Error::BadRanges)?;
         // The window registers encode the CPU base/limit in MiB.
         if cpu % (1 << 20) != 0 || size % (1 << 20) != 0 {
             return Err(Error::BadRanges);
@@ -408,12 +409,15 @@ fn parse_props(
         return Err(Error::BadDmaRanges);
     }
     // Linux folds every dma-ranges entry into one viewport at the
-    // lowest PCI address; the Pi describes exactly one.
+    // lowest PCI address; the Pi describes exactly one. Its CPU address is
+    // 0, the start of RAM, which the bus above has no `ranges` for: DMA
+    // goes up through `dma-ranges`.
     let mut lowest: Option<(u64, u64)> = None;
     let mut total = 0u64;
     for at in (0..dma.len() / 4).step_by(entry_cells) {
         let (pci, cpu, size, _, _) =
-            decode_range_entry(dma, at, cells.address, translator).ok_or(Error::BadDmaRanges)?;
+            decode_range_entry(dma, at, cells.address, |bus| translator.translate_dma(bus))
+                .ok_or(Error::BadDmaRanges)?;
         total = total.checked_add(size).ok_or(Error::BadDmaRanges)?;
         if lowest.is_none_or(|(p, _)| pci < p) {
             lowest = Some((pci, cpu));
