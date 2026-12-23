@@ -102,7 +102,14 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             refused = Some(-EACCES);
             return (false, None);
         }
-        if let Some((victim_uid, victim_gid, victim_flags)) = entry_owner(&*parent, leaf) {
+        let victim = match entry_owner(&*parent, leaf) {
+            Ok(victim) => victim,
+            Err(errno) => {
+                refused = Some(errno);
+                return (false, None);
+            }
+        };
+        if let Some((victim_uid, victim_gid, victim_flags)) = victim {
             // `may_delete`: `if (check_sticky(..) || IS_APPEND(inode) ||
             // IS_IMMUTABLE(inode) || ...) return -EPERM;` — an immutable
             // or append-only file cannot be removed, which is what makes

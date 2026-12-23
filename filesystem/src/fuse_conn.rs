@@ -1286,7 +1286,12 @@ impl FuseConnection {
             .await
     }
 
+    /// `fuse_sync_fs`. A mount from user space sends nothing (`fc->sync_fs` is
+    /// for virtiofs alone): sync(2) must not wait for whoever serves it.
     pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
+        if self.access.get().is_some() {
+            return Ok(());
+        }
         let body = pod_as_bytes(&FuseSyncfsIn::default());
         self.request_optional(
             request_context(),
@@ -2948,7 +2953,8 @@ impl DirOps for FuseDir {
         Box::pin(async move {
             let attr = self.lookup_attr(name).await?;
             if attr.file_type() == FileType::Dir {
-                return Err(FsError::InvalidPath);
+                // No file: a walk goes on with `lookup_dir_async`.
+                return Err(FsError::NotFound);
             }
             let poll_kh = self.conn.alloc_unique();
             Ok(Arc::new(FuseFile {
@@ -3494,6 +3500,12 @@ impl FsInstance for FuseFs {
             .access
             .get()
             .map_or_else(String::new, FuseAccess::show_options)
+    }
+
+    /// `fuse_parse_param` ignores the options of a remount, which mount(8) takes
+    /// from the mount listing.
+    fn reconfigure(&self, _options: &str) -> Result<(), FsError> {
+        Ok(())
     }
 
     fn name(&self) -> &str {

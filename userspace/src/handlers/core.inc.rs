@@ -21007,8 +21007,8 @@ fn update_dir_attributes(
 
 /// `vfs_getattr` and `notify_change` as far as the filesystem has its own say:
 /// `fuse_getattr` and `fuse_setattr` refuse a caller that they do not admit,
-/// even on an open file. The owners and the mode that `file` shows are up to
-/// date afterwards. The error is a positive errno.
+/// even on an open file. Where the VFS goes by the owners and the mode that
+/// `file` shows, they are up to date afterwards. The error is a positive errno.
 fn attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
     match file.as_dir() {
         Some(dir) => dir_attr_permission(&*dir),
@@ -21275,9 +21275,13 @@ pub(crate) fn may_delete_in(
 /// The owner of the name `leaf` inside `dir`, for [`may_delete_in`],
 /// plus the victim's `FS_*_FL` flag word.
 ///
-/// A name that resolves to nothing yields `None`; the caller then reports
+/// A name that resolves to nothing yields `Ok(None)`; the caller then reports
 /// the ENOENT it would have reported anyway rather than inventing a
-/// permission answer about a victim that does not exist.
+/// permission answer about a victim that does not exist. A lookup that says
+/// nothing about the name (`stops_lookup`) is the error of the whole call, a
+/// negative errno: `may_delete` cannot run on a victim that nobody has seen.
+/// So is any failure where the filesystem has to ask for each name (FUSE),
+/// because by the time of the removal the name may be there.
 ///
 /// The flags ride along so `unlink` can enforce the privileged-victim
 /// refusal from this same leaf lookup (#2901 D4) instead of a second
@@ -21292,21 +21296,36 @@ pub(crate) fn may_delete_in(
 pub(crate) fn entry_owner(
     dir: &dyn narf_filesystem::DirOps,
     leaf: &str,
-) -> Option<(u32, u32, u32)> {
+) -> Result<Option<(u32, u32, u32)>, i64> {
+    use narf_filesystem::{FsError, ModeCheck};
+
     if let Some(file) = dir.lookup(leaf) {
         let (uid, gid) = file.owners();
-        return Some((uid, gid, may_delete_flags(file.as_ref())));
+        return Ok(Some((uid, gid, may_delete_flags(file.as_ref()))));
     }
     if let Some(sub) = dir.lookup_dir(leaf) {
         let (uid, gid) = sub.dir_owners();
-        return Some((uid, gid, 0));
+        return Ok(Some((uid, gid, 0)));
     }
-    poll_blocking(dir.lookup_async(leaf))
-        .and_then(|r| r.ok())
-        .map(|file| {
+    match poll_blocking(dir.lookup_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
+        Ok(file) => {
             let (uid, gid) = file.owners();
-            (uid, gid, may_delete_flags(file.as_ref()))
-        })
+            return Ok(Some((uid, gid, may_delete_flags(file.as_ref()))));
+        }
+        Err(error) if error.stops_lookup() => return Err(-copy_fs_errno(error)),
+        Err(_) => {}
+    }
+    // A filesystem that has to wait for a directory finds it as one alone.
+    match poll_blocking(dir.lookup_dir_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
+        Ok(sub) => {
+            let (uid, gid) = sub.dir_owners();
+            Ok(Some((uid, gid, 0)))
+        }
+        Err(error) if error.stops_lookup() || dir.mode_check() != ModeCheck::Vfs => {
+            Err(-copy_fs_errno(error))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// [`may_create_in`] for a path whose parent has not been resolved yet.

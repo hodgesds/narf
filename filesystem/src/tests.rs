@@ -6580,6 +6580,104 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
 }
 kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_default_permissions);
 
+/// A walk goes through the directories of a FUSE mount, and each is there for
+/// the search check: `lookup_async` leaves a directory to `lookup_dir_async`. A
+/// remount takes the options it is shown, and syncing asks nothing.
+fn smoke_fs_fuse_walks_through_directories() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseOpcode, S_IFDIR,
+        S_IFREG,
+    };
+    use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    /// `/sub` is node 2, `/sub/f` node 3, and FUSE_LOOKUP all there is.
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode != FuseOpcode::Lookup as u32 {
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let name = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let (nodeid, mode) = match (header.nodeid, name) {
+            (1, b"sub\0") => (2, S_IFDIR | 0o700),
+            (2, b"f\0") => (3, S_IFREG | 0o644),
+            _ => return Some(fuse_reply(header.unique, -2, &[])),
+        };
+        let entry = FuseEntryOut {
+            nodeid,
+            generation: 1,
+            attr: FuseAttr {
+                ino: nodeid,
+                mode,
+                nlink: 1,
+                uid: 1000,
+                gid: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Some(fuse_reply(header.unique, 0, &pod_as_bytes(&entry)))
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-nested", Arc::clone(&conn)).with_access(FuseAccess {
+        user_id: 1000,
+        group_id: 100,
+        options: FuseMountOptions {
+            fd: 7,
+            user_id: 1000,
+            group_id: 100,
+            default_permissions: true,
+            allow_other: true,
+            max_read: None,
+        },
+        user_ns: None,
+    });
+    if fs.reconfigure(&fs.show_options()) != Ok(()) {
+        return TestResult::Fail("a remount refused the options that the mount shows");
+    }
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let root = fs.root();
+    narf_scheduler::spawn(async move {
+        let as_file = matches!(root.lookup_async("sub").await, Err(FsError::NotFound));
+        let owners = root
+            .lookup_dir_async("sub")
+            .await
+            .map(|dir| dir.dir_owners());
+        let start = crate::Dentry::root(Arc::clone(&root));
+        let below = crate::resolve_async_dentry_ext(start, "sub/f", true).await;
+        let outcome = match (as_file, owners, below.map(|file| file.ino())) {
+            (true, Ok((1000, 100)), Ok(3)) => 1,
+            (true, Ok((1000, 100)), _) => 3,
+            _ => 2,
+        };
+        OUTCOME.store(outcome, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    match OUTCOME.load(Ordering::Relaxed) {
+        1 => {}
+        3 => return TestResult::Fail("a file below a directory of a FUSE mount was not found"),
+        _ => return TestResult::Fail("a directory of a FUSE mount was not found as one"),
+    }
+    if !matches!(
+        crate::procfs::poll_once(conn.request_syncfs()),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("syncing a mount from user space waits for its server");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fuse-portal",
+    smoke_fs_fuse_walks_through_directories
+);
+
 fn smoke_fs_fuse_sysfs_connection_controls() -> TestResult {
     use crate::fuse_conn::DevFuse;
 

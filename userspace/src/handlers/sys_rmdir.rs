@@ -76,7 +76,14 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
             refused = Some(-EACCES);
             return None;
         }
-        if let Some((victim_uid, victim_gid, _)) = entry_owner(&*parent, leaf) {
+        let victim = match entry_owner(&*parent, leaf) {
+            Ok(victim) => victim,
+            Err(errno) => {
+                refused = Some(errno);
+                return None;
+            }
+        };
+        if let Some((victim_uid, victim_gid, _)) = victim {
             // `security_path_rmdir`.
             if let Err(errno) = crate::landlock::path_remove(task, path, &*parent, true) {
                 refused = Some(-errno);

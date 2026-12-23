@@ -4992,6 +4992,124 @@ kernel_test_in!(
     smoke_abi_pathx_statx_slow_lookup_preserves_metadata
 );
 
+/// `may_delete` checks a directory that the filesystem has to wait for like any
+/// other, and nothing is removed after a lookup that did not say whose it is.
+fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_filesystem::{DirEntry, DirOps, FileOps, FsError, FsFuture, FsInstance};
+
+    struct Sub {
+        owner: u32,
+    }
+    impl DirOps for Sub {
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+        fn dir_owners(&self) -> (u32, u32) {
+            (self.owner, self.owner)
+        }
+    }
+
+    /// Mode 1777 and uid 0's, with `theirs` and `mine` in it. Looking `slow` up
+    /// is interrupted.
+    struct Top {
+        removed: AtomicUsize,
+    }
+    impl DirOps for Top {
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+            Box::pin(async move {
+                Err(if name == "slow" {
+                    FsError::Interrupted
+                } else {
+                    FsError::NotFound
+                })
+            })
+        }
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+            Box::pin(async move {
+                let owner = match name {
+                    "theirs" => 3000,
+                    "mine" => 2000,
+                    _ => return Err(FsError::NotFound),
+                };
+                Ok(Arc::new(Sub { owner }) as Arc<dyn DirOps>)
+            })
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+        fn dir_mode(&self) -> u16 {
+            0o1777
+        }
+        fn dir_owners(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        fn rmdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {
+            self.removed.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct Fs {
+        root: Arc<Top>,
+    }
+    impl FsInstance for Fs {
+        fn root(&self) -> Arc<dyn DirOps> {
+            self.root.clone()
+        }
+        fn name(&self) -> &str {
+            "waits-for-directories"
+        }
+    }
+
+    with_setup(|| {
+        const MOUNT: &str = "/rmdir-waits";
+        const EINTR: i64 = -4;
+        let top = Arc::new(Top {
+            removed: AtomicUsize::new(0),
+        });
+        let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
+        let root = Arc::clone(&top);
+        let handle = registry()
+            .mount(&auth, MOUNT, Fs { root })
+            .map_err(|_| "could not mount the test filesystem")?;
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
+        let theirs = call_rmdir(b"/rmdir-waits/theirs\0".as_ptr() as u64);
+        let slow = call_rmdir(b"/rmdir-waits/slow\0".as_ptr() as u64);
+        let refused = top.removed.load(Ordering::Relaxed);
+        let mine = call_rmdir(b"/rmdir-waits/mine\0".as_ptr() as u64);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let _ = registry().unmount(&handle, MOUNT);
+        if theirs != Some(EPERM) {
+            return Err("rmdir of another user's directory in a sticky one is not EPERM");
+        }
+        if slow != Some(EINTR) {
+            return Err("rmdir after an interrupted lookup is not EINTR");
+        }
+        if refused != 0 {
+            return Err("a refused rmdir reached the filesystem");
+        }
+        if mine != Some(0) || top.removed.load(Ordering::Relaxed) != 1 {
+            return Err("the owner could not remove their directory");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for
+);
+
 /// `btrfs_symlink` -> `btrfs_new_inode` -> `inode_init_owner`: a new symlink
 /// belongs to its creator's fsuid, with its fsgid or a setgid parent's group,
 /// as every new inode does. NARF stamped owners after mkdir and create but
