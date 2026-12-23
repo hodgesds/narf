@@ -2475,7 +2475,8 @@ struct NamingItems {
     /// The names those items define or import.
     defined: BTreeSet<String>,
     /// The names in code behind an attribute that asks for one of the words
-    /// (for [`ARCH_WORDS`]: that can hold on aarch64), or beside a `DtMatch`.
+    /// (for [`ARCH_WORDS`]: that can hold on aarch64), beside a `DtMatch` or
+    /// in a devicetree probe.
     used: BTreeSet<String>,
     /// The items that only x86_64 compiles.
     x86_only: Vec<Lines>,
@@ -2561,6 +2562,54 @@ fn all_idents(token: &proc_macro2::TokenTree, out: &mut BTreeSet<String>) {
             out.insert(id.to_string());
         }
         _ => {}
+    }
+}
+
+/// The names in the statements, arms and values at any depth that have an
+/// attribute which `gate` matches, or that a `cfg!` with one of `words`
+/// decides about. For the latter both branches count.
+fn names_under_gates(
+    tokens: &[proc_macro2::TokenTree],
+    words: &Words<'_>,
+    gate: &dyn Fn(&proc_macro2::TokenTree) -> bool,
+    out: &mut BTreeSet<String>,
+) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let punct =
+        |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    for (i, token) in tokens.iter().enumerate() {
+        if let TokenTree::Group(g) = token {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            names_under_gates(&inner, words, gate, out);
+            continue;
+        }
+        let start = match (tokens.get(i + 1), tokens.get(i + 2)) {
+            (Some(attr @ TokenTree::Group(_)), _) if punct(Some(token), '#') && gate(attr) => i + 2,
+            (bang, Some(cfg @ TokenTree::Group(_)))
+                if punct(bang, '!')
+                    && matches!(token, TokenTree::Ident(id) if id == "cfg")
+                    && words.named_by(cfg) =>
+            {
+                i + 3
+            }
+            _ => continue,
+        };
+        // A `let` ends at its `;`, whatever commas its type has.
+        let is_let = matches!(tokens.get(start), Some(TokenTree::Ident(id)) if id == "let");
+        for (j, gated) in tokens.iter().enumerate().skip(start) {
+            all_idents(gated, out);
+            let next = tokens.get(j + 1);
+            let goes_on = is_let
+                || matches!(next, Some(TokenTree::Ident(id)) if id == "else")
+                || ['.', '?'].iter().any(|c| punct(next, *c));
+            let brace = matches!(gated, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace);
+            if punct(Some(gated), ';')
+                || (punct(Some(gated), ',') && !is_let)
+                || (brace && !goes_on)
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -2740,7 +2789,6 @@ fn items_naming(tokens: proc_macro2::TokenStream, words: &Words<'_>, out: &mut N
         if item.len() == 3 && punct(item.first(), '#') && punct(item.get(1), '!') {
             if x86_only(token) {
                 out.lines.push(lines(token, token));
-                out.x86_only.push((1, usize::MAX));
                 return;
             }
             if words.named_by(token) {
@@ -2811,31 +2859,33 @@ fn items_naming(tokens: proc_macro2::TokenStream, words: &Words<'_>, out: &mut N
             }
             _ if words.named_in(item) => {
                 out.lines.push(lines(&item[0], token));
-                defined_names(item, &mut out.defined);
-                if !matches!(words, Words::Part(_)) {
-                    continue;
-                }
-                let gated = item
-                    .chunks(2)
-                    .take_while(|pair| punct(pair.first(), '#'))
-                    .filter_map(|pair| pair.get(1))
-                    .any(|attr| {
+                let mut own = BTreeSet::new();
+                defined_names(item, &mut own);
+                if let Words::Part(parts) = words {
+                    let gate = |t: &TokenTree| {
                         if words.about_arch() {
-                            may_hold_on_aarch64(&attr.to_string())
+                            may_hold_on_aarch64(&t.to_string())
                         } else {
-                            words.named_by(attr)
+                            words.named_by(t)
                         }
-                    });
-                let mut names = BTreeSet::new();
-                item.iter().for_each(|t| all_idents(t, &mut names));
-                if gated || (words.about_arch() && names.contains("DtMatch")) {
-                    out.used.append(&mut names);
-                } else if let Some(g) = body {
-                    // The statements of a body can have gates too.
-                    let mut inner = NamingItems::default();
-                    items_naming(g.stream(), words, &mut inner);
-                    out.used.append(&mut inner.used);
+                    };
+                    let gated = item
+                        .chunks(2)
+                        .take_while(|pair| punct(pair.first(), '#'))
+                        .filter_map(|pair| pair.get(1))
+                        .any(gate);
+                    let mut names = BTreeSet::new();
+                    item.iter().for_each(|t| all_idents(t, &mut names));
+                    if gated
+                        || (words.about_arch() && names.contains("DtMatch"))
+                        || own.iter().any(|n| parts.iter().any(|w| n.contains(w)))
+                    {
+                        out.used.append(&mut names);
+                    } else {
+                        names_under_gates(item, words, &gate, &mut out.used);
+                    }
                 }
+                out.defined.append(&mut own);
                 // Any name in the file may come from a glob import.
                 if words.about_arch() && keyword("use") && has_star(item) {
                     out.lines.push((1, usize::MAX));
@@ -4707,6 +4757,23 @@ fn third() {
         // What only x86_64 code uses runs there.
         let src = "fn a() {}\n#[cfg(target_arch = \"x86_64\")]\nfn c() { a() }";
         assert_eq!(lines(src, ARCH_WORDS), [(2, 3)]);
+        // A gate can be anywhere in the body.
+        let used = |gated: &str| {
+            let src = format!("fn a() {{}}\nfn b() {{}}\nfn c() {{\n{gated}\n}}");
+            lines(&src, ARCH_WORDS)
+        };
+        let arm = "#[cfg(target_arch = \"aarch64\")]";
+        for gated in [
+            format!("if x == 0 {{ return; }} {arm} {{ a() }} b()"),
+            format!("let v = {{ {arm} a(); 1 }}; b()"),
+            format!("{arm} let v: M<u8, u8> = a(); b()"),
+            format!("match x {{ 1 => b(), {arm} 2 => a(), _ => b() }}"),
+            "if cfg!(target_arch = \"x86_64\") { x() } else { a() } b()".to_string(),
+        ] {
+            assert_eq!(used(&gated), [(1, 1), (3, 5)], "{gated}");
+        }
+        let src = "fn a() {}\nfn b() {}\nfn dt_probe() { a() }";
+        assert_eq!(lines(src, ARCH_WORDS), [(1, 1), (3, 3)]);
         // The members of a module that is named, not all of it.
         let src = format!("mod m {{\n fn a() {{}}\n fn b() {{}}\n}}\n{gate}use m::a;");
         assert_eq!(lines(&src, ARCH_WORDS), [(2, 2), (5, 6)]);
@@ -4845,6 +4912,7 @@ fn third() {
             "the gate moved to `b`"
         );
         assert_eq!(arch(&inside, &moved), strings(&["a.rs"]), "out of `t`");
+        assert_eq!(arch(&moved, &inside), strings(&["a.rs"]), "back into `t`");
         assert_eq!(arch(&shared, &into), strings(&["a.rs"]), "into `t`");
         assert_eq!(arch(&into, &grown), strings(&[]), "new code in `t`");
         assert_eq!(arch(&off, &on), strings(&["a.rs"]), "out of a comment");

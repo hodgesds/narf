@@ -325,7 +325,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   `target_arch` or a devicetree match or probe, that names such an item of the
   same file, or that defines what aarch64 code of the same file uses, and is
   not for x86_64 only (its first and last lines count, and so does code that a
-  diff moves into it or takes out of it, where the two sides differ in length);
+  diff moves into it or takes out of it, where the two sides differ in length),
+  or in a file that has a glob import for aarch64; when a changed line has a
+  block comment mark and its file names `target_arch` or the devicetree;
   when a changed file is declared under `target_arch`, is named for an Arm
   platform or belongs to a boot, trap, paging or scheduler package; or when a
   selected job has legs only aarch64 runs. A diff confined to one
