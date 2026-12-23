@@ -541,7 +541,8 @@ fn smoke_crypto_simd_ones_complement_sum() -> TestResult {
         }
         acc as u16
     };
-    let mut buf = [0u8; 20_000];
+    // The longest length below from the last start.
+    let mut buf = [0u8; 19_999 + 3];
     let mut state = 0x1234_5678u32;
     for b in buf.iter_mut() {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
