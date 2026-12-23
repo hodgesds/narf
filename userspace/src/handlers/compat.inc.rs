@@ -16580,7 +16580,7 @@ fn build_delivery_params(
     }
 }
 
-/// Default delivery hook: pick the lowest pending unmasked
+/// Default delivery hook: pick SIGKILL, or else the lowest pending unmasked
 /// signal, look up its handler, ask the trap context to rewrite
 /// itself to deliver. Fast path — when nothing's pending it
 /// takes a single lock + a single bitmap read and returns.
@@ -16625,7 +16625,7 @@ pub fn default_signal_delivery_restart_pending(ctx: &mut dyn TrapContext, syscal
 }
 
 /// Body of `default_signal_delivery`, but only signals whose bit is set in
-/// `restrict` are eligible. Picks the lowest eligible deliverable signal
+/// `restrict` are eligible. Picks SIGKILL, or else the lowest eligible signal
 /// (`pending & !mask & restrict`) and delivers it through the same handler
 /// / default-action path.
 #[inline]
@@ -16864,8 +16864,9 @@ fn signal_delivery_loop(
 }
 
 /// `next_signal` for the running thread over what it may take now: not what it
-/// blocks, not what a sigwait of its waits for, but SIGKILL and SIGSTOP always.
-fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
+/// blocks, not what a sigwait of its waits for, but SIGKILL and SIGSTOP always,
+/// and SIGKILL before all others.
+pub(crate) fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     let pending = signal_pending_of(task);
     if pending == 0 {
         return None;
@@ -16900,6 +16901,15 @@ fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     if pending & allowed == 0 {
         return None;
     }
+    // `get_signal` finds the thread marked for death before it dequeues
+    // anything. A signal with a lower number must not come first: with a
+    // SIGKILL pending a traced thread does not trap for it but puts it back
+    // (`ptrace_signal`), and would find it again each time.
+    let allowed = if pending & allowed & sig_bit(9) != 0 {
+        sig_bit(9)
+    } else {
+        allowed
+    };
     // `src` is the set the signal is dequeued from: every consume below
     // (pending bit, queued payload) operates on that set, not blindly on the
     // thread's private one.
