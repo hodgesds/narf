@@ -2501,8 +2501,8 @@ returns the filesystem below it and the map. A bind or clone keeps the mapping.
   these owners.
 - `FileOps::unmapped` returns the node below the mount's view of it, for a
   directory that stores a node it is handed (`link_node`).
-- `FsInstance::user_ns` / `set_user_ns` hold the user namespace a filesystem
-  was mounted from (`s_user_ns`), where it keeps one: tmpfs does.
+- Making one takes CAP_SYS_ADMIN over the superblock's owner
+  (`FsInstance::user_ns`, §3.5.2).
 - A method added to `FileOps`, `DirOps`, `FsInstance` or `IoctlContext` has to be
   forwarded in `idmap.rs`.
 
@@ -2897,6 +2897,14 @@ as `generic_shutdown_super` ignores them.
 - A remount (`mount(MS_REMOUNT)`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) runs
   `sync_filesystem` before the filesystem's reconfigure, as every Linux disk
   filesystem's `->reconfigure` does.
+- `FsInstance::user_ns()` is the user namespace the superblock belongs to
+  (`sb->s_user_ns`), `None` for the initial one. The mount system calls tell
+  `super_owner::record(fs, owner)` when they have made a filesystem, and it does
+  not change: a second `record`, or one for a filesystem that is mounted
+  already, has no effect. It goes by `FsInstance::backing_identity`, so binds,
+  clones, ID-mapped views and namespace copies answer the same. The record holds
+  the namespace until the filesystem is gone; whoever may have dropped the last
+  reference to one calls `super_owner::release_unused`.
 
 Every file mapping is one: those `mmap(2)` makes, the private copies
 `MAP_POPULATE` and `MAP_LOCKED` read at once (which keep their file-owner

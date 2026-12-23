@@ -2073,8 +2073,11 @@ Executable paths follow absolute and intermediate symlinks through the caller's
 mount namespace, restarting absolute targets at the process root rather than
 the owning filesystem's mount root. `NOEXEC` and set-id `NOSUID` policy use the
 resolved executable mount, including a script's selected interpreter; a symlink
-on another mount does not supply that policy. `AT_EXECFN` retains the caller's
-spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
+on another mount does not supply that policy. Set-id bits and file capabilities
+count only when that mount — for a descriptor's own file, the one it was opened
+on — is in the caller's mount namespace and its superblock belongs to the
+caller's user namespace or one above it (`mnt_may_suid`). `AT_EXECFN` retains
+the caller's spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
 An image's `PT_INTERP` is opened the way `open_exec` opens it: under the
 caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
@@ -2817,6 +2820,14 @@ The capability bounding set is per thread and only shrinks:
 the held sets alone, and bounds what execve and a raise of the inheritable set
 can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
 `unshare`, `setns`) starts over with a full one and default securebits.
+`setns` into a user or a mount namespace is `EINVAL` while another task shares
+the caller's root and working directory (`CLONE_FS`), as a thread does.
+A superblock belongs to the user namespace it was made for (`sb->s_user_ns`):
+the mounter's, or for proc and mqueue the owner of the PID or IPC namespace they
+show; sysfs, the cgroup filesystems and every type that only the host may mount
+belong to the initial one. Reconfiguring it (`mount(MS_REMOUNT)` without
+`MS_BIND`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) takes `CAP_SYS_ADMIN` over that
+namespace, beside the one over the mount namespace, and is `EPERM` without.
 Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
 `landlock_restrict_self`; ABI 9, as in Linux 7.1) is a stack of at most 16
 layers in the task's credential, so fork, clone and exec keep it and no change
