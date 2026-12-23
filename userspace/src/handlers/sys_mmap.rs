@@ -737,6 +737,28 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         }
     }
 
+    // Only a descriptor open for writing lets a shared mapping (now, or after
+    // an `mprotect`) store to the file's pages.
+    let shared = map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE;
+    let fd_writable = file.as_ref().is_some_and(|(_, status_flags)| {
+        *status_flags & crate::fd::O_ACCMODE == crate::fd::O_RDWR
+    });
+    if let Some((ops, _)) = file.as_ref().filter(|_| shared && fd_writable) {
+        if let Some(prepared) = ops.prepare_shared_writable_mmap() {
+            match poll_blocking(prepared) {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    ctx.set_return(errno_ret(copy_fs_errno(error)));
+                    return;
+                }
+                None => {
+                    ctx.set_return(errno_ret(EIO));
+                    return;
+                }
+            }
+        }
+    }
+
     // The file a mapping faults from is chosen here, once. Linux pins the
     // real file in the VMA (`ovl_mmap` calls `vma_set_file` with the
     // overlay's current real file), so a later overlay copy-up changes
@@ -761,12 +783,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     //
     // A memfd has no open path; `show_map_vma` prints its `d_path`,
     // `/memfd:<name> (deleted)`.
-    // Only a descriptor open for writing lets a shared mapping (now, or after
-    // an `mprotect`) store to the file's pages.
-    let shared = map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE;
-    let fd_writable = file.as_ref().is_some_and(|(_, status_flags)| {
-        *status_flags & crate::fd::O_ACCMODE == crate::fd::O_RDWR
-    });
     let provenance = file.as_ref().map(|(ops, _)| {
         Arc::new(crate::mapped_file::MappingProvenance {
             device: ops.inode_attrs().dev,
@@ -3452,7 +3468,8 @@ mod tests {
     // lower to the upper file; before publication pinned the backing file,
     // later faults in the same VMA served upper pages (and the owner's
     // `mmap_backing_identity` flipped with them), so one mapping silently
-    // mixed two files. Linux pins the real file in the VMA at `mmap`.
+    // mixed two files. Linux pins the real file in the VMA at `mmap`. The
+    // mappings are of a read-only descriptor: one that may write maps the copy.
     fn smoke_mmap_overlay_copy_up_keeps_mapping_pinned_to_lower() -> TestResult {
         use narf_filesystem::FsInstance as _;
 
@@ -3495,7 +3512,8 @@ mod tests {
                 ops: Arc::clone(&ops),
                 offset: 0,
                 flags: 0,
-                status_flags: crate::fd::O_RDWR,
+                // One open for writing is copied up when it is mapped shared.
+                status_flags: crate::fd::O_RDONLY,
             },
         ) {
             Some(fd) => fd,
@@ -3505,7 +3523,7 @@ mod tests {
             let mut call = TestCtx {
                 args: SyscallArgs {
                     arg1: len,
-                    arg2: 3,    // PROT_READ | PROT_WRITE
+                    arg2: 1,    // PROT_READ
                     arg3: 0x01, // MAP_SHARED
                     arg4: u64::from(fd),
                     ..SyscallArgs::default()

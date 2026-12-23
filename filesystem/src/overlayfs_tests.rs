@@ -478,6 +478,53 @@ fn smoke_overlay_open_file_follows_rename() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_open_file_follows_rename);
 
+/// A shared mapping that may write is of the copy, made before the mapping
+/// takes the file.
+fn smoke_overlay_shared_writable_mapping_is_of_the_copy() -> TestResult {
+    let (lower, upper) = (layer("ovw-lower"), layer("ovw-upper"));
+    seed(&lower, &["file"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    let (Ok(file), Ok(below)) = (
+        now(root.lookup_async("file")),
+        now(lower.lookup_async("file")),
+    ) else {
+        return TestResult::Fail("a lower file is missing");
+    };
+    check!(
+        Arc::ptr_eq(&file.mmap_pinned_file(Arc::clone(&file)), &below)
+            && listing(&upper, "").as_deref() == Ok(""),
+        "a file that nobody writes to is not the lower one"
+    );
+    check!(
+        file.prepare_shared_writable_mmap()
+            .is_some_and(|prepared| now(prepared).is_ok()),
+        "preparing a shared mapping that may write failed"
+    );
+    let Ok(copy) = now(upper.lookup_async("file")) else {
+        return TestResult::Fail("a shared mapping that may write did not copy the file up");
+    };
+    check!(
+        Arc::ptr_eq(&file.mmap_pinned_file(Arc::clone(&file)), &copy)
+            && contents(&upper, "file").as_deref() == Ok("file"),
+        "the mapping is not of the copy"
+    );
+
+    let read_only = OverlayFs::new_read_only("ovw", alloc::vec![Arc::clone(&lower)]).root();
+    let Ok(file) = now(read_only.lookup_async("file")) else {
+        return TestResult::Fail("a lower file is missing without an upper layer");
+    };
+    check!(
+        file.prepare_shared_writable_mmap()
+            .is_some_and(|prepared| now(prepared) == Err(FsError::ReadOnly)),
+        "a shared mapping may write without an upper layer"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_overlay_shared_writable_mapping_is_of_the_copy
+);
+
 /// A deleted lower file stays writable through a handle, and stays deleted.
 fn smoke_overlay_open_file_survives_unlink() -> TestResult {
     let (lower, upper) = (layer("ovu-lower"), layer("ovu-upper"));

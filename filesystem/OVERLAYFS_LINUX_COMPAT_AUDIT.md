@@ -137,9 +137,12 @@ These are explicit gaps, not silently accepted features.
   it in the workdir and renames it into place, so a crash in the middle leaves
   a truncated upper file, and so can a kill where the upper filesystem's own
   unlink can be killed.
-- **Copy-file-range and mmap write faults:** the current VFS does not tell the
-  overlay wrapper whether a mapping is writable, and optimized
-  `copy_file_range_to` cannot safely downcast arbitrary overlay endpoints.
+- **Copy-up at open:** Linux copies a file up when it is opened to write.
+  Here the first change does, or the first shared mapping of a descriptor open
+  for writing, and so the errors of a copy-up come then. A shared mapping that
+  a reader made between the writer's open and that copy stays on the lower file.
+- **Copy-file-range:** optimized `copy_file_range_to` cannot safely downcast
+  arbitrary overlay endpoints.
 - **Credential model:** Linux's stashed mount credentials and two-layer
   permission checks do not map one-to-one to NARF's capability authority.
   NARF preserves the lower metadata it can represent and relies on its normal
