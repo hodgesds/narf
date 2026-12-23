@@ -3574,6 +3574,114 @@ fn smoke_ext4_extent_truncate_and_unlink() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_extent_truncate_and_unlink);
 
+/// Fails every read of one filesystem block (1 KiB blocks on 512-byte
+/// sectors) while `bad` names it.
+#[derive(Debug)]
+struct BadBlockRam {
+    inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
+    bad: core::sync::atomic::AtomicU64,
+}
+
+impl narf_block::BlockDevice for BadBlockRam {
+    fn logical_block_size(&self) -> u32 {
+        self.inner.logical_block_size()
+    }
+    fn physical_block_size(&self) -> u32 {
+        self.inner.physical_block_size()
+    }
+    fn capacity_blocks(&self) -> u64 {
+        self.inner.capacity_blocks()
+    }
+    fn supports(&self, feature: narf_block::BlockFeature) -> bool {
+        self.inner.supports(feature)
+    }
+    async fn submit(&self, request: narf_block::BlockRequest) -> narf_block::BlockCompletion {
+        let bad = self.bad.load(core::sync::atomic::Ordering::Acquire) * 2;
+        let (first, end) = (request.lba, request.lba + u64::from(request.blocks));
+        if bad != 0 && request.op == narf_block::BlockOp::Read && first < bad + 2 && end > bad {
+            return narf_block::BlockCompletion {
+                tag: 0,
+                user_tag: request.user_tag,
+                result: Err(narf_block::BlockError::IOError),
+            };
+        }
+        self.inner.submit(request).await
+    }
+    async fn flush(&self) {
+        self.inner.flush().await
+    }
+    async fn discard(&self, range: narf_block::LbaRange) {
+        self.inner.discard(range).await
+    }
+    async fn cancel(&self, tag: u64) -> narf_block::CancelResult {
+        self.inner.cancel(tag).await
+    }
+}
+
+/// The release of an unlinked inode that fails part-way is recorded as an
+/// error and not started again from the block map it began with
+/// (`ext4_evict_inode`): the blocks it did free belong to other files by then.
+fn smoke_ext2_failed_release_is_not_retried() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    // `data` maps block 10 in group 0 and block 60 in group 1, whose bitmap
+    // (block 35) stops reading once the file is unlinked.
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    let mut image = build_ext2_image_2group();
+    put_u32(&mut image, INODE + 4, 2 * 1024);
+    put_u32(&mut image, INODE + 28, 4);
+    put_u32(&mut image, INODE + 44, 60);
+    image[3 * 1024 + 1..3 * 1024 + 4].copy_from_slice(&[0x03, 0, 0]);
+    let device = alloc::sync::Arc::new(BadBlockRam {
+        inner: RamBlockDevice::from_image(512, image),
+        bad: core::sync::atomic::AtomicU64::new(0),
+    });
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device.clone(),
+        narf_lib::id::DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    let victim = match poll_once(root.lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+        return TestResult::Fail("unlink of the open file failed");
+    }
+    device.bad.store(35, core::sync::atomic::Ordering::Release);
+    drop(victim);
+    // The next change runs the release: block 10 goes, block 60 cannot.
+    let block_10_used = || device.inner.snapshot()[3 * 1024 + 1] & 0x02 != 0;
+    let keep = match poll_once(root.create("keep")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create after the failed release failed"),
+    };
+    if block_10_used() || volume.orphans_queued() {
+        return TestResult::Fail("the release must run once, up to the unreadable bitmap");
+    }
+    if device.inner.snapshot()[1024 + 58] & 0x02 == 0 {
+        return TestResult::Fail("a failed release must be recorded as an error");
+    }
+    // `keep` is given block 10, and every later change leaves it alone.
+    if !matches!(poll_once(keep.write(0, &[b'k'; 1024])), Some(Ok(1024)))
+        || !matches!(poll_once(keep.fsync(false)), Some(Ok(())))
+        || !block_10_used()
+    {
+        return TestResult::Fail("the freed block was not allocated again");
+    }
+    if !matches!(poll_once(root.create("other")), Some(Ok(_))) {
+        return TestResult::Fail("a later create failed");
+    }
+    if !block_10_used() {
+        return TestResult::Fail("a retried release freed a block another file owns");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext2_failed_release_is_not_retried);
+
 /// A write into an UNWRITTEN (fallocated) extent converts just that block:
 /// the rest of the extent still reads as zeros, and the written block holds
 /// the new bytes with zeros around them (`ext4_split_convert_extents`).
