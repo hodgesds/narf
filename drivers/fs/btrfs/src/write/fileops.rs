@@ -328,7 +328,8 @@ async fn zero_if_dirty<B: BlockDevice + 'static>(
     }
     let inode = InodeItem::decode(&inode_body(vol, ino).await?)?;
     buf.fill(0);
-    cow_write_file_once(vol, ino, &inode, from, &buf).await?;
+    // At most the extent the boundary is in: not worth growing for.
+    cow_write_file_once(vol, ino, &inode, from, &buf, true).await?;
     Ok(())
 }
 
@@ -398,7 +399,7 @@ async fn uninline<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>, ino: u64) -> R
     if data.is_empty() {
         return Ok(());
     }
-    cow_write_file_once(vol, ino, &inode, 0, &data).await?;
+    cow_write_file_once(vol, ino, &inode, 0, &data, true).await?;
     Ok(())
 }
 
@@ -574,7 +575,7 @@ async fn stage_fill<B: BlockDevice + 'static>(
 }
 
 /// Explicit hole items (`^no-holes` only) for the gaps of `[a, b)`.
-fn hole_edits(items: &[FileItem], a: u64, b: u64, ino: u64, gen: u64) -> Vec<Edit> {
+pub(super) fn hole_edits(items: &[FileItem], a: u64, b: u64, ino: u64, gen: u64) -> Vec<Edit> {
     gaps(items, a, b, true)
         .into_iter()
         .filter(|&(s, e)| e > s)

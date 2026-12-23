@@ -42,7 +42,10 @@
 //!   buffer and its bookkeeping. The least recently used entry is evicted
 //!   first. One spinlock serializes the bookkeeping, and the data is shared
 //!   out as `Arc<Vec<u8>>`, so the lock is never held across I/O or
-//!   decompression. An entry-count limit also bounds the eviction scan.
+//!   decompression. An index by last use finds the entry to evict without a
+//!   scan: 4 KiB windows fill the cache with thousands of entries, and
+//!   scanning them all under the lock (interrupts masked) made every miss on
+//!   a full cache cost as much as the cache is large.
 //! - **Can be switched off.** `btrfs.data_cache=0` on the kernel command
 //!   line makes every lookup miss and every fill a no-op ([`enabled`]), so a
 //!   suspected stale read can be checked against a run without the cache.
@@ -55,13 +58,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-/// Most entries, across all volumes: eviction scans them for the least
-/// recently used one.
+/// Most entries, across all volumes: bounds the bookkeeping.
 const MAX_ENTRIES: usize = 8192;
 
 /// Bookkeeping an entry costs on top of its buffer: the key and entry in the
-/// map's B-tree node, and the `Arc` header and `Vec` triple.
-const ENTRY_OVERHEAD: usize = 128;
+/// map's B-tree node, its [`Cache::lru`] element, and the `Arc` header and
+/// `Vec` triple.
+const ENTRY_OVERHEAD: usize = 192;
 
 /// What caching `plain` costs the heap.
 fn charge(plain: &Arc<Vec<u8>>) -> usize {
@@ -100,21 +103,82 @@ struct Key {
 }
 
 struct Entry {
-    owner: Weak<dyn Any + Send + Sync>,
     plain: Arc<Vec<u8>>,
     last_use: u64,
 }
 
 struct Cache {
     entries: BTreeMap<Key, Entry>,
+    /// Every entry's key by its `last_use`, which is unique: the first is the
+    /// least recently used.
+    lru: BTreeMap<u64, Key>,
+    /// The volumes entries were inserted for, to notice one that is gone.
+    owners: BTreeMap<VolKey, Weak<dyn Any + Send + Sync>>,
     bytes: usize,
     clock: u64,
     /// Per-volume write epoch.
     epochs: BTreeMap<VolKey, u64>,
 }
 
+impl Cache {
+    fn remove(&mut self, key: &Key) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        self.lru.remove(&entry.last_use);
+        self.bytes -= charge(&entry.plain);
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: Key, plain: Arc<Vec<u8>>) {
+        self.remove(&key);
+        self.clock += 1;
+        let last_use = self.clock;
+        self.bytes += charge(&plain);
+        self.lru.insert(last_use, key);
+        self.entries.insert(key, Entry { plain, last_use });
+    }
+
+    /// Whether the volume entries of `vol` were read from still exists.
+    fn owner_alive(&self, vol: VolKey) -> bool {
+        self.owners
+            .get(&vol)
+            .is_some_and(|owner| owner.strong_count() > 0)
+    }
+
+    /// Drop the entries and epochs of volumes that are gone.
+    fn drop_dead_volumes(&mut self) {
+        let dead: Vec<VolKey> = self
+            .owners
+            .iter()
+            .filter(|(_, owner)| owner.strong_count() == 0)
+            .map(|(vol, _)| *vol)
+            .collect();
+        for vol in dead {
+            let first = Key {
+                vol,
+                disk_bytenr: 0,
+                disk_num_bytes: 0,
+                compression: 0,
+                generation: 0,
+            };
+            while let Some(key) = self
+                .entries
+                .range(first..)
+                .next()
+                .map(|(key, _)| *key)
+                .filter(|key| key.vol == vol)
+            {
+                self.remove(&key);
+            }
+            self.owners.remove(&vol);
+            self.epochs.remove(&vol);
+        }
+    }
+}
+
 static CACHE: IrqSafeSpinLock<Cache> = IrqSafeSpinLock::new(Cache {
     entries: BTreeMap::new(),
+    lru: BTreeMap::new(),
+    owners: BTreeMap::new(),
     bytes: 0,
     clock: 0,
     epochs: BTreeMap::new(),
@@ -207,12 +271,16 @@ pub fn get(vol: &VolumeRef, id: ExtentId) -> Option<Arc<Vec<u8>>> {
         MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let mut cache = CACHE.lock();
-    cache.clock += 1;
-    let now = cache.clock;
-    match cache.entries.get_mut(&key(vol.key, id)) {
-        Some(entry) if entry.owner.strong_count() > 0 => {
-            entry.last_use = now;
+    let key = key(vol.key, id);
+    let mut guard = CACHE.lock();
+    let cache = &mut *guard;
+    let alive = cache.owner_alive(vol.key);
+    match cache.entries.get_mut(&key) {
+        Some(entry) if alive => {
+            cache.clock += 1;
+            cache.lru.remove(&entry.last_use);
+            entry.last_use = cache.clock;
+            cache.lru.insert(entry.last_use, key);
             HITS.fetch_add(1, Ordering::Relaxed);
             Some(Arc::clone(&entry.plain))
         }
@@ -248,47 +316,19 @@ pub fn insert(vol: &VolumeRef, id: ExtentId, epoch_at_read: u64, plain: Arc<Vec<
     if cache.epochs.get(&vol.key).copied().unwrap_or(0) != epoch_at_read {
         return;
     }
-    // Drop entries of volumes that are gone.
-    if cache.entries.values().any(|e| e.owner.strong_count() == 0) {
-        let mut freed = 0;
-        cache.entries.retain(|_, e| {
-            let live = e.owner.strong_count() > 0;
-            if !live {
-                freed += charge(&e.plain);
-            }
-            live
-        });
-        cache.bytes -= freed;
-        let live: Vec<VolKey> = cache.entries.keys().map(|k| k.vol).collect();
-        cache
-            .epochs
-            .retain(|vol_key, _| *vol_key == vol.key || live.contains(vol_key));
-    }
+    cache.drop_dead_volumes();
     let size = charge(&plain);
     while cache.bytes + size > budget || cache.entries.len() >= MAX_ENTRIES {
-        let Some(victim) = cache
-            .entries
-            .iter()
-            .min_by_key(|(_, e)| e.last_use)
-            .map(|(k, _)| *k)
-        else {
+        let Some(victim) = cache.lru.first_key_value().map(|(_, key)| *key) else {
             break;
         };
-        if let Some(entry) = cache.entries.remove(&victim) {
-            cache.bytes -= charge(&entry.plain);
-        }
+        cache.remove(&victim);
     }
-    cache.clock += 1;
-    let now = cache.clock;
-    let entry = Entry {
-        owner: vol.owner.clone(),
-        plain,
-        last_use: now,
-    };
-    if let Some(old) = cache.entries.insert(key(vol.key, id), entry) {
-        cache.bytes -= charge(&old.plain);
-    }
-    cache.bytes += size;
+    cache
+        .owners
+        .entry(vol.key)
+        .or_insert_with(|| vol.owner.clone());
+    cache.insert(key(vol.key, id), plain);
 }
 
 /// Drop every entry of volume `vol` whose on-disk range overlaps
@@ -321,9 +361,7 @@ pub fn invalidate(vol: VolKey, logical: u64, len: usize) {
         .map(|(k, _)| *k)
         .collect();
     for k in doomed {
-        if let Some(entry) = cache.entries.remove(&k) {
-            cache.bytes -= charge(&entry.plain);
-        }
+        cache.remove(&k);
     }
 }
 
@@ -361,20 +399,17 @@ fn shrink_bytes(max_bytes: usize) -> usize {
     loop {
         let victim = {
             let mut cache = CACHE.lock();
-            let Some((key, size)) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_use)
-                .map(|(k, e)| (*k, charge(&e.plain)))
-            else {
+            let Some(key) = cache.lru.first_key_value().map(|(_, key)| *key) else {
+                break;
+            };
+            let Some(size) = cache.entries.get(&key).map(|e| charge(&e.plain)) else {
                 break;
             };
             if freed + size > max_bytes {
                 break;
             }
-            cache.bytes -= size;
             freed += size;
-            cache.entries.remove(&key)
+            cache.remove(&key)
         };
         drop(victim);
     }
