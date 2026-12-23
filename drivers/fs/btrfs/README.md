@@ -18,10 +18,12 @@ real laptop's btrfs root looks like.
 ## Supported
 
 - Single- and multi-device volumes with **SINGLE, DUP, RAID0, RAID1, RAID1C3,
-  RAID1C4, RAID10, RAID5, and RAID6** chunks. Mount assembles members by FSID and devid from the
-  block registry (or an explicit device list), routes every stripe by devid,
-  and rejects duplicate or inconsistent member geometry. Mirrored and parity
-  profiles retry after I/O or checksum failure; degraded arrays are read-only.
+  RAID1C4, RAID10, RAID5, and RAID6** chunks. Mount assembles members from the block
+  registry (or an explicit device list) by FSID and the devid and device UUID the
+  chunk tree lists, prefers the device it was given to a duplicate unless a newer
+  commit shows that the duplicate replaced it, leaves out a device whose geometry
+  differs, and routes every stripe by devid. Mirrored and parity profiles retry
+  after I/O or checksum failure; degraded arrays are read-only.
 - Typed `BtrfsVolume` administration supports member add, allocated or unused
   member removal, allocated-range device replacement, and synchronous
   DATA/METADATA/SYSTEM profile conversion. Removal first evacuates every stripe

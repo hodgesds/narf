@@ -917,7 +917,7 @@ impl DirOps for DevDiskByLabel {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_LABEL_LINKS, name) {
             return Some(file);
         }
-        narf_block::block_devices()
+        crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
                 r.partition
@@ -1010,7 +1010,7 @@ impl DirOps for DevDiskByUuid {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_UUID_LINKS, name) {
             return Some(file);
         }
-        narf_block::block_devices()
+        crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
                 r.partition
@@ -1099,7 +1099,7 @@ impl DirOps for DevDiskByPartUuid {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_PARTUUID_LINKS, name) {
             return Some(file);
         }
-        narf_block::block_devices()
+        crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
                 r.partition

@@ -16,6 +16,7 @@
 //! module answers which `(devid, physical)` locations cover a logical byte and
 //! how far that mapping stays contiguous.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
@@ -526,37 +527,62 @@ impl ChunkMap {
     /// walking the chunk tree.
     pub fn seed_from_sys_array(sys: &[u8]) -> Result<Self, FsError> {
         let mut map = ChunkMap::new();
-        let mut pos = 0usize;
-        while pos < sys.len() {
-            // Each record is a disk_key followed by a variable-length chunk.
-            let key = BtrfsKey::decode(sys, pos)?;
-            if key.item_type != CHUNK_ITEM_KEY {
-                return Err(FsError::InvalidData);
-            }
-            let chunk_off = pos + DISK_KEY_SIZE;
-            if chunk_off + CHUNK_HEADER_SIZE > sys.len() {
-                return Err(FsError::InvalidData);
-            }
-            let num_stripes = le16(sys, chunk_off + 44)?;
-            let chunk_len = CHUNK_HEADER_SIZE
-                + STRIPE_SIZE
-                    .checked_mul(num_stripes as usize)
-                    .ok_or(FsError::InvalidData)?;
-            let chunk_end = chunk_off
-                .checked_add(chunk_len)
-                .ok_or(FsError::InvalidData)?;
-            if chunk_end > sys.len() {
-                return Err(FsError::InvalidData);
-            }
-            // key.offset is the logical start of the chunk.
-            map.insert_chunk_item(key.offset, &sys[chunk_off..chunk_end])?;
-            pos = chunk_end;
-        }
+        for_each_sys_chunk(sys, |logical, chunk| map.insert_chunk_item(logical, chunk))?;
         if map.is_empty() {
             return Err(FsError::InvalidData);
         }
         Ok(map)
     }
+}
+
+/// Call `visit` with the logical start and item body of every chunk in a
+/// superblock's `sys_chunk_array`.
+fn for_each_sys_chunk(
+    sys: &[u8],
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    let mut pos = 0usize;
+    while pos < sys.len() {
+        // Each record is a disk_key followed by a variable-length chunk.
+        let key = BtrfsKey::decode(sys, pos)?;
+        if key.item_type != CHUNK_ITEM_KEY {
+            return Err(FsError::InvalidData);
+        }
+        let chunk_off = pos + DISK_KEY_SIZE;
+        if chunk_off + CHUNK_HEADER_SIZE > sys.len() {
+            return Err(FsError::InvalidData);
+        }
+        let num_stripes = le16(sys, chunk_off + 44)?;
+        let chunk_len = CHUNK_HEADER_SIZE
+            + STRIPE_SIZE
+                .checked_mul(num_stripes as usize)
+                .ok_or(FsError::InvalidData)?;
+        let chunk_end = chunk_off
+            .checked_add(chunk_len)
+            .ok_or(FsError::InvalidData)?;
+        if chunk_end > sys.len() {
+            return Err(FsError::InvalidData);
+        }
+        // key.offset is the logical start of the chunk.
+        visit(key.offset, &sys[chunk_off..chunk_end])?;
+        pos = chunk_end;
+    }
+    Ok(())
+}
+
+/// The devices, devid to device UUID (`btrfs_stripe.dev_uuid`), that hold a
+/// stripe of a chunk in a superblock's `sys_chunk_array`.
+pub(crate) fn sys_array_devices(sys: &[u8]) -> Result<BTreeMap<u64, [u8; 16]>, FsError> {
+    let mut devices = BTreeMap::new();
+    for_each_sys_chunk(sys, |_, chunk| {
+        for stripe in chunk[CHUNK_HEADER_SIZE..].chunks_exact(STRIPE_SIZE) {
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&stripe[16..]);
+            devices.insert(le64(stripe, 0)?, uuid);
+        }
+        Ok(())
+    })?;
+    Ok(devices)
 }
 
 /// Whether two chunks claim any of the same logical range (#3611).

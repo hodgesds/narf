@@ -516,7 +516,9 @@ video and RFCOMM installation wrappers adapt to this provider API.
 The existing `/dev/disk/by-*` and `/dev/input/by-*` writable symlink
 overlays support same-directory atomic rename, including replacement of an
 alias, so udev can publish a staged symlink. An overlay takes precedence over
-a generated alias of the same name and enumeration lists that name once.
+a generated alias of the same name and enumeration lists that name once. A
+generated `by-label`, `by-uuid` or `by-partuuid` alias that several disks carry
+names a built-in one before a removable one, as `root=` does.
 Protected static root paths cannot be replaced: renaming a staged symlink to
 a static symlink with the same destination only consumes the staged entry,
 preserving the static inode and target. `/dev/rtc0` ownership and permissions
@@ -691,7 +693,13 @@ and runs again when woken; a signal ends it with `EINTR`. `poll` is unchanged.
 
 `root_mount::try_mount_root` and `try_mount_root_with` apply every explicit
 `root=` selector strictly, including `UUID=` via immutable block-volume
-metadata. A selected LUKS1/LUKS2 container is opened through block's installed
+metadata. For an identity (`UUID=`, `PARTUUID=`, `PARTLABEL=`) the built-in
+disks are tried first and the removable ones (USB mass storage `usb-msc<N>`, SD
+cards `sdhci<N>`, `mmcblk<N>` and `sd<N>`; not eMMC `emmc<N>`) after them,
+whatever the probe order. A removable disk that carries the identity as well as
+the built-in disk mounted is named on the console with the `root=/dev/<name>`
+that selects it. A removable disk alone with the identity, or selected by name,
+is the root. A selected LUKS1/LUKS2 container is opened through block's installed
 credential provider, its inner filesystem is detected and mounted, and the
 adapter is published as a device-mapper mapping (`device_mapper::
 activate_boot_root`, §3.0a.1): registry entry `dm-<minor>` (the first, `dm-0`,

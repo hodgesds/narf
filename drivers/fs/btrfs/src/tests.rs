@@ -38,6 +38,7 @@ mod group_commit;
 mod grow_tall;
 mod hung_wait;
 mod inode_lock;
+mod member_selection;
 mod metadata_times;
 mod mirror_repair;
 mod ordered_data;
@@ -12226,6 +12227,8 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rw_gate_tree_refusals);
 /// writable, one transaction — never two independent writers.
 fn smoke_btrfs_rw_gate_one_core_per_fsid() -> TestResult {
     use narf_filesystem::FsInstance;
+    // Another copy of the fixture still being unmounted would be refused.
+    let _ = narf_filesystem::__test_flush_deactivations();
     let dev = writable_sparse(FIXTURE_LAPTOP_SPARSE);
     let source = dev.clone() as Arc<dyn narf_block::BlockDeviceSync>;
     let mount = |subvol: &str| {

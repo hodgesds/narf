@@ -8604,6 +8604,129 @@ kernel_test_in!(
     smoke_root_mount_boot_only_skips_unidentified_disks
 );
 
+/// With `root=UUID=` / `PARTUUID=` / `PARTLABEL=` naming an identity that
+/// built-in and removable disks carry, the walk tries the built-in ones first
+/// although they were registered last, and the removable ones after them. A
+/// removable disk that alone carries the identity, or is selected by name,
+/// gives way to none.
+fn smoke_root_mount_built_in_disk_before_removable_copy() -> TestResult {
+    use crate::root_mount::{passed_over, walk_order};
+    use crate::root_selector::RootSelector;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use narf_block::disk_policy::{self, DiskPolicy};
+    use narf_block::registry::PartitionMetadata;
+
+    struct Zeros;
+    impl narf_block::BlockDeviceSync for Zeros {
+        fn lba_size(&self) -> u32 {
+            512
+        }
+        fn capacity(&self) -> u64 {
+            64
+        }
+        fn read(&self, _: u64, n: u16, out: &mut [u8]) -> Result<(), narf_block::BlockIoError> {
+            out[..n as usize * 512].fill(0);
+            Ok(())
+        }
+        fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), narf_block::BlockIoError> {
+            Ok(())
+        }
+    }
+    const SHARED: &str = "5f1c7a52-9d0e-4b7e-8c55-aa0c1b2d3e4f";
+    const CARD_ONLY: &str = "5f1c7a52-9d0e-4b7e-8c55-aa0c1b2d3e50";
+    let meta = |fs_uuid: &str, partuuid: &str| {
+        Some(PartitionMetadata {
+            fs_uuid: String::from(fs_uuid),
+            partuuid: String::from(partuuid),
+            partlabel: String::from("narf-root-copy"),
+            ..Default::default()
+        })
+    };
+    const REMOVABLE: [(&str, &str); 4] = [
+        ("usb-msc93", "usb-msc93p1"),
+        ("sdhci93", "sdhci93p1"),
+        ("mmcblk93", "mmcblk93p1"),
+        ("sd93", "sd93p1"),
+    ];
+    const BUILT_IN: [(&str, &str); 2] = [("emmc93", "emmc93p1"), ("rootcopy0", "rootcopy0p1")];
+    const CARD: &str = "sdhci93p2";
+    for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
+        narf_block::register_block_device(disk, Arc::new(Zeros));
+        let meta = meta(SHARED, SHARED);
+        narf_block::register_partition_device(partition, disk, Arc::new(Zeros), meta);
+    }
+    let card_only = meta(CARD_ONLY, CARD_ONLY);
+    narf_block::register_partition_device(CARD, "sdhci93", Arc::new(Zeros), card_only);
+
+    let result = (|| {
+        disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
+        let position = |devices: &[narf_block::RegisteredBlockDevice], name: &str| {
+            devices
+                .iter()
+                .position(|entry| entry.name == name)
+                .ok_or("test disk missing")
+        };
+        for selector in [
+            RootSelector::ByFsUuid(String::from(SHARED)),
+            RootSelector::ByPartUuid(SHARED.to_ascii_uppercase()),
+            RootSelector::ByPartLabel(String::from("narf-root-copy")),
+        ] {
+            let devices = walk_order(Some(&selector));
+            for (_, built_in) in BUILT_IN {
+                let at = position(&devices, built_in)?;
+                let over = passed_over(&devices[at], &devices, &selector);
+                for (_, removable) in REMOVABLE {
+                    if position(&devices, removable)? < at {
+                        return Err("a removable copy came before a built-in disk");
+                    }
+                    if !over.contains(&removable) {
+                        return Err("a removable copy was passed over without a word");
+                    }
+                }
+                if BUILT_IN.iter().any(|(_, name)| over.contains(name)) {
+                    return Err("a built-in disk was counted as removable");
+                }
+            }
+            for (_, removable) in REMOVABLE {
+                let at = position(&devices, removable)?;
+                if !passed_over(&devices[at], &devices, &selector).is_empty() {
+                    return Err("a removable root was reported as passed over");
+                }
+            }
+        }
+        let only = RootSelector::ByFsUuid(String::from(CARD_ONLY));
+        let devices = walk_order(Some(&only));
+        position(&devices, CARD)?;
+        let built_in = position(&devices, BUILT_IN[1].1)?;
+        if passed_over(&devices[built_in], &devices, &only) != [CARD] {
+            return Err("disks without the identity were taken for copies");
+        }
+        let named = RootSelector::ByName(String::from("usb-msc93p1"));
+        for selector in [None, Some(&named)] {
+            let devices = walk_order(selector);
+            if position(&devices, "usb-msc93p1")? > position(&devices, "rootcopy0p1")? {
+                return Err("a walk without an identity left registration order");
+            }
+        }
+        Ok(())
+    })();
+    disk_policy::__set_policy_for_test(None);
+    narf_block::unregister_block_device(CARD);
+    for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
+        narf_block::unregister_block_device(partition);
+        narf_block::unregister_block_device(disk);
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_selector",
+    smoke_root_mount_built_in_disk_before_removable_copy
+);
+
 // ── #3177 L1b: Mount mountpoint + parent id ─────────────────────────────
 // Refs #3177. The mountpoint dentry and covering-mount id recorded on
 // `Mount` at attach time, and the `mount_at_dentry` / `mount_by_id`
