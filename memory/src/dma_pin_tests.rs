@@ -358,3 +358,164 @@ mod x86_64 {
     }
     kernel_test_in!("memory", smoke_dma_pin_lazyfree_never_discards_pinned_page);
 }
+
+/// A pin for writing names a page that the process itself may write while the
+/// pin is taken, whatever changed since the address was looked at.
+///
+/// Linux: `mm/gup.c` `follow_page_pte` with `FOLL_WRITE`
+/// (`can_follow_write_pte` on the entry whose page is returned).
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod write_pins {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    use crate::address_space::{
+        AddressSpace, Region, RegionPerms, __test_on_next_write_pin_after_resolve,
+    };
+    use crate::{PhysAddr, PhysFrame, VirtAddr};
+
+    const BASE: u64 = 0x0000_0080_2f50_0000;
+    const PAGE: u64 = 0x1000;
+
+    /// The child that [`fork_meanwhile`] made.
+    static CHILD: IrqSafeSpinLock<Option<AddressSpace>> = IrqSafeSpinLock::new(None);
+    /// The frame that [`replace_meanwhile`] maps.
+    static REPLACEMENT: AtomicU64 = AtomicU64::new(0);
+
+    fn frame_filled_with(byte: u8) -> Result<PhysAddr, TestResult> {
+        let phys = crate::alloc_frame()
+            .map_err(|_| TestResult::Skip("frame allocator drained"))?
+            .start_address();
+        // SAFETY: a fresh allocator frame that the test owns.
+        unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), byte, PAGE as usize) };
+        Ok(phys)
+    }
+
+    fn map(space: &AddressSpace, perms: RegionPerms, phys: PhysAddr) -> bool {
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: PAGE,
+                perms,
+                phys: alloc::vec![phys].into(),
+            })
+            .is_ok()
+    }
+
+    /// An address space with one private writable page at [`BASE`].
+    fn space_with_page() -> Result<(AddressSpace, PhysAddr), TestResult> {
+        // SAFETY: paging and the frame allocator are live in the kernel suite.
+        let space = unsafe { AddressSpace::new_for_user() }
+            .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
+        let phys = frame_filled_with(0x11)?;
+        if !map(&space, RegionPerms::READ | RegionPerms::WRITE, phys) {
+            crate::free_frame(PhysFrame::new(phys));
+            return Err(TestResult::Fail("fixture mapping"));
+        }
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| TestResult::Fail("materialize"))?;
+        Ok((space, phys))
+    }
+
+    fn mapped(space: &AddressSpace) -> Option<PhysAddr> {
+        space
+            .page_backing(VirtAddr::new(BASE))
+            .map(|(_, phys)| phys)
+    }
+
+    fn fork_meanwhile(space: &AddressSpace) {
+        // SAFETY: the test's live inactive root.
+        let child = unsafe { space.clone_for_fork() }.ok();
+        *CHILD.lock() = child;
+    }
+
+    fn replace_meanwhile(space: &AddressSpace) {
+        let _ = space.unmap_region(VirtAddr::new(BASE));
+        let phys = PhysAddr::new(REPLACEMENT.load(Ordering::Acquire));
+        let _ = map(space, RegionPerms::READ | RegionPerms::SHARED, phys);
+    }
+
+    /// The page of a process that nobody forked is pinned as it is. One that a
+    /// fork shares again before the pin is copied first: the device writes to
+    /// the parent's page and never to the child's.
+    fn smoke_write_pin_never_names_a_page_shared_by_fork() -> TestResult {
+        let (space, page) = match space_with_page() {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        let at = VirtAddr::new(BASE);
+        // SAFETY: the test's live inactive root.
+        match unsafe { space.pin_user_page_for_write(at) } {
+            Some(pin) if pin.phys() == page => {}
+            _ => return TestResult::Fail("an exclusive page was not pinned as it is"),
+        }
+
+        __test_on_next_write_pin_after_resolve(fork_meanwhile);
+        // SAFETY: as above.
+        let pin = unsafe { space.pin_user_page_for_write(at) };
+        let Some(child) = CHILD.lock().take() else {
+            return TestResult::Fail("the fork did not run before the pin");
+        };
+        let Some(pin) = pin else {
+            return TestResult::Fail("a page shared by fork could not be pinned");
+        };
+        if pin.phys() == page || mapped(&child) != Some(page) {
+            return TestResult::Fail("a write pin names the fork child's page");
+        }
+        if mapped(&space) != Some(pin.phys()) {
+            return TestResult::Fail("a write pin does not name the parent's page");
+        }
+        let mut byte = [0u8];
+        pin.copy_into(0, &mut byte);
+        if byte != [0x11] {
+            return TestResult::Fail("the parent's copy lost its contents");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory", smoke_write_pin_never_names_a_page_shared_by_fork);
+
+    /// A read-only mapping of someone else's page that takes the place of a
+    /// writable one before the pin is not pinned for writing. For reading it
+    /// is.
+    fn smoke_write_pin_refuses_a_read_only_replacement() -> TestResult {
+        let (space, _) = match space_with_page() {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        let other = match frame_filled_with(0x22) {
+            Ok(phys) => phys,
+            Err(result) => return result,
+        };
+        REPLACEMENT.store(other.raw(), Ordering::Release);
+        let at = VirtAddr::new(BASE);
+
+        __test_on_next_write_pin_after_resolve(replace_meanwhile);
+        // SAFETY: the test's live inactive root.
+        let raced = unsafe { space.pin_user_page_for_write(at) }.is_some();
+        let replaced = mapped(&space) == Some(other);
+        // SAFETY: as above.
+        let settled = unsafe { space.pin_user_page_for_write(at) }.is_some();
+        let readable = space
+            .pin_user_page(at)
+            .is_some_and(|pin| pin.phys() == other);
+        drop(space);
+        crate::free_frame(PhysFrame::new(other));
+
+        if !replaced {
+            return TestResult::Fail("the mapping was not replaced before the pin");
+        }
+        if raced || settled {
+            return TestResult::Fail("a page of a read-only mapping was pinned for writing");
+        }
+        if !readable {
+            return TestResult::Fail("a read pin of a read-only mapping was refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory", smoke_write_pin_refuses_a_read_only_replacement);
+}

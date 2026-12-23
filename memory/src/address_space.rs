@@ -53,11 +53,11 @@ pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 pub use page_monitor::{pagemap, ClearRefs, MemSizeStats, PageView};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
-pub use shared_relocation::with_revoked_shared_frames;
 #[cfg(feature = "kernel-test")]
 pub(crate) use shared_relocation::{
     __shared_alias_census, __test_fail_shared_revocation_prepare_at,
 };
+pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_frames};
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
 /// Serializes creation and replacement of externally-owned shared aliases.
@@ -129,6 +129,11 @@ static FAIL_FIXED_RELOCATION_AFTER_PUNCH: core::sync::atomic::AtomicBool =
 #[cfg(feature = "kernel-test")]
 static FAIL_FORK_CHILD_REGION_RESERVE_AFTER: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
+/// Runs once on the parent at the point where the next fork has reopened the
+/// parent's VMA transaction and still has the child's huge pages to build.
+#[cfg(feature = "kernel-test")]
+static FORK_AFTER_VMA_TRANSACTION: IrqSafeSpinLock<Option<fn(&AddressSpace)>> =
+    IrqSafeSpinLock::new(None);
 #[cfg(any(test, feature = "kernel-test"))]
 static FAIL_REGION_BACKING_WINDOW_AFTER: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
@@ -152,6 +157,19 @@ pub(crate) fn __test_fail_next_fixed_relocation_after_punch() {
 pub(crate) fn __test_fail_fork_child_region_reserve_after(calls: usize) {
     assert!(calls != 0);
     FAIL_FORK_CHILD_REGION_RESERVE_AFTER.store(calls, core::sync::atomic::Ordering::Release);
+}
+/// Runs once on the address space of the next write pin, between the point
+/// where the page is made writable and the one where it is pinned.
+#[cfg(feature = "kernel-test")]
+static WRITE_PIN_AFTER_RESOLVE: IrqSafeSpinLock<Option<fn(&AddressSpace)>> =
+    IrqSafeSpinLock::new(None);
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_on_next_write_pin_after_resolve(hook: fn(&AddressSpace)) {
+    *WRITE_PIN_AFTER_RESOLVE.lock() = Some(hook);
+}
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_on_next_fork_after_vma_transaction(hook: fn(&AddressSpace)) {
+    *FORK_AFTER_VMA_TRANSACTION.lock() = Some(hook);
 }
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn __test_fail_region_backing_window_after(calls: usize) {
@@ -2401,6 +2419,47 @@ pub struct HugeRegion {
     pub frames: Vec<crate::hugepage::HugeFrame>,
 }
 
+/// The huge mappings a fork found in the parent, holding one reference to
+/// every backing frame, so the frames outlive an unmap by a sibling thread
+/// while the child is built (`copy_hugetlb_page_range`, which takes the folio
+/// reference under the page-table locks). A reference leaves with the frame
+/// taken out of its region; the others are released on drop.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct ForkHugeRegions(Vec<HugeRegion>);
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl ForkHugeRegions {
+    /// Snapshot `regions`, whose table lock the caller holds.
+    fn retain_from(regions: &[HugeRegion]) -> Self {
+        Self(
+            regions
+                .iter()
+                .map(|region| {
+                    for frame in &region.frames {
+                        crate::hugepage::retain_hugepage(*frame);
+                    }
+                    HugeRegion {
+                        base: region.base,
+                        len: region.len,
+                        perms: region.perms,
+                        size: region.size,
+                        frames: region.frames.clone(),
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl Drop for ForkHugeRegions {
+    fn drop(&mut self) {
+        for frame in self.0.iter().flat_map(|region| &region.frames) {
+            crate::hugepage::free_hugepage(*frame);
+        }
+    }
+}
+
 /// A retained base-page view of resident user RAM. This is a lifetime hold,
 /// not an immutable Rust borrow: userspace may continue modifying the page.
 #[derive(Debug)]
@@ -2413,6 +2472,16 @@ pub struct UserPagePin {
 enum UserPageOwner {
     Base,
     Huge(crate::hugepage::HugeFrame),
+}
+
+/// Why [`AddressSpace::pin_user_page`] and its write variant take no pin.
+#[derive(Debug)]
+enum PinRefusal {
+    /// No resident page of ordinary RAM that the process may read.
+    NoPage,
+    /// A write pin of a page that the process may not write as it is mapped
+    /// now: a read-only mapping, a COW-shared page or a clean file page.
+    NotWritable,
 }
 
 impl UserPagePin {
@@ -5513,140 +5582,6 @@ impl AddressSpace {
         let requested = explicit_lock.then_some(FutureLockPolicy::Eager);
         self.map_region_inner(region, requested, None)
             .map(|(receipt, _)| receipt)
-    }
-
-    /// Replace every base-page alias of one externally-owned shared frame in
-    /// this address space without freeing either frame.
-    ///
-    /// Callers must hold [`with_shared_mapping_transaction`] across the
-    /// complete cross-address-space update and backing-owner commit.
-    ///
-    /// Returns the number of aliases replaced.
-    ///
-    /// # Safety
-    /// `old_phys` and `new_phys` must be live page-aligned frames, and the
-    /// caller must roll all previously updated address spaces back if this
-    /// operation fails.
-    pub unsafe fn replace_shared_frame(
-        &self,
-        old_phys: PhysAddr,
-        new_phys: PhysAddr,
-    ) -> Result<usize, AddressSpaceError> {
-        let mut regions = self.regions.lock();
-        // A revoked device frame, old or new, gets no leaf until its refault.
-        if crate::frame::cow::is_pinned(old_phys)
-            || device_revoke::is_revoked(old_phys)
-            || device_revoke::is_revoked(new_phys)
-        {
-            return Err(AddressSpaceError::Pinned);
-        }
-        let aliases: Vec<(u64, usize, VirtAddr, RegionPerms)> = regions
-            .iter()
-            .flat_map(|region| {
-                let region_base = region.base.as_u64();
-                region
-                    .phys
-                    .indexed()
-                    .filter(move |(_, phys)| {
-                        region.perms.contains(RegionPerms::SHARED) && **phys == old_phys
-                    })
-                    .map(move |(page_idx, _)| {
-                        (
-                            region_base,
-                            page_idx,
-                            VirtAddr::new(region.base.as_u64() + page_idx as u64 * 4096),
-                            region.perms,
-                        )
-                    })
-            })
-            .collect();
-
-        let mut replaced = 0usize;
-        for &(region_base, page_idx, page_va, perms) in &aliases {
-            // SAFETY: the caller guarantees a live root and both physical
-            // frames; each alias was revalidated under the region lock.
-            let result = unsafe {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    use crate::x86_64::paging::{map_4kb, unmap_4kb_local};
-                    let flags =
-                        user_leaf_flags(perms, perms.contains(RegionPerms::WRITE), new_phys);
-                    let _ = unmap_4kb_local(self.root, page_va);
-                    map_4kb(self.root, page_va, new_phys, flags)
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    use crate::aarch64::paging::{map_4kb, unmap_4kb};
-                    let flags =
-                        user_leaf_flags(perms, perms.contains(RegionPerms::WRITE), new_phys);
-                    let _ = unmap_4kb(self.root, page_va);
-                    map_4kb(self.root, page_va, new_phys, flags)
-                }
-            };
-            if result.is_err() {
-                for &(rollback_base, rollback_page, rollback_va, rollback_perms) in
-                    aliases[..replaced].iter().rev()
-                {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        use crate::x86_64::paging::{map_4kb, unmap_4kb_local};
-                        let flags = user_leaf_flags(
-                            rollback_perms,
-                            rollback_perms.contains(RegionPerms::WRITE),
-                            old_phys,
-                        );
-                        // SAFETY: exact inverse replacement under the same
-                        // root/frame lifetime contract.
-                        unsafe {
-                            let _ = unmap_4kb_local(self.root, rollback_va);
-                            let _ = map_4kb(self.root, rollback_va, old_phys, flags);
-                        }
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        use crate::aarch64::paging::{map_4kb, unmap_4kb};
-                        let flags = user_leaf_flags(
-                            rollback_perms,
-                            rollback_perms.contains(RegionPerms::WRITE),
-                            old_phys,
-                        );
-                        // SAFETY: rollback owns both the address-space root and
-                        // old frame; this removes only the failed replacement leaf.
-                        let _ = unsafe { unmap_4kb(self.root, rollback_va) };
-                        // SAFETY: restores the original owned frame and permissions
-                        // at the same leaf before the old translation is flushed.
-                        let _ = unsafe { map_4kb(self.root, rollback_va, old_phys, flags) };
-                    }
-                    regions
-                        .get_mut(rollback_base)
-                        .expect("shared alias region disappeared under lock")
-                        .phys[rollback_page] = old_phys;
-                    // Undo the rmap owner move this alias's successful
-                    // replacement performed (new → back to old), mirroring the
-                    // PTE/`phys` rollback above.
-                    crate::rmap::remove(new_phys, self.root, rollback_va);
-                    crate::rmap::add(old_phys, self.root, rollback_va);
-                    self.flush_region_broadcast(rollback_va, 1);
-                }
-                return Err(AddressSpaceError::NotImplemented);
-            }
-            regions
-                .get_mut(region_base)
-                .expect("shared alias region disappeared under lock")
-                .store_backing(page_idx, new_phys);
-            // Transfer the reverse-map owner from the old frame to the new one,
-            // exactly as Linux page migration moves a folio's mapping
-            // (mm/migrate.c `folio_migrate_mapping` / `remove_migration_ptes`)
-            // so the OLD page's mapcount reaches 0 before it can be freed.
-            // Without this, `old_phys` keeps a stale (root, va) owner pointing at
-            // a frame whose leaf now maps `new_phys`, and freeing `old_phys`
-            // later trips the nonzero-mapcount invariant.
-            crate::rmap::remove(old_phys, self.root, page_va);
-            crate::rmap::add(new_phys, self.root, page_va);
-            self.flush_region_broadcast(page_va, 1);
-            replaced += 1;
-        }
-        Ok(replaced)
     }
 
     /// Install an owned hardware huge-page region and transfer ownership of
@@ -15302,18 +15237,7 @@ impl AddressSpace {
         // Complete the huge metadata snapshot before publishing any base-page
         // COW retain. Huge backing itself remains parent-owned and is copied
         // eagerly below.
-        let parent_huge: Vec<HugeRegion> = self
-            .huge_regions
-            .lock()
-            .iter()
-            .map(|region| HugeRegion {
-                base: region.base,
-                len: region.len,
-                perms: region.perms,
-                size: region.size,
-                frames: region.frames.clone(),
-            })
-            .collect();
+        let mut parent_huge = ForkHugeRegions::retain_from(&self.huge_regions.lock());
         // Build the child's regions directly from the parent's, in one
         // fused retain/write-protect/publish pass — no intermediate
         // whole-address-space snapshot or side frame vector.
@@ -15407,6 +15331,18 @@ impl AddressSpace {
         drop(vma_guard);
         drop(quiesced);
 
+        #[cfg(feature = "kernel-test")]
+        {
+            let hook = FORK_AFTER_VMA_TRANSACTION.lock().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
+
+        // A sibling thread may unmap any of `parent_huge` from here on; its
+        // references keep the frames allocated until they are aliased or
+        // copied.
+        //
         // Private hugetlb mappings are copied eagerly. The hugepage pool has
         // no sub-page COW metadata, so sharing a writable hardware block leaf
         // would violate fork isolation. Preserve each frame's NUMA placement.
@@ -15416,31 +15352,25 @@ impl AddressSpace {
         // copying it would silently give parent and child private snapshots
         // that diverge on the first write — the failure would surface as lost
         // updates in whatever data structure the region holds, arbitrarily far
-        // from the fork. Alias the frames and take a reference to each, so the
-        // first address space to exit releases rather than frees them.
-        for region in &parent_huge {
+        // from the fork. Alias the frames and hand the child the snapshot's
+        // reference to each, so the first address space to exit releases
+        // rather than frees them.
+        for region in &mut parent_huge.0 {
             if region.perms.contains(RegionPerms::SHARED) {
-                for frame in &region.frames {
-                    crate::hugepage::retain_hugepage(*frame);
-                }
                 // SAFETY: the child root is fresh and the region is aligned
-                // and non-overlapping by construction; the frames are now
-                // owned by both address spaces and the refcount says so.
+                // and non-overlapping by construction; `map_huge_region`
+                // takes over the snapshot's references, and releases them
+                // itself when it fails.
                 unsafe {
                     let mut child_perms = region.perms;
                     child_perms.0 &= !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
-                    if let Err(error) = child.map_huge_region(HugeRegion {
+                    child.map_huge_region(HugeRegion {
                         base: region.base,
                         len: region.len,
                         perms: child_perms,
                         size: region.size,
-                        frames: region.frames.clone(),
-                    }) {
-                        for frame in &region.frames {
-                            crate::hugepage::free_hugepage(*frame);
-                        }
-                        return Err(error);
-                    }
+                        frames: core::mem::take(&mut region.frames),
+                    })?;
                 }
                 continue;
             }
@@ -15463,9 +15393,9 @@ impl AddressSpace {
                         return Err(AddressSpaceError::OutOfRange);
                     }
                 };
-                // SAFETY: both huge frames are exclusively owned and their
-                // equal size bounds the copy. Addressed through
-                // `kernel_ptr` / `kernel_mut_ptr`, NOT as raw physical
+                // SAFETY: the snapshot holds a reference to the source and this
+                // loop owns the replacement; their equal size bounds the copy.
+                // Addressed through `kernel_ptr` / `kernel_mut_ptr`, NOT as raw physical
                 // addresses: a bare `phys as *const u8` is only dereferenceable
                 // where the identity map makes physical equal virtual, which is
                 // x86_64 (and only below `LOW_IDENTITY_LIMIT`). On aarch64 a
@@ -15496,6 +15426,7 @@ impl AddressSpace {
                 })?;
             }
         }
+        drop(parent_huge);
         // Wave-49fu: inherit the parent's mmap_cursor. Without this
         // the child's first malloc-driven mmap (heap grow_heap) picks
         // MMAP_CURSOR_BASE — which already overlaps a parent-mmap'd
@@ -16875,6 +16806,50 @@ impl AddressSpace {
     /// Lazy pages must first be faulted in by the caller's guarded user access.
     /// Device/PFN and other special mappings cannot become pipe-owned RAM.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin> {
+        self.pin_page(vaddr, false).ok()
+    }
+
+    /// [`Self::pin_user_page`] for a device or a guest that will write to the
+    /// page (`FOLL_WRITE`). The page is found writable for its owner under the
+    /// lock hold that takes the pin, as `can_follow_write_pte` looks at the
+    /// very entry whose page it returns: a write through the pin reaches only
+    /// a page that the process itself may write at that moment, never one that
+    /// a fork, a merge or another mapping put there after a look at the
+    /// address. COW is resolved first, again if the page is shared once more
+    /// by the time of the pin. `None` also for a read-only mapping.
+    ///
+    /// # Safety
+    /// As [`Self::user_page_writable_or_resolve`].
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub unsafe fn pin_user_page_for_write(&self, vaddr: VirtAddr) -> Option<UserPagePin> {
+        // GUP faults the page in again as often as it finds it shared. Every
+        // round that fails took another thread's fork, merge, writeback or
+        // unfinished COW copy of this page, so a bound is enough.
+        const ROUNDS: u32 = 1024;
+        for _ in 0..ROUNDS {
+            // SAFETY: the caller's contract.
+            if !unsafe { self.user_page_writable_or_resolve(vaddr) } {
+                return None;
+            }
+            #[cfg(feature = "kernel-test")]
+            {
+                let hook = WRITE_PIN_AFTER_RESOLVE.lock().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
+            }
+            match self.pin_page(vaddr, true) {
+                Ok(pin) => return Some(pin),
+                Err(PinRefusal::NotWritable) => core::hint::spin_loop(),
+                Err(PinRefusal::NoPage) => return None,
+            }
+        }
+        None
+    }
+
+    /// The pin and, for `write`, the look at the page's writability, in one
+    /// hold of the lock that serializes every change to either.
+    fn pin_page(&self, vaddr: VirtAddr, write: bool) -> Result<UserPagePin, PinRefusal> {
         // A shared-page migration locks all transaction shards. Exclude pin
         // acquisition until its complete cross-address-space move commits.
         let _shared = lock_address_space_shared_mapping_transaction(self.identity());
@@ -16885,17 +16860,21 @@ impl AddressSpace {
                 || (region.perms.contains(RegionPerms::LOCK_EXEMPT)
                     && !region.perms.contains(RegionPerms::PINNABLE_RAM))
             {
-                return None;
+                return Err(PinRefusal::NoPage);
             }
             // GUP fails on a guard marker (no present PTE, and the fault it
             // would take is VM_FAULT_SIGSEGV).
             if regions.guard_pages.contains(&(address & !0xFFF)) {
-                return None;
+                return Err(PinRefusal::NoPage);
             }
             let index = ((address - region.base.raw()) / 4096) as usize;
-            let phys = *region.phys.get(index)?;
+            let phys = *region.phys.get(index).ok_or(PinRefusal::NoPage)?;
             if phys.raw() == 0 {
-                return None;
+                return Err(PinRefusal::NoPage);
+            }
+            // The rule the hardware leaf follows.
+            if write && !user_page_writable(region.perms, phys) {
+                return Err(PinRefusal::NotWritable);
             }
             // A pinned page is never a clean MADV_FREE page: the device may
             // write it without setting the leaf's DIRTY bit, so drop the
@@ -16926,26 +16905,37 @@ impl AddressSpace {
             // the physical allocation itself, independent of their mapping
             // registries (which may disappear after close + munmap).
             crate::frame::cow::pin_ref(phys);
-            return Some(UserPagePin {
+            return Ok(UserPagePin {
                 phys,
                 owner: UserPageOwner::Base,
             });
         }
         drop(regions);
         let huge = self.huge_regions.lock();
-        let region = huge.iter().find(|region| {
-            address >= region.base.raw() && address - region.base.raw() < region.len
-        })?;
+        let region = huge
+            .iter()
+            .find(|region| address >= region.base.raw() && address - region.base.raw() < region.len)
+            .ok_or(PinRefusal::NoPage)?;
         if !region.perms.contains(RegionPerms::READ)
             || region.perms.contains(RegionPerms::LOCK_EXEMPT)
         {
-            return None;
+            return Err(PinRefusal::NoPage);
+        }
+        if write && !region.perms.contains(RegionPerms::WRITE) {
+            return Err(PinRefusal::NotWritable);
         }
         let offset = address - region.base.raw();
-        let size = region.frames.first()?.size_bytes();
-        let frame = *region.frames.get((offset / size) as usize)?;
+        let size = region
+            .frames
+            .first()
+            .ok_or(PinRefusal::NoPage)?
+            .size_bytes();
+        let frame = *region
+            .frames
+            .get((offset / size) as usize)
+            .ok_or(PinRefusal::NoPage)?;
         crate::hugepage::retain_hugepage(frame);
-        Some(UserPagePin {
+        Ok(UserPagePin {
             phys: PhysAddr::new(frame.phys() + ((offset % size) & !4095)),
             owner: UserPageOwner::Huge(frame),
         })

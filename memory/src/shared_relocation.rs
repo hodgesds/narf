@@ -65,6 +65,101 @@ pub unsafe fn with_revoked_shared_frames(
     aliases: fn(u64) -> usize,
     commit: impl FnOnce() -> Result<(), AddressSpaceError>,
 ) -> Result<(), AddressSpaceError> {
+    // SAFETY: the caller's contract is the one of `Rebind::Relocate`.
+    unsafe { rebind_shared_frames(spaces, old, new, aliases, Rebind::Relocate, commit) }
+}
+
+/// Move one externally owned page from `old` to `new` in every address space
+/// that maps it, contents included (Linux `migrate_pages`: `try_to_migrate`,
+/// copy, `remove_migration_ptes`). `references` is the owner's count of the
+/// aliases of `old`. When it differs from what `spaces` hold, or `old` is
+/// pinned, nothing changes and the answer is `Pinned`, as
+/// `folio_migrate_mapping` refuses an unexpected reference count: an address
+/// space that is not in `spaces`, such as a fork child's under construction,
+/// still maps the page.
+///
+/// # Safety
+/// The caller holds [`with_shared_mapping_transaction`] from before it reads
+/// `references` until, after success, it has handed the owner's references on
+/// to `new`; only then may it free `old`. Both are live base pages of RAM,
+/// `old` owned externally and `new` by the caller alone, and each space owns a
+/// live root or a zero metadata-only root. The caller keeps `spaces`, so that no
+/// last reference to an address space is dropped inside the transaction.
+pub unsafe fn migrate_shared_frame_locked(
+    spaces: &[Arc<AddressSpace>],
+    old: PhysAddr,
+    new: PhysAddr,
+    references: usize,
+) -> Result<(), AddressSpaceError> {
+    if references == 0 {
+        return Err(AddressSpaceError::Unmapped);
+    }
+    // Lock together only the address spaces that map the page, not all that
+    // the caller knows: each is looked at under its own lock. The answers stay
+    // right until all are locked, because every operation that gives or takes
+    // an alias of an externally owned page (map, mremap, fork, unmap, exit)
+    // holds a shard of the caller's transaction. An alias missed all the same
+    // is a shortfall against `references`.
+    let holders: Vec<_> = spaces
+        .iter()
+        .filter(|space| {
+            space.regions.lock().iter().any(|region| {
+                region.perms.contains(RegionPerms::SHARED)
+                    && region.phys.indexed().any(|(_, phys)| *phys == old)
+            })
+        })
+        .cloned()
+        .collect();
+    let copy = || {
+        // SAFETY: two distinct live base pages; no CPU has a translation of
+        // `old` left to store through.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                old.kernel_ptr::<u8>(),
+                new.kernel_mut_ptr::<u8>(),
+                crate::frame::PAGE_SIZE as usize,
+            );
+        }
+        Ok(())
+    };
+    // SAFETY: the caller's contract is the one of `Rebind::Migrate`.
+    unsafe {
+        rebind_shared_frames(
+            &holders,
+            &[old],
+            &[new],
+            |_| references,
+            Rebind::Migrate,
+            copy,
+        )
+    }
+}
+
+/// The two users of [`rebind_shared_frames`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rebind {
+    /// The old and the new frames have reference counts of their own: each
+    /// rebound alias retains its new frame and releases the old one. An
+    /// `mlock`'d alias refuses. Takes the shared-mapping transaction.
+    Relocate,
+    /// The owner hands its references on from the old frame to the new one.
+    /// The caller holds the shared-mapping transaction.
+    Migrate,
+}
+
+/// The body of [`with_revoked_shared_frames`] and
+/// [`migrate_shared_frame_locked`].
+///
+/// # Safety
+/// The contract of the function that `rebind` names.
+unsafe fn rebind_shared_frames(
+    spaces: &[Arc<AddressSpace>],
+    old: &[PhysAddr],
+    new: &[PhysAddr],
+    aliases: impl Fn(u64) -> usize,
+    rebind: Rebind,
+    commit: impl FnOnce() -> Result<(), AddressSpaceError>,
+) -> Result<(), AddressSpaceError> {
     if old.is_empty()
         || old.len() != new.len()
         || old
@@ -90,7 +185,7 @@ pub unsafe fn with_revoked_shared_frames(
     let mut counts = alloc::vec![0usize; old.len()];
     let mut tracked = alloc::vec![0usize; old.len()];
     let mut spans = alloc::vec![Span { lo: u64::MAX, hi: 0 }; spaces.len()];
-    with_shared_mapping_transaction(|| {
+    let transaction = || -> Result<(), AddressSpaceError> {
         for space in &spaces {
             space.flush_deferred();
         }
@@ -107,7 +202,8 @@ pub unsafe fn with_revoked_shared_frames(
                         continue;
                     };
                     if !region.perms.contains(RegionPerms::SHARED)
-                        || region.perms.contains(RegionPerms::LOCKED)
+                        || (rebind == Rebind::Relocate
+                            && region.perms.contains(RegionPerms::LOCKED))
                     {
                         return Err(AddressSpaceError::Pinned);
                     }
@@ -233,7 +329,10 @@ pub unsafe fn with_revoked_shared_frames(
         invalidate(&spaces, &spans);
         let result = commit();
         let target = if result.is_ok() { new } else { old };
-        let hooks = *SHARED_FRAME_HOOKS.lock();
+        let hooks = match rebind {
+            Rebind::Relocate => *SHARED_FRAME_HOOKS.lock(),
+            Rebind::Migrate => None,
+        };
         for alias in &found {
             let space = spaces[alias.space];
             let phys = target[alias.frame];
@@ -283,7 +382,11 @@ pub unsafe fn with_revoked_shared_frames(
         // revoked leaves after the invalidation above.
         drop(tables);
         result
-    })
+    };
+    match rebind {
+        Rebind::Relocate => with_shared_mapping_transaction(transaction),
+        Rebind::Migrate => transaction(),
+    }
 }
 
 /// Invalidate each space's revoked span on every CPU under that space's own

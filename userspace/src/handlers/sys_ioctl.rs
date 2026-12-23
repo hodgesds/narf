@@ -62,11 +62,13 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
                     return Err(FsError::BadAddress);
                 }
             }
-            // SAFETY: as above; the identity map and COW tables are live.
-            if writable && !unsafe { mm.user_page_writable_or_resolve(at) } {
-                return Err(FsError::BadAddress);
-            }
-            pins.push(mm.pin_user_page(at).ok_or(FsError::BadAddress)?);
+            let pin = if writable {
+                // SAFETY: as above; the identity map and COW tables are live.
+                unsafe { mm.pin_user_page_for_write(at) }
+            } else {
+                mm.pin_user_page(at)
+            };
+            pins.push(pin.ok_or(FsError::BadAddress)?);
         }
         Ok(pins)
     }
@@ -230,12 +232,14 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
                 self.read(va, &mut [0])?;
             }
-            // SAFETY: the calling task's live address space; the kernel
-            // identity map and COW tables are live during this syscall.
-            if writable && !unsafe { space.user_page_writable_or_resolve(at) } {
-                return Err(FsError::BadAddress);
-            }
-            pins.push(space.pin_user_page(at).ok_or(FsError::BadAddress)?);
+            let pin = if writable {
+                // SAFETY: the calling task's live address space; the kernel
+                // identity map and COW tables are live during this syscall.
+                unsafe { space.pin_user_page_for_write(at) }
+            } else {
+                space.pin_user_page(at)
+            };
+            pins.push(pin.ok_or(FsError::BadAddress)?);
         }
         Ok(pins)
     }

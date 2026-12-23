@@ -15101,10 +15101,10 @@ paths; only the tables differ.
 - `GEM_USERPTR` (`amdgpu_gem_userptr_ioctl`): page-aligned non-empty
   ranges and known flags (else EINVAL); a writable range needs REGISTER
   (EACCES); ANONONLY refuses file-backed, shared and SysV ranges (EPERM).
-  Every page is faulted in with a guarded user read, COW-resolved when
-  writable (`AddressSpace::user_page_writable_or_resolve`) and pinned
-  (`pin_user_page`) at creation, VALIDATE or not. The buffer is GTT-only,
-  its entries follow each pin, READONLY maps without WRITEABLE (internal
+  Every page is faulted in with a guarded user read and pinned at creation,
+  VALIDATE or not: COW-resolved and pinned in one step when writable
+  (`AddressSpace::pin_user_page_for_write`), else by `pin_user_page`. The
+  buffer is GTT-only, its entries follow each pin, READONLY maps without WRITEABLE (internal
   `BO_GPU_READONLY`, masked from GEM_OP), and GEM_MMAP, PRIME export and
   placement moves refuse it, as Linux does. Its handle's mmap offset has no
   CPU mapping either (EPERM, `amdgpu_gem_object_mmap`), and a CS FENCE chunk

@@ -487,6 +487,25 @@ mod x86_64 {
     }
     kernel_test_in!("memory/swap", smoke_swap_dontneed_keeps_locked);
 
+    // ── core dumps ───────────────────────────────────────────────────────
+
+    /// A core dump reads a swapped-out page back.
+    fn smoke_swap_dump_reads_page_back() -> TestResult {
+        const BASE: u64 = 0x0000_0080_33F8_0000;
+        run(|| {
+            let space = space()?;
+            map(&space, BASE, &[0xB1])?;
+            swap_out(&space, BASE, 0, 1)?;
+            let mut bytes = [0u8; 4];
+            check(
+                space.read_dump_page(BASE + 8, &mut bytes) && bytes == [0xB1; 4],
+                "a swapped-out page is missing from the dump",
+            )?;
+            check(!space.is_page_swapping(va(BASE, 0)), "page still in swap")
+        })
+    }
+    kernel_test_in!("memory/swap", smoke_swap_dump_reads_page_back);
+
     // ── VMA operations exclude swap I/O ──────────────────────────────────
 
     /// While swap is quiesced for a VMA operation, reclaim takes nothing from

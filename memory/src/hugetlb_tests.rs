@@ -248,3 +248,155 @@ fn smoke_hugetlb_demote_gigantic() -> TestResult {
     verdict
 }
 kernel_test_in!("memory/hugetlb", smoke_hugetlb_demote_gigantic);
+
+/// Where the fork test maps its huge page.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+const FORK_VA: u64 = 0x0000_5000_b000_0000;
+
+/// Free 2 MiB pages counted by [`unmap_parent_huge_page`]; `usize::MAX` while
+/// it has not run.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+static FREE_DURING_FORK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The sibling thread: drop the parent's huge mapping while its fork is
+/// building the child, and note how many pages the pool could now hand out.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn unmap_parent_huge_page(parent: &crate::AddressSpace) {
+    let _ = parent.unmap_huge_region(crate::VirtAddr::new(FORK_VA));
+    FREE_DURING_FORK.store(hstate_stats(M2).free, core::sync::atomic::Ordering::Release);
+}
+
+/// Fork a parent with one huge page mapped, in a pool of `pages`, while a
+/// sibling unmaps it. Reports the first thing that went wrong.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn fork_against_unmap(shared: bool, pages: usize) -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+
+    use crate::address_space::__test_on_next_fork_after_vma_transaction;
+    use crate::{AddressSpace, HugeRegion, PhysAddr, RegionPerms, VirtAddr};
+
+    const STAMP: u64 = 0x6e61_7266_666f_726b;
+    let stamp_at = HUGEPAGE_2M_BYTES - 8;
+    let base = VirtAddr::new(FORK_VA);
+    let sharing = if shared {
+        RegionPerms::SHARED
+    } else {
+        RegionPerms(0)
+    };
+
+    // SAFETY: paging is live and this test alone uses the fresh root.
+    let parent = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no parent root")?;
+    let source = alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?;
+    // SAFETY: the page is 2 MiB of allocated RAM this test owns.
+    unsafe {
+        PhysAddr::new(source.phys() + stamp_at)
+            .kernel_mut_ptr::<u64>()
+            .write_volatile(STAMP);
+    }
+    // SAFETY: fresh root, aligned address and an owned page, which the call
+    // takes over whether or not it succeeds.
+    unsafe {
+        parent.map_huge_region(HugeRegion {
+            base,
+            len: HUGEPAGE_2M_BYTES,
+            perms: RegionPerms::READ | RegionPerms::WRITE | sharing,
+            size: M2,
+            frames: alloc::vec![source],
+        })
+    }
+    .map_err(|_| "mapping the huge page failed")?;
+
+    FREE_DURING_FORK.store(usize::MAX, Ordering::Release);
+    __test_on_next_fork_after_vma_transaction(unmap_parent_huge_page);
+    // SAFETY: paging is live and the parent is a well-formed address space.
+    let child = unsafe { parent.clone_for_fork() }.map_err(|_| "the fork failed")?;
+    let free_during = FREE_DURING_FORK.load(Ordering::Acquire);
+    if free_during == usize::MAX {
+        return Err("the sibling's unmap did not run inside the fork");
+    }
+    if free_during != pages - 1 {
+        return Err("a huge page the fork still needs went back to the pool");
+    }
+    if hstate_stats(M2).free != pages - 1 {
+        return Err("the fork did not leave exactly the child's page in use");
+    }
+    let pin = child
+        .pin_user_page(VirtAddr::new(FORK_VA + stamp_at))
+        .ok_or("the child has no huge page")?;
+    let huge_base = pin.phys().raw() & !(HUGEPAGE_2M_BYTES - 1);
+    if (huge_base == source.phys()) != shared {
+        return Err("the child shares a private page or copied a shared one");
+    }
+    // SAFETY: the pin keeps the child's page allocated.
+    let seen = unsafe {
+        PhysAddr::new(huge_base + stamp_at)
+            .kernel_ptr::<u64>()
+            .read_volatile()
+    };
+    if seen != STAMP {
+        return Err("the child does not see the parent's data");
+    }
+    drop(pin);
+    drop(child);
+    if hstate_stats(M2).free != pages {
+        return Err("the child's exit did not return its page to the pool");
+    }
+    Ok(())
+}
+
+/// A huge page mapped when `fork` starts reaches the child even when another
+/// thread unmaps it before the fork is done: it stays allocated until the
+/// child has aliased (shared) or copied (private) it, and every reference is
+/// gone after the last exit.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn smoke_hugetlb_fork_holds_pages_across_unmap() -> TestResult {
+    let before = hstate_stats(M2);
+    if !idle(&before) {
+        return TestResult::Skip("2 MiB pool has free, reserved or surplus pages");
+    }
+    let base = persistent(&before);
+    // One node, because the private copy stays on its source's node.
+    let node = memory_nodes() & memory_nodes().wrapping_neg();
+    let mut verdict = TestResult::Pass;
+    for (shared, pages) in [(true, 1), (false, 2)] {
+        let _ = set_max_huge_pages(M2, base + pages as u64, None, node);
+        if hstate_stats(M2).free != pages {
+            verdict = TestResult::Skip("no free 2 MiB buddy blocks to grow the pool");
+            break;
+        }
+        if let Err(why) = fork_against_unmap(shared, pages) {
+            verdict = TestResult::Fail(why);
+            break;
+        }
+    }
+    let _ = set_max_huge_pages(M2, base, None, memory_nodes());
+    let after = hstate_stats(M2);
+    if matches!(verdict, TestResult::Pass) && (after.nr != before.nr || after.free != before.free) {
+        return TestResult::Fail("the pool did not return to its size");
+    }
+    verdict
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+kernel_test_in!(
+    "memory/hugetlb",
+    smoke_hugetlb_fork_holds_pages_across_unmap
+);

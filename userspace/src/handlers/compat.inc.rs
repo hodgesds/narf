@@ -22157,6 +22157,7 @@ mod handler_sys_mount;
 mod handler_sys_mount_for_test;
 #[path = "sys_move_pages.rs"]
 mod handler_sys_move_pages;
+pub(crate) use handler_sys_move_pages::move_registry_frame;
 #[path = "sys_mprotect.rs"]
 mod handler_sys_mprotect;
 #[path = "sys_mremap.rs"]

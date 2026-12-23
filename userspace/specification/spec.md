@@ -1728,7 +1728,10 @@ owner/creator rule and `RLIMIT_MEMLOCK` error classes, retain per-user charges
 until delayed backing destruction, expose `SHM_LOCKED`, and make registry
 frames ineligible for explicit NUMA migration. `ShmemSyscallVtable` exposes
 the backing limit, per-frame lock query, and whole-handle charged lock/unlock
-operations needed to keep those semantics coupled to backing lifetime. It also
+operations needed to keep those semantics coupled to backing lifetime.
+`frame_refs` reports the mapping references that the registry holds for a frame,
+a creator's included and 0 for one it does not own, which `move_pages(2)`
+compares with the mappings it found. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
 dispatched before the shared-file cache without scanning either registry.
@@ -2567,9 +2570,12 @@ the first range with another policy, and with `EINVAL` at a mapping that
 refuses splits (a perf ring) that the range cuts and whose home node would
 change (`mbind_range`; see "Unsplittable mappings" in §3.2), the ranges
 before it changed; the check and the change run under the VMA transaction.
-`move_pages(2)` migrates registry-owned shared-memory base pages by replacing
-every live address-space alias under one rollback-capable transaction and
-committing the shared-object backing last. Device/DMA shared mappings remain
+`move_pages(2)` migrates registry-owned shared-memory base pages by revoking
+every live address-space alias on every CPU, copying the page and rebinding
+the aliases under one transaction, and committing the shared-object backing
+last. It moves nothing and reports `-EBUSY` when the registry counts a mapping
+that no live address space holds, such as that of a fork's child without a
+task yet. Device/DMA shared mappings remain
 non-migratable without an owner-specific quiesce protocol.
 Removing a shared-memory handle rejects new attachments immediately but keeps
 each already-mapped backing page registered and movable until its final
@@ -4027,8 +4033,13 @@ value shared by all namespaces (Linux 6.14+ keeps it per namespace).
 Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 `VM_IO`/`VM_PFNMAP`, write no bytes for device mappings (regions carrying a
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
-keeps `p_memsz` with `p_filesz = 0`. A page whose frame is not System RAM is
-written as zeros, never read through the direct map. Core dumps emit ELF64
+keeps `p_memsz` with `p_filesz = 0`. The headers come from a snapshot of the
+mappings, the contents from a look at each page when its turn comes
+(`AddressSpace::read_dump_page`), which reads a swapped-out page back: a page
+that a task sharing the address space has unmapped since, that swap could not
+give back, or whose frame is not System RAM, is written as zeros.
+LINUX-GAP: the dump does not wait for those tasks to stop first
+(`coredump_wait`). Core dumps emit ELF64
 metadata with
 `PT_NOTE` data immediately after the ELF header, before the VMA program-header
 table. Metadata is prepared as one sequential buffer and emitted in at most 64-KiB

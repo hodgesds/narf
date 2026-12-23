@@ -2110,12 +2110,13 @@ impl GemState {
                     for i in 0..pages {
                         let va = user_ptr + i * PAGE;
                         let at = narf_memory::VirtAddr::new(va);
-                        // SAFETY: caller address space is active; resolving page table entry writability.
-                        let writable = unsafe { space.user_page_writable_or_resolve(at) };
-                        if !read_only && !writable {
-                            return Err(FsError::BadAddress);
-                        }
-                        pins.push(space.pin_user_page(at).ok_or(FsError::BadAddress)?);
+                        let pin = if read_only {
+                            space.pin_user_page(at)
+                        } else {
+                            // SAFETY: caller address space is active; resolving page table entry writability.
+                            unsafe { space.pin_user_page_for_write(at) }
+                        };
+                        pins.push(pin.ok_or(FsError::BadAddress)?);
                     }
                     pins
                 } else {

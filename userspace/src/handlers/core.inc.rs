@@ -13262,6 +13262,9 @@ pub struct ShmemSyscallVtable {
     ) -> Result<(), ShmemLockError>,
     /// Unlock a whole handle and release its stored user charge.
     pub unlock: fn(handle: u64) -> bool,
+    /// Mapping references that the registry holds for `phys`, a creator's
+    /// included; 0 when it does not own the frame.
+    pub frame_refs: fn(phys: u64) -> usize,
     /// Atomically replace one registry backing entry after all aliases moved.
     pub replace_frame: fn(old_phys: u64, new_phys: u64) -> bool,
     /// Retain one mapping reference, returning false when this registry does
@@ -13329,7 +13332,7 @@ pub fn shm_backing_max_len() -> u64 {
     shmem_vtable().map_or(0, |v| (v.max_len)())
 }
 
-fn shmem_vtable() -> Option<&'static ShmemSyscallVtable> {
+pub(crate) fn shmem_vtable() -> Option<&'static ShmemSyscallVtable> {
     let p = SHMEM_VTABLE.load(core::sync::atomic::Ordering::Acquire);
     if p.is_null() {
         None

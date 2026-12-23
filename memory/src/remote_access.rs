@@ -181,6 +181,59 @@ impl AddressSpace {
         done
     }
 
+    /// Linux `get_dump_page`: read `buf.len()` bytes at `addr`, within one
+    /// page, for a core dump. `false`, with `buf` unchanged, when there is no
+    /// page of RAM: a hole, a page never faulted in, a guard marker, a hugetlb
+    /// mapping, device memory, or a swapped-out page that cannot be read back.
+    /// A page's protection does not matter (`FOLL_FORCE`), and nothing but a
+    /// swapped-out page is faulted in. That may sleep: call this with no lock
+    /// held.
+    ///
+    /// The bytes are copied while the region lock keeps the page, so they are
+    /// this address space's own whatever a task that shares it unmaps
+    /// meanwhile.
+    pub fn read_dump_page(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let page = addr & !0xFFF;
+        let in_page = addr & 0xFFF;
+        assert!(in_page as usize + buf.len() <= 4096);
+        let regions = self.regions.lock();
+        let Some(region) = regions.containing(page) else {
+            return false;
+        };
+        if regions.guard_pages.contains(&page) {
+            return false;
+        }
+        let phys = region.backing_at(((page - region.base.as_u64()) >> 12) as usize);
+        if phys.raw() == 0 && regions.swap_pages.contains_key(&page) {
+            drop(regions);
+            let access = RemoteAccess {
+                write: false,
+                force: true,
+                expand_stack: None,
+            };
+            let len = buf.len();
+            // SAFETY: only an address space with a live root has a page in
+            // swap, and `self` keeps it; swap needs the frame allocator and
+            // the direct map itself.
+            return unsafe { self.access_remote(addr, RemoteBuf::Read(buf), access) } == len;
+        }
+        // Only RAM is sure to have a direct-map alias, and reading a device
+        // may have side effects.
+        if phys.raw() == 0 || !crate::frame::is_system_ram(phys) {
+            return false;
+        }
+        // SAFETY: the bytes lie within one RAM frame, which the region lock
+        // keeps, read through the direct map; `buf` is the caller's own.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+        }
+        true
+    }
+
     /// Resolve the page holding `addr` for `access` and run `op` on a
     /// direct-map pointer to that byte while the region lock retains the
     /// frame. `op` may touch bytes up to the end of the page. Returns `false`
