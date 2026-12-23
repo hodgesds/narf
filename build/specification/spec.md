@@ -281,6 +281,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   `── summary: P pass, F fail, S skip ──` and `── failing tests ──`
   lines the guest prints, and the phase-2 boot-smoke and postflight run
   once, afterwards, as in the single-boot form.
+- Before a kernel-test guest is killed (a cap, a silence, a panic without an
+  exit), cargo narf asks QEMU for the registers of every CPU and the top of its
+  stack and prints them: where a test hangs, not just which one does.
 - `cargo narf smoke net-smoke --arch=x86_64` runs live host-to-guest TCP and UDP
   echoes plus a guest-originated DNS query over virtio-net. `cargo narf
   e1000-module-net-smoke --arch=x86_64` runs the identical exchanges over an
