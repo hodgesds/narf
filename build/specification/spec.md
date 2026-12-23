@@ -316,17 +316,22 @@ kernel IPC. CI checks both native-ring feature configurations.
   their own (`musl-demo`, `net-smoke`, the `native-ring`, `user-mode` and
   `apic-gapped` shards, the firmware and packaging legs of `boot-smoke`) follow
   the changed packages alone, by the tables at the top of
-  `build/cargo-narf/src/dev/affected.rs`. `build-module` builds the `.ko`s whose
+  `build/cargo-narf/src/dev/affected.rs`. The `native-ring` shard also runs
+  when a changed line is in an item that names the feature, or in one of the
+  same file that code gated on the feature uses, and when a changed file is
+  declared under it. `build-module` builds the `.ko`s whose
   own build compiles a changed package. `test_arches` is what the QEMU jobs
   boot: x86_64, plus aarch64 when a changed line is in an item that names
-  `target_arch` or a devicetree match or probe, or that names such an item of
-  the same file, and is not for x86_64 only (its first and last lines count,
-  and so does code taken out of it); when a changed file is declared under
-  `target_arch`, is named for an Arm platform or belongs to a boot, trap,
-  paging or scheduler package; or when a selected job has legs only aarch64
-  runs. A diff confined to one architecture's directories boots that one. A
-  change that reaches per-architecture code only through another file or a
-  second step is left to the full runs on main. A file that another
+  `target_arch` or a devicetree match or probe, that names such an item of the
+  same file, or that defines what aarch64 code of the same file uses, and is
+  not for x86_64 only (its first and last lines count, and so does code that a
+  diff moves into it or takes out of it, where the two sides differ in length);
+  when a changed file is declared under `target_arch`, is named for an Arm
+  platform or belongs to a boot, trap, paging or scheduler package; or when a
+  selected job has legs only aarch64 runs. A diff confined to one
+  architecture's directories boots that one. A change that reaches
+  per-architecture code only through another file or a second step is left to
+  the full runs on main. A file that another
   package compiles through `#[path]` or `include*!` counts as a change to that
   package too. A driver with a `.ko` fixture runs its `modules/e2e` tests when it
   or a package it depends on directly changes. Changes to the frame ratchet or `configs/`
