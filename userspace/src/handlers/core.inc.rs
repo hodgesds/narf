@@ -2067,8 +2067,13 @@ fn open_impl(
         mnt_len,
         create_mode,
         reservation,
+        0,
     );
 }
+
+/// How many times an `O_CREAT` open without `O_EXCL` walks again after its
+/// create found the name taken by another task's (`open_impl_reserved`).
+const OPEN_CREATE_REWALKS: u8 = 2;
 
 /// Continue an `open(2)` transaction after its descriptor number has been
 /// reserved. A proc-fd magic link may re-enter this path with its target;
@@ -2084,6 +2089,7 @@ fn open_impl_reserved(
     mnt_len: usize,
     create_mode: u32,
     mut reservation: fd::FdReservation,
+    create_rewalks: u8,
 ) {
     // A trailing slash makes the final component a directory lookup
     // (`open_last_lookups`: `if (nd->last.name[nd->last.len]) nd->flags |=
@@ -2127,6 +2133,10 @@ fn open_impl_reserved(
     // dangling link is EEXIST rather than a file created at its target.
     const O_EXCL: u64 = 0o200;
     let excl_create = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+    // What the caller passed, kept for an O_CREAT without O_EXCL whose
+    // create loses to another task's (see the create below).
+    let mut rewalk = (flags & O_CREAT != 0 && !excl_create && mnt_len == 0)
+        .then(|| (path_owned_raw.clone(), start.clone()));
     // O_DIRECTORY or a trailing slash: the final object must be a directory
     // (`do_open`: `if ((nd->flags & LOOKUP_DIRECTORY) && !d_can_lookup(...))
     // return -ENOTDIR;`).
@@ -2250,7 +2260,17 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(EACCES));
                 return;
             }
-            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
+            open_impl_reserved(
+                ctx,
+                target,
+                start,
+                flags,
+                0,
+                0,
+                create_mode,
+                reservation,
+                create_rewalks,
+            );
             return;
         }
 
@@ -2352,7 +2372,17 @@ fn open_impl_reserved(
                 target
             };
             let start = WalkStart::at(&target, proc_task_link_inode(task, probe));
-            open_impl_reserved(ctx, target, start, flags, 0, 0, create_mode, reservation);
+            open_impl_reserved(
+                ctx,
+                target,
+                start,
+                flags,
+                0,
+                0,
+                create_mode,
+                reservation,
+                create_rewalks,
+            );
             return;
         }
     }
@@ -2892,6 +2922,33 @@ fn open_impl_reserved(
                 }
                 Some(Some(Err(narf_filesystem::FsError::QuotaExceeded))) => {
                     ctx.set_return(errno_ret(EDQUOT));
+                    return;
+                }
+                // The name was taken after the walk missed it: another task
+                // created it. `lookup_open` creates with the parent locked,
+                // so without O_EXCL it finds that file and opens it; here
+                // the walk holds nothing, so it is redone and finds the file
+                // (O_TRUNC, permissions and the rest as for any existing
+                // file). Bounded: losing again needs the name removed and
+                // created again in between.
+                Some(Some(Err(
+                    narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists,
+                ))) if create_rewalks < OPEN_CREATE_REWALKS => {
+                    if let Some((raw, start)) = rewalk.take() {
+                        open_impl_reserved(
+                            ctx,
+                            raw,
+                            start,
+                            flags,
+                            mnt_ptr,
+                            mnt_len,
+                            create_mode,
+                            reservation,
+                            create_rewalks + 1,
+                        );
+                        return;
+                    }
+                    ctx.set_return(errno_ret(EEXIST));
                     return;
                 }
                 Some(Some(Err(error))) => {

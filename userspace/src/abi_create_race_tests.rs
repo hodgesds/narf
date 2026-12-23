@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md. Semantics from Linux
-// `fs/namei.c` (`do_renameat2`) at b90c984d615e.
+// `fs/namei.c` (`lookup_open`, `open_last_lookups`, `do_renameat2`) at
+// b90c984d615e.
 
 //! Linux syscall ABI conformance — a create that races another task's.
 //!
 //! Linux decides whether a name exists and makes its change with the parent
-//! directory's `i_rwsem` held: `do_renameat2` checks `RENAME_NOREPLACE`
-//! against the new dentry with both parents locked. NARF's path walk holds
-//! nothing across the filesystem call, so a name another task makes between
-//! the walk and the call reaches the filesystem, which decides under its own
-//! lock. The directory here is that filesystem at that moment: its lookup
-//! misses the name, and its rename finds it taken.
+//! directory's `i_rwsem` held: `lookup_open` looks the name up and creates it
+//! under the lock, and `do_renameat2` checks `RENAME_NOREPLACE` against the
+//! new dentry with both parents locked. NARF's path walk holds nothing across
+//! the filesystem call, so a name another task makes between the walk and
+//! the call reaches the filesystem, which decides under its own lock. The
+//! directory here is that filesystem at that moment: its lookup misses the
+//! name, and its create and rename find it taken.
 //!
-//! NARF source: the rename path in `userspace/src/handlers`
-//! (`sys_rename.rs` `rename_impl`).
+//! NARF source: the open and rename paths in `userspace/src/handlers`
+//! (`core.inc.rs` `open_impl_reserved`, `sys_rename.rs` `rename_impl`).
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -23,13 +25,17 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat,
 };
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::abi_test_support::*;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
+const O_WRONLY: u64 = 0o1;
+const O_CREAT: u64 = 0o100;
+const O_EXCL: u64 = 0o200;
 const RENAME_NOREPLACE: u64 = 1;
 
-/// The rename source.
+/// The file another task created; also the rename source.
 struct RaceFile {
     ino: u64,
 }
@@ -58,13 +64,19 @@ impl FileOps for RaceFile {
     }
 }
 
+/// The inode number of the file the racing create made.
+const WINNER_INO: u64 = 0x7261_6365_0001;
 /// The inode number of the rename source.
 const SOURCE_INO: u64 = 0x7261_6365_0002;
 
-/// A directory at the moment another task has just made `dst`: the walk
-/// missed it, and the rename the VFS then asks for finds it taken.
+/// A directory at the moment another task has just made `f` and `dst`: the
+/// walk missed them, and the create or rename the VFS then asks for finds
+/// them taken.
 struct RaceDir {
+    /// `f`, once the racing create has made it.
+    winner: IrqSafeSpinLock<Option<Arc<RaceFile>>>,
     source: Arc<RaceFile>,
+    creates: AtomicUsize,
     plain_renames: AtomicUsize,
     rename_to_calls: AtomicUsize,
     rename_to_flags: AtomicU32,
@@ -76,7 +88,9 @@ struct RaceDir {
 impl RaceDir {
     fn new(rename_to_answer: FsError) -> Self {
         Self {
+            winner: IrqSafeSpinLock::new(None),
             source: Arc::new(RaceFile { ino: SOURCE_INO }),
+            creates: AtomicUsize::new(0),
             plain_renames: AtomicUsize::new(0),
             rename_to_calls: AtomicUsize::new(0),
             rename_to_flags: AtomicU32::new(0),
@@ -90,13 +104,37 @@ impl DirOps for RaceDir {
         0x7261_6365_0000
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        (name == "src").then(|| self.source.clone() as Arc<dyn FileOps>)
+        match name {
+            "f" => self
+                .winner
+                .lock()
+                .clone()
+                .map(|file| file as Arc<dyn FileOps>),
+            "src" => Some(self.source.clone() as Arc<dyn FileOps>),
+            _ => None,
+        }
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(core::iter::empty())
     }
     fn dir_mode(&self) -> u16 {
         0o777
+    }
+    /// The other task's create of `name` lands first, as a filesystem's own
+    /// does (the cached negative entry goes); this one finds it taken.
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        _perms: u16,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.creates.fetch_add(1, Ordering::AcqRel);
+        {
+            let _mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            *self.winner.lock() = Some(Arc::new(RaceFile { ino: WINNER_INO }));
+        }
+        Box::pin(async { Err(FsError::Busy) })
     }
     fn rename<'a>(&'a self, _old_name: &'a str, _new_name: &'a str) -> FsFuture<'a, ()> {
         self.plain_renames.fetch_add(1, Ordering::AcqRel);
@@ -147,6 +185,60 @@ fn with_race_dir(
     let _ = registry().unmount(&handle, at);
     result
 }
+
+fn openat(path: &core::ffi::CStr, flags: u64) -> Option<i64> {
+    call(
+        Syscall::Openat.raw(),
+        a3(AT_FDCWD, path.as_ptr() as u64, flags, 0o644),
+    )
+}
+
+/// `lookup_open`: an `O_CREAT` open without `O_EXCL` whose create loses to
+/// another task's opens the file that task made. NARF reported EEXIST, which
+/// an open without `O_EXCL` never returns: two processes opening one log or
+/// lock file with `O_CREAT` at once had one of them fail.
+fn smoke_abi_open_creat_opens_the_file_a_racing_create_made() -> TestResult {
+    with_setup(|| {
+        with_race_dir("/abi-creat-race", FsError::Unsupported, |dir| {
+            let fd = match openat(c"/abi-creat-race/f", O_CREAT | O_WRONLY) {
+                Some(fd) if fd >= 0 => fd as u64,
+                Some(EEXIST) => {
+                    return Err(
+                        "O_CREAT without O_EXCL failed EEXIST on a file a racing create made",
+                    )
+                }
+                _ => return Err("O_CREAT without O_EXCL failed on a racing create"),
+            };
+            let mut sb = [0u8; 144];
+            let stat = call(Syscall::Fstat.raw(), a1(fd, sb.as_mut_ptr() as u64));
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if stat != Some(0) {
+                return Err("fstat of the opened file failed");
+            }
+            if u64::from_ne_bytes(sb[8..16].try_into().unwrap()) != WINNER_INO {
+                return Err("the open did not return the file the racing create made");
+            }
+            if dir.creates.load(Ordering::Acquire) != 1 {
+                return Err("the open created again after finding the name taken");
+            }
+            Ok(())
+        })?;
+        // `O_EXCL` keeps EEXIST: the name the walk missed exists now.
+        with_race_dir("/abi-creat-race-excl", FsError::Unsupported, |dir| {
+            if openat(c"/abi-creat-race-excl/f", O_CREAT | O_EXCL | O_WRONLY) != Some(EEXIST) {
+                return Err("O_CREAT|O_EXCL on a racing create was not EEXIST");
+            }
+            if dir.creates.load(Ordering::Acquire) != 1 {
+                return Err("O_CREAT|O_EXCL created more than once");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/create-race",
+    smoke_abi_open_creat_opens_the_file_a_racing_create_made
+);
 
 fn renameat2_noreplace(old: &core::ffi::CStr, new: &core::ffi::CStr) -> Option<i64> {
     call(
