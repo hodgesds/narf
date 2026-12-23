@@ -39,6 +39,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, Write};
@@ -446,6 +447,26 @@ pub(crate) fn parents<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<Option<us
 /// [`parents`] of a mount table.
 fn table_parents(mounts: &[Mount]) -> Vec<Option<usize>> {
     parents(mounts.iter().map(|mount| mount.path.as_str()))
+}
+
+/// Make each of the `new` entries of `mounts` the parent of the later ones that
+/// are now attached on it: those a [`Placement::Beneath`] slid it under.
+///
+/// They were attached elsewhere, or on nothing: /dev and /tmp are mounted
+/// before the root is. A walk finds a mount by its parent, so it would not find
+/// a second one at /tmp, stacked on a first that has none. Their mountpoints
+/// are in another filesystem, or absent, and a walk looks those up by path.
+fn adopt(mounts: &mut [Mount], new: Range<usize>, displaced: &mut Vec<Arc<Dentry>>) {
+    if new.end == mounts.len() {
+        return;
+    }
+    let parents = table_parents(mounts).into_iter().enumerate();
+    for (index, parent) in parents.skip(new.end) {
+        if let Some(parent) = parent.filter(|parent| new.contains(parent)) {
+            mounts[index].parent = Some(mounts[parent].id);
+            displaced.extend(mounts[index].mountpoint.take());
+        }
+    }
 }
 
 /// The mount a walk reaches at `path`, if `path` is its root: `None` also for
@@ -1045,7 +1066,9 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) 
 }
 
 /// Take the entries `cut` out of `mounts`, deepest first, after moving each
-/// mount left on a removed one's root down to that one's mountpoint.
+/// mount left on a removed one's root down to that one's mountpoint. One left
+/// elsewhere on a removed mount goes back to the mount below, where a walk finds
+/// it by path: [`adopt`] gave it the removed one as its parent.
 fn remove_cut(
     mounts: &mut Vec<Mount>,
     cut: &[usize],
@@ -1060,10 +1083,9 @@ fn remove_cut(
             let Some(&gone) = gone.get(&parent) else {
                 break;
             };
-            if mounts[gone].path != mounts[index].path {
-                break;
-            }
-            let (mountpoint, parent) = (mounts[gone].mountpoint.clone(), mounts[gone].parent);
+            let at_its_root = mounts[gone].path == mounts[index].path;
+            let mountpoint = (mounts[gone].mountpoint.clone()).filter(|_| at_its_root);
+            let parent = mounts[gone].parent;
             let moved = &mut mounts[index];
             displaced.extend(core::mem::replace(&mut moved.mountpoint, mountpoint));
             moved.parent = parent;
@@ -1304,7 +1326,9 @@ impl VfsRegistry {
             {
                 let mut mounts = self.inner.lock();
                 let slot = attach_index(&mounts, path, placement);
+                let above = slot + source.len();
                 drop(mounts.splice(slot..slot, source.drain(..)));
+                adopt(&mut mounts, slot..above, &mut displaced);
                 self.publish_lookup_locked(&mounts);
                 self.mountinfo_generation.fetch_add(1, Ordering::AcqRel);
             }

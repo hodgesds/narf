@@ -9515,7 +9515,7 @@ fn smoke_pinned_walk_covered_fresh_mount_stays_covered() -> TestResult {
     }
     // Overmount the ancestor: the deep mount is covered and must not
     // be reached through the overmount by path equality.
-    if ns.mount_arc(&auth, "/a", upper).is_err() {
+    if ns.mount_arc_on_top(&auth, "/a", upper, 0, None).is_err() {
         return TestResult::Fail("overmounting the ancestor failed");
     }
     let Some(upper_id) = ns.mount_id_at("/a") else {
@@ -9544,7 +9544,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
     use alloc::sync::Arc;
     // Boot assembly order: /dev before /, so the /dev mount records
-    // no parent and no mountpoint.
+    // no mountpoint, and a parent only once the root is there.
     let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let dev: Arc<dyn FsInstance> =
@@ -9584,6 +9584,339 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
 kernel_test_in!(
     "filesystem/pinned_walk",
     smoke_pinned_walk_mount_attached_before_covering_root
+);
+
+/// A directory of a disk or network filesystem: it answers no synchronous
+/// lookup, and says so.
+struct DiskDir {
+    inner: alloc::sync::Arc<dyn crate::DirOps>,
+    /// Whether the dcache holds its entries, as those of a disk filesystem; a
+    /// network filesystem makes a new handle for each lookup.
+    cached: bool,
+}
+impl crate::DirOps for DiskDir {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+    fn rcu_walkable(&self) -> bool {
+        self.cached
+    }
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        if self.cached {
+            self.inner.dcache_identity()
+        } else {
+            (core::ptr::from_ref(self).addr(), 0, 0)
+        }
+    }
+    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+        None
+    }
+    fn lookup_dir(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+        None
+    }
+    fn try_lookup(
+        &self,
+        _name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::FileOps>, crate::FsError> {
+        Err(crate::FsError::Unsupported)
+    }
+    fn try_lookup_dir(
+        &self,
+        _name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::DirOps>, crate::FsError> {
+        Err(crate::FsError::Unsupported)
+    }
+    fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
+        alloc::boxed::Box::new(core::iter::empty())
+    }
+    fn lookup_async<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::FileOps>> {
+        self.inner.lookup_async(name)
+    }
+    fn lookup_dir_async<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::DirOps>> {
+        alloc::boxed::Box::pin(async move {
+            let inner = match self.inner.lookup_dir_async(name).await {
+                // What several filesystems say of a name that is no directory.
+                Err(crate::FsError::NotFound) if self.inner.lookup(name).is_some() => {
+                    return Err(crate::FsError::InvalidPath);
+                }
+                found => found?,
+            };
+            let cached = self.cached;
+            Ok(alloc::sync::Arc::new(DiskDir { inner, cached })
+                as alloc::sync::Arc<dyn crate::DirOps>)
+        })
+    }
+}
+
+struct DiskFs {
+    inner: crate::MemFs,
+    cached: bool,
+}
+impl crate::FsInstance for DiskFs {
+    fn root(&self) -> alloc::sync::Arc<dyn crate::DirOps> {
+        alloc::sync::Arc::new(DiskDir {
+            inner: crate::FsInstance::root(&self.inner),
+            cached: self.cached,
+        })
+    }
+    fn name(&self) -> &str {
+        "disk"
+    }
+}
+
+/// The way up from a mount leads through the filesystem it is on, also when that
+/// answers no synchronous lookup: from `/dev`, mounted before a root on a disk
+/// was, and from mounts on a file and below a directory of that root.
+fn smoke_mounts_on_a_disk_root_can_be_left() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
+    use alloc::sync::Arc;
+    for cached in [true, false] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("disk-root", &[("file", b"")]);
+        let Some(Ok(sub)) = poll_once_resolve(disk.root().mkdir("sub")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let disk = Arc::new(DiskFs {
+            inner: disk,
+            cached,
+        });
+        // The kernel's own mounts, which go beneath those made before.
+        let table = ns.store();
+        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        if table.mount_arc(&auth, "/dev", memfs("disk-dev")).is_err()
+            || table.mount_arc(&auth, "/", disk).is_err()
+            || table.mount_arc(&auth, "/file", memfs("disk-file")).is_err()
+            || table
+                .mount_arc(&auth, "/sub/deep", memfs("disk-deep"))
+                .is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let Some(root) = mount_at("/") else {
+            return TestResult::Fail("no root mount");
+        };
+        let ways = [("/dev", None), ("/file", None), ("/sub/deep", Some(&sub))];
+        for (path, between) in ways {
+            let Some(mount) = mount_at(path).filter(|mount| mount.path == path) else {
+                return TestResult::Fail("a mount is not there");
+            };
+            let walk = crate::ancestors_async(mount.root.clone(), mount.clone(), &*ns);
+            let Some(Ok(above)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("no way up from a mount on a disk root");
+            };
+            let [first, middle @ .., last] = above.as_slice() else {
+                return TestResult::Fail("the way up ended on the mount itself");
+            };
+            if first.1.id != mount.id || last.1.id != root.id || !Arc::ptr_eq(&last.0, &root.root) {
+                return TestResult::Fail("the way up does not end at the root");
+            }
+            // Without the mountpoint itself, which the mount hides.
+            let middle = middle
+                .iter()
+                .map(|(dir, _)| dir.directory().map(|dir| dir.ino()));
+            if !middle.eq(between.map(|dir| Some(dir.ino()))) {
+                return TestResult::Fail("wrong directories on the way up");
+            }
+        }
+
+        let Some(dev) = mount_at("/dev") else {
+            return TestResult::Fail("no mount at /dev");
+        };
+        let Some(walk) = pinned_walk(&ns, &dev, dev.root.clone(), &root, "../sub") else {
+            return TestResult::Fail("the walk did not complete");
+        };
+        if walk.mount.id != root.id || !matches!(walk.target, Some(PinnedTarget::Directory)) {
+            return TestResult::Fail(".. from /dev did not lead into the root filesystem");
+        }
+        // A name that the filesystem does have is no placeholder afterwards.
+        let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "sub/none") else {
+            return TestResult::Fail("the walk back did not complete");
+        };
+        let reached = walk.dir.directory().map(|dir| dir.ino());
+        if reached != Some(sub.ino()) || walk.dir.is_mountpoint_placeholder() {
+            return TestResult::Fail("a directory of the disk was replaced by a placeholder");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_mounts_on_a_disk_root_can_be_left
+);
+
+/// `..` stops at the root of the task (`path_equal(&nd->path, &nd->root)`), also
+/// where the filesystem gives each walk another dentry for that directory: from
+/// a directory below it, and from the root of a mount below it.
+fn smoke_dotdot_stops_at_a_root_with_another_dentry() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedStart};
+    use alloc::sync::Arc;
+    for cached in [true, false] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("jail-disk", &[]);
+        let Some(Ok(jail)) = poll_once_resolve(disk.root().mkdir("jail")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let Some(Ok(_)) = poll_once_resolve(jail.mkdir("dir")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let disk = Arc::new(DiskFs {
+            inner: disk,
+            cached,
+        });
+        let deep: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("jail-deep", &[]));
+        let table = ns.store();
+        if table.mount_arc(&auth, "/", disk).is_err()
+            || table.mount_arc(&auth, "/jail/dir/deep", deep).is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let (Some(root), Some(deep)) = (mount_at("/"), mount_at("/jail/dir/deep")) else {
+            return TestResult::Fail("a mount is not there");
+        };
+        let from_top = |path| {
+            pinned_walk(&ns, &root, root.root.clone(), &root, path)
+                .filter(|walk| walk.remaining.is_empty())
+                .map(|walk| PinnedStart {
+                    dentry: walk.dir,
+                    mount: walk.mount,
+                })
+        };
+        let (Some(pin), Some(dir)) = (from_top("jail"), from_top("jail/dir")) else {
+            return TestResult::Fail("a directory was not found");
+        };
+        if cached {
+            // For want of room, or because the name changed for a while.
+            let Some(top) = root.root.directory() else {
+                return TestResult::Fail("the root is no directory");
+            };
+            drop(crate::pathwalk::begin_path_mutation(&*top, &["jail"]));
+        }
+        let deep = PinnedStart {
+            dentry: deep.root.clone(),
+            mount: deep,
+        };
+        for (start, path) in [
+            (&dir, ".."),
+            (&dir, "../.."),
+            (&deep, "../.."),
+            (&deep, "../../.."),
+            (&deep, "../../../dir/../.."),
+        ] {
+            let walk = crate::resolve_pinned_async(
+                start.clone(),
+                pin.clone(),
+                path,
+                true,
+                crate::PinnedScope::default(),
+                &*ns,
+                None,
+            );
+            let Some(Ok(walk)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("the walk did not complete");
+            };
+            let reached = walk.dir.directory().map(|dir| dir.ino());
+            if walk.mount.id != root.id || reached != Some(jail.ino()) {
+                return TestResult::Fail(".. did not stop at the root of the task");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_stops_at_a_root_with_another_dentry
+);
+
+/// The kernel mounts `/tmp` and the like before the root. A mount on top of one
+/// of those is found by a walk, and led out of, whether or not the root has a
+/// directory there.
+fn smoke_pinned_walk_mount_stacked_on_one_made_before_the_root() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    for with_dirs in [false, true] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("stack-root", &[("marker", b"")]);
+        if with_dirs {
+            let Some(Ok(_)) = poll_once_resolve(disk.root().mkdir("tmp")) else {
+                return TestResult::Fail("mkdir failed");
+            };
+        }
+        let table = ns.store();
+        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        if table
+            .mount_arc(&auth, "/tmp", memfs("stack-first"))
+            .is_err()
+            || table
+                .mount_arc(&auth, "/mnt/boot", memfs("stack-boot"))
+                .is_err()
+            || table.mount_arc(&auth, "/", Arc::new(disk)).is_err()
+            || table.mount_arc(&auth, "/mnt", memfs("stack-mnt")).is_err()
+            || table
+                .mount_arc(&auth, "/tmp", memfs("stack-second"))
+                .is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let Some(root) = mount_at("/") else {
+            return TestResult::Fail("no root mount");
+        };
+        for (path, missing, up) in [
+            ("/tmp", "tmp/missing", "../marker"),
+            ("/mnt/boot", "mnt/boot/missing", "../../marker"),
+        ] {
+            let Some(mount) = mount_at(path).filter(|mount| mount.path == path) else {
+                return TestResult::Fail("a mount is not there");
+            };
+            let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, missing) else {
+                return TestResult::Fail("the walk down did not complete");
+            };
+            if walk.mount.id != mount.id || walk.remaining != ["missing"] {
+                return TestResult::Fail("the walk did not reach the mount on top");
+            }
+            let Some(walk) = pinned_walk(&ns, &mount, mount.root.clone(), &root, up) else {
+                return TestResult::Fail("the walk up did not complete");
+            };
+            if walk.mount.id != root.id || !walk.remaining.is_empty() {
+                return TestResult::Fail("the walk up did not reach the root");
+            }
+            let way = crate::ancestors_async(mount.root.clone(), mount, &*ns);
+            let Some(Ok(above)) = poll_once_resolve(way) else {
+                return TestResult::Fail("no way up from the mount");
+            };
+            if above.last().is_none_or(|(_, on)| on.id != root.id) {
+                return TestResult::Fail("the way up does not end at the root");
+            }
+        }
+
+        // They outlive the mount that was slid in beneath them.
+        let Some(second) = mount_at("/tmp") else {
+            return TestResult::Fail("no mount at /tmp");
+        };
+        if table.mount_arc(&auth, "/", memfs("stack-over")).is_err() || ns.unmount("/").is_err() {
+            return TestResult::Fail("mounting another root for a while failed");
+        }
+        let walk = pinned_walk(&ns, &root, root.root.clone(), &root, "tmp/missing");
+        if walk.is_none_or(|walk| walk.mount.id != second.id) {
+            return TestResult::Fail("the mount on top was lost with the other root");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_mount_stacked_on_one_made_before_the_root
 );
 
 // Fd-install primitive (`IoctlContext::reserve_fd` +
