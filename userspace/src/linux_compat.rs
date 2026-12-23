@@ -593,10 +593,6 @@ impl FileOps for MemFdFile {
     /// file-mode checks: under either write seal a new `MAP_SHARED` mapping
     /// with `PROT_WRITE` is EPERM. Private mappings are copy-on-write, so
     /// their writability is irrelevant to the seal.
-    ///
-    /// LINUX-GAP: Linux also clears `VM_MAYWRITE` on a read-only shared
-    /// mapping created under the seal, so a later `mprotect(PROT_WRITE)` is
-    /// EACCES. NARF does not record that (`RegionPerms::NO_MAY_WRITE`).
     fn validate_mmap(
         &self,
         _offset: u64,
@@ -612,6 +608,19 @@ impl FileOps for MemFdFile {
             return Err(FsError::OperationNotPermitted);
         }
         Ok(prot)
+    }
+
+    /// The read-only shared mapping that a write seal still allows loses
+    /// `VM_MAYWRITE` (`check_write_seal` again), so a later
+    /// `mprotect(PROT_WRITE)` is EACCES.
+    fn mmap_shared_max_prot(&self, _offset: u64, _prot: u32) -> u32 {
+        const PROT_READ: u32 = 0x1;
+        const PROT_EXEC: u32 = 0x4;
+        if self.seals() & F_SEAL_ANY_WRITE != 0 {
+            PROT_READ | PROT_EXEC
+        } else {
+            7
+        }
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {

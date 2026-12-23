@@ -1771,15 +1771,49 @@ impl narf_filesystem::FileOps for MapFile {
         }
     }
 
+    /// `bpf_map_mmap` maps shared only, and `ringbuf_map_mmap_kern` allows a
+    /// "writable mapping for the consumer_pos only": the first page, alone.
+    /// The producer position and the records are the kernel's to write.
+    fn validate_mmap(
+        &self,
+        offset: u64,
+        len: usize,
+        prot: u32,
+        flags: u32,
+    ) -> Result<u32, narf_filesystem::FsError> {
+        const PROT_WRITE: u32 = 0x2;
+        const MAP_TYPE: u32 = 0x0f;
+        const MAP_PRIVATE: u32 = 0x02;
+        if self.map.ringbuf().is_some() {
+            if flags & MAP_TYPE == MAP_PRIVATE {
+                return Err(narf_filesystem::FsError::InvalidData);
+            }
+            if prot & PROT_WRITE != 0 && (offset != 0 || len != RINGBUF_PAGE as usize) {
+                return Err(narf_filesystem::FsError::OperationNotPermitted);
+            }
+        }
+        Ok(prot)
+    }
+
+    /// `bpf_map_mmap`: "if (!(vma->vm_flags & VM_WRITE)) /* disallow
+    /// re-mapping with PROT_WRITE */ vm_flags_clear(vma, VM_MAYWRITE);", and
+    /// no map is ever executable.
+    fn mmap_shared_max_prot(&self, _offset: u64, prot: u32) -> u32 {
+        const PROT_READ: u32 = 0x1;
+        const PROT_WRITE: u32 = 0x2;
+        PROT_READ | (prot & PROT_WRITE)
+    }
+
     /// `mmap(2)` a ring buffer's shared pages — the zero-copy consumer surface.
     ///
     /// The frame list [`crate::ringbuf::RingBuf::mmap_frames`] returns is the
     /// consumer page, the producer page, then the data pages, in order. Both
     /// `offset` and `len` are page-aligned by the syscall layer, so this maps
-    /// any aligned sub-range of that list — a consumer typically maps the
-    /// consumer page writable and the producer-plus-data range read-only in two
-    /// calls, the layout libbpf's `ring_buffer__new` expects. A non-ring map fd
-    /// has no `mmap` backing, matching Linux (`ENODEV` on a keyed map).
+    /// any aligned sub-range of that list — a consumer maps the consumer page
+    /// writable and the producer-plus-data range read-only in two calls, the
+    /// layout libbpf's `ring_buffer__new` expects
+    /// ([`Self::validate_mmap`] admits no other writable one). A non-ring map
+    /// fd has no `mmap` backing, matching Linux (`ENODEV` on a keyed map).
     fn mmap_frames(
         &self,
         offset: u64,

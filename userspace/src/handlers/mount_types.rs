@@ -4,7 +4,7 @@
 
 //! Filesystems that require the calling task's namespace or descriptor table.
 use super::*;
-use narf_filesystem::{FileSystemType, FsError, FsInstance, MountRequest};
+use narf_filesystem::{FileSystemType, FsError, FsInstance, MountOwner, MountRequest};
 use narf_lib::sync::Once;
 
 /// Composition point for the Linux ABI's linked filesystem drivers. No
@@ -29,14 +29,21 @@ pub(crate) fn register_mount_types() {
                 crate::resctrl::mount,
             ));
         }
-        narf_filesystem::register_fs_type(FileSystemType::new("overlay", build_overlay));
-        narf_filesystem::register_fs_type(FileSystemType::new("overlayfs", build_overlay).alias());
-        let mut fuse = FileSystemType::new("fuse", build_fuse);
+        narf_filesystem::register_fs_type(
+            FileSystemType::new("overlay", build_overlay).owned_by(MountOwner::User),
+        );
+        narf_filesystem::register_fs_type(
+            FileSystemType::new("overlayfs", build_overlay)
+                .owned_by(MountOwner::User)
+                .alias(),
+        );
+        let mut fuse = FileSystemType::new("fuse", build_fuse).owned_by(MountOwner::User);
         fuse.subtypes = true;
         narf_filesystem::register_fs_type(fuse);
-        narf_filesystem::register_fs_type(FileSystemType::new("mqueue", |_| {
-            Ok(crate::mqueue::mount_current_namespace())
-        }));
+        narf_filesystem::register_fs_type(
+            FileSystemType::new("mqueue", |_| Ok(crate::mqueue::mount_current_namespace()))
+                .owned_by(MountOwner::Ipc),
+        );
     });
 }
 

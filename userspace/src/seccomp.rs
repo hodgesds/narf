@@ -1180,8 +1180,9 @@ static TABLE: [Shard; SHARDS] = [const { Shard(IrqSafeSpinLock::new(BTreeMap::ne
 static ACTIVE_TASKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Serialises every filter attach (with TSYNC's whole-group update) and the
-/// fork-time copy against each other, standing in for Linux's `siglock` +
-/// `cred_guard_mutex`. The syscall-entry reader takes only its shard lock.
+/// fork-time copy against each other, standing in for Linux's `siglock`. TSYNC
+/// takes the [`crate::exec_lock::CredGuard`] first. The syscall-entry reader
+/// takes only its shard lock.
 static MUTATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 fn shard(task: u64) -> &'static IrqSafeSpinLock<BTreeMap<u64, TaskSeccomp>> {
@@ -1757,6 +1758,17 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
     let (prog, orig) = match prepare_user_filter(task, uargs) {
         Ok(p) => p,
         Err(e) => return err(e),
+    };
+    // "Make sure we cannot change seccomp or nnp state via TSYNC while another
+    // thread is in the middle of calling exec." Killed, the thread does not see
+    // the EINVAL.
+    let _guard = if flags & SECCOMP_FILTER_FLAG_TSYNC != 0 {
+        match crate::exec_lock::CredGuard::lock_killable(task) {
+            Ok(guard) => Some(guard),
+            Err(crate::exec_lock::Interrupted) => return err(EINVAL),
+        }
+    } else {
+        None
     };
     let _m = MUTATION.lock();
     let st = get(task);

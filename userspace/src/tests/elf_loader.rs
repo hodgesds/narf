@@ -3683,6 +3683,87 @@ kernel_test_in!(
     smoke_userspace_execve_demand_image_loads_and_bails
 );
 
+/// An `ET_EXEC` image of one R|X page at `vaddr`, after an empty `PT_LOAD` at
+/// address 0.
+fn one_page_exec_at(vaddr: u64) -> alloc::vec::Vec<u8> {
+    let mut b = alloc::vec![0u8; 0x2000];
+    b[..16].copy_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    b[0x12..0x14].copy_from_slice(&EM_NATIVE_TEST.to_le_bytes());
+    b[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    b[0x18..0x20].copy_from_slice(&(vaddr + 0x100).to_le_bytes()); // e_entry
+    b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    b[0x34..0x36].copy_from_slice(&64u16.to_le_bytes());
+    b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+    b[0x38..0x3A].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+    for (index, at, size) in [(0usize, 0u64, 0u64), (1, vaddr, 0x1000)] {
+        let ph = 64 + index * 56;
+        b[ph..ph + 0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        b[ph + 0x04..ph + 0x08].copy_from_slice(&5u32.to_le_bytes()); // R|X
+        b[ph + 0x08..ph + 0x10].copy_from_slice(&0x1000u64.to_le_bytes());
+        b[ph + 0x10..ph + 0x18].copy_from_slice(&at.to_le_bytes());
+        b[ph + 0x18..ph + 0x20].copy_from_slice(&at.to_le_bytes());
+        b[ph + 0x20..ph + 0x28].copy_from_slice(&size.to_le_bytes());
+        b[ph + 0x28..ph + 0x30].copy_from_slice(&size.to_le_bytes());
+        b[ph + 0x30..ph + 0x38].copy_from_slice(&0x1000u64.to_le_bytes());
+    }
+    b
+}
+
+/// `elf_map` goes through `security_mmap_addr` like `mmap(2)`: a segment below
+/// `mmap_min_addr` is refused, one at it or at the usual 0x400000 loads, and an
+/// empty segment maps nothing wherever it says it lies.
+fn smoke_userspace_load_elf_respects_mmap_min_addr() -> TestResult {
+    use crate::{load_elf_bytes, LoadBytesError};
+    use narf_memory::{AddressSpace, VirtAddr};
+
+    const FLOOR: u64 = AddressSpace::USER_FIXED_FLOOR;
+    for low in [0, 0x1000, FLOOR - 0x1000] {
+        // SAFETY: the kernel-test harness supplies the loader's identity-map
+        // and initialized-frame-allocator preconditions.
+        match unsafe { load_elf_bytes(&one_page_exec_at(low)) } {
+            Err(LoadBytesError::BelowMmapMinAddr) => {}
+            Err(_) => return TestResult::Fail("a low segment failed for another reason"),
+            Ok(_) => return TestResult::Fail("a segment below mmap_min_addr was loaded"),
+        }
+    }
+    for vaddr in [FLOOR, 0x40_0000] {
+        // SAFETY: as above.
+        let Ok((space, _, _)) = (unsafe { load_elf_bytes(&one_page_exec_at(vaddr)) }) else {
+            return TestResult::Fail("a segment at or above mmap_min_addr was refused");
+        };
+        if space.lookup(VirtAddr::new(vaddr)).is_none() {
+            return TestResult::Fail("the image's segment was not mapped");
+        }
+        if space.region_count() != 1 {
+            return TestResult::Fail("an empty segment was mapped");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_userspace_load_elf_respects_mmap_min_addr);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_userspace_execve_below_mmap_min_addr_eperm() -> TestResult {
+    crate::syscall::__test_clear_global();
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let mut t = SyscallTable::new();
+    install_core_syscalls(&mut t);
+    install_global(t);
+
+    let r = execve_staged("/execve-low", &one_page_exec_at(0));
+    crate::syscall::__test_clear_global();
+    match r {
+        Some(r) if r == errno_ret(EPERM) => TestResult::Pass,
+        _ => TestResult::Fail("execve of a segment below mmap_min_addr was not -EPERM"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "userspace",
+    smoke_userspace_execve_below_mmap_min_addr_eperm
+);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_userspace_execve_truncated_eager_elf_enoexec() -> TestResult {
     // Exec-semantics regression: an 8-page segment is below the

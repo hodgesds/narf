@@ -329,8 +329,11 @@ impl PidExtFile {
                 if !admin {
                     return Err(FsError::PermissionDenied);
                 }
+                // Before and after: an exec may come between the two.
                 may_trace(task)?;
-                render_stack(task)
+                let text = render_stack(task);
+                may_trace(task)?;
+                text
             }
             PidExtField::Wchan => {
                 if !ops()?.may_access(task) {
@@ -340,7 +343,9 @@ impl PidExtFile {
             }
             PidExtField::Syscall => {
                 may_trace(task)?;
-                render_syscall(task)
+                let text = render_syscall(task);
+                may_trace(task)?;
+                text
             }
             PidExtField::Environ => return Ok(hook_environ(pid)),
             PidExtField::Auxv => return Ok(hook_auxv(pid)),
@@ -357,7 +362,9 @@ impl PidExtFile {
             PidExtField::Mounts => render_mounts(task),
             PidExtField::Personality => {
                 may_trace(task)?;
-                format!("{:08x}\n", super::hook_personality(task))
+                let personality = super::hook_personality(task);
+                may_trace(task)?;
+                format!("{personality:08x}\n")
             }
             PidExtField::Cgroup => return Ok(render_cgroup(pid)),
             // `proc_loginuid_read` and `proc_sessionid_read`: "%u", no newline.
@@ -1775,6 +1782,7 @@ impl FileOps for ProcTaskTidStack {
             let Some(snapshot) = super::hook_thread_sched_snapshot(self.tid) else {
                 return Ok(0);
             };
+            may_trace(self.task)?;
             slice_read(format_stack(snapshot).as_bytes(), offset, buf)
         })
     }

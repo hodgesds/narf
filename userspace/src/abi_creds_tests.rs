@@ -2741,6 +2741,48 @@ fn clone_child(flags: u64) -> Result<u64, i64> {
     }
 }
 
+/// `copy_cgroup_ns`: without CLONE_NEWCGROUP the child is in its parent's
+/// cgroup namespace. The namespaces are kept by process id, which in a real
+/// process is not the scheduler's id for its task.
+#[cfg(all(feature = "container", feature = "cgroup", target_arch = "x86_64"))]
+fn smoke_abi_cgroup_namespace_is_inherited_by_a_child() -> TestResult {
+    use narf_filesystem::cgroupfs::{cgroup_namespace_of, install_cgroup_namespace};
+    const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+    const PARENT_PID: u64 = FAKE_TASK + 9;
+    with_setup(|| {
+        install_test_address_space()?;
+        narf_scheduler::__reset_queues_for_test();
+        let before = cgroup_namespace_of(PARENT_PID);
+        crate::handlers::register_task_to_pid(FAKE_TASK, PARENT_PID);
+        let result = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWCGROUP)) != Some(0) {
+                return Err("unshare(CLONE_NEWCGROUP) failed");
+            }
+            let own = cgroup_namespace_of(PARENT_PID);
+            if own.id() == before.id() {
+                return Err("unshare(CLONE_NEWCGROUP) is not kept by the process id");
+            }
+            let child = clone_child(0).map_err(|_| "clone failed")?;
+            let child_pid = crate::handlers::task_to_pid_raw(child).unwrap_or(child);
+            let inherited = cgroup_namespace_of(child_pid);
+            install_cgroup_namespace(child_pid, before.clone());
+            release_clone_child(child);
+            if inherited.id() != own.id() {
+                return Err("a child is not in the cgroup namespace of its parent");
+            }
+            Ok(())
+        })();
+        install_cgroup_namespace(PARENT_PID, before);
+        crate::handlers::register_task_to_pid(FAKE_TASK, FAKE_TASK);
+        result
+    })
+}
+#[cfg(all(feature = "container", feature = "cgroup", target_arch = "x86_64"))]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_cgroup_namespace_is_inherited_by_a_child
+);
+
 /// Drop the synthetic child [`clone_child`] made and switch back to the
 /// harness task. Namespace, credential and mount tables are reset by the
 /// harness teardown.

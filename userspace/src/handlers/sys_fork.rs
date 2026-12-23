@@ -468,9 +468,12 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
             child_pid.raw(),
         );
     }
-    // Inherit the parent's cgroup-namespace root (if any).
+    // Inherit the parent's cgroup namespace, kept by ProcessId as well.
     #[cfg(all(feature = "cgroup", feature = "container"))]
-    narf_filesystem::cgroupfs::fork_inherit_ns(parent_pid, child_pid.raw());
+    narf_filesystem::cgroupfs::fork_inherit_ns(
+        task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+        child_pid.raw(),
+    );
     crate::perf_event::on_fork(
         task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
         child_pid.raw(),

@@ -206,20 +206,23 @@ pub fn ever_received(cpu: u32) -> u64 {
 /// ordering, and the handler claimed that bit with acquire ordering.
 #[inline]
 unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
-    // Three shapes:
-    //   - tag != 0, va == 0  → "flush every TLB entry for this tag"
+    // Four shapes. A range is told from a tag-wide flush by `pages`, never by
+    // `va`: address 0 is a page like any other.
+    //   - va == SHOOTDOWN_FULL_SENTINEL → full non-global flush.
+    //   - tag != 0, pages == 0  → "flush every TLB entry for this tag"
     //     (INVPCID type 1). Used by `shoot_tag_only`.
-    //   - tag != 0, va != 0  → "flush (tag, va[..pages])"
+    //   - tag != 0, pages != 0  → "flush (tag, va[..pages])"
     //     (INVPCID type 0 per page). The tag-aware fast path.
-    //   - tag == 0, va != 0  → backwards-compat plain INVLPG over
+    //   - tag == 0, pages != 0  → backwards-compat plain INVLPG over
     //     the range. Matches pre-tag behaviour for callers that
     //     don't know which PCID owns the mapping (the kernel-wide
     //     `invlpg_global` / `invlpg_global_range` hooks).
+    // A request that names neither a tag nor a page is a full flush too.
     //
     // Spec: `memory/specification/asid-pcid-isolation.md` §4.1.
     // INVPCID encoding per Intel SDM Vol 2 INVPCID instruction
     // reference; type semantics per SDM Vol 3 §4.10.4.
-    if va == SHOOTDOWN_FULL_SENTINEL {
+    if va == SHOOTDOWN_FULL_SENTINEL || (tag == 0 && pages == 0) {
         // Full non-global flush (see `shoot_full`). INVPCID type-3 drops
         // every non-global entry across all PCIDs; without usable
         // INVPCID/PCIDE a CR3 reload covers the same ground (PCIDE=0 ⇒
@@ -253,14 +256,13 @@ unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
             IPI_STATS[narf_lib::percpu::current_cpu().min(MAX_CPUS - 1)]
                 .invpcid_path_taken
                 .fetch_add(1, Ordering::Relaxed);
-            if va == 0 {
+            if pages == 0 {
                 // SAFETY: CPL=0; INVPCID gated above.
                 unsafe {
                     narf_arch::x86_64::pcid::invpcid_single(tag);
                 }
             } else {
-                let n = if pages == 0 { 1 } else { pages };
-                for k in 0..n {
+                for k in 0..pages {
                     let addr = va + k * 4096;
                     // SAFETY: same.
                     unsafe {
@@ -268,14 +270,13 @@ unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
                     }
                 }
             }
-        } else if va != 0 {
+        } else if pages != 0 {
             // CPU lacks INVPCID (very old silicon or hypervisor
             // masking the feature). Best effort: plain INVLPG over
             // the VA range. This drops the tag-scoping property
             // but keeps the broadcast useful — the local INVLPG
             // covers any tag's stale entry for that VA.
-            let n = if pages == 0 { 1 } else { pages };
-            for k in 0..n {
+            for k in 0..pages {
                 let addr = va + k * 4096;
                 // SAFETY: INVLPG at CPL=0 is always legal; the memory helper
                 // supplies the mandatory compiler-fence pair.
@@ -284,7 +285,7 @@ unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
                 }
             }
         } else {
-            // Tag-only flush (va == 0) with no usable INVPCID/PCIDE on this CPU:
+            // Tag-only flush (pages == 0) with no usable INVPCID/PCIDE on this CPU:
             // we can't selectively drop a single PCID, and this CPU has no
             // PCID-tagged entries anyway (CR4.PCIDE=0 ⟹ everything is PCID 0).
             // Reload CR3 to drop all non-global entries — the domain's mappings
@@ -296,9 +297,8 @@ unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
                 narf_arch::x86_64::cr::write_cr3(c);
             }
         }
-    } else if va != 0 {
-        let n = if pages == 0 { 1 } else { pages };
-        for k in 0..n {
+    } else {
+        for k in 0..pages {
             let addr = va + k * 4096;
             // SAFETY: INVLPG at CPL=0 is always legal; the memory helper
             // supplies the mandatory compiler-fence pair.
@@ -383,7 +383,6 @@ pub unsafe fn poll_pending_shootdown() {
 /// - Caller must already have invalidated `va` on this CPU (locally
 ///   `INVLPG`'d) — this routine handles only the *other* CPUs.
 pub unsafe fn shoot_va(va: u64, tag: u16) {
-    // Single-page broadcast: pages = 0 sentinel = "1 page" in handler.
     // SAFETY: see shoot_range.
     unsafe {
         shoot_range(va, 1, tag);
@@ -530,15 +529,15 @@ unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuMas
 /// Same preconditions as [`shoot_range`]. Bits that do not identify an
 /// online peer CPU are ignored.
 pub unsafe fn shoot_range_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuMask) {
-    if va == 0 || pages == 0 {
+    if pages == 0 {
         return;
     }
-    // SAFETY: caller contract; validation above selects the range shape.
+    // SAFETY: caller contract; a nonzero `pages` selects the range shape.
     unsafe { shoot_request_mask(va, pages, tag, target_mask) };
 }
 
 /// Broadcast a "flush every TLB entry tagged with `tag`" request to
-/// every peer CPU. `va == 0` in the published cell signals the
+/// every peer CPU. `pages == 0` in the published cell signals the
 /// handler to call `INVPCID(1, tag)` (Intel SDM Vol 2 INVPCID
 /// type-1, "single-context invalidation"). Used when a domain's
 /// PCID has been rolled over and every peer's view of that tag
@@ -576,7 +575,7 @@ pub unsafe fn shoot_tag_only_mask(tag: u16, target_mask: &CpuMask) {
         unsafe { shoot_full_mask(target_mask) };
         return;
     }
-    // SAFETY: caller contract; (va=0, tag!=0) selects single-context flush.
+    // SAFETY: caller contract; (pages=0, tag!=0) selects single-context flush.
     unsafe { shoot_request_mask(0, 0, tag, target_mask) };
 }
 

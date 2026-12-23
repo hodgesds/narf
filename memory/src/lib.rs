@@ -98,6 +98,7 @@ mod dma_pin_tests;
 mod guard_tests;
 mod hugetlb_tests;
 mod ksm_tests;
+mod may_prot_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
 mod page_monitor_tests;

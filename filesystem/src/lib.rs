@@ -146,6 +146,7 @@ pub mod super_magic;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
+pub mod uaccess;
 pub mod uevent;
 pub mod vt;
 pub mod writeback;
@@ -188,7 +189,8 @@ pub use efivarfs::EfivarFs;
 pub use fs_registry::{
     lookup_fstype, register_block_fstype, register_block_fstype_alias_ctx,
     register_block_fstype_ctx, register_fs_type, register_fstype, registered_fstypes,
-    try_register_fs_type, unregister_fs_type_if, FileSystemType, FsBuilder, FsInit, MountRequest,
+    try_register_fs_type, unregister_fs_type_if, FileSystemType, FsBuilder, FsInit, MountOwner,
+    MountRequest,
 };
 pub use fuse::{
     FuseInHeader, FuseInitFlag, FuseInitIn, FuseInitOut, FuseOpcode, FuseOutHeader,
@@ -2506,9 +2508,10 @@ pub trait FileOps: Send + Sync {
     /// table.
     ///
     /// Implementations are responsible for their own user-pointer
-    /// validation through the kernel `copy_from_user` /
-    /// `copy_to_user` helpers; the syscall layer hands `arg` straight
-    /// through without inspecting it.
+    /// validation, through [`uaccess::copy_in`] / [`uaccess::copy_out`]
+    /// here or the kernel `copy_from_user` / `copy_to_user` above this
+    /// crate; the syscall layer hands `arg` straight through without
+    /// inspecting it.
     ///
     /// Linux ref: `fs/ioctl.c::do_vfs_ioctl` +
     /// `include/linux/fs.h::file_operations.unlocked_ioctl`.
@@ -2578,10 +2581,19 @@ pub trait FileOps: Send + Sync {
         Ok(_prot)
     }
 
-    /// Maximum PROT_READ/WRITE/EXEC bits for this device offset. The mapping
-    /// owner enforces this on later mprotect calls as well as initial mmap.
+    /// Maximum PROT_READ/WRITE/EXEC bits for this device offset. Asked once,
+    /// at `mmap`: the mapping keeps the write and exec limits, and later
+    /// mprotect calls are held to them as the initial mmap was.
     fn mmap_max_prot(&self, _offset: u64) -> u32 {
         7
+    }
+
+    /// [`Self::mmap_max_prot`] of a `MAP_SHARED` mapping made with the
+    /// `PROT_*` bits `prot` (as [`Self::validate_mmap`] left them): the
+    /// `VM_MAYWRITE` and `VM_MAYEXEC` that a driver's `f_op->mmap` leaves it.
+    /// Linux `bpf_map_mmap` clears `VM_MAYWRITE` of one without `VM_WRITE`.
+    fn mmap_shared_max_prot(&self, offset: u64, _prot: u32) -> u32 {
+        self.mmap_max_prot(offset)
     }
 
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
@@ -7761,6 +7773,58 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
         }
 }
 
+/// Where a mount stands in the tree and what it shows there: the half of
+/// `struct mount` by which a path in one mount namespace can be told from the
+/// same path in another. It outlives the mount, and does not keep it busy.
+#[derive(Clone)]
+pub struct MountView {
+    root: Arc<Dentry>,
+    superblock: Weak<super_active::SuperActive>,
+    /// The length of the mountpoint's path.
+    at: usize,
+}
+
+impl core::fmt::Debug for MountView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MountView")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MountView {
+    /// `None` for a mount that is just going away.
+    fn of(mount: &MountLookup) -> Option<Self> {
+        Some(Self {
+            root: mount.root.upgrade()?,
+            superblock: Weak::clone(&mount.active),
+            at: mount.path.len(),
+        })
+    }
+
+    /// Whether a path that is on both mounts is one place because the mounts
+    /// are: they stand at the same depth of it and share the root dentry, as a
+    /// copied namespace's do. `false` does not make it two: a propagated mount
+    /// has its own root dentry for the same directory, and a bind mount may
+    /// show at a path what is there without it.
+    pub fn is_same_mount(&self, other: &Self) -> bool {
+        self.at == other.at && Arc::ptr_eq(&self.root, &other.root)
+    }
+
+    /// Whether both are mounts of one superblock (`mnt_sb`). Nothing on two is
+    /// one place.
+    pub fn is_same_superblock(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.superblock, &other.superblock)
+    }
+
+    /// The mount's root and the path from there to `dir`, a directory whose
+    /// path runs over the mountpoint. `None` for a mountpoint below `dir`.
+    pub fn way_to<'a>(&self, dir: &'a str) -> Option<(Arc<Dentry>, &'a str)> {
+        let below = dir.get(self.at..)?;
+        Some((Arc::clone(&self.root), below.trim_start_matches('/')))
+    }
+}
+
 /// Immutable mount-routing state published to pathname readers with QSBR.
 ///
 /// The authoritative [`Mount`] keeps mutable flags, propagation state and the
@@ -10638,6 +10702,36 @@ impl VfsRegistry {
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
         self.mount_identity_at(abs).map(|identity| identity.0)
+    }
+
+    /// The view of the mount `id`, if the table has it.
+    pub fn mount_view(&self, id: u64) -> Option<MountView> {
+        let guard = narf_rcu::pin();
+        let table = self.lookup.load(&guard).as_ref()?;
+        table
+            .mounts
+            .iter()
+            .find(|mount| mount.id == id)
+            .and_then(MountView::of)
+    }
+
+    /// The views of the mount that covers `dir` and, with `tree`, of every
+    /// mount below that path.
+    pub fn mount_views(&self, dir: &str, tree: Option<&str>) -> Vec<MountView> {
+        let guard = narf_rcu::pin();
+        let Some(table) = self.lookup.load(&guard).as_ref() else {
+            return Vec::new();
+        };
+        let below = table.mounts.iter().filter(|mount| {
+            tree.is_some_and(|tree| {
+                mount.path.len() > tree.len() && mount_covers_path(tree, &mount.path)
+            })
+        });
+        covering_mount_lookup(&table.mounts, dir)
+            .into_iter()
+            .chain(below)
+            .filter_map(MountView::of)
+            .collect()
     }
 
     /// Record that a task is in the namespace with this table.

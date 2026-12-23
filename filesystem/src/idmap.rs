@@ -1073,6 +1073,10 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_max_prot(offset)
     }
 
+    fn mmap_shared_max_prot(&self, offset: u64, prot: u32) -> u32 {
+        self.inner.mmap_shared_max_prot(offset, prot)
+    }
+
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
         self.inner.mmap_backing(offset, len)
     }

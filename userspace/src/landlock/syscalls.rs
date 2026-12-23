@@ -362,7 +362,7 @@ pub fn sys_landlock_restrict_self(ctx: &mut dyn TrapContext) {
 }
 
 /// Held while a domain is given to the threads of a process, so that two of
-/// them cannot each undo the other's (`exec_update_lock`).
+/// them cannot each undo the other's.
 static RESTRICTING: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 fn restrict_self(ruleset_fd: i32, flags: u32) -> Result<(), i64> {
@@ -386,6 +386,13 @@ fn restrict_self(ruleset_fd: i32, flags: u32) -> Result<(), i64> {
         };
     // Kept until the end, so that no rule is let go under a lock.
     let layer = ruleset.map(|ruleset| (ruleset.handled, Arc::clone(&ruleset.rules.lock())));
+    // No other thread is in an exec that has asked for its `no_new_privs`
+    // already. Killed, this one does not see the error.
+    let _guard = if sync {
+        Some(crate::exec_lock::CredGuard::lock_killable(task).map_err(|_| EINTR)?)
+    } else {
+        None
+    };
     let replaced = {
         let _restricting = RESTRICTING.lock();
         let mut domain = super::domain_of(task);

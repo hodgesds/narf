@@ -33,7 +33,7 @@ use narf_filesystem::{
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::fd;
+use crate::fd::{self, names};
 use crate::handlers::{copy_user_cstr, copy_user_cstr_checked, current_task_id};
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -856,7 +856,8 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
         };
         description.hold_mount(active);
         description.opened_by(task);
-        crate::fd::names::bind(&description, path, mount_id, mount_root, is_dir);
+        let at = names::OpenedOn::of(task, mount_id);
+        names::bind(&description, path, at, mount_root, is_dir);
     }
 }
 
@@ -893,7 +894,8 @@ pub(crate) fn register_fd_tmpfile(
         let path = alloc::format!("{}/#{}", dir.trim_end_matches('/'), ops.ino());
         description.hold_mount(mount_reference(task, dir, mount_id).map(|(_, active)| active));
         description.opened_by(task);
-        crate::fd::names::bind_unlinked(&description, path, mount_id, parent);
+        let at = names::OpenedOn::of(task, mount_id);
+        names::bind_unlinked(&description, path, at, parent);
     }
 }
 
