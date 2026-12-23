@@ -2256,7 +2256,10 @@ fn fixture_sdhci_multiblock_block_device() -> TestResult {
             .ok_or("sdhci0p2 not registered after publish")?;
         // A 4-block partition read goes through one CMD18, and a
         // 4-block write through one CMD25 — the block layer no
-        // longer issues a command per block.
+        // longer issues a command per block. The partition scan has
+        // read the start of each partition for its volume UUID with
+        // multi-block reads of its own: count from here.
+        let scanned = transport.cmd_indices().len();
         let mut data = alloc::vec![0u8; 4 * 512];
         for b in 0..4 {
             data[b * 512..(b + 1) * 512].copy_from_slice(&partition_pattern(0xD0 + b as u8));
@@ -2269,10 +2272,13 @@ fn fixture_sdhci_multiblock_block_device() -> TestResult {
         if back != data {
             return Err("p2 4-block read-back must match");
         }
-        let indices = transport.cmd_indices();
+        let indices = transport.cmd_indices().split_off(scanned);
         let n18 = indices.iter().filter(|&&i| i == 18).count();
         let n25 = indices.iter().filter(|&&i| i == 25).count();
-        if n18 != 1 || n25 != 1 {
+        // A split I/O could still have one of each beside single-block
+        // commands.
+        let single = indices.iter().any(|i| matches!(i, 17 | 24));
+        if n18 != 1 || n25 != 1 || single {
             return Err("one CMD18 + one CMD25 must serve the 4-block partition I/O");
         }
         Ok(())

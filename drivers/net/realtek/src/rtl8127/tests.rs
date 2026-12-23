@@ -1020,9 +1020,9 @@ fn smoke_rtl8127_tx_stall_detection() -> TestResult {
 }
 kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_tx_stall_detection);
 
-/// Fake RTL8127 for the TX-timeout fixture: a 0x5000-byte MMIO
-/// backing page (queue 1's base register sits at 0x4000 and
-/// RSS_CTRL at 0x4500, above a 4 KiB window) plus a sleep-pump
+/// Fake RTL8127 for the TX-timeout fixture: a 32 KiB MMIO backing
+/// (queue 1's base register sits at 0x4000, RSS_CTRL at 0x4500 and
+/// the EEE idle timer at 0x6048) plus a sleep-pump
 /// that emulates the two hardware behaviours recovery depends
 /// on — CR.RST self-clear (datasheet §2.4) and TX descriptor
 /// completion (OWN clear) once the test arms it. Built from the
@@ -1042,8 +1042,8 @@ fn fixture_pump() {
         return;
     }
     // SAFETY: fixture-owned fake MMIO; base is published by the
-    // fixture and cleared on drop. The backing page is 0x5000
-    // bytes, so every register offset below is in bounds.
+    // fixture and cleared on drop. The backing is 32 KiB, so every
+    // register offset below is in bounds.
     unsafe {
         let cr = core::ptr::read_volatile((base + super::REG_CR) as *const u8);
         if cr & super::CR_RST != 0 {
@@ -1094,8 +1094,8 @@ impl TxTimeoutFixture {
             Rtl8127Nic, RxQueue, CR_RE, CR_TE, PHYSTAT_LINKSTS, REG_CR, REG_PHYSTAT, REG_RMS,
             REG_TNPDS, RING_BYTES, RING_LEN, RX_BUF_LEN, RX_RING_N, TX_BUF_LEN, TX_RING_N,
         };
-        // 0x5000-byte fake BAR2 (see the fixture doc comment).
-        let mut mem = alloc_coherent(0x5000, DomainId::DRIVER_0).unwrap();
+        // 32 KiB fake BAR2 (see the fixture doc comment).
+        let mut mem = alloc_coherent(0x8000, DomainId::DRIVER_0).unwrap();
         mem.as_mut_slice().fill(0);
         let csr = MmioRegion {
             phys: mem.phys_addr(),
