@@ -2453,7 +2453,10 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
         #[cfg(target_arch = "x86_64")]
         let type_valid = cpu.attr_show("type").as_deref() == Some("4\n");
         #[cfg(target_arch = "aarch64")]
-        let type_valid = cpu.attr_show("type").as_deref() == Some("9\n");
+        let type_valid = cpu
+            .attr_show("type")
+            .and_then(|text| text.trim_end().parse::<u32>().ok())
+            .is_some_and(|type_| narf_arch::aarch64::pmu::pmu_by_type(type_).is_some());
         if !type_valid || !format_valid {
             return TestResult::Fail("core PMU discovery attributes invalid");
         }
