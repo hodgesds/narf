@@ -465,6 +465,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // With the file goes the reference on the mount it was opened through,
     // which its segments hold as `vma->vm_file` does.
     let mut interp_mount = None;
+    // `load_elf_binary` keeps it from being written to until it is loaded.
+    let mut _interp_run = None;
     let interp_fs_owned: Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> = image
         .interp
         .as_deref()
@@ -519,8 +521,14 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                     return None;
                 }
             }
-            interp_mount =
-                crate::handlers::mount_active_at(crate::handlers::current_task_id(), &resolved);
+            interp_mount = crate::handlers::mount_active_at(task, &resolved);
+            match crate::fd::deny_write_access(&opened.0, interp_mount.as_deref()) {
+                Ok(run) => _interp_run = run,
+                Err(errno) => {
+                    interp_refused = Some(errno);
+                    return None;
+                }
+            }
             Some(opened)
         });
     if let Some(errno) = interp_refused {
@@ -589,6 +597,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                         pathname: Some(alloc::string::String::from(name)),
                         writable: false,
                         _mount: interp_mount.take(),
+                        writer: None,
                     });
                     // SAFETY: Live AS, well-separated `interp_bias`
                     // (argument above): the interp segments cannot collide

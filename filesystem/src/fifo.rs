@@ -698,6 +698,19 @@ impl FileOps for FifoHandle {
             .unwrap_or_default()
     }
 
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<crate::WallNs>,
+        mtime_ns: Option<crate::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            match &self.inode_owner {
+                Some(inode) => inode.set_times_async(atime_ns, mtime_ns).await,
+                None => Err(FsError::Unsupported),
+            }
+        })
+    }
+
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             if !self.can_read {
@@ -781,14 +794,21 @@ impl FileOps for FifoHandle {
             blocks: 0,
             mode: Mode {
                 file_type: FileType::Fifo,
-                perms: self.perms,
+                // Those of now, as in `owners`: a `chmod` or a `chown` may
+                // have come after the open.
+                perms: self
+                    .inode_owner
+                    .as_ref()
+                    .map_or(self.perms, |inode| inode.stat().mode.perms),
             },
             mtime_cycles: 0,
         }
     }
 
     fn owners(&self) -> (u32, u32) {
-        (self.uid, self.gid)
+        self.inode_owner
+            .as_ref()
+            .map_or((self.uid, self.gid), |inode| inode.owners())
     }
 
     fn poll_readiness(&self) -> u32 {

@@ -37,7 +37,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::now_wall;
 
 use super::group_desc::GroupDesc;
-use super::inode::Inode;
+use super::inode::{Inode, InodeTime};
 use super::journal;
 use super::metadata_csum;
 use super::superblock::{ExtFlavour, Superblock};
@@ -1835,16 +1835,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut buf = vec![0u8; inode_size];
         let mut before = None;
         if fresh {
-            if inode_size >= 130 {
-                let extra = self
-                    .superblock
-                    .want_extra_isize
-                    .min((inode_size - 128) as u16);
+            let extra = self.superblock.new_extra_isize();
+            if extra != 0 {
                 buf[128..130].copy_from_slice(&extra.to_le_bytes());
             }
         } else {
             self.read_byte_range(inode_byte_off, &mut buf).await?;
             before = Some(buf.clone());
+            super::inode::expand_extra_isize(&mut buf, self.superblock.new_extra_isize());
         }
         let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(inode.blocks)?;
         // `ext4_update_inode`: the first file past 2 GiB turns the volume's
@@ -4430,11 +4428,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Stamp a freshly allocated inode the way `__ext4_new_inode`
     /// does: `i_generation = s_next_generation++` and `i_crtime` set
     /// to the creation time (the same `now` the caller stamps
-    /// atime/ctime/mtime with, at this driver's seconds precision;
+    /// atime/ctime/mtime with;
     /// `i_crtime_extra` is written only where `i_extra_isize` covers
     /// it, by `Inode::encode_into`). Callers hold
     /// `inode_update_lock`, as every creation path does.
-    pub(crate) fn stamp_new_inode(&self, inode: &mut Inode, now: u32) {
+    pub(crate) fn stamp_new_inode(&self, inode: &mut Inode, now: InodeTime) {
         use core::sync::atomic::Ordering;
         loop {
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -4444,17 +4442,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             // Wrapped through 0, the unassigned value: skip it.
         }
-        inode.crtime = now;
-        inode.crtime_extra = None;
+        inode.set_crtime(now);
     }
 
-    /// Return the current wall-clock time as a `u32` seconds-since-epoch
-    /// value suitable for ext2's 32-bit timestamp fields. Returns `0`
-    /// when the clock has not been calibrated (pre-epoch or uninitialised).
-    ///
-    /// Ref: Linux `fs/ext4/inode.c::ext4_current_time` pattern —
-    /// read `ktime_get_real_seconds()`, clamp to `u32`, store in
-    /// `i_mtime` / `i_ctime`.
+    /// `ns` as an inode of this volume can store it (`timestamp_truncate`).
+    pub(crate) fn inode_time(&self, ns: narf_filesystem::WallNs) -> InodeTime {
+        InodeTime::new(ns, self.superblock.inode_size_bytes())
+    }
+
+    /// `current_time(inode)`.
+    pub(crate) fn current_time(&self) -> InodeTime {
+        self.inode_time(now_wall().as_nanos())
+    }
+
+    /// The current wall-clock time in whole seconds, for `i_dtime` and the
+    /// superblock's times. Returns `0` when the clock has not been calibrated
+    /// (pre-epoch or uninitialised).
     pub(crate) fn now_secs() -> u32 {
         let w = now_wall();
         if w.secs <= 0 {

@@ -24,10 +24,18 @@ pub(crate) fn sys_finit_module(ctx: &mut dyn TrapContext) {
     let task = current_task_id();
     let resolved = fd::with_table(task, |t| {
         let entry = t.get(fd)?;
-        Some((entry.ops.clone(), t.offset(fd)?))
+        Some((entry.ops.clone(), t.offset(fd)?, t.description(fd)?))
     })
     .flatten();
-    let outcome = resolved.map(|(ops, mut offset)| {
+    // `kernel_read_file` -> `deny_write_access`.
+    let run = resolved.as_ref().map(|(ops, _, description)| {
+        crate::fd::deny_write_access(ops, description.mount_reference().as_deref())
+    });
+    if let Some(Err(errno)) = run {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
+    let outcome = resolved.map(|(ops, mut offset, _)| {
         let mut accum = alloc::vec::Vec::new();
         let mut buf = [0u8; 4096];
         loop {

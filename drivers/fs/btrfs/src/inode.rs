@@ -63,15 +63,9 @@ pub struct InodeItem {
 
 /// Wall-clock nanoseconds for one `btrfs_timespec`. Linux hands the on-disk
 /// `sec`/`nsec` pair to `inode_set_*time` verbatim (`btrfs_read_locked_inode`),
-/// so the value is exact to the nanosecond. A time before the epoch clamps to
-/// 0: [`narf_filesystem::InodeAttrs`] is unsigned.
-pub fn timespec_ns(sec: i64, nsec: u32) -> u64 {
-    if sec < 0 {
-        return 0;
-    }
-    (sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from(nsec))
+/// so the value is exact to the nanosecond, before the epoch too.
+pub fn timespec_ns(sec: i64, nsec: u32) -> narf_filesystem::WallNs {
+    narf_filesystem::wall_ns(sec, nsec)
 }
 
 fn timespec(body: &[u8], off: usize) -> Result<(i64, u32), FsError> {
@@ -108,19 +102,19 @@ impl InodeItem {
     }
 
     /// `st_atim` in wall-clock nanoseconds.
-    pub fn atime_ns(&self) -> u64 {
+    pub fn atime_ns(&self) -> narf_filesystem::WallNs {
         timespec_ns(self.atime_sec, self.atime_nsec)
     }
 
     /// `st_ctim` in wall-clock nanoseconds.
-    pub fn ctime_ns(&self) -> u64 {
+    pub fn ctime_ns(&self) -> narf_filesystem::WallNs {
         timespec_ns(self.ctime_sec, self.ctime_nsec)
     }
 
     /// `st_mtim` in wall-clock nanoseconds. fontconfig validates its caches
     /// against a font directory's exact `st_mtim`, so this must not lose the
     /// on-disk nanoseconds.
-    pub fn mtime_ns(&self) -> u64 {
+    pub fn mtime_ns(&self) -> narf_filesystem::WallNs {
         timespec_ns(self.mtime_sec, self.mtime_nsec)
     }
 

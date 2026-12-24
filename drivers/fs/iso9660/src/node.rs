@@ -53,7 +53,7 @@ pub struct Iso9660Node<B: BlockDevice> {
     /// `st_mtim` (and `st_atim`/`st_ctim`, which Linux sets to the same
     /// value) in wall-clock nanoseconds, from the §9.1.5 recording date of
     /// the record Linux reads this inode from.
-    mtime_ns: u64,
+    mtime_ns: narf_filesystem::WallNs,
     /// The volume's shared `MAP_SHARED` identity anchor for this
     /// file's inode number, minted on first use (see
     /// `Iso9660Volume::mmap_anchor`). Every node of the same file
@@ -136,7 +136,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
         self.mtime_ns = crate::dir::recording_time_ns(date);
         // The exact value travels in `InodeAttrs::mtime_ns`; `Stat` keeps
         // the (lossy) cycles form for callers that only read `Stat`.
-        self.state.lock().stat.mtime_cycles = narf_time::ns_to_cycles(self.mtime_ns);
+        self.state.lock().stat.mtime_cycles = narf_filesystem::wall_ns_to_cycles(self.mtime_ns);
         self
     }
 
@@ -148,6 +148,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
             atime_ns: self.mtime_ns,
             ctime_ns: self.mtime_ns,
             mtime_ns: self.mtime_ns,
+            has_times: true,
             ..Default::default()
         }
     }
@@ -309,7 +310,7 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 
     /// The directory's "." record date. Without it every ISO 9660 directory
     /// stat'd as the epoch.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         self.mtime_ns
     }
 

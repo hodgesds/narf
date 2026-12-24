@@ -235,7 +235,8 @@ fn smoke_rcu_ready_destructors_offload_to_worker() -> TestResult {
     // the handoff models exactly the node list `drain_local_bucket` owns once
     // it has proved the grace period elapsed.
     let ready = crate::alloc_node(Box::new(Canary));
-    crate::qsbr::offload_or_run(ready.cast());
+    // SAFETY: the node is live, new, and handed over here.
+    crate::qsbr::offload_or_run(unsafe { crate::qsbr::Chain::__test_single(ready.cast()) });
     let inline_drops = DROPS.load(Ordering::Relaxed);
     let wakes = WAKES.load(Ordering::Relaxed);
     let ran = crate::run_offloaded_reclaim();
@@ -284,7 +285,11 @@ fn smoke_rcu_offload_queues_detach_and_rearm_independently() -> TestResult {
         }
     }
     let drops = Arc::new(AtomicUsize::new(0));
-    let node = |weight| crate::alloc_node(Canary(drops.clone(), weight)).cast();
+    let node = |weight| {
+        let node = crate::alloc_node(Canary(drops.clone(), weight)).cast();
+        // SAFETY: the node is live, new, and owned by the chain from here.
+        unsafe { crate::qsbr::Chain::__test_single(node) }
+    };
     let first = crate::qsbr::OffloadQueue::new();
     let second = crate::qsbr::OffloadQueue::new();
 
@@ -1234,6 +1239,251 @@ fn smoke_rcu_idle_exit_and_interrupt_entry_nest() -> TestResult {
     }
 }
 kernel_test_in!("rcu", smoke_rcu_idle_exit_and_interrupt_entry_nest);
+
+/// A timer tick that interrupted user mode (`report_quiescent_from_user_tick`,
+/// Linux `rcu_sched_clock_irq(user = 1)`) reports this CPU quiescent, opens
+/// the epoch a waiting entry needs, and hands the entry to the reclaim worker
+/// once its grace period is over. It never runs a destructor itself, and it
+/// reports nothing while a read guard is live on the CPU.
+fn smoke_rcu_user_tick_reports_and_hands_off() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn wake(_worker: usize) {}
+
+    let cpu = narf_lib::percpu::current_cpu();
+    let reported = || crate::__test_last_quiescent(cpu);
+    DROPS.store(0, Ordering::Relaxed);
+    crate::set_reclaim_offload(1, wake);
+    let result = (|| {
+        // Behind the live epoch by one, with one entry waiting.
+        crate::report_quiescent();
+        let before = reported();
+        crate::retire_box(Box::new(Canary));
+        crate::advance_epoch_if_pending();
+
+        let guard = crate::pin();
+        crate::report_quiescent_from_user_tick();
+        let under_reader = reported();
+        drop(guard);
+        if under_reader != before {
+            return Err("a tick reported quiescence under a live read guard");
+        }
+
+        crate::report_quiescent_from_user_tick();
+        if reported() <= before {
+            return Err("a tick from user mode reported no quiescent state");
+        }
+
+        // From here only ticks drive this CPU. A peer mid-poll reports in its
+        // own time, so wait for the hand-off, bounded.
+        let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+        loop {
+            let dropped = DROPS.load(Ordering::Relaxed);
+            crate::report_quiescent_from_user_tick();
+            if DROPS.load(Ordering::Relaxed) != dropped {
+                return Err("a tick ran a destructor instead of handing it to the worker");
+            }
+            let _ = crate::run_offloaded_reclaim();
+            if DROPS.load(Ordering::Relaxed) == 1 {
+                return Ok(());
+            }
+            if narf_time::monotonic_ns() >= deadline {
+                return Err("ticks alone never handed an expired entry to the worker");
+            }
+            core::hint::spin_loop();
+        }
+    })();
+    crate::clear_reclaim_offload();
+    // Leave nothing behind for later tests.
+    crate::sync();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("rcu", smoke_rcu_user_tick_reports_and_hands_off);
+
+/// A CPU that retires something before every tick still gets its older
+/// entries reclaimed: they are sealed off from the new ones, which have not
+/// expired. Every entry's destructor runs exactly once.
+fn smoke_rcu_user_tick_hands_off_under_steady_retirement() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    const LIMIT: usize = 20_000;
+    static FIRST: AtomicUsize = AtomicUsize::new(0);
+    static LATER: AtomicUsize = AtomicUsize::new(0);
+    struct Canary(&'static AtomicUsize);
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn wake(_worker: usize) {}
+
+    FIRST.store(0, Ordering::Relaxed);
+    LATER.store(0, Ordering::Relaxed);
+    crate::sync();
+    crate::set_reclaim_offload(1, wake);
+    crate::report_quiescent();
+    crate::retire_box(Box::new(Canary(&FIRST)));
+    let mut retired = 0;
+    let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+    while FIRST.load(Ordering::Relaxed) == 0
+        && retired < LIMIT
+        && narf_time::monotonic_ns() < deadline
+    {
+        crate::retire_box(Box::new(Canary(&LATER)));
+        retired += 1;
+        crate::report_quiescent_from_user_tick();
+        let _ = crate::run_offloaded_reclaim();
+    }
+    let first = FIRST.load(Ordering::Relaxed);
+    let later = LATER.load(Ordering::Relaxed);
+    crate::clear_reclaim_offload();
+    crate::sync();
+    if first != 1 {
+        return TestResult::Fail("steady retirement kept an old entry from being reclaimed");
+    }
+    // The newest entry was only sealed by its own tick, never handed over.
+    if later >= retired {
+        return TestResult::Fail("a tick handed off an entry that had not expired");
+    }
+    if FIRST.load(Ordering::Relaxed) != 1 || LATER.load(Ordering::Relaxed) != retired {
+        return TestResult::Fail("an entry was lost or reclaimed twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_user_tick_hands_off_under_steady_retirement);
+
+/// While one CPU has not been quiescent since an object was retired, no
+/// number of ticks hands the object to the worker, also not after a poll
+/// boundary put this CPU's entries back together. Once that CPU has been, a
+/// tick does.
+fn smoke_rcu_user_tick_keeps_entries_a_lagging_cpu_may_read() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn wake(_worker: usize) {}
+    let tick = || {
+        crate::report_quiescent_from_user_tick();
+        let _ = crate::run_offloaded_reclaim();
+        DROPS.load(Ordering::Relaxed)
+    };
+
+    let online = narf_lib::smp::cpu_count() as usize;
+    let Some(spare) = (online..narf_lib::percpu::MAX_CPUS)
+        .rev()
+        .find(|&c| !narf_lib::smp::is_online(c as u32))
+    else {
+        return TestResult::Skip("no offline CPU slot to stand in for a lagging CPU");
+    };
+    DROPS.store(0, Ordering::Relaxed);
+    crate::sync();
+    crate::set_reclaim_offload(1, wake);
+    // Not epoch 0: a chain that lost track of its newest entry has that, too.
+    let lagging = crate::qsbr::global_epoch();
+    let result = (|| {
+        if !crate::qsbr::__test_set_offline_cpu_quiescent(spare, lagging) {
+            return Err("could not make the spare CPU lag");
+        }
+        crate::retire_box(Box::new(Canary));
+        if (0..64).any(|_| tick() != 0) {
+            return Err("a tick handed off an entry that a lagging CPU may read");
+        }
+        crate::retire_box(Box::new(Canary));
+        crate::report_quiescent();
+        if (0..64).any(|_| tick() != 0) {
+            return Err("a tick after a poll boundary handed off an unexpired entry");
+        }
+        let _ = crate::qsbr::__test_set_offline_cpu_quiescent(spare, u64::MAX);
+        let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+        while tick() < 2 && narf_time::monotonic_ns() < deadline {
+            core::hint::spin_loop();
+        }
+        match DROPS.load(Ordering::Relaxed) {
+            2 => Ok(()),
+            _ => Err("the entries were not each reclaimed once after the CPU caught up"),
+        }
+    })();
+    let _ = crate::qsbr::__test_set_offline_cpu_quiescent(spare, u64::MAX);
+    crate::clear_reclaim_offload();
+    crate::sync();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "rcu",
+    smoke_rcu_user_tick_keeps_entries_a_lagging_cpu_may_read
+);
+
+/// With no reclaim worker installed a poll boundary runs expired destructors
+/// inline. A tick must not, as it runs with interrupts masked: it reports the
+/// quiescent state and leaves the entry for the next poll boundary.
+fn smoke_rcu_user_tick_without_worker_leaves_destructors() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    DROPS.store(0, Ordering::Relaxed);
+    crate::clear_reclaim_offload();
+    crate::report_quiescent();
+    crate::retire_box(Box::new(Canary));
+    // The entry's epoch is no later than this, whatever other CPUs opened.
+    let stamped_by = crate::qsbr::global_epoch();
+
+    // Past that epoch on every CPU: the entry is expired from here on.
+    let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+    loop {
+        crate::advance_epoch_if_pending();
+        crate::report_quiescent_from_user_tick();
+        if crate::qsbr::census().min_quiescent > stamped_by {
+            break;
+        }
+        if narf_time::monotonic_ns() >= deadline {
+            crate::sync();
+            return TestResult::Fail("ticks did not let the grace period complete");
+        }
+        core::hint::spin_loop();
+    }
+    crate::report_quiescent_from_user_tick();
+    let from_tick = DROPS.load(Ordering::Relaxed);
+    crate::report_quiescent();
+    let from_boundary = DROPS.load(Ordering::Relaxed);
+    crate::sync();
+    if from_tick != 0 {
+        return TestResult::Fail("a tick ran a destructor inline with no worker installed");
+    }
+    if from_boundary != 1 {
+        return TestResult::Fail("the next poll boundary did not reclaim the expired entry");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_user_tick_without_worker_leaves_destructors);
 
 /// The grace-period mode (`/sys/kernel/rcu_expedited`, `rcu_normal`)
 /// selects the path a wait takes. An expedited wait marks and interrupts

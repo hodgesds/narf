@@ -265,7 +265,7 @@ fn smoke_squashfs_file_exact_mtime() -> TestResult {
         Some(Ok(file)) => file,
         _ => return TestResult::Fail("hello lookup failed"),
     };
-    let want = 1_700_000_123u64 * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(1_700_000_123, 0);
     let attrs = hello.inode_attrs();
     if attrs.mtime_ns != want {
         return TestResult::Fail("file mtime_ns is not the on-disk mtime");
@@ -273,7 +273,7 @@ fn smoke_squashfs_file_exact_mtime() -> TestResult {
     if attrs.atime_ns != want || attrs.ctime_ns != want {
         return TestResult::Fail("file atime/ctime are not the mtime, as Linux reports");
     }
-    if hello.stat().mtime_cycles != narf_time::ns_to_cycles(want) {
+    if hello.stat().mtime_cycles != narf_filesystem::wall_ns_to_cycles(want) {
         return TestResult::Fail("Stat::mtime_cycles does not derive from the exact mtime");
     }
     match poll_once(hello.statx_async(0, u32::MAX)) {
@@ -282,7 +282,7 @@ fn smoke_squashfs_file_exact_mtime() -> TestResult {
     }
     // The fixture's other inodes carry other times: a driver reporting the
     // superblock's mkfs_time (1700000000) or a shared value fails here.
-    if attrs.mtime_ns == u64::from(volume.superblock.mkfs_time) * 1_000_000_000 {
+    if attrs.mtime_ns == narf_filesystem::wall_ns(volume.superblock.mkfs_time.into(), 0) {
         return TestResult::Fail("file reported the superblock mkfs_time");
     }
     TestResult::Pass
@@ -301,7 +301,7 @@ fn smoke_squashfs_dir_exact_mtime() -> TestResult {
         Err(_) => return TestResult::Fail("times fixture did not mount"),
     };
     let root = volume.root();
-    let root_want = 1_600_000_000u64 * 1_000_000_000;
+    let root_want = narf_filesystem::wall_ns(1_600_000_000, 0);
     if root.dir_mtime_ns() != root_want || root.inode_attrs().mtime_ns != root_want {
         return TestResult::Fail("root dir mtime is not the on-disk mtime");
     }
@@ -309,7 +309,7 @@ fn smoke_squashfs_dir_exact_mtime() -> TestResult {
         Some(Ok(dir)) => dir,
         _ => return TestResult::Fail("nested lookup failed"),
     };
-    let want = 1_650_000_123u64 * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(1_650_000_123, 0);
     if nested.dir_mtime_ns() != want {
         return TestResult::Fail("nested/ dir_mtime_ns is not the on-disk mtime");
     }
@@ -340,7 +340,7 @@ fn smoke_squashfs_mtime_unsigned_whole_seconds() -> TestResult {
         Some(Ok(file)) => file,
         _ => return TestResult::Fail("nested data lookup failed"),
     };
-    let want = 0xF000_0000u64 * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(0xF000_0000, 0);
     if data.inode_attrs().mtime_ns != want {
         return TestResult::Fail("a 32-bit mtime >= 2^31 was not decoded unsigned");
     }
