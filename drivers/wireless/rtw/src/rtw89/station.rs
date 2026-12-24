@@ -30,6 +30,8 @@ mod tx_amsdu;
 /// across the RXQ/RPQ backlog (audit #2947 D1). One whole mandatory
 /// A-MSDU must fit after a bounded ordinary-frame batch.
 pub(super) const RX_POLL_BUDGET: usize = 64;
+/// Most entries that the receive ring can hold (`RTW89_PCI_RXBD_NUM_MAX`).
+const RX_RING: u16 = 256;
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
 /// Received frames queued for processing. From `INCOMING` on the receive
 /// loop leaves the rest in the ring. One release of the reorder buffer adds
@@ -744,6 +746,9 @@ pub(super) struct State {
     amsdu_rc: Option<usize>,
     /// Actual RX prefix was drained to idle by the last retained worker pass.
     rx_idle: bool,
+    /// Entries that the ring can still hold from before the last join or key
+    /// reply's receipt. At 0 all of them have been read, however busy it is.
+    unread: u16,
     /// The last step left input that the next one can work on.
     rx_left: bool,
     /// Data TXWD `DATA_ER` (Linux `er_cap`: HE operation allows ER SU).
@@ -974,6 +979,7 @@ impl State {
             htc_rate: false,
             amsdu_rc: None,
             rx_idle: false,
+            unread: 0,
             rx_left: false,
             er: false,
             scan: None,
@@ -2194,6 +2200,12 @@ impl State {
         {
             return Err(Error::State);
         }
+        if matches!(
+            pending.kind,
+            Kind::Authentication | Kind::Association | Kind::Security
+        ) {
+            self.unread = RX_RING;
+        }
         if pending.kind == Kind::Security {
             self.delivered_reply = Some(pending);
         }
@@ -2280,6 +2292,7 @@ impl State {
                 idle = true;
                 break;
             }
+            self.unread = self.unread.saturating_sub(1);
             if let Some(frame) = step.frame {
                 let Some(frame) = self.admit_management(frame)? else {
                     continue;
@@ -2327,8 +2340,13 @@ impl State {
         }
         self.rx_idle = idle;
         // A CRC/report descriptor is consumed input, never an RX-idle fence.
-        // Inspect all queued peer loss before committing an exact M4 receipt.
+        // Inspect all peer loss that was queued at an exact M4 receipt before
+        // committing it. Steady traffic may never leave the ring idle.
         if idle {
+            self.unread = 0;
+        }
+        let caught_up = self.unread == 0;
+        if caught_up {
             if let Some(receipt) = self.delivered_reply.take() {
                 let security = self.security.as_mut().ok_or(Error::State)?;
                 if security.pending_frame() != Some(receipt.bytes.as_slice()) {
@@ -2562,7 +2580,7 @@ impl State {
                 self.transmit(io, reply, Kind::Security)?;
             }
         }
-        if idle
+        if caught_up
             && self.incoming.is_empty()
             && self.pending.is_empty()
             && self.delivered_reply.is_none()

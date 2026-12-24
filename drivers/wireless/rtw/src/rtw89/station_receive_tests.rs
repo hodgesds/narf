@@ -286,6 +286,36 @@ kernel_test_in!(
     smoke_rtw8852b_receive_frame_in_flight_keeps_the_connection
 );
 
+/// Traffic that never lets the ring run empty does not hold back a key reply's
+/// commit: after 256 more frames all that came before its receipt is read.
+fn reply_on_a_busy_ring() -> Result<(), &'static str> {
+    let h = Harness::new(true);
+    joined(&h)?;
+    start_rekey(&h)?;
+    // More than a step reads.
+    traffic(&h, 8)?;
+    for _ in 0..2 {
+        traffic(&h, RX_POLL_BUDGET)?;
+        h.device.drain();
+    }
+    let _ = h.received();
+    for _ in 0..12 {
+        traffic(&h, RX_POLL_BUDGET)?;
+        h.device.drain();
+    }
+    if h.received().is_empty() || h.device.closed() {
+        return Err("a busy ring held the receive path behind a key reply");
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_receive_busy_ring_commits_the_key_reply() -> TestResult {
+    reply_on_a_busy_ring().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/receive",
+    smoke_rtw8852b_receive_busy_ring_commits_the_key_reply
+);
+
 /// The reorder buffer can release a whole window at once, onto frames that are
 /// already queued or for several TIDs together. All of it is delivered.
 fn reorder_release() -> Result<(), &'static str> {

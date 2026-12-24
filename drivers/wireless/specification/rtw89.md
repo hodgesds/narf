@@ -1642,7 +1642,9 @@ response, hole fill, BAR flush, DELBA, non-HT decline).
 
 One station step reads up to 64 events and hands up the Ethernet frames they
 hold, also when more are waiting: like `rtw89_pci_napi_poll`, it does not wait
-for an empty ring. Only key admission and the move to the open state do. The
+for an empty ring. Key admission and the move to the open state wait until the
+ring was empty once after the last receipt, or 256 more entries (the largest
+ring) were read: either way all that came before the receipt is read. The
 peer controls the traffic, so every queue has a bound, and received frames that
 reach one do not end the connection:
 - From 64 queued frames on, a step leaves the rest in the ring. One reorder

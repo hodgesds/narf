@@ -1957,7 +1957,10 @@ in `__ieee80211_start_rx_ba_session`. A BlockAckReq or a Block Ack policy frame
 for a TID without a session gets one DELBA, reason 38, until a session starts
 (`unexpected_agg`). The actual success response uses retained
 management DMA and an immutable-body/native-index/matching-CCX receipt.
-Only an additional genuine RX-idle observation can activate its host window.
+Its host window is activated once all that the ring held at that receipt is
+read: the ring was idle, or 512 more entries (its size) were read. A key reply is
+committed, and the link opened, by the same rule, since steady traffic may never
+leave the ring idle.
 After real native publication, a bounded opaque prefix (at most that window)
 may be staged against the exact pending request, peer/TID/SSN and still-open
 controlled-port/key/receive epoch. The AP can legitimately receive success

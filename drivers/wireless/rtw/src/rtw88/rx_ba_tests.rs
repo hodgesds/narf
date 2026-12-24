@@ -708,6 +708,31 @@ pub(super) fn delba_before_submit<F: Fixture>() -> Result<(), &'static str> {
     agreement(&f, 1, 23, 0, 64, 0)?;
     Ok(())
 }
+/// Traffic that never lets the ring run empty does not hold back a session:
+/// after 512 more frames all that came before the answer's receipt is read.
+pub(super) fn busy_ring<F: Fixture>() -> Result<(), &'static str> {
+    let budget = super::station::RX_POLL_BUDGET;
+    let (f, _) = fixture::<F>(true)?;
+    f.peer().lock().data_sequence = 0;
+    f.inject(&request(0, 6, 0, 64, 0), 0, 0);
+    // More than a step reads.
+    for label in 0..8 {
+        let (_, b) = raw(&f, label)?;
+        f.inject(&b, 19, 0);
+    }
+    let mut passed = 0;
+    for _ in 0..14 {
+        for label in 0..budget {
+            let (_, b) = raw(&f, label as u8)?;
+            f.inject(&b, 19, 0);
+        }
+        passed += station_step(&f)?.len();
+    }
+    if passed == 0 || !f.device().link_up() {
+        return Err("a busy ring held the frames of a new session back");
+    }
+    Ok(())
+}
 /// A repeated request leaves the session and what it holds alone. Every refused
 /// request gets its status, and a TID without a session one DELBA.
 pub(super) fn repeats_and_refusals<F: Fixture>() -> Result<(), &'static str> {

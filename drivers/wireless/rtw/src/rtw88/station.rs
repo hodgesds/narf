@@ -24,6 +24,8 @@ use narf_wireless::{
 use zeroize::Zeroizing;
 // One whole mandatory A-MSDU must fit after a bounded ordinary-frame batch.
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
+/// Entries of the receive ring (`RTK_MAX_RX_DESC_NUM`).
+const RX_RING: u16 = 512;
 /// Refused ADDBA requests that wait for their answer's turn.
 const DECLINES: usize = 8;
 /// Per-step RX drain cap: Linux `NAPI_POLL_WEIGHT` (64). One `packet_poll()`
@@ -209,6 +211,9 @@ pub(super) struct State {
     received: VecDeque<Vec<u8>>,
     pending: Option<Pending>,
     delivered_reply: Option<Pending>,
+    /// Entries that the ring can still hold from before the last join, key or
+    /// Block Ack reply's receipt. At 0 all of them have been read.
+    unread: u16,
     initial_nonce: Option<[u8; 32]>,
     sequence: u16,
     established: bool,
@@ -414,6 +419,7 @@ impl State {
             received: VecDeque::new(),
             pending: None,
             delivered_reply: None,
+            unread: 0,
             initial_nonce: None,
             sequence: 1,
             established: false,
@@ -1341,6 +1347,12 @@ impl State {
         {
             return Err(Error::State);
         }
+        if matches!(
+            pending.kind,
+            Kind::Authentication | Kind::Association | Kind::Security | Kind::Ba
+        ) {
+            self.unread = RX_RING;
+        }
         if pending.kind == Kind::Security {
             self.delivered_reply = Some(pending);
         } else if pending.kind == Kind::Ba {
@@ -1434,6 +1446,7 @@ impl State {
                 idle = true;
                 break;
             }
+            self.unread = self.unread.saturating_sub(1);
             if let Some(mut frame) = step.frame {
                 if frame.phy.is_some_and(|p| !p.on_channel(self.channel)) {
                     continue;
@@ -1547,8 +1560,13 @@ impl State {
             }
         }
         // A CRC/report descriptor is consumed input, never an RX-idle fence.
-        // Inspect all queued peer loss before committing an exact M4 receipt.
+        // Inspect all peer loss that was queued at an exact M4 receipt before
+        // committing it. Steady traffic may never leave the ring idle.
         if idle {
+            self.unread = 0;
+        }
+        let caught_up = self.unread == 0;
+        if caught_up {
             if let Some(receipt) = self.delivered_reply.take() {
                 let publication = io.station_publication()?;
                 let security = self.security.as_mut().ok_or(Error::State)?;
@@ -2030,7 +2048,7 @@ impl State {
                 self.transmit(io, frame, Kind::Smps)?;
             }
         }
-        if idle
+        if caught_up
             && self.incoming.is_empty()
             && self.pending.is_none()
             && self.delivered_reply.is_none()
