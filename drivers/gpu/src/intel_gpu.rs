@@ -2433,8 +2433,10 @@ fn rkl_panel_declared() -> bool {
 /// claims and the hotplug monitor over many register steps, and the display's
 /// KMS owner cannot tell them apart where a display has none. Linux holds
 /// `mode_config.mutex` over each (`i915_hotplug_work_func`,
-/// `drm_atomic_helper_suspend`). Taken before the KMS owner; a pass never
-/// awaits while it holds it.
+/// `drm_atomic_helper_suspend`). Taken before the KMS owner. Only the route
+/// retirement of a suspend ([`retire_external_sst`]) sleeps while it holds
+/// it, in bounded steps; a synchronous caller waits at most
+/// [`EXTERNAL_PASS_WAIT_MS`].
 static EXTERNAL_PASS: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
 /// The held [`EXTERNAL_PASS`].
@@ -2468,18 +2470,26 @@ pub(crate) fn external_pass_sync() -> Option<ExternalPass> {
 /// Drain pending combo-DDI hotplug events and act on them.
 /// Called once at the end of probe (a sink already attached at
 /// boot is picked up there) and by the periodic drains. `false`: a pass
-/// runs on another CPU, so nothing was drained; the caller asks again at
-/// its next round.
+/// runs on another CPU or the panel is off for system sleep, so nothing was
+/// drained; the caller asks again at its next round.
 pub fn poll_dp_hpd_events() -> bool {
     let Some(pass) = EXTERNAL_PASS.try_lock() else {
         return false;
     };
+    if crate::intel_gpu_gen9_suspend::panel_off_for_sleep() {
+        return false;
+    }
     poll_dp_hpd_events_locked(&pass);
     true
 }
 
 /// [`poll_dp_hpd_events`] under the caller's pass.
 pub(crate) fn poll_dp_hpd_events_locked(_pass: &ExternalPass) {
+    // Checked under the pass: the preparation of the sleep holds it until
+    // the panel is recorded off.
+    if crate::intel_gpu_gen9_suspend::panel_off_for_sleep() {
+        return;
+    }
     // The inherited pipe, port and shared watermarks have no native
     // allocation. A hotplug modeset must not overwrite their configuration.
     let Some(bar) =
