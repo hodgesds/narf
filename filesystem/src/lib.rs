@@ -133,6 +133,7 @@ pub mod pipe_queue;
 pub mod posix_acl;
 pub mod procfs;
 pub mod propagation;
+mod pstore;
 pub mod root_bootlog;
 pub mod root_mount;
 pub mod root_selector;
@@ -12432,6 +12433,13 @@ pub fn register_initcalls() {
         procfs::kallsyms::register_all();
         procfs::stubs::register_all();
         procfs::bus::register_bus_proc();
+        InitResult::Ok
+    });
+
+    // Save the log over a panic in EFI variables, once the runtime services
+    // and /sys/module are there.
+    narf_init::register(Stage::Device, "pstore", || {
+        pstore::register();
         InitResult::Ok
     });
 

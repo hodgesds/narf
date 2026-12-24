@@ -1325,6 +1325,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     if let Some(level) = narf_boot::args().console_loglevel() {
         console::klog::set_console_loglevel(level);
     }
+    // From here on a panic knows whether `panic=` wants a restart, and how.
+    console::panic_setup(narf_boot::args().tokens());
+    narf_power::reboot::install_panic_restart();
 
     let _ = writeln!(
         console::Writer,

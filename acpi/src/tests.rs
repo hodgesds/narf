@@ -2470,6 +2470,46 @@ fn smoke_acpi_fadt_reset_register_present() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("acpi", smoke_acpi_fadt_reset_register_present);
 
+/// Which reset register `acpi_reboot` writes, from the FADT's fields.
+fn smoke_acpi_fadt_reset_register_decode() -> TestResult {
+    use crate::ResetRegister::{Memory, Pci, Port};
+    // No I/O here: only the decision is tested.
+    const SUPPORTED: u32 = 1 << 10;
+    for (space, address, flags, expected) in [
+        (1, 0xcf9, SUPPORTED, Some(Port(0xcf9))),
+        (0, 0xfed8_0000, SUPPORTED, Some(Memory(0xfed8_0000))),
+        (
+            2,
+            0x001f_0003_00ac,
+            SUPPORTED,
+            Some(Pci {
+                device: 0x1f,
+                function: 3,
+                offset: 0xac,
+            }),
+        ),
+        // The FADT does not vouch for the register, or has none.
+        (1, 0xcf9, !SUPPORTED, None),
+        (1, 0, SUPPORTED, None),
+        // No such port, no such offset, no such space.
+        (1, 0x1_0cf9, SUPPORTED, None),
+        (2, 0x0001_0000_0100, SUPPORTED, None),
+        (0x7f, 0x1000, SUPPORTED, None),
+    ] {
+        let pm = crate::FadtPm {
+            reset_reg_addr_space: space,
+            reset_reg_addr: address,
+            flags,
+            ..Default::default()
+        };
+        if pm.reset_register() != expected {
+            return TestResult::Fail("a reset register was decoded differently from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi", smoke_acpi_fadt_reset_register_decode);
+
 // ── deep acpi core coverage ───────────────────────────────────────
 //
 // The 63 per-table synthetic-decode smokes each exercise one

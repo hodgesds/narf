@@ -798,7 +798,8 @@ where files on it are still open.
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
 short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
-read-write, matching Linux (`efivarfs::efivars_writable`).
+read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
+the same function before it writes or erases a record.
 
 ### 3.0e Synchronous waits
 
@@ -4355,12 +4356,14 @@ built-in parameters and loadable modules:
 ```rust
 pub fn add_builtin_param(module: &str, param: &'static str, mode: u16, show);
 pub fn add_builtin_param_rw(module: &str, param: &'static str, mode: u16, show, store);
+pub fn add_core_param_rw(param: &'static str, mode: u16, show, store); // module `kernel`
 pub fn module_kobject(name: &str) -> Arc<Kobject>;   // + write-only (0200) `uevent`
 pub fn find_module_kobject(name: &str) -> Option<Arc<Kobject>>;
 pub fn remove_module_kobject(name: &str) -> bool;    // false for a built-in
 pub fn is_builtin_module(name: &str) -> bool;
 pub fn param_set_int(buf) -> Result<i32, FsError>;   // kstrtoint(.., 0)
 pub fn param_set_bool(buf) -> Result<bool, FsError>; // kstrtobool, empty = true
+pub fn param_set_ulong(buf) -> Result<u64, FsError>; // kstrtoul(.., 0)
 pub fn param_bool_text(v: bool) -> String;           // "Y\n" / "N\n"
 ```
 
@@ -4373,7 +4376,10 @@ line through the store, as `parse_args` does at boot
 every match in order; a refusal prints "Booting kernel: `v' invalid for
 parameter `m.p'"). Published today: `usbcore`
 (`autosuspend`, `authorized_default`, `quirks`), `pcie_aspm` (`policy`) and
-`snd_hda_intel` (`power_save`, `power_save_controller`).
+`snd_hda_intel` (`power_save`, `power_save_controller`), and `kernel` (`panic`,
+`panic_print`, `panic_console_replay`: Linux's `core_param`s, which have no
+module name on the command line) with `printk.console_no_auto_verbose`, both
+over what the panic path reads (`console/` §3.2).
 `/sys/kernel/` carries `kernel/ksysfs.c`'s `address_bits` and
 `cpu_byteorder`, and `fscaps` once userspace installs it
 (`install_fscaps_hook(fn() -> bool)`, the exec path's `file_caps_enabled`).
@@ -4668,6 +4674,46 @@ volatile in-memory store for firmware persistence. The audited behavior and
 the boot/runtime-service dependency are tracked in
 `filesystem/EFIVARFS_LINUX_COMPAT_AUDIT.md`.
 
+pstore (`filesystem/src/pstore.rs`, Linux `fs/pstore` with
+`drivers/firmware/efi/efi-pstore.c`) keeps the end of the log over a restart.
+Its `kmsg_dump` dumper (`console/` §3.2) writes the newest `kmsg_bytes` of the
+log into EFI variables under `LINUX_EFI_CRASH_GUID`, each with the attributes
+`NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS`, at most `record_size`
+bytes and the name `dump-type0-<part>-<count>-<time>-<C|D>`. The data is the
+line `<Reason>#<count> Part<part>` and then whole log records. Part 1 is the
+newest. The text of a record is up to 100/60 of `record_size` long and is
+written as a raw deflate stream (`C`). When that does not fit, the first
+`record_size` bytes are written plain (`D`), as Linux does. `kmsg_bytes` counts
+the bytes written. The compressor's state (about 320 KiB) and its text buffer
+are allocated at registration. Each stream ends in a full flush and an empty
+last block, which leaves the state ready for the next one, since resetting it
+may take 64 KiB of stack. The dump allocates nothing, only tries its buffer's lock, uses the
+non-blocking EFI calls, and goes on after a failed write. It writes nothing
+
+- under `narf.disks=root-ro`;
+- when `QueryVariableInfo` fails, or would find less than 5 KiB free
+  afterwards (`EFI_MIN_RESERVE`). Firmware without the call gets variables of
+  at most 64 KiB (`check_var_size`);
+- without EFI Runtime Services, or once a firmware fault turned them off.
+
+`mount -t pstore` shows one superblock (`get_tree_single`): a root directory
+of mode 0750 with a 0444 file `<type>-efi_pstore-<id>` per record, where `id`
+is `(time * 100 + part) * 1000 + count` and the times are the record's.
+Records are read at the first mount, NARF's and Linux's alike, also under the
+two older name forms. Compressed (`-C`) log records are inflated; one that
+cannot be keeps its bytes and gets the suffix `.enc.z`. `unlink` erases the
+variable. Under `root-ro` the mount is read-only. `kmsg_bytes=` is a mount and
+remount option. A mount without a backend is empty.
+
+Parameters: `pstore.backend=` (only `efi_pstore` exists), `pstore.kmsg_bytes=`
+(10240), `pstore.compress=` (`deflate`; `none` writes plain records, any other
+value is `deflate` too), `efi_pstore.record_size=` (1024, also the minimum),
+`efi_pstore.pstore_disable=`, all 0444 in `/sys/module/<module>/parameters`,
+`printk.always_kmsg_dump=` (0644) and `pstore.update_ms=` (0600, -1).
+LINUX-GAP: `update_ms` is kept and shown only. Linux looks that often for the
+record of an oops that the system survived, and here an oops always panics.
+There is no console, ftrace or pmsg record, and no ERST or ramoops backend.
+
 ### 3.10 Overlay filesystem compatibility
 
 `OverlayFs::new(name, upper, lowers)` constructs a writable Linux-style
@@ -4851,6 +4897,17 @@ pub fn parse_dointvec_minmax(v: &str, min: i64, max: i64) -> Result<i64, FsError
 `ns_last_pid` is registered 0666 in every build; the installed hooks resolve
 the caller's pid namespace and perform the capability check. Before the hooks
 are installed it reads `0` and refuses writes.
+
+`kernel.panic` and `kernel.panic_on_oops` (0644, `proc_dointvec`) are
+`narf_console::panic_timeout` and `panic_on_oops`, which the panic path reads
+(`console/` §3.2). `kernel.panic_print` is the mask of what a panic prints
+besides, `kernel.panic_sys_info` the same mask as Linux's names, and
+`kernel.kernel_sys_info` the mask that counts while that one is 0.
+
+The files of the lockup detectors (`kernel.watchdog`, `nmi_watchdog`,
+`soft_watchdog`, `watchdog_thresh`, `softlockup_panic`, `hardlockup_panic`)
+exist only in a kernel built with the detectors (`observability/` §3.5), as in
+Linux without `CONFIG_LOCKUP_DETECTOR`.
 
 ### 3.14 Kernel symbols: `/proc/kallsyms` and `kernel.kptr_restrict`
 

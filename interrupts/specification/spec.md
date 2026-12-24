@@ -101,6 +101,15 @@ move only the CPUs in `mask`, require every CPU in the mask to be online,
 and consult no state outside it. Re-applying the policy a CPU already runs
 is a no-op success, so enable/disable may repeat without limit.
 
+On aarch64 `sgi::install_defaults` installs the console's panic-stop hook:
+`SGI_PANIC_HALT` to every other online CPU, each of which masks interrupts,
+acknowledges and halts, with a wait of at most 1 s (Linux `smp_send_stop`,
+`IPI_CPU_STOP`). A CPU that spins on a lock with interrupts masked stops in
+the spin (`lib/` §3.16). LINUX-GAP: no pseudo-NMI follows for a CPU that loops
+with interrupts masked for another reason, so it is reported as still running.
+x86_64 stops them all by NMI (`x86_64::panic_stop`). Both read the clock for
+the wait before they stop the CPU that may be updating it.
+
 CPU masks handed to `apic::send_fixed_ipi` (reschedule, TLB shootdown,
 membarrier) and the panic-stop / stall NMIs name **logical** CPUs; each
 target is resolved to its APIC ID through `narf_acpi::apic_id_of_cpu`

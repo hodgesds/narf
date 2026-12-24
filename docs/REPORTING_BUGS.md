@@ -93,6 +93,61 @@ The redactor runs on every collected byte before it is shown,
 saved, or posted, and the preview step is the backstop: read it
 before answering yes.
 
+## Reading a saved panic
+
+When NARF panics on a machine that booted through UEFI, it saves the end of the
+kernel log, with the panic report last, in EFI variables. They take about
+10 KiB and hold a little more of the log than that, since they are compressed.
+They stay there over a restart and a power-off. The format is the one Linux's
+`efi_pstore` uses, so either system can read them.
+
+After the restart, as root in NARF or in Linux:
+
+```sh
+# Where nothing has mounted it yet:
+mount -t pstore pstore /sys/fs/pstore
+ls -l /sys/fs/pstore
+cat /sys/fs/pstore/dmesg-efi_pstore-*
+```
+
+If the directory is empty in Linux, load the backend with
+`modprobe efi_pstore`. On a system with systemd, `systemd-pstore.service` may
+have moved the files to `/var/lib/systemd/pstore/` at boot. Look there too.
+
+Each file is one part of a dump. The first line says which, for example
+`Panic#1 Part1`. Part 1 is the newest: it ends with the panic. Read the parts
+from the highest number down to 1 to get the log in order. A crash in kernel
+code leaves two dumps, `Oops#1` and `Panic#2`.
+
+Delete the files once you have a copy. That erases the variables, which take
+up space in the firmware's small store. NARF saves nothing when less than
+5 KiB would stay free there.
+
+The log can hold device names, serial numbers and addresses. Read it before you
+post it. `narf bug-report` does not collect it.
+
+Boot parameters, the same as in Linux:
+
+| Parameter | Effect |
+| --- | --- |
+| `panic=N` | Restart N seconds after a panic. A negative N restarts at once. 0, the default, stays on the report. |
+| `panic_sys_info=mem` | Print the free memory after the report. NARF has no report for Linux's other names. |
+| `panic_console_replay` | Print the whole log once more after the report, on the screen and the serial port. |
+| `pstore.kmsg_bytes=N` | How much of the log to save. |
+| `pstore.compress=none` | Save the log as plain text, which holds less of it. |
+| `efi_pstore.record_size=N` | Bytes per variable, at least 1024. |
+| `efi_pstore.pstore_disable=1` | Save nothing in EFI variables. |
+| `printk.always_kmsg_dump=1` | Save the log on an orderly restart too. |
+
+`nmi_watchdog=panic` and `softlockup_panic=1` turn a stuck CPU into a panic, but
+only in a kernel built with `--features stall-watchdog`. The usual builds have
+no lockup detector, and there these parameters do nothing.
+
+With `narf.disks=root-ro` NARF writes no EFI variable, so it saves nothing and
+deletes nothing. The files that are there can still be read.
+
+If nothing was saved, take a photo of the screen: the report stays on it.
+
 ## Issues are public
 
 Every report filed this way is a **public GitHub issue**. The

@@ -13267,6 +13267,10 @@ pub fn cooperative_yield() -> bool {
 /// waits, and this body must not land in each of their frames.
 #[inline(never)]
 fn bridge_pump() {
+    if narf_lib::panic_cpu::on_this_cpu() {
+        // The pumps and timers may want what a stopped CPU holds.
+        return;
+    }
     sleep_pumps::run();
     let _ = narf_time::hrtimer::hrtimer_run_softirq();
 }
@@ -13420,15 +13424,24 @@ fn sleeping_wait_exit(unmasked: bool) {
 /// still tick so cursor/FB/serial don't freeze under the spin.
 ///
 /// Same async-task and IRQ-driven-future constraints as
-/// [`block_on`].
+/// [`block_on`]. On a CPU that panics, [`block_on`] is this one, and neither
+/// runs the pumps, timers or another task.
 pub fn block_on_spin<F: Future>(fut: F) -> F::Output {
     block_on_inner(fut, /* allow_halt = */ false)
+}
+
+/// Whether a bridge may halt for an interrupt: not in a panic, which keeps
+/// them masked. Out of line for [`block_on_inner`]'s callers' frames.
+#[inline(never)]
+fn bridge_may_halt() -> bool {
+    !narf_lib::panic_cpu::on_this_cpu()
 }
 
 #[inline]
 fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
     use core::pin::Pin;
     use core::task::{Context, Poll};
+    let allow_halt = allow_halt && bridge_may_halt();
     // Defensive: refuse to run the halting variant from inside an
     // executor poll. The executor publishes CURRENT_TASK before
     // polling and clears after; if it's non-zero we're inside

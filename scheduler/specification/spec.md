@@ -2486,6 +2486,10 @@ contract.
   the caller in between. The switch-out itself holds a `PreemptGuard` from the
   lookup of the current task until that task is no longer current; the timer
   leaves a CPU without a current task alone.
+  A CPU that panics (`lib/` §3.16) switches to no other task:
+  `cooperative_yield` returns `false` there, and `block_on` waits as
+  `block_on_spin` does, without the sleep pumps and timers and with interrupts
+  still masked.
   A sleeping task may be resumed by any allowed CPU (wake-time placement, a
   ready-queue steal, an idle pull of a staged wake), so the scheduler checks
   at the switch itself:
