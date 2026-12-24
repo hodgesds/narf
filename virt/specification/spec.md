@@ -175,10 +175,20 @@ bridge owns actual sleeping; `run_once` never sleeps.
   The chardev bridge then holds no lock and no preemption pin,
   yields the CPU and dispatches again. The VMM sees neither
   (Linux `vcpu_run`).
+- **When the host needs the CPU.** `Vcpu::host_wants_cpu` is
+  asked before every entry with host interrupts masked, and
+  they stay masked into the guest: a request that comes later
+  ends the guest's turn by its interrupt, and none is missed
+  in between (Linux `kvm_vcpu_exit_request`). An event that
+  waits for the guest stays queued. The devfs bridge asks the
+  scheduler (a reschedule that is due, an eviction from the
+  core, a wake or a timer that this CPU has not looked at yet;
+  `scheduler/` §3.3.1), and whether the thread has a signal or
+  has to freeze.
 - **For a signal, or when the system freezes its tasks for a
-  sleep state.** The bridge asks before every dispatch; the
-  ioctl ends with `EINTR` and `KVM_EXIT_INTR` and the thread
-  freezes in user mode.
+  sleep state.** The bridge asks before every dispatch and
+  every entry; the ioctl ends with `EINTR` and
+  `KVM_EXIT_INTR` and the thread freezes in user mode.
 - **For `immediate_exit`.** `EINTR` before the guest is
   entered.
 - In both cases, and on a forced exit, a port or MMIO access

@@ -31,10 +31,9 @@
 //! written retroactively on arming. A hang *before* the executor starts is
 //! therefore not captured; the screen remains the log for that window.
 //! After arming the log is flushed every [`EARLY_FLUSH_MS`] for the first
-//! [`EARLY_WINDOW_MS`], then every [`LATE_FLUSH_MS`]. The panic report and a
-//! deliberate reboot/power-off get one final bounded flush through
-//! `narf_console::set_persist_hook`; a fatal CPU exception (the TCB trap
-//! printer) does not.
+//! [`EARLY_WINDOW_MS`], then every [`LATE_FLUSH_MS`]. A panic, a fatal CPU
+//! exception and a deliberate reboot/power-off get one final bounded flush
+//! through `narf_console::set_persist_hook`.
 
 extern crate alloc;
 
@@ -80,6 +79,9 @@ pub const LATE_FLUSH_MS: u64 = 5_000;
 pub const QUIET_MARK_MS: u64 = 30_000;
 /// Bytes exported from the log store per file write.
 const CHUNK: usize = 16 * 1024;
+/// Heap memory set aside for the flush of a panic: the exported text, sector
+/// buffers and the futures of the filesystem and the USB driver.
+const PANIC_RESERVE_BYTES: usize = 1 << 20;
 /// Upper bound on one final (panic/reboot) flush.
 const FINAL_FLUSH_MS: u64 = 3_000;
 /// Consecutive write failures before the session is abandoned.
@@ -413,13 +415,19 @@ fn poll_bounded<F: core::future::Future>(
     }
 }
 
-/// `narf_console::PersistHook`: final bounded flush on panic (with the
-/// panic report) and before a deliberate reboot/power-off.
-fn persist_hook(msg: Option<&[u8]>) {
+/// `narf_console::PersistHook`: final bounded flush on panic (the log store
+/// ends with the report, or it comes along) and before a deliberate
+/// reboot/power-off. In a panic it allocates from the memory that arming the
+/// session set aside.
+fn persist_hook(why: narf_console::PersistFlush<'_>) {
+    use narf_console::PersistFlush;
     let deadline = narf_time::Deadline::after_ms(FINAL_FLUSH_MS);
-    let extra: &[u8] = msg.unwrap_or(b"[bootlog: final flush before reboot/power-off]\n");
     // Never spin on the log-store lock from the panic path.
-    let _ = poll_bounded(flush_live(msg.is_none(), Some(extra)), deadline);
+    let (wait, extra) = match why {
+        PersistFlush::Panic(unlogged) => (false, unlogged),
+        PersistFlush::Transition => (true, "[bootlog: final flush before reboot/power-off]\n"),
+    };
+    let _ = poll_bounded(flush_live(wait, Some(extra.as_bytes())), deadline);
 }
 
 /// Mount `dev` privately (never in the VFS) and try to arm it.
@@ -523,6 +531,12 @@ async fn run(token: String) {
         cursor: 0,
         device,
     });
+    if !narf_memory::panic_reserve::reserve(PANIC_RESERVE_BYTES) {
+        let _ = writeln!(
+            Writer,
+            "bootlog: no memory to set aside; a panic may not reach the log"
+        );
+    }
     narf_console::set_persist_hook(persist_hook);
     let armed_at = narf_time::Deadline::after_ms(EARLY_WINDOW_MS);
     let selftest_panic = narf_boot::args().value(SELFTEST_ARG) == Some("panic");

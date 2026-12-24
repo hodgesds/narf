@@ -488,7 +488,15 @@ fn tlbi_va_operand(virt: VirtAddr) -> u64 {
     (virt.as_u64() >> 12) & ((1 << 44) - 1)
 }
 
-/// Invalidate a contiguous 4 KiB run for every ASID with one barrier pair.
+/// Largest run of 4 KiB pages invalidated one `TLBI` at a time. A longer one is
+/// retired by a single wider `TLBI`. Linux goes over at `MAX_DVM_OPS`, 512
+/// operations, without range TLBI (`__flush_tlb_range_limit_excess`), which is
+/// not used here.
+pub const TLB_SINGLE_PAGE_FLUSH_CEILING: u64 = 511;
+
+/// Invalidate a contiguous 4 KiB run for every ASID with one barrier pair, or
+/// everything when it is longer than [`TLB_SINGLE_PAGE_FLUSH_CEILING`] (Linux
+/// `flush_tlb_kernel_range`).
 ///
 /// The architecture still receives one last-level TLBI operand per page, but
 /// the expensive `DSB ISHST` / `DSB ISH` / `ISB` sequence brackets the whole
@@ -504,6 +512,13 @@ unsafe fn tlb_invalidate_4kb_range_all_asids_inner_shareable(base: VirtAddr, pag
     compiler_fence(Ordering::SeqCst);
     #[cfg(feature = "kernel-test")]
     TLBI_BARRIER_SEQUENCES.fetch_add(1, Ordering::Relaxed);
+    if pages > TLB_SINGLE_PAGE_FLUSH_CEILING {
+        #[cfg(feature = "kernel-test")]
+        ALL_LEVEL_TLBI.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: always legal at EL1; the caller cleared the leaves before.
+        unsafe { narf_arch::aarch64::sysreg::tlbi_all_inner_shareable() };
+        return;
+    }
     // SAFETY: EL1 barrier and TLBI operations are unconditional. VAs are
     // page-aligned by the caller and encoded shifted down by 12.
     unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };

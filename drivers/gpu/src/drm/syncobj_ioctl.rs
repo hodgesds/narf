@@ -616,7 +616,12 @@ impl EventFd {
         };
         match fence {
             Some(fence) if !fence.is_signalled() => {
-                narf_scheduler::spawn(signal_eventfd(fence, self.file));
+                // On any CPU, as Linux runs the callback wherever the fence
+                // signals (`syncobj_eventfd_entry_fence_func`).
+                narf_scheduler::spawn_with_spec(
+                    signal_eventfd(fence, self.file),
+                    narf_scheduler::TaskSpec::kernel_any(),
+                );
             }
             _ => signal_file(self.file),
         }
@@ -625,9 +630,13 @@ impl EventFd {
 
 fn signal_file(file: Arc<dyn FileOps>) {
     if !file.signal_eventfd() {
-        narf_scheduler::spawn(async move {
-            let _ = file.write(0, &1u64.to_le_bytes()).await;
-        });
+        // What write(2) does, on whichever CPU the writer runs.
+        narf_scheduler::spawn_with_spec(
+            async move {
+                let _ = file.write(0, &1u64.to_le_bytes()).await;
+            },
+            narf_scheduler::TaskSpec::kernel_any(),
+        );
     }
 }
 

@@ -130,6 +130,12 @@ pub(crate) fn sys_setns(ctx: &mut dyn TrapContext) {
             // namespaces module. The `ns->ns_type != flags` EINVAL is already
             // decided above, for every flavour at once.
             if let crate::namespaces::HeldNs::Mnt(mnt) = &held {
+                // `mntns_install`: "Find the root". Nothing has changed yet when
+                // the namespace has none.
+                let Some(root) = mnt.store().namespace_root_mount() else {
+                    ctx.set_return(errno_ret(ENOENT));
+                    return;
+                };
                 // Rejoining the INITIAL mount namespace drops the per-task
                 // override rather than installing it — the initial namespace
                 // borrows the global registry, and a task that never left it
@@ -139,6 +145,13 @@ pub(crate) fn sys_setns(ctx: &mut dyn TrapContext) {
                 } else {
                     install_mount_namespace(caller, mnt.clone());
                 }
+                // "Update the pwd and root". Nobody else has them
+                // (`setns_install_check`), and where they were is in the
+                // namespace that the caller left.
+                let pin = || Some((Arc::clone(&root.root), root.id));
+                let active = || Some(Arc::clone(&root.active));
+                set_fs_root(caller, root.path.clone(), active(), pin());
+                set_fs_pwd(caller, alloc::string::String::from("/"), active(), pin());
                 crate::perf_event::on_namespaces(caller);
                 ctx.set_return(SyscallReturn::ok(0));
                 return;

@@ -6,6 +6,7 @@
 
 pub mod gic;
 pub mod its;
+mod panic_stop;
 pub mod pmu_probe;
 mod pmu_probe_tests;
 pub mod sgi;

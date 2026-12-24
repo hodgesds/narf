@@ -17,10 +17,13 @@ fn cells(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_be_bytes()).collect()
 }
 
+/// The properties of a node of the tree.
+type Props<'a> = [(&'a str, &'a [u8])];
+
 /// The PMUs of a tree with four CPUs, whose MPIDRs are 0, 1, 0x100 and 0x101
 /// (phandles 0x10 to 0x13), a GICv3 with the partitions 0x20 (CPUs 0 and 1)
 /// and 0x21 (CPUs 2 and 3), and `nodes` below the root.
-fn pmus_of(nodes: &[(&str, &[(&str, &[u8])])]) -> Vec<FwPmu> {
+fn pmus_of(nodes: &[(&str, &Props<'_>)]) -> Vec<FwPmu> {
     let gic = cells(&[1]);
     let four = cells(&[4]);
     let one = cells(&[1]);
