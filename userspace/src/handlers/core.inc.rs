@@ -4649,27 +4649,30 @@ fn mknod_create(
 }
 
 /// Materialise the S_IFSOCK filesystem node for a pathname AF_UNIX
-/// `bind()` (Linux creates a real socket inode at the path). Best-effort:
-/// abstract-namespace sockets (leading NUL) get no node, and a filesystem
-/// that can't hold a socket inode just leaves the path invisible — bind
-/// still succeeds either way (connection routing is the LISTENERS
-/// registry, independent of this node). Makes `stat`/`[ -S ]`/`ls`/
-/// `unlink`/`chmod` on the bound path behave like Linux — wayland, dbus,
-/// and shells all probe the socket path this way.
+/// `bind()` (Linux creates a real socket inode at the path), which its
+/// permissions guard from then on. Abstract-namespace sockets (leading NUL) get
+/// no node. Makes `stat`/`[ -S ]`/`ls`/`unlink`/`chmod` on the bound path behave
+/// like Linux — wayland, dbus, and shells all probe the socket path this way.
 ///
 /// `Err` (a positive errno) when there is no such directory or it may not be
 /// reached (`filename_create`'s walk), something has the name already
 /// (EADDRINUSE), the mount is read-only (EROFS), a Landlock domain forbids the
-/// node, or the caller may not make it in that directory (`vfs_mknod`'s
-/// `may_create`: EACCES, or EOVERFLOW for ids that the mount does not map): the
-/// bind then has to fail.
+/// node, the caller may not make it in that directory (`vfs_mknod`'s
+/// `may_create`: EACCES, or EOVERFLOW for ids that the mount does not map), or
+/// the filesystem does not make it (EPERM if it has no socket nodes, else its
+/// own error): the bind then has to fail. The one filesystem where it goes on
+/// without a node is the initramfs, which nothing can be added to although
+/// Linux unpacks it into a writable one.
 ///
 /// Without `make` the checks alone are done.
 ///
-/// Returns the walk to the node, which the socket is to be registered under
-/// ([`unix_node_key`]). `None` where a walk of its own has to find it, for want
-/// of a dentry to start from.
-pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<Option<CheckedPath>, i64> {
+/// Returns the key that the socket is to be registered under and, if it is that
+/// of an inode, what keeps the inode for as long as the socket has it for its
+/// `u->path`. `None` where there is no key.
+pub(crate) fn create_unix_socket_node(
+    path: &str,
+    make: bool,
+) -> Result<Option<(UnixNodeKey, Option<narf_filesystem::InodeHold>)>, i64> {
     // Abstract namespace (sun_path[0] == '\0') has no filesystem presence.
     if path.is_empty() || path.starts_with('\0') {
         return Ok(None);
@@ -4699,11 +4702,16 @@ pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<Option<C
     if path_ref.is_empty() {
         return Ok(None);
     }
-    let directory = resolve_parent_dir_async(path_ref);
+    // Both facts are those of the filesystem that the directory is on, whatever
+    // is mounted on the name.
+    let directory = resolve_parent_dir_and(path_ref, |fs| {
+        (narf_filesystem::active_of(fs), fs.fs_type() == "rootfs")
+    });
     if directory.is_none() && root_pin(task).or_else(|| initial_fs_path(task)).is_some() {
         return Err(path_lookup_errno(path_ref, None));
     }
-    if let Some((parent, leaf)) = directory {
+    let mut made = None;
+    if let Some((parent, leaf, (superblock, is_rootfs))) = directory {
         // `may_lookup`, for a path that no walk has searched the way to.
         if !parent.admits_caller() {
             return Err(EACCES);
@@ -4724,21 +4732,50 @@ pub(crate) fn create_unix_socket_node(path: &str, make: bool) -> Result<Option<C
         if !parent.can_own(inherited.uid, inherited.gid) {
             return Err(EOVERFLOW);
         }
-        if let Some(Ok(file)) = poll_blocking(parent.create_socket_with_attrs(
+        let created = poll_blocking(parent.create_socket_with_attrs(
             &leaf,
             inherited.mode,
             inherited.uid,
             inherited.gid,
-        )) {
-            if let Some(acl) = inherited.access {
-                let _ = poll_blocking(file.set_xattr("system.posix_acl_access", &acl, 0));
+        ))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted));
+        match created {
+            Ok(file) => {
+                if let Some(acl) = inherited.access {
+                    let _ = poll_blocking(file.set_xattr("system.posix_acl_access", &acl, 0));
+                }
+                // `IS_DIRSYNC(dir)`, best-effort.
+                let _ = dirsync_parent(path_ref, &*parent);
+                crate::mqueue::notify_create(path_ref, false);
+                let inode = file.inode_key();
+                made = superblock.filter(|_| inode.ino != 0).map(|superblock| {
+                    let key = unix_inode_key(&superblock, inode);
+                    let inode = narf_filesystem::HeldInode::File(file);
+                    (key, Some(superblock.hold_inode(inode)))
+                });
             }
-            // `IS_DIRSYNC(dir)`, best-effort like the node itself.
-            let _ = dirsync_parent(path_ref, &*parent);
-            crate::mqueue::notify_create(path_ref, false);
+            Err(narf_filesystem::FsError::Unsupported) => {
+                if !is_rootfs {
+                    // `vfs_mknod`: `if (!dir->i_op->mknod) return -EPERM;`
+                    return Err(EPERM);
+                }
+            }
+            // Somebody else took the name in the meantime.
+            Err(narf_filesystem::FsError::AlreadyExists | narf_filesystem::FsError::Busy) => {
+                return Err(EADDRINUSE);
+            }
+            Err(error) => return Err(copy_fs_errno(error)),
         }
     }
-    Ok(is_listed.then_some(walked))
+    if made.is_none() {
+        // Without an inode number the socket goes by its name. If that leads to
+        // an inode with one, it is not the one that was made here.
+        made = match unix_node_key(path_ref) {
+            Some((_, _, _, name)) if name.is_empty() => return Err(EADDRINUSE),
+            key => key.map(|key| (key, None)),
+        };
+    }
+    Ok(made)
 }
 
 // ── symlinkat / readlinkat — *at-keyed symlink ops ─────────────────
@@ -5750,9 +5787,23 @@ pub(crate) fn resolve_parent_dir_async(
     alloc::sync::Arc<dyn narf_filesystem::DirOps>,
     alloc::string::String,
 )> {
+    let (dir, leaf, ()) = resolve_parent_dir_and(abs, |_| ())?;
+    Some((dir, leaf))
+}
+
+/// [`resolve_parent_dir_async`], with what `about` says of the filesystem that
+/// this very directory is on.
+fn resolve_parent_dir_and<R>(
+    abs: &str,
+    about: impl FnOnce(&dyn narf_filesystem::FsInstance) -> R,
+) -> Option<(
+    alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    alloc::string::String,
+    R,
+)> {
     if let Some(place) = checked_path::parent_place_of(abs) {
         let (dir, leaf) = place.parent()?;
-        return Some((dir, alloc::string::String::from(leaf)));
+        return Some((dir, alloc::string::String::from(leaf), about(place.fs())));
     }
     let last = abs.rfind('/')?;
     let leaf = &abs[last + 1..];
@@ -5760,13 +5811,13 @@ pub(crate) fn resolve_parent_dir_async(
         return None;
     }
     let parent_path = if last == 0 { "/" } else { &abs[..last] };
-    let dir = current_resolve_absolute(parent_path, |_fs, root, rel| {
+    let (dir, about) = current_resolve_absolute(parent_path, |fs, root, rel| {
         let dentry = poll_blocking(narf_filesystem::resolve_directory_dentry_async(root, rel))
             .and_then(Result::ok)?;
-        dentry.directory()
+        Some((dentry.directory()?, about(fs)))
     })
     .flatten()?;
-    Some((dir, alloc::string::String::from(leaf)))
+    Some((dir, alloc::string::String::from(leaf), about))
 }
 
 /// Build the VFS key for a pathname AF_UNIX socket. The preferred identity is
@@ -5777,15 +5828,7 @@ pub(crate) fn resolve_parent_dir_async(
 /// identity needed while `bind(2)` creates the socket node. The legacy
 /// initramfs reports inode zero, so it falls back to the parent spelling within
 /// the stable backing filesystem.
-pub(crate) fn unix_socket_path_key(
-    path: &str,
-    follow_final: bool,
-) -> Option<(
-    usize,
-    u64,
-    Option<alloc::string::String>,
-    alloc::string::String,
-)> {
+pub(crate) fn unix_socket_path_key(path: &str, follow_final: bool) -> Option<UnixNodeKey> {
     unix_socket_path_key_depth(path, follow_final, 0)
 }
 
@@ -5850,16 +5893,7 @@ fn unix_expand_parent_symlinks(abs: alloc::string::String) -> alloc::string::Str
     }
 }
 
-fn unix_socket_path_key_depth(
-    path: &str,
-    follow_final: bool,
-    depth: usize,
-) -> Option<(
-    usize,
-    u64,
-    Option<alloc::string::String>,
-    alloc::string::String,
-)> {
+fn unix_socket_path_key_depth(path: &str, follow_final: bool, depth: usize) -> Option<UnixNodeKey> {
     if path.is_empty() || path.starts_with('\0') {
         return None;
     }
@@ -5893,9 +5927,37 @@ fn unix_socket_path_key_depth(
     unix_node_key(path_ref)
 }
 
-/// `unix_find_bsd`: the walk to the socket at `path`, which is a pathname to
-/// connect or send to. The caller needs search permission on the way and
-/// MAY_WRITE on what is there, whatever it turns out to be:
+/// What [`unix_node_key`] makes of a node: the filesystem, the inode, and the
+/// name in it (by path where the directory has no inode number) if there is no
+/// node yet.
+///
+/// The filesystem of an inode is the address of its superblock's
+/// [`narf_filesystem::SuperActive`], which an [`narf_filesystem::InodeHold`]
+/// keeps from being used for another one, also after an unmount. That of a name
+/// is the filesystem's `backing_identity`.
+pub(crate) type UnixNodeKey = (
+    usize,
+    narf_filesystem::InodeKey,
+    Option<alloc::string::String>,
+    alloc::string::String,
+);
+
+/// The [`UnixNodeKey`] of an inode.
+fn unix_inode_key(
+    superblock: &alloc::sync::Arc<narf_filesystem::SuperActive>,
+    inode: narf_filesystem::InodeKey,
+) -> UnixNodeKey {
+    (
+        alloc::sync::Arc::as_ptr(superblock) as usize,
+        inode,
+        None,
+        alloc::string::String::new(),
+    )
+}
+
+/// `unix_find_bsd`: the [`unix_node_key`] of what is at `path`, which is a
+/// pathname to connect or send to. The caller needs search permission on the way
+/// and MAY_WRITE on what is there, whatever it turns out to be:
 ///
 /// ```text
 /// err = kern_path(sunaddr->sun_path, LOOKUP_FOLLOW, &path);
@@ -5905,49 +5967,67 @@ fn unix_socket_path_key_depth(
 ///
 /// That nothing is there is for the caller to find out. Errors are positive
 /// errnos.
-pub(crate) fn unix_find_path(path: &str) -> Result<CheckedPath, i64> {
+pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
     let task = current_task_id();
+    // Kept until the end: what follows is looked up where this walk ended.
     let walked = walk_path(task, path, WalkStart::default())
         .and_then(CheckedPath::follow)
         .map_err(|errno| -errno)?;
-    if let Some(node) = resolve_file_absolute_ext(&walked, walked.follows(true)) {
+    let write = narf_filesystem::AccessRequest {
+        read: false,
+        write: true,
+        exec: false,
+    };
+    if let Some((node, key)) = unix_node_at(&walked) {
         let stat = node.stat();
         let (uid, gid) = node.owners();
-        node_permission(
-            task,
-            Some(node.as_ref()),
-            stat.mode.perms,
-            uid,
-            gid,
-            stat.mode.file_type == narf_filesystem::FileType::Dir,
-            narf_filesystem::AccessRequest {
-                read: false,
-                write: true,
-                exec: false,
-            },
-        )?;
+        // `inode_permission`: nobody writes to an inode with an owner that the
+        // mount does not map.
+        if narf_filesystem::has_unmapped_id((uid, gid)) {
+            return Err(EACCES);
+        }
+        let is_dir = stat.mode.file_type == narf_filesystem::FileType::Dir;
+        let perms = stat.mode.perms;
+        node_permission(task, Some(node.as_ref()), perms, uid, gid, is_dir, write)?;
+        if stat.mode.file_type != narf_filesystem::FileType::Socket {
+            return Err(ECONNREFUSED);
+        }
+        if key.is_some() {
+            return Ok(key);
+        }
+    } else if let Some(dir) = resolve_dir_absolute(&walked) {
+        dir_inode_permission(&*dir, || {
+            let (uid, gid) = dir.dir_owners();
+            node_permission(task, None, dir.dir_mode(), uid, gid, true, write).is_ok()
+        })
+        .map_err(copy_fs_errno)?;
+        if narf_filesystem::has_unmapped_id(dir.dir_owners()) {
+            return Err(EACCES);
+        }
+        return Err(ECONNREFUSED);
     }
-    Ok(walked)
+    // What has no inode number goes by its name. If that leads to an inode with
+    // one by now, nobody has checked it.
+    match unix_node_key(&walked) {
+        Some((_, _, _, name)) if name.is_empty() => Err(ECONNREFUSED),
+        key => Ok(key),
+    }
 }
 
-/// [`unix_socket_path_key`] of the node at `path_ref`, in host coordinates,
-/// whose symlinks have been followed as far as they are to be. The name in it is
-/// empty if there is such a node.
-pub(crate) fn unix_node_key(
+/// The node at `path_ref`, in host coordinates, whose symlinks have been
+/// followed as far as they are to be, and the [`UnixNodeKey`] of its inode if
+/// that has a number. Both are of one lookup.
+fn unix_node_at(
     path_ref: &str,
 ) -> Option<(
-    usize,
-    u64,
-    Option<alloc::string::String>,
-    alloc::string::String,
+    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    Option<UnixNodeKey>,
 )> {
-    let path_ref = path_ref.trim_end_matches('/');
     // Linux pathname AF_UNIX sockets are named by their dentry/inode.  This
     // also covers a `mount --bind <socket-file> <target-file>`: the target is
     // a file-rooted mount (`rel` is empty) whose `root_file()` is the original
-    // socket node.  Do this before the parent fallback so a private overmount
-    // cannot split a service's `$NOTIFY_SOCKET` from PID 1's endpoint.
-    if let Some(Some(key)) = current_resolve_absolute(path_ref, |fs, root, rel| {
+    // socket node.
+    current_resolve_absolute(path_ref.trim_end_matches('/'), |fs, root, rel| {
         let file = if rel.is_empty() {
             fs.root_file()
         } else {
@@ -5955,8 +6035,8 @@ pub(crate) fn unix_node_key(
             // expose the synchronous DirOps path; block-backed filesystems
             // need the async resolver.  Use each according to the backing's
             // capability so this identity path never makes an in-memory
-            // S_IFSOCK node disappear. (A final symlink was already followed by
-            // the follow_final preamble above; here `rel` is the real node.)
+            // S_IFSOCK node disappear. (A final symlink was already followed;
+            // here `rel` is the real node.)
             narf_filesystem::resolve_dentry(root.clone(), rel)
                 .ok()
                 .or_else(|| {
@@ -5964,61 +6044,54 @@ pub(crate) fn unix_node_key(
                         .and_then(|result| result.ok())
                 })
         };
-        file.and_then(|file| {
-            let ino = file.ino();
-            (ino != 0).then(|| {
-                (
-                    fs.backing_identity(),
-                    ino,
-                    None,
-                    alloc::string::String::new(),
-                )
-            })
+        file.map(|file| {
+            let inode = file.inode_key();
+            let key = narf_filesystem::active_of(fs)
+                .filter(|_| inode.ino != 0)
+                .map(|superblock| unix_inode_key(&superblock, inode));
+            (file, key)
         })
-    }) {
+    })
+    .flatten()
+}
+
+/// [`unix_socket_path_key`] of the node at `path_ref`, in host coordinates,
+/// whose symlinks have been followed as far as they are to be. The name in it is
+/// empty if there is such a node.
+pub(crate) fn unix_node_key(path_ref: &str) -> Option<UnixNodeKey> {
+    let path_ref = path_ref.trim_end_matches('/');
+    // Do this before the parent fallback so a private overmount cannot split a
+    // service's `$NOTIFY_SOCKET` from PID 1's endpoint.
+    if let Some((_, Some(key))) = unix_node_at(path_ref) {
         return Some(key);
     }
     let last = path_ref.rfind('/')?;
     let parent_path = if last == 0 { "/" } else { &path_ref[..last] };
     let (parent, name) = resolve_parent_dir_async(path_ref)?;
-    let parent_ino = parent.ino();
-    if let Some(place) = checked_path::parent_place_of(path_ref).filter(|_| parent_ino != 0) {
-        return Some((place.fs().backing_identity(), parent_ino, None, name));
+    let parent = parent.inode_key();
+    if let Some(place) = checked_path::parent_place_of(path_ref).filter(|_| parent.ino != 0) {
+        return Some((place.fs().backing_identity(), parent, None, name));
     }
     current_resolve_absolute(parent_path, |fs, _root, rel| {
-        let fallback_parent_path = (parent_ino == 0).then(|| alloc::string::String::from(rel));
-        (
-            fs.backing_identity(),
-            parent_ino,
-            fallback_parent_path,
-            name,
-        )
+        let fallback_parent_path = (parent.ino == 0).then(|| alloc::string::String::from(rel));
+        (fs.backing_identity(), parent, fallback_parent_path, name)
     })
 }
 
-/// The resolved path that an AF_UNIX pathname leads to, and the node there.
-/// Symlinks are followed as `connect(2)` does (see [`unix_socket_path_key`]).
+/// The resolved path that an AF_UNIX pathname leads to, and what
+/// [`unix_node_at`] finds there. Symlinks are followed as `connect(2)` does (see
+/// [`unix_socket_path_key`]).
 pub(crate) fn unix_socket_node(
     path: &str,
 ) -> Option<(
     alloc::string::String,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    Option<UnixNodeKey>,
 )> {
     let abs = resolve_from_pin(current_task_id(), path);
     let resolved = resolve_vfs_symlink_path(&abs, true)?;
-    let node = current_resolve_absolute(&resolved, |fs, root, rel| {
-        if rel.is_empty() {
-            return fs.root_file();
-        }
-        narf_filesystem::resolve_dentry(root.clone(), rel)
-            .ok()
-            .or_else(|| {
-                poll_blocking(narf_filesystem::resolve_async_dentry_nofollow(root, rel))
-                    .and_then(|result| result.ok())
-            })
-    })
-    .flatten()?;
-    Some((resolved, node))
+    let (node, key) = unix_node_at(&resolved)?;
+    Some((resolved, node, key))
 }
 
 /// Whether an AF_UNIX pathname's FINAL node currently exists in the VFS,
@@ -14249,11 +14322,11 @@ const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 #[cfg_attr(not(feature = "cgroup"), allow(dead_code))]
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
-/// Place a `clone3(CLONE_INTO_CGROUP)` child in the cgroup named by the O_PATH
-/// directory fd `cgroup_fd` in `parent_task`'s fd table (systemd opens it with
+/// Place a `clone3(CLONE_INTO_CGROUP)` child in the cgroup whose directory
+/// `cgroup_fd` is open on in `parent_task`'s fd table (systemd opens it with
 /// `open(cgroup, O_PATH|O_DIRECTORY|O_CLOEXEC)` for pidfd_spawn /
-/// POSIX_SPAWN_SETCGROUP). Resolves the fd to its recorded open path, strips the
-/// live cgroupfs mount prefix, and attaches `child_pid`.
+/// POSIX_SPAWN_SETCGROUP). The descriptor gives no permission by itself: the
+/// caller needs what a write to the cgroup's `cgroup.procs` would.
 ///
 /// The result is a positive Linux errno. Invalid/non-cgroup descriptors are
 /// EBADF; a cgroup removed after open is ENODEV; permission/controller vetoes
@@ -14267,81 +14340,63 @@ fn place_clone_into_cgroup(
     child_linux_id: u64,
     thread: bool,
 ) -> Result<(), u64> {
-    let full = crate::mqueue::fd_path(parent_task, cgroup_fd).ok_or(9u64)?; // EBADF
-    let rel = cgroup_rel_path(&full).ok_or(9u64)?; // not a cgroupfs fd
-    let result = if thread {
-        let parent_tgid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
-        let parent_tid = task_to_linux_tid_raw(parent_task).unwrap_or(parent_tgid);
-        narf_filesystem::cgroupfs::attach_thread_by_path(
-            &rel,
-            parent_tid,
-            parent_tgid,
-            child_linux_id,
-        )
-    } else {
-        narf_filesystem::cgroupfs::attach_by_path(&rel, child_linux_id)
-    }
+    let target = cgroup_of_fd(parent_task, cgroup_fd).ok_or(9u64)?; // EBADF
+    let parent_tgid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
+    let parent_tid = task_to_linux_tid_raw(parent_task).unwrap_or(parent_tgid);
+    let result = narf_filesystem::cgroupfs::clone_into(
+        &target,
+        parent_tid,
+        parent_tgid,
+        child_linux_id,
+        thread,
+    )
     .map_err(|error| {
         match error {
-            narf_filesystem::FsError::NotFound => 19,         // ENODEV
+            narf_filesystem::FsError::NotFound => 2, // ENOENT
+            narf_filesystem::FsError::NoDevice => 19, // ENODEV
             narf_filesystem::FsError::PermissionDenied => 13, // EACCES
-            narf_filesystem::FsError::Busy => 16,             // EBUSY
-            narf_filesystem::FsError::BadFd => 9,             // EBADF
-            narf_filesystem::FsError::Unsupported => 95,      // EOPNOTSUPP
-            _ => 22,                                          // EINVAL
+            narf_filesystem::FsError::Busy => 16,    // EBUSY
+            narf_filesystem::FsError::BadFd => 9,    // EBADF
+            narf_filesystem::FsError::Unsupported => 95, // EOPNOTSUPP
+            _ => 22,                                 // EINVAL
         }
     });
     if narf_filesystem::cgroupfs::cgevt_trace_enabled() {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
-            "CGATTACH pid={} full={} rel={} result={:?}",
+            "CGATTACH pid={} full={:?} cgroup={} result={:?}",
             child_linux_id,
-            full,
-            rel,
+            crate::mqueue::fd_path(parent_task, cgroup_fd),
+            target.cgroup_id(),
             result
         );
     }
     result
 }
 
-/// Resolve an absolute path that lands inside a mounted cgroup2/cgroupfs to its
-/// cgroup-relative path (everything below the cgroupfs mount point).
-///
-/// cgroup2 is NOT fixed at `/sys/fs/cgroup`: it can be mounted anywhere, more
-/// than once, and — under a chroot — the recorded path is host-view
-/// (`/mnt/sys/fs/cgroup/...`). So this consults the live mount table and strips
-/// the LONGEST matching `cgroup2`/`cgroupfs` mount prefix rather than assuming a
-/// literal path. Returns `None` when `abs` is not under any cgroupfs mount (the
-/// clone caller reports EBADF). The mount table is in the caller's mount
-/// namespace, which is the space the cgroup fd was opened in.
+/// `cgroup_get_from_file`: the cgroup whose directory `fd` is open on in the
+/// fd table of `task`. It goes by the open directory and not by its path: a
+/// mount can show the hierarchy from any cgroup down, wherever it is.
 #[cfg(feature = "cgroup")]
-pub(crate) fn cgroup_rel_path(abs: &str) -> Option<alloc::string::String> {
-    current_mount_list_with_names()
-        .into_iter()
-        .filter(|(mnt, name)| {
-            (name.as_str() == "cgroup2" || name.as_str() == "cgroupfs")
-                && (abs == mnt.as_str()
-                    || (abs.starts_with(mnt.as_str())
-                        && abs.as_bytes().get(mnt.len()) == Some(&b'/')))
-        })
-        .max_by_key(|(mnt, _)| mnt.len())
-        .map(|(mnt, _)| {
-            let rel = &abs[mnt.len()..];
-            if rel.is_empty() {
-                alloc::string::String::from("/")
-            } else {
-                alloc::string::String::from(rel)
-            }
-        })
+pub(crate) fn cgroup_of_fd(
+    task: u64,
+    fd: u32,
+) -> Option<Arc<narf_filesystem::cgroupfs::Cgroup>> {
+    let ops = fd::with_table(task, |table| Some(table.get(fd)?.ops.clone())).flatten()?;
+    narf_filesystem::cgroupfs::cgroup_of_dir(&*ops.as_dir()?)
 }
 
 /// Test seam for [`place_clone_into_cgroup`] — exercises the clone3
 /// CLONE_INTO_CGROUP placement without spawning a real user task.
 #[cfg(feature = "cgroup")]
 #[doc(hidden)]
-pub fn place_clone_into_cgroup_for_test(parent_task: u64, cgroup_fd: u32, child_pid: u64) -> bool {
-    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false).is_ok()
+pub fn place_clone_into_cgroup_for_test(
+    parent_task: u64,
+    cgroup_fd: u32,
+    child_pid: u64,
+) -> Result<(), u64> {
+    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false)
 }
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const CLONE_PARENT: u64 = 0x0000_8000;
@@ -17056,6 +17111,7 @@ pub fn wait_init() {
         crate::user_task::register_process_exit_observer(cgroup_exit_observer);
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
+        narf_filesystem::cgroupfs::install_current_cred_hook(cgroup_current_cred);
     }
     // Let the layers below the syscall boundary ask Linux's `capable()`
     // question. `narf_filesystem::caller_capable` has existed, and failed
@@ -19612,6 +19668,12 @@ pub(crate) fn release_exited_thread_task(pid: u64, tid: u64) {
     }
     notify_tracer_of_thread_exit(pid, tid);
     crate::task::release_task(tid);
+    // Not under the lock: a cgroup that empties looks through the mounts to
+    // tell its watchers. The tid is still this thread's, until `release_pid`.
+    #[cfg(feature = "cgroup")]
+    if let Some(linux_tid) = task_to_linux_tid_raw(tid) {
+        narf_filesystem::cgroupfs::thread_exited(linux_tid);
+    }
     let _mutation = PID_TASK_MUTATION.lock();
     let linux_tid = TASK_TO_LINUX_TID[pid_task_shard(tid)]
         .map
@@ -19621,8 +19683,6 @@ pub(crate) fn release_exited_thread_task(pid: u64, tid: u64) {
     if let Some(linux_tid) = linux_tid {
         // A PIDFD_THREAD pidfd on this thread now reports its exit.
         crate::pidfd::notify_thread_exit(linux_tid);
-        #[cfg(feature = "cgroup")]
-        narf_filesystem::cgroupfs::thread_exited(linux_tid);
         if let Some(m) = LINUX_TID_TO_TASK[pid_task_shard(linux_tid)]
             .map
             .lock()
@@ -21167,9 +21227,14 @@ pub fn report_ucred_to(reader: u64, mut cred: crate::socket::Ucred) -> crate::so
 /// this directly only when no inode is involved (e.g. building a FUSE
 /// request context, which needs the ids alone).
 pub(crate) fn current_accessor(task: u64) -> narf_filesystem::Accessor {
-    // One snapshot answers everything below: the groups and both DAC
-    // capabilities belong to the same credential as the ids.
-    let cred = crate::cred::snapshot(task);
+    // One snapshot answers everything: the groups and both DAC capabilities
+    // belong to the same credential as the ids.
+    accessor_of(&crate::cred::snapshot(task))
+}
+
+/// [`current_accessor`] for a credential that is not, or no longer, that of
+/// the current task, like the one a file was opened with.
+fn accessor_of(cred: &crate::cred::Cred) -> narf_filesystem::Accessor {
     let acc = cred.ids;
     // Supplementary groups are part of the identity, not an extra. Linux's
     // group triplet test is in_group_p(), which matches the fsgid OR any
@@ -21211,6 +21276,35 @@ pub(crate) fn current_accessor(task: u64) -> narf_filesystem::Accessor {
         dac_override: effective_caps & (1u64 << CAP_DAC_OVERRIDE) != 0,
         dac_read_search: effective_caps & (1u64 << CAP_DAC_READ_SEARCH) != 0,
     }
+}
+
+/// A credential as cgroupfs asks it for permission.
+#[cfg(feature = "cgroup")]
+struct CgroupCred(Arc<crate::cred::Cred>);
+
+#[cfg(feature = "cgroup")]
+impl narf_filesystem::cgroupfs::Credential for CgroupCred {
+    fn may_write(&self, uid: u32, gid: u32, perms: u16) -> bool {
+        narf_filesystem::posix_access_ok(
+            narf_filesystem::FileOwner {
+                uid,
+                gid,
+                perms,
+                is_dir: false,
+            },
+            &accessor_of(&self.0),
+            narf_filesystem::AccessRequest {
+                write: true,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+/// `current_cred()` for a cgroup file that is opened or a clone into a cgroup.
+#[cfg(feature = "cgroup")]
+fn cgroup_current_cred() -> Arc<dyn narf_filesystem::cgroupfs::Credential> {
+    Arc::new(CgroupCred(crate::cred::snapshot(current_task_id())))
 }
 
 /// Calling task's fsuid in the host inode-id space, without materialising the

@@ -3360,6 +3360,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_slot_map_leaves_no_leaf_behind() {
+        // The root and one table of each lower level: a slot
+        // that crosses a 2 MiB boundary runs out part-way
+        // through its one contiguous run.
+        let mut pool = FixturePool::new();
+        pool.tables.truncate(4);
+        let mut slat = SvmSlat::new(pool, 0, vec![]).unwrap();
+        let reg = registry_with(&[(0, 0, 0x1F_E000, 0x4000, 0x1000_0000)]);
+        assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Enomem));
+        assert_eq!(slat.applied_len(), 0);
+        for page in 0..4 {
+            assert!(slat.lookup(0x1F_E000 + page * 4096).is_none());
+        }
+        // The VMM replaces the slot with one that fits.
+        let smaller = registry_with(&[(0, 0, 0x1F_E000, 0x2000, 0x1000_0000)]);
+        assert!(slat.sync(&smaller, &mut || {}).unwrap());
+        assert_eq!(slat.lookup(0x1F_F000), Some((0x80_1000, Perms::RWX)));
+        assert!(slat.lookup(0x20_0000).is_none());
+    }
+
+    #[test]
     fn invalidated_slot_unmapped_and_entry_refused() {
         use crate::memslot::PinValidator;
         use alloc::boxed::Box;

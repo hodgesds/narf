@@ -2353,7 +2353,10 @@ requires `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` in that namespace's owning
 user namespace. Collisions and exhaustion preserve Linux `EEXIST`, `EAGAIN`,
 and `ENOMEM`, and partial allocation is rolled back atomically. PID-namespace
 `unshare` and `setns` affect future children; `setns` accepts the active
-namespace or one of its descendants. `CLONE_INTO_CGROUP | CLONE_THREAD`
+namespace or one of its descendants. `CLONE_INTO_CGROUP` needs what a write to
+the target's `cgroup.procs` would, whatever its descriptor was opened for:
+write permission on that file and on the one of the common ancestor with the
+caller's cgroup, else `EACCES`. `CLONE_INTO_CGROUP | CLONE_THREAD`
 performs per-thread placement within the same threaded domain and returns
 `EOPNOTSUPP` for a cross-domain move.
 On both architectures, each user task enters and resumes EL0/CPL3 with a
@@ -2706,10 +2709,22 @@ an existing file still opens there for reading. `bind(2)` of a pathname
 directory (`ENOENT`, `ENOTDIR`, `EACCES`), `EADDRINUSE` for a name that is taken,
 `EROFS` on a read-only mount, then Landlock, then write and search permission on
 the directory (`EACCES`), all before the socket's own `EINVAL` for one that is
-bound already. The socket is registered under the node that was made there,
-whatever its pathname leads to by then. `connect(2)` and `sendto(2)` to a pathname need write permission
-on what is there as well (`EACCES`), ahead of `ECONNREFUSED` and `EPROTOTYPE`; a
-send to the connected peer looks nothing up. A core file is not written to a
+bound already. A filesystem that does not make the node fails the bind with its
+own error, `EPERM` if it has no socket nodes; the bind goes on without a node on
+the initramfs alone, which nothing can be added to. The socket is registered
+under the inode (`InodeKey`) of the node that was made there, on the filesystem
+of the directory it was made in, whatever its pathname leads to by then, and has
+that inode until it is closed, also once it is unlinked. A node without an inode
+number is registered under its name; if something with a number is mounted there
+by then, the bind is `EADDRINUSE`. LINUX-GAP: a bound socket does not keep the
+filesystem mounted; `umount(2)` is `EBUSY` in Linux. The name is its own from
+`bind(2)` on: `listen(2)` looks at no other socket, whatever `sun_path` that is
+bound to. `connect(2)` and `sendto(2)` to a pathname need write permission on
+what is there as well (`EACCES`), ahead of `ECONNREFUSED`, which is also for
+what is no socket (a directory included), and `EPROTOTYPE`. The inode that was
+checked is the one whose socket is looked for. A send without an address looks
+nothing up: it reaches the connected peer alone, by a pathname or an abstract
+name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
@@ -4147,6 +4162,18 @@ image reads. Not yet Linux: `copy_file_range`, `sendfile` and `splice` wait
 uninterruptibly for their file side, and `munmap`/exit write a shared
 mapping's dirty fallback pages back synchronously and uninterruptibly, where
 Linux leaves them to writeback.
+
+AF_BLUETOOTH sockets exist only in the initial network namespace
+(`EAFNOSUPPORT` elsewhere). On an HCI socket the capabilities are those of
+`hci_sock.c`, asked for against the initial user namespace: `CAP_NET_ADMIN` to
+bind `HCI_CHANNEL_USER` and `HCI_CHANNEL_LOGGING` and for `HCIDEVUP` /
+`HCIDEVDOWN`, `CAP_NET_RAW` to bind `HCI_CHANNEL_MONITOR`. `HCI_CHANNEL_RAW` is
+open to any user, but without `CAP_NET_RAW` the socket sends only the commands
+and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
+no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
+bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
+commands and the adapter events. Every raw and user socket has its own queue of
+at most 256 unread packets.
 
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
 bind stores the local sockaddr (L2CAP psm + bdaddr + cid + address type;

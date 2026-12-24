@@ -23,7 +23,8 @@
 //!
 //! This module holds the selection. What each mitigation makes of it is the
 //! architecture's business: on x86_64, `x86_64::spec_ctrl` selects the
-//! Spectre v2 baseline and the Speculative Store Bypass default from it.
+//! Spectre v2 baseline and the Speculative Store Bypass default from it, and
+//! `x86_64::guest_spec` the barriers around guest entry and exit.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -72,6 +73,10 @@ pub enum SmtMitigations {
 /// anything after the global option is unsupported.
 pub const ARCH_HAS_ATTACK_VECTORS: bool = cfg!(target_arch = "x86_64");
 
+/// Whether this architecture runs guests (Linux `CONFIG_KVM`): the vectors
+/// from a guest are mitigated by default only where there can be one.
+const HOSTS_GUESTS: bool = cfg!(target_arch = "x86_64");
+
 /// What a `mitigations=` value held that could not be used. Linux logs
 /// both at `pr_crit`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,11 +119,14 @@ const SMT_SHIFT: u8 = 6;
 
 impl Mitigations {
     /// Linux's defaults: `auto`, the user-to-kernel and user-to-user vectors
-    /// mitigated, SMT mitigations `auto`. Linux mitigates the two guest
-    /// vectors only when built with KVM; NARF hosts no guests.
+    /// mitigated, and the two guest vectors on x86_64, where NARF runs
+    /// guests (Linux: when built with KVM); SMT mitigations `auto`.
     pub const DEFAULT: Self = Self {
         global: CpuMitigations::Auto,
-        vectors: (1 << AttackVector::UserKernel as u8) | (1 << AttackVector::UserUser as u8),
+        vectors: (1 << AttackVector::UserKernel as u8)
+            | (1 << AttackVector::UserUser as u8)
+            | ((HOSTS_GUESTS as u8) << AttackVector::GuestHost as u8)
+            | ((HOSTS_GUESTS as u8) << AttackVector::GuestGuest as u8),
         smt: SmtMitigations::Auto,
     };
 

@@ -77,6 +77,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6_stack::remove_namespace(net_ns_id);
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
+    tun_pi::remove_namespace(net_ns_id);
     iface::release_namespace(net_ns_id);
 }
 

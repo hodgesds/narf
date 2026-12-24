@@ -1204,6 +1204,14 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn euid(&self) -> Option<u32>;   // current_euid()
+fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
+fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
+fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
+pub trait NetNs: Send + Sync + Debug {
+    fn id(&self) -> u64;                 // 0: initial namespace
+    fn capable(&self, cap: u32) -> bool; // ns_capable(net->user_ns, cap), now
+}
 fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
     -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
@@ -1306,6 +1314,9 @@ mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
 the inode quota charge before publishing the node; overlayfs forwards all
 attributes to its upper directory. The default adapts legacy socket creators
 by applying ownership to the returned inode and propagating metadata errors.
+FUSE sends `FUSE_MKNOD` with the type and the mode and leaves the owner to the
+server; a reply with no node id, that of the root, or a node of another type is
+`EIO`. An error fails the `bind(2)` that asked for the node.
 
 `FileOps::read_with_options` receives a `ReadOptions { nonblocking }` snapshot
 for one invocation. The default delegates to `read`, preserving ordinary files.
@@ -1823,21 +1834,41 @@ by a child. Cgroup-namespace paths are relative to the namespace root and use
 `..` components for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
 `fork_thread_inherit(parent_tid, parent_tgid, child_tid)` inherits a creating
-thread's css-set override, while
-`attach_thread_by_path(path, parent_tid, parent_tgid, child_tid)` implements
-`CLONE_INTO_CGROUP|CLONE_THREAD`: the destination must share the source's
-threaded domain or the call fails with `EOPNOTSUPP`. `thread_exited(tid)`
+thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
+thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
+`CLONE_THREAD` the destination must share the source's threaded domain or the
+call fails with `EOPNOTSUPP`. `attach_by_path` and `attach_thread_by_path` are
+the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
 propagation are not yet provided.
+
+Moving a task needs write permission on the `cgroup.procs` of the common
+ancestor of the two cgroups, else `EACCES` (`cgroup_procs_write_permission`).
+A `cgroup.procs` or `cgroup.threads` write is judged by the credential and the
+cgroup namespace that the file was opened with, whoever writes; `clone_into` by
+those of the caller, who also needs write permission on `dst` itself. The
+credentials are the userspace crate's: `install_current_cred_hook` gives
+cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
+perms)`. `rmdir` ends a cgroup for good, however long a mount or a descriptor
+still shows it: a move into it and a `mkdir` in it are `ENODEV`. A refused move
+leaves the task charged where it was, whatever the limits there; moving a task
+that exits meanwhile is `ESRCH`.
+
+A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
+at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
+an open directory is comes from the directory itself (`cgroup_of_dir`), not
+from its path. `cgroup.events` changes are published for every cgroup2 mount in
+any mount namespace, by the mount's path and the path from the cgroup at its
+root.
 
 `cgroup2` mount options are the hierarchy's flags (`cgroupfs::root_flags`):
 `nsdelegate`, `favordynmods` and `memory_recursiveprot` are accepted, anything
 else is `EINVAL`. A mount or remount from the initial cgroup namespace sets
 the flags to exactly what it names; one from another namespace changes
-nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a writer
-inside a cgroup namespace gets `EPERM` writing any file of its namespace root
-but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
+nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a file
+opened inside a cgroup namespace gets `EPERM` for a write to any of its namespace
+root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
 `memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
@@ -4201,9 +4232,17 @@ removed, new ones created with `added(dev, n)` run for each
 (`rx_queue_add_kobject` → `rx_queue_default_mask`); other `queues/`
 entries are not touched. Ethernet
 interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
-also controls them through sockets, ioctl, and rtnetlink); `/dev/net/tun` is
-reserved for a future implemented TUN/TAP backend and is not synthesized as an
-inert device.
+also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
+(`devfs_misc::DevTun`, mode 0666) makes a file per open, which keeps the
+opener's network namespace (`IoctlContext::net_ns`). The device core is reached
+through `install_tun_hooks(TunHooks { set_iff, detach, read, write,
+set_persist, set_owner_group, readable })`: `set_iff(name, flags,
+&TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
+who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
+device by that id until its last close calls `detach(id)`. A file without a
+device answers EBADFD, a second `TUNSETIFF` EEXIST; `TUNSETOWNER` and
+`TUNSETGROUP` take ids of the caller's user namespace (`make_kuid`, EINVAL
+without a mapping).
 The bounded boot udev replay begins at the first completed late device
 projection and never advances past already-queued ADD events when another
 projection completes. This lets independently registered DRM and block

@@ -1428,6 +1428,26 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.fsuid()
     }
 
+    fn euid(&self) -> Option<u32> {
+        self.inner.euid()
+    }
+
+    fn in_egroup(&self, gid: u32) -> bool {
+        self.inner.in_egroup(gid)
+    }
+
+    fn make_kuid(&self, uid: u32) -> Option<u32> {
+        self.inner.make_kuid(uid)
+    }
+
+    fn make_kgid(&self, gid: u32) -> Option<u32> {
+        self.inner.make_kgid(gid)
+    }
+
+    fn net_ns(&self) -> Option<Arc<dyn crate::NetNs>> {
+        self.inner.net_ns()
+    }
+
     fn pin_user_pages(
         &self,
         address: u64,

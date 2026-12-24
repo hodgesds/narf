@@ -749,8 +749,9 @@ fn smoke_scheduler_poll_return_affinity_move_rebases_vruntime() -> TestResult {
     };
     let me = narf_lib::percpu::current_cpu();
     let slice = crate::EEVDF_BASE_SLICE;
-    crate::bump_vfloor(me, 64 * slice);
-    let floor = crate::vfloor(me);
+    let class = crate::tunables::default_class();
+    crate::bump_vfloor(me, class, 64 * slice);
+    let floor = crate::vfloor(me, class);
     let pinned = Affinity::pinned(CpuId(me as u32));
     let cases = [
         (source.0, floor + 16 * slice, floor + slice),

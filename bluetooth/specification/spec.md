@@ -357,7 +357,12 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `pump::disconnect` (issue #1527: HCI_Disconnect by handle, reason
   0x13, resolved by the Disconnection Complete event).
 - `mgmt` — the Linux Bluetooth Management API
-  (`HCI_CHANNEL_CONTROL`, issue #815). Set-mode ops issue real
+  (`HCI_CHANNEL_CONTROL`, issue #815). `mgmt::handle_from(command, trusted)`
+  serves the sockets (`mgmt::handle` is the trusted form): a socket that was
+  not bound with `CAP_NET_ADMIN` gets the read-only commands Linux marks
+  `HCI_MGMT_UNTRUSTED` and PERMISSION_DENIED for the others, READ_COMMANDS
+  lists what that socket may use, and the socket layer queues to it only the
+  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. Set-mode ops issue real
   HCI through the controller transport and record the setting
   only once the controller accepts it: power on/off (HCI_Reset +
   event mask + identity refresh + re-apply of every recorded

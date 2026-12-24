@@ -1244,6 +1244,17 @@ pub trait RemoteMm: Send + Sync + core::fmt::Debug {
     fn identity(&self) -> u64;
 }
 
+/// The network namespace of an ioctl's or an open's caller
+/// ([`IoctlContext::net_ns`]), kept by a file that belongs to it (Linux
+/// `get_net(current->nsproxy->net_ns)`).
+pub trait NetNs: Send + Sync + core::fmt::Debug {
+    /// Its id in the network layer; 0 is the initial namespace.
+    fn id(&self) -> u64;
+    /// Linux `ns_capable(net->user_ns, cap)` for the task that is calling
+    /// now, which need not be the one that opened the file.
+    fn capable(&self, cap: u32) -> bool;
+}
+
 /// `read(2)` and `write(2)` of a file whose requests hold pointers to other
 /// memory of the caller's, like `/dev/sg*`: it gets the caller's buffer as it
 /// is, and the memory through `context`. Both return a count, or an errno;
@@ -1286,6 +1297,30 @@ pub trait IoctlContext: Sync {
     /// key claim is recorded for. `None` when the context has no task
     /// credentials (no claim then matches).
     fn fsuid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_euid()`, as an id of the initial user namespace. `None`
+    /// when the context has no task credentials.
+    fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
+    /// one of its supplementary groups. Fail-closed default.
+    fn in_egroup(&self, _gid: u32) -> bool {
+        false
+    }
+    /// Linux `make_kuid(current_user_ns(), uid)`: the caller's `uid` as an
+    /// id of the initial user namespace; `None` for one with no mapping.
+    fn make_kuid(&self, _uid: u32) -> Option<u32> {
+        None
+    }
+    /// Linux `make_kgid(current_user_ns(), gid)`; see [`Self::make_kuid`].
+    fn make_kgid(&self, _gid: u32) -> Option<u32> {
+        None
+    }
+    /// The calling task's network namespace. `None` when the context has no
+    /// task.
+    fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         None
     }
     /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by
@@ -3782,9 +3817,8 @@ pub trait DirOps: Send + Sync {
 
     /// Create an S_IFSOCK node named `name` (the inode Linux materialises
     /// for a pathname AF_UNIX `bind()`), with the given permission bits.
-    /// Default: unsupported — filesystems that can't hold a socket inode
-    /// leave the bound path invisible (`bind` still succeeds; connection
-    /// routing is independent of this node). tmpfs/memfs override it.
+    /// Default: unsupported — `bind` to a pathname on a filesystem that can't
+    /// hold a socket inode fails with EPERM.
     fn create_socket<'a>(&'a self, _name: &'a str, _perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
@@ -8747,6 +8781,35 @@ pub fn mount_flags_of(id: u64) -> Option<u64> {
         .filter_map(|ns| ns.upgrade())
         .collect();
     private.iter().find_map(|ns| ns.store().flags_of(id))
+}
+
+/// Every mount, in any mount namespace, of a filesystem called `name`, with its
+/// path. The copies of one that other namespaces have at the same path count
+/// once.
+#[cfg(feature = "cgroup")]
+pub(crate) fn mounts_of_type(name: &str) -> Vec<(String, Arc<dyn FsInstance>)> {
+    let mut found: Vec<(String, Arc<dyn FsInstance>)> = Vec::new();
+    let mut collect = |registry: &VfsRegistry| {
+        for mount in registry.inner.lock().iter() {
+            if mount.fs.name() == name
+                && !found
+                    .iter()
+                    .any(|(path, fs)| *path == mount.path && Arc::ptr_eq(fs, &mount.fs))
+            {
+                found.push((mount.path.clone(), mount.fs.clone()));
+            }
+        }
+    };
+    collect(&REGISTRY);
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    for ns in private {
+        collect(ns.store());
+    }
+    found
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.

@@ -391,7 +391,8 @@ pub const mitigations::ARCH_HAS_ATTACK_VECTORS: bool; // x86_64 only
 pub enum mitigations::Unsupported<'a> { Value(&'a str), Option(&'a str) } // Display: Linux's pr_crit text
 pub struct mitigations::Mitigations { /* global option, vector mask, SMT */ }
 impl mitigations::Mitigations {
-    pub const DEFAULT: Self; // auto; user_kernel + user_user; SMT auto
+    // auto; user_kernel + user_user, on x86_64 guest_host + guest_guest; SMT auto
+    pub const DEFAULT: Self;
     /// One `mitigations=<arg>` on top of the earlier ones.
     pub fn apply<'a>(&mut self, arg: &'a str, attack_vectors: bool)
         -> Result<(), mitigations::Unsupported<'a>>;
@@ -419,7 +420,7 @@ pub fn mitigations::cpu_attack_vector_mitigated(vector: mitigations::AttackVecto
 /// `should_mitigate_vuln`, `spectre_v2_select_mitigation` and
 /// `spectre_v2_user_select_mitigation` for their `auto` commands.
 #[cfg(target_arch = "x86_64")]
-pub enum x86_64::spec_ctrl::Bug { SpectreV2, SpectreV2User, SpecStoreBypass }
+pub enum x86_64::spec_ctrl::Bug { SpectreV2, SpectreV2User, SpecStoreBypass, Mds, L1tf }
 #[cfg(target_arch = "x86_64")]
 pub fn x86_64::spec_ctrl::should_mitigate_vuln(
     bug: x86_64::spec_ctrl::Bug,
@@ -1001,6 +1002,13 @@ pub mod kernel_fpu {
   verified on this CPU", which under `mitigations=off` is an empty one. A
   control the selection leaves out is still owned by the baseline and is
   cleared, never left as firmware set it.
+- **A guest entry and exit carry the speculation barriers the CPU needs.**
+  Both `svm::Vcpu::run_once` and the VMX run paths go through
+  `x86_64::guest_spec::GuestEntry`: `begin` before any host MSR is swapped,
+  `finish` right after the exit and before host interrupts open. The entry
+  assembly clears the CPU's buffers after its last access to host data, and
+  the exit assembly fills the return stack before its first `RET`. See
+  `cpu-security.md`.
 - **The boot CPU's speculation MSRs survive a system sleep.**
   `s3_resume::save_resume_context` saves Linux's `pm_save_spec_msr` list
   (`x86_64::pm_msr`) and `s3_wake_continuation` writes it back before the

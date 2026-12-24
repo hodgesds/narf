@@ -27,6 +27,7 @@ pub mod domain_fault;
 pub mod ept;
 pub mod errata;
 pub mod fred;
+pub(crate) mod guest_spec;
 pub mod hfi;
 pub mod hwrng;
 pub mod hypervisor;

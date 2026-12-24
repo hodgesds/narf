@@ -835,6 +835,56 @@ fn smoke_cgroup_pids() -> TestResult {
 #[cfg(feature = "cgroup-pids")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_pids);
 
+/// A move that is refused leaves the process charged where it was, on every
+/// level, also when the limit there would not let it in again.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
+    const PID: u64 = 4_100_000_011;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    with_root_controller("pids", "t_pids_move", |cg| {
+        let result = (|| {
+            write_attr(cg, "cgroup.subtree_control", b"+pids")
+                .map_err(|()| "enabling pids in the parent failed")?;
+            let (a, b) = match (poll_once(cg.mkdir("a")), poll_once(cg.mkdir("b"))) {
+                (Some(Ok(a)), Some(Ok(b))) => (a, b),
+                _ => return Err("mkdir of the children failed"),
+            };
+            attach_pid(&a, PID).map_err(|()| "attaching the pid failed")?;
+            for dir in [&a, &b] {
+                write_attr(dir, "pids.max", b"0").map_err(|()| "setting pids.max failed")?;
+            }
+            if attach_pid(&b, PID).is_ok() {
+                return Err("a move past pids.max was not refused");
+            }
+            let charged =
+                |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current").unwrap_or_default();
+            if charged(cg).trim() != "1" || charged(&a).trim() != "1" {
+                return Err("a refused move lost the charge of the old cgroup");
+            }
+            if charged(&b).trim() != "0" {
+                return Err("a refused move charged the new cgroup");
+            }
+            task_exited(PID);
+            if charged(cg).trim() != "0" || charged(&a).trim() != "0" {
+                return Err("the exit did not take the charge back");
+            }
+            Ok(())
+        })();
+        task_exited(PID);
+        let _ = poll_once(cg.rmdir("a"));
+        let _ = poll_once(cg.rmdir("b"));
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(msg),
+        }
+    })
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_pids_refused_move_keeps_the_charge
+);
+
 #[cfg(feature = "cgroup-misc")]
 fn smoke_cgroup_misc() -> TestResult {
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::misc::MiscController));
@@ -3484,6 +3534,273 @@ fn smoke_cgroup_events_inotify_reaches_every_mount_point() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_events_inotify_reaches_every_mount_point
+);
+
+/// A mount made in a cgroup namespace starts at the namespace's root, and a
+/// watch on a `cgroup.events` there is told of its changes by the name that
+/// the file has there, below whatever directory the mount namespace's tasks
+/// have as their root, for as long as the mount lives. A mount outlives its
+/// root's `rmdir`, but nothing is made in that cgroup any more.
+fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
+    use crate::cgroupfs::{cgroup_namespace_of, unshare_cgroup_ns};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    const READER: u64 = 3_300_000_721;
+    const PID: u64 = 3_300_000_722;
+    const POINT: &str = "/t-cgroup-pivot/sys/fs/cgroup";
+
+    fn record(path: &str) {
+        if path == "/t-cgroup-pivot/sys/fs/cgroup/t_evt_inner/cgroup.events" {
+            SEEN.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    SEEN.store(0, Ordering::Release);
+    crate::set_modify_notifier(record);
+    let root = root_dir();
+    let result = (|| {
+        let top = match poll_once(root.mkdir("t_evt_ns")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir t_evt_ns failed"),
+        };
+        let inner = match poll_once(top.mkdir("t_evt_inner")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir t_evt_ns/t_evt_inner failed"),
+        };
+        attach_pid(&top, READER).map_err(|()| "attaching the namespace's process failed")?;
+        unshare_cgroup_ns(READER);
+        let mount_ns = crate::MountNamespace::snapshot_global();
+        let fs = Arc::new(CgroupFs::in_namespace(&cgroup_namespace_of(READER)));
+        mount_ns
+            .mount_arc(&crate::bootstrap_mount_authority(), POINT, fs.clone())
+            .map_err(|_| "mounting cgroup2 in the mount namespace failed")?;
+        let shown = fs.root();
+        if shown.ino() != top.ino() || shown.lookup_dir("t_evt_ns").is_some() {
+            return Err("the mount does not start at the namespace's root");
+        }
+        if shown.lookup_dir("t_evt_inner").map(|dir| dir.ino()) != Some(inner.ino()) {
+            return Err("a cgroup below the namespace's root is missing from the mount");
+        }
+        attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
+        let populated = SEEN.load(Ordering::Acquire);
+        task_exited(PID);
+        let emptied = SEEN.load(Ordering::Acquire);
+        if populated == 0 || emptied <= populated {
+            return Err("a populated change was not published under the mount's own name");
+        }
+        mount_ns
+            .unmount(POINT)
+            .map_err(|_| "unmounting cgroup2 failed")?;
+        attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
+        if SEEN.load(Ordering::Acquire) != emptied {
+            return Err("a change was published for a mount that is gone");
+        }
+        task_exited(PID);
+        if poll_once(root.rmdir("t_evt_ns")) != Some(Err(FsError::Busy)) {
+            return Err("a cgroup with a child or a process was removed");
+        }
+        task_exited(READER);
+        if poll_once(shown.rmdir("t_evt_inner")) != Some(Ok(()))
+            || poll_once(root.rmdir("t_evt_ns")) != Some(Ok(()))
+        {
+            return Err("the emptied cgroups could not be removed");
+        }
+        if !matches!(
+            poll_once(shown.mkdir("t_evt_late")),
+            Some(Err(FsError::NoDevice))
+        ) {
+            return Err("a cgroup was made in one that is gone");
+        }
+        // The file is still there to be opened, as through a descriptor.
+        let procs = shown
+            .lookup("cgroup.procs")
+            .ok_or("cgroup.procs is missing")?;
+        let pid = PID.to_string();
+        if poll_once(procs.write(0, pid.as_bytes())) != Some(Err(FsError::NoDevice))
+            || crate::cgroupfs::task_cgroup(PID).is_some()
+        {
+            return Err("a process was put into a cgroup that is gone");
+        }
+        Ok(())
+    })();
+    task_exited(PID);
+    task_exited(READER);
+    if let Some(top) = root.lookup_dir("t_evt_ns") {
+        let _ = poll_once(top.rmdir("t_evt_inner"));
+    }
+    let _ = poll_once(root.rmdir("t_evt_ns"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_namespace_mount_root_and_events
+);
+
+/// A `cgroup.threads` write needs write permission on the `cgroup.procs` of
+/// the common ancestor, and it is the opener's that counts.
+fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
+    use crate::cgroupfs::{
+        __test_swap_current_cred_hook, fork_thread_inherit, thread_exited, Credential,
+    };
+    const UID: u32 = 1000;
+    const PID: u64 = 3_300_000_731;
+    const TID: u64 = 3_300_000_732;
+
+    struct User;
+    impl Credential for User {
+        fn may_write(&self, uid: u32, _gid: u32, perms: u16) -> bool {
+            uid == UID && perms & 0o200 != 0
+        }
+    }
+    fn user() -> Arc<dyn Credential> {
+        Arc::new(User)
+    }
+
+    let root = root_dir();
+    let result = (|| {
+        let dom = match poll_once(root.mkdir("t_thr_perm")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir of the thread root failed"),
+        };
+        let (from, to) = match (poll_once(dom.mkdir("from")), poll_once(dom.mkdir("to"))) {
+            (Some(Ok(from)), Some(Ok(to))) => (from, to),
+            _ => return Err("mkdir of the threaded cgroups failed"),
+        };
+        for dir in [&from, &to] {
+            write_attr(dir, "cgroup.type", b"threaded")
+                .map_err(|()| "a cgroup could not become threaded")?;
+            dir.set_dir_owners(UID, UID);
+        }
+        attach_pid(&dom, PID).map_err(|()| "attaching the process failed")?;
+        fork_thread_inherit(PID, PID, TID);
+        let tid = TID.to_string();
+        write_attr(&from, "cgroup.threads", tid.as_bytes())
+            .map_err(|()| "the kernel could not move a thread")?;
+
+        let file = to
+            .lookup("cgroup.threads")
+            .ok_or("cgroup.threads is missing")?;
+        if !matches!(file.open_instance_checked(false), Ok(None)) {
+            return Err("an open for reading made a file of its own");
+        }
+        let saved = __test_swap_current_cred_hook(Some(user));
+        let opened = file.open_instance_checked(true);
+        __test_swap_current_cred_hook(saved);
+        let Ok(Some(opened)) = opened else {
+            return Err("an open for writing did not keep who opened it");
+        };
+        if poll_once(opened.write(0, tid.as_bytes())) != Some(Err(FsError::PermissionDenied)) {
+            return Err("a thread moved without write permission on the common ancestor");
+        }
+        dom.set_dir_owners(UID, UID);
+        if !matches!(poll_once(opened.write(0, tid.as_bytes())), Some(Ok(_))) {
+            return Err("the owner of the common ancestor could not move a thread");
+        }
+        Ok(())
+    })();
+    thread_exited(TID);
+    task_exited(PID);
+    if let Some(dom) = root.lookup_dir("t_thr_perm") {
+        let _ = poll_once(dom.rmdir("from"));
+        let _ = poll_once(dom.rmdir("to"));
+    }
+    let _ = poll_once(root.rmdir("t_thr_perm"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_threads_write_needs_the_common_ancestor
+);
+
+/// A task that exits while its move is being decided is not placed again: the
+/// write is `ESRCH`, for a thread and for a process.
+fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
+    use crate::cgroupfs::{
+        __test_swap_current_cred_hook, fork_thread_inherit, task_cgroup, thread_exited, Credential,
+        CurrentCredHook,
+    };
+    const PID: u64 = 3_300_000_741;
+    const TID: u64 = 3_300_000_742;
+
+    /// Has every permission, and is asked for it just when a task exits.
+    struct AskedAtExit(fn());
+    impl Credential for AskedAtExit {
+        fn may_write(&self, _uid: u32, _gid: u32, _perms: u16) -> bool {
+            (self.0)();
+            true
+        }
+    }
+    fn thread_exits() -> Arc<dyn Credential> {
+        Arc::new(AskedAtExit(|| thread_exited(TID)))
+    }
+    fn process_exits() -> Arc<dyn Credential> {
+        Arc::new(AskedAtExit(|| task_exited(PID)))
+    }
+    fn write_as(
+        dir: &Arc<dyn DirOps>,
+        name: &str,
+        id: u64,
+        hook: CurrentCredHook,
+    ) -> Option<Result<usize, FsError>> {
+        let file = dir.lookup(name)?;
+        let saved = __test_swap_current_cred_hook(Some(hook));
+        let opened = file.open_instance_checked(true);
+        __test_swap_current_cred_hook(saved);
+        let opened = opened.ok()??;
+        poll_once(opened.write(0, id.to_string().as_bytes()))
+    }
+
+    let root = root_dir();
+    let result = (|| {
+        let dom = match poll_once(root.mkdir("t_exit_move")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir of the thread root failed"),
+        };
+        let (from, to) = match (poll_once(dom.mkdir("from")), poll_once(dom.mkdir("to"))) {
+            (Some(Ok(from)), Some(Ok(to))) => (from, to),
+            _ => return Err("mkdir of the threaded cgroups failed"),
+        };
+        for dir in [&from, &to] {
+            write_attr(dir, "cgroup.type", b"threaded")
+                .map_err(|()| "a cgroup could not become threaded")?;
+        }
+        attach_pid(&dom, PID).map_err(|()| "attaching the process failed")?;
+        fork_thread_inherit(PID, PID, TID);
+        write_attr(&from, "cgroup.threads", TID.to_string().as_bytes())
+            .map_err(|()| "moving the thread failed")?;
+
+        if write_as(&to, "cgroup.threads", TID, thread_exits) != Some(Err(FsError::NoSuchProcess)) {
+            return Err("moving a thread that exited was not ESRCH");
+        }
+        if write_as(&to, "cgroup.procs", PID, process_exits) != Some(Err(FsError::NoSuchProcess)) {
+            return Err("moving a process that exited was not ESRCH");
+        }
+        if task_cgroup(PID).is_some() || read_attr(&to, "cgroup.threads").as_deref() != Some("") {
+            return Err("a task that exited was placed again");
+        }
+        Ok(())
+    })();
+    thread_exited(TID);
+    task_exited(PID);
+    if let Some(dom) = root.lookup_dir("t_exit_move") {
+        let _ = poll_once(dom.rmdir("from"));
+        let _ = poll_once(dom.rmdir("to"));
+    }
+    let _ = poll_once(root.rmdir("t_exit_move"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_move_of_a_task_that_exits
 );
 
 fn smoke_clone_thread_cgroup_domain_rules() -> TestResult {

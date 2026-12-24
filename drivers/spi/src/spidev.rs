@@ -103,8 +103,12 @@ pub mod mode {
     pub const TX_OCTAL: u32 = 1 << 13;
     pub const RX_OCTAL: u32 = 1 << 14;
     pub const THREE_WIRE_HIZ: u32 = 1 << 15;
-    /// `SPI_MODE_USER_MASK`: bits userspace may set via spidev.
-    pub const USER_MASK: u32 = CPHA
+    pub const RX_CPHA_FLIP: u32 = 1 << 16;
+    pub const MOSI_IDLE_LOW: u32 = 1 << 17;
+    pub const MOSI_IDLE_HIGH: u32 = 1 << 18;
+    /// `SPI_MODE_MASK` of `spidev.c`: the bits its write ioctls take.
+    /// `CS_WORD` and `MOSI_IDLE_HIGH` are not among them.
+    pub const MASK: u32 = CPHA
         | CPOL
         | CS_HIGH
         | LSB_FIRST
@@ -114,20 +118,21 @@ pub mod mode {
         | READY
         | TX_DUAL
         | TX_QUAD
+        | TX_OCTAL
         | RX_DUAL
         | RX_QUAD
-        | CS_WORD
-        | TX_OCTAL
         | RX_OCTAL
-        | THREE_WIRE_HIZ;
+        | RX_CPHA_FLIP
+        | THREE_WIRE_HIZ
+        | MOSI_IDLE_LOW;
 }
 
 /// Why a mode/transfer was refused. Linux returns `-EINVAL`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SpidevError {
     ShortBuffer,
-    /// Mode bits outside `SPI_MODE_USER_MASK`, or dual+quad+octal
-    /// set for the same direction.
+    /// Mode bits outside `SPI_MODE_MASK`, dual and quad set for the
+    /// same direction, or 3-wire with more than one data line.
     InvalidMode,
     /// `bits_per_word` neither 0 (default) nor 4..=32, or an
     /// nbits value other than 0/1/2/4/8.
@@ -135,16 +140,22 @@ pub enum SpidevError {
 }
 
 /// Validate a `SPI_IOC_WR_MODE32` value the way `spidev_ioctl`
-/// does (`mode & ~SPI_MODE_USER_MASK` is `-EINVAL`), plus the
-/// spi-core rule that a direction carries at most one of
-/// dual/quad/octal.
+/// does (`mode & ~SPI_MODE_MASK` is `-EINVAL`), plus the two rules of
+/// `__spi_setup` that need no controller: a direction carries at most
+/// one of dual and quad (octal is not counted), and 3-wire carries no
+/// dual, quad or octal at all. Its third, on the two MOSI idle levels,
+/// can't arise here: `MOSI_IDLE_HIGH` is outside the mask.
 pub fn validate_mode(mode_bits: u32) -> Result<(), SpidevError> {
-    if mode_bits & !mode::USER_MASK != 0 {
+    if mode_bits & !mode::MASK != 0 {
         return Err(SpidevError::InvalidMode);
     }
-    let tx = mode_bits & (mode::TX_DUAL | mode::TX_QUAD | mode::TX_OCTAL);
-    let rx = mode_bits & (mode::RX_DUAL | mode::RX_QUAD | mode::RX_OCTAL);
+    let tx = mode_bits & (mode::TX_DUAL | mode::TX_QUAD);
+    let rx = mode_bits & (mode::RX_DUAL | mode::RX_QUAD);
     if tx.count_ones() > 1 || rx.count_ones() > 1 {
+        return Err(SpidevError::InvalidMode);
+    }
+    let wide = tx | rx | (mode_bits & (mode::TX_OCTAL | mode::RX_OCTAL));
+    if mode_bits & mode::THREE_WIRE != 0 && wide != 0 {
         return Err(SpidevError::InvalidMode);
     }
     Ok(())
@@ -251,13 +262,30 @@ mod tests {
     kernel_test_in!("drivers-spi", smoke_spidev_ioctl_numbers);
 
     fn smoke_spidev_mode_validation() -> TestResult {
-        if validate_mode(mode::CPOL | mode::CPHA | mode::TX_QUAD).is_err()
-            || validate_mode(1 << 16).is_err()
-            || validate_mode(mode::TX_DUAL | mode::TX_QUAD).is_err()
-            || validate_mode(mode::RX_QUAD | mode::RX_OCTAL).is_err()
-            || validate_mode(mode::TX_QUAD | mode::RX_QUAD).is_err()
-        {
-            return TestResult::Fail("spidev mode validation differs from Linux");
+        for accepted in [
+            mode::CPOL | mode::CPHA | mode::TX_QUAD,
+            mode::TX_QUAD | mode::RX_QUAD,
+            mode::RX_QUAD | mode::RX_OCTAL,
+            mode::THREE_WIRE | mode::THREE_WIRE_HIZ,
+            mode::RX_CPHA_FLIP,
+            mode::MOSI_IDLE_LOW,
+        ] {
+            if validate_mode(accepted).is_err() {
+                return TestResult::Fail("spidev refused a mode Linux accepts");
+            }
+        }
+        for refused in [
+            mode::TX_DUAL | mode::TX_QUAD,
+            mode::RX_DUAL | mode::RX_QUAD,
+            mode::THREE_WIRE | mode::RX_DUAL,
+            mode::THREE_WIRE | mode::TX_OCTAL,
+            mode::CS_WORD,
+            mode::MOSI_IDLE_HIGH,
+            1 << 19,
+        ] {
+            if validate_mode(refused) != Err(SpidevError::InvalidMode) {
+                return TestResult::Fail("spidev accepted a mode Linux refuses");
+            }
         }
         if spi_mode_of(0) != SpiMode::Mode0
             || spi_mode_of(mode::CPHA) != SpiMode::Mode1

@@ -517,7 +517,19 @@ fn install_procfs_net_hooks() {
     });
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
-        set_iff: |name, flags| narf_net::tun_pi::tun_set_iff(name, flags, 0),
+        set_iff: |name, flags, caller| {
+            narf_net::tun_pi::tun_set_iff(
+                name,
+                flags,
+                &narf_net::tun_pi::TunCaller {
+                    net_ns_id: caller.net_ns_id,
+                    net_admin: caller.net_admin,
+                    euid: caller.euid,
+                    in_egroup: caller.in_egroup,
+                },
+            )
+        },
+        detach: narf_net::tun_pi::tun_detach,
         read: narf_net::tun_pi::tun_read,
         write: narf_net::tun_pi::tun_write,
         set_persist: narf_net::tun_pi::tun_set_persist,
