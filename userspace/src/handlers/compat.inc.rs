@@ -4656,6 +4656,18 @@ impl crate::elf::ExecBytes for ExecSource {
     }
 }
 
+/// `AT_SYMLINK_NOFOLLOW` and `AT_EXECVE_CHECK` of `execveat`.
+const AT_EXEC_NOFOLLOW: u64 = 0x100;
+const AT_EXECVE_CHECK: u64 = 0x10000;
+
+/// Whether `walked`, whose final link was not followed, names a symlink, one of
+/// procfs too. Apart, for the sake of the stack.
+#[inline(never)]
+fn names_a_symlink(walked: &CheckedPath) -> bool {
+    let link = narf_filesystem::FileType::Symlink;
+    stat_ino_path_dir_aware_ext(walked, false).is_ok_and(|(stat, ..)| stat.mode.file_type == link)
+}
+
 /// Shared execve body: `path_owned` is the already-resolved (kernel-side)
 /// pathname of the image; `argv_uptr`/`envp_uptr` are the user vectors.
 /// `image_override`, when `Some`, supplies the ELF image directly (skipping
@@ -4663,6 +4675,10 @@ impl crate::elf::ExecBytes for ExecSource {
 /// pathless fd (a memfd; systemd fexecve's its sd-executor from a sealed
 /// memfd copy). `path_owned` is then just a label.
 /// `start` is where the walk of `path_owned` starts.
+/// `flags` are those of `execveat`. With `AT_EXECVE_CHECK` (`bprm->is_check`)
+/// the answer is whether the caller may execute the file, 0 or the errno, and
+/// nothing is executed. What the file holds is not looked at. With
+/// `AT_SYMLINK_NOFOLLOW` the path may not name a symlink.
 /// `sys_execve` (path from user) and `sys_execveat` (dirfd/AT_EMPTY_PATH)
 /// funnel through here.
 fn do_execve_resolved(
@@ -4672,7 +4688,9 @@ fn do_execve_resolved(
     argv_uptr: u64,
     envp_uptr: u64,
     mut image_override: Option<ExecOverride>,
+    flags: u64,
 ) {
+    let check = flags & AT_EXECVE_CHECK != 0;
     // `fs/exec.c::do_execveat_common`, before the binary is even opened:
     //
     //     if ((current->flags & PF_NPROC_EXCEEDED) &&
@@ -4738,6 +4756,12 @@ fn do_execve_resolved(
         if !anchored && !path_owned.starts_with('/') {
             path_owned = resolve_from_pin_user(task, &path_owned);
         }
+        // `do_open_execat` walks without LOOKUP_FOLLOW, and `may_open` refuses
+        // the link that the walk ends at, one of procfs too.
+        if flags & AT_EXEC_NOFOLLOW != 0 && names_a_symlink(&walked) {
+            ctx.set_return(errno_ret(ELOOP));
+            return;
+        }
 
         // `/proc/<pid>/exe` is a magic link to the process's executable
         // (`proc_exe_link` -> `mm->exe_file`); following it does not re-walk
@@ -4761,7 +4785,7 @@ fn do_execve_resolved(
             }
         };
         if let Some((owner, link)) = walked.open_link() {
-            match read_linked_image(task, owner, link) {
+            match read_linked_image(task, owner, link, check) {
                 Ok(image) => image_override = image,
                 Err(errno) => {
                     ctx.set_return(errno_ret(errno));
@@ -4812,7 +4836,8 @@ fn do_execve_resolved(
     let envp_refs: alloc::vec::Vec<&str> = envp_strs.iter().map(|s| s.as_str()).collect();
 
     // Open the image that a walk led to and read its sniffing
-    // prefix. Returns the opened file, or a negative errno on failure. The errno
+    // prefix. Returns the opened file, or a negative errno on failure (0 where
+    // there was only a `check` to make). The errno
     // distinction is load-bearing: `execvp(3)` PATH-searches by execve'ing
     // each candidate and treating -ENOENT as "try the next dir" but -EINVAL/
     // -EIO as fatal. Returning EINVAL for a not-found path (the old behaviour)
@@ -4949,6 +4974,10 @@ fn do_execve_resolved(
         // `do_open_execat` -> `exe_file_deny_write_access`.
         let active = mount_active_at(current_task_id(), ep);
         let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
+        // `bprm_execve`: `if (retval || bprm->is_check) goto out;`.
+        if check {
+            return Err(0);
+        }
         let file_size = stat.size as usize;
         if file_size == 0 {
             return Err(-ENOEXEC); // ENOEXEC — empty file is not an executable
@@ -5041,6 +5070,10 @@ fn do_execve_resolved(
     // filesystem path). Skip path resolution + shebang — a fexecve'd image is
     // a real binary, and argv[0] is whatever the caller passed.
     if let Some(image) = image_override {
+        if check {
+            ctx.set_return(SyscallReturn::ok(0));
+            return;
+        }
         if crate::elf::ExecBytes::size(&image.source) < 64 {
             // Too small to be a valid ELF → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));
@@ -6019,7 +6052,8 @@ pub(crate) fn may_exec_inode(
 /// The image in the open file that `link` of `owner` leads to (for
 /// `execveat(fd,"", AT_EMPTY_PATH)` on a pathless fd such as a memfd, and for a
 /// program whose name is gone). Returns None if the fd isn't open, or a file
-/// that is on no mount isn't readable or is empty.
+/// that is on no mount can't be read. For a `check` (`AT_EXECVE_CHECK`) it is
+/// not read.
 ///
 /// `Err` is the positive errno of a file that the calling `task` may not
 /// execute.
@@ -6027,6 +6061,7 @@ pub(crate) fn read_linked_image(
     task: u64,
     owner: u64,
     link: OpenLink,
+    check: bool,
 ) -> Result<Option<ExecOverride>, i64> {
     let Some((ops, description)) = linked_file(owner, link) else {
         return Ok(None);
@@ -6042,13 +6077,14 @@ pub(crate) fn read_linked_image(
     may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
     let run = crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
-    Ok(read_file_image(ops, &description, run))
+    Ok(read_file_image(ops, &description, run, check))
 }
 
 fn read_file_image(
     ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     description: &crate::fd::OpenFileDescription,
     run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    check: bool,
 ) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
@@ -6064,8 +6100,8 @@ fn read_file_image(
         opened: Some(opened),
     };
     // A file of a mounted filesystem is read as it is needed, like one that a
-    // path leads to.
-    if !crate::landlock::is_internal(&*ops) {
+    // path leads to. For a check nobody reads it.
+    if check || !crate::landlock::is_internal(&*ops) {
         let size = ops.stat().size;
         return Some(ExecOverride {
             source: ExecSource::File { ops, size },
@@ -6073,7 +6109,7 @@ fn read_file_image(
         });
     }
     let size = ops.stat().size as usize;
-    if size == 0 || size > 64 * 1024 * 1024 {
+    if size > 64 * 1024 * 1024 {
         return None;
     }
     let epoch = crate::mapped_file::read_epoch();
@@ -6098,14 +6134,11 @@ fn read_file_image(
     }
     buf.truncate(off);
     crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-    if buf.len() < 64 {
-        None
-    } else {
-        Some(ExecOverride {
-            source: ExecSource::Mem(buf),
-            file,
-        })
-    }
+    // What is too short for a program the caller finds out (ENOEXEC).
+    Some(ExecOverride {
+        source: ExecSource::Mem(buf),
+        file,
+    })
 }
 
 /// Parse a NUL-separated user-supplied string pack into a Vec of

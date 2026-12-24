@@ -2394,6 +2394,10 @@ count only when that mount — for a descriptor's own file, the one it was opene
 on — is in the caller's mount namespace and its superblock belongs to the
 caller's user namespace or one above it (`mnt_may_suid`). `AT_EXECFN` retains
 the caller's spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
+With `AT_EXECVE_CHECK` it only answers whether the caller may execute the file
+(0 or the errno), without a look at what the file holds. With
+`AT_SYMLINK_NOFOLLOW` a path that names a symlink, one of procfs too, is `ELOOP`;
+a descriptor of a symlink itself always is.
 An image's `PT_INTERP` is opened the way `open_exec` opens it: under the
 caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
