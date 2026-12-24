@@ -1869,13 +1869,27 @@ mod tests {
             );
         }
         let entries = |at: usize| ENTRIES[at].load(Ordering::SeqCst);
+        // The ticks of the two CPUs: a test boot may run without timers.
+        let core = CpuMask::single(cpus[0]).with(cpus[1]);
+        let period = narf_time::ns_to_cycles(10_000_000);
+        let mut next_tick = 0;
+        let mut ticking = |done: &dyn Fn() -> bool| {
+            wait_for(|| {
+                let now = narf_time::now_cycles();
+                if now >= next_tick {
+                    next_tick = now.saturating_add(period);
+                    kick(&core);
+                }
+                done()
+            })
+        };
         // Each of the two goes on after the other did.
         let taken = (0..8).all(|turn| {
             let seen = entries(turn % 2);
-            wait_for(|| entries(turn % 2) != seen)
+            ticking(&|| entries(turn % 2) != seen)
         });
         STOP.store(true, Ordering::SeqCst);
-        let ended = wait_for(|| LEFT.load(Ordering::SeqCst) == 0);
+        let ended = ticking(&|| LEFT.load(Ordering::SeqCst) == 0);
         drop(cookies);
         retire(u64::MAX);
         if BESIDE.load(Ordering::SeqCst) != 0 {
