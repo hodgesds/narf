@@ -282,10 +282,12 @@ fn schedule_loss_probe(t: &mut Tcb, advancing_rto: bool) -> bool {
     {
         return false;
     }
+    // This runs for every segment sent: no walk over the whole flight.
+    let lone = t.retx_queue.len() == 1 && packets_out(t) == 1;
     let mut timeout = match t.rtt.valid {
         // "Add minimum RTO to account for delayed ack when there's one
         // outstanding packet."
-        true if packets_out(t) == 1 => (t.rtt.srtt_ns * 2).saturating_add(t.rtt.rto_min_ns),
+        true if lone => (t.rtt.srtt_ns * 2).saturating_add(t.rtt.rto_min_ns),
         true => (t.rtt.srtt_ns * 2).saturating_add(TIMEOUT_MIN_NS),
         false => RTO_INITIAL_NS,
     };
@@ -1689,6 +1691,7 @@ pub(crate) fn rto_sent(t: &mut Tcb, una: u32, refused: bool) {
             || sysctl::TCP_THIN_LINEAR_TIMEOUTS.load(Ordering::Relaxed) != 0)
         // `tcp_stream_is_thin`.
         && t.cong.ssthresh != INFINITE_SSTHRESH
+        && t.retx_queue.len() < 4
         && packets_out(t) < 4
         && t.rto_count <= THIN_LINEAR_RETRIES;
     if thin {
