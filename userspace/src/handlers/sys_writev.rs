@@ -307,7 +307,9 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
                 // (`unix_stream_sendmsg` `out_pipe`); a successful
                 // prefix returns its count with no signal.
                 if total == 0 {
-                    raise_signal_pending(task, 13);
+                    if endpoint.epipe_raises_sigpipe() {
+                        raise_signal_pending(task, 13);
+                    }
                     ctx.set_return(errno_ret(EPIPE));
                     return;
                 }

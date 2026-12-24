@@ -371,6 +371,15 @@ retain the sender's real uid/gid and pid captured at send time. This is
 independent of `NETLINK_PKTINFO`, so a caller requesting only packet info needs
 room for only that control record. Packet info precedes credentials, matching
 Linux netlink ancillary ordering; truncation follows normal `MSG_CTRUNC` rules.
+All that waits to be received on a netlink socket is charged at skb `truesize`
+against its `SO_RCVBUF`; an empty queue takes one message of any size. A
+unicast from another socket to a full queue waits, or returns `EAGAIN`
+(`netlink_attachskb`), and a receive or the receiver's close wakes its sender.
+A group message or a reply of the kernel that does not fit is lost, and the
+socket's next receive reports `ENOBUFS`, once until everything queued before
+was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
+handled one after the other, and a dump that starts with room is queued to its
+end. A datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
 Other tasks, including UID 0, acquire none. The caller remains responsible
 for selecting/loading the service executable and presenting stack authority;
 these APIs never infer a grant from a process name or UID.
@@ -1193,12 +1202,22 @@ State sampling and readiness publication are serialized per ring, so an older
 occupancy/close sample cannot replace a newer published level.
 Connected AF_UNIX `SOCK_SEQPACKET` and datagram socketpairs retain one record
 per send; receive consumes at most one record and reports truncation through
-the existing `MSG_TRUNC` result path. Per-record `SCM_RIGHTS` and
-`SCM_CREDENTIALS` remain associated with that record; credentials snapshot the
-sender's effective identity at send time. `SO_PEERCRED` snapshots connection
-identity at `connect`/`listen`/`socketpair`. Stored credentials are
-host-absolute and are translated into the receiving task's PID/user namespace,
-with unmapped uid/gid values reported as the overflow id.
+the existing `MSG_TRUNC` result path. Every record and every AF_UNIX datagram
+is charged at skb `truesize` to its sender until it is received or discarded:
+with `SO_SNDBUF` charged a send waits or returns `EAGAIN`, `POLL_OUT` returns
+once at most a quarter is charged (`unix_writable`), and a record over
+`SO_SNDBUF - 32` is `EMSGSIZE`. A datagram also waits while the receiver has
+more than 512 queued. A receive, a reconnect, a shutdown or the receiver's
+close wakes the sends of a socket that wait; one that finds no room again wakes
+nobody. A datagram to a receiver after its `shutdown(SHUT_RD)` is `EPIPE`.
+`EPIPE` from a socket raises `SIGPIPE` for `SOCK_STREAM` only, also from
+`write`, `writev`, `sendfile`, `splice` and an AIO write.
+Per-record `SCM_RIGHTS` and `SCM_CREDENTIALS` remain associated with that
+record; credentials snapshot the sender's effective identity at send time.
+`SO_PEERCRED` snapshots connection identity at `connect`/`listen`/`socketpair`.
+Stored credentials are host-absolute and are translated into the receiving
+task's PID/user namespace, with unmapped uid/gid values reported as the
+overflow id.
 Files sent with `SCM_RIGHTS` and not received yet are counted for the sending
 user, in all namespaces. A `sendmsg` with rights while that user has more in
 flight than the task's `RLIMIT_NOFILE` is `ETOOMANYREFS`, unless the task has
