@@ -1039,6 +1039,65 @@ kernel_test_in!(
     smoke_rtw8822ce_native_entropy_peer_deadline_and_current_power_close
 );
 
+/// `ieee80211_is_csa_in_progress`: no poll of the access point starts while a
+/// channel switch is on its way, also not while the retune waits for the TX
+/// queues. The monitor starts anew on the target.
+fn smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    let before = h.model(|io| {
+        io.retune_waits = 3;
+        io.packets.tx_publications
+    });
+    // The access point has left the channel, so its beacons are overdue. The
+    // switch runs with the watchdog, up to two seconds late.
+    let due = h.env.clock.fetch_add(2000, Ordering::AcqRel) + 2000;
+    {
+        let mut retained = h.lifecycle.retained.try_lock().unwrap();
+        let owner = retained.as_mut().unwrap();
+        let station = owner.station.as_deref_mut().unwrap();
+        station.switch_for_test(1, due);
+    }
+    let downlink = udp_ipv4(
+        AP,
+        OWN,
+        h.plan.server_ip,
+        h.plan.lease_ip,
+        4711,
+        9,
+        b"during the retune",
+    );
+    let wire = h.peer.lock().downlink(&downlink).unwrap();
+    h.model(|io| io.packets.receive(&wire, false, false));
+    if !complete(h.device.watchdog()) {
+        return TestResult::Fail("RTL8822CE channel switch did not run");
+    }
+    if h.closed()
+        || !h.device.link_up()
+        || h.model(|io| io.retuning || io.retune_waits != 0)
+        || h.model(|io| io.packets.tx_publications) != before
+    {
+        return TestResult::Fail("RTL8822CE channel switch was polled into a disconnect");
+    }
+    h.pump();
+    if !h.device.link_up() || !h.peer.lock().nulls.is_empty() {
+        return TestResult::Fail("RTL8822CE monitor did not start anew after the switch");
+    }
+    if !h.received().contains(&downlink) {
+        return TestResult::Fail("RTL8822CE retune lost a received frame");
+    }
+    h.env.clock.fetch_add(2000, Ordering::AcqRel);
+    h.pump();
+    if !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
+        return TestResult::Fail("RTL8822CE monitor stopped with the channel switch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/station",
+    smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end
+);
+
 fn smoke_rtw8822ce_native_rekey_missing_m3_expires_despite_fresh_beacons() -> TestResult {
     use narf_wireless::eapol::{
         KI_KEY_ACK, KI_KEY_MIC, KI_KEY_TYPE_PAIRWISE, KI_VERSION_HMAC_SHA1_AES,

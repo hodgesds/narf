@@ -2021,7 +2021,9 @@ impl State {
             }
         }
         self.service_tx_ba(io, now, caught_up).await?;
-        if self.pending.is_none()
+        // A retune takes no frame. Replies wait for its end.
+        if !self.retuning
+            && self.pending.is_none()
             && self.delivered_reply.is_none()
             && self.data_pending.is_empty()
             && self.data_drain.is_none()
@@ -2091,8 +2093,9 @@ impl State {
     /// `ieee80211_sta_work` for an open link: ask an access point that has gone
     /// quiet with a Null frame, and give up only when that gets no ACK.
     fn connection_poll(&mut self, io: &mut impl Io, now: u64) -> Result<(), Error> {
-        // `ieee80211_is_csa_in_progress`. The switch restarts the monitor.
-        if self.switch.is_some() {
+        // `ieee80211_is_csa_in_progress`: until the retune is done, which
+        // takes no frame either. The switch restarts the monitor.
+        if self.switch.is_some() || self.retuning {
             return Ok(());
         }
         let Some(monitor) = &mut self.monitor else {
@@ -2443,6 +2446,8 @@ impl State {
     ) -> Result<(), Error> {
         self.retuning = true;
         let mut quiet = false;
+        // Received by the link meanwhile. The next step hands it up.
+        let mut kept = Vec::new();
         for _ in 0..1000 {
             let g = grant.clone();
             if firmware_transport::enclosed(
@@ -2454,11 +2459,17 @@ impl State {
                 quiet = true;
                 break;
             }
-            self.poll(io).await?;
+            let frames = self.poll(io).await?;
+            if kept.len() < RX_POLL_BUDGET {
+                kept.extend(frames);
+            }
             self.environment.pause().await;
         }
         if !quiet {
             return Err(Error::Timeout);
+        }
+        for frame in kept.into_iter().rev() {
+            self.received.push_front(frame);
         }
         self.phase = Phase::Failed;
         self.rfk_channel = None;
@@ -2655,6 +2666,17 @@ impl State {
     }
     pub(super) fn channel(&self) -> u8 {
         self.channel
+    }
+    /// A channel switch that is due at `due`, without the signed record that
+    /// an announcement of another channel needs.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn switch_for_test(&mut self, channel: u8, due: u64) {
+        self.switch = Some(super::channel_policy::Switch {
+            channel,
+            grant: None,
+            due,
+            block: false,
+        });
     }
     /// The passive TX grant for joining or switching onto `channel`: `None`
     /// for an active primary (or without a policy snapshot, when nothing is

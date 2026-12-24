@@ -1326,8 +1326,10 @@ refuses it without a report. An ACK for any reported frame, a beacon or a probe
 response keeps the link. A data frame without a report counts for nothing. Two
 Null frames without an ACK, or 500 ms without a report, close the link as
 `Error::ConnectionLost`, event reason 4. Missed beacons also raise the CQM
-beacon-loss event. No poll starts while an announced channel switch waits; the
-switch restarts the monitor. After a switch that stops TX until the first beacon
+beacon-loss event. No poll starts while an announced channel switch waits or its
+retune runs (`ieee80211_is_csa_in_progress`); the switch restarts the monitor.
+During the retune replies and received frames wait in the station
+(`smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end`). After a switch that stops TX until the first beacon
 only that beacon ends a poll, as Linux drops frames of the stopped queues. No LPS
 window opens during a poll. The firmware beacon filter
 (`FW_FEATURE_BCN_FILTER`) is not used, so the host monitors the beacons.
