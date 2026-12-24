@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — the root of a mount namespace: where
-//! `pivot_root` and `mount --move` put it, and that no `..` leads out of it.
+//! `pivot_root` and `mount --move` put it, that no `..` leads out of it, and that
+//! `setns` leads to it.
 
 use core::ffi::CStr;
 
@@ -250,4 +251,57 @@ fn smoke_abi_ns_root_pivot_root_follows_links() -> TestResult {
 kernel_test_in!(
     "syscall_abi/ns-root",
     smoke_abi_ns_root_pivot_root_follows_links
+);
+
+/// `mntns_install`: whoever joins a mount namespace has its root as root and as
+/// working directory, in the namespace that a pivot was made in and in the
+/// initial one.
+#[cfg(feature = "container")]
+fn smoke_abi_ns_root_setns_goes_to_the_root() -> TestResult {
+    use crate::namespaces::{HeldNs, NsFd};
+    with_setup(|| {
+        let setns = |ns| {
+            let entry = crate::fd::FdEntry {
+                ops: NsFd::new(HeldNs::Mnt(ns)),
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            };
+            let fd = crate::fd::install(FAKE_TASK, entry)?;
+            call(Syscall::Setns.raw(), a1(u64::from(fd), CLONE_NEWNS))
+        };
+        pivot()?;
+        let pivoted = crate::handlers::current_mount_namespace().ok_or("no mount namespace")?;
+        // From a root and a working directory that only this namespace has.
+        check(
+            path_call(Syscall::Chdir, c"/mark") == Some(0)
+                && path_call(Syscall::Chroot, c"/sub") == Some(0)
+                && setns(narf_filesystem::initial_mount_ns()) == Some(0),
+            "could not join the initial mount namespace",
+        )?;
+        check(
+            stat(c"/abi-ns-root") == Some(0)
+                && stat(c"abi-ns-root") == Some(0)
+                && stat(c"/mark") == Some(ENOENT)
+                && stat(c"/abi-ns-root/mark") == Some(ENOENT),
+            "joining the initial mount namespace did not lead to its root",
+        )?;
+        check(
+            path_call(Syscall::Chdir, NEW) == Some(0) && setns(pivoted) == Some(0),
+            "could not join the mount namespace of the pivot",
+        )?;
+        check(
+            stat(c"/mark") == Some(0)
+                && stat(c"mark") == Some(0)
+                && stat(c"/abi-ns-root") == Some(ENOENT)
+                && crate::handlers::cwd_of(FAKE_TASK) == "/",
+            "joining the mount namespace of the pivot did not lead to its root",
+        )?;
+        the_namespace_ends_at_its_root()
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/ns-root",
+    smoke_abi_ns_root_setns_goes_to_the_root
 );

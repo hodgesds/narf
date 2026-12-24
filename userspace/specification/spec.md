@@ -447,6 +447,9 @@ links. The refusals are Linux's: `EBUSY` for
 a `new_root` or `put_old` on the mount of the old root, then `EINVAL` for an old
 or a new root that is no mount point, a `put_old` that is not below `new_root`
 and a `new_root` that is not below the old one.
+`setns` into a mount namespace makes that root the root and the working
+directory of the caller, as `mntns_install` does, also when it is the
+namespace the caller is in.
 Mount listings — `/proc/<pid>/mountinfo`, `/proc/<pid>/mounts`, `listmount`
 and `statmount` — show the mounts the reader's root reaches, each once, with
 mount points relative to that root and unique ids in attachment order. After
