@@ -689,6 +689,7 @@ pub fn build_replies_authorized(
     // roll back if any message in the batch errors (Linux
     // nf_tables batch semantics).
     let mut batch_snapshot: Option<(Vec<crate::netfilter::rules::Table>, u32, u64, u32)> = None;
+    let mut batched = false;
     while offset < datagram.len() {
         let remaining = &datagram[offset..];
         if remaining.len() < NLMSG_HDRLEN {
@@ -702,6 +703,7 @@ pub fn build_replies_authorized(
         // back on any error reply inside the batch.
         let batch_kind = u16::from_ne_bytes([remaining[4], remaining[5]]);
         if batch_kind == NFNL_MSG_BATCH_BEGIN {
+            batched = true;
             let namespace = (net_ns_id != 0).then(|| crate::netfilter::namespace::get(net_ns_id));
             let filter = namespace
                 .as_ref()
@@ -725,7 +727,13 @@ pub fn build_replies_authorized(
             offset += step;
             continue;
         }
-        let one = build_one(net_ns_id, &remaining[..len], admin)?;
+        let mut one = build_one(net_ns_id, &remaining[..len], admin)?;
+        if batched {
+            // `nfnetlink_rcv_batch` answers with errors and acknowledgements
+            // only: a batch reads nothing. Its replies are therefore no more
+            // than a small multiple of the datagram.
+            one.retain(|reply| reply.get(4..6) == Some(&NLMSG_ERROR.to_ne_bytes()[..]));
+        }
         if batch_snapshot.is_some() {
             let failed = one.iter().any(|reply| {
                 reply.len() >= NLMSG_HDRLEN + 4

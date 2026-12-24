@@ -15032,3 +15032,80 @@ kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_socket_unix_stream_nonblocking_read_write
 );
+
+/// EPIPE from the calls that write to a socket as to a file comes with SIGPIPE
+/// for a stream (`unix_stream_sendmsg`), and without it for datagrams and
+/// records after the receiver's `shutdown(SHUT_RD)` (`unix_dgram_sendmsg`).
+fn smoke_abi_socket_file_writes_raise_sigpipe_for_streams_only() -> TestResult {
+    with_setup(|| {
+        const SHUT_RD: u64 = 0;
+        let task = crate::handlers::current_task_id();
+        let byte = *b"x";
+        let at = byte.as_ptr() as u64;
+        let iov = [at, 1u64];
+        let write = Syscall::Write.raw();
+
+        let file = match call(Syscall::MemfdCreate.raw(), a1(c"source".as_ptr() as u64, 0)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("memfd_create failed"),
+        };
+        let mut ends = [0i32; 2];
+        if call(Syscall::Pipe2.raw(), a1(ends.as_mut_ptr() as u64, 0)) != Some(0) {
+            return Err("pipe2 failed");
+        }
+        let (rd, wr) = (ends[0] as u64, ends[1] as u64);
+        if call(write, a2(file, at, 1)) != Some(1) || call(write, a2(wr, at, 1)) != Some(1) {
+            return Err("could not fill the sources");
+        }
+
+        for (kind, stream) in [
+            (SOCK_STREAM, true),
+            (SOCK_DGRAM, false),
+            (SOCK_SEQPACKET, false),
+        ] {
+            let (tx, rx) = make_pair(kind | SOCK_NONBLOCK)?;
+            let gone = if stream {
+                call(Syscall::Close.raw(), a0(rx))
+            } else {
+                call(Syscall::SocketShutdown.raw(), a1(rx, SHUT_RD))
+            };
+            if gone != Some(0) {
+                return Err("could not end the receiving side");
+            }
+            let mut offset = 0u64;
+            for (number, args) in [
+                (write, a2(tx, at, 1)),
+                (Syscall::Writev.raw(), a2(tx, iov.as_ptr() as u64, 1)),
+                (
+                    Syscall::Sendfile.raw(),
+                    a3(tx, file, &mut offset as *mut u64 as u64, 1),
+                ),
+                (Syscall::Splice.raw(), a5(rd, 0, tx, 0, 1, 0)),
+            ] {
+                crate::handlers::clear_signal_pending(task, 13);
+                let result = call(number, args);
+                let raised =
+                    crate::handlers::signal_pending_bits(task) & crate::handlers::sig_bit(13) != 0;
+                crate::handlers::clear_signal_pending(task, 13);
+                if result != Some(EPIPE) {
+                    return Err("a write without a receiver is not EPIPE");
+                }
+                if raised != stream {
+                    return Err("SIGPIPE does not go by the type of the socket");
+                }
+            }
+            let _ = call(Syscall::Close.raw(), a0(tx));
+            if !stream {
+                let _ = call(Syscall::Close.raw(), a0(rx));
+            }
+        }
+        for fd in [file, rd, wr] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_file_writes_raise_sigpipe_for_streams_only
+);

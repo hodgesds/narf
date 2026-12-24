@@ -6983,6 +6983,12 @@ impl CopyFdEndpoint {
     fn is_pipe(&self) -> bool {
         self.ops.stat().mode.file_type == narf_filesystem::FileType::Fifo
     }
+
+    /// Whether EPIPE from a write to this file comes with SIGPIPE: always,
+    /// except for a socket that keeps message boundaries.
+    fn epipe_raises_sigpipe(&self) -> bool {
+        socket_from_file_ops(self.ops.clone()).is_none_or(|sock| sock.epipe_raises_sigpipe())
+    }
 }
 
 pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
@@ -13452,7 +13458,9 @@ fn transfer_iovecs_at(
                 return Err(EAGAIN);
             }
             Err(narf_filesystem::FsError::BrokenPipe) => {
-                raise_signal_pending(task, 13); // SIGPIPE even after a prefix
+                if endpoint.epipe_raises_sigpipe() {
+                    raise_signal_pending(task, 13); // SIGPIPE even after a prefix
+                }
                 if total == 0 {
                     return Err(EPIPE);
                 }

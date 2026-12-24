@@ -1771,6 +1771,8 @@ An nfnetlink transaction beginning with `NFNL_MSG_BATCH_BEGIN` returns
 `EOPNOTSUPP` without applying its enclosed mutations. Rule-expression and
 conntrack mutations plus unsupported nfnetlink subsystems return
 `EOPNOTSUPP`; Linux netlink does not grant ambient filter/NAT authority.
+A batch is answered with errors and acknowledgements only
+(`nfnetlink_rcv_batch`).
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
