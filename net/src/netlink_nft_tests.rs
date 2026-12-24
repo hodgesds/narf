@@ -277,8 +277,12 @@ impl Nft {
 
     /// The verdict of the rules at `hook` on a packet.
     fn eval(&self, hook: HookPoint, packet: &[u8]) -> Verdict {
-        let mut packet = packet.to_vec();
-        let mut ctx = PktCtx::new_ipv4(hook, "", "", &mut packet).with_net_ns(self.ns);
+        let ctx = if packet[0] >> 4 == 6 {
+            PktCtx::new_ipv6_ref(hook, "", "", packet)
+        } else {
+            PktCtx::new_ipv4_ref(hook, "", "", packet)
+        };
+        let mut ctx = ctx.with_net_ns(self.ns);
         match hook {
             HookPoint::PreRouting => filter::filter_prerouting(&mut ctx),
             HookPoint::LocalIn => filter::filter_input(&mut ctx),
@@ -331,6 +335,36 @@ fn tcp(dport: u16) -> Vec<u8> {
     packet[32] = 0x50;
     packet[33] = 0x02;
     packet
+}
+
+/// An IPv6 packet from fd00::1 to fd00::2.
+fn ipv6(next_header: u8, body: &[u8]) -> Vec<u8> {
+    let mut packet = alloc::vec![0u8; 40];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&(body.len() as u16).to_be_bytes());
+    packet[6] = next_header;
+    packet[7] = 64;
+    (packet[8], packet[23]) = (0xfd, 1);
+    (packet[24], packet[39]) = (0xfd, 2);
+    packet.extend_from_slice(body);
+    packet
+}
+
+/// Give namespace `ns` a table of `family` with one chain, at hook `num`,
+/// that drops every packet.
+pub(crate) fn drop_all(ns: u64, family: u8, num: u32) -> bool {
+    let request = batch(&[
+        message(NFT_MSG_NEWTABLE, NLM_F_CREATE, family, 1, &table()),
+        message(
+            NFT_MSG_NEWCHAIN,
+            NLM_F_CREATE,
+            family,
+            2,
+            &chain("all", Some((num, 0)), Some(NF_DROP)),
+        ),
+    ]);
+    let admin = NetfilterAdminHandle::for_request(ns);
+    build_replies_authorized(ns, &request, Some(&admin)).is_empty()
 }
 
 /// The value of attribute `kind` in a message or a nest.
@@ -1031,49 +1065,108 @@ fn host_firewall(family: u8) -> Vec<u8> {
     batch(&messages)
 }
 
-/// The usual firewall of a host: what it began itself, what is local and what
-/// it serves gets in.
-fn nft_host_firewall() -> TestResult {
-    let nft = Nft::new(0x7566_7710);
-    kt_assert!(nft.raw(&host_firewall(NFPROTO_IPV4)).is_empty());
-    let (_, tables, chains, rules, sets) = nft.state();
-    kt_assert_eq!((tables, chains, rules, sets), (1, 1, 3, 1));
-    for (dport, reached) in [
-        (21, Verdict::Drop),
-        (22, Verdict::Accept),
-        (23, Verdict::Drop),
-        (80, Verdict::Accept),
-        (443, Verdict::Accept),
-        (444, Verdict::Drop),
+/// What the firewall of [`host_firewall`] lets into namespace `nft`, by a
+/// packet of the IP version that `tcp` makes: `(source port, destination
+/// port, flags)`, from the host's address 1 to 2 or, `back`, from 2 to 1.
+fn check_host_firewall(
+    nft: &Nft,
+    tcp: impl Fn(u16, u16, u8, bool) -> Vec<u8>,
+) -> Result<(), &'static str> {
+    let arrives = |packet: &[u8]| nft.eval(HookPoint::LocalIn, packet) == Verdict::Accept;
+    let syn = |dport: u16| tcp(40_000, dport, 0x02, false);
+    for (dport, served) in [
+        (21, false),
+        (22, true),
+        (23, false),
+        (80, true),
+        (443, true),
+        (444, false),
     ] {
-        kt_assert_eq!(nft.eval(HookPoint::LocalIn, &tcp(dport)), reached);
+        if arrives(&syn(dport)) != served {
+            return Err("a port is open that is not served, or the other way round");
+        }
     }
-    // Not TCP, though what would be its port is served.
-    let mut udp = tcp(22);
-    udp[9] = 17;
-    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &udp), Verdict::Drop);
-    let mut local = tcp(9999);
-    let mut ctx = PktCtx::new_ipv4(HookPoint::LocalIn, "lo", "", &mut local).with_net_ns(nft.ns);
-    kt_assert_eq!(filter::filter_input(&mut ctx), Verdict::Accept);
+    let local = syn(9999);
+    let ctx = if local[0] >> 4 == 6 {
+        PktCtx::new_ipv6_ref(HookPoint::LocalIn, "lo", "", &local)
+    } else {
+        PktCtx::new_ipv4_ref(HookPoint::LocalIn, "lo", "", &local)
+    };
+    if filter::filter_input(&mut ctx.with_net_ns(nft.ns)) != Verdict::Accept {
+        return Err("a packet on lo was dropped");
+    }
 
     // The answer to a connection that the host made, and only that.
-    let mut answer = tcp(40_000);
-    answer[12..16].copy_from_slice(&[10, 0, 0, 2]);
-    answer[16..20].copy_from_slice(&[10, 0, 0, 1]);
-    answer[20..22].copy_from_slice(&9999u16.to_be_bytes());
-    answer[33] = 0x12;
-    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &answer), Verdict::Drop);
-    let mut request = tcp(9999);
-    let mut ctx = PktCtx::new_ipv4(HookPoint::LocalOut, "", "lo", &mut request).with_net_ns(nft.ns);
-    kt_assert_eq!(conntrack::conntrack_hook(&mut ctx), Verdict::Accept);
-    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &answer), Verdict::Accept);
-    answer[21] ^= 1;
-    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &answer), Verdict::Drop);
+    let answer = tcp(9999, 40_000, 0x12, true);
+    if arrives(&answer) {
+        return Err("an answer to nothing got in");
+    }
+    if !track(nft, &syn(9999)) || !arrives(&answer) {
+        return Err("an answer was dropped");
+    }
+    if arrives(&tcp(9998, 40_000, 0x12, true)) {
+        return Err("another port's answer got in");
+    }
+    Ok(())
+}
 
-    // IPv6 packets meet no hooks yet. Such a table would let them all in, so
-    // it is refused and changes nothing.
+/// Note a packet that namespace `nft` sends in its flow.
+fn track(nft: &Nft, packet: &[u8]) -> bool {
+    let ctx = if packet[0] >> 4 == 6 {
+        PktCtx::new_ipv6_ref(HookPoint::LocalOut, "", "lo", packet)
+    } else {
+        PktCtx::new_ipv4_ref(HookPoint::LocalOut, "", "lo", packet)
+    };
+    conntrack::conntrack_hook(&mut ctx.with_net_ns(nft.ns)) == Verdict::Accept
+}
+
+/// The usual firewall of a host: what it began itself, what is local and what
+/// it serves gets in. A table of family inet does it for both versions of IP,
+/// others for theirs.
+fn nft_host_firewall() -> TestResult {
+    let tcp4 = |sport: u16, dport: u16, flags: u8, back: bool| {
+        let mut packet = tcp(dport);
+        packet[20..22].copy_from_slice(&sport.to_be_bytes());
+        packet[33] = flags;
+        if back {
+            (packet[15], packet[19]) = (2, 1);
+        }
+        packet
+    };
+    let tcp6 = |sport: u16, dport: u16, flags: u8, back: bool| {
+        let mut packet = ipv6(6, &tcp4(sport, dport, flags, back)[20..]);
+        if back {
+            (packet[23], packet[39]) = (2, 1);
+        }
+        packet
+    };
+    for family in [NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_INET] {
+        let nft = Nft::new(0x7566_7710);
+        kt_assert!(nft.raw(&host_firewall(family)).is_empty());
+        let (_, tables, chains, rules, sets) = nft.state();
+        kt_assert_eq!((tables, chains, rules, sets), (1, 1, 3, 1));
+        // Of the other version, everything gets in.
+        let other = nft.eval(HookPoint::LocalIn, &tcp4(1, 21, 0x02, false));
+        kt_assert_eq!(other == Verdict::Accept, family == NFPROTO_IPV6);
+        let other = nft.eval(HookPoint::LocalIn, &tcp6(1, 21, 0x02, false));
+        kt_assert_eq!(other == Verdict::Accept, family == NFPROTO_IPV4);
+        if family != NFPROTO_IPV6 {
+            kt_assert_eq!(check_host_firewall(&nft, tcp4), Ok(()));
+            // Not TCP, though what would be its port is served.
+            let mut udp = tcp(22);
+            udp[9] = 17;
+            kt_assert_eq!(nft.eval(HookPoint::LocalIn, &udp), Verdict::Drop);
+        }
+        if family != NFPROTO_IPV4 {
+            kt_assert_eq!(check_host_firewall(&nft, tcp6), Ok(()));
+        }
+    }
+
+    // No packet of these families meets a hook yet: refused, not ignored.
+    let nft = Nft::new(0x7566_7710);
     let before = nft.state();
-    for family in [NFPROTO_INET, NFPROTO_IPV6] {
+    // NFPROTO_ARP, NFPROTO_NETDEV, NFPROTO_BRIDGE.
+    for family in [3, 5, 7] {
         let sent = errors(&nft.raw(&host_firewall(family)));
         kt_assert_eq!(sent.first(), Some(&(1, EOPNOTSUPP)));
     }
@@ -1081,6 +1174,82 @@ fn nft_host_firewall() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_host_firewall);
+
+/// `ct state` of IPv6 packets: ICMPv6 as in `nf_conntrack_icmpv6_error` and
+/// `nf_conntrack_invert_icmpv6_tuple`, extension headers and fragments as in
+/// `ipv6_skip_exthdr`.
+fn nft_ipv6_connection_state() -> TestResult {
+    let mut nft = Nft::new(0x7566_7711);
+    nft.family = NFPROTO_INET;
+    // A chain for each state, tried one at a time.
+    let state_of = |packet: &[u8]| {
+        for state in [1u32, 2, 4, 8, 64] {
+            nft.send(&[
+                (NFT_MSG_NEWTABLE, NLM_F_CREATE, table()),
+                (NFT_MSG_DELTABLE, 0, table()),
+                (NFT_MSG_NEWTABLE, NLM_F_CREATE, table()),
+                (
+                    NFT_MSG_NEWCHAIN,
+                    NLM_F_CREATE,
+                    chain("in", Some((1, 0)), None),
+                ),
+                (
+                    NFT_MSG_NEWRULE,
+                    APPEND,
+                    rule(
+                        "in",
+                        &[ct_state(), cmp(0, &state.to_ne_bytes()), verdict(NF_DROP)],
+                    ),
+                ),
+            ]);
+            if nft.eval(HookPoint::LocalIn, packet) == Verdict::Drop {
+                return state;
+            }
+        }
+        0
+    };
+    let back = |mut packet: Vec<u8>| {
+        (packet[23], packet[39]) = (2, 1);
+        packet
+    };
+    let ping = ipv6(58, &[128, 0, 0, 0, 0, 7, 0, 1]);
+    let pong = back(ipv6(58, &[129, 0, 0, 0, 0, 7, 0, 1]));
+    kt_assert_eq!(state_of(&ping), 8);
+    kt_assert_eq!(state_of(&pong), 1);
+    kt_assert!(track(&nft, &ping));
+    kt_assert_eq!(state_of(&pong), 2);
+    // Neighbour solicitation and advertisement are no connection.
+    for kind in [135, 136] {
+        kt_assert_eq!(state_of(&ipv6(58, &[kind, 0, 0, 0, 0, 0, 0, 0])), 64);
+    }
+    // Packet Too Big for the ping, and for a packet that was never sent.
+    let too_big = |quoted: &[u8]| {
+        let body = [&[2u8, 0, 0, 0, 0, 0, 5, 0][..], quoted].concat();
+        back(ipv6(58, &body))
+    };
+    kt_assert_eq!(state_of(&too_big(&ping)), 4);
+    let other = ipv6(58, &[128, 0, 0, 0, 0, 8, 0, 1]);
+    kt_assert_eq!(state_of(&too_big(&other)), 1);
+
+    // Behind destination options and an atomic fragment header, the same
+    // flow; a later fragment does not show it.
+    let request = [0x9cu8, 0x40, 0, 53, 0, 8, 0, 0];
+    let mut answer = [0u8, 53, 0x9c, 0x40, 0, 8, 0, 0];
+    kt_assert!(track(&nft, &ipv6(17, &request)));
+    let options = [44u8, 0, 1, 4, 0, 0, 0, 0];
+    let mut fragment = [17u8, 0, 0, 0, 0, 0, 0, 1];
+    let packet = [&options[..], &fragment, &answer].concat();
+    kt_assert_eq!(state_of(&back(ipv6(60, &packet))), 2);
+    fragment[3] = 8;
+    let packet = [&options[..], &fragment, &answer].concat();
+    kt_assert_eq!(state_of(&back(ipv6(60, &packet))), 1);
+    answer[1] = 54;
+    kt_assert_eq!(state_of(&back(ipv6(17, &answer))), 8);
+    // Cut short within its extension headers.
+    kt_assert_eq!(state_of(&ipv6(60, &options[..4])), 1);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_ipv6_connection_state);
 
 /// `nft_delchain`, `nft_deltable`, `nft_flush`: a chain goes with its rules
 /// and a table with its chains, unless `NLM_F_NONREC` asks for an empty one.
@@ -1107,7 +1276,7 @@ fn nft_delete_and_flush() -> TestResult {
     // Tables, chains, rules, and whether a rule reads `ct state`.
     let state = || {
         let (_, tables, chains, rules, _) = nft.state();
-        let tracked = namespace::get(nft.ns).filter.uses_conntrack();
+        let tracked = namespace::get(nft.ns).filter.uses_conntrack(NFPROTO_IPV4);
         (tables, chains, rules, tracked)
     };
     kt_assert!(fill());

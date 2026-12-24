@@ -20,16 +20,18 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use super::rules::{Chain, ElemData, Match, Rule, Table};
 use super::{
-    conntrack, ipv4_is_later_fragment, ipv4_l4_offset, parse_tuple_ipv4, HookPoint, PktCtx, Tuple,
-    Verdict, IPV4_OFF_DST, IPV4_OFF_PROTO, IPV4_OFF_SRC, NFPROTO_IPV4, NFPROTO_IPV6,
+    conntrack, ipv4_is_later_fragment, ipv4_l4_offset, ipv6_transport, parse_tuple_ipv4, HookPoint,
+    L3Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST, IPV4_OFF_PROTO, IPV4_OFF_SRC, NFPROTO_IPV4,
+    NFPROTO_IPV6,
 };
 use crate::nft_expr::{self, Expr, MapTarget};
+use crate::pkt_ipv6::IPV6_HDR_LEN;
 
 /// The base chains of every hook in the order they run, each as the index of
 /// its table and its own; those of IPv4 packets first, then those of IPv6
@@ -47,8 +49,25 @@ fn slot(nfproto: u8, hook: HookPoint) -> usize {
     family + hook as usize
 }
 
-/// In [`Filter::active`], beside the hooks: a rule reads connection state.
+/// In [`Filter::active`], beside the hooks: a rule reads the connection state
+/// of IPv4 packets, or of IPv6 packets.
 const ACTIVE_CT: u16 = 1 << 15;
+const ACTIVE_CT6: u16 = 1 << 14;
+/// In it, the chains that IPv6 packets meet.
+const ACTIVE_IPV6: u16 = ((1 << HookPoint::NUM) - 1) << HookPoint::NUM;
+
+/// Some namespace has had chains for IPv6 packets. Until then they need not
+/// ask for their namespace's ruleset.
+static IPV6_CHAINS: AtomicBool = AtomicBool::new(false);
+
+/// The bit in [`Filter::active`] for the connections of `nfproto`.
+fn conntrack_bit(nfproto: u8) -> u16 {
+    if nfproto == NFPROTO_IPV6 {
+        ACTIVE_CT6
+    } else {
+        ACTIVE_CT
+    }
+}
 
 /// All tables of a network namespace. A copy shares what is not changed in
 /// it, so an nfnetlink batch changes one while packets read another.
@@ -138,7 +157,10 @@ impl Ruleset {
         for (t, table) in self.tables.iter().enumerate() {
             for (c, chain) in table.chains.iter().enumerate() {
                 if chain.rules.iter().any(|rule| rule.uses_conntrack()) {
-                    active |= ACTIVE_CT;
+                    // `nf_ct_netns_get` for the family of the table.
+                    for nfproto in table.packets() {
+                        active |= conntrack_bit(*nfproto);
+                    }
                 }
                 let Some(base) = chain.base else {
                     continue;
@@ -160,6 +182,9 @@ impl Ruleset {
         }
         self.order = Arc::new(order);
         self.active = active;
+        if active & ACTIVE_IPV6 != 0 {
+            IPV6_CHAINS.store(true, Ordering::Release);
+        }
     }
 
     /// `nft_table_validate`: whether the jumps from every base chain end, and
@@ -383,7 +408,8 @@ fn next_generation(generation: u32) -> u32 {
 pub struct Filter {
     inner: IrqSafeSpinLock<Ruleset>,
     /// What the ruleset needs of each packet, readable without the lock: a
-    /// bit for each [`slot`] with a base chain, and [`ACTIVE_CT`].
+    /// bit for each [`slot`] with a base chain, [`ACTIVE_CT`] and
+    /// [`ACTIVE_CT6`].
     active: AtomicU16,
 }
 
@@ -406,9 +432,10 @@ impl Filter {
         self.active.load(Ordering::Acquire) & (1 << slot(nfproto, hook)) != 0
     }
 
-    /// Whether a rule reads connection-tracking state.
-    pub(crate) fn uses_conntrack(&self) -> bool {
-        self.active.load(Ordering::Acquire) & ACTIVE_CT != 0
+    /// Whether a rule reads the connection state of packets of family
+    /// `nfproto`.
+    pub(crate) fn uses_conntrack(&self, nfproto: u8) -> bool {
+        self.active.load(Ordering::Acquire) & conntrack_bit(nfproto) != 0
     }
 
     /// Get-or-create a table and chain of the in-kernel API, and change it.
@@ -552,13 +579,52 @@ pub fn nf_table_set_policy_in(net_ns_id: u64, table: &str, chain: &str, v: Verdi
 // ── Hooks ───────────────────────────────────────────────────────────
 
 fn filter_for(hook: HookPoint, ctx: &mut PktCtx<'_>) -> Verdict {
+    let ipv6 = ctx.l3_proto == L3Proto::Ipv6;
     if ctx.net_ns_id == 0 {
-        return filter_with(filter(), conntrack::ct(), hook, ctx);
+        return if ipv6 {
+            filter_ipv6(filter(), conntrack::ct6(), hook, ctx)
+        } else {
+            filter_with(filter(), conntrack::ct(), hook, ctx)
+        };
     }
     match super::namespace::lookup(ctx.net_ns_id) {
+        Some(ns) if ipv6 => filter_ipv6(&ns.filter, &ns.conntrack6, hook, ctx),
         Some(ns) => filter_with(&ns.filter, &ns.conntrack, hook, ctx),
         None => Verdict::Accept,
     }
+}
+
+/// What the ruleset of namespace `net_ns_id` needs of IPv6 packets: whether
+/// they meet any chain there, and whether their connections are tracked.
+fn ipv6_needs(net_ns_id: u64) -> (bool, bool) {
+    if !IPV6_CHAINS.load(Ordering::Acquire) {
+        return (false, false);
+    }
+    let needs = |filter: &Filter| {
+        let active = filter.active.load(Ordering::Acquire);
+        (active & ACTIVE_IPV6 != 0, active & ACTIVE_CT6 != 0)
+    };
+    if net_ns_id == 0 {
+        return needs(filter());
+    }
+    super::namespace::lookup(net_ns_id).map_or((false, false), |ns| needs(&ns.filter))
+}
+
+/// Whether some namespace may have chains for IPv6 packets.
+pub(crate) fn has_ipv6_chains() -> bool {
+    IPV6_CHAINS.load(Ordering::Acquire)
+}
+
+/// Whether IPv6 packets meet a chain in namespace `net_ns_id`. Their
+/// connections are tracked for the chains only.
+pub(crate) fn meets_ipv6(net_ns_id: u64) -> bool {
+    ipv6_needs(net_ns_id).0
+}
+
+/// Whether IPv6 connections are tracked in namespace `net_ns_id`, so that the
+/// hooks see datagrams as a whole (`nf_defrag_ipv6_enable`).
+pub(crate) fn tracks_ipv6(net_ns_id: u64) -> bool {
+    ipv6_needs(net_ns_id).1
 }
 
 /// A packet at a hook, as both kinds of rule need it.
@@ -569,6 +635,9 @@ struct Arrival<'a> {
     /// `None` when no rule reads it.
     ct_state: Option<conntrack::CtState>,
 }
+
+/// `NF_CT_STATE_UNTRACKED_BIT`.
+const CT_STATE_UNTRACKED: u32 = 1 << 6;
 
 /// `NF_CT_STATE_BIT`. A packet without a flow is invalid.
 fn ct_state_bit(state: Option<conntrack::CtState>) -> u32 {
@@ -612,7 +681,7 @@ fn filter_with(
         packet
     };
     let ct_state = filter
-        .uses_conntrack()
+        .uses_conntrack(NFPROTO_IPV4)
         .then(|| conntrack::packet_state(table, packet));
     filter.eval_hook(
         hook,
@@ -633,6 +702,56 @@ fn filter_with(
             },
             tuple: Some(tuple),
             ct_state,
+        },
+    )
+}
+
+/// [`filter_with`] for an IPv6 packet, which in-kernel rules do not match.
+fn filter_ipv6(
+    filter: &Filter,
+    table: &conntrack::Conntrack<[u8; 16]>,
+    hook: HookPoint,
+    ctx: &mut PktCtx<'_>,
+) -> Verdict {
+    if !filter.runs_at(NFPROTO_IPV6, hook) {
+        return Verdict::Accept;
+    }
+    let packet = ctx.packet();
+    // The IP layer sends and accepts no packet without a whole header.
+    if packet.len() < IPV6_HDR_LEN {
+        return Verdict::Drop;
+    }
+    let total = IPV6_HDR_LEN + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let data = packet.get(..total).unwrap_or(packet);
+    let ct_state = if !filter.uses_conntrack(NFPROTO_IPV6) {
+        ct_state_bit(None)
+    } else if conntrack::is_untracked_ipv6(data) {
+        CT_STATE_UNTRACKED
+    } else {
+        ct_state_bit(Some(conntrack::packet_state(table, data)))
+    };
+    // `nft_set_pktinfo_ipv6`.
+    let transport =
+        ipv6_transport(data, false).map(|(proto, offset, later_fragment)| nft_expr::Transport {
+            proto,
+            offset,
+            later_fragment,
+        });
+    filter.eval_hook(
+        hook,
+        &Arrival {
+            packet: nft_expr::Packet {
+                data,
+                nfproto: NFPROTO_IPV6,
+                transport,
+                iif: crate::iface::ifindex_of(ctx.iface_in).unwrap_or(0),
+                iifname: ctx.iface_in,
+                oif: crate::iface::ifindex_of(ctx.iface_out).unwrap_or(0),
+                oifname: ctx.iface_out,
+                ct_state,
+            },
+            tuple: None,
+            ct_state: None,
         },
     )
 }

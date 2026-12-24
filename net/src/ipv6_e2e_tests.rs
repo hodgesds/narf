@@ -3399,3 +3399,60 @@ fn smoke_v6_mc_hw_addr_registration() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_mc_hw_addr_registration);
+
+/// `ipv6_rcv`, `ip6_input`, `__ip6_local_out`: what netfilter drops on its way
+/// in is not answered, and an answer that it drops does not leave.
+fn smoke_v6_netfilter_hooks_see_every_packet() -> TestResult {
+    use crate::netfilter::filter;
+    use crate::netlink_nft_tests::drop_all;
+
+    const IFACE: &str = "v6e2e-nf";
+    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x43];
+    const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x98];
+    const PEER_IP: [u8; 16] = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x98];
+    const NFPROTO_INET: u8 = 1;
+    const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    reset_v6(IFACE, MAC);
+    crate::netfilter::__reset_all_for_test();
+    filter::init_all_default_hooks();
+    let ll = addrs::link_local_from_mac(MAC);
+    slaac::link_local(IFACE, MAC, 0);
+    slaac::dad_passed(IFACE, &ll);
+    seed_peer(IFACE, PEER_IP, PEER_MAC);
+    let body = crate::ipv6::icmp6_sock::build_echo_request(0xBEEF, 8, b"narf-v6");
+    let request = build_icmpv6_frame(PEER_MAC, MAC, PEER_IP, ll, &body);
+    // Frames sent in answer to an Echo Request, and what becomes of a
+    // datagram that the host sends to itself.
+    let answers = || {
+        let _ = drain_v6();
+        ipv6_stack::rx_frame(IFACE, &request[ETH_HDR_LEN..]);
+        let local = ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, b"x");
+        (drain_v6().len(), local)
+    };
+    let refused = Err(ipv6_stack::Udp6SendError::NotPermitted);
+    // Hooks 0, 1, 3 and 4: prerouting, input, output and postrouting.
+    let expected = [
+        (None, (1, Ok(true))),
+        (Some(0), (0, Ok(false))),
+        (Some(1), (0, Ok(false))),
+        (Some(2), (1, Ok(true))),
+        (Some(3), (0, refused)),
+        (Some(4), (0, refused)),
+    ];
+    let mut wrong = false;
+    for (hook, seen) in expected {
+        filter::__reset_for_test();
+        if let Some(hook) = hook {
+            wrong |= !drop_all(0, NFPROTO_INET, hook);
+        }
+        wrong |= answers() != seen;
+    }
+    crate::netfilter::__reset_all_for_test();
+    iface::unregister(IFACE);
+    if wrong {
+        return TestResult::Fail("an IPv6 packet passed a chain that drops it, or none");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_netfilter_hooks_see_every_packet);

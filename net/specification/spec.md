@@ -1757,22 +1757,23 @@ the initial one. Inside the kernel this authority is a `NetfilterAdminHandle`
 made for the one request; a launcher can also delegate a revocable one of
 limited rights to a socket, which then decides in place of the capabilities.
 
-It accepts IPv4 conntrack `IPCTNL_MSG_CT_GET` dumps and
+It accepts conntrack `IPCTNL_MSG_CT_GET` dumps and
 emits Linux nfnetlink `IPCTNL_MSG_CT_NEW` records with original/reply tuples,
 status, timeout, and flow ID from the canonical conntrack table. Dumps end
 with `NLMSG_DONE`; one datagram may hold several requests and `NLM_F_ACK`
 produces a zero-error acknowledgement after a successful query. Non-dump point queries
 select an entry by `CTA_ID` or complete `CTA_TUPLE_ORIG`, return a
 non-multipart record, and report `ENOENT` when the canonical table has no
-match. A dump of family `NFPROTO_UNSPEC` or IPv4 lists the table, one of
-another family nothing. A dump ends with `NLMSG_DONE` and has no
+match. A dump lists the IPv4 or the IPv6 flows, of family `NFPROTO_UNSPEC` both,
+and of another nothing. A flow of ICMP or ICMPv6 has its identifier, type and
+code in place of ports. A dump ends with `NLMSG_DONE` and has no
 acknowledgement behind it (`netlink_dump_start`).
 
 nf_tables messages (`net/src/netlink_nft.rs`) change the ruleset in a batch
 only: outside one a change, and inside one a `GET`, is `EINVAL`
 (`nfnetlink_rcv_msg`, `nfnetlink_rcv_batch`). A delegated handle needs the
-ruleset right for a batch and the read right for anything else. The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END`
-change a private copy of the ruleset, which replaces the ruleset at the end as
+ruleset right for a batch and the read right for anything else. The messages
+between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a private copy of the ruleset, which replaces the ruleset at the end as
 one new generation; a batch that changes nothing makes none. After an error in
 any message, or without the end, nothing is changed. The answers are errors, of
 every message that has one, and the acknowledgements asked for. A batch in
@@ -1796,8 +1797,20 @@ table it matches (`nft_flush`), and `NFT_MSG_DELRULE` without a handle every
 rule of the chain, or without a chain every rule of the table. Creating a
 table, chain or set that already exists returns `EEXIST` under `NLM_F_EXCL`,
 `EOPNOTSUPP` under `NLM_F_REPLACE`, and otherwise is an update
-(`nf_tables_newtable` / `nf_tables_newchain`). A new table of a family without
-hooks here is `EOPNOTSUPP` (`nft_supported_family`).
+(`nf_tables_newtable` / `nf_tables_newchain`). Tables are of the families `ip`,
+`ip6` and `inet`; packets of both versions of IP meet the chains of the last. A
+new table of a family without hooks here (`arp`, `bridge`, `netdev`) is
+`EOPNOTSUPP` (`nft_supported_family`).
+
+An IPv6 packet meets the same five hooks as an IPv4 one: PRE_ROUTING before the
+routing decision and LOCAL_IN before its protocol, FORWARD and POST_ROUTING with
+the hop limit it leaves with, LOCAL_OUT and POST_ROUTING before IPsec and before
+it is cut into fragments. That holds for TCP, UDP, ICMPv6 and neighbour
+discovery, for a packet that IPsec made or unwrapped, and for a UDP datagram that
+the socket layer hands to a socket of the same host. A send that a rule drops is
+`EPERM` for UDP and ICMPv6. Fragments meet the hooks one by one, and where IPv6
+connections are tracked as the datagram they make up (`ipv6_defrag`), unless they
+are forwarded.
 
 A chain with `NFTA_CHAIN_HOOK` is a base chain: it runs at the hook number,
 in the priority order and with the `NFTA_CHAIN_POLICY` it was created with
@@ -1865,9 +1878,13 @@ return `EOPNOTSUPP` and unknown nfnetlink subsystems `EINVAL`.
 
 Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
-the packet alone. A flow gets its entry when its first packet has passed
+the packet alone. For IPv6 a rule in a table of family `ip6` or `inet` has to
+read it. The flows of each version have a table of their own, each with the
+bound below. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
-or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP request, any other protocol.
+or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP or ICMPv6 request, any other
+protocol. Multicast listener and neighbour discovery have no flow and are
+`untracked` (`nf_conntrack_icmpv6_error`).
 `ct state` is `established` for every packet of a flow whose responder answered
 and for every answer, `related` for an ICMP error to the sender of the packet
 of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet

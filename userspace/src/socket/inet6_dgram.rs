@@ -826,6 +826,9 @@ impl SocketFile {
                 Err(narf_net::ipv6_stack::Udp6SendError::NoSourceAddress) => {
                     SocketOpResult::Err(SockError::AddrNotAvail)
                 }
+                Err(narf_net::ipv6_stack::Udp6SendError::NotPermitted) => {
+                    SocketOpResult::Err(SockError::PermDenied)
+                }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
         }
@@ -847,6 +850,23 @@ impl SocketFile {
             None if local == UNSPEC => dest.0,
             None => local,
         };
+        let received = match narf_net::ipv6_stack::udp_passes_loopback(
+            self.net_ns_id(),
+            source,
+            dest.0,
+            local_port,
+            dest.1,
+            if hop_limit < 0 { 64 } else { hop_limit as u8 },
+            options.ext.ipv6_tclass as u8,
+            buf,
+        ) {
+            Ok(received) => received,
+            Err(_) => return SocketOpResult::Err(SockError::PermDenied),
+        };
+        // A rule that drops it on its way in does not tell the sender.
+        if !received {
+            return SocketOpResult::Ok(buf.len() as u64);
+        }
         let target = {
             let guard = INET6_DGRAM_BOUND.lock();
             guard.as_ref().and_then(|m| {
@@ -1023,6 +1043,9 @@ impl SocketFile {
             }
             Err(narf_net::ipv6_stack::Udp6SendError::NoSourceAddress) => {
                 SocketOpResult::Err(SockError::AddrNotAvail)
+            }
+            Err(narf_net::ipv6_stack::Udp6SendError::NotPermitted) => {
+                SocketOpResult::Err(SockError::PermDenied)
             }
             Err(_) => SocketOpResult::Err(SockError::NetUnreach),
         }

@@ -703,13 +703,13 @@ fn emit_tcb_frame_on(
         return Ok(());
     }
     let accepted = if is_ipv6 {
+        let packet = &frame.bytes()[crate::pkt::ETH_HDR_LEN..];
+        let out = &crate::netfilter::HOOKS_OUT;
         // IPsec output for IPv6 (IPv4's is in `nf_tx_filter_in`).
-        !(crate::xfrm::active()
-            && crate::xfrm::output::local_out(
-                net_ns_id,
-                &frame.bytes()[crate::pkt::ETH_HDR_LEN..],
-                dev.mtu,
-            ) == crate::xfrm::output::Out::Consumed)
+        crate::netfilter::ipv6_passes(net_ns_id, out, "", iface_name, packet)
+            && !(crate::xfrm::active()
+                && crate::xfrm::output::local_out(net_ns_id, packet, dev.mtu)
+                    == crate::xfrm::output::Out::Consumed)
     } else {
         crate::tcp_stack::nf_tx_filter_in(
             net_ns_id,
@@ -5993,7 +5993,15 @@ fn send_stateless_rst6(
         false,
         0,
     );
-    let _ = iface.xmit(&frame);
+    if crate::netfilter::ipv6_passes(
+        net_ns_id,
+        &crate::netfilter::HOOKS_OUT,
+        "",
+        &iface.name,
+        &frame[ETH_HDR_LEN..],
+    ) {
+        let _ = iface.xmit(&frame);
+    }
 }
 
 /// Answer a segment that matches no connection with a reset, per RFC 9293

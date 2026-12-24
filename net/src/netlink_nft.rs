@@ -21,7 +21,7 @@ use crate::netfilter::rules::{
     account, padded_key, BaseHook, Chain, Elem, ElemData, ElemKey, NftSet, Rule, Table, KEY_BYTES,
     NFT_SET_ANONYMOUS, NFT_SET_CONSTANT, NFT_SET_INTERVAL, NFT_SET_MAP,
 };
-use crate::netfilter::{self, HookPoint, NFPROTO_IPV4, NFPROTO_UNSPEC};
+use crate::netfilter::{self, HookPoint, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC};
 use crate::netlink_netfilter::{
     align, frame, push_attr, push_string_attr, NFNL_SUBSYS_NFTABLES, NLMSG_DONE, NLM_F_APPEND,
     NLM_F_CREATE, NLM_F_DUMP, NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE,
@@ -1134,7 +1134,7 @@ impl Transaction {
     fn new_table(&mut self, message: Message<'_>) -> Result<(), i32> {
         let attrs = parse(message.attrs, &TABLE)?;
         // `nft_supported_family`, as far as there are hooks.
-        if message.family != NFPROTO_IPV4 {
+        if !matches!(message.family, NFPROTO_IPV4 | NFPROTO_IPV6 | NFPROTO_INET) {
             return Err(EOPNOTSUPP);
         }
         let name = name(attrs[NFTA_TABLE_NAME])?;

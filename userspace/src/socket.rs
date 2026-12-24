@@ -11063,6 +11063,9 @@ impl SocketFile {
                         Err(narf_net::ipv6_stack::Icmp6SendError::NetworkUnreachable) => {
                             SocketOpResult::Err(SockError::NetUnreach)
                         }
+                        Err(narf_net::ipv6_stack::Icmp6SendError::NotPermitted) => {
+                            SocketOpResult::Err(SockError::PermDenied)
+                        }
                         Err(_) => SocketOpResult::Ok(buf.len() as u64),
                     }
                 } else {

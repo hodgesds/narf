@@ -24,6 +24,8 @@ pub struct NetfilterNamespace {
     id: u64,
     pub(crate) filter: Filter,
     pub(crate) conntrack: Conntrack,
+    /// The flows of IPv6 packets.
+    pub(crate) conntrack6: Conntrack<[u8; 16]>,
     pub(crate) nat: Nat,
 }
 
@@ -115,6 +117,7 @@ impl NetfilterNamespace {
             id,
             filter: Filter::new(),
             conntrack: Conntrack::sized_by_ram(),
+            conntrack6: Conntrack::sized_by_ram(),
             nat: Nat::new(),
         }
     }

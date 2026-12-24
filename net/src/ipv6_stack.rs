@@ -37,6 +37,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache::{PendingTable, RETRANS_TIME_NS};
 use crate::ipv6::{icmp6_sock, ndp, slaac};
+use crate::netfilter::HookPoint;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
     pseudo_checksum, Icmpv6Header, Ipv6Header, ICMPV6_DESTINATION_UNREACHABLE, ICMPV6_ECHO_REPLY,
@@ -676,6 +677,8 @@ pub enum Udp6SendError {
     /// `udp_v6_send_skb`'s -EINVAL for a GSO send: more than
     /// `UDP_MAX_SEGMENTS` segments, or `UDP_NO_CHECK6_TX` set.
     GsoInvalid,
+    /// A netfilter rule dropped the datagram on its way out (-EPERM).
+    NotPermitted,
 }
 
 /// Per-send UDP transmit options for [`send_udp`].
@@ -1091,6 +1094,81 @@ fn apply_tclass(frame: &mut [u8], tc: u8) {
     frame[base + 1] = (frame[base + 1] & 0x0f) | ((tc & 0x0f) << 4);
 }
 
+/// `__ip6_local_out` and `ip6_output`: whether the netfilter hooks let a
+/// packet of this host leave through `iface`. They see it before IPsec
+/// transforms it and before it is cut into fragments.
+fn passes_out(
+    iface: &crate::iface::NetIfaceSnapshot,
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    next_header: u8,
+    hop_limit: u8,
+    traffic_class: u8,
+    body: &[u8],
+) -> bool {
+    if !crate::netfilter::filter::meets_ipv6(iface.net_ns_id) {
+        return true;
+    }
+    let header = Ipv6Header {
+        version: 6,
+        traffic_class,
+        flow_label: 0,
+        payload_length: body.len() as u16,
+        next_header,
+        hop_limit,
+        src_ip,
+        dst_ip,
+    };
+    let mut packet = header.encode().to_vec();
+    packet.extend_from_slice(body);
+    crate::netfilter::ipv6_passes(
+        iface.net_ns_id,
+        &crate::netfilter::HOOKS_OUT,
+        "",
+        &iface.name,
+        &packet,
+    )
+}
+
+/// Whether the netfilter hooks let a UDP datagram from this host to itself
+/// through, which the socket layer hands over without sending a packet on
+/// `lo`: out of `lo`, and back in. `Err` when it does not get out.
+#[allow(clippy::too_many_arguments)]
+pub fn udp_passes_loopback(
+    net_ns_id: u64,
+    source: [u8; 16],
+    destination: [u8; 16],
+    source_port: u16,
+    destination_port: u16,
+    hop_limit: u8,
+    traffic_class: u8,
+    payload: &[u8],
+) -> Result<bool, Udp6SendError> {
+    if !crate::netfilter::filter::meets_ipv6(net_ns_id) {
+        return Ok(true);
+    }
+    let udp = build_udp_segment(source, destination, source_port, destination_port, payload)?;
+    let header = Ipv6Header {
+        version: 6,
+        traffic_class,
+        flow_label: 0,
+        payload_length: udp.len() as u16,
+        next_header: NEXT_HEADER_UDP,
+        hop_limit,
+        src_ip: source,
+        dst_ip: destination,
+    };
+    let mut packet = header.encode().to_vec();
+    packet.extend_from_slice(&udp);
+    let out = &crate::netfilter::HOOKS_OUT;
+    if !crate::netfilter::ipv6_passes(net_ns_id, out, "", "lo", &packet) {
+        return Err(Udp6SendError::NotPermitted);
+    }
+    Ok(crate::netfilter::ipv6_passes(
+        net_ns_id, &HOOKS_IN, "lo", "", &packet,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_udp6(
     iface: &crate::iface::NetIfaceSnapshot,
@@ -1111,6 +1189,17 @@ fn emit_udp6(
         rx_queue: None,
         edt_ns,
     };
+    if !passes_out(
+        iface,
+        source,
+        destination,
+        NEXT_HEADER_UDP,
+        hop_limit,
+        traffic_class,
+        udp,
+    ) {
+        return Err(Udp6SendError::NotPermitted);
+    }
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
             iface.net_ns_id,
@@ -1355,6 +1444,8 @@ pub const ICMPV6_ND_HOP_LIMIT: u8 = 255;
 /// Errors from the ICMPv6 transmit path.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Icmp6SendError {
+    /// A netfilter rule dropped the packet on its way out (-EPERM).
+    NotPermitted,
     /// No usable source address on the interface.
     NoSourceAddress,
     /// Unicast destination has no neighbor-cache entry: the packet was
@@ -1417,6 +1508,17 @@ fn emit_icmp6_frame_prio(
     let cks = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, &body);
     body[2] = (cks >> 8) as u8;
     body[3] = (cks & 0xFF) as u8;
+    if !passes_out(
+        iface,
+        src_ip,
+        dst_ip,
+        NEXT_HEADER_ICMPV6,
+        hop_limit,
+        0,
+        &body,
+    ) {
+        return Err(Icmp6SendError::NotPermitted);
+    }
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
             iface.net_ns_id,
@@ -2115,6 +2217,10 @@ pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns
     rx_frame_l2_at_csum(iface, frame_after_eth, l2_dst, now_ns, false)
 }
 
+/// Where a packet for this host meets the netfilter hooks (`ipv6_rcv`,
+/// `ip6_input`).
+const HOOKS_IN: [HookPoint; 2] = [HookPoint::PreRouting, HookPoint::LocalIn];
+
 fn rx_frame_l2_at_csum(
     iface: &str,
     frame_after_eth: &[u8],
@@ -2136,6 +2242,19 @@ fn rx_frame_l2_at_csum(
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
+    // The namespace, if its packets may meet netfilter chains.
+    let hooked = crate::netfilter::filter::has_ipv6_chains()
+        .then(|| crate::iface::lookup(iface).map_or(0, |entry| entry.net_ns_id));
+    let passes_in = |packet: &[u8]| {
+        hooked.is_none_or(|ns| crate::netfilter::ipv6_passes(ns, &HOOKS_IN, iface, "", packet))
+    };
+    // The chains see fragments, unless connections are tracked: then they see
+    // the datagram once it is whole (`ipv6_defrag`).
+    let defrag =
+        nh == NEXT_HEADER_FRAGMENT && hooked.is_some_and(crate::netfilter::filter::tracks_ipv6);
+    if !defrag && !passes_in(&frame_after_eth[..IPV6_HDR_LEN + payload.len()]) {
+        return false;
+    }
     // Handle a single Fragment header up front (RFC 8200 §4.5).
     if nh == NEXT_HEADER_FRAGMENT {
         if payload.len() < 8 {
@@ -2177,6 +2296,9 @@ fn rx_frame_l2_at_csum(
         hdr.next_header = next_nh;
         let mut invoking = hdr.encode().to_vec();
         invoking.extend_from_slice(&body);
+        if defrag && !passes_in(&invoking) {
+            return false;
+        }
         return dispatch_l4(
             iface,
             ip.src_ip,

@@ -759,8 +759,7 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     use crate::ipv6::route::NextHop;
     use crate::ipv6_stack::Icmp6ErrorKind;
 
-    let forwarding = narf_lib::sysctl::ipv6::device_forwarding(iface_in);
-    if !forwarding || packet.len() < 40 || packet[0] >> 4 != 6 {
+    if packet.len() < 40 || packet[0] >> 4 != 6 {
         return false;
     }
     let mut src = [0u8; 16];
@@ -769,6 +768,14 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     dst.copy_from_slice(&packet[24..40]);
     // `ip6_rcv_core` drops these ahead of the routing decision.
     if crate::ip_local::is_loopback_martian6(iface_in, &src, &dst) {
+        return false;
+    }
+    // `ipv6_rcv`: the first hook comes before the routing decision.
+    let first = [crate::netfilter::HookPoint::PreRouting];
+    if !crate::netfilter::ipv6_passes(net_ns_id, &first, iface_in, "", packet) {
+        return false;
+    }
+    if !narf_lib::sysctl::ipv6::device_forwarding(iface_in) {
         return false;
     }
     // Multicast destinations are never unicast-forwarded and a
@@ -824,6 +831,25 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
             true
         }
         Ip6ForwardDecision::Forward { hop_limit } => {
+            // `ip6_forward` and `ip6_output` show the hooks the packet as it
+            // leaves.
+            if crate::netfilter::filter::meets_ipv6(net_ns_id) {
+                let mut leaving = packet.to_vec();
+                leaving[7] = hop_limit;
+                let points = [
+                    crate::netfilter::HookPoint::Forward,
+                    crate::netfilter::HookPoint::PostRouting,
+                ];
+                if !crate::netfilter::ipv6_passes(
+                    net_ns_id,
+                    &points,
+                    iface_in,
+                    &egress_name,
+                    &leaving,
+                ) {
+                    return true;
+                }
+            }
             let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop)
             else {
                 // Unresolved next hop: ask for it, unless that is under

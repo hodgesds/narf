@@ -14,8 +14,12 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use crate::netfilter::conntrack::{self, ConntrackSnapshot};
 use crate::netfilter::filter::Filter;
-use crate::netfilter::{NetfilterAdminHandle, NetfilterRights, NFPROTO_IPV4, NFPROTO_UNSPEC};
+use crate::netfilter::{
+    Address, NetfilterAdminHandle, NetfilterRights, Tuple, NFPROTO_IPV4, NFPROTO_IPV6,
+    NFPROTO_UNSPEC,
+};
 use crate::netlink_nft::{
     self, Message, Refused, Transaction, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, EPERM,
 };
@@ -54,10 +58,12 @@ const CTA_ID: u16 = 12;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
 const CTA_IP_V4_SRC: u16 = 1;
-const CTA_IP_V4_DST: u16 = 2;
+const CTA_IP_V6_SRC: u16 = 3;
 const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_SRC_PORT: u16 = 2;
 const CTA_PROTO_DST_PORT: u16 = 3;
+const CTA_PROTO_ICMP_ID: u16 = 4;
+const CTA_PROTO_ICMPV6_ID: u16 = 7;
 const IPS_SEEN_REPLY: u32 = 1 << 1;
 const IPS_ASSURED: u32 = 1 << 2;
 const IPS_CONFIRMED: u32 = 1 << 3;
@@ -110,26 +116,62 @@ pub(crate) fn push_string_attr(body: &mut Vec<u8>, kind: u16, value: &str) {
     push_attr(body, kind, &bytes);
 }
 
-fn tuple(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, proto_num: u8) -> Vec<u8> {
+/// The attribute type of the source address in `CTA_TUPLE_IP`; the
+/// destination's is the next.
+fn address_attr<A: Address>() -> u16 {
+    if A::FAMILY.1 == NFPROTO_IPV6 {
+        CTA_IP_V6_SRC
+    } else {
+        CTA_IP_V4_SRC
+    }
+}
+
+/// The attribute type of the identifier in `CTA_TUPLE_PROTO` for ICMP and
+/// ICMPv6; those of the message's type and code are the next. Other protocols
+/// have ports.
+fn icmp_attr(proto_num: u8) -> Option<u16> {
+    match proto_num {
+        1 => Some(CTA_PROTO_ICMP_ID),
+        58 => Some(CTA_PROTO_ICMPV6_ID),
+        _ => None,
+    }
+}
+
+/// `ctnetlink_dump_tuples`. The "ports" of an ICMP flow are the type and code
+/// and the identifier.
+fn tuple<A: Address + AsRef<[u8]>>(
+    src: A,
+    dst: A,
+    sport: u16,
+    dport: u16,
+    proto_num: u8,
+) -> Vec<u8> {
     let mut ip = Vec::new();
-    push_attr(&mut ip, CTA_IP_V4_SRC, &src);
-    push_attr(&mut ip, CTA_IP_V4_DST, &dst);
+    push_attr(&mut ip, address_attr::<A>(), src.as_ref());
+    push_attr(&mut ip, address_attr::<A>() + 1, dst.as_ref());
     let mut proto = Vec::new();
     push_attr(&mut proto, CTA_PROTO_NUM, &[proto_num]);
-    push_attr(&mut proto, CTA_PROTO_SRC_PORT, &sport.to_be_bytes());
-    push_attr(&mut proto, CTA_PROTO_DST_PORT, &dport.to_be_bytes());
+    if let Some(id) = icmp_attr(proto_num) {
+        let [kind, code] = sport.to_be_bytes();
+        push_attr(&mut proto, id, &dport.to_be_bytes());
+        push_attr(&mut proto, id + 1, &[kind]);
+        push_attr(&mut proto, id + 2, &[code]);
+    } else {
+        push_attr(&mut proto, CTA_PROTO_SRC_PORT, &sport.to_be_bytes());
+        push_attr(&mut proto, CTA_PROTO_DST_PORT, &dport.to_be_bytes());
+    }
     let mut out = Vec::new();
     push_attr(&mut out, CTA_TUPLE_IP | NLA_F_NESTED, &ip);
     push_attr(&mut out, CTA_TUPLE_PROTO | NLA_F_NESTED, &proto);
     out
 }
 
-fn encode_entry(
-    entry: &crate::netfilter::conntrack::ConntrackSnapshot,
+fn encode_entry<A: Address + AsRef<[u8]>>(
+    entry: &ConntrackSnapshot<A>,
     seq: u32,
     multipart: bool,
 ) -> Vec<u8> {
-    let mut body = alloc::vec![NFPROTO_IPV4, 0, 0, 0]; // struct nfgenmsg
+    let mut body = alloc::vec![A::FAMILY.1, 0, 0, 0]; // struct nfgenmsg
     let original = tuple(
         entry.orig_src,
         entry.orig_dst,
@@ -181,16 +223,29 @@ fn find_attr(attrs: &[u8], requested_kind: u16) -> Option<&[u8]> {
     None
 }
 
-fn requested_tuple(attrs: &[u8]) -> Option<crate::netfilter::Tuple> {
+/// `ctnetlink_parse_tuple` of `CTA_TUPLE_ORIG`.
+fn requested_tuple<A>(attrs: &[u8]) -> Option<Tuple<A>>
+where
+    A: Address + for<'a> TryFrom<&'a [u8]>,
+{
     let tuple = find_attr(attrs, CTA_TUPLE_ORIG)?;
     let ip = find_attr(tuple, CTA_TUPLE_IP)?;
     let proto = find_attr(tuple, CTA_TUPLE_PROTO)?;
-    let src_ip = find_attr(ip, CTA_IP_V4_SRC)?.try_into().ok()?;
-    let dst_ip = find_attr(ip, CTA_IP_V4_DST)?.try_into().ok()?;
+    let src_ip = A::try_from(find_attr(ip, address_attr::<A>())?).ok()?;
+    let dst_ip = A::try_from(find_attr(ip, address_attr::<A>() + 1)?).ok()?;
     let proto_num = *find_attr(proto, CTA_PROTO_NUM)?.first()?;
-    let src_port = u16::from_be_bytes(find_attr(proto, CTA_PROTO_SRC_PORT)?.try_into().ok()?);
-    let dst_port = u16::from_be_bytes(find_attr(proto, CTA_PROTO_DST_PORT)?.try_into().ok()?);
-    Some(crate::netfilter::Tuple {
+    let word = |kind: u16| -> Option<u16> {
+        let raw = <[u8; 2]>::try_from(find_attr(proto, kind)?).ok()?;
+        Some(u16::from_be_bytes(raw))
+    };
+    let (src_port, dst_port) = if let Some(id) = icmp_attr(proto_num) {
+        let kind = *find_attr(proto, id + 1)?.first()?;
+        let code = *find_attr(proto, id + 2)?.first()?;
+        (u16::from_be_bytes([kind, code]), word(id)?)
+    } else {
+        (word(CTA_PROTO_SRC_PORT)?, word(CTA_PROTO_DST_PORT)?)
+    };
+    Some(Tuple {
         src_ip,
         dst_ip,
         src_port,
@@ -262,26 +317,43 @@ fn with_ruleset<R>(net_ns_id: u64, f: impl FnOnce(&Filter) -> R) -> R {
 
 /// `ctnetlink_get_conntrack`.
 fn get_conntrack(net_ns_id: u64, message: Message<'_>, seq: u32) -> Result<Vec<Vec<u8>>, i32> {
-    let snapshot = crate::netfilter::conntrack::snapshot_in(net_ns_id);
     if message.flags & NLM_F_DUMP != 0 {
         let mut replies = Vec::new();
         if matches!(message.family, NFPROTO_UNSPEC | NFPROTO_IPV4) {
-            replies.extend(snapshot.iter().map(|entry| encode_entry(entry, seq, true)));
+            let flows = conntrack::snapshot_in(net_ns_id);
+            replies.extend(flows.iter().map(|entry| encode_entry(entry, seq, true)));
+        }
+        if matches!(message.family, NFPROTO_UNSPEC | NFPROTO_IPV6) {
+            let flows = conntrack::snapshot6_in(net_ns_id);
+            replies.extend(flows.iter().map(|entry| encode_entry(entry, seq, true)));
         }
         replies.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
         return Ok(replies);
     }
-    if message.family != NFPROTO_IPV4 {
-        return Err(EINVAL);
+    match message.family {
+        NFPROTO_IPV4 => find_conntrack(&conntrack::snapshot_in(net_ns_id), message.attrs, seq),
+        NFPROTO_IPV6 => find_conntrack(&conntrack::snapshot6_in(net_ns_id), message.attrs, seq),
+        _ => Err(EINVAL),
     }
-    let requested_id = find_attr(message.attrs, CTA_ID)
-        .filter(|raw| raw.len() == 4)
-        .map(|raw| u32::from_be_bytes(raw.try_into().unwrap_or([0; 4])) as u64);
-    let requested_tuple = requested_tuple(message.attrs);
+}
+
+/// The one of `flows` that `attrs` names by its number or its tuple.
+fn find_conntrack<A>(
+    flows: &[ConntrackSnapshot<A>],
+    attrs: &[u8],
+    seq: u32,
+) -> Result<Vec<Vec<u8>>, i32>
+where
+    A: Address + AsRef<[u8]> + for<'a> TryFrom<&'a [u8]>,
+{
+    let requested_id = find_attr(attrs, CTA_ID)
+        .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+        .map(|raw| u64::from(u32::from_be_bytes(raw)));
+    let requested_tuple = requested_tuple::<A>(attrs);
     if requested_id.is_none() && requested_tuple.is_none() {
         return Err(EINVAL);
     }
-    let found = snapshot.iter().find(|entry| {
+    let found = flows.iter().find(|entry| {
         requested_id == Some(entry.id)
             || requested_tuple.is_some_and(|tuple| {
                 tuple.src_ip == entry.orig_src
@@ -608,6 +680,59 @@ mod tests {
         "net/netlink_netfilter",
         point_query_finds_canonical_tuple_and_omits_multi_flag
     );
+
+    /// `ctnetlink_dump_tuples_ip` and `icmpv6_tuple_to_nlattr`: an ICMPv6 flow
+    /// is listed in its own family and in all, and found by its tuple.
+    fn ipv6_flows_are_listed() -> narf_kernel_test::TestResult {
+        use crate::netfilter::{conntrack::conntrack_hook, namespace, HookPoint, PktCtx};
+        const NS: u64 = 0x7566_7720;
+        namespace::remove(NS);
+        let mut echo = alloc::vec![0u8; 48];
+        echo[0] = 0x60;
+        (echo[5], echo[6], echo[7]) = (8, 58, 64);
+        (echo[8], echo[23]) = (0xfd, 1);
+        (echo[24], echo[39]) = (0xfd, 2);
+        (echo[40], echo[45]) = (128, 7);
+        let ctx = PktCtx::new_ipv6_ref(HookPoint::LocalOut, "", "", &echo);
+        let _ = conntrack_hook(&mut ctx.with_net_ns(NS));
+
+        let admin = NetfilterAdminHandle::for_request(NS);
+        let ask = |family: u8, flags: u16, attrs: &[u8]| {
+            let body = [&[family, 0, 0, 0][..], attrs].concat();
+            let kind = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET;
+            let request = frame(kind, NLM_F_REQUEST | flags, 9, &body);
+            build_replies_authorized(NS, &request, Some(&admin))
+        };
+        for (family, flows) in [(NFPROTO_UNSPEC, 1), (NFPROTO_IPV6, 1), (NFPROTO_IPV4, 0)] {
+            let listed = ask(family, NLM_F_DUMP, &[]).len();
+            narf_kernel_test::kt_assert_eq!(listed, flows + 1);
+        }
+        let mut src = [0u8; 16];
+        src.copy_from_slice(&echo[8..24]);
+        let mut dst = [0u8; 16];
+        dst.copy_from_slice(&echo[24..40]);
+        let named = |id: u16| {
+            let mut attrs = Vec::new();
+            let tuple = tuple(src, dst, 128 << 8, id, 58);
+            push_attr(&mut attrs, CTA_TUPLE_ORIG | NLA_F_NESTED, &tuple);
+            ask(NFPROTO_IPV6, 0, &attrs)
+        };
+        let found = named(7);
+        namespace::remove(NS);
+        narf_kernel_test::kt_assert_eq!(found.len(), 1);
+        let attrs = &found[0][20..];
+        narf_kernel_test::kt_assert_eq!(found[0][16], NFPROTO_IPV6);
+        let original = find_attr(attrs, CTA_TUPLE_ORIG).unwrap_or(&[]);
+        let addresses = find_attr(original, CTA_TUPLE_IP).unwrap_or(&[]);
+        narf_kernel_test::kt_assert_eq!(find_attr(addresses, 3), Some(&src[..]));
+        narf_kernel_test::kt_assert_eq!(find_attr(addresses, 4), Some(&dst[..]));
+        let reply = find_attr(attrs, CTA_TUPLE_REPLY).unwrap_or(&[]);
+        let proto = find_attr(reply, CTA_TUPLE_PROTO).unwrap_or(&[]);
+        narf_kernel_test::kt_assert_eq!(find_attr(proto, 7), Some(&[0u8, 7][..]));
+        narf_kernel_test::kt_assert_eq!(find_attr(proto, 8), Some(&[129u8][..]));
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/netlink_netfilter", ipv6_flows_are_listed);
 
     /// `nfnetlink_rcv`: a listing needs the same capability as a change, and
     /// one answer refuses all of a datagram. Authority over one namespace, or

@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    conntrack, parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST,
+    conntrack, parse_tuple_ipv4, HookPoint, L3Proto, L4Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST,
     IPV4_OFF_SRC, L4_OFF_DPORT, L4_OFF_SPORT,
 };
 
@@ -457,6 +457,9 @@ fn rewrite_dst_port(packet: &mut [u8], new_port: u16) {
 /// conntrack reply tuple so PRE_ROUTING can find the flow on the way
 /// back.
 pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    if ctx.l3_proto != L3Proto::Ipv4 {
+        return Verdict::Accept;
+    }
     let tuple = match parse_tuple_ipv4(ctx.packet()) {
         Some(t) => t,
         None => return Verdict::Accept,
@@ -522,6 +525,9 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
 /// recorded egress mapping. Rewrites
 /// `(dst_ip, dst_port) → (orig_src_ip, orig_src_port)`.
 pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    if ctx.l3_proto != L3Proto::Ipv4 {
+        return Verdict::Accept;
+    }
     let tuple = match parse_tuple_ipv4(ctx.packet()) {
         Some(t) => t,
         None => return Verdict::Accept,
