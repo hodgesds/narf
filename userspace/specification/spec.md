@@ -174,8 +174,7 @@ when an address is requested); accepted before the key, it answers `ENOKEY`
 until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
 short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
 digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
-none of its input; a hash without one keeps its input, up to the queue limit
-of a cipher socket (`ENOMEM` past it). Cipher
+none of its input, so its message may be of any length. Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
@@ -186,8 +185,8 @@ instantiated on `bind` as on any crypto API lookup. AEAD
 input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
 sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
 `af_alg_poll` for cipher sockets and reports nothing for hash and rng
-sockets. Two concurrent requests on one operation socket: the second is
-`EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
+sockets. Of two concurrent calls on one operation socket the second sleeps
+until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
 
