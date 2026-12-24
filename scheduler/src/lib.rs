@@ -5385,6 +5385,45 @@ pub fn __take_urgent_wake_waker_for_test(cpu: usize) -> Option<Waker> {
     take_urgent_wake_cell(cpu).map(make_waker)
 }
 
+/// Test-only hook: run `start`, then wait up to `ns` nanoseconds for `done`
+/// while this CPU polls no task, as if one long poll held it. Placement and
+/// work stealing are as after boot meanwhile, so what `start` spawns has to
+/// finish on another CPU: a task bound to this one never does. Where no other
+/// CPU came up, this one polls the tasks. Returns the last answer of `done`.
+#[doc(hidden)]
+pub fn __wait_off_this_cpu_for_test(
+    start: impl FnOnce(),
+    mut done: impl FnMut() -> bool,
+    ns: u64,
+) -> bool {
+    let me = narf_lib::percpu::current_cpu();
+    let peers = (narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap()).without(me);
+    // An earlier test may have left a running CPU marked as taking no work.
+    for cpu in peers.iter().map(|cpu| CpuId(cpu as u32)) {
+        if !matches!(policy::cpu_state(cpu), CpuState::Active | CpuState::Idle) {
+            policy::__test_set_cpu_state(cpu, CpuState::Idle);
+        }
+    }
+    let stealing = STEAL_ENABLED.swap(!peers.is_empty(), Ordering::AcqRel);
+    start();
+    let deadline = narf_time::Deadline::after_ns(ns);
+    let finished = loop {
+        if done() {
+            break true;
+        }
+        if deadline.expired() {
+            break done();
+        }
+        if peers.is_empty() {
+            let _ = poll_one_round();
+            let _ = narf_time::hrtimer::hrtimer_run_softirq();
+        }
+        core::hint::spin_loop();
+    };
+    STEAL_ENABLED.store(stealing, Ordering::Release);
+    finished
+}
+
 /// Test-only hook: read the awake flag behind a scheduler waker (`None`
 /// for a foreign waker). Proves a wake was published even when the direct
 /// handoff was correctly declined.
