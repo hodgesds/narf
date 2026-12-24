@@ -74,6 +74,9 @@ pub(crate) struct Request<'a> {
     /// Linux `p->numa_preferred_nid`, where NUMA balancing found most of the
     /// task's memory.
     pub numa_preferred: Option<u32>,
+    /// Linux `sched_core_cookie_match`: whether the task may run beside what
+    /// the core of a CPU runs.
+    pub fits: &'a dyn Fn(usize) -> bool,
     pub run_queue: &'a dyn Fn(usize) -> RunQueue,
 }
 
@@ -320,7 +323,8 @@ impl Request<'_> {
             }
             let group = self.group_span(at, level) & span;
             covered |= &group;
-            if !group.intersects(&self.allowed) {
+            // No allowed CPU, or none that fits (`sched_group_cookie_match`).
+            if !(group & self.allowed).iter().any(self.fits) {
                 continue;
             }
             let group = self.stats(group, level);
@@ -331,7 +335,7 @@ impl Request<'_> {
             }
         }
         let idlest = idlest?;
-        // Affinity left the own group out.
+        // Affinity, or its cookie, left the own group out.
         let Some(local) = local else {
             return Some(idlest.span);
         };
@@ -405,6 +409,9 @@ impl Request<'_> {
         let mut idle: Option<(usize, u32)> = None;
         let mut least: Option<(usize, u64)> = None;
         for at in (*group & self.allowed).iter_wrap(self.first) {
+            if !(self.fits)(at) {
+                continue;
+            }
             let queue = (self.run_queue)(at);
             if queue.sched_idle && !self.idle_policy {
                 return at;
@@ -531,9 +538,43 @@ mod tests {
             first: 1,
             idle_policy: false,
             numa_preferred: node,
+            fits: &|_| true,
             run_queue: &queues,
         })
     }
+
+    /// Core scheduling: a group goes only if a CPU in it fits, and only such a
+    /// CPU is taken. A task that fits nowhere stays where it is.
+    fn smoke_sched_fork_balance_follows_cookies() -> TestResult {
+        two_nodes(20);
+        let place = |fits: &dyn Fn(usize) -> bool| {
+            find_dst_cpu(&Request {
+                topology: &MODEL,
+                domain: CpuMask::from_u64(0xffff),
+                allowed: CpuMask::FULL,
+                cpu: 0,
+                first: 1,
+                idle_policy: false,
+                numa_preferred: None,
+                fits,
+                run_queue: &|_| RunQueue::default(),
+            })
+        };
+        if place(&|cpu| cpu == 6) != 6 {
+            return TestResult::Fail("a task did not find the one CPU that fits it");
+        }
+        if place(&|cpu| cpu / 4 == 1) != 4 {
+            return TestResult::Fail("a task stayed with a cache that does not fit it");
+        }
+        if place(&|_| false) != 0 {
+            return TestResult::Fail("a task that fits nowhere moved");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_follows_cookies
+    );
 
     /// Without a cache identity the node counts as the cache
     /// (`cpu_coregroup_mask`): the imbalance allowed between nodes is an eighth
@@ -608,6 +649,7 @@ mod tests {
             first: 1,
             idle_policy: false,
             numa_preferred: None,
+            fits: &|_| true,
             run_queue: &|_| {
                 reads.set(reads.get() + 1);
                 RunQueue::default()
@@ -733,6 +775,7 @@ mod tests {
                 first: 0,
                 idle_policy,
                 numa_preferred: None,
+                fits: &|_| true,
                 run_queue: &|cpu| queues[cpu],
             }
             .find_cpu(0, &group)

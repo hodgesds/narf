@@ -34,7 +34,12 @@ const CLONE_NEWNET: u64 = 0x4000_0000;
 const SIOCGIFNAME: u64 = 0x8910;
 const SIOCGIFFLAGS: u64 = 0x8913;
 const SIOCSIFFLAGS: u64 = 0x8914;
+const SIOCGIFADDR: u64 = 0x8915;
+const SIOCSIFADDR: u64 = 0x8916;
+const SIOCGIFNETMASK: u64 = 0x891b;
+const SIOCSIFNETMASK: u64 = 0x891c;
 const SIOCGIFINDEX: u64 = 0x8933;
+const SIOCGIFTXQLEN: u64 = 0x8942;
 
 const IFF_UP: u32 = 0x1;
 const IFF_LOOPBACK: u32 = 0x8;
@@ -543,6 +548,133 @@ fn outer_send(_frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
 
 const OUTER_V4: [u8; 4] = [10, 77, 0, 1];
 const OUTER_V6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77, 0x01];
+
+fn ipv4_ifreq(fd: u64, name: &str, cmd: u64, value: [u8; 4]) -> Result<[u8; 4], i64> {
+    let mut ifr = ifreq(name);
+    ifr[16..32].copy_from_slice(&sockaddr_in(value, 0));
+    match sys(Syscall::Ioctl, a2(fd, cmd, ifr.as_mut_ptr() as u64)) {
+        Some(0) if ifr[16..18] == (AF_INET as u16).to_ne_bytes() => {
+            Ok(ifr[20..24].try_into().unwrap())
+        }
+        Some(e) => Err(e),
+        None => Err(i64::MIN),
+    }
+}
+
+/// BusyBox ifconfig sets the address before the mask. Keep the connected
+/// route, source address, and both readback interfaces in agreement.
+fn smoke_abi_netns_ifconfig_ipv4() -> TestResult {
+    with_setup(|| {
+        let dev = narf_net::iface::register("ifcfg%d", [2, 0, 0, 0x77, 0, 2], outer_send);
+        let result = (|| {
+            let fd = open(AF_INET, SOCK_DGRAM, 0)?;
+            let mut ifr = ifreq(&dev);
+            let device = narf_net::iface::lookup(&dev).ok_or("missing test device")?;
+            expect(
+                sys(
+                    Syscall::Ioctl,
+                    a2(fd, SIOCGIFTXQLEN, ifr.as_mut_ptr() as u64),
+                ) == Some(0)
+                    && ifr[16..20] == device.tx_queue_len.to_ne_bytes(),
+                "ip addr could not read the transmit queue length",
+            )?;
+            let request = |cmd, value| ipv4_ifreq(fd, &dev, cmd, value);
+            let mask = [255, 255, 255, 128];
+            let full = crate::handlers::CAP_FULL_SET;
+            crate::handlers::__test_set_caps(
+                FAKE_TASK,
+                full & !(1 << crate::handlers::CAP_NET_ADMIN),
+                full,
+            );
+            let denied = request(SIOCSIFADDR, OUTER_V4) == Err(EPERM)
+                && ipv4_ifreq(fd, "absent0", SIOCSIFNETMASK, mask) == Err(EPERM);
+            crate::handlers::__test_set_caps(FAKE_TASK, full, full);
+            expect(
+                denied,
+                "IPv4 setters must check CAP_NET_ADMIN before lookup",
+            )?;
+            expect(
+                request(SIOCSIFNETMASK, mask) == Err(EADDRNOTAVAIL),
+                "netmask without address",
+            )?;
+            expect(
+                request(SIOCSIFADDR, OUTER_V4).is_ok()
+                    && request(SIOCGIFNETMASK, [0; 4]) == Ok([255, 0, 0, 0]),
+                "initial class A prefix",
+            )?;
+            expect(
+                request(SIOCSIFNETMASK, mask).is_ok()
+                    && request(SIOCSIFNETMASK, [255, 0, 255, 0]) == Err(EINVAL)
+                    && request(SIOCSIFADDR, OUTER_V4).is_ok()
+                    && request(SIOCGIFNETMASK, [0; 4]) == Ok(mask),
+                "mask lost on error or repeated address",
+            )?;
+            let routes = narf_net::route::route_list();
+            let mut ours = routes.iter().filter(|r| r.iface == dev);
+            expect(
+                ours.next().is_some_and(|r| {
+                    r.dst.prefix_len == 25
+                        && r.dst.addr.0 == [10, 77, 0, 0]
+                        && r.src_hint.map(|ip| ip.0) == Some(OUTER_V4)
+                }) && ours.next().is_none(),
+                "expected only the new connected route",
+            )?;
+            let second = [10, 77, 0, 2];
+            narf_net::iface::add_addr(&dev, second, 25);
+            let new = [192, 0, 2, 9];
+            expect(
+                request(SIOCSIFADDR, new).is_ok()
+                    && request(SIOCGIFADDR, [0; 4]) == Ok(new)
+                    && narf_net::iface::get_addrs(&dev)
+                        == [
+                            (narf_net::ipv4::Ipv4Addr(new), 24),
+                            (narf_net::ipv4::Ipv4Addr(second), 25),
+                        ],
+                "replacement changed a secondary or left the old binding",
+            )?;
+            expect(
+                request(SIOCSIFADDR, [0; 4]).is_ok() && request(SIOCGIFADDR, [0; 4]) == Ok(second),
+                "clearing did not promote the secondary",
+            )?;
+            close(fd);
+            Ok(())
+        })();
+        crate::handlers::__test_caps_reset();
+        narf_net::iface::unregister(&dev);
+        result
+    })
+}
+kernel_test_in!("syscall_abi/netns-lo", smoke_abi_netns_ifconfig_ipv4);
+
+fn smoke_abi_netns_lo_ipv4_ifreq() -> TestResult {
+    with_setup(|| {
+        narf_net::iface::register_loopback_iface();
+        let outer = open(AF_INET, SOCK_DGRAM, 0)?;
+        expect(
+            sys(Syscall::Unshare, a0(CLONE_NEWNET)) == Some(0),
+            "unshare(CLONE_NEWNET)",
+        )?;
+        let inner = open(AF_INET, SOCK_DGRAM, 0)?;
+        let (route, _) = open_route()?;
+        let addr = [127, 0, 0, 2];
+        expect(
+            ipv4_ifreq(inner, "lo", SIOCGIFADDR, [0; 4]) == Err(EADDRNOTAVAIL)
+                && ipv4_ifreq(inner, "lo", SIOCSIFADDR, addr).is_ok()
+                && ipv4_ifreq(inner, "lo", SIOCSIFNETMASK, [255, 255, 0, 0]).is_ok(),
+            "could not configure the namespace loopback",
+        )?;
+        expect(
+            dump_addrs(route, 1, RTNL_AF_INET)? == [(1, 16, addr.to_vec())]
+                && ipv4_ifreq(outer, "lo", SIOCGIFADDR, [0; 4]) == Ok(LOOPBACK),
+            "ifreq and rtnetlink disagree or initial lo changed",
+        )?;
+        close(route);
+        close(inner);
+        close(outer);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/netns-lo", smoke_abi_netns_lo_ipv4_ifreq);
 
 /// The initial namespace's devices are not part of a new namespace: an
 /// Ethernet device registered there, with an IPv4 and an IPv6 address, is

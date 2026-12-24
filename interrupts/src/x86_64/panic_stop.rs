@@ -32,6 +32,11 @@ static PANIC_CPU: AtomicU32 = AtomicU32::new(u32::MAX);
 static STOPPED: AtomicCpuMask = AtomicCpuMask::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
+/// The CPUs that took the interrupt, and those that found out by themselves.
+fn stopped() -> CpuMask {
+    STOPPED.load(Ordering::Acquire) | narf_lib::panic_cpu::self_stopped()
+}
+
 /// How long the panicking CPU waits for the others to acknowledge.
 pub const STOP_WAIT_MS: u64 = 1_000;
 
@@ -80,6 +85,9 @@ pub fn stop_other_cpus() -> (CpuMask, CpuMask) {
     let me = narf_lib::percpu::current_cpu();
     PANIC_CPU.store(me as u32, Ordering::Release);
     let targets = others(me);
+    // The clock is read before a CPU that may be updating it stops.
+    let deadline = narf_time::Deadline::after_ms(STOP_WAIT_MS);
+    narf_lib::panic_cpu::begin_stop();
     for cpu in targets.iter() {
         if let Some(apic) = narf_acpi::apic_id_of_cpu(cpu) {
             // SAFETY: the LAPIC was initialised at boot (this is installed
@@ -87,11 +95,10 @@ pub fn stop_other_cpus() -> (CpuMask, CpuMask) {
             unsafe { super::apic::send_nmi_ipi(apic) };
         }
     }
-    let deadline = narf_time::Deadline::after_ms(STOP_WAIT_MS);
-    while !STOPPED.contains_all(&targets, Ordering::Acquire) && !deadline.expired() {
+    while !targets.is_subset_of(&stopped()) && !deadline.expired() {
         core::hint::spin_loop();
     }
-    (targets, STOPPED.load(Ordering::Acquire))
+    (targets, stopped())
 }
 
 /// Whether a panic stop has begun (diagnostic).
