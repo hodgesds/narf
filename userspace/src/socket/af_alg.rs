@@ -85,7 +85,7 @@ use super::*;
 use narf_crypto::api::{
     self as capi,
     user::{self as cuser, UserTfm},
-    AeadTfm, CryptoError, HashTfm, RngTfm, SkcipherTfm,
+    AeadTfm, CryptoError, HashStream, HashTfm, RngTfm, SkcipherTfm,
 };
 use zeroize::Zeroizing;
 
@@ -121,10 +121,9 @@ const SOCKADDR_ALG_HDR: usize = 24;
 const RNG_MAXSIZE: usize = 128;
 /// `CMSG_LEN(0)`: an aligned `struct cmsghdr`.
 const CMSG_HDR: usize = 16;
-/// Input a hash operation socket buffers while a digest is open. NARF's
-/// hash implementations are one-shot, so `MSG_MORE` input is held until
-/// the digest finishes; past this a send fails with `ENOMEM`.
-const HASH_MAX_QUEUED: usize = 16 << 20;
+/// The longest message handed to a hash driver whole, which takes a copy of
+/// it. A longer one is fed in pieces, as one sent with `MSG_MORE` is.
+const HASH_MAX_WHOLE: usize = 16 << 20;
 
 const ENOENT: i32 = errno::ENOENT as i32;
 const EINVAL: i32 = errno::EINVAL as i32;
@@ -303,12 +302,99 @@ impl Binding {
     }
 }
 
+/// A digest that more input follows for (`MSG_MORE`).
+enum OpenHash {
+    /// The running state of the hash, as Linux keeps it.
+    Stream(Box<HashStream>),
+    /// The input so far, for a hash that takes its message whole.
+    Whole(Zeroizing<Vec<u8>>),
+}
+
+impl OpenHash {
+    /// `crypto_ahash_init`.
+    fn new(tfm: &HashTfm) -> Result<Self, i32> {
+        match tfm.stream() {
+            Some(Ok(stream)) => Ok(Self::Stream(Box::new(stream))),
+            Some(Err(e)) => Err(crypto_errno(e)),
+            None => Ok(Self::Whole(Zeroizing::new(Vec::new()))),
+        }
+    }
+
+    /// `crypto_ahash_update`. At most `limit` bytes of input are kept.
+    fn update(&mut self, data: &[u8], limit: usize) -> Result<(), i32> {
+        match self {
+            Self::Stream(stream) => {
+                stream.update(data);
+                Ok(())
+            }
+            Self::Whole(kept) if data.len() > limit.saturating_sub(kept.len()) => Err(ENOMEM),
+            Self::Whole(kept) => append_wiped(kept, data),
+        }
+    }
+
+    /// `crypto_ahash_final`.
+    fn finish(self, tfm: &HashTfm) -> Result<Zeroizing<Vec<u8>>, i32> {
+        match self {
+            Self::Stream(stream) => Ok(Zeroizing::new(stream.finish())),
+            Self::Whole(mut kept) => hash_whole(tfm, core::mem::take(&mut *kept)),
+        }
+    }
+
+    /// `crypto_ahash_export` and `_import` into another socket.
+    fn try_clone(&self) -> Result<Self, i32> {
+        match self {
+            Self::Stream(stream) => Ok(Self::Stream(stream.clone())),
+            Self::Whole(kept) => {
+                let mut copy = Zeroizing::new(Vec::new());
+                append_wiped(&mut copy, kept)?;
+                Ok(Self::Whole(copy))
+            }
+        }
+    }
+}
+
+/// `crypto_ahash_digest` by the driver of `tfm`.
+fn hash_whole(tfm: &HashTfm, message: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, i32> {
+    capi::run_sync(tfm.digest(message))
+        .map(Zeroizing::new)
+        .map_err(crypto_errno)
+}
+
+/// What a send leaves of its digest.
+enum FedHash {
+    Open(OpenHash),
+    Finished(Zeroizing<Vec<u8>>),
+}
+
+/// Input for the digest `open`, or for a new one, which ends with it unless
+/// `more` follows. After an error the digest is gone.
+fn feed_hash(
+    open: Option<OpenHash>,
+    tfm: &HashTfm,
+    data: &[u8],
+    more: bool,
+    limit: usize,
+) -> Result<FedHash, i32> {
+    if open.is_none() && !more && data.len() <= HASH_MAX_WHOLE {
+        let mut message = Zeroizing::new(Vec::new());
+        append_wiped(&mut message, data)?;
+        return hash_whole(tfm, core::mem::take(&mut *message)).map(FedHash::Finished);
+    }
+    let mut open = match open {
+        Some(open) => open,
+        None => OpenHash::new(tfm)?,
+    };
+    open.update(data, limit)?;
+    if more {
+        return Ok(FedHash::Open(open));
+    }
+    open.finish(tfm).map(FedHash::Finished)
+}
+
 #[derive(Default)]
 struct HashCtx {
-    /// Input of the open digest (`MSG_MORE` sends).
-    data: Zeroizing<Vec<u8>>,
-    /// A digest is open (`hash_ctx::more`).
-    more: bool,
+    /// The open digest (`hash_ctx::more`).
+    open: Option<OpenHash>,
     /// A finished digest the next `recv` returns.
     result: Option<Zeroizing<Vec<u8>>>,
 }
@@ -906,14 +992,9 @@ impl SocketFile {
                     let OpKind::Hash(h) = &ctx.kind else {
                         return err(EOPNOTSUPP);
                     };
-                    HashCtx {
-                        data: if h.more {
-                            Zeroizing::new(h.data.to_vec())
-                        } else {
-                            Zeroizing::new(Vec::new())
-                        },
-                        more: h.more,
-                        result: None,
+                    match h.open.as_ref().map(OpenHash::try_clone).transpose() {
+                        Ok(open) => HashCtx { open, result: None },
+                        Err(e) => return err(e),
                     }
                 };
                 OpSock::new(op.binding.clone(), false, OpKind::Hash(cloned))
@@ -970,7 +1051,7 @@ impl SocketFile {
     /// `hash_sendmsg`.
     fn alg_hash_send(&self, op: &OpSock, tfm: &HashTfm, buf: &[u8], flags: u32) -> SocketOpResult {
         let more = flags & MSG_MORE != 0;
-        let input = {
+        let open = {
             let mut ctx = op.ctx.lock();
             if ctx.busy {
                 return err(EBUSY);
@@ -978,49 +1059,31 @@ impl SocketFile {
             let OpKind::Hash(h) = &mut ctx.kind else {
                 return err(EOPNOTSUPP);
             };
-            if !h.more {
+            if h.open.is_none() {
                 // A finished digest nobody read is discarded.
                 h.result = None;
                 if buf.is_empty() {
                     return SocketOpResult::Ok(0);
                 }
-                h.data = Zeroizing::new(Vec::new());
             } else if buf.is_empty() && more {
                 return SocketOpResult::Ok(0);
             }
-            if h.data.len().saturating_add(buf.len()) > HASH_MAX_QUEUED {
-                h.data = Zeroizing::new(Vec::new());
-                h.more = false;
-                return err(ENOMEM);
-            }
-            if let Err(e) = append_wiped(&mut h.data, buf) {
-                h.data = Zeroizing::new(Vec::new());
-                h.more = false;
-                return err(e);
-            }
-            if more {
-                h.more = true;
-                return SocketOpResult::Ok(buf.len() as u64);
-            }
-            // The digest finishes with this send.
-            h.more = false;
-            let input = core::mem::take(&mut *h.data);
+            let open = h.open.take();
             ctx.busy = true;
-            input
+            open
         };
-        let digest = capi::run_sync(tfm.digest(input)).map(Zeroizing::new);
+        let fed = feed_hash(open, tfm, buf, more, self.alg_limit());
         let mut ctx = op.ctx.lock();
         ctx.busy = false;
         let OpKind::Hash(h) = &mut ctx.kind else {
             return err(EOPNOTSUPP);
         };
-        match digest {
-            Ok(d) => {
-                h.result = Some(d);
-                SocketOpResult::Ok(buf.len() as u64)
-            }
-            Err(e) => err(crypto_errno(e)),
+        match fed {
+            Ok(FedHash::Open(open)) => h.open = Some(open),
+            Ok(FedHash::Finished(digest)) => h.result = Some(digest),
+            Err(e) => return err(e),
         }
+        SocketOpResult::Ok(buf.len() as u64)
     }
 
     /// `af_alg_sendmsg` for skcipher and aead operation sockets.
@@ -1127,7 +1190,7 @@ impl SocketFile {
     /// the digest of nothing; truncated to `buf` with `MSG_TRUNC`.
     fn alg_hash_recv(&self, op: &OpSock, tfm: &HashTfm, buf: &mut [u8]) -> SocketOpResult {
         let ds = tfm.digest_size();
-        let (finished, input) = {
+        let (open, finished) = {
             let mut ctx = op.ctx.lock();
             if ctx.busy {
                 return err(EBUSY);
@@ -1135,31 +1198,24 @@ impl SocketFile {
             let OpKind::Hash(h) = &mut ctx.kind else {
                 return err(EOPNOTSUPP);
             };
-            let finished = h.result.take();
-            let input = if h.more {
-                h.more = false;
-                Some(core::mem::take(&mut *h.data))
-            } else if finished.is_none() {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            if input.is_some() {
-                ctx.busy = true;
-            }
-            (finished, input)
+            let (open, finished) = (h.open.take(), h.result.take());
+            ctx.busy = open.is_some() || finished.is_none();
+            (open, finished)
         };
-        let digest = match input {
-            Some(data) => {
-                let d = capi::run_sync(tfm.digest(data)).map(Zeroizing::new);
+        let digest = match (open, finished) {
+            (None, Some(digest)) => Ok(digest),
+            (open, _) => {
+                let digest = match open {
+                    Some(open) => open.finish(tfm),
+                    None => hash_whole(tfm, Vec::new()),
+                };
                 op.ctx.lock().busy = false;
-                d
+                digest
             }
-            None => finished.ok_or(CryptoError::NotFound),
         };
         let digest = match digest {
             Ok(d) => d,
-            Err(e) => return err(crypto_errno(e)),
+            Err(e) => return err(e),
         };
         let n = buf.len().min(ds).min(digest.len());
         buf[..n].copy_from_slice(&digest[..n]);
