@@ -51,7 +51,7 @@ use narf_wireless::{AssociateRequest, BssInfo, ScanRequest, SecurityConfig};
 use super::fullmac::Fullmac;
 use super::runtime::Error;
 use super::station::{PolicySource, Station};
-use crate::brcmfmac::{pcie_kabi::KabiBackplane, station_transport::Adapter};
+use crate::brcmfmac::{irq::Signal, pcie_kabi::KabiBackplane, station_transport::Adapter};
 use crate::platform::{self, Console, IrqSafeSpinLock, Mutex};
 
 /// The PCIe station transport of the module.
@@ -208,6 +208,9 @@ pub struct ModuleNetdev {
     resets: AtomicU32,
     retained: IrqSafeSpinLock<Option<Retained>>,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    /// What the service loop sleeps on: the runtime's interrupt signal, or one
+    /// of its own without a delivered vector. A sender raises it.
+    service: IrqSafeSpinLock<Arc<Signal>>,
 }
 
 /// The one radio. Callbacks find it here.
@@ -610,29 +613,29 @@ impl ModuleNetdev {
                     return;
                 }
             }
-            // Sampled before the step, so a vector raised during it runs another.
             let wake = self
                 .station
                 .try_lock()
-                .and_then(|station| station.runtime.wake_source())
-                .map(|(signal, delivered)| (signal.count(), signal, delivered));
+                .and_then(|station| station.runtime.wake_source());
+            let (signal, delivered) = {
+                let mut service = self.service.lock();
+                let delivered = wake.is_some_and(|(interrupt, delivered)| {
+                    *service = interrupt;
+                    delivered
+                });
+                (service.clone(), delivered)
+            };
+            // Sampled before the step, so a raise during it runs another.
+            let seen = signal.count();
             if self.step() {
                 platform::time::yield_now().await;
                 continue;
             }
-            match wake {
-                Some((seen, signal, delivered)) => {
-                    let fallback = crate::brcmfmac::irq::fallback_ms(delivered);
-                    let sleep = platform::time::sleep_cycles(platform::time::wall::ns_to_cycles(
-                        fallback * 1_000_000,
-                    ));
-                    signal.wait(seen, sleep).await;
-                }
-                None => {
-                    platform::time::sleep_cycles(platform::time::wall::ns_to_cycles(1_000_000))
-                        .await
-                }
-            }
+            let fallback = crate::brcmfmac::irq::fallback_ms(delivered);
+            let sleep = platform::time::sleep_cycles(platform::time::wall::ns_to_cycles(
+                fallback * 1_000_000,
+            ));
+            signal.wait(seen, sleep).await;
         }
     }
 }
@@ -652,6 +655,10 @@ extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
         return ENOBUFS;
     }
     queue.push_back(bytes);
+    drop(queue);
+    // brcmf_netdev_start_xmit queues to the bus at once; here the loop does.
+    let signal = dev.service.lock().clone();
+    signal.raise();
     0
 }
 
@@ -963,6 +970,7 @@ pub async fn attach(adapter: ModuleAdapter) -> Result<(), &'static str> {
         resets: AtomicU32::new(0),
         retained: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
+        service: IrqSafeSpinLock::new(Signal::new()),
     });
     *NETDEV.lock() = Some(dev.clone());
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);
