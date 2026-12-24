@@ -11,6 +11,7 @@
 //! It takes the place of the MII monitor in the modes that have one path to
 //! the target per slave: balance-rr, active-backup, balance-xor, broadcast.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -319,11 +320,16 @@ const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
 /// Whether the bond or a device above it is one that `f` looks for.
 fn any_device(bond: &BondDev, f: impl Fn(&NetIfaceSnapshot) -> bool) -> bool {
-    if bond.dev().is_some_and(|dev| f(&dev)) {
-        return true;
+    let mut seen = BTreeSet::from([bond.ifindex]);
+    let mut todo = alloc::vec![bond.ifindex];
+    while let Some(ifindex) = todo.pop() {
+        if iface::lookup_ifindex(ifindex).is_some_and(|dev| f(&dev)) {
+            return true;
+        }
+        let uppers = netdev_adj::netdev_upper_devs(ifindex);
+        todo.extend(uppers.into_iter().filter(|upper| seen.insert(*upper)));
     }
-    let mut visit = |upper: u32| i32::from(iface::lookup_ifindex(upper).is_some_and(|d| f(&d)));
-    netdev_adj::netdev_walk_all_upper_dev(bond.ifindex, &mut visit) != 0
+    false
 }
 
 /// `bond_has_this_ip`. 0.0.0.0 is the address of a device without one: the
@@ -431,22 +437,29 @@ pub(super) fn rcv_validate(bond: &BondDev, slave: &NetIfaceSnapshot, frame: &[u8
 }
 
 /// `bond_validate_arp`: the number of the target that `sender` is, if the
-/// frame is meant for this bond.
+/// frame is meant for this bond. The targets come first: most frames are from
+/// none, and need no walk over the devices above the bond.
 fn validate_arp(bond: &BondDev, sender: [u8; 4], target: [u8; 4]) -> Option<usize> {
-    if sender == [0; 4] || !has_this_ip(bond, target) {
+    if sender == [0; 4] {
         return None;
     }
-    let s = bond.state.lock();
-    s.params.arp_targets.iter().position(|t| *t == sender)
+    let slot = {
+        let s = bond.state.lock();
+        s.params.arp_targets.iter().position(|t| *t == sender)
+    }?;
+    has_this_ip(bond, target).then_some(slot)
 }
 
 /// `bond_validate_na`.
 fn validate_na(bond: &BondDev, source: &[u8; 16], dest: &[u8; 16]) -> Option<usize> {
-    if *source == [0; 16] || (*dest != ALL_NODES && !has_this_ip6(bond, dest)) {
+    if *source == [0; 16] {
         return None;
     }
-    let s = bond.state.lock();
-    s.params.ns_targets.iter().position(|t| t == source)
+    let slot = {
+        let s = bond.state.lock();
+        s.params.ns_targets.iter().position(|t| t == source)
+    }?;
+    (*dest == ALL_NODES || has_this_ip6(bond, dest)).then_some(slot)
 }
 
 /// The source and destination of a neighbour solicitation or advertisement
