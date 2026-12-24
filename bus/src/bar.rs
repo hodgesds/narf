@@ -104,6 +104,12 @@ mod tests;
 #[path = "bar_probe_tests.rs"]
 mod probe_tests;
 
+#[cfg(feature = "test-ram-bars")]
+#[path = "bar_fixture.rs"]
+mod fixture;
+#[cfg(feature = "test-ram-bars")]
+pub use fixture::{TestRamBars, __test_ram_bars};
+
 trait Config {
     fn read16(&mut self, offset: u64) -> u16;
     fn write16(&mut self, offset: u64, value: u16);
@@ -373,6 +379,10 @@ unsafe fn map_decoded_bar(bar: Bar, attrs: MmioAttrs) -> Result<MmioRegion, BarE
     let phys = bar.phys.raw();
     if phys == 0 || bar.size == 0 {
         return Err(BarError::Unimplemented);
+    }
+    #[cfg(feature = "test-ram-bars")]
+    if let Some(region) = fixture::region(&bar) {
+        return Ok(region);
     }
     let virt = {
         // Capability-scoped mapping (#4016): claim the BAR window

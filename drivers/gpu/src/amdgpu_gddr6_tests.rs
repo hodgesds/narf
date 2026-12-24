@@ -323,13 +323,20 @@ fn gddr6_training_exchange_validation() -> TestResult {
 /// GC 11.0.0, ungated NBIO, HDP 5.0.x) and validates the training
 /// exchange; Navi32's GC 11.0.3 is refused by the layout itself.
 fn gddr6_trainer_navi31_resolves_navi31_layout_and_refuses_navi32() -> TestResult {
-    use crate::amdgpu_discovery::{IpBlock, HW_ID_HDP, HW_ID_NBIF, MAX_BASE_ADDRS};
+    use crate::amdgpu_discovery::{IpBlock, HW_ID_GC, HW_ID_HDP, HW_ID_NBIF, MAX_BASE_ADDRS};
     let blocks = |gpu: &mut crate::amdgpu::AmdGpu| {
         // The base fixture's BAR0 is a 64 KiB register map; the layout's
         // HDP-hole check needs 0x80000 bytes, and the exchange needs a BAR
         // that covers the 32 MiB preimage.
         gpu.regs.len = 0x80000;
         gpu.fb_bar.len = 256 << 20;
+        // The layout reads RLC_RLCS_BOOTLOAD_STATUS on GC _BASE_IDX 1, which
+        // the base fixture's one-base GC block does not describe.
+        for block in &mut gpu.ip_blocks {
+            if block.hw_id == HW_ID_GC {
+                block.num_bases = 2;
+            }
+        }
         for (hw_id, major, minor, revision) in [(HW_ID_NBIF, 4, 3, 0), (HW_ID_HDP, 5, 0, 0)] {
             gpu.ip_blocks.push(IpBlock {
                 hw_id,

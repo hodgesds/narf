@@ -4252,9 +4252,26 @@ pub mod tests {
 
     const POLLER: u64 = 0xE7E7_0001;
 
+    /// Run `attempt` until it gives a verdict. Its event is a few
+    /// milliseconds ahead on the real clock, and a host that does not run
+    /// this CPU for that long makes it due, rightly, before the poller
+    /// arms. That says nothing about the wait, so `None` starts it over.
+    fn until_armed_in_time(attempt: fn() -> Option<TestResult>) -> TestResult {
+        for _ in 0..64 {
+            if let Some(result) = attempt() {
+                return result;
+            }
+        }
+        TestResult::Fail("the event was due before every attempt to arm")
+    }
+
     /// A simulated vblank's flip event (vkms: `vkms_vblank_simulate`, an
     /// hrtimer) wakes its poller when the vblank comes, and not before.
     fn event_wait_wakes_a_poller_at_the_simulated_vblank() -> TestResult {
+        until_armed_in_time(simulated_vblank_wake)
+    }
+
+    fn simulated_vblank_wake() -> Option<TestResult> {
         let wait = DrmEventWait::new();
         let mut queue = DrmEventQueue::with_wait(wait.clone());
         let at = narf_time::wall::monotonic_ns() + 2_000_000;
@@ -4264,7 +4281,7 @@ pub mod tests {
             bytes: [0; 32],
         });
         if queued.is_err() {
-            return TestResult::Fail("simulated-vblank event not queued");
+            return Some(TestResult::Fail("simulated-vblank event not queued"));
         }
         let (count, waker) = counting_waker();
         let level = || queue.poll(narf_time::wall::monotonic_ns()).0;
@@ -4274,18 +4291,21 @@ pub mod tests {
             .is_ready()
         {
             wait.queue().disarm(POLLER);
-            return TestResult::Fail("event readable before its vblank");
+            if narf_time::wall::monotonic_ns() >= at {
+                return None;
+            }
+            return Some(TestResult::Fail("event readable before its vblank"));
         }
         let woke = run_timers_until(|| count.0.load(Ordering::SeqCst) != 0, 1_000_000_000);
         let now = narf_time::wall::monotonic_ns();
         wait.queue().disarm(POLLER);
         if !woke {
-            return TestResult::Fail("no wake at the simulated vblank");
+            return Some(TestResult::Fail("no wake at the simulated vblank"));
         }
         if now < at || queue.poll(now).0 != EVENT_READY {
-            return TestResult::Fail("woken before the event was readable");
+            return Some(TestResult::Fail("woken before the event was readable"));
         }
-        TestResult::Pass
+        Some(TestResult::Pass)
     }
     kernel_test_in!(
         "drivers/gpu/drm/event_wait",
@@ -4314,10 +4334,15 @@ pub mod tests {
     /// vblank count it waits for begins (`drm_handle_vblank` →
     /// `drm_handle_vblank_events`), with the event readable at that wake.
     fn event_wait_wakes_a_poller_at_the_vblank_count() -> TestResult {
+        until_armed_in_time(vblank_count_wake)
+    }
+
+    fn vblank_count_wake() -> Option<TestResult> {
         VBLANK_BASE_NS.store(narf_time::wall::monotonic_ns(), Ordering::Release);
         let Some(clock) = extrapolated_vblank(0) else {
-            return TestResult::Fail("fixture vblank clock stopped");
+            return Some(TestResult::Fail("fixture vblank clock stopped"));
         };
+        let target = clock.count + 3;
         let wait = DrmEventWait::new();
         let mut queue = DrmEventQueue::with_wait(wait.clone());
         let queued = queue.push(QueuedEvent {
@@ -4325,13 +4350,13 @@ pub mod tests {
             wait: Wait::Vblank {
                 source: extrapolated_vblank,
                 crtc_id: 7,
-                target: clock.count + 3,
+                target,
                 sequence: false,
             },
             bytes: [0; 32],
         });
         if queued.is_err() {
-            return TestResult::Fail("vblank event not queued");
+            return Some(TestResult::Fail("vblank event not queued"));
         }
         let (count, waker) = counting_waker();
         let level = || queue.poll(narf_time::wall::monotonic_ns()).0;
@@ -4341,18 +4366,21 @@ pub mod tests {
             .is_ready()
         {
             wait.queue().disarm(POLLER);
-            return TestResult::Fail("event readable before its vblank count");
+            if extrapolated_vblank(0).is_some_and(|t| t.count >= target) {
+                return None;
+            }
+            return Some(TestResult::Fail("event readable before its vblank count"));
         }
         let woke = run_timers_until(|| count.0.load(Ordering::SeqCst) != 0, 1_000_000_000);
         let now = narf_time::wall::monotonic_ns();
         wait.queue().disarm(POLLER);
         if !woke {
-            return TestResult::Fail("no wake at the vblank count");
+            return Some(TestResult::Fail("no wake at the vblank count"));
         }
         if queue.poll(now).0 != EVENT_READY {
-            return TestResult::Fail("woken before the vblank count began");
+            return Some(TestResult::Fail("woken before the vblank count began"));
         }
-        TestResult::Pass
+        Some(TestResult::Pass)
     }
     kernel_test_in!(
         "drivers/gpu/drm/event_wait",

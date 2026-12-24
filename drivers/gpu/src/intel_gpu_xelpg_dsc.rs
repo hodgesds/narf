@@ -1587,15 +1587,15 @@ const MAX_QP_444_8BPC: [[u8; 37]; 15] = [
     ],
 ];
 
-/// `DIV_ROUND_UP` on C `int`s (truncating division, negative divisors
-/// included).
+/// `DIV_ROUND_UP` on C `int`s (truncating division).
 fn div_round_up_i32(n: i32, d: i32) -> i32 {
     (n + d - 1) / d
 }
 
-/// `get_range_bpg_offset`.
+/// `get_range_bpg_offset`: the line through `(bpp_low, ofs_low)` and
+/// `(bpp_high, ofs_high)` at `bpp`, rounded up.
 fn range_bpg_offset(bpp_low: i32, ofs_low: i32, bpp_high: i32, ofs_high: i32, bpp: i32) -> i32 {
-    ofs_low + div_round_up_i32((ofs_high - ofs_low) * (bpp - bpp_low), bpp_low - bpp_high)
+    ofs_low + div_round_up_i32((ofs_high - ofs_low) * (bpp - bpp_low), bpp_high - bpp_low)
 }
 
 /// Bpp index into the `rc_range_*qp444_*bpc` tables (#3516):

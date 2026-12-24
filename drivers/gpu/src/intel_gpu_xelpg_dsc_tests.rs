@@ -5,7 +5,8 @@
 //! Display-14 DSC decision, VDSC image, PPS SDP and FEC. Expected values
 //! come from Linux (b90c984d, rechecked against 7.4-rc4, whose search picks
 //! the same configurations for every sink here; the 7.4-only bpp delta has
-//! its own fixture): the rate-control parameters, register values,
+//! its own fixture; the RC range parameters are 7.4-rc5's, which corrected
+//! calculate_rc_params): the rate-control parameters, register values,
 //! SDP dwords, M/N and minimum CDCLK were produced by drm_dsc_helper.c's
 //! drm_dsc_compute_rc_parameters / drm_dsc_pps_payload_pack /
 //! drm_dsc_set_rc_buf_thresh, intel_vdsc.c's calculate_rc_params with
@@ -202,21 +203,21 @@ fn smoke_xelpg_dsc_edp_oled_config_matches_linux() -> TestResult {
         return TestResult::Fail("E1's rate control must match Linux");
     }
     let qp = [
-        (0, 3, 3),
-        (0, 4, 1),
-        (1, 5, 1),
-        (1, 6, 63),
-        (3, 7, 61),
-        (3, 7, 59),
-        (3, 7, 57),
-        (3, 8, 57),
-        (3, 9, 57),
-        (3, 9, 55),
-        (5, 10, 55),
-        (5, 10, 55),
-        (5, 11, 53),
-        (7, 11, 53),
-        (12, 13, 53),
+        (0, 2, 2),
+        (0, 3, 0),
+        (1, 4, 0),
+        (1, 5, 62),
+        (3, 6, 60),
+        (3, 6, 58),
+        (3, 7, 56),
+        (3, 8, 56),
+        (3, 8, 56),
+        (3, 9, 54),
+        (5, 9, 54),
+        (5, 9, 54),
+        (5, 9, 52),
+        (7, 10, 52),
+        (10, 11, 52),
     ];
     if c.rc_range_params != qp {
         return TestResult::Fail("E1's QP ranges must match intel_qp_tables.c");
@@ -243,14 +244,14 @@ fn smoke_xelpg_dsc_edp_oled_config_matches_linux() -> TestResult {
     if plan.rc_buf_thresh_dwords() != [0x382a_1c0e, 0x6962_5446, 0x7b79_7770, 0x0000_7e7d]
         || plan.rc_range_dwords()
             != [
-                0x0480_0c60,
-                0xfcc1_04a1,
-                0xece3_f4e3,
-                0xe503_e4e3,
-                0xdd23_e523,
-                0xdd45_dd45,
-                0xd567_d565,
-                0x0000_d5ac,
+                0x0060_0840,
+                0xf8a1_0081,
+                0xe8c3_f0c3,
+                0xe103_e0e3,
+                0xd923_e103,
+                0xd925_d925,
+                0xd147_d125,
+                0x0000_d16a,
             ]
     {
         return TestResult::Fail("E1's threshold and range dwords must match Linux");
@@ -271,14 +272,14 @@ fn smoke_xelpg_dsc_edp_oled_config_matches_linux() -> TestResult {
         0x382a_1c0e,
         0x6962_5446,
         0x7b79_7770,
-        0xc300_7e7d,
-        0x4109_0101,
-        0xfd19_bf09,
-        0xf919_fb19,
-        0x791a_391a,
-        0xb72a_771a,
-        0xf52a_b72a,
-        0x7563_f53a,
+        0x8200_7e7d,
+        0x0009_c000,
+        0xbc19_7e09,
+        0xf819_ba19,
+        0x381a_381a,
+        0x762a_761a,
+        0x742a_762a,
+        0xf452_b43a,
         0,
         0,
         0,
@@ -368,14 +369,14 @@ fn smoke_xelpg_dsc_edp_single_slice_dsc11_matches_linux() -> TestResult {
     if plan.pps_values() != pps
         || plan.rc_range_dwords()
             != [
-                0xf8a0_0080,
-                0xf0e2_f8e2,
-                0xed04_e904,
-                0xe524_e504,
-                0xdd65_e544,
-                0xd186_dd65,
-                0xd5a9_d586,
-                0x0000_d5cd,
+                0x0080_0880,
+                0xf8c1_00a1,
+                0xe8e3_f0e3,
+                0xe103_e0e3,
+                0xd944_e123,
+                0xd965_d945,
+                0xd188_d165,
+                0x0000_d1ac,
             ]
     {
         return TestResult::Fail("E2's registers must match intel_dsc_pps_configure");
@@ -398,14 +399,14 @@ fn smoke_xelpg_dsc_edp_single_slice_dsc11_matches_linux() -> TestResult {
             0x382a_1c0e,
             0x6962_5446,
             0x7b79_7770,
-            0x0001_7e7d,
-            0xfe11_7e01,
-            0x3a22_fc11,
-            0x3922_3b22,
-            0xb922_7922,
-            0xf72a_f72a,
-            0x3533_3433,
-            0xb56b_754b,
+            0x0201_7e7d,
+            0x4009_0001,
+            0xfc19_be09,
+            0xf819_fa19,
+            0x781a_381a,
+            0xb62a_b622,
+            0xf42a_f62a,
+            0x7463_3443,
         ]
         || sdp[23..].iter().any(|&d| d != 0)
     {
@@ -477,14 +478,14 @@ fn smoke_xelpg_dsc_dp_fec_config_matches_linux() -> TestResult {
     if plan.pps_values() != pps
         || plan.rc_range_dwords()
             != [
-                0x0480_0c80,
-                0xfcc1_04a1,
-                0xece3_f4e3,
-                0xe503_e4e3,
-                0xdd44_e523,
-                0xdd65_dd45,
-                0xd588_d565,
-                0x0000_d5ac,
+                0x0080_0840,
+                0xf8c1_00a1,
+                0xe8e3_f0e3,
+                0xe103_e0e3,
+                0xd923_e103,
+                0xd925_d925,
+                0xd147_d125,
+                0x0000_d16a,
             ]
     {
         return TestResult::Fail("D1's registers must match intel_dsc_pps_configure");
@@ -493,14 +494,14 @@ fn smoke_xelpg_dsc_dp_fec_config_matches_linux() -> TestResult {
     if sdp[..4] != [0x007f_1000, 0x8900_0012, 0x7008_ba30, 0x6c00_000f]
         || sdp[15..23]
             != [
-                0x0301_7e7d,
-                0x4109_0101,
-                0xfd19_bf09,
-                0xf919_fb19,
-                0x791a_391a,
-                0xb72a_b722,
-                0xf52a_f72a,
-                0x7563_3543,
+                0x8200_7e7d,
+                0x4009_0001,
+                0xfc19_be09,
+                0xf819_fa19,
+                0x381a_381a,
+                0x762a_761a,
+                0x742a_762a,
+                0xf452_b43a,
             ]
     {
         return TestResult::Fail("D1's PPS SDP must match drm_dsc_pps_payload_pack");
