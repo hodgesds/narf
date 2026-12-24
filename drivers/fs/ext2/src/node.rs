@@ -409,14 +409,26 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     async fn file_page(&self, page: u64) -> Result<FileFolio, FsError> {
         self.mapping
             .get_or_fill(page, |mut folio| async move {
-                let inode = self.load_inode().await?;
-                let key = self.contents_key().await?;
-                self.volume
-                    .read_file_page(&inode, page, &mut folio[..PAGE_SIZE], key.as_deref())
-                    .await?;
+                self.fill_page(page, &mut folio[..PAGE_SIZE]).await?;
                 Ok(folio)
             })
             .await
+    }
+
+    /// Read file page `page` from the disk, again if extents moved in the
+    /// tree meanwhile ([`Ext2Volume::note_extents_move`]).
+    async fn fill_page(&self, page: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        let key = self.contents_key().await?;
+        loop {
+            let moves = self.volume.extent_moves(self.inode_no);
+            let inode = self.load_inode().await?;
+            self.volume
+                .read_file_page(&inode, page, bytes, key.as_deref())
+                .await?;
+            if self.volume.extent_moves(self.inode_no) == moves {
+                return Ok(());
+            }
+        }
     }
 
     /// `filemap_read`: copy `[offset, offset + dst.len())` out of the page
@@ -443,11 +455,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                         .try_reserve_exact(PAGE_SIZE)
                         .map_err(|_| FsError::OutOfMemory)?;
                     bytes.resize(PAGE_SIZE, 0);
-                    let inode = self.load_inode().await?;
-                    let key = self.contents_key().await?;
-                    self.volume
-                        .read_file_page(&inode, page, &mut bytes, key.as_deref())
-                        .await?;
+                    self.fill_page(page, &mut bytes).await?;
                     dst[done..done + n].copy_from_slice(&bytes[in_page..in_page + n]);
                 }
                 Err(error) => return Err(error),
