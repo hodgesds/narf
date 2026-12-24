@@ -449,7 +449,8 @@ kernel_test_in!(
 );
 
 /// `umount2(MNT_DETACH)` of the filesystem a running program was exec'd
-/// from leaves the superblock active — `mm->exe_file` holds the mount — and
+/// from, which `umount(2)` finds busy, leaves the superblock active —
+/// `mm->exe_file` holds the mount — and
 /// it is synced once the task's executable is replaced (exec, exit).
 fn smoke_abi_lazy_umount_waits_for_the_executable() -> TestResult {
     with_count_files_fs(c"/abi-umount-exe", |fs| {
@@ -468,6 +469,7 @@ fn smoke_abi_lazy_umount_waits_for_the_executable() -> TestResult {
         let ops = ops.ok_or("the executable's descriptor has no file")?;
         // `begin_new_exec` → `set_mm_exe_file`.
         crate::handlers::set_proc_exe_with_file(FAKE_TASK, "/abi-umount-exe/f", Some(ops));
+        let busy = umount2(c"/abi-umount-exe", 0);
         let detached = umount2(c"/abi-umount-exe", MNT_DETACH);
         flush_deactivations_for_test();
         let synced_while_running = fs.syncs();
@@ -476,6 +478,9 @@ fn smoke_abi_lazy_umount_waits_for_the_executable() -> TestResult {
         flush_deactivations_for_test();
         if detached != Some(0) {
             return Err("umount2(MNT_DETACH) failed");
+        }
+        if busy != Some(EBUSY) {
+            return Err("the filesystem of a running program was unmounted");
         }
         if synced_while_running != 0 {
             return Err("a lazy unmount synced while a program from it was still running");

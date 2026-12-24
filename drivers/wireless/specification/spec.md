@@ -180,6 +180,14 @@ path implements; nl80211 advertises only what is overridden.
 
 ## 3. Queue Management (Access Categories)
 
+The built-in ath11k PCI owner reads its programmed MSI message data through
+`bus::msi::MsiConfig::message_data` after activation, matching Linux's
+`pci_read_msi_msg`. CE/DP ring interrupts use that data plus their vector
+offset, while host handlers use the allocated CPU vectors. These values
+are independent with AMD-Vi interrupt remapping; using the CPU vector as
+message data targets the wrong remapping entry. Validation of this repair
+on the WCN6855 laptop remains pending a hardware boot.
+
 MT76's registered station installs a read-only `DeviceControl::nic()` adapter.
 Ettool can read its permanent MAC and the existing netdev packet/byte/drop
 counters; GDRVINFO includes the firmware version actually returned by the MCU.

@@ -763,6 +763,37 @@ fn smoke_abi_landlock_exec() -> TestResult {
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_exec);
 
+/// A program that is mounted over is judged by where it is, and not by what is
+/// mounted there.
+fn smoke_abi_landlock_covered_program() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_tree(|| {
+        let auth = bootstrap_mount_authority();
+        let run = |path: &str, covered_by: &str| {
+            let program = crate::handlers::resolve_file_absolute_ext(path, false);
+            crate::handlers::set_proc_exe_with_file(FAKE_TASK, path, program);
+            registry()
+                .bind_mount(&auth, covered_by, path)
+                .map_err(|_| "the fixture's mount")
+        };
+        let shown = run("/ll/a/f", "/ll/b/f")?;
+        let result = (|| {
+            let rules = ruleset(fs::READ_FILE, 0, 0)?;
+            allow(rules, "/ll/a", fs::READ_FILE)?;
+            restrict(rules)?;
+            expect(open("/proc/self/exe", O_RDONLY), 0, "an allowed program")?;
+            let hidden = run("/ll/b/f", "/ll/f")?;
+            let hidden_result = expect(open("/proc/self/exe", O_RDONLY), EACCES, "a hidden one");
+            let _ = registry().unmount(&hidden, "/ll/b/f");
+            hidden_result
+        })();
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        let _ = registry().unmount(&shown, "/ll/a/f");
+        result
+    })
+}
+kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_covered_program);
+
 /// Opens of `/ll/a/f`, which is `/ll/b/m/f` as well.
 fn through_bind_mount() -> Outcome {
     let rules = ruleset(fs::READ_FILE | fs::WRITE_FILE, 0, 0)?;

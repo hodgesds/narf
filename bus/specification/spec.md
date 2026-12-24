@@ -166,6 +166,8 @@ pub unsafe fn MsixTable::activate_vectors(&mut self, start_idx: u16, n: u16, irq
     affinity: Option<&[IrqAffinityDesc]>) -> Result<Vec<MsixVector>, MsixError>;
 pub unsafe fn msi::activate_msi(cfg: &mut MsiConfig, base_irq: u8,
     affinity: Option<&[IrqAffinityDesc]>) -> Result<u64, MsiError>;
+pub fn msi::MsiConfig::message_data(&self, cap: &Cap<BusDeviceCap, Write>)
+    -> Result<u32, MsiError>;
 /// dev_to_node / pcibus_to_node: the host bridge's node (ACPI _PXM of the
 /// PCI root or its nearest ancestor, through SRAT), None = NUMA_NO_NODE.
 pub fn numa::dev_to_node(device: &BusDevice) -> Option<u32>;
@@ -189,6 +191,10 @@ first one's address: they are delivered to its CPU and cannot move
 (LINUX-GAP: Linux grants x86 multi-message MSI only with remapping).
 `program_msi_message` stays for host-bridge-internal MSI controllers
 (brcmstb), whose messages are not arch MSIs.
+`MsiConfig::message_data` reads the current 16-bit message data at the
+32-bit or 64-bit capability's data offset under `Cap::invoke`. Device
+firmware and ring MSI producers use this programmed value, rather than
+the CPU vector: AMD-Vi carries the remapping entry index in message data.
 
 Interrupt remapping (x86_64, `interrupts/` §3 `x86_64::remap`):
 `activate_msi` and `activate_vector` compose their message through
@@ -684,7 +690,8 @@ pub fn module_pcie_aspm(owner: u64, dev: u64, aspmc: u16) -> Result<u16, i32>;
 pub fn module_msix_enable(owner: u64, dev: u64) -> i32; // -EBUSY when plain MSI is set up
 pub fn module_msix_claim(owner: u64, dev: u64) -> Result<u16, i32>;
 pub fn module_msi_enable(owner: u64, dev: u64, want: u16) -> Result<ModuleMsiGrant, i32>;
-// { count, base_vector, addr, data }; delivery left disabled
+// { count, base_vector, addr, data }; delivery left disabled;
+// data is the programmed message data, independent of base_vector under remapping
 pub fn module_msi_set_enabled(owner: u64, dev: u64, enabled: bool) -> i32;
 pub fn module_irq_set_handler(
     owner: u64,
