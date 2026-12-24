@@ -498,8 +498,10 @@ pub enum FileFaultError {
     /// error other than `-ENOMEM` here).
     Bus,
     /// `VM_FAULT_OOM`: no frame could be allocated. The fault waits for
-    /// reclaim and retries, as an anonymous fault under reserve pressure does.
-    NoMemory,
+    /// reclaim and retries, as an anonymous fault under reserve pressure does:
+    /// for the cycle that the refused allocation asked for, or, when nobody
+    /// knows it, for one where the mapping's memory policy puts the page.
+    NoMemory(Option<crate::reclaim::ReclaimTicket>),
 }
 static FILE_FAULT_HOOK: IrqSafeSpinLock<Option<FileFaultHook>> = IrqSafeSpinLock::new(None);
 
@@ -584,27 +586,18 @@ fn file_fault_frames_batch(address_space_id: u64, first_vaddr: u64, out: &mut [u
 /// The `AddressSpaceError` a failed file fault surfaces as. `NoMemory` asks the
 /// fault path to wait for reclaim and retry (`VM_FAULT_OOM`); with no reclaim
 /// to wait for it stays unresolved, as an exhausted anonymous fault does. The
-/// page at `va` of address space `space` was refused, whose memory policy says
-/// which node has to make room.
+/// page at `va` of address space `space` was refused. Without the refusal's own
+/// ticket, the memory policy there says which node has to make room.
 fn file_fault_error(space: u64, va: u64, error: FileFaultError) -> AddressSpaceError {
     match error {
         FileFaultError::NoOwner => AddressSpaceError::Unmapped,
         FileFaultError::Bus => AddressSpaceError::Bus,
-        FileFaultError::NoMemory => {
-            // A page of shared memory that the task's cgroup refused.
-            if let Some(ticket) = crate::memcg::request_reclaim_if_full() {
-                return AddressSpaceError::ReclaimPressure(ticket);
-            }
-            crate::reclaim::request_reclaim_ticket(
-                crate::mempolicy::pressure_node(space, va),
-                1,
-                crate::reclaim::user_pressure_arms_oom(),
-            )
+        FileFaultError::NoMemory(ticket) => ticket
+            .or_else(|| crate::mempolicy::request_mapping_room(space, va))
             .map_or(
                 AddressSpaceError::OutOfRange,
                 AddressSpaceError::ReclaimPressure,
-            )
-        }
+            ),
     }
 }
 
@@ -18307,6 +18300,13 @@ fn fire_armed_test_zap() {
     );
 }
 
+/// What the test hook's refused allocation asked for, on no real node.
+const TEST_FAULT_TICKET: crate::reclaim::ReclaimTicket = crate::reclaim::ReclaimTicket {
+    node: crate::frame::MAX_NUMA_NODES - 1,
+    sequence: 77,
+    memcg: false,
+};
+
 fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
     use core::sync::atomic::Ordering;
     let page = TEST_FAULT_PAGE.load(Ordering::Relaxed);
@@ -18315,7 +18315,8 @@ fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFa
         TEST_FAULT_ADDRESS_SPACE_ID.store(address_space_id, Ordering::Relaxed);
         match TEST_FAULT_ERROR.load(Ordering::Relaxed) {
             1 => return Err(FileFaultError::Bus),
-            2 => return Err(FileFaultError::NoMemory),
+            2 => return Err(FileFaultError::NoMemory(None)),
+            3 => return Err(FileFaultError::NoMemory(Some(TEST_FAULT_TICKET))),
             _ => {}
         }
         // A truncate landing mid-fill strikes here: after this fault's
@@ -19541,6 +19542,9 @@ fn smoke_memory_file_demand_errors_keep_their_meaning() -> TestResult {
     // SAFETY: as the test above.
     let oom = unsafe { a.demand_alloc_page(VirtAddr::new(vbase)) };
     let oom_unbacked = unbacked(&a);
+    TEST_FAULT_ERROR.store(3, Ordering::Relaxed);
+    // SAFETY: as the test above.
+    let known = unsafe { a.demand_alloc_page(VirtAddr::new(vbase)) };
 
     TEST_FAULT_ERROR.store(0, Ordering::Relaxed);
     TEST_FAULT_PAGE.store(0, Ordering::Relaxed);
@@ -19554,6 +19558,11 @@ fn smoke_memory_file_demand_errors_keep_their_meaning() -> TestResult {
         Err(AddressSpaceError::ReclaimPressure(_)) | Err(AddressSpaceError::OutOfRange)
     ) {
         return TestResult::Fail("a file's out-of-memory fault did not ask for reclaim");
+    }
+    // The policy of a page of the cache is not the mapping's, so only the
+    // refused allocation knows which node to wait for.
+    if known != Err(AddressSpaceError::ReclaimPressure(TEST_FAULT_TICKET)) {
+        return TestResult::Fail("a file fault waits for another node than the one that was full");
     }
     if !bus_unbacked || !oom_unbacked {
         return TestResult::Fail("a failed file fault backed the page anyway");

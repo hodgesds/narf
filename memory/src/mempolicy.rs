@@ -535,11 +535,35 @@ fn nodes_full(nodes: u64, anchor: usize, charge: Charge) -> FrameAllocError {
         .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
 }
 
-/// The node whose reclaimer is to make room for the page at `va` of address
-/// space `space`, which a file could not get: the policy's nearest node, since
-/// a page freed anywhere else would not help the next try.
-pub(crate) fn pressure_node(space: u64, va: u64) -> usize {
-    let policy = policy_of(PolicyOf::Mapping { space, va });
+/// A page of a file was refused, and the error has come through a filesystem,
+/// which does not say why. Ask for room in the task's memory cgroup if that is
+/// full, or else on the nearest node of the policy that places the page, since a
+/// page freed anywhere else would not help the next try.
+fn request_room(of: PolicyOf) -> Option<crate::reclaim::ReclaimTicket> {
+    crate::memcg::request_reclaim_if_full().or_else(|| {
+        let kill = crate::reclaim::user_pressure_arms_oom();
+        crate::reclaim::request_reclaim_ticket(pressure_node(of), 1, kill)
+    })
+}
+
+/// Ask for room for the page at `va` of address space `space`, whose policy is
+/// the mapping's: shared memory, and a private copy of a file's page.
+pub(crate) fn request_mapping_room(space: u64, va: u64) -> Option<crate::reclaim::ReclaimTicket> {
+    request_room(PolicyOf::Mapping { space, va })
+}
+
+/// Ask for room for a page of a regular file's cache, which only the task's own
+/// policy places ([`alloc_cache_frame`]).
+pub fn request_cache_room() -> Option<crate::reclaim::ReclaimTicket> {
+    // The task's own policy, without taking a turn of its interleave cycle.
+    request_room(PolicyOf::File {
+        file: None,
+        position: 0,
+    })
+}
+
+fn pressure_node(of: PolicyOf) -> usize {
+    let policy = policy_of(of);
     let local = frame::local_node();
     let nodes = if policy.mode == MPOL_BIND {
         policy.nodemask & policy.allowed

@@ -2766,8 +2766,7 @@ fn demand_frame_inner(
         // The mapping keeps this copy, so its own policy places it.
         let phys = crate::handlers::load_file_demand_page(&ops, offset, || {
             narf_memory::alloc_private_file_frame(address_space_id, page)
-        })
-        .map_err(fault_error)?;
+        })?;
         note_file_fault(fault_task, watch.was_read());
         // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
         // that page are `.bss` and must read as zero, not as whatever the file
@@ -2805,7 +2804,7 @@ fn demand_frame_inner(
         return crate::killable_wait::mmap_fault(&ops, offset)
             .map_err(|_: crate::killable_wait::Killed| FileFaultError::Bus)?
             .ok_or(FileFaultError::Bus)?
-            .map_err(fault_error)
+            .map_err(|error| fault_error(&ops, error))
             .map(|phys| {
                 note_file_fault(fault_task, watch.was_read());
                 (phys, None)
@@ -2826,19 +2825,18 @@ fn demand_frame_inner(
         let expected_generation = ops.mmap_cache_generation();
         if let Some((phys, publication)) = reserve_cached_shared_file_pages(&ops, offset, 1) {
             break (
-                *phys.first().ok_or(FileFaultError::NoMemory)?,
+                *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
                 expected_generation,
             );
         }
         // A page of the file's cache, which only the task's policy places.
         let candidate =
-            crate::handlers::load_file_demand_page(&ops, offset, narf_memory::alloc_cache_frame)
-                .map_err(fault_error)?;
+            crate::handlers::load_file_demand_page(&ops, offset, narf_memory::alloc_cache_frame)?;
         let mut candidates = Vec::new();
         if candidates.try_reserve_exact(1).is_err() {
             narf_memory::free_frame(narf_memory::PhysFrame::new(candidate));
-            return Err(FileFaultError::NoMemory);
+            return Err(FileFaultError::NoMemory(None));
         }
         candidates.push(candidate);
         attempts += 1;
@@ -2858,7 +2856,7 @@ fn demand_frame_inner(
             checked,
         ) {
             break (
-                *phys.first().ok_or(FileFaultError::NoMemory)?,
+                *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
                 expected_generation,
             );
@@ -3026,10 +3024,15 @@ fn fault_around(
 }
 
 /// `vmf_error`: `-ENOMEM` waits for reclaim and retries (`VM_FAULT_OOM`);
-/// every other filesystem error is `VM_FAULT_SIGBUS`.
-fn fault_error(error: FsError) -> FileFaultError {
+/// every other filesystem error is `VM_FAULT_SIGBUS`. `ops` is the file whose
+/// page was refused: shared memory waits where the policy at the address puts
+/// the page, a regular file's cache where the task's own does.
+pub(crate) fn fault_error(ops: &Arc<dyn FileOps>, error: FsError) -> FileFaultError {
     match error {
-        FsError::OutOfMemory => FileFaultError::NoMemory,
+        FsError::OutOfMemory if ops.with_shared_policy(&mut |_| {}) => {
+            FileFaultError::NoMemory(None)
+        }
+        FsError::OutOfMemory => FileFaultError::NoMemory(narf_memory::request_cache_room()),
         _ => FileFaultError::Bus,
     }
 }

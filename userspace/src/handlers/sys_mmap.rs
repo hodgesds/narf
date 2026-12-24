@@ -190,20 +190,27 @@ pub(crate) fn load_file_mapping_pages(
 /// final page remain zero, while an offset wholly beyond EOF or a failed read
 /// rejects the fault and returns the frame to the allocator.
 ///
-/// The error says why, for `vmf_error`: `OutOfMemory` when no frame could be
-/// had (the fault waits for reclaim and retries), anything else — past EOF, a
-/// failed read — is SIGBUS.
+/// The error is what the fault makes of it (`vmf_error`): `NoMemory` when no
+/// frame could be had, with the reclaim cycle that the refused allocation asked
+/// for (the fault waits for it and retries), and SIGBUS for anything else, past
+/// EOF or a failed read.
 pub(crate) fn load_file_demand_page(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     offset: u64,
     new_frame: impl FnOnce() -> Result<narf_memory::PhysFrame, narf_memory::FrameAllocError>,
-) -> Result<narf_memory::PhysAddr, narf_filesystem::FsError> {
+) -> Result<narf_memory::PhysAddr, narf_memory::FileFaultError> {
+    use narf_memory::FileFaultError;
     let file_size = ops.stat().size;
     if offset >= file_size {
-        return Err(narf_filesystem::FsError::BadAddress);
+        return Err(FileFaultError::Bus);
     }
     let frame = new_frame()
-        .map_err(|_| narf_filesystem::FsError::OutOfMemory)?
+        .map_err(|error| match error {
+            narf_memory::FrameAllocError::ReservePressure(ticket) => {
+                FileFaultError::NoMemory(Some(ticket))
+            }
+            _ => FileFaultError::NoMemory(None),
+        })?
         .start_address();
     // SAFETY: `frame` is a fresh exclusively-owned direct-mapped frame.
     unsafe {
@@ -228,10 +235,8 @@ pub(crate) fn load_file_demand_page(
             crate::mapped_file::overlay_dirty(ops, offset, page, epoch);
             Ok(filled)
         }
-        Ok(Some(Err(error))) => Err(error),
-        Ok(None) | Err(crate::killable_wait::Killed) => {
-            Err(narf_filesystem::FsError::Io(narf_block::BlockError::IOError))
-        }
+        Ok(Some(Err(error))) => Err(crate::mapped_file::fault_error(ops, error)),
+        Ok(None) | Err(crate::killable_wait::Killed) => Err(FileFaultError::Bus),
     }
 }
 

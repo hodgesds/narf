@@ -349,6 +349,9 @@ pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
 /// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`).
 pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError>;
 pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// A cache page was refused and the filesystem did not say why: ask for room
+/// where the task's policy, or its full memory cgroup, needs it.
+pub fn request_cache_room() -> Option<ReclaimTicket>;
 /// The page a private mapping of a file keeps: the mapping's policy.
 pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
 /// A page that `mmap` fills before the mapping is there: the task's policy.
@@ -1268,9 +1271,11 @@ impl AddressSpace {
     /// `FileFaultError::NoOwner` → `Unmapped` (SIGSEGV);
     /// `FileFaultError::Bus` → `AddressSpaceError::Bus` — the file refused a
     /// mapped page (past EOF, out of space, I/O error; `VM_FAULT_SIGBUS`),
-    /// delivered as SIGBUS/BUS_ADRERR; `FileFaultError::NoMemory` →
-    /// `ReclaimPressure` (`VM_FAULT_OOM`: wait for reclaim, retry), or
-    /// `OutOfRange` when no reclaim can be requested. No failure backs the page.
+    /// delivered as SIGBUS/BUS_ADRERR; `FileFaultError::NoMemory(ticket)` →
+    /// `ReclaimPressure` (`VM_FAULT_OOM`: wait for reclaim, retry) with the
+    /// refused allocation's ticket, or without one for a cycle where the
+    /// mapping's policy puts the page, or `OutOfRange` when no reclaim can be
+    /// requested. No failure backs the page.
     /// `address_space_id` is the stable [`AddressSpace::identity`] of the
     /// faulting root, not an implicit "currently active" address space: a
     /// ptrace tracer may materialize a stopped tracee's FILE_DEMAND page while
