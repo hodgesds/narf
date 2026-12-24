@@ -120,6 +120,7 @@ mod task_mm;
 mod topology;
 pub mod tunables;
 mod user_policy;
+mod wake_affine;
 pub mod workqueue;
 mod workqueue_tests;
 
@@ -1211,7 +1212,6 @@ impl UrgentWakeHint {
 static URGENT_WAKE: [UrgentWakeHint; narf_lib::percpu::MAX_CPUS] =
     [const { UrgentWakeHint::NEW }; narf_lib::percpu::MAX_CPUS];
 
-const NO_SYNC_REQUEUE_CPU: u32 = u32::MAX;
 /// [`WakeCell::exec_cpu`]: the task has not asked to move.
 const NO_EXEC_CPU: u32 = u32::MAX;
 /// [`WakeCell::wake_cpu`]: no [`wake_on`] destination pending.
@@ -1787,11 +1787,8 @@ pub(crate) struct WakeCell {
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
     /// zero means the task has never run and remains freely placeable.
     last_run_cycles: AtomicU64,
-    /// One-shot destination requested by an exact synchronous wake of a remote
-    /// peer. The running waker consumes this only after it yields back to the
-    /// executor, where ordinary affinity and CPU-lifecycle validation plus the
-    /// normal migration enqueue path still own placement.
-    sync_requeue_cpu: AtomicU32,
+    /// Whom the task wakes synchronously, and how often it changes partners.
+    wakee_flips: wake_affine::WakeeFlips,
     /// One-shot CPU on which the running task asked to go on
     /// (`stackful::migrate_current`), or [`NO_EXEC_CPU`]. The executor serves
     /// it when it requeues the task ([`take_exec_request`]).
@@ -1923,13 +1920,43 @@ pub(crate) fn direct_handoff_is_local(home: usize, destination: usize) -> bool {
     home == destination
 }
 
-/// Best-effort Linux `WF_SYNC` wake affinity for an exact sleeping partner.
+/// Whether a synchronous wake on `current` may bring over a wakee that last ran
+/// on `source`: Linux `select_task_rq_fair`, which wants a wake affine unless
+/// `wake_wide` says otherwise, and `wake_affine_idle` with `WF_SYNC`, which
+/// picks the waking CPU when `rq->nr_running == 1`.
+fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> bool {
+    wakee.direct_eligible.load(Ordering::Acquire)
+        && cpu_schedulable(current)
+        // The one running task is the waker, which is about to sleep. From an
+        // interrupt of an idle CPU there is none, and a CPU that takes many
+        // interrupts would collect the tasks they wake.
+        && cpu_running_task(CpuId(current as u32))
+        // NARF takes the running task off READY, so any published runnable
+        // peer is a second task. Decline before taking the remote queue locks:
+        // a batch of synchronous wakes must not migrate every sleeping
+        // endpoint onto one writer CPU.
+        && sync_wake_affine_has_local_capacity(
+            RUNNABLE_STATE[current].peer.load(Ordering::Acquire),
+        )
+        // An isolated CPU is in no scheduling domain with the other one.
+        && !isolation::is_isolated(current)
+        && !isolation::is_isolated(source)
+        && !wake_affine::current_wakes_wide(current, wakee)
+}
+
+/// Linux `WF_SYNC` wake affinity for an exact sleeping partner: it moves to
+/// the waker's CPU, which is about to be free. Returns that CPU, or `None` when
+/// the wake is an ordinary one.
 ///
-/// The wakee is a queued slot, so unlike the running waker it can safely move
-/// at wake time. Cross-CPU locks are non-blocking: if the source policy or run
-/// queue is busy, ownership stays unchanged and the later waker-requeue hint
-/// remains the fallback. A successful move still uses the ordinary migration
-/// enqueue path, including policy events and affinity/lifecycle validation.
+/// Cross-CPU locks are non-blocking: if the source policy or run queue is busy,
+/// ownership stays unchanged. A successful move uses the ordinary migration
+/// enqueue path, including policy events and affinity/lifecycle validation, and
+/// an idle CPU that this enqueue kicks may take the wakee over from a waker
+/// that goes on running.
+///
+/// Linux would leave a wakee whose own CPU is idle there if both CPUs share a
+/// cache (`select_idle_sibling`). Here it moves, because a waker that blocks
+/// switches to it directly, with no IPI and no idle exit.
 // Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
 // inlined into the raw-waker path it made every wake reserve that frame.
 #[inline(never)]
@@ -1941,20 +1968,8 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
         || source >= READY.len()
         || current >= READY.len()
         || source == current
-        || !narf_lib::smp::is_online(current as u32)
-        || !matches!(
-            policy::cpu_state(CpuId(current as u32)),
-            CpuState::Active | CpuState::Idle
-        )
-        // Linux's wake_affine_idle(sync) selects the waking CPU only when
-        // rq->nr_running == 1 (the running waker itself). NARF removes that
-        // task from READY while it executes, so a published runnable peer is
-        // the equivalent overloaded destination. Decline before taking the
-        // remote queue locks: a batch of synchronous wakes must not migrate
-        // every sleeping endpoint onto one writer CPU.
-        || !sync_wake_affine_has_local_capacity(
-            RUNNABLE_STATE[current].peer.load(Ordering::Acquire),
-        )
+        // SAFETY: the wake path's live Waker pins cell through this call.
+        || !sync_wake_affine_wanted(source, current, unsafe { &*cell })
         || !policy::direct_handoff_allowed(CpuId(current as u32))
     {
         return None;
@@ -2001,6 +2016,7 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
     })??;
 
     enqueue_on(current, slot, policy::TaskEnqueueReason::Migrated);
+    schedstat::note_ttwu_move(home, current as u32, true);
     Some(current as u32)
 }
 
@@ -2343,7 +2359,7 @@ fn new_wake_cell_with_cputime(
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
-        sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wakee_flips: wake_affine::WakeeFlips::new(),
         exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: Some(cputime),
@@ -6226,21 +6242,6 @@ fn requeue_cpu_for_affinity(affinity: Affinity, current: usize) -> usize {
         .unwrap_or(0)
 }
 
-#[inline]
-fn sync_requeue_candidate(
-    requested: u32,
-    current: usize,
-    allowed: CpuSet,
-    online: CpuSet,
-) -> Option<usize> {
-    let target = requested as usize;
-    (target < narf_lib::percpu::MAX_CPUS
-        && target != current
-        && online.contains(CpuId(requested))
-        && allowed.contains(CpuId(requested)))
-    .then_some(target)
-}
-
 /// Make an infallible spawn request runnable on the current online topology.
 ///
 /// Unlike `set_task_affinity`, the historic spawn API cannot return
@@ -6274,42 +6275,14 @@ fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
     refresh_slot_affinity(&mut slot);
     refresh_slot_cgroup(&mut slot);
     let exec_target = take_exec_request(cpu, &slot);
-    // Linux's WF_SYNC wake-affine path co-locates a waker that is about to
-    // sleep with its exact wakee. NARF cannot migrate the currently-running
-    // off-queue slot at wake time, so consume the one-shot request here, at
-    // the ordinary poll-return ownership boundary. A load first keeps the
-    // overwhelmingly common no-hint path free of a locked RMW.
-    let requested = slot.awake.sync_requeue_cpu.load(Ordering::Acquire);
-    let sync_target = if requested == NO_SYNC_REQUEUE_CPU {
-        None
-    } else if slot
-        .awake
-        .sync_requeue_cpu
-        .compare_exchange(
-            requested,
-            NO_SYNC_REQUEUE_CPU,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        // A newer exact wake replaced the hint. Leave it for the next safe
-        // requeue boundary rather than consuming the wrong destination.
-        None
-    } else {
-        sync_requeue_candidate(requested, cpu, slot.spec.affinity.allowed, online_cpu_set())
-            .filter(|_| cpu_lifecycle::cpu_online(CpuId(requested)))
-    };
     // An active-balance push decided on this CPU's tick for this task is
-    // carried out here as well; a sync hint, being the newer and more
-    // specific request, wins, and before both comes what the task itself
-    // asked for. The push is consumed either way.
+    // carried out here as well; what the task itself asked for comes first.
+    // The push is consumed either way.
     let push_target = active_push_target(cpu, &slot);
     let target = exec_target
-        .or(sync_target)
         .or(push_target)
         .unwrap_or_else(|| requeue_cpu_for_affinity(slot.spec.affinity, cpu));
-    // A hard-affinity update can move the live slot just as a sync hint can.
+    // A hard-affinity update can move the live slot just as a request can.
     // All of them must enter the destination's time domain through Migrated: an
     // ordinary requeue carries the old CPU's absolute vruntime and can strand
     // a runnable task behind a destination whose virtual-time floor is lower.
@@ -8862,41 +8835,38 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
         // SAFETY: the caller holds a live Waker, so `ptr`'s WakeCell is valid.
         note_fresh_wake(unsafe { &*ptr }, home);
     }
-    let mut dispatch_home = home;
     if urgent_task == Some(task) {
-        // A provider dequeued this exact exclusive waiter. Unlike the generic
-        // opt-in wake-next policy, publish the one-shot hint unconditionally
-        // on the wakee's authoritative home. Direct handoff is deliberately
-        // local; a queued remote wakee first gets a non-blocking Linux
-        // WF_SYNC-shaped move to the waker's CPU, then proceeds through normal
-        // executor dispatch there.
         if !prev_awake {
-            // SAFETY: the caller's live Waker pins `ptr` through this call.
-            let target_direct = unsafe { (*ptr).direct_eligible.load(Ordering::Acquire) };
-            if target_direct {
-                if let Some(local) = try_sync_wake_affine(home, ptr) {
-                    dispatch_home = local;
-                } else {
-                    // The target was already running/staged or its remote
-                    // queue was contended. Ask the running waker to join its
-                    // observed home at the next normal executor boundary.
-                    stackful::request_current_sync_requeue(home);
-                }
-            }
+            wake_affine::record_wakee(task);
         }
-        hint_urgent_next_on(dispatch_home, task, ptr);
-        // Exact synchronous wake: already co-located by try_sync_wake_affine —
-        // just kick its (local or home) CPU. No idle-sibling migrate here: that
-        // would split the producer/consumer pair this path is establishing.
-        notify_wake_cpu_once(dispatch_home, notified);
-    } else {
-        // Name this task its home CPU's next-buddy (Linux `set_next_buddy`).
-        record_wake_next(home, task);
-        // ttwu placement: the POLICY picks an idle sibling when `home` is busy
-        // and the CORE migrates the wakee there and kicks it (a PUSH at wake).
-        // Stealing is NOT used on the wake path (it stays the periodic balancer).
-        wake_place_and_kick(ptr, dispatch_home, task, notified);
+        // A provider dequeued this exact exclusive waiter, and the waker is
+        // expected to sleep soon (Linux `WF_SYNC`). A wakee of this CPU stays,
+        // and one of another CPU comes here if the wake is affine.
+        let local = if home as usize == narf_lib::percpu::current_cpu() {
+            Some(home)
+        } else if prev_awake {
+            None
+        } else {
+            try_sync_wake_affine(home, ptr)
+        };
+        if let Some(local) = local {
+            // Unlike the generic opt-in wake-next policy, publish the one-shot
+            // hint unconditionally: direct handoff is deliberately local.
+            hint_urgent_next_on(local, task, ptr);
+            // No idle-sibling search here: that would split the
+            // producer/consumer pair this path is establishing.
+            notify_wake_cpu_once(local, notified);
+            return !prev_awake;
+        }
+        // Not affine: Linux goes on with the wakee's own CPU, as for any other
+        // wake. The running waker never moves.
     }
+    // Name this task its home CPU's next-buddy (Linux `set_next_buddy`).
+    record_wake_next(home, task);
+    // ttwu placement: the POLICY picks an idle sibling when `home` is busy
+    // and the CORE migrates the wakee there and kicks it (a PUSH at wake).
+    // Stealing is NOT used on the wake path (it stays the periodic balancer).
+    wake_place_and_kick(ptr, home, task, notified);
     !prev_awake
 }
 
@@ -8909,8 +8879,10 @@ unsafe fn wake_by_ref_raw(data: *const ()) {
 ///
 /// Readiness providers already know the selected waiter's task id, but only
 /// the task waker knows which run queue currently owns it. Recognizing NARF's
-/// own vtable lets the wake publish a one-shot next-buddy on that home queue,
-/// matching Linux's synchronous pipe wake. Foreign/test wakers retain ordinary
+/// own vtable lets the wake bring the waiter to this CPU, if it is not here
+/// already, and publish it as the one-shot next-buddy, like Linux's synchronous
+/// pipe wake. A waiter that does not come is woken like any other
+/// ([`try_sync_wake_affine`]). Foreign/test wakers retain ordinary
 /// `wake_by_ref` behavior.
 pub fn wake_urgent_task(waker: &Waker, expected_task: u64) {
     if expected_task != 0 && core::ptr::eq(waker.vtable(), &TASK_VTABLE) {
@@ -13252,7 +13224,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
-        sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wakee_flips: wake_affine::WakeeFlips::new(),
         exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: None,

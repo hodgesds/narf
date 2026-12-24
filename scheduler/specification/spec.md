@@ -458,24 +458,33 @@ the direct path never moves a task or hardware address-space owner across run
 queues. Dispatch and stealing skip a locally claimed target until the final
 switch has completed.
 When an exact synchronous wake makes a sleeping, direct-eligible partner
-runnable on another CPU, the core first makes a non-blocking attempt to move
-the queued wakee to the waker's CPU only when that destination has no other
-runnable peer, matching Linux `wake_affine_idle(..., sync)` and its
-`rq->nr_running == 1` test after accounting for NARF's off-queue running waker.
-The source policy and ready-queue locks must both be immediately available,
-both CPUs must use built-in direct-handoff policies, and the destination must
-be online, active, and inside the wakee's live hard-affinity mask. The slot is
+runnable on another CPU, the core makes a non-blocking attempt to move the
+queued wakee to the waker's CPU, whichever CPU that is. The conditions are those
+of Linux `select_task_rq_fair` and `wake_affine_idle(..., sync)`:
+
+- the waker is all its CPU runs (`rq->nr_running == 1`): a task runs there, so
+  the wake does not come from an interrupt of an idle CPU, and there is no other
+  runnable peer;
+- waker and wakee do not both have more partners than the last-level cache has
+  CPUs (`wake_wide`; each task counts how often a synchronous wake of it goes to
+  another partner than the last one, halved once a second, `record_wakee`);
+- neither CPU is isolated, the waker's CPU is online and `Active` or `Idle`, and
+  it is inside the wakee's live hard-affinity mask.
+
+The source policy and ready-queue locks must also be immediately available, and
+both CPUs must use built-in direct-handoff policies. The slot is
 removed under its source queue lock and requeued through the ordinary migration
 path, so policy events, virtual-runtime normalization, task ownership, and
-executor restore checks remain intact. If the wakee is already running,
-staged, contended, or otherwise ineligible, the running direct-eligible waker
-may instead publish that partner's observed home as a one-shot co-location
-hint. The waker does not migrate inside the wake path: it consumes the hint
-only after its poll returns to the executor and revalidates affinity and CPU
-lifecycle state before the same ordinary migration enqueue. Exact synchronous
-wakes do not publish the generic idle-sibling placement hint; allowing an idle
-thief to pull the just-woken endpoint would undo co-location and the local
-urgent-buddy handoff. Once the pair is co-located, the existing bounded local
+executor restore checks remain intact; `ttwu_move_affine` counts it.
+In every other case the wake is an ordinary one (§3.3, "A wake or enqueue never
+waits"): the wakee stays on its CPU, or goes to an idle one if its CPU is busy.
+The waker itself never moves, as in Linux. A waker that goes on running does not
+keep the wakee: the enqueue kicks an idle CPU, and the tick does so again, and
+that CPU's steal pass takes the wakee once it is no longer cache-hot.
+One difference is deliberate: where the wakee's own CPU is idle and shares a
+cache with the waker's, Linux `select_idle_sibling` leaves the wakee there. NARF
+moves it, because a waker that blocks then switches to it directly, with no IPI
+and no idle exit. Once the pair is co-located, the existing bounded local
 direct path may handle later exchanges.
 `wake_on` stores a one-shot destination in the task's `WakeCell` and then
 wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
@@ -2298,13 +2307,12 @@ contract.
   executor selection.
   A remotely queued target is not admitted directly to context handoff. An
   exact synchronous wake may first move that sleeping slot to the waker's run
-  queue under non-blocking source-policy and source-queue locks; failure leaves
-  it on its authoritative home and may ask the running waker to join that home
-  through a one-shot hint consumed after poll return. Both cases check the live
-  allowed mask, online topology, and CPU lifecycle before the ordinary
-  `enqueue_on(..., Migrated)` path changes queue ownership. The wake path never
-  transfers a running continuation, address-space owner, saved domain state,
-  or FP/SIMD image across CPUs.
+  queue under non-blocking source-policy and source-queue locks; on failure the
+  wake is an ordinary one, and the running waker is never asked to move. The
+  move checks the live allowed mask, online topology, and CPU lifecycle before
+  the ordinary `enqueue_on(..., Migrated)` path changes queue ownership. The
+  wake path never transfers a running continuation, address-space owner, saved
+  domain state, or FP/SIMD image across CPUs.
   `donate_to` remains a separate capability-checked budget and queue operation;
   it does not branch directly to the donee.
 - **A task never polls across an await with a `ReadGuard` held
