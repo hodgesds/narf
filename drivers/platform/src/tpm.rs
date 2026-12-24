@@ -804,6 +804,8 @@ const CHIP_WAIT_MS: u64 = 10_000;
 /// `None`.
 #[inline(never)]
 fn spin_for_chip<F: Future>(chip_op: F, deadline: narf_time::Deadline) -> Option<F::Output> {
+    // Outside any task the bridge's wait would poll the CPU's tasks.
+    let _alone = narf_scheduler::sleep_pumps::block_nested();
     narf_scheduler::block_on_spin(narf_time::timeout(deadline, chip_op)).ok()
 }
 
