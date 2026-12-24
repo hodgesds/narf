@@ -114,6 +114,13 @@ pub struct DeviceConfig {
     pub addresses: Vec<HwAddr>,
 }
 
+/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
+/// listens to. LINUX-GAP: it has the ones of IPv6 addresses (all nodes,
+/// solicited node), but not 224.0.0.1 nor the groups sockets join
+/// (`ip_mc_inc_group`, `ipv6_sock_mc_join`). A driver that filters by the list
+/// takes all multicast as long as this is `false`.
+pub const STACK_REGISTERS_MC_GROUPS: bool = false;
+
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
     /// Whether [`Self::configure`] changes other devices, which needs

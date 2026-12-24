@@ -1075,7 +1075,9 @@ compatibility-only values.
 Wired drivers may install `iface::set_device_control(name,
 Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
-hardware-address lists) with the registry lock released. Control transactions
+hardware-address lists) with the registry lock released. The multicast list has
+the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets, so a driver
+that filters by it takes all multicast (`STACK_REGISTERS_MC_GROUPS`). Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and

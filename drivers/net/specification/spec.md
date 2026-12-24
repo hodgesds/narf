@@ -950,6 +950,18 @@ Remainders: rtl8125/8126/8127 are still unwired (§3.2), and
 path — uncited in-tree, so it stays capped at the 9000 family
 envelope.
 
+### 3.4 Receive mode (`ndo_set_rx_mode`)
+
+`DeviceControl::configure` passes promiscuity, all-multicast and the address
+lists on to the filters, and a reset (watchdog recovery, i40e rebuild) programs
+them again. LINUX-GAP: not every group the stack listens to is on a device's
+list (`iface::STACK_REGISTERS_MC_GROUPS`), so all multicast is received as long
+as that is so. A new MAC address does not reach the hardware of these drivers,
+except r8169.
+
+- **r8169, rtl8126, rtl8127** (`rtl_set_rx_mode`): the accept bits of RxConfig
+  and the 64-bit hash in MAR0.
+
 ### Wired module bring-up (RTL8125 / RTL8127 / ConnectX-3 / vmxnet3)
 
 `narf-drivers-net-realtek` and `narf-drivers-net-mlx4` expose
