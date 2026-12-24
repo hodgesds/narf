@@ -2484,9 +2484,18 @@ fn run_reset(binding: &RmiElanBinding) {
         return;
     };
     binding.gate.hold(PumpGate::SETUP);
-    // The resume of a pad that is asleep, or going to be, does the same.
-    if !binding.gate.held(PumpGate::SLEEP) {
-        let _ = rmi_reset_attn_mode(probe, &mut **transport.lock());
+    // The resume of a pad that is asleep, or going to be, does the same. A
+    // suspend holds the gate before it takes the transport, so under the
+    // transport's lock the answer stays true for as long as it matters.
+    let awake = {
+        let mut transport = transport.lock();
+        let awake = !binding.gate.held(PumpGate::SLEEP);
+        if awake {
+            let _ = rmi_reset_attn_mode(probe, &mut **transport);
+        }
+        awake
+    };
+    if awake {
         deliver_aside(binding);
     }
     binding.mouse_gate.lock().restore_finished();
