@@ -153,11 +153,14 @@ impl Sender for CurrentTask<'_> {
         !self.members(group).is_empty()
     }
 
-    fn notify(&self, group: u32, echo: bool, message: &[u8]) {
-        for member in self.members(group) {
-            // `nlmsg_notify`: the sender hears of it once.
-            if !(echo && core::ptr::eq(Arc::as_ptr(&member), self.socket)) {
-                member.queue_netlink_message(group, message);
+    fn notify(&self, group: u32, datagrams: &[(bool, Vec<u8>)]) {
+        let members = self.members(group);
+        for (echo, message) in datagrams {
+            for member in &members {
+                // `nlmsg_notify`: the sender hears of it once.
+                if !(*echo && core::ptr::eq(Arc::as_ptr(member), self.socket)) {
+                    member.queue_netlink_message(group, message);
+                }
             }
         }
         if echo {

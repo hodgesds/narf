@@ -85,11 +85,12 @@ impl Events {
         self.list.push((echo, event));
     }
 
-    /// `nf_tables_rule_notify`.
+    /// `nf_tables_rule_notify`: `rule` was put into `chain`, where it is number
+    /// `made_at`, or deleted.
     pub(super) fn rule(
         &mut self,
         message: &Message<'_>,
-        deleted: bool,
+        made_at: Option<usize>,
         table: &Table,
         chain: &Chain,
         rule: &Rule,
@@ -98,8 +99,8 @@ impl Events {
             return;
         }
         // The rule in front of one that is neither first nor last.
-        let place = (!deleted).then(|| chain.position(rule.handle)).flatten();
-        let before = place
+        let deleted = made_at.is_none();
+        let before = made_at
             .filter(|at| at + 1 < chain.rules.len())
             .and_then(|at| at.checked_sub(1))
             .map(|at| chain.rules[at].handle);
@@ -134,7 +135,7 @@ impl Events {
         }
         for chain in &table.chains {
             for rule in &chain.rules {
-                self.rule(message, true, table, chain, rule);
+                self.rule(message, None, table, chain, rule);
             }
         }
         for set in table.sets.iter().filter(|set| !set.is_anonymous()) {
@@ -150,26 +151,24 @@ impl Events {
     /// batch, which began with a message of `flags` and `seq`, and that there
     /// is a new generation.
     pub(super) fn send(self, flags: u16, seq: u32, sender: &dyn Sender) {
-        let mut datagram: Option<(bool, Vec<u8>)> = None;
+        let mut datagrams: Vec<(bool, Vec<u8>)> = Vec::new();
         for (echo, event) in self.list {
-            if let Some((same, joined)) = &mut datagram {
+            if let Some((same, joined)) = datagrams.last_mut() {
                 if *same == echo && joined.len() + event.len() < DATAGRAM {
                     joined.extend_from_slice(&event);
                     continue;
                 }
             }
-            if let Some((echo, joined)) = datagram.replace((echo, event)) {
-                sender.notify(GROUP, echo, &joined);
-            }
-        }
-        if let Some((echo, joined)) = datagram {
-            sender.notify(GROUP, echo, &joined);
+            datagrams.push((echo, event));
         }
         let echo = flags & NLM_F_ECHO != 0;
         if self.listeners || echo {
             let mut event = generation_message(self.generation, seq, sender);
             set_portid(&mut event, self.portid);
-            sender.notify(GROUP, echo, &event);
+            datagrams.push((echo, event));
+        }
+        if !datagrams.is_empty() {
+            sender.notify(GROUP, &datagrams);
         }
         if self.lost {
             sender.lost(GROUP);

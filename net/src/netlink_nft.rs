@@ -1422,9 +1422,9 @@ impl Transaction {
         place.insert(index, rule.clone());
         let at = table.chain_index(chain).ok_or(ENOENT)?;
         if let Some(old) = &old {
-            events.rule(&message, true, table, &table.chains[at], old);
+            events.rule(&message, None, table, &table.chains[at], old);
         }
-        events.rule(&message, false, table, &table.chains[at], &rule);
+        events.rule(&message, Some(index), table, &table.chains[at], &rule);
         if let Some(old) = old {
             table.unbind(&old);
         }
@@ -1485,7 +1485,7 @@ impl Transaction {
         }
         for (chain, rule) in &gone {
             if let Some(at) = table.chain_index(*chain) {
-                events.rule(&message, true, table, &table.chains[at], rule);
+                events.rule(&message, None, table, &table.chains[at], rule);
             }
         }
         for (_, rule) in &gone {

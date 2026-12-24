@@ -1964,7 +1964,8 @@ anonymous sets, its named sets, its chains and the table. An event is a
 `NFT_MSG_NEW*` or `NFT_MSG_DEL*` message with the port and the sequence number of
 the sender's message, zero for an element. A message with `NLM_F_ECHO` has its
 events sent to the sender too, before the acknowledgements. `NFTA_CHAIN_USE` and
-`NFTA_TABLE_USE` are those of the moment of the message, not of the batch's end.
+`NFTA_TABLE_USE` are those of the moment of the message, not of the batch's end,
+and so is `NFTA_RULE_POSITION`, which Linux takes from the committed chain.
 Events share a datagram up to 3776 bytes (`nft_commit_notify`); of one batch 4
 MiB are kept, and `ENOBUFS` tells the listeners when there were more. The groups
 of conntrack can be joined, and nothing is sent to them yet.

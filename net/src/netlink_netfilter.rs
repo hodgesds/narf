@@ -95,9 +95,9 @@ pub trait Sender {
     /// `nfnetlink_has_listeners` in the namespace of the request.
     fn has_listeners(&self, group: u32) -> bool;
 
-    /// `nfnetlink_send`: queue `message` for the members of `group` there and,
-    /// with `echo`, for the sender, a member or not.
-    fn notify(&self, group: u32, echo: bool, message: &[u8]);
+    /// `nfnetlink_send`: queue `datagrams` for the members of `group` there and
+    /// those that are marked as an echo for the sender, a member or not.
+    fn notify(&self, group: u32, datagrams: &[(bool, Vec<u8>)]);
 
     /// `nfnetlink_set_err` with `ENOBUFS`: messages to `group` were lost.
     fn lost(&self, group: u32);
@@ -837,7 +837,7 @@ impl Sender for Alone {
         false
     }
 
-    fn notify(&self, _group: u32, _echo: bool, _message: &[u8]) {}
+    fn notify(&self, _group: u32, _datagrams: &[(bool, Vec<u8>)]) {}
 
     fn lost(&self, _group: u32) {}
 }

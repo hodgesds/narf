@@ -1757,8 +1757,8 @@ impl Sender for Watcher {
         self.listens && group == 7
     }
 
-    fn notify(&self, _group: u32, echo: bool, message: &[u8]) {
-        self.seen.lock().push((echo, message.to_vec()));
+    fn notify(&self, _group: u32, datagrams: &[(bool, Vec<u8>)]) {
+        self.seen.lock().extend_from_slice(datagrams);
     }
 
     fn lost(&self, _group: u32) {}
