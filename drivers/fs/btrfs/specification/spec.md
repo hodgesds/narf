@@ -159,14 +159,18 @@ subset); an explicit `discard`, `discard=sync`, `discard=async` or
 that does not name it keeps the mode, and `show_options` keeps listing it.
 
 What a durable commit freed is TRIMmed, never before, and never after the
-range could have been written again. `unpin_through` moves the ranges it
-releases into the core's `DiscardQueue` (`src/discard.rs`) under the
-`pinned` lock, which the allocator takes first, and the queue itself
-withholds a range from allocation from then until its TRIM has completed.
-Neighbouring ranges merge. Each carries the reader epoch it was retired at
-(a merged one the latest of its parts'); a TRIM issues only once no running
-reader started in that epoch or earlier (`ReaderEpochs::epoch_clear`) — a
-TRIM while an older-epoch reader is active would return device garbage to it.
+range could have been written again. A commit pins what it freed as it
+publishes, so one that fails earlier leaves no block of a live tree pinned
+for the next superblock, which reuses its generation, to release and TRIM
+(`smoke_btrfs_a_failed_commit_leaves_nothing_to_trim`). `unpin_through` moves
+the ranges it releases into the core's `DiscardQueue` (`src/discard.rs`)
+under the `pinned` lock, which the allocator takes first, and the queue
+itself withholds a range from allocation from then until its TRIM has
+completed. Neighbouring ranges merge. Each carries the reader epoch it was
+retired at (a merged one the latest of its parts'); a TRIM issues only once
+no running reader started in that epoch or earlier
+(`ReaderEpochs::epoch_clear`) — a TRIM while an older-epoch reader is active
+would return device garbage to it.
 
 `VolCore::discard_next` takes one piece, at most up to the next 64 MiB
 boundary (`BTRFS_ASYNC_DISCARD_DEFAULT_MAX_SIZE`), maps it to its physical
@@ -1151,7 +1155,7 @@ snapshot is parked in the batch; only allocator carve-outs of unreferenced
 blocks leak until the commit); a batch commit dropped before it publishes
 puts its batch back for the next flush (`UnfinishedCommit`: the publish in
 `commit_txn` is one synchronous step, everything before it is fresh block
-writes and pins), and one dropped after it is done in memory; a staged
+writes), and one dropped after it is done in memory; a staged
 superblock whose write was dropped is put back (`write_staged_super`), so
 committed transactions still become durable at the next sync; a commit's
 write-out dropped half-way stays queued and is finished by whoever next
@@ -1191,7 +1195,7 @@ tree):
 | COMMIT_PREP: wait for `prev_trans` to reach TRANS_STATE_COMPLETED (2326–2345), new writers still join | `flush_batch_from` (transaction not closed by the caller): `finish_write_out` before closing |
 | COMMIT_START / COMMIT_DOING: no new joins, wait for writers, run delayed refs, `commit_cowonly_roots`, `switch_commit_roots` | `VolCore::exclusive` closes; `commit_txn_inner` up to the publish: tree updates, node stamping, superblock image (`bytes_used` summed over the dirty extent tree) |
 | frozen dirty extent buffers stay in memory until written (`btrfs_uninhibit_all_eb_writeback`, 2580) | every new node of the commit is a **dirty** node-cache entry from the freeze to the end of its write-out (`NodeCache::mark_dirty`): outside the budget, never evicted, invalidated, forgotten or replaced by a device fill; written, it becomes an ordinary clean entry; a commit that fails before publishing discards them (`DirtyNodes`) |
-| UNBLOCKED: `running_transaction = NULL`, wake `transaction_wait` (2561–2566) | publish (`queue_write_out`, then `commit_roots`, `publish_subvol_root`, `set_free_view`, `forget_node` of replaced blocks), then the close and `txn_lock` drop: the next batch opens at gen+1 on the published roots and free-space view, minus pinned extents |
+| UNBLOCKED: `running_transaction = NULL`, wake `transaction_wait` (2561–2566) | publish (`queue_write_out`, then `pin_extent` of what the commit freed, `commit_roots`, `publish_subvol_root`, `set_free_view`, `forget_node` of replaced blocks), then the close and `txn_lock` drop: the next batch opens at gen+1 on the published roots and free-space view, minus pinned extents |
 | `btrfs_write_and_wait_transaction` (2584), `write_all_supers` (2591) | the **write-out lane** (`BtrfsVolume::finish_write_out`): one queued `WriteOut` (nodes, superblock image) at a time; `write_nodes`, then the image is staged (only now: a staged image is always the newest fully written commit) and written when due (`MAX_STAGED_COMMITS`) |
 | SUPER_COMMITTED / COMPLETED, `btrfs_finish_extent_commit` (extent-tree.c) | `write_staged_super` → `note_durable` → `unpin_through(gen)`: pins carry the generation that freed them, and a superblock releases only those at or below its own |
 | `cleanup_transaction` / `btrfs_handle_fs_error` on a write-out error (`scrub_continue`) | a failed write-out aborts the filesystem (loudly: every operation since the last durable generation is lost), puts the batch's subvolume roots back to the last durable commit (`WriteOut::rollback`), and a batch opened over it is dropped at its flush instead of committed (`flush_batch_closed`) |
