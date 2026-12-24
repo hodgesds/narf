@@ -48,6 +48,16 @@ pub enum PixelFmt {
 }
 
 impl PixelFmt {
+    /// Whether the length of a frame varies with what is on it
+    /// (`UVC_FMT_FLAG_COMPRESSED`). A frame-based format counts as such
+    /// whatever its `bVariableSize` says: all of them are H.264 here.
+    pub const fn is_compressed(self) -> bool {
+        matches!(
+            self,
+            PixelFmt::Mjpeg | PixelFmt::FrameBased | PixelFmt::StreamBased
+        )
+    }
+
     /// The V4L2 fourcc this format is advertised and committed under, or
     /// `None` for formats V4L2 cannot name (stream-based, unknown GUIDs).
     /// The built-in node's format table (`v4l2_ioctl::uvc_to_v4l2_formats`)
@@ -73,6 +83,9 @@ pub struct FrameMode {
     pub frame_index: u8,
     pub width: u16,
     pub height: u16,
+    /// `dwMaxVideoFrameBufferSize`, the most bytes the camera says a frame
+    /// has; 0 in a frame-based format, whose descriptor does not tell.
+    pub max_frame_bytes: u32,
     /// Discrete frame intervals in 100 ns units.
     pub frame_intervals: Vec<u32>,
     /// Continuous interval range (min/max/step in 100 ns units).
@@ -292,6 +305,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         frame_index: fr.frame_index,
                         width: fr.width,
                         height: fr.height,
+                        max_frame_bytes: fr.max_video_frame_buffer_size,
                         frame_intervals: fr.frame_intervals,
                         continuous_min: fr.continuous_min,
                         continuous_max: fr.continuous_max,
@@ -327,6 +341,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         frame_index: fr.frame_index,
                         width: fr.width,
                         height: fr.height,
+                        max_frame_bytes: fr.max_video_frame_buffer_size,
                         frame_intervals: fr.frame_intervals,
                         continuous_min: fr.continuous_min,
                         continuous_max: fr.continuous_max,
@@ -356,6 +371,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         frame_index: fr.frame_index,
                         width: fr.width,
                         height: fr.height,
+                        max_frame_bytes: 0,
                         frame_intervals: fr.frame_intervals,
                         continuous_min: fr.continuous_min,
                         continuous_max: fr.continuous_max,

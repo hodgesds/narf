@@ -1143,10 +1143,18 @@ also consult upstream Linux GPL sources.
   accumulation reaches the negotiated `dwMaxVideoFrameSize` —
   buffer-fullness completion, the fallback §2.4.3.7 names
   explicitly. That same negotiated size caps accumulation in every
-  mode (a push past it is clamped, the frame completes at the bound,
-  excess bytes are dropped and counted), so no stream can grow the
-  buffer unbounded. The pump derives the config from the negotiated
-  control retained on the device record at activation
+  mode: a segment ends there, and any other frame that has more is
+  dropped as a whole, with all that the camera still sends of it (up to
+  an EOF or the next FID). An EOF with nothing before it ends no frame.
+  So no stream can grow the buffer unbounded. The camera chooses that
+  size, so `uvc::negotiate::negotiated_frame_limit` holds it to
+  `MAX_FRAME_BYTES` (64 MiB) and an uncompressed format to the length
+  of its picture, as `uvc_fixup_video_ctrl` does. Where a compressed
+  format has 0 there, the frame descriptor's `dwMaxVideoFrameBufferSize`
+  stands in. V4L2's `sizeimage` for a compressed format is that value,
+  or two bytes a pixel if that is more. A frame there is no memory for
+  is dropped. The pump derives the config from the negotiated control
+  retained on the device record at activation
   (`UvcDevice::negotiated`); a stream-based format is recognised
   from the retained format table (`VS_FORMAT_STREAM_BASED`
   descriptors are parsed into `PixelFmt::StreamBased` with no frame

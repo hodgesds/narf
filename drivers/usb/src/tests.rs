@@ -4315,6 +4315,165 @@ kernel_test_in!(
     smoke_usb_uvc_reassembly_config_from_negotiated
 );
 
+/// A frame that has more than its limit is dropped, and what is left of it is
+/// not another frame. Neither is an EOF on its own.
+fn smoke_usb_uvc_reassembler_drops_overlong_frame() -> TestResult {
+    use crate::uvc::{bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler};
+    // (packet, what became of it) on frames of 4 bytes.
+    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::bounded(4));
+    let packets: [(&[u8], ReassemblerOutcome); 13] = [
+        (&[2, bfh::EOH, 1, 2], ReassemblerOutcome::Appended),
+        // Complete at the last byte, and the EOF that comes on its own ends
+        // nothing.
+        (&[2, bfh::EOH, 3, 4], ReassemblerOutcome::FrameComplete),
+        (&[2, bfh::EOH | bfh::EOF], ReassemblerOutcome::Appended),
+        // One byte too many: dropped, with all that is left of it.
+        (
+            &[2, bfh::EOH | bfh::FID, 1, 2, 3],
+            ReassemblerOutcome::Appended,
+        ),
+        (&[2, bfh::EOH | bfh::FID, 4, 5], ReassemblerOutcome::Errored),
+        (&[2, bfh::EOH | bfh::FID, 6], ReassemblerOutcome::Appended),
+        (
+            &[2, bfh::EOH | bfh::FID | bfh::EOF, 7],
+            ReassemblerOutcome::Appended,
+        ),
+        // The next one, by its FID or after that EOF.
+        (
+            &[2, bfh::EOH | bfh::FID | bfh::EOF, 1, 2, 3],
+            ReassemblerOutcome::FrameComplete,
+        ),
+        (&[2, bfh::EOH, 1, 2, 3, 4, 5], ReassemblerOutcome::Errored),
+        (
+            &[2, bfh::EOH | bfh::FID, 1, 2, 3, 4],
+            ReassemblerOutcome::FrameComplete,
+        ),
+        // Longer than its limit, and that seen only in the next packet.
+        (&[2, bfh::EOH | bfh::FID, 5], ReassemblerOutcome::Appended),
+        (
+            &[2, bfh::EOH | bfh::FID | bfh::EOF],
+            ReassemblerOutcome::Appended,
+        ),
+        (&[2, bfh::EOH | bfh::EOF], ReassemblerOutcome::Appended),
+    ];
+    for (packet, outcome) in packets {
+        if r.push(packet) != outcome {
+            return TestResult::Fail("wrong outcome for a packet");
+        }
+        if outcome == ReassemblerOutcome::FrameComplete && !matches!(r.take_frame().len(), 3 | 4) {
+            return TestResult::Fail("wrong length of a frame");
+        }
+        if outcome != ReassemblerOutcome::Appended && !r.buffer.is_empty() {
+            return TestResult::Fail("bytes left of a frame that is over");
+        }
+    }
+    if (r.frames_completed, r.frames_dropped) != (3, 2) {
+        return TestResult::Fail("wrong number of frames");
+    }
+    // 5; 6 and 7; 5; 5.
+    if r.bytes_dropped_overflow != 5 {
+        return TestResult::Fail("wrong number of bytes left out");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_usb_uvc_reassembler_drops_overlong_frame
+);
+
+/// An uncompressed frame is as long as the picture that was negotiated,
+/// whatever the camera says, and a compressed one is held to what the camera says: to
+/// `dwMaxVideoFrameSize`, or its frame descriptor where that is 0. None is
+/// longer than [`MAX_FRAME_BYTES`].
+fn smoke_usb_uvc_negotiated_frame_limit() -> TestResult {
+    use crate::uvc::{negotiated_frame_limit, ReassemblyConfig, VsProbeCommit, MAX_FRAME_BYTES};
+    use narf_drivers_video::uvc::{FrameMode, PixelFmt, StreamFormat};
+
+    let frame = |frame_index, width, height, max_frame_bytes| FrameMode {
+        frame_index,
+        width,
+        height,
+        max_frame_bytes,
+        frame_intervals: alloc::vec![333_333],
+        continuous_min: None,
+        continuous_max: None,
+        continuous_step: None,
+        default_frame_interval: 333_333,
+    };
+    let formats = [
+        StreamFormat {
+            format_index: 1,
+            pixel_fmt: PixelFmt::Yuyv,
+            guid_format: None,
+            default_frame_index: 1,
+            frames: alloc::vec![
+                frame(1, 640, 480, 1000),
+                frame(2, 7680, 4320, 0),
+                frame(3, u16::MAX, u16::MAX, 0),
+            ],
+        },
+        StreamFormat {
+            format_index: 2,
+            pixel_fmt: PixelFmt::Mjpeg,
+            guid_format: None,
+            default_frame_index: 1,
+            frames: alloc::vec![frame(1, 1280, 720, 3_000_000), frame(2, 1280, 720, 0)],
+        },
+        StreamFormat {
+            format_index: 3,
+            pixel_fmt: PixelFmt::Nv12,
+            guid_format: None,
+            default_frame_index: 1,
+            frames: alloc::vec![frame(1, 640, 480, 0)],
+        },
+    ];
+    const VGA: u32 = 640 * 480 * 2;
+    const HD: u32 = 1280 * 720 * 2;
+    for (format_index, frame_index, reported, limit) in [
+        (1, 1, VGA, VGA),
+        (1, 1, 1000, VGA),
+        (3, 1, VGA, VGA / 4 * 3),
+        (3, 1, 1000, VGA / 4 * 3),
+        (1, 2, 7680 * 4320 * 2, 7680 * 4320 * 2),
+        (1, 1, u32::MAX, VGA),
+        (1, 1, 0, VGA),
+        // A compressed frame may be longer than that.
+        (2, 1, 200_000, 200_000),
+        (2, 1, 5_000_000, 5_000_000),
+        (2, 1, u32::MAX, MAX_FRAME_BYTES),
+        (2, 1, 0, 3_000_000),
+        (2, 2, 0, HD + 4096),
+        // A picture too large, and none that is known.
+        (1, 3, u32::MAX, MAX_FRAME_BYTES),
+        (1, 9, u32::MAX, MAX_FRAME_BYTES),
+        (2, 9, 0, MAX_FRAME_BYTES),
+        (9, 1, 0, MAX_FRAME_BYTES),
+        (9, 1, VGA, VGA),
+    ] {
+        let accepted = VsProbeCommit {
+            format_index,
+            frame_index,
+            max_video_frame_size: reported,
+            ..VsProbeCommit::default()
+        };
+        if negotiated_frame_limit(&formats, &accepted) != limit {
+            return TestResult::Fail("wrong limit for a negotiated frame");
+        }
+    }
+    for (configured, limit) in [
+        (0, MAX_FRAME_BYTES),
+        (16, 16),
+        (MAX_FRAME_BYTES, MAX_FRAME_BYTES),
+        (u32::MAX, MAX_FRAME_BYTES),
+    ] {
+        if ReassemblyConfig::bounded(configured).frame_limit() != limit as usize {
+            return TestResult::Fail("a reassembler takes more than the largest frame");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_negotiated_frame_limit);
+
 // STREAMON selection of a stream-based format is unmapped (#2524,
 // Linux parity): 'MPEG' has no V4L2 fourcc for stream-based formats,
 // so `desired_probe_commit` returns `None` for it — a stream-based
