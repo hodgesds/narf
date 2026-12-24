@@ -864,6 +864,80 @@ narf_kernel_test::kernel_test_in!(
     ipv6_route_message_reports_gateway_and_oif
 );
 
+/// `rt6_dump_route`: a destination that was redirected is listed as a cloned
+/// route, by a strict request only if that asks for RTM_F_CLONED, which then
+/// lists nothing else.
+fn redirected_ipv6_destination_is_a_cloned_route() -> narf_kernel_test::TestResult {
+    use crate::ipv6::route;
+    const RTM_F_CLONED: u32 = 0x200;
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    let name = "rtnl-v6-cache0";
+    let router = |last| [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last];
+    let prefix = [0x20, 1, 0x0d, 0xb8, 0, 0x46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut dst = prefix;
+    dst[15] = 9;
+    crate::iface::register(name, [0x02, 0, 0, 0, 9, 2], discard);
+    let ifindex = crate::iface::ifindex_of(name).unwrap();
+    route::add(route::Route {
+        prefix,
+        prefix_len: 48,
+        gateway: Some(router(1)),
+        iface: name.into(),
+        metric: 100,
+        valid_deadline_ns: 0,
+        protocol: route::RTPROT_BOOT,
+        pref: route::PREF_MEDIUM,
+    });
+    let redirected = route::redirect_in(0, name, router(1), dst, router(2));
+    // (cloned, prefix length, destination, gateway) of each route by `name`.
+    let list = |rtm_flags: u32, strict_check: bool| {
+        let mut body = vec![AF_INET6, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&rtm_flags.to_ne_bytes());
+        let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 213, 1, &body);
+        let options = ReplyOptions {
+            strict_check,
+            ..ReplyOptions::default()
+        };
+        build_replies_with_options(&request, None, options)
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| {
+                hdr_of(m).1 == RTM_NEWROUTE
+                    && find_rtattr(m, 12, RTA_OIF).as_deref() == Some(&ifindex.to_ne_bytes()[..])
+            })
+            .map(|m| {
+                let at = NLMSG_HDRLEN + 8;
+                let flags = u32::from_ne_bytes([m[at], m[at + 1], m[at + 2], m[at + 3]]);
+                (
+                    flags & RTM_F_CLONED != 0,
+                    m[NLMSG_HDRLEN + 1],
+                    find_rtattr(m, 12, RTA_DST),
+                    find_rtattr(m, 12, RTA_GATEWAY),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let (all, configured, cloned) = (list(0, false), list(0, true), list(RTM_F_CLONED, true));
+    crate::iface::unregister(name);
+    let parent = (false, 48, Some(prefix.to_vec()), Some(router(1).to_vec()));
+    let exception = (true, 128, Some(dst.to_vec()), Some(router(2).to_vec()));
+    if !redirected || all != [parent.clone(), exception.clone()] {
+        return narf_kernel_test::TestResult::Fail("a redirect is not listed beside its route");
+    }
+    if configured != [parent] || cloned != [exception] {
+        return narf_kernel_test::TestResult::Fail(
+            "a strict dump does not keep routes and exceptions apart",
+        );
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    redirected_ipv6_destination_is_a_cloned_route
+);
+
 /// `neigh_dump_table` walks the one IPv4 neighbour table the stack resolves
 /// with (`arp_tbl`): `ip neigh` lists what `/proc/net/arp` lists, each entry
 /// with its NUD state, and NDA_LLADDR only for a valid (`NUD_VALID`) entry
