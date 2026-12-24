@@ -1110,7 +1110,10 @@ pub(crate) mod tests {
                 .iter()
                 .any(|e| e.type_ == type_ && e.code == code && e.value == value)
         };
-        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 9)
+        // Tracking ids count up from 0 (Linux `input_mt_new_trkid`); the
+        // device's own contact ids (7 and 9) do not reach userspace.
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+            && has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
             && has(EventType::Abs, abs::ABS_MT_POSITION_X, 300)
             && has(EventType::Abs, abs::ABS_X, 100)
             && has(EventType::Key, key::BTN_TOUCH, 1)
