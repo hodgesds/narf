@@ -60,7 +60,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_drivers_serial::uart_8250::Uart8250;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -112,6 +112,8 @@ pub struct TtyPort {
     fg_pgrp: AtomicU64,
     /// How many files are open on the tty (`tty->count`): see [`OpenTty`].
     opens: AtomicUsize,
+    /// How often the tty was hung up ([`Self::hang_up`]).
+    hangups: AtomicU32,
 }
 
 impl core::fmt::Debug for TtyPort {
@@ -141,6 +143,7 @@ impl TtyPort {
             output: IrqSafeSpinLock::new(OutputState::new()),
             fg_pgrp: AtomicU64::new(0),
             opens: AtomicUsize::new(0),
+            hangups: AtomicU32::new(0),
         }
     }
 
@@ -192,6 +195,14 @@ impl TtyPort {
     /// Set the foreground process group (`tcsetpgrp` / TIOCSPGRP).
     pub fn set_fg_pgrp(&self, pgrp: u64) {
         self.fg_pgrp.store(pgrp, Ordering::Release);
+    }
+
+    /// The session that had `pgrp` in the foreground lost the tty. The next
+    /// session may have put a group of its own there already, which stays.
+    pub fn clear_fg_pgrp(&self, pgrp: u64) {
+        let _ = self
+            .fg_pgrp
+            .compare_exchange(pgrp, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// TIOCGPGRP with POSIX auto-install: when no foreground group is set
@@ -423,11 +434,21 @@ impl TtyPort {
     /// afterwards to tell EOF from "no input": with the latch gone that says
     /// "block", and the EOF was lost (`cat` never ended on `^D`).
     pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
+        self.read_unless(buf, || false)
+    }
+
+    /// [`Self::read`], and `Some(0)` if `hung_up`. That is asked under the lock
+    /// that [`Self::hang_up`] holds, so the input of the next session stays its
+    /// own (`tty_ldisc_ref_wait`).
+    fn read_unless(&self, buf: &mut [u8], hung_up: impl Fn() -> bool) -> Option<usize> {
         if buf.is_empty() {
             return Some(0);
         }
         self.refill();
         let mut state = self.discipline.lock();
+        if hung_up() {
+            return Some(0);
+        }
         self.pump(&mut state, buf.len());
         self.refill();
         if state.readable() == 0 {
@@ -464,6 +485,11 @@ impl TtyPort {
         state.ready.clear();
         state.line.clear();
         state.eof = false;
+        self.drop_queued_input();
+    }
+
+    /// Drop what is queued ahead of the line discipline.
+    fn drop_queued_input(&self) {
         // As much as a port's queue holds: a sender that goes on does not hold
         // the caller up.
         for _ in 0..VT_KEYS_MAX {
@@ -471,6 +497,34 @@ impl TtyPort {
                 break;
             }
         }
+    }
+
+    /// `__tty_hangup`: every file open on the tty is hung up, but those of
+    /// `/dev/console` (`cons_filp`). The input that nobody has read is dropped
+    /// and the line discipline starts afresh, on a VT with the termios it had at
+    /// boot (`TTY_DRIVER_RESET_TERMIOS`). The tty can be opened again. The
+    /// session that has it is the caller's to end.
+    pub fn hang_up(&self) {
+        drop(clear_redirect_to_tty(self.tty_id()));
+        self.refill();
+        {
+            let mut state = self.discipline.lock();
+            self.drop_queued_input();
+            *state = LineState::new();
+            *self.output.lock() = OutputState::new();
+            if self.vt().is_some() {
+                *self.termios.lock() = Some(Termios::default());
+            }
+            // Last: a file that is opened from here on finds all of that done.
+            self.hangups.fetch_add(1, Ordering::AcqRel);
+        }
+        narf_input::wake_console_hangup(crate::devfs_pty::HUNG_UP_MASK);
+    }
+
+    /// How often the tty was hung up, for a reader to tell that it happened
+    /// while it slept.
+    pub fn hangups(&self) -> u32 {
+        self.hangups.load(Ordering::Acquire)
     }
 
     /// Should a `read` that produced 0 bytes park (vs. return EOF)? True
@@ -630,6 +684,8 @@ fn vt_ports() -> impl Iterator<Item = &'static TtyPort> {
 #[derive(Debug)]
 pub struct OpenTty {
     port: &'static TtyPort,
+    /// The tty's [`TtyPort::hangups`] when the file was opened.
+    opened_at: u32,
 }
 
 impl OpenTty {
@@ -639,7 +695,20 @@ impl OpenTty {
         if let Some(n) = port.vt() {
             crate::vt::allocate(n);
         }
-        Self { port }
+        Self {
+            port,
+            opened_at: port.hangups(),
+        }
+    }
+
+    /// `tty_hung_up_p`: the tty was hung up since the file was opened.
+    pub fn hung_up(&self) -> bool {
+        self.port.hangups() != self.opened_at
+    }
+
+    /// [`TtyPort::read`] through this file: `Some(0)` once it is hung up.
+    pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
+        self.port.read_unless(buf, || self.hung_up())
     }
 
     /// The tty the file is on.

@@ -2585,6 +2585,10 @@ impl FileOps for PtyMaster {
         Some(&self.pty.master_writer)
     }
 
+    fn tty_hung_up(&self) -> bool {
+        self.hung_up()
+    }
+
     fn tty_session(&self) -> Option<u64> {
         Some(self.pty.ctrl.lock().sid)
     }
@@ -2954,7 +2958,7 @@ impl PtySlave {
 }
 
 /// What poll reports for a tty file that is hung up (`hung_up_tty_poll`).
-const HUNG_UP_MASK: u32 = crate::POLL_IN
+pub(crate) const HUNG_UP_MASK: u32 = crate::POLL_IN
     | crate::POLL_OUT
     | crate::POLL_ERR
     | crate::POLL_HUP
@@ -2962,7 +2966,7 @@ const HUNG_UP_MASK: u32 = crate::POLL_IN
     | crate::POLL_WRNORM;
 
 /// `hung_up_tty_ioctl`: `cmd == TIOCSPGRP ? -ENOTTY : -EIO`.
-fn hung_up_tty_ioctl(cmd: u32) -> FsError {
+pub(crate) fn hung_up_tty_ioctl(cmd: u32) -> FsError {
     if cmd == TIOCSPGRP {
         FsError::Unsupported // the ioctl path's ENOTTY
     } else {
@@ -3420,6 +3424,10 @@ impl FileOps for PtySlave {
 
     fn tty_write_lock(&self) -> Option<&WriteLock> {
         Some(&self.pty.slave_writer)
+    }
+
+    fn tty_hung_up(&self) -> bool {
+        self.hung_up()
     }
 
     fn tty_session(&self) -> Option<u64> {
