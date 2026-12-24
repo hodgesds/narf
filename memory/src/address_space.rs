@@ -3221,11 +3221,10 @@ fn mlock_population_error(error: AddressSpaceError) -> AddressSpaceError {
     match error {
         AddressSpaceError::OutOfRange => AddressSpaceError::LockFailed,
         AddressSpaceError::ReclaimPressure(ticket) => {
-            // A user #PF registers `ticket` in frame's fixed waiter table, so
-            // its waiter-scoped OOM authority stays live until kswapd finishes
-            // the matching cycle. Eager mlock is a synchronous population
-            // syscall, not a trap retry: it returns EAGAIN and never registers
-            // that waiter. Promote this genuine reserve refusal to the
+            // While a task waits for `ticket`, its waiter-scoped OOM authority
+            // stays live until kswapd finishes the matching cycle. This one is
+            // done waiting (`retry_at_limit`), or could not, and returns
+            // EAGAIN. Promote this genuine reserve refusal to the
             // explicitly scoped non-fault OOM path before returning, otherwise
             // the waiter requirement expires and repeated mlock failures can
             // leave every hog resident while kernel work drains the reserve.
@@ -12657,9 +12656,12 @@ impl AddressSpace {
         {
             self.populate_locked_range_best_effort(plan.v_page, plan.v_page + plan.npages * 0x1000);
         }
-        // SAFETY: the lazy stack VMA now owns this address and the caller
-        // supplied the live root/kernel alias/allocator contract.
-        unsafe { self.demand_alloc_page(VirtAddr::new(plan.v_page)) }
+        // Where a fault on the page would put it.
+        crate::mempolicy::with_mapping_policy(self.identity(), plan.v_page, || {
+            // SAFETY: the lazy stack VMA now owns this address and the caller
+            // supplied the live root/kernel alias/allocator contract.
+            unsafe { self.demand_alloc_page(VirtAddr::new(plan.v_page)) }
+        })
     }
 
     /// Return whether base-page regions cover every byte in `[lo, hi)`.
@@ -13031,6 +13033,8 @@ impl AddressSpace {
             return true;
         }
         let mut va = lo & !0xFFF;
+        // Reclaim could not make room for one page, so the rest don't wait.
+        let mut gave_up = false;
         while va < hi {
             if should_abort() {
                 return false;
@@ -13042,9 +13046,21 @@ impl AddressSpace {
             let Some(page) = candidate else {
                 break;
             };
-            // SAFETY: this is the same live-root population operation as an
-            // ordinary user page fault. Failure is deliberately ignored.
-            let _ = unsafe { self.demand_alloc_page(VirtAddr::new(page)) };
+            let fill = || {
+                // Where a fault on the page would put it.
+                crate::mempolicy::with_mapping_policy(self.identity(), page, || {
+                    // SAFETY: this is the same live-root population operation
+                    // as an ordinary user page fault.
+                    unsafe { self.demand_alloc_page(VirtAddr::new(page)) }
+                })
+            };
+            // Failure is deliberately ignored.
+            let filled = if gave_up {
+                fill()
+            } else {
+                crate::reclaim::retry_at_limit(fill)
+            };
+            gave_up |= matches!(filled, Err(AddressSpaceError::ReclaimPressure(_)));
             va = page.saturating_add(4096);
         }
         true

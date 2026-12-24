@@ -1202,8 +1202,9 @@ fn wait_for_cycle(ticket: ReclaimTicket, waits: u32) -> bool {
 }
 
 /// Bring in a user page for the kernel itself, outside a page fault. While a
-/// memory cgroup's limit refuses it, wait for reclaim there and try again, for a
-/// number of times, as the charge does in Linux (`MAX_RECLAIM_RETRIES`). Call it
+/// memory cgroup's limit, the reserve or a full node of the memory policy
+/// refuses it, wait for reclaim there and try again, for a number of times, as
+/// the allocation and the charge do in Linux (`MAX_RECLAIM_RETRIES`). Call it
 /// with no lock held.
 pub(crate) fn retry_at_limit(
     mut attempt: impl FnMut() -> Result<(), crate::AddressSpaceError>,
@@ -1212,13 +1213,30 @@ pub(crate) fn retry_at_limit(
     loop {
         let result = attempt();
         let ticket = match result {
-            Err(crate::AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg => ticket,
+            Err(crate::AddressSpaceError::ReclaimPressure(ticket)) => ticket,
             _ => return result,
         };
         if !wait_for_cycle(ticket, waits) {
             return result;
         }
         waits += 1;
+    }
+}
+
+/// Get a page with `attempt` for a system call that fills pages before a program
+/// can touch them (`shmget`, a mapping of a file read at `mmap`). While what the
+/// page needs is full, a node of the memory policy or a memory cgroup, wait for
+/// reclaim there and try again, for a number of times, as a page fault does.
+/// Call it with no lock held.
+pub fn alloc_waiting(
+    mut attempt: impl FnMut() -> Result<crate::PhysFrame, crate::FrameAllocError>,
+) -> Result<crate::PhysFrame, crate::FrameAllocError> {
+    let mut waits = 0;
+    loop {
+        match attempt() {
+            Err(error) if wait_to_retry(error, waits) => waits += 1,
+            done => return done,
+        }
     }
 }
 
