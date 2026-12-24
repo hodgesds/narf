@@ -3023,8 +3023,10 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     // timer, as Linux's interrupt-driven `azx_interrupt` arms none. A
     // controller without an interrupt route keeps the 2 ms service, which
     // is all that acknowledges its status.
+    // With one it runs where the interrupt arrives, as Linux tracks the
+    // streams in the interrupt itself.
     let weak = Arc::downgrade(&dev);
-    narf_scheduler::spawn(async move {
+    let streams = async move {
         loop {
             if StreamsIdle(&weak).await.is_none() {
                 break;
@@ -3035,7 +3037,15 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
             };
             dev.service();
         }
-    });
+    };
+    match dev.irq_vector {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, streams);
+        }
+        None => {
+            narf_scheduler::spawn(streams);
+        }
+    }
     // The jack service is the bottom half of the controller's interrupt
     // (`azx_interrupt` queues `bus->unsol_work` with `schedule_work`, which
     // runs on the interrupted CPU), so it follows the vector; it reaches
