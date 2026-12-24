@@ -1812,6 +1812,17 @@ socket's pending-reply queue and readiness state under its own lock; it never
 holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
+`icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
+every identifier of the namespace is held (`ping_get_port`); identifier 0 is
+never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
+`EAGAIN` from the automatic bind of connect(2) and the send calls. An echo
+socket keeps no record of its requests: any Echo Reply that carries its
+identifier is queued with the address that sent it, charged to the socket's
+receive buffer (`IcmpEchoSocket::set_rcvbuf`, from `SO_RCVBUF`), and dropped
+when the queued replies have reached that size (`sock_queue_rcv_skb`).
+`icmp_echo_poll_reply(sock, seq)` takes one reply's payload;
+`icmp_echo_recv_reply` / `_meta` return its sequence number, source and
+payload.
 `icmp_sock::icmp_echo_send_with(.., EchoSendOpts { src, oif })` is
 `ping_v4_sendmsg`'s routing: with an `oif` (SO_BINDTODEVICE, else
 IP_UNICAST_IF) only that device's routes count and its neighbour table
@@ -3179,7 +3190,11 @@ padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 `CAN_J1939` (static and NAME-claimed addressing, bind/connect/
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
 options), all with Linux delivery semantics and one shared
-protocol timer (`can::tick`). The in-tree controller is Bosch M_CAN
+protocol timer (`can::tick`). A J1939 clear-to-send for packet 0 cancels the
+transfer: the peer gets an abort with reason 5 (`J1939_XTP_ABORT_FAULT`) and
+the sender's socket `ENOTRECOVERABLE`. A socket holds one J1939 receive session
+per address pair and transport, a later request-to-send replacing the earlier
+(`j1939_session_match`). The in-tree controller is Bosch M_CAN
 (`drivers/net/src/m_can.rs`, DT `bosch,m_can`).
 
 ### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)

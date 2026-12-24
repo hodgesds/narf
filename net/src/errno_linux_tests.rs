@@ -1008,7 +1008,9 @@ kernel_test_in!(
 /// route to the target.
 fn smoke_icmp_echo_oversize_is_msg_too_long() -> TestResult {
     use crate::icmp_sock::{icmp_echo_close, icmp_echo_open, icmp_echo_send, IcmpError2};
-    let sock = icmp_echo_open();
+    let Some(sock) = icmp_echo_open() else {
+        return TestResult::Fail("no free echo identifier");
+    };
     let payload = alloc::vec![0u8; 0xFFFF - 8 + 1];
     let result = icmp_echo_send(
         &sock,

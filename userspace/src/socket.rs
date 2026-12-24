@@ -3649,13 +3649,27 @@ impl SocketFile {
         self.domain == AF_INET && self.kind == SOCK_DGRAM && self.protocol == IPPROTO_ICMP
     }
 
-    /// `ping_init_sock`: create the net-layer socket only after the creator's
-    /// namespace has been stamped on this file description.
-    fn ensure_icmp_echo_socket(&self) -> Arc<narf_net::icmp_sock::IcmpEchoSocket> {
+    /// `ping_get_port`: create the net-layer socket only after the creator's
+    /// namespace has been stamped on this file description. `None` when the
+    /// namespace has no free echo identifier.
+    fn ensure_icmp_echo_socket(&self) -> Option<Arc<narf_net::icmp_sock::IcmpEchoSocket>> {
+        if let Some(echo) = self.icmp_echo_socket() {
+            return Some(echo);
+        }
+        let opened = narf_net::icmp_sock::icmp_echo_open_in(self.net_ns_id())?;
         let mut echo = self.icmp_echo.lock();
-        echo.socket
-            .get_or_insert_with(|| narf_net::icmp_sock::icmp_echo_open_in(self.net_ns_id()))
-            .clone()
+        if let Some(first) = echo.socket.clone() {
+            drop(echo);
+            // Another caller was first.
+            narf_net::icmp_sock::icmp_echo_close(&opened);
+            return Some(first);
+        }
+        echo.socket = Some(opened.clone());
+        drop(echo);
+        // Read once the socket is there to be found: an SO_RCVBUF meanwhile
+        // is either seen here or sets the size on the socket itself.
+        opened.set_rcvbuf(self.options.lock().rcvbuf as usize);
+        Some(opened)
     }
 
     fn icmp_echo_socket(&self) -> Option<Arc<narf_net::icmp_sock::IcmpEchoSocket>> {
@@ -3935,11 +3949,14 @@ impl SocketFile {
     /// the same shape as `copy_user_addr`'s input.
     pub fn local_addr(&self) -> Option<SockAddr> {
         if self.is_inet_icmp_echo() {
-            let echo_socket = self.ensure_icmp_echo_socket();
+            let identifier = self
+                .ensure_icmp_echo_socket()
+                .map_or(0, |echo| echo.identifier);
             let local_addr = self.icmp_echo.lock().local_addr;
             // `ping_get_port` stores the allocated echo identifier in
-            // inet_sport, so `getsockname` exposes it in sin_port.
-            return Some(make_sockaddr_in(local_addr, echo_socket.identifier));
+            // inet_sport, so `getsockname` exposes it in sin_port (0 on a
+            // socket that has none).
+            return Some(make_sockaddr_in(local_addr, identifier));
         }
         if self.alt_id().is_some() {
             return self.alt_local_addr();
@@ -10392,6 +10409,11 @@ impl SocketFile {
                 if let Err(error) = self.inet4_bind_precheck(ip, None) {
                     return SocketOpResult::Err(error);
                 }
+                // `ping_bind`: `ping_get_port` failing is -EADDRINUSE. A
+                // socket bound or connected before has its identifier.
+                if self.ensure_icmp_echo_socket().is_none() {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
                 let mut echo = self.icmp_echo.lock();
                 if echo.bound || echo.peer.is_some() {
                     return SocketOpResult::Err(SockError::InvalidArg);
@@ -10417,6 +10439,11 @@ impl SocketFile {
                 }
                 if ip == u32::MAX && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
+                }
+                // `inet_dgram_connect` → `inet_autobind`: -EAGAIN without a
+                // free identifier, also on a blocking socket.
+                if self.ensure_icmp_echo_socket().is_none() {
+                    return SocketOpResult::Err(SockError::Stack(errno::EAGAIN as i32));
                 }
                 self.icmp_echo.lock().peer = Some(ip);
                 // `ip4_datagram_connect` → `__ip4_datagram_connect`:
@@ -10461,7 +10488,10 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::Pipe);
                 }
                 let sequence = u16::from_be_bytes([buf[6], buf[7]]);
-                let echo = self.ensure_icmp_echo_socket();
+                // `inet_send_prepare` → `inet_autobind`: likewise.
+                let Some(echo) = self.ensure_icmp_echo_socket() else {
+                    return SocketOpResult::Err(SockError::Stack(errno::EAGAIN as i32));
+                };
                 let pmtudisc = self.options.lock().ext.ip_pmtudisc;
                 // A connected ping socket numbers its datagrams from
                 // `inet_id` (`ip_select_ident_segs` keys on `inet_daddr`).
@@ -10535,7 +10565,7 @@ impl SocketFile {
                 }
                 let peek = flags & MSG_PEEK != 0;
                 if let Some(echo) = self.icmp_echo_socket() {
-                    if let Some((sequence, peer_ip, payload, _rtt_ns, rx)) =
+                    if let Some((sequence, peer_ip, payload, rx)) =
                         narf_net::icmp_sock::icmp_echo_recv_reply_meta(&echo, peek)
                     {
                         // `ping_recvmsg` → `ip_cmsg_recv`: IP_TTL / IP_TOS /

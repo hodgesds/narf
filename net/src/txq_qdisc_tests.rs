@@ -1913,7 +1913,9 @@ kernel_test_in!("net/tx-skb", tx_skb_info_reaches_the_send_hook);
 /// `skb->priority` to queue selection.
 fn tx_skb_ping_carries_priority() -> TestResult {
     let (nic, name) = skb_router();
-    let sock = crate::icmp_sock::icmp_echo_open_in(0);
+    let Some(sock) = crate::icmp_sock::icmp_echo_open_in(0) else {
+        return TestResult::Fail("no free echo identifier");
+    };
     let sent = crate::icmp_sock::icmp_echo_send_with(
         &sock,
         SKB_PEER,

@@ -1264,3 +1264,57 @@ fn smoke_xfrm_null_algorithms_from_crypto_api() -> TestResult {
     }
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_null_algorithms_from_crypto_api);
+
+/// `xfrm4_remove_tunnel_encap`: a tunnel SA's packet marked CE on the way
+/// marks the inner packet, whose checksum follows; an inner header that is
+/// shorter than an IPv4 header, or longer than the packet that carries it, is
+/// a mode error.
+fn smoke_xfrm_tunnel_decap_checks_the_inner_header() -> TestResult {
+    in_ns(0x5d, |ns| {
+        let info = sa(
+            IPPROTO_ESP,
+            0x5d01,
+            XFRM_MODE_TUNNEL,
+            AF_INET,
+            &O1,
+            &O2,
+            32,
+            0,
+        );
+        let aead = alg("rfc4106(gcm(aes))", GCM_KEY, Some(128));
+        check!(
+            add_sa(ns, &info, &[(XFRMA_ALG_AEAD, &aead)]) == 0,
+            "tunnel SA"
+        );
+        let x = state(ns, &info).ok_or("tunnel lookup")?;
+        // The inner packet arrives through the tunnel with its outer header
+        // marked CE by a router (ESP does not cover that header).
+        let through = |mut inner: Vec<u8>| {
+            inner[1] = 2;
+            let mut out = output_one(&x, inner).map_err(|_| Mib::OutError)?;
+            out[1] |= 3;
+            decap_one(&x, &out, AF_INET, 20, IPPROTO_ESP, false)
+        };
+        let sent = udp4(A, B, b"ecn");
+        let (got, _) = through(sent.clone()).map_err(|_| "ordinary tunnel decap")?;
+        check!(got[1] == 3, "CE carried to the inner header");
+        check!(
+            super::input::ip_csum(&got[..20]) == 0,
+            "inner checksum follows"
+        );
+        check!(
+            got.len() == sent.len() && got[12..] == sent[12..],
+            "the rest of the inner packet is unchanged"
+        );
+        for first in [0x4f, 0x44] {
+            let mut short = sent[..20].to_vec();
+            short[0] = first;
+            check!(
+                through(short) == Err(Mib::InStateModeError),
+                "an inner header that is not there is a mode error"
+            );
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_tunnel_decap_checks_the_inner_header);

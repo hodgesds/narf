@@ -1612,7 +1612,9 @@ fn smoke_wave47_icmp_echo_routes_via_for_dst() -> TestResult {
     let dst_mac = [0x02, 0xBB, 0, 0, 0, 0x42];
     arp_cache::insert(CAPTURE, DST_IP, dst_mac);
 
-    let sock = crate::icmp_sock::icmp_echo_open();
+    let Some(sock) = crate::icmp_sock::icmp_echo_open() else {
+        return TestResult::Fail("no free echo identifier");
+    };
     let payload = b"wave47-icmp";
     match crate::icmp_sock::icmp_echo_send(
         &sock,
@@ -1680,7 +1682,9 @@ fn smoke_icmp_and_tcp_use_offlink_route_on_multihomed_host() -> TestResult {
     drain_captured();
     *PRIMARY_TX_COUNT.lock() = 0;
 
-    let sock = crate::icmp_sock::icmp_echo_open();
+    let Some(sock) = crate::icmp_sock::icmp_echo_open() else {
+        return TestResult::Fail("no free echo identifier");
+    };
     let sent = crate::icmp_sock::icmp_echo_send(
         &sock,
         PEER,
