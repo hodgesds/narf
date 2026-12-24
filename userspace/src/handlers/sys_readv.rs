@@ -95,10 +95,9 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
     // AF_PACKET record, scatter it once, and keep packet-specific pending
     // errors intact instead of translating them through FsError.
     if let Some(packet) = crate::socket::packet::packet_socket_of(endpoint.ops.as_ref()) {
-        let mut staging = alloc::vec![0u8; count];
-        match packet.packet_read(&mut staging) {
-            Ok(n) => match scatter_to_iovecs(&iovecs, 0, &staging[..n]) {
-                Ok(()) => ctx.set_return(SyscallReturn::ok(n as u64)),
+        match packet.packet_read(count) {
+            Ok(frame) => match scatter_to_iovecs(&iovecs, 0, &frame) {
+                Ok(()) => ctx.set_return(SyscallReturn::ok(frame.len() as u64)),
                 Err(errno) => ctx.set_return(errno_ret(errno as i64)),
             },
             Err(errno) if errno == EAGAIN => {
@@ -123,7 +122,13 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         if let Some(tcb) = sock.tcp_fast_path_id() {
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
             let nonblock = endpoint.nonblocking() || sock.is_nonblock();
-            let mut staging = alloc::vec![0u8; count.min(1 << 20)];
+            let mut staging = match try_zeroed_staging(count.min(1 << 20)) {
+                Ok(staging) => staging,
+                Err(errno) => {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            };
             match narf_net::tcp_stack::recv_errno(tcb, &mut staging) {
                 Ok(n) => match scatter_to_iovecs(&iovecs, 0, &staging[..n]) {
                     Ok(()) => ctx.set_return(SyscallReturn::ok(n as u64)),

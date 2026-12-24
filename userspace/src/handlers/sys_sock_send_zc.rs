@@ -37,13 +37,18 @@ pub(crate) fn sys_sock_send_zc(ctx: &mut dyn TrapContext) {
     // A real NIC TX path will map this as a DMA descriptor instead —
     // that upgrade lands when the NIC driver does; for now the
     // AF_UNIX/loopback path requires a kernel-owned buffer.
-    let n_bytes = slice_len as usize;
-    let mut kbuf = alloc::vec![0u8; n_bytes];
-    // SAFETY: vaddr is a pinned user VA from a registered buffer.
-    if unsafe { copy_from_user(&mut kbuf, vaddr) }.is_err() {
-        ctx.set_return(errno_ret(EFAULT));
-        return;
-    }
+    // An oversized length is clamped as send(2) clamps it: a stream takes a
+    // prefix, a datagram protocol answers -EMSGSIZE.
+    let n_bytes = (slice_len as usize).min(MAX_USER_COPY);
+    // SAFETY: vaddr lies in a buffer whose range was checked when it was
+    // registered; the guarded copy checks it again and reports a fault.
+    let kbuf = match unsafe { copy_from_user_vec(vaddr, n_bytes) } {
+        Ok(kbuf) => kbuf,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno as i64));
+            return;
+        }
+    };
     match sock.dispatch_op(crate::socket::SocketOp::Send {
         buf: &kbuf,
         flags: 0,

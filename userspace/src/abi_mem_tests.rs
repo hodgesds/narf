@@ -1677,6 +1677,38 @@ kernel_test_in!(
     smoke_abi_mem_mmap_hugetlb_on_a_plain_file_einval_pos
 );
 
+/// `hugetlb_reserve_pages`: a MAP_HUGETLB mapping the pool cannot back is
+/// ENOMEM, whatever its length, and leaves the address space usable.
+fn smoke_abi_mem_mmap_hugetlb_beyond_the_pool_enomem_pos() -> TestResult {
+    with_setup(|| {
+        with_mem_test_as(|_| {
+            for len in [1u64 << 40, 1 << 44] {
+                let huge = mmap_args(
+                    0,
+                    len,
+                    PROT_READ,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
+                    u64::MAX,
+                    0,
+                );
+                if call(Syscall::Mmap.raw(), huge) != Some(ENOMEM) {
+                    return Err("a MAP_HUGETLB mapping beyond the pool must be -ENOMEM");
+                }
+            }
+            let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+            let plain = mmap_args(0, 0x1000, PROT_READ, flags, u64::MAX, 0);
+            match call(Syscall::Mmap.raw(), plain) {
+                Some(v) if v > 0 => Ok(()),
+                _ => Err("an ordinary mapping must still succeed afterwards"),
+            }
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem_mmap_hugetlb_beyond_the_pool_enomem_pos
+);
+
 /// `ksys_mmap_pgoff`: `file = fget(fd); if (!file) return -EBADF;` — and
 /// `fget` masks out FMODE_PATH, so an O_PATH descriptor is EBADF for mmap.
 fn smoke_abi_mem_mmap_o_path_fd_ebadf_pos() -> TestResult {

@@ -15852,45 +15852,71 @@ fn autobind_name() -> Vec<u8> {
     }
 }
 
+/// May a send carry `len` bytes of control messages (`____sys_sendmsg`)? Up
+/// to `sizeof(ctl)` bytes stay on the stack there; more come from
+/// `sock_kmalloc`, which keeps a socket below `net.core.optmem_max`.
+pub(crate) fn sock_control_fits(len: usize) -> bool {
+    /// `unsigned char ctl[sizeof(struct cmsghdr) + 20]`.
+    const STACK_CONTROL: usize = 36;
+    len <= STACK_CONTROL || len < narf_filesystem::procfs::sys_net::optmem_max()
+}
+
 // ── ZC fast-path: registered buffer pool ────────────────────────
 
-static REGISTERED_BUFS: IrqSafeSpinLock<Option<BTreeMap<u32, RegBuf>>> = IrqSafeSpinLock::new(None);
+/// Registered buffers by owning task id, then buffer id: only the owner can
+/// name a buffer, and its buffers go with it.
+static REGISTERED_BUFS: IrqSafeSpinLock<BTreeMap<u64, BTreeMap<u32, RegBuf>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
 static NEXT_BUF_ID: AtomicU32 = AtomicU32::new(1);
+
+/// The buffers one task may have registered: `IORING_MAX_REG_BUFFERS`
+/// (io_uring/rsrc.c).
+pub(crate) const MAX_REGISTERED_BUFS: usize = 1 << 14;
+/// The largest buffer (`io_validate_user_buf_range`: `ulen > SZ_1G`).
+const MAX_REGISTERED_BUF_LEN: u64 = 1 << 30;
 
 #[derive(Debug)]
 struct RegBuf {
     /// User vaddr of the registered region.
     base: u64,
     len: u64,
-    /// Owning task id; only this task can reference it via the id.
-    owner: u64,
 }
 
-pub fn register_user_buffer(owner: u64, ptr: u64, len: u64) -> Option<u32> {
-    if ptr == 0 || len == 0 {
-        return None;
+/// Register `[ptr, ptr + len)` for `owner`, with io_uring's rules for a
+/// registered buffer: EFAULT for a NULL base, an empty or over-long buffer or
+/// a range outside the user half, EINVAL past [`MAX_REGISTERED_BUFS`].
+pub(crate) fn register_user_buffer(owner: u64, ptr: u64, len: u64) -> Result<u32, i64> {
+    if ptr == 0
+        || len == 0
+        || len > MAX_REGISTERED_BUF_LEN
+        || crate::handlers::validate_rw_user_range(ptr, len as usize).is_err()
+    {
+        return Err(errno::EFAULT);
+    }
+    let mut owners = REGISTERED_BUFS.lock();
+    let bufs = owners.entry(owner).or_default();
+    if bufs.len() >= MAX_REGISTERED_BUFS {
+        return Err(errno::EINVAL);
     }
     let id = NEXT_BUF_ID.fetch_add(1, Ordering::Relaxed);
-    let mut g = REGISTERED_BUFS.lock();
-    let map = g.get_or_insert_with(BTreeMap::new);
-    map.insert(
-        id,
-        RegBuf {
-            base: ptr,
-            len,
-            owner,
-        },
-    );
-    Some(id)
+    bufs.insert(id, RegBuf { base: ptr, len });
+    Ok(id)
 }
 
-pub fn registered_buffer_slice(owner: u64, buf_id: u32, off: u64, len: u64) -> Option<(u64, u64)> {
-    let g = REGISTERED_BUFS.lock();
-    let m = g.as_ref()?;
-    let r = m.get(&buf_id)?;
-    if r.owner != owner {
-        return None;
-    }
+/// Drop every buffer `owner` registered (task exit).
+pub(crate) fn release_registered_buffers(owner: u64) {
+    let bufs = REGISTERED_BUFS.lock().remove(&owner);
+    drop(bufs);
+}
+
+pub(crate) fn registered_buffer_slice(
+    owner: u64,
+    buf_id: u32,
+    off: u64,
+    len: u64,
+) -> Option<(u64, u64)> {
+    let owners = REGISTERED_BUFS.lock();
+    let r = owners.get(&owner)?.get(&buf_id)?;
     if off.checked_add(len)? > r.len {
         return None;
     }

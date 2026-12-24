@@ -2663,6 +2663,68 @@ kernel_test_in!(
     smoke_compat32_table_socket_msghdr_and_socketcall
 );
 
+/// `cmsghdr_from_user_compat_to_kern` sizes the native control buffer from
+/// the records and not from `msg_controllen`, before it copies any of them:
+/// a length past INT_MAX is ENOBUFS, records whose native form reaches
+/// `net.core.optmem_max` are ENOMEM and a malformed record is EINVAL. The
+/// socket then sends as usual. A staged length that no user copy could have
+/// written reads back as EFAULT.
+fn smoke_compat32_table_sendmsg_control_length() -> TestResult {
+    let image = i386_static_image();
+    let proc = match load_i386(&image, &["ctrl"], &[]) {
+        Ok(p) => p,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let outcome = with_setup(|| {
+        install_compat_as(&proc);
+        with_live_as(&proc, || {
+            let base = u64::from(STATIC_DATA_VA);
+            let sp = base + 0x1000;
+            let b32 = |off: u64| (base + off) as u32;
+            if call32(360, [AF_UNIX, SOCK_DGRAM, 0, base + 0x100, 0, 0]) != 0 {
+                return Err("i386 socketpair(AF_UNIX, SOCK_DGRAM) failed");
+            }
+            let (s0, s1) = (get_u32(base + 0x100)?, get_u32(base + 0x104)?);
+            let result = (|| {
+                let optmem = narf_filesystem::procfs::sys_net::optmem_max() as u32;
+                put_user(base + 0x200, b"abcd")?;
+                put_user(base + 0x220, &words(&[b32(0x200), 4]))?;
+                // First record's cmsg_len, msg_controllen, the result. The
+                // record is of a level AF_UNIX skips.
+                let cases = [
+                    (16, 0x8000_0000, ENOBUFS),
+                    (optmem, optmem, ENOMEM),
+                    (16, i32::MAX as u32, EINVAL),
+                    (16, 16, 4),
+                ];
+                for (cmsg_len, controllen, want) in cases {
+                    put_user(base + 0x240, &words(&[cmsg_len, 9999, 0, 0, 0, 0, 0]))?;
+                    let msg = words(&[0, 0, b32(0x220), 1, b32(0x240), controllen, 0]);
+                    put_user(base + 0x260, &msg)?;
+                    if call32_sp(370, [u64::from(s0), base + 0x260, 0, 0, 0, 0], sp) != want {
+                        return Err("i386 sendmsg did not judge its control messages as Linux");
+                    }
+                }
+                if crate::compat32::stage::read_back(base, 64 << 20) != Err(-EFAULT) {
+                    return Err("a staged length beyond one user copy was not EFAULT");
+                }
+                Ok(())
+            })();
+            for fd in [s0, s1] {
+                let _ = call32(6, [u64::from(fd), 0, 0, 0, 0, 0]);
+            }
+            result
+        })
+    });
+    clear_compat_as();
+    unload(proc);
+    outcome
+}
+kernel_test_in!(
+    "userspace/compat32",
+    smoke_compat32_table_sendmsg_control_length
+);
+
 // ── The native entries ───────────────────────────────────────────────
 
 /// `call32(nr, regs)` answers exactly as the native `native` handler does

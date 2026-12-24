@@ -1604,8 +1604,9 @@ also consult upstream Linux GPL sources.
     recovers the endpoint's host side (Reset Endpoint + Set TR Dequeue)
     before the next TD, as the Linux xHCI driver does. Disconnect gives
     every pending URB back with `-ESHUTDOWN`. Buffers count against a
-    16 MiB budget (`usbfs_memory_mb`), ENOMEM beyond it. Control URBs and
-    CONTROL run to completion in the submitting ioctl.
+    16 MiB budget (`usbfs_memory_mb`), ENOMEM beyond it and for a buffer the
+    heap cannot serve. Control URBs and CONTROL run to completion in the
+    submitting ioctl.
   - **Endpoints:** an interface's current-setting endpoints are
     programmed when a file first claims it; SETINTERFACE and
     SETCONFIGURATION drop the old endpoints (`Xhci::drop_endpoints_*`)

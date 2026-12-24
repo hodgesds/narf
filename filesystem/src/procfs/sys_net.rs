@@ -44,7 +44,7 @@
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
-//! | `net/core/optmem_max`          | `AF_ALG` key and control copies        |
+//! | `net/core/optmem_max`          | `sendmsg` control copies, `AF_ALG` key |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
 //! Named individually because each one previously carried, or still carries,

@@ -72,9 +72,15 @@ pub(crate) fn sys_getrandom(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    if validate_user_range(ptr, len).is_err() {
+        ctx.set_return(errno_ret(EFAULT));
+        return;
+    }
     // Generate random bytes into a kernel buffer, then copy to user
-    // space under the SMAP bracket.
-    let mut kbuf = alloc::vec![0u8; len];
+    // space under the SMAP bracket. `get_random_bytes_user` does the same
+    // block by block, so the request's length never sizes an allocation.
+    const CHUNK: usize = 64 * 1024;
+    let mut kbuf = alloc::vec![0u8; len.min(CHUNK)];
     // The same ChaCha20 pool `/dev/random` and `/dev/urandom` read from
     // (`drivers/char/random.c` backs `getrandom(2)` with the identical CRNG).
     //
@@ -93,16 +99,24 @@ pub(crate) fn sys_getrandom(ctx: &mut dyn TrapContext) {
     // only from hardware entropy through narf-crypto's fail-closed
     // surface, and an unseeded pool refuses here (see the crng_ready
     // note above) rather than serving weaker bytes.
-    if narf_filesystem::csprng::try_fill(&mut kbuf).is_err() {
-        ctx.set_return(errno_ret(EAGAIN));
-        return;
+    let mut done = 0usize;
+    while done < len {
+        let chunk = &mut kbuf[..(len - done).min(CHUNK)];
+        let filled = narf_filesystem::csprng::try_fill(chunk).map_err(|_| EAGAIN);
+        let copied = filled.and_then(|()| {
+            // SAFETY: the whole user range was validated above; copy_to_user
+            // checks this part again and SMAP-brackets the write of `chunk`.
+            unsafe { copy_to_user(ptr + done as u64, chunk) }.map_err(|_| EFAULT)
+        });
+        if let Err(errno) = copied {
+            // `return ret ? ret : -EFAULT;`: what was delivered counts.
+            if done == 0 {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+            break;
+        }
+        done += chunk.len();
     }
-    // SAFETY: `ptr` is the user buffer (non-zero, `len <= MAX_USER_COPY`, both
-    // checked above); copy_to_user range-validates it and SMAP-brackets the write of `kbuf`.
-    // SAFETY: Valid memory or trusted environment
-    if unsafe { copy_to_user(ptr, &kbuf) }.is_err() {
-        ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-        return;
-    }
-    ctx.set_return(SyscallReturn::ok(len as u64));
+    ctx.set_return(SyscallReturn::ok(done as u64));
 }

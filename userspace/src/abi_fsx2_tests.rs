@@ -1269,6 +1269,36 @@ kernel_test_in!(
     smoke_abi_path_openat_absolute_symlink_crosses_mount
 );
 
+/// `do_readlinkat` takes any positive `int bufsiz`; `readlink_copy` writes
+/// `min(strlen(target), bufsiz)` bytes and nothing behind them.
+fn smoke_abi_fsx2_readlink_takes_any_bufsiz() -> TestResult {
+    with_memfs("/rlbuf", "rlbuf", &[("target", b"hi")], || {
+        let target = b"/rlbuf/target\0";
+        let link = b"/rlbuf/link\0";
+        if call_symlink(target.as_ptr() as u64, link.as_ptr() as u64) != Some(0) {
+            return Err("symlink setup should succeed");
+        }
+        let text = &target[..target.len() - 1];
+        for (bufsiz, want) in [
+            (i32::MAX as u64, text.len()),
+            (4096, text.len()),
+            (text.len() as u64, text.len()),
+            (5, 5),
+        ] {
+            let mut buf = [0xAAu8; 64];
+            let got = call_readlink(link.as_ptr() as u64, buf.as_mut_ptr() as u64, bufsiz);
+            if got != Some(want as i64) || buf[..want] != text[..want] {
+                return Err("readlink did not return min(target, bufsiz) bytes of the target");
+            }
+            if buf[want..].iter().any(|&b| b != 0xAA) {
+                return Err("readlink wrote past the bytes it returned");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx2_readlink_takes_any_bufsiz);
+
 fn smoke_abi_fsx2_mount_bind_file_to_self_pos() -> TestResult {
     with_memfs(
         "/abi-self-bind",

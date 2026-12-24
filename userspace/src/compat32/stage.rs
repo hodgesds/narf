@@ -19,7 +19,7 @@
 
 use alloc::vec::Vec;
 
-use crate::errno::EFAULT;
+use crate::errno::{EFAULT, ENOMEM};
 use crate::syscall::TrapContext;
 
 /// The x86_64 red zone a 64-bit `int 0x80` caller may have live below its
@@ -79,12 +79,19 @@ impl Stage {
     }
 }
 
-/// Read `len` bytes the native handler left at staged address `at`.
+/// Read `len` bytes the native handler left at staged address `at`. The
+/// length is checked against what one user copy may move before anything is
+/// allocated for it (EFAULT); a length the heap cannot serve is ENOMEM.
 pub(crate) fn read_back(at: u64, len: usize) -> Result<Vec<u8>, i64> {
-    let mut out = alloc::vec![0u8; len];
-    if len != 0 {
-        // SAFETY: as `Stage::put`.
-        unsafe { crate::handlers::copy_from_user(&mut out, at) }.map_err(|_| EFAULT)?;
+    if len == 0 {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    // SAFETY: as `Stage::put`.
+    unsafe { crate::handlers::copy_from_user_vec(at, len) }.map_err(|errno| {
+        if errno == ENOMEM as u64 {
+            ENOMEM
+        } else {
+            EFAULT
+        }
+    })
 }

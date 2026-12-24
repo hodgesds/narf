@@ -6072,7 +6072,8 @@ fn copy_user_strarr(
     budget: &mut u64,
 ) -> Result<alloc::vec::Vec<alloc::string::String>, i64> {
     let slot_len: u64 = if compat { 4 } else { 8 };
-    let mut out = alloc::vec::Vec::with_capacity(count as usize);
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(count as usize).map_err(|_| ENOMEM)?;
     for i in 0..count {
         let slot_ptr = arr_ptr.checked_add(i * slot_len).ok_or(EFAULT)?;
         let mut slot_bytes = [0u8; 8];
@@ -6531,6 +6532,17 @@ pub(crate) unsafe fn cmpxchg_user_u32(uptr: u64, old: u32, new: u32) -> Result<u
             Err(v) => v,
         })
     }
+}
+
+/// A zeroed kernel buffer of `len` bytes to stage a user copy in. A length
+/// the heap cannot serve is -ENOMEM to the caller, as a failed `kvmalloc` is
+/// on Linux; `vec![0u8; len]` would end in the kernel's allocation-error
+/// path. The caller clamps `len` to what the call can transfer.
+pub(crate) fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, i64> {
+    let mut staging = alloc::vec::Vec::new();
+    staging.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    staging.resize(len, 0);
+    Ok(staging)
 }
 
 /// Allocate a kernel `Vec<u8>` of `len` bytes and fill it from userspace
@@ -19081,7 +19093,8 @@ fn parse_scm_send_ancillary(
     if ctrl_len > MAX_USER_COPY {
         return Err(EINVAL);
     }
-    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOMEM)?;
+    // `____sys_sendmsg` reports a failed `sock_kmalloc` as ENOBUFS.
+    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOBUFS)?;
     // SAFETY: ctrl sized to ctrl_len; copy_from_user range-validates + SMAP.
     if unsafe { copy_from_user(&mut ctrl, ctrl_ptr) }.is_err() {
         return Err(EFAULT);
