@@ -1082,6 +1082,13 @@ pub fn __synth_msix_table(size: u16) -> MsixTable {
     }
 }
 
+/// Test-only helper: give `table` its BAR mapping, for a fixture whose
+/// table is in RAM. `map_bar_control` refuses a BAR over System RAM, as
+/// Linux's `ioremap` does.
+pub(crate) fn __set_table_region(table: &mut MsixTable, region: MmioRegion) {
+    table.region = Some(region);
+}
+
 /// Compute the `(msi_addr, msg_data)` pair for an MSI delivery.
 ///
 /// x86_64: LAPIC-directed MSI per Intel SDM Vol 3 §10.11.1.

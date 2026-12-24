@@ -440,10 +440,10 @@ fn smoke_module_vmd_identity() -> narf_kernel_test::TestResult {
     if client.first_vec() != 1 || client.membar2_reserve() != 0x2000 {
         return TestResult::Fail("client part must offset first vector");
     }
-    if n_buses_for(0).is_none()
+    if n_buses_for(0).is_some()
         || n_buses_for(0x10_0000) != Some(1)
         || n_buses_for(256 << 20) != Some(256)
-        || n_buses_for(257 << 20).is_none()
+        || n_buses_for(257 << 20).is_some()
     {
         return TestResult::Fail("CFGBAR bus-count bounds");
     }
