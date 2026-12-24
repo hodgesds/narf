@@ -9843,6 +9843,9 @@ impl FsInstance for BindMount {
     fn root(&self) -> Arc<dyn DirOps> {
         self.root.clone()
     }
+    fn kill_sb(&self) {
+        self.source.kill_sb();
+    }
     fn name(&self) -> &str {
         // POSIX `mount(2)` / `proc(5)` both report bind mounts with
         // their source FS name; matches Linux's /proc/mounts shape
@@ -9960,6 +9963,9 @@ impl fmt::Debug for FileMount {
 impl FsInstance for FileMount {
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(EmptyDir)
+    }
+    fn kill_sb(&self) {
+        self.source.kill_sb();
     }
     fn name(&self) -> &str {
         &self.fs_name

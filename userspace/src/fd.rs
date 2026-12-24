@@ -2512,9 +2512,16 @@ fn release_closed(task: u64, file: ClosedFile) {
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);
-    // `__fput` drops the description's locks before it calls `->release`.
+    // `__fput` drops the description's locks before it calls `->release`, and
+    // the mount last (`mntput`): the shutdown of its superblock has to find an
+    // inode that this was the last file of.
+    let mount = file
+        .description
+        .as_ref()
+        .and_then(|file| file.mount_reference());
     drop(file.description);
     drop(file.ops);
+    drop(mount);
 }
 
 /// Release what a socket holds globally (a bound unix name, a listening or
