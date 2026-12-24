@@ -1079,7 +1079,8 @@ also consult upstream Linux GPL sources.
   error propagates. `VIDIOC_STREAMOFF` awaits the reverse teardown
   (`deactivate_video_stream`: capture-pump stop request, then
   `SET_INTERFACE` to alternate setting 0) before local buffer state is
-  reset. The composition (bind, negotiate, activate, deactivate, pump)
+  reset, and so does the last close of the open that has the buffer queue.
+  The composition (bind, negotiate, activate, deactivate, pump)
   is generic over the narrow `UvcTransport` seam (control in/out,
   endpoint configuration, isochronous receive, bulk receive); production implements
   it on `Xhci`, and the end-to-end kernel fixture
