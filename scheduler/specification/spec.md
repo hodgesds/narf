@@ -1517,6 +1517,11 @@ pub struct TaskSpec {
   takes no tick and sends no kick, so the tick-side kick is only a second
   line: wakers and enqueuers act first (next item), and nothing relies on the
   stalled CPU's own tick or on any periodic backstop.
+  One case is left out of the next item, and of the lifted floor above: a
+  deadline task that was sent to a bigger CPU is not taken back by a smaller
+  one, also when the bigger one is inside a long system call. It waits until
+  that call ends or reaches a scheduling point, as it does in Linux without
+  kernel preemption.
 - **A wake or enqueue never waits behind a CPU that is not rescheduling**
   (Linux `try_to_wake_up` → `select_task_rq` → `select_idle_sibling`, and
   `nohz_balancer_kick` → `kick_ilb`). The waker classifies the wakee's

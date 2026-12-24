@@ -3098,8 +3098,8 @@ kernel_test_in!(
 /// does.
 fn smoke_scheduler_small_cpu_does_not_steal_a_deadline_task() -> TestResult {
     reset_probes();
-    if crate::topology::current().asym_capacity() {
-        return TestResult::Skip("the CPUs are of unequal capacity as they are");
+    if live_aps().is_empty() || crate::topology::current().asym_capacity() {
+        return TestResult::Skip("needs a second CPU, and CPUs that are equal");
     }
     let Some(stuck) = StuckCpu::claim() else {
         return TestResult::Skip("every CPU index has been online");
