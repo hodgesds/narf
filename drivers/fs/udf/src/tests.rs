@@ -877,7 +877,7 @@ const fn local_tz(minutes: i16) -> u16 {
     0x1000 | (minutes as u16 & 0x0fff)
 }
 
-const NS: u64 = 1_000_000_000;
+const NS: narf_filesystem::WallNs = 1_000_000_000;
 
 /// `build_udf_image` with known timestamps, plus a `SUB` directory whose
 /// entry is an Extended File Entry (tag 266, times at 80/92/116):
@@ -1032,7 +1032,7 @@ fn smoke_udf_file_exact_timestamps() -> TestResult {
     if attrs.ctime_ns != 1_700_000_001 * NS + 999_999_000 {
         return TestResult::Fail("file ctime is not the attrTime (unspecified offset = UTC)");
     }
-    if file.stat().mtime_cycles != narf_time::ns_to_cycles(mtime) {
+    if file.stat().mtime_cycles != narf_filesystem::wall_ns_to_cycles(mtime) {
         return TestResult::Fail("Stat::mtime_cycles does not derive from the exact mtime");
     }
     TestResult::Pass

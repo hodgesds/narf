@@ -42,6 +42,7 @@ mod alt;
 pub(crate) mod can;
 mod inet6_dgram;
 mod inet_dgram;
+mod inet_listen;
 mod inet_port;
 mod inet_raw;
 mod ktls;
@@ -1125,6 +1126,9 @@ pub enum SockError {
     NoProtoOpt,
     /// `ETOOMANYREFS` — SCM_RIGHTS inflight cap (`unix_attach_fds`).
     TooManyRefs,
+    /// `ETIMEDOUT` — a listener of this host has no room for the connection.
+    /// A blocking connect waits for that first.
+    AcceptQueueFull,
     /// An errno produced by the kernel TCP stack (`narf_net::tcp::core`'s
     /// `*_errno` calls), which already chose Linux's errno for the condition
     /// (e.g. ECONNRESET, ETIMEDOUT, EHOSTUNREACH). Positive value.
@@ -1177,6 +1181,7 @@ impl SockError {
             Self::Busy => errno::EBUSY as i32,
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
             Self::TooManyRefs => errno::ETOOMANYREFS as i32,
+            Self::AcceptQueueFull => errno::ETIMEDOUT as i32,
             Self::Stack(e) => e,
         }
     }
@@ -2283,15 +2288,7 @@ impl SocketFile {
         if !matches!(self.domain, AF_INET | AF_INET6) || self.kind != SOCK_STREAM {
             return;
         }
-        if self.domain == AF_INET {
-            let mut binds = INET_TCP_BINDS.lock();
-            if let Some(bind) = binds
-                .iter_mut()
-                .find(|b| core::ptr::eq(b.owner.as_ptr(), self))
-            {
-                bind.oif = self.options.lock().bindtodevice_index;
-            }
-        }
+        self.update_bind_terms();
         if let SocketState::InetListener {
             listen_id: Some(id),
             ..
@@ -4351,18 +4348,8 @@ impl SocketFile {
             }
             // Only unpublish the entry if it is THIS socket: a merely-bound
             // (never listening) socket must not evict another's listener.
-            Reg::Inet(a, p) => self.remove_inet_listener(a, p),
-            Reg::Inet6(a, p) => {
-                if let Some(map) = INET6_LISTENERS.lock().as_mut() {
-                    let key = (self.net_ns_id(), a, p);
-                    if map
-                        .get(&key)
-                        .is_some_and(|l| core::ptr::eq(Arc::as_ptr(l), self))
-                    {
-                        map.remove(&key);
-                    }
-                }
-            }
+            Reg::Inet(a, p) => self.leave_listeners(&INET_LISTENERS, a, p),
+            Reg::Inet6(a, p) => self.leave_listeners(&INET6_LISTENERS, a, p),
             Reg::UnixDgram(p) => {
                 if let Some(map) = UNIX_DGRAM_BOUND.lock().as_mut() {
                     remove_if_self(map, &p, self);
@@ -9900,6 +9887,8 @@ impl SocketFile {
             (SOL_SOCKET, SO_REUSEADDR) => match read_u32(value) {
                 Ok(v) => {
                     opts.reuseaddr = v != 0;
+                    drop(opts);
+                    self.update_bind_terms();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -12138,6 +12127,11 @@ impl SocketFile {
                         listen_id,
                         listening,
                     } => {
+                        if !*listening {
+                            if let Err(e) = self.inet_tcp_start_listening(*addr, *port) {
+                                return SocketOpResult::Err(e);
+                            }
+                        }
                         *b = backlog;
                         *listening = true;
                         // Leaving TCP_CLOSE: drop the bound/stopped
@@ -12183,15 +12177,6 @@ impl SocketFile {
                                     crate::handlers::current_task_id(),
                                 );
                             }
-                        }
-                        let key = (self.net_ns_id(), addr, port);
-                        let mut listeners = INET_LISTENERS.lock();
-                        let group = listeners
-                            .get_or_insert_with(BTreeMap::new)
-                            .entry(key)
-                            .or_default();
-                        if !group.iter().any(|listener| Arc::ptr_eq(listener, self)) {
-                            group.push(self.clone());
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -12344,19 +12329,8 @@ impl SocketFile {
                             dev
                         };
                         let listeners = INET_LISTENERS.lock();
-                        listeners.as_ref().and_then(|map| {
-                            [ip, 0].into_iter().find_map(|addr| {
-                                map.get(&(ns, addr, port))?
-                                    .iter()
-                                    .filter_map(|listener| {
-                                        let bound = listener.options.lock().bindtodevice_index;
-                                        (bound == 0 || bound == local_dev)
-                                            .then_some((bound != 0, listener))
-                                    })
-                                    .max_by_key(|(specific, _)| *specific)
-                                    .map(|(_, listener)| listener.clone())
-                            })
-                        })
+                        let map = listeners.as_ref();
+                        inet_listen::listener_for(map, ns, [ip, 0], port, local_dev)
                     } else {
                         None
                     }
@@ -12499,9 +12473,20 @@ impl SocketFile {
                             }
                         )
                     {
-                        let SocketState::InetListener { pending, .. } = &mut *lst else {
+                        let SocketState::InetListener {
+                            pending, backlog, ..
+                        } = &mut *lst
+                        else {
                             unreachable!()
                         };
+                        // `tcp_conn_request` drops the SYN.
+                        if inet_listen::accept_queue_is_full(pending, *backlog) {
+                            drop(lst);
+                            if claimed {
+                                self.inet_tcp_release_port();
+                            }
+                            return SocketOpResult::Err(SockError::AcceptQueueFull);
+                        }
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -12845,7 +12830,7 @@ impl SocketFile {
                 }
                 pending.clear();
                 *listening = false;
-                self.remove_inet_listener(*addr, *port);
+                self.leave_listeners(&INET_LISTENERS, *addr, *port);
             }
             SocketState::Inet6Listener {
                 addr,
@@ -12861,12 +12846,7 @@ impl SocketFile {
                 }
                 pending.clear();
                 *listening = false;
-                let key = (self.net_ns_id(), *addr, *port);
-                if let Some(map) = INET6_LISTENERS.lock().as_mut() {
-                    if map.get(&key).is_some_and(|l| Arc::ptr_eq(l, self)) {
-                        map.remove(&key);
-                    }
-                }
+                self.leave_listeners(&INET6_LISTENERS, *addr, *port);
             }
             _ => {}
         }
@@ -12882,20 +12862,6 @@ impl SocketFile {
             let bits = self.unconnected_poll_bits();
             self.set_listener_readiness_mask(bits);
             self.listener_readiness.notify(bits);
-        }
-    }
-
-    fn remove_inet_listener(&self, addr: u32, port: u16) {
-        let mut listeners = INET_LISTENERS.lock();
-        let Some(map) = listeners.as_mut() else {
-            return;
-        };
-        let key = (self.net_ns_id(), addr, port);
-        if let Some(group) = map.get_mut(&key) {
-            group.retain(|l| !core::ptr::eq(Arc::as_ptr(l), self));
-            if group.is_empty() {
-                map.remove(&key);
-            }
         }
     }
 
@@ -12919,18 +12885,12 @@ impl SocketFile {
     }
 
     /// Reserve `(ip, port)` for this TCP socket — `inet_csk_get_port`.
-    /// Port 0 picks an ephemeral port. Two bindings conflict when they share
-    /// a port, their devices overlap, and their addresses are equal or either is INADDR_ANY, unless
-    /// both set SO_REUSEPORT, or both set SO_REUSEADDR and the existing one
-    /// is not listening (`inet_bind_conflict`).
+    /// Port 0 picks an ephemeral port. EADDRINUSE for a port that
+    /// [`Self::inet_tcp_bind_conflict`] refuses.
     fn inet_tcp_claim_port(self: &Arc<Self>, ip: u32, port: u16) -> Result<u16, SockError> {
         let ns = self.net_ns_id();
         let listeners = INET_LISTENERS.lock();
         let mut binds = INET_TCP_BINDS.lock();
-        let (oif, reuseaddr, reuseport) = {
-            let o = self.options.lock();
-            (o.bindtodevice_index, o.reuseaddr, o.reuseport)
-        };
         // A socket whose last reference is gone but whose `Drop` has not
         // reached `inet_tcp_release_port` yet: its ephemeral port goes back
         // to the pool here, or pruning the record would leak the number.
@@ -12941,23 +12901,9 @@ impl SocketFile {
             }
             live
         });
-        let me = Arc::as_ptr(self);
+        let relax = port != 0;
         let conflicts = |binds: &Vec<InetTcpBind>, port: u16| {
-            binds.iter().any(|b| {
-                if b.ns != ns || b.port != port || !(b.ip == ip || b.ip == 0 || ip == 0) {
-                    return false;
-                }
-                if Weak::as_ptr(&b.owner) == me || (b.oif != 0 && oif != 0 && b.oif != oif) {
-                    return false;
-                }
-                let listening = listeners.as_ref().is_some_and(|m| {
-                    m.get(&(b.ns, b.ip, b.port)).is_some_and(|group| {
-                        group.iter().any(|l| Arc::as_ptr(l) == b.owner.as_ptr())
-                    })
-                });
-                let shared = (reuseport && b.reuseport) || (reuseaddr && b.reuseaddr && !listening);
-                !shared
-            })
+            self.inet_tcp_bind_conflict(listeners.as_ref(), binds, ip, port, relax)
         };
         let (port, ephemeral) = if port == 0 {
             let mut rejected = Vec::new();
@@ -12988,12 +12934,10 @@ impl SocketFile {
         };
         binds.push(InetTcpBind {
             owner: Arc::downgrade(self),
-            oif,
+            terms: self.bind_terms(),
             ns,
             ip,
             port,
-            reuseaddr,
-            reuseport,
             ephemeral,
         });
         Ok(port)
@@ -13801,6 +13745,11 @@ impl SocketFile {
                     listening,
                 } = &mut *state
                 {
+                    if !*listening {
+                        if let Err(e) = self.inet6_start_listening(*addr, *port) {
+                            return SocketOpResult::Err(e);
+                        }
+                    }
                     *b = backlog;
                     *listening = true;
                     // Leaving TCP_CLOSE: drop the bound/stopped terminal
@@ -13831,11 +13780,6 @@ impl SocketFile {
                             crate::handlers::set_tcb_owner(id, crate::handlers::current_task_id());
                         }
                     }
-                    let key = (self.net_ns_id(), *addr, *port);
-                    drop(state);
-                    let mut listeners = INET6_LISTENERS.lock();
-                    let map = listeners.get_or_insert_with(BTreeMap::new);
-                    map.insert(key, self.clone());
                     SocketOpResult::Ok(0)
                 } else {
                     // `__inet_listen_sk`: not CLOSE/LISTEN → EINVAL.
@@ -13962,16 +13906,8 @@ impl SocketFile {
                             inet6_dgram::local_arrival_ifindex(net_ns_id, &ip, 0)
                         };
                         let listeners = INET6_LISTENERS.lock();
-                        listeners.as_ref().and_then(|m| {
-                            [ip, unspecified].into_iter().find_map(|addr| {
-                                m.get(&(net_ns_id, addr, port))
-                                    .filter(|listener| {
-                                        let bound = listener.options.lock().bindtodevice_index;
-                                        bound == 0 || bound == local_dev
-                                    })
-                                    .cloned()
-                            })
-                        })
+                        let (map, addrs) = (listeners.as_ref(), [ip, unspecified]);
+                        inet_listen::listener_for(map, net_ns_id, addrs, port, local_dev)
                     } else {
                         None
                     }
@@ -14072,9 +14008,20 @@ impl SocketFile {
                             }
                         )
                     {
-                        let SocketState::Inet6Listener { pending, .. } = &mut *lst else {
+                        let SocketState::Inet6Listener {
+                            pending, backlog, ..
+                        } = &mut *lst
+                        else {
                             unreachable!()
                         };
+                        // `tcp_conn_request` drops the SYN.
+                        if inet_listen::accept_queue_is_full(pending, *backlog) {
+                            drop(lst);
+                            if claimed {
+                                self.inet6_release_port();
+                            }
+                            return SocketOpResult::Err(SockError::AcceptQueueFull);
+                        }
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -14182,12 +14129,9 @@ impl SocketFile {
     }
 
     /// AF_INET6 stream port reservation. Port 0 draws an ephemeral port;
-    /// otherwise a port already held by another AF_INET6 stream socket on the
-    /// same (or the unspecified) address is EADDRINUSE unless both set
-    /// SO_REUSEPORT (a simplified `inet_bind_conflict`).
+    /// EADDRINUSE for a port that [`Self::inet6_bind_conflict`] refuses.
     fn inet6_claim_port(self: &Arc<Self>, ip: [u8; 16], port: u16) -> Result<u16, SockError> {
-        let reuseport = self.options.lock().reuseport;
-        let net_ns_id = self.net_ns_id();
+        let listeners = INET6_LISTENERS.lock();
         let mut binds = INET6_TCP_BINDS.lock();
         // As in `inet_tcp_claim_port`: a dead owner's ephemeral port is
         // returned, not dropped with its record.
@@ -14198,16 +14142,9 @@ impl SocketFile {
             }
             live
         });
-        let me = Arc::as_ptr(self);
+        let relax = port != 0;
         let conflicts = |binds: &Vec<Inet6TcpBind>, port: u16| {
-            let unspecified = [0u8; 16];
-            binds.iter().any(|b| {
-                b.port == port
-                    && b.ns == net_ns_id
-                    && Weak::as_ptr(&b.owner) != me
-                    && (b.ip == ip || b.ip == unspecified || ip == unspecified)
-                    && !(reuseport && b.reuseport)
-            })
+            self.inet6_bind_conflict(listeners.as_ref(), binds, ip, port, relax)
         };
         let (port, ephemeral) = if port == 0 {
             use crate::ephemeral_port::{alloc, free, SocketProto};
@@ -14235,10 +14172,10 @@ impl SocketFile {
         };
         binds.push(Inet6TcpBind {
             owner: Arc::downgrade(self),
-            ns: net_ns_id,
+            terms: self.bind_terms(),
+            ns: self.net_ns_id(),
             ip,
             port,
-            reuseport,
             ephemeral,
         });
         Ok(port)
@@ -15923,9 +15860,9 @@ impl RingBuf {
 /// network namespaces can both bind the same (addr, port); the host
 /// default netns is id 0. Loopback delivery looks up with the sender's
 /// own ns id, so in-process datagrams never cross a netns boundary.
-type Inet4Map = BTreeMap<(u64, u32, u16), Vec<Arc<SocketFile>>>;
+type Inet4Map = inet_listen::ListenerMap<u32>;
 /// Registry map keyed by AF_INET6 (ipv6, port).
-type Inet6Map = BTreeMap<(u64, [u8; 16], u16), Arc<SocketFile>>;
+type Inet6Map = inet_listen::ListenerMap<[u8; 16]>;
 
 /// The stream and seqpacket sockets bound to a pathname, listening or not.
 static LISTENERS: IrqSafeSpinLock<Option<BTreeMap<UnixPathKey, Arc<SocketFile>>>> =
@@ -16174,12 +16111,10 @@ const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 /// `unregister` simply stops conflicting.
 struct InetTcpBind {
     owner: Weak<SocketFile>,
-    oif: u32,
+    terms: inet_listen::BindTerms,
     ns: u64,
     ip: u32,
     port: u16,
-    reuseaddr: bool,
-    reuseport: bool,
     ephemeral: bool,
 }
 static INET_TCP_BINDS: IrqSafeSpinLock<Vec<InetTcpBind>> = IrqSafeSpinLock::new(Vec::new());
@@ -16204,10 +16139,10 @@ static INET6_CONNECT_PRE_ENQUEUE_HOOK: IrqSafeSpinLock<Option<fn(&SocketFile)>> 
 /// One AF_INET6 stream port reservation — see `InetTcpBind`.
 struct Inet6TcpBind {
     owner: Weak<SocketFile>,
+    terms: inet_listen::BindTerms,
     ns: u64,
     ip: [u8; 16],
     port: u16,
-    reuseport: bool,
     ephemeral: bool,
 }
 static INET6_TCP_BINDS: IrqSafeSpinLock<Vec<Inet6TcpBind>> = IrqSafeSpinLock::new(Vec::new());

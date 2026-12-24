@@ -49,7 +49,12 @@ static CONTENDED: AtomicU64 = AtomicU64::new(0);
 const CPU_OWNER: u64 = 1 << 63;
 
 /// The identity [`rtnl_lock`] records: the polling task, else the CPU.
+///
+/// A kernel task the timer moves during the lookup would get the id of whatever
+/// runs on the CPU it left. That task could then enter as the owner, and this
+/// one would wait for itself when it nests.
 fn current_owner() -> u64 {
+    let _stay = narf_scheduler::stackful::preempt_disable();
     let task = narf_scheduler::current_task_id().raw();
     if task != 0 {
         task

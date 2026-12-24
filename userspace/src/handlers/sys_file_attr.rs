@@ -119,7 +119,11 @@ fn file_attr_target(
     // The VFS-level symlink walk, as `open` runs it — only this can follow
     // an ABSOLUTE target out of the filesystem the link lives on, which the
     // in-filesystem resolver cannot.
-    let resolved = if follow { walked.follow()? } else { walked };
+    let resolved = if follow {
+        walked.follow_to_open_file(false)?
+    } else {
+        walked
+    };
     let target = resolve_file_absolute_ext(&resolved, resolved.follows(follow))
         .map(XattrTarget::File)
         .or_else(|| resolve_dir_absolute(&resolved).map(XattrTarget::Dir));

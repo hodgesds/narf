@@ -291,7 +291,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             // keys on mtime). The ns→cycles→ns round trip is NOT exact, so the
             // precise value (with ext4's nanoseconds) travels in
             // `InodeAttrs::mtime_ns`, which `stat`/`statx` prefer.
-            mtime_cycles: narf_time::ns_to_cycles(inode.mtime_ns()),
+            mtime_cycles: narf_filesystem::wall_ns_to_cycles(inode.mtime_ns()),
         }
     }
 
@@ -335,6 +335,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             atime_ns: inode.map_or(0, |i| i.atime_ns()),
             ctime_ns: inode.map_or(0, |i| i.ctime_ns()),
             mtime_ns: inode.map_or(0, |i| i.mtime_ns()),
+            has_times: inode.is_some(),
             // `ext4_iget` → `set_nlink(i_links_count)`: 0 for an unlinked
             // file still open, 1 for a directory past `dir_nlink`'s limit.
             nlink: inode.map_or(0, |i| u32::from(i.links_count)),
@@ -665,7 +666,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.mapping.remove_range(first_page, end_page);
         let result = self.punch_blocks(inode_no, &mut inode, offset, end).await;
         // `file_modified`, whether or not the punch got all the way.
-        inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+        inode.touch_ctime_mtime(self.volume.current_time());
         let persisted = self.volume.write_inode(inode_no, &inode).await;
         // A fault between the removal above and the block changes may have
         // cached the old contents again.
@@ -727,7 +728,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 inode.size = size;
             }
         }
-        inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+        inode.touch_ctime_mtime(self.volume.current_time());
         let persisted = self.volume.write_inode(inode_no, &inode).await;
         self.mapping.remove_range(first_page, end_page);
         Ok(result.and(persisted))
@@ -774,7 +775,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             }
         }
         // `file_modified`.
-        inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+        inode.touch_ctime_mtime(self.volume.current_time());
         self.volume.write_inode(inode_no, &inode).await?;
         allocated
     }
@@ -902,7 +903,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         if result.is_ok() && !insert {
             inode.size = new_size;
         }
-        inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+        inode.touch_ctime_mtime(self.volume.current_time());
         let persisted = self.volume.write_inode(inode_no, &inode).await;
         self.mapping.remove_from(start_page);
         result.and(persisted)
@@ -1291,6 +1292,25 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Ok(())
     }
 
+    /// `ext4_setattr` for `utimensat`, on an inode of any type: `None` leaves
+    /// a time alone, and ctime moves to now.
+    async fn apply_times(
+        &self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> Result<(), FsError> {
+        let _update = self.volume.lock_inode_updates().await?;
+        let mut inode = self.load_inode().await?;
+        if let Some(ns) = atime_ns {
+            inode.set_atime(self.volume.inode_time(ns));
+        }
+        if let Some(ns) = mtime_ns {
+            inode.set_mtime(self.volume.inode_time(ns));
+        }
+        inode.touch_ctime(self.volume.current_time());
+        self.volume.write_inode(self.inode_no, &inode).await
+    }
+
     /// Refuse to change the data or the block map of an active swap area. The
     /// caller holds the inode-update lock.
     fn check_not_swapfile(&self) -> Result<(), FsError> {
@@ -1329,19 +1349,17 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // and so used to leave the on-disk times stale.
         let wrote = result.as_ref().map_or(0, |n| *n);
         if wrote > 0 {
-            inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+            inode.update_times_for_write(self.volume.current_time());
         }
         // The inode is written when the write changed it: a larger size, or
         // blocks allocated — also by a chunk that then failed, whose block
         // the inode must count, or e2fsck finds a block nothing owns or an
         // `i_blocks` that is short. A write inside the file over blocks it
-        // already has changes nothing on disk until writeback, but its times
-        // do change, so the time update alone persists the inode.
+        // already has changes nothing on disk until writeback but its times.
         let allocated = inode.blocks != before.blocks || inode.block != before.block;
-        let changed = allocated
-            || inode.size != before.size
-            || inode.ctime != before.ctime
-            || inode.mtime != before.mtime;
+        let resized = inode.size != before.size;
+        let times_moved =
+            inode.ctime_ns() != before.ctime_ns() || inode.mtime_ns() != before.mtime_ns();
         // `data=ordered` for what this write allocated or converted
         // (`ext4_map_blocks` adds a new mapping's range to the
         // transaction): the running transaction now makes those blocks
@@ -1357,24 +1375,26 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         }
         // On a journaled volume the inode goes to the journal with the
         // write, so the metadata is ordered against the data. On a
-        // non-journaled volume there is no ordering to keep: an allocating
-        // write must not force synchronous metadata I/O — the inode is
-        // marked datasync-dirty and `->write_inode` persists it through
-        // writeback, like the data. A write that only moves the times, or
-        // a failed write, still persists synchronously, as before: the
-        // times-only case is what the on-disk mtime test pins, and a failed
-        // write's partial allocation must be owned on disk, not left to a
-        // cached inode the restore below would roll back.
-        let deferred = allocated && result.is_ok() && !self.volume.journaling();
-        let persisted = if changed {
-            if deferred {
-                self.wb.mark_dirty(I_DIRTY_DATASYNC);
-                Ok(())
-            } else {
-                self.volume.write_inode(inode_no, &inode).await
-            }
-        } else {
+        // non-journaled volume there is no ordering to keep: a write must
+        // not force synchronous metadata I/O, least of all for the times,
+        // which move once a tick (`generic_update_time`). The inode is marked
+        // dirty and `->write_inode` persists it through writeback, like the
+        // data. A failed write still persists synchronously: its partial
+        // allocation must be owned on disk, not left to a cached inode the
+        // restore below would roll back.
+        let deferred = result.is_ok() && !self.volume.journaling();
+        let persisted = if !(allocated || resized || times_moved) {
             Ok(())
+        } else if deferred {
+            self.set_cached_inode(inode);
+            self.wb.mark_dirty(if allocated || resized {
+                I_DIRTY_DATASYNC
+            } else {
+                I_DIRTY_SYNC
+            });
+            Ok(())
+        } else {
+            self.volume.write_inode(inode_no, &inode).await
         };
         if persisted.is_err() {
             // The cached inode ran ahead while the write was in
@@ -1384,8 +1404,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             // already moved, which this write did not itself persist.
             let mut restored = before;
             if let Some(cached) = self.state.lock().inode {
-                restored.ctime = restored.ctime.max(cached.ctime);
-                restored.mtime = restored.mtime.max(cached.mtime);
+                if cached.ctime_ns() > restored.ctime_ns() {
+                    (restored.ctime, restored.ctime_extra) = (cached.ctime, cached.ctime_extra);
+                }
+                if cached.mtime_ns() > restored.mtime_ns() {
+                    (restored.mtime, restored.mtime_extra) = (cached.mtime, cached.mtime_extra);
+                }
             }
             self.set_cached_inode(restored);
         }
@@ -1579,7 +1603,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
 
     /// `->write_inode`: persist the cached inode. The cached inode is the
     /// freshest known state — `write(2)` publishes size and block map to
-    /// it per chunk, and on a non-journaled volume an allocating write
+    /// it per chunk, and on a non-journaled volume a write
     /// leaves it ahead of disk until this runs — so writing it back cannot
     /// regress any field, including times a mapping store updated, which
     /// fault context cannot persist itself (see `note_mapped_store`).
@@ -1609,13 +1633,13 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
     /// putting a copy back would undo an inode write in between, its size,
     /// block map or orphan link.
     fn note_mapped_store(&self) {
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.volume.current_time();
         {
             let mut state = self.state.lock();
             let Some(inode) = state.inode.as_mut() else {
                 return;
             };
-            inode.touch_ctime_mtime(now);
+            inode.update_times_for_write(now);
             let inode = *inode;
             state.stat = Self::stat_from_inode(&self.volume, &inode);
         }
@@ -1708,8 +1732,8 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// wait for them (`file_write_and_wait_range`), then make the inode
     /// durable and flush the device's volatile cache.
     ///
-    /// Without a journal the inode step is `sync_inode_metadata`: an
-    /// allocating write defers size and block map to writeback, and writing
+    /// Without a journal the inode step is `sync_inode_metadata`: a
+    /// write defers size and block map to writeback, and writing
     /// the pages alone leaves the on-disk inode pointing at the old tree.
     /// Then everything commits, as for a directory or other non-regular
     /// file (`ext4_force_commit`).
@@ -2095,7 +2119,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             }
             // `do_truncate` sets ATTR_MTIME | ATTR_CTIME: a truncate
             // moves both times, even to the size the file already has.
-            inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+            inode.touch_ctime_mtime(self.volume.current_time());
             // Also the record of an earlier shrink that failed.
             if len <= old_size && inode.links_count != 0 {
                 if let Err(error) = self.volume.orphan_del(inode_no, &mut inode).await {
@@ -2130,7 +2154,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 // non-directories (ATTR_KILL_SUID/ATTR_KILL_SGID).
                 inode.mode &= !0o6000;
             }
-            inode.touch_ctime(Ext2Volume::<B>::now_secs());
+            inode.touch_ctime(self.volume.current_time());
             self.volume.write_inode(inode_no, &inode).await?;
             let stat = Self::stat_from_inode(&self.volume, &inode);
             let mut state = self.state.lock();
@@ -2146,11 +2170,28 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
             inode.mode = (inode.mode & S_IFMT) | (perms & 0o7777);
-            inode.touch_ctime(Ext2Volume::<B>::now_secs());
+            inode.touch_ctime(self.volume.current_time());
             self.volume.write_inode(inode_no, &inode).await?;
             self.acl_chmod_locked(inode_no, perms).await?;
             self.refresh_cached_inode(inode_no).await
         })
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(self.apply_times(atime_ns, mtime_ns))
+    }
+
+    /// For a caller that cannot await, as `lookup` below.
+    fn set_times(
+        &self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> Result<(), FsError> {
+        narf_filesystem::wait_sync(self.apply_times(atime_ns, mtime_ns))
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
@@ -2232,7 +2273,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// every ext2/ext4 directory stat'd as the epoch, so fontconfig judged
     /// every system font cache stale (it compares the font directory's exact
     /// `st_mtim`) and rescanned all fonts on each application start.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         self.state.lock().inode.map_or(0, |i| i.mtime_ns())
     }
 
@@ -2462,11 +2503,19 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
             inode.mode = (inode.mode & S_IFMT) | (perms & 0o7777);
-            inode.touch_ctime(Ext2Volume::<B>::now_secs());
+            inode.touch_ctime(self.volume.current_time());
             self.volume.write_inode(inode_no, &inode).await?;
             self.acl_chmod_locked(inode_no, perms).await?;
             self.refresh_cached_inode(inode_no).await
         })
+    }
+
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(self.apply_times(atime_ns, mtime_ns))
     }
 
     fn dir_owners(&self) -> (u32, u32) {
@@ -2483,7 +2532,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let mut inode = self.load_inode().await?;
             inode.uid = uid;
             inode.gid = gid;
-            inode.touch_ctime(Ext2Volume::<B>::now_secs());
+            inode.touch_ctime(self.volume.current_time());
             self.volume.write_inode(inode_no, &inode).await?;
             let stat = Self::stat_from_inode(&self.volume, &inode);
             let mut state = self.state.lock();

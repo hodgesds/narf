@@ -523,7 +523,7 @@ async fn run_files(
         .await
         .map_err(|_| "chmod")?;
     a.set_owners(uid, gid).await.map_err(|_| "chown")?;
-    a.set_times(Some(atime), Some(mtime))
+    a.set_times(Some(atime.into()), Some(mtime.into()))
         .map_err(|_| "utimensat")?;
     if a.owners() != (uid, gid) || u32::from(a.stat().mode.perms) != mode & 0o7777 {
         return Err("chmod/chown not visible through stat");

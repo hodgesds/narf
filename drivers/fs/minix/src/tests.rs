@@ -672,14 +672,39 @@ fn smoke_minix_mkdir_then_rmdir() -> TestResult {
     if poll_once(root.mkdir("sub")).and_then(|r| r.ok()).is_none() {
         return TestResult::Fail("mkdir failed");
     }
-    if poll_once(root.lookup_dir_async("sub"))
-        .and_then(|r| r.ok())
-        .is_none()
-    {
+    let Some(Ok(sub)) = poll_once(root.lookup_dir_async("sub")) else {
         return TestResult::Fail("created dir not found");
+    };
+    // Its times, held to the unsigned seconds of the format.
+    let day = 86_400 * 1_000_000_000;
+    if !matches!(
+        poll_once(sub.set_dir_times_async(Some(-day), Some(day))),
+        Some(Ok(()))
+    ) || (sub.inode_attrs().atime_ns, sub.dir_mtime_ns()) != (0, day)
+    {
+        return TestResult::Fail("a directory's times were not set");
     }
     if poll_once(root.rmdir("sub")).and_then(|r| r.ok()).is_none() {
         return TestResult::Fail("rmdir failed");
+    }
+    // The directory is still open, and its number has a new tenant.
+    let Some(Ok(next)) = poll_once(root.mkdir("next")) else {
+        return TestResult::Fail("mkdir after rmdir failed");
+    };
+    if next.ino() != sub.ino() {
+        return TestResult::Fail("the freed inode number was not used again");
+    }
+    let made = next.dir_mtime_ns();
+    if !matches!(
+        poll_once(sub.set_dir_times_async(None, Some(2 * day))),
+        Some(Ok(()))
+    ) || sub.dir_mtime_ns() != 2 * day
+    {
+        return TestResult::Fail("a removed directory's times were not set");
+    }
+    match poll_once(volume.read_inode(next.ino() as u32)) {
+        Some(Ok(inode)) if narf_filesystem::WallNs::from(inode.mtime_ns()) == made => {}
+        _ => return TestResult::Fail("a removed directory wrote over the next one"),
     }
     match poll_once(root.lookup_async("sub")) {
         Some(Err(FsError::NotFound)) => {}
@@ -732,13 +757,13 @@ fn smoke_minix_file_reports_exact_times() -> TestResult {
         _ => return TestResult::Fail("lookup hi.txt failed"),
     };
     let attrs = file.inode_attrs();
-    if attrs.mtime_ns != u64::from(MTIME) * NS {
+    if attrs.mtime_ns != (u64::from(MTIME) * NS).into() {
         return TestResult::Fail("file mtime_ns is not the on-disk i_mtime");
     }
-    if attrs.atime_ns != u64::from(ATIME) * NS {
+    if attrs.atime_ns != (u64::from(ATIME) * NS).into() {
         return TestResult::Fail("file atime_ns is not the on-disk i_atime");
     }
-    if attrs.ctime_ns != u64::from(CTIME) * NS {
+    if attrs.ctime_ns != (u64::from(CTIME) * NS).into() {
         return TestResult::Fail("file ctime_ns is not the on-disk i_ctime");
     }
     let stat = file.stat();
@@ -774,11 +799,11 @@ fn smoke_minix_dir_reports_mtime() -> TestResult {
     };
     let root = volume.root();
     let want = u64::from(ROOT_MTIME) * NS;
-    if root.dir_mtime_ns() != want {
+    if root.dir_mtime_ns() != want.into() {
         return TestResult::Fail("root dir_mtime_ns is not the on-disk i_mtime");
     }
     let attrs = root.inode_attrs();
-    if attrs.mtime_ns != want || attrs.ctime_ns != u64::from(ROOT_CTIME) * NS {
+    if attrs.mtime_ns != want.into() || attrs.ctime_ns != (u64::from(ROOT_CTIME) * NS).into() {
         return TestResult::Fail("root InodeAttrs times are not exact");
     }
     // mkdir rewrites the root inode; a fresh root() must still carry real
@@ -798,7 +823,7 @@ fn smoke_minix_dir_reports_mtime() -> TestResult {
     if looked_up.dir_mtime_ns() != sub.dir_mtime_ns() {
         return TestResult::Fail("looked-up subdirectory mtime differs from created");
     }
-    if volume.root().dir_mtime_ns() != want {
+    if volume.root().dir_mtime_ns() != want.into() {
         return TestResult::Fail("root() after a root-inode write lost its mtime");
     }
     TestResult::Pass
@@ -2877,12 +2902,14 @@ fn smoke_minix_mknod_and_metadata() -> TestResult {
     }
     let when_ns = 1_700_000_000u64 * 1_000_000_000;
     if !matches!(
-        poll_once(file.set_times_async(Some(when_ns), Some(when_ns))),
+        poll_once(file.set_times_async(Some(when_ns.into()), Some(when_ns.into()))),
         Some(Ok(()))
     ) {
         return TestResult::Fail("set_times failed");
     }
-    if file.inode_attrs().mtime_ns != when_ns || file.inode_attrs().atime_ns != when_ns {
+    if file.inode_attrs().mtime_ns != when_ns.into()
+        || file.inode_attrs().atime_ns != when_ns.into()
+    {
         return TestResult::Fail("times not persisted");
     }
     // An id the 16-bit format cannot hold is refused, not truncated.

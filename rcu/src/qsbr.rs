@@ -50,9 +50,11 @@ use crate::DeferHdr;
 /// to cross it.
 static GLOBAL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// Per-CPU quiescence bookkeeping.
+/// Per-CPU quiescence bookkeeping. On cache lines of its own: every `pin()`
+/// writes `active_readers`, and a neighbour's reports must not slow it down.
 #[derive(Debug)]
-struct CpuCell {
+#[repr(align(64))]
+pub(crate) struct CpuCell {
     /// Number of live `ReadGuard`s pinning this CPU's epoch. A CPU is
     /// quiescent only when this is 0.
     active_readers: AtomicUsize,
@@ -80,9 +82,8 @@ impl CpuCell {
     };
 }
 
-// SAFETY: the `UnsafeCell<DeferBucket>` is only ever accessed via the
-// current-CPU indexing helper with interrupts logically scoped to a
-// single handler; cross-CPU access is forbidden by construction.
+// SAFETY: the `UnsafeCell<DeferBucket>` is only ever accessed through
+// `with_bucket`, by the CPU it belongs to and with interrupts masked.
 unsafe impl Sync for CpuCell {}
 
 static CPUS: [CpuCell; MAX_CPUS] = [const { CpuCell::NEW }; MAX_CPUS];
@@ -153,44 +154,142 @@ fn this_cpu() -> &'static CpuCell {
 // the tree read — and it made any copy-on-write consumer (one retirement
 // per publish) unsafe to write without a hand-rolled drain on the side.
 
-struct DeferBucket {
-    /// Head of this CPU's retirement list. Owned solely by this CPU.
+/// A chain of retired nodes its holder owns exclusively, linked through
+/// `next` and ending in null. Moving or joining whole chains is a few stores
+/// however long they are. Not `Copy`: each node is on one chain.
+#[derive(Debug)]
+pub(super) struct Chain {
     head: *mut DeferHdr,
-    /// Nodes on the list. Kept because `advance_epoch_if_pending` asks
-    /// "is anything pending" on every executor round and should not walk.
+    /// The last node; meaningful only while `head` is non-null.
+    tail: *mut DeferHdr,
     len: usize,
+    /// No node was retired at a later epoch than this.
+    newest: u64,
+}
+
+impl Chain {
+    const EMPTY: Self = Self {
+        head: core::ptr::null_mut(),
+        tail: core::ptr::null_mut(),
+        len: 0,
+        newest: 0,
+    };
+
+    fn is_empty(&self) -> bool {
+        self.head.is_null()
+    }
+
+    fn take(&mut self) -> Self {
+        core::mem::replace(self, Self::EMPTY)
+    }
+
+    /// Add one stamped node.
+    ///
+    /// # Safety
+    /// `node` is live, on no other chain, and becomes this chain's.
+    unsafe fn push(&mut self, node: *mut DeferHdr) {
+        if self.head.is_null() {
+            self.tail = node;
+        }
+        // SAFETY: the caller hands over a live node.
+        unsafe {
+            (*node).next = self.head;
+            self.newest = self.newest.max((*node).epoch);
+        }
+        self.head = node;
+        self.len += 1;
+    }
+
+    /// Put `other`'s nodes in front of this chain's. Order carries no
+    /// meaning: whether a node has expired is decided by its own epoch.
+    fn join(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.head.is_null() {
+            self.tail = other.tail;
+        }
+        // SAFETY: `other` owned its nodes and is consumed here; a nonempty
+        // chain's `tail` is its live last node.
+        unsafe { (*other.tail).next = self.head };
+        self.head = other.head;
+        self.len += other.len;
+        self.newest = self.newest.max(other.newest);
+    }
+
+    /// A chain of one, for tests that supply their own nodes.
+    ///
+    /// # Safety
+    /// As for [`Self::push`].
+    pub(super) unsafe fn __test_single(node: *mut DeferHdr) -> Self {
+        let mut chain = Self::EMPTY;
+        // SAFETY: forwarded from the caller.
+        unsafe { chain.push(node) };
+        chain
+    }
+}
+
+/// This CPU's retired entries, owned solely by this CPU.
+struct DeferBucket {
+    /// Where entries are retired to.
+    open: Chain,
+    /// Closed to new entries by [`report_quiescent_from_user_tick`], to be
+    /// handed over whole once its newest entry has expired.
+    sealed: Chain,
 }
 
 impl DeferBucket {
     const fn new() -> Self {
         Self {
-            head: core::ptr::null_mut(),
-            len: 0,
+            open: Chain::EMPTY,
+            sealed: Chain::EMPTY,
         }
     }
 }
 
 // ── Pin / unpin ─────────────────────────────────────────────────────
 
-pub(crate) fn reader_pin() {
-    this_cpu().active_readers.fetch_add(1, Ordering::Acquire);
+/// Count a reader on the CPU it runs on. Returns that CPU's cell, for
+/// [`reader_unpin`].
+///
+/// The timer can move a preemptible kernel task between any two instructions.
+/// Counted on the CPU it has left, a reader would silence that one while its
+/// own reports quiescence under it. So interrupts are masked for the lookup
+/// and the count, and for nothing else: the timer does not switch a CPU that
+/// counts a reader, so from there on the reader stays.
+#[inline]
+pub(crate) fn reader_pin() -> &'static CpuCell {
+    narf_lib::sync::without_interrupts(|| {
+        let cell = this_cpu();
+        cell.active_readers.fetch_add(1, Ordering::Acquire);
+        cell
+    })
 }
 
-pub(crate) fn reader_unpin() {
-    this_cpu().active_readers.fetch_sub(1, Ordering::Release);
+/// End the read section [`reader_pin`] counted in `cell`.
+#[inline]
+pub(crate) fn reader_unpin(cell: &CpuCell) {
+    cell.active_readers.fetch_sub(1, Ordering::Release);
 }
 
 /// Live read guards on the current CPU.
 ///
-/// Pin and unpin both index by the CPU they run on. A continuation that
-/// leaves its CPU inside a read section and resumes on another unpins there:
-/// the CPU it left never becomes quiescent again and the CPU it reached
-/// counts below zero. `ReadGuard: !Send` stops an `async fn` from doing that,
+/// A guard is counted on the CPU that took it, until it is dropped. A
+/// continuation that leaves its CPU inside a read section keeps that CPU from
+/// becoming quiescent, and is not protected on the one it resumes on.
+/// `ReadGuard: !Send` stops an `async fn` from doing that,
 /// but a stackful continuation is switched as a stack and is never checked.
 /// The scheduler reads this where a continuation is about to leave its CPU.
+///
+/// A caller that holds no guard can be moved between the lookup and the load,
+/// and see another CPU's readers. So only zero is taken at face value.
 #[inline]
 pub(crate) fn reader_nesting() -> usize {
-    this_cpu().active_readers.load(Ordering::Relaxed)
+    let readers = || this_cpu().active_readers.load(Ordering::Relaxed);
+    match readers() {
+        0 => 0,
+        _ => narf_lib::sync::without_interrupts(readers),
+    }
 }
 
 // ── Quiescence reporting ───────────────────────────────────────────
@@ -201,10 +300,30 @@ pub(crate) fn reader_nesting() -> usize {
 ///
 /// Safe no-op when a guard is still live on this CPU — advancing in
 /// that case would allow reclamation under a live reader's feet.
+///
+/// The caller must stay on its CPU for the call: executor code does, and other
+/// code holds `scheduler::preempt_disable()`. Moved between the reader check
+/// and the store, it would report for a CPU that may have readers by then.
 pub fn report_quiescent() {
-    let cell = this_cpu();
+    if record_quiescent(this_cpu()) {
+        drain_local_bucket(false);
+    }
+}
+
+/// [`report_quiescent`] for the grace-period waits, which a kernel task that
+/// the timer can move may be running: it stays put for the report itself.
+fn report_quiescent_from_wait() {
+    if narf_lib::sync::without_interrupts(|| record_quiescent(this_cpu())) {
+        drain_local_bucket(false);
+    }
+}
+
+/// Publish a quiescent state for this CPU and touch nothing else. Returns
+/// `false`, having published nothing, while a guard is live here.
+#[inline]
+fn record_quiescent(cell: &CpuCell) -> bool {
     if cell.active_readers.load(Ordering::Acquire) != 0 {
-        return;
+        return false;
     }
     let now = GLOBAL_EPOCH.load(Ordering::Acquire);
     let prev = cell.last_quiescent.load(Ordering::Relaxed);
@@ -217,7 +336,54 @@ pub fn report_quiescent() {
     }
     cell.last_quiescent_ns
         .store(narf_time::monotonic_ns(), Ordering::Release);
-    drain_local_bucket(cell, false);
+    true
+}
+
+/// [`report_quiescent`] for a timer tick that interrupted user mode — Linux
+/// `rcu_sched_clock_irq(user = 1)` (`kernel/rcu/tree.c`), whose
+/// `rcu_flavor_sched_clock_irq` records the state and whose `invoke_rcu_core`
+/// sees to this CPU's callbacks. User code holds no kernel reference, so the
+/// CPU is quiescent however long it stays there. Without this a CPU whose
+/// tasks compute in user mode, or only ever preempt one another, holds every
+/// grace period open.
+///
+/// The caller is the tick's exit path: interrupts masked, every handler
+/// returned, nothing on this CPU's kernel stack that holds an RCU reference.
+/// Because interrupts are masked, its cost does not depend on how much is
+/// retired, and no destructor runs:
+///
+/// - Entries move as whole chains, by pointer, as in Linux's
+///   `rcu_segcblist_advance`. What has collected is sealed; once the newest
+///   entry of the sealed chain has expired the chain goes to the reclaim
+///   worker and the next is sealed. Entries retired meanwhile join the open
+///   chain, so steady retirement cannot keep a sealed one from expiring.
+/// - The other CPUs' epochs are read only while a sealed chain waits.
+/// - With no worker installed the entries wait for the next poll boundary.
+pub fn report_quiescent_from_user_tick() {
+    let cell = this_cpu();
+    if !record_quiescent(cell) {
+        return;
+    }
+    let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
+    if hook == 0 || pending_len() == 0 {
+        return;
+    }
+    let ready = with_bucket(|bucket| {
+        let expired = !bucket.sealed.is_empty() && bucket.sealed.newest < min_last_quiescent();
+        let ready = if expired {
+            bucket.sealed.take()
+        } else {
+            Chain::EMPTY
+        };
+        if bucket.sealed.is_empty() {
+            bucket.sealed = bucket.open.take();
+        }
+        ready
+    });
+    if !ready.is_empty() {
+        offload(ready, hook);
+    }
+    advance_epoch_if_pending();
 }
 
 /// Return a bitmask of active CPUs whose latest QSBR quiescent report is at
@@ -261,18 +427,36 @@ fn census_cells() -> impl Iterator<Item = (usize, &'static CpuCell)> {
 /// suppressed-on-preemption) `report_quiescent` boundaries.
 pub fn advance_epoch_if_pending() {
     let cell = this_cpu();
-    // IRQ-masked: `defer_raw` mutates this CPU's bucket from IRQ context.
-    let pending = narf_lib::sync::without_interrupts(|| {
-        // SAFETY: IRQs masked → sole accessor of this CPU's own bucket.
-        unsafe { (*cell.bucket.get()).len }
-    });
-    if pending == 0 {
+    if pending_len() == 0 {
         return;
     }
     let now = GLOBAL_EPOCH.load(Ordering::Acquire);
     if cell.last_quiescent.load(Ordering::Acquire) >= now {
         let _ = GLOBAL_EPOCH.compare_exchange(now, now + 1, Ordering::AcqRel, Ordering::Relaxed);
     }
+}
+
+/// Run `f` on the current CPU's bucket, with interrupts masked. That makes this
+/// CPU the bucket's sole accessor: no other CPU touches it, and an interrupt
+/// handler that retires an object here has to wait.
+///
+/// The CPU is looked up after masking. Looked up before, the caller could be
+/// moved in between and change a bucket that its owner is changing too.
+///
+/// `f` must not retire anything, which would reenter the bucket.
+#[inline]
+fn with_bucket<R>(f: impl FnOnce(&mut DeferBucket) -> R) -> R {
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: interrupts are masked, so this CPU stays the current one and
+        // nothing else accesses its bucket until `f` returns.
+        f(unsafe { &mut *this_cpu().bucket.get() })
+    })
+}
+
+/// Entries in this CPU's own bucket.
+#[inline]
+fn pending_len() -> usize {
+    with_bucket(|bucket| bucket.open.len + bucket.sealed.len)
 }
 
 /// Leave the idle state ("extended quiescent state") before running anything
@@ -363,7 +547,7 @@ pub fn report_idle() {
     if cell.active_readers.load(Ordering::Acquire) != 0 {
         return;
     }
-    drain_local_bucket(cell, false);
+    drain_local_bucket(false);
     cell.last_quiescent.store(u64::MAX, Ordering::Release);
     cell.last_quiescent_ns.store(0, Ordering::Release);
 }
@@ -408,21 +592,17 @@ impl OffloadQueue {
     /// head: a consumer can detach and destroy it concurrently.
     ///
     /// # Safety
-    /// `ready` must be nonempty and exclusively owned, and every node's grace
-    /// period must have elapsed. Ownership transfers to this queue.
-    pub(super) unsafe fn push(&self, ready: *mut DeferHdr) -> bool {
+    /// `ready` must be nonempty, and every node's grace period must have
+    /// elapsed. Ownership transfers to this queue.
+    pub(super) unsafe fn push(&self, ready: Chain) -> bool {
         // SAFETY: the caller owns this nonempty chain until the publishing CAS.
         unsafe {
-            let mut tail = ready;
-            while !(*tail).next.is_null() {
-                tail = (*tail).next;
-            }
             let mut head = self.head.load(Ordering::Relaxed);
             loop {
-                (*tail).next = head;
+                (*ready.tail).next = head;
                 match self.head.compare_exchange_weak(
                     head,
-                    ready,
+                    ready.head,
                     Ordering::Release,
                     Ordering::Relaxed,
                 ) {
@@ -505,16 +685,22 @@ pub(super) unsafe fn run_droppers(mut list: *mut DeferHdr) -> usize {
 
 /// Hand `ready` (owned, grace period elapsed) to the worker, or run it inline
 /// when no worker hook is installed.
-pub(super) fn offload_or_run(ready: *mut DeferHdr) {
-    if ready.is_null() {
+pub(super) fn offload_or_run(ready: Chain) {
+    if ready.is_empty() {
         return;
     }
     let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
     if hook == 0 {
         // SAFETY: `ready` is owned and reclaimable (caller contract).
-        unsafe { run_droppers(ready) };
+        unsafe { run_droppers(ready.head) };
         return;
     }
+    offload(ready, hook);
+}
+
+/// Hand a nonempty `ready` (owned, grace period elapsed) to a worker and wake
+/// it through `hook`, a non-zero value of [`OFFLOAD_WAKE`].
+fn offload(ready: Chain, hook: usize) {
     // Queue identity is independent of the worker's current CPU. Workers may
     // migrate on CPU hot-unplug; CPUs brought online later still select an
     // existing worker. The hook's acquire publishes the boot-time worker count.
@@ -550,26 +736,15 @@ pub(crate) fn defer_node(node: *mut DeferHdr) {
     // read sees an epoch no older than the one it adopted.
     fence(Ordering::SeqCst);
     let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
-    let cell = this_cpu();
-    // IRQ-masked: the per-CPU bucket is a lock-free `UnsafeCell`, but
-    // `defer_raw` is reachable from BOTH task context and IRQ context (an
-    // IRQ handler that drops an RCU-protected object defers it here), and
-    // `drain_local_bucket` mutates the SAME bucket. An IRQ landing mid-push
-    // — or a push landing mid-drain — tears a `DeferEntry`, leaving a
-    // half-written `dropper` fn-pointer that `drain_local_bucket` then calls
-    // (→ #UD on a garbage address). Masking IRQs around the only-this-CPU
-    // mutation closes the same-CPU reentrancy window (cross-CPU is a non-issue
-    // — each CPU owns its bucket). See the slab-magazine IRQ-safety precedent.
-    narf_lib::sync::without_interrupts(|| {
-        // SAFETY: IRQs masked, so this CPU is the sole accessor of its own
-        // bucket for the duration of this mutation. The node is unreachable
-        // to new readers, so writing its header races nothing.
+    // Masked: this is reachable from both task context and interrupt handlers
+    // (one that drops an RCU-protected object retires it here), and a drain
+    // changes the same bucket.
+    with_bucket(|bucket| {
+        // SAFETY: the caller hands over a live node that no new reader can
+        // reach, so writing its header races nothing.
         unsafe {
-            let bucket = &mut *cell.bucket.get();
             (*node).epoch = epoch;
-            (*node).next = bucket.head;
-            bucket.head = node;
-            bucket.len += 1;
+            bucket.open.push(node);
         }
     });
     RETIRED[census_cpu()].fetch_add(1, Ordering::Relaxed);
@@ -577,71 +752,58 @@ pub(crate) fn defer_node(node: *mut DeferHdr) {
 
 /// `inline`: run ready destructors here (the explicit grace-period waits) or
 /// hand them to the reclaim worker when one is installed (implicit drains).
-fn drain_local_bucket(cell: &CpuCell, inline: bool) {
-    let min_q = min_last_quiescent();
-    // Phase 1 — IRQ-masked: DETACH the whole list. Masking makes this CPU
-    // the sole accessor of its own `UnsafeCell` bucket; without it an IRQ
+///
+/// A caller the timer moves to another CPU partway puts the rest back there.
+/// That is sound: a node waits for its own epoch, whichever bucket it is in.
+fn drain_local_bucket(inline: bool) {
+    // The scan skips an idle CPU, which may wake before the scan ends and read
+    // objects that are retired only then: free nothing stamped from here on.
+    // (The executor's own report bounds the scan the same way, but a waiting
+    // task can be moved and has none.) What was stamped earlier was unlinked
+    // before the fence the scan starts with, and a CPU the scan found idle
+    // passes its own fence later than that, before its first load. So this
+    // load has to stay ahead of the scan.
+    let before = GLOBAL_EPOCH.load(Ordering::SeqCst);
+    let min_q = min_last_quiescent().min(before);
+    // Phase 1 — IRQ-masked: DETACH everything. Without the mask an IRQ
     // calling `defer_node` mid-walk would splice onto a head we are
     // simultaneously rewriting and one of the two nodes would be lost.
     //
     // Detaching wholesale, rather than walking in place, means an IRQ that
-    // fires between phases simply starts a fresh list on the (now empty)
-    // head — nothing to reconcile, and no entry can be dropped.
-    let mut list = narf_lib::sync::without_interrupts(|| {
-        // SAFETY: IRQs masked → sole accessor of this CPU's own bucket.
-        unsafe {
-            let bucket = &mut *cell.bucket.get();
-            let head = bucket.head;
-            bucket.head = core::ptr::null_mut();
-            bucket.len = 0;
-            head
-        }
-    });
+    // fires between phases simply starts a fresh chain in the (now empty)
+    // bucket — nothing to reconcile, and no entry can be dropped.
+    let mut list = with_bucket(|bucket| {
+        let mut all = bucket.open.take();
+        all.join(bucket.sealed.take());
+        all
+    })
+    .head;
 
     // Phase 2 — IRQs enabled: partition into reclaimable and still-waiting.
-    // Pure pointer walking over nodes this CPU now owns exclusively; no
+    // Pure pointer walking over nodes this call now owns exclusively; no
     // other CPU and no IRQ can see them, because they are off the bucket.
-    let mut ready: *mut DeferHdr = core::ptr::null_mut();
-    let mut keep: *mut DeferHdr = core::ptr::null_mut();
-    let mut keep_len = 0usize;
+    let mut ready = Chain::EMPTY;
+    let mut keep = Chain::EMPTY;
     while !list.is_null() {
         // SAFETY: every node on this list was spliced on by `defer_node`
-        // and is still live — nothing reclaims a node but this function,
-        // and this CPU owns the detached list outright.
-        let next = unsafe { (*list).next };
-        // SAFETY: as above — a live node this CPU exclusively owns.
-        let elapsed = unsafe { (*list).epoch } < min_q;
-        let target = if elapsed { &mut ready } else { &mut keep };
-        // SAFETY: as above — re-linking a node we exclusively own.
+        // and is still live — nothing reclaims a node but this function and
+        // the worker it hands to, and this call owns the detached list
+        // outright. `next` is read before the node is linked elsewhere.
         unsafe {
-            (*list).next = *target;
+            let next = (*list).next;
+            if (*list).epoch < min_q {
+                ready.push(list);
+            } else {
+                keep.push(list);
+            }
+            list = next;
         }
-        *target = list;
-        if !elapsed {
-            keep_len += 1;
-        }
-        list = next;
     }
 
     // Phase 3 — IRQ-masked: put the still-waiting nodes back, in front of
-    // anything an IRQ pushed while phase 2 ran. Order within the list is
-    // irrelevant: reclaimability is decided per node by its own epoch.
-    if !keep.is_null() {
-        narf_lib::sync::without_interrupts(|| {
-            // SAFETY: IRQs masked → sole accessor of this CPU's own bucket.
-            unsafe {
-                let bucket = &mut *cell.bucket.get();
-                // Walk to the end of `keep` and graft the bucket on, so
-                // neither list is dropped.
-                let mut tail = keep;
-                while !(*tail).next.is_null() {
-                    tail = (*tail).next;
-                }
-                (*tail).next = bucket.head;
-                bucket.head = keep;
-                bucket.len += keep_len;
-            }
-        });
+    // anything an IRQ pushed while phase 2 ran.
+    if !keep.is_empty() {
+        with_bucket(|bucket| bucket.open.join(keep));
     }
 
     // Phase 4 — outside the mask: a dropper is arbitrary `Drop` code that may
@@ -651,7 +813,7 @@ fn drain_local_bucket(cell: &CpuCell, inline: bool) {
     // retirement epoch, so no reader is viewing it.
     if inline {
         // SAFETY: `ready` is owned and reclaimable (above).
-        unsafe { run_droppers(ready) };
+        unsafe { run_droppers(ready.head) };
     } else {
         offload_or_run(ready);
     }
@@ -877,8 +1039,6 @@ fn expedite_kick(target: u64) -> CpuMask {
 }
 
 fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
-    let cell = this_cpu();
-
     // A caller inside its own read critical section can never satisfy the
     // wait: `report_quiescent` deliberately no-ops while a guard is live,
     // so this CPU would never cross the target. Spec §3.3 forbids it
@@ -886,7 +1046,7 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
     // the one case the old eight-round cap was really protecting against
     // — at the cost of silently truncating the wait for every correct
     // caller too. Refuse it by name instead.
-    if cell.active_readers.load(Ordering::Acquire) != 0 {
+    if reader_nesting() != 0 {
         SYNC_READER_HELD.fetch_add(1, Ordering::Relaxed);
         debug_assert!(
             false,
@@ -905,7 +1065,7 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
     loop {
         // This CPU's own quiescent state is ours to declare; peers reach
         // theirs at their executor poll boundaries.
-        report_quiescent();
+        report_quiescent_from_wait();
         if all_cpus_past(target) {
             break;
         }
@@ -930,8 +1090,9 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
     // Only this CPU's bucket: each CPU drains its own at its own quiescent
     // points, and reaching in would race the owner's `UnsafeCell`. Then the
     // offloaded list: the quiescent reports above may have handed this
-    // wait's nodes to the worker, and `sync` promises they are dropped.
-    drain_local_bucket(cell, true);
+    // wait's nodes to the worker, and `sync` promises they are dropped. (What
+    // a caller retired on a CPU it has since left, that CPU reclaims.)
+    drain_local_bucket(true);
     let _ = run_offloaded_reclaim();
     true
 }
@@ -989,9 +1150,9 @@ impl Future for SyncFuture {
             this.published = true;
         }
         // Outer poll itself is a quiescent moment on this CPU.
-        report_quiescent();
+        report_quiescent_from_wait();
         if all_cpus_past(this.target) {
-            drain_local_bucket(this_cpu(), true);
+            drain_local_bucket(true);
             let _ = run_offloaded_reclaim();
             return Poll::Ready(());
         }
@@ -1012,12 +1173,7 @@ impl Future for SyncFuture {
 
 /// Objects currently awaiting reclamation on this CPU.
 pub fn deferred_len_this_cpu() -> usize {
-    let cell = this_cpu();
-    // IRQ-masked: `defer_node` mutates this CPU's bucket from IRQ context.
-    narf_lib::sync::without_interrupts(|| {
-        // SAFETY: IRQs masked → sole accessor of this CPU's own bucket.
-        unsafe { (*cell.bucket.get()).len }
-    })
+    pending_len()
 }
 
 /// The oldest epoch among the objects waiting on this CPU, or `None` when
@@ -1030,18 +1186,16 @@ pub fn deferred_len_this_cpu() -> usize {
 /// as `synchronize_rcu` promises no more.
 #[doc(hidden)]
 pub fn __test_oldest_deferred_epoch_this_cpu() -> Option<u64> {
-    let cell = this_cpu();
-    // IRQ-masked: `defer_node` mutates this CPU's bucket from IRQ context.
-    narf_lib::sync::without_interrupts(|| {
-        // SAFETY: IRQs masked → sole accessor of this CPU's own bucket, and
-        // every node on it is live until a drain detaches it.
+    with_bucket(|bucket| {
+        // SAFETY: every node in the bucket is live until a drain detaches it.
         unsafe {
-            let mut node = (*cell.bucket.get()).head;
             let mut oldest: Option<u64> = None;
-            while !node.is_null() {
-                let epoch = (*node).epoch;
-                oldest = Some(oldest.map_or(epoch, |old| old.min(epoch)));
-                node = (*node).next;
+            for mut node in [bucket.open.head, bucket.sealed.head] {
+                while !node.is_null() {
+                    let epoch = (*node).epoch;
+                    oldest = Some(oldest.map_or(epoch, |old| old.min(epoch)));
+                    node = (*node).next;
+                }
             }
             oldest
         }

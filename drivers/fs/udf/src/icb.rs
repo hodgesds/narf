@@ -442,20 +442,19 @@ pub fn udf_timestamp(ts: &[u8]) -> (i64, u32) {
     (seconds, nsec)
 }
 
-/// [`udf_timestamp`] as wall-clock nanoseconds. A time before the epoch
-/// clamps to 0, since `narf_filesystem::InodeAttrs` is unsigned.
-pub fn udf_timestamp_ns(ts: &[u8]) -> u64 {
+/// [`udf_timestamp`] as wall-clock nanoseconds.
+pub fn udf_timestamp_ns(ts: &[u8]) -> narf_filesystem::WallNs {
     let (seconds, nsec) = udf_timestamp(ts);
-    u64::try_from(seconds).map_or(0, |s| s * 1_000_000_000 + u64::from(nsec))
+    narf_filesystem::wall_ns(seconds, nsec)
 }
 
 /// The times Linux `udf_fill_inode` reads from an entry: accessTime as
 /// atime, modificationTime as mtime, attrTime as ctime.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct EntryTimes {
-    pub atime_ns: u64,
-    pub mtime_ns: u64,
-    pub ctime_ns: u64,
+    pub atime_ns: narf_filesystem::WallNs,
+    pub mtime_ns: narf_filesystem::WallNs,
+    pub ctime_ns: narf_filesystem::WallNs,
 }
 
 /// Decode an (Extended) File Entry's timestamps. `None` for any other tag

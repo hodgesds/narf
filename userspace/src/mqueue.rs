@@ -941,9 +941,9 @@ pub(crate) fn register_fd_tmpfile(
     }
 }
 
-/// `fd` was just opened through the `/proc/<pid>/fd` link of `source`, a file
-/// with no name, or one whose name is gone. `nd_jump_link` hands the open `source`'s own `f_path`,
-/// so the new file has the same name, still gone, on the same mount.
+/// `fd` was just opened through the `/proc/<pid>/{fd/N,exe}` link of `source`,
+/// which no name leads to. `nd_jump_link` hands the open `source`'s own
+/// `f_path`, so the new file has the same name, if any, on the same mount.
 pub(crate) fn register_fd_reopened(task: u64, fd: u32, source: &crate::fd::OpenFileDescription) {
     let opened = crate::fd::with_table(task, |t| t.description(fd)).flatten();
     if let Some(description) = opened {
@@ -1022,6 +1022,61 @@ fn fs_notify(abs_path: &str, mask: u32, is_dir: bool) {
     // system-wide busy-poll livelock that never let the greeter present.
     inotify_dispatch(abs_path, mask, is_dir);
     fanotify_dispatch(abs_path, mask as u64);
+}
+
+/// Set once a file that no name leads to is watched. Until then a write to a
+/// pipe or a socket makes no key.
+static NAMELESS_WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// What a watch on a file that no name leads to is listed under, instead of a
+/// path. No path starts like this. `None` if the filesystem cannot tell its
+/// files apart.
+///
+/// LINUX-GAP: the watch does not end with the file, and only the changes that
+/// [`fs_notify_file`] and [`fs_notify_at`] are told of reach it: Linux reports
+/// that the file is opened, read and closed as well.
+fn nameless_key(file: &dyn FileOps) -> Option<String> {
+    let key = file.inode_key();
+    let dev = file.inode_attrs().dev;
+    (key.ino != 0).then(|| alloc::format!("\0{dev}:{}:{}:{}", key.dev, key.space, key.ino))
+}
+
+/// The key of what [`crate::handlers::user_path_lookup`] found at `path`, if no
+/// name leads there. A watch is to be added with it.
+fn watch_nameless(path: &str) -> Option<String> {
+    let (file, _) = crate::handlers::open_file_at(path)?;
+    let key = nameless_key(&*file)?;
+    NAMELESS_WATCHED.store(true, Ordering::Release);
+    Some(key)
+}
+
+fn fs_notify_nameless(file: &dyn FileOps, mask: u32, is_dir: bool) {
+    if NAMELESS_WATCHED.load(Ordering::Acquire) {
+        if let Some(key) = nameless_key(file) {
+            fs_notify(&key, mask, is_dir);
+        }
+    }
+}
+
+/// [`fs_notify`] for the open file `file` with the name `name`. It may have one
+/// and be watched without: what covers it does not cover it for its descriptors.
+fn fs_notify_file(name: Option<names::FileName>, file: &dyn FileOps, mask: u32) {
+    if let Some(name) = name.filter(|name| name.leads_there()) {
+        fs_notify(&name.path, mask, false);
+    }
+    fs_notify_nameless(file, mask, false);
+}
+
+/// [`fs_notify`] for the file that the walk of `abs_path` ended at, which may be
+/// one that no name leads to.
+fn fs_notify_at(abs_path: &str, mask: u32, is_dir: bool) {
+    if !fs_notify_active() {
+        return;
+    }
+    match crate::handlers::open_file_at(abs_path) {
+        Some((file, _)) => fs_notify_nameless(&*file, mask, is_dir),
+        None => fs_notify(abs_path, mask, is_dir),
+    }
 }
 
 /// inotify half of [`fs_notify`]: for every instance, every watch whose
@@ -1164,45 +1219,46 @@ pub(crate) fn notify_open(abs_path: &str) {
 /// IN_ATTRIB on `abs_path` — metadata changed (chmod/chown/utimes). Used
 /// for a path we can name directly (not via an fd).
 pub(crate) fn notify_attrib(abs_path: &str, is_dir: bool) {
-    fs_notify(abs_path, IN_ATTRIB, is_dir);
+    fs_notify_at(abs_path, IN_ATTRIB, is_dir);
 }
 
 /// IN_ATTRIB for the file behind `fd` (fchmod/fchown/futimens), looked up
 /// via the name its open file carries.
-pub(crate) fn notify_attrib_fd(task: u64, fd: u32) {
-    if !fs_notify_active() {
-        return;
-    }
-    if let Some(name) = fd_name(task, fd).filter(|name| !name.deleted) {
-        fs_notify(&name.path, IN_ATTRIB, false);
+pub(crate) fn notify_attrib_fd(task: u64, fd: u32, file: &dyn FileOps) {
+    if fs_notify_active() {
+        fs_notify_file(fd_name(task, fd), file, IN_ATTRIB);
     }
 }
 
 /// IN_MODIFY on `abs_path` — content changed via a path-keyed call
 /// (truncate(2)) with no fd to consult.
 pub fn notify_modify_path(abs_path: &str) {
-    fs_notify(abs_path, IN_MODIFY, false);
+    fs_notify_at(abs_path, IN_MODIFY, false);
+}
+
+/// [`notify_modify_path`] for a file that was reached without a name.
+pub(crate) fn notify_modify_nameless(file: &dyn FileOps) {
+    if fs_notify_active() {
+        fs_notify_file(None, file, IN_MODIFY);
+    }
 }
 
 /// IN_MODIFY for the file behind `fd`, looked up via the name it carries.
-pub(crate) fn notify_modify_fd(task: u64, fd: u32) {
-    if !fs_notify_active() {
-        return;
-    }
-    if let Some(name) = fd_name(task, fd).filter(|name| !name.deleted) {
-        fs_notify(&name.path, IN_MODIFY, false);
+pub(crate) fn notify_modify_fd(task: u64, fd: u32, file: &dyn FileOps) {
+    if fs_notify_active() {
+        fs_notify_file(fd_name(task, fd), file, IN_MODIFY);
     }
 }
 
 /// `fsnotify_modify(file)` for a write that already holds its open file:
 /// the name is the description's own, so no second descriptor-table lookup
 /// runs between the write and its event.
-pub(crate) fn notify_modify_description(description: &crate::fd::OpenFileDescription) {
-    if !fs_notify_active() {
-        return;
-    }
-    if let Some(name) = description.name().filter(|name| !name.deleted) {
-        fs_notify(&name.path, IN_MODIFY, false);
+pub(crate) fn notify_modify_description(
+    description: &crate::fd::OpenFileDescription,
+    file: &dyn FileOps,
+) {
+    if fs_notify_active() {
+        fs_notify_file(description.name(), file, IN_MODIFY);
     }
 }
 
@@ -1696,7 +1752,8 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
     // `<root>/run/...`. Relative and absolute spellings still collapse to the
     // same key through `user_path_lookup`.
     let place = place_of(&found.path);
-    let mut path = found.path.into_path();
+    let nameless = watch_nameless(&found.path);
+    let mut path = nameless.unwrap_or_else(|| found.path.into_path());
     while path.len() > 1 && path.ends_with('/') {
         path.pop();
     }
@@ -2470,7 +2527,7 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
             ctx.set_return(err(ENOTDIR));
             return;
         }
-        let name = target.description.name().filter(|name| !name.deleted);
+        let name = target.description.name().filter(|name| name.leads_there());
         if name.is_some() {
             if let Err(errno) =
                 crate::handlers::open_file_permission(task, target.ops.as_ref(), may_read)
@@ -2515,7 +2572,8 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
                 .and_then(|(file, superblock)| FanObject::new(&file, &superblock));
         }
         let place = place_of(&found.path);
-        (Some(found.user_path), place)
+        let nameless = watch_nameless(&found.path);
+        (Some(nameless.unwrap_or(found.user_path)), place)
     };
     // An anonymous object (no path to key an inode mark on) is accepted, as
     // Linux accepts it; NARF simply has no path event that could match it.

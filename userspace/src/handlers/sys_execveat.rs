@@ -71,11 +71,12 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
         }
         // No filesystem path for the fd. For an AT_EMPTY_PATH fexecve this is the
         // memfd case (systemd seals its sd-executor into a memfd and fexecve's it):
-        // read the ELF straight out of the fd's FileOps and exec those bytes.
-        match read_fd_image(task, task, dirfd as u32) {
-            Ok(Some(bytes)) => {
+        // read the ELF straight out of the fd's FileOps and exec that.
+        match read_linked_image(task, task, OpenLink::Fd(dirfd as u32)) {
+            Ok(Some(image)) => {
                 let label = alloc::format!("/proc/self/fd/{}", dirfd);
-                do_execve_resolved(ctx, label, WalkStart::default(), a.arg2, a.arg3, Some(bytes));
+                let start = WalkStart::default();
+                do_execve_resolved(ctx, label, start, a.arg2, a.arg3, Some(image));
             }
             Ok(None) => ctx.set_return(errno_ret(ENOENT)),
             Err(errno) => ctx.set_return(errno_ret(errno)),

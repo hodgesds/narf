@@ -851,6 +851,8 @@ fn node_under_reclaim_pressure() -> bool {
 /// workqueue pool exists yet (pre-boot). `exit_mm` (process exit) keeps the
 /// inline path.
 fn mmput_deferred(space: &Arc<AddressSpace>) {
+    // `exec_mmap` is done with the old files before the new program starts.
+    space.release_unused();
     let previous = DEFERRED_AS_TEARDOWNS.fetch_add(1, Ordering::AcqRel);
     if previous >= MAX_DEFERRED_AS_TEARDOWNS || node_under_reclaim_pressure() {
         DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);
@@ -9370,6 +9372,27 @@ fn in_nested_round(cpu: usize) -> bool {
     NESTED_ROUND_DEPTH[cpu.min(narf_lib::percpu::MAX_CPUS - 1)].load(Ordering::Acquire) != 0
 }
 
+/// This CPU's timer tick interrupted user mode: report an RCU quiescent state
+/// (Linux `rcu_sched_clock_irq(user = 1)`, from `update_process_times`).
+///
+/// The executor's reports come at poll boundaries. A task computing in user
+/// mode does not reach one, and one preempted there returns through the
+/// suppressed path (`take_preempted_return`), so this tick is the only report
+/// such a CPU makes. The frames below the interrupted task are its executor's,
+/// which hold what they poll by ownership, never by RCU reference.
+///
+/// Except in a nested round ([`poll_one_round_nested`]), whose outer frame may
+/// hold raw RCU pointers: nothing is reported there, as at its poll
+/// boundaries.
+///
+/// Call it from the tick's exit path, with interrupts masked, after the
+/// handlers have returned and before anything that may switch tasks.
+pub fn rcu_user_tick() {
+    if !in_nested_round(narf_lib::percpu::current_cpu()) {
+        narf_rcu::report_quiescent_from_user_tick();
+    }
+}
+
 pub fn poll_one_round() -> usize {
     let cpu = narf_lib::percpu::current_cpu();
     let cpu = if cpu < narf_lib::percpu::MAX_CPUS {
@@ -12350,6 +12373,16 @@ pub fn run_forever() -> ! {
         if narf_time::hrtimer::hrtimer_run_softirq() > 0 {
             continue;
         }
+        // See run_until_empty's idle path: under user-task SMP an AP
+        // must re-enable IRQs before halting so it can wake to service
+        // a peer's TLB-shootdown IPI (a parked user task left IF=0),
+        // and before the RCU drain below, which walks every waiting entry.
+        if user_task_smp_enabled() {
+            // SAFETY: between-polls idle; no IRQ-unsafe lock held.
+            unsafe {
+                narf_arch::enable_interrupts();
+            }
+        }
         // RCU maintenance before idling: open the next grace-period epoch
         // if this CPU still holds deferred reclamations, so peers' reports
         // can release them while we halt.
@@ -12361,15 +12394,6 @@ pub fn run_forever() -> ! {
         // between polls, and read guards may not span awaits per
         // rcu/ §3.7.
         narf_rcu::report_idle();
-        // See run_until_empty's idle path: under user-task SMP an AP
-        // must re-enable IRQs before halting so it can wake to service
-        // a peer's TLB-shootdown IPI (a parked user task left IF=0).
-        if user_task_smp_enabled() {
-            // SAFETY: between-polls idle; no IRQ-unsafe lock held.
-            unsafe {
-                narf_arch::enable_interrupts();
-            }
-        }
         // ── Dekker-participating empty-queue halt ──
         // This is the OTHER idle halt (run_until_empty's covers a CPU whose
         // queue still holds parked slots; this one covers a CPU whose queue

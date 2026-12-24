@@ -136,6 +136,110 @@ kernel_test_in!(
     phoenix_fixed_kms_advertises_only_inherited_primary
 );
 
+fn phoenix_cursor_framebuffer_creation_is_independent_of_scanout() -> TestResult {
+    use crate::amdgpu_gem::{self as gem, GemState};
+    use crate::amdgpu_uapi as u;
+    use crate::drm::fb_cmd::{FbCmd, FB_MODIFIERS};
+
+    // Reproduce KWin's 24x24 and 32x32 AR24, pitch 256, 8KiB requests
+    // from the HawkPoint desktop boot. The display still requires 1920x1200.
+    let fb = GenericFb::new(0x9000_0000, 1920, 1200, 7680, 32);
+    struct RestoreMeta(Option<Meta>);
+    impl Drop for RestoreMeta {
+        fn drop(&mut self) {
+            *META.lock() = self.0;
+        }
+    }
+    let _restore = RestoreMeta(META.lock().replace(Meta {
+        generation: 0,
+        card: u32::MAX,
+        fb,
+        boot_mc: 0,
+    }));
+    let mut card = fixed_card(fb);
+    let state = GemState::new();
+    let create_bo = |bytes: u64| {
+        let mut create = [0u8; 32];
+        create[..8].copy_from_slice(&bytes.to_le_bytes());
+        create[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        create[16..24].copy_from_slice(&u64::from(u::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+        gem::dispatch(0xc020_6440, create.as_mut_ptr() as usize, &state).unwrap();
+        let handle = u32::from_le_bytes(create[..4].try_into().unwrap());
+        (handle, state.object(handle).unwrap())
+    };
+    let (handle, object) = create_bo(8192);
+    for size in [24, 32] {
+        let cmd = FbCmd {
+            width: size,
+            height: size,
+            pixel_format: 0x3432_5241,
+            flags: FB_MODIFIERS,
+            handles: [handle, 0, 0, 0],
+            pitches: [256, 0, 0, 0],
+            ..Default::default()
+        };
+        let id = card.addfb2_bo(&cmd, object.clone(), 42).unwrap();
+        let created = card.framebuffer(id).unwrap();
+        assert_eq!(
+            (created.width, created.height, created.pitch),
+            (size, size, 256)
+        );
+        assert!(!placement(
+            (256, size, size),
+            (size, size),
+            (0, 0, size, size),
+            (0, 0, size, size)
+        ));
+        assert!(crate::drm_ioctl_bridge::check_native_plane(
+            &card,
+            id,
+            Some(mode(fb)),
+            (0, 0),
+            None,
+        )
+        .is_err());
+        assert!(!object.pinned());
+    }
+    // A viewport fitting inside a larger framebuffer is insufficient on
+    // the inherited pipe. Check both extent and pitch before legacy pins,
+    // including the correct extent with a larger, otherwise valid stride.
+    let (handle, object) = create_bo(10 << 20);
+    for (width, height, pitch, admitted) in [
+        (1920, 1200, 7680, true),
+        (1920, 1200, 7936, false),
+        (1984, 1200, 7936, false),
+        (1920, 1208, 7680, false),
+    ] {
+        let cmd = FbCmd {
+            width,
+            height,
+            pixel_format: 0x3432_5258,
+            flags: FB_MODIFIERS,
+            handles: [handle, 0, 0, 0],
+            pitches: [pitch, 0, 0, 0],
+            ..Default::default()
+        };
+        let id = card.addfb2_bo(&cmd, object.clone(), 42).unwrap();
+        assert_eq!(
+            crate::drm_ioctl_bridge::check_native_plane(&card, id, Some(mode(fb)), (0, 0), None,)
+                .is_ok(),
+            admitted
+        );
+        assert!(!object.pinned());
+    }
+    assert!(placement(
+        (7680, 1920, 1200),
+        (1920, 1200),
+        (0, 0, 1920, 1200),
+        (0, 0, 1920, 1200),
+    ));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-kms",
+    phoenix_cursor_framebuffer_creation_is_independent_of_scanout
+);
+
 fn phoenix_cancelled_flip_keeps_both_real_scanout_pins() -> TestResult {
     use crate::amdgpu_gem::{self as gem, VramHeap};
     use alloc::sync::Arc;

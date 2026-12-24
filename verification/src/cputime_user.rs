@@ -35,7 +35,7 @@ const PAGE_BYTES: u64 = 4096;
 const MS: u64 = 1_000_000;
 
 /// What one program's run accounted.
-struct Run {
+pub(crate) struct Run {
     task: TaskTimes,
     /// Change of the CPU columns, summed over every online CPU.
     cpus: CpuTimes,
@@ -231,6 +231,17 @@ fn run_program_with(
     parent: Option<u64>,
     before_spawn: impl FnOnce(u64),
 ) -> Result<Run, &'static str> {
+    run_process_with(|| build_process(code), fast_timer, parent, before_spawn)
+}
+
+/// [`run_program_with`] for a process the caller builds, once the per-task
+/// state is reset.
+pub(crate) fn run_process_with(
+    build: impl FnOnce() -> Result<UserProcess, &'static str>,
+    fast_timer: bool,
+    parent: Option<u64>,
+    before_spawn: impl FnOnce(u64),
+) -> Result<Run, &'static str> {
     // SAFETY: privileged harness context; the root stays live throughout.
     #[cfg(target_arch = "x86_64")]
     let original_root = unsafe { narf_arch::x86_64::cr::read_cr3() };
@@ -247,7 +258,7 @@ fn run_program_with(
     narf_userspace::handlers::init_per_task_state();
     narf_scheduler::__reset_queues_for_test();
 
-    let process = build_process(code)?;
+    let process = build()?;
     let mut table = SyscallTable::new();
     install_core_syscalls(&mut table);
     install_global(table);

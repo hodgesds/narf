@@ -387,13 +387,16 @@ impl<T: Send + 'static> Drop for Atomic<T> {
 /// the `!Send` bound — see §3.3).
 #[derive(Debug)]
 pub struct ReadGuard<'g> {
+    /// The CPU this reader is counted on.
+    cell: &'static qsbr::CpuCell,
     _not_send: PhantomData<*const ()>,
     _phantom: PhantomData<&'g ()>,
 }
 
 impl<'g> ReadGuard<'g> {
-    fn new() -> Self {
+    fn new(cell: &'static qsbr::CpuCell) -> Self {
         Self {
+            cell,
             _not_send: PhantomData,
             _phantom: PhantomData,
         }
@@ -402,14 +405,13 @@ impl<'g> ReadGuard<'g> {
 
 impl<'g> Drop for ReadGuard<'g> {
     fn drop(&mut self) {
-        qsbr::reader_unpin();
+        qsbr::reader_unpin(self.cell);
     }
 }
 
 /// Obtain a QSBR reader pin.
 pub fn pin() -> ReadGuard<'static> {
-    qsbr::reader_pin();
-    ReadGuard::new()
+    ReadGuard::new(qsbr::reader_pin())
 }
 
 // ── defer_drop + enqueue ────────────────────────────────────────────
@@ -454,6 +456,17 @@ pub fn retire_box<T: Send + 'static>(b: alloc::boxed::Box<T>) {
 #[inline]
 pub fn report_quiescent() {
     qsbr::report_quiescent();
+}
+
+/// Declare a quiescent state from a timer tick that interrupted user mode —
+/// Linux `rcu_sched_clock_irq(user = 1)`. Called on the tick's exit path after
+/// every handler has returned, through `narf_scheduler::rcu_user_tick`, which
+/// leaves out nested executor rounds. Runs no destructor: expired entries go
+/// to the reclaim worker, or stay queued when none is installed. See
+/// [`qsbr::report_quiescent_from_user_tick`].
+#[inline]
+pub fn report_quiescent_from_user_tick() {
+    qsbr::report_quiescent_from_user_tick();
 }
 
 /// QSBR read guards live on the current CPU; zero outside every read

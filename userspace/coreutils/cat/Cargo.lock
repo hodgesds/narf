@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "narf-coreutil-cat"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "narf-libc",
 ]
 
 [[package]]
 name = "narf-libc"
-version = "0.0.0"
+version = "7.0.0"
 dependencies = [
  "narf-user-runtime",
 ]
 
 [[package]]
 name = "narf-user-runtime"
-version = "0.0.0"
+version = "7.0.0"
