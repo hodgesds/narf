@@ -5988,6 +5988,37 @@ pub unsafe fn settle_core_before_user_entry() {
     }
 }
 
+/// Whether the current task has to pass through the executor before it runs
+/// guest code: the scheduler's part of Linux `xfer_to_guest_mode_work_pending`,
+/// which `kvm_vcpu_exit_request` asks with interrupts masked right before the
+/// entry. A request that comes after that ends the guest's turn by its
+/// interrupt. The caller then leaves for the executor and says so with
+/// [`resched_requests_served`], or it would be told to go for ever.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn guest_entry_must_wait() -> bool {
+    let cpu = this_cpu();
+    let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
+    if p.is_null() {
+        // Nothing to switch from: a kernel test, or a boot without own stacks.
+        return false;
+    }
+    crate::core_sched::must_leave(cpu)
+        || crate::need_resched_pending(cpu)
+        || crate::user_policy::request_pending(cpu)
+        // SAFETY: the in-flight own-stack poll pins the current task.
+        || unsafe { (*p).need_resched.load(Ordering::Acquire) }
+}
+
+/// The current task is on its way to the executor, which is what those asked for
+/// whom [`guest_entry_must_wait`] speaks (Linux `__schedule` clears
+/// `TIF_NEED_RESCHED`). What comes after this call counts again. The mark of an
+/// eviction stays: only the next pick clears it.
+pub fn resched_requests_served() {
+    let cpu = this_cpu();
+    crate::clear_need_resched(cpu);
+    let _ = crate::user_policy::take_request(cpu);
+}
+
 /// Clone the executor slot-`Waker` of the CURRENT stackful task on this CPU
 /// (the one `poll_to_yield` stashed). The own-stack park path registers THIS
 /// waker with the relevant event source (timer wheel / futex queue / serial

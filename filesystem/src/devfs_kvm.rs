@@ -861,6 +861,14 @@ fn dispatch_routed(
                         // `switch_fpu_return`).
                         #[cfg(target_arch = "x86_64")]
                         let _ = narf_scheduler::stackful::materialize_current_user_fpu();
+                        // Asked with interrupts masked right
+                        // before each entry: the task may have
+                        // been evicted from its core, or have to
+                        // make room for another, since the
+                        // dispatch.
+                        if let Some(vcpu) = vm.vcpu_mut(file.vcpu) {
+                            vcpu.host_wants_cpu = narf_scheduler::stackful::guest_entry_must_wait;
+                        }
                         let result = vm.dispatch_vcpu(
                             file.vcpu,
                             cmd,
@@ -925,6 +933,7 @@ pub(crate) async fn run_until_exit(
             Ok(KVM_RUN_AGAIN) => {}
             ended => return ended,
         }
+        narf_scheduler::stackful::resched_requests_served();
         narf_scheduler::yield_now().await;
     }
 }
