@@ -5574,6 +5574,46 @@ fn select_balanced_cpu(allowed: CpuSet, first: CpuId, exec: Option<ExecLoad>) ->
         .map(|cpu| CpuId(cpu as u32))
 }
 
+/// Linux `sched_exec`: a task that is about to replace its program has the
+/// least memory and cache to lose, so it goes on on the CPU that suits it best
+/// now. Returns whether it moved.
+///
+/// The running task calls this for itself, on its own kernel stack, at a point
+/// where it could sleep: a move is a trip through the executor.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[track_caller]
+pub fn sched_exec() -> bool {
+    if !user_task_smp_enabled() || narf_lib::smp::online_count() < 2 {
+        return false;
+    }
+    let here = narf_lib::percpu::current_cpu();
+    let id = current_task_id();
+    let current = current_sched_snapshot(here);
+    // `select_task_rq_rt` and `select_task_rq_dl` leave the task of an exec
+    // where it is.
+    if id == TaskId::NONE
+        || current.id != id
+        || matches!(current.class, SchedClass::Realtime | SchedClass::Deadline)
+    {
+        return false;
+    }
+    let Some(affinity) = registered_affinity(id) else {
+        return false;
+    };
+    let (load, util) = stackful::current_contribution();
+    let first = CpuId(here as u32);
+    match select_balanced_cpu(affinity.allowed, first, Some(ExecLoad { load, util })) {
+        Some(target) if target != first => stackful::migrate_current(target.0),
+        _ => false,
+    }
+}
+
+/// Without own-stack tasks there is no running task that could move.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn sched_exec() -> bool {
+    false
+}
+
 /// Queued tasks looked at one by one for their policy and budget. Those beyond
 /// count as ordinary tasks, so a long queue bounds the time its lock is held.
 const BALANCE_QUEUE_SCAN: usize = 32;

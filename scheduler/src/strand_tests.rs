@@ -762,6 +762,57 @@ kernel_test_in!(
     smoke_scheduler_affinity_move_takes_staged_wake_along
 );
 
+/// A task that moves itself (`sched_exec`) goes on, on its own stack, on the
+/// CPU it asked for.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_scheduler_running_task_moves_itself() -> TestResult {
+    static CAME_BACK_ON: AtomicUsize = AtomicUsize::new(NO_CPU);
+    reset_probes();
+    CAME_BACK_ON.store(NO_CPU, Ordering::Release);
+    let me = narf_lib::percpu::current_cpu();
+    let ever = narf_lib::smp::ever_online_bitmap();
+    let target = (crate::schedulable_cpu_bits(CpuSet::ALL) & ever)
+        .without(me)
+        .iter()
+        .find(|&cpu| crate::cpu_lifecycle::cpu_online(CpuId(cpu as u32)));
+    let Some(target) = target else {
+        return TestResult::Skip("needs a second live CPU");
+    };
+    let id = crate::spawn_stackful_with_spec(
+        async move {
+            let moved = crate::stackful::migrate_current(target as u32);
+            let cpu = narf_lib::percpu::current_cpu();
+            CAME_BACK_ON.store(if moved { cpu } else { MAX_CPUS }, Ordering::Release);
+        },
+        any_cpu_preferring(me),
+        // Like the kernel side of a user task, which is what execs.
+        crate::StackfulOptions {
+            no_preempt: true,
+            ..Default::default()
+        },
+    );
+    let done = wait_for(2_000_000_000, || {
+        crate::poll_one_round();
+        CAME_BACK_ON.load(Ordering::Acquire) != NO_CPU
+    });
+    let cpu = CAME_BACK_ON.load(Ordering::Acquire);
+    if !done {
+        return TestResult::Fail("the moved task never came back");
+    }
+    // Let it finish there before the next test resets the queues.
+    let _ = wait_for(1_000_000_000, || crate::task_affinity(id).is_none());
+    reset_probes();
+    if cpu != target {
+        return TestResult::Fail("the task did not go on on the CPU it asked for");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_running_task_moves_itself
+);
+
 /// Mesa's CPU discovery changes the running worker's hard affinity. At poll
 /// return that off-queue slot must enter the destination's virtual-time domain,
 /// in either skew direction; a same-CPU yield must retain its existing debt.

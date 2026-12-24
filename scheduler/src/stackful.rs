@@ -1806,6 +1806,68 @@ pub(crate) fn request_current_sync_requeue(target_cpu: u32) {
     }
 }
 
+/// The running task's [`crate::cputime::TaskCputime::contribution`], or
+/// nothing when it runs without an account.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn current_contribution() -> (u64, u64) {
+    let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+    if task.is_null() {
+        return (0, 0);
+    }
+    // SAFETY: CURRENT names the synchronously running task, which its
+    // in-flight poll pins until this function returns.
+    task_wake_cell(unsafe { &*task })
+        .and_then(|cell| cell.cputime.as_deref())
+        .map_or((0, 0), crate::cputime::TaskCputime::contribution)
+}
+
+/// Continue the running task on `target`: Linux `stop_one_cpu` with
+/// `migration_cpu_stop`, which `sched_exec` uses. The task asks to be requeued
+/// there and gives up this CPU; it comes back from this call on `target`,
+/// unless the executor found its affinity or the CPU's state changed. The
+/// caller must be where the task could sleep, and must not be preemptible
+/// otherwise. Returns whether the CPU changed.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[track_caller]
+pub(crate) fn migrate_current(target: u32) -> bool {
+    let source = this_cpu();
+    if target as usize == source || target as usize >= narf_lib::percpu::MAX_CPUS {
+        return false;
+    }
+    // A task that another one switched to directly is still in this CPU's
+    // queue: its first yield only takes it back to the executor, and the
+    // request is served when the executor has run it itself.
+    for _ in 0..2 {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if task.is_null() {
+            return false;
+        }
+        // SAFETY: CURRENT names the synchronously running task. The poll in
+        // flight, which this call is part of, pins it and its wake cell on
+        // whatever CPU it goes on.
+        let Some(cell) = task_wake_cell(unsafe { &*task }) else {
+            return false;
+        };
+        cell.sync_requeue_cpu.store(target, Ordering::Release);
+        cooperative_yield();
+        // Still there: nobody requeued the task. Do not leave the request for
+        // a later, unrelated yield.
+        let unserved = cell
+            .sync_requeue_cpu
+            .compare_exchange(
+                target,
+                crate::NO_SYNC_REQUEUE_CPU,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+        if !unserved {
+            break;
+        }
+    }
+    this_cpu() != source
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn prepare_direct_arch_state(task: &KernelTask) {
     let top = ((task.stack.as_ptr() as u64) + task.stack.len() as u64) & !0xFu64;

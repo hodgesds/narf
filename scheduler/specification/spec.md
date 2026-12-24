@@ -196,6 +196,8 @@ pub fn online_cpu_set() -> CpuSet;
 /// Best-effort initial placement for a new task (Linux `WF_FORK`). Samples
 /// allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
+/// Move the running task, which is about to exec, to the best CPU for it.
+pub fn sched_exec() -> bool;
 pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
 pub fn set_task_affinity(task: TaskId, requested: CpuSet)
     -> Result<(), SetAffinityError>;
@@ -1487,6 +1489,12 @@ pub struct TaskSpec {
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
   authoritative.
+- **Exec placement** is the same search with `WF_EXEC` (`sched_exec`, Linux
+  `kernel/sched/core.c`). `execve` calls it where `bprm_execve` does: after
+  the checks that depend on the old program, before the image is loaded. The
+  task's own load does not count against its CPU. When another CPU is better
+  the running task is requeued there and goes on from the same point; Linux
+  uses the CPU stopper for that. Realtime tasks stay.
 - **Queued work goes to a fully idle core first.** The idle CPU an enqueuer
   or a stalled CPU's tick kicks to pull queued work (`kick_idle_puller`,
   `kick_idle_balance_from_tick`), and the peer `ClassScheduler`'s tick pass

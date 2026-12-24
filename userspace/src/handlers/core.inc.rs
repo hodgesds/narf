@@ -924,6 +924,24 @@ pub(crate) fn cond_resched() -> bool {
     if narf_scheduler::stackful::current_stackful_waker().is_none() {
         return false;
     }
+    yield_at_this_site(narf_scheduler::stackful::sched_yield_current)
+}
+
+/// Linux `sched_exec()`, which `bprm_execve` calls before it loads the image:
+/// go on on the CPU that suits the new program best. The caller holds nothing
+/// that belongs to this CPU and could sleep here.
+#[track_caller]
+fn sched_exec() {
+    if narf_scheduler::stackful::current_stackful_waker().is_some() {
+        yield_at_this_site(narf_scheduler::sched_exec);
+    }
+}
+
+/// Run `switch`, which may take the calling task off its CPU and bring it
+/// back, here or on another one. While it is off, `/proc/<pid>/stack` names
+/// the caller. Returns what `switch` does.
+#[track_caller]
+fn yield_at_this_site(switch: fn() -> bool) -> bool {
     let caller = core::panic::Location::caller();
     let uctx = crate::user_task::current_user_task();
     if let Some(uctx) = uctx {
@@ -935,7 +953,7 @@ pub(crate) fn cond_resched() -> bool {
             core::sync::atomic::Ordering::Relaxed,
         );
     }
-    let yielded = narf_scheduler::stackful::sched_yield_current();
+    let yielded = switch();
     if let Some(uctx) = uctx {
         // The continuation resumes here without re-entering
         // `UserTaskFuture::poll`: restore the publication a peer replaced.
