@@ -427,7 +427,9 @@ kernel_test_in!(
 /// them and idle CPUs keep pulling them over. A guard must count on the CPU
 /// its holder runs on: there, not on the CPU the task was moved from, it keeps
 /// the timer and the grace period away. The tasks also retire objects and wait
-/// for grace periods, and every object must be dropped exactly once.
+/// for grace periods, and every object must be dropped exactly once. And half
+/// of them yield, which must hand their own CPU, not the one they were moved
+/// from, to its executor.
 fn smoke_scheduler_guards_count_on_the_cpu_a_moved_task_runs_on() -> TestResult {
     use alloc::boxed::Box;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -481,6 +483,12 @@ fn smoke_scheduler_guards_count_on_the_cpu_a_moved_task_runs_on() -> TestResult 
                     drop(guard);
                 }
                 round += 1;
+                // Every second task: a yield starts a new slice, and a task that
+                // yields this often is seldom preempted.
+                if index % 2 == 1 && round % 16 == 0 {
+                    crate::cooperative_yield();
+                    cpu = narf_lib::percpu::current_cpu();
+                }
                 if round % 64 == 0 {
                     RETIRED.fetch_add(1, Ordering::Relaxed);
                     narf_rcu::retire_box(Box::new(Canary));

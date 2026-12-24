@@ -687,7 +687,9 @@ pub fn __test_expect_park_violation(expected: bool) {
 
 /// What `cpu` holds that a continuation leaving it must not take along:
 /// `(QSBR read guards, preempt-disable depth)`, or `None` when it holds
-/// neither. Two loads of this CPU's own counters.
+/// neither. Two loads of this CPU's own counters. The switch holds one
+/// preempt-disable guard itself (see [`yield_current_stackful_from`]), which it
+/// drops before it leaves; that one is not counted.
 ///
 /// A nested executor round (`poll_one_round_nested`) runs inside another
 /// kernel frame, and whatever that frame holds is counted on this CPU too
@@ -697,7 +699,7 @@ pub fn __test_expect_park_violation(expected: bool) {
 #[inline]
 fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32)> {
     let rcu_readers = narf_rcu::reader_nesting();
-    let preempt_depth = PREEMPT_DEPTH[cpu].load(Ordering::Relaxed);
+    let preempt_depth = PREEMPT_DEPTH[cpu].load(Ordering::Relaxed).saturating_sub(1);
     if (rcu_readers == 0 && preempt_depth == 0) || crate::in_nested_round(cpu) {
         return None;
     }
@@ -4403,6 +4405,9 @@ extern "C" fn task_body_rust(task: *mut KernelTask) -> ! {
         // to `set_cpu`'s slot after a migration would null a DIFFERENT
         // task's arming on the origin CPU, hiding that task from
         // preemption and from every `current_stackful_*` lookup.
+        // While a slot names us the timer may still move us, and the clear
+        // would miss the CPU we end up on: stay here until it is done.
+        let stay = preempt_disable();
         let _ = CURRENT_STACKFUL_TASK.inner[set_cpu].compare_exchange(
             task_ptr,
             core::ptr::null_mut(),
@@ -4418,6 +4423,7 @@ extern "C" fn task_body_rust(task: *mut KernelTask) -> ! {
                 Ordering::Relaxed,
             );
         }
+        drop(stay);
         // Yield back to the executor. We pull the exec_ctx pointer
         // out atomically — the executor populated it just before
         // switching us in.
@@ -5207,6 +5213,7 @@ unsafe fn try_preempt_user_inner(frame: &mut TrapFrame, tick: bool) -> bool {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[track_caller]
 pub unsafe fn yield_current_stackful() {
+    let stay = preempt_disable();
     let cpu = this_cpu();
     let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
     if p.is_null() {
@@ -5223,17 +5230,27 @@ pub unsafe fn yield_current_stackful() {
         control.blocked.store(true, Ordering::Release);
     }
     // SAFETY: CURRENT names the live in-flight task on this CPU.
-    unsafe { yield_current_stackful_from(cpu, p, false) };
+    unsafe { yield_current_stackful_from(cpu, p, false, stay) };
 }
 
 /// Switch a previously-resolved current task to its executor.
+///
+/// `stay` was taken before `cpu` and `p` were looked up. A kernel task can be
+/// preempted, and moved: without it the timer could put the task on another CPU
+/// at any point up to the switch, which would then clear the current task of
+/// the CPU it left and continue on that CPU's executor stack.
 ///
 /// # Safety
 /// `p` must be the live `CURRENT_STACKFUL_TASK` for `cpu`, and the caller must
 /// execute on that CPU in kernel mode on the task's own stack.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[track_caller]
-unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yield_peer: bool) {
+unsafe fn yield_current_stackful_from(
+    cpu: usize,
+    p: *mut KernelTask,
+    select_yield_peer: bool,
+    stay: PreemptGuard,
+) {
     #[cfg(target_arch = "x86_64")]
     debug_assert!(
         !narf_arch::x86_64::smap::guarded_copy_armed(),
@@ -5281,6 +5298,9 @@ unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yie
     // SAFETY: `p` is the live current task required by this function's contract.
     user_fpu_save_task(cpu, unsafe { &*p });
     CURRENT_STACKFUL_TASK.inner[cpu].store(core::ptr::null_mut(), Ordering::Release);
+    // The timer does not switch a CPU without a current task, so this one stays
+    // here from now on. The guard is this CPU's and must not cross the switch.
+    drop(stay);
     // SAFETY: p is a valid non-null pointer to the active user task.
     let ctx = unsafe { &raw mut (*p).ctx };
     // SAFETY: same live task.
@@ -5329,6 +5349,9 @@ unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yie
         }
     }
     // ── Resumed ──
+    // Once it is the current task again the timer may move it: stay until this
+    // CPU's state is the task's.
+    let _stay = preempt_disable();
     let cpu = this_cpu();
     // SAFETY: still our live task.
     unsafe {
@@ -5366,6 +5389,7 @@ unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yie
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[track_caller]
 pub fn cooperative_yield() -> bool {
+    let stay = preempt_disable();
     let cpu = this_cpu();
     let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
     if p.is_null() {
@@ -5384,7 +5408,7 @@ pub fn cooperative_yield() -> bool {
     }
     // SAFETY: proven safe from syscall / in-kernel context — own_stack_park and
     // maybe_resched_syscall_exit switch out through the same path.
-    unsafe { yield_current_stackful_from(cpu, p, false) };
+    unsafe { yield_current_stackful_from(cpu, p, false, stay) };
     true
 }
 
@@ -5397,6 +5421,7 @@ pub fn cooperative_yield() -> bool {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[track_caller]
 pub fn sched_yield_current() -> bool {
+    let stay = preempt_disable();
     let cpu = this_cpu();
     let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
     if p.is_null() {
@@ -5431,7 +5456,7 @@ pub fn sched_yield_current() -> bool {
         // immediately selects a runnable peer. Let the switch boundary select
         // and claim one eligible local peer under a single authoritative queue
         // lock after first honoring any exact synchronous-wake publication.
-        yield_current_stackful_from(cpu, p, true);
+        yield_current_stackful_from(cpu, p, true, stay);
     }
     true
 }
@@ -5753,7 +5778,9 @@ pub unsafe fn maybe_resched_syscall_exit() {
         // Yields via kernel_switch to the executor; returns here (with a fresh
         // tsc_started) when re-polled. Proven safe from syscall context — the
         // own-stack park paths (own_stack_park / wait4) switch out the same way.
-        yield_current_stackful_from(cpu, p, false);
+        // A user task's system call is not preempted (`no_preempt`), so `cpu`
+        // and `p` are still right.
+        yield_current_stackful_from(cpu, p, false, preempt_disable());
     }
 }
 
@@ -5867,6 +5894,9 @@ pub unsafe fn finish_user_return() {
 /// `None` if no stackful task is current (e.g. kernel-test context).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn current_stackful_waker() -> Option<Waker> {
+    // Moved between the two lookups, a kernel task would get the waker of
+    // whichever task runs on the CPU it left, and never be woken itself.
+    let _stay = preempt_disable();
     let cpu = this_cpu();
     let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
     if p.is_null() {

@@ -2203,7 +2203,9 @@ contract.
   `PreemptGuard` live in one of its frames crosses the switch unseen. Both are
   counted on the CPU that took them until they are dropped. Taking one masks
   interrupts for the CPU lookup and the count, so that the timer cannot move
-  the caller in between.
+  the caller in between. The switch-out itself holds a `PreemptGuard` from the
+  lookup of the current task until that task is no longer current; the timer
+  leaves a CPU without a current task alone.
   A sleeping task may be resumed by any allowed CPU (wake-time placement, a
   ready-queue steal, an idle pull of a staged wake), so the scheduler checks
   at the switch itself:
