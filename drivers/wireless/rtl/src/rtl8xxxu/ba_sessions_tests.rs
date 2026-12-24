@@ -59,7 +59,7 @@ fn smoke_rtl8xxxu_gen2_ba_recipient() -> TestResult {
     }
     // A held hole releases after the 100 ms reorder timeout.
     let _ = ba.reorder(2, 103, 10, 103);
-    let (released, delba) = ba.service(200);
+    let (released, delba) = ba.service(200, 8);
     if released != vec![103] || !delba.is_empty() {
         return TestResult::Fail("reorder timeout release");
     }
@@ -69,7 +69,12 @@ fn smoke_rtl8xxxu_gen2_ba_recipient() -> TestResult {
     }
     // A nonzero timeout without traffic ends with a QSTA_TIMEOUT DELBA.
     let _ = ba.action(&addba_request(11, 2 | 1 << 2, 100, 0), 1000);
-    let (_, delba) = ba.service(1000 + 103);
+    // Without room for the DELBA the session stays.
+    let (_, delba) = ba.service(1000 + 103, 0);
+    if !delba.is_empty() || ba.rx_tids() != 1 << 1 {
+        return TestResult::Fail("a session ended without its DELBA");
+    }
+    let (_, delba) = ba.service(1000 + 103, 8);
     if delba != vec![vec![3, 2, 0, 1 << 4, 39, 0]] || ba.rx_tids() != 0 {
         return TestResult::Fail("recipient inactivity DELBA");
     }
@@ -122,7 +127,7 @@ fn smoke_rtl8xxxu_gen2_ba_originator() -> TestResult {
     // No response within ADDBA_RESP_INTERVAL: local stop with DELBA.
     ba.note_tx(1, 100);
     let _ = ba.requested(1, 0, 100);
-    let _ = ba.service(1100);
+    let _ = ba.service(1100, 8);
     if ba.work() != Some(Work::Stop(1)) {
         return TestResult::Fail("response timeout");
     }
@@ -136,7 +141,7 @@ fn smoke_rtl8xxxu_gen2_ba_originator() -> TestResult {
     for _ in 0..3 {
         ba.note_tx(1, 2000);
         let _ = ba.requested(1, 0, 2000);
-        let _ = ba.service(3000);
+        let _ = ba.service(3000, 8);
         let _ = ba.stopped(1);
     }
     ba.note_tx(1, 3000);
@@ -178,11 +183,11 @@ fn smoke_rtl8xxxu_gen2_ba_block_ack_req() -> TestResult {
     }
     // Timer refresh: without it the session (last_rx 0, timeout 10 TU)
     // would purge at now 15; the BAR at 50 moved last_rx to 50.
-    let (_, delba) = ba.service(15);
+    let (_, delba) = ba.service(15, 8);
     if !delba.is_empty() || ba.rx_tids() != 1 << 2 {
         return TestResult::Fail("BAR refreshes inactivity timer");
     }
-    let (_, delba) = ba.service(60);
+    let (_, delba) = ba.service(60, 8);
     if delba.len() != 1 || delba[0][..2] != [3, 2] || ba.rx_tids() != 0 {
         return TestResult::Fail("inactivity purge after refresh");
     }
