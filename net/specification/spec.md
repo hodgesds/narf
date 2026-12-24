@@ -1809,6 +1809,18 @@ with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION` or
 itself included (`NFT_JUMP_STACK_SIZE`); a rule or element that makes them go
 further, or back into a chain, is `EMLINK` (`nft_chain_validate`).
 
+Jumps can also multiply the rules a packet meets: 16 chains with two jumps each
+to the next come to some 100000 evaluations of 31 rules. Linux takes such a
+ruleset; NARF refuses it with `EMLINK`, in every namespace. At the end of a
+batch the most rules a packet can meet at each hook is computed in one pass
+that looks at each chain and map once (a chain costs its own rules and what
+each jumps to, of a verdict map the costliest element, and of a `goto` the
+costlier way). What is above meeting every rule in reach once may be 65536 at
+most. A list without repeated jumps has nothing above that and loads at any
+length; the rulesets of Docker, firewalld and kube-proxy repeat only chains of
+a rule or two, once for each service and endpoint, and stay below. There is no
+sysctl for the bound.
+
 A rule is a list of expressions that work on 64 bytes of registers
 (`net/src/nft_expr.rs`): `immediate`, `payload` loads from the network and
 transport headers, `meta` (`length`, `protocol`, `iif`, `oif`, `iifname`,

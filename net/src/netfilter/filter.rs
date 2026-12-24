@@ -162,28 +162,124 @@ impl Ruleset {
         self.active = active;
     }
 
-    /// `nft_table_validate`: whether the jumps from every base chain end.
+    /// `nft_table_validate`: whether the jumps from every base chain end, and
+    /// soon enough.
+    ///
     /// They may go through [`JUMP_STACK`] chains, the base chain included; a
-    /// jump back into a chain goes through any number.
+    /// jump back into a chain goes through any number. And at no hook may they
+    /// make a packet meet more than [`MAX_REPEATED`] rules beyond meeting
+    /// each once.
     pub fn jumps_end(&self) -> bool {
-        self.tables.iter().all(|table| {
+        let mut repeated = [0u64; 2 * HookPoint::NUM];
+        for table in self.tables.iter() {
             let mut walk = Walk::new(table);
-            (0..table.chains.len())
-                .filter(|index| table.chains[*index].base.is_some())
-                .all(|index| walk.chain(index, 0).is_some())
-        })
+            let mut bases: [Vec<usize>; HookPoint::NUM] = Default::default();
+            let mut evaluations = [0u64; HookPoint::NUM];
+            for (index, chain) in table.chains.iter().enumerate() {
+                let Some(base) = chain.base else {
+                    continue;
+                };
+                let Some(reach) = walk.chain(index, 0) else {
+                    return false;
+                };
+                let hook = base.hook as usize;
+                bases[hook].push(index);
+                evaluations[hook] = evaluations[hook].saturating_add(reach.evaluations);
+            }
+            for hook in (0..HookPoint::NUM as u32).filter_map(HookPoint::from_hooknum) {
+                let once = rules_reached(table, &bases[hook as usize]);
+                let more = evaluations[hook as usize].saturating_sub(once);
+                for nfproto in table.packets() {
+                    let sum = &mut repeated[slot(*nfproto, hook)];
+                    *sum = sum.saturating_add(more);
+                }
+            }
+        }
+        repeated.iter().all(|more| *more <= MAX_REPEATED)
     }
+}
+
+/// The most rules that the jumps may make one packet meet again at a hook.
+///
+/// The cost of a rule list grows with its length, which is its owner's
+/// choice; jumps multiply it: 16 chains with two jumps each to the next come
+/// to some hundred thousand evaluations of 31 rules. Linux lets them. The
+/// rulesets of Docker, firewalld and kube-proxy jump to most chains from one
+/// place and repeat only short ones, such as the one rule that marks a packet
+/// for masquerading, once for each service and endpoint: tens of thousands of
+/// those fit.
+const MAX_REPEATED: u64 = 65_536;
+
+/// The rules in the chains that jumps from the chains `bases` lead to, those
+/// included, each counted once.
+fn rules_reached(table: &Table, bases: &[usize]) -> u64 {
+    let mut seen = alloc::vec![false; table.chains.len()];
+    let mut maps = alloc::collections::BTreeSet::new();
+    let mut next = bases.to_vec();
+    let mut rules = 0;
+    while let Some(index) = next.pop() {
+        if core::mem::replace(&mut seen[index], true) {
+            continue;
+        }
+        let chain = &table.chains[index];
+        rules += chain.rules.len() as u64;
+        for expr in chain.rules.iter().flat_map(|rule| &rule.exprs) {
+            match expr {
+                Expr::Verdict(nft_expr::Verdict::Jump { chain, .. }) => {
+                    next.extend(table.chain_index(*chain));
+                }
+                Expr::Lookup {
+                    set,
+                    dreg: Some(MapTarget::Verdict),
+                    ..
+                } if maps.insert(*set) => {
+                    let set = nft_expr::find_set(&table.sets, *set);
+                    for elem in set.iter().flat_map(|set| set.elements.values()) {
+                        if let Some(ElemData::Verdict(nft_expr::Verdict::Jump { chain, .. })) =
+                            elem.data
+                        {
+                            next.extend(table.chain_index(chain));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    rules
 }
 
 /// `NFT_JUMP_STACK_SIZE`.
 const JUMP_STACK: usize = 16;
 
-/// What following the jumps of a chain, or of the elements of a verdict map,
-/// leads to.
+/// What a chain leads to at the worst.
 #[derive(Clone, Copy, Debug, Default)]
 struct Reach {
     /// The most chains gone through behind this one.
     height: usize,
+    /// The most rules evaluated from its first on, those of the chains it
+    /// jumps to included.
+    evaluations: u64,
+}
+
+/// What a verdict, or the worst one of a verdict map, leads to.
+#[derive(Clone, Copy, Debug, Default)]
+struct Targets {
+    height: usize,
+    /// Evaluations before a jump comes back.
+    jump: u64,
+    /// Evaluations of a jump that does not come back.
+    goto: u64,
+}
+
+impl Targets {
+    fn or(self, other: Self) -> Self {
+        Self {
+            height: self.height.max(other.height),
+            jump: self.jump.max(other.jump),
+            goto: self.goto.max(other.goto),
+        }
+    }
 }
 
 /// A walk along the jumps of a table that looks at each chain and map once
@@ -191,7 +287,7 @@ struct Reach {
 struct Walk<'a> {
     table: &'a Table,
     chains: Vec<Option<Reach>>,
-    maps: alloc::collections::BTreeMap<u64, Reach>,
+    maps: alloc::collections::BTreeMap<u64, Targets>,
 }
 
 impl<'a> Walk<'a> {
@@ -214,54 +310,66 @@ impl<'a> Walk<'a> {
         }
         let table = self.table;
         let mut reach = Reach::default();
-        for expr in table.chains[index]
-            .rules
-            .iter()
-            .flat_map(|rule| &rule.exprs)
-        {
-            let target = match expr {
-                Expr::Verdict(verdict) => self.verdict(*verdict, level)?,
-                Expr::Lookup {
-                    set,
-                    dreg: Some(MapTarget::Verdict),
-                    ..
-                } => self.map(*set, level)?,
-                _ => continue,
-            };
-            reach.height = reach.height.max(target.height);
+        // From the last rule to the first: each adds itself to what follows
+        // it, and at the worst a jump on top or a goto instead.
+        for rule in table.chains[index].rules.iter().rev() {
+            let mut targets = Targets::default();
+            for expr in &rule.exprs {
+                targets = targets.or(match expr {
+                    Expr::Verdict(verdict) => self.verdict(*verdict, level)?,
+                    Expr::Lookup {
+                        set,
+                        dreg: Some(MapTarget::Verdict),
+                        ..
+                    } => self.map(*set, level)?,
+                    _ => continue,
+                });
+            }
+            reach.height = reach.height.max(targets.height);
+            reach.evaluations = reach
+                .evaluations
+                .saturating_add(targets.jump)
+                .max(targets.goto)
+                .saturating_add(1);
         }
         self.chains[index] = Some(reach);
         Some(reach)
     }
 
     /// What `verdict` leads to from a chain at `level`.
-    fn verdict(&mut self, verdict: nft_expr::Verdict, level: usize) -> Option<Reach> {
-        let nft_expr::Verdict::Jump { chain, .. } = verdict else {
-            return Some(Reach::default());
+    fn verdict(&mut self, verdict: nft_expr::Verdict, level: usize) -> Option<Targets> {
+        let nft_expr::Verdict::Jump { chain, goto } = verdict else {
+            return Some(Targets::default());
         };
         let index = self.table.chain_index(chain)?;
         let target = self.chain(index, level + 1)?;
-        Some(Reach {
+        let (jump, goto) = if goto {
+            (0, target.evaluations)
+        } else {
+            (target.evaluations, 0)
+        };
+        Some(Targets {
             height: target.height + 1,
+            jump,
+            goto,
         })
     }
 
-    /// The most that an element of verdict map `handle` leads to.
-    fn map(&mut self, handle: u64, level: usize) -> Option<Reach> {
+    /// The worst that an element of verdict map `handle` leads to.
+    fn map(&mut self, handle: u64, level: usize) -> Option<Targets> {
         if let Some(known) = self.maps.get(&handle).copied() {
             return (level + known.height < JUMP_STACK).then_some(known);
         }
         let table = self.table;
-        let mut reach = Reach::default();
+        let mut targets = Targets::default();
         let set = nft_expr::find_set(&table.sets, handle)?;
         for elem in set.elements.values() {
             if let Some(ElemData::Verdict(verdict)) = elem.data {
-                let target = self.verdict(verdict, level)?;
-                reach.height = reach.height.max(target.height);
+                targets = targets.or(self.verdict(verdict, level)?);
             }
         }
-        self.maps.insert(handle, reach);
-        Some(reach)
+        self.maps.insert(handle, targets);
+        Some(targets)
     }
 }
 

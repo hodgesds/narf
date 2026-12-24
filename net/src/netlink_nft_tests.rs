@@ -524,6 +524,102 @@ fn nft_jump_depth() -> TestResult {
 }
 kernel_test_in!("net/netlink_nft", nft_jump_depth);
 
+/// Jumps do not multiply without end: 16 chains with two jumps each to the
+/// next are refused, whether the jumps are rules or elements of a map. What
+/// does not repeat many rules loads, at any length.
+fn nft_jump_tree_is_refused() -> TestResult {
+    // `levels` chains, the base chain included, the last with one rule.
+    let tree = |ns: u64, levels: usize, through_maps: bool| {
+        let nft = Nft::with_input(ns);
+        let name = |n: usize| {
+            if n == 0 {
+                alloc::string::String::from("in")
+            } else {
+                alloc::format!("c{n}")
+            }
+        };
+        let mut messages: Vec<(u16, u16, Attrs)> = (1..levels)
+            .map(|n| (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain(&name(n), None, None)))
+            .collect();
+        let leaf = rule(&name(levels - 1), &[verdict(NFT_CONTINUE)]);
+        messages.push((NFT_MSG_NEWRULE, APPEND, leaf));
+        for n in (0..levels - 1).rev() {
+            let next = name(n + 1);
+            let mut exprs = alloc::vec![jump(&next)];
+            if through_maps {
+                // NFT_SET_MAP; the source port is not in question.
+                let map = alloc::format!("m{n}");
+                let attrs = set(&map, n as u32, 8, 2)
+                    .num(NFTA_SET_DATA_TYPE, NFT_DATA_VERDICT)
+                    .num(NFTA_SET_DATA_LEN, 16);
+                messages.push((NFT_MSG_NEWSET, NLM_F_CREATE, attrs));
+                let entry = element(&40_000u16.to_be_bytes());
+                let entry = entry.verdict(NFTA_SET_ELEM_DATA, NFT_JUMP, Some(&next));
+                let attrs = elements(&map, 0, &[entry]);
+                messages.push((NFT_MSG_NEWSETELEM, NLM_F_CREATE, attrs));
+                let into = Attrs::new().str(1, &map).num(2, 1).num(3, 0);
+                exprs = alloc::vec![load(2, 0, 2), expr("lookup", into)];
+            }
+            for _ in 0..2 {
+                messages.push((NFT_MSG_NEWRULE, APPEND, rule(&name(n), &exprs)));
+            }
+        }
+        let refused = nft.send(&messages);
+        let reached = nft.eval(HookPoint::LocalIn, &tcp(22));
+        (
+            refused.first().map(|(_, errno)| *errno),
+            nft.state().3,
+            reached,
+        )
+    };
+    for through_maps in [false, true] {
+        let refused = tree(0x7566_770e, 16, through_maps);
+        kt_assert_eq!(refused, (Some(EMLINK), 0, Verdict::Accept));
+        // About 2^13 evaluations.
+        let taken = tree(0x7566_770e, 13, through_maps);
+        kt_assert_eq!(taken, (None, 25, Verdict::Accept));
+    }
+
+    // 100000 rules one after another, 60000 of which jump to a chain of one
+    // rule; twice as many jumps are too many.
+    let nft = Nft::with_input(0x7566_770f);
+    let single = chain("one", None, None);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWCHAIN, NLM_F_CREATE, &single), 0);
+    let first = rule("one", &[verdict(NFT_CONTINUE)]);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, APPEND, &first), 0);
+    let into = rule("in", &[jump("one")]);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, APPEND, &into), 0);
+    let (_, mut ruleset) = namespace::get(nft.ns).filter.fork();
+    let Some(table) = ruleset.table_mut(NFPROTO_IPV4, "t") else {
+        return TestResult::Fail("no table");
+    };
+    let (Some(plain), Some(jumps)) = (
+        table
+            .find_chain("one")
+            .and_then(|chain| chain.rules.first().cloned()),
+        table
+            .find_chain("in")
+            .and_then(|chain| chain.rules.first().cloned()),
+    ) else {
+        return TestResult::Fail("no rules");
+    };
+    let Some(base) = table.find_chain("in").map(|chain| chain.handle) else {
+        return TestResult::Fail("no chain");
+    };
+    if let Some(chain) = table.chain_mut(base) {
+        chain.rules.resize(60_000, jumps.clone());
+        chain.rules.resize(100_000, plain);
+    }
+    kt_assert!(ruleset.jumps_end());
+    let table = ruleset.table_mut(NFPROTO_IPV4, "t");
+    if let Some(chain) = table.and_then(|table| table.chain_mut(base)) {
+        chain.rules.resize(160_000, jumps);
+    }
+    kt_assert!(!ruleset.jumps_end());
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_jump_tree_is_refused);
+
 /// What the evaluator does not do is refused, and so is what Linux refuses.
 fn nft_refuses_what_it_cannot_do() -> TestResult {
     let nft = Nft::with_input(0x7566_7707);
