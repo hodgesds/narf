@@ -340,6 +340,14 @@ fn accept_all() -> Vec<u8> {
     request
 }
 
+/// [`with_setup`] with the hooks that a boot registers: the tests of the hooks
+/// themselves leave others, or none.
+fn with_hooks(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    narf_net::netfilter::__reset_all_for_test();
+    narf_net::netfilter::filter::init_all_default_hooks();
+    with_setup(body)
+}
+
 /// Run `check` while a chain at `hook` drops everything.
 fn while_dropping(
     hook: u32,
@@ -404,7 +412,7 @@ fn smoke_abi_nft_filters_connections_of_the_host_to_itself() -> TestResult {
         }
         Ok(())
     };
-    with_setup(|| {
+    with_hooks(|| {
         for (family, addr) in loopback(47_123) {
             let listener = socket(family, SOCK_STREAM, 0)?;
             if on(Syscall::SocketBind, listener, &addr) != Some(0)
@@ -431,12 +439,15 @@ kernel_test_in!(
 );
 
 /// `ip_mc_output`: the copy of a broadcast that comes back to this host meets
-/// the hooks too, and what LOCAL_OUT drops is `EPERM`.
+/// the hooks too, and what LOCAL_OUT drops is `EPERM`, a multicast of which
+/// nobody here is a member as well.
 fn smoke_abi_nft_filters_broadcast_copies() -> TestResult {
     const SOCK_DGRAM: u64 = 2;
     const SOL_SOCKET: u64 = 1;
     const SO_BROADCAST: u64 = 6;
-    with_setup(|| {
+    const IPPROTO_IP: u64 = 0;
+    const IP_MULTICAST_IF: u64 = 32;
+    with_hooks(|| {
         let [(family, mut addr), _] = loopback(47_125);
         let on = |call_nr: Syscall, fd: u64, addr: &[u8]| {
             let args = a2(fd, addr.as_ptr() as u64, addr.len() as u64);
@@ -469,6 +480,31 @@ fn smoke_abi_nft_filters_broadcast_copies() -> TestResult {
         while_dropping(LOCAL_IN, || passes(3, EAGAIN))?;
         while_dropping(LOCAL_OUT, || passes(EPERM, EAGAIN))?;
         passes(3, 3)?;
+
+        addr[4..8].copy_from_slice(&[239, 255, 47, 125]);
+        let multicast = || {
+            let (data, to) = (b"all".as_ptr() as u64, addr.as_ptr() as u64);
+            let args = a5(sender, data, 3, 0, to, addr.len() as u64);
+            call(Syscall::SocketSend.raw(), args)
+        };
+        // Along the route, if there is one, and then out of `lo`.
+        for through_lo in [false, true] {
+            let lo = [127u8, 0, 0, 1];
+            let args = a4(sender, IPPROTO_IP, IP_MULTICAST_IF, lo.as_ptr() as u64, 4);
+            if through_lo && call(Syscall::SocketSetSockOpt.raw(), args) != Some(0) {
+                return Err("IP_MULTICAST_IF(127.0.0.1) failed");
+            }
+            let usual = multicast();
+            if through_lo && usual != Some(3) {
+                return Err("a multicast through lo was not sent");
+            }
+            while_dropping(LOCAL_OUT, || {
+                if usual == Some(3) && multicast() != Some(EPERM) {
+                    return Err("a multicast that a rule drops is not EPERM");
+                }
+                Ok(())
+            })?;
+        }
         close(sender);
         close(listener);
         Ok(())

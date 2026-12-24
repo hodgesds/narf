@@ -1568,12 +1568,14 @@ impl SocketFile {
             hwtstamp_ns: None,
             pkt_len: 0,
         };
-        if (via_lo || mc_loop) && super::sockopt::host_joined_v4(ns, egress, dest.0) {
+        let joined = super::sockopt::host_joined_v4(ns, egress, dest.0);
+        // What goes out of `lo` meets the hooks also when nobody here gets it.
+        if via_lo || (mc_loop && joined) {
             let received = match copy_passes(ns, from, local_port, &rx, buf) {
                 Ok(received) => received,
                 Err(e) => return SocketOpResult::Err(e),
             };
-            let targets = if received {
+            let targets = if received && joined {
                 let bound = INET_DGRAM_BOUND.lock();
                 bound
                     .as_ref()
@@ -1655,6 +1657,9 @@ impl SocketFile {
             }
             Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                 SocketOpResult::Err(SockError::InvalidArg)
+            }
+            Err(narf_net::udp_sock::UdpError::NotPermitted) => {
+                SocketOpResult::Err(SockError::PermDenied)
             }
             Err(_) => SocketOpResult::Err(SockError::NetUnreach),
         }
