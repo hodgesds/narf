@@ -331,3 +331,85 @@ fn smoke_hwrng_feeder_health_latch() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/rng", smoke_hwrng_feeder_health_latch);
+
+/// A source whose device answers when `data` is set, with up to that many
+/// bytes, and that never waits in `read`.
+struct Answering {
+    data: AtomicU32,
+    waited_reads: AtomicU32,
+    cleanups: AtomicU32,
+}
+
+impl HwRng for Answering {
+    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+        self.waited_reads
+            .fetch_add(u32::from(wait), Ordering::Relaxed);
+        let n = buf.len().min(self.data.load(Ordering::Relaxed) as usize);
+        self.data.fetch_sub(n as u32, Ordering::Relaxed);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        Ok(n)
+    }
+
+    fn ready(&self) -> Option<Ready<'_>> {
+        Some(Box::pin(core::future::poll_fn(|_| {
+            if self.data.load(Ordering::Relaxed) == 0 {
+                core::task::Poll::Pending
+            } else {
+                core::task::Poll::Ready(())
+            }
+        })))
+    }
+
+    fn cleanup(&self) {
+        self.cleanups.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A read of a source that says when it has data sleeps until the buffer is
+/// full, and one that is given up keeps nothing of the source.
+fn smoke_hwrng_read_waits_for_the_device() -> TestResult {
+    let core = Core::new(false);
+    let src = Arc::new(Answering {
+        data: AtomicU32::new(0),
+        waited_reads: AtomicU32::new(0),
+        cleanups: AtomicU32::new(0),
+    });
+    kt_assert!(core.register("kt-irq", 1024, src.clone()).is_ok());
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    let mut buf = [0u8; RNG_BUFFER_SIZE + 6];
+    {
+        let mut read = Box::pin(core.read_async(&mut buf, true));
+        for _ in 0..8 {
+            kt_assert!(read.as_mut().poll(&mut cx).is_pending());
+        }
+        // Part of the bytes: the read goes on to wait for the others.
+        src.data.store(10, Ordering::Relaxed);
+        kt_assert!(read.as_mut().poll(&mut cx).is_pending());
+        src.data.store(1000, Ordering::Relaxed);
+        kt_assert!(read.as_mut().poll(&mut cx) == core::task::Poll::Ready(Ok(RNG_BUFFER_SIZE + 6)));
+    }
+    kt_assert!(buf.iter().all(|&b| b != 0));
+    kt_assert_eq!(buf[9..11], [10, 1]);
+
+    // Without waiting: what is there, or WouldBlock.
+    src.data.store(3, Ordering::Relaxed);
+    for expected in [Ok(3), Err(HwRngError::WouldBlock)] {
+        let mut read = Box::pin(core.read_async(&mut buf, false));
+        kt_assert!(read.as_mut().poll(&mut cx) == core::task::Poll::Ready(expected));
+    }
+
+    // The feeder leaves the waiting to its task too.
+    kt_assert_eq!(core.feed_once_into(test_sink), Feed::Empty);
+    kt_assert_eq!(src.waited_reads.load(Ordering::Relaxed), 0);
+
+    let mut given_up = Box::pin(core.read_async(&mut buf, true));
+    kt_assert!(given_up.as_mut().poll(&mut cx).is_pending());
+    kt_assert!(core.unregister("kt-irq"));
+    kt_assert_eq!(src.cleanups.load(Ordering::Relaxed), 0);
+    drop(given_up);
+    kt_assert_eq!(src.cleanups.load(Ordering::Relaxed), 1);
+    TestResult::Pass
+}
+kernel_test_in!("crypto/rng", smoke_hwrng_read_waits_for_the_device);

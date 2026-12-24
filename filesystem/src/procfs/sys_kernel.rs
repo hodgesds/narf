@@ -30,6 +30,7 @@ use alloc::string::{String, ToString};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_observability::watchdog::{LockupKnob, LOCKUP_CONFIG};
 
 use super::sys::{register_sysctl, SysctlEntry};
 use crate::FsError;
@@ -53,8 +54,6 @@ static CORE_PIPE_LIMIT: AtomicU32 = AtomicU32::new(0);
 
 static PID_MAX: AtomicU32 = AtomicU32::new(32768);
 static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(2);
-static PANIC_SECS: AtomicI32 = AtomicI32::new(0);
-static PANIC_ON_OOPS: AtomicU32 = AtomicU32::new(0);
 // `kernel.sched_rt_runtime_us` / `kernel.sched_rt_period_us` live in
 // the scheduler (`narf_scheduler::tunables`), which enforces them on
 // the RT pool and DL admission; procfs only presents them. Storing a
@@ -528,26 +527,82 @@ fn read_seccomp_actions_logged() -> String {
     String::from("kill_process kill_thread trap errno user_notif trace log\n")
 }
 
+/// `kernel.panic` (`panic_timeout`): the panic path reads it.
 fn read_panic() -> String {
-    format!("{}\n", PANIC_SECS.load(Ordering::Relaxed))
+    format!("{}\n", narf_console::panic_timeout())
 }
 fn write_panic(v: &str) -> Result<(), FsError> {
-    let n: i32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    PANIC_SECS.store(n, Ordering::Relaxed);
+    let n = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    narf_console::set_panic_timeout(n as i32);
     Ok(())
 }
 
+/// `kernel.panic_on_oops`. Every fatal exception panics here, whatever it says
+/// (`narf_console::fatal_exception`).
 fn read_panic_on_oops() -> String {
-    format!("{}\n", PANIC_ON_OOPS.load(Ordering::Relaxed))
+    format!("{}\n", narf_console::panic_on_oops())
 }
 fn write_panic_on_oops(v: &str) -> Result<(), FsError> {
-    let n: u32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    if n > 1 {
-        return Err(FsError::InvalidData);
-    }
-    PANIC_ON_OOPS.store(n, Ordering::Relaxed);
+    let n = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    narf_console::set_panic_on_oops(n as i32);
     Ok(())
 }
+
+/// `kernel.panic_print` (`sysctl_panic_print_handler`): what a panic prints
+/// besides its report, by number.
+fn read_panic_print() -> String {
+    format!("{}\n", narf_console::panic_print())
+}
+fn write_panic_print(v: &str) -> Result<(), FsError> {
+    let mask = parse_dointvec_minmax(v, 0, i64::MAX)?;
+    narf_console::note_panic_print_deprecated();
+    narf_console::set_panic_print(mask as u64);
+    Ok(())
+}
+
+/// `kernel.panic_sys_info` (`sysctl_sys_info_handler`): the same mask by name.
+fn read_panic_sys_info() -> String {
+    format!(
+        "{}\n",
+        narf_console::SysInfoNames(narf_console::panic_print())
+    )
+}
+fn write_panic_sys_info(v: &str) -> Result<(), FsError> {
+    narf_console::set_panic_print(narf_console::parse_sys_info(v));
+    Ok(())
+}
+
+/// `kernel.kernel_sys_info`: what counts while `panic_print` is 0.
+fn read_kernel_sys_info() -> String {
+    format!(
+        "{}\n",
+        narf_console::SysInfoNames(narf_console::default_sys_info())
+    )
+}
+fn write_kernel_sys_info(v: &str) -> Result<(), FsError> {
+    narf_console::set_default_sys_info(narf_console::parse_sys_info(v));
+    Ok(())
+}
+
+/// The file of `LockupKnob::ALL[KNOB]` (`watchdog_sysctls`).
+fn read_lockup<const KNOB: usize>() -> String {
+    format!("{}\n", LOCKUP_CONFIG.get(LockupKnob::ALL[KNOB]))
+}
+fn write_lockup<const KNOB: usize>(v: &str) -> Result<(), FsError> {
+    let knob = LockupKnob::ALL[KNOB];
+    let value = parse_dointvec_minmax(v, 0, i64::from(knob.max()))?;
+    LOCKUP_CONFIG.set(knob, value as u32);
+    Ok(())
+}
+type LockupFile = (fn() -> String, fn(&str) -> Result<(), FsError>);
+const LOCKUP_FILES: [LockupFile; LockupKnob::ALL.len()] = [
+    (read_lockup::<0>, write_lockup::<0>),
+    (read_lockup::<1>, write_lockup::<1>),
+    (read_lockup::<2>, write_lockup::<2>),
+    (read_lockup::<3>, write_lockup::<3>),
+    (read_lockup::<4>, write_lockup::<4>),
+    (read_lockup::<5>, write_lockup::<5>),
+];
 
 fn read_sched_rt_runtime_us() -> String {
     format!("{}\n", narf_scheduler::tunables::rt_runtime_us())
@@ -1152,6 +1207,36 @@ pub fn register_all() {
         write: Some(write_panic_on_oops),
         perms: 0o644,
     });
+    register_sysctl(SysctlEntry {
+        path: "kernel/panic_print",
+        read: read_panic_print,
+        write: Some(write_panic_print),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/panic_sys_info",
+        read: read_panic_sys_info,
+        write: Some(write_panic_sys_info),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/kernel_sys_info",
+        read: read_kernel_sys_info,
+        write: Some(write_kernel_sys_info),
+        perms: 0o644,
+    });
+    // Like Linux without `CONFIG_LOCKUP_DETECTOR`, a kernel without the
+    // detectors has no files for them.
+    if LOCKUP_CONFIG.is_built() {
+        for (knob, (read, write)) in LockupKnob::ALL.into_iter().zip(LOCKUP_FILES) {
+            register_sysctl(SysctlEntry {
+                path: knob.path(),
+                read,
+                write: Some(write),
+                perms: 0o644,
+            });
+        }
+    }
     register_sysctl(SysctlEntry {
         path: "kernel/sched_rt_runtime_us",
         read: read_sched_rt_runtime_us,
@@ -1974,28 +2059,115 @@ kernel_test_in!(
     smoke_kernel_threads_max_is_ram_derived_and_writable
 );
 
-fn smoke_kernel_panic_default() -> TestResult {
+/// `kernel.panic` and `kernel.panic_on_oops` are `proc_dointvec` files over the
+/// values the panic path reads: any int, and nothing else.
+fn smoke_kernel_panic_sysctls() -> TestResult {
     register_all();
-    PANIC_SECS.store(0, Ordering::Relaxed);
-    match read_sys("kernel/panic") {
-        Some(s) if s == "0\n" => TestResult::Pass,
-        _ => TestResult::Fail("kernel/panic mismatch"),
+    let saved = (narf_console::panic_timeout(), narf_console::panic_on_oops());
+    let write = |path: &str, v: &[u8]| lookup_sys(path).is_some_and(|f| f.write(v).is_ok());
+    let r = (|| {
+        narf_console::set_panic_timeout(0);
+        narf_console::set_panic_on_oops(0);
+        if read_sys("kernel/panic").as_deref() != Some("0\n")
+            || read_sys("kernel/panic_on_oops").as_deref() != Some("0\n")
+        {
+            return Err("defaults are not 0");
+        }
+        if !write("kernel/panic", b"30\n")
+            || narf_console::panic_timeout() != 30
+            || !write("kernel/panic", b"-1")
+            || narf_console::panic_timeout() != -1
+        {
+            return Err("a kernel.panic write did not reach the panic path");
+        }
+        if write("kernel/panic", b"4294967296") || write("kernel/panic", b"soon") {
+            return Err("kernel.panic took a value that is no int");
+        }
+        if !write("kernel/panic_on_oops", b"1") || narf_console::panic_on_oops() != 1 {
+            return Err("a kernel.panic_on_oops write did not stick");
+        }
+        if read_sys("kernel/panic").as_deref() != Some("-1\n") {
+            return Err("kernel.panic does not read back");
+        }
+        Ok(())
+    })();
+    narf_console::set_panic_timeout(saved.0);
+    narf_console::set_panic_on_oops(saved.1);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
     }
 }
-kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_panic_default);
+kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_panic_sysctls);
 
-fn smoke_kernel_panic_on_oops_default() -> TestResult {
+/// `kernel.panic_print` and `kernel.panic_sys_info` are one mask, by number and
+/// by name, and `kernel.kernel_sys_info` is another.
+fn smoke_kernel_sys_info_sysctls() -> TestResult {
     register_all();
-    PANIC_ON_OOPS.store(0, Ordering::Relaxed);
-    match read_sys("kernel/panic_on_oops") {
-        Some(s) if s == "0\n" => TestResult::Pass,
-        _ => TestResult::Fail("kernel/panic_on_oops mismatch"),
+    let saved = (
+        narf_console::panic_print(),
+        narf_console::default_sys_info(),
+    );
+    let write = |path: &str, v: &[u8]| lookup_sys(path).is_some_and(|f| f.write(v).is_ok());
+    let r = (|| {
+        if !write("kernel/panic_sys_info", b"tasks,mem\n")
+            || narf_console::panic_print() != 3
+            || read_sys("kernel/panic_print").as_deref() != Some("3\n")
+        {
+            return Err("names written to kernel.panic_sys_info did not reach the panic path");
+        }
+        if !write("kernel/panic_print", b"0x22\n")
+            || read_sys("kernel/panic_sys_info").as_deref() != Some("mem\n")
+        {
+            return Err("kernel.panic_print is not the mask that kernel.panic_sys_info names");
+        }
+        if write("kernel/panic_print", b"-1") || narf_console::panic_print() != 0x22 {
+            return Err("kernel.panic_print took a negative number");
+        }
+        if !write("kernel/kernel_sys_info", b"locks")
+            || narf_console::default_sys_info() != 8
+            || narf_console::panic_print() != 0x22
+            || read_sys("kernel/kernel_sys_info").as_deref() != Some("locks\n")
+        {
+            return Err("kernel.kernel_sys_info is a mask of its own");
+        }
+        Ok(())
+    })();
+    narf_console::set_panic_print(saved.0);
+    narf_console::set_default_sys_info(saved.1);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
     }
 }
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
-    smoke_kernel_panic_on_oops_default
+    smoke_kernel_sys_info_sysctls
 );
+
+/// The lockup detectors' files exist in a kernel that has the detectors, and
+/// each one reads and writes its own setting, within its range.
+fn smoke_kernel_lockup_sysctls() -> TestResult {
+    register_all();
+    let off = LOCKUP_CONFIG.get(LockupKnob::Watchdog) == 0;
+    for (knob, (read, write)) in LockupKnob::ALL.into_iter().zip(LOCKUP_FILES) {
+        if lookup_sys(knob.path()).is_some() != LOCKUP_CONFIG.is_built() {
+            return TestResult::Fail("a detector's file does not follow the detector");
+        }
+        let saved = LOCKUP_CONFIG.get(knob);
+        let shown = read() == format!("{saved}\n");
+        let over = write(&format!("{}", u64::from(knob.max()) + 1)).is_err();
+        let max = write(&format!("{}\n", knob.max())).is_ok()
+            // A detector shows as off while `kernel.watchdog` is.
+            && (off || LOCKUP_CONFIG.get(knob) == knob.max());
+        LOCKUP_CONFIG.set(knob, saved);
+        if !shown || !over || !max {
+            return TestResult::Fail("a detector's file reads or takes the wrong values");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_lockup_sysctls);
 
 fn smoke_kernel_sched_rt_runtime_us_default() -> TestResult {
     register_all();

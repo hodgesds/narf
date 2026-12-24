@@ -405,7 +405,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   USER_CONFIRM_REQUEST with `confirm_hint` 1 and value 0. A peer that
   wants to bond is refused (Pairing Not Supported) until SET_BONDABLE.
   Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
-  (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back. The MITM user
+  (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back, after the
+  peer's identity, if it handed out a valid one, with NEW_IRK (0x0018)
+  in the entry LOAD_IRKS takes. The MITM user
   flows run through mgmt: USER_CONFIRM_REQUEST / USER_PASSKEY_REQUEST /
   PASSKEY_NOTIFY events and USER_CONFIRM_REPLY / NEG_REPLY,
   USER_PASSKEY_REPLY / NEG_REPLY commands; ADD/REMOVE_REMOTE_OOB_DATA
@@ -527,7 +529,28 @@ identity and complete firmware/protocol enable before generic HCI commands.
   comes before a paired link is encrypted, or before its key length
   is known, is answered Pending (a SABM waits unanswered) while the
   link is authenticated and encrypted, then accepted or refused with
-  Security Block; without a stored key it is refused at once. LE
+  Security Block; without a stored key it is refused at once. Each
+  new peer's LMP features are read after Connection Complete (§7.1.21,
+  §7.1.22), and opens wait until they are there: where either end does
+  no Secure Simple Pairing (before Bluetooth 2.1), LOW asks nothing of
+  the link, and MEDIUM pairs also with a peer that has no key; a peer
+  whose stored key is from Simple Pairing counts as doing it whatever
+  its features say. A link whose two ends do Simple Pairing is dropped
+  (reason 0x05) when its encryption stops (Linux
+  `hci_conn_check_link_mode`). On any other, MEDIUM channels stay open
+  for 5 s after encryption stops (Linux `L2CAP_ENC_TIMEOUT`) or comes
+  back with a key of fewer than 7 bytes, and a MEDIUM DLC sends nothing
+  meanwhile; opens at MEDIUM or more that the peer has not answered are
+  refused. Channels count with the level the link had. `pump::secure_channel` gives a
+  connected L2CAP channel another level and, when asked, has the link
+  authenticated or paired again for it; until the link has it,
+  `pump::sends_wait` is true and sends report Busy.
+  `pump::channel_security` reports a channel's level. A `connect` that
+  asks for more while it is under way gets its channel once the link has
+  that. While this host does not bond, a pairing by PIN or Simple Pairing
+  goes on only where a program here asked for it. An LE pairing whose
+  peer leaves a PDU of ours unanswered for 30 s (Linux `SMP_TIMEOUT`)
+  and an encryption that fails cost the link (reason 0x05). LE
   requests are refused with Insufficient Encryption or Insufficient
   Authentication. When encryption stops, HIGH and FIPS channels are
   closed. `pump::link_state` reports a link's level, key length and
@@ -584,8 +607,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `bt_cancel_connect`) start-or-poll an outbound LE CoC, BR/EDR
   Connection Request, or RFCOMM SABM/DLC open: the first call
   starts the open and reports Pending — a link below the asked level
-  is authenticated and encrypted (BR/EDR) or encrypted from its bond
-  or paired (LE central) before the request is sent, and a link that
+  is authenticated and encrypted (BR/EDR, with a pairing that leaves no
+  bond at level LOW), or encrypted from its bond or paired, again if its
+  key is too weak (LE central), or the central is sent a Security Request
+  (LE peripheral), before the request is sent, and a link that
   cannot get there is Refused(Security Block) — a later call completes it
   (Open / OpenRfcomm) or reports the terminal Refused / Failed
   outcome; cancelling drops the record and tears down any

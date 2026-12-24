@@ -692,7 +692,7 @@ impl Cgroup {
     }
 
     /// [`Self::notify_events`] for this cgroup alone.
-    fn publish_events(&self, mounts: &mut Option<Vec<(String, Arc<Cgroup>)>>) {
+    fn publish_events(&self, mounts: &mut Option<Vec<CgroupMount>>) {
         let now = self.populated();
         let was = self.last_populated.swap(now, Ordering::AcqRel);
         if now != was {
@@ -728,9 +728,14 @@ impl Cgroup {
             // missed every scope emptying and sat out the stop timeout
             // (session-c1.scope: "A stop job is running ... (10s / 10s)" at
             // every power-off, with its cgroup long empty).
-            for (point, top) in mounts.get_or_insert_with(cgroup_mounts).iter() {
-                if let Some(rel) = self.path_below(top) {
-                    crate::notify_modify(&format!("{point}{rel}/cgroup.events"));
+            for mount in mounts.get_or_insert_with(cgroup_mounts).iter() {
+                if let Some(rel) = self.path_below(&mount.top) {
+                    crate::notify_modify(&crate::ModifiedFile {
+                        path: &format!("{}{rel}/cgroup.events", mount.point),
+                        superblock: mount.superblock,
+                        dir: self.ino,
+                        ino: cgroup_attr_ino(self.ino, "cgroup.events"),
+                    });
                 }
             }
             if CGEVT_TRACE.load(Ordering::Relaxed) {
@@ -747,22 +752,49 @@ impl Cgroup {
     }
 }
 
-/// Every mount of the cgroup2 hierarchy, in any mount namespace: its path
-/// (`/sys/fs/cgroup`, or e.g. `/mnt/sys/fs/cgroup` for a chrooted distro PID 1
-/// or a container that made its root of a directory) and the cgroup at its
-/// root. The canonical `/sys/fs/cgroup` always counts as one: in early boot and
-/// in model tests it is not registered.
-fn cgroup_mounts() -> Vec<(String, Arc<Cgroup>)> {
-    let mut mounts: Vec<(String, Arc<Cgroup>)> = crate::mounts_of_type("cgroup2")
+/// A mount of the cgroup2 hierarchy.
+struct CgroupMount {
+    /// Its path, in some mount namespace.
+    point: String,
+    /// [`crate::FsInstance::backing_identity`] of what is mounted; 0 for the
+    /// place that is not registered.
+    superblock: usize,
+    /// The cgroup at its root.
+    top: Arc<Cgroup>,
+}
+
+/// Every mount of the cgroup2 hierarchy, in any mount namespace: at
+/// `/sys/fs/cgroup`, or e.g. `/mnt/sys/fs/cgroup` for a chrooted distro PID 1
+/// or a container that made its root of a directory. The canonical
+/// `/sys/fs/cgroup` always counts as one: in early boot and in model tests it
+/// is not registered.
+fn cgroup_mounts() -> Vec<CgroupMount> {
+    let mut mounts: Vec<CgroupMount> = crate::mounts_of_type("cgroup2")
         .into_iter()
         .filter_map(|(path, fs)| {
-            let top = cgroup_of_dir(&*fs.root())?;
-            Some((String::from(path.trim_end_matches('/')), top))
+            Some(CgroupMount {
+                point: String::from(path.trim_end_matches('/')),
+                superblock: fs.backing_identity(),
+                top: cgroup_of_dir(&*fs.root())?,
+            })
         })
         .collect();
-    mounts.push((String::from("/sys/fs/cgroup"), root()));
-    mounts.sort_unstable_by(|(a, a_top), (b, b_top)| (a, a_top.ino).cmp(&(b, b_top.ino)));
-    mounts.dedup_by(|(a, a_top), (b, b_top)| a == b && a_top.ino == b_top.ino);
+    let top = root();
+    let registered =
+        |mount: &CgroupMount| mount.point == "/sys/fs/cgroup" && mount.top.ino == top.ino;
+    if !mounts.iter().any(registered) {
+        mounts.push(CgroupMount {
+            point: String::from("/sys/fs/cgroup"),
+            superblock: 0,
+            top,
+        });
+    }
+    mounts.sort_unstable_by(|a, b| {
+        (&a.point, a.top.ino, a.superblock).cmp(&(&b.point, b.top.ino, b.superblock))
+    });
+    mounts.dedup_by(|a, b| {
+        a.point == b.point && a.top.ino == b.top.ino && a.superblock == b.superblock
+    });
     mounts
 }
 
@@ -2695,18 +2727,23 @@ enum FileKind {
 /// well-formed zero shape is reported.
 fn render_cpu_stat_base(cg: &Arc<Cgroup>) -> String {
     let usage: u64;
+    let forced_idle: u64;
     #[cfg(feature = "cgroup-cpu")]
     {
         let mut pids = Vec::new();
         subtree_pids(cg, &mut pids);
         usage = cpu::members_usage_usec(&pids);
+        forced_idle = cpu::members_forced_idle_usec(&pids);
     }
     #[cfg(not(feature = "cgroup-cpu"))]
     {
         let _ = cg;
         usage = 0;
+        forced_idle = 0;
     }
-    format!("usage_usec {usage}\nuser_usec 0\nsystem_usec 0\n")
+    format!(
+        "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\ncore_sched.force_idle_usec {forced_idle}\n"
+    )
 }
 
 struct CgroupAttrFile {
