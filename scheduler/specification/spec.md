@@ -1973,7 +1973,9 @@ its `TaskCputime`, so an event takes no lock:
 
 `set_task_ids`, `set_task_comm`, `set_task_zombie`: the process layer tells what
 user space calls a task. A kernel task is `ktask/<id>`, the idle task
-`swapper/<cpu>`. `current_info` names the running task in any context.
+`swapper/<cpu>`. `current_info` names the running task in any context, and
+`context_flags(irqs_off)` gives the `common_flags` and `common_preempt_count` of
+a record made here (`tracing_gen_ctx_irq_test`).
 
 The idle path reports `power:cpu_idle` around the wait, with the state's index.
 An event of that path can raise work for the CPU after its last check for work;

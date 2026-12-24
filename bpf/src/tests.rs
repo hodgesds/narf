@@ -2846,6 +2846,7 @@ fn smoke_bpf_jit_gates_two_and_three_refuse_what_they_name() -> TestResult {
         }],
         bare_access_sites: alloc::vec![narf_bpf_verifier::BareAccessSite { insn_index: 0 }],
         typed_load_sites: alloc::vec::Vec::new(),
+        ctx_reads: 0..0,
         subprogs: alloc::vec::Vec::new(),
         uses_arena: arena,
         kfunc_calls: alloc::vec::Vec::new(),

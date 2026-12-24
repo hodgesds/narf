@@ -449,6 +449,32 @@ pub fn current_info() -> TaskInfo {
     info.unwrap_or_else(|| idle_info(narf_lib::percpu::current_cpu()))
 }
 
+/// `tracing_gen_ctx`, in the two bytes that a record has for it: the flags and
+/// `preempt_count`. `irqs_off`: interrupts were masked before the event was
+/// taken up.
+pub fn context_flags(irqs_off: bool) -> (u8, u8) {
+    /// `TRACE_FLAG_*` (`include/linux/trace_events.h`).
+    const IRQS_OFF: u8 = 0x01;
+    const NEED_RESCHED: u8 = 0x04;
+    const HARDIRQ: u8 = 0x08;
+    const SOFTIRQ: u8 = 0x10;
+    let mut flags = 0;
+    for (on, flag) in [
+        (irqs_off, IRQS_OFF),
+        (
+            crate::need_resched_pending(narf_lib::percpu::current_cpu()),
+            NEED_RESCHED,
+        ),
+        (narf_lib::context::in_irq(), HARDIRQ),
+        (crate::cputime::in_softirq(), SOFTIRQ),
+    ] {
+        if on {
+            flags |= flag;
+        }
+    }
+    (flags, crate::stackful::preempt_count().min(0xf) as u8)
+}
+
 /// What user space knows the task `id` as: its pid and tgid in the first pid
 /// namespace.
 pub fn set_task_ids(id: crate::TaskId, pid: u32, tgid: u32) {

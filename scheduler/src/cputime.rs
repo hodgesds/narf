@@ -880,6 +880,11 @@ pub(crate) fn with_running_task(f: impl FnOnce(&TaskCputime)) {
     });
 }
 
+/// Whether this CPU serves a softirq, and is not in an interrupt over it.
+pub(crate) fn in_softirq() -> bool {
+    masked(|| CELLS[this_cpu()].cur.load(Ordering::Relaxed) & CTX_MASK == CTX_SOFTIRQ)
+}
+
 #[inline]
 fn masked<R>(f: impl FnOnce() -> R) -> R {
     narf_lib::sync::without_interrupts(f)
