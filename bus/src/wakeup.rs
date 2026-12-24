@@ -302,8 +302,14 @@ pub fn set_acpi_s2idle_wakeup(on: bool) {
 /// saved the wakeup count. Nothing for a device without a source.
 pub fn acpi_pm_wakeup_event(name: &str) {
     if let Some(device) = acpi_wakeup_device(name) {
-        pm_wakeup_dev_event(device, 0, acpi_s2idle_wakeup());
+        acpi_pm_wakeup_dev_event(device);
     }
+}
+
+/// [`acpi_pm_wakeup_event`] for any device, such as the platform device of an
+/// ACPI button.
+pub fn acpi_pm_wakeup_dev_event(device: WakeupDevice) {
+    pm_wakeup_dev_event(device, 0, acpi_s2idle_wakeup());
 }
 
 /// `device_set_wakeup_enable` for a platform device.

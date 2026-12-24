@@ -79,6 +79,8 @@ pub mod bcm2835_mbox;
 /// `narf_pwm` controller registry by DT phandle.
 pub mod bcm2835_pwm;
 #[cfg(target_arch = "x86_64")]
+mod button_pm;
+#[cfg(target_arch = "x86_64")]
 pub mod buttons;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
 /// on aarch64 platforms, where the embedded controller is reached
@@ -458,6 +460,7 @@ pub fn register_initcalls() {
     });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-buttons", || {
+        button_pm::init();
         buttons::init();
         InitResult::Ok
     });

@@ -15,10 +15,11 @@
 //!   is mandatory on every ACPI-compliant platform.
 //! - **Control-Method** — `PNP0C0C` (power) and `PNP0C0E` (sleep)
 //!   AML devices. The firmware fires `Notify(<dev>, 0x80)` from a
-//!   `_Qxx` handler; we re-evaluate `_PSW` opt-in wake control if
-//!   present. (Notify dispatch lands once the AML evaluator grows
-//!   `Notify` opcode support; today we trust the fixed-hardware
-//!   bits, which every laptop also wires.)
+//!   `_Qxx` or GPE method on a press, and `Notify(<dev>, 0x02)` when
+//!   the button woke the system.
+//!
+//! Every one of these is a wakeup event, and while the buttons are
+//! suspended nothing else ([`crate::button_pm`], `acpi_button_notify`).
 //!
 //! Subscribers can register either coarse (`subscribe_any`) for "any
 //! button press, regardless of source" or per-event (`subscribe_power`,
@@ -31,10 +32,12 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use narf_aml::acpi_scan::{ACPI_BUTTON_HID_POWERF, ACPI_BUTTON_HID_SLEEPF};
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::button_pm;
 use crate::ec::{subscribe_platform_event, PlatformEvent};
 
 /// Which button the press came from.
@@ -80,16 +83,6 @@ pub fn sleep_press_count() -> u64 {
 }
 
 fn dispatch(button: Button) {
-    // A button press is a wake source: if the machine is parked in
-    // s2idle, the press must end the park. Latch before fanning out
-    // to subscribers. The park consumes any latch set before it
-    // begins, so the sleep-button press that *requests* a sleep
-    // (via the power service) cannot instantly end it — the latch
-    // only bites for presses that arrive while parked.
-    narf_power::s2idle::note_wake_event(match button {
-        Button::Power => narf_power::s2idle::WakeSource::PowerButton,
-        Button::Sleep => narf_power::s2idle::WakeSource::SleepButton,
-    });
     match button {
         Button::Power => POWER_PRESSES.fetch_add(1, Ordering::Release),
         Button::Sleep => SLEEP_PRESSES.fetch_add(1, Ordering::Release),
@@ -110,15 +103,30 @@ fn dispatch(button: Button) {
 /// Notify(<button>, 0x80) = press. ACPI 6.5 §9.5.
 const NOTIFY_BUTTON_PRESSED: u64 = 0x80;
 
-fn power_notify(_target: &str, value: u64) {
-    if value == NOTIFY_BUTTON_PRESSED {
-        dispatch(Button::Power);
+/// `acpi_button_notify` for a control-method button.
+pub(crate) fn button_notify(button: Button, target: &str, value: u64) {
+    if !matches!(value, NOTIFY_BUTTON_PRESSED | button_pm::NOTIFY_WAKE) {
+        return;
+    }
+    button_pm::wakeup_event(target);
+    if value == NOTIFY_BUTTON_PRESSED && !narf_aml::buttons::suspended() {
+        dispatch(button);
     }
 }
 
-fn sleep_notify(_target: &str, value: u64) {
-    if value == NOTIFY_BUTTON_PRESSED {
-        dispatch(Button::Sleep);
+fn power_notify(target: &str, value: u64) {
+    button_notify(Button::Power, target, value);
+}
+
+fn sleep_notify(target: &str, value: u64) {
+    button_notify(Button::Sleep, target, value);
+}
+
+/// `acpi_button_notify` for the fixed button with the id `hid`.
+fn fixed_button_event(button: Button, hid: &str) {
+    button_pm::fixed_wakeup_event(hid);
+    if !narf_aml::buttons::suspended() {
+        dispatch(button);
     }
 }
 
@@ -153,8 +161,8 @@ pub fn init() {
 
     if !SUBSCRIBED_TO_EC.swap(true, Ordering::AcqRel) {
         subscribe_platform_event(|event| match event {
-            PlatformEvent::PowerButton => dispatch(Button::Power),
-            PlatformEvent::SleepButton => dispatch(Button::Sleep),
+            PlatformEvent::PowerButton => fixed_button_event(Button::Power, ACPI_BUTTON_HID_POWERF),
+            PlatformEvent::SleepButton => fixed_button_event(Button::Sleep, ACPI_BUTTON_HID_SLEEPF),
             _ => {}
         });
     }

@@ -2962,15 +2962,13 @@ kernel_test_in!(
 
 // ── Power-service composition (#868) ───────────────────────────────
 
-/// Park-step hook for the composition smoke: model a wake source
-/// firing while the CPU is parked. Latching on the first step
-/// means the park loop observes the event before its first real
-/// halt — the harness arms no periodic clockevent on this path,
-/// so a real halt could sleep past the idle-kill (the hazard
-/// `s2idle`'s bounded test entry documents).
+/// Park-step hook for the composition smoke: model a wakeup before the
+/// CPU halts. The loop sees it on the way into its first halt, so none
+/// happens: the harness arms no periodic clockevent on this path, and a
+/// real halt could sleep past the idle-kill.
 #[cfg(feature = "kernel-test")]
 fn composition_park_step_latch() {
-    narf_power::s2idle::note_wake_event(narf_power::s2idle::WakeSource::TestInjected);
+    narf_bus::wakeup_count::pm_system_wakeup();
 }
 
 /// Registered wrapper for the composition smoke. The body's

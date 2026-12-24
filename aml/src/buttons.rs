@@ -183,8 +183,9 @@ pub fn current_lid_state() -> Option<bool> {
 
 /// Re-evaluate `_LID` on the discovered lid device, update cache,
 /// and dispatch [`ButtonEvent::LidOpened`] / [`ButtonEvent::LidClosed`]
-/// when the state changes. No-op when no lid device was found.
-fn refresh_lid_state() {
+/// when the state changes. No-op when no lid device was found. Also what the
+/// resume from a system sleep does (`acpi_button_resume`).
+pub fn refresh_lid_state() {
     let path = {
         let g = LID_PATH.lock();
         match g.as_ref() {
@@ -247,7 +248,7 @@ static SLEEP_PRESSES: AtomicU8 = AtomicU8::new(0);
 
 /// Notify handler installed on every PNP0C0C device.
 fn power_notify_handler(_target: &str, value: u64) {
-    if value == NOTIFY_BUTTON_OR_LID {
+    if value == NOTIFY_BUTTON_OR_LID && !suspended() {
         POWER_PRESSES.fetch_add(1, Ordering::AcqRel);
         fan_out(ButtonEvent::PowerPressed);
     }
@@ -255,10 +256,24 @@ fn power_notify_handler(_target: &str, value: u64) {
 
 /// Notify handler installed on every PNP0C0E device.
 fn sleep_notify_handler(_target: &str, value: u64) {
-    if value == NOTIFY_BUTTON_OR_LID {
+    if value == NOTIFY_BUTTON_OR_LID && !suspended() {
         SLEEP_PRESSES.fetch_add(1, Ordering::AcqRel);
         fan_out(ButtonEvent::SleepPressed);
     }
+}
+
+/// `button->suspended`: the button's device is suspended.
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// `acpi_button_suspend` and `acpi_button_resume`.
+pub fn set_suspended(suspended: bool) {
+    SUSPENDED.store(suspended, Ordering::Release);
+}
+
+/// Whether the buttons are suspended. A press then wakes the system and is not
+/// reported as a key.
+pub fn suspended() -> bool {
+    SUSPENDED.load(Ordering::Acquire)
 }
 
 /// Read accumulated power-button press count and clear it. The
@@ -393,6 +408,7 @@ pub fn __reset_for_test() {
     *LID_STATE.lock() = None;
     POWER_PRESSES.store(0, Ordering::Release);
     SLEEP_PRESSES.store(0, Ordering::Release);
+    SUSPENDED.store(false, Ordering::Release);
     narf_event_bus::__registry_reset_for_test();
 }
 

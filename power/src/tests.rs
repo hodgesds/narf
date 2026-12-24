@@ -864,12 +864,12 @@ fn s2idle_fixture_reset() -> crate::device_pm::TestRegistryGuard {
     registry
 }
 
-/// Park-step hook: latch a wake event on the third park iteration —
+/// Park-step hook: raise a wakeup on the third park iteration —
 /// a wake source firing while the CPU is parked.
 fn s2idle_hook_wake_on_third_step() {
     let n = S2IDLE_HOOK_STEPS.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
     if n == 3 {
-        crate::s2idle::note_wake_event(crate::s2idle::WakeSource::TestInjected);
+        narf_bus::wakeup_count::pm_system_wakeup();
     }
 }
 
@@ -882,7 +882,7 @@ fn s2idle_hook_record_phase() {
 
 /// Park-step hook: try to start a second sleep transition from
 /// inside the park (must be refused — the transition is claimed),
-/// then latch a wake event so the outer park can exit. The bounded
+/// then raise a wakeup so the outer park can exit. The bounded
 /// entry reaches the claim on aarch64 too, where the production one
 /// refuses the state first.
 fn s2idle_hook_reenter() {
@@ -896,7 +896,7 @@ fn s2idle_hook_reenter() {
             S2IDLE_HOOK_REENTRANT.store(2, core::sync::atomic::Ordering::SeqCst);
         }
     }
-    crate::s2idle::note_wake_event(crate::s2idle::WakeSource::TestInjected);
+    narf_bus::wakeup_count::pm_system_wakeup();
 }
 
 fn smoke_s2idle_unarmed_walks_phases() -> TestResult {
@@ -928,7 +928,7 @@ kernel_test_in!("power/s2idle", smoke_s2idle_unarmed_walks_phases);
 
 fn smoke_s2idle_wake_event_resumes() -> TestResult {
     // Armed, and a wake source fires while parked (the step hook
-    // latches it on the third iteration): the park exits via the
+    // raises it on the third iteration): the park exits via the
     // wake, the resume fan-out runs, and the call returns Ok.
     // Entered through the bounded test entry so the fixture
     // exercises the shared machinery on aarch64 too, where the
@@ -953,9 +953,6 @@ fn smoke_s2idle_wake_event_resumes() -> TestResult {
     {
         return TestResult::Fail("s2idle stats do not record one woken park");
     }
-    if crate::s2idle::last_wake_source() != Some(crate::s2idle::WakeSource::TestInjected) {
-        return TestResult::Fail("wake source was not recorded");
-    }
     if S2IDLE_DEV_SUSPENDS.load(core::sync::atomic::Ordering::SeqCst) != 1
         || S2IDLE_DEV_RESUMES.load(core::sync::atomic::Ordering::SeqCst) != 1
     {
@@ -963,9 +960,6 @@ fn smoke_s2idle_wake_event_resumes() -> TestResult {
     }
     if crate::suspend::current_phase() != crate::SuspendPhase::Idle {
         return TestResult::Fail("phase did not return to Idle after s2idle resume");
-    }
-    if crate::s2idle::wake_event_pending() {
-        return TestResult::Fail("wake latch left set after resume");
     }
     TestResult::Pass
 }
@@ -1180,8 +1174,7 @@ kernel_test_in!("power/s2idle", smoke_s2idle_supported_on_x86_64);
 fn smoke_s2idle_unsupported_on_aarch64() -> TestResult {
     // aarch64 has no allowlistable wake source yet: the wake
     // allowlist is empty there, so a park's IRQ snapshot masks
-    // every SPI (INTID 32..=255) and the wake latch — whose only
-    // setters are IRQ handlers — could never be set during a
+    // every SPI (INTID 32..=255), and nothing could end a
     // production (unbounded) park. s2idle must therefore fail
     // closed on aarch64: report unsupported, refuse even an
     // armed production request with NotImplemented (never enter

@@ -31,6 +31,12 @@ pub trait Backend {
     /// returns a non-{0,1} value (state unknown — report nothing
     /// rather than guess, the `lid.rs` rule).
     fn read_lid_closed(&self, lid_path: &str) -> Option<bool>;
+    /// Whether the buttons are suspended (`button->suspended`): a press then
+    /// only wakes the system. LINUX-GAP: a loadable module is not told of a
+    /// suspend, so it reports the press.
+    fn suspended(&self) -> bool {
+        false
+    }
 }
 
 /// Cached lid state: 0 unknown, 1 open, 2 closed. A `u8` atomic so
@@ -61,12 +67,13 @@ pub fn refresh_lid<B: Backend>(backend: &B, lid_path: &str) -> bool {
 /// Notify(0x80) is an event; every other value is firmware noise
 /// for this driver. Buttons report a press+release pair (a
 /// control-method button has no release notify — Linux synthesizes
-/// the same pair, `acpi_button_notify`).
+/// the same pair, `acpi_button_notify`), and nothing while suspended.
 pub fn on_notify<B: Backend>(backend: &B, kind: Kind, path: &str, value: u64) {
     if value != NOTIFY_EVENT {
         return;
     }
     match kind.key_code() {
+        Some(_) if backend.suspended() => {}
         Some(code) => {
             let _ = backend.report_key(code, true);
             let _ = backend.report_key(code, false);

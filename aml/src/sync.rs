@@ -304,6 +304,21 @@ pub(crate) fn contention_yield() {
     nesting.store(false, Ordering::Release);
 }
 
+/// Wait until `done`, at most `timeout_ms`, while this CPU's other tasks go on
+/// as they do in the wait for an AML mutex: for a caller that has to see AML
+/// work of other tasks finished. Returns whether it is.
+pub fn wait_for_tasks(timeout_ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    narf_scheduler::responsive_spin_until(
+        || {
+            done() || {
+                contention_yield();
+                false
+            }
+        },
+        narf_time::Deadline::after_ms(timeout_ms),
+    )
+}
+
 fn wait_until(
     timeout_ms: u16,
     deadline: narf_time::Deadline,

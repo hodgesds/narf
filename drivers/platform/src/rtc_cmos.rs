@@ -43,7 +43,6 @@ use narf_filesystem::rtc_class::{
 };
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
-use narf_power::s2idle::{self, WakeSource};
 
 const EIO: i32 = 5;
 const ETIMEDOUT: i32 = 110;
@@ -400,7 +399,6 @@ pub fn rtc_handler() {
     let device = WakeupDevice::Platform(DEVICE);
     if wakeup::device_may_wakeup(device) {
         wakeup::pm_wakeup_hard_event(device);
-        s2idle::note_wake_event(WakeSource::RtcAlarm);
     }
 }
 

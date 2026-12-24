@@ -51,6 +51,7 @@ use narf_aml::ec::{CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
 use narf_aml::ec_transaction::{self, transaction, EcPorts};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::acpi_work;
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -177,7 +178,7 @@ pub fn init() {
     narf_aml::oregion::set_ec_global_lock(global_lock);
     // `acpi_ec_sys_init`: `ec/ec0` for a real EC (`first_ec`) only.
     if real {
-        *DEBUGFS_GPE.lock() = Some((gpe, global_lock));
+        *FIRST_EC.lock() = Some((gpe, global_lock));
         debugfs::register(gpe, global_lock);
     }
 
@@ -197,14 +198,14 @@ pub fn init() {
 }
 
 /// The GPE and `global_lock` of the real EC [`init`] found
-/// (`first_ec->gpe`, `first_ec->global_lock`), for debugfs.
-static DEBUGFS_GPE: IrqSafeSpinLock<Option<(Option<u32>, bool)>> = IrqSafeSpinLock::new(None);
+/// (`first_ec->gpe`, `first_ec->global_lock`).
+static FIRST_EC: IrqSafeSpinLock<Option<(Option<u32>, bool)>> = IrqSafeSpinLock::new(None);
 
 /// Recreate `/sys/kernel/debug/ec` for the EC [`init`] found, after a test
 /// replaced it.
 #[cfg(feature = "kernel-test")]
 fn reregister_debugfs() {
-    let found = *DEBUGFS_GPE.lock();
+    let found = *FIRST_EC.lock();
     if let Some((gpe, global_lock)) = found {
         debugfs::register(gpe, global_lock);
     }
@@ -212,6 +213,11 @@ fn reregister_debugfs() {
 
 #[path = "ec_debugfs.rs"]
 mod debugfs;
+
+/// Suspend-to-idle: what wakes the machine, and the EC's events meanwhile.
+#[cfg(target_arch = "x86_64")]
+#[path = "ec_s2idle.rs"]
+mod s2idle;
 
 /// Scopes owning real EC regions under one controller, never unrelated AML
 /// initializers or another controller's regions. The controller's own _REG
@@ -492,21 +498,6 @@ where
 }
 
 fn notify(event: PlatformEvent) {
-    // Every SCI-funneled event is a wake source for a parked
-    // s2idle CPU (the SCI is the one vector the park leaves
-    // unmasked — see `narf_power::s2idle::wake_irq_allowlist`), so
-    // latch it here, at the funnel, before fanning out. Latching
-    // first means a more specific subscriber-side latch (the lid
-    // driver, the button drivers) runs afterwards and wins
-    // `last_wake_source`. The latch is two atomic stores — safe in
-    // every context `notify` runs in.
-    let source = match event {
-        PlatformEvent::PowerButton => narf_power::s2idle::WakeSource::PowerButton,
-        PlatformEvent::SleepButton => narf_power::s2idle::WakeSource::SleepButton,
-        PlatformEvent::EcQuery(_) => narf_power::s2idle::WakeSource::EmbeddedController,
-        PlatformEvent::UnclaimedGpe(_) => narf_power::s2idle::WakeSource::Other,
-    };
-    narf_power::s2idle::note_wake_event(source);
     // Fixed-event subscribers (the KABI button leaf): forward the
     // drained PWRBTN/SLPBTN bit to the acpi/events registry, the
     // same funnel the builtin subscribers below observe. Task
@@ -596,9 +587,8 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) -> bool {
                 continue;
             }
             handled = true;
-            // A parked executor cannot run deferred AML/notify. The real
-            // platform wake lease's atomic observer must latch here, while
-            // SCI is still deliverable through the s2idle IRQ allowlist.
+            // The wake lease's atomic observer must see the event here: a
+            // suspend may look at it before the drain task can run.
             narf_power::pci_wake::note_gpe_irq(gpe_num);
             // Record for the drain task (GPEs 0..127 only;
             // higher numbers are exotic and unsupported here).
@@ -644,9 +634,43 @@ fn drain_pm1_task(bits: u64) {
 #[cfg(not(target_arch = "x86_64"))]
 fn drain_pm1_task(_bits: u64) {}
 
-/// Async task: dequeue pending PM1 + GPE events and process them
-/// from non-IRQ context where sleepable allocation is allowed.
-/// Spawned once by `init_sci`; runs indefinitely.
+/// Whether an SCI left work for [`drain_events`].
+fn events_pending() -> bool {
+    PENDING_PM1.load(Ordering::Acquire) != 0
+        || PENDING_GPES
+            .iter()
+            .any(|word| word.load(Ordering::Acquire) != 0)
+        || UPDATE_GPES.load(Ordering::Acquire)
+}
+
+/// Dequeue the pending PM1 and GPE events and process them, outside IRQ
+/// context, where sleepable allocation is allowed: `kacpid`'s and
+/// `kec_query`'s work. The drain task runs it, and suspend-to-idle itself while
+/// it holds the ACPI work ([`s2idle`]).
+fn drain_events() {
+    if UPDATE_GPES.swap(false, Ordering::AcqRel) {
+        update_all_gpes();
+    }
+
+    // Drain PM1 fixed events.
+    let pm1 = PENDING_PM1.swap(0, Ordering::AcqRel);
+    if pm1 != 0 {
+        drain_pm1_task(pm1);
+    }
+
+    // Drain GPE bits.
+    for (word, gpe) in PENDING_GPES.iter().enumerate() {
+        let bits = gpe.swap(0, Ordering::AcqRel);
+        for bit in 0..64u32 {
+            if bits & (1 << bit) != 0 {
+                serve_gpe(word as u32 * 64 + bit);
+            }
+        }
+    }
+}
+
+/// Async task: wait for events and process them. Spawned once by `init_sci`;
+/// runs indefinitely.
 async fn sci_drain_task() {
     loop {
         // Park the task until the SCI ISR (or __test_dispatch_*)
@@ -656,12 +680,9 @@ async fn sci_drain_task() {
             // any stale waker from a previous poll round.
             *SCI_DRAIN_WAKER.lock() = Some(cx.waker().clone());
             // If work is already pending (e.g. ISR fired before we
-            // registered the waker), resolve immediately.
-            if PENDING_PM1.load(Ordering::Acquire) != 0
-                || PENDING_GPES[0].load(Ordering::Acquire) != 0
-                || PENDING_GPES[1].load(Ordering::Acquire) != 0
-                || UPDATE_GPES.load(Ordering::Acquire)
-            {
+            // registered the waker), resolve immediately. While a suspend
+            // holds the work, its end wakes this task.
+            if events_pending() && !acpi_work::held() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -669,24 +690,8 @@ async fn sci_drain_task() {
         })
         .await;
 
-        if UPDATE_GPES.swap(false, Ordering::AcqRel) {
-            update_all_gpes();
-        }
-
-        // Drain PM1 fixed events.
-        let pm1 = PENDING_PM1.swap(0, Ordering::AcqRel);
-        if pm1 != 0 {
-            drain_pm1_task(pm1);
-        }
-
-        // Drain GPE bits.
-        for (word, gpe) in PENDING_GPES.iter().enumerate() {
-            let bits = gpe.swap(0, Ordering::AcqRel);
-            for bit in 0..64u32 {
-                if bits & (1 << bit) != 0 {
-                    serve_gpe(word as u32 * 64 + bit);
-                }
-            }
+        if let Some(_guard) = acpi_work::enter() {
+            drain_events();
         }
     }
 }
@@ -877,15 +882,18 @@ fn update_all_gpes() {
         return;
     }
     let _ = writeln!(narf_console::Writer, "  acpi-ec: enabled {enabled} GPEs");
-    narf_lib::sync::without_interrupts(|| {
-        for block in [narf_acpi::gpe0_block(), narf_acpi::gpe1_block()]
-            .into_iter()
-            .flatten()
-        {
-            record_gpe_bits_irq(block);
-        }
-    });
+    narf_lib::sync::without_interrupts(record_gpes_irq);
     wake_drain_task();
+}
+
+/// [`record_gpe_bits_irq`] for both blocks, with interrupts disabled.
+fn record_gpes_irq() -> bool {
+    [narf_acpi::gpe0_block(), narf_acpi::gpe1_block()]
+        .into_iter()
+        .flatten()
+        .fold(false, |handled, block| {
+            record_gpe_bits_irq(block) || handled
+        })
 }
 
 /// `narf_aml::gpe`'s table-load hook. It runs inside an evaluation, so the
@@ -907,6 +915,8 @@ pub fn enable_gpes() {
             narf_aml::gpe::enable_button_gpe(&device.path);
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    s2idle::setup_ixx_gpes();
     narf_aml::gpe::set_load_hook(gpes_changed);
 }
 
@@ -1005,12 +1015,7 @@ pub fn dispatch_sci() -> bool {
     // Record + clear PM1 fixed events.
     let mut handled = record_pm1_irq();
     // Record GPE block bits and turn them off.
-    if let Some(b) = narf_acpi::gpe0_block() {
-        handled |= record_gpe_bits_irq(b);
-    }
-    if let Some(b) = narf_acpi::gpe1_block() {
-        handled |= record_gpe_bits_irq(b);
-    }
+    handled |= record_gpes_irq();
     // acpi_irq: acpi_irq_handled / acpi_irq_not_handled.
     narf_acpi::events::sci_count(handled);
     wake_drain_task();
@@ -1204,6 +1209,7 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         if let Some(b) = ec_gpe_bit {
             narf_scheduler::spawn(ec_resync_task(b as u32));
         }
+        s2idle::register();
         crate::acpi_interrupts::publish();
     }
 }

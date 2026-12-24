@@ -420,6 +420,21 @@ pub(crate) fn set_phase(phase: SuspendPhase) {
     PHASE.store(phase as u8, Ordering::Release);
 }
 
+/// `PM_SUSPEND_FLAG_NO_PLATFORM`.
+static NO_PLATFORM: AtomicBool = AtomicBool::new(false);
+
+/// `pm_set_suspend_no_platform`, for the length of a suspend-to-idle.
+pub(crate) fn set_no_platform(on: bool) {
+    NO_PLATFORM.store(on, Ordering::Release);
+}
+
+/// `pm_suspend_no_platform()`: the transition in progress is suspend-to-idle, so
+/// no firmware takes the machine over and devices keep what it does not turn
+/// off. Every other one is ACPI's, `pm_suspend_via_firmware()`.
+pub fn pm_suspend_no_platform() -> bool {
+    NO_PLATFORM.load(Ordering::Acquire)
+}
+
 /// Snapshot the current phase.
 #[inline]
 pub fn current_phase() -> SuspendPhase {

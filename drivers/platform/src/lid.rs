@@ -8,18 +8,13 @@
 //!   <https://uefi.org/specs/ACPI/>
 //!
 //! The lid is a binary "open/closed" switch. Its state is queried via
-//! the device's `_LID` method (returns 0 for closed, 1 for open).
-//! Lid transitions are reported as Notify(0x80) events delivered
-//! through the platform's SCI/GPE path; this driver subscribes to the
-//! [`PlatformEvent::EcQuery`] feed so the EC's `_Qxx` handler — which
-//! the firmware writes to call `Notify(\_SB.LID, 0x80)` — wakes our
-//! state cache and fires user-installed subscribers.
+//! the device's `_LID` method (returns 0 for closed, 1 for open). The
+//! firmware reports a change with `Notify(<lid>, 0x80)`, from the method
+//! of the EC's query or of the lid's GPE. This driver then evaluates
+//! `_LID` and emits a [`LidEvent`] when the cached value changed.
 //!
-//! Today the namespace's `Notify(...)` opcode is parsed but not yet
-//! evaluated, so we close the loop by **re-evaluating `_LID`** on
-//! every EC query and emitting [`LidEvent`]s when the cached value
-//! changes. Once `Notify` lands, lid devices register a per-target
-//! callback directly.
+//! A lid that is open at such a notify is a wakeup event
+//! (`acpi_lid_update_state`, [`crate::button_pm`]).
 
 extern crate alloc;
 
@@ -28,14 +23,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
 use narf_lib::sync::IrqSafeSpinLock;
-
-use crate::ec::{subscribe_platform_event, PlatformEvent};
 
 /// Lid state.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -115,7 +108,6 @@ type LidSubscriber = Box<dyn Fn(LidEvent) + Send + Sync + 'static>;
 
 static LIDS: IrqSafeSpinLock<Vec<Arc<LidDevice>>> = IrqSafeSpinLock::new(Vec::new());
 static SUBSCRIBERS: IrqSafeSpinLock<Vec<LidSubscriber>> = IrqSafeSpinLock::new(Vec::new());
-static SUBSCRIBED_TO_EC: AtomicBool = AtomicBool::new(false);
 
 /// All discovered lid devices.
 pub fn lids() -> Vec<Arc<LidDevice>> {
@@ -128,27 +120,34 @@ pub fn subscribe<F: Fn(LidEvent) + Send + Sync + 'static>(cb: F) {
 }
 
 fn notify(event: LidEvent) {
-    // Opening the lid is the wake event — latch it for a parked
-    // s2idle CPU before fanning out. A close is deliberately not
-    // latched: it is the event that *requests* suspend (via the
-    // power service's lid policy), not a reason to end a park.
-    if let LidEvent::Opened = event {
-        narf_power::s2idle::note_wake_event(narf_power::s2idle::WakeSource::Lid);
-    }
     let subs = SUBSCRIBERS.lock();
     for s in subs.iter() {
         s(event);
     }
 }
 
-fn refresh_all() {
+/// `acpi_lid_update_state(button, signal_wakeup)`: re-read one lid, and with
+/// `signal_wakeup` report an open one as a wakeup event.
+fn update_state(lid: &LidDevice, signal_wakeup: bool) {
+    let (state, event) = lid.refresh();
+    if signal_wakeup && state == LidState::Open {
+        crate::button_pm::wakeup_event(&lid.path);
+    }
+    if let Some(e) = event {
+        notify(e);
+    }
+}
+
+fn update_all(signal_wakeup: bool) {
     let lids = LIDS.lock().clone();
     for lid in lids {
-        let (_, event) = lid.refresh();
-        if let Some(e) = event {
-            notify(e);
-        }
+        update_state(&lid, signal_wakeup);
     }
+}
+
+/// Re-read every lid after a system sleep (`acpi_button_resume`).
+pub(crate) fn resume() {
+    update_all(false);
 }
 
 fn lid_notify(target: &str, value: u64) {
@@ -161,22 +160,18 @@ fn lid_notify(target: &str, value: u64) {
     let lids = LIDS.lock().clone();
     for lid in lids {
         if lid.path == target {
-            let (_, event) = lid.refresh();
-            if let Some(e) = event {
-                notify(e);
-            }
+            update_state(&lid, true);
             return;
         }
     }
     // Path mismatch (rare — namespace canonicalisation drift). Fall
     // back to refreshing every registered lid.
-    refresh_all();
+    update_all(true);
 }
 
-/// Walk the AML namespace, register every PNP0C0D as a lid device,
-/// subscribe to the EC platform event feed. Convertible laptops
-/// list two lid devices (one per panel); we register all of them
-/// so subscribers are notified on either transition.
+/// Walk the AML namespace and register every PNP0C0D as a lid device.
+/// Convertible laptops list two lid devices (one per panel); we register
+/// all of them so subscribers are notified on either transition.
 pub fn init() {
     let mut count = 0u32;
     for dev in find_all_devices_by_hid("PNP0C0D") {
@@ -201,19 +196,6 @@ pub fn init() {
         "  acpi-lid: {} device(s) registered",
         count
     );
-
-    if !SUBSCRIBED_TO_EC.swap(true, Ordering::AcqRel) {
-        subscribe_platform_event(|event| {
-            // Any EC query may have triggered Notify(LID, 0x80); the
-            // cheapest correct response without a full Notify
-            // evaluator is to re-read `_LID` on every EC event.
-            // Power/sleep buttons don't touch lid state, so we ignore
-            // them.
-            if let PlatformEvent::EcQuery(_) = event {
-                refresh_all();
-            }
-        });
-    }
 }
 
 /// Test helper: drain registry + subscribers.
@@ -221,5 +203,4 @@ pub fn init() {
 pub fn __test_reset() {
     LIDS.lock().clear();
     SUBSCRIBERS.lock().clear();
-    SUBSCRIBED_TO_EC.store(false, Ordering::Release);
 }

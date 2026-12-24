@@ -8,8 +8,8 @@
 //!
 //! Syscore ops are the platform/system devices that must suspend
 //! after every regular device and resume before any of them:
-//! interrupt controllers, timekeeping, IOMMU. Both suspend cores
-//! (S3 and s2idle) run [`syscore_suspend`] after the platform
+//! interrupt controllers, timekeeping, IOMMU. The S3 suspend core
+//! runs [`syscore_suspend`] after the platform
 //! prepare and before the platform-off step, and
 //! [`syscore_resume`] on every exit from that point, before the
 //! device resume fan-out. That phase is what makes the
@@ -28,9 +28,8 @@
 //! [`register_builtin_ops`]. Timekeeping and the IRQ mask
 //! snapshot stay hand-sequenced inside the platform steps for
 //! the reasons recorded there (AML may sleep and needs the
-//! clock; the s2idle latch clear must sit immediately before
-//! the park) — migrating them is the remainder, not a silent
-//! omission.
+//! clock) — migrating them is the remainder, not a silent
+//! omission. Suspend-to-idle has no syscore phase, as in Linux.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};

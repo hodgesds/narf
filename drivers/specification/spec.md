@@ -969,6 +969,37 @@ function (and each root bus's host bridge `pci<seg>:<bus>`) to its
 companion: `acpi_find_child_device` by `_ADR` at each hop from the PCI root
 whose `_SEG` / `_BBN` names the root bus, never running AML.
 
+### 3.16 ACPI events in suspend-to-idle (`narf_drivers_platform::{ec, buttons, lid}`)
+
+`ec_s2idle.rs` registers `narf_power::s2idle::S2idleOps` once the SCI handler is
+installed (`acpi_s2idle_ops`):
+
+- `prepare`: the SCI becomes a wake interrupt; only the wake GPEs stay on (the
+  EC's among them on a machine with an LPS0 device, and those of the devices
+  that may wake); the suspend path takes over the deferred ACPI work.
+- `wake` (`acpi_s2idle_wake`): a wakeup that is not the SCI's, a latched fixed
+  event (power button, sleep button, RTC alarm) and a latched GPE that is not
+  the EC's end the sleep. Otherwise the wakeup is taken back, the EC's events
+  are fetched and their `_Qxx` methods run in the loop itself. If one of the
+  drivers notified there reports a wakeup event, the sleep ends; if none does,
+  as for the battery, the charger and temperatures, the SCI is armed again.
+- `restore`: what the SCI still has is handled, then the run-time GPEs are on
+  again and the drain task gets its work back.
+
+`acpi.ec_no_wakeup` (0644, also set by Linux's DMI list) keeps the EC's GPE off
+for the sleep. On a machine without an EC the first GPE with a `\_GPE._Ixx`
+method takes the EC's part (`acpi_setup_ixx_gpes`). LINUX-GAP: there is no
+`acpi_register_wakeup_handler`, as no driver shares the SCI's line.
+
+Each button and lid has a platform device bound to `acpi-button`, with a
+`power/wakeup` file that is `enabled` by default (`button_pm`). A press
+(`Notify` 0x80 or a fixed event), a wake notification (0x02) and a lid that
+reads open at a notification are wakeup events. While the buttons are suspended a
+press is only that: no key, no count, no subscriber. On resume the power button
+reports `KEY_WAKEUP` and every lid is read again. LINUX-GAP: `KEY_WAKEUP` goes
+to the one "Power Button" input device, and the `acpi-input` module build is
+not told of a suspend, so it still reports the press that woke the machine.
+
 ## 4. ABI versioning
 
 Modelled directly on `userspace/syscall.rs`'s syscall versioning

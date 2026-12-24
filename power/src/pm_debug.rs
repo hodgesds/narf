@@ -288,7 +288,10 @@ pub fn suspend_test(level: PmTestLevel) -> bool {
         // in this spot also just waits out the observation window.
         let deadline =
             narf_time::wall::monotonic_ns().saturating_add(delay_ms.saturating_mul(1_000_000));
-        while narf_time::wall::monotonic_ns() < deadline {
+        // A wakeup ends the wait early.
+        while narf_time::wall::monotonic_ns() < deadline
+            && !narf_bus::wakeup_count::pm_wakeup_pending()
+        {
             narf_scheduler::sleep_pumps::run();
             core::hint::spin_loop();
         }

@@ -6415,7 +6415,21 @@ pub fn add_rtc_device(name: &'static str) {
     let path = format!("devices/platform/{name}");
     class_device_register(class_register("rtc"), "rtc0")
         .add_symlink("device", format!("../../../{path}"));
-    platform_device_add(&device, &path, name, name);
+    platform_device_add(&device, &path, name, name, &format!("platform:{name}"));
+}
+
+/// The platform device of a fixed ACPI button (`LNXPWRBN:00`, `LNXSLPBN:00`),
+/// which has no namespace object ([`acpi_bus::acpi_platform_device`] is for the
+/// buttons that have one). `name` is its `dev_name`, `hid` its id.
+pub fn add_acpi_fixed_button(name: &'static str, hid: &str) {
+    let platform = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "platform");
+    platform_device_add(
+        &get_or_create_child(&platform, name),
+        &format!("devices/platform/{name}"),
+        name,
+        "acpi-button",
+        &format!("acpi:{hid}:"),
+    );
 }
 
 /// The `alarmtimer` platform device that `alarmtimer_rtc_add_device` makes for
@@ -6430,14 +6444,21 @@ pub fn add_alarmtimer_device(name: &'static str) {
         &format!("class/rtc/rtc0/{name}"),
         name,
         "alarmtimer",
+        "platform:alarmtimer",
     );
 }
 
 /// `device_add` for a platform device that may wake the system, at `path` below
 /// `/sys` and bound to `driver`: its files, and its links to the platform bus and
 /// the driver and theirs to it. `name` is its `dev_name`.
-fn platform_device_add(device: &Arc<Kobject>, path: &str, name: &'static str, driver: &str) {
-    let modalias = format!("platform:{driver}\n");
+fn platform_device_add(
+    device: &Arc<Kobject>,
+    path: &str,
+    name: &'static str,
+    driver: &str,
+    modalias: &str,
+) {
+    let modalias = format!("{modalias}\n");
     let uevent = format!("DRIVER={driver}\nMODALIAS={modalias}");
     kobject_add_attr(device, "modalias", move || modalias.clone());
     add_writable_uevent(device, uevent);

@@ -269,12 +269,14 @@ pub fn update_all_gpes() -> u32 {
 
 /// For a button's or lid's device: if its wake GPE has a method, enable the
 /// GPE, since its method also reports the button while the system runs
-/// (`acpi_enable_gpe_cond(gpe, ACPI_GPE_DISPATCH_METHOD)` in
-/// `acpi_button_probe`). Returns whether it did.
+/// (`acpi_button_probe`). Returns whether it did.
 pub fn enable_button_gpe(device: &str) -> bool {
-    let Some(gpe_num) = wake_gpe(&alloc::format!("{device}._PRW")) else {
-        return false;
-    };
+    wake_gpe(&alloc::format!("{device}._PRW")).is_some_and(enable_gpe_with_method)
+}
+
+/// `acpi_enable_gpe_cond(gpe, ACPI_GPE_DISPATCH_METHOD)`: enable the GPE if it
+/// has a method. Returns whether it did.
+pub fn enable_gpe_with_method(gpe_num: u32) -> bool {
     let has_method = HANDLERS
         .lock()
         .iter()

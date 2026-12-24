@@ -12,7 +12,7 @@
 //! `drivers/acpi/button.c` exposes, which NARF's builtin
 //! `lid.rs`/`buttons.rs` previously fed only to the power service.
 //! Those drivers keep owning the power-service subscribers and the
-//! s2idle wake latch; this leaf adds the input reporting, in both
+//! wakeup events; this leaf adds the input reporting, in both
 //! builds, from one shared state machine.
 //!
 //! The builtin backend (`builtin.rs`) calls AML and `narf-input`

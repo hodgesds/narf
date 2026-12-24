@@ -47,32 +47,34 @@
 //! - **No `\_PTS`, no FACS waking vector, no PM1 write.** There is
 //!   no firmware sleep transition to prepare or trigger — that
 //!   absence is the point of the state.
-//! - **Wake is a latched event, not a vector return.** Wake sources
-//!   surface as ordinary interrupts on this platform; their
-//!   handlers call [`note_wake_event`] and the park loop observes
-//!   the latch. Under the park's IRQ mask only handlers that can
-//!   still run can latch, so the deliverable wake set is exactly
-//!   the SCI-funneled sources — the fixed power/sleep buttons, the
-//!   RTC's alarm and the EC/lid GPEs. (A discrete RTC IRQ has its
-//!   own vector, which the mask leaves masked, so it cannot wake a
-//!   park.) The mask snapshot and its allowlist are the S3 entry's
-//!   too, where they let an event end the suspend up to the last
-//!   moment. Here the CPU stays powered, so the SCI handler *is*
-//!   the wake path (see [`wake_irq_allowlist`]).
-//! - **A hard wakeup event is kept.** The park starts with a clean
-//!   latch, but a device's `pm_wakeup_hard_event` at any time since
-//!   the suspend began ends it
+//! - **Wake is an interrupt, not a vector return.** From the devices'
+//!   noirq suspend on, every line armed with `enable_irq_wake` ends the
+//!   sleep and runs no handler (`narf_interrupts::wake`); the other lines
+//!   are masked. The ACPI SCI is one of the armed lines, so the power
+//!   button, the lid, the embedded controller and the RTC's alarm all
+//!   come through it.
+//! - **The platform decides whether to wake.** An SCI is often no reason
+//!   to: the embedded controller reports the battery, the charger and
+//!   temperatures as well. The loop ([`s2idle_loop`]) asks the platform's
+//!   `wake` ([`S2idleOps`]) before each halt. That handles the event in
+//!   the loop itself, since no task runs here, and says whether to go
+//!   back to sleep.
+//! - **A hard wakeup event is kept.** A device's `pm_wakeup_hard_event` at
+//!   any time since the suspend began ends the sleep
 //!   ([`narf_bus::wakeup_count::pm_wakeup_pending`]): an RTC alarm
 //!   that goes off while the devices suspend must not be slept
 //!   through.
 //!
-//! Platform scope: that wake model is x86_64's. An aarch64 park
-//! would mask every SPI and — the latch's only setters being IRQ
-//! handlers — could never observe a wake event, so
-//! [`s2idle_supported`] reports the state unavailable there until
-//! an aarch64 wake source exists (#868). The shared park
-//! machinery is arch-neutral and stays exercised on aarch64 by
-//! the bounded test entry; no production park is offered there.
+//! The order is Linux's `suspend_enter`: the devices' late suspend, the
+//! platform's `prepare`, their noirq suspend, the LPS0 entry, the `platform`
+//! test level, the loop, and all of it back in reverse. LINUX-GAP: Linux
+//! keeps every CPU online and idle; NARF stops the others for the loop.
+//!
+//! Platform scope: that wake model is x86_64's. No aarch64 wake line
+//! exists, so [`s2idle_supported`] reports the state unavailable there
+//! until one does (#868). The shared park machinery is arch-neutral and
+//! stays exercised on aarch64 by the bounded test entry; no production
+//! park is offered there.
 //!
 //! Task freezing: [`suspend_to_idle_async`], the entry behind
 //! `/sys/power/state`, freezes the tasks first, as the S3 one does
@@ -86,13 +88,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, NoopOp};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::suspend::{self, SuspendError, SuspendPhase};
 use crate::Power;
-
-#[cfg(all(feature = "wake-test", target_arch = "x86_64"))]
-#[path = "wake_test_latch.rs"]
-pub(crate) mod wake_test_latch;
 
 // ── Support query ───────────────────────────────────────────────────
 
@@ -100,31 +99,13 @@ pub(crate) mod wake_test_latch;
 ///
 /// Unlike [`suspend::s3_supported`] there is no firmware contract
 /// to probe, but a park primitive alone does not make a sleep
-/// state. s2idle needs two things, and both must hold:
-///
-/// - a wait-for-interrupt park primitive
-///   (`narf_arch::idle_halt_then_disable`) — both shipped
-///   architectures provide one; and
-/// - at least one wake source whose interrupt can still be
-///   delivered under the park's IRQ mask, so a handler can call
-///   [`note_wake_event`]. x86_64 has one today: the ACPI SCI,
-///   whose installed vector [`wake_irq_allowlist`] exempts from
-///   the mask. aarch64 has none yet: its allowlist is empty, so
-///   the park snapshot masks every SPI (INTID 32..=255), the
-///   latch's only setters are IRQ handlers, and a production
-///   (unbounded) park could never observe a wake event — a
-///   one-way door, not a sleep state. (The unmasked PPIs, e.g.
-///   the timer, still wake each WFI; the loop would re-check an
-///   unsettable latch and re-halt forever.)
-///
-/// So this returns `true` on x86_64 only, until an aarch64 wake
-/// source (an allowlist entry plus a handler that latches) lands
-/// — tracked in #868. Failing closed here makes every surface
+/// state: something must be able to end it. x86_64 has the ACPI SCI and
+/// the driver lines armed with `enable_irq_wake`. aarch64 has no line that
+/// a driver arms and that reaches the park yet, so an unbounded park there
+/// would be a one-way door (#868). Failing closed here makes every surface
 /// agree: `/sys/power/state` neither lists nor accepts `freeze`
 /// on aarch64, and [`suspend_to_idle`] refuses with
-/// `NotImplemented` even when armed. This stays a query function
-/// — rather than callers assuming `true` — so the predicate
-/// narrows or widens in exactly one place.
+/// `NotImplemented` even when armed.
 ///
 /// This is what the platform could do. Whether the state can be entered
 /// now is [`s2idle_available`].
@@ -212,85 +193,101 @@ fn s2idle_armed() -> bool {
     S2IDLE_TEST_ARMED.load(Ordering::Acquire) || PRODUCTION_S2IDLE_ENABLED.load(Ordering::Acquire)
 }
 
-// ── Wake-event latch ────────────────────────────────────────────────
+// ── Platform operations ─────────────────────────────────────────────
 
-/// A platform wake source, as surfaced by the drivers that already
-/// deliver these events as ordinary interrupts (ACPI fixed buttons,
-/// the EC/lid path in `drivers/platform`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum WakeSource {
-    PowerButton = 1,
-    SleepButton = 2,
-    Lid = 3,
-    EmbeddedController = 4,
-    /// RTC alarm. Deliverable during a park only as the ACPI RTC fixed
-    /// event, i.e. funnelled through the SCI; a discrete RTC IRQ vector
-    /// is masked while parked.
-    RtcAlarm = 5,
-    /// Injected by the kernel-test harness.
-    TestInjected = 6,
-    /// Any other enabled wake-capable interrupt.
-    Other = 7,
+/// `struct platform_s2idle_ops`, the steps that are not the LPS0 device's
+/// ([`crate::lps0`]). `begin` and `end` only hold the ACPI scan lock in Linux;
+/// NARF's namespace has no hotplug to keep out.
+#[derive(Clone, Copy, Debug)]
+pub struct S2idleOps {
+    /// After the devices' late suspend.
+    pub prepare: fn(),
+    /// Before each halt: whether to end the sleep. It handles what the
+    /// interrupt was about, with interrupts enabled.
+    pub wake: fn() -> bool,
+    /// Undoes `prepare`, after the devices' noirq resume.
+    pub restore: fn(),
 }
 
-static WAKE_LATCH: AtomicBool = AtomicBool::new(false);
-static LAST_WAKE_SOURCE: AtomicU8 = AtomicU8::new(0);
+/// `s2idle_ops`.
+static OPS: IrqSafeSpinLock<Option<S2idleOps>> = IrqSafeSpinLock::new(None);
+/// [`OPS`] for the bounded test entry, which must not reach the platform.
+static TEST_OPS: IrqSafeSpinLock<Option<S2idleOps>> = IrqSafeSpinLock::new(None);
+/// The operations of the transition in progress.
+static ACTIVE_OPS: IrqSafeSpinLock<Option<S2idleOps>> = IrqSafeSpinLock::new(None);
 
-/// Record a wake event. Called from wake-source interrupt handlers
-/// (and by tests modelling one). Atomics only — IRQ-safe, never
-/// blocks, never touches the phase machine: the parked task
-/// observes the latch and runs the resume sequence itself.
-pub fn note_wake_event(source: WakeSource) {
-    LAST_WAKE_SOURCE.store(source as u8, Ordering::Release);
-    WAKE_LATCH.store(true, Ordering::SeqCst);
-    s2idle_wake();
+/// `s2idle_set_ops`.
+pub fn s2idle_set_ops(ops: S2idleOps) {
+    *OPS.lock() = Some(ops);
 }
+
+/// The operations [`__test_suspend_to_idle_bounded`] uses; none by default.
+#[doc(hidden)]
+pub fn __test_set_ops(ops: Option<S2idleOps>) {
+    *TEST_OPS.lock() = ops;
+}
+
+fn active_ops() -> Option<S2idleOps> {
+    *ACTIVE_OPS.lock()
+}
+
+/// `platform_suspend_prepare_late` and `suspend_device_irqs` for the armed
+/// lines; the park masks the others.
+fn platform_prepare() {
+    if let Some(ops) = active_ops() {
+        (ops.prepare)();
+    }
+    narf_interrupts::wake::set_suspend_window(true);
+}
+
+/// `resume_device_irqs` and `platform_resume_early`.
+fn platform_restore() {
+    narf_interrupts::wake::set_suspend_window(false);
+    if let Some(ops) = active_ops() {
+        (ops.restore)();
+    }
+}
+
+// ── Waking the parked CPU ───────────────────────────────────────────
+
+/// `enum s2idle_states`.
+const STATE_NONE: u8 = 0;
+const STATE_ENTER: u8 = 1;
+const STATE_WAKE: u8 = 2;
+/// `s2idle_state`.
+static STATE: AtomicU8 = AtomicU8::new(STATE_NONE);
 
 /// The parked CPU and one, 0 while none is parked.
 static PARKED_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// `s2idle_wake`: have the parked CPU look for what woke it. The interrupt that
 /// brought the event ends only the halt of the CPU it arrived at.
-#[cfg(target_arch = "x86_64")]
 fn s2idle_wake() {
-    // Pairs with the fence in `park`: the parked CPU sees the event, or this
-    // sees the parked CPU.
+    // Pairs with the fence in `s2idle_enter`: that sees the event, or this
+    // sees its state.
     core::sync::atomic::fence(Ordering::SeqCst);
-    let Some(cpu) = PARKED_CPU.load(Ordering::SeqCst).checked_sub(1) else {
+    if STATE
+        .compare_exchange(STATE_ENTER, STATE_WAKE, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
-    };
-    let cpu = cpu as usize;
-    if cpu != narf_lib::percpu::current_cpu() {
-        // The park masks the vector's handler, not the interrupt.
-        narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, narf_interrupts::VECTOR_RESCHED);
+    }
+    // There is no production park elsewhere (#868), and the model of one does
+    // not halt.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(cpu) = PARKED_CPU.load(Ordering::SeqCst).checked_sub(1) {
+        let cpu = cpu as usize;
+        if cpu != narf_lib::percpu::current_cpu() {
+            // The park masks the vector's handler, not the interrupt.
+            narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, narf_interrupts::VECTOR_RESCHED);
+        }
     }
 }
 
-/// There is no production park here (#868), and the model of one does not halt.
-#[cfg(not(target_arch = "x86_64"))]
-fn s2idle_wake() {}
-
-/// Whether a wake event is latched and not yet consumed by a park, or a wakeup
-/// event ends the suspend (`acpi_s2idle_wake`'s `pm_wakeup_pending`).
+/// Whether a wakeup event ends the suspend (`pm_wakeup_pending`), or an armed
+/// PCI wake route saw its event.
 pub fn wake_event_pending() -> bool {
-    WAKE_LATCH.load(Ordering::Acquire)
-        || narf_bus::wakeup_count::pm_wakeup_pending()
-        || crate::pci_wake::wake_event_pending()
-}
-
-/// The most recent source passed to [`note_wake_event`], if any.
-pub fn last_wake_source() -> Option<WakeSource> {
-    match LAST_WAKE_SOURCE.load(Ordering::Acquire) {
-        1 => Some(WakeSource::PowerButton),
-        2 => Some(WakeSource::SleepButton),
-        3 => Some(WakeSource::Lid),
-        4 => Some(WakeSource::EmbeddedController),
-        5 => Some(WakeSource::RtcAlarm),
-        6 => Some(WakeSource::TestInjected),
-        7 => Some(WakeSource::Other),
-        _ => None,
-    }
+    narf_bus::wakeup_count::pm_wakeup_pending() || crate::pci_wake::wake_event_pending()
 }
 
 /// IRQ vectors that must stay unmasked across the park, and up to the
@@ -308,8 +305,7 @@ pub fn last_wake_source() -> Option<WakeSource> {
 /// vector live while the real SCI stays masked and no wake source
 /// can ever fire. With no install recorded there is no SCI handler
 /// to exempt, so the list is empty rather than a FADT-derived
-/// guess; the park then relies on the latch alone, which a test or
-/// a future non-ACPI source can still set.
+/// guess, and only a wakeup event from elsewhere ends the park.
 pub fn wake_irq_allowlist() -> Vec<u8> {
     // Driver lines armed with `enable_irq_wake` (Linux keeps
     // `IRQD_WAKEUP_ARMED` lines enabled across `suspend_device_irqs`).
@@ -333,7 +329,7 @@ pub enum ParkExit {
     /// No park happened (unarmed / unsupported / aborted earlier).
     #[default]
     NotParked = 0,
-    /// A wake event was latched; the resume sequence ran.
+    /// A wakeup ended the park; the resume sequence ran.
     WakeEvent = 1,
     /// The bounded test entry exhausted its halt budget with no
     /// wake event — the "stays parked" observation. Production
@@ -348,7 +344,7 @@ pub struct S2idleStats {
     pub attempts: u64,
     /// Parks actually entered (armed + supported).
     pub parks: u64,
-    /// Parks that exited via a latched wake event.
+    /// Parks that a wakeup ended.
     pub wakes: u64,
     /// Exit reason of the most recent park (or `NotParked`).
     pub last_exit: ParkExit,
@@ -405,8 +401,7 @@ fn invoke_park_step_hook() {
 pub fn __test_reset() {
     S2IDLE_TEST_ARMED.store(false, Ordering::Release);
     PRODUCTION_S2IDLE_ENABLED.store(false, Ordering::Release);
-    WAKE_LATCH.store(false, Ordering::Release);
-    LAST_WAKE_SOURCE.store(0, Ordering::Release);
+    *TEST_OPS.lock() = None;
     STAT_ATTEMPTS.store(0, Ordering::Release);
     STAT_PARKS.store(0, Ordering::Release);
     STAT_WAKES.store(0, Ordering::Release);
@@ -423,7 +418,7 @@ pub fn __test_reset() {
 /// `NotImplemented` and touches nothing, as it does with `UnsupportedTest`
 /// for the `pm_test` levels it has no step for. Otherwise it walks the shared
 /// phase progression, quiesces devices, masks non-wake IRQs, and parks in
-/// the wait-for-wake loop until a wake event is latched, then runs
+/// the wait-for-wake loop until an event wakes the system, then runs
 /// the resume fan-out and returns `Ok(())`.
 ///
 /// Drivers with interrupt-driven firmware exchanges must use
@@ -540,9 +535,9 @@ pub(crate) fn s2idle_devices_and_enter_claimed(
     s2idle_after_claim(cap, None).0
 }
 
-/// The phase walk after the caller has claimed the transition.
-/// Mirrors `suspend::suspend_after_claim` up to the platform step;
-/// `max_halts` is `None` in production (park until a wake event).
+/// The phase walk after the caller has claimed the transition
+/// (`suspend_devices_and_enter`), which it releases on every edge.
+/// `max_halts` is `None` in production (park until a wakeup).
 fn s2idle_after_claim(
     cap: &Cap<Power, narf_capabilities::Invoke>,
     max_halts: Option<u64>,
@@ -560,204 +555,185 @@ fn s2idle_after_claim(
     }
     STAT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     let _transition = crate::device_pm::TransitionTask::enter();
+    let ops = if max_halts.is_some() { &TEST_OPS } else { &OPS };
+    let ops = *ops.lock();
+    *ACTIVE_OPS.lock() = ops;
+    suspend::set_no_platform(true);
+    // Linux tests `devices` before the platform's prepare. The devices' late
+    // and noirq suspend run here all the same: the fan-out is one pass.
+    let platform = crate::pm_debug::test_level() != crate::pm_debug::PmTestLevel::Devices;
+    crate::device_pm::set_platform_noirq(platform.then_some(crate::device_pm::PlatformNoirq {
+        prepare: platform_prepare,
+        restore: platform_restore,
+    }));
+    let result = s2idle_devices(max_halts);
+    crate::device_pm::set_platform_noirq(None);
+    suspend::set_no_platform(false);
+    *ACTIVE_OPS.lock() = None;
+    suspend::set_phase(SuspendPhase::Idle);
+    result
+}
+
+/// Suspend the devices, run [`s2idle_platform`], and resume them.
+fn s2idle_devices(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
     suspend::set_phase(SuspendPhase::QuiescingDrivers);
     // Same abort contract as S3: dpm_suspend_start stops at the first
     // device that fails, so nothing parks with an outstanding DMA/mailbox
     // transaction; dpm_resume_end resumes the devices that did suspend and
     // the caller can retry later.
-    if !crate::device_pm::suspend_all_devices().ok() {
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        let _ = crate::device_pm::resume_all_devices();
-        suspend::set_phase(SuspendPhase::Idle);
-        return (Err(SuspendError::Aborted), ParkExit::NotParked);
-    }
-    // pm_test, as in the S3 core: devices suspended (or the platform
-    // prepare done), wait, resume, report success without parking.
-    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        let _ = crate::device_pm::resume_all_devices();
-        suspend::set_phase(SuspendPhase::Idle);
-        return (Ok(()), ParkExit::NotParked);
-    }
-    suspend::invoke_fb_suspend();
-    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Platform) {
+    let suspended = crate::device_pm::suspend_all_devices().ok();
+    let result = if !suspended {
+        (Err(SuspendError::Aborted), ParkExit::NotParked)
+    } else if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
+        (Ok(()), ParkExit::NotParked)
+    } else {
+        suspend::invoke_fb_suspend();
+        let result = s2idle_platform(max_halts);
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();
         suspend::invoke_fb_resume();
-        suspend::set_phase(SuspendPhase::Idle);
-        return (Ok(()), ParkExit::NotParked);
-    }
-    if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        let _ = crate::device_pm::resume_all_devices();
-        suspend::invoke_fb_resume();
-        suspend::set_phase(SuspendPhase::Idle);
-        return (Err(SuspendError::Aborted), ParkExit::NotParked);
-    }
-    // Syscore phase (#4086), same position as the S3 core.
-    if crate::syscore::syscore_suspend().is_err() {
+        suspend::restore_irq_masks();
+        suspend::set_phase(SuspendPhase::ThawingUserspace);
+        return result;
+    };
+    suspend::set_phase(SuspendPhase::ResumingDrivers);
+    let _ = crate::device_pm::resume_all_devices();
+    result
+}
+
+/// `suspend_enter` from `platform_suspend_prepare_noirq` to
+/// `platform_resume_noirq`: the devices are suspended.
+fn s2idle_platform(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
+    // `acpi_s2idle_prepare_late_lps0`: screen off, LPS0 entry, then the
+    // registered handlers' prepare (the AMD PMC's S0i3 OS hint).
+    crate::lps0::prepare_late();
+    // Suspend-to-idle has no syscore phase: the CPU, its interrupts and its
+    // clock stay.
+    let result = if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Platform) {
+        (Ok(()), ParkExit::NotParked)
+    } else if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+        (Err(SuspendError::Aborted), ParkExit::NotParked)
+    } else {
+        let result = s2idle_park(max_halts);
         crate::nonboot_cpu::enable_nonboot_cpus();
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        let _ = crate::device_pm::resume_all_devices();
-        suspend::invoke_fb_resume();
-        suspend::set_phase(SuspendPhase::Idle);
+        result
+    };
+    // `acpi_s2idle_restore_early_lps0`: the handlers' restore, LPS0 exit
+    // and screen on, before any device resumes.
+    crate::lps0::restore_early();
+    result
+}
+
+/// The loop on the one CPU left, and what surrounds it.
+fn s2idle_park(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
+    // The bounded test entry models the park even where production
+    // s2idle is not offered (aarch64, #868), so the shared machinery
+    // stays exercised there; production entries (`max_halts` is
+    // `None`) additionally require `s2idle_supported()` and fail
+    // closed wherever it is false. The entries refuse an unavailable
+    // state, so otherwise this is a gate that closed meanwhile, or
+    // hibernation's `suspend` mode under a `pm_test` level.
+    if !s2idle_armed() || !(s2idle_supported() || max_halts.is_some()) {
+        return (Err(SuspendError::NotImplemented), ParkExit::NotParked);
+    }
+    // A task that was stopped inside an AML method may hold a mutex that the
+    // loop needs, and cannot give it back.
+    if narf_aml::sync::evaluating() {
         return (Err(SuspendError::Aborted), ParkExit::NotParked);
     }
     suspend::set_phase(SuspendPhase::SyncingCache);
     suspend::set_phase(SuspendPhase::SavingCpuState);
     suspend::set_phase(SuspendPhase::PlatformOff);
-
-    // The bounded test entry models the park even where production
-    // s2idle is not offered (aarch64, #868), so the shared machinery
-    // stays exercised there; production entries (`max_halts` is
-    // `None`) additionally require `s2idle_supported()` and fail
-    // closed wherever it is false.
-    let may_park = s2idle_armed() && (s2idle_supported() || max_halts.is_some());
-    if !may_park {
-        // The entries refuse an unavailable state, so this is a gate that
-        // closed meanwhile, or hibernation's `suspend` mode under a `pm_test`
-        // level. Undo everything without parking, as the S3 core does.
-        suspend::set_phase(SuspendPhase::RestoringCpuState);
-        crate::syscore::syscore_resume();
-        crate::nonboot_cpu::enable_nonboot_cpus();
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        let _ = crate::device_pm::resume_all_devices();
-        suspend::invoke_fb_resume();
-        suspend::set_phase(SuspendPhase::ThawingUserspace);
-        suspend::set_phase(SuspendPhase::Idle);
-        return (Err(SuspendError::NotImplemented), ParkExit::NotParked);
-    }
-
-    // ── The platform step: park ─────────────────────────────────
-    //
-    // Everything S3 does at this point is absent on purpose (see
-    // the module docs): no context save, no TSC snapshot, no \_PTS,
-    // no FACS vector, no PM1 write. What remains is the IRQ mask
-    // snapshot — non-wake vectors must not fire into quiesced
-    // drivers — and the park itself.
-    // `acpi_s2idle_prepare_late_lps0`: screen off, LPS0 entry and the
-    // registered handlers' prepare (the AMD PMC's S0i3 OS hint).
-    crate::lps0::prepare_late();
-    let allowlist = wake_irq_allowlist();
-    let _ = suspend::snapshot_and_mask_irqs(&allowlist);
-    // Consume any latch set before the park, immediately before
-    // the loop so the loop's first check is authoritative. This is
-    // deliberate, not racy tidiness: the event that *requested*
-    // this sleep (a sleep-button press routed through the policy
-    // service) must not instantly end it, and ACPI wake sources
-    // stay asserted in the PM status registers until serviced. A leased
-    // device GPE already serviced by the SCI instead stays in the power
-    // wake owner's retained evidence, which wake_event_pending also checks
-    // until terminal route cleanup; this clear cannot erase that event. Nor
-    // does it erase a hard wakeup event, such as the RTC's alarm.
-    WAKE_LATCH.store(false, Ordering::Release);
-    // Armed driver lines latch a wakeup only inside this window
-    // (Linux `suspend_device_irqs` .. `resume_device_irqs`).
-    narf_interrupts::wake::set_suspend_window(true);
+    // `suspend_device_irqs`: the lines that are not armed must not fire into
+    // suspended drivers. [`suspend::restore_irq_masks`] is their
+    // `resume_device_irqs`, once the devices are back.
+    let _ = suspend::snapshot_and_mask_irqs(&wake_irq_allowlist());
     STAT_PARKS.fetch_add(1, Ordering::Relaxed);
-    // `timekeeping_suspend` / `timekeeping_resume`: CLOCK_MONOTONIC stops
-    // for the park and the time asleep is injected into CLOCK_BOOTTIME and
-    // CLOCK_REALTIME (`offs_boot`), as Linux does around s2idle.
-    narf_time::timekeeping_suspend();
-    let exit = park(max_halts);
-    let _slept_ns = narf_time::timekeeping_resume();
-    narf_interrupts::wake::set_suspend_window(false);
+    let exit = s2idle_loop(max_halts);
     STAT_LAST_EXIT.store(exit as u8, Ordering::Release);
     if exit == ParkExit::WakeEvent {
         STAT_WAKES.fetch_add(1, Ordering::Relaxed);
     }
-    WAKE_LATCH.store(false, Ordering::Release);
-    // `acpi_s2idle_restore_early_lps0`: the handlers' restore, LPS0 exit
-    // and screen on, before any device resumes.
-    crate::lps0::restore_early();
-
     suspend::set_phase(SuspendPhase::RestoringCpuState);
-    crate::syscore::syscore_resume();
-    crate::nonboot_cpu::enable_nonboot_cpus();
-    suspend::set_phase(SuspendPhase::ResumingDrivers);
-    let _ = crate::device_pm::resume_all_devices();
-    suspend::invoke_fb_resume();
-    suspend::restore_irq_masks();
-    suspend::set_phase(SuspendPhase::ThawingUserspace);
-    suspend::set_phase(SuspendPhase::Idle);
     (Ok(()), exit)
 }
 
-/// Park the boot CPU until the wake latch is set (or, for the
-/// bounded test entry, the halt budget runs out).
+/// `s2idle_loop`: ask the platform whether to wake, then halt until something
+/// wants it asked again. `max_halts` bounds the test entry.
 ///
-/// Race-free wait shape from the arch layer: interrupts are
-/// disabled around the condition check and
-/// `narf_arch::idle_halt_then_disable` performs the atomic
-/// enable-halt-disable, so a wake interrupt that lands between the
-/// latch check and the halt is delivered inside the halt and cannot
-/// be slept through. Wake handlers run during that window and set
-/// the latch; the loop re-checks it with interrupts disabled again.
-fn park(max_halts: Option<u64>) -> ParkExit {
-    let mut halts: u64 = 0;
-    // SAFETY: task context on the executor's worker (the same
-    // context the S3 core's interrupt-gated fan-out runs in). IRQs
-    // are re-enabled before returning; the disabled window covers
-    // only this loop, and every iteration either halts inside
-    // `idle_halt_then_disable` (which transiently enables IRQs so
-    // the wake IRQ can be delivered) or spins on an atomic.
-    unsafe { narf_arch::disable_interrupts() };
+/// Everything but the halt runs with interrupts enabled and the clocks going,
+/// as in Linux: the platform evaluates AML, which waits for the embedded
+/// controller and for `Sleep`. No other task runs. Such a wait may therefore not
+/// switch to one, whose devices are asleep.
+fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
+    let _stay = narf_scheduler::preempt_disable();
+    let _no_nesting = narf_scheduler::sleep_pumps::block_nested();
     narf_bus::wakeup_count::set_s2idle_wake(s2idle_wake);
-    PARKED_CPU.store(narf_lib::percpu::current_cpu() as u32 + 1, Ordering::SeqCst);
-    // Pairs with the fence in `s2idle_wake`.
-    core::sync::atomic::fence(Ordering::SeqCst);
-    let exit = loop {
-        if wake_event_pending() {
-            break ParkExit::WakeEvent;
+    crate::pm_debug::debug_log("PM: suspend-to-idle\n");
+    let mut halts: u64 = 0;
+    loop {
+        // Wakeups during the noirq suspend of devices may be spurious, so the
+        // platform is asked before the first halt too.
+        let platform_wakes = match active_ops() {
+            Some(ops) => (ops.wake)(),
+            None => narf_bus::wakeup_count::pm_wakeup_pending(),
+        };
+        if platform_wakes || crate::pci_wake::wake_event_pending() {
+            crate::pm_debug::debug_log("PM: resume from suspend-to-idle\n");
+            return ParkExit::WakeEvent;
         }
-        if let Some(max) = max_halts {
-            if halts >= max {
-                break ParkExit::BoundExhausted;
-            }
+        if max_halts.is_some_and(|max| halts >= max) {
+            return ParkExit::BoundExhausted;
         }
-        // `s2idle_loop`: the platform's check before each idle entry. It
-        // runs the LPS0 handlers with interrupts enabled, as Linux does, and
-        // returns with them masked; the latch re-check below sees any wake
-        // they let in.
         crate::lps0::check();
         invoke_park_step_hook();
-        // The step hook models a wake source firing while parked;
-        // give its latch the same immediate re-check a delivered
-        // IRQ's handler would get after the halt returns.
-        if wake_event_pending() {
-            break ParkExit::WakeEvent;
-        }
-        if max_halts.is_some() {
-            // Bounded test model: the wait between iterations must
-            // be one that always returns. A bare halt sleeps until
-            // an interrupt is *delivered*, and nothing in the
-            // kernel-test boot guarantees delivery — that path arms
-            // no periodic clockevent (it never reaches
-            // `select_primary`), so a halt can sleep past the
-            // harness's idle-kill in a quiet stretch even though
-            // nothing is wedged (PR #877's first CI run hung exactly
-            // here). Production parks are not exposed this way:
-            // there the wake event is itself an IRQ, so the
-            // delivery that latches the wake is the delivery that
-            // returns the halt. The model's budget counts
-            // iterations, so a bounded spin stands in for the halt;
-            // the latch checks, hook interleaving, and phase
-            // observations the fixtures pin are unchanged.
+        s2idle_enter(max_halts.is_none());
+        halts += 1;
+    }
+}
+
+/// `s2idle_enter`: halt this CPU until [`s2idle_wake`], unless a wakeup is
+/// pending already. An interrupt that wakes nothing, such as a timer's, ends a
+/// halt but not this wait.
+///
+/// The clocks stand still for the wait (`tick_freeze`): CLOCK_MONOTONIC stops,
+/// and the time asleep goes into CLOCK_BOOTTIME and CLOCK_REALTIME.
+///
+/// A bounded test does not `halt`: nothing in the kernel-test boot promises an
+/// interrupt that would end it, so a short spin stands in.
+fn s2idle_enter(halt: bool) {
+    let enabled = narf_arch::interrupts_enabled();
+    // SAFETY: task context that holds no lock; the state is put back below. A
+    // wakeup that arrives between the check and the halt is taken inside
+    // `idle_halt_then_disable`, which enables interrupts only as it halts.
+    unsafe { narf_arch::disable_interrupts() };
+    PARKED_CPU.store(narf_lib::percpu::current_cpu() as u32 + 1, Ordering::SeqCst);
+    STATE.store(STATE_ENTER, Ordering::SeqCst);
+    // Pairs with the fence in `s2idle_wake`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if !wake_event_pending() {
+        narf_time::timekeeping_suspend();
+        if halt {
+            while STATE.load(Ordering::SeqCst) != STATE_WAKE {
+                // SAFETY: interrupts are disabled, as the primitive requires,
+                // and it returns with them disabled.
+                unsafe { narf_arch::idle_halt_then_disable() };
+            }
+        } else {
             for _ in 0..1024 {
                 core::hint::spin_loop();
             }
-        } else {
-            // SAFETY: IRQs are disabled on entry (this function
-            // disabled them, and the primitive returns with them
-            // disabled) — exactly the primitive's documented
-            // precondition.
-            unsafe { narf_arch::idle_halt_then_disable() };
         }
-        halts += 1;
-    };
+        let _slept_ns = narf_time::timekeeping_resume();
+    }
+    STATE.store(STATE_NONE, Ordering::SeqCst);
     PARKED_CPU.store(0, Ordering::SeqCst);
-    // SAFETY: restores the caller's interrupt state; the park is
-    // entered from task context with IRQs enabled.
-    unsafe { narf_arch::enable_interrupts() };
-    exit
+    if enabled {
+        // SAFETY: the caller's state.
+        unsafe { narf_arch::enable_interrupts() };
+    }
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "s2idle_tests.rs"]
+mod tests;
