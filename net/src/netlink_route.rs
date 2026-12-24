@@ -1146,6 +1146,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             ifindex,
             flags: IFF_BROADCAST
                 | IFF_MULTICAST
+                | crate::bonding::dev_flags(&nic.name, ifindex)
                 | if nic.link_up { IFF_UP } else { 0 }
                 | if nic.link_up && nic.carrier {
                     IFF_RUNNING
@@ -2738,11 +2739,12 @@ fn apply_mutation(
             }
             // `rtnl_newlink`: IFLA_LINKINFO's kind, its IFLA_INFO_DATA policy
             // and `validate` run before the device is looked up.
-            let (kind, info_data) = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
+            let info = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
                 Some(raw) if hdr.msg_type == RTM_NEWLINK => link_ops::parse_linkinfo(raw)?,
-                _ => (None, None),
+                _ => link_ops::LinkInfoReq::default(),
             };
-            let ops = kind.and_then(link_ops::rtnl_link_ops_get);
+            let info_data = info.data;
+            let ops = info.kind.and_then(link_ops::rtnl_link_ops_get);
             let req = link_ops::LinkReq {
                 ifname: find_attr(request, 16, IFLA_IFNAME).and_then(|raw| {
                     core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok()
@@ -2789,7 +2791,20 @@ fn apply_mutation(
                     .filter(|ops| (ops.owns)(&iface_name))
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
-                changelink(&iface_name, Some(data))?;
+                let _ = link_ops::take_extack();
+                changelink(&iface_name, Some(data)).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
+            }
+            // IFLA_INFO_SLAVE_DATA to the kind of its master.
+            if let Some(data) = info.slave_data {
+                if !authority.net_admin {
+                    return Err(EPERM);
+                }
+                let _ = link_ops::take_extack();
+                link_ops::slave_changelink(&iface_name, data).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
             }
             // `IFLA_MASTER`: before the flags, so one request can enslave a
             // down slave and bring it up.

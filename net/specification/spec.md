@@ -1382,7 +1382,8 @@ header's `ifi_index` (`ifindex`, the index a created device must get), plus
 `IFLA_INFO_DATA`) before the device lookup; a failing op's
 `link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
-`changelink`, else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
+`changelink`, else `EOPNOTSUPP`; `IFLA_INFO_SLAVE_DATA` goes to the kind of
+its master (`link_ops::RtnlSlaveOps`: `bond`), else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
 `EOPNOTSUPP` with `IFLA_MAP` / `IFLA_PROTINFO` or without a kind ("Unknown
 device type"), needs CAP_NET_ADMIN over the namespace (`EPERM` for a
 handle delegated for one interface), runs `newlink`, then
@@ -3277,6 +3278,13 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   stations the active slave's address), and when a slave comes or goes. The
   active slave is promiscuous for 10 s for the address of one that failed. A
   frame for a slave's address goes up with the bond's.
+- A slave's own options come in its `IFLA_INFO_SLAVE_DATA`
+  (`bond_slave_changelink`): `queue_id`, `prio` (balance-tlb, balance-alb,
+  active-backup; chooses the active slave again unless there is a primary)
+  and `actor_port_prio` (802.3ad: its port's priority). A link message of a
+  slave has `IFLA_INFO_SLAVE_KIND` "bond" and `bond_fill_slave_info`'s state,
+  link, failure count, address, options and LACP states. The flags have
+  `IFF_MASTER` for a bond and `IFF_SLAVE` for its slaves.
 - `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
   and `/proc/net/bonding/<bond>` report the state in Linux's formats; sysfs
   and procfs show the LACP identities of both ends to a reader with

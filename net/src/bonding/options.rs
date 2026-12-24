@@ -60,6 +60,8 @@ pub(super) enum Opt {
     PeerNotifDelay,
     CoupledControl,
     BroadcastNeigh,
+    Prio,
+    ActorPortPrio,
 }
 
 /// A value as the caller gives it (`struct bond_opt_value`).
@@ -71,6 +73,8 @@ pub(super) enum Input<'a> {
     Str(&'a str),
     /// `bond_opt_initextra` with an IPv6 address.
     Addr6([u8; 16]),
+    /// `bond_opt_slave_initval`: a slave's ifindex and its value.
+    Slave(u32, u32),
 }
 
 const DEFAULT: u8 = 1 << 0;
@@ -180,8 +184,8 @@ const fn opt(
     }
 }
 
-/// `bond_opts[]`. `prio` and `actor_port_prio` are options of a slave and
-/// come with its netlink attributes.
+/// `bond_opts[]`. `prio` and `actor_port_prio` are options of a slave, set
+/// with its netlink attributes.
 static BOND_OPTS: &[BondOption] = &[
     opt(Opt::Mode, "mode", NOSLAVES | IFDOWN, ALL_MODES, MODE_TBL),
     opt(
@@ -321,6 +325,8 @@ static BOND_OPTS: &[BondOption] = &[
         ON_OFF_TBL,
     ),
     opt(Opt::BroadcastNeigh, "broadcast_neighbor", 0, AD, OFF_ON_TBL),
+    opt(Opt::Prio, "prio", RAWVAL, PRIMARY_MODES, &[]),
+    opt(Opt::ActorPortPrio, "actor_port_prio", RAWVAL, AD, &[]),
 ];
 
 /// `bond_opt_get_by_name`.
@@ -363,7 +369,7 @@ fn opt_parse(o: &BondOption, input: Input<'_>) -> Option<u64> {
             }
             word.parse().ok()?
         }
-        Input::Addr6(_) => return None,
+        Input::Addr6(_) | Input::Slave(..) => return None,
     };
     if o.values.iter().any(|(_, v, _)| *v == number) {
         return Some(number);
@@ -604,8 +610,31 @@ fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
         (Opt::ActiveSlave, Input::Str(text)) => active_slave_set(bond, text),
         (Opt::QueueId, Input::Str(text)) => queue_id_set(bond, text).ok_or(EPERM),
         (Opt::Slaves, Input::Str(text)) => slaves_set(bond, text),
+        (Opt::Prio, Input::Slave(ifindex, prio)) => prio_set(bond, ifindex, prio as i32),
+        (Opt::ActorPortPrio, Input::Slave(ifindex, prio)) => {
+            // `bond_option_actor_port_prio_set`.
+            let mut s = bond.state.lock();
+            s.slave_mut(ifindex).ok_or(ENODEV)?.ad.port_priority = prio as u16;
+            drop(s);
+            ad::update_ad_actor_settings(bond);
+            Ok(())
+        }
         _ => Err(EINVAL),
     }
+}
+
+/// `bond_option_prio_set`: with a primary slave a priority "will not affect
+/// failover re-selection".
+fn prio_set(bond: &Arc<BondDev>, ifindex: u32, prio: i32) -> Result<(), i32> {
+    let select = {
+        let mut s = bond.state.lock();
+        s.slave_mut(ifindex).ok_or(ENODEV)?.prio = prio;
+        s.primary == 0
+    };
+    if select {
+        bond_select_active_slave(bond);
+    }
+    Ok(())
 }
 
 fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
@@ -653,7 +682,7 @@ fn arp_ip_target_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
                 _ => return Err(EPERM),
             }
         }
-        Input::Addr6(_) => return Err(EPERM),
+        Input::Addr6(_) | Input::Slave(..) => return Err(EPERM),
     };
     // `bond_is_ip_target_ok`: not in 0.0.0.0/8, not the broadcast address.
     if target[0] == 0 || target == [255; 4] {
@@ -689,7 +718,7 @@ fn ad_actor_system_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
                 *byte = u8::from_str_radix(part, 16).map_err(|_| EINVAL)?;
             }
         }
-        Input::Addr6(_) => return Err(EINVAL),
+        Input::Addr6(_) | Input::Slave(..) => return Err(EINVAL),
     }
     if mac[0] & 1 != 0 {
         return Err(EINVAL);

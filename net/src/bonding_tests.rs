@@ -2284,3 +2284,145 @@ fn smoke_bond_balance_alb() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_balance_alb);
+
+/// The payload of the first attribute `kind` in `raw`.
+fn find_attr(raw: &[u8], kind: u16) -> Option<Vec<u8>> {
+    let mut off = 0;
+    while off + 4 <= raw.len() {
+        let len = usize::from(u16::from_ne_bytes([raw[off], raw[off + 1]]));
+        if len < 4 || off + len > raw.len() {
+            return None;
+        }
+        if u16::from_ne_bytes([raw[off + 2], raw[off + 3]]) & 0x3fff == kind {
+            return Some(raw[off + 4..off + len].to_vec());
+        }
+        off += (len + 3) & !3;
+    }
+    None
+}
+
+/// `IFLA_INFO_SLAVE_DATA` of a slave's link message.
+fn slave_data(name: &str) -> Result<Vec<u8>, &'static str> {
+    use crate::netlink_route::link_ops as ops;
+    let ifindex = iface::ifindex_of(name).ok_or("slave index")?;
+    let info = find_attr(&ops::fill_link(name, ifindex), ops::IFLA_LINKINFO).ok_or("linkinfo")?;
+    if find_attr(&info, ops::IFLA_INFO_SLAVE_KIND).as_deref() != Some(&b"bond\0"[..]) {
+        return Err("a slave's link message without IFLA_INFO_SLAVE_KIND");
+    }
+    find_attr(&info, ops::IFLA_INFO_SLAVE_DATA).ok_or("no IFLA_INFO_SLAVE_DATA")
+}
+
+/// `ip link set <name> type bond_slave ...`.
+fn set_slave(name: &str, kind: u16, value: &[u8]) -> i32 {
+    use crate::netlink_route as rt;
+    let mut data = Vec::new();
+    attr(&mut data, kind, value);
+    let mut info = Vec::new();
+    attr(&mut info, rt::link_ops::IFLA_INFO_SLAVE_KIND, b"bond\0");
+    attr(&mut info, rt::link_ops::IFLA_INFO_SLAVE_DATA, &data);
+    let ifindex = iface::ifindex_of(name).unwrap_or(0);
+    rtnl(
+        rt::RTM_NEWLINK,
+        1 | 4,
+        ifindex,
+        &[(rt::link_ops::IFLA_LINKINFO, info)],
+    )
+}
+
+/// A slave's own options and state in its link message, and the flags of a
+/// bond and a slave.
+fn smoke_bond_slave_netlink() -> TestResult {
+    result((|| {
+        const PRIO: u16 = bonding::IFLA_BOND_SLAVE_PRIO;
+        const QUEUE: u16 = bonding::IFLA_BOND_SLAVE_QUEUE_ID;
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        if set_slave(S1, PRIO, &5i32.to_ne_bytes()) != -95 {
+            return Err("slave data for a device without a master not -EOPNOTSUPP");
+        }
+        enslave_and_up()?;
+        expect_active(S0, "the first slave is not active")?;
+        // `bond_option_prio_set`: the higher priority takes over at once.
+        if set_slave(S1, PRIO, &5i32.to_ne_bytes()) != 0 {
+            return Err("prio refused");
+        }
+        expect_active(S1, "the slave of the higher priority did not take over")?;
+        if set_slave(S1, PRIO, &(-1i32).to_ne_bytes()) != 0 {
+            return Err("a negative prio refused");
+        }
+        expect_active(S0, "the slave of the lower priority stayed active")?;
+        // With a primary it is only kept.
+        store("primary", S0).map_err(|_| "store primary")?;
+        if set_slave(S1, PRIO, &9i32.to_ne_bytes()) != 0 {
+            return Err("prio refused with a primary");
+        }
+        expect_active(S0, "a priority overruled the primary")?;
+        if set_slave(S1, QUEUE, &3u16.to_ne_bytes()) != 0 {
+            return Err("queue_id refused");
+        }
+        if set_slave(S0, QUEUE, &3u16.to_ne_bytes()) != -1 {
+            return Err("a queue_id twice not -EPERM");
+        }
+        let port_prio = bonding::IFLA_BOND_SLAVE_ACTOR_PORT_PRIO;
+        if set_slave(S1, port_prio, &7u16.to_ne_bytes()) != -13 {
+            return Err("actor_port_prio in active-backup not -EACCES");
+        }
+        if set_slave(S1, PRIO, &[9, 0]) != -34 {
+            return Err("a short prio not -ERANGE");
+        }
+        let data = slave_data(S1)?;
+        let wanted: [(u16, &[u8]); 6] = [
+            (bonding::IFLA_BOND_SLAVE_STATE, &[1]),
+            (bonding::IFLA_BOND_SLAVE_MII_STATUS, &[0]),
+            (
+                bonding::IFLA_BOND_SLAVE_LINK_FAILURE_COUNT,
+                &0u32.to_ne_bytes(),
+            ),
+            (bonding::IFLA_BOND_SLAVE_PERM_HWADDR, &MAC1),
+            (QUEUE, &3u16.to_ne_bytes()),
+            (PRIO, &9i32.to_ne_bytes()),
+        ];
+        for (kind, want) in wanted {
+            if find_attr(&data, kind).as_deref() != Some(want) {
+                return Err("IFLA_INFO_SLAVE_DATA has a wrong value");
+            }
+        }
+        if find_attr(&data, port_prio).is_some() {
+            return Err("802.3ad data in active-backup");
+        }
+        let flags =
+            |name: &str| iface::ifindex_of(name).map(|ifindex| bonding::dev_flags(name, ifindex));
+        if flags(BOND) != Some(0x400) || flags(S0) != Some(0x800) {
+            return Err("IFF_MASTER or IFF_SLAVE missing");
+        }
+        teardown();
+        setup(bonding::BOND_MODE_8023AD)?;
+        enslave_and_up()?;
+        lonely_ticks(10)?;
+        if set_slave(S0, PRIO, &5i32.to_ne_bytes()) != -13 {
+            return Err("prio in 802.3ad not -EACCES");
+        }
+        if set_slave(S0, port_prio, &7u16.to_ne_bytes()) != 0 {
+            return Err("actor_port_prio refused");
+        }
+        let data = slave_data(S0)?;
+        let actor = find_attr(&data, bonding::IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE);
+        if find_attr(&data, port_prio).as_deref() != Some(&7u16.to_ne_bytes()[..])
+            || find_attr(&data, bonding::IFLA_BOND_SLAVE_AD_AGGREGATOR_ID).is_none()
+            || actor.is_none_or(|state| state[0] & bonding::LACP_STATE_AGGREGATION == 0)
+        {
+            return Err("the port's state is not in the slave data");
+        }
+        // The new priority is told to the partner.
+        let _ = slow_frames(&TX0);
+        lonely_ticks(4)?;
+        let sent = slow_frames(&TX0)
+            .pop()
+            .and_then(|f| bonding::lacp_pdu_decode(&f[14..]))
+            .map(|(actor, _)| actor.port_priority);
+        if sent != Some(7) {
+            return Err("the LACPDU does not carry actor_port_prio");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_slave_netlink);

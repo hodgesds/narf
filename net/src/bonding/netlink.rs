@@ -56,6 +56,20 @@ pub const IFLA_BOND_COUPLED_CONTROL: u16 = 32;
 pub const IFLA_BOND_BROADCAST_NEIGH: u16 = 33;
 pub const IFLA_BOND_LACP_STRICT: u16 = 34;
 
+/// `IFLA_BOND_SLAVE_*`.
+pub const IFLA_BOND_SLAVE_STATE: u16 = 1;
+pub const IFLA_BOND_SLAVE_MII_STATUS: u16 = 2;
+pub const IFLA_BOND_SLAVE_LINK_FAILURE_COUNT: u16 = 3;
+pub const IFLA_BOND_SLAVE_PERM_HWADDR: u16 = 4;
+pub const IFLA_BOND_SLAVE_QUEUE_ID: u16 = 5;
+pub const IFLA_BOND_SLAVE_AD_AGGREGATOR_ID: u16 = 6;
+pub const IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE: u16 = 7;
+pub const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: u16 = 8;
+pub const IFLA_BOND_SLAVE_PRIO: u16 = 9;
+pub const IFLA_BOND_SLAVE_ACTOR_PORT_PRIO: u16 = 10;
+pub const IFLA_BOND_SLAVE_AD_CHURN_ACTOR_STATE: u16 = 11;
+pub const IFLA_BOND_SLAVE_AD_CHURN_PARTNER_STATE: u16 = 12;
+
 /// The attributes of one nest, the last of a kind winning as in `nla_parse`.
 type Tb<'a> = BTreeMap<u16, &'a [u8]>;
 
@@ -262,6 +276,39 @@ fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
     set(Opt::LacpStrict, u8_of(IFLA_BOND_LACP_STRICT))
 }
 
+/// `bond_slave_changelink` after the `bond_slave_policy` parse (-ERANGE for
+/// an attribute shorter than its type).
+pub(super) fn bond_slave_changelink(bond: &str, slave: &str, raw: &[u8]) -> Result<(), i32> {
+    let mut tb = Tb::new();
+    for_each_attr(raw, |kind, value| {
+        let len = match kind {
+            IFLA_BOND_SLAVE_QUEUE_ID | IFLA_BOND_SLAVE_ACTOR_PORT_PRIO => 2,
+            IFLA_BOND_SLAVE_PRIO => 4,
+            // Those that are only reported.
+            _ => return Ok(()),
+        };
+        tb.insert(kind, value.get(..len).ok_or(ERANGE)?);
+        Ok(())
+    })?;
+    let _rtnl = rtnl_lock();
+    let bond = bond_by_name(bond).ok_or(ENODEV)?;
+    let ifindex = iface::ifindex_of(slave).ok_or(ENODEV)?;
+    if let Some(queue) = tb.get(&IFLA_BOND_SLAVE_QUEUE_ID) {
+        // "queue_id option setting expects slave_name:queue_id".
+        let text = alloc::format!("{slave}:{}\n", number(queue));
+        bond_opt_set(&bond, Opt::QueueId, Input::Str(&text))?;
+    }
+    for (kind, opt) in [
+        (IFLA_BOND_SLAVE_PRIO, Opt::Prio),
+        (IFLA_BOND_SLAVE_ACTOR_PORT_PRIO, Opt::ActorPortPrio),
+    ] {
+        if let Some(value) = tb.get(&kind) {
+            bond_opt_set(&bond, opt, Input::Slave(ifindex, number(value) as u32))?;
+        }
+    }
+    Ok(())
+}
+
 fn put_attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     let len = 4 + payload.len();
     out.extend_from_slice(&(len as u16).to_ne_bytes());
@@ -272,6 +319,10 @@ fn put_attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 
 fn put_u8(out: &mut Vec<u8>, kind: u16, val: u8) {
     put_attr(out, kind, &[val]);
+}
+
+fn put_u16(out: &mut Vec<u8>, kind: u16, val: u16) {
+    put_attr(out, kind, &val.to_ne_bytes());
 }
 
 fn put_u32(out: &mut Vec<u8>, kind: u16, val: u32) {
@@ -364,5 +415,48 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
             put_attr(&mut out, IFLA_BOND_AD_INFO, &nest);
         }
     }
+    Some(out)
+}
+
+/// `bond_fill_slave_info`: the `IFLA_INFO_SLAVE_DATA` attributes.
+pub(super) fn bond_fill_slave_info(bond: &str, slave: &str) -> Option<Vec<u8>> {
+    let bond = bond_by_name(bond)?;
+    let ifindex = iface::ifindex_of(slave)?;
+    let (sl, ad, aggregator) = {
+        let s = bond.state.lock();
+        let sl = s.slave(ifindex)?;
+        let ad = s.params.mode == BOND_MODE_8023AD;
+        (sl.clone(), ad, ad::aggregator_id(&s.slaves, sl))
+    };
+    let mut out = Vec::new();
+    put_u8(&mut out, IFLA_BOND_SLAVE_STATE, u8::from(sl.backup));
+    put_u8(&mut out, IFLA_BOND_SLAVE_MII_STATUS, sl.link);
+    let failures = sl.link_failure_count;
+    put_u32(&mut out, IFLA_BOND_SLAVE_LINK_FAILURE_COUNT, failures);
+    put_attr(&mut out, IFLA_BOND_SLAVE_PERM_HWADDR, &sl.perm_hwaddr);
+    put_u16(&mut out, IFLA_BOND_SLAVE_QUEUE_ID, sl.queue_id);
+    put_attr(&mut out, IFLA_BOND_SLAVE_PRIO, &sl.prio.to_ne_bytes());
+    if !ad {
+        return Some(out);
+    }
+    if let Some(id) = aggregator {
+        let port = &sl.ad.port;
+        put_u16(&mut out, IFLA_BOND_SLAVE_AD_AGGREGATOR_ID, id);
+        let actor = port.actor.state;
+        put_u8(&mut out, IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE, actor);
+        let partner = u16::from(port.partner.state);
+        put_u16(
+            &mut out,
+            IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE,
+            partner,
+        );
+        // `churn_state_t` in Linux's order.
+        let churn = port.churn_actor_state as u8;
+        put_u8(&mut out, IFLA_BOND_SLAVE_AD_CHURN_ACTOR_STATE, churn);
+        let churn = port.churn_partner_state as u8;
+        put_u8(&mut out, IFLA_BOND_SLAVE_AD_CHURN_PARTNER_STATE, churn);
+    }
+    let prio = sl.ad.port_priority;
+    put_u16(&mut out, IFLA_BOND_SLAVE_ACTOR_PORT_PRIO, prio);
     Some(out)
 }

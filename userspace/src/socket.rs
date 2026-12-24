@@ -5049,6 +5049,8 @@ impl FileOps for SocketFile {
                     if iface.allmulti {
                         flags |= IFF_ALLMULTI;
                     }
+                    // IFF_MASTER and IFF_SLAVE.
+                    flags |= narf_net::bonding::dev_flags(&name, iface.ifindex) as i16;
                     ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
                 }
                 SIOCGIFADDR | SIOCGIFNETMASK => {

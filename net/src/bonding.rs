@@ -59,7 +59,7 @@ use narf_scheduler::workqueue::DelayedWork;
 
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
-use crate::netlink_route::link_ops::{LinkReq, RtnlLinkOps};
+use crate::netlink_route::link_ops::{LinkReq, RtnlLinkOps, RtnlSlaveOps};
 use crate::rtnl::rtnl_lock;
 
 pub use ad::{
@@ -408,6 +408,21 @@ pub fn bond_of_slave(name: &str) -> Option<String> {
     bond_of_ifindex(iface::ifindex_of(name)?).map(|b| b.name.clone())
 }
 
+/// `IFF_MASTER` of a bond (`bond_setup`) and `IFF_SLAVE` of a slave
+/// (`bond_enslave`) in `dev->flags`.
+pub fn dev_flags(name: &str, ifindex: u32) -> u32 {
+    const IFF_MASTER: u32 = 0x400;
+    const IFF_SLAVE: u32 = 0x800;
+    let mut flags = 0;
+    if is_bond_master(name) {
+        flags |= IFF_MASTER;
+    }
+    if bond_of_ifindex(ifindex).is_some() {
+        flags |= IFF_SLAVE;
+    }
+    flags
+}
+
 /// `(mode, miimon, active slave ifindex, slave ifindexes)` of a bond.
 pub fn bond_info(name: &str) -> Option<(u8, u32, u32, Vec<u32>)> {
     let bond = bond_by_name(name)?;
@@ -634,6 +649,13 @@ pub static BOND_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: is_bond_master,
     fill_info: netlink::bond_fill_info,
     get_iflink: |_| None,
+};
+
+/// The slaves' side of `bond_link_ops`.
+pub static BOND_SLAVE_OPS: RtnlSlaveOps = RtnlSlaveOps {
+    kind: "bond",
+    slave_changelink: netlink::bond_slave_changelink,
+    fill_slave_info: netlink::bond_fill_slave_info,
 };
 
 fn bond_dellink(name: &str) -> Result<(), i32> {

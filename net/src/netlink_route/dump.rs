@@ -861,7 +861,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                         let raw = attr_payload(d.req, attr);
                         kind_ops = super::link_ops::parse_linkinfo(raw)
                             .ok()
-                            .and_then(|(kind, _)| kind)
+                            .and_then(|info| info.kind)
                             .and_then(super::link_ops::rtnl_link_ops_get)
                             .map(|ops| ops.kind);
                     }

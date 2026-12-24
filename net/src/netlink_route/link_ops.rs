@@ -16,6 +16,8 @@ pub const IFLA_LINK: u16 = 5;
 pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_INFO_KIND: u16 = 1;
 pub const IFLA_INFO_DATA: u16 = 2;
+pub const IFLA_INFO_SLAVE_KIND: u16 = 4;
+pub const IFLA_INFO_SLAVE_DATA: u16 = 5;
 
 /// The `rtnl_create_link` attributes a kind's `newlink` sees.
 #[derive(Clone, Copy, Debug, Default)]
@@ -81,6 +83,46 @@ pub struct RtnlLinkOps {
     pub get_iflink: fn(&str) -> Option<u32>,
 }
 
+/// `ops->slave_changelink(dev, slave_dev, tb, data)` with the kind's
+/// `slave_policy` parse: the master, the slave and `IFLA_INFO_SLAVE_DATA`.
+pub type SlaveChangeFn = fn(&str, &str, &[u8]) -> Result<(), i32>;
+
+/// The `slave_*` operations of a kind whose devices are masters.
+#[derive(Debug)]
+pub struct RtnlSlaveOps {
+    pub kind: &'static str,
+    pub slave_changelink: SlaveChangeFn,
+    /// `ops->fill_slave_info(skb, dev, slave_dev)`: the
+    /// `IFLA_INFO_SLAVE_DATA` attributes.
+    pub fill_slave_info: fn(&str, &str) -> Option<Vec<u8>>,
+}
+
+/// The kinds that have them.
+static SLAVE_KINDS: &[&RtnlSlaveOps] = &[&crate::bonding::BOND_SLAVE_OPS];
+
+fn slave_ops_of(kind: &str) -> Option<&'static RtnlSlaveOps> {
+    SLAVE_KINDS.iter().find(|ops| ops.kind == kind).copied()
+}
+
+/// `netdev_master_upper_dev_get(dev)` and its `rtnl_link_ops`.
+fn master_of(ifindex: u32) -> Option<(String, &'static RtnlLinkOps)> {
+    let master = crate::netdev_adj::netdev_master_upper_dev_get(ifindex)?;
+    let master = crate::iface::lookup_ifindex(master)?.name;
+    let ops = ops_of(&master)?;
+    Some((master, ops))
+}
+
+/// `rtnl_changelink` with `IFLA_INFO_SLAVE_DATA`: it goes to the kind of
+/// `name`'s master, -EOPNOTSUPP without a master or for a kind whose slaves
+/// have no options.
+pub fn slave_changelink(name: &str, data: &[u8]) -> Result<(), i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    let ifindex = crate::iface::ifindex_of(name).ok_or(19)?;
+    let (master, ops) = master_of(ifindex).ok_or(95)?;
+    let ops = slave_ops_of(ops.kind).ok_or(95)?;
+    (ops.slave_changelink)(&master, name, data)
+}
+
 static KINDS: IrqSafeSpinLock<Vec<&'static RtnlLinkOps>> = IrqSafeSpinLock::new(Vec::new());
 
 /// `rtnl_link_register`: -EEXIST for a kind already registered.
@@ -129,32 +171,53 @@ fn push(body: &mut Vec<u8>, ty: u16, data: &[u8]) {
 
 /// `rtnl_fill_link_ifindex` + `rtnl_link_fill` for device `name`
 /// (`ifindex`): `IFLA_LINK` when the device has another link, then
-/// `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`. Empty for a device
-/// of no registered kind.
+/// `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`, with
+/// `IFLA_INFO_SLAVE_KIND` and `IFLA_INFO_SLAVE_DATA` for a device with a
+/// master (`rtnl_link_slave_info_fill`). Empty for a device of no registered
+/// kind without a master of one.
 pub fn fill_link(name: &str, ifindex: u32) -> Vec<u8> {
     let mut out = Vec::new();
-    let Some(ops) = ops_of(name) else {
-        return out;
-    };
-    if let Some(iflink) = (ops.get_iflink)(name).filter(|l| *l != ifindex) {
-        push(&mut out, IFLA_LINK, &iflink.to_ne_bytes());
-    }
     let mut info = Vec::new();
-    let mut kind = Vec::from(ops.kind.as_bytes());
-    kind.push(0);
-    push(&mut info, IFLA_INFO_KIND, &kind);
-    if let Some(data) = (ops.fill_info)(name) {
-        push(&mut info, IFLA_INFO_DATA, &data);
+    let push_kind = |info: &mut Vec<u8>, ty: u16, kind: &str| {
+        let mut kind = Vec::from(kind.as_bytes());
+        kind.push(0);
+        push(info, ty, &kind);
+    };
+    if let Some(ops) = ops_of(name) {
+        if let Some(iflink) = (ops.get_iflink)(name).filter(|l| *l != ifindex) {
+            push(&mut out, IFLA_LINK, &iflink.to_ne_bytes());
+        }
+        push_kind(&mut info, IFLA_INFO_KIND, ops.kind);
+        if let Some(data) = (ops.fill_info)(name) {
+            push(&mut info, IFLA_INFO_DATA, &data);
+        }
     }
-    push(&mut out, IFLA_LINKINFO, &info);
+    if let Some((master, ops)) = master_of(ifindex) {
+        push_kind(&mut info, IFLA_INFO_SLAVE_KIND, ops.kind);
+        let data = slave_ops_of(ops.kind).and_then(|ops| (ops.fill_slave_info)(&master, name));
+        if let Some(data) = data {
+            push(&mut info, IFLA_INFO_SLAVE_DATA, &data);
+        }
+    }
+    if !info.is_empty() {
+        push(&mut out, IFLA_LINKINFO, &info);
+    }
     out
 }
 
+/// What a request's `IFLA_LINKINFO` holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinkInfoReq<'a> {
+    pub kind: Option<&'a str>,
+    pub data: Option<&'a [u8]>,
+    pub slave_data: Option<&'a [u8]>,
+}
+
 /// `nla_parse_nested_deprecated(linkinfo, IFLA_INFO_MAX, tb[IFLA_LINKINFO],
-/// ifla_info_policy)`: the kind (`NLA_STRING`) and data of a request.
-pub fn parse_linkinfo(raw: &[u8]) -> Result<(Option<&str>, Option<&[u8]>), i32> {
-    let mut kind = None;
-    let mut data = None;
+/// ifla_info_policy)`: the kind (`NLA_STRING`), data and slave data of a
+/// request. Linux takes `IFLA_INFO_SLAVE_KIND` and does not look at it.
+pub fn parse_linkinfo(raw: &[u8]) -> Result<LinkInfoReq<'_>, i32> {
+    let mut info = LinkInfoReq::default();
     let mut off = 0;
     while off + 4 <= raw.len() {
         let len = usize::from(u16::from_ne_bytes([raw[off], raw[off + 1]]));
@@ -172,17 +235,21 @@ pub fn parse_linkinfo(raw: &[u8]) -> Result<(Option<&str>, Option<&[u8]>), i32> 
                     .iter()
                     .position(|b| *b == 0)
                     .unwrap_or(payload.len());
-                kind = Some(core::str::from_utf8(&payload[..end]).map_err(|_| 22)?);
+                info.kind = Some(core::str::from_utf8(&payload[..end]).map_err(|_| 22)?);
             }
-            IFLA_INFO_DATA => {
+            IFLA_INFO_DATA | IFLA_INFO_SLAVE_DATA => {
                 if !payload.is_empty() && payload.len() < 4 {
                     return Err(34);
                 }
-                data = Some(payload);
+                if ty == IFLA_INFO_DATA {
+                    info.data = Some(payload);
+                } else {
+                    info.slave_data = Some(payload);
+                }
             }
             _ => {}
         }
         off += (len + 3) & !3;
     }
-    Ok((kind, data))
+    Ok(info)
 }
