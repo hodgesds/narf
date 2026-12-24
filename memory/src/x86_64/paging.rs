@@ -682,15 +682,15 @@ pub fn set_range_shootdown_hook(hook: TlbShootdownRangeHook) {
     RANGE_SHOOTDOWN_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
 }
 
-/// Local INVLPG over a contiguous range followed by a single-IPI
-/// cross-CPU broadcast when the range hook is installed. Falls back
+/// [`flush_kernel_range_local`] followed by a single-IPI cross-CPU
+/// broadcast when the range hook is installed. Falls back
 /// to the single-page hook per page if the range hook is absent.
 ///
 /// The broadcast names every CPU but the one that sends it, so that CPU must
 /// be the one that ran the local half. Interrupts stay masked across both, and
 /// the caller cannot move in between (Linux `flush_tlb_kernel_range` holds
 /// `preempt_disable`). The broadcast's wait masks them in any case and serves
-/// other CPUs' requests meanwhile. A receiver runs the same INVLPGs masked.
+/// other CPUs' requests meanwhile. A receiver runs the same local half masked.
 ///
 /// # Safety
 /// Each page in `[va_base, va_base + pages*4096)` must have
@@ -700,19 +700,69 @@ pub unsafe fn invlpg_global_range(va_base: VirtAddr, pages: u64) {
         return;
     }
     narf_lib::sync::without_interrupts(|| {
-        // Local INVLPG over each page, then every other PCID's copies.
-        for k in 0..pages {
-            let v = VirtAddr::new(va_base.raw() + k * 4096);
-            // SAFETY: per the function contract.
-            unsafe {
-                invlpg(v);
-            }
-        }
-        // SAFETY: CPL=0 per the function contract.
-        unsafe { flush_nonglobal_all_pcids_local() };
+        // SAFETY: per the function contract.
+        unsafe { flush_kernel_range_local(va_base, pages) };
         // SAFETY: the local half was completed above for this exact range, on
         // this CPU, with interrupts masked since.
         unsafe { invlpg_remote_range(va_base, pages) };
+    });
+}
+
+/// The local half of a kernel-range invalidation, on the CPU that asks for it
+/// and on each that receives the request: one `INVLPG` per page and every other
+/// PCID's copies, or everything this CPU caches when the range is longer than
+/// [`TLB_SINGLE_PAGE_FLUSH_CEILING`] (Linux `flush_tlb_kernel_range`:
+/// `do_kernel_range_flush` or `do_flush_tlb_all`). Both drop GLOBAL entries,
+/// which sealed BPF text has.
+///
+/// # Safety
+/// As [`invlpg_global_range`]. The other CPUs are not reached.
+pub unsafe fn flush_kernel_range_local(va_base: VirtAddr, pages: u64) {
+    if pages > TLB_SINGLE_PAGE_FLUSH_CEILING {
+        // SAFETY: forwarded CPL=0 contract.
+        unsafe { flush_all_local() };
+        return;
+    }
+    for k in 0..pages {
+        // SAFETY: forwarded contract of each page.
+        unsafe { invlpg(VirtAddr::new(va_base.raw() + k * 4096)) };
+    }
+    // SAFETY: forwarded CPL=0 contract.
+    unsafe { flush_nonglobal_all_pcids_local() };
+}
+
+/// Drop everything this CPU caches: every PCID's translations, the GLOBAL ones
+/// and the paging-structure caches (Linux `native_flush_tlb_global`).
+///
+/// # Safety
+/// CPL=0.
+unsafe fn flush_all_local() {
+    use core::sync::atomic::{compiler_fence, Ordering};
+    compiler_fence(Ordering::SeqCst);
+    if invpcid_usable_here() {
+        // SAFETY: INVPCID is present. Type 2 is valid with CR4.PCIDE 0 or 1.
+        unsafe { narf_arch::x86_64::pcid::invpcid_all_with_globals() };
+    } else {
+        // SAFETY: forwarded CPL=0 contract.
+        unsafe { toggle_pge_local() };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Change CR4.PGE and change it back. Each change invalidates all TLB entries
+/// of all PCIDs (Linux `__native_tlb_flush_global`).
+///
+/// # Safety
+/// CPL=0.
+unsafe fn toggle_pge_local() {
+    use narf_arch::x86_64::cr::{read_cr4, write_cr4, CR4_PGE};
+    // Masked so that the value written back is this CPU's own and current, as
+    // in Linux.
+    // SAFETY: each write differs from the previous value only in PGE.
+    narf_lib::sync::without_interrupts(|| unsafe {
+        let cr4 = read_cr4();
+        write_cr4(cr4 ^ CR4_PGE);
+        write_cr4(cr4);
     });
 }
 
@@ -770,16 +820,8 @@ pub unsafe fn flush_nonglobal_all_pcids_local() {
         // SAFETY: INVPCID present and CR4.PCIDE set on this CPU.
         unsafe { narf_arch::x86_64::pcid::invpcid_all_without_globals() };
     } else {
-        use narf_arch::x86_64::cr::{read_cr4, write_cr4, CR4_PGE};
-        // Masked so that the value written back is this CPU's own and current,
-        // as in Linux.
-        // SAFETY: each write differs from the previous value only in PGE;
-        // any change of CR4.PGE invalidates all TLB entries for all PCIDs.
-        narf_lib::sync::without_interrupts(|| unsafe {
-            let cr4 = read_cr4();
-            write_cr4(cr4 ^ CR4_PGE);
-            write_cr4(cr4);
-        });
+        // SAFETY: forwarded CPL=0 contract.
+        unsafe { toggle_pge_local() };
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -790,13 +832,18 @@ pub unsafe fn flush_nonglobal_all_pcids_local() {
 /// (the kernel side of `mmu_gather`), instead of one broadcast IPI and
 /// ack-wait per page.
 ///
-/// Leaves are cleared under one `pt_lock` hold per batch of
-/// [`KERNEL_UNMAP_BATCH`] pages; the lock is dropped before the invalidation,
-/// which covers this CPU and then the others without letting the caller move
-/// in between (every online peer, idle ones included,
-/// as `flush_tlb_kernel_range` does — a kernel mapping has no address-space
-/// owner to narrow by), then the batch's frames are released. Absent leaves
-/// are skipped. Returns the number of leaves removed.
+/// The first pass makes every leaf not present and leaves its frame parked in
+/// the entry ([`parked_leaf`]). One invalidation then covers the whole range on
+/// this CPU and on every other online one, idle ones included, as
+/// `flush_tlb_kernel_range` does: a kernel mapping has no address-space owner
+/// to narrow by. The second pass empties the entries and releases the frames.
+/// A page table with a parked entry is not empty, so [`free_empty_pt`] on a
+/// neighbour's pages keeps it. The caller still owns the addresses, so nothing
+/// maps there in between.
+///
+/// Each pass holds `pt_lock` for [`KERNEL_UNMAP_BATCH`] pages at a time, and
+/// not across the invalidation or a release. Absent leaves are skipped.
+/// Returns the number of leaves removed.
 ///
 /// # Safety
 /// `root` is the live kernel root; the range was mapped by the caller, holds
@@ -807,43 +854,76 @@ pub unsafe fn unmap_kernel_pages(
     pages: u64,
     release: &mut dyn FnMut(PhysAddr),
 ) -> u64 {
-    let mut removed = 0;
-    let mut frames = [0u64; KERNEL_UNMAP_BATCH];
+    let page = |k: u64| VirtAddr::new(base.raw() + k * 4096);
     let mut done = 0u64;
     while done < pages {
-        let n = (pages - done).min(KERNEL_UNMAP_BATCH as u64);
-        let chunk = VirtAddr::new(base.raw() + done * 4096);
+        let end = pages.min(done + KERNEL_UNMAP_BATCH as u64);
+        let _pt_guard = pt_lock_for(root).lock();
+        for k in done..end {
+            // SAFETY: lock held; the slot is not used past this iteration.
+            if let Ok(leaf) = unsafe { leaf_slot_locked(root, page(k)) } {
+                if leaf.is_present() {
+                    assert_runtime_leaf(*leaf, page(k));
+                    *leaf = parked_leaf(leaf.addr());
+                }
+            }
+        }
+        done = end;
+    }
+    // Every CPU, this one included: the caller may be on another CPU by now
+    // than the one that changed the leaves.
+    // SAFETY: no leaf of the range is present any more.
+    unsafe { invlpg_global_range(base, pages) };
+    let mut removed = 0;
+    let mut done = 0u64;
+    while done < pages {
+        let end = pages.min(done + KERNEL_UNMAP_BATCH as u64);
+        let mut frames = [None; KERNEL_UNMAP_BATCH];
         {
             let _pt_guard = pt_lock_for(root).lock();
-            for (k, slot) in frames.iter_mut().enumerate().take(n as usize) {
-                let va = VirtAddr::new(chunk.raw() + k as u64 * 4096);
-                *slot = if is_canonical(va) {
-                    // SAFETY: lock held, canonical and page-aligned (`base`
-                    // is); the batch flush follows.
-                    unsafe { unmap_4kb_locked(root, va, false, false) }.map_or(0, |pa| pa.raw())
-                } else {
-                    0
-                };
+            for (k, frame) in (done..end).zip(frames.iter_mut()) {
+                // SAFETY: as above.
+                if let Ok(leaf) = unsafe { leaf_slot_locked(root, page(k)) } {
+                    *frame = parked_frame(*leaf);
+                    if frame.is_some() {
+                        *leaf = PageTableEntry::EMPTY;
+                    }
+                }
             }
         }
-        // Every CPU, this one included: the caller may be on another CPU by now
-        // than the one that cleared the leaves.
-        // SAFETY: every leaf of the chunk was cleared above.
-        unsafe { invlpg_global_range(chunk, n) };
-        for &frame in frames.iter().take(n as usize) {
-            if frame != 0 {
-                removed += 1;
-                release(PhysAddr::new(frame));
-            }
+        for frame in frames.into_iter().flatten() {
+            removed += 1;
+            release(frame);
         }
-        done += n;
+        done = end;
     }
     removed
 }
 
-/// Leaves per cross-CPU invalidation in [`unmap_kernel_pages`]: a 64 KiB
-/// kernel stack is one batch. Bounded so the frame buffer stays small.
+/// Leaves per page-table lock hold in [`unmap_kernel_pages`]. Bounded so that
+/// the lock is not held for long and the frame buffer stays small.
 pub const KERNEL_UNMAP_BATCH: usize = 32;
+
+/// The address bits of an entry.
+const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+/// A leaf that is not present and holds the frame it mapped until
+/// [`unmap_kernel_pages`] may release it. The address bits are inverted, as
+/// Linux does for every not-present entry that names a frame
+/// (`arch/x86/include/asm/pgtable-invert.h`): some CPUs speculate with the
+/// address of such an entry, and the inverted one names no cached memory.
+const fn parked_leaf(frame: PhysAddr) -> PageTableEntry {
+    PageTableEntry::from_raw(!frame.raw() & PTE_ADDR_MASK)
+}
+
+/// The frame a [`parked_leaf`] holds. `None` for a present or empty entry.
+const fn parked_frame(leaf: PageTableEntry) -> Option<PhysAddr> {
+    if leaf.is_present() || leaf.raw() == 0 {
+        None
+    } else {
+        Some(PhysAddr::new(!leaf.raw() & PTE_ADDR_MASK))
+    }
+}
 
 /// The second half of [`invlpg_global_range`]: broadcast a range invalidation
 /// to every CPU but this one.
@@ -1540,13 +1620,15 @@ pub unsafe fn map_4kb_scatter_range(
         debug_assert_eq!(pt.entries[idx.pt].addr(), phys);
     }
     if changed {
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
         let pages = backing.len() as u64;
-        if pages <= FULL_FLUSH_PAGE_CEILING || has_global {
+        if pages <= TLB_SINGLE_PAGE_FLUSH_CEILING {
             for page in 0..pages {
                 // SAFETY: the complete span was validated above.
                 unsafe { invlpg(VirtAddr::new(base.raw() + page * 4096)) };
             }
+        } else if has_global {
+            // SAFETY: CPL=0 per the function contract.
+            unsafe { flush_all_local() };
         } else {
             // SAFETY: no installed leaf in this transaction is global.
             unsafe { flush_user_tlb_local() };
@@ -1704,8 +1786,7 @@ pub unsafe fn rewrite_4kb_scatter_range(
         }
     }
     if changed {
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-        if pages <= FULL_FLUSH_PAGE_CEILING {
+        if pages <= TLB_SINGLE_PAGE_FLUSH_CEILING {
             for page in 0..pages {
                 let virt = VirtAddr::new(base.raw() + page * 4096);
                 // SAFETY: the range is canonical and page-aligned.
@@ -1810,8 +1891,7 @@ pub unsafe fn write_protect_4kb_range_existing(
     }
 
     if changed != 0 {
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-        if pages <= FULL_FLUSH_PAGE_CEILING {
+        if pages <= TLB_SINGLE_PAGE_FLUSH_CEILING {
             for page in 0..pages {
                 // SAFETY: the validated range is canonical and page-aligned.
                 unsafe { invlpg(VirtAddr::new(base.raw() + page * 4096)) };
@@ -1914,8 +1994,8 @@ pub unsafe fn protect_4kb(
     Ok(())
 }
 
-/// If the level-1 page table (PT) covering `virt` in `root` holds no present
-/// leaves, free it and clear its PD entry. The frame-backed vmalloc free path
+/// If the level-1 page table (PT) covering `virt` in `root` holds no leaves,
+/// present or parked, free it and clear its PD entry. The frame-backed vmalloc free path
 /// calls this to FULLY reclaim page tables rather than retaining them; PD/PDPT
 /// levels are intentionally kept (the PDPT is the shared, boot-reserved kernel
 /// vmalloc slot every address space copies by value). Returns true if a PT was
@@ -1985,7 +2065,9 @@ unsafe fn detach_empty_kernel_pt(root: PhysAddr, virt: VirtAddr, out: &mut [u64;
     let pt_phys = pde.addr();
     // SAFETY: a present, non-huge PD entry names an identity-reachable PT.
     let pt = unsafe { &*pt_phys.kernel_ptr::<PageTable>() };
-    if pt.entries.iter().any(|e| e.is_present()) {
+    // An entry that is not present and not zero holds a frame that
+    // `unmap_kernel_pages` has yet to release (Linux `pte_none`).
+    if pt.entries.iter().any(|e| e.raw() != 0) {
         return false;
     }
     // Detach the now-empty PT; the caller frees it after its invalidation.
@@ -2108,8 +2190,10 @@ pub unsafe fn unmap_4kb_local(pml4_phys: PhysAddr, virt: VirtAddr) -> Result<Phy
     unsafe { unmap_4kb_impl(pml4_phys, virt, false) }
 }
 
-/// Largest run of 4 KiB pages this CPU invalidates one `INVLPG` at a time;
-/// a longer run is retired by one flush of every non-global entry instead.
+/// Largest run of 4 KiB pages a CPU invalidates one `INVLPG` or `INVPCID` at a
+/// time. A longer run is retired by one wider flush instead: of every
+/// non-global entry by the user-range helpers here, of the whole tag by
+/// `tlb_shootdown`, of everything by [`flush_kernel_range_local`].
 ///
 /// Linux's `tlb_single_page_flush_ceiling` (arch/x86/mm/tlb.c, v7.1-rc5):
 /// `flush_tlb_mm_range` turns a range of more than 33 pages into a full
@@ -2381,8 +2465,7 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
 
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     let mut marked = 0;
-    const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-    let per_page_invalidate = pages <= FULL_FLUSH_PAGE_CEILING;
+    let per_page_invalidate = pages <= TLB_SINGLE_PAGE_FLUSH_CEILING;
     // SAFETY: root is identity-reachable per the caller's contract and the
     // per-root mutation lock remains held for the complete walk.
     let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
@@ -2541,8 +2624,7 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
 
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     let mut taken = 0;
-    const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-    let per_page_invalidate = pages <= FULL_FLUSH_PAGE_CEILING;
+    let per_page_invalidate = pages <= TLB_SINGLE_PAGE_FLUSH_CEILING;
     // SAFETY: root is identity-reachable per the caller's contract and the
     // per-root mutation lock remains held for the complete walk.
     let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
@@ -2647,7 +2729,7 @@ unsafe fn unmap_4kb_impl(
     let _pt_guard = pt_lock_for(pml4_phys).lock();
 
     // SAFETY: validation and lock acquisition are immediately above.
-    unsafe { unmap_4kb_locked(pml4_phys, virt, broadcast, true) }
+    unsafe { unmap_4kb_locked(pml4_phys, virt, broadcast) }
 }
 
 /// Remove one already-validated leaf with `pt_lock_for(pml4_phys)` held.
@@ -2655,8 +2737,63 @@ unsafe fn unmap_4kb_locked(
     pml4_phys: PhysAddr,
     virt: VirtAddr,
     broadcast: bool,
-    invalidate_local: bool,
 ) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded; the slot is not used past this call.
+    let leaf = unsafe { leaf_slot_locked(pml4_phys, virt) }?;
+    let removed = *leaf;
+    if !removed.is_present() {
+        return Err(MapError::AlreadyMapped);
+    }
+    assert_runtime_leaf(removed, virt);
+    *leaf = PageTableEntry::EMPTY;
+
+    // Unmap is the canonical "stale-TLB" case: peer CPUs may have
+    // cached the prior PA. Use the cross-CPU invalidator so any
+    // installed shootdown hook fires — unless the caller asked for
+    // the local-only variant and owns the deferred batch broadcast.
+    // SAFETY: INVLPG is valid for any canonical address, and the global
+    // helper gates its optional shootdown hook through an atomic load.
+    unsafe {
+        if broadcast {
+            invlpg_global(virt);
+        } else {
+            invlpg(virt);
+        }
+    }
+
+    Ok(removed.addr())
+}
+
+/// Invariant guard (see `vmalloc::kernel_leaf_flags`): a GLOBAL leaf must
+/// never be unmapped at runtime. Several TLB-flush paths deliberately retain
+/// global entries (the idle-CPU deferred `flush_user_tlb_local`,
+/// `invpcid_all_without_globals`, the no-PCID MOV-CR3 self-flush), so a
+/// GLOBAL mapping torn down here would strand a stale translation on a peer
+/// CPU and let it access the reused frame — an intermittent SMP #PF. GLOBAL
+/// is reserved for PERMANENT kernel mappings that are never shot down. If
+/// this fires, the offending mapper must drop `PtFlags::GLOBAL`.
+#[inline]
+fn assert_runtime_leaf(leaf: PageTableEntry, virt: VirtAddr) {
+    debug_assert!(
+        !leaf.flags().contains(PtFlags::GLOBAL),
+        "unmap_4kb of a GLOBAL leaf at {:#x} — runtime-unmapped kernel mappings must be non-global",
+        virt.raw(),
+    );
+}
+
+/// The 4 KiB leaf entry of `virt`, whatever it holds. An error when a table on
+/// the way to it is absent or a huge leaf covers it.
+///
+/// # Safety
+/// `pml4_phys` is identity-reachable and `pt_lock_for(pml4_phys)` is held for
+/// as long as the entry is used.
+unsafe fn leaf_slot_locked<'a>(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+) -> Result<&'a mut PageTableEntry, MapError> {
+    if !is_canonical(virt) {
+        return Err(MapError::NonCanonical);
+    }
     let idx = WalkIndices::from_virt(virt);
     // SAFETY: caller promises identity reachability.
     let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
@@ -2687,42 +2824,7 @@ unsafe fn unmap_4kb_locked(
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let pt = unsafe { &mut *e.addr().kernel_mut_ptr::<PageTable>() };
 
-    let removed = pt.entries[idx.pt];
-    if !removed.is_present() {
-        return Err(MapError::AlreadyMapped);
-    }
-    // Invariant guard (see `vmalloc::kernel_leaf_flags`): a GLOBAL leaf must
-    // never be unmapped at runtime. Several TLB-flush paths deliberately retain
-    // global entries (the idle-CPU deferred `flush_user_tlb_local`,
-    // `invpcid_all_without_globals`, the no-PCID MOV-CR3 self-flush), so a
-    // GLOBAL mapping torn down here would strand a stale translation on a peer
-    // CPU and let it access the reused frame — an intermittent SMP #PF. GLOBAL
-    // is reserved for PERMANENT kernel mappings that are never shot down. If
-    // this fires, the offending mapper must drop `PtFlags::GLOBAL`.
-    debug_assert!(
-        !removed.flags().contains(PtFlags::GLOBAL),
-        "unmap_4kb of a GLOBAL leaf at {:#x} — runtime-unmapped kernel mappings must be non-global",
-        virt.raw(),
-    );
-    pt.entries[idx.pt] = PageTableEntry::EMPTY;
-
-    // Unmap is the canonical "stale-TLB" case: peer CPUs may have
-    // cached the prior PA. Use the cross-CPU invalidator so any
-    // installed shootdown hook fires — unless the caller asked for
-    // the local-only variant and owns the deferred batch broadcast.
-    if invalidate_local {
-        // SAFETY: INVLPG is valid for any canonical address, and the global
-        // helper gates its optional shootdown hook through an atomic load.
-        unsafe {
-            if broadcast {
-                invlpg_global(virt);
-            } else {
-                invlpg(virt);
-            }
-        }
-    }
-
-    Ok(removed.addr())
+    Ok(&mut pt.entries[idx.pt])
 }
 
 /// Tear down every user-half subtree of `pml4_phys` and return the PML4 frame

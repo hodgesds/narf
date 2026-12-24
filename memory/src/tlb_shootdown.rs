@@ -128,6 +128,20 @@ impl ShootdownRequest {
             size: Some(pages * 4096),
         }
     }
+
+    /// This request, or one for its whole tag when its range is longer than
+    /// `TLB_SINGLE_PAGE_FLUSH_CEILING` pages (Linux x86 `init_flush_tlb_info`,
+    /// arm64 `__flush_tlb_range_limit_excess`).
+    fn bounded(self) -> Self {
+        match (self.tag, self.size) {
+            (Some(tag), Some(size))
+                if size.div_ceil(4096) > crate::paging::TLB_SINGLE_PAGE_FLUSH_CEILING =>
+            {
+                Self::for_tag(tag)
+            }
+            _ => self,
+        }
+    }
 }
 
 // ── Kernel-test counters ─────────────────────────────────────────
@@ -679,12 +693,17 @@ pub fn shootdown_owned_freeing_tables(owner_root: u64, req: ShootdownRequest) {
 /// one must be the CPU that ran the local half. If the caller moved in between,
 /// the CPU it arrived on would be flushed by neither.
 ///
-/// Linux holds `get_cpu()` over `flush_tlb_mm_range` and `arch_tlbbatch_flush`.
-/// Here interrupts are masked: the wait for the targets masks them in any case,
-/// serving other CPUs' requests meanwhile, and a target runs the same local
-/// flush masked.
+/// Linux gets there in two ways. `flush_tlb_kernel_range` disables preemption
+/// over everything. `flush_tlb_mm_range` and `arch_tlbbatch_flush` do not: when
+/// another CPU needs the flush, `flush_tlb_multi` picks the CPUs and flushes
+/// them, the sending one included, with preemption off inside
+/// `on_each_cpu_mask`. Here interrupts are masked: the wait for the targets
+/// masks them in any case, serving other CPUs' requests meanwhile, and a target
+/// runs the same local flush masked.
 fn invalidate_all_cpus(req: ShootdownRequest, owner_root: Option<u64>, freed_tables: bool) {
     narf_lib::sync::without_interrupts(|| {
+        // Both halves take the same bound, so neither CPU loops for long.
+        let req = req.bounded();
         apply_local(req);
         local_stats()
             .shootdown_count
@@ -900,7 +919,8 @@ fn apply_lazy_local_full() {
 
 /// Batched range shootdown. Issues one IPI for `pages` contiguous
 /// 4 KiB pages starting at `va` tagged with `pcid`. The receiver
-/// loops `INVPCID(pcid, va + k*4K)` (Intel SDM Vol 2 INVPCID type 0).
+/// loops `INVPCID(pcid, va + k*4K)` (Intel SDM Vol 2 INVPCID type 0), or
+/// drops the whole tag when the range is long.
 ///
 /// Equivalent to calling `shootdown` once per page but with one IPI
 /// round-trip instead of N. Used by munmap of a range, mprotect of
@@ -1239,6 +1259,35 @@ fn smoke_tlb_shootdown_local_only_count_advances() -> TestResult {
 kernel_test_in!(
     "memory/tlb_shootdown",
     smoke_tlb_shootdown_local_only_count_advances
+);
+
+/// A tagged range is flushed page by page up to the ceiling Linux has for the
+/// architecture, and past it the whole tag is. It was page by page at any
+/// length.
+fn smoke_tlb_long_tagged_range_becomes_tag_wide() -> TestResult {
+    let longest = crate::paging::TLB_SINGLE_PAGE_FLUSH_CEILING;
+    let short = ShootdownRequest::for_range(9, 0x10_0000, longest);
+    if short.bounded() != short {
+        return TestResult::Fail("a range at the ceiling was widened");
+    }
+    let long = ShootdownRequest::for_range(9, 0x10_0000, longest + 1);
+    if long.bounded() != ShootdownRequest::for_tag(9) {
+        return TestResult::Fail("a range past the ceiling was not widened to its tag");
+    }
+    for req in [
+        ShootdownRequest::full(),
+        ShootdownRequest::for_tag(9),
+        ShootdownRequest::for_va(9, 0x10_0000),
+    ] {
+        if req.bounded() != req {
+            return TestResult::Fail("a request without a range was changed");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/tlb_shootdown",
+    smoke_tlb_long_tagged_range_becomes_tag_wide
 );
 
 /// An untagged aarch64 request is one `TLBI ...IS`, which reaches every CPU in

@@ -307,10 +307,11 @@ fn smoke_ipi_polling_idle_wakes_on_irq() -> TestResult {
 }
 kernel_test_in!("interrupts/ipi_rate", smoke_ipi_polling_idle_wakes_on_irq);
 
-/// Unmapping a 16-page kernel range sends one shootdown per peer, not one
-/// per page (Linux: one `flush_tlb_kernel_range` per `vunmap`).
+/// Unmapping a 200-page kernel range sends one shootdown per peer, not one
+/// per page or per lock hold (Linux: one `flush_tlb_kernel_range` per
+/// `vunmap`).
 fn smoke_ipi_rate_kernel_unmap_is_one_shootdown() -> TestResult {
-    const PAGES: usize = 16;
+    const PAGES: usize = 200;
     if peers().is_empty() {
         return TestResult::Skip("needs a second CPU");
     }
@@ -326,14 +327,15 @@ fn smoke_ipi_rate_kernel_unmap_is_one_shootdown() -> TestResult {
     let after = crate::x86_64::ipi::cpu_stats(me);
     let requests = after.kernel_requests - before.kernel_requests;
     report(format_args!(
-        "vfree of {PAGES} pages: {requests} kernel shootdown requests, {} IPIs \
-         (one request per page before)",
+        "vfree of {PAGES} pages: {requests} kernel shootdown requests, {} IPIs",
         after.ipis_sent - before.ipis_sent
     ));
-    // One batch for the leaves, plus at most one if the vfree emptied and
-    // freed the page table.
-    if requests > 2 {
-        return TestResult::Fail("a kernel unmap sent more than one shootdown per batch");
+    // One for the leaves, plus at most one for each page table that the vfree
+    // emptied and freed.
+    let first = ptr.as_ptr() as u64;
+    let tables = ((first + PAGES as u64 * 4096 - 1) >> 21) - (first >> 21) + 1;
+    if requests > 1 + tables {
+        return TestResult::Fail("a kernel unmap sent more than one shootdown");
     }
     TestResult::Pass
 }
@@ -1257,6 +1259,7 @@ static SECTION_STEP: AtomicU64 = AtomicU64::new(0);
 static SECTION_SEEN: AtomicU64 = AtomicU64::new(0);
 static SECTION_OPEN: AtomicU64 = AtomicU64::new(0);
 static SECTION_STARTED_OPEN: AtomicBool = AtomicBool::new(false);
+static SECTION_DONE: AtomicBool = AtomicBool::new(false);
 
 fn note_remote_half() {
     let step = SECTION_STEP.load(Ordering::SeqCst);
@@ -1306,6 +1309,9 @@ fn install_senders(note: bool) {
 /// must not move between the local flush and the choice of targets. A task with
 /// interrupts on runs every sender, and each must reach its cross-CPU half with
 /// interrupts masked. Before the change a timer tick in between could move it.
+///
+/// It looks at the start of the cross-CPU half only. A local flush that ran
+/// before the mask began would not be seen here.
 fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
     use narf_memory::tlb_shootdown::{self, ShootdownRequest};
     use narf_memory::x86_64::paging;
@@ -1326,17 +1332,17 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
     let Some(ptr) = narf_memory::vmalloc::valloc(4096) else {
         return TestResult::Skip("vmalloc window exhausted");
     };
-    KVA.store(ptr.as_ptr() as u64, Ordering::SeqCst);
+    // The task owns the page from here on, however late it runs.
+    let kva = ptr.as_ptr() as u64;
     SECTION_STEP.store(0, Ordering::SeqCst);
     SECTION_SEEN.store(0, Ordering::SeqCst);
     SECTION_OPEN.store(0, Ordering::SeqCst);
     SECTION_STARTED_OPEN.store(false, Ordering::SeqCst);
-    PEER_DONE.store(false, Ordering::SeqCst);
+    SECTION_DONE.store(false, Ordering::SeqCst);
     install_senders(true);
     narf_scheduler::spawn_with_spec(
         async move {
             SECTION_STARTED_OPEN.store(narf_arch::interrupts_enabled(), Ordering::SeqCst);
-            let kva = KVA.load(Ordering::SeqCst);
             let va = VirtAddr::new(kva);
             let req = ShootdownRequest::for_va(TAG, USER_VA);
             for step in 0..NAMES.len() {
@@ -1360,14 +1366,14 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
                 }
             }
             SECTION_STEP.store(0, Ordering::SeqCst);
-            PEER_DONE.store(true, Ordering::SeqCst);
+            SECTION_DONE.store(true, Ordering::SeqCst);
         },
         pinned(cpu),
     );
     // The harness may run this CPU masked, and it is a target of each flush.
     let done = wait_for(2_000_000_000, || {
         narf_lib::sync::service_masked_spin();
-        PEER_DONE.load(Ordering::SeqCst)
+        SECTION_DONE.load(Ordering::SeqCst)
     });
     install_senders(false);
     if !done {
@@ -1396,4 +1402,167 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
 kernel_test_in!(
     "interrupts/tlb_smp",
     smoke_tlb_flush_cannot_move_between_its_halves
+);
+
+// ── Ranges past the page ceiling ────────────────────────────────────────
+
+/// The leaf entry of a mapped 4 KiB kernel page.
+fn kernel_leaf(root: PhysAddr, va: u64) -> Option<*mut narf_memory::paging::PageTableEntry> {
+    use narf_memory::paging::{PageTable, WalkIndices};
+    let idx = WalkIndices::from_virt(VirtAddr::new(va));
+    let mut table = root;
+    for slot in [idx.pml4, idx.pdpt, idx.pd] {
+        // SAFETY: a live kernel page table, read through the direct map.
+        let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[slot];
+        if !entry.is_present() {
+            return None;
+        }
+        table = entry.addr();
+    }
+    let table = table.kernel_mut_ptr::<PageTable>();
+    // SAFETY: as above; only the address is taken.
+    Some(unsafe { core::ptr::addr_of_mut!((*table).entries[idx.pt]) })
+}
+
+/// A kernel range longer than the page ceiling drops everything on every CPU,
+/// GLOBAL entries included (Linux `flush_tlb_kernel_range`). Both CPUs cache a
+/// GLOBAL page, its leaf is changed, and a long range somewhere else is
+/// flushed. Flushing that range page by page leaves the old entry in place.
+fn smoke_tlb_long_kernel_range_drops_global_entries() -> TestResult {
+    use narf_memory::paging::{self, PageTableEntry, PtFlags};
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    let Some(root) = narf_memory::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Skip("no kernel root");
+    };
+    let Some(ptr) = narf_memory::vmalloc::valloc(4096) else {
+        return TestResult::Skip("vmalloc window exhausted");
+    };
+    let va = ptr.as_ptr() as u64;
+    // SAFETY: freshly allocated page.
+    unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
+    let (Some(leaf), Some(new)) = (kernel_leaf(root, va), frame_with(2)) else {
+        // SAFETY: allocated above with this size.
+        unsafe { narf_memory::vmalloc::vfree(ptr, 4096) };
+        return TestResult::Skip("no memory for the replacement page");
+    };
+    // SAFETY: the leaf of our own page.
+    let own = unsafe { leaf.read_volatile() };
+    // SAFETY: our own page, which no other CPU uses yet.
+    unsafe {
+        leaf.write_volatile(PageTableEntry::from_raw(own.raw() | PtFlags::GLOBAL.bits()));
+        paging::invlpg_global_range(VirtAddr::new(va), 1);
+    }
+    // The phase (0 start, 1 cached, 2 changed, 3 done) and what the peer read.
+    let shared = Arc::new((AtomicUsize::new(0), AtomicU64::new(0)));
+    let peer = shared.clone();
+    narf_scheduler::spawn_with_spec(
+        async move {
+            let first = read_word(va);
+            peer.0.store(1, Ordering::SeqCst);
+            let _ = wait_for(2_000_000_000, || peer.0.load(Ordering::SeqCst) == 2);
+            // 9: the page did not even start as expected.
+            let second = if first == 1 { read_word(va) } else { 9 };
+            peer.1.store(second, Ordering::SeqCst);
+            peer.0.store(3, Ordering::SeqCst);
+        },
+        pinned(cpu),
+    );
+    let reached = |phase: usize| {
+        wait_for(2_000_000_000, || {
+            narf_lib::sync::service_masked_spin();
+            shared.0.load(Ordering::SeqCst) == phase
+        })
+    };
+    let cached = reached(1);
+    let (first, here) = narf_lib::sync::without_interrupts(|| {
+        let first = read_word(va);
+        // SAFETY: our own leaf and a live frame. The flushed range is user
+        // address space, where a flush is always harmless.
+        unsafe {
+            leaf.write_volatile(PageTableEntry::new(new, own.flags() | PtFlags::GLOBAL));
+            paging::invlpg_global_range(
+                VirtAddr::new(USER_VA),
+                paging::TLB_SINGLE_PAGE_FLUSH_CEILING + 1,
+            );
+        }
+        (first, read_word(va))
+    });
+    let done = cached && {
+        shared.0.store(2, Ordering::SeqCst);
+        reached(3)
+    };
+    // SAFETY: back to the page's own, non-global leaf for vfree. INVLPG drops
+    // the GLOBAL entry of the page it names.
+    unsafe {
+        leaf.write_volatile(own);
+        paging::invlpg_global_range(VirtAddr::new(va), 1);
+    }
+    narf_memory::frame::free_frame(narf_memory::frame::PhysFrame::new(new));
+    if !done {
+        // The peer may still read the page, so it is not given back.
+        return TestResult::Fail("the peer did not follow");
+    }
+    // SAFETY: allocated above with this size; the peer is done with it.
+    unsafe { narf_memory::vmalloc::vfree(ptr, 4096) };
+    let there = shared.1.load(Ordering::SeqCst);
+    report(format_args!(
+        "global page after a long range flush: {here} here, {there} on cpu{cpu}"
+    ));
+    if first != 1 {
+        return TestResult::Fail("the page did not hold its first value");
+    }
+    if here != 2 {
+        return TestResult::Fail("a GLOBAL entry survived a long flush on the CPU that sent it");
+    }
+    if there != 2 {
+        return TestResult::Fail("a GLOBAL entry survived a long flush on another CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_long_kernel_range_drops_global_entries
+);
+
+/// The length in bytes of the last tag-1 request sent to other CPUs, 0 for a
+/// tag-wide one.
+static SENT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Other CPUs get a tagged range page by page up to Linux's
+/// `tlb_single_page_flush_ceiling` and one flush of the tag past it.
+fn smoke_tlb_long_tagged_range_is_sent_tag_wide() -> TestResult {
+    use narf_memory::paging::TLB_SINGLE_PAGE_FLUSH_CEILING;
+    use narf_memory::tlb_shootdown;
+    // A domain tag: its requests go to every online CPU, idle ones included.
+    const TAG: u16 = 1;
+    if peers().is_empty() {
+        return TestResult::Skip("needs a second CPU");
+    }
+    tlb_shootdown::set_ipi_fanout(|req, targets| {
+        if req.tag == Some(TAG) {
+            SENT_BYTES.store(req.size.unwrap_or(0), Ordering::SeqCst);
+        }
+        crate::ipi_fanout_bridge(req, targets);
+    });
+    let sent = |pages: u64| {
+        SENT_BYTES.store(u64::MAX, Ordering::SeqCst);
+        tlb_shootdown::shootdown_range(TAG, USER_VA, pages);
+        SENT_BYTES.load(Ordering::SeqCst)
+    };
+    let short = sent(TLB_SINGLE_PAGE_FLUSH_CEILING);
+    let long = sent(TLB_SINGLE_PAGE_FLUSH_CEILING + 1);
+    crate::install_tlb_shootdown_bridge();
+    if short != TLB_SINGLE_PAGE_FLUSH_CEILING * 4096 {
+        return TestResult::Fail("a short range was not sent as a range");
+    }
+    if long != 0 {
+        return TestResult::Fail("a long range was sent page by page");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_long_tagged_range_is_sent_tag_wide
 );

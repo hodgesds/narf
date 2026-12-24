@@ -586,8 +586,8 @@ unsafe fn irq_restore(_: IrqSavedState) {}
 /// with `IrqSafeSpinLock` (an inner lock's restore returns to "still
 /// masked"; this call's restore returns to the original state).
 ///
-/// Bounded, non-blocking work only — never `.await` or spin on another
-/// CPU while masked. There is no unwinding in the kernel (panic
+/// Bounded, non-blocking work only: never `.await`, and wait for another CPU
+/// only with [`service_masked_spin`] in the loop. There is no unwinding in the kernel (panic
 /// aborts), so a straight-line restore after `f` is sufficient.
 #[inline]
 pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {

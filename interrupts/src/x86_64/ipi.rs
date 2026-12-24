@@ -213,9 +213,8 @@ unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
     //     (INVPCID type 1). Used by `shoot_tag_only`.
     //   - tag != 0, pages != 0  → "flush (tag, va[..pages])"
     //     (INVPCID type 0 per page). The tag-aware fast path.
-    //   - tag == 0, pages != 0  → backwards-compat plain INVLPG over
-    //     the range. Matches pre-tag behaviour for callers that
-    //     don't know which PCID owns the mapping (the kernel-wide
+    //   - tag == 0, pages != 0  → the range under every PCID, for callers
+    //     that don't know which one owns the mapping (the kernel-wide
     //     `invlpg_global` / `invlpg_global_range` hooks).
     // A request that names neither a tag nor a page is a full flush too.
     //
@@ -298,19 +297,15 @@ unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
             }
         }
     } else {
-        for k in 0..pages {
-            let addr = va + k * 4096;
-            // SAFETY: INVLPG at CPL=0 is always legal; the memory helper
-            // supplies the mandatory compiler-fence pair.
-            unsafe {
-                narf_memory::x86_64::paging::invlpg(narf_memory::VirtAddr::new(addr));
-            }
-        }
-        // An untagged request is a kernel-range invalidation: its non-global
-        // leaves may be cached under every PCID this CPU has run, and INVLPG
-        // only reached the current one (see `flush_nonglobal_all_pcids_local`).
+        // An untagged request is a kernel-range invalidation. The sender ran
+        // this same function on its own CPU.
         // SAFETY: CPL=0 in the shootdown handler or its polling twin.
-        unsafe { narf_memory::x86_64::paging::flush_nonglobal_all_pcids_local() };
+        unsafe {
+            narf_memory::x86_64::paging::flush_kernel_range_local(
+                narf_memory::VirtAddr::new(va),
+                pages,
+            );
+        }
     }
 }
 
@@ -425,8 +420,8 @@ pub unsafe fn shoot_full_mask(target_mask: &CpuMask) {
 }
 
 /// Same shape as `shoot_va` but for a contiguous run of `pages`
-/// 4 KiB pages starting at `va`. Receivers loop INVLPG over the
-/// range — one IPI for N pages instead of N IPIs.
+/// 4 KiB pages starting at `va`: one IPI for N pages instead of N IPIs.
+/// Receivers of an untagged one run `flush_kernel_range_local`.
 ///
 /// # Safety
 /// Same preconditions as `shoot_va`.
