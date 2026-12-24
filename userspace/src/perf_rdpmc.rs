@@ -426,6 +426,10 @@ fn smoke_perf_rdpmc_pce_follows_mappings() -> TestResult {
     let one_left = local_pce();
     event_unmapped(MM);
     let none_left = local_pce();
+    // `cr4_update_pce` decides for the address space the CPU has loaded. The
+    // tests before this one may have left one published here.
+    let loaded = narf_scheduler::active_user_as_identity(narf_lib::percpu::current_cpu());
+    let decided = if loaded == 0 { MM } else { loaded };
     let gone = allowed_count(MM);
     event_mapped(MM);
     decide_local(MM);
@@ -444,7 +448,7 @@ fn smoke_perf_rdpmc_pce_follows_mappings() -> TestResult {
     if set != (true, MM) || one_left != (true, MM) {
         return TestResult::Fail("PCE did not stay while a mapping was left");
     }
-    if none_left != (false, MM) {
+    if none_left != (false, decided) {
         return TestResult::Fail("the last unmap left PCE set");
     }
     if switched != (false, OTHER) || execed != (false, OTHER) {

@@ -153,6 +153,7 @@ static int launch(int how, const char *self) {
         argv[2 + i] = a[i];
     argv[2 + n] = NULL;
     pid_t pid;
+    int err = 0;
     if (how == 3) {
         static char stack[64 * 1024] __attribute__((aligned(64)));
         struct qt_child q = {self, argv, {sv[1], wm[1]}};
@@ -164,14 +165,17 @@ static int launch(int how, const char *self) {
         if (pidfd >= 0)
             close(pidfd);
     } else if (how == 2) {
-        if (posix_spawn(&pid, self, NULL, NULL, argv, environ) != 0)
+        err = posix_spawn(&pid, self, NULL, NULL, argv, environ);
+        if (err != 0)
             pid = -1;
     } else {
         pid = how == 1 ? vfork() : fork();
         if (pid == 0) {
             execve(self, argv, environ);
+            dprintf(1, "fd-inherit-exec-fail: execve (errno %d)\n", errno);
             _exit(127);
         }
+        err = errno;
     }
     if (dupfd >= 0) {
         close(dupfd);
@@ -191,8 +195,12 @@ static int launch(int how, const char *self) {
     close(sv[0]);
     close(wm[0]);
     unsetenv("WAYLAND_SOCKET");
-    if (pid <= 0)
+    if (pid <= 0) {
+        printf("fd-inherit-exec-fail: no child (errno %d)\n", err);
         return -1;
+    }
+    if (st != 0)
+        printf("fd-inherit-exec-fail: child status %#x\n", st);
     return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
 }
 

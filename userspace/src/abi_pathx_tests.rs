@@ -6510,7 +6510,8 @@ kernel_test_in!("syscall_abi", smoke_abi_pathx_chdir_needs_search_permission);
 
 fn smoke_abi_pathx_futex_null_word_is_efault() -> TestResult {
     with_setup(|| {
-        // `get_futex_key`: a null word is aligned but fails access_ok, so
+        // A null word passes `get_futex_key`'s access_ok, but a shared op
+        // looks up its page and a wait reads it, and nothing is mapped there:
         // -EFAULT. This returned SUCCESS — a "POSIX-permitted spurious
         // wake" — with the comment explaining it existed "so wake-path
         // smokes run without a backing mapping".
