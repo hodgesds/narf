@@ -190,6 +190,8 @@ pub struct Task {
     /// `task_struct::unwind_info`: the user's frames that samples of the task
     /// in the kernel leave for its return to user mode.
     pub(crate) unwind: crate::perf_event::Unwind,
+    /// The page fault that the task resolves now, for perf.
+    pub(crate) served_fault: crate::perf_event::ServedFault,
 
     /// An exec or exit of the whole group, shared by its threads.
     pub(crate) group_exec: Arc<crate::group_exec::GroupExec>,
@@ -338,6 +340,7 @@ impl Task {
             group_exiting: core::sync::atomic::AtomicBool::new(false),
             perf_exited: AtomicBool::new(false),
             unwind: crate::perf_event::Unwind::new(),
+            served_fault: crate::perf_event::ServedFault::new(),
             group_exec,
             seccomp_work: AtomicU8::new(crate::seccomp::SECCOMP_WORK_UNKNOWN),
             spec_flags: AtomicU8::new(0),

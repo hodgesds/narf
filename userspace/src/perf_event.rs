@@ -39,6 +39,8 @@ mod context;
 mod cross_cpu;
 #[path = "perf_deferred.rs"]
 pub(crate) mod deferred;
+#[path = "perf_faults.rs"]
+mod faults;
 #[path = "perf_hold.rs"]
 mod hold;
 #[path = "perf_hotplug.rs"]
@@ -76,6 +78,8 @@ use callchain::{Needs, PendingContext, SampledContext};
 use cross_cpu::EventOp;
 pub use deferred::finish_user_return;
 pub(crate) use deferred::Unwind;
+pub use faults::with_fault;
+pub(crate) use faults::ServedFault;
 #[cfg(feature = "kernel-test")]
 pub(crate) use hold::counted_around_throttle_for_test;
 #[cfg(target_arch = "x86_64")]
@@ -1115,6 +1119,15 @@ pub(crate) fn note_task_sw_event(task: u64, cpu: usize, config: u64) {
     if narf_interrupts::in_nmi() {
         return;
     }
+    let note = || note_in_contexts(task, cpu, config);
+    if !faults::with_registers(task, config, note) {
+        note();
+    }
+}
+
+/// The walk of [`note_task_sw_event`], where the registers that the occurrence
+/// is about can be asked for.
+fn note_in_contexts(task: u64, cpu: usize, config: u64) {
     let mode = swevent::mode_of(config);
     let contexts = context::lock(cpu, task);
     for event in contexts.all() {

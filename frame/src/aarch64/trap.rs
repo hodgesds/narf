@@ -77,6 +77,16 @@ fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
     });
 }
 
+/// Run `serve`, which resolves the page fault of `frame` at `addr` and may sleep,
+/// so that the software events that count the fault have both.
+fn serve_fault<R>(frame: &TrapFrame, addr: u64, serve: impl FnOnce() -> R) -> R {
+    if !narf_lib::perf::enabled() {
+        return serve();
+    }
+    let state = interrupted_state(frame);
+    narf_userspace::perf_event::with_fault(&state, addr, serve)
+}
+
 /// Count a page fault of the running task that was healed without I/O.
 fn account_minor_fault() {
     narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
@@ -775,7 +785,9 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0);
+            let r = serve_fault(frame, far, || {
+                crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0)
+            });
             if r.is_ok() {
                 return HealOutcome::Healed;
             }

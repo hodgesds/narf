@@ -4223,8 +4223,11 @@ a task counts nothing (`perf_event_task_sched_out`). A migration is the
 scheduler's own: the first switch-in after the task's slice began on another CPU
 than the last one counts it, on the new CPU (`perf_event_task_migrate`). All
 seven sample too (§3.1).
-A minor or major fault that demand paging resolved has no registers and no
-address in its sample, since the resolution may have slept.
+A minor or major fault is counted once demand paging has resolved it, with the
+registers and the address of the fault (`mm_account_fault`): the task keeps them
+meanwhile, since the resolution may sleep and end on another CPU
+(`perf_event::with_fault`). So `exclude_user` and `exclude_kernel` hold for it,
+and its sample has both.
 `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
 `PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY
