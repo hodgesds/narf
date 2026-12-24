@@ -9487,6 +9487,21 @@ fn smoke_packet_memberships_reference_the_device() -> TestResult {
         return TestResult::Fail("closing the socket must drop every membership");
     }
 
+    // A socket has so many different memberships; one more of them counts.
+    let full = packet_open(SOCK_RAW, ETH_P_ALL);
+    let nth = |n: usize| {
+        let [.., hi, lo] = n.to_be_bytes();
+        mreq(PACKET_MR_MULTICAST, 6, &[0x33, 0x33, 0, 0, hi, lo])
+    };
+    let most = crate::raw_sock::MAX_MEMBERSHIPS;
+    let fits = (0..most).all(|n| full.mc_add(&nth(n)).is_ok());
+    let more = full.mc_add(&nth(most));
+    let again = full.mc_add(&nth(0));
+    full.release();
+    if !fits || more != Err(crate::raw_sock::errno::ENOBUFS) || again.is_err() {
+        return TestResult::Fail("a socket's memberships must be bounded");
+    }
+
     // NETDEV_UNREGISTER during a namespace move flushes memberships from the
     // socket and from the moved device before invalidating the binding.
     let moved = packet_open(SOCK_RAW, ETH_P_ALL);
