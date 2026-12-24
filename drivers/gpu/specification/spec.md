@@ -16784,14 +16784,36 @@ at most eight times per boot, after releasing the card lock. Successful
 framebuffer creation and frame presentation do not run those diagnostics.
 Native page flips use the card's pinned VRAM BO
 directly, after implicit producer WRITE fences succeed outside the display
-lock. There is no CPU scanout copy. The pending pin is retained before any
-address write; the shown pin retires only after EARLIEST_INUSE and flip-pending
-prove the new surface latched. Timeout, revoked authority and cancelled
-futures retain both. Failed owners remain quarantined across reset. Mailbox
-requests carry the validated generation and cannot cross recovery. Reset
-first closes admission and tries to restore the excluded original GOP
-surface; only a confirmed restoration releases scanout pins. Vblank time is
-the polling observation time, not a hardware interrupt timestamp.
+lock. A fence that ends with an error ends the wait too, and after five
+seconds the frame is shown anyway, as `amdgpu_dm_commit_planes` does. Commits
+do not depend on the graphics queues. There is no CPU scanout copy. The new
+pin is retained before any address write. A pin retires only when
+EARLIEST_INUSE names a surface programmed later, or the newest one with
+flip-pending clear. Revoked authority and cancelled futures retain every pin.
+
+The mailbox holds the newest surface and, apart from it, the wanted power
+state, so a frame never replaces a request to turn the display on or off. A
+commit programs its address, then unblanks, then waits for the flip, in the
+order of `dc_commit_state`. A flip that has not latched after 100 ms stays in
+flight: its flip-complete event waits for the latch, for a later flip that
+latches, or for the 10 seconds of `drm_atomic_helper_wait_for_flip_done`,
+after which it is logged and the event sent. The next commit is programmed as
+usual. A blank whose requests do not retire is logged and leaves the pipe
+blank (`hubp2_set_blank_regs`). While the display is off a commit's event is
+sent at once, and its surface is shown when the display is turned on. Only a
+device that stopped answering or lost its authority stops the display.
+
+A reset first pauses the display (`quiesce`) and restores the excluded
+original GOP surface; only a confirmed restoration releases scanout pins.
+Commits are accepted meanwhile. After the reset the owner that `publish`
+installs, or the paused one (`resume`) if none was published, applies the last
+committed surface and power state. Commits are numbered: of the programmed
+surface, the one the worker still waited for and those committed meanwhile,
+only the newest is shown, and its event covers the others. A frame that the
+worker holds when the display is stopped ends there, with its event. The
+replaced owner stays quarantined with the pins it could not release. The card keeps its KMS state, with its clients'
+framebuffers. Vblank time is the polling observation time, not a hardware
+interrupt timestamp.
 
 These are native Rust implementation and register-model contracts. Phoenix
 silicon firmware startup, Mesa rendering/fences, visible compositor output

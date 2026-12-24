@@ -1523,7 +1523,11 @@ pub(crate) async fn recover() -> Result<(), RecoveryError> {
     let display = guard.as_mut().ok_or(RecoveryError::Busy)?;
     let device = crate::amdgpu::pci_device().ok_or(RecoveryError::Busy)?;
     if display.graphics_phoenix.is_some() {
-        return recover_phoenix(display).await;
+        let result = recover_phoenix(display).await;
+        // The rebuilt owner runs the display already. Without one, the owner
+        // that restored the console takes it back.
+        crate::amdgpu_phoenix_kms::resume();
+        return result;
     }
     if !display
         .graphics
@@ -2447,7 +2451,7 @@ async fn serve_clients_phoenix(
                 crate::amdgpu_info_phoenix::withdraw(card);
                 crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
                 crate::amdgpu_phoenix_client::stop_service();
-                crate::amdgpu_phoenix_kms::quiesce().await;
+                crate::amdgpu_phoenix_kms::withdraw().await;
                 let _ = writeln!(
                     narf_console::Writer,
                     "amdgpu: phoenix DRM PCI/sysfs publication failed; queues withdrawn"
