@@ -157,8 +157,11 @@ fn allocate_zeroed_frames(len: u64) -> Result<(u64, Vec<u64>), ShmemError> {
     frames
         .try_reserve_exact(pages)
         .map_err(|_| ShmemError::OutOfMemory)?;
-    for _ in 0..pages {
-        let frame = match narf_memory::alloc_frame() {
+    for index in 0..pages as u64 {
+        // LINUX-GAP: Linux makes a page at its first touch, where an `mbind`
+        // after `shmat` still places it. All are made here, so only the
+        // creator's own policy and cpuset do.
+        let frame = match narf_memory::alloc_shared_anonymous_frame(None, index) {
             Ok(frame) => frame,
             Err(_) => {
                 free_phys_frames(frames);
