@@ -246,6 +246,9 @@ fn ping(p: &Port, rounds: usize) -> bool {
     done
 }
 
+/// `stat_ack_frame_rx`, as `Chip::scb_word` has it.
+const FRAME_RX: u32 = 0x40 << 8;
+
 /// Frames go out and come back through more rounds than either ring has
 /// entries, and the device interrupts for them.
 fn smoke_e100_live_traffic() -> TestResult {
@@ -261,20 +264,25 @@ fn smoke_e100_live_traffic() -> TestResult {
     for _ in 0..12 {
         kt_assert!(ping(&p, 32));
     }
-    let fires = narf_interrupts::dispatch::fire_count(vector);
-    p.dev.unmask();
     kt_assert!(ping(&p, 1));
     // The runner masks interrupts on this CPU, which may be the one the line
     // is routed to. It runs no timer either: spin, do not halt.
     let masked = !narf_arch::interrupts_enabled();
     // SAFETY: a test in process context, with no lock held.
     unsafe { narf_arch::enable_interrupts() };
-    let fired = settle(|| narf_interrupts::dispatch::fire_count(vector) > fires);
+    // Only the handler acknowledges that a frame came. The number of
+    // interrupts need not grow: one that was counted before the frame may be
+    // the one to do it. It masks the device after that, hence the unmasking.
+    let taken = settle(|| {
+        p.dev.unmask();
+        p.dev.chip.scb_word() & FRAME_RX == 0
+    });
     if masked {
         // SAFETY: back to how the runner had it.
         unsafe { narf_arch::disable_interrupts() };
     }
-    kt_assert!(fired);
+    kt_assert!(taken);
+    kt_assert!(narf_interrupts::dispatch::fire_count(vector) != 0);
     kt_assert!(p.dev.transmit(&[0; 1519]).is_err());
     kt_assert!(p.dev.transmit(&[]).is_err());
     kt_assert!(!p.dev.transmit_stuck(u64::MAX, u64::MAX - 1));
