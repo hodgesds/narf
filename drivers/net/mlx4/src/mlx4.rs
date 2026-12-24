@@ -2120,6 +2120,10 @@ async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
             // More completions (RX or TX) were ready; reap again at once.
             continue;
         }
+        // The pass is over (`napi_complete_done` flushes GRO): a segment held
+        // for its flow's next one must not wait for a sender that waits for
+        // the acknowledgment.
+        narf_net::tcp_stack::gro_flush();
         if device.tx_outstanding() != 0 {
             // TX WQEs are still in flight; their completions are imminent.
             // Poll at a short interval so the SQ recycles and BQL-stopped

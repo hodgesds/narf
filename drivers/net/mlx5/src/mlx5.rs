@@ -2207,6 +2207,10 @@ async fn mlx5_rx_pump(device: Arc<Mlx5Hca>) {
         if device.drain_datapath(MLX5_RX_DRAIN_BUDGET) != 0 {
             continue;
         }
+        // The pass is over (`napi_complete_done` flushes GRO): a segment held
+        // for its flow's next one must not wait for a sender that waits for
+        // the acknowledgment.
+        narf_net::tcp_stack::gro_flush();
         narf_time::sleep_cycles(poll_cycles).await;
     }
 }

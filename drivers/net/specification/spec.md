@@ -177,7 +177,9 @@ microseconds) instead of generating an interrupt for every received frame.
 Registering an e1000 opts that interface into the stack's bounded software GRO
 path; the driver flushes held flows at RX-ring quiescence. GRO selection is
 per-interface, so another NIC sharing the CPU bypasses GRO unless its own RX
-poll loop also opts in and supplies a completion flush.
+poll loop also opts in and supplies a completion flush. The polled receive
+pumps of vmxnet3, mlx4 and mlx5 opt in too and flush at the end of each pass,
+before they sleep (`napi_complete_done`).
 
 For Ethernet/IPv4/TCP, e1000 advertises a bounded 64 KiB TSO frame. The public
 `TxContextDesc::ipv4_tso` constructor encodes the 8254x context descriptor;

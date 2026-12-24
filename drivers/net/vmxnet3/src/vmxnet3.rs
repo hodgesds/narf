@@ -1503,6 +1503,10 @@ async fn vmxnet3_rx_pump(device: Arc<Vmxnet3Nic>) {
         {
             continue;
         }
+        // The pass is over (`napi_complete_done` flushes GRO): a segment held
+        // for its flow's next one must not wait for a sender that waits for
+        // the acknowledgment.
+        narf_net::tcp_stack::gro_flush();
         // Reclaim TX completions even when the stack is idle, so the
         // TX ring does not pin slots after a burst.
         device.reclaim_tx_completed();
