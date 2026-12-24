@@ -1727,6 +1727,7 @@ pub fn init_per_task_state() {
         // /dev/tty1), not only via a PTY slave.
         narf_filesystem::console_tty::install_ctty_hooks(
             console_tiocsctty,
+            console_is_callers_ctty,
             console_tiocnotty,
             console_tiocgsid,
         );
@@ -3472,6 +3473,11 @@ fn open_impl_reserved(
             return;
         }
     };
+
+    if flags & 0o400 == 0 {
+        // Without O_NOCTTY.
+        console_open_set_tty(task, &*ops, want_r);
+    }
 
     // Directory fd: a real fs directory resolves to its raw node, whose
     // read() yields 0 and whose poll_readiness() is the always-ready default.
@@ -20713,22 +20719,110 @@ pub fn set_controlling_tty(
     Ok((sid, pgid))
 }
 
-/// `TIOCSCTTY`-on-console hook (installed in `boot_init`): record the boot
-/// console as the calling task's controlling terminal.
-fn console_tiocsctty(tty_id: u32) {
-    let task = current_task_id();
+/// Whether a session other than `task`'s own holds the console tty `tty_id`
+/// (`tty->ctrl.session`): its leader is alive and has it as its controlling
+/// terminal.
+fn console_held_by_other(task: u64, tty_id: u32) -> bool {
+    let holders: alloc::vec::Vec<u64> = CTTY_TABLE
+        .lock()
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(&holder, &id)| (id == tty_id).then_some(holder))
+                .collect()
+        })
+        .unwrap_or_default();
+    let own = read_sid(task);
+    holders.into_iter().any(|holder| {
+        holder != own && read_sid(holder) == holder && crate::task::task_get(holder).is_some()
+    })
+}
+
+/// Whether the console tty `tty_id` is `task`'s controlling terminal
+/// (`current->signal->tty == tty`).
+///
+/// A session has the terminal for as long as its leader does: when the leader
+/// gives it up or exits, everyone in the session loses it
+/// (`disassociate_ctty` -> `session_clear_tty`). The console a process was
+/// born with, which no session acquired, is its own until a session does.
+fn console_is_ctty(task: u64, tty_id: u32) -> bool {
+    let task = process_state_key(task);
+    match ctty_for(task) {
+        Some(id) => id == tty_id && ctty_for(read_sid(task)) == Some(id),
+        None => task_ctty(task) == Some(tty_id) && !console_held_by_other(task, tty_id),
+    }
+}
+
+/// [`console_is_ctty`] of the caller, for the VT ioctls (installed in
+/// `boot_init`).
+fn console_is_callers_ctty(tty_id: u32) -> bool {
+    console_is_ctty(current_task_id(), tty_id)
+}
+
+/// `__proc_set_tty` for a console tty: `task`, a session leader, takes it as
+/// its controlling terminal, with its own process group in the foreground.
+///
+/// Without the second half the console kept whatever foreground group an
+/// earlier session left behind, so the getty that systemd made the console's
+/// controlling process (setsid + TIOCSCTTY, StandardInput=tty) was a
+/// *background* reader: its first read raised SIGTTIN, it stopped at "login:"
+/// and no keystroke ever reached it.
+fn console_proc_set_tty(task: u64, tty_id: u32) {
     set_controlling_console_tty(task, tty_id);
-    // `tiocsctty` -> `__proc_set_tty`: `tty->pgrp = task_pgrp(current)`.
-    // The new controlling session's process group becomes the console's
-    // foreground group. Without this the console kept whatever foreground
-    // group an earlier session left behind, so the getty that systemd made
-    // the console's controlling process (setsid + TIOCSCTTY, StandardInput=
-    // tty) was a *background* reader: its first read raised SIGTTIN, it
-    // stopped at "login:" and no keystroke ever reached it.
     let pgrp = read_pgid(task);
     if let (true, Some(port)) = (pgrp != 0, narf_filesystem::console_tty::port_by_id(tty_id)) {
         port.set_fg_pgrp(pgrp);
     }
+}
+
+/// `tiocsctty` on a console tty (installed in `boot_init`): a session leader
+/// without a controlling terminal acquires one that no session holds, through
+/// a descriptor it can read.
+///
+/// LINUX-GAP: all `/dev/ttyN` are one terminal here, so the one another
+/// session holds may be a different one on Linux (a login on tty2 while tty1
+/// has a getty). CAP_SYS_ADMIN therefore acquires a held terminal without
+/// `arg == 1`, and the session that held it is not cut off from it.
+fn console_tiocsctty(tty_id: u32, readable: bool) -> Result<(), narf_filesystem::FsError> {
+    let task = process_state_key(current_task_id());
+    let leader = read_sid(task) == task;
+    let current = ctty_for(task).filter(|&id| id != CTTY_DETACHED);
+    if leader && current == Some(tty_id) {
+        return Ok(());
+    }
+    if !leader || current.is_some() {
+        return Err(narf_filesystem::FsError::OperationNotPermitted);
+    }
+    if (!readable || console_held_by_other(task, tty_id)) && !capable(CAP_SYS_ADMIN) {
+        return Err(narf_filesystem::FsError::OperationNotPermitted);
+    }
+    console_proc_set_tty(task, tty_id);
+    Ok(())
+}
+
+/// `tty_open_proc_set_tty` for the console ttys: a session leader without a
+/// controlling terminal that opens one for reading, while no session holds
+/// it, acquires it. `/dev/console` and `/dev/tty0` are never acquired this
+/// way (`tty_open`'s `noctty`); the caller has tested `O_NOCTTY`.
+#[inline(never)]
+fn console_open_set_tty(task: u64, ops: &dyn narf_filesystem::FileOps, readable: bool) {
+    use narf_filesystem::devfs::linux_makedev;
+    let Some(tty_id) = ops
+        .tty_id()
+        .filter(|&id| narf_filesystem::is_console_tty_id(id))
+    else {
+        return;
+    };
+    let task = process_state_key(task);
+    if !readable
+        || [linux_makedev(5, 1), linux_makedev(4, 0)].contains(&ops.rdev())
+        || !is_session_leader(task)
+        || ctty_for(task) != Some(CTTY_DETACHED)
+        || console_held_by_other(task, tty_id)
+    {
+        return;
+    }
+    console_proc_set_tty(task, tty_id);
 }
 
 /// A console tty's ISIG character: ^C → SIGINT, ^\ → SIGQUIT, ^Z → SIGTSTP

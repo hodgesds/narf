@@ -1943,6 +1943,10 @@ impl FileOps for ConsoleFile {
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(console_port().fg_pgrp())
     }
+    fn tty_acquire_controlling(&self, _arg: usize, readable: bool) -> Result<bool, FsError> {
+        narf_filesystem::console_tty::tiocsctty(console_port(), readable)?;
+        Ok(true)
+    }
     /// Job control: TOSTOP from the shared console termios.
     fn tty_tostop(&self) -> bool {
         console_port().tostop()
@@ -1990,14 +1994,14 @@ impl FileOps for ConsoleFile {
                 // Needed after setsid() (which detaches): a getty/login that
                 // claims the console as its session's ctty records it here so
                 // the job-control SIGTTIN/SIGTTOU check recognises it.
-                crate::handlers::set_controlling_tty_console(crate::handlers::current_task_id());
+                narf_filesystem::console_tty::tiocsctty(console_port(), true)?;
                 Ok(0)
             }
             TIOCNOTTY => {
                 // Give up the controlling terminal (tcsetsid teardown /
                 // login's pre-claim reset). Mark the caller detached so a
                 // later open/TIOCSCTTY re-acquires cleanly.
-                crate::handlers::detach_controlling_tty(crate::handlers::current_task_id());
+                narf_filesystem::console_tty::tiocnotty(console_port())?;
                 Ok(0)
             }
             TIOCGSID => {
@@ -2224,12 +2228,18 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             VT_ACTIVATE => {
+                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                    return Err(FsError::OperationNotPermitted);
+                }
                 let target = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
                 narf_filesystem::vt::activate(target)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
             VT_WAITACTIVE => {
+                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                    return Err(FsError::OperationNotPermitted);
+                }
                 // The synchronous ioctl: succeed only when the target is
                 // already active; the async wait lives in the devfs
                 // `ioctl_user` path.
@@ -2259,6 +2269,9 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             VT_SETMODE => {
+                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                    return Err(FsError::OperationNotPermitted);
+                }
                 let mut bytes = [0u8; 8];
                 // SAFETY: `copy_from_user` validates `arg` through the SMAP
                 // window; the length is the fixed 8-byte buffer that
@@ -2279,6 +2292,9 @@ impl FileOps for ConsoleFile {
                     .map_err(|()| FsError::InvalidData)
             }
             VT_RELDISP => {
+                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                    return Err(FsError::OperationNotPermitted);
+                }
                 narf_filesystem::vt::release_display(narf_filesystem::vt::active_vt(), arg as u64)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)

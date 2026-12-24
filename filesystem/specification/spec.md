@@ -1792,8 +1792,14 @@ never translates those identities into a PID namespace: the querying syscall
 does so at delivery time. `tty_acquire_controlling` serializes the cross-crate
 process/PTY transaction and publishes session plus foreground group together;
 `tty_session`, `tty_fg_pgrp`, and `set_tty_fg_pgrp` expose the raw control
-record to the Linux-compat syscall policy. Non-PTY objects retain the default
-`None`/`false` behavior.
+record to the Linux-compat syscall policy. A console tty implements
+`tty_acquire_controlling` and `tty_fg_pgrp` over its port; which session holds
+it lives with the syscall layer's tables, reached through the hooks of
+`console_tty::install_ctty_hooks` (acquire, is-it-the-caller's, detach, session
+id). Other objects retain the default `None`/`false` behavior. The VT ioctls
+that switch, answer a switch or set the display mode (`VT_ACTIVATE`,
+`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`) need `console_tty::may_switch_vt`: the terminal is the caller's
+controlling one, or `CAP_SYS_TTY_CONFIG`, else `EPERM`.
 
 With `linux-compat`, `MqueueFs::new(ipc_namespace_id)` exposes the same live
 queue objects used by `mq_open`/`mq_unlink`/send/receive/notify/getsetattr.

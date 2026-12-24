@@ -1129,9 +1129,13 @@ fn smoke_console_ioctl_tiocspgrp_round_trip() -> TestResult {
     install_core_syscalls(&mut t);
     install_global(t);
     let _ = fd::with_table(task, |_t| ());
+    crate::handlers::__test_ctty_reset();
+    crate::handlers::__test_pgid_reset();
+    crate::handlers::__test_sid_reset();
 
-    // Set fg pgrp = 4242
-    let pgid_in: i32 = 4242;
+    // Another group is in the foreground; set the caller's own.
+    narf_filesystem::console_tty::console().set_fg_pgrp(4242);
+    let pgid_in = crate::handlers::current_task_pgid_user() as i32;
     struct FakeCtx {
         args: SyscallArgs,
         ret: Option<SyscallReturn>,
@@ -1184,7 +1188,7 @@ fn smoke_console_ioctl_tiocspgrp_round_trip() -> TestResult {
     if !set_ok {
         return TestResult::Fail("TIOCSPGRP did not return Ok(0)");
     }
-    if pgid_out == 4242 {
+    if pgid_out == pgid_in && pgid_in != 4242 {
         TestResult::Pass
     } else {
         TestResult::Fail("TIOCSPGRP value did not round-trip through TIOCGPGRP")

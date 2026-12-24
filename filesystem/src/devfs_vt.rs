@@ -25,9 +25,9 @@
 //! con_font_op`, `drivers/tty/vt/vc_screen.c`.
 //!
 //! LINUX-GAP: `perm` in `vt_k_ioctl` is "this tty is the caller's
-//! controlling terminal, or CAP_SYS_TTY_CONFIG"; NARF has no per-caller
-//! ctty test at this layer, so only the capability grants it (the
-//! restrictive direction). NARF's console driver has no loadable font, so
+//! controlling terminal, or CAP_SYS_TTY_CONFIG". The ioctls here ask for the
+//! capability from the terminal's own session too (the restrictive
+//! direction). NARF's console driver has no loadable font, so
 //! every font operation ends where dummycon's does (-ENOSYS); `/dev/vcs*`
 //! exist for allocated VTs but NARF keeps no VT screen buffer, so they
 //! read as empty.

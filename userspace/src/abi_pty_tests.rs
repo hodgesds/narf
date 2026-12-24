@@ -569,3 +569,136 @@ fn smoke_abi_pty_ioctl_bad_pointer_is_efault() -> TestResult {
 }
 #[cfg(feature = "kernel-test")]
 kernel_test_in!("syscall_abi/pty", smoke_abi_pty_ioctl_bad_pointer_is_efault);
+
+/// Job control on a console tty follows the rules of any other terminal
+/// (`tiocsctty`, `tiocspgrp`, `tty_open_proc_set_tty`): one session has it,
+/// that session alone sets its foreground group, to a group of its own, and
+/// another can acquire it once the first has let go, and then the first's
+/// members are not its background readers. `VT_ACTIVATE` and `KDSETMODE` need
+/// the terminal to be the caller's, or CAP_SYS_TTY_CONFIG.
+fn smoke_abi_pty_console_job_control() -> TestResult {
+    with_setup(|| {
+        const OWNER: u64 = 0x6B10_0001;
+        const OTHER: u64 = 0x6B10_0002;
+        const MEMBER: u64 = 0x6B10_0003;
+        let reader = crate::handlers::foreground_task();
+        let port = &narf_filesystem::console_tty::VT;
+        let saved = port.fg_pgrp();
+        narf_filesystem::vt::__reset_for_test();
+        for task in [OWNER, OTHER, MEMBER] {
+            crate::task::release_task(task);
+            let _ = crate::task::Task::new_registered(task, task);
+            crate::handlers::register_task_to_pid(task, task);
+            crate::handlers::register_pid_task_mapping(task, task);
+            // A session of its own, with no terminal and no capability.
+            crate::handlers::__test_set_sid(task, task);
+            crate::handlers::__test_set_pgid(task, task);
+            crate::handlers::detach_controlling_tty(task);
+            crate::handlers::__test_set_caps(task, 0, 0);
+        }
+        // In the owner's session, in a group of its own.
+        crate::handlers::__test_set_sid(MEMBER, OWNER);
+        let outcome = console_job_control(OWNER, OTHER, MEMBER, port);
+        set_task(FAKE_TASK);
+        crate::handlers::note_console_reader(reader);
+        port.set_fg_pgrp(saved);
+        narf_filesystem::vt::__reset_for_test();
+        for task in [OWNER, OTHER, MEMBER] {
+            crate::task::release_task(task);
+        }
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_console_job_control);
+
+fn console_job_control(
+    owner: u64,
+    other: u64,
+    member: u64,
+    port: &narf_filesystem::console_tty::TtyPort,
+) -> Result<(), &'static str> {
+    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+    const TIOCNOTTY: u64 = 0x5422;
+    const TIOCGSID: u64 = 0x5429;
+    const VT_ACTIVATE: u64 = 0x5606;
+    const KDSETMODE: u64 = 0x4B3A;
+    const O_NONBLOCK: u64 = 0o4000;
+
+    let ioctl = |fd: u64, cmd: u64, arg: u64| call(Syscall::Ioctl.raw(), a2(fd, cmd, arg));
+    let get = |fd: u64, cmd: u64| {
+        let mut id = -1i32;
+        ioctl(fd, cmd, &mut id as *mut i32 as u64)
+            .map(|rc| if rc == 0 { i64::from(id) } else { rc })
+    };
+    let set_fg = |fd: u64, pgrp: u64| {
+        let mut id = pgrp as i32;
+        ioctl(fd, TIOCSPGRP, &mut id as *mut i32 as u64)
+    };
+    let open_tty1 = |flags: u64| {
+        call_open(c"/dev/tty1".as_ptr() as u64, flags)
+            .and_then(|fd| u64::try_from(fd).ok())
+            .ok_or("open(/dev/tty1) failed")
+    };
+
+    set_task(owner);
+    let mine = open_tty1(O_RDWR | O_NOCTTY)?;
+    if get(mine, TIOCGSID) != Some(ENOTTY)
+        || get(mine, TIOCGPGRP) != Some(ENOTTY)
+        || set_fg(mine, owner) != Some(ENOTTY)
+        || ioctl(mine, TIOCNOTTY, 0) != Some(ENOTTY)
+        || ioctl(mine, VT_ACTIVATE, 1) != Some(EPERM)
+        || ioctl(mine, KDSETMODE, 0) != Some(EPERM)
+    {
+        return Err("a console that is not the caller's terminal obeyed it");
+    }
+    if ioctl(mine, TIOCSCTTY, 0) != Some(0)
+        || get(mine, TIOCGSID) != Some(owner as i64)
+        || get(mine, TIOCGPGRP) != Some(owner as i64)
+    {
+        return Err("a session leader could not acquire a free console");
+    }
+    if set_fg(mine, owner) != Some(0)
+        || ioctl(mine, VT_ACTIVATE, 1) != Some(0)
+        || ioctl(mine, KDSETMODE, 0) != Some(0)
+    {
+        return Err("the console did not obey the session that has it");
+    }
+    if set_fg(mine, 0x6BFF_FFF0) != Some(ESRCH) || set_fg(mine, other) != Some(EPERM) {
+        return Err("TIOCSPGRP accepted a group that is not in the session");
+    }
+
+    crate::handlers::ctty_fork(owner, member);
+
+    set_task(other);
+    let theirs = open_tty1(O_RDWR)?;
+    if ioctl(theirs, TIOCSCTTY, 1) != Some(EPERM)
+        || set_fg(theirs, other) != Some(ENOTTY)
+        || port.fg_pgrp() != owner
+    {
+        return Err("a console that a session has was taken from it");
+    }
+
+    set_task(owner);
+    if ioctl(mine, TIOCNOTTY, 0) != Some(0) || set_fg(mine, owner) != Some(ENOTTY) {
+        return Err("TIOCNOTTY left the console with the session");
+    }
+    set_task(other);
+    let theirs = open_tty1(O_RDWR)?;
+    if get(theirs, TIOCGPGRP) != Some(other as i64) || port.fg_pgrp() != other {
+        return Err("opening a free console did not make it the leader's terminal");
+    }
+
+    set_task(member);
+    let lost = open_tty1(O_RDWR | O_NOCTTY | O_NONBLOCK)?;
+    let mut byte = 0u8;
+    let read = call(
+        Syscall::Read.raw(),
+        a2(lost, &mut byte as *mut u8 as u64, 1),
+    );
+    if read == Some(EINTR) {
+        return Err("a console the session lost stopped a member that read it");
+    }
+    Ok(())
+}

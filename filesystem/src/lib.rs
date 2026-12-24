@@ -3001,9 +3001,10 @@ pub trait FileOps: Send + Sync {
         false
     }
 
-    /// Apply Linux `TIOCSCTTY` policy to this PTY endpoint and install the
-    /// controlling-terminal state. `readable` is the open-file description's
-    /// FMODE_READ equivalent. `Ok(false)` means this object is not a PTY.
+    /// Apply Linux `TIOCSCTTY` policy to this tty (a PTY endpoint or a console
+    /// tty) and install the controlling-terminal state. `readable` is the
+    /// open-file description's FMODE_READ equivalent. `Ok(false)` means this
+    /// object is not a tty.
     fn tty_acquire_controlling(&self, _arg: usize, _readable: bool) -> Result<bool, FsError> {
         Ok(false)
     }
