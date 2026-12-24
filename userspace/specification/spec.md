@@ -3064,6 +3064,16 @@ With `fs.protected_hardlinks` (0 at boot, as in Linux) `link(2)` gives another
 user's file a name only when it is an ordinary file without set-user-ID or
 executable set-group-ID that the caller may read and write (`may_linkat`,
 `EPERM`).
+With `fs.protected_symlinks` (0 at boot, as in Linux) a symlink that is the last
+component of a path is followed in a sticky directory that everybody may write to
+only by its owner, unless it belongs to the owner of the directory
+(`may_follow_link`, `EACCES`, for the superuser too). There, `open(2)` with
+`O_CREAT` takes an object that is there already only if it is the caller's or the
+directory owner's (`may_create_in_sticky`, `EACCES`): a FIFO with
+`fs.protected_fifos`, a regular file with `fs.protected_regular` (both 0 at boot),
+any other type always. With 2 in either of them that also goes for a sticky
+directory that its group may write to. The link to an open file in `/proc` leads
+to that file past its directory, and is exempt.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's

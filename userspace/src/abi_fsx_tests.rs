@@ -7207,6 +7207,194 @@ fn smoke_abi_fsx_protected_hardlinks() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_protected_hardlinks);
 
+/// Write `value` to the sysctl file at `path`.
+#[inline(never)]
+fn set_protected(path: &core::ffi::CStr, value: &[u8]) -> Result<(), &'static str> {
+    let Some(fd) = call_open(path.as_ptr() as u64, 1).filter(|fd| *fd >= 0) else {
+        return Err("open of a protected_* sysctl failed");
+    };
+    let wrote = call(
+        Syscall::Write.raw(),
+        a2(fd as u64, value.as_ptr() as u64, value.len() as u64),
+    );
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+    if wrote != Some(value.len() as i64) {
+        return Err("write of a protected_* sysctl failed");
+    }
+    Ok(())
+}
+
+/// `open` and `close` again: 0 or the error.
+#[inline(never)]
+fn open_answers(path: &core::ffi::CStr, flags: u64) -> Option<i64> {
+    let opened = call_open(path.as_ptr() as u64, flags)?;
+    if opened < 0 {
+        return Some(opened);
+    }
+    let _ = call(Syscall::Close.raw(), a0(opened as u64));
+    Some(0)
+}
+
+/// `/ps/all`, `/ps/group` and `/ps/plain`: sticky and open to everybody, sticky
+/// and open to its group, and open to everybody without being sticky.
+#[inline(never)]
+fn make_sticky_directories() -> Result<(), &'static str> {
+    for (dir, mode) in [
+        (c"/ps", 0o755),
+        (c"/ps/all", 0o1777),
+        (c"/ps/group", 0o1775),
+        (c"/ps/plain", 0o777),
+    ] {
+        let path = dir.as_ptr() as u64;
+        if dir != c"/ps" && call_mkdir(path, 0o755) != Some(0) {
+            return Err("mkdir of a test directory failed");
+        }
+        if call_chmod(path, mode) != Some(0) {
+            return Err("chmod of a test directory failed");
+        }
+    }
+    Ok(())
+}
+
+/// `may_follow_link` with `fs.protected_symlinks`: in a sticky directory that
+/// everybody may write to, a link at the end of a path is followed by its owner
+/// alone, or by all if the owner of the directory made it.
+fn smoke_abi_fsx_protected_symlinks() -> TestResult {
+    const SWITCH: &core::ffi::CStr = c"/proc/sys/fs/protected_symlinks";
+    // The owner of a link, and what uid 1000 gets for following it.
+    let links: [(&core::ffi::CStr, u64, Option<i64>); 4] = [
+        (c"/ps/all/others", 2000, Some(EACCES)),
+        (c"/ps/all/own", 1000, Some(0)),
+        (c"/ps/all/of-the-directory", 0, Some(0)),
+        (c"/ps/plain/others", 2000, Some(0)),
+    ];
+    with_memfs("/ps", "ps", &[("target", b"x")], || {
+        make_sticky_directories()?;
+        for (link, owner, _) in links {
+            let path = link.as_ptr() as u64;
+            if call_symlink(c"/ps/target".as_ptr() as u64, path) != Some(0)
+                || call_lchown(path, owner, owner) != Some(0)
+            {
+                return Err("making a test link failed");
+            }
+        }
+        // One that leads on from the middle of a path.
+        let way = c"/ps/all/way".as_ptr() as u64;
+        if call_symlink(c"/ps".as_ptr() as u64, way) != Some(0)
+            || call_lchown(way, 2000, 2000) != Some(0)
+        {
+            return Err("making a link to a directory failed");
+        }
+        set_protected(SWITCH, b"0\n")?;
+        let follow_all = || links.map(|(link, _, _)| open_answers(link, 0));
+        let result = (|| {
+            if follow_all().iter().any(|opened| *opened != Some(0)) {
+                return Err("a link was not followed with the switch off");
+            }
+            set_protected(SWITCH, b"1\n")?;
+            if open_answers(links[0].0, 0) != Some(EACCES) {
+                return Err("root followed another user's link in a sticky directory");
+            }
+            drop_to_unprivileged_uid()?;
+            if follow_all() != links.map(|(_, _, want)| want) {
+                return Err("links were not decided as may_follow_link does");
+            }
+            if open_answers(c"/ps/all/way/target", 0) != Some(0) {
+                return Err("a link in the middle of a path was refused");
+            }
+            // O_PATH | O_NOFOLLOW
+            if open_answers(links[0].0, 0o10400000) != Some(0) {
+                return Err("a link that is not followed was refused");
+            }
+            Ok(())
+        })();
+        restore_ipc_privilege(FAKE_TASK);
+        set_protected(SWITCH, b"0\n")?;
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_protected_symlinks);
+
+/// `may_create_in_sticky`: with `O_CREAT` a file of another user is not taken in
+/// a sticky directory. For FIFOs and regular files `fs.protected_fifos` and
+/// `fs.protected_regular` say so, and with 2 for a directory of a group too.
+fn smoke_abi_fsx_protected_fifos_and_regular() -> TestResult {
+    const REGULAR: &core::ffi::CStr = c"/proc/sys/fs/protected_regular";
+    const FIFOS: &core::ffi::CStr = c"/proc/sys/fs/protected_fifos";
+    const S_IFREG: u64 = 0o100000;
+    const S_IFIFO: u64 = 0o010000;
+    const S_IFCHR: u64 = 0o020000;
+    const O_RDWR_NONBLOCK: u64 = 0o2 | 0o4000;
+    const O_CREAT: u64 = 0o100;
+    // What uid 1000 gets with 0, 1 and 2 in both sysctls.
+    type Row = (&'static core::ffi::CStr, u64, u64, [Option<i64>; 3]);
+    let no = Some(EACCES);
+    let yes = Some(0);
+    let files: [Row; 8] = [
+        (c"/ps/all/file", S_IFREG, 2000, [yes, no, no]),
+        (c"/ps/all/fifo", S_IFIFO, 2000, [yes, no, no]),
+        (c"/ps/all/null", S_IFCHR, 2000, [no, no, no]),
+        (c"/ps/all/own", S_IFREG, 1000, [yes, yes, yes]),
+        (c"/ps/all/of-the-directory", S_IFREG, 0, [yes, yes, yes]),
+        (c"/ps/group/file", S_IFREG, 2000, [yes, yes, no]),
+        (c"/ps/group/fifo", S_IFIFO, 2000, [yes, yes, no]),
+        (c"/ps/plain/file", S_IFREG, 2000, [yes, yes, yes]),
+    ];
+    with_memfs("/ps", "ps", &[], || {
+        make_sticky_directories()?;
+        for (path, kind, owner, _) in files {
+            let path = path.as_ptr() as u64;
+            let rdev = if kind == S_IFCHR { 0x0103 } else { 0 };
+            let made = call(
+                Syscall::Mknodat.raw(),
+                a3(AT_FDCWD, path, kind | 0o666, rdev),
+            );
+            if made != Some(0)
+                || call_chmod(path, 0o666) != Some(0)
+                || call_chown(path, owner, owner) != Some(0)
+            {
+                return Err("making a test file failed");
+            }
+        }
+        let result = (|| {
+            for (at, value) in [b"0\n", b"1\n", b"2\n"].into_iter().enumerate() {
+                restore_ipc_privilege(FAKE_TASK);
+                set_protected(REGULAR, value)?;
+                set_protected(FIFOS, value)?;
+                drop_to_unprivileged_uid()?;
+                for (path, _, _, want) in files {
+                    if open_answers(path, O_RDWR_NONBLOCK | O_CREAT) != want[at] {
+                        return Err("O_CREAT was not decided as may_create_in_sticky does");
+                    }
+                }
+            }
+            // Root is bound by it as well. Without O_CREAT nothing of this
+            // applies, nor by a descriptor.
+            restore_ipc_privilege(FAKE_TASK);
+            if open_answers(files[0].0, O_RDWR_NONBLOCK | O_CREAT) != no {
+                return Err("root took another user's file in a sticky directory");
+            }
+            let path = files[0].0.as_ptr() as u64;
+            let Some(fd) = call_open(path, O_RDWR_NONBLOCK).filter(|fd| *fd >= 0) else {
+                return Err("a file in a sticky directory did not open without O_CREAT");
+            };
+            let link = alloc::format!("/proc/self/fd/{fd}\0");
+            let again = core::ffi::CStr::from_bytes_with_nul(link.as_bytes())
+                .map(|link| open_answers(link, O_RDWR_NONBLOCK | O_CREAT));
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            if again != Ok(Some(0)) {
+                return Err("the link to an open file was not followed to it");
+            }
+            Ok(())
+        })();
+        restore_ipc_privilege(FAKE_TASK);
+        set_protected(REGULAR, b"0\n")?;
+        set_protected(FIFOS, b"0\n")?;
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_protected_fifos_and_regular);
+
 /// `link(2)` on a filesystem with no hard-link operation is EPERM
 /// (`fs/namei.c::vfs_link`: `if (!dir->i_op->link) return -EPERM;`), as on
 /// Linux's kernfs-backed sysfs. NARF answered EINVAL (the generic
