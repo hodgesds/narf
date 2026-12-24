@@ -178,6 +178,7 @@ pub mod dql;
 mod scale_bench;
 pub mod skmsg;
 pub mod sntp;
+pub(crate) mod softnet;
 pub mod stack;
 pub mod strparser;
 pub mod stun;

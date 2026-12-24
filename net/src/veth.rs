@@ -242,7 +242,8 @@ fn veth_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), (
 
 /// `veth_xmit`: deliver the frame on the peer device. A peer that
 /// is administratively down drops it (transmit still succeeds,
-/// counted as a drop by the registry accounting).
+/// counted as a drop by the registry accounting). The peer receives through
+/// `netif_rx`, so a frame that is sent on, back and forth, does not nest.
 fn veth_hard_start_xmit(
     cookie: u64,
     frame: &[u8],
@@ -264,8 +265,7 @@ fn veth_hard_start_xmit(
     if !dev.link_up {
         return Ok(());
     }
-    let mut buf = frame.to_vec();
-    iface::on_native_rx_frame(&peer, &mut buf);
+    crate::softnet::netif_rx(&dev, frame.to_vec(), crate::softnet::Entry::Frame);
     Ok(())
 }
 

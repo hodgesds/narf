@@ -3157,6 +3157,20 @@ registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/macvlan/vxlan kinds).
 
+Software devices give received frames back to the stack through
+`softnet::netif_rx` (`netif_rx`, `gro_cells_receive`): a veth end, a VXLAN or
+WireGuard device's inner frame, a packet an SA hands to loopback or to an xfrm
+interface of another namespace. The first frame on a CPU is received inside
+the call; one that arrives while that runs waits in the CPU's backlog (at most
+`NETDEV_MAX_BACKLOG` frames, then dropped and counted on the device) and is
+received after it, `dev_weight` = 64 per round, the rest by a task on that
+CPU. A round is not preempted. The kernel stack in use therefore does not
+grow with the number of devices or headers a frame goes through. Transmits
+that lead into another device's transmit nest at most 1 +
+`XMIT_RECURSION_LIMIT` (8) deep per task (`dev_xmit_recursion`); past that, or
+with less than 16 KiB of a task's stack left, the transmit fails and is
+counted as dropped.
+
 Bridge and VXLAN forwarding tables age: an address not seen for
 `IFLA_BR_AGEING_TIME` / `IFLA_VXLAN_AGEING` (300 s) leaves within 10 s after
 that; entries an administrator added stay. `IFLA_BR_FDB_MAX_LEARNED` limits

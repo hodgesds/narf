@@ -63,7 +63,16 @@ impl SendDispatch {
         self.call_info(frame, meta, TxSkbInfo::default())
     }
     /// `ndo_start_xmit` with the skb's fields; the plain hooks ignore them.
+    /// The hooks with a context value are also those of the devices that
+    /// transmit on another device, whose nesting is limited
+    /// (`dev_xmit_recursion`): past the limit the frame is refused.
     fn call_info(self, frame: &[u8], meta: crate::TxMeta, info: TxSkbInfo) -> Result<(), ()> {
+        let _nested = match self {
+            Self::Plain(_) => None,
+            Self::Context { .. } | Self::ContextInfo { .. } => {
+                Some(crate::softnet::XmitRecursion::enter().ok_or(())?)
+            }
+        };
         match self {
             Self::Plain(send) => send(frame, meta),
             Self::Context { cookie, send } => send(cookie, frame, meta),
