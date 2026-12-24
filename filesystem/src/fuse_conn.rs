@@ -3601,7 +3601,9 @@ impl DirOps for FuseDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    /// `fuse_tmpfile`. As with a file that has a name, the server gives it its
+    /// owner.
+    fn tmpfile<'a>(&'a self, mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let body = pod_as_bytes(&FuseCreateIn {
                 flags: 2, // O_RDWR

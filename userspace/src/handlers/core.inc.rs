@@ -2615,43 +2615,13 @@ fn open_impl_reserved(
                         return;
                     }
                 }
-                // Linux `vfs_tmpfile`: the anonymous inode is born with the
-                // CALLER's requested mode (& ~umask) and `inode_init_owner`
-                // ownership — the creating task's fsuid/fsgid — NOT a hardcoded
-                // root:0600. Qt's QSaveFile/QTemporaryFile (KConfig's atomic
-                // config writer) creates via O_TMPFILE then `linkat()`s the node
-                // into place; a root:0600 temp made the plasmalogin greeter's own
-                // ~/.config/kdedefaults/* files unreadable to it (uid 957) once
-                // linked — KConfig reported "inaccessible config location" and the
-                // greeter never rendered.
-                let tmp_mode = if create_mode & 0o7777 != 0 {
-                    (create_mode & !current_umask()) & 0o7777
-                } else {
-                    0o600
-                };
-                let node = match poll_blocking(dir.tmpfile(tmp_mode)) {
-                    Some(Ok(node)) => node,
-                    // `may_o_create`'s answers, and a server's that is gone.
-                    Some(Err(
-                        error @ (narf_filesystem::FsError::PermissionDenied
-                        | narf_filesystem::FsError::OperationNotPermitted
-                        | narf_filesystem::FsError::Overflow
-                        | narf_filesystem::FsError::NotConnected),
-                    )) => {
-                        ctx.set_return(errno_ret(copy_fs_errno(error)));
-                        return;
-                    }
-                    // The filesystem has no such operation after all, as a
-                    // server that answers `ENOSYS` to FUSE_TMPFILE.
-                    _ => {
-                        ctx.set_return(errno_ret(EOPNOTSUPP));
+                let node = match make_tmpfile(&*dir, (create_mode & 0o7777) as u16) {
+                    Ok(node) => node,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
                         return;
                     }
                 };
-                // inode_init_owner: stamp the creating task's fsuid/fsgid so a
-                // later `linkat` materialises a file the creator actually owns.
-                let accessor = current_accessor(task);
-                let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
                 // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
@@ -4639,6 +4609,28 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
         }
     }
     mknod_create(path_ref, &*parent, &leaf, mode, fmt, dev)
+}
+
+/// `vfs_tmpfile`: `vfs_prepare_mode`, then `inode_init_owner` and
+/// `posix_acl_create`, as for a file with a name. The inode is born with the
+/// caller's mode and ids or not at all: Qt's QSaveFile/QTemporaryFile (KConfig's
+/// atomic config writer) `linkat()`s it into place and has to be able to read it
+/// there. `Err` is a positive errno.
+#[inline(never)]
+fn make_tmpfile(
+    dir: &dyn narf_filesystem::DirOps,
+    mode: u16,
+) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
+    let inherited = inherit_acls_from_parent(dir, mode, false);
+    poll_blocking(dir.tmpfile(u32::from(inherited.mode), inherited.uid, inherited.gid))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+        .and_then(|node| init_access_acl(&*node, &inherited).map(|()| node))
+        .map_err(|error| match error {
+            // The filesystem has no such operation after all, as a server that
+            // answers `ENOSYS` to FUSE_TMPFILE.
+            narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
+            error => copy_fs_errno(error),
+        })
 }
 
 /// `fs/namei.c::may_mknod` — the node-type screen `do_mknodat` runs before
