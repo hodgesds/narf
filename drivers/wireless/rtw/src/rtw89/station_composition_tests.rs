@@ -133,6 +133,8 @@ pub(super) struct Peer {
     pub(super) actions: Vec<Vec<u8>>,
     /// Probe requests sent by the station.
     pub(super) probes: Vec<Vec<u8>>,
+    /// Null frames of connection polls.
+    pub(super) nulls: Vec<Vec<u8>>,
     /// Answer an ADDBA Request with (status, buffer size); `None` ignores it.
     pub(super) addba: Option<(u16, u16)>,
     /// Independent AP receive opt-in; old peer bytes remain unchanged.
@@ -186,6 +188,7 @@ impl Peer {
             station_he: false,
             actions: Vec::new(),
             probes: Vec::new(),
+            nulls: Vec::new(),
             addba: None,
             allow_amsdu: false,
             aggregates: Vec::new(),
@@ -232,6 +235,16 @@ impl Peer {
         }
         if frame.len() < 24 || frame[4..10] != AP || frame[10..16] != self.plan.station {
             return Err("native AP peer identity");
+        }
+        if matches!(frame[0], 0x48 | 0xc8) {
+            if narf_wireless::conn_monitor::null_frame_qos(frame) != Some(self.qos)
+                || self.ap.phase() != ApPhase::Authorized
+                || self.qos && frame[22..24] != [0, 0]
+            {
+                return Err("native connection poll form/phase");
+            }
+            self.nulls.push(frame.to_vec());
+            return Ok((Vec::new(), false));
         }
         if self.ap.phase() == ApPhase::Authorized && frame[0] == 0xd0 {
             self.actions.push(frame.to_vec());
@@ -1443,6 +1456,60 @@ fn smoke_rtw8852b_wmm_source_peer_commands_native_qos_ccmp_and_ip() -> TestResul
 kernel_test_in!(
     "drivers/wireless/rtw89/wmm",
     smoke_rtw8852b_wmm_source_peer_commands_native_qos_ccmp_and_ip
+);
+/// `ieee80211_mgd_probe_ap`: missed beacons only make the station ask. An ACK
+/// for the Null frame keeps the link; two Null frames without one end it.
+fn smoke_rtw8852b_missed_beacons_poll_the_access_point() -> TestResult {
+    for (protected, wmm) in [(false, false), (true, true)] {
+        let h = Harness::profile(protected, wmm);
+        if h.join().is_err() {
+            return TestResult::Fail("connection poll fixture association");
+        }
+        h.pump();
+        // Seven beacons of 100 TU, rounded up to a whole second.
+        for polls in 1..=3 {
+            h.env.clock.fetch_add(2000, Ordering::AcqRel);
+            h.pump();
+            if h.closed() || !h.device.link_up() {
+                return TestResult::Fail("missed beacons ended a link whose AP still answers");
+            }
+            if h.peer.lock().nulls.len() != polls {
+                return TestResult::Fail("missed beacons did not send exactly one Null frame");
+            }
+        }
+        // A beacon in time: nothing to ask.
+        for _ in 0..4 {
+            h.env.clock.fetch_add(500, Ordering::AcqRel);
+            let mut beacon = h.peer.lock().ap.beacon();
+            if wmm {
+                beacon.extend_from_slice(&WMM);
+            }
+            if h.model(|io| io.packets.inject(&beacon)).is_err() {
+                return TestResult::Fail("connection poll fixture beacon");
+            }
+            h.pump();
+        }
+        if h.closed() || h.peer.lock().nulls.len() != 3 {
+            return TestResult::Fail("the station polled an AP that beacons");
+        }
+        h.env.clock.fetch_add(2000, Ordering::AcqRel);
+        let before = h.model(|io| {
+            io.packets.controls.silent.store(true, Ordering::Release);
+            io.packets.publications
+        });
+        h.pump();
+        if h.model(|io| io.packets.publications) != before + 2 {
+            return TestResult::Fail("the silent AP was not asked exactly twice");
+        }
+        if !h.closed() || !h.device.closed() {
+            return TestResult::Fail("a silent AP kept the link");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/station",
+    smoke_rtw8852b_missed_beacons_poll_the_access_point
 );
 fn smoke_rtw8852b_wmm_response_rejection_and_pending_m4_cancellation_close_owner() -> TestResult {
     for cancel in [false, true] {

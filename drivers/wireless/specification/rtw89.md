@@ -2102,6 +2102,32 @@ change before the link is open, or a set that fails the existing EDCA
 admission (e.g. ACM on BE) still closes the station. Smoke:
 `smoke_rtw8852b_live_ap_edca_change_reprograms_without_reassociation`.
 
+### Connection monitor
+
+Missed beacons alone do not close an open link. `station.rs` runs
+`narf_wireless::conn_monitor` (mac80211 `ieee80211_mgd_probe_ap`): after
+seven missed beacons, or 30 s without a frame to this station or an ACK,
+`State::connection_poll` sends a Null frame, on a WMM link a QoS Null frame
+of TID 7. It goes to the management ring at the band floor rate
+(`rtw89_core_get_tx_type`); `packet_format::classify` and
+`tx_transport::prepare_header` admit only this Null form, and the peer token
+admits the QoS one only on a WMM link. Every release report counts: an ACK
+for any frame, a beacon or a probe response keeps the link. Two Null frames
+without an ACK, or 500 ms without a report, close it as
+`Error::ConnectionLost`, event reason 4 (inactivity). Missed beacons also
+raise the CQM beacon-loss event. Aggregates in flight are drained before the
+Null frame.
+
+No poll starts while an announced channel switch waits; the switch restarts
+the monitor. After a quiet switch (`block_tx`) only a beacon ends a poll, as
+Linux drops frames of the stopped queues. LPS is not entered, and is left,
+while the monitor has work (`sleep_idle`). Resume from WoWLAN restarts the
+monitor. The firmware beacon filter (`RTW89_FW_FEATURE_BEACON_FILTER`) is
+not used, so the host monitors the beacons. The deadline for the
+association and for a WPA2 rekey stays 5 s and does not depend on beacons.
+Smokes: `smoke_rtw8852b_missed_beacons_poll_the_access_point`,
+`smoke_rtw89_b_connection_poll_null_frame_descriptor`.
+
 ### Interrupt-driven runtime service (AX v0)
 
 `irq.rs` implements Linux `pci.c::{rtw89_pci_config_intr_mask,
@@ -2480,7 +2506,7 @@ terminalizes the Startup. `station::State::wow_snapshot` supplies the keys
 and floors only for an Open, ready, settled station (no handshake, CSA,
 scan, management/BA/EDCA work); `Owner::station_wow_resume` keeps the
 association only when `wow_wire::keeps_link` (disconnect/unknown reasons
-drop it) and refreshes the beacon-loss clock. `Device::wow_suspend`
+drop it) and restarts the connection monitor. `Device::wow_suspend`
 refuses host control/packets (`admitted` off, `wow_armed` stops the drain
 worker and LPS service), leaves LPS (`rtw89_wow_leave_ps(true)`), then
 runs the owner under the retained mutex; `Device::wow_resume` reopens them
@@ -2983,7 +3009,7 @@ peer must exist and stays installed; every other native refusal (drained
 H2C/RX/TX, awake, no monitor/sleep owner, signed N52C match, grant
 withheld for the program) is unchanged. `Busy` retries on later worker
 passes for one second past the switch time, then the link fails. Success
-restarts the beacon monitor and track statistics and moves the peer's
+restarts the connection monitor and track statistics and moves the peer's
 channel. No `NL80211_CMD_CH_SWITCH_STARTED/NOTIFY` is emitted: the shared
 `WirelessNetIface` has no station channel-switch event yet.
 

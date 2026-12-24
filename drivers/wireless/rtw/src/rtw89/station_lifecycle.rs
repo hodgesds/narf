@@ -103,6 +103,12 @@ impl<I: Io> Owner<I> {
         self.io.irq_rearm().map_err(super::station::Error::Native)?;
         Ok(frames)
     }
+    /// `ieee80211_cqm_beacon_loss_notify` is owed since the last call.
+    pub(super) fn station_take_beacon_loss(&mut self) -> bool {
+        self.station
+            .as_mut()
+            .is_some_and(super::station::State::take_beacon_loss)
+    }
     pub(super) fn station_receive_left(&self) -> bool {
         self.station
             .as_ref()

@@ -11,7 +11,7 @@ use super::{
     station_lifecycle::Lifecycle,
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
@@ -115,6 +115,8 @@ pub(super) struct Device<I: Io> {
     activating: AtomicBool,
     admitted: AtomicBool,
     up: AtomicBool,
+    /// Reason code of the next loss of the link that the station reports.
+    loss_reason: AtomicU16,
     port: AtomicBool,
     bssid: AtomicU64,
     metadata: IrqSafeSpinLock<()>,
@@ -413,6 +415,7 @@ impl<I: Io + 'static> Device<I> {
             activating: AtomicBool::new(false),
             admitted: AtomicBool::new(false),
             up: AtomicBool::new(false),
+            loss_reason: AtomicU16::new(1),
             port: AtomicBool::new(false),
             bssid: AtomicU64::new(0),
             metadata: IrqSafeSpinLock::new(()),
@@ -921,7 +924,8 @@ impl<I: Io + 'static> Device<I> {
         // particular, do not invoke ndo_open/ndo_stop under retained locks.
         narf_net::iface::set_link_metadata(&self.name, up, None, None);
         if was && !up && !self.ap_selected() {
-            narf_wireless::nl80211::notify_disconnect(&self.name, 1, false);
+            let reason = self.loss_reason.swap(1, Ordering::AcqRel);
+            narf_wireless::nl80211::notify_disconnect(&self.name, reason, false);
         }
     }
     fn control_ready(&self) -> Result<(), WirelessError> {
@@ -1026,6 +1030,9 @@ impl<I: Io + 'static> Device<I> {
                     .then(|| self.desired.clone()),
             );
             let frames = owner.station_poll()?;
+            if owner.station_take_beacon_loss() {
+                narf_wireless::nl80211::notify_cqm_beacon_loss(&self.name);
+            }
             self.link(owner.station_peer(), owner.station_ready());
             if self.closed() {
                 rings.clear();
@@ -1071,7 +1078,13 @@ impl<I: Io + 'static> Device<I> {
                     frames
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                if error == Error::ConnectionLost {
+                    self.loss_reason.store(
+                        narf_wireless::conn_monitor::REASON_INACTIVITY,
+                        Ordering::Release,
+                    );
+                }
                 rings.clear();
                 self.close();
                 if !self.admission.teardown_pending() {
@@ -1186,7 +1199,7 @@ fn error(error: Error) -> WirelessError {
     match error {
         Error::Busy | Error::State => WirelessError::Busy,
         Error::Profile | Error::Management(_) => WirelessError::InvalidArgs,
-        Error::Timeout => WirelessError::Timeout,
+        Error::Timeout | Error::ConnectionLost => WirelessError::Timeout,
         Error::Entropy => WirelessError::NotSupported,
         _ => WirelessError::HardwareError,
     }
