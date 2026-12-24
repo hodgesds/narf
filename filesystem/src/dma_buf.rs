@@ -135,6 +135,17 @@ pub trait DmaBufCpuAccess: Send + Sync {
     fn begin_cpu_access(&self, direction: DmaDataDirection) -> FsFuture<'_, ()>;
 }
 
+/// The kernel mapping of a dma-buf that its exporter reaches for the importer
+/// ([`FileOps::dma_buf_vmap`], Linux `struct iosys_map`), until it is dropped.
+/// The buffer stays usable that long: its device is awake, and where the
+/// exporter moves the buffer, the writes follow it.
+pub trait DmaBufVmap: Send + Sync {
+    /// Store `data` at byte `offset`. The buffer's fences are the importer's
+    /// to look at, as with any mapping. It runs under the importer's locks, so
+    /// it must neither block nor enter an importer.
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), FsError>;
+}
+
 /// Linux `enum dma_resv_usage`, in its documented total order: querying a
 /// usage returns every fence whose usage is less than or equal to it. NARF
 /// produces only WRITE and READ fences; KERNEL and BOOKKEEP exist so the
