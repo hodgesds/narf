@@ -1442,10 +1442,8 @@ async fn dispatch_on(
     // write fence. AMDGPU_SYNC_NE_OWNER skips this VM's own job fences.
     let own = vm.owner();
     let user_fence_object = user_fence.as_ref().map(|(object, _, _)| object.clone());
-    let locked: Vec<&Arc<crate::amdgpu_gem::GemObject>> = listed
-        .iter()
-        .chain(user_fence_object.as_ref())
-        .collect();
+    let locked: Vec<&Arc<crate::amdgpu_gem::GemObject>> =
+        listed.iter().chain(user_fence_object.as_ref()).collect();
     // Hold admission from the final fence check through queue publication,
     // note_job and reservation-fence attachment so a relocator sees the job.
     // Retired foreign references may enter their driver on drop. Declare
