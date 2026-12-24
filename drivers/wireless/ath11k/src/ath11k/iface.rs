@@ -463,6 +463,11 @@ pub struct Ath11kNetdev<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     rx_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
     rx_prod: IrqSafeSpinLock<Option<Producer<Frame, RX_RING_N>>>,
+    /// Received frames (Ethernet, checksum good) that are taken from the
+    /// runtime and not delivered yet. Held while they are delivered: a socket
+    /// wait drains too, on any CPU, and a later batch must not overtake an
+    /// earlier one (one NAPI instance never polls on two CPUs).
+    rx_turn: Mutex<Vec<(Vec<u8>, bool)>>,
     pub stats: NetdevStats,
     /// The network of the last successful `associate` (cleared by
     /// `disassociate`) and who asked for it: where a kernel-originated
@@ -691,6 +696,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                 rx_ring: IrqSafeSpinLock::new(Some(rx_cons)),
                 tx_ring: IrqSafeSpinLock::new(Some(tx_prod)),
                 rx_prod: IrqSafeSpinLock::new(Some(rx_prod)),
+                rx_turn: Mutex::new(Vec::new()),
                 stats: NetdevStats::default(),
                 last_assoc: IrqSafeSpinLock::new(None),
                 ext_ops: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
@@ -1470,21 +1476,33 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         n
     }
 
-    /// [`Self::deliver`] in [`RX_DELIVER_CHUNK`] segments, yielding
-    /// the executor between segments so a full RX batch cannot hold
-    /// one poll through delivery plus housekeeping. Order and
-    /// counters are exactly the unchunked path's.
-    async fn deliver_chunked(&self, mut frames: Vec<(Vec<u8>, bool)>) -> usize {
+    /// Deliver one [`RX_DELIVER_CHUNK`] segment of `frames`, in order.
+    fn deliver_chunk(&self, frames: &mut Vec<(Vec<u8>, bool)>) -> usize {
+        let rest = frames.split_off(rx_chunk_len(frames.len()));
+        self.deliver(core::mem::replace(frames, rest))
+    }
+
+    /// One service pass's receive: take what the runtime has and deliver it
+    /// in segments, yielding the executor between them so a full RX batch
+    /// cannot hold one poll through delivery plus housekeeping. The turn is
+    /// given up at each yield; whoever has it next goes on with what is left.
+    async fn receive(&self) -> usize {
         let mut n = 0;
-        while !frames.is_empty() {
-            let take = rx_chunk_len(frames.len());
-            let rest = frames.split_off(take);
-            n += self.deliver(core::mem::replace(&mut frames, rest));
-            if !frames.is_empty() {
-                narf_scheduler::yield_now().await;
+        let mut taken = false;
+        loop {
+            {
+                let mut left = self.rx_turn.lock().await;
+                if !taken && left.is_empty() {
+                    taken = true;
+                    *left = self.shared.take_rx_for(self.vdev_id).await;
+                }
+                n += self.deliver_chunk(&mut left);
+                if taken && left.is_empty() {
+                    return n;
+                }
             }
+            narf_scheduler::yield_now().await;
         }
-        n
     }
 
     /// Close the AF_PACKET capture generation (`end_monitor_rx`).
@@ -1559,8 +1577,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             drop(m);
             self.shared.release_scan(self.vdev_id);
         }
-        let frames = self.shared.take_rx_for(self.vdev_id).await;
-        let mut n = self.deliver_chunked(frames).await;
+        let mut n = self.receive().await;
         if self.current_iftype() == 6 {
             n += self.deliver_monitor().await;
         }
@@ -2582,16 +2599,21 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
     /// Synchronous drain for the stack's busy-wait paths
     /// (`narf_net::iface::install_rx_drain`): service + deliver if the
     /// runtime is free. `true` when frames were delivered.
+    /// `false` too while another caller delivers what it took.
     pub fn drain_sync(&self) -> bool {
-        let frames: Vec<(Vec<u8>, bool)> = {
+        let Some(mut left) = self.rx_turn.try_lock() else {
+            return false;
+        };
+        if left.is_empty() {
             let Some(mut g) = self.shared.try_lock() else {
                 return false;
             };
             g.service();
-            g.vdev_mut(self.vdev_id)
-                .map(|vdev| vdev.link.data_rx.drain(..).collect())
-                .unwrap_or_default()
-        };
+            if let Some(vdev) = g.vdev_mut(self.vdev_id) {
+                left.extend(vdev.link.data_rx.drain(..));
+            }
+        }
+        let frames = core::mem::take(&mut *left);
         self.deliver(frames) > 0
     }
 
@@ -4796,6 +4818,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     driver_name: &'static str,
     send_context: narf_net::iface::SendCtxFn,
     drain: fn() -> bool,
+    vector: Option<u8>,
 ) {
     use core::fmt::Write as _;
     let name = dev.name();
@@ -4842,8 +4865,19 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         }
     }
     narf_wireless::registry::register(dev.clone());
+    // `ath11k_pcic_ext_grp_napi_poll` and the CE tasklets run on the CPU that
+    // took the interrupt: the service loop follows the vector. Without one
+    // (AHB lines, no MSI) it runs on any CPU.
     let d = dev.clone();
-    narf_scheduler::spawn(async move { d.run().await });
+    let service = async move { d.run().await };
+    match vector {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
+        }
+        None => {
+            narf_scheduler::spawn(service);
+        }
+    }
     let d = dev.clone();
     narf_scheduler::spawn(async move { d.tx_pump(tx_cons).await });
 }
@@ -4865,6 +4899,7 @@ fn register_pci_netdev(
         "ath11k_pci",
         pci_send_context,
         pci_drain,
+        super::pci::dp_vector(),
     );
 }
 
@@ -4908,6 +4943,7 @@ pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         "ath11k_ahb",
         ahb_send_context,
         ahb_drain,
+        None,
     );
     if vdev_id != 0 {
         return name;
