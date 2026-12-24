@@ -7,8 +7,13 @@
 //! (`IFLA_INFO_DATA` → `changelink`) and `RTM_DELLINK` can delete, and the
 //! `IFLA_LINKINFO` / `IFLA_LINK` a dump reports for their devices
 //! (`rtnl_link_fill`, `rtnl_fill_link_ifindex`).
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::any::Any;
 use narf_lib::sync::IrqSafeSpinLock;
+
+const EPERM: i32 = 1;
+const EINVAL: i32 = 22;
+const EOPNOTSUPP: i32 = 95;
 
 /// `IFLA_LINK`.
 pub const IFLA_LINK: u16 = 5;
@@ -16,6 +21,37 @@ pub const IFLA_LINK: u16 = 5;
 pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_INFO_KIND: u16 = 1;
 pub const IFLA_INFO_DATA: u16 = 2;
+/// The attributes that name a network namespace.
+const IFLA_NET_NS_PID: u16 = 19;
+const IFLA_NET_NS_FD: u16 = 28;
+const IFLA_LINK_NETNSID: u16 = 37;
+const IFLA_TARGET_NETNSID: u16 = 46;
+
+/// How a request names a network namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetNsRef {
+    /// `IFLA_NET_NS_PID`: that of a process of the sender's PID namespace.
+    Pid(u32),
+    /// `IFLA_NET_NS_FD`: that of an open namespace file of the sender.
+    Fd(u32),
+}
+
+/// A network namespace a request named.
+#[derive(Clone, Debug)]
+pub struct LinkNet {
+    pub net_ns_id: u64,
+    /// `netlink_ns_capable(skb, net->user_ns, CAP_NET_ADMIN)`.
+    pub net_admin: bool,
+    /// Keeps the namespace alive for as long as the request uses it.
+    pub hold: Arc<dyn Any + Send + Sync>,
+}
+
+/// The sender of a request, which its layer resolves namespaces for.
+pub trait LinkNets: core::fmt::Debug {
+    /// `get_net_ns_by_pid` (`ESRCH`) and `get_net_ns_by_fd` (`EBADF`, `EINVAL`
+    /// for a file that is no network namespace).
+    fn link_net(&self, which: NetNsRef) -> Result<LinkNet, i32>;
+}
 
 /// The `rtnl_create_link` attributes a kind's `newlink` sees.
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,8 +62,14 @@ pub struct LinkReq<'a> {
     pub link: Option<u32>,
     /// `IFLA_ADDRESS`.
     pub address: Option<[u8; 6]>,
-    /// The sender's network namespace.
+    /// The sender's network namespace: `IFLA_LINK` names a device of it, and
+    /// `newlink` leaves the new device there. One that the request wants in
+    /// another namespace moves there afterwards.
     pub net_ns_id: u64,
+    /// Resolves the namespaces that the kind's own attributes name.
+    pub nets: Option<&'a dyn LinkNets>,
+    /// The other namespace that the request names for the device.
+    pub target_ns: Option<u64>,
     /// `IFLA_ADDRESS` as given, whatever its length (a kind's `validate`
     /// checks it).
     pub address_raw: Option<&'a [u8]>,
@@ -36,6 +78,78 @@ pub struct LinkReq<'a> {
     /// The header's `ifi_index` (`rtnl_newlink_create`: `dev->ifindex =
     /// ifm->ifi_index`): the index the new device must get, 0 for any.
     pub ifindex: u32,
+}
+
+/// `rtnl_ensure_unique_netns` and `rtnl_link_get_net_capable`: the namespace
+/// the link attributes in `attrs` name, `None` for the sender's own. NARF
+/// assigns no namespace ids, so an `IFLA_TARGET_NETNSID` names nothing.
+pub fn requested_net(nets: Option<&dyn LinkNets>, attrs: &[u8]) -> Result<Option<LinkNet>, i32> {
+    let pid = find_u32(attrs, IFLA_NET_NS_PID).map(NetNsRef::Pid);
+    let fd = find_u32(attrs, IFLA_NET_NS_FD).map(NetNsRef::Fd);
+    let target = find_u32(attrs, IFLA_TARGET_NETNSID);
+    if usize::from(pid.is_some()) + usize::from(fd.is_some()) + usize::from(target.is_some()) > 1 {
+        set_extack("multiple netns identifying attributes specified");
+        return Err(EINVAL);
+    }
+    if target.is_some() {
+        return Err(EINVAL);
+    }
+    let Some(which) = pid.or(fd) else {
+        return Ok(None);
+    };
+    let net = nets.ok_or(EINVAL)?.link_net(which)?;
+    if !net.net_admin {
+        return Err(EPERM);
+    }
+    Ok(Some(net))
+}
+
+/// `rtnl_newlink`: an `IFLA_LINK_NETNSID` names no namespace either.
+pub(super) fn check_link_netnsid(attrs: &[u8]) -> Result<(), i32> {
+    if find(attrs, IFLA_LINK_NETNSID).is_some() {
+        set_extack("Unknown network namespace id");
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// `rtnl_ensure_unique_netns` and `rtnl_get_net_ns_capable` for a request that
+/// names a namespace by its id only; there are no ids.
+pub(super) fn refuse_net_attrs(attrs: &[u8]) -> Result<(), i32> {
+    if find(attrs, IFLA_NET_NS_PID).is_some() || find(attrs, IFLA_NET_NS_FD).is_some() {
+        set_extack("specified netns attribute not supported");
+        return Err(EOPNOTSUPP);
+    }
+    if find(attrs, IFLA_TARGET_NETNSID).is_some() {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Attribute `kind` of `attrs`, a `u32`; the last one counts (`nla_parse`).
+pub(crate) fn find_u32(attrs: &[u8], kind: u16) -> Option<u32> {
+    find(attrs, kind)
+        .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
+        .map(u32::from_ne_bytes)
+}
+
+/// The payload of attribute `kind` of `attrs`, link attributes without the
+/// message headers before them.
+pub(crate) fn find(attrs: &[u8], kind: u16) -> Option<&[u8]> {
+    let mut found = None;
+    let mut off = 0;
+    while off + 4 <= attrs.len() {
+        let len = usize::from(u16::from_ne_bytes([attrs[off], attrs[off + 1]]));
+        if len < 4 || off + len > attrs.len() {
+            break;
+        }
+        // `nla_type`.
+        if u16::from_ne_bytes([attrs[off + 2], attrs[off + 3]]) & 0x3fff == kind {
+            found = Some(&attrs[off + 4..off + len]);
+        }
+        off += (len + 3) & !3;
+    }
+    found
 }
 
 /// The extended-ACK text a kind's op set with `NL_SET_ERR_MSG_MOD` while
@@ -118,6 +232,31 @@ pub fn ops_of(dev: &str) -> Option<&'static RtnlLinkOps> {
     ensure_builtin();
     let kinds: Vec<&'static RtnlLinkOps> = KINDS.lock().clone();
     kinds.into_iter().find(|k| (k.owns)(dev))
+}
+
+/// The end of network namespace `net_ns_id` for its devices. Every device of a
+/// link kind goes with it, through its kind's `dellink`
+/// (`default_device_exit_batch`); the others return to the initial namespace,
+/// closed and without their configuration (`default_device_exit_net`).
+#[inline(never)] // Keeps `release_network_namespace`'s frame small.
+pub(crate) fn remove_namespace(net_ns_id: u64) {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    crate::vxlan::netns_exit(net_ns_id);
+    for dev in crate::iface::snapshot_all_in(net_ns_id) {
+        // One stacked on an earlier device went with it.
+        if crate::iface::lookup_in(net_ns_id, &dev.name).is_none() {
+            continue;
+        }
+        if let Some(dellink) = ops_of(&dev.name).and_then(|ops| ops.dellink) {
+            let _ = dellink(&dev.name);
+        }
+    }
+    // The namespace's own `lo` is not among these.
+    for dev in crate::iface::snapshot_all_in(net_ns_id) {
+        if super::change_net_namespace(&dev.name, 0).is_ok() {
+            super::rtmsg_ifinfo(0, &dev.name, super::RTM_NEWLINK);
+        }
+    }
 }
 
 fn push(body: &mut Vec<u8>, ty: u16, data: &[u8]) {

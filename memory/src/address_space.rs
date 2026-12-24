@@ -97,6 +97,8 @@ static SHARED_FRAME_HOOKS: IrqSafeSpinLock<Option<SharedFrameHooks>> = IrqSafeSp
 type AddressSpaceDropHook = fn(u64);
 static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
     IrqSafeSpinLock::new(None);
+static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
+    IrqSafeSpinLock::new(None);
 type AddressSpaceForkHook = fn(u64, u64);
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
     IrqSafeSpinLock::new(None);
@@ -286,6 +288,12 @@ fn is_external_shared(perms: RegionPerms) -> bool {
 /// memory crate when an address space reaches its last reference.
 pub fn install_address_space_drop_hook(hook: AddressSpaceDropHook) {
     *ADDRESS_SPACE_DROP_HOOK.lock() = Some(hook);
+}
+
+/// Install the callback which gives back what an address space holds on files for
+/// its users alone ([`AddressSpace::release_unused`]).
+pub fn install_address_space_unused_hook(hook: AddressSpaceDropHook) {
+    *ADDRESS_SPACE_UNUSED_HOOK.lock() = Some(hook);
 }
 
 /// Install the callback which clones upper-layer VMA ownership into a fork
@@ -3722,6 +3730,27 @@ impl AddressSpace {
             return true;
         }
         false
+    }
+
+    /// The caller was the last user (`mm_users`), or is the only one and will not
+    /// use this address space again: what its mappings hold for a user goes now, and
+    /// not with the last reference. Does nothing while there are others. No lock may
+    /// be held.
+    pub fn release_unused(&self) {
+        let state = self
+            .membarrier_task_state
+            .load(core::sync::atomic::Ordering::Acquire);
+        let id = self
+            .address_space_id
+            .load(core::sync::atomic::Ordering::Acquire);
+        if state >> LIVE_USER_TASKS_SHIFT > 1 || id == 0 {
+            return;
+        }
+        // Not called under its lock, like the drop hook.
+        let hook = *ADDRESS_SPACE_UNUSED_HOOK.lock();
+        if let Some(hook) = hook {
+            hook(id);
+        }
     }
 
     /// Linux `mmget_not_zero`: take a user reference (`mm_users`) for the
@@ -8341,6 +8370,7 @@ impl AddressSpace {
     /// together with the tables that map them. Returns the base pages removed.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn exit_mmap(&self) -> usize {
+        self.release_unused();
         if self.root.as_u64() == 0 {
             return 0;
         }

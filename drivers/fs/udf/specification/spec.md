@@ -65,10 +65,13 @@ rejects the mount with `FsError::Unsupported` otherwise.
   identifier on each descriptor; the test fixture also fills in
   TagChecksum + DescriptorCRC + DescriptorCRCLength so a future
   hardening pass can require those.
-- **Extent bounds:** A directory whose information length is more than
-  the device holds is `Corrupted` (`EUCLEAN`), and an extent that runs past
-  the end of the device is `EIO`; neither length is allocated before that
-  check. An extent that is not recorded ends the directory.
+- **Damaged directories:** The FID stream is read one sector at a time, so
+  whatever comes before the damage is listed and found (Linux
+  `udf_fiiter_advance`). A stream shorter than the information length, or an
+  entry that `udf_verify_fi` refuses, is `Corrupted` (`EUCLEAN`); a sector
+  that cannot be read, or past the end of the device, is `EIO`.
+  `readdir_async` returns the entries before the damage, and the error at the
+  position after them. `enumerate_async` returns the error at once.
 
 ## 5. Architecture notes
 

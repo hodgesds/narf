@@ -1793,6 +1793,9 @@ pub fn install_address_space_fork_hook(fork: fn(parent_id: u64, child_id: u64));
 /// Retire upper-layer VMA ownership after the final address-space reference
 /// has invalidated all leaves and released their backing.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));
+// Runs when the last user (`mm_users`) of an address space goes, or an exec leaves
+// it: AddressSpace::release_unused. The drop hook runs with the last reference.
+pub fn install_address_space_unused_hook(unused: fn(address_space_id: u64));
 /// `vm.max_map_count`, 65530 at boot.
 pub const DEFAULT_MAX_MAP_COUNT: u64;
 pub fn max_map_count() -> u64;

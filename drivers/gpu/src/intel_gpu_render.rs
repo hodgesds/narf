@@ -2693,6 +2693,7 @@ pub(crate) mod tests {
         ] {
             let file = crate::drm_devfs_bridge::DriDir
                 .lookup(&name)
+                .and_then(crate::drm_devfs_bridge::open_node)
                 .ok_or("DRM node")?;
             let user = User::new();
             let mut request = [0; 16];
@@ -2755,6 +2756,7 @@ pub(crate) mod tests {
         ] {
             let file = crate::drm_devfs_bridge::DriDir
                 .lookup(&name)
+                .and_then(crate::drm_devfs_bridge::open_node)
                 .ok_or("DRM topology node")?;
             let user = User::new();
             let mut request = [0; 16];
@@ -2905,9 +2907,11 @@ pub(crate) mod tests {
                 ] {
                     let file = crate::drm_devfs_bridge::DriDir
                         .lookup(&name)
+                        .and_then(crate::drm_devfs_bridge::open_node)
                         .ok_or("DRM node")?;
                     let other = crate::drm_devfs_bridge::DriDir
                         .lookup(&name)
+                        .and_then(crate::drm_devfs_bridge::open_node)
                         .ok_or("second open")?;
                     let user = User::new();
                     // libdrm's drmGetVersion sizes all three buffers before

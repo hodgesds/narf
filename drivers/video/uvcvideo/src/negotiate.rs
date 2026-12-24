@@ -16,10 +16,14 @@
 //!   `dwMaxPayloadTransferSize` (Linux `uvc_video_init()` /
 //!   `uvc_init_video()`'s "best psize" walk), or the bulk alternate when the
 //!   camera streams over bulk.
+//! * [`negotiated_frame_limit`] is how long a frame of the committed stream
+//!   may get.
 
 use alloc::vec::Vec;
 
-use crate::streaming::StreamFormat;
+use crate::commit::VsProbeCommit;
+use crate::payload::MAX_FRAME_BYTES;
+use crate::streaming::{FrameMode, PixelFmt, StreamFormat};
 
 /// A committed format resolved to UVC indices.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -58,6 +62,43 @@ pub fn select_format(
                     },
                 })
         })
+}
+
+/// The most a frame of the stream `accepted` may hold (Linux's
+/// `uvc_fixup_video_ctrl`), never more than [`MAX_FRAME_BYTES`].
+///
+/// An uncompressed frame is as long as its picture, whatever the camera says.
+/// For a compressed format `dwMaxVideoFrameSize` is taken, which is the
+/// camera's word, or what the frame's descriptor says where that is 0. Where
+/// neither says anything a frame has two bytes for each pixel, as its V4L2
+/// buffer, and up to a page more. A frame size nothing is known of leaves
+/// [`MAX_FRAME_BYTES`].
+pub fn negotiated_frame_limit(formats: &[StreamFormat], accepted: &VsProbeCommit) -> u32 {
+    let format = formats
+        .iter()
+        .find(|f| f.format_index == accepted.format_index);
+    let compressed = format.is_some_and(|f| f.pixel_fmt.is_compressed());
+    let frame = format.and_then(|f| {
+        f.frames
+            .iter()
+            .find(|m| m.frame_index == accepted.frame_index)
+    });
+    let told = match (accepted.max_video_frame_size, frame) {
+        (0, Some(m)) if compressed => m.max_frame_bytes,
+        (size, _) => size,
+    };
+    let limit = match (format.map(|f| f.pixel_fmt), frame) {
+        (Some(PixelFmt::Yuyv), Some(m)) => pixels(m) * 2,
+        (Some(PixelFmt::Nv12), Some(m)) => pixels(m) * 3 / 2,
+        (_, Some(m)) if told == 0 => pixels(m) * 2 + 4096,
+        (_, None) if told == 0 => u64::from(MAX_FRAME_BYTES),
+        _ => u64::from(told),
+    };
+    limit.min(u64::from(MAX_FRAME_BYTES)) as u32
+}
+
+fn pixels(frame: &FrameMode) -> u64 {
+    u64::from(frame.width) * u64::from(frame.height)
 }
 
 /// One streaming alternate setting of the VideoStreaming interface.
@@ -241,6 +282,7 @@ mod tests {
             frame_index: 1,
             width: 640,
             height: 480,
+            max_frame_bytes: 0,
             frame_intervals: list,
             continuous_min: cont.map(|c| c.0),
             continuous_max: cont.map(|c| c.1),

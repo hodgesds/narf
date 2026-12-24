@@ -17,17 +17,17 @@
 //!
 //! `entropy_avail` reports the real state of the `csprng` pool
 //! (`entropy_avail_bits()`: 4096 once seeded, 0 while unseeded —
-//! issue #1026). `uuid` generates a fresh RFC-4122 v4-shaped UUID per
-//! read, seeded from `monotonic_ns()` + a static counter. This is NOT
-//! cryptographically random.
-//! `boot_id` is generated once at first read and then fixed for the
-//! session — matching Linux semantics.
+//! issue #1026). `uuid` is a fresh RFC 4122 version 4 UUID per read and
+//! `boot_id` one generated at first read and then fixed for the boot
+//! (`drivers/char/random.c` `proc_do_uuid`). Both are drawn from the
+//! `csprng` pool (`csprng::random_id_bytes`) and always answer, also while
+//! the pool is unseeded, as Linux's do.
 
 extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -78,9 +78,6 @@ static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAU
 
 static BOOT_ID: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
 
-/// UUID-counter for per-read uuid generation (not crypto-safe).
-static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 /// Format 16 bytes as an RFC-4122-shaped UUID string.
 /// Version bits (4) and variant bits (2) are set in the standard
 /// positions; the remaining bits come from `bytes`.
@@ -100,26 +97,30 @@ fn fmt_uuid(bytes: [u8; 16]) -> String {
     )
 }
 
-/// Cheap deterministic bytes from `monotonic_ns` + a counter.
-/// Not cryptographically random — real entropy driver deferred.
-fn cheap_uuid_bytes() -> [u8; 16] {
-    let t = narf_time::monotonic_ns();
-    let c = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    // Mix time and counter across all 16 bytes with a simple spread.
-    let mut b = [0u8; 16];
-    let hi = t ^ (c.wrapping_mul(0x9e3779b97f4a7c15));
-    let lo = t.wrapping_add(c).rotate_left(31) ^ 0xdeadbeefcafe1234;
-    b[0..8].copy_from_slice(&hi.to_le_bytes());
-    b[8..16].copy_from_slice(&lo.to_le_bytes());
-    b
+/// A version 4 UUID from the CSPRNG pool (Linux `generate_random_uuid`).
+fn random_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    crate::csprng::random_id_bytes(&mut bytes);
+    fmt_uuid(bytes)
 }
 
-fn ensure_boot_id() -> String {
-    let mut g = BOOT_ID.lock();
-    if g.is_empty() {
-        *g = fmt_uuid(cheap_uuid_bytes());
+/// The UUID of this boot: drawn by the first reader, the same for everyone
+/// afterwards.
+fn boot_id() -> String {
+    {
+        let id = BOOT_ID.lock();
+        if !id.is_empty() {
+            return id.clone();
+        }
     }
-    g.clone()
+    // Drawn with the lock dropped: a seed attempt may spin on the hardware
+    // source. A reader that lost the race returns the winner's value.
+    let fresh = random_uuid();
+    let mut id = BOOT_ID.lock();
+    if id.is_empty() {
+        *id = fresh;
+    }
+    id.clone()
 }
 
 // ── Initialise string defaults ───────────────────────────────────
@@ -974,11 +975,11 @@ fn read_poolsize() -> String {
 }
 
 fn read_random_uuid() -> String {
-    format!("{}\n", fmt_uuid(cheap_uuid_bytes()))
+    format!("{}\n", random_uuid())
 }
 
 fn read_boot_id() -> String {
-    format!("{}\n", ensure_boot_id())
+    format!("{}\n", boot_id())
 }
 
 // ── Public registration ─────────────────────────────────────────
@@ -1559,6 +1560,45 @@ fn smoke_kernel_boot_id_stable() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_boot_id_stable);
+
+/// uuid and boot_id come out of the CSPRNG pool and always answer: with the
+/// pool put back to its unseeded state, reading either one gives a UUID, and
+/// has seeded the pool where the CPU has an entropy source to seed it from.
+fn smoke_kernel_random_uuids_come_from_the_pool() -> TestResult {
+    use crate::csprng::{self, SeedClass};
+    register_all();
+    let saved = core::mem::take(&mut *BOOT_ID.lock());
+    let verdict = (|| {
+        for path in ["kernel/random/uuid", "kernel/random/boot_id"] {
+            csprng::__test_unseed();
+            match read_sys(path) {
+                Some(line) if line.len() == 37 && line.ends_with('\n') => {}
+                _ => return Err("a UUID was not handed out while the pool was unseeded"),
+            }
+            let seeded = csprng::is_seeded();
+            csprng::init_csprng();
+            let cpu_source = matches!(
+                csprng::seed_class(),
+                Some(SeedClass::SeedGrade | SeedClass::Conditioned)
+            );
+            if cpu_source && !seeded {
+                return Err("a UUID was produced without the CSPRNG pool");
+            }
+        }
+        Ok(())
+    })();
+    if !saved.is_empty() {
+        *BOOT_ID.lock() = saved;
+    }
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_random_uuids_come_from_the_pool
+);
 
 /// uuid generates two different values on consecutive reads.
 fn smoke_kernel_uuid_unique_per_read() -> TestResult {

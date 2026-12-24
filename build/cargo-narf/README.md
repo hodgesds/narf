@@ -140,7 +140,8 @@ must be disabled); `grub-image` does not sign it.
 
 The aarch64 image path binds the exact stripped kernel's BLAKE2b-512 digest
 into `BOOTAA64.EFI`. The loader fails closed while that placeholder is unbound
-and verifies the full kernel before parsing any ELF header. Native package
+and boots the kernel only when the bytes it loaded, the ELF headers included,
+have that digest. Native package
 signing and local `sbctl` policy are documented in
 [`docs/SECURE_BOOT.md`](../../docs/SECURE_BOOT.md).
 
