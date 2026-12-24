@@ -763,8 +763,14 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     if !forwarding || packet.len() < 40 || packet[0] >> 4 != 6 {
         return false;
     }
+    let mut src = [0u8; 16];
+    src.copy_from_slice(&packet[8..24]);
     let mut dst = [0u8; 16];
     dst.copy_from_slice(&packet[24..40]);
+    // `ip6_rcv_core` drops these ahead of the routing decision.
+    if crate::ip_local::is_loopback_martian6(iface_in, &src, &dst) {
+        return false;
+    }
     // Multicast destinations are never unicast-forwarded and a
     // link-local destination belongs to the ingress link alone;
     // the decision drops the former, this guard the latter.

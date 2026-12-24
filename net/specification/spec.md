@@ -1817,6 +1817,12 @@ is the source. `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
 arrival device and destination (`EchoRxMeta`), which
 `icmp_echo_recv_reply_meta` returns for `ip_cmsg_recv` (IP_TTL, IP_TOS,
 IP_PKTINFO).
+Received packets with a loopback address are martians unless they arrived on
+the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination
+after PRE_ROUTING, before the delivery-or-forward decision
+(`ip_route_input_slow` with `route_localnet` = 0, which has no switch here),
+and IPv6 input drops a `::1` source or destination, and a v4-mapped source on
+any device (`ip6_rcv_core`). Packet taps still see them.
 `iface::is_local_addr_in(ns, ip)` reports whether `ip` is one of the
 namespace's addresses (or in 127.0.0.0/8); `iface::is_broadcast_in(ns, ip)`
 reports the limited broadcast or a local subnet's `prefix | ~mask` for
@@ -1879,6 +1885,11 @@ an established child that finds the accept queue full — including via
 pruned by `accept`/`listen_has_pending`, and removing a listener
 (close, shutdown, disconnect) resets and reaps every not-yet-accepted
 child while accepted connections are untouched.
+A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
+IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
+initial sequence number plus one is answered with a reset, one outside the
+64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
+check is ignored, and none of these changes the child.
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
