@@ -4299,8 +4299,10 @@ fn configure_device(
     if !same_owner || entry.ifindex != proposed.ifindex {
         return Err(ENODEV);
     }
-    if new_mac {
+    if new_mac && entry.mac != proposed.mac {
         entry.mac = proposed.mac;
+        // What was admitted for the old address is over (`native_identity`).
+        entry.ownership_epoch = proposed.ownership_epoch;
     }
     if proposed.mtu != mtu {
         entry.mtu = proposed.mtu;
@@ -6012,8 +6014,14 @@ mod device_control_tests {
             return TestResult::Fail("reentrant control transaction was not rejected");
         }
         let mac = [2, 0, 0, 0, 0, 2];
+        let epoch = || lookup(&name).unwrap().ownership_epoch;
+        let before = epoch();
         if !set_mac(&name, mac) || model.observed.lock().as_ref().unwrap().mac != mac {
             return TestResult::Fail("MAC change bypassed driver");
+        }
+        let after = epoch();
+        if after == before || !set_mtu(&name, 1500) || epoch() != after {
+            return TestResult::Fail("the ownership epoch does not follow the address");
         }
         let index = lookup(&name).unwrap().ifindex;
         if dev_set_promiscuity(0, index, 1).is_err()
