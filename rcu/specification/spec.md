@@ -430,7 +430,7 @@ rcu::set_reclaim_offload(workers: usize, wake: fn(worker: usize));
 rcu::clear_reclaim_offload();
 // Run every handed-off destructor; returns how many ran.
 rcu::run_offloaded_reclaim() -> usize;
-// Run one bounded batch of the callbacks assigned to one worker.
+// Run the callbacks assigned to one worker for one turn.
 rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
 ```
 
@@ -449,16 +449,20 @@ rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
   caller's, and can `cooperative_yield` on a busy device gate.
   Workers prefer separate CPUs but remain migratable: CPU hot-unplug cannot
   strand a queue, and newly online CPUs route to existing workers. Each worker
-  yields after a batch to let the executor report a real quiescent boundary.
-- A batch is bounded as in Linux's `rcu_do_batch`: 10 destructors (`blimit`),
-  or one in 128 of a longer queue (`rcu_divisor`). Past 10 000 entries
-  (`qhimark`) the limit is 10 000 until 100 are left (`qlowmark`). A batch of
-  more than 100 also ends after 3 ms (`rcu_resched_ns`). The rest stays queued
-  in order, and the worker is woken again. LINUX-GAP: the limits are fixed;
-  the `rcutree.` boot parameters that set them are not read.
+  yields after a turn to let the executor report a real quiescent boundary.
+- A worker's turn ends after 3 ms (`rcu_resched_ns`, the clock being read every
+  32 destructors), or when its queue is empty. The rest stays queued in order,
+  and the worker is woken again. As in Linux's `rcu_do_batch`, which applies
+  the count limit below in softirq context only, a worker has none: the timer
+  preempts it for other tasks.
 - Without a hook (early boot, kernel tests) each CPU has a queue of its own
-  and a drain runs one batch of it inline. The next report goes on with the
-  rest, and a CPU that goes idle runs all of it.
+  and a drain runs one batch of it inline: 10 destructors (`blimit`), or one in
+  128 of a longer queue (`rcu_divisor`). Past 10 000 entries (`qhimark`) the
+  limit is 10 000 until 100 are left (`qlowmark`). A batch of more than 100
+  also ends after 3 ms. The next report goes on with the rest, and a CPU that
+  goes idle runs all of it.
+- LINUX-GAP: the limits are fixed; the `rcutree.` boot parameters that set them
+  are not read.
 - The explicit grace-period waits (`sync`, `sync_until`,
   `SyncFuture`) keep their contract: they drain their own bucket and
   drain all worker queues before returning, so everything retired before

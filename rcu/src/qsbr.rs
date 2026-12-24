@@ -436,7 +436,7 @@ impl DeferBucket {
 // LINUX-GAP: `rcutree.blimit`, `qhimark`, `qlowmark`, `qovld`, `rcu_divisor`
 // and `rcu_resched_ns` are not read from the command line.
 
-/// Destructors a batch runs before it leaves the rest for the next one
+/// Destructors an inline batch runs before it leaves the rest for the next one
 /// (`blimit`), and during a flood (`DEFAULT_MAX_RCU_BLIMIT`).
 pub(super) const BLIMIT: usize = 10;
 const MAX_BLIMIT: usize = 10_000;
@@ -446,11 +446,11 @@ const QLOWMARK: usize = 100;
 /// Waiting entries from which the grace period is pushed all the time
 /// (`qovld`).
 pub(super) const QOVLD: usize = 2 * QHIMARK;
-/// A batch runs at least one in `1 << 7` of the ready entries, so that a long
-/// queue shrinks (`rcu_divisor`).
+/// An inline batch runs at least one in `1 << 7` of the ready entries, so that
+/// a long queue shrinks (`rcu_divisor`).
 const BATCH_SHIFT: u32 = 7;
-/// A batch of more than [`TIMED_BATCH`] ends after this long
-/// (`rcu_resched_ns`). The clock is read every 32 destructors.
+/// The worker's turn, and an inline batch of more than [`TIMED_BATCH`], end
+/// after this long (`rcu_resched_ns`). The clock is read every 32 destructors.
 const BATCH_NS: u64 = 3_000_000;
 const TIMED_BATCH: usize = 100;
 /// The age at which a grace period's missing CPUs are asked for a quiescent
@@ -762,9 +762,10 @@ pub fn report_idle() {
 // every CPU need not serialize behind one BSP task. Wakeups coalesce within
 // each queue. Without a hook (early boot, kernel tests) each CPU has its queue
 // and runs it inline. Either way destructors run in bounded batches, as in
-// Linux's `rcu_do_batch`: the worker lets its CPU reach a quiescent state
-// between two of them, and an inline drain goes on at the next quiescent
-// report. The explicit grace-period waits (`sync_until`, `SyncFuture`) keep
+// Linux's `rcu_do_batch`: the worker's is bounded in time and lets its CPU
+// reach a quiescent state before the next one, an inline drain's is bounded in
+// number and goes on at the next quiescent report. The explicit grace-period
+// waits (`sync_until`, `SyncFuture`) keep
 // their "dropped on return" contract by also emptying the queues.
 
 /// Wake hook (`fn(usize)`), or 0 when none is installed.
@@ -826,7 +827,7 @@ impl OffloadQueue {
         self.len() != 0 && !self.kicked.swap(true, Ordering::AcqRel)
     }
 
-    /// Destructors the next batch may run (`rcu_do_batch`'s `bl`).
+    /// Destructors the next inline batch may run (`rcu_do_batch`'s `bl`).
     fn batch_limit(&self) -> usize {
         let ready = self.len();
         if ready > QHIMARK {
@@ -842,21 +843,38 @@ impl OffloadQueue {
         limit.max(ready >> BATCH_SHIFT)
     }
 
-    /// Run one bounded batch and leave the rest queued. Returns how many
-    /// destructors ran.
+    /// Run one batch at a quiescent report and leave the rest queued: Linux's
+    /// `rcu_do_batch` in softirq context. Whatever the report interrupts waits
+    /// for it, so the batch is bounded in number, and in time when that is
+    /// large. Returns how many destructors ran.
     pub(super) fn run_batch(&self) -> usize {
-        if self.running.swap(true, Ordering::Acquire) {
-            return 0;
-        }
-        // Clear BEFORE taking the first node: an entry queued from here on
-        // must send another wake, as this batch may not get to it.
-        self.kicked.store(false, Ordering::Release);
         let limit = self.batch_limit();
         let deadline_ns = if limit > TIMED_BATCH {
             narf_time::monotonic_ns().saturating_add(BATCH_NS)
         } else {
             u64::MAX
         };
+        self.run(limit, deadline_ns)
+    }
+
+    /// Run one turn of the reclaim worker: `rcu_do_batch` in a kthread, which
+    /// Linux bounds in time alone (`rcu_cpu_kthread`), so that its CPU gets to
+    /// report a quiescent state. The timer preempts the worker for other tasks.
+    pub(super) fn run_turn(&self) -> usize {
+        self.run(
+            usize::MAX,
+            narf_time::monotonic_ns().saturating_add(BATCH_NS),
+        )
+    }
+
+    fn run(&self, limit: usize, deadline_ns: u64) -> usize {
+        // Clear BEFORE taking the first node: an entry queued from here on
+        // must send another wake, as this batch may not get to it. Nor does one
+        // that finds another batch running.
+        self.kicked.store(false, Ordering::Release);
+        if self.running.swap(true, Ordering::Acquire) {
+            return 0;
+        }
         // SAFETY: `push` took only nodes whose grace period has elapsed, and
         // `pop` hands each to one caller.
         let ran = unsafe { run_droppers(limit, deadline_ns, || self.pop()) };
@@ -912,11 +930,12 @@ pub fn run_offloaded_reclaim() -> usize {
     OFFLOADED.iter().map(OffloadQueue::drain).sum()
 }
 
-/// Run one bounded batch of the ready callbacks assigned to one worker and
-/// wake the worker again if some are left; returns how many ran.
+/// Run the ready callbacks assigned to one worker for one turn of at most
+/// [`BATCH_NS`], and wake the worker again if some are left; returns how many
+/// ran.
 pub fn run_offloaded_reclaim_for(worker: usize) -> usize {
     let queue = &OFFLOADED[worker];
-    let ran = queue.run_batch();
+    let ran = queue.run_turn();
     let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
     if hook != 0 && queue.needs_wake() {
         wake_worker(worker, hook);

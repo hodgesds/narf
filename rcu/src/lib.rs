@@ -498,8 +498,8 @@ pub fn run_offloaded_reclaim() -> usize {
     qsbr::run_offloaded_reclaim()
 }
 
-/// Run one bounded batch of the ready callbacks assigned to `worker` (less than
-/// the installed worker count), and wake the worker again if some are left.
+/// Run the ready callbacks assigned to `worker` (less than the installed worker
+/// count) for a few milliseconds, and wake the worker again if some are left.
 /// Queue ownership follows the worker even when it migrates CPUs.
 #[inline]
 pub fn run_offloaded_reclaim_for(worker: usize) -> usize {

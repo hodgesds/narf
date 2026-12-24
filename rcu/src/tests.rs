@@ -276,9 +276,11 @@ kernel_test_in!("rcu", smoke_rcu_ready_destructors_offload_to_worker);
 struct DropLog(alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<usize>>>);
 
 impl DropLog {
-    fn new() -> Self {
+    /// `room` is for the nodes of the test, so that the log does not grow
+    /// under its lock.
+    fn with_room_for(room: usize) -> Self {
         Self(alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
-            alloc::vec::Vec::new(),
+            alloc::vec::Vec::with_capacity(room),
         )))
     }
 
@@ -374,7 +376,7 @@ fn smoke_rcu_segments_leave_without_a_visit_to_what_waits() -> TestResult {
     const EPOCHS: core::ops::Range<u64> = 5..9;
     const TOTAL: usize = 4 * PER_EPOCH;
 
-    let log = DropLog::new();
+    let log = DropLog::with_room_for(TOTAL);
     let mut bucket = DeferBucket::new();
     let ready = OffloadQueue::new();
     let mut id = 0;
@@ -433,7 +435,7 @@ kernel_test_in!(
 /// share the segment, and leaves those.
 fn smoke_rcu_expired_entries_leave_a_shared_segment() -> TestResult {
     use crate::qsbr::{Chain, DeferBucket, OffloadQueue};
-    let log = DropLog::new();
+    let log = DropLog::with_room_for(6);
     let mut bucket = DeferBucket::new();
     let ready = OffloadQueue::new();
     for (id, epoch) in [3, 4, 5, 6, 6, 7].into_iter().enumerate() {
@@ -462,7 +464,7 @@ kernel_test_in!("rcu", smoke_rcu_expired_entries_leave_a_shared_segment);
 
 /// Destructors run in batches: `blimit`, or one in 128 of a longer queue, with
 /// the rest left for the next batch. A flood lifts the limit, until the queue
-/// is short again.
+/// is short again. The worker's turn is not limited in number.
 fn smoke_rcu_destructors_run_in_bounded_batches() -> TestResult {
     use crate::qsbr::{Chain, OffloadQueue, BLIMIT, QHIMARK};
     const LONG: usize = 128 * (BLIMIT + 6);
@@ -473,7 +475,7 @@ fn smoke_rcu_destructors_run_in_bounded_batches() -> TestResult {
             unsafe { queue.push(Chain::single(log.node(id, 0))) };
         }
     };
-    let log = DropLog::new();
+    let log = DropLog::with_room_for(LONG);
     let queue = OffloadQueue::new();
     fill(&queue, &log, LONG);
     let long_batch = queue.run_batch();
@@ -493,7 +495,7 @@ fn smoke_rcu_destructors_run_in_bounded_batches() -> TestResult {
         return TestResult::Fail("batches lost or reordered entries");
     }
 
-    let flood = DropLog::new();
+    let flood = DropLog::with_room_for(QHIMARK + 1);
     fill(&queue, &flood, QHIMARK + 1);
     // Bounded by time now, which is looked at every 32 destructors.
     let flood_batch = queue.run_batch();
@@ -503,18 +505,35 @@ fn smoke_rcu_destructors_run_in_bounded_batches() -> TestResult {
         }
     }
     let _ = queue.drain();
-    if flood_batch < 32 || flood_batch > QHIMARK {
+    if !(32..=QHIMARK).contains(&flood_batch) {
         return TestResult::Fail("a flood did not lift the batch limit");
     }
     if !flood.is_in_order(QHIMARK + 1) {
         return TestResult::Fail("a flood lost or reordered entries");
     }
-    let after = DropLog::new();
+    let after = DropLog::with_room_for(2 * BLIMIT);
     fill(&queue, &after, 2 * BLIMIT);
     let short_batch = queue.run_batch();
     let _ = queue.drain();
     if short_batch != BLIMIT {
         return TestResult::Fail("the batch limit did not come back after a flood");
+    }
+
+    let turns = DropLog::with_room_for(LONG);
+    fill(&queue, &turns, LONG);
+    // Bounded by time, which is looked at every 32 destructors.
+    let first_turn = queue.run_turn();
+    // Every turn runs at least one, so this ends.
+    for _ in 0..LONG {
+        if queue.run_turn() == 0 {
+            break;
+        }
+    }
+    if first_turn < 32 {
+        return TestResult::Fail("the worker stopped at the limit of an inline batch");
+    }
+    if !turns.is_in_order(LONG) {
+        return TestResult::Fail("the worker lost or reordered entries");
     }
     TestResult::Pass
 }
@@ -526,7 +545,7 @@ kernel_test_in!("rcu", smoke_rcu_destructors_run_in_bounded_batches);
 fn smoke_rcu_long_waits_ask_for_quiescent_states() -> TestResult {
     use crate::qsbr::{DeferBucket, OffloadQueue, EXPEDITE_REKICK_NS, QHIMARK, QOVLD, SCHED_QS_NS};
     const START: u64 = 1_000_000;
-    let log = DropLog::new();
+    let log = DropLog::with_room_for(QOVLD);
     let mut bucket = DeferBucket::new();
     let fill = |bucket: &mut DeferBucket, count: usize| {
         while bucket.len() < count {
