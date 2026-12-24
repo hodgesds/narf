@@ -1422,7 +1422,20 @@ fn smoke_userspace_sched_affinity_round_trip() -> TestResult {
 }
 kernel_test_in!("userspace", smoke_userspace_sched_affinity_round_trip);
 
+/// `prctl` belongs to a process: the dumpable flag is its mm's
+/// (`set_dumpable(me->mm, ...)`, kernel/sys.c), and no caller is without one. So the
+/// calls are made as a registered task, not as whatever id the test before
+/// this one left behind.
 fn smoke_userspace_prctl_name_round_trip() -> TestResult {
+    const TASK: u64 = 0x5052_4354;
+    crate::task::release_task(TASK);
+    let _task = crate::task::Task::new_registered(TASK, TASK);
+    let result = crate::handlers::with_test_task_id(|| TASK, prctl_name_round_trip);
+    crate::task::release_task(TASK);
+    result
+}
+
+fn prctl_name_round_trip() -> TestResult {
     // Kernel-test fixture: this smoke calls the syscall entry point directly and
     // passes it kernel `.rodata` / stack / heap pointers as stand-in user
     // buffers. `validate_user_range` confines a real syscall to the user half,
