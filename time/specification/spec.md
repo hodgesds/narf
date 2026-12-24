@@ -170,7 +170,8 @@ at most `MAX_RETRIES` (5) times before the measurement is unavailable.
 `hpet::init` takes exclusive boot ownership: it disables inherited comparator
 interrupts and legacy replacement routing, acknowledges all channel latches,
 and enables the main counter without resetting its value. Calibration alone
-does not perform this takeover. `arm_oneshot_msi_checked(n, address, data,
+does not perform this takeover. `hpet::resume` repeats it after a sleep that
+reset the HPET and starts the counter from zero (`hpet_resume_counter`). `arm_oneshot_msi_checked(n, address, data,
 deadline_ticks)` programs an FSB-capable comparator for edge MSI delivery to an
 already-installed LAPIC handler. It shares the IOAPIC one-shot minimum-distance
 and wrap checks (`Expired` requires a later retry), and rejects unsupported

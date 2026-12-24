@@ -1601,6 +1601,12 @@ pub trait Rmi4Transport {
     /// page cache the same way. The default is a no-op for
     /// transports that keep no such state.
     fn reset_transport(&mut self) {}
+    /// The oldest input report that came in while a register read waited
+    /// for its answer on the same endpoint, for the caller to deliver. Only
+    /// HID transports share one; the default has none.
+    fn take_aside(&mut self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 // ── F$01 reset detection + recovery (issue #2774) ─────────────────

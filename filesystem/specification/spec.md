@@ -4002,6 +4002,10 @@ on a later remap or COW split.
 `dma_buf::dma_buf_inode() -> InodeId` numbers a new dma-buf file, and
 `dma_buf::is_dma_buf_file(&dyn FileOps) -> bool` recognises one by it: every
 exporter's `FileOps::inode_attrs` returns such an inode.
+`FileOps::dma_buf_vmap() -> Option<FsFuture<Arc<dyn DmaBufVmap>>>` is
+`dma_buf_ops.vmap`: `DmaBufVmap::write(offset, data)` stores into the buffer,
+wherever its exporter keeps it, until the mapping is dropped. The default,
+`None`, is for an exporter whose buffer is the RAM that `mmap_backing` returns.
 
 An exporter owns one `DmaBufObject` per underlying buffer, shared by every fd
 and handle naming that buffer, and forwards `FileOps::ioctl_user` to
