@@ -892,6 +892,8 @@ struct KernelFences {
     held: Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>,
     revision: u64,
     clear_at: Option<u64>,
+    /// The last scan found a mapped buffer whose clear was given up.
+    abandoned: bool,
 }
 
 impl KernelFences {
@@ -1064,7 +1066,7 @@ impl VmInner {
             .collect();
         objects.sort_unstable_by_key(|object| alloc::sync::Arc::as_ptr(object) as usize);
         objects.dedup_by(|a, b| alloc::sync::Arc::ptr_eq(a, b));
-        for object in objects {
+        for object in &objects {
             for fence in object
                 .dma_buf()
                 .resv
@@ -1080,6 +1082,10 @@ impl VmInner {
         }
         // Sampled unlocked: a driver fence may take its device's locks.
         let (done, pending): (Vec<_>, Vec<_>) = held.into_iter().partition(|f| f.is_signalled());
+        // After the fences: a clear given up signals as a finished one does.
+        // The buffer itself is asked, as a failed move also ends a KERNEL
+        // fence with an error but leaves the buffer's bytes in place.
+        let abandoned = objects.iter().any(|object| object.clear_abandoned());
         let mut state = self.kernel_fences.lock();
         if !done.is_empty() {
             state
@@ -1089,10 +1095,17 @@ impl VmInner {
         // A mapping or VM dependency added while callbacks ran invalidates
         // this scan. A concurrent reservation publication changes the epoch,
         // so caching the *starting* epoch cannot hide that fence.
-        if pending.is_empty() && state.revision == revision {
-            state.clear_at = Some(epoch);
+        if state.revision == revision {
+            state.abandoned = abandoned;
+            state.clear_at = (pending.is_empty() && !abandoned).then_some(epoch);
         }
         pending
+    }
+
+    /// Whether the last [`Self::kernel_fences`] scan found a mapped buffer
+    /// whose clear was given up: no job may run here until it is unmapped.
+    pub(crate) fn clear_abandoned(&self) -> bool {
+        self.kernel_fences.lock().abandoned
     }
 
     /// Validate the unlocked dependency scan under placement admission. Mapping
@@ -1790,6 +1803,11 @@ fn dispatch_inner(
                 || offset & (GPU_PAGE_SIZE - 1) != 0
             {
                 return Err(FsError::InvalidData);
+            }
+            // The buffer's bytes are not known to be its own. A clear given
+            // up later stops the space's jobs (`VmInner::clear_abandoned`).
+            if object.clear_abandoned() {
+                return Err(FsError::NoDevice);
             }
             let replace = operation == uapi::AMDGPU_VA_OP_REPLACE;
             if replace {

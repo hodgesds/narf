@@ -745,7 +745,12 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
         }
     }
     impl VramClear for Done {
-        fn clear(&self, _: u64, _: u64) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+        fn clear(
+            &self,
+            _: u64,
+            _: u64,
+            _: Arc<dyn Send + Sync>,
+        ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
             Ok(Arc::new(Done))
         }
     }
@@ -1368,6 +1373,7 @@ fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u
         retired: IrqSafeSpinLock::new(Vec::new()),
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
+        clear: None,
         stats: None,
     }
 }

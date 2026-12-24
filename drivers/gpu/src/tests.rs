@@ -13797,10 +13797,10 @@ kernel_test_in!(
 /// On a card with a registered VRAM heap, a buffer allowed in VRAM is a
 /// pool reservation: the CPU maps its BAR window, and its entries carry
 /// the physical VRAM address (`address - fb_base + fb_offset`) without
-/// SYSTEM or SNOOPED. Created with `AMDGPU_GEM_CREATE_VRAM_CLEARED` the
-/// reservation is zeroed before it is handed out (Linux zeroes only for
-/// that flag, as an async SDMA fill, never a CPU zero on every
-/// placement). GTT-only buffers, and VRAM|GTT ones once the heap is
+/// SYSTEM or SNOOPED. The reservation is zeroed before it is handed out,
+/// whether or not the create asked for `AMDGPU_GEM_CREATE_VRAM_CLEARED`
+/// (amdgpu_gem_create_ioctl sets it for every buffer); this card has no
+/// SDMA fill, so the CPU does it. GTT-only buffers, and VRAM|GTT ones once the heap is
 /// full, are system pages; ordinary VRAM-preferred buffers also allow
 /// GTT fallback, as amdgpu_bo_create sets allowed_domains.
 #[cfg(feature = "amdgpu")]
@@ -13840,15 +13840,8 @@ fn smoke_amdgpu_gem_places_buffers_in_card_vram() -> TestResult {
     let gem = GemState::for_card(card);
     let vm = VmState::new();
     let result = (|| {
-        // VRAM_CLEARED: the zeroing this test asserts is flag-gated, not
-        // unconditional — without the flag the 0xaa bytes above survive.
-        let vram = gem_create_flags_on(
-            &gem,
-            2 * P,
-            u::AMDGPU_GEM_DOMAIN_VRAM,
-            u::AMDGPU_GEM_CREATE_VRAM_CLEARED,
-        )
-        .ok()?;
+        // No flag asked for: the 0xaa bytes above are gone all the same.
+        let vram = gem_create_on(&gem, 2 * P, u::AMDGPU_GEM_DOMAIN_VRAM).ok()?;
         let o = gem.object(vram)?;
         // SAFETY: the window's first two pages back this buffer.
         let zeroed = unsafe { core::slice::from_raw_parts(virt, 2 * P as usize) }
@@ -13952,6 +13945,7 @@ impl crate::amdgpu_gem::VramClear for FakeVramClear {
         &self,
         address: u64,
         bytes: u64,
+        _held: alloc::sync::Arc<dyn Send + Sync>,
     ) -> Result<alloc::sync::Arc<dyn narf_filesystem::DrmFence>, narf_filesystem::FsError> {
         if self.refuse.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(narf_filesystem::FsError::NoDevice);
@@ -13963,10 +13957,8 @@ impl crate::amdgpu_gem::VramClear for FakeVramClear {
 
 /// A `NO_CPU_ACCESS` VRAM buffer on a card with VRAM past its BAR lands
 /// there: no CPU address or mapping, entries carrying its physical VRAM
-/// address, and — with `VRAM_CLEARED` — the engine's clear as its KERNEL
-/// fence, which mapping it makes every job of the space wait for. Linux
-/// clears only when asked, so without the flag there is no clear and no
-/// fence. Other VRAM buffers stay in the visible heap, and a hidden one
+/// address, and the engine's clear as its KERNEL fence, which mapping it
+/// makes every job of the space wait for. Other VRAM buffers stay in the visible heap, and a hidden one
 /// falls back there when the rest is full.
 #[cfg(feature = "amdgpu")]
 fn smoke_amdgpu_gem_places_hidden_buffers_past_the_bar() -> TestResult {

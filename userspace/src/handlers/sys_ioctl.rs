@@ -2001,18 +2001,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // DRM_IOCTL_PRIME_HANDLE_TO_FD (_IOWR('d'=0x64, 0x2d, drm_prime_handle)):
     // export a GEM handle on a DRM card as a fresh mmap-able dma-buf fd. Like
     // TIOCGPTPEER, the fd-allocation side must live HERE (the syscall layer
-    // owns the fd table); the gpu driver only supplies the buffer FileOps via
-    // the registered PRIME hook. Mesa GBM's gbm_bo_get_fd relies on this to
+    // owns the fd table); the gpu driver only supplies the buffer FileOps
+    // (`FileOps::drm_prime_export_file`). Mesa GBM's gbm_bo_get_fd relies on this to
     // CPU-mmap the kwin QPainter swapchain buffer — without it kwin logged
     // "drmPrimeHandleToFD() failed: Not a tty" and could not render.
     if (cmd & 0xFF) == 0x2d && ((cmd >> 8) & 0xFF) == 0x64 {
-        // Export works from a card node OR a render node (a render node reports
-        // the card index it renders for); `drm_prime_export` keys on that index
-        // either way. Mesa may export from either fd it holds.
-        if let Some(card_idx) = ops
-            .as_drm_card_index()
-            .or_else(|| ops.as_drm_render_index())
-        {
+        // Export works from a card node OR a render node: Mesa may export
+        // from either fd it holds. The handle is looked up in that open.
+        if ops.as_drm_card_index().is_some() || ops.as_drm_render_index().is_some() {
             // struct drm_prime_handle { u32 handle; u32 flags; s32 fd; }
             let handle = read_user_u32(arg as u64);
             // UAPI drm.h aliases DRM_CLOEXEC to O_CLOEXEC (0x80000) and
@@ -2028,18 +2024,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let dmabuf = match ops.drm_prime_export_file(handle) {
                 Ok(file) => file,
-                // Non-VirtIO cards and dumb buffers retain the legacy
-                // card-global export hook.
-                Err(narf_filesystem::FsError::Unsupported) => {
-                    match narf_filesystem::drm_prime_export(card_idx, handle) {
-                        Some(file) => file,
-                        None => {
-                            ctx.set_return(errno_ret(ENOENT));
-                            return;
-                        }
-                    }
-                }
-                Err(narf_filesystem::FsError::NotFound) => {
+                Err(
+                    narf_filesystem::FsError::NotFound | narf_filesystem::FsError::Unsupported,
+                ) => {
                     ctx.set_return(errno_ret(ENOENT));
                     return;
                 }

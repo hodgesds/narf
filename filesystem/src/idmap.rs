@@ -1164,6 +1164,10 @@ impl FileOps for IdmappedFile {
         self.inner.prepare_shared_writable_mmap()
     }
 
+    fn prepare_shared_mmap<'a>(&'a self, offset: u64, len: usize) -> Option<FsFuture<'a, ()>> {
+        self.inner.prepare_shared_mmap(offset, len)
+    }
+
     fn mmap_backing_identity(&self) -> usize {
         self.inner.mmap_backing_identity()
     }

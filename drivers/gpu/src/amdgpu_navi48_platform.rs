@@ -1213,6 +1213,9 @@ async unsafe fn quiesce(
         clearer: CLEARER.lock().take(),
         quarantine: |clearer| QUARANTINED_CLEARERS.lock().push(clearer),
     };
+    if let Some(clearer) = &old_clearer.clearer {
+        clearer.collect_finished();
+    }
     *READ_GENERATION.lock() += 1;
     // Suspend's eviction used this engine while its heap was withdrawn.
     // Now every old reader is invalid and no new move may find it. Any
@@ -2832,7 +2835,11 @@ impl ClearState {
                 completed.wrapping_sub(c.fence.seq.load(Ordering::Acquire) as u32) as i32 >= 0
             })
             .count();
-        self.inflight.drain(..count).collect()
+        let landed: alloc::collections::VecDeque<Clear> = self.inflight.drain(..count).collect();
+        for c in &landed {
+            c.fence.landed.store(true, Ordering::Release);
+        }
+        landed
     }
     /// Forget the clears on the ring that SDMA0 completed by `completed`.
     fn retire(&mut self, completed: u32) {
@@ -2983,6 +2990,9 @@ struct ClearFence {
     seq: core::sync::atomic::AtomicU64,
     /// The device refused the job for good: nothing runs on it any more.
     gone: core::sync::atomic::AtomicBool,
+    /// The job was seen complete, which outlasts `progress`: that ends with
+    /// the device's generation.
+    landed: core::sync::atomic::AtomicBool,
 }
 impl core::fmt::Debug for ClearFence {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2998,13 +3008,16 @@ impl ClearFence {
             progress,
             seq: core::sync::atomic::AtomicU64::new(u64::MAX),
             gone: core::sync::atomic::AtomicBool::new(false),
+            landed: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 impl narf_filesystem::DrmFence for ClearFence {
+    /// Signalled for a job given up as well, so that its waiters go on;
+    /// `status` tells the two apart.
     fn is_signalled(&self) -> bool {
         use core::sync::atomic::Ordering;
-        if self.gone.load(Ordering::Acquire) {
+        if self.gone.load(Ordering::Acquire) || self.landed.load(Ordering::Acquire) {
             return true;
         }
         // A physical reset/test fence cannot prove a skipped clear ran.
@@ -3018,6 +3031,13 @@ impl narf_filesystem::DrmFence for ClearFence {
         // releases generic reservation/VM waiters.
         seq != u64::MAX
             && (self.progress)().is_some_and(|done| done.wrapping_sub(seq as u32) as i32 >= 0)
+    }
+    /// ENODEV for a job that was given up.
+    fn status(&self) -> i32 {
+        if self.gone.load(core::sync::atomic::Ordering::Acquire) {
+            return -19;
+        }
+        i32::from(self.is_signalled())
     }
     fn wait(&self, timeout_ms: u64) -> bool {
         let deadline =
@@ -3085,6 +3105,17 @@ impl VramClearer {
     fn retire_completed(&self, completed: u32) {
         let retired = self.0.state.lock().take_completed(completed);
         drop(retired);
+    }
+    /// Under OWNER, before this generation ends: record the clears SDMA0
+    /// finished as complete, as nothing can show it afterwards. A blocked
+    /// ring's sequence proves nothing, so its clears stay in flight.
+    fn collect_finished(&self) {
+        if crate::amdgpu_navi48_interrupts::blocked() {
+            return;
+        }
+        if let Ok(completed) = self.live_progress() {
+            self.retire_completed(completed);
+        }
     }
     /// Run queued clears until none is left.
     async fn drain(self) {
@@ -3210,6 +3241,7 @@ impl crate::amdgpu_gem::VramClear for VramClearer {
         &self,
         address: u64,
         bytes: u64,
+        held: Arc<dyn Send + Sync>,
     ) -> Result<Arc<dyn narf_filesystem::DrmFence>, narf_filesystem::FsError> {
         if !clear_fits(address, bytes) {
             return Err(narf_filesystem::FsError::InvalidData);
@@ -3227,7 +3259,7 @@ impl crate::amdgpu_gem::VramClear for VramClearer {
             state.queued.push_back(Clear {
                 work: Work::Fill { address, bytes },
                 fence: fence.clone(),
-                _held: None,
+                _held: Some(held),
             });
             !core::mem::replace(&mut state.draining, true)
         };
@@ -9679,6 +9711,26 @@ mod tests {
         refused.gone.store(true, Ordering::Release);
         if early || before || !reached || vanished || !refused.is_signalled() {
             return TestResult::Fail("clear fence against SDMA0's sequence");
+        }
+        // A refused clear is an error, not a completion; one collected as
+        // complete stays so when the progress behind it is gone.
+        if refused.status() >= 0 || fence.status() != 0 {
+            return TestResult::Fail("status of a refused or pending clear");
+        }
+        let gone = Arc::new(ClearFence::new(Arc::new(|| None)));
+        gone.seq.store(1, Ordering::Release);
+        let mut state = ClearState::default();
+        state.inflight.push_back(Clear {
+            fence: gone.clone(),
+            ..fill()
+        });
+        if gone.is_signalled()
+            || !state.take_completed(0).is_empty()
+            || gone.is_signalled()
+            || state.take_completed(1).len() != 1
+            || gone.status() != 1
+        {
+            return TestResult::Fail("a collected clear did not stay complete");
         }
         TestResult::Pass
     }

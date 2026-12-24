@@ -2767,6 +2767,18 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// What a `MAP_SHARED` `mmap(2)` of `len` bytes at `offset` waits for
+    /// before it asks for the device pages ([`FileOps::mmap_shared_backing`]):
+    /// device memory whose clear or move is still pending, which Linux waits
+    /// for in the first fault (`ttm_bo_vm_fault_idle`). `None`, the default,
+    /// when there is nothing to wait for. When the wait fails, so does the
+    /// `mmap`, as `EAGAIN` when it is `TimedOut`. A backing that is `Busy`
+    /// because such work was queued after the wait is waited for again. A
+    /// wrapper of another file asks that file.
+    fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
     /// Stable identity of the object whose direct mmap pages this operation
     /// exposes. Wrappers which forward `mmap_fault` and `truncate` to another
     /// file must forward this too, so truncation can find their VMA owners.
@@ -2927,11 +2939,10 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// Export one DRM GEM handle as a dma-buf-like file. DRM drivers whose
-    /// GEM namespace is per-open override this instead of using the legacy
-    /// card-global export hook below. Linux routes
-    /// `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling `drm_file` for the
-    /// same reason: an integer handle is meaningful only in that open.
+    /// Export one of this DRM open's GEM handles as a dma-buf-like file.
+    /// Linux routes `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling
+    /// `drm_file` too: an integer handle is meaningful only in that open.
+    /// `NotFound` for a handle the open does not hold.
     fn drm_prime_export_file(
         &self,
         _gem_handle: u32,
@@ -8513,36 +8524,6 @@ pub fn caller_in_group_or_capable(uid: u32, gid: u32) -> bool {
     // `fn(u32, u32) -> bool` pointer; non-zero confirms it was installed.
     let f: fn(u32, u32) -> bool = unsafe { core::mem::transmute::<usize, fn(u32, u32) -> bool>(v) };
     f(uid, gid)
-}
-
-/// Hook exporting a DRM GEM handle as an mmap-able dma-buf `FileOps`.
-/// Installed by the gpu driver (which owns the card / dumb-buffer tables)
-/// so `sys_ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD)` in the syscall layer — the
-/// only layer that owns the fd table — can turn a `(card_index,
-/// gem_handle)` pair into a shareable, CPU-mmap-able buffer fd. Until
-/// installed, PRIME export reports `None` (ioctl → ENODEV).
-static DRM_PRIME_EXPORT_HOOK: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Install the DRM PRIME export hook (gpu `prime_export_fileops`).
-pub fn install_drm_prime_export_hook(f: fn(u32, u32) -> Option<Arc<dyn FileOps>>) {
-    DRM_PRIME_EXPORT_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
-}
-
-/// Export the dumb buffer named by `gem_handle` on card `card_index` as an
-/// mmap-able dma-buf `FileOps`, or `None` if the handle is unknown or the
-/// hook was never installed.
-pub fn drm_prime_export(card_index: u32, gem_handle: u32) -> Option<Arc<dyn FileOps>> {
-    let v = DRM_PRIME_EXPORT_HOOK.load(core::sync::atomic::Ordering::Acquire);
-    if v == 0 {
-        return None;
-    }
-    // SAFETY: v was stored by install_drm_prime_export_hook as exactly this
-    // `fn(u32, u32) -> Option<Arc<dyn FileOps>>` pointer; non-zero confirms
-    // it was installed.
-    let f: fn(u32, u32) -> Option<Arc<dyn FileOps>> =
-        unsafe { core::mem::transmute::<usize, fn(u32, u32) -> Option<Arc<dyn FileOps>>>(v) };
-    f(card_index, gem_handle)
 }
 
 /// The user namespace owning a namespace-scoped resource — Linux's

@@ -238,14 +238,19 @@ impl Engine {
 #[derive(Debug)]
 struct Clearer(Arc<Engine>);
 impl crate::amdgpu_gem::VramClear for Clearer {
-    fn clear(&self, address: u64, bytes: u64) -> Result<Arc<dyn DrmFence>, FsError> {
+    fn clear(
+        &self,
+        address: u64,
+        bytes: u64,
+        held: Arc<dyn Send + Sync>,
+    ) -> Result<Arc<dyn DrmFence>, FsError> {
         self.0.enqueue(
             KernelOp::Fill {
                 dst: address,
                 bytes,
                 value: 0,
             },
-            None,
+            Some(held),
             None,
         )
     }

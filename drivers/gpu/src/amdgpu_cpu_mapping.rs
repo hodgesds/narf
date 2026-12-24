@@ -118,6 +118,38 @@ fn alias_count(phys: u64) -> usize {
     FRAMES.lock().get(&phys).map_or(0, |(_, count)| *count)
 }
 
+/// The pending clear or move of a card's buffer: its KERNEL fences. The
+/// bytes under them are not the buffer's yet, so nothing may read them.
+fn unsettled(object: &GemObject) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
+    if object.card.is_none() {
+        // No card's engine works on a software object.
+        return Vec::new();
+    }
+    object
+        .dma_buf
+        .resv
+        .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel)
+}
+
+/// What a CPU mapping of `object` waits for before it takes [`backing`]:
+/// the clear or move its engine still runs (ttm_bo_vm_fault_idle). `None`
+/// when there is none.
+pub(crate) fn prepare(object: &GemObject) -> Option<narf_filesystem::FsFuture<'static, ()>> {
+    let card = object.card?;
+    let fences = unsettled(object);
+    if fences.is_empty() {
+        return None;
+    }
+    Some(alloc::boxed::Box::pin(crate::amdgpu_cs::wait_kernel(
+        card,
+        fences,
+        narf_time::monotonic_ns(),
+    )))
+}
+
+/// The CPU mapping of `len` bytes of `object` at `offset`. `Busy` while the
+/// buffer's clear or move is pending ([`prepare`] waits for it); `NoDevice`
+/// for VRAM of a lost card and for a buffer whose clear was given up.
 pub(crate) fn backing(
     object: Arc<GemObject>,
     offset: u64,
@@ -130,10 +162,24 @@ pub(crate) fn backing(
     // The placement lock excludes relocation commits, so this generation and
     // its frame snapshots stay current until the owner is registered.
     let placement = object.placement.lock();
-    // The mapping exposes this generation's frames: an address lease.
-    object.leases.fetch_add(1, Ordering::AcqRel);
     let whole = placement.frames(0, object.byte_len as usize)?;
     let frames = placement.frames(offset, len)?;
+    if !placement.system {
+        // Nothing of a lost card, nor of a buffer whose clear never ran, is
+        // the caller's to see.
+        if let Some(card) = object.card {
+            ensure_placement_live(card)?;
+        }
+    }
+    if !unsettled(&object).is_empty() {
+        return Err(FsError::Busy);
+    }
+    // After the fences: a clear given up signals as a finished one does.
+    if object.clear_abandoned() {
+        return Err(FsError::NoDevice);
+    }
+    // The mapping exposes this generation's frames: an address lease.
+    object.leases.fetch_add(1, Ordering::AcqRel);
     let mut index = BACKINGS.lock();
     index.retain(|weak| weak.strong_count() != 0);
     let backing = loop {
@@ -388,7 +434,9 @@ pub(crate) fn destination(object: &GemObject, to_vram: bool) -> Result<GemPlacem
         gpu,
         system: false,
         byte_len: object.byte_len,
-        backing: Backing::Vram { _held: held },
+        backing: Backing::Vram {
+            _held: Arc::new(held),
+        },
     })
 }
 
