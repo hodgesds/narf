@@ -229,11 +229,16 @@ contract:
   bytes; when EXPECT is not as it must be after a lot, the command is
   aborted and sent again, at most 50 times, then fails
   (`tpm_tis_send_data`, `tpm_tis_send_main`).
-  Suspend to idle or RAM takes the mutex, submits
-  `TPM2_Shutdown(STATE)` and refuses commands (`NotPresent`) until the
-  resume (`tpm_pm_suspend`, `tpm_pm_resume`); hibernation leaves the
-  chip usable, since its image key is sealed through it. The
-  power-off / reboot hook takes the mutex, submits
+- **System sleep.** The chip is a `narf_power::device_pm` device. Its
+  suspend callback takes the mutex, submits `TPM2_Shutdown(STATE)` and
+  refuses commands (`NotPresent`) until the resume (`tpm_pm_suspend`,
+  `tpm_pm_resume`), which also programs the CRB buffers again: the chip
+  may have lost them, or have those of the kernel that restored a
+  hibernation image. As in Linux the same callbacks serve suspend to
+  idle and RAM, hibernation's freeze and poweroff (suspend) and its thaw
+  and restore (resume). The image key is sealed after the thaw, while
+  the chip is usable; a hibernation that ends in suspend to RAM suspends
+  it again. The power-off / reboot hook takes the mutex, submits
   `TPM2_Shutdown(CLEAR)` and refuses every later command
   (`tpm_class_shutdown`).
 - **The chip as an hwrng source.** The probe registers it as

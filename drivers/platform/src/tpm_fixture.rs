@@ -4462,7 +4462,7 @@ fn smoke_tpm_suspend_and_shutdown_take_the_chip() -> TestResult {
     }
 
     // Resume; the firmware's Startup(STATE) comes from the fixture.
-    narf_scheduler::block_on_spin(ops.resume());
+    ops.resume();
     let startup = tpm2::startup(tpm2::TPM_SU_STATE);
     if narf_scheduler::block_on_spin(ops.submit(regs, wire, &startup)).is_err() {
         return TestResult::Fail("a resumed chip refused a command");
@@ -4477,7 +4477,7 @@ fn smoke_tpm_suspend_and_shutdown_take_the_chip() -> TestResult {
         return TestResult::Fail("shutdown did not follow the command in progress");
     }
     let sent = regs.dev.go_count();
-    narf_scheduler::block_on_spin(ops.resume());
+    ops.resume();
     let refused = narf_scheduler::block_on_spin(ops.submit(regs, wire, &random));
     if refused != Err(tpm::TpmError::NotPresent) || regs.dev.go_count() != sent {
         return TestResult::Fail("a shut-down chip was sent a command");

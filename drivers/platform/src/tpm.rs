@@ -96,11 +96,13 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
+use core::future::Future;
+use core::sync::atomic::{AtomicBool, Ordering};
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 /// Platform-fixed locality 0 base for TPM 2.0 (PC Client PTP §5.2.1.1).
 /// Used only as the fallback when the TPM2 ACPI table publishes no
@@ -242,13 +244,9 @@ pub(crate) enum Wire {
     Tis,
 }
 
-/// What a command checks once it holds the chip's mutex.
+/// What the holder of the chip's mutex knows of the wire.
 #[derive(Debug)]
-struct ChipState {
-    /// `TPM_CHIP_FLAG_SUSPENDED`.
-    suspended: bool,
-    /// `chip->ops == NULL`: `tpm_class_shutdown` ran.
-    shut_down: bool,
+pub(crate) struct ChipState {
     /// The chip may have a command in progress. Still set when the next
     /// submitter takes the mutex, that command never ended: its future
     /// was dropped before the chip answered, or the chip did not answer
@@ -334,16 +332,18 @@ async fn cancel<R: CrbRegs>(regs: &R, wire: Wire) -> Result<(), TpmError> {
 #[derive(Debug)]
 pub(crate) struct ChipOps {
     state: Mutex<ChipState>,
+    /// `TPM_CHIP_FLAG_SUSPENDED`.
+    suspended: AtomicBool,
+    /// `chip->ops == NULL`: `tpm_class_shutdown` ran.
+    shut_down: AtomicBool,
 }
 
 impl ChipOps {
     pub(crate) const fn new() -> Self {
         Self {
-            state: Mutex::new(ChipState {
-                suspended: false,
-                shut_down: false,
-                in_command: false,
-            }),
+            state: Mutex::new(ChipState { in_command: false }),
+            suspended: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
         }
     }
 
@@ -351,7 +351,7 @@ impl ChipOps {
     /// suspended or shut down. Dropping the guard is `tpm_put_ops`.
     async fn try_get(&self) -> Result<MutexGuard<'_, ChipState>, TpmError> {
         let chip = self.state.lock().await;
-        if chip.suspended || chip.shut_down {
+        if self.suspended.load(Ordering::Acquire) || self.shut_down.load(Ordering::Acquire) {
             return Err(TpmError::NotPresent);
         }
         Ok(chip)
@@ -374,20 +374,22 @@ impl ChipOps {
     /// [`Self::resume`]. Whatever the Shutdown answers, the chip is
     /// suspended.
     pub(crate) async fn suspend<R: CrbRegs>(&self, regs: &R, wire: Wire) -> Result<(), TpmError> {
-        let mut chip = self.state.lock().await;
-        let saved = if chip.suspended || chip.shut_down {
-            Err(TpmError::NotPresent)
-        } else {
-            let cmd = narf_tpm::tpm2::shutdown(narf_tpm::tpm2::TPM_SU_STATE);
-            chip.transmit(regs, wire, &cmd).await.map(drop)
-        };
-        chip.suspended = true;
+        let mut chip = self.try_get().await?;
+        let cmd = narf_tpm::tpm2::shutdown(narf_tpm::tpm2::TPM_SU_STATE);
+        let saved = chip.transmit(regs, wire, &cmd).await.map(drop);
+        self.mark_suspended();
         saved
     }
 
+    /// Refuse commands until [`Self::resume`]. Linux too sets the flag
+    /// without the mutex when it did not get the chip.
+    fn mark_suspended(&self) {
+        self.suspended.store(true, Ordering::Release);
+    }
+
     /// `tpm_pm_resume`: the firmware has restored the TPM's state.
-    pub(crate) async fn resume(&self) {
-        self.state.lock().await.suspended = false;
+    pub(crate) fn resume(&self) {
+        self.suspended.store(false, Ordering::Release);
     }
 
     /// `tpm_class_shutdown` (drivers/char/tpm/tpm-chip.c): wait for
@@ -399,12 +401,12 @@ impl ChipOps {
         wire: Wire,
     ) -> Result<Vec<u8>, TpmError> {
         let mut chip = self.state.lock().await;
-        if chip.shut_down {
+        if self.shut_down.load(Ordering::Acquire) {
             return Err(TpmError::NotPresent);
         }
         let cmd = narf_tpm::tpm2::shutdown(narf_tpm::tpm2::TPM_SU_CLEAR);
         let resp = chip.transmit(regs, wire, &cmd).await;
-        chip.shut_down = true;
+        self.shut_down.store(true, Ordering::Release);
         resp
     }
 }
@@ -686,9 +688,29 @@ impl Tpm {
         self.ops.suspend(&regs, wire).await
     }
 
-    /// Linux `tpm_pm_resume`.
-    async fn pm_resume(&self) {
-        self.ops.resume().await;
+    /// Linux `tpm_pm_resume`. Linux uses the CRB buffers the firmware
+    /// set up; this driver sets up its own, so it says again where they
+    /// are: the chip may have lost power, or, after a hibernation, still
+    /// have the buffers of the kernel that restored the image.
+    fn pm_resume(&self) -> Result<(), TpmError> {
+        let told = match (self.cmd_buf.as_ref(), self.rsp_buf.as_ref()) {
+            (Some(cmd_buf), Some(rsp_buf)) => {
+                let regs = self.regs();
+                let told = crb_acquire_and_program(
+                    &regs,
+                    cmd_buf.dma_addr().raw(),
+                    CRB_BUFFER_LEN as u32,
+                    rsp_buf.dma_addr().raw(),
+                    CRB_BUFFER_LEN as u32,
+                    narf_time::Deadline::after_ms(750),
+                );
+                regs.wr32(REG_LOC_CTRL, LOC_CTRL_RELINQUISH);
+                told
+            }
+            _ => Ok(()),
+        };
+        self.ops.resume();
+        told
     }
 
     /// Linux `tpm_class_shutdown`: TPM2_Shutdown(CLEAR), and no
@@ -696,15 +718,31 @@ impl Tpm {
     async fn shut_down(&self) -> Result<(), HighLevelTpmError> {
         let wire = self.wire().map_err(high_level_error)?;
         let regs = self.regs();
-        let resp = self
-            .ops
-            .shut_down(&regs, wire)
-            .await
-            .map_err(high_level_error)?;
-        // A non-zero response code is an error of its own.
-        let _ = narf_tpm::commands::ResponseParser::new(&resp)?;
-        Ok(())
+        shutdown_answer(self.ops.shut_down(&regs, wire).await)
     }
+}
+
+/// What came of a TPM2_Shutdown: a non-zero response code is an error of
+/// its own.
+fn shutdown_answer(resp: Result<Vec<u8>, TpmError>) -> Result<(), HighLevelTpmError> {
+    let resp = resp.map_err(high_level_error)?;
+    let _ = narf_tpm::commands::ResponseParser::new(&resp)?;
+    Ok(())
+}
+
+/// The longest a caller that cannot sleep, or that powers the machine
+/// off, waits for the chip: one command of another submitter (at a CRB
+/// chip's limits 7.25 s: locality 750 ms, ready 750 ms, command 5 s, idle
+/// 750 ms) and its own.
+const CHIP_WAIT_MS: u64 = 10_000;
+
+/// Drive `chip_op` for a caller that cannot sleep: a device's suspend
+/// callback. This CPU runs nothing else meanwhile, so an
+/// operation that waits for a task of this CPU ends at `deadline`, with
+/// `None`.
+#[inline(never)]
+fn spin_for_chip<F: Future>(chip_op: F, deadline: narf_time::Deadline) -> Option<F::Output> {
+    narf_scheduler::block_on_spin(narf_time::timeout(deadline, chip_op)).ok()
 }
 
 /// The transport's error as the `TpmDevice` trait reports it.
@@ -1410,20 +1448,12 @@ pub fn try_init_default() {
         // out of this boot, so the device is never left registered
         // past the point its state is discarded.
         narf_power::system::register_shutdown_hook("tpm", tpm_shutdown_hook);
-        // Suspend: the chip saves its state and takes no command
+        // System sleep: the chip saves its state and takes no command
         // until the resume (Linux `crb_pm` / `tpm_tis_pm`).
-        narf_power::system_pm::register_async_system_pm(
-            "tpm",
-            Arc::new(TpmSystemPm { dev: dev.clone() }),
-        );
+        narf_power::device_pm::register_device_pm_ops("tpm", Arc::new(TpmPm { dev: dev.clone() }));
         *TPM.lock() = Some(dev);
     }
 }
-
-/// Longest the shutdown hook waits: one command of another submitter
-/// at its 7.25 s limit (locality 750 ms, ready 750 ms, command 5 s,
-/// idle 750 ms) and the Shutdown.
-const SHUTDOWN_WAIT_MS: u64 = 10_000;
 
 /// Power-off / reboot shutdown hook (#942): the TPM's teardown.
 ///
@@ -1433,7 +1463,7 @@ const SHUTDOWN_WAIT_MS: u64 = 10_000;
 /// The hook must be bounded: it waits for the command another
 /// submitter has in progress, then for its own Shutdown (a
 /// millisecond-scale command), and gives up after
-/// [`SHUTDOWN_WAIT_MS`].
+/// [`CHIP_WAIT_MS`].
 ///
 /// The order is the point, and Linux's (`tpm_class_shutdown`):
 /// `TPM2_Shutdown(TPM_SU_CLEAR)` under the chip's mutex, after which
@@ -1457,10 +1487,8 @@ fn tpm_shutdown_hook() {
     let Some(dev) = TPM.lock().take() else {
         return;
     };
-    let shut_down = narf_time::timeout(
-        narf_time::Deadline::after_ms(SHUTDOWN_WAIT_MS),
-        dev.shut_down(),
-    );
+    let shut_down =
+        narf_time::timeout(narf_time::Deadline::after_ms(CHIP_WAIT_MS), dev.shut_down());
     // Asleep where the caller can sleep (`reboot(2)`), so that a
     // command in progress on this CPU can finish.
     let outcome = if narf_filesystem::wait_sync_can_complete() {
@@ -1483,41 +1511,42 @@ fn tpm_shutdown_hook() {
 }
 
 /// The TPM's system-sleep callbacks (Linux `tpm_pm_suspend` /
-/// `tpm_pm_resume`, drivers/char/tpm/tpm-interface.c).
-struct TpmSystemPm {
+/// `tpm_pm_resume`, drivers/char/tpm/tpm-interface.c). As with
+/// `SIMPLE_DEV_PM_OPS` they serve hibernation too: the freeze before the
+/// snapshot and the poweroff are the suspend, the thaw before the image
+/// is written (its key is sealed through this chip) and the restore are
+/// the resume. A hibernation that ends in suspend to RAM suspends the
+/// chip as any other suspend does.
+struct TpmPm {
     dev: Arc<Tpm>,
 }
 
-impl AsyncSystemPm for TpmSystemPm {
-    fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
-        self.prepare_suspend_target(SystemSleepState::S3)
+impl DevicePmOps for TpmPm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        // The tasks are frozen and the hwrng feeder is stopped, so
+        // nobody is in the middle of a command.
+        let deadline = narf_time::Deadline::after_ms(CHIP_WAIT_MS);
+        let saved = spin_for_chip(self.dev.pm_suspend(), deadline);
+        if !matches!(saved, Some(Ok(()))) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  tpm: ignoring error {saved:?} while suspending"
+            );
+        }
+        self.dev.ops.mark_suspended();
+        Ok(())
     }
 
-    fn prepare_suspend_target<'a>(&'a self, target: SystemSleepState) -> SystemPmFuture<'a> {
-        Box::pin(async move {
-            // Hibernation seals its image key through this TPM after
-            // the devices prepared (`suspend_service::tpm_anchor`),
-            // so the chip stays usable there. Linux has resumed it
-            // by then: its image is written after the thaw.
-            if !matches!(target, SystemSleepState::S0Idle | SystemSleepState::S3) {
-                return Ok(());
-            }
-            if let Err(e) = self.dev.pm_suspend().await {
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  tpm: ignoring error {e:?} while suspending"
-                );
-            }
-            Ok(())
-        })
-    }
-
-    fn resume_from_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
-        Box::pin(async move {
-            self.dev.pm_resume().await;
-            Ok(())
-        })
+    fn resume(&self) -> Result<(), DevicePmError> {
+        if let Err(e) = self.dev.pm_resume() {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  tpm: the command buffers were not set up again: {e:?}"
+            );
+        }
+        Ok(())
     }
 }
 
