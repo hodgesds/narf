@@ -55,6 +55,9 @@ systemd_ctx.md
 /cachy.md
 /youtube.md
 
+# Kernel logs saved from a boot, never commit
+*.dmesg
+
 # Hardware validation scratch (logs/scripts from NIC bring-up runs;
 # contain local network details, never commit)
 /eth1.log
