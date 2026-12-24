@@ -55,6 +55,12 @@ const IOREMAP_SPAN: u64 = 32u64 << 30;
 const VALLOC_SPAN: u64 = 2u64 << 30;
 const VMALLOC_SPAN: u64 = IOREMAP_SPAN + VALLOC_SPAN;
 
+/// Largest request [`valloc_large`] serves: a quarter of the `valloc` half.
+/// Linux's `kvmalloc` stops at `INT_MAX`, which here would be the entire
+/// window. The window has other users ([`valloc`]), so [`VALLOC_KEEP_PAGES`]
+/// bounds what such requests may take together.
+pub(crate) const VALLOC_LARGE_MAX_BYTES: usize = (VALLOC_SPAN / 4) as usize;
+
 /// Live base of the vmalloc window, or 0 before it is chosen.
 ///
 /// Randomized inside its own PML4/L0 slot, for the reason the image and the
@@ -140,6 +146,9 @@ pub fn randomize_window() {
 /// Pages in the `valloc` half; one bit each in `VALLOC_MAP`.
 const VALLOC_PAGES: usize = (2usize << 30) / 4096;
 const VALLOC_WORDS: usize = VALLOC_PAGES / 64;
+/// Window pages [`valloc_large`] leaves free for the direct users of
+/// [`valloc`] and the smaller heap requests.
+const VALLOC_KEEP_PAGES: usize = VALLOC_PAGES / 8;
 
 /// Kernel PML4 (x86) / L0 (aarch64) slot the whole vmalloc window lives in.
 /// The entire 34 GiB fits in one 512 GiB slot. Boot pre-populates this slot's
@@ -244,12 +253,15 @@ pub fn __reset_for_test() {
 /// heap allocator it backs. `free_run` reclaims VA — unlike the ioremap bump.
 struct VaMap {
     words: [u64; VALLOC_WORDS],
+    /// Pages in use: the bits set in `words`.
+    used_pages: usize,
 }
 
 impl VaMap {
     const fn new() -> Self {
         Self {
             words: [0; VALLOC_WORDS],
+            used_pages: 0,
         }
     }
     #[inline]
@@ -280,6 +292,7 @@ impl VaMap {
                     for p in run_start..run_start + n {
                         self.words[p / 64] |= 1u64 << (p % 64);
                     }
+                    self.used_pages += n;
                     return Some(run_start);
                 }
             }
@@ -291,6 +304,7 @@ impl VaMap {
         for p in base..base + n {
             self.words[p / 64] &= !(1u64 << (p % 64));
         }
+        self.used_pages -= n;
     }
 }
 
@@ -383,24 +397,64 @@ pub fn is_valloc_ptr(ptr: *const u8) -> bool {
 /// allocation-free, so it is safe to call from the heap allocator's large-object
 /// path. Every backing frame uses `Kernel` context (may draw the `min` reserve).
 pub fn valloc(size: usize) -> Option<NonNull<u8>> {
+    valloc_with(size, false)
+}
+
+/// [`valloc`] for a heap request larger than the biggest buddy block.
+///
+/// Refuses, before it takes a page, a size over [`VALLOC_LARGE_MAX_BYTES`],
+/// one that would bring free memory, page tables included, below the `high`
+/// watermark plus the lowmem reserve, and one that would leave fewer than
+/// [`VALLOC_KEEP_PAGES`] of the window. Linux's `vmalloc` reclaims when it
+/// reaches a watermark and never draws on the reserve below `min`; the heap
+/// may be called with any lock held and cannot reclaim, so it stops at the
+/// mark where background reclaim is done.
+pub(crate) fn valloc_large(size: usize) -> Option<NonNull<u8>> {
+    if size > VALLOC_LARGE_MAX_BYTES {
+        return None;
+    }
+    let n = size.div_ceil(4096);
+    // Page tables the mapping may need: a run that is not aligned to 2 MiB
+    // takes one more last-level table, and it can cross one 1 GiB boundary,
+    // which makes two tables above them.
+    let tables = n.div_ceil(512) + 3;
+    if n + tables > crate::frame::frames_above_high_watermark() {
+        return None;
+    }
+    valloc_with(size, true)
+}
+
+/// Core of [`valloc`] / [`valloc_large`]. With `keep_reserve` the window keeps
+/// [`VALLOC_KEEP_PAGES`] free, and the allocation is undone when free memory
+/// reaches the `high` watermark plus the lowmem reserve on the way: other CPUs
+/// allocate at the same time.
+fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
     let n = size.div_ceil(4096);
     if n == 0 {
         return None;
     }
-    let base_page = VALLOC_MAP.lock().alloc_run(n)?;
+    let base_page = {
+        let mut map = VALLOC_MAP.lock();
+        if keep_reserve && VALLOC_PAGES - map.used_pages < n + VALLOC_KEEP_PAGES {
+            return None;
+        }
+        map.alloc_run(n)?
+    };
     let base = valloc_base() + (base_page as u64) * 4096;
 
     let mut done = 0usize;
     while done < n {
         let va = VirtAddr::new(base + (done as u64) * 4096);
-        let frame = match crate::frame::alloc_frame() {
-            Ok(f) => f,
-            Err(_) => {
-                // SAFETY: `done` pages were mapped above.
-                unsafe { unmap_and_free(base, done) };
-                VALLOC_MAP.lock().free_run(base_page, n);
-                return None;
-            }
+        let frame = if keep_reserve && crate::frame::frames_above_high_watermark() == 0 {
+            None
+        } else {
+            crate::frame::alloc_frame().ok()
+        };
+        let Some(frame) = frame else {
+            // SAFETY: `done` pages were mapped above.
+            unsafe { unmap_and_free(base, done) };
+            VALLOC_MAP.lock().free_run(base_page, n);
+            return None;
         };
         // SAFETY: kernel VA in the reserved vmalloc slot; frame is ours.
         if unsafe { map_kernel_page(va, frame.start_address()) }.is_err() {

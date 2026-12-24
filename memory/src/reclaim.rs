@@ -339,6 +339,13 @@ pub fn watermark_high_zone(zone: Zone) -> u64 {
     WMARK_HIGH[zone.index()].load(Ordering::Relaxed)
 }
 
+/// Test-only hook: install a raw `high` mark for `zone` and return the
+/// displaced one, which the caller must put back. `min` and `low` stay.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_swap_watermark_high(zone: Zone, pages: u64) -> u64 {
+    WMARK_HIGH[zone.index()].swap(pages, Ordering::Relaxed)
+}
+
 /// The `min` (emergency) free-page watermark summed over zones — the
 /// `min_free_kbytes` view (Linux sums per-zone mins the same way).
 /// 0 when unconfigured.

@@ -45,6 +45,19 @@ the following 2 GiB remains the frame-backed valloc heap. Aligned 2 MiB
 non-RAM spans use large leaves, while unaligned spans and any span intersecting
 known System RAM use 4 KiB leaves. This keeps the WC-to-WB RAM clamp exact.
 
+**Heap requests above the largest buddy block (32 MiB, Linux `kvmalloc`).**
+They are served from the valloc heap alone, as physically scattered pages, and
+counted in `LargeDetail::vmalloc_live` / `vmalloc_frames`. One request may take
+at most a quarter of the valloc heap (512 MiB). It must leave an eighth of the
+valloc heap (256 MiB) free for the other users, and leave the zone it draws
+from above its `high` watermark plus the lowmem reserve. A request over one of
+these bounds fails without taking a page; when another CPU takes the memory
+meanwhile, the pages already taken are given back. Such a buffer has no
+contiguous physical range: a device needs `alloc_pages_on` or a mapping of each
+page. The same is true of any heap buffer above 4 KiB when no contiguous block
+was free (`vmalloc::is_valloc_ptr`). A protection domain's slab does not use
+the valloc heap and still refuses these sizes.
+
 **Guarded kernel stacks (`kstack`, Linux `CONFIG_VMAP_STACK`).** Every kernel
 task stack (and each aarch64 CPU's overflow stack) is a `KernelStack`: zeroed
 order-0 frames mapped virtually contiguous in top-level slot
