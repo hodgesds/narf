@@ -181,7 +181,6 @@ narf_kernel_test::kernel_test_in!("filesystem/devfs", devfs_hwrng_node_reads_cur
 /// Another signal ends it after a chunk, with the bytes read so far.
 fn devfs_hwrng_read_ends_on_signals() -> narf_kernel_test::TestResult {
     use crate::killable::{replace_kill_hooks, KillHooks};
-    use core::future::Future;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
     use core::task::{Context, Poll, Waker};
     use narf_kernel_test::TestResult;
