@@ -137,7 +137,6 @@ pub(crate) const NFTA_SET_EXPR: usize = 17;
 const NFTA_SET_EXPRESSIONS: usize = 18;
 pub(crate) const NFTA_SET_DESC_SIZE: usize = 1;
 const NFTA_SET_DESC_CONCAT: usize = 2;
-const NFT_SET_OBJECT: u32 = 0x40;
 const NFT_SET_CONCAT: u32 = 0x80;
 /// Every `enum nft_set_flags`.
 const NFT_SET_FLAGS: u32 = 0x1ff;
