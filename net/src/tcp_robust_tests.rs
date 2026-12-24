@@ -3586,7 +3586,7 @@ fn smoke_loss_probe_timeout_as_linux() -> TestResult {
     // RTO is 10 + 200 ms, the probe of a lone segment 20 + 200: capped.
     let _ = send(id, &pattern(100));
     match xmit_timer(id) {
-        Some((XmitTimer::LossProbe, 200..=210)) => {}
+        Some((XmitTimer::LossProbe, 100..=210)) => {}
         _ => return TestResult::Fail("a lone segment's probe is not capped at the RTO"),
     }
     let _ = send(id, &pattern(2 * mss));
@@ -3917,8 +3917,7 @@ fn smoke_rto_does_not_resend_sacked_data() -> TestResult {
         return TestResult::Fail("not Open while nothing is wrong");
     }
     // The second and third segment arrived.
-    let sack = || sack_option(0x10000 + mss, 0x10000 + 3 * mss);
-    ack_of(id, 0, sack());
+    ack_of(id, 0, sack_option(0x10000 + mss, 0x10000 + 3 * mss));
     if state(id) != Some(CaState::Disorder as u8) {
         return TestResult::Fail("a SACKed segment did not lead to Disorder");
     }

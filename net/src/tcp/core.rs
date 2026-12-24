@@ -4586,11 +4586,11 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u3
 /// of data starting at `snd_una`, plus the FIN when it directly follows
 /// that data and is already on the wire. Returns `(seq, payload, FIN flag)`.
 ///
-/// Always keyed to `snd_una`, never to a retransmit record's own `seq`:
-/// after a partial ACK a record starts *below* `snd_una`, and a merged record
-/// spans several segments. Pairing a record's `seq` with bytes read from the
-/// buffer head put the wrong data under that sequence number — the receiver
-/// would store corrupted bytes — or sent a segment larger than the MSS.
+/// Always keyed to `snd_una`, never to a retransmit record's own `seq`: a
+/// record may span several segments. Pairing a record's `seq` with bytes
+/// read from the buffer head put the wrong data under that sequence number —
+/// the receiver would store corrupted bytes — or sent a segment larger than
+/// the MSS.
 fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
     retransmit_at(t, t.snd_una)
 }

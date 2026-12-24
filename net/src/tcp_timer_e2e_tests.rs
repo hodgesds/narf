@@ -46,8 +46,7 @@
 //! ## Deferred items
 //!
 //! The following are explicitly out-of-scope for this wave:
-//! - DSACK (RFC 2883)
-//! - F-RTO (RFC 5682)
+//! - DSACK (RFC 2883) and F-RTO (RFC 5682): `tcp_robust_tests`
 //! - BBR / DCTCP / Vegas
 //! - ECN ECE/CWR flag handling
 
@@ -379,8 +378,8 @@ kernel_test_in!("net/tcp/timer", smoke_rtt_ewma_smoothing_across_samples);
 
 fn smoke_rto_floor_200ms() -> TestResult {
     let mut e = RttEstimator::new();
-    e.sample(5_000_000); // 5 ms RTT
-                         // `rttvar` has the floor, so the RTO is 200 ms above the round trip.
+    // 5 ms RTT. `rttvar` has the floor, so the RTO is 200 ms above it.
+    e.sample(5_000_000);
     if e.current_rto() != RTO_MIN_NS + 5_000_000 {
         return TestResult::Fail("RTO is not SRTT + 200ms after tiny RTT sample");
     }
@@ -1287,7 +1286,7 @@ fn smoke_tcp_user_timeout_aborts_unacked() -> TestResult {
     {
         let mut t = arc.lock();
         t.loss.retrans_stamp =
-            Some(narf_scheduler::narf_time::now_cycles().wrapping_sub(ns(1_000_000_000)));
+            Some(narf_scheduler::narf_time::now_cycles().wrapping_sub(ns(1_010_000_000)));
         t.retx_deadline_cycles = 1;
     }
     tick_retransmit(&arc);

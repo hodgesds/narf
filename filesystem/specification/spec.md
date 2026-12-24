@@ -4486,7 +4486,8 @@ table. IPv6 socket table headers use Linux's `remote_address` label, including
 derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables.
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
-`MPTcpExt` header/value rows. `/proc/net/snmp6` uses Linux's one-counter-per-line
+`MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
+does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line
 format. Both consume the namespace-scoped SNMP snapshot and leave unavailable
 extended statistics at zero.
 The supported surface and known partial projections are tracked in

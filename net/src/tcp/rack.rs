@@ -21,8 +21,7 @@
 //! per-segment transmit timestamps, and a RACK timer declares the
 //! head segment lost after the reordering window (entering the same
 //! fast recovery dupack detection uses).
-//! Not modelled: Linux's `reo_wnd_steps` reordering adaptation, and
-//! DSACK-based spurious-retransmit undo.
+//! Not modelled: Linux's `reo_wnd_steps` reordering adaptation.
 //!
 //! ## Algorithm (RFC 8985 §6.1–6.2)
 //!
