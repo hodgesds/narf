@@ -386,6 +386,52 @@ kernel_test_in!(
     smoke_abi_nft_filters_connections_of_the_host_to_itself
 );
 
+/// `ip_mc_output`: the copy of a broadcast that comes back to this host meets
+/// the hooks too, and what LOCAL_OUT drops is `EPERM`.
+fn smoke_abi_nft_filters_broadcast_copies() -> TestResult {
+    const SOCK_DGRAM: u64 = 2;
+    const SOL_SOCKET: u64 = 1;
+    const SO_BROADCAST: u64 = 6;
+    with_setup(|| {
+        let [(family, mut addr), _] = loopback(47_125);
+        let on = |call_nr: Syscall, fd: u64, addr: &[u8]| {
+            let args = a2(fd, addr.as_ptr() as u64, addr.len() as u64);
+            call(call_nr.raw(), args)
+        };
+        let listener = socket(family, SOCK_DGRAM, 0)?;
+        addr[4..8].fill(0);
+        if on(Syscall::SocketBind, listener, &addr) != Some(0) {
+            return Err("bind to a wildcard address failed");
+        }
+        let sender = socket(family, SOCK_DGRAM, 0)?;
+        let one = 1u32.to_ne_bytes();
+        let args = a4(sender, SOL_SOCKET, SO_BROADCAST, one.as_ptr() as u64, 4);
+        let _ = call(Syscall::SocketSetSockOpt.raw(), args);
+        addr[4..8].fill(255);
+        if on(Syscall::SocketConnect, sender, &addr) != Some(0) {
+            return Err("connect to the broadcast address failed");
+        }
+        let passes = |sent: i64, received: i64| {
+            let args = a3(sender, b"all".as_ptr() as u64, 3, 0);
+            let result = call(Syscall::SocketSend.raw(), args);
+            let mut buf = [0u8; 4];
+            let args = a3(listener, buf.as_mut_ptr() as u64, 4, MSG_DONTWAIT);
+            if (result, call(Syscall::SocketRecv.raw(), args)) != (Some(sent), Some(received)) {
+                return Err("a broadcast to this host does not go as its rules say");
+            }
+            Ok(())
+        };
+        passes(3, 3)?;
+        while_dropping(LOCAL_IN, || passes(3, EAGAIN))?;
+        while_dropping(LOCAL_OUT, || passes(EPERM, EAGAIN))?;
+        passes(3, 3)?;
+        close(sender);
+        close(listener);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/nft", smoke_abi_nft_filters_broadcast_copies);
+
 /// Who pays, which needs memory cgroups.
 #[cfg(feature = "cgroup")]
 mod memory {

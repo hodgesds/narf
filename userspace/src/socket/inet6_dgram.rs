@@ -974,12 +974,28 @@ impl SocketFile {
             None => local,
         };
         if options.ext.ipv6_mc_loop && super::sockopt::host_joined_v6(ns, egress, &dest.0) {
-            let targets = {
+            let received = match narf_net::ipv6_stack::udp_copy_passes(
+                ns,
+                egress,
+                source,
+                dest.0,
+                local_port,
+                dest.1,
+                hops as u8,
+                options.ext.ipv6_tclass as u8,
+                buf,
+            ) {
+                Ok(received) => received,
+                Err(_) => return SocketOpResult::Err(SockError::PermDenied),
+            };
+            let targets = if received {
                 let guard = INET6_DGRAM_BOUND.lock();
                 guard
                     .as_ref()
                     .map(|m| mcast_targets(m, ns, source, local_port, dest.0, dest.1, egress))
                     .unwrap_or_default()
+            } else {
+                Default::default()
             };
             for t in targets {
                 enqueue6_local(

@@ -1160,6 +1160,33 @@ pub fn udp_passes_loopback(
     traffic_class: u8,
     payload: &[u8],
 ) -> Result<bool, Udp6SendError> {
+    udp_copy_passes(
+        net_ns_id,
+        crate::iface::LOOPBACK_IFINDEX,
+        source,
+        destination,
+        source_port,
+        destination_port,
+        hop_limit,
+        traffic_class,
+        payload,
+    )
+}
+
+/// [`udp_passes_loopback`] through the device `ifindex`: the copy of a
+/// datagram to a group that comes back to this host (`ip6_finish_output2`).
+#[allow(clippy::too_many_arguments)]
+pub fn udp_copy_passes(
+    net_ns_id: u64,
+    ifindex: u32,
+    source: [u8; 16],
+    destination: [u8; 16],
+    source_port: u16,
+    destination_port: u16,
+    hop_limit: u8,
+    traffic_class: u8,
+    payload: &[u8],
+) -> Result<bool, Udp6SendError> {
     if !crate::netfilter::filter::meets_ipv6(net_ns_id) {
         return Ok(true);
     }
@@ -1174,7 +1201,8 @@ pub fn udp_passes_loopback(
         src_ip: source,
         dst_ip: destination,
     };
-    passes_loopback(net_ns_id, header, &udp).ok_or(Udp6SendError::NotPermitted)
+    let device = crate::iface::name_of_in(net_ns_id, ifindex);
+    passes_loopback(net_ns_id, &device, header, &udp).ok_or(Udp6SendError::NotPermitted)
 }
 
 /// [`udp_passes_loopback`] for what a raw socket sends from `address` to
@@ -1199,18 +1227,18 @@ pub fn raw_passes_loopback(
         src_ip: address,
         dst_ip: address,
     };
-    passes_loopback(net_ns_id, header, body).ok_or(Icmp6SendError::NotPermitted)
+    passes_loopback(net_ns_id, "lo", header, body).ok_or(Icmp6SendError::NotPermitted)
 }
 
-/// Whether the netfilter hooks let a packet out of `lo`, `None` when not, and
-/// back in.
-fn passes_loopback(net_ns_id: u64, header: Ipv6Header, body: &[u8]) -> Option<bool> {
+/// Whether the netfilter hooks let a packet out of `device`, `None` when not,
+/// and back in.
+fn passes_loopback(net_ns_id: u64, device: &str, header: Ipv6Header, body: &[u8]) -> Option<bool> {
     let mut packet = header.encode().to_vec();
     packet.extend_from_slice(body);
     let passes = |points: &[crate::netfilter::HookPoint], iface_in: &str, iface_out: &str| {
         crate::netfilter::ipv6_passes(net_ns_id, points, iface_in, iface_out, &packet)
     };
-    passes(&crate::netfilter::HOOKS_OUT, "", "lo").then(|| passes(&HOOKS_IN, "lo", ""))
+    passes(&crate::netfilter::HOOKS_OUT, "", device).then(|| passes(&HOOKS_IN, device, ""))
 }
 
 /// Send a UDP datagram that the netfilter hooks have let out ([`passes_out`]).

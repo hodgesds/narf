@@ -2351,6 +2351,17 @@ pub fn ifindex_of_in(net_ns_id: u64, iface_name: &str) -> Option<u32> {
         .map(|e| e.ifindex)
 }
 
+/// The name of device `ifindex` of namespace `net_ns_id`, empty when there is
+/// none.
+pub(crate) fn name_of_in(net_ns_id: u64, ifindex: u32) -> alloc::string::String {
+    if ifindex == LOOPBACK_IFINDEX {
+        return "lo".into();
+    }
+    by_index_in(net_ns_id, ifindex)
+        .map(|entry| entry.name)
+        .unwrap_or_default()
+}
+
 /// First interface visible in `net_ns_id`.
 pub fn primary_in(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     let g = IFACES.lock();

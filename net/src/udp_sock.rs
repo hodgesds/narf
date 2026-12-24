@@ -421,11 +421,40 @@ pub fn udp_passes_loopback(
     tos: u8,
     payload: &[u8],
 ) -> Result<bool, UdpError> {
-    use crate::netfilter::{nf_dispatch, HookPoint, PktCtx, Verdict};
+    udp_copy_passes(
+        net_ns_id,
+        iface::LOOPBACK_IFINDEX,
+        source,
+        destination,
+        source_port,
+        destination_port,
+        ttl,
+        tos,
+        payload,
+    )
+}
+
+/// [`udp_passes_loopback`] through the device `ifindex`: the copy of a
+/// datagram to a group, or to all, that comes back to this host
+/// (`ip_mc_output`, `dev_loopback_xmit`).
+#[allow(clippy::too_many_arguments)]
+pub fn udp_copy_passes(
+    net_ns_id: u64,
+    ifindex: u32,
+    source: [u8; 4],
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    ttl: u8,
+    tos: u8,
+    payload: &[u8],
+) -> Result<bool, UdpError> {
+    use crate::netfilter::{ipv4_passes, HOOKS_IN, HOOKS_OUT};
 
     if !crate::netfilter::filter::meets_ipv4(net_ns_id) {
         return Ok(true);
     }
+    let device = iface::name_of_in(net_ns_id, ifindex);
     let udp_len = UDP_HDR_LEN + payload.len();
     let Ok(total) = u16::try_from(IPV4_HDR_LEN + udp_len) else {
         return Err(UdpError::MsgTooLong);
@@ -441,15 +470,10 @@ pub fn udp_passes_loopback(
     // As lo leaves it: no checksum yet (CHECKSUM_PARTIAL).
     packet.extend_from_slice(&[0, 0]);
     packet.extend_from_slice(payload);
-    let passes = |hook: HookPoint, iface_in: &str, iface_out: &str| {
-        let mut ctx =
-            PktCtx::new_ipv4_ref(hook, iface_in, iface_out, &packet).with_net_ns(net_ns_id);
-        nf_dispatch(&mut ctx) == Verdict::Accept
-    };
-    if !passes(HookPoint::LocalOut, "", "lo") || !passes(HookPoint::PostRouting, "", "lo") {
+    if !ipv4_passes(net_ns_id, &HOOKS_OUT, "", &device, &packet) {
         return Err(UdpError::NotPermitted);
     }
-    Ok(passes(HookPoint::PreRouting, "lo", "") && passes(HookPoint::LocalIn, "lo", ""))
+    Ok(ipv4_passes(net_ns_id, &HOOKS_IN, &device, "", &packet))
 }
 
 /// Hand one frame of a datagram — the whole of it, a fragment, or a GSO

@@ -277,6 +277,35 @@ fn is_unbound(st: &SocketState) -> bool {
     )
 }
 
+/// Whether the netfilter hooks let the copy of a datagram to a group or to all
+/// that comes back to this host, as `rx` describes it, out and back in. `Err`
+/// when they do not let it out.
+fn copy_passes(
+    ns: u64,
+    from: u32,
+    local_port: u16,
+    rx: &super::Inet4RxInfo,
+    payload: &[u8],
+) -> Result<bool, SockError> {
+    use narf_net::udp_sock::{udp_copy_passes, UdpError};
+
+    udp_copy_passes(
+        ns,
+        rx.ifindex,
+        from.to_be_bytes(),
+        rx.dst.to_be_bytes(),
+        local_port,
+        rx.dport,
+        rx.ttl,
+        rx.tos,
+        payload,
+    )
+    .map_err(|error| match error {
+        UdpError::MsgTooLong => SockError::MsgSize,
+        _ => SockError::PermDenied,
+    })
+}
+
 /// Every socket on `dport` that takes a copy of a broadcast from
 /// `saddr:sport` to `daddr` — `__udp_is_mcast_sock` (`net/ipv4/udp.c:579`):
 /// a connected peer must match the sender, a bound address must be the
@@ -1211,12 +1240,18 @@ impl SocketFile {
             // A broadcast route's output (`ip_mc_output`,
             // `net/ipv4/ip_output.c:413`) loops a clone back to this host,
             // where every matching socket on the port gets a copy.
-            let targets = {
+            let received = match copy_passes(ns, from, local_port, &rx, buf) {
+                Ok(received) => received,
+                Err(e) => return SocketOpResult::Err(e),
+            };
+            let targets = if received {
                 let bound = INET_DGRAM_BOUND.lock();
                 bound
                     .as_ref()
                     .map(|m| broadcast_targets(m, ns, from, local_port, dest.0, dest.1))
                     .unwrap_or_default()
+            } else {
+                Default::default()
             };
             for t in targets {
                 enqueue_local(
@@ -1534,12 +1569,18 @@ impl SocketFile {
             pkt_len: 0,
         };
         if (via_lo || mc_loop) && super::sockopt::host_joined_v4(ns, egress, dest.0) {
-            let targets = {
+            let received = match copy_passes(ns, from, local_port, &rx, buf) {
+                Ok(received) => received,
+                Err(e) => return SocketOpResult::Err(e),
+            };
+            let targets = if received {
                 let bound = INET_DGRAM_BOUND.lock();
                 bound
                     .as_ref()
                     .map(|m| mcast_targets(m, ns, from, local_port, dest.0, dest.1, egress))
                     .unwrap_or_default()
+            } else {
+                Default::default()
             };
             for t in targets {
                 enqueue_local(
