@@ -75,7 +75,11 @@ narf-userspace  = { path = "../userspace" }
 # crate's build.rs).
 narf-busybox    = { path = "busybox", optional = true }
 narf-drivers-nvme = { path = "../drivers/nvme" }
-narf-drivers-net  = { path = "../drivers/net" }
+# The ARP smoke needs the e1000 implementation, not the facade's
+# registration features. Enabling its defaults here would let the
+# built-in driver claim the NIC even when boot-init stages e1000.ko.
+narf-drivers-net-core = { path = "../drivers/net/core" }
+narf-drivers-net-e1000 = { path = "../drivers/net/e1000" }
 narf-drivers-gpu  = { path = "../drivers/gpu" }
 narf-drivers-storage = { path = "../drivers/storage" }
 narf-drivers-usb     = { path = "../drivers/usb" }

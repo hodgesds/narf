@@ -43,6 +43,7 @@ pub enum Autosleep {
     Off,
     Freeze,
     Mem,
+    Disk,
 }
 
 impl Autosleep {
@@ -51,6 +52,7 @@ impl Autosleep {
             Autosleep::Off => "off",
             Autosleep::Freeze => "freeze",
             Autosleep::Mem => "mem",
+            Autosleep::Disk => "disk",
         }
     }
 
@@ -59,14 +61,17 @@ impl Autosleep {
             "off" => Some(Autosleep::Off),
             "freeze" => Some(Autosleep::Freeze),
             "mem" => Some(Autosleep::Mem),
+            "disk" => Some(Autosleep::Disk),
             _ => None,
         }
     }
 
-    /// Whether the state can be entered on this platform now.
+    /// Whether the state can be written: `freeze` and `mem` while they can
+    /// be entered. `disk` always, as Linux's `pm_autosleep_set_state` takes
+    /// it (its attempts fail without hibernation).
     pub fn supported(self) -> bool {
         match self {
-            Autosleep::Off => true,
+            Autosleep::Off | Autosleep::Disk => true,
             Autosleep::Freeze => SleepState::Freeze.supported(),
             Autosleep::Mem => SleepState::Mem.supported(),
         }
@@ -77,6 +82,7 @@ impl Autosleep {
             Autosleep::Off => None,
             Autosleep::Freeze => Some(SleepState::Freeze),
             Autosleep::Mem => Some(SleepState::Mem),
+            Autosleep::Disk => Some(SleepState::Disk),
         }
     }
 }
@@ -87,6 +93,7 @@ pub fn state() -> Autosleep {
     match STATE.load(Ordering::Acquire) {
         1 => Autosleep::Freeze,
         2 => Autosleep::Mem,
+        3 => Autosleep::Disk,
         _ => Autosleep::Off,
     }
 }
@@ -103,6 +110,7 @@ pub fn set_state(next: Autosleep) -> Result<(), ()> {
             Autosleep::Off => 0,
             Autosleep::Freeze => 1,
             Autosleep::Mem => 2,
+            Autosleep::Disk => 3,
         },
         Ordering::Release,
     );

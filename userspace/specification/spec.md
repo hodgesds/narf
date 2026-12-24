@@ -158,7 +158,10 @@ administration permission for hardware binding and truthful `XDP_OPTIONS`.
 `XDP_UMEM_REG` takes a range that is all memory the caller may write
 (`xdp_umem_pin_pages`), faults it in and keeps its contents; `EFAULT` if the
 first page is not such memory and `ENOMEM` if a later one is not, after which
-the socket still has no UMEM.
+the socket still has no UMEM. Its pages count against the `RLIMIT_MEMLOCK` of
+the caller's user (`xdp_umem_account_pages`, `ENOBUFS`; not with
+`CAP_IPC_LOCK`) and are charged to the caller's memory cgroup, until the socket
+and every mapping of them is gone.
 
 `AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
 `EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or
@@ -1042,11 +1045,12 @@ of its processes is stopped gets `SIGHUP` and `SIGCONT`
 A console tty follows the same rules for the same ioctls. A session has it
 through its leader, and loses it when the leader gives it up or exits; a
 process that never had a terminal recorded keeps the boot console until a
-session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
-acquires a console tty that another session holds (or through an unreadable
-fd) whatever the argument, and leaves it to both. Opening a tty other than
-`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`,
-by path or with `TIOCGPTPEER`, acquires it for a session leader that has no
+session acquires it. Each `/dev/tty<n>` is a terminal of its own, recorded
+under `narf_filesystem::tty_id_vt(n)`. `CAP_SYS_ADMIN` acquires a console tty
+through an unreadable fd, and with a `TIOCSCTTY` argument of 1 one that another
+session holds, whose processes then have no terminal. Opening a tty other than
+`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`, by
+path or with `TIOCGPTPEER`, acquires it for a session leader that has no
 terminal, if no session holds it. A read from the background is checked with
 the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
 caller's terminal is `ENOTTY`. When a session leader exits, the foreground
@@ -1082,6 +1086,14 @@ them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
 or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
 `si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
 mapping that nothing can access.
+
+A blocking `write(2)` or `writev(2)` to either end of a pty waits until all of
+it is written; `O_NONBLOCK`, a signal, a hangup or a fault ends it with the
+count so far, or, when that is 0, with `EAGAIN`, the restart of an interrupted
+call, `EIO` or `EFAULT`. One such call at a time writes to an end. A write to
+any tty with `TOSTOP` set asks first whether the caller's group may change it
+(`tty_check_change`), a pty for each 2048 bytes, the part that is copied in and
+written at once.
 
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the
@@ -1468,9 +1480,9 @@ These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
 the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 `UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
 exclusive. The peer's publication selects one such waiter per event, wakes
-it with the scheduler's synchronous handoff (Linux `sock_def_readable` /
+it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) and takes its entry off the ring, so later sends do not
+preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
 a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
@@ -2555,7 +2567,8 @@ poll and persistent epoll observers still wake. This mirrors Linux's
 thundering herd without changing readiness or errno semantics. Final endpoint
 closure uses the corresponding wake-all path so every blocked peer runs to
 observe EOF or `EPIPE`. A normal pipe event wakes the exact exclusive blocker
-selected by the readiness cell with an ordinary wake and no preemption request,
+selected by the readiness cell with a synchronous wake and no preemption request,
+after the locks of the pipe are released (`narf_scheduler::SyncWakes`),
 for every transfer size: Linux's `WF_SYNC` pipe wakeup does not preempt the
 waker while `NEXT_BUDDY` is off, so a streaming writer keeps the CPU and fills
 the ring before the reader runs. A blocked read or write does not set
@@ -2620,16 +2633,15 @@ own-stack task folds scheduler slices and syscall spans directly through its
 published task pointer, while compatibility ledgers remain only as a fallback
 for legacy/test contexts and are included in read/reset operations. A task
 never charges another task through this pointer: an expected TID must match.
-`CLONE_THREAD` children inherit the creator CPU as a soft initial preference
-while retaining the full allowed affinity mask, preserving shared-mm locality
-without preventing idle-CPU stealing. Process children use the scheduler's
-non-blocking allowed-queue load snapshot, including running and staged-wake
-work. A per-parent cursor rotates the preferred queue across the allowed mask;
-that preference wins ties and a one-task load difference (the still-running
-forking parent), so a burst of siblings stays distributed even if earlier
-children park during setup, and helper forks cannot consume another parent's
-sequence. The same rotation is the fallback if no queue snapshot is available.
-Process-local thread clones retain shared-memory locality.
+Every new task, a `CLONE_THREAD` sibling as much as a process child, is placed
+by the scheduler's non-blocking allowed-queue load snapshot, including running
+and staged-wake work (Linux `wake_up_new_task` passes `WF_FORK` for both).
+A per-parent cursor rotates the CPU at which that search starts across the
+allowed mask, which decides between equal CPUs, so a burst of siblings stays
+distributed even if earlier children park during setup, and helper forks
+cannot consume another parent's sequence. The same rotation is the fallback if
+no queue snapshot is available. `execve` places the task once more, without its
+own load, before it loads the new image (Linux `bprm_execve`, `sched_exec`).
 Fork/clone children inherit the parent's live FP/SIMD image on both
 architectures. On x86_64 this includes x87 control/data plus the boot-enabled
 XMM/YMM/ZMM xstate, matching Linux `fpu_clone`; fork also snapshots live
@@ -3491,9 +3503,16 @@ offers no user counter access
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
 hard-IRQ handler acknowledges/reloads the counter and captures task, IP, time,
-the native user register snapshot, up to 8 KiB of resident user
-stack, counter identity, and the overflow's exact period into a bounded
-64-entry per-CPU ring without allocation or user faults. A dedicated task is
+the interrupted registers, the call chain, the block of user stack that a
+`STACK_USER` event asks for, counter identity, and the overflow's exact period
+into a bounded 64-entry per-CPU ring without allocation or user faults
+(`perf_callchain.rs`). A slot holds chains of up to 127 kernel and 127 user
+frames itself; longer ones and stack copies take a buffer (8 to 64 KiB, 512 KiB
+of each size per CPU, allocated by the first event that can need the size and
+kept). A sample for which no buffer is free is lost and counted. The locks
+involved, those of the running address space, are only tried, in the clock and
+PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
+address alone and the stack copy is empty. A dedicated task is
 woken through an IRQ-safe readiness cell; timer and PMI callbacks do not call
 the allocating global I/O-waiter wake hook. Tracepoint producers, including
 loss-only publications, wake the same task. A release/acquire CPU mask limits
@@ -3580,21 +3599,42 @@ Sample records also serialize `ADDR`, `CALLCHAIN`, `RAW`, `REGS_USER`,
 field order. In particular, `ID`, `STREAM_ID`, `CPU` and `PERIOD` precede the
 variable-length `READ` and `CALLCHAIN` blocks, regardless of sample-bit order.
 Counting PMUs provide no sampled memory address or load/store
-metadata, so those fields carry Linux's unavailable value (`0`). Callchains
-start at the exact interrupted IP and walk validated, monotonically increasing
-x86 RBP or aarch64 X29 frames only within the captured stack. The register and
-stack payload also gives upstream perf the real input needed for offline DWARF
-and symbol unwind; mapping records name the corresponding ELF images.
+metadata, so those fields carry Linux's unavailable value (`0`).
+A call chain is Linux's `get_perf_callchain`: for a sample of the kernel,
+`PERF_CONTEXT_KERNEL`, the interrupted IP and the return addresses that
+`narf_scheduler::unwind::walk_kernel` finds; then, for every task that has a user
+mode, `PERF_CONTEXT_USER`, its user IP (of the entry into the kernel, for a
+sample of the kernel) and its callers by frame pointer. The addresses of both
+parts together are at most `sample_max_stack`, the marks at most
+`kernel.perf_event_max_contexts_per_stack`. User frames are read in the
+interrupt, two words each, up to the first that cannot be read; x86 follows RBP
+wherever it points, 32-bit tasks with the bases of their CS and SS, and aarch64
+follows X29 only upwards and strips pointer authentication codes. The register
+and stack payload also gives upstream perf the real input needed for offline
+DWARF and symbol unwind; mapping records name the corresponding ELF images.
+A `sample_max_stack` of 0 is `kernel.perf_event_max_stack`, and one above it is
+`EOVERFLOW` for an event that samples call chains; such an event keeps both
+limits from being changed (`PerfCallchainUser`). The kernel's part of a chain,
+like a physical address, needs what sampling the kernel needs, also for an event
+that excludes the kernel. `defer_callchain` and `defer_output` are accepted as in
+Linux without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
 The exporter translates the compact x86 trap register image to Linux indices:
 AX..SS at 0..11, R8..R15 at 16..23 (mask `0xff0fff`); DS/ES/FS/GS and XMM
-registers remain unsupported. Native 64-bit register records use Linux's
-`PERF_SAMPLE_REGS_ABI_64` tag (2). Without a captured user image, the record
-contains `ABI_NONE` (0) and no register words, preserving the kernel sample.
+registers remain unsupported. Register records carry Linux's
+`PERF_SAMPLE_REGS_ABI_64` tag (2), or `ABI_32` (1) for a task in 32-bit code and,
+as x86's `perf_reg_abi` goes by the user CS, for an x86 kernel thread.
+`REGS_USER` of a kernel sample are the registers the task entered the kernel
+with; a task without a user mode has `ABI_NONE` (0) and no register words.
+`REGS_INTR` are the interrupted registers, the kernel's too. An event that
+excludes the kernel but whose interrupt arrives there reports IP 0 and
+`ABI_NONE` for them.
 Callchain user/kernel exclusions suppress only the selected callchain context,
 independently of register/stack collection and counting exclusions. In
 particular, DWARF's `exclude_callchain_user` keeps the requested user register
-and stack payload. Stack records never exceed `sample_stack_user`; an empty
-stack omits Linux's conditional `dyn_size` word.
+and stack payload. `sample_stack_user` is a multiple of 8 below 65535, else
+`EINVAL`. The dump has that size, less what lies past the end of the address
+space or does not fit a record's 16-bit size; bytes past `dyn_size`, which could
+not be read, are zero. An empty dump omits the `dyn_size` word, as in Linux.
 Sample headers identify user versus kernel context through `misc`, and their
 CPU field identifies the captured source CPU even when another CPU drains it.
 Sample and COMM/MMAP/FORK/EXIT records export Linux process/thread IDs;
@@ -4298,10 +4338,14 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   drops the arriving datagram.
 - `recv` supports `MSG_PEEK`, `MSG_TRUNC` (and sets it in `msg_flags`), and
   `MSG_DONTWAIT`; `MSG_ERRQUEUE` reads the error queue (`ip_recv_error`:
-  ICMP / local errors and timestamp reports), `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
+  ICMP errors with the payload they quote, local errors and timestamp reports),
+  `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
   `SHUT_RD`. A connected socket whose datagram reaches no local socket gets
   `ECONNREFUSED` once, from the next `recv`/`send`/`SO_ERROR`, and polls
-  `POLLERR`.
+  `POLLERR`. A soft ICMP error (host or network unreachable, time exceeded)
+  reaches only a socket with `IP_RECVERR` / `IPV6_RECVERR`
+  (`__udp4_lib_err`, `__udp6_lib_err`), and reading an error from the error
+  queue makes the next one there the pending one (`sock_dequeue_err_skb`).
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned
@@ -4583,9 +4627,12 @@ channel-open exchange is #889's — and stays EOPNOTSUPP; SCO has no
 transport (#817) and its listen/accept behavior is unchanged. Poll
 reports POLL_IN on a listener with a pending channel and on a channel
 socket with staged data (local queue or pump peek), POLL_OUT on a
-channel socket while its link's transmit queue has room; the pump
-publishes a channel event when a socket-claimable channel opens, data
-lands or a full transmit queue drains, waking parked waiters.
+channel socket while less than half of its SO_SNDBUF is in use (Linux
+`sock_writeable`); the pump publishes a channel
+event when a socket-claimable channel opens, data lands or a send buffer
+drains, waking parked waiters. AF_BLUETOOTH sockets start with
+`net.core.{w,r}mem_default`, RFCOMM ones with 50,800 bytes, and
+SO_SNDBUF and SO_RCVBUF count for a connected one at once.
 
 `SOL_BLUETOOTH`/`BT_SECURITY` (`struct bt_security`), `SOL_L2CAP`/`L2CAP_LM`
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the

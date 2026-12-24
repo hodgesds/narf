@@ -201,6 +201,10 @@ pub unsafe extern "C" fn syscall_entry_x86_64() {
         "push r14",                            // r14
         "push r15",                            // r15
 
+        // A chain of kernel frames ends here, not in the user's RBP (Linux
+        // PUSH_AND_CLEAR_REGS). The exits reload RBP from UserState.
+        "xor ebp, ebp",
+
         // User GPRs are now safe in UserState. Capture the live task-domain
         // state and enter neutral FRAME before the first Rust instruction.
         // Read CR4 from its cached copy (write_cr4 maintains it): the live

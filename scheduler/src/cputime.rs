@@ -282,6 +282,14 @@ impl TaskCputime {
         self.load.read(self.sample().total_ns(), fair, &QUEUES)
     }
 
+    /// What the task adds to the load and the utilisation of its CPU:
+    /// `p->se.avg.load_avg` and `util_avg`.
+    pub(crate) fn contribution(&self) -> (u64, u64) {
+        let load = self.load();
+        let weight = self.fair_weight().map_or(0, u64::from);
+        (load.load(weight), u64::from(load.util()))
+    }
+
     /// Whether the task has a policy that Linux tracks the load of: not a
     /// real-time or deadline one.
     pub fn set_fair(&self, fair: bool) {

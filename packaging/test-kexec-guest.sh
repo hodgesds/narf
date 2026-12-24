@@ -73,6 +73,7 @@ MARKER_UNAME_NARF='NARF-KEXEC-UNAME-NARF:'
 # _start handoff. For a stricter userspace-reached verdict pass
 # --expect with a later marker from the image under test.
 DEFAULT_EXPECT='hello from a bare kernel'
+DRIVER_MODULES=(narf_drivers_net_e1000.ko narf_drivers_nvme.ko narf_drivers_virtio_blk.ko)
 
 usage() {
     cat <<'EOF'
@@ -103,6 +104,10 @@ Options:
                        with --append 'console=ttyS0
                        init=/bin/busybox -- sh /uname.sh' so NARF
                        userspace prints its uname -a and powers off
+  --driver-modules DIR test e1000, NVMe and virtio-blk .ko files from
+                       DIR on Q35. Supplies both init scripts and NARF
+                       cmdline. See docs/KEXEC_GUEST_TEST.md for Linux
+                       drivers and BusyBox requirements.
   --timeout SECONDS    overall QEMU timeout (default: 180)
   --memory MIB         guest memory (default: 2048)
   --cpus N             guest vCPUs (default: 2; >1 exercises AP bringup)
@@ -123,9 +128,10 @@ die_usage() {
 # Prints one verdict line; returns 0 pass, 10 no guest, 11 load fail,
 # 12 exec fail, 13 exec happened but no expected banner after it,
 # 14 guest kernel panicked before reaching /init, 15 kernel panic
-# after the exec marker, 16 a uname -a line missing or out of order.
+# after the exec marker, 16 a uname -a line missing or out of order,
+# 17 missing or out-of-order driver evidence.
 classify_log() {
-    local log=$1 expect=$2
+    local log=$1 expect=$2 drivers=${3:-}
     local ready load_ok load_fail exec_line exec_fail banner
     local uname_linux uname_narf panic_after
     ready=$(grep -n -F "$MARKER_READY" "$log" | head -1 | cut -d: -f1 || true)
@@ -156,6 +162,10 @@ classify_log() {
     if [[ -n $exec_fail ]]; then
         echo "FAIL exec: guest kexec -e returned instead of jumping (line $exec_fail)"
         return 12
+    fi
+    if [[ -n $drivers ]] && grep -q -F 'NARF-KEXEC-IO-FAIL' "$log"; then
+        echo "FAIL drivers: guest I/O failed (see serial log)"
+        return 17
     fi
     if [[ -z $exec_line ]]; then
         echo "FAIL no-exec: guest ready${load_ok:+ and load ok} but $MARKER_EXEC never appeared"
@@ -190,7 +200,28 @@ classify_log() {
         echo "FAIL uname: no NARF userspace uname -a ($MARKER_UNAME_NARF) after $MARKER_EXEC at line $exec_line"
         return 16
     fi
-    echo "PASS: /$expect/ at serial line $banner, after $MARKER_EXEC at line $exec_line; uname -a Linux line $uname_linux, NARF line $uname_narf; no panic after exec"
+    if [[ -n $drivers ]]; then
+        local marker
+        if ! awk -v stop="$exec_line" 'NR < stop && /^NARF-KEXEC-IO-OK linux[[:space:]]*$/ {ok=1} END {exit !ok}' "$log"; then
+            echo "FAIL drivers: Linux did not finish I/O before $MARKER_EXEC"
+            return 17
+        fi
+        if awk -v start="$exec_line" 'NR > start && /init: subsys \/ (e1000|nvme|virtio-blk-pci) \.\.\./ {found=1} END {exit !found}' "$log"; then
+            echo "FAIL drivers: competing built-in driver registered"
+            return 17
+        fi
+        for marker in 'modules: autoloaded e1000 from' 'modules: autoloaded nvme from' \
+            'modules: autoloaded virtio_blk from' 'e1000(.ko): DMA rings' \
+            'nvme(.ko): polled controller live' 'virtio_blk(.ko): polled virtqueue live' \
+            'NARF-KEXEC-IO-OK narf'; do
+            if ! awk -v start="$exec_line" -v pat="$marker" \
+                'NR > start && index($0, pat) {found=1; exit} END {exit !found}' "$log"; then
+                echo "FAIL drivers: missing after $MARKER_EXEC: $marker"
+                return 17
+            fi
+        done
+    fi
+    echo "PASS: /$expect/ at serial line $banner, after $MARKER_EXEC at line $exec_line; uname -a Linux line $uname_linux, NARF line $uname_narf; no panic after exec${drivers:+; driver probes and I/O confirmed}"
     return 0
 }
 
@@ -208,10 +239,48 @@ check_bzimage_header() {
     fi
 }
 
-# build_guest_initramfs OUT BUSYBOX KEXEC BZIMAGE NARF_INITRD APPEND STAGE [GUEST_LIBS]
+# Run inside each guest. Only QEMU's two scratch disks and private
+# TFTP directory participate. The Linux writes must survive kexec.
+driver_probe() {
+    cat <<'PROBE'
+set -e
+bb=/bin/busybox
+if [ "$1" = linux ]; then
+    tag=src
+    for ko in /linux-modules/*.ko; do
+        [ ! -f "$ko" ] || $bb insmod "$ko"
+    done
+    $bb ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
+    $bb sleep 2
+else
+    # NARF uses the qemu-static-ipv4 late initcall.
+    tag=dst
+fi
+for disk in nvme0n1 vda; do
+    dev=/dev/$disk
+    if [ "$1" = narf ]; then
+        [ "$($bb head -n 1 "$dev")" = "src-$disk" ] || {
+            echo "kexec: missing Linux write on $dev"
+            exit 1
+        }
+    else
+        [ -b "$dev" ]
+    fi
+    echo "$tag-$disk" >"$dev"
+    $bb sync
+    [ "$($bb head -n 1 "$dev")" = "$tag-$disk" ]
+    echo "kexec: $1 read and wrote $dev"
+done
+reply=$($bb tftp -g -l - -r "$1" 10.0.2.2)
+[ "$reply" = "handoff-$1" ]
+echo "NARF-KEXEC-IO-OK $1"
+PROBE
+}
+
+# build_guest_initramfs OUT BUSYBOX KEXEC BZIMAGE NARF_INITRD APPEND STAGE [GUEST_LIBS] [DRIVERS]
 build_guest_initramfs() {
     local out=$1 busybox=$2 kexec_bin=$3 bzimage=$4 narf_initrd=$5 append=$6 stage=$7
-    local guest_libs=${8:-}
+    local guest_libs=${8:-} drivers=${9:-}
     mkdir -p "$stage/bin" "$stage/proc" "$stage/sys" "$stage/dev"
     cp "$busybox" "$stage/bin/busybox"
     cp "$kexec_bin" "$stage/bin/kexec"
@@ -235,6 +304,12 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
 echo $MARKER_READY
 echo "$MARKER_UNAME_LINUX \$(uname -a)"
+EOF
+    if [[ -n $drivers ]]; then
+        driver_probe >"$stage/probe.sh"
+        echo '/bin/busybox sh /probe.sh linux || { echo NARF-KEXEC-IO-FAIL; poweroff -f; exit 1; }' >>"$stage/init"
+    fi
+    cat >>"$stage/init" <<EOF
 # Load-failure evidence: kexec-tools' locate_hole reads
 # the guest memory ranges (/sys/firmware/memmap, falling
 # back to /proc/iomem), so dump both (and meminfo) before
@@ -347,13 +422,22 @@ PYEOF
 # initramfs staging, root mount, ELF exec and the uname syscall,
 # not just the banner.
 build_narf_uname_initrd() {
-    local out=$1 busybox=$2 stage=$3
+    local out=$1 busybox=$2 stage=$3 drivers=${4:-}
     mkdir -p "$stage/bin" "$stage/proc" "$stage/sys" "$stage/dev"
     cp "$busybox" "$stage/bin/busybox"
     cat >"$stage/uname.sh" <<EOF
 echo "$MARKER_UNAME_NARF \$(/bin/busybox uname -a)"
-/bin/busybox poweroff -f
 EOF
+    if [[ -n $drivers ]]; then
+        mkdir -p "$stage/lib/modules"
+        local mod
+        for mod in "${DRIVER_MODULES[@]}"; do
+            cp "$drivers/$mod" "$stage/lib/modules/"
+        done
+        driver_probe >"$stage/probe.sh"
+        echo '/bin/busybox sh /probe.sh narf || echo NARF-KEXEC-IO-FAIL' >>"$stage/uname.sh"
+    fi
+    echo '/bin/busybox poweroff -f' >>"$stage/uname.sh"
     chmod +x "$stage/bin/busybox" "$stage/uname.sh"
     if command -v cpio >/dev/null 2>&1; then
         (cd "$stage" && find . -print0 | cpio --null -o -H newc --quiet >"$out")
@@ -415,7 +499,7 @@ self_test() {
 
     expect_classify() {
         local name=$1 want=$2 log=$3 got=0
-        classify_log "$log" "$DEFAULT_EXPECT" >"$tmp/verdict" || got=$?
+        classify_log "$log" "$DEFAULT_EXPECT" "${4:-}" >"$tmp/verdict" || got=$?
         if [[ $got -eq $want ]]; then
             echo "self-test ok: $name -> $(cat "$tmp/verdict")"
         else
@@ -428,6 +512,27 @@ self_test() {
         "$MARKER_READY" "$MARKER_UNAME_LINUX" "$MARKER_LOAD_OK" "$MARKER_EXEC" \
         "$DEFAULT_EXPECT" "$MARKER_UNAME_NARF" >"$tmp/pass.log"
     expect_classify pass 0 "$tmp/pass.log"
+    expect_classify uname-without-devices 17 "$tmp/pass.log" drivers
+    {
+        echo 'NARF-KEXEC-IO-OK linux'
+        cat "$tmp/pass.log"
+        printf '%s\n' 'modules: autoloaded e1000 from lib/modules/a.ko' \
+            'modules: autoloaded nvme from lib/modules/b.ko' \
+            'modules: autoloaded virtio_blk from lib/modules/c.ko' \
+            'e1000(.ko): DMA rings' 'nvme(.ko): polled controller live' \
+            'virtio_blk(.ko): polled virtqueue live, registered vda'
+    } >"$tmp/devices.log"
+    expect_classify loaded-without-io 17 "$tmp/devices.log" drivers
+    echo 'NARF-KEXEC-IO-OK narf' >>"$tmp/devices.log"
+    expect_classify devices 0 "$tmp/devices.log" drivers
+    cp "$tmp/devices.log" "$tmp/competing.log"
+    echo '  init: subsys / e1000 ...' >>"$tmp/competing.log"
+    expect_classify competing-builtin 17 "$tmp/competing.log" drivers
+    {
+        echo 'nvme(.ko): polled controller live'
+        sed '/^nvme(\.ko)/d' "$tmp/devices.log"
+    } >"$tmp/early-probe.log"
+    expect_classify probe-before-exec 17 "$tmp/early-probe.log" drivers
 
     # Banner before exec only: ordering must reject it.
     printf '%s\n%s\n%s\n' "$DEFAULT_EXPECT" "$MARKER_READY" "$MARKER_EXEC" >"$tmp/early.log"
@@ -551,6 +656,17 @@ self_test() {
         failures=$((failures + 1))
     fi
 
+    local mod
+    for mod in "${DRIVER_MODULES[@]}"; do
+        echo "$mod" >"$tmp/$mod"
+    done
+    build_narf_uname_initrd "$tmp/drivers.cpio" "$tmp/busybox" "$tmp/drivers" "$tmp"
+    for mod in "${DRIVER_MODULES[@]}"; do
+        if ! grep -aFq "lib/modules/$mod" "$tmp/drivers.cpio"; then
+            echo "self-test FAIL: NARF initramfs missing $mod" >&2
+            failures=$((failures + 1))
+        fi
+    done
     rm -rf "$tmp"
     if [[ $failures -ne 0 ]]; then
         echo "self-test: $failures failure(s)" >&2
@@ -564,7 +680,8 @@ main() {
     local bzimage='' linux_kernel='' narf_initrd='' kexec_bin='' busybox='' guest_libs=''
     local append='console=ttyS0 init=/usr/lib/systemd/systemd'
     local expect=$DEFAULT_EXPECT timeout_s=180 memory=2048 cpus=2
-    local log='' keep_workdir=0 classify='' uname_both=0
+    local log='' keep_workdir=0 classify='' uname_both=0 drivers='' append_set=0
+    local -a devices=()
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -574,7 +691,7 @@ main() {
             --kexec) kexec_bin=$2; shift 2 ;;
             --busybox) busybox=$2; shift 2 ;;
             --guest-libs) guest_libs=$2; shift 2 ;;
-            --append) append=$2; shift 2 ;;
+            --append) append=$2; append_set=1; shift 2 ;;
             --expect) expect=$2; shift 2 ;;
             --timeout) timeout_s=$2; shift 2 ;;
             --memory) memory=$2; shift 2 ;;
@@ -582,6 +699,9 @@ main() {
             --log) log=$2; shift 2 ;;
             --keep-workdir) keep_workdir=1; shift ;;
             --uname-both) uname_both=1; shift ;;
+            --driver-modules)
+                [[ -n ${2:-} ]] || die_usage "--driver-modules needs a directory"
+                drivers=$2; shift 2 ;;
             --classify) classify=$2; shift 2 ;;
             --self-test) self_test; return $? ;;
             -h|--help) usage; return 0 ;;
@@ -592,7 +712,7 @@ main() {
     if [[ -n $classify ]]; then
         [[ -f $classify ]] || die_usage "log not found: $classify"
         local rc=0
-        classify_log "$classify" "$expect" || rc=$?
+        classify_log "$classify" "$expect" "$drivers" || rc=$?
         [[ $rc -eq 0 ]] && return 0
         return 1
     fi
@@ -629,22 +749,52 @@ main() {
         # Expand $workdir NOW: it is a main() local, out of scope
         # when the EXIT trap fires, and set -u turns the deferred
         # reference into "workdir: unbound variable" (seen in CI).
-        # mktemp's template charset makes single-quoting safe.
-        trap "rm -rf -- '$workdir'" EXIT
+        local cleanup
+        printf -v cleanup 'rm -rf -- %q' "$workdir"
+        # shellcheck disable=SC2064
+        trap "$cleanup" EXIT
     else
         echo "test-kexec-guest: workdir kept at $workdir" >&2
     fi
     log=${log:-$workdir/serial.log}
     : >"$log"
 
+    if [[ -n $drivers ]]; then
+        require_command cmp
+        require_command truncate
+        [[ $append_set -eq 0 && -z $narf_initrd ]] ||
+            die_usage "--driver-modules supplies its own --append and --narf-initrd"
+        local mod paths='' disk
+        for mod in "${DRIVER_MODULES[@]}"; do
+            [[ -f $drivers/$mod ]] || die_usage "missing NARF driver: $drivers/$mod"
+            paths+="${paths:+,}lib/modules/$mod"
+        done
+        append="console=ttyS0 modules_load=$paths init=/bin/busybox -- sh /uname.sh"
+        uname_both=1
+        mkdir "$workdir/tftp"
+        echo handoff-linux >"$workdir/tftp/linux"
+        echo handoff-narf >"$workdir/tftp/narf"
+        for disk in nvme0n1 vda; do
+            truncate -s 8M "$workdir/$disk.img"
+        done
+        # The default i440fx machine has no MCFG. NARF would skip PCI
+        # enumeration and reach userspace with no drivers bound.
+        devices=(-machine q35
+            -drive "if=none,id=nvm,file=$workdir/nvme0n1.img,format=raw"
+            -device "nvme,drive=nvm,serial=narf"
+            -drive "if=none,id=blk,file=$workdir/vda.img,format=raw"
+            -device "virtio-blk-pci,drive=blk,disable-legacy=on"
+            -netdev "user,id=net0,restrict=on,tftp=$workdir/tftp"
+            -device "e1000,netdev=net0")
+    fi
     if [[ $uname_both -eq 1 ]]; then
         [[ -z $narf_initrd ]] || die_usage "--uname-both stages its own initrd; drop --narf-initrd"
         narf_initrd="$workdir/narf-uname.cpio"
-        build_narf_uname_initrd "$narf_initrd" "$busybox" "$workdir/narf-stage"
+        build_narf_uname_initrd "$narf_initrd" "$busybox" "$workdir/narf-stage" "$drivers"
     fi
 
     build_guest_initramfs "$workdir/guest.cpio.gz" "$busybox" "$kexec_bin" \
-        "$bzimage" "$narf_initrd" "$append" "$workdir/stage" "$guest_libs"
+        "$bzimage" "$narf_initrd" "$append" "$workdir/stage" "$guest_libs" "$drivers"
 
     # TCG fallback must be -cpu max, never qemu64: distro guest
     # userspace (busybox/kexec from the runner) is built for a
@@ -666,6 +816,7 @@ main() {
     # of looping the guest, so the log stays a single attempt.
     timeout --signal=TERM "$timeout_s" qemu-system-x86_64 \
         "${accel_args[@]}" \
+        "${devices[@]}" \
         -m "$memory" -smp "$cpus" \
         -kernel "$linux_kernel" \
         -initrd "$workdir/guest.cpio.gz" \
@@ -684,7 +835,8 @@ main() {
             grep -q -F 'KERNEL PANIC' "$log"; then
             break
         fi
-        if grep -q -E "${MARKER_EXEC}[[:space:]]*$" "$log" &&
+        # With drivers, wait for guest I/O and poweroff after uname.
+        if [[ -z $drivers ]] && grep -q -E "${MARKER_EXEC}[[:space:]]*$" "$log" &&
             classify_log "$log" "$expect" >/dev/null 2>&1; then
             break
         fi
@@ -707,8 +859,24 @@ main() {
     local qemu_rc=0
     wait "$qemu_pid" || qemu_rc=$?
 
+    local verdict
     verdict_rc=0
-    classify_log "$log" "$expect" || verdict_rc=$?
+    verdict=$(classify_log "$log" "$expect" "$drivers") || verdict_rc=$?
+    if [[ $verdict_rc -eq 0 && -n $drivers ]]; then
+        if [[ $qemu_rc -ne 0 ]]; then
+            echo "FAIL drivers: QEMU did not shut down cleanly (exit $qemu_rc)" >&2
+            return 1
+        fi
+        for disk in nvme0n1 vda; do
+            echo "dst-$disk" >"$workdir/expected"
+            truncate -s 8M "$workdir/expected"
+            cmp "$workdir/expected" "$workdir/$disk.img" || {
+                echo "FAIL drivers: unexpected $disk contents" >&2
+                return 1
+            }
+        done
+    fi
+    echo "$verdict"
     if [[ $verdict_rc -eq 0 ]]; then
         return 0
     fi

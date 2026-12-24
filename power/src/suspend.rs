@@ -72,6 +72,9 @@ pub enum SuspendError {
     NotImplemented,
     /// A suspend transition is already in progress on this CPU.
     AlreadySuspending,
+    /// Suspend-to-idle under a `pm_test` level it has no step for
+    /// (`processors`, `core`). Nothing was touched.
+    UnsupportedTest,
     /// Pre-PM1 setup failed — usually a missing FACS or an
     /// unresolved virt→phys translation for the trampoline. The
     /// chipset has not been touched; resume fan-out has already
@@ -119,27 +122,33 @@ pub(crate) fn claim_suspend_transition() -> Result<(), SuspendError> {
 /// entry point deliberately retains the original no-await contract for
 /// callers that only own [`crate::device_pm::DevicePmOps`] callbacks.
 ///
-/// Walks the phase progression
-/// through to `PlatformOff`; on platforms where S3 is supported
-/// (`s3_supported() == true`) and the resume trampoline has been
-/// armed (`__test_arm_real_sleep` or future production gate),
-/// delegates to [`arm_s3_resume`] which writes the FACS waking
-/// vector and issues the PM1 sleep transition. Otherwise the
-/// function walks the phases for subscribers, runs the resume
-/// fan-out so paired drivers observe a clean cycle, and returns
-/// `NotImplemented`.
+/// Where S3 cannot be entered ([`s3_available`]) this returns
+/// `NotImplemented` and touches nothing. Otherwise it walks the phase
+/// progression through to `PlatformOff`, then writes the FACS waking
+/// vector and issues the PM1 sleep transition.
 ///
 /// Returns `Ok(())` only after a full suspend → resume cycle on
 /// platforms with armed S3.
 pub fn suspend(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
     let result = (|| {
         cap.invoke(NoopOp)?;
+        check_available()?;
         claim_suspend_transition()?;
         suspend_after_claim(cap)
     })();
     // pm_suspend: dpm_save_errno(error).
     crate::suspend_stats::record_suspend(result);
     result
+}
+
+/// `enter_state`: `if (!valid_state(state)) return -EINVAL`, before the
+/// transition is claimed.
+fn check_available() -> Result<(), SuspendError> {
+    if s3_available() {
+        Ok(())
+    } else {
+        Err(SuspendError::NotImplemented)
+    }
 }
 
 /// Request system suspend with the asynchronous pre/post phase required by
@@ -160,6 +169,7 @@ async fn suspend_async_entry(
     cap: &Cap<Power, narf_capabilities::Invoke>,
 ) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
+    check_available()?;
     claim_suspend_transition()?;
     // enter_state: `if (sync_on_suspend_enabled) pm_sleep_fs_sync()`, whose
     // -EBUSY (a wakeup event during the sync) ends the attempt.
@@ -287,6 +297,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Err(SuspendError::Aborted);
     }
+    let _transition = crate::device_pm::TransitionTask::enter();
     // acpi_suspend_begin: ACPI S3 is the target while the devices suspend
     // (PCI chooses D-states and arms wake for it) until acpi_pm_end.
     #[cfg(target_arch = "x86_64")]
@@ -387,9 +398,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     // dynamic side (resume vectors resolved, FACS armable).
     #[cfg(target_arch = "x86_64")]
     {
-        let armed = REAL_SLEEP_ARMED.load(Ordering::Acquire)
-            || PRODUCTION_S3_ENABLED.load(Ordering::Acquire);
-        if s3_supported() && armed {
+        if s3_supported() && s3_armed() {
             match enter_s3_prepared(cap) {
                 Ok(()) => {
                     crate::syscore::syscore_resume();
@@ -421,10 +430,9 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         }
     }
 
-    // Unarmed / unsupported path: mirror a "ping-pong through the
-    // phases without actually sleeping" so the shape exercises and
-    // paired suspend/resume drivers observe a clean cycle on
-    // hypervisors that don't expose S3.
+    // The entries refuse an unavailable state, so this is a `pm_test` level
+    // that has no test point on this path, or a gate that closed meanwhile.
+    // Undo everything without sleeping.
     PHASE.store(SuspendPhase::RestoringCpuState as u8, Ordering::Release);
     crate::syscore::syscore_resume();
     crate::nonboot_cpu::enable_nonboot_cpus();
@@ -589,6 +597,21 @@ pub fn s3_supported() -> bool {
     }
 }
 
+/// Either the test back-door or the production opt-in authorises the PM1
+/// sleep write.
+fn s3_armed() -> bool {
+    REAL_SLEEP_ARMED.load(Ordering::Acquire) || PRODUCTION_S3_ENABLED.load(Ordering::Acquire)
+}
+
+/// Whether S3 can be entered now (Linux `suspend_ops->valid(PM_SUSPEND_MEM)`,
+/// `acpi_suspend_state_valid`): the platform supports it and the sleep write
+/// is armed, or a `pm_test` level is set, whose run ends before that write.
+/// Every entry refuses the state while it is `false`, before a task or a
+/// device is touched.
+pub fn s3_available() -> bool {
+    s3_supported() && (s3_armed() || crate::pm_debug::testing())
+}
+
 /// Set when the kernel-test harness has decided it's safe to run the
 /// PM1 sleep write (the test will reset CPU state before observing
 /// post-suspend behaviour, or it's running under a hypervisor whose
@@ -651,12 +674,12 @@ pub fn production_s3_enabled() -> bool {
     PRODUCTION_S3_ENABLED.load(Ordering::Acquire)
 }
 
-/// Boot-time flip from a kernel cmdline / env entry. Looks for the
-/// magic string `S3_VALIDATED` in the input — the cmdline parser
-/// calls this once after parse. No cap-check because it runs in
-/// the boot-time TCB before user authorities exist.
+/// Boot-time flip from the kernel cmdline: the bare word
+/// `S3_VALIDATED`. The `sleep-state-gates` initcall calls this with
+/// the kernel command line. No cap-check because it runs in the
+/// boot-time TCB before user authorities exist.
 pub fn boot_apply_s3_validated_flag(boot_cmdline: &str) -> bool {
-    if boot_cmdline.contains("S3_VALIDATED") {
+    if narf_boot::KernelCmdline::new(boot_cmdline).has_flag("S3_VALIDATED") {
         PRODUCTION_S3_ENABLED.store(true, Ordering::Release);
         true
     } else {
@@ -929,7 +952,7 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     // state it can't recover from. Either the test back-door
     // (REAL_SLEEP_ARMED) or the production opt-in
     // (PRODUCTION_S3_ENABLED) authorises the PM1 write.
-    if !REAL_SLEEP_ARMED.load(Ordering::Acquire) && !PRODUCTION_S3_ENABLED.load(Ordering::Acquire) {
+    if !s3_armed() {
         return Err(SuspendError::NotImplemented);
     }
     // Past the gate: Linux's acpi_sleep_prepare(S3) finishes

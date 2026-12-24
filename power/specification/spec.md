@@ -831,7 +831,11 @@ slots and firmware enters them in different modes:
 Real sleep stays gated behind `S3_VALIDATED` (or the test
 back-door `REAL_SLEEP_ARMED`): the gate is lifted only by Daniel
 after a real S3 cycle is validated on silicon, not by the
-trampoline landing.
+trampoline landing. `S3_VALIDATED` is a bare word of the kernel
+command line, applied by the `sleep-state-gates` initcall
+(`Stage::PostCore`), as is `S2IDLE_VALIDATED` for suspend-to-idle.
+`suspend::s3_available()` is Linux's `suspend_ops->valid(PM_SUSPEND_MEM)`:
+supported, and armed or under a `pm_test` level.
 
 `device_pm` is the synchronous fan-out, Linux's `dev_pm_ops`:
 
@@ -916,7 +920,18 @@ suspend. A report has one outcome per device whose callbacks ran: the first
 error of any of its phases. A pending wakeup (`pm_wakeup_pending()`) ends the
 normal and the late pass before the next device, as in `device_suspend` and
 `device_suspend_late`; the report says so in `wakeup_pending`, with no device at
-fault.
+fault. A callback that fails, on either side, is logged as `pm_dev_err` does,
+at `KERN_ERR`: `<name>: PM: failed to resume async: error -5` (`late`, `early`,
+`noirq` for the other phases, `async` for an async device; an asynchronous
+system-PM hook's failed resume likewise). The errno is `DeviceSuspendError::errno`:
+`DriverError` -5, `Busy` -16, `NotImplemented` -95. A resume goes on after it.
+
+`device_pm::in_transition()` is `true` in a task that runs the transition: the
+coordinator from its first suspend callback to its last resume one, and any
+task while it runs a callback (`TransitionTask`). A block driver whose device
+is suspended holds requests until the resume, and must fail those of such a
+task instead: the resume waits for that task. A driver that can hold requests
+this way is `nvme` (its spec, "System suspend / resume").
 
 Asynchronous suspend (`dpm_async`, `pm_async_enabled()` at 1, the default):
 a registration made while `narf_bus::driver_match::probe_all` probes a
@@ -1178,7 +1193,8 @@ Suspend-to-idle (the `Freeze` target above) is implemented in `s2idle`:
 ```rust
 pub fn suspend_to_idle(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
 pub async fn suspend_to_idle_async(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
-pub fn s2idle_supported() -> bool;
+pub fn s2idle_supported() -> bool;   // the platform could park
+pub fn s2idle_available() -> bool;   // the state can be entered now
 pub fn note_wake_event(source: WakeSource);
 pub fn enable_production_s2idle(cap: &Cap<Power, Invoke>) -> Result<bool, SuspendError>;
 ```
@@ -1203,8 +1219,27 @@ event with `note_wake_event`, or an armed driver line fires inside the
 A hard wakeup event (`narf_bus::wakeup::pm_wakeup_hard_event`) since the suspend
 began ends the park as well, so an RTC alarm that goes off while the devices
 suspend is not slept through. Both kinds of event interrupt the parked CPU if
-they arrive at another one (`s2idle_wake`). An unarmed request walks the phases
-and returns `NotImplemented`, exactly like unarmed S3.
+they arrive at another one (`s2idle_wake`).
+
+A sleep state is offered only while it can be entered: `s2idle_available()` /
+`s3_available()`, that is supported and armed. LINUX-GAP: Linux always offers
+`freeze` and `mem` in `/sys/power/state` and `s2idle` in `mem_sleep`
+(`pm_states_init`); only the S3 variant depends on the platform
+(`valid_state`). NARF hides both until a suspend can complete, since a desktop
+that finds one starts an automatic suspend with it. Until then
+`/sys/power/state` and `mem_sleep` do not list the state, a write of it to
+either file or to `autosleep` is `EINVAL`, `request_sleep` answers
+`Unsupported` (autosleep and the wake locks go through it), the power service's
+executor completes a lid, button or queued request with `NotImplemented`, both
+suspend entries of the state return `NotImplemented` before they claim the
+transition, and hibernation's `suspend` mode powers down instead. No task is
+frozen and no device is called. `suspend_stats` counts a failure, `-EINVAL`,
+only when a suspend entry was called; a refused write, lid or button calls
+none. A `pm_test` level other than `none` offers every supported state for as
+long as it is set, armed or not: such a run ends at its test point and never
+sleeps. Suspend-to-idle has no step for `processors` and `core`. As in Linux's
+`enter_state` it is refused there, by its entries (`UnsupportedTest`) and by
+`request_sleep`, with a warning and `-EAGAIN`, which `suspend_stats` records.
 
 Platform scope: the s2idle park is x86_64-only today. No aarch64 wake source
 exists yet — the allowlist is empty there, so the park snapshot would mask
@@ -1221,15 +1256,18 @@ Userspace requests a sleep state through `/sys/power/state`
 trigger:
 
 ```rust
-pub enum SleepState { Freeze, Mem }            // sleep_request
+pub enum SleepState { Freeze, Mem, Disk }      // sleep_request
 pub fn request_sleep(state: SleepState) -> Result<(), SleepRequestError>;
 pub fn set_sleep_request_hook(hook: SleepRequestHook);
 ```
 
-`show` lists exactly the supported states (`freeze` iff `s2idle_supported()`,
-`mem` iff `s3_supported()`); `store` takes the first whitespace-delimited
-token and returns `EINVAL` for an unknown or unsupported state, `ENODEV` when
-no request consumer is installed, and `EPERM` when the consumer refuses. The
+`show` lists exactly the states that can be entered (`freeze` iff
+`s2idle_available()`, `mem` iff the `mem_sleep` choice is available, `disk` iff
+hibernation is) and is empty with none; `store` is `EBUSY` while autosleep is
+on, compares the whole line as `decode_state` does and returns `EINVAL` for an
+unknown or unsupported state, `EPERM` for `disk` without hibernation, `EAGAIN`
+for suspend-to-idle under `pm_test` `processors` or `core`, `ENODEV` when no
+request consumer is installed, and `EPERM` when the consumer refuses. The
 attr is root-owned 0644 like every writable sysfs attr — that mode/ownership
 pair is the write-access decision, the analogue of the reboot handler's
 CAP_SYS_BOOT gate. The store only *queues* the request with the policy path
@@ -1256,7 +1294,9 @@ The rest of `/sys/power` (`sysfs_power::populate`, hooked from
 byte: `mem_sleep` (`s2idle [deep]`, only the offered variants; `mem` in
 `state` and in `request_sleep` resolves to the choice, `mem_sleep::resolve`;
 default `mem_sleep_default=`, else `deep` with S3 unless FADT LOW_POWER_S0
-and an attached LPS0 device), `disk` (`platform` with `\_S4`, `shutdown`,
+and an attached LPS0 device; `EBUSY` while autosleep is on), `autosleep` (the
+current state alone, `off`; a written `mem` becomes the `mem_sleep` choice;
+`disk` is always taken), `disk` (`platform` with `\_S4`, `shutdown`,
 `reboot`, `suspend`, `test_resume`; `[disabled]` / `EPERM` without
 hibernation; `system::current_hibernation_mode` drives the S4 power-down:
 `suspend` restarts the secondary CPUs after the write and runs the
@@ -1287,9 +1327,9 @@ below `minimum_image_size`; the reserve also widens the copy margin),
 set and by `hibernate` always), `pm_async` (`pm_async=off`; gates the
 asynchronous `device_pm` phases above) and the `CONFIG_PM_DEBUG` knobs
 `pm_test` / `pm_print_times` / `pm_debug_messages` (`pm_debug`: `pm_test`
-offers `none freezer devices platform` — the abort points the S3/s2idle
-cores have; Linux's `processors`/`core` join when nonboot-CPU disable and
-syscore suspend exist — waits 5 s at the level, unwinds and reports
+offers `none freezer devices platform core`, and takes `processors` with more
+than one CPU online — the abort points of the S3 core; the s2idle core has
+those up to `platform` — waits 5 s at the level, unwinds and reports
 success; `pm_print_times` times device-PM callbacks, `pm_debug_messages`
 gates the PM core's extra console lines).
 
@@ -1846,7 +1886,10 @@ bands (millidegrees C), `ThermalEvent` publication on the
 `power.thermal` bus topic, and the active-cooling governor — the
 installed `CoolingPolicy` (default `StepPolicy`: Normal → 0,
 Warm → 128, Critical → 255) drives every registered `CoolingDevice`
-inline on a band crossing.
+inline on a band crossing, after the registry lock is released: an ACPI fan
+evaluates AML, which may sleep. `record_temp` and `set_cooling_level` are
+therefore for task context. `unregister_cooling_device` waits for a drive in
+progress.
 
 ```rust
 pub fn init();   // create registry + install StepPolicy; safe to call
@@ -1862,6 +1905,8 @@ pub fn unregister_cooling_device(cap: &Cap<Thermal, Grant>,
     // registry (a hot-removed hwmon fan); Ok(false) if absent.
 pub fn record_temp(zone: u32, milli_c: i32)
     -> Result<ThermalState, ThermalError>;
+pub fn set_zone_warn(zone: u32, warn_milli: i32) -> Result<(), ThermalError>;
+    // Linux thermal_zone_set_trip_temp: firmware moved the trip.
 pub fn set_cooling_level(level: u8) -> Result<(), ThermalError>;
 pub fn reset_cooling_devices() -> Result<(), ThermalError>;
     // (#1223): called on resume before re-asserting the level;
@@ -1912,6 +1957,8 @@ The bridge between the layers is the only registration/sampling path:
 pub fn register_with_generic_registry(cap: &Cap<Thermal, Grant>) -> usize;
 pub fn sample_all() -> usize;  // evaluate _TMP, record_temp per bridged zone,
                                // then drive the processors' passive level
+pub async fn monitor();        // the zones' work, in a stackful task
+pub fn queue_check_all();      // after a resume (acpi_thermal_complete)
 pub fn processor_passive_level() -> u8;   // last level driven to processors
 
 impl ThermalZone {
@@ -1922,6 +1969,8 @@ impl ThermalZone {
     // (Linux acpi_thermal_init_trip): _TC1, _TC2 and _TFP | _TSP
     // evaluate, _PSV is a temperature, _PSL lists devices.
     pub fn processor_passive_trip_milli_c(&self) -> Option<i32>;
+    // _TZP, and _TFP | _TSP for a zone with a passive trip, in ms.
+    pub fn polling_delays(&self) -> Delays;
 }
 
 // power::thermal — the level the installed policy asks for in a state.
@@ -1932,16 +1981,28 @@ pub fn policy_level(zone: u32, state: ThermalState, milli_c: i32) -> Option<u8>;
 power's `thermal-registry` initcall at **Stage::PostCore**, before
 the Stage::Subsys producers register into it (#907):
 `drivers/platform`'s `acpi-thermal` initcall calls the bridge and
-spawns the single 5 s poll task over `sample_all()`; its `acpi-fan`
+spawns the single `monitor()` task; its `acpi-fan`
 initcall registers `AcpiFan` cooling devices. Both producers log
 registration failures; the fan log prints "no PNP0C0B fans
 discovered" only when discovery genuinely found none.
+
+**When a zone is read** (Linux `monitor_thermal_zone`, `acpi_thermal_notify`):
+once after registration, after a resume, and on `Notify (zone, 0x80)`; 0x81 and
+0x82 also read the passive and active trip points and `_PSL` again. It is
+polled only at the rates the firmware gives: every `_TFP` / `_TSP` while at or
+above the passive trip, else every `_TZP`, a delay above 1 s rounded to a whole
+second. Without them there is no timer. A zone whose passive delay is above its
+polling delay is refused, as in Linux. A `_TMP` that fails is tried again after
+250 ms and then after delays that grow by half; past 120 s the zone is given up
+until the next notification or resume. `_TMP`, the trip points and the fans run
+in the monitor's own-stack task with interrupts on and neither the bridge's nor
+the registry's lock held.
 
 Processors are passively cooled by the zones bound to them, and by no
 other (Linux `acpi_thermal_should_bind_cdev`: a cooling device is bound to
 a trip only when the trip's device list names it). The bridge marks a
 zone as cooling processors when `processor_passive_trip_milli_c()` is
-`Some`; `sample_all()` takes, for each such zone, the level the installed
+`Some`; each pass of the monitor takes, for each such zone, the level the installed
 policy asks for in the zone's state, and drives
 `cpufreq::processor_passive_cooling` (§3.2) with the highest of them when
 it changes. A zone with `_PSV` but no `_PSL` — firmware placeholder zones
@@ -2033,7 +2094,7 @@ that change the frequency or governor wait through
 add/remove, governor switches, `timer` / `polling_interval`, governor
 registration, suspend pass) → device mutex (passive parent before child)
 → leaf spinlocks. A QoS or OPP change only queues a re-evaluation on
-`devfreq_wq` (the thermal registry calls cooling devices under a spinlock);
+`devfreq_wq`;
 the next update, that work, or `flush_pending_update` (which the
 `min_freq` / `max_freq` stores call before returning) applies it.
 LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory

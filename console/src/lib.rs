@@ -356,8 +356,31 @@ const MASKED_CHUNK: usize = 16;
 /// work between chunks. Linux keeps these windows short the same way: the
 /// uart driver writes under its port lock a FIFO at a time, and fbcon draws
 /// under the sleeping `console_lock` with IRQs enabled.
-fn write_chunked(bytes: &[u8], uart: impl FnMut(&[u8])) {
-    write_chunked_sinks(bytes, uart, true);
+///
+/// The framebuffer shows the foreground VT, which gets this text too, unless a
+/// program has the VT in graphics mode (`vt_console_print`). While a program has
+/// the framebuffer, the text only goes to the screen kept for the VT.
+fn write_chunked(bytes: &[u8], mut uart: impl FnMut(&[u8])) {
+    let (vt, text) = shown_vt();
+    let keep = if text && FB_HOOK.load(Ordering::Acquire) == 0 {
+        VT_WRITE_HOOK.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    write_chunked_sinks(
+        bytes,
+        |chunk| {
+            uart(chunk);
+            if keep != 0 {
+                // SAFETY: stored as `VtWriteHook as usize` by
+                // `set_vt_screen_hooks`; fn pointers and usize share size and
+                // alignment.
+                let write: VtWriteHook = unsafe { core::mem::transmute(keep) };
+                write(vt, chunk);
+            }
+        },
+        text,
+    );
 }
 
 /// [`write_chunked`] with the framebuffer fan-out optional: `fb == false`
@@ -448,13 +471,27 @@ pub fn write_uart_raw(bytes: &[u8]) {
     );
 }
 
-/// [`write_bytes_raw`] to the framebuffer console only: the VT tty's write
-/// path (`con_write`). VT output is drawn on the screen and never copied to
-/// the UART, as on Linux. `CONSOLE.lock` still serializes it with printk,
-/// whose text the same framebuffer parser draws.
-pub fn write_fb_raw(bytes: &[u8]) {
+/// The write path of the tty of VT `vt` (`con_write`). The output is drawn if
+/// that VT's text is on the screen, and otherwise only changes the screen the
+/// framebuffer console keeps for the VT (`con_should_update`): the VT is in the
+/// background or in graphics mode, or a program has taken the framebuffer
+/// ([`fb_take_for_user`]). It is never copied to the UART, as on Linux.
+/// `CONSOLE.lock` serializes it with printk, whose text goes to the same
+/// framebuffer, and with [`set_shown_vt`].
+pub fn write_vt_raw(vt: u32, bytes: &[u8]) {
+    prepare_vt(vt);
     let _g = lock_console();
-    write_chunked_sinks(bytes, |_| {}, true);
+    if shown_vt() == (vt, true) && FB_HOOK.load(Ordering::Acquire) != 0 {
+        write_chunked_sinks(bytes, |_| {}, true);
+        return;
+    }
+    let raw = VT_WRITE_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: stored as `VtWriteHook as usize` by `set_vt_screen_hooks`;
+        // fn pointers and usize share size and alignment.
+        let write: VtWriteHook = unsafe { core::mem::transmute(raw) };
+        write_chunked_sinks(bytes, |chunk| write(vt, chunk), false);
+    }
 }
 
 /// Enable RX-data-available IRQ on the active UART. After this
@@ -637,8 +674,8 @@ fn notify_text_grid(packed: u32) {
 /// number whenever a virtual-terminal switch completes. Boot-time install
 /// only; no per-call allocation. The frame boot path installs
 /// `narf_graphics::console::repaint_installed` here alongside the FB hook,
-/// so a completed switch redraws the text console's character grid over
-/// whatever the previous scanout owner left in the pixels (ghost text).
+/// so a completed switch puts the character grid of the VT on the screen, over
+/// the previous VT's text and whatever a scanout owner left in the pixels.
 /// The hook runs after the VT state lock is released, must only repaint,
 /// and must neither wait nor re-enter VT state.
 pub type VtSwitchHook = fn(u32);
@@ -653,7 +690,8 @@ pub fn set_vt_switch_hook(hook: VtSwitchHook) {
     VT_SWITCH_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Notify the installed VT-switch hook that VT `vt` just became active.
+/// Notify the installed VT-switch hook that VT `vt` just became active, or
+/// left graphics mode.
 /// No-op when no hook is installed (serial-only boot). Called by the VT
 /// layer (`narf_filesystem::vt`) from `notify_switch`, after the switch
 /// completed and the VT state lock was released.
@@ -664,6 +702,69 @@ pub fn notify_vt_switch(vt: u32) {
         // fn pointers and usize share size and alignment.
         let hook: VtSwitchHook = unsafe { core::mem::transmute(raw) };
         hook(vt);
+    }
+}
+
+/// Set in [`SHOWN_VT`] while the VT is in graphics mode.
+const SHOWN_GRAPHICS: u32 = 1 << 31;
+
+/// The VT in the foreground, as the console output paths see it.
+static SHOWN_VT: AtomicU32 = AtomicU32::new(1);
+
+/// The VT whose output belongs on the screen, and whether that is its text;
+/// `false` while the VT is in graphics mode (`KD_GRAPHICS`). VT 1 at boot.
+pub fn shown_vt() -> (u32, bool) {
+    let shown = SHOWN_VT.load(Ordering::Acquire);
+    (shown & !SHOWN_GRAPHICS, shown & SHOWN_GRAPHICS == 0)
+}
+
+/// Record what [`shown_vt`] answers. No console write is under way while it
+/// changes, so a write goes to one VT's screen as a whole. The VT layer calls
+/// this before [`notify_vt_switch`], and does not let two calls overtake each
+/// other.
+pub fn set_shown_vt(vt: u32, text: bool) {
+    let _g = lock_console();
+    let shown = if text { vt } else { vt | SHOWN_GRAPHICS };
+    SHOWN_VT.store(shown, Ordering::Release);
+}
+
+/// See [`set_vt_screen_hooks`].
+pub type VtPrepareHook = fn(u32);
+/// See [`set_vt_screen_hooks`].
+pub type VtWriteHook = fn(u32, &[u8]);
+
+/// Stored as `VtPrepareHook as usize` and `VtWriteHook as usize`; 0 = none.
+static VT_PREPARE_HOOK: AtomicUsize = AtomicUsize::new(0);
+static VT_WRITE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the framebuffer console's side of the VT screens that are not
+/// drawn. `write` changes the screen kept for a VT; it runs under the console
+/// lock and must neither print nor wait. `prepare` makes sure that a VT has
+/// such a screen; it runs with no console lock held, and may allocate.
+pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook) {
+    VT_PREPARE_HOOK.store(prepare as usize, Ordering::Release);
+    VT_WRITE_HOOK.store(write as usize, Ordering::Release);
+}
+
+/// Atomically replace the VT screen hooks by a token from an earlier call, or
+/// by none with `(0, 0)`, and return the previous ones. Test-only.
+#[doc(hidden)]
+pub fn __test_swap_vt_screen_hooks(token: (usize, usize)) -> (usize, usize) {
+    (
+        VT_PREPARE_HOOK.swap(token.0, Ordering::AcqRel),
+        VT_WRITE_HOOK.swap(token.1, Ordering::AcqRel),
+    )
+}
+
+/// Have the framebuffer console keep a screen for VT `vt`. No-op without one.
+pub fn prepare_vt(vt: u32) {
+    let raw = VT_PREPARE_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: stored as `VtPrepareHook as usize` by
+        // `set_vt_screen_hooks`; fn pointers and usize share size and
+        // alignment.
+        let prepare: VtPrepareHook = unsafe { core::mem::transmute(raw) };
+        prepare(vt);
     }
 }
 
@@ -709,6 +810,9 @@ static FB_USER_OWNED: AtomicBool = AtomicBool::new(false);
 /// Token saved by [`fb_take_for_user`] so [`fb_release_from_user`] can put
 /// the console FB hook back exactly as it was.
 static FB_USER_SAVED_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// One change of owner at a time, so that the hook that one puts away is there
+/// for the next to put back.
+static FB_OWNER: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// A userspace scanout owner takes the framebuffer: detach the console FB
 /// hook (kernel glyphs stop painting) and flag ownership so `narf_fb`'s
@@ -719,6 +823,7 @@ pub fn fb_take_for_user() {
     // Called on every page flip too: the software cursor is redrawn over
     // the new frame.
     note_cursor_change();
+    let _owner = FB_OWNER.lock();
     if FB_USER_OWNED.swap(true, Ordering::AcqRel) {
         return; // already owned
     }
@@ -728,14 +833,18 @@ pub fn fb_take_for_user() {
 
 /// Hand the framebuffer back to the kernel console: re-attach the FB hook
 /// and clear the ownership flag. Idempotent — releasing when not owned is
-/// a no-op. Called when the last DRM master node closes.
-pub fn fb_release_from_user() {
+/// a no-op. Called when the last DRM master node closes, and when a VT whose
+/// text belongs on the screen comes to the foreground. True if somebody had it:
+/// the screen shows their last frame until the caller has it painted.
+pub fn fb_release_from_user() -> bool {
     note_cursor_change();
+    let _owner = FB_OWNER.lock();
     if !FB_USER_OWNED.swap(false, Ordering::AcqRel) {
-        return; // wasn't owned
+        return false; // wasn't owned
     }
     let prior = FB_USER_SAVED_HOOK.swap(0, Ordering::AcqRel);
     restore_fb_hook(prior);
+    true
 }
 
 /// Whether a userspace scanout owner currently holds the framebuffer.
@@ -946,8 +1055,8 @@ pub fn panic_sink(info: &core::panic::PanicInfo<'_>) -> ! {
     // notifier and nowhere else; the boot log deliberately does not carry
     // it. Early in the report so the fixed-size buffer cannot cut it off.
     let _ = writeln!(buf, "{}", narf_memory::kaslr::KernelOffset::current());
-    // Best-effort RBP-chain walk. Rust kernels keep frame pointers
-    // by default; each frame is `[saved_rbp, return_addr]`. Stop at
+    // Best-effort RBP-chain walk. The kernel is built with frame
+    // pointers; each frame is `[saved_rbp, return_addr]`. Stop at
     // null / unaligned / outside [0xffff_8000_0000_0000, 0xffff_ffff_ffff_ffff]
     // to avoid a fault during panic.
     #[cfg(target_arch = "x86_64")]
@@ -1000,12 +1109,11 @@ pub fn panic_sink(info: &core::panic::PanicInfo<'_>) -> ! {
             }
             rbp = next_rbp;
         }
-        // Stack-scan fallback: release builds omit frame pointers (rbp==0
-        // above), so also scan the stack from rsp for words that land in the
-        // kernel .text — approximate return addresses to symbolize with
-        // addr2line (`+off` from __text_start). Same technique as the trap
-        // handler; the only backtrace that works after a Rust panic! in a
-        // frame-pointer-less build.
+        // Stack-scan fallback for a chain that ends early (assembly, a frame
+        // that was overwritten): also scan the stack from rsp for words that
+        // land in the kernel .text — approximate return addresses to symbolize
+        // with addr2line (`+off` from __text_start). Same technique as the
+        // trap handler.
         extern "C" {
             static __text_start: u8;
             static __text_end: u8;

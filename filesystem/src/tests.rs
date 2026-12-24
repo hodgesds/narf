@@ -1338,7 +1338,9 @@ fn smoke_filesystem_devfs_console_keystrokes() -> TestResult {
 
     // The console line discipline is process-global; reset it to a clean
     // cooked state so a prior test's leftover partial line / raw-mode
-    // termios can't perturb this canonical-mode assertion.
+    // termios can't perturb this canonical-mode assertion. Keys go to the VT
+    // in the foreground: VT 1 after the reset.
+    crate::vt::__reset_for_test();
     crate::console_tty::__test_reset_cooked();
 
     let auth = bootstrap_mount_authority();
@@ -1420,6 +1422,7 @@ fn smoke_filesystem_devfs_console_poll_matches_read() -> TestResult {
     use narf_input::{init_global_ring, push_global, InputEvent, KeyCode, KeyEvent, Modifiers};
     init_global_ring(64);
     while narf_input::pop_global().is_some() {}
+    crate::vt::__reset_for_test();
     crate::console_tty::__test_reset_cooked();
     let auth = bootstrap_mount_authority();
     let _ = registry().mount(&auth, "/dev/console-test-mount", DevFs::new());
@@ -8245,8 +8248,7 @@ fn open_dev_node_for_test(name: &str) -> Option<alloc::sync::Arc<dyn crate::File
         .flatten()
 }
 
-// /dev/tty1 exists and is the singleton console tty (same tty id as
-// /dev/console) — getty@tty1 opens it. Also exercises TIOCGWINSZ + the
+// /dev/tty1 exists and is VT 1's tty — getty@tty1 opens it. Also exercises TIOCGWINSZ + the
 // TIOCSWINSZ→TIOCGWINSZ round-trip glibc's `TIOCGWINSZ`/`resize` use.
 fn smoke_devfs_tty1_is_console_and_winsize_roundtrip() -> TestResult {
     use crate::devfs_pty::{TIOCGWINSZ, TIOCSWINSZ};
@@ -8256,7 +8258,7 @@ fn smoke_devfs_tty1_is_console_and_winsize_roundtrip() -> TestResult {
         None => return TestResult::Fail("resolve /dev/tty1 failed"),
     };
     if tty1.tty_id() != Some(crate::TTY_ID_CONSOLE) {
-        return TestResult::Fail("/dev/tty1 is not the console tty");
+        return TestResult::Fail("/dev/tty1 is not VT 1's tty");
     }
     // Default TIOCGWINSZ is plausible (non-zero rows/cols).
     let mut ws: [u16; 4] = [0; 4];
@@ -8295,7 +8297,7 @@ fn smoke_console_winsize_follows_fb_text_grid() -> TestResult {
     let saved_grid = narf_console::text_grid();
     narf_console::set_text_grid_hook(crate::console_tty::grid_changed);
     narf_console::set_text_grid(480, 266);
-    let seen: alloc::vec::Vec<Option<(u16, u16)>> = ["tty1", "tty0", "ttyS0"]
+    let seen: alloc::vec::Vec<Option<(u16, u16)>> = ["tty1", "tty0", "tty7", "ttyS0"]
         .into_iter()
         .map(|name| {
             let node = open_dev_node_for_test(name)?;
@@ -8309,11 +8311,11 @@ fn smoke_console_winsize_follows_fb_text_grid() -> TestResult {
     if seen.iter().any(Option::is_none) {
         return TestResult::Fail("TIOCGWINSZ on a console node failed");
     }
-    if seen[..2].iter().any(|ws| *ws != Some((266, 480))) {
+    if seen[..3].iter().any(|ws| *ws != Some((266, 480))) {
         return TestResult::Fail("VT winsize does not follow the fb text grid");
     }
     // The serial line is not the framebuffer console: its size is its own.
-    if seen[2] != Some((24, 80)) {
+    if seen[3] != Some((24, 80)) {
         return TestResult::Fail("the fb text grid resized ttyS0");
     }
     TestResult::Pass
@@ -8427,9 +8429,11 @@ fn smoke_devfs_console_vt_kd_probes_degrade() -> TestResult {
             return TestResult::Fail("KD probe did not report Linux's boot default mode");
         }
     }
-    // VT_OPENQRY returns the first free logical VT through `int *`.
+    // VT_OPENQRY returns the first VT that nobody has open through `int *`.
     let mut open_vt: i32 = 0;
-    if tty1.ioctl(VT_OPENQRY, &mut open_vt as *mut i32 as usize) != Ok(0) || open_vt != 1 {
+    if tty1.ioctl(VT_OPENQRY, &mut open_vt as *mut i32 as usize) != Ok(0)
+        || crate::vt::openqry() != u32::try_from(open_vt).ok()
+    {
         return TestResult::Fail("VT_OPENQRY");
     }
     // A fresh VT reports the zeroed VT_AUTO mode.

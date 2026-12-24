@@ -688,6 +688,7 @@ fn main() {
         "flock_release_smoke",
         "inode_identity_smoke",
         "tty_poll_timeout_smoke",
+        "pty_write_smoke",
         "pty_wake_smoke",
         "proc_fd_magiclink_smoke",
         "pthread_sched_smoke",

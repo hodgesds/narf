@@ -147,6 +147,107 @@ kernel_test_in!(
     smoke_console_scroll_repaints_temporary_palette
 );
 
+/// Every VT has its text and cursor to itself. Output of one that is not shown
+/// paints nothing, and is on the screen once the VT is.
+fn smoke_console_each_vt_has_its_own_text() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut expected = pixels.clone();
+    let mut actual = console(&mut pixels, Pixel32::WHITE);
+    actual.write_bytes(b"AB\nCD");
+    let first = pixels.clone();
+    actual.write_vt(3, b"no screen");
+    let cells = actual.chars.len();
+    actual.add_screen(2, vec![0u8; cells]);
+    actual.write_vt(2, b"EF\nGH\nIJ\nK");
+    if pixels != first || actual.cursor() != (2, 1) {
+        return TestResult::Fail("output of a VT in the background reached the shown one");
+    }
+    actual.show(2);
+    actual.repaint_all();
+    let mut reference = console(&mut expected, Pixel32::WHITE);
+    reference.write_bytes(b"GH\nIJ\nK");
+    if pixels != expected || actual.cursor() != (1, 2) {
+        return TestResult::Fail("a VT did not come up with the text written to it");
+    }
+    actual.show(1);
+    actual.repaint_all();
+    if pixels != first || actual.cursor() != (2, 1) {
+        return TestResult::Fail("a VT's text did not survive a switch away and back");
+    }
+    // A smaller text region keeps the newest rows of every VT.
+    actual.set_reserved(GLYPH_H, 0);
+    actual.show(2);
+    actual.repaint_all();
+    let mut expected = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut reference = console(&mut expected, Pixel32::WHITE);
+    reference.set_reserved(GLYPH_H, 0);
+    reference.write_bytes(b"IJ\nK");
+    if pixels != expected || actual.cursor() != (1, 1) {
+        return TestResult::Fail("a hidden VT's text was not fitted to the new grid");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/console", smoke_console_each_vt_has_its_own_text);
+
+/// While a display driver has the pixels, the console changes none of them,
+/// neither for output nor for a switch or a new text region, and then paints the
+/// text that was written meanwhile.
+fn smoke_console_without_its_pixels_keeps_the_text() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut expected = pixels.clone();
+    let mut actual = console(&mut pixels, Pixel32::WHITE);
+    actual.write_bytes(b"AA\nBB");
+    let taken = pixels.clone();
+    actual.painting = false;
+    actual.write_bytes(b"\nCC\nDD\x08");
+    actual.show(2);
+    actual.repaint_all();
+    actual.write_bytes(b"EE");
+    actual.show(1);
+    actual.repaint_all();
+    actual.set_reserved(0, GLYPH_H);
+    if pixels != taken {
+        return TestResult::Fail("a console without its pixels drew on them");
+    }
+    actual.painting = true;
+    actual.set_reserved(0, 0);
+    let mut reference = console(&mut expected, Pixel32::WHITE);
+    reference.write_bytes(b"CC\nDD\x08");
+    if pixels != expected || actual.cursor() != (1, 1) {
+        return TestResult::Fail("the text written meanwhile was not painted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "graphics/console",
+    smoke_console_without_its_pixels_keeps_the_text
+);
+
+/// Output of the shown VT that must not be drawn (graphics mode, or a program
+/// has the framebuffer) changes its text only, and the next scroll paints all.
+fn smoke_console_undrawn_output_appears_with_the_next_scroll() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut expected = pixels.clone();
+    let mut actual = console(&mut pixels, Pixel32::WHITE);
+    actual.write_bytes(b"AA\nAA\nAA");
+    let drawn = pixels.clone();
+    actual.write_vt(1, b"\nBB");
+    if pixels != drawn {
+        return TestResult::Fail("undrawn output changed the screen");
+    }
+    actual.write_byte(b'\n');
+    let mut reference = console(&mut expected, Pixel32::WHITE);
+    reference.write_bytes(b"AA\nBB\n");
+    if pixels != expected || actual.cursor() != (0, 2) {
+        return TestResult::Fail("undrawn output was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "graphics/console",
+    smoke_console_undrawn_output_appears_with_the_next_scroll
+);
+
 fn smoke_console_set_reserved_keeps_newest_rows() -> TestResult {
     let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
     let mut con = console(&mut pixels, Pixel32::WHITE);

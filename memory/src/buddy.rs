@@ -749,8 +749,7 @@ mod audit {
     use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
     /// Source location of the most recent `free_frame` call, captured via
-    /// `#[track_caller]` (the kernel is `-fomit-frame-pointer`, so the
-    /// panic backtrace is empty — this names the bad free's call site).
+    /// `#[track_caller]`: names the bad free's call site without a backtrace.
     static LAST_FREE_LOC: AtomicPtr<Location<'static>> = AtomicPtr::new(core::ptr::null_mut());
 
     pub fn set_free_loc(loc: &'static Location<'static>) {
