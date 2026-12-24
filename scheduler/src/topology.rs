@@ -270,6 +270,9 @@ pub struct SchedTopology {
     distance: [AtomicU8; MAX_NODES * MAX_NODES],
     /// Linux `node_reclaim_distance`; zero for `RECLAIM_DISTANCE`.
     reclaim_distance: AtomicU32,
+    /// The CPUs whose last-level cache is known, and those whose NUMA node is.
+    with_llc: AtomicCpuMask,
+    with_node: AtomicCpuMask,
     /// Every CPU that ever called [`Self::register`]: with the firmware's
     /// CPU count, bounds the scans that would otherwise walk all
     /// `MAX_CPUS` ids.
@@ -372,6 +375,8 @@ impl SchedTopology {
             node_id: [const { AtomicU32::new(0) }; MAX_CPUS],
             distance: [const { AtomicU8::new(0) }; MAX_NODES * MAX_NODES],
             reclaim_distance: AtomicU32::new(0),
+            with_llc: AtomicCpuMask::new(),
+            with_node: AtomicCpuMask::new(),
             registered: AtomicCpuMask::new(),
             priority: [const { AtomicI32::new(0) }; MAX_CPUS],
             shared: [const {
@@ -438,6 +443,9 @@ impl SchedTopology {
             self.smt_present.store(true, Ordering::Release);
         }
         link(&self.llc_id, &self.llc, cpu, llc);
+        if !self.llc_span(cpu).is_empty() {
+            self.with_llc.set(cpu, Ordering::Release);
+        }
     }
 
     /// Rebuild every CPU's NUMA node span from `node_of`.
@@ -464,6 +472,8 @@ impl SchedTopology {
                 .and_then(|node| spans.iter().find(|(n, _)| *n == node))
                 .map_or(CpuMask::EMPTY, |(_, span)| *span);
             mask.store(&span, Ordering::Release);
+            self.with_node
+                .assign(cpu, !span.is_empty(), Ordering::Release);
             let id = node_of(cpu).and_then(|node| node.checked_add(1));
             self.node_id[cpu].store(id.unwrap_or(0), Ordering::Release);
         }
@@ -555,6 +565,33 @@ impl SchedTopology {
         self.node
             .get(cpu)
             .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
+    }
+
+    /// Linux `cpumask_of_node(cpu_to_node(cpu))`. Linux gives a CPU that the
+    /// firmware left out some node (`numa_init_array`); here all of those count
+    /// as one node, as [`Self::node_distance`] has it.
+    #[inline]
+    pub(crate) fn node_peers(&self, cpu: usize) -> CpuMask {
+        let node = self.node_span(cpu);
+        if node.is_empty() {
+            CpuMask::FULL.and_not(&self.with_node.load(Ordering::Relaxed))
+        } else {
+            node
+        }
+    }
+
+    /// Linux `cpu_coregroup_mask(cpu)` (drivers/base/arch_topology.c): the CPUs
+    /// of its last-level cache. Where no cache is known that is the node, or
+    /// what is left of it without the CPUs of known caches.
+    #[inline]
+    pub(crate) fn llc_peers(&self, cpu: usize) -> CpuMask {
+        let llc = self.llc_span(cpu);
+        if llc.is_empty() {
+            self.node_peers(cpu)
+                .and_not(&self.with_llc.load(Ordering::Relaxed))
+        } else {
+            llc
+        }
     }
 
     /// The CPUs one multi-core balance pass spreads over (Linux: the span of
@@ -1121,6 +1158,8 @@ impl SchedTopology {
             distance.store(0, Ordering::SeqCst);
         }
         self.reclaim_distance.store(0, Ordering::SeqCst);
+        self.with_llc.store(&CpuMask::EMPTY, Ordering::SeqCst);
+        self.with_node.store(&CpuMask::EMPTY, Ordering::SeqCst);
         self.registered.store(&CpuMask::EMPTY, Ordering::SeqCst);
         for priority in &self.priority {
             priority.store(0, Ordering::SeqCst);

@@ -1490,7 +1490,9 @@ pub struct TaskSpec {
   room, the one with the lowest load. It stays in its own group when no other
   is better, and across nodes also while the imbalance is at most two CPUs and
   the node runs no more than `imb_numa_nr` tasks (an eighth of a node with one
-  cache, else its number of caches); a node on which NUMA balancing found most
+  cache, else its number of caches). CPUs without a known cache count as one
+  cache per node (`cpu_coregroup_mask`), and those that the firmware names no
+  node for as one node, at `REMOTE_DISTANCE` from the others; a node on which NUMA balancing found most
   of the task's memory is taken, or kept, while there is room. In a group
   (`sched_balance_find_dst_group_cpu`) it takes a CPU that only has
   `SCHED_IDLE` tasks, else the idle CPU with the lowest exit latency, else the

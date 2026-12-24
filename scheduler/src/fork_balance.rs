@@ -166,7 +166,7 @@ impl Request<'_> {
     fn each_node(&self, f: &mut dyn FnMut(usize, &CpuMask)) {
         let mut rest = self.domain;
         while let Some(cpu) = rest.first() {
-            let node = self.topology.node_span(cpu).with(cpu);
+            let node = self.topology.node_peers(cpu).with(cpu);
             f(cpu, &node);
             rest = rest.and_not(&node);
         }
@@ -201,11 +201,10 @@ impl Request<'_> {
     fn span(&self, cpu: usize, level: Level) -> CpuMask {
         let mut span = self.topology.smt_mask(cpu);
         if level != Level::Smt {
-            span |= self.topology.llc_span(cpu);
+            span |= self.topology.llc_peers(cpu);
         }
         if matches!(level, Level::Node | Level::Numa(_)) {
-            let node = self.topology.node_span(cpu);
-            span |= if node.is_empty() { CpuMask::FULL } else { node };
+            span |= self.topology.node_peers(cpu);
         }
         if let Level::Numa(distance) = level {
             span |= self.nodes_within(cpu, distance);
@@ -523,6 +522,62 @@ mod tests {
             run_queue: &queues,
         })
     }
+
+    /// Without a cache identity the node counts as the cache
+    /// (`cpu_coregroup_mask`): the imbalance allowed between nodes is an eighth
+    /// of the node, not one task per CPU.
+    fn smoke_sched_fork_balance_without_cache_identities() -> TestResult {
+        const ALL: u64 = 0xffff;
+        MODEL.__reset_for_test();
+        for cpu in 0..16usize {
+            MODEL.register(cpu, None, None);
+        }
+        MODEL.set_nodes(|cpu| (cpu < 16).then_some(cpu as u32 / 8));
+        MODEL.set_node_distances(|from, to| if from == to { 10 } else { 20 });
+        if place(0, 0b1, CpuMask::FULL, ALL) != 8 {
+            return TestResult::Fail("the second task did not go to the idle node");
+        }
+        let node = CpuMask::from_u64(0xff);
+        if place(0, 0b1, node, ALL) != 1 {
+            return TestResult::Fail("the second task did not find an idle CPU on its node");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_without_cache_identities
+    );
+
+    /// CPUs that the firmware's table leaves out are a node of their own, for
+    /// the span and the distance alike.
+    fn smoke_sched_fork_balance_with_cpus_outside_the_srat() -> TestResult {
+        const ALL: u64 = 0xff;
+        MODEL.__reset_for_test();
+        for cpu in 0..8usize {
+            MODEL.register(cpu, None, None);
+        }
+        MODEL.set_nodes(|cpu| (cpu < 4).then_some(0));
+        MODEL.set_node_distances(|_, _| 10);
+        if MODEL.node_peers(5) != CpuMask::FULL.and_not(&CpuMask::from_u64(0xf))
+            || MODEL.node_peers(1) != CpuMask::from_u64(0xf)
+        {
+            return TestResult::Fail("the CPUs without a node are not one group");
+        }
+        if place(5, 0, CpuMask::FULL, ALL) != 5 || place(0, 0, CpuMask::FULL, ALL) != 0 {
+            return TestResult::Fail("a task left an idle CPU");
+        }
+        if place(5, 1 << 5, CpuMask::FULL, ALL) >= 4 {
+            return TestResult::Fail("a CPU without a node did not reach the known node");
+        }
+        if place(0, 0b1, CpuMask::FULL, ALL) < 4 {
+            return TestResult::Fail("the known node did not reach the CPUs without one");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_with_cpus_outside_the_srat
+    );
 
     /// A level of one group chooses nothing, so it reads no queue: a search
     /// over one node with one cache looks at each CPU once.
