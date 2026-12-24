@@ -80,6 +80,8 @@ pub const NFT_MSG_DESTROYFLOWTABLE: u16 = 32;
 pub const NFT_MSG_GETSETELEM_RESET: u16 = 33;
 
 pub(crate) const NFTA_GEN_ID: usize = 1;
+const NFTA_GEN_PROC_PID: usize = 2;
+const NFTA_GEN_PROC_NAME: usize = 3;
 /// The type of every entry of a list of expressions or set elements.
 pub(crate) const NFTA_LIST_ELEM: usize = 1;
 
@@ -504,8 +506,15 @@ fn find_set<'a>(
     set: Option<&[u8]>,
     id: Option<&[u8]>,
 ) -> Result<&'a Arc<NftSet>, i32> {
-    if let Some(set) = table.find_set(name(set)?) {
-        return Ok(set);
+    match name(set) {
+        Ok(name) => {
+            if let Some(set) = table.find_set(name) {
+                return Ok(set);
+            }
+        }
+        // A set that this batch made may go by its number alone.
+        Err(errno) if id.is_none() => return Err(errno),
+        Err(_) => {}
     }
     be32(id)
         .and_then(|id| ids.get(&id))
@@ -636,7 +645,10 @@ impl Reader<'_> {
                     to,
                 })
             }
-            "bitwise" => self.bitwise(parse(raw, &[NONE, NUM, NUM, NUM, NEST, NEST, NUM, NEST])?),
+            "bitwise" => {
+                let policy = [NONE, NUM, NUM, NUM, NEST, NEST, NUM, NEST, NUM];
+                self.bitwise(parse(raw, &policy)?)
+            }
             "byteorder" => {
                 // NFTA_BYTEORDER_SREG, _DREG, _OP, _LEN, _SIZE.
                 let attrs: ExprAttrs<'_> =
@@ -663,7 +675,17 @@ impl Reader<'_> {
             }
             "lookup" => self.lookup(parse(
                 raw,
-                &[NONE, Pol::Str(NAME_LEN), NUM, NUM, NUM, NUM, NONE, NONE],
+                // `NFT_LOOKUP_F_INV` is the one flag.
+                &[
+                    NONE,
+                    Pol::Str(NAME_LEN),
+                    NUM,
+                    NUM,
+                    NUM,
+                    Pol::Mask(1),
+                    NONE,
+                    NONE,
+                ],
             )?),
             "counter" => {
                 // NFTA_COUNTER_BYTES, NFTA_COUNTER_PACKETS.
@@ -756,8 +778,8 @@ impl Reader<'_> {
     }
 
     /// `nft_bitwise_init`: NFTA_BITWISE_SREG, _DREG, _LEN, _MASK, _XOR, _OP,
-    /// _DATA.
-    fn bitwise(&mut self, attrs: ExprAttrs<'_>) -> Result<Expr, i32> {
+    /// _DATA, _SREG2.
+    fn bitwise(&mut self, attrs: Attrs<'_, 9>) -> Result<Expr, i32> {
         let len = be32_up_to(attrs[3], 0xff)? as usize;
         let sreg = self.load(attrs[1], len)?;
         let dreg = self.store(attrs[2], len)?;
@@ -768,7 +790,7 @@ impl Reader<'_> {
             // Only `NFT_BITWISE_MASK_XOR`.
             return Err(EOPNOTSUPP);
         }
-        if attrs[7].is_some() {
+        if attrs[7].is_some() || attrs[8].is_some() {
             return Err(EINVAL);
         }
         let (mask, xor) = (data(attrs[4])?, data(attrs[5])?);
@@ -790,7 +812,6 @@ impl Reader<'_> {
         }
         let set = find_set(self.table, self.ids, attrs[1], attrs[4])?;
         let sreg = self.load(attrs[2], set.key_len as usize)?;
-        // `NFT_LOOKUP_F_INV`.
         let invert = be32(attrs[5]).unwrap_or(0) & 1 != 0;
         let is_map = set.flags & NFT_SET_MAP != 0;
         let dreg = match attrs[3] {
@@ -1079,12 +1100,13 @@ impl Transaction {
             NFT_MSG_DELSET => self.del_set(message),
             NFT_MSG_NEWSETELEM => self.new_elements(message),
             NFT_MSG_DELSETELEM => self.del_elements(message),
-            // `NFT_MSG_DESTROY*`: what is not there needs no deleting.
-            NFT_MSG_DESTROYTABLE => found(self.del_table(message)),
-            NFT_MSG_DESTROYCHAIN => found(self.del_chain(message)),
-            NFT_MSG_DESTROYRULE => found(self.del_rule(message)),
-            NFT_MSG_DESTROYSET => found(self.del_set(message)),
-            NFT_MSG_DESTROYSETELEM => found(self.del_elements(message)),
+            // `NFT_MSG_DESTROY*`: what is not there needs no deleting. The
+            // table, and the set of an element, have to be.
+            NFT_MSG_DESTROYTABLE => self.del_table(message),
+            NFT_MSG_DESTROYCHAIN => self.del_chain(message),
+            NFT_MSG_DESTROYRULE => self.del_rule(message),
+            NFT_MSG_DESTROYSET => self.del_set(message),
+            NFT_MSG_DESTROYSETELEM => self.del_elements(message),
             NFT_MSG_NEWOBJ
             | NFT_MSG_DELOBJ
             | NFT_MSG_DESTROYOBJ
@@ -1152,12 +1174,12 @@ impl Transaction {
                     None => wanted == Some(table.name.as_str()),
                 }
         };
-        let table = self
-            .ruleset
-            .tables()
-            .iter()
-            .find(|table| is_it(table))
-            .ok_or(ENOENT)?;
+        let table = self.ruleset.tables().iter().find(|table| is_it(table));
+        let table = match table {
+            Some(table) => table,
+            None if message.kind == NFT_MSG_DESTROYTABLE => return Ok(()),
+            None => return Err(ENOENT),
+        };
         if message.flags & NLM_F_NONREC != 0 && !(table.chains.is_empty() && table.sets.is_empty())
         {
             return Err(EBUSY);
@@ -1250,7 +1272,7 @@ impl Transaction {
             table.chain_mut(handle).ok_or(ENOENT)?.policy = policy;
         }
         if let Some(name) = new_name {
-            table.rename_chain(handle, name);
+            table.rename_chain(handle, name).ok_or(ENOMEM)?;
         }
         Ok(())
     }
@@ -1265,8 +1287,15 @@ impl Transaction {
                 .chain_index(handle)
                 .and_then(|index| table.chains.get(index)),
             None => table.find_chain(name(attrs[NFTA_CHAIN_NAME])?),
+        };
+        let chain = match chain {
+            Some(chain) => chain,
+            None if message.kind == NFT_MSG_DESTROYCHAIN => return Ok(()),
+            None => return Err(ENOENT),
+        };
+        if message.kind == NFT_MSG_DESTROYCHAIN && attrs[NFTA_CHAIN_HOOK].is_some() {
+            return Err(EOPNOTSUPP);
         }
-        .ok_or(ENOENT)?;
         if chain.jumps != 0 || (message.flags & NLM_F_NONREC != 0 && !chain.rules.is_empty()) {
             return Err(EBUSY);
         }
@@ -1375,11 +1404,17 @@ impl Transaction {
                 }
             }
         } else {
-            let chain = table
-                .find_chain(name(attrs[NFTA_RULE_CHAIN])?)
-                .ok_or(ENOENT)?;
+            let destroy = message.kind == NFT_MSG_DESTROYRULE;
+            let chain = match table.find_chain(name(attrs[NFTA_RULE_CHAIN])?) {
+                Some(chain) => chain,
+                None if destroy => return Ok(()),
+                None => return Err(ENOENT),
+            };
             let index = if let Some(handle) = be64(attrs[NFTA_RULE_HANDLE]) {
-                Some(rule_position(chain, handle)?)
+                match rule_position(chain, handle) {
+                    Err(ENOENT) if destroy => return Ok(()),
+                    position => Some(position?),
+                }
             } else if let Some(id) = be32(attrs[NFTA_RULE_ID]) {
                 Some(rule_by_id(table, chain, rules, id)?)
             } else {
@@ -1419,18 +1454,23 @@ impl Transaction {
             if message.flags & NLM_F_REPLACE != 0 || existing.is_anonymous() {
                 return Err(EOPNOTSUPP);
             }
-            // `nft_set_is_same`.
+            // `nft_set_is_same`; how large it may be, and what it is to be
+            // fast at, may differ.
             let same = existing.flags == set.flags
                 && existing.key_type == set.key_type
                 && existing.key_len == set.key_len
                 && existing.data_type == set.data_type
                 && existing.data_len == set.data_len
-                && existing.size == set.size
-                && existing.policy == set.policy;
+                && existing.fields == set.fields;
             if !same {
                 return Err(EEXIST);
             }
-            sets.insert(id, (table.handle, existing.handle));
+            let handle = existing.handle;
+            if set.size != 0 && set.size != existing.size {
+                // `nft_trans_set_size`.
+                table.set_mut(handle).ok_or(ENOENT)?.size = set.size;
+            }
+            sets.insert(id, (table.handle, handle));
             return Ok(());
         }
         if message.flags & NLM_F_CREATE == 0 {
@@ -1462,8 +1502,12 @@ impl Transaction {
         let set = match be64(attrs[NFTA_SET_HANDLE]) {
             Some(handle) => crate::nft_expr::find_set(&table.sets, handle),
             None => table.find_set(name(attrs[NFTA_SET_NAME])?),
-        }
-        .ok_or(ENOENT)?;
+        };
+        let set = match set {
+            Some(set) => set,
+            None if message.kind == NFT_MSG_DESTROYSET => return Ok(()),
+            None => return Err(ENOENT),
+        };
         if set.bindings != 0 || (message.flags & NLM_F_NONREC != 0 && !set.elements.is_empty()) {
             return Err(EBUSY);
         }
@@ -1538,14 +1582,6 @@ impl Transaction {
         }
         table.uncount_elements(gone.iter());
         Ok(())
-    }
-}
-
-/// The result of `NFT_MSG_DESTROY*` from that of `NFT_MSG_DEL*`.
-fn found(result: Result<(), i32>) -> Result<(), i32> {
-    match result {
-        Err(ENOENT) => Ok(()),
-        result => result,
     }
 }
 
@@ -2207,7 +2243,14 @@ pub(crate) enum Answer {
 }
 
 /// Answer a `NFT_MSG_GET*` request (the other entries of `nf_tables_cb`).
-pub(crate) fn get(ruleset: Ruleset, message: Message<'_>, seq: u32) -> Result<Answer, i32> {
+///
+/// `asker` is the task that asks, its pid and name.
+pub(crate) fn get(
+    ruleset: Ruleset,
+    message: Message<'_>,
+    seq: u32,
+    asker: impl FnOnce() -> (u32, String),
+) -> Result<Answer, i32> {
     let dump = message.flags & NLM_F_DUMP != 0;
     let family = message.family;
     let listing = Listing {
@@ -2222,6 +2265,9 @@ pub(crate) fn get(ruleset: Ruleset, message: Message<'_>, seq: u32) -> Result<An
             // `nf_tables_fill_gen_info`. It has no dump.
             let mut body = listing.body(NFPROTO_UNSPEC);
             put_be32(&mut body, NFTA_GEN_ID, ruleset.generation());
+            let (pid, comm) = asker();
+            put_be32(&mut body, NFTA_GEN_PROC_PID, pid);
+            put_name(&mut body, NFTA_GEN_PROC_NAME, &comm);
             out.push(listing.message(NFT_MSG_NEWGEN, &body));
             return Ok(Answer::Messages(out));
         }

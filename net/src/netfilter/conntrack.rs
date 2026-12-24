@@ -505,6 +505,7 @@ pub struct ConntrackSnapshot<A = [u8; 4]> {
     pub reply_dst: A,
     pub reply_sport: u16,
     pub reply_dport: u16,
+    pub seen_reply: bool,
     pub assured: bool,
     pub use_count: u32,
 }
@@ -612,7 +613,9 @@ fn snapshot_entry<A: Address>(e: &ConntrackEntry<A>, now: u64) -> ConntrackSnaps
         super::L4Proto::Udp => "udp",
         super::L4Proto::Icmp => "icmp",
         super::L4Proto::Other(ICMPV6) => "icmpv6",
-        super::L4Proto::Other(_) => "other",
+        super::L4Proto::Other(47) => "gre",
+        super::L4Proto::Other(132) => "sctp",
+        super::L4Proto::Other(_) => "unknown",
     };
     let state_str = match (l4_name, e.state, e.tcp_state) {
         ("tcp", _, Some(TcpCtState::SynSent)) => "SYN_SENT",
@@ -645,6 +648,7 @@ fn snapshot_entry<A: Address>(e: &ConntrackEntry<A>, now: u64) -> ConntrackSnaps
         reply_dst: e.reply.dst_ip,
         reply_sport: e.reply.src_port,
         reply_dport: e.reply.dst_port,
+        seen_reply: e.seen_reply,
         assured: e.assured,
         use_count: 1,
     }
@@ -858,11 +862,11 @@ fn quoted_tuple<A: Address>(packet: &[u8], tuple: &Tuple<A>) -> Option<Tuple<A>>
 }
 
 /// Whether an IPv6 packet is one that has no connection by design
-/// (`noct_valid_new` in `nf_conntrack_icmpv6_error`): multicast listener and
-/// neighbour discovery. `ct state` is `untracked` for it.
+/// (`noct_valid_new` in `nf_conntrack_icmpv6_error`): multicast listener,
+/// neighbour and multicast router discovery. `ct state` is `untracked` for it.
 pub(super) fn is_untracked_ipv6(packet: &[u8]) -> bool {
     whole_tuple::<[u8; 16]>(packet).is_some_and(|tuple| {
-        tuple.proto == ICMPV6 && matches!(tuple.src_port >> 8, 130..=136 | 143)
+        tuple.proto == ICMPV6 && matches!(tuple.src_port >> 8, 130..=136 | 143 | 151 | 152)
     })
 }
 

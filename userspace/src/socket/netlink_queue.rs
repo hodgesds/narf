@@ -12,6 +12,7 @@
 use super::{skb_truesize, SockError, SocketFile, SocketState, AF_NETLINK};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
@@ -114,6 +115,12 @@ impl Sender for CurrentTask {
                 return guard;
             }
         }
+    }
+
+    fn task(&self) -> (u32, String) {
+        let task = crate::handlers::current_task_id();
+        let name = crate::handlers::proc_comm_of_task(task).unwrap_or_default();
+        (crate::handlers::linux_tid_for_task(task) as u32, name)
     }
 }
 

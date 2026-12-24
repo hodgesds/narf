@@ -763,6 +763,7 @@ fn conntrack_adapter(
             reply_dst: c.reply_dst.into(),
             reply_sport: c.reply_sport,
             reply_dport: c.reply_dport,
+            seen_reply: c.seen_reply,
             assured: c.assured,
             use_count: c.use_count,
         }

@@ -1612,3 +1612,75 @@ fn nft_check_reports_jumps() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_check_reports_jumps);
+
+/// `nf_tables_del*`: `NFT_MSG_DESTROY*` passes over what is not there, but not
+/// a table or a set that would hold it.
+fn nft_destroy_needs_the_table() -> TestResult {
+    let nft = Nft::with_input(0x7566_7732);
+    // The first attribute names the table "t"; make that "x".
+    let gone = |mut attrs: Attrs| {
+        attrs.0[4] = b'x';
+        attrs
+    };
+    let one = elements("none", 0, &[element(&[0, 1])]);
+    for (kind, attrs, without_table) in [
+        (NFT_MSG_DESTROYTABLE, Attrs::new().str(1, "t2"), 0),
+        (NFT_MSG_DESTROYCHAIN, chain("none", None, None), ENOENT),
+        (NFT_MSG_DESTROYRULE, rule("none", &[]), ENOENT),
+        (
+            NFT_MSG_DESTROYRULE,
+            rule("in", &[]).num64(NFTA_RULE_HANDLE, 99),
+            ENOENT,
+        ),
+        (NFT_MSG_DESTROYSET, set("none", 1, 0, 2), ENOENT),
+    ] {
+        kt_assert_eq!(nft.call(kind, 0, &attrs), 0);
+        kt_assert_eq!(nft.call(kind, 0, &gone(attrs)), without_table);
+    }
+    kt_assert_eq!(nft.call(NFT_MSG_DESTROYSETELEM, 0, &one), ENOENT);
+    kt_assert_eq!(nft.state().1, 1);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_destroy_needs_the_table);
+
+/// `nf_tables_newset` for a set that is there: it may get another size, not
+/// other keys. Its elements may go by the number that the batch gave it
+/// (`nft_set_lookup_global`).
+fn nft_named_set_again() -> TestResult {
+    let nft = Nft::with_input(0x7566_7733);
+    let sized = |id: u32, size: u32| {
+        set("s", id, 0, 2).nest(NFTA_SET_DESC, Attrs::new().num(NFTA_SET_DESC_SIZE, size))
+    };
+    let keys: Vec<Attrs> = (0..3u16).map(|n| element(&n.to_be_bytes())).collect();
+    kt_assert_eq!(nft.call(NFT_MSG_NEWSET, NLM_F_CREATE, &sized(1, 2)), 0);
+    let three = elements("s", 0, &keys);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWSETELEM, 0, &three), ENFILE);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWSET, NLM_F_EXCL, &sized(1, 3)), EEXIST);
+    let mut list = Attrs::new();
+    for key in &keys {
+        list = list.nest(NFTA_LIST_ELEM, key.clone());
+    }
+    let by_number = Attrs::new()
+        .str(NFTA_SET_ELEM_LIST_TABLE, "t")
+        .num(NFTA_SET_ELEM_LIST_SET_ID, 9)
+        .nest(NFTA_SET_ELEM_LIST_ELEMENTS, list);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWSETELEM, 0, &by_number), ENOENT);
+    let sent = nft.send(&[
+        (NFT_MSG_NEWSET, NLM_F_CREATE, sized(9, 3)),
+        (NFT_MSG_NEWSETELEM, 0, by_number),
+    ]);
+    kt_assert!(sent.is_empty());
+    kt_assert_eq!(
+        nft.call(NFT_MSG_NEWSET, NLM_F_CREATE, &set("s", 1, 0, 4)),
+        EEXIST
+    );
+    // `NFTA_LOOKUP_FLAGS` has one flag.
+    let flagged = |flags: u32| {
+        let lookup = Attrs::new().str(1, "s").num(2, 1).num(5, flags);
+        rule("in", &[load(2, 2, 2), expr("lookup", lookup)])
+    };
+    kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, APPEND, &flagged(1)), 0);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, APPEND, &flagged(2)), EINVAL);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_named_set_again);

@@ -441,15 +441,18 @@ impl Table {
         Some(chain)
     }
 
-    /// Give the chain with `handle` a name that no other has.
-    pub fn rename_chain(&mut self, handle: u64, name: &str) {
-        let Some(chain) = self.chain_mut(handle) else {
-            return;
-        };
+    /// Give the chain with `handle` a name that no other has. `None` when the
+    /// memory cgroup has no room for it.
+    pub fn rename_chain(&mut self, handle: u64, name: &str) -> Option<()> {
+        let chain = self.chain_mut(handle)?;
         let old = core::mem::replace(&mut chain.name, name.into());
+        if !chain.charge() {
+            return None;
+        }
         let names = Arc::make_mut(&mut self.chain_names);
         names.remove(old.as_str());
         names.insert(name.into(), handle);
+        Some(())
     }
 
     /// Where the chain with `handle` is.

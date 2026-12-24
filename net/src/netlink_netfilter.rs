@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_lib::mutex::{Mutex, MutexGuard};
@@ -84,6 +85,9 @@ pub trait Sender {
 
     /// `mutex_lock`.
     fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()>;
+
+    /// `task_pid_nr` and `get_task_comm`.
+    fn task(&self) -> (u32, String);
 }
 
 pub(crate) fn align(len: usize) -> usize {
@@ -204,7 +208,7 @@ fn encode_entry<A: Address + AsRef<[u8]>>(
     );
     push_attr(&mut body, CTA_TUPLE_REPLY | NLA_F_NESTED, &reply);
     let mut status = IPS_CONFIRMED;
-    if entry.state != "NEW" {
+    if entry.seen_reply {
         status |= IPS_SEEN_REPLY;
     }
     if entry.assured {
@@ -469,7 +473,11 @@ pub fn refuse(request: &[u8], errno: i32) -> Vec<Vec<u8>> {
 }
 
 /// `nfnetlink_rcv_msg`: the answer to a message outside a batch.
-fn answer_message(net_ns_id: u64, request: &Request<'_>) -> Result<Answer, i32> {
+fn answer_message(
+    net_ns_id: u64,
+    request: &Request<'_>,
+    sender: &dyn Sender,
+) -> Result<Answer, i32> {
     let Some(message) = request.message() else {
         return Ok(Answer::Messages(Vec::new()));
     };
@@ -477,7 +485,8 @@ fn answer_message(net_ns_id: u64, request: &Request<'_>) -> Result<Answer, i32> 
         // Changes are taken in a batch only (`NFNL_CB_BATCH`).
         NFNL_SUBSYS_NFTABLES => {
             let (_, ruleset) = with_ruleset(net_ns_id, Filter::fork);
-            Ok(match netlink_nft::get(ruleset, message, request.seq)? {
+            let answer = netlink_nft::get(ruleset, message, request.seq, || sender.task())?;
+            Ok(match answer {
                 netlink_nft::Answer::Messages(messages) => Answer::Messages(messages),
                 netlink_nft::Answer::Dump(dump) => {
                     Answer::dump(request.seq, Listed::Nftables(dump))
@@ -758,7 +767,7 @@ pub fn answer(
     // `netlink_rcv_skb`.
     let mut replies = Vec::new();
     if first.flags & NLM_F_REQUEST != 0 && first.kind >= NLMSG_MIN_TYPE {
-        match answer_message(net_ns_id, &first) {
+        match answer_message(net_ns_id, &first, sender) {
             Ok(Answer::Messages(messages)) => replies = messages,
             // It ends with NLMSG_DONE, not with an acknowledgement
             // (`netlink_dump_start`).
@@ -792,6 +801,10 @@ impl Sender for Alone {
             }
             core::hint::spin_loop();
         }
+    }
+
+    fn task(&self) -> (u32, String) {
+        (7, String::from("alone"))
     }
 }
 
