@@ -171,6 +171,10 @@ impl Table {
         if let Some(s) = self.sessions.get_mut(usize::from(tid)) {
             *s = None;
         }
+        self.cancel(tid);
+    }
+    /// Retire this TID's proposal, but leave its live session alone.
+    pub(super) fn cancel(&mut self, tid: u8) {
         self.controls.retain_mut(|c| {
             if c.bytes.len() == 33 && (c.bytes[29] >> 2) & 15 == tid {
                 if !c.sent {
