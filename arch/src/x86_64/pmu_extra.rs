@@ -3,6 +3,7 @@
 // Linux sources for portions of this file:
 // - arch/x86/events/msr.c (GPL-2.0)
 // - arch/x86/events/probe.c (GPL-2.0)
+// - arch/x86/events/rapl.c (GPL-2.0-only)
 //   Derived work from Linux v7.3
 // Modified for NARF, 2026-12-24. The registers behind the `msr` PMU, how their
 // values become counts, and the probe for them are adapted from those files.
@@ -63,6 +64,9 @@ pub enum FreeUnit {
     Low32,
     /// IA32_THERM_STATUS: the count is the margin it shows now.
     ThermalMargin,
+    /// An energy register: its low 32 bits count units that are
+    /// `1 << shift` times the 2^-32 J of the event's count (`rapl_scale`).
+    Energy { shift: u8 },
 }
 
 /// A register that counts whether an event looks or not.
@@ -87,7 +91,36 @@ impl FreeCounter {
             FreeUnit::Full => now.wrapping_sub(prev),
             FreeUnit::Low32 => now.wrapping_sub(prev) as i32 as u64,
             FreeUnit::ThermalMargin => thermal_margin(now).wrapping_sub(prev),
+            // rapl_event_update: "not all hw sign-extends above the physical
+            // width of the count".
+            FreeUnit::Energy { shift } => ((now.wrapping_sub(prev) as i32 as i64) << shift) as u64,
         }
+    }
+}
+
+/// The most events that a [`FreeEvents`] has numbers for.
+const FREE_EVENTS: usize = 8;
+
+/// The events that a PMU of such registers has on this machine, by number
+/// (`attr.config`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FreeEvents([Option<FreeCounter>; FREE_EVENTS]);
+
+impl FreeEvents {
+    pub const NONE: Self = Self([None; FREE_EVENTS]);
+
+    pub fn set(&mut self, number: usize, counter: FreeCounter) {
+        if let Some(event) = self.0.get_mut(number) {
+            *event = Some(counter);
+        }
+    }
+
+    pub fn get(&self, number: u64) -> Option<FreeCounter> {
+        *self.0.get(usize::try_from(number).ok()?)?
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
     }
 }
 
@@ -105,6 +138,20 @@ const fn thermal_margin(status: u64) -> u64 {
 pub enum ExtraEvent {
     Free(FreeCounter),
     Ibs(IbsEvent),
+}
+
+impl ExtraEvent {
+    /// Whether the counter can wrap between two looks at it that nobody asks
+    /// for, so that something has to look every now and then.
+    pub const fn wraps(&self) -> bool {
+        matches!(
+            self,
+            Self::Free(FreeCounter {
+                unit: FreeUnit::Energy { .. },
+                ..
+            })
+        )
+    }
 }
 
 /// What such an event has while it counts.
@@ -262,9 +309,38 @@ mod tests {
                 return TestResult::Fail("the thermal margin is not what the register shows");
             }
         }
+        // 2^-16 J a unit, over the end of the 32 bits.
+        let energy = FreeUnit::Energy { shift: 16 };
+        let energy = FreeCounter {
+            source: FreeSource::Tsc,
+            unit: energy,
+        };
+        if energy.delta(0xffff_fffe, 3) != 5 << 16 || energy.delta(7, 7) != 0 {
+            return TestResult::Fail("an energy register's units are not 2^-32 J");
+        }
         TestResult::Pass
     }
     kernel_test_in!("arch/pmu_extra", smoke_msr_event_deltas);
+
+    fn smoke_free_event_numbers() -> TestResult {
+        let mut events = FreeEvents::NONE;
+        let counter = MsrEvent::Tsc.counter();
+        if !events.is_empty() {
+            return TestResult::Fail("no events are some");
+        }
+        events.set(2, counter);
+        events.set(FREE_EVENTS, counter);
+        if events.is_empty()
+            || events.get(2) != Some(counter)
+            || events.get(1).is_some()
+            || events.get(FREE_EVENTS as u64).is_some()
+            || events.get(u64::MAX).is_some()
+        {
+            return TestResult::Fail("an event is not found by its number alone");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/pmu_extra", smoke_free_event_numbers);
 
     /// `enum perf_msr_id`.
     fn smoke_msr_event_ids() -> TestResult {

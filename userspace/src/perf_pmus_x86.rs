@@ -3,6 +3,7 @@
 // Linux sources for portions of this file:
 // - arch/x86/events/amd/ibs.c (GPL-2.0-only)
 // - arch/x86/events/msr.c (GPL-2.0)
+// - arch/x86/events/rapl.c (GPL-2.0-only)
 // - kernel/events/core.c (GPL-2.0)
 //   Derived work from Linux v7.3
 // Modified for NARF, 2026-12-24. The PMUs' names, attributes and event_init
@@ -16,18 +17,27 @@
 use alloc::string::String;
 use alloc::vec;
 
-use narf_arch::x86_64::pmu_extra::{self, MsrEvent};
+use narf_arch::x86_64::pmu_extra::{self, FreeEvents, MsrEvent};
 use narf_arch::x86_64::pmu_ibs::{self, IbsModel, IbsRequest, IbsUnit};
 use narf_lib::perf_pmu::{self, Pmu, PmuAttr, PmuCaps, PmuContext, PmuDescription};
 use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUDE_HOST, PERF_COUNT_HW_CPU_CYCLES};
 
 use super::super::*;
+use scope::Scope;
+
+#[path = "perf_pmu_scope.rs"]
+mod scope;
+#[path = "perf_pmu_update.rs"]
+mod update;
 
 /// The `event_init` of a registered PMU.
 #[derive(Clone, Copy, Debug)]
 enum Driver {
     Ibs(IbsUnit, IbsModel),
     Msr,
+    /// `power`, `power_core`: registers that count by themselves and that CPUs
+    /// share.
+    Shared(FreeEvents),
 }
 
 static DRIVERS: IrqSafeSpinLock<Vec<(Arc<Pmu>, Driver)>> = IrqSafeSpinLock::new(Vec::new());
@@ -68,8 +78,112 @@ fn register(driver: Driver, description: PmuDescription) {
 /// The drivers' `device_initcall`s, in the order of
 /// `arch/x86/events/Makefile`.
 pub(super) fn register_pmus() {
+    register_rapl();
     register_ibs();
     register_msr();
+}
+
+/// The `cpumask` attribute of a PMU that the CPUs of a `scope` share.
+fn cpumask_of(scope: Scope) -> Option<perf_pmu::CpuMaskFn> {
+    Some(Box::new(move || scope.cpumask()))
+}
+
+/// `rapl_pmu_init`.
+fn register_rapl() {
+    /// "we compute in 0.23 nJ increments regardless of MSR"
+    const SCALE: &str = "2.3283064365386962890625e-10";
+    let Some(rapl) = narf_arch::x86_64::pmu_rapl::init() else {
+        return;
+    };
+    update::at_least_every(rapl.update_interval_ms * 1_000_000);
+    let caps = PmuCaps {
+        no_interrupt: false,
+        no_exclude: true,
+    };
+    let mut attrs = vec![PmuAttr::format("event", "config:0-7")];
+    for (number, files) in [
+        (
+            1,
+            [
+                PmuAttr::event("energy-cores", "event=0x01"),
+                PmuAttr::event("energy-cores.unit", "Joules"),
+                PmuAttr::event("energy-cores.scale", SCALE),
+            ],
+        ),
+        (
+            2,
+            [
+                PmuAttr::event("energy-pkg", "event=0x02"),
+                PmuAttr::event("energy-pkg.unit", "Joules"),
+                PmuAttr::event("energy-pkg.scale", SCALE),
+            ],
+        ),
+        (
+            3,
+            [
+                PmuAttr::event("energy-ram", "event=0x03"),
+                PmuAttr::event("energy-ram.unit", "Joules"),
+                PmuAttr::event("energy-ram.scale", SCALE),
+            ],
+        ),
+        (
+            4,
+            [
+                PmuAttr::event("energy-gpu", "event=0x04"),
+                PmuAttr::event("energy-gpu.unit", "Joules"),
+                PmuAttr::event("energy-gpu.scale", SCALE),
+            ],
+        ),
+        (
+            5,
+            [
+                PmuAttr::event("energy-psys", "event=0x05"),
+                PmuAttr::event("energy-psys.unit", "Joules"),
+                PmuAttr::event("energy-psys.scale", SCALE),
+            ],
+        ),
+    ] {
+        if rapl.package.get(number).is_some() {
+            attrs.extend(files);
+        }
+    }
+    register(
+        Driver::Shared(rapl.package),
+        PmuDescription {
+            name: String::from("power"),
+            context: PmuContext::Uncore,
+            caps,
+            attrs,
+            groups: &["format", "events"],
+            cpumask: cpumask_of(if rapl.whole_package {
+                Scope::Package
+            } else {
+                Scope::Die
+            }),
+        },
+    );
+    let Some(core) = rapl.core else {
+        return;
+    };
+    let mut attrs = vec![PmuAttr::format("event", "config:0-7")];
+    if !core.is_empty() {
+        attrs.extend([
+            PmuAttr::event("energy-core", "event=0x01"),
+            PmuAttr::event("energy-core.unit", "Joules"),
+            PmuAttr::event("energy-core.scale", SCALE),
+        ]);
+    }
+    register(
+        Driver::Shared(core),
+        PmuDescription {
+            name: String::from("power_core"),
+            context: PmuContext::Uncore,
+            caps,
+            attrs,
+            groups: &["format", "events"],
+            cpumask: cpumask_of(Scope::Core),
+        },
+    );
 }
 
 /// `perf_event_ibs_init`.
@@ -270,6 +384,10 @@ fn event_init(
             pmu_extra::ExtraEvent::Free(msr_event_init(attr)?.counter()),
             0,
         ),
+        Driver::Shared(events) => (
+            pmu_extra::ExtraEvent::Free(shared_event_init(&events, attr, cpu)?),
+            0,
+        ),
     };
     Ok(Resolved { hw, cpu, period })
 }
@@ -339,6 +457,19 @@ fn msr_event_init(attr: &PerfEventAttr) -> Result<MsrEvent, i64> {
     MsrEvent::from_config(attr.config)
         .filter(|event| event.present())
         .ok_or(EINVAL)
+}
+
+/// `rapl_pmu_event_init`: an event that this machine has, of a CPU and without
+/// sampling.
+fn shared_event_init(
+    events: &FreeEvents,
+    attr: &PerfEventAttr,
+    cpu: i32,
+) -> Result<pmu_extra::FreeCounter, i64> {
+    if attr.sample_period_or_freq != 0 || cpu < 0 {
+        return Err(EINVAL);
+    }
+    events.get(attr.config).ok_or(EINVAL)
 }
 
 /// The checks that every PMU's events go through after `event_init`.
@@ -414,6 +545,9 @@ impl PerfEventFile {
             now,
         );
         self.userpage_after_switch(&state, now);
+        if extra.hw.wraps() {
+            update::start(cpu);
+        }
         true
     }
 
@@ -524,6 +658,30 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/perf_pmus", smoke_perf_msr_event_init);
+
+    /// rapl_pmu_event_init, on a machine that has the package's energy alone.
+    fn smoke_perf_shared_event_init() -> TestResult {
+        let mut events = FreeEvents::NONE;
+        if shared_event_init(&events, &attr(2), 0) != Err(EINVAL) {
+            return TestResult::Fail("an energy event that there is not was taken");
+        }
+        let counter = MsrEvent::Tsc.counter();
+        events.set(2, counter);
+        let sampling = PerfEventAttr {
+            sample_period_or_freq: 1000,
+            ..attr(2)
+        };
+        if shared_event_init(&events, &attr(2), 0) != Ok(counter)
+            || shared_event_init(&events, &attr(2), -1) != Err(EINVAL)
+            || shared_event_init(&events, &attr(1), 0) != Err(EINVAL)
+            || shared_event_init(&events, &attr(0x102), 0) != Err(EINVAL)
+            || shared_event_init(&events, &sampling, 0) != Err(EINVAL)
+        {
+            return TestResult::Fail("which energy events are taken");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/perf_pmus", smoke_perf_shared_event_init);
 
     /// perf_ibs_init: what of an attribute the units refuse, and with what.
     fn smoke_perf_ibs_event_init() -> TestResult {

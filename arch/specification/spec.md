@@ -663,6 +663,12 @@ pub const x86_64::cr::CR4_PCE: u64;
 // (msr.c); an event is present if CPUID says so and the register can be read.
 pub unsafe fn pmu::alloc_extra(event: &pmu_extra::ExtraEvent)
     -> Result<pmu::PmuCounter, pmu::PmuError>;
+// `FreeEvents` is such a PMU's table on this machine, by event number.
+// `ExtraEvent::wraps` says that somebody has to look at the counter from time to
+// time.
+// The energy counters (pmu_rapl.rs, rapl.c): `init` finds, by the CPU's model or
+// on AMD by CPUID, the registers behind `power` and `power_core` and their units.
+pub fn pmu_rapl::init() -> Option<pmu_rapl::Rapl>;
 // AMD IBS (pmu_ibs.rs): the fetch and the op unit are the sampling slots after
 // the core PMU's, for every function above that takes a slot. `init` finds the
 // units, `IbsModel::resolve` is perf_ibs_init, and `handle_interrupt` serves this

@@ -3772,6 +3772,13 @@ On x86_64 there is also `msr` (`msr.c`): `tsc`, and of `aperf`, `mperf`, `pperf`
 does not sample and takes no `exclude_*`. The thermal margin's count is what the
 register shows at the last look, not a sum.
 
+`power` (`rapl.c`) has the energy counters of the package or die that the CPU's
+model has, `power_core` on AMD that of each core. Their events are of a CPU, do not
+sample (`EINVAL`), take no `exclude_*`, and count 2^-32 J. `cpumask` names one online
+CPU for each package, die or core. The registers have 32 bits and no interrupt, so
+a timer of each CPU with such an event looks at them at the interval of
+`rapl_timer_ms`, and at least once a minute.
+
 On x86_64 the core PMUs come from `pmu_hybrid::topology()`: `cpu` on a
 non-hybrid part, `cpu_core` (`PERF_TYPE_RAW`) and `cpu_atom` (its dynamic
 type) on a hybrid one. `perf_event_open` routes `PERF_TYPE_HARDWARE` and

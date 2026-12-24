@@ -71,6 +71,7 @@ pub mod pmu_extra;
 pub mod pmu_hybrid;
 pub mod pmu_ibs;
 pub mod pmu_lbr;
+pub mod pmu_rapl;
 pub mod probe;
 pub mod pt;
 pub mod rar;
