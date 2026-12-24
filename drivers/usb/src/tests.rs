@@ -13677,6 +13677,8 @@ struct FakeLun {
     block_count: u64,
     present: bool,
     ua_pending: bool,
+    /// Knows READ CAPACITY(16).
+    capacity16: bool,
     sense: [u8; 18],
     written: BTreeMap<u64, Vec<u8>>,
 }
@@ -13688,6 +13690,7 @@ impl FakeLun {
             block_count,
             present: true,
             ua_pending: false,
+            capacity16: true,
             sense: fake_sense(0, 0, 0),
             written: BTreeMap::new(),
         }
@@ -13882,7 +13885,7 @@ impl FakeBot {
                     staged = Some(buf.to_vec());
                 }
                 0x9E => {
-                    if cdb[1] & 0x1F == 0x10 {
+                    if cdb[1] & 0x1F == 0x10 && st.luns[lun].capacity16 {
                         let l = &st.luns[lun];
                         let mut buf = [0u8; 32];
                         buf[0..8].copy_from_slice(&(l.block_count - 1).to_be_bytes());
@@ -14400,6 +14403,99 @@ fn smoke_msc_fixture_absent_lun() -> TestResult {
     }
 }
 kernel_test_in!("drivers/usb/msc", smoke_msc_fixture_absent_lun);
+
+/// The block sizes from 512 to 4096 are the disk's, a reported size of zero
+/// stands for 512, and with any other size, from either READ CAPACITY, the
+/// LUN binds as a disk of no size.
+async fn msc_fixture_block_sizes() -> Result<(), &'static str> {
+    const PAST_32_BITS: u64 = (1 << 32) + 0x1000;
+    for (reported, blocks, want) in [
+        (512, 2048, (512, 2048)),
+        (1024, 2048, (1024, 2048)),
+        (2048, 2048, (2048, 2048)),
+        (4096, 2048, (4096, 2048)),
+        (4096, PAST_32_BITS, (4096, PAST_32_BITS)),
+        (0, 2048, (512, 2048)),
+        (0, 1, (512, 1)),
+        (0, PAST_32_BITS, (512, PAST_32_BITS)),
+        (1, 2048, (512, 0)),
+        (520, 2048, (512, 0)),
+        (8192, 2048, (512, 0)),
+        (0x8000_0000, 2048, (512, 0)),
+        (0xFFFF_FFFF, 2048, (512, 0)),
+        (0x8000_0000, PAST_32_BITS, (512, 0)),
+    ] {
+        let fake = FakeBot::new(alloc::vec![FakeLun::new(blocks, reported)]);
+        let devs = fake_attach(&fake).await.map_err(|_| "attach failed")?;
+        if devs.len() != 1 || devs[0].disk_geometry() != Some(want) {
+            return Err("wrong geometry for a reported block size");
+        }
+    }
+    // One that has more blocks than READ CAPACITY(10) can say, and does not
+    // know the other, has as many as that can say.
+    let mut lun = FakeLun::new(PAST_32_BITS, 512);
+    lun.capacity16 = false;
+    let fake = FakeBot::new(alloc::vec![lun]);
+    let mut devs = fake_attach(&fake).await.map_err(|_| "attach failed")?;
+    if devs.len() != 1 || devs[0].cmd16 || devs[0].disk_geometry() != Some((512, 1 << 32)) {
+        return Err("wrong geometry without READ CAPACITY(16)");
+    }
+    // `lba + 1`.
+    devs[0].last_lba = u64::MAX;
+    if devs[0].disk_geometry() != Some((512, 0)) {
+        return Err("a last block that cannot be counted was counted");
+    }
+    Ok(())
+}
+
+fn smoke_msc_fixture_block_sizes() -> TestResult {
+    match narf_scheduler::block_on(msc_fixture_block_sizes()) {
+        Ok(()) => TestResult::Pass,
+        Err(m) => TestResult::Fail(m),
+    }
+}
+kernel_test_in!("drivers/usb/msc", smoke_msc_fixture_block_sizes);
+
+/// A LUN with a block size that is not supported is published as a disk of no
+/// size, which has no partitions and refuses reads and writes.
+fn smoke_msc_unsupported_block_size_publishes_empty_disk() -> TestResult {
+    use crate::msc::{self, UsbMscBlockDevice};
+    use narf_block::{BlockDeviceSync, BlockIoError};
+
+    fn check(idx: usize) -> Result<(), &'static str> {
+        let disk = alloc::format!("usb-msc{}", idx);
+        if narf_block::find_block_device(&disk).is_none() {
+            return Err("disk not published");
+        }
+        if narf_block::find_block_device(&alloc::format!("{disk}p1")).is_some() {
+            return Err("a disk of no size has a partition");
+        }
+        let dev = UsbMscBlockDevice::from_index(idx).ok_or("no adapter")?;
+        if (dev.lba_size(), dev.capacity()) != (512, 0) {
+            return Err("adapter geometry is not (512, 0)");
+        }
+        let mut buf = [0u8; 512];
+        if dev.read(0, 1, &mut buf) != Err(BlockIoError::OutOfRange)
+            || dev.write(0, 1, &buf) != Err(BlockIoError::OutOfRange)
+        {
+            return Err("I/O to a disk of no size not refused as out of range");
+        }
+        Ok(())
+    }
+
+    msc::__reset_msc_for_test();
+    let idx = msc::__insert_msc_sized_for_test(204, 0xFFFF_FE00);
+    let outcome = check(idx);
+    msc::detach_msc(0, 204);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(m) => TestResult::Fail(m),
+    }
+}
+kernel_test_in!(
+    "drivers/usb/msc",
+    smoke_msc_unsupported_block_size_publishes_empty_disk
+);
 
 /// #832: a > 2 TiB LUN escalates to READ CAPACITY(16), reports
 /// its full 64-bit capacity, and reads past the 32-bit boundary

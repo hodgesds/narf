@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{drop_partitions, scan_and_register_partitions, PartitionError};
+use super::{drop_partitions, scan_and_register_partitions, PartitionError, ScanError};
 use crate::registry::{
     __reset_for_test, __restore_for_test, __snapshot_for_test, block_devices, find_block_device,
     register_block_device, BlockDeviceSync, BlockIoError, PartitionChange, RegisteredBlockDevice,
@@ -501,3 +501,32 @@ fn smoke_partition_protected_growth() -> TestResult {
     with_registry(protected_growth)
 }
 kernel_test_in!("block/partition", smoke_partition_protected_growth);
+
+/// The scan reads by the block sizes Linux's `blk_validate_block_size` takes,
+/// and makes no buffer for any other.
+fn smoke_block_partition_scan_checks_block_size() -> TestResult {
+    let scan = |block_size: u32| {
+        let disk = Arc::new(Disk {
+            bytes: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
+            block_size,
+            failing: AtomicBool::new(false),
+        });
+        scan_and_register_partitions(disk, DISK)
+    };
+    for size in [0, 1, 256, 520, 8192, 0x8000_0000, u32::MAX] {
+        if scan(size) != Err(ScanError::Mbr(BlockIoError::DriverError)) {
+            return TestResult::Fail("a block size the scan does not take was not refused");
+        }
+    }
+    for size in [512, 1024, 2048, 4096] {
+        // All zeroes, so there is no table; but the block was read.
+        if !matches!(scan(size), Err(ScanError::MbrSignature(_))) {
+            return TestResult::Fail("a supported block size was not read");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "block/partition",
+    smoke_block_partition_scan_checks_block_size
+);
