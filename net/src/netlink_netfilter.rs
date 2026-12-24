@@ -741,7 +741,10 @@ fn change_ruleset(
             }
         };
         let changed = ruleset.is_changed();
-        if live.commit(generation, ruleset) {
+        let committed = live.commit(generation, ruleset, &|| {
+            sender.rest();
+        });
+        if committed {
             // Before the acknowledgements.
             if changed {
                 tell(begin.flags, begin.seq, sender);

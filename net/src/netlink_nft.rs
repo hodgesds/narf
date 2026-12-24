@@ -1099,7 +1099,7 @@ impl Transaction {
     }
 
     /// `nf_tables_validate`: whether the jumps go no further than they may.
-    pub fn jumps_end(&self, rest: &dyn Fn()) -> bool {
+    pub fn jumps_end(&mut self, rest: &dyn Fn()) -> bool {
         self.ruleset.jumps_end(rest)
     }
 

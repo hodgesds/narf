@@ -16,18 +16,20 @@
 //! connection tracking (`-200`) and address translation (`-100` and `100`)
 //! as their priority says.
 
+use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::cmp::Reverse;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
-use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
+use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef};
 
-use super::rules::{Chain, ElemData, Match, Rule, Table};
+use super::rules::{BaseHook, Chain, ElemData, Garbage, Match, Rule, Table};
 use super::{
     conntrack, ipv4_is_later_fragment, ipv4_l4_offset, ipv6_transport, parse_tuple_ipv4, HookPoint,
     L3Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST, IPV4_OFF_PROTO, IPV4_OFF_SRC, NFPROTO_IPV4,
@@ -95,6 +97,91 @@ fn conntrack_bit(nfproto: u8) -> u16 {
     }
 }
 
+/// `cond_resched` every so many rules, elements or tables that a batch looks
+/// at.
+struct Pace<'a> {
+    rest: &'a dyn Fn(),
+    left: Cell<u32>,
+}
+
+impl<'a> Pace<'a> {
+    const STEPS: u32 = 1000;
+
+    fn new(rest: &'a dyn Fn()) -> Self {
+        Self {
+            rest,
+            left: Cell::new(Self::STEPS),
+        }
+    }
+
+    fn step(&self) {
+        let left = self.left.get();
+        if left == 0 {
+            (self.rest)();
+        }
+        self.left.set(left.checked_sub(1).unwrap_or(Self::STEPS));
+    }
+}
+
+/// What the rules of a table come to. It holds until the table is changed, so
+/// a batch looks only at the rules of the tables that it changes.
+#[derive(Debug)]
+pub(super) struct Summary {
+    /// A rule reads the state of connections.
+    uses_conntrack: bool,
+    /// The base chains, each with [`Chain::registered`] and its index.
+    base_chains: Vec<(BaseHook, u64, usize)>,
+    /// What the jumps repeat for one packet at each hook at the most, as
+    /// [`cost`] counts it. `None` when they go too far.
+    repeated: Option<[u64; HookPoint::NUM]>,
+}
+
+impl Summary {
+    fn of(table: &Table, pace: &Pace<'_>) -> Self {
+        let mut uses_conntrack = false;
+        let mut base_chains = Vec::new();
+        for (index, chain) in table.chains.iter().enumerate() {
+            pace.step();
+            for rule in &chain.rules {
+                pace.step();
+                uses_conntrack |= rule.uses_conntrack();
+            }
+            if let Some(base) = chain.base {
+                base_chains.push((base, chain.registered, index));
+            }
+        }
+        let repeated = repeated(table, &base_chains, pace);
+        Self {
+            uses_conntrack,
+            base_chains,
+            repeated,
+        }
+    }
+}
+
+/// [`Summary::repeated`] of `table`, whose base chains are `base_chains`.
+fn repeated(
+    table: &Table,
+    base_chains: &[(BaseHook, u64, usize)],
+    pace: &Pace<'_>,
+) -> Option<[u64; HookPoint::NUM]> {
+    let mut walk = Walk::new(table, pace);
+    let mut bases: [Vec<usize>; HookPoint::NUM] = Default::default();
+    let mut repeated = [0u64; HookPoint::NUM];
+    for (base, _, index) in base_chains {
+        let reach = walk.chain(*index, 0)?;
+        let hook = base.hook as usize;
+        bases[hook].push(*index);
+        repeated[hook] = repeated[hook].saturating_add(reach.evaluations);
+    }
+    for (evaluations, bases) in repeated.iter_mut().zip(&bases) {
+        if !bases.is_empty() {
+            *evaluations = evaluations.saturating_sub(rules_reached(table, bases, pace));
+        }
+    }
+    Some(repeated)
+}
+
 /// All tables of a network namespace. A copy shares what is not changed in
 /// it, so an nfnetlink batch changes one while packets read another.
 #[derive(Clone, Debug)]
@@ -150,7 +237,7 @@ impl Live {
 }
 
 impl Ruleset {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             tables: Arc::default(),
             generation: 1,
@@ -202,9 +289,9 @@ impl Ruleset {
             .iter()
             .position(|table| table.family == family && table.name == name)?;
         self.changed = true;
-        Arc::make_mut(&mut self.tables)
-            .get_mut(index)
-            .map(Arc::make_mut)
+        let table = Arc::make_mut(Arc::make_mut(&mut self.tables).get_mut(index)?);
+        table.summary = None;
+        Some(table)
     }
 
     /// Add an empty table; there is none of this family and name.
@@ -232,30 +319,44 @@ impl Ruleset {
         self.last_base_chain
     }
 
+    /// Look at the tables that were changed.
+    fn summarize(&mut self, pace: &Pace<'_>) {
+        for index in 0..self.tables.len() {
+            pace.step();
+            if self.tables[index].summary.is_some() {
+                continue;
+            }
+            let summary = Summary::of(&self.tables[index], pace);
+            // Whoever changed it had copied it before.
+            let table = &mut Arc::make_mut(&mut self.tables)[index];
+            Arc::make_mut(table).summary = Some(Arc::new(summary));
+        }
+    }
+
     /// What packets read of it, and what it needs of each packet
     /// ([`Filter::active`]).
-    fn index(&self) -> (Arc<Live>, u16) {
+    fn index(&mut self, pace: &Pace<'_>) -> (Arc<Live>, u16) {
+        self.summarize(pace);
         let mut order = HookOrder::default();
         let mut active = 0;
         for (t, table) in self.tables.iter().enumerate() {
-            for (c, chain) in table.chains.iter().enumerate() {
-                if chain.rules.iter().any(|rule| rule.uses_conntrack()) {
+            pace.step();
+            let Some(summary) = &table.summary else {
+                continue;
+            };
+            for nfproto in table.packets() {
+                if summary.uses_conntrack {
                     // `nf_ct_netns_get` for the family of the table.
-                    for nfproto in table.packets() {
-                        active |= conntrack_bit(*nfproto);
-                    }
+                    active |= conntrack_bit(*nfproto);
                 }
-                let Some(base) = chain.base else {
-                    continue;
-                };
-                for nfproto in table.packets() {
+                for &(base, registered, chain) in &summary.base_chains {
                     let slot = slot(*nfproto, base.hook);
                     active |= 1 << slot;
                     order[slot].push(Hooked {
                         priority: base.priority,
-                        registered: Reverse(chain.registered),
+                        registered: Reverse(registered),
                         table: t,
-                        chain: c,
+                        chain,
                     });
                 }
             }
@@ -274,35 +375,35 @@ impl Ruleset {
     /// jump back into a chain goes through any number. And at no hook may what
     /// they repeat for one packet cost more than [`MAX_REPEATED`].
     ///
-    /// `rest` is called between the base chains (`cond_resched`).
-    pub fn jumps_end(&self, rest: &dyn Fn()) -> bool {
-        let mut repeated = [0u64; 2 * HookPoint::NUM];
+    /// `rest` is called every now and then (`cond_resched`).
+    pub fn jumps_end(&mut self, rest: &dyn Fn()) -> bool {
+        let pace = Pace::new(rest);
+        self.summarize(&pace);
+        let mut sums = [0u64; 2 * HookPoint::NUM];
         for table in self.tables.iter() {
-            let mut walk = Walk::new(table);
-            let mut bases: [Vec<usize>; HookPoint::NUM] = Default::default();
-            let mut evaluations = [0u64; HookPoint::NUM];
-            for (index, chain) in table.chains.iter().enumerate() {
-                let Some(base) = chain.base else {
-                    continue;
-                };
-                rest();
-                let Some(reach) = walk.chain(index, 0) else {
-                    return false;
-                };
-                let hook = base.hook as usize;
-                bases[hook].push(index);
-                evaluations[hook] = evaluations[hook].saturating_add(reach.evaluations);
-            }
-            for hook in (0..HookPoint::NUM as u32).filter_map(HookPoint::from_hooknum) {
-                let once = rules_reached(table, &bases[hook as usize]);
-                let more = evaluations[hook as usize].saturating_sub(once);
-                for nfproto in table.packets() {
-                    let sum = &mut repeated[slot(*nfproto, hook)];
+            pace.step();
+            let summary = table.summary.as_ref();
+            let Some(repeated) = summary.and_then(|summary| summary.repeated) else {
+                return false;
+            };
+            for nfproto in table.packets() {
+                let first = slot(*nfproto, HookPoint::PreRouting);
+                for (sum, more) in sums[first..].iter_mut().zip(repeated) {
                     *sum = sum.saturating_add(more);
                 }
             }
         }
-        repeated.iter().all(|more| *more <= MAX_REPEATED)
+        sums.iter().all(|more| *more <= MAX_REPEATED)
+    }
+}
+
+impl Drop for Ruleset {
+    /// With the last copy goes what no other has: an old ruleset, or what a
+    /// batch made that failed.
+    fn drop(&mut self) {
+        if let Some(tables) = Arc::get_mut(&mut self.tables) {
+            discard(core::mem::take(tables));
+        }
     }
 }
 
@@ -336,7 +437,7 @@ fn cost(table: &Table, rule: &Rule) -> u64 {
 
 /// The [`cost`] of the rules in the chains that jumps from the chains `bases`
 /// lead to, those included, each counted once.
-fn rules_reached(table: &Table, bases: &[usize]) -> u64 {
+fn rules_reached(table: &Table, bases: &[usize], pace: &Pace<'_>) -> u64 {
     let mut seen = alloc::vec![false; table.chains.len()];
     let mut maps = alloc::collections::BTreeSet::new();
     let mut next = bases.to_vec();
@@ -345,32 +446,32 @@ fn rules_reached(table: &Table, bases: &[usize]) -> u64 {
         if core::mem::replace(&mut seen[index], true) {
             continue;
         }
-        let chain = &table.chains[index];
-        sum += chain
-            .rules
-            .iter()
-            .map(|rule| cost(table, rule))
-            .sum::<u64>();
-        for expr in chain.rules.iter().flat_map(|rule| &rule.exprs) {
-            match expr {
-                Expr::Verdict(nft_expr::Verdict::Jump { chain, .. }) => {
-                    next.extend(table.chain_index(*chain));
-                }
-                Expr::Lookup {
-                    set,
-                    dreg: Some(MapTarget::Verdict),
-                    ..
-                } if maps.insert(*set) => {
-                    let set = nft_expr::find_set(&table.sets, *set);
-                    for elem in set.iter().flat_map(|set| set.elements.values()) {
-                        if let Some(ElemData::Verdict(nft_expr::Verdict::Jump { chain, .. })) =
-                            elem.data
-                        {
-                            next.extend(table.chain_index(chain));
+        for rule in &table.chains[index].rules {
+            pace.step();
+            sum += cost(table, rule);
+            for expr in &rule.exprs {
+                match expr {
+                    Expr::Verdict(nft_expr::Verdict::Jump { chain, .. }) => {
+                        next.extend(table.chain_index(*chain).filter(|to| !seen[*to]));
+                    }
+                    Expr::Lookup {
+                        set,
+                        dreg: Some(MapTarget::Verdict),
+                        ..
+                    } if maps.insert(*set) => {
+                        let set = nft_expr::find_set(&table.sets, *set);
+                        for elem in set.iter().flat_map(|set| set.elements.values()) {
+                            pace.step();
+                            if let Some(ElemData::Verdict(nft_expr::Verdict::Jump {
+                                chain, ..
+                            })) = elem.data
+                            {
+                                next.extend(table.chain_index(chain).filter(|to| !seen[*to]));
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -414,14 +515,16 @@ impl Targets {
 /// (`nft_chain_validate`, `nft_lookup_validate`).
 struct Walk<'a> {
     table: &'a Table,
+    pace: &'a Pace<'a>,
     chains: Vec<Option<Reach>>,
     maps: alloc::collections::BTreeMap<u64, Targets>,
 }
 
 impl<'a> Walk<'a> {
-    fn new(table: &'a Table) -> Self {
+    fn new(table: &'a Table, pace: &'a Pace<'a>) -> Self {
         Self {
             table,
+            pace,
             chains: alloc::vec![None; table.chains.len()],
             maps: alloc::collections::BTreeMap::new(),
         }
@@ -441,6 +544,7 @@ impl<'a> Walk<'a> {
         // From the last rule to the first: each adds itself to what follows
         // it, and at the worst a jump on top or a goto instead.
         for rule in table.chains[index].rules.iter().rev() {
+            self.pace.step();
             let mut targets = Targets::default();
             for expr in &rule.exprs {
                 targets = targets.or(match expr {
@@ -492,6 +596,7 @@ impl<'a> Walk<'a> {
         let mut targets = Targets::default();
         let set = nft_expr::find_set(&table.sets, handle)?;
         for elem in set.elements.values() {
+            self.pace.step();
             if let Some(ElemData::Verdict(verdict)) = elem.data {
                 targets = targets.or(self.verdict(verdict, level)?);
             }
@@ -509,15 +614,34 @@ fn next_generation(generation: u32) -> u32 {
 /// What was replaced while a packet read it.
 static RETIRED: IrqSafeSpinLock<Vec<Arc<Live>>> = IrqSafeSpinLock::new(Vec::new());
 
-static DESTROY_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(destroy_retired), false);
+/// What nobody reads and is still to be freed.
+static GARBAGE: IrqSafeSpinLock<Vec<Garbage>> = IrqSafeSpinLock::new(Vec::new());
 
-/// Free what was replaced (`nf_tables_commit_release`), in the task that
-/// replaced it. A packet on another CPU may still read it, and must not be the
-/// one to free it in the middle of an interrupt: then it is left to a worker
-/// (`nf_tables_trans_destroy_work`).
+/// How many rules, chains and the like are freed at once.
+const FREED_AT_ONCE: usize = 1000;
+
+static DESTROY_WORK: DelayedWork = DelayedWork::new(WorkFn::Async(destroy_work), false);
+
+/// Free what was replaced (`nf_tables_commit_release`). A packet on another CPU
+/// may still read it, and must not be the one to free it in the middle of an
+/// interrupt: then it is left to a worker (`nf_tables_trans_destroy_work`).
 fn retire(old: Arc<Live>) {
-    if let Err(old) = Arc::try_unwrap(old).map(drop) {
-        RETIRED.lock().push(old);
+    match Arc::try_unwrap(old) {
+        // A listing or a batch may have the same tables.
+        Ok(live) => discard(Arc::into_inner(live.tables).unwrap_or_default()),
+        Err(old) => {
+            RETIRED.lock().push(old);
+            arm_destroy();
+        }
+    }
+}
+
+/// Free `tables`, except for what others share. The task that no longer needs
+/// them does so if there is little to free, and a worker otherwise.
+fn discard(tables: Vec<Arc<Table>>) {
+    let mut garbage = Garbage::new(tables);
+    if !garbage.free(FREED_AT_ONCE) {
+        GARBAGE.lock().push(garbage);
         arm_destroy();
     }
 }
@@ -527,14 +651,30 @@ fn arm_destroy() {
     unsafe { workqueue::queue_delayed_work(workqueue::system_wq(), &DESTROY_WORK, 1) };
 }
 
-fn destroy_retired(_: WorkRef) {
-    let mut read = core::mem::take(&mut *RETIRED.lock());
-    // Nobody can come to read them any more. The others are freed here.
-    read.retain(|old| Arc::strong_count(old) > 1);
-    if !read.is_empty() {
-        RETIRED.lock().append(&mut read);
-        arm_destroy();
+fn destroy_work(_: WorkRef) -> WorkFuture {
+    Box::pin(async {
+        let retired = core::mem::take(&mut *RETIRED.lock());
+        for old in retired {
+            // What a packet still reads goes back, for the next run.
+            retire(old);
+            narf_scheduler::yield_now().await;
+        }
+        while free_garbage() {
+            narf_scheduler::yield_now().await;
+        }
+    })
+}
+
+/// Free some of the [`GARBAGE`]. False when there is none.
+fn free_garbage() -> bool {
+    let next = GARBAGE.lock().pop();
+    let Some(mut garbage) = next else {
+        return false;
+    };
+    if !garbage.free(FREED_AT_ONCE) {
+        GARBAGE.lock().push(garbage);
     }
+    true
 }
 
 /// The ruleset of a [`Filter`], and the same for packets.
@@ -616,7 +756,7 @@ impl Filter {
             f(table.chain(chain));
         }
         ruleset.generation = next_generation(ruleset.generation);
-        let (live, active) = ruleset.index();
+        let (live, active) = ruleset.index(&Pace::new(&|| {}));
         let old = core::mem::replace(&mut current.live, live);
         self.set_active(active);
         drop(current);
@@ -653,13 +793,14 @@ impl Filter {
 
     /// End an nfnetlink batch (`nf_tables_commit`): packets see all changes
     /// of `new` at once, as one new generation. False, with nothing changed,
-    /// when the ruleset is no longer the one `new` was made from.
-    pub fn commit(&self, base: u32, mut new: Ruleset) -> bool {
+    /// when the ruleset is no longer the one `new` was made from. `rest` is
+    /// called every now and then (`cond_resched`).
+    pub fn commit(&self, base: u32, mut new: Ruleset, rest: &dyn Fn()) -> bool {
         if !new.changed {
             return true;
         }
         new.generation = next_generation(base);
-        let (live, active) = new.index();
+        let (live, active) = new.index(&Pace::new(rest));
         let new = Current { ruleset: new, live };
         let old = {
             let mut current = self.inner.lock();

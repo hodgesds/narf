@@ -1816,8 +1816,11 @@ for anything else. The messages between `NFNL_MSG_BATCH_BEGIN` and
 `NFNL_MSG_BATCH_END` change a private copy of the ruleset, which replaces the
 ruleset at the end as one new generation; a batch that changes nothing makes
 none. One batch at a time does so in a namespace, and others wait
-(`nft_net->commit_mutex`). After an error in any message, or without the end,
-nothing is changed. A batch without its end (`nft -c`) hears of jumps that go
+(`nft_net->commit_mutex`). The copy shares the tables, chains, rules and sets that
+no message touches, and at the end only the rules of changed tables are looked
+at. Of what a batch replaced, the sender frees the first thousand rules, elements
+and the like, and a worker the rest (`nf_tables_trans_destroy_work`). After an
+error in any message, or without the end, nothing is changed. A batch without its end (`nft -c`) hears of jumps that go
 too far all the same (`NFNL_ABORT_VALIDATE`). The answers are errors, of every
 message that has one, and the acknowledgements asked for. Jumps that go too far
 are the error of the message that makes them so and of each behind it that adds

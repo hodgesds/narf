@@ -198,8 +198,9 @@ fn ct_tables_share_the_maximum() -> TestResult {
     }
     kt_assert!(ipv4.insert_new(udp_tuple(1), 10).is_none());
     kt_assert!(!ipv4.make_room(10));
-    kt_assert!(ipv6.make_room(10));
-    kt_assert!(ipv4.insert_new(udp_tuple(1), 10).is_some());
+    // The first packet of a flow asks both, also one with a new address.
+    let room = |now| ipv6.make_room(now);
+    kt_assert!(ipv4.insert_with_room(udp_tuple(1), 10, &room).is_some());
     kt_assert!(ipv4.insert_new(udp_tuple(2), 10).is_some());
     kt_assert_eq!((ipv4.len(), ipv6.len()), (1, 3));
     ipv6.clear();

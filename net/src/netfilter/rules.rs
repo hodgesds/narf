@@ -15,6 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::conntrack::CtState;
+use super::filter::Summary;
 use super::{HookPoint, Tuple, Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6};
 use crate::nft_expr::{self, Data, Expr};
 
@@ -374,6 +375,8 @@ pub struct Table {
     /// For what stands before and behind the number in the names of sets, a
     /// number below which none is free.
     numbered: BTreeMap<(String, String), usize>,
+    /// What its rules come to. `None` when it was changed since.
+    pub(super) summary: Option<Arc<Summary>>,
     _charge: Arc<Charge>,
 }
 
@@ -390,6 +393,7 @@ impl Table {
             chain_names: Names::default(),
             set_names: Names::default(),
             numbered: BTreeMap::new(),
+            summary: None,
             _charge: Arc::default(),
         }
     }
@@ -594,5 +598,56 @@ impl Table {
                 self.count_jump(verdict, true);
             }
         }
+    }
+}
+
+/// Parts of rulesets that nobody can come to read any more, freed a few at a
+/// time. What another version of the ruleset has too stays.
+#[derive(Default)]
+pub(super) struct Garbage {
+    tables: Vec<Arc<Table>>,
+    chains: Vec<Arc<Chain>>,
+    rules: Vec<Arc<Rule>>,
+    sets: Vec<Arc<NftSet>>,
+    elements: BTreeMap<ElemKey, Elem>,
+    names: Vec<BTreeMap<Arc<str>, u64>>,
+}
+
+impl Garbage {
+    pub(super) fn new(tables: Vec<Arc<Table>>) -> Self {
+        Self {
+            tables,
+            ..Self::default()
+        }
+    }
+
+    /// Free up to `most` parts. True when nothing is left.
+    pub(super) fn free(&mut self, most: usize) -> bool {
+        for _ in 0..most {
+            if self.rules.pop().is_some() || self.elements.pop_first().is_some() {
+                continue;
+            }
+            if let Some(names) = self.names.last_mut() {
+                if names.pop_first().is_none() {
+                    self.names.pop();
+                }
+            } else if let Some(chain) = self.chains.pop() {
+                self.rules = Arc::into_inner(chain).map_or_else(Vec::new, |chain| chain.rules);
+            } else if let Some(set) = self.sets.pop() {
+                let elements = Arc::into_inner(set).and_then(|set| Arc::into_inner(set.elements));
+                self.elements = elements.unwrap_or_default();
+            } else if let Some(table) = self.tables.pop() {
+                let Some(table) = Arc::into_inner(table) else {
+                    continue;
+                };
+                self.chains = table.chains;
+                self.sets = table.sets;
+                let names = [table.chain_names, table.set_names];
+                self.names = names.into_iter().filter_map(Arc::into_inner).collect();
+            } else {
+                return true;
+            }
+        }
+        false
     }
 }
