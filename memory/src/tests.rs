@@ -6046,6 +6046,88 @@ fn smoke_memory_fork_copies_pinned_read_only_page() -> TestResult {
 ))]
 kernel_test_in!("memory", smoke_memory_fork_copies_pinned_read_only_page);
 
+/// A page held without a pin (`FOLL_GET`, what `vmsplice` leaves in a pipe) is
+/// shared by fork, not copied. The parent's leaf becomes read-only although
+/// the frame had two owners before, so the parent's next write goes to a copy
+/// and the holder keeps the bytes it took.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn smoke_memory_fork_shares_a_page_held_without_a_pin() -> TestResult {
+    use crate::address_space::__test_fork_write_protected_pages;
+    use crate::frame::{self, cow};
+    use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    cow::__test_clear();
+    // SAFETY: paging is live in the kernel-test harness and this test owns
+    // the fresh root until teardown.
+    let parent = match unsafe { AddressSpace::new_for_user() } {
+        Ok(parent) => parent,
+        Err(_) => return TestResult::Skip("fork hold parent root unavailable"),
+    };
+    let Ok(held) = frame::alloc_frame() else {
+        return TestResult::Skip("fork hold frame unavailable");
+    };
+    let held = held.start_address();
+    let base = VirtAddr::new(0x0000_0080_3b20_0000);
+    // SAFETY: freshly allocated, exclusively owned frame.
+    unsafe { *held.kernel_mut_ptr::<u32>() = 0xc3c3_c3c3 };
+    if parent
+        .map_region(Region {
+            base,
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![held].into(),
+        })
+        .is_err()
+    {
+        return TestResult::Fail("fork hold VMA setup failed");
+    }
+    let Some(hold) = parent.get_user_page(base) else {
+        return TestResult::Fail("ordinary RAM hold refused");
+    };
+    if cow::count(held) != 2 || !cow::is_pinned(held) || cow::is_dma_pinned(held) {
+        return TestResult::Fail("a hold without a pin is not counted as one");
+    }
+    let protected_before = __test_fork_write_protected_pages();
+    // SAFETY: exclusively owned inactive parent.
+    let child = match unsafe { parent.clone_for_fork() } {
+        Ok(child) => child,
+        Err(_) => return TestResult::Fail("clone_for_fork"),
+    };
+    if child.lookup(base).expect("child page").phys[0] != held || cow::count(held) != 3 {
+        return TestResult::Fail("a page held without a pin was not shared with the child");
+    }
+    if __test_fork_write_protected_pages() - protected_before != 1 {
+        return TestResult::Fail("fork left the parent's leaf of a held page writable");
+    }
+    drop(child);
+    // SAFETY: live inactive root; the harness has the direct map and the
+    // initialised allocator that a write fault has.
+    if unsafe { parent.cow_split_on_write(base) }.is_err()
+        || parent.lookup(base).expect("parent page").phys[0] == held
+    {
+        return TestResult::Fail("the parent's write did not go to a copy");
+    }
+    // SAFETY: the hold retains this frame, and nobody writes it.
+    if hold.phys() != held || unsafe { *held.kernel_ptr::<u32>() } != 0xc3c3_c3c3 {
+        return TestResult::Fail("the holder lost the bytes it took");
+    }
+    drop(hold);
+    drop(parent);
+    if cow::count(held) != 0 || cow::is_pinned(held) {
+        return TestResult::Fail("teardown left the hold behind");
+    }
+    cow::__test_clear();
+    TestResult::Pass
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+kernel_test_in!("memory", smoke_memory_fork_shares_a_page_held_without_a_pin);
+
 /// The first fork write-protects exactly the resident writable private
 /// pages it newly shares; a repeated fork of the unchanged parent selects
 /// none of them again — settled read-only leaves are skipped without a

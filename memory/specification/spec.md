@@ -216,7 +216,14 @@ pub fn cow::count_batch(frames: &[PhysAddr]) -> Vec<u32>;
 /// Internal physical lifetime holds, separate from fork's COW transition.
 pub(crate) fn cow::pin_ref(phys: PhysAddr);
 pub(crate) fn cow::unpin_ref(phys: PhysAddr);
+/// The same hold without a pin (FOLL_GET): fork shares the page. get_ref
+/// fails when the count of such holds is full.
+pub(crate) fn cow::get_ref(phys: PhysAddr) -> bool;
+pub(crate) fn cow::put_ref(phys: PhysAddr);
+/// Held in either way; with a pin; without one.
 pub(crate) fn cow::is_pinned(phys: PhysAddr) -> bool;
+pub(crate) fn cow::is_dma_pinned(phys: PhysAddr) -> bool;
+pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
 /// Drop one owner per input and return frames whose final owner was removed.
 pub fn cow::dec_ref_batch(frames: &[PhysAddr]) -> Vec<PhysAddr>;
 /// Install scatter backing under one root lock; the callback index preserves
@@ -713,9 +720,17 @@ impl UserPagePin {
 /// cannot be pinned. Base-page pin references are tracked separately. Fork
 /// gives the child a private copy of every pinned private page, whatever the
 /// region's current protection (Linux page_needs_cow_for_dma), and leaves the
-/// parent's leaf exclusive (and writable if it was), so a DMA/GPU/pipe pin
-/// keeps aliasing the parent's memory and never a frame shared with the child
-/// (the CVE-2020-29374 class), even across a later mprotect(PROT_WRITE).
+/// parent's leaf exclusive (and writable if it was), so a DMA/GPU pin
+/// keeps aliasing the parent's memory and never a frame shared with the child,
+/// even across a later mprotect(PROT_WRITE).
+/// A page held with get_user_page (FOLL_GET, a vmsplice'd pipe buffer) is not
+/// copied: fork shares it and write-protects the parent's leaf, whatever the
+/// frame's owner count was. The holder is one more owner, so a write on either
+/// side goes to a copy and the holder keeps the page as it was
+/// (wp_can_reuse_anon_folio). Everything below holds for it as for a pin.
+/// LINUX-GAP: this is for base pages. A held private huge page is still copied
+/// for the child, and the parent's leaf stays writable; Linux copies on the
+/// parent's write while the child has the page mapped (hugetlb_wp).
 /// Physical migration to another node rejects pinned backing with
 /// AddressSpaceError::Pinned (move_pages reports per-page EBUSY).
 /// Reclaim and compaction never move or drop a pinned base page (Linux
@@ -1359,6 +1374,9 @@ impl AddressSpace {
     /// holes, lazy pages, unreadable mappings and special/device mappings.
     /// The caller faults lazy pages through guarded user access first.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin>;
+    /// pin_user_page without the pin (FOLL_GET), for a holder of the bytes
+    /// and not of the address: vmsplice. Fork shares the page.
+    pub fn get_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin>;
     /// pin_user_page for a device or guest that writes to the page
     /// (FOLL_WRITE). Resolves COW and a clean shared file page's write notify
     /// first; the mapping permission, the COW owner count and the pin are then

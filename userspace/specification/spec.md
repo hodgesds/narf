@@ -1574,6 +1574,9 @@ anonymous-pipe and named-FIFO read ends commit each successfully copied page
 buffer. User-to-pipe vmsplice retains resident user pages, including their
 in-page offsets, rather than copying payload into owned buffers. Imported
 buffers are nonmergeable and do not inherit O_DIRECT packet mode. References
+are `FOLL_GET` ones (`AddressSpace::get_user_page`): after a fork the pipe keeps
+a base page of a private mapping as it was, and the source's next write there
+goes to a copy; a write to a shared mapping goes into the page. They
 survive source unmap and descriptor closure and use the backing owner's
 matching release operation; special/device mappings cannot be pinned as RAM.
 Kernel reads of pinned user memory use guarded assembly copies, never Rust
