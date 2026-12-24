@@ -3353,6 +3353,86 @@ fn smoke_pci_probe_all_sdhci_arbitration() -> TestResult {
 }
 kernel_test_in!("bus", smoke_pci_probe_all_sdhci_arbitration);
 
+/// What `failed_count_probe` answers: 0 fails, 1 declines, 2 binds, 3 leaves
+/// the device alone on purpose.
+static FAILED_COUNT_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn failed_count_probe(
+    _device: crate::BusDevice,
+    _cap: narf_capabilities::Cap<crate::registry::BusDeviceCap, narf_capabilities::Write>,
+) -> Result<(), crate::driver_match::ProbeError> {
+    match FAILED_COUNT_MODE.load(core::sync::atomic::Ordering::SeqCst) {
+        0 => Err(crate::driver_match::ProbeError::BadDevice),
+        1 => Err(crate::driver_match::ProbeError::NotForThisDriver),
+        2 => Ok(()),
+        _ => Err(crate::driver_match::ProbeError::NotDriven(
+            "known, no driver",
+        )),
+    }
+}
+
+/// The boot header's count of drivers that failed to start (bus spec
+/// §9.3): a decline and a device left alone on purpose are not failures, a
+/// failure counts once however often it is retried, and a device that binds,
+/// or is already bound when a later walk fails on it, does not count.
+fn smoke_pci_failed_count_is_real_failures() -> TestResult {
+    use core::sync::atomic::Ordering;
+
+    use crate::driver_match::{__reset_for_test, failed_count, probe_all, MatchKind, PciMatch};
+    use crate::registry::{bootstrap_registry_authority, install};
+
+    let _restore = RegistryRestore::capture();
+    __reset_for_test();
+    crate::driver_match::register(PciMatch {
+        name: "failed-count",
+        kind: MatchKind::VendorDevice {
+            vendor: 0x1b36,
+            device: 0x7ffe,
+        },
+        probe: failed_count_probe,
+    });
+    let addr = crate::addr::PcieAddr::new(0, 0x7f, 1, 0);
+    install(alloc::vec![crate::BusDevice {
+        addr: crate::addr::BusAddr::Pcie(addr),
+        id: crate::DeviceId {
+            vendor: 0x1b36,
+            device: 0x7ffe,
+            class: 0xff0000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: crate::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+    }]);
+    let authority = bootstrap_registry_authority();
+    let mut verdict = TestResult::Pass;
+    for (mode, want, why) in [
+        (1, 0, "a declined device counted as failed"),
+        (0, 1, "a failed probe did not count"),
+        (0, 1, "a retried failure counted twice"),
+        (1, 0, "a failure outlived a later decline"),
+        (3, 0, "a device left alone on purpose counted as failed"),
+        (0, 1, "a failed probe did not count after a clean one"),
+        (2, 0, "a device that bound still counts as failed"),
+        (0, 0, "a failed re-probe of a bound device counted"),
+    ] {
+        FAILED_COUNT_MODE.store(mode, Ordering::SeqCst);
+        if probe_all(&authority).is_err() {
+            verdict = TestResult::Fail("probe_all lost the bootstrap authority");
+            break;
+        }
+        if failed_count() != want {
+            verdict = TestResult::Fail(why);
+            break;
+        }
+    }
+    __reset_for_test();
+    verdict
+}
+kernel_test_in!("bus", smoke_pci_failed_count_is_real_failures);
+
 // ── Remove hooks + detach (bus spec §9.6) ────────────────────────
 //
 // probe_all records every binding it makes; `detach` drops the

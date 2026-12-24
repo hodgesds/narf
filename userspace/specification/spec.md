@@ -383,8 +383,14 @@ unicast from another socket to a full queue waits, or returns `EAGAIN`
 A group message or a reply of the kernel that does not fit is lost, and the
 socket's next receive reports `ENOBUFS`, once until everything queued before
 was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
-handled one after the other, and a dump that starts with room is queued to its
-end. A datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
+handled one after the other, up to the first with an invalid `nlmsg_len`. A dump
+is made at once, charged to the memory cgroup of the task that asks for it, and
+queued as the socket is read, or for `NETLINK_NETFILTER` made part by part as it
+is read: it goes on while half of `SO_RCVBUF` is free, to its end, and until
+then another request for a dump is `EBUSY`. A dump whose
+first message finds no room is answered with `ENOBUFS` and goes on later in the
+same way. A dump ends with `NLMSG_DONE` and is not acknowledged as well. A
+datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
 Other tasks, including UID 0, acquire none. The caller remains responsible
 for selecting/loading the service executable and presenting stack authority;
 these APIs never infer a grant from a process name or UID.
@@ -1650,15 +1656,27 @@ stream write, ancillary record, or datagram.
 before distinguishing `EBADF` from `ENOTSOCK`, then import the complete native
 message header, address, iovec array, ancillary data, and payload without
 discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE`. An
-ancillary length above `INT_MAX`, or one above 36 bytes that is not below
-`net.core.optmem_max`, returns `ENOBUFS`. `sendmmsg` resolves its
+ancillary length above `INT_MAX`, or one above 36 bytes for which the socket
+has no option memory left, returns `ENOBUFS`. The option memory of a socket
+(`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
+messages and `AF_ALG` keys of the calls being served; all of it stays below
+`net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
+`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
+`recvmmsg` returns the number of messages that it received before an error, and
+the socket keeps the error: the next `recvmmsg` returns it before it looks at a
+message, as do `SO_ERROR` and the next receive on a UDP, AF_UNIX datagram or
+seqpacket, or netlink socket.
 `sendto(2)` retains a non-null address with length zero so the protocol returns
 `EINVAL`; `sendmsg(2)` instead treats a zero `msg_namelen` as no address. A
 nonzero short sockaddr is copied before its protocol length check, so an
-unreadable byte returns `EFAULT` rather than `EINVAL`. `recvfrom(2)` imports a
+unreadable byte returns `EFAULT` rather than `EINVAL`. An `AF_PACKET` socket
+judges the device and the length of a frame before its data (`packet_snd`): a
+write or send past the MTU is `EMSGSIZE` also if its buffer cannot be read, and a
+datagram without a destination `EINVAL`.
+`recvfrom(2)` imports a
 non-empty destination buffer before descriptor lookup, making `EFAULT` precede
 `EBADF` when both arguments are invalid.
 `sendfile(2)` imports and later writes back its optional 64-bit offset even
@@ -3068,8 +3086,8 @@ description. An exit gives it back before the parent is told
 (`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
 program may be replaced as soon as it was waited for. A usermode helper of the kernel
 is held to the same. A memfd counts from when it is opened again, not from
-`memfd_create`, and an active swap file does not run. LINUX-GAP: a file of an overlay
-that is copied up counts as another one for who looks it up from then on.
+`memfd_create`, and an active swap file does not run. A file of an overlay stays the
+same one when it is copied up while it is in use.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;
@@ -4871,8 +4889,13 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
 `compat_cmsghdr` control messages (`compat32::socket`):
 
 - Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`: the
-  record lengths are read first, and native records that would reach
-  `net.core.optmem_max` are `ENOMEM`. `msg_controllen` alone allocates nothing.
+  record lengths are read first, and native records for which the socket has no
+  option memory left (`net.core.optmem_max`) are `ENOMEM`. `msg_controllen`
+  alone allocates nothing.
+- sendmmsg converts a message when the ones before it have been sent. For it and
+  recvmmsg a message that cannot be converted ends the call, which returns how
+  many came before, or the error if it is the first and the descriptor is a
+  socket. After a recvmmsg that received something the socket keeps the error.
 - Coming out, it follows `put_cmsg_compat`, narrowing the old SCM_TIMESTAMP*
   payloads, and `scm_detach_fds_compat`. A cut SCM_RIGHTS record sets
   MSG_CTRUNC, and the fds that did not fit are closed again.
@@ -4991,16 +5014,22 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   → `EMSGSIZE` / `EBADMSG` / `EINVAL` once, then the parser stays stopped;
   after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
   Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
-  record. A blocking receive that must wait consumes nothing and parks
-  until another whole record arrives. Decrypted records nobody read hold at
-  most `SO_RCVBUF` bytes of kernel memory, or twice the size of the receive
-  at hand; the rest stays encrypted, first in 64 KiB beside the socket and
-  then in TCP's queue, whose window closes. A `MSG_WAITALL` receive of records
-  so small that they reach that bound first returns what it has. Consecutive
-  empty data records are kept as one.
-- `read(2)` / `write(2)` on a TLS socket report protocol errors through
-  the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
-  that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
+  record. `recv`, `recvmsg`, `read` and `readv` run in passes
+  (`handlers::sys_socket_recv::tls_recv` over `SocketFile::ktls_recv_pass`):
+  each hands the records that are there to the user, and the receive goes on
+  while another is ready, and sleeps for the next while short of its target
+  (`MSG_WAITALL`, `SO_RCVLOWAT`). A signal or `SO_RCVTIMEO`, which starts anew
+  with each record, ends it with what it got. A receive that cannot go on
+  after a pass (`MSG_PEEK`, a message of a `recvmmsg`) consumes nothing when it
+  must wait and parks until another whole record arrives. Decrypted records
+  nobody read hold at most `SO_RCVBUF` bytes of kernel memory, or twice the size
+  of such a receive; the rest stays encrypted, first in 64 KiB beside the
+  socket and then in TCP's queue, whose window closes. A `MSG_WAITALL` receive
+  that keeps records so small that they reach that bound first returns what it
+  has. Consecutive empty data records are kept as one.
+- `write(2)` on a TLS socket reports protocol errors through the generic file
+  path, so `EBADMSG` surfaces as that path's errno; `read`, `readv`, `recv`,
+  `recvmsg`, `send` and `sendmsg` carry them exactly.
 - `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
   network namespace.
 - Device offload (`do_tls_setsockopt_conf`): on a kernel-TCP socket, the
@@ -5363,7 +5392,10 @@ lock and with the flush of each close. `F_GETLK` reports the process that took
 the lock, as the caller's pid namespace sees it.
 
 `flock`, record and `F_OFD_*` locks share one table (`fd::locks`, Linux
-`fs/locks.c`). A waiter queues on the lock that blocks it, or behind the waiter
+`fs/locks.c`). A lock is on the inode (`locks::FileKey`: `FileOps::inode_key` and what it is
+unique in, `SuperActive::inode_identity` of the open file description's superblock), so a file of one overlay has nothing to do
+with that of another on the same lower layer, and a copy-up changes nothing. Locking
+a file of an overlay does not copy it up. A waiter queues on the lock that blocks it, or behind the waiter
 that does, and sleeps until that one is gone: released, downgraded, closed or
 exited. There is no retry timer. Before a record lock waits, the kernel follows
 what its blockers wait for; if that leads back to the caller the request fails

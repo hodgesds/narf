@@ -59,6 +59,28 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
         unix_blocking_recv(ctx, &sock, buf_ptr, buf_len, resumed, nonblock);
         return;
     }
+    if tls_receives_in_passes(ctx, &sock, flags, nonblock) {
+        let result = tls_recv(ctx, &sock, buf_len, flags, nonblock, resumed, (0, 0), |at, bytes| {
+            // SAFETY: the whole destination range was validated above; the
+            // guarded copy reports a racing unmap.
+            unsafe { copy_to_user(buf_ptr + at as u64, bytes) }.is_ok()
+        });
+        match result {
+            None => {}
+            Some(Ok(n)) => {
+                // A connected stream has no source address to report.
+                if args.arg4 != 0 {
+                    if let Err(errno) = move_addr_to_user(None, args.arg4, args.arg5) {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
+                ctx.set_return(SyscallReturn::ok(n as u64));
+            }
+            Some(Err(e)) => ctx.set_return(SyscallReturn::ok((-(e.errno() as i64)) as u64)),
+        }
+        return;
+    }
     const MSG_WAITALL: u32 = 0x100;
     if flags & MSG_WAITALL != 0 && flags & crate::socket::MSG_PEEK == 0 && !nonblock && buf_len > 0
     {
@@ -883,4 +905,107 @@ pub(super) fn tcp_recv_waitall(
         }
     }
     Some(Ok(done))
+}
+
+/// Whether a receive on `sock` runs as [`tls_recv`]: a kernel TLS receiver
+/// asked for data it does not keep. A blocking receive in a context that
+/// cannot sleep (one message of a `recvmmsg`) does not, since it could not go
+/// on after its first pass.
+pub(super) fn tls_receives_in_passes(
+    ctx: &dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    flags: u32,
+    nonblock: bool,
+) -> bool {
+    flags & (crate::socket::MSG_PEEK | crate::socket::MSG_ERRQUEUE) == 0
+        && (nonblock || ctx.rip() != 0)
+        && sock.ktls_rx_active()
+}
+
+/// `tls_sw_recvmsg`: receive up to `len` bytes of kernel TLS data. `put` takes
+/// each pass's bytes to the user, at their offset in the receive, before the
+/// next one runs, so a receive that waits for its target (`MSG_WAITALL`,
+/// `SO_RCVLOWAT`) holds no more than one pass in the kernel, and a signal or
+/// `SO_RCVTIMEO` ends it with what it got. So does a `put` that fails, whose
+/// bytes stay with the socket: EFAULT if they are the first. `control` is the address and size of
+/// `recvmsg`'s control buffer. `None`: a signal ended the call and the frame
+/// is left restart-pending.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn tls_recv(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    len: usize,
+    flags: u32,
+    nonblock: bool,
+    mut resumed: Option<u64>,
+    control: (u64, u64),
+    mut put: impl FnMut(usize, &[u8]) -> bool,
+) -> Option<Result<usize, crate::socket::SockError>> {
+    use crate::socket::{SockError, TlsPass, TlsRecv};
+    const CHUNK: usize = 64 * 1024;
+    let mut done = sock_progress_take(ctx, sock).min(len);
+    let Ok(mut buf) = try_zeroed_staging(len.min(CHUNK)) else {
+        return Some(if done > 0 {
+            Ok(done)
+        } else {
+            Err(SockError::NoMemory)
+        });
+    };
+    loop {
+        sock.ktls_recv_control(control.0, control.1);
+        let want = buf.len().min(len - done);
+        let call = TlsRecv {
+            len,
+            done,
+            flags,
+            nonblock,
+        };
+        let (n, again) = match sock.ktls_recv_pass(&mut buf[..want], call) {
+            TlsPass::More { n, wait } => (n, Some(wait)),
+            TlsPass::Done(n) => (n, None),
+            TlsPass::Failed(_) if done > 0 => return Some(Ok(done)),
+            TlsPass::Failed(e) => return Some(Err(e)),
+        };
+        if n > 0 {
+            if !put(done, &buf[..n]) {
+                sock.ktls_recv_undo(&buf[..n]);
+                return Some(if done > 0 {
+                    Ok(done)
+                } else {
+                    Err(SockError::Stack(EFAULT as i32))
+                });
+            }
+            done += n;
+            // `tls_rx_rec_wait` starts the timeout anew after a record.
+            resumed = None;
+        }
+        match again {
+            None => return Some(Ok(done)),
+            // A pass over empty records gets nothing, and a peer can send
+            // them without end: they do not keep the task from its signals.
+            Some(false) if n > 0 || !has_interrupting_signal(current_task_id()) => continue,
+            Some(false) if nonblock => {
+                return Some(if done > 0 {
+                    Ok(done)
+                } else {
+                    Err(SockError::Stack(EINTR as i32))
+                });
+            }
+            Some(_) => {}
+        }
+        match stream_wait_with_progress(
+            ctx,
+            sock,
+            narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
+            sock.rcvtimeo(),
+            resumed,
+            done,
+        ) {
+            StreamWait::Retry(deadline) => resumed = deadline,
+            StreamWait::Return => return Some(Ok(done)),
+            StreamWait::Fail(e) => return Some(Err(e)),
+            StreamWait::Restart => return None,
+        }
+    }
 }

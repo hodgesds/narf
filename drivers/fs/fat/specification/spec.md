@@ -102,7 +102,10 @@ flush (QEMU validation of the panic path only).
 
 - **Geometry:** a mount uses only a boot sector `Bpb::is_valid` accepts, the
   checks of Linux `fat_read_bpb` and `fat_fill_super`; any other is
-  `InvalidData` (`EINVAL`). `Bpb::data_clusters` is the volume's cluster
+  `InvalidData` (`EINVAL`). Those checks alone decide: the 0xAA55 signature
+  is not looked at. A logical sector may be larger than the device's block
+  (up to 4096 bytes), and all sector numbers are the volume's; a smaller one
+  is `EIO`. `Bpb::data_clusters` is the volume's cluster
   count: what the data area holds, but never more than one FAT has entries
   for. A volume is FAT32 when only the 32-bit FAT size is set, FAT12 or
   FAT16 by its cluster count. A cluster outside the volume, from a

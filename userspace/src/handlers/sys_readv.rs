@@ -143,6 +143,26 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
             }
             return;
         }
+        let nonblock = endpoint.nonblocking() || sock.is_nonblock();
+        if handler_sys_socket_recv::tls_receives_in_passes(ctx, &sock, 0, nonblock) {
+            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+            let result = handler_sys_socket_recv::tls_recv(
+                ctx,
+                &sock,
+                count,
+                0,
+                nonblock,
+                resumed,
+                (0, 0),
+                |at, bytes| scatter_to_iovecs(&iovecs, at, bytes).is_ok(),
+            );
+            match result {
+                None => {}
+                Some(Ok(n)) => ctx.set_return(SyscallReturn::ok(n as u64)),
+                Some(Err(e)) => ctx.set_return(errno_ret(e.errno() as i64)),
+            }
+            return;
+        }
     }
     if let Some(pipe) = crate::pipe::Endpoint::from_file(endpoint.ops.as_ref()) {
         read_pipe_user(

@@ -848,6 +848,10 @@ impl FsInstance for MqueueFs {
         "mqueue"
     }
 
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::MQUEUE
+    }
+
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         Box::pin(async move {
             let files = with_registry(|registry| {

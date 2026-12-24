@@ -492,8 +492,7 @@ pub enum Answer {
     Messages(Vec<Vec<u8>>),
     /// The sender may not ask: this, and nothing for the rest of the datagram.
     Refused(Vec<Vec<u8>>),
-    /// A listing to start, unless the socket still has one
-    /// ([`refuse`] with `EBUSY`).
+    /// A listing to start, unless the socket still has one.
     Dump(alloc::boxed::Box<Dump>),
 }
 
@@ -505,12 +504,6 @@ impl Answer {
             ended: false,
         }))
     }
-}
-
-/// `netlink_ack` of the first message in `request` with an error.
-pub fn refuse(request: &[u8], errno: i32) -> Vec<Vec<u8>> {
-    let request = Request::read(request);
-    request.iter().map(|request| ack(errno, request)).collect()
 }
 
 /// `nfnetlink_rcv_msg`: the answer to a message outside a batch.

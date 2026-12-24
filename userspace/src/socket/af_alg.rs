@@ -888,10 +888,10 @@ impl SocketFile {
         }
         match name {
             ALG_SET_KEY => {
-                // `sock_kmalloc` against `net.core.optmem_max`.
-                if optlen >= narf_filesystem::procfs::sys_net::optmem_max() {
+                // `sock_kmalloc`, until the key is set.
+                let Some(_memory) = self.optmem_for_call(optlen) else {
                     return Err(ENOMEM);
-                }
+                };
                 let mut key = Zeroizing::new(alloc::vec![0u8; optlen]);
                 if optlen != 0 && !fetch(&mut key) {
                     return Err(EFAULT);

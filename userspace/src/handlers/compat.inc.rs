@@ -6368,7 +6368,7 @@ fn copy_user_path_raw(ptr: u64, len: usize) -> Option<alloc::string::String> {
 // multi-gigabyte kernel allocation.
 
 /// 16 MiB per-call cap.
-const MAX_USER_COPY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_USER_COPY: usize = 16 * 1024 * 1024;
 
 /// First address above the user half of the canonical VA space.
 ///
@@ -20170,6 +20170,7 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
 
     for row in crate::fd::locks::snapshot() {
         let lock = row.lock;
+        let (dev, ino) = row.file.numbers();
         let pid = if lock.kind == LockKind::Ofd {
             -1
         } else {
@@ -20194,8 +20195,8 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
             },
             exclusive: lock.ty == F_WRLCK,
             pid,
-            dev: row.file.dev,
-            ino: row.file.ino,
+            dev,
+            ino,
             start: lock.start as u64,
             // Linux's `fl_end == OFFSET_MAX`, which renders as EOF.
             end: (lock.end != OFFSET_MAX).then_some(lock.end as u64),
@@ -23490,3 +23491,17 @@ pub(crate) use {
 
 #[cfg(feature = "native-ring")]
 pub(crate) use {handler_sys_bootstrap::sys_bootstrap, handler_sys_ring_kick::sys_ring_kick};
+
+/// Test hook: a kernel TLS receive (`tls_recv`) whose bytes go to `put`.
+#[doc(hidden)]
+pub(crate) fn __test_tls_recv(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    len: usize,
+    flags: u32,
+    nonblock: bool,
+    control: (u64, u64),
+    put: impl FnMut(usize, &[u8]) -> bool,
+) -> Option<Result<usize, crate::socket::SockError>> {
+    handler_sys_socket_recv::tls_recv(ctx, sock, len, flags, nonblock, None, control, put)
+}

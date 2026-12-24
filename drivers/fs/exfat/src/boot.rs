@@ -22,7 +22,7 @@
 //!   §3.1.10 FirstClusterOfRootDirectory.
 //!   §3.1.13 BytesPerSectorShift (5..=12 → 32..=4096 bytes).
 //!   §3.1.14 SectorsPerClusterShift (0..=25-Bps → ≤32 MiB cluster).
-//!   §3.1.15 NumberOfFats (1 or 2; TexFAT not in scope).
+//!   §3.1.15 NumberOfFats (1 or 2; see `volume` for the second).
 //!   <https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification>
 
 /// On-disk Main Boot Sector — first 120 bytes of sector 0.
@@ -116,6 +116,12 @@ impl ExfatBootSector {
     /// volume; refuse the mount.
     pub fn has_exfat_signature(&self) -> bool {
         self.filesystem_name == *EXFAT_SIGNATURE
+    }
+
+    /// Whether the bytes where a FAT volume keeps its geometry are 0
+    /// (§3.1.3).
+    pub fn is_zeroed_bpb(&self) -> bool {
+        self.must_be_zero.iter().all(|&byte| byte == 0)
     }
 
     /// Sanity-check the shift fields against the bounds the spec

@@ -260,6 +260,60 @@ kernel_test_in!(
     smoke_rtw8821ce_lps_private_ccmp_rx_is_preserved_until_confirmed_awake
 );
 
+/// The check for repeats also sees what is collected during a nap: a frame that
+/// the peer sent again then is delivered once.
+fn smoke_rtw8821ce_lps_repeat_during_a_nap_is_delivered_once() -> TestResult {
+    let (h, _, host) = match setup(false, 3) {
+        Ok(h) => h,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let plan = h.peer.lock().plan;
+    let bytes = narf_wifi_fixtures::udp_ipv4(
+        OWN,
+        AP,
+        plan.server_ip,
+        plan.lease_ip,
+        7,
+        49152,
+        b"twice-during-LPS",
+    );
+    h.port.0.lock().hold_delay = Some(5000);
+    {
+        let mut retained = complete(h.lifecycle.retained.lock()).unwrap();
+        let mut future = Box::pin(retained.as_mut().unwrap().lps_window(host, 5));
+        if future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+        {
+            return TestResult::Fail("LPS window did not reach its nondeep wait");
+        }
+        let mut frame = match h.peer.lock().downlink(&bytes) {
+            Ok(f) => f,
+            Err(e) => return TestResult::Fail(e),
+        };
+        {
+            let mut m = h.port.0.lock();
+            m.packet_model.receive(&frame, false, false);
+            frame[1] |= 8;
+            m.packet_model.receive(&frame, false, false);
+            m.hold_delay = None;
+        }
+        if complete(future).unwrap().is_err() {
+            return TestResult::Fail("LPS lost its wake receipt");
+        }
+    }
+    h.pump();
+    if h.received().iter().filter(|f| **f == bytes).count() != 1 {
+        return TestResult::Fail("a frame repeated during a nap was not delivered once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/ps",
+    smoke_rtw8821ce_lps_repeat_during_a_nap_is_delivered_once
+);
+
 /// Input/source loss after HMEBOX_EXT staging and before the low-word write
 /// that publishes LPS entry: the staged extension is not a command.
 fn smoke_rtw8821ce_lps_input_or_source_loss_after_ext_staging_leaves_entry_unissued() -> TestResult

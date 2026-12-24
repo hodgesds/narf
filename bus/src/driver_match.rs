@@ -78,6 +78,11 @@ pub enum ProbeError {
     /// returns the device to the candidate list and attempts the
     /// next-most-specific match (bus spec §9.3).
     NotForThisDriver,
+    /// The device is known and works, and stays unbound on purpose: narf has
+    /// no driver for it yet, or firmware keeps it from the OS. Ends the
+    /// attempts like a failure and is logged with its reason, but it is not
+    /// one: the boot header does not count it.
+    NotDriven(&'static str),
     /// Generic free-form error message — useful when a probe wants to
     /// surface a one-line reason without a typed variant.
     Other(&'static str),
@@ -318,6 +323,39 @@ struct BoundDevice {
 }
 
 static BOUND: IrqSafeSpinLock<Vec<BoundDevice>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Devices whose last probe failed: a driver took the device on and could
+/// not start it (bus spec §9.3).
+static FAILED: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Number of devices present whose driver failed to start. A decline
+/// (`NotForThisDriver`), a device left alone on purpose (`NotDriven`) and a
+/// device with no driver are not failures.
+pub fn failed_count() -> usize {
+    let failed = FAILED.lock().clone();
+    devices()
+        .iter()
+        .filter(|device| failed.contains(&device.addr))
+        .count()
+}
+
+/// Forget an earlier failure of the device at `addr`: it is about to be
+/// probed again.
+pub(crate) fn clear_probe_failure(addr: BusAddr) {
+    FAILED.lock().retain(|failed| *failed != addr);
+}
+
+/// Record that a driver took `device` on and failed with `error`, for
+/// [`failed_count`]. A walk can offer a device that is already bound, and its
+/// driver then fails on it; that device works.
+pub(crate) fn record_probe_failure(device: &BusDevice, error: ProbeError) {
+    if matches!(error, ProbeError::NotDriven(_))
+        || BOUND.lock().iter().any(|b| b.device.addr == device.addr)
+    {
+        return;
+    }
+    FAILED.lock().push(device.addr);
+}
 
 fn record_binding(device: BusDevice, name: &'static str) {
     {
@@ -621,8 +659,8 @@ narf_kernel_test::kernel_test_in!("bus", smoke_module_network_attach_order);
 /// `Cap<BusDeviceCap, Write>`: a probe returning `Ok(())` binds
 /// the device; a probe returning `Err(ProbeError::NotForThisDriver)`
 /// declines it, and the next-most-specific candidate is attempted
-/// (bus spec §9.3); any other error is logged via
-/// `log_probe_failure` (Wave 3a stub) and ends the attempts for
+/// (bus spec §9.3); any other error is recorded via
+/// `record_probe_failure` and ends the attempts for
 /// that device — the driver engaged the hardware and failed, so
 /// handing the same device to a second driver in the same walk
 /// is not arbitrated (bus spec §9.3). Returns the count of
@@ -666,6 +704,7 @@ pub fn probe_all(
         // registration order — the pre-existing tie behaviour.
         // pci_bus_add_device: the final fixups run before a driver binds.
         crate::device_link::pci_fixup_final(d);
+        clear_probe_failure(d.addr);
         let mut candidates: Vec<&PciMatch> = drivers
             .iter()
             .filter(|m| crate::pci_driver_core::matches(m, d))
@@ -722,7 +761,7 @@ pub fn probe_all(
                 // list and attempt the next-most-specific match.
                 Err(ProbeError::NotForThisDriver) => continue,
                 Err(e) => {
-                    log_probe_failure(m, d, e);
+                    record_probe_failure(d, e);
                     break;
                 }
             }
@@ -822,12 +861,6 @@ impl<'a> core::fmt::Write for TruncatingWriter<'a> {
         Ok(())
     }
 }
-
-/// Probe-failure observability hook. Wave-3a stub: drops the
-/// failure on the floor (the kernel-test harness can call into the
-/// per-driver static state to verify success). Wave-3b can route
-/// this through `tracing/` once the trace probe IDs land.
-fn log_probe_failure(_m: &PciMatch, _d: &BusDevice, _e: ProbeError) {}
 
 // ── Loadable-module PCI drivers ──────────────────────────────────
 //
@@ -4380,6 +4413,7 @@ pub fn __reset_for_test() {
     REMOVE_FNS.lock().clear();
     SHUTDOWN_FNS.lock().clear();
     BOUND.lock().clear();
+    FAILED.lock().clear();
     MONITOR_TOKENS.lock().clear();
 }
 

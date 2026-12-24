@@ -208,3 +208,36 @@ kernel_test_in!(
     "wireless/ccmp/fragment",
     smoke_ccmp_fragment_same_key_color_consecutive_pn_timeout_and_forgery
 );
+
+fn smoke_ccmp_fragment_open_link_pieces_come_back_as_one_frame() -> TestResult {
+    let part = |number: u8, more: bool, body: &[u8]| {
+        let mut frame = header(false, number, more, Some(3), false);
+        frame[1] &= !0x40;
+        frame.extend_from_slice(body);
+        frame
+    };
+    let (first, last) = (part(0, true, b"first "), part(1, false, b"last"));
+    let mut cache = Reassembly::default();
+    if cache.push_open(&last, 1).is_some() || cache.push_open(&first, 1).is_some() {
+        return TestResult::Fail("an open frame was complete without its first or last piece");
+    }
+    let Some(whole) = cache.push_open(&last, 2) else {
+        return TestResult::Fail("the pieces of an open frame were not put together");
+    };
+    if whole[26..] != *b"first last" || whole[1] != 2 || is_fragment(&whole) {
+        return TestResult::Fail("the whole open frame differs");
+    }
+    let mut protected = first.clone();
+    protected[1] |= 0x40;
+    if cache.push_open(&whole, 3).is_some() || cache.push_open(&protected, 3).is_some() {
+        return TestResult::Fail("a whole or protected frame passed as an open fragment");
+    }
+    if cache.pending() {
+        return TestResult::Fail("a finished or refused fragment stayed in the cache");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/ccmp/fragment",
+    smoke_ccmp_fragment_open_link_pieces_come_back_as_one_frame
+);
