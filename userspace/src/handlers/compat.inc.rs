@@ -11530,7 +11530,6 @@ fn set_proc_exe_image(pid: u64, path: &str, file: Option<crate::proc_identity::E
 }
 
 /// Test-only: `task` runs no program, like a kernel thread.
-#[cfg(feature = "kernel-test")]
 pub(crate) fn __test_forget_program(task: u64) {
     drop(crate::proc_identity::update(task, |state| {
         (state.exe.take(), state.exe_file.take())
