@@ -693,8 +693,10 @@ fn write_perf_event_paranoid(v: &str) -> Result<(), FsError> {
     set_perf_event_paranoid(n)
 }
 
-/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=` on the kernel
-/// command line, once at boot. A value the file refuses changes nothing.
+/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=`,
+/// `sysctl.kernel.perf_event_max_sample_rate=` and
+/// `sysctl.kernel.perf_cpu_time_max_percent=` on the kernel command line, once
+/// at boot. A value the file refuses changes nothing.
 fn apply_boot_args() {
     static APPLIED: AtomicBool = AtomicBool::new(false);
     if APPLIED.swap(true, Ordering::AcqRel) {
@@ -702,6 +704,12 @@ fn apply_boot_args() {
     }
     if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_paranoid") {
         let _ = write_perf_event_paranoid(value.trim());
+    }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_max_sample_rate") {
+        let _ = write_perf_event_max_sample_rate(value.trim());
+    }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_cpu_time_max_percent") {
+        let _ = write_perf_cpu_time_max_percent(value.trim());
     }
 }
 
@@ -712,6 +720,37 @@ fn read_perf_event_mlock_kb() -> String {
 fn write_perf_event_mlock_kb(v: &str) -> Result<(), FsError> {
     let kb = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
     set_perf_event_mlock_kb(kb as i32);
+    Ok(())
+}
+
+/// `perf_event_max_sample_rate_handler` (`kernel/events/core.c`). The rate
+/// also falls by itself when the samples take too long
+/// ([`narf_lib::perf_limits::sample_event_took`]).
+fn read_perf_event_max_sample_rate() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.max_sample_rate())
+}
+/// A `proc_dointvec_minmax` from 1 (`SYSCTL_ONE`), refused with `EINVAL` while
+/// `kernel.perf_cpu_time_max_percent` is 0 or 100.
+fn write_perf_event_max_sample_rate(v: &str) -> Result<(), FsError> {
+    let rate = parse_dointvec_minmax(v, 1, i64::from(i32::MAX))?;
+    narf_lib::perf_limits::LIMITS
+        .set_max_sample_rate(rate as i32)
+        .map_err(|_| FsError::InvalidData)
+}
+
+fn read_perf_cpu_time_max_percent() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.cpu_time_max_percent())
+}
+/// `perf_cpu_time_max_percent_handler`: a `proc_dointvec_minmax` from 0 to 100,
+/// either of which switches the throttle off, with Linux's warning.
+fn write_perf_cpu_time_max_percent(v: &str) -> Result<(), FsError> {
+    let percent = parse_dointvec_minmax(v, 0, 100)?;
+    let throttle = narf_lib::perf_limits::LIMITS
+        .set_cpu_time_max_percent(percent as i32)
+        .map_err(|_| FsError::InvalidData)?;
+    if !throttle {
+        narf_console::klog!("perf: Dynamic interrupt throttling disabled, can hang your system!");
+    }
     Ok(())
 }
 
@@ -1100,6 +1139,18 @@ pub fn register_all() {
         path: "kernel/perf_event_mlock_kb",
         read: read_perf_event_mlock_kb,
         write: Some(write_perf_event_mlock_kb),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_sample_rate",
+        read: read_perf_event_max_sample_rate,
+        write: Some(write_perf_event_max_sample_rate),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_cpu_time_max_percent",
+        read: read_perf_cpu_time_max_percent,
+        write: Some(write_perf_cpu_time_max_percent),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1524,6 +1575,66 @@ fn smoke_kernel_perf_event_mlock_kb() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_mlock_kb
+);
+
+/// perf_event_max_sample_rate and perf_cpu_time_max_percent are 0644 files
+/// with Linux's bounds, and a share of 0 or 100 makes the rate read-only.
+fn smoke_kernel_perf_sampling_limits() -> TestResult {
+    use narf_lib::perf_limits::LIMITS;
+    register_all();
+    let (rate_before, percent_before) = (LIMITS.max_sample_rate(), LIMITS.cpu_time_max_percent());
+    let verdict = (|| {
+        let rate = lookup_sys("kernel/perf_event_max_sample_rate")
+            .ok_or("perf_event_max_sample_rate not found")?;
+        let percent = lookup_sys("kernel/perf_cpu_time_max_percent")
+            .ok_or("perf_cpu_time_max_percent not found")?;
+        if rate.perms() != 0o644
+            || percent.perms() != 0o644
+            || !rate.writable()
+            || !percent.writable()
+        {
+            return Err("the perf sampling limits are not writable 0644 files");
+        }
+        if percent.write(b"25\n").is_err() || rate.write(b"50000\n").is_err() {
+            return Err("a perf sampling limit refused a valid value");
+        }
+        if read_sys("kernel/perf_event_max_sample_rate").as_deref() != Some("50000\n")
+            || read_sys("kernel/perf_cpu_time_max_percent").as_deref() != Some("25\n")
+        {
+            return Err("a perf sampling limit does not read back");
+        }
+        let refused = |file: &dyn super::ProcFile, text: &[u8]| {
+            matches!(file.write(text), Err(FsError::InvalidData))
+        };
+        if !refused(&*rate, b"0\n")
+            || !refused(&*rate, b"-1\n")
+            || !refused(&*rate, b"2147483648\n")
+            || !refused(&*percent, b"101\n")
+            || !refused(&*percent, b"-1\n")
+        {
+            return Err("a perf sampling limit took a value out of its range");
+        }
+        for off in [b"0\n".as_slice(), b"100\n".as_slice()] {
+            if percent.write(off).is_err() || !refused(&*rate, b"60000\n") {
+                return Err("the sample rate could be written with the throttle off");
+            }
+        }
+        if LIMITS.max_sample_rate() != 50_000 {
+            return Err("a refused write changed the sample rate");
+        }
+        Ok(())
+    })();
+    let _ = LIMITS.set_cpu_time_max_percent(narf_lib::perf_limits::DEFAULT_CPU_TIME_MAX_PERCENT);
+    let _ = LIMITS.set_max_sample_rate(rate_before);
+    let _ = LIMITS.set_cpu_time_max_percent(percent_before);
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_sampling_limits
 );
 
 /// domainname reads back the boot default, "(none)\n".
