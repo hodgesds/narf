@@ -164,6 +164,13 @@ fs-minix-no-builtin = ["narf-drivers-fs-minix/module-only"]
 fs-iso9660-no-builtin = ["narf-drivers-fs-iso9660/module-only"]
 fs-fat-no-builtin = ["narf-drivers-fs-fat/module-only"]
 fs-exfat-no-builtin = ["narf-drivers-fs-exfat/module-only"]
+# [drivers.sound] hda/acp/snd_dummy = "m"/"n": suppress the
+# built-in initcall registration in the audio facade (#4080).
+# snd_dummy "m" stages the real KABI card .ko; hda/acp "m" is
+# refused in configs.rs until their bodies port onto kabi_sound.
+sound-hda-no-builtin = ["narf-audio/hda-no-builtin"]
+sound-acp-no-builtin = ["narf-audio/acp-no-builtin"]
+sound-snd-dummy-no-builtin = ["narf-audio/snd-dummy-no-builtin"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]
