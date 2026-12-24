@@ -30,7 +30,7 @@ use narf_filesystem::FsError;
 
 use super::dir::{check_dir_entry, ftype, splice};
 use super::htree::{self, DxRoot};
-use super::inode::{Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
+use super::inode::{Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
 use super::superblock::compat;
 use super::volume::Ext2Volume;
@@ -42,6 +42,9 @@ fn ftype_for_mode(mode: u16) -> u8 {
         S_IFREG => ftype::REGULAR,
         S_IFLNK => ftype::SYMLINK,
         S_IFSOCK => ftype::SOCK,
+        S_IFCHR => ftype::CHRDEV,
+        S_IFBLK => ftype::BLKDEV,
+        S_IFIFO => ftype::FIFO,
         _ => ftype::UNKNOWN,
     }
 }

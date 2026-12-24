@@ -117,6 +117,9 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// An encrypted inode's key once unlocked (`i_crypt_info`); `None`
     /// while locked or for an unencrypted inode. See [`fscrypt`].
     crypt: IrqSafeSpinLock<Option<Arc<narf_filesystem::fscrypt::InodeKey>>>,
+    /// A FIFO's buffer (`i_pipe`), made at the first open. One node per
+    /// inode, so every opener meets on it.
+    fifo: IrqSafeSpinLock<Option<Arc<narf_filesystem::fifo::FifoShared>>>,
 }
 
 impl<B: BlockDevice + 'static> Drop for Ext2Node<B> {
@@ -163,6 +166,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 orphaned: core::sync::atomic::AtomicBool::new(false),
                 swapfile: core::sync::atomic::AtomicBool::new(false),
                 crypt: IrqSafeSpinLock::new(None),
+                fifo: IrqSafeSpinLock::new(None),
                 state: IrqSafeSpinLock::new(Ext2NodeState {
                     inode_no,
                     stat: Self::stat_from_inode(&volume, &inode),
@@ -252,6 +256,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             FileType::Socket
         } else if inode.is_symlink() {
             FileType::Symlink
+        } else if inode.is_char_device() {
+            FileType::Special
+        } else if inode.is_block_device() {
+            FileType::Block
+        } else if inode.is_fifo() {
+            FileType::Fifo
         } else {
             FileType::File
         }
@@ -1186,7 +1196,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // previous writes allocated.
         let inode_no = self.state.lock().inode_no;
         let mut inode = self.load_inode().await?;
-        if inode.is_dir() || inode.is_socket() {
+        if inode.is_dir() || inode.is_special() {
             return Err(FsError::InvalidPath);
         }
         let before = inode;
@@ -1496,8 +1506,8 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             if inode.is_dir() {
                 return self.read_inode_at(&inode, offset, buf).await;
             }
-            if inode.is_socket() {
-                return Err(FsError::InvalidPath);
+            if inode.is_special() {
+                return Err(FsError::NoDeviceAddress);
             }
             self.read_file(offset, buf).await
         })
@@ -1666,6 +1676,21 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         })
     }
 
+    fn fifo_shared(&self) -> Option<Arc<narf_filesystem::fifo::FifoShared>> {
+        use narf_filesystem::fifo::FifoShared;
+        self.state.lock().inode.filter(Inode::is_fifo)?;
+        let mut fifo = self.fifo.lock();
+        Some(Arc::clone(fifo.get_or_insert_with(FifoShared::for_inode)))
+    }
+
+    /// `st_rdev`: the device a device node names.
+    fn rdev(&self) -> u64 {
+        self.state
+            .lock()
+            .inode
+            .map_or(0, |inode| u64::from(inode.rdev()))
+    }
+
     fn ino(&self) -> u64 {
         // Real on-disk inode number — distinct per file, so musl's
         // DSO dedup by (st_dev, st_ino) never collapses two libraries.
@@ -1748,12 +1773,12 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// until it is written, resized or removed. An encrypted file cannot be
     /// swapped to, since swap I/O bypasses the filesystem (`swapon`).
     fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
-        let encrypted = self
-            .state
-            .lock()
-            .inode
-            .is_none_or(|inode| inode.flags & crate::volume::fscrypt::EXT4_ENCRYPT_FL != 0);
-        if encrypted {
+        // A device node is not storage of this filesystem: the volume's own
+        // device must not answer for the one it names.
+        let refused = self.state.lock().inode.is_none_or(|inode| {
+            inode.is_special() || inode.flags & crate::volume::fscrypt::EXT4_ENCRYPT_FL != 0
+        });
+        if refused {
             return None;
         }
         self.volume.device.sync_device()
@@ -1807,7 +1832,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             self.check_not_swapfile()?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
-            if inode.is_dir() || inode.is_socket() {
+            if inode.is_dir() || inode.is_special() {
                 return Err(FsError::InvalidPath);
             }
             // `ext4_do_fallocate` -> `inode_newsize_ok`: past `s_maxbytes` is
@@ -1870,7 +1895,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             };
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
-            if inode.is_dir() || inode.is_socket() {
+            if inode.is_dir() || inode.is_special() {
                 return Err(FsError::InvalidPath);
             }
             // `inode_newsize_ok`: a swap file may grow, which moves no block.
@@ -2034,8 +2059,15 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// `fscrypt_file_open`: an encrypted regular file opens only with its
     /// key (`ENOKEY`); a directory or symlink opens either way.
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        let regular = self.state.lock().inode.is_some_and(|i| i.is_regular());
-        if regular && self.is_encrypted() {
+        let inode = self.state.lock().inode;
+        // `init_special_inode` hands these to their driver. None is bound
+        // through a node on disk here, so the open is ENXIO, as Linux has
+        // it for a number no driver claims and for a socket. A FIFO opens
+        // through [`FileOps::fifo_shared`].
+        if inode.is_some_and(|i| i.is_special() && !i.is_fifo()) {
+            return Err(FsError::NoDeviceAddress);
+        }
+        if inode.is_some_and(|i| i.is_regular()) && self.is_encrypted() {
             narf_filesystem::wait_sync(self.contents_key())?;
         }
         Ok(None)
@@ -2250,6 +2282,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                         ftype::DIR => FileType::Dir,
                         ftype::SYMLINK => FileType::Symlink,
                         ftype::SOCK => FileType::Socket,
+                        ftype::CHRDEV => FileType::Special,
+                        ftype::BLKDEV => FileType::Block,
+                        ftype::FIFO => FileType::Fifo,
                         ftype::REGULAR => FileType::File,
                         // Without the filetype feature, the on-disk dirent
                         // carries only the inode number and name length.
@@ -2576,6 +2611,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 ftype::DIR => FileType::Dir,
                 ftype::SYMLINK => FileType::Symlink,
                 ftype::SOCK => FileType::Socket,
+                ftype::CHRDEV => FileType::Special,
+                ftype::BLKDEV => FileType::Block,
+                ftype::FIFO => FileType::Fifo,
                 ftype::REGULAR => FileType::File,
                 // Without the filetype feature the record carries only
                 // the inode number and name length.

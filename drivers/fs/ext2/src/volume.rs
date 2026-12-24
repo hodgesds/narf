@@ -3149,6 +3149,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode: &mut Inode,
         logical: u64,
     ) -> Result<u64, FsError> {
+        if inode.is_special() {
+            return Err(FsError::InvalidPath);
+        }
         if self.superblock.uses_extents() && inode.uses_extents() {
             // `ext4_ext_map_blocks(EXT4_GET_BLOCKS_CREATE)` — see
             // `extent_write`. This used to answer `Unsupported` (-EINVAL at
@@ -3262,6 +3265,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok((new as u64, true))
     }
 
+    /// Whether `i_block` maps blocks at all (`ext4_can_truncate`): it is the
+    /// link text in a fast symlink and the device number in a device node.
+    fn has_block_map(&self, inode: &Inode) -> bool {
+        !inode.is_special() && !inode.is_fast_symlink(self.block_size() as u32)
+    }
+
     /// Free every block an inode's map owns (an extent tree, or direct and
     /// indirect blocks) and leave an empty map, `i_size` 0. The inode is
     /// written with the empty map before any block is freed
@@ -3272,7 +3281,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // (or fails with EIO when they are out of range, which made
         // `unlink` of Firefox's `lock -> IP:+PID` profile symlink fail).
         // Linux never truncates one (`ext4_can_truncate`).
-        if inode.is_fast_symlink(self.block_size() as u32) {
+        // Nor a device node, whose `i_block` is its device number.
+        if !self.has_block_map(inode) {
             return Ok(());
         }
         // Free through the chunked path (#3587): evicting a huge
@@ -3317,7 +3327,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         first: u64,
         end: u64,
     ) -> Result<(), FsError> {
-        if inode.is_fast_symlink(self.block_size() as u32) || end <= first {
+        if !self.has_block_map(inode) || end <= first {
             return Ok(());
         }
         // Free in bounded chunks, committing the journal
@@ -3400,7 +3410,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         first: u64,
         end: u64,
     ) -> Result<(), FsError> {
-        if !(self.superblock.uses_extents() && inode.uses_extents()) {
+        if !self.extent_mapped(inode) {
             return Err(FsError::Unsupported);
         }
         for logical in first..end {
@@ -3435,7 +3445,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Whether `inode` maps its data through an extent tree — the inodes
     /// Linux's `ext4_fallocate` modes other than punch hole require.
     pub(crate) fn extent_mapped(&self, inode: &Inode) -> bool {
-        self.superblock.uses_extents() && inode.uses_extents()
+        self.superblock.uses_extents() && inode.uses_extents() && !inode.is_special()
     }
 
     /// Turn every written extent at logical `first..end` unwritten
@@ -3872,6 +3882,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// [`Self::map_block`] without the block-validity check.
     async fn map_block_unchecked(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
+        if inode.is_special() {
+            return Err(FsError::InvalidPath);
+        }
         if self.superblock.uses_extents() && inode.uses_extents() {
             return self.map_block_extents(inode, logical).await;
         }
@@ -3925,7 +3938,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// as Linux's swap-file setup (`iomap_swapfile_activate`) accepts
     /// unwritten extents.
     pub async fn map_block_allocated(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
-        if self.superblock.uses_extents() && inode.uses_extents() {
+        if self.extent_mapped(inode) {
             let physical = self.map_block_extents_as(inode, logical, true).await?;
             return self.check_block_validity(inode, physical).await;
         }
