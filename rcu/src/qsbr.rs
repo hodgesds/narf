@@ -375,9 +375,7 @@ impl DeferBucket {
             self.gp_epoch = self.segments[0].newest;
             self.gp_since_ns = now_ns;
         }
-        if self.segments[0].is_empty() {
-            self.forced_len = 0;
-        }
+        self.note_shrunk();
         ready
     }
 
@@ -388,10 +386,26 @@ impl DeferBucket {
         let segment = self.segments.iter_mut().find(|s| !s.is_empty())?;
         self.visits += 1;
         // SAFETY: a nonempty chain's `head` is a live node it owns.
-        if unsafe { (*segment.head).epoch } < passed {
-            segment.pop()
-        } else {
-            None
+        if unsafe { (*segment.head).epoch } >= passed {
+            return None;
+        }
+        let node = segment.pop();
+        self.note_shrunk();
+        node
+    }
+
+    /// Whether the list grew by `qhimark` since it last had its grace period
+    /// pushed.
+    fn has_grown(&self) -> bool {
+        self.len() > self.forced_len.saturating_add(params::qhimark())
+    }
+
+    /// After entries left: a list that has shrunk by `qhimark`, or is empty,
+    /// counts its growth from where it is now (`rcu_do_batch`).
+    fn note_shrunk(&mut self) {
+        let waiting = self.len();
+        if waiting == 0 || waiting.saturating_add(params::qhimark()) < self.forced_len {
+            self.forced_len = waiting;
         }
     }
 
@@ -404,22 +418,22 @@ impl DeferBucket {
     /// `last_ns` is when any CPU last asked. Linux has one kthread that asks,
     /// at that same pace, for every CPU's callbacks. So this list has to wait
     /// as long after another CPU's request as after its own, and `last_ns` is
-    /// taken over by one CPU at a time. A list that is refused stays as it is,
-    /// so its next report tries again.
+    /// taken over by one CPU at a time. A list that is refused has still waited
+    /// as long as before, so a later report tries again. Its growth counts as
+    /// seen to, as in Linux: another CPU has just asked.
     pub(super) fn should_force(&mut self, now_ns: u64, last_ns: &AtomicU64) -> bool {
         let waiting = self.len();
-        let qhimark = params::qhimark();
-        if waiting.saturating_add(qhimark) < self.forced_len {
-            self.forced_len = waiting;
-        }
         let patience = if waiting >= params::qovld() {
             params::overloaded_ns()
         } else {
             params::sched_qs_ns()
         };
-        let grown = waiting > self.forced_len.saturating_add(qhimark);
+        let grown = self.has_grown();
         if !grown && now_ns.saturating_sub(self.gp_since_ns) < patience {
             return false;
+        }
+        if grown {
+            self.forced_len = waiting;
         }
         let last = last_ns.load(Ordering::Relaxed);
         if now_ns.saturating_sub(last) < patience
@@ -428,9 +442,6 @@ impl DeferBucket {
                 .is_err()
         {
             return false;
-        }
-        if grown {
-            self.forced_len = waiting;
         }
         self.gp_since_ns = now_ns;
         true
@@ -442,6 +453,7 @@ impl DeferBucket {
         for segment in &mut self.segments {
             all.append(segment.take());
         }
+        self.note_shrunk();
         all
     }
 }
@@ -1094,13 +1106,19 @@ fn wake_worker(worker: usize, hook: usize) {
 /// has been unlinked from anywhere a new reader could reach it, and must
 /// not already be on a list.
 pub(crate) fn defer_node(node: *mut DeferHdr) {
-    if node.is_null() {
-        return;
+    if !node.is_null() {
+        enqueue(node, narf_arch::interrupts_enabled());
     }
+}
+
+/// [`defer_node`] for a live node. `may_push`: when the list has grown a lot,
+/// see to its grace period from here. Like `call_rcu_core`, not for a caller that
+/// has interrupts masked, who may hold any lock.
+pub(super) fn enqueue(node: *mut DeferHdr, may_push: bool) {
     // Masked: this is reachable from both task context and interrupt handlers
     // (one that drops an RCU-protected object retires it here), and a drain
     // changes the same bucket.
-    with_bucket(|bucket| {
+    let grown = with_bucket(|bucket| {
         // Order the caller's unpublish before the epoch read: a CPU leaving
         // idle adopts the epoch and fences before its first RCU load (see
         // `exit_idle`), so either it cannot load this object any more, or this
@@ -1114,8 +1132,36 @@ pub(crate) fn defer_node(node: *mut DeferHdr) {
             (*node).epoch = epoch;
             bucket.push(node);
         }
+        bucket.has_grown()
     });
     RETIRED[census_cpu()].fetch_add(1, Ordering::Relaxed);
+    if grown && may_push {
+        push_grace_period();
+    }
+}
+
+/// This CPU's list grew by `qhimark` since its grace period was last pushed,
+/// perhaps in a single long poll, during which nothing else looks at it: open
+/// the epoch it waits for, and ask the CPUs in the way for a quiescent state
+/// (the second half of Linux's `call_rcu_core`). This CPU is often the only
+/// one, so it is asked, too. When it has not even been quiescent in the present
+/// epoch, no later one can be opened yet, and that is what it is asked for.
+#[cold]
+fn push_grace_period() {
+    // Stay on this CPU.
+    narf_lib::sync::without_interrupts(|| {
+        advance_epoch_if_pending();
+        let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
+        let now_ns = narf_time::monotonic_ns();
+        let target = with_bucket(|bucket| {
+            // A caller that was moved here has its entry on another CPU.
+            let force = bucket.has_grown() && bucket.should_force(now_ns, &LAST_FORCED_NS);
+            force.then(|| bucket.due().saturating_add(1).min(epoch))
+        });
+        if let Some(target) = target {
+            let _ = expedite_kick(target, true);
+        }
+    });
 }
 
 /// See to this CPU's callbacks at a quiescent report — Linux's `rcu_core`:
@@ -1135,8 +1181,9 @@ fn process_callbacks(now_ns: u64) {
 /// ended it is two loads; under an open grace period it is one load of the CPU
 /// that holds it up and a constant amount of work under the bucket's lock.
 ///
-/// LINUX-GAP: `call_rcu` itself looks at the list's length, and the grace-period
-/// kthread at the grace period's age. Here both wait for this CPU to report.
+/// LINUX-GAP: the grace-period kthread looks at the grace period's age. Here
+/// that waits for this CPU to report. (The length of the list is also looked at
+/// in [`push_grace_period`].)
 fn advance_callbacks(now_ns: u64) -> Chain {
     let cell = this_cpu();
     let due = cell.due.load(Ordering::Relaxed);
@@ -1154,8 +1201,8 @@ fn advance_callbacks(now_ns: u64) -> Chain {
     });
     if let Some(target) = waits_for {
         // Linux's `rcu_force_quiescent_state`, by the interrupt that an
-        // expedited grace period sends.
-        let _ = expedite_kick(target);
+        // expedited grace period sends. This CPU has just reported.
+        let _ = expedite_kick(target, false);
     }
     ready
 }
@@ -1405,15 +1452,15 @@ pub fn __test_set_offline_cpu_quiescent(cpu: usize, epoch: u64) -> bool {
     true
 }
 
-/// Mark and interrupt every other CPU still behind `target`. Returns the
-/// mask kicked.
-fn expedite_kick(target: u64) -> CpuMask {
+/// Mark and interrupt every CPU still behind `target`, this one only if `itself`
+/// says so. Returns the mask kicked.
+fn expedite_kick(target: u64, itself: bool) -> CpuMask {
     // Pairs with the fence in `exit_idle`, as in `all_cpus_past`.
     fence(Ordering::SeqCst);
     let me = census_cpu();
     let mut mask = CpuMask::EMPTY;
     for (cpu, c) in census_cells() {
-        if cpu != me && c.last_quiescent.load(Ordering::Acquire) < target {
+        if (itself || cpu != me) && c.last_quiescent.load(Ordering::Acquire) < target {
             EXPEDITE_REQUESTED[cpu].store(true, Ordering::Release);
             mask.set(cpu);
         }
@@ -1464,7 +1511,7 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
 
         let now = narf_time::monotonic_ns();
         if expedited && now >= next_kick_ns {
-            expedite_kick(target);
+            expedite_kick(target, false);
             next_kick_ns = now.saturating_add(EXPEDITE_REKICK_NS);
         }
         if !warned && now.saturating_sub(started_ns) >= STALL_WARN_NS {
@@ -1538,7 +1585,7 @@ fn publish_async_target() -> u64 {
     let target = GLOBAL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     if crate::gp_mode::take_expedited_path(false) {
         EXPEDITED_GPS.fetch_add(1, Ordering::Relaxed);
-        expedite_kick(target);
+        expedite_kick(target, false);
     }
     target
 }

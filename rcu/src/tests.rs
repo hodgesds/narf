@@ -848,6 +848,79 @@ fn smoke_rcu_reports_leave_waiting_objects_alone() -> TestResult {
 }
 kernel_test_in!("rcu", smoke_rcu_reports_leave_waiting_objects_alone);
 
+/// A CPU that retires a lot without reporting in between, as in one long poll,
+/// has its grace period pushed by the retirements themselves: the epoch they
+/// wait for is opened, and the CPU in the way, itself, is asked for a quiescent
+/// state. Not for a caller with interrupts masked, and not again for every
+/// further object.
+fn smoke_rcu_retiring_a_lot_pushes_the_grace_period() -> TestResult {
+    use crate::params;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_lib::cpumask::CpuMask;
+    const HIGH: usize = 64;
+    const N: usize = 3 * HIGH + 3;
+    static CPU: AtomicUsize = AtomicUsize::new(0);
+    static KICKS: AtomicUsize = AtomicUsize::new(0);
+    /// Counts this CPU's requests to itself. Others may ask it as well.
+    fn record(mask: &CpuMask) {
+        let cpu = narf_lib::percpu::current_cpu();
+        if cpu == CPU.load(Ordering::Acquire) && mask.contains(cpu) {
+            KICKS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let cpu = narf_lib::percpu::current_cpu();
+    CPU.store(cpu, Ordering::Release);
+    let log = DropLog::with_room_for(N);
+    let qhimark = &params::PARAMS[1];
+    let saved = (qhimark.get)();
+    crate::clear_reclaim_offload();
+    crate::sync();
+    let _ = crate::qsbr::__test_expedite_requested(cpu, true);
+    // No pause between two requests, whichever CPU made the last one.
+    let delays = params::__test_swap_jiffies([0, u64::MAX, u64::MAX]);
+    let hook = crate::qsbr::__swap_expedite_kick_for_test(Some(record));
+    let retire = |ids: core::ops::Range<usize>, may_push: bool| {
+        KICKS.store(0, Ordering::Release);
+        for id in ids {
+            crate::qsbr::enqueue(log.node(id, 0), may_push);
+        }
+        KICKS.load(Ordering::Acquire)
+    };
+    // Interrupts off, so that nothing else retires here meanwhile.
+    let (masked, opened, few, many) = narf_lib::sync::without_interrupts(|| {
+        crate::report_quiescent();
+        (qhimark.set)(HIGH as i128);
+        let masked = retire(0..HIGH + 1, false);
+        let before = crate::qsbr::global_epoch();
+        let few = retire(HIGH + 1..HIGH + 2, true);
+        let opened = crate::qsbr::global_epoch() > before;
+        let many = retire(HIGH + 2..N, true);
+        (masked, opened, few, many)
+    });
+    let asked = crate::qsbr::__test_expedite_requested(cpu, true);
+    (qhimark.set)(saved);
+    let _ = params::__test_swap_jiffies(delays);
+    let _ = crate::qsbr::__swap_expedite_kick_for_test(hook);
+    crate::sync();
+
+    if masked != 0 {
+        return TestResult::Fail("a caller with interrupts masked pushed the grace period");
+    }
+    if few != 1 || !opened || !asked {
+        return TestResult::Fail("a list that grew by qhimark did not push its grace period");
+    }
+    // HIGH + 2 were there. The next request is due after HIGH + 1 more.
+    if many != 1 {
+        return TestResult::Fail("requests do not follow the growth of the list");
+    }
+    if !log.is_in_order(N) {
+        return TestResult::Fail("the retired objects were not each destroyed once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_retiring_a_lot_pushes_the_grace_period);
+
 /// `sync` returns only after everything this CPU retired before it has been
 /// destroyed, although a report takes one batch at a time and with a worker
 /// that never runs: over many epochs, and far more than a batch.

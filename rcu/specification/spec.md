@@ -357,17 +357,23 @@ when the list has grown by 10 000 entries since it last did (`qhimark`), and
 every millisecond from 20 000 entries on (`qovld`). Linux has one grace-period
 kthread that asks for all CPUs. Here every CPU asks for its own entries, so
 they share one pace: a CPU asks only when no other has within the same 100 ms,
-or 1 ms from 20 000 entries on. One that is refused tries again at its next
-report.
+or 1 ms from 20 000 entries on. One that is refused because of the age of its
+grace period tries again at its next report.
+
+Retiring an object also looks at the length of the list, as `call_rcu` does,
+unless the caller has interrupts masked. When the list has grown by `qhimark`,
+it opens the epoch the entries wait for and asks the CPUs in the way, the
+calling one included: a long poll that retires much is often all there is in
+the way, and reports nothing before it ends.
 
 The request makes the asked CPU reschedule. The switch away from a preempted
 kernel task is not a quiescent state (`scheduler/` §4), so that CPU reports
 when another task returns to its executor cooperatively, or when the tick
 interrupts user mode.
 
-LINUX-GAP: Linux checks the length in `call_rcu`, and its grace-period kthread
-checks the age. Here both wait for a report, so a CPU asks nobody while it does
-not itself reach a quiescent state.
+LINUX-GAP: Linux's grace-period kthread checks the age. Here that waits for a
+report, so a CPU asks nobody because of the age while it does not itself reach
+a quiescent state.
 
 **Idle CPUs (Linux `rcu_needs_cpu`).** Only the CPU that holds an entry opens
 the epoch it needs and hands it on. `needs_cpu()` tells whether any entry
