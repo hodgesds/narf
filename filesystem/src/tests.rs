@@ -5947,7 +5947,6 @@ fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FsError, FsInstance};
     use alloc::sync::Arc;
-    use core::future::Future;
     use core::task::{Context, Poll, Waker};
     const EIO: Result<alloc::vec::Vec<u8>, FsError> =
         Err(FsError::Io(narf_block::BlockError::IOError));
