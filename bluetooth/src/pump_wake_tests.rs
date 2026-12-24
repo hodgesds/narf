@@ -90,7 +90,7 @@ fn smoke_pump_parks_until_completion_api_or_stop() -> TestResult {
         index: INDEX,
         servers: core.servers.clone(),
         core: Some(core),
-        raises: Vec::new(),
+        raises: alloc::vec::Vec::new(),
         socket_events: VecDeque::new(),
         socket_iso: VecDeque::new(),
         stats: PumpStats::default(),
