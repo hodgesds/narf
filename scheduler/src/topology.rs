@@ -147,6 +147,21 @@ struct LlcShared {
     /// in nanoseconds.
     scan_busy_ns: AtomicU64,
     scan_total_ns: AtomicU64,
+    /// Linux `util_avg` and `capacity`: the utilisation and the capacity of the
+    /// LLC's CPUs at the last refresh. A capacity of zero is not known.
+    util_avg: AtomicU64,
+    capacity: AtomicU64,
+}
+
+/// What a refresh of [`LlcShared`] reads of one CPU.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct LlcSample {
+    /// The busy and the accounted time so far, in nanoseconds.
+    pub busy_ns: u64,
+    pub total_ns: u64,
+    /// `cpu_util` and `capacity_of`, zero where nothing compares the caches.
+    pub util: u64,
+    pub capacity: u64,
 }
 
 /// NUMA nodes the distance table names (Linux `CONFIG_NODES_SHIFT` 6). A node
@@ -162,7 +177,7 @@ const RECLAIM_DISTANCE: u32 = 30;
 const NOT_MEASURED: u32 = u32::MAX;
 
 /// Linux `SCHED_CAPACITY_SCALE`.
-const CAPACITY_SCALE: u64 = 1024;
+pub(crate) const CAPACITY_SCALE: u64 = 1024;
 
 /// Linux `sd->imbalance_pct` of an LLC domain (`sd_init`, `SD_SHARE_LLC`).
 const LLC_IMBALANCE_PCT: u64 = 117;
@@ -423,6 +438,8 @@ impl SchedTopology {
                     scan_due: AtomicU64::new(0),
                     scan_busy_ns: AtomicU64::new(0),
                     scan_total_ns: AtomicU64::new(0),
+                    util_avg: AtomicU64::new(0),
+                    capacity: AtomicU64::new(0),
                 }
             }; MAX_CPUS],
             smt_present: AtomicBool::new(false),
@@ -837,10 +854,20 @@ impl SchedTopology {
             .is_some_and(|shared| now >= shared.scan_due.load(Ordering::Relaxed))
     }
 
+    /// Linux `get_llc_stats`: the utilisation and the capacity of the CPUs of
+    /// `cpu`'s LLC, as of the last [`Self::update_idle_scan`]. `None` while they
+    /// are not known.
+    #[inline]
+    pub(crate) fn llc_stats(&self, cpu: usize) -> Option<(u64, u64)> {
+        let shared = self.llc_shared(cpu)?;
+        let capacity = shared.capacity.load(Ordering::Relaxed);
+        (capacity != 0).then(|| (shared.util_avg.load(Ordering::Relaxed), capacity))
+    }
+
     /// Linux `update_idle_cpu_scan`: set the scan bound of `cpu`'s LLC from how
-    /// busy its CPUs were since the last refresh. `sample(c)` is the busy and
-    /// the accounted time of CPU `c` so far, in nanoseconds, or `None` if `c`
-    /// takes no part in scheduling.
+    /// busy its CPUs were since the last refresh, and its utilisation and
+    /// capacity (`record_sg_llc_stats`). `sample(c)` is what CPU `c` adds, or
+    /// `None` if `c` takes no part in scheduling.
     ///
     /// One CPU does it, once per `interval` cycles, and writes the bound only
     /// when it changes: every wake in the LLC reads that cache line.
@@ -849,7 +876,7 @@ impl SchedTopology {
         cpu: usize,
         now: u64,
         interval: u64,
-        sample: &dyn Fn(usize) -> Option<(u64, u64)>,
+        sample: &dyn Fn(usize) -> Option<LlcSample>,
     ) {
         let Some(shared) = self.llc_shared(cpu) else {
             return;
@@ -859,11 +886,16 @@ impl SchedTopology {
         }
         if now >= shared.scan_due.load(Ordering::Relaxed) {
             let (mut busy, mut total, mut weight) = (0u64, 0u64, 0u32);
-            for (b, t) in self.llc_span(cpu).iter().filter_map(sample) {
-                busy = busy.saturating_add(b);
-                total = total.saturating_add(t);
+            let (mut util, mut capacity) = (0u64, 0u64);
+            for sample in self.llc_span(cpu).iter().filter_map(sample) {
+                busy = busy.saturating_add(sample.busy_ns);
+                total = total.saturating_add(sample.total_ns);
+                util = util.saturating_add(sample.util);
+                capacity = capacity.saturating_add(sample.capacity);
                 weight += 1;
             }
+            shared.util_avg.store(util, Ordering::Relaxed);
+            shared.capacity.store(capacity, Ordering::Relaxed);
             let last_busy = shared.scan_busy_ns.swap(busy, Ordering::Relaxed);
             let last_total = shared.scan_total_ns.swap(total, Ordering::Relaxed);
             // The first sample has nothing to compare with, and a CPU that
@@ -1367,6 +1399,8 @@ impl SchedTopology {
             shared.scan_due.store(0, Ordering::SeqCst);
             shared.scan_busy_ns.store(0, Ordering::SeqCst);
             shared.scan_total_ns.store(0, Ordering::SeqCst);
+            shared.util_avg.store(0, Ordering::SeqCst);
+            shared.capacity.store(0, Ordering::SeqCst);
         }
         self.smt_present.store(false, Ordering::SeqCst);
         self.itmt_capable.store(false, Ordering::SeqCst);
@@ -1532,7 +1566,7 @@ mod tests {
     /// A wake looks at no more CPUs than the LLC's utilisation allows (Linux
     /// `SIS_UTIL`), and at none in an LLC busy beyond 85%.
     fn smoke_sched_wake_scan_bounded_by_llc_utilisation() -> TestResult {
-        use super::{sis_util_nr_scan, NOT_MEASURED};
+        use super::{sis_util_nr_scan, LlcSample, NOT_MEASURED};
         for (pct, nr) in [(0, 12), (25, 10), (50, 7), (85, 0), (100, 0)] {
             if sis_util_nr_scan(12, pct, 100) != nr {
                 return TestResult::Fail("the scan bound is not Linux's");
@@ -1545,7 +1579,20 @@ mod tests {
         if topology.nr_idle_scan(0) != NOT_MEASURED || wake(&topology, 0, busy, ONLINE) != Some(9) {
             return TestResult::Fail("an LLC that was not measured bounded the scan");
         }
-        topology.update_idle_scan(0, 1_000, 500, &|_| Some((10, 100)));
+        let sample = |busy_ns: u64, total_ns: u64| LlcSample {
+            busy_ns,
+            total_ns,
+            util: 256,
+            capacity: 1024,
+        };
+        if topology.llc_stats(0).is_some() {
+            return TestResult::Fail("an LLC that was not measured has a utilisation");
+        }
+        topology.update_idle_scan(0, 1_000, 500, &|_| Some(sample(10, 100)));
+        // Of twelve CPUs, and all of them read the same.
+        if topology.llc_stats(5) != Some((12 * 256, 12 * 1024)) {
+            return TestResult::Fail("the utilisation is not the sum of the CPUs'");
+        }
         if topology.nr_idle_scan(0) != NOT_MEASURED {
             return TestResult::Fail("one sample gave a bound");
         }
@@ -1553,7 +1600,7 @@ mod tests {
             return TestResult::Fail("the next refresh is not due one interval later");
         }
         // Busy for 50 of the 100 ns since.
-        topology.update_idle_scan(3, 1_500, 500, &|_| Some((60, 200)));
+        topology.update_idle_scan(3, 1_500, 500, &|_| Some(sample(60, 200)));
         if topology.nr_idle_scan(0) != 7 {
             return TestResult::Fail("a half-busy LLC of twelve CPUs is not bounded to seven");
         }
@@ -1563,7 +1610,7 @@ mod tests {
         if wake(&topology, 0, ONLINE & !(1 << 5), ONLINE) != Some(5) {
             return TestResult::Fail("the scan missed an idle CPU within its bound");
         }
-        topology.update_idle_scan(0, 2_000, 500, &|_| Some((2_200, 2_340)));
+        topology.update_idle_scan(0, 2_000, 500, &|_| Some(sample(2_200, 2_340)));
         if topology.nr_idle_scan(0) != 0 {
             return TestResult::Fail("an overloaded LLC is still scanned");
         }

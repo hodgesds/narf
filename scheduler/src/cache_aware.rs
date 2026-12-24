@@ -7,10 +7,10 @@
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-24. account_mm_sched, __update_mm_sched,
 // fraction_mm_sched, task_cache_work, update_avg_scale, invalid_llc_nr,
-// fits_llc_nr, get_sched_cache_scale, can_migrate_llc, can_migrate_llc_task,
-// fits_llc_capacity and llc_balance are adapted from that file. The run time
-// is sampled by the tick, the scan runs there as well, and the preference for
-// a larger cache is NARF's own.
+// fits_llc_nr, get_sched_cache_scale, can_migrate_llc,
+// can_migrate_llc_task, fits_llc_capacity and llc_balance are adapted from that
+// file. The run time is sampled by the tick, the scan runs there as well, and
+// the preference for a larger cache and the limits of a refusal are NARF's own.
 
 //! Cache-aware scheduling (Linux `CONFIG_SCHED_CACHE`): the threads of one
 //! process gather on one last-level cache while that cache has room for them.
@@ -20,9 +20,9 @@
 //! cache, and names the cache where the process ran most as the preferred one
 //! ([`scan`]). Balancing then follows the preference: a thread that runs on
 //! another cache moves to an idle core of the preferred one
-//! ([`push_target`]), and an idle CPU of another cache does not take a waiting
-//! thread away from it ([`Pull`]). Both look at how busy the two caches are
-//! first ([`can_migrate_llc`]), so a process spreads out when its cache is
+//! ([`push_target`]), and an idle CPU of another cache leaves a waiting thread
+//! to an idle CPU of its own ([`Pull`]). Both look at how busy the two caches
+//! are first ([`can_migrate_llc`]), so a process spreads out when its cache is
 //! full.
 //!
 //! This needs no performance counter: only the time that threads ran, how many
@@ -34,8 +34,11 @@
 //!   ranked lower for a process whose resident memory outgrows the cache it
 //!   runs on ([`larger_cache`]). `tunables::llc_size_bias_pct` of 0 turns this
 //!   off.
-//! - A thread that has waited for a whole epoch may leave its cache whatever
-//!   the preference. Linux counts failed balancing passes for that.
+//! - The preference never makes a thread wait on one cache while others have the
+//!   only idle CPUs. A CPU of another cache is refused only while one of the own
+//!   cache is idle and may run the thread, which is then woken for it, and for
+//!   at most 10 ms ([`may_hold`]). Linux refuses for as long as the averages say
+//!   so.
 //! - LINUX-GAP: `exceed_llc_capacity` drops the preference when NUMA balancing
 //!   found more pages in use than the cache holds. NARF's sampler counts one
 //!   page where Linux counts a window of them, so its sum is no size, and the
@@ -53,7 +56,7 @@ use narf_memory::AddressSpace;
 use crate::affinity::CpuId;
 use crate::priority::SchedClass;
 use crate::topology::{self, ActivePush, CpuView, SchedTopology};
-use crate::{isolation, pelt, tunables};
+use crate::{isolation, tunables};
 
 /// `sysctl_sched_cache_user`.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -473,14 +476,17 @@ struct Usage {
 }
 
 impl Usage {
-    /// Of the cache of `cpu` at cycle `now`. Linux stores this when it balances
-    /// between the caches; here it is read when it is needed.
-    fn of(topology: &SchedTopology, cpu: usize, now: u64) -> Self {
-        let cpus = topology.llc_span(cpu) & narf_lib::smp::online_bitmap();
-        cpus.iter().fold(Self::default(), |sum, cpu| Self {
-            util: sum.util + pelt::QUEUES[cpu].averages(now).1,
-            capacity: sum.capacity + 1024,
-        })
+    /// Of the caches of `src` and `dst` at cycle `now`; `None` while one is not
+    /// known. Each cache has a sum that its CPUs bring up to date. One whose
+    /// CPUs have all gone idle has nobody to do that, so an overdue sum is made
+    /// anew here. Call it without a lock of a run queue.
+    fn of_both(topology: &SchedTopology, src: usize, dst: usize, now: u64) -> Option<(Self, Self)> {
+        let of = |cpu: usize| {
+            crate::refresh_idle_scan(cpu, now);
+            let (util, capacity) = topology.llc_stats(cpu)?;
+            Some(Self { util, capacity })
+        };
+        Some((of(src)?, of(dst)?))
     }
 
     /// `fits_llc_capacity`, with the threads per core of the machine.
@@ -523,19 +529,18 @@ fn can_migrate_llc(
     }
 }
 
-/// `can_migrate_llc_task` for a task of `group` with utilisation `task`;
-/// `usage` tells how busy the caches of `src` and `dst` are.
+/// `can_migrate_llc_task` for a task of `group` that suits the cache of
+/// `preferred`. `usage` tells how busy the caches of `src` and `dst` are, and
+/// `task` the utilisation of the task.
 fn can_migrate_task(
     topology: &SchedTopology,
     group: &SchedCacheGroup,
     threads: u32,
+    preferred: usize,
     (src, dst): (usize, usize),
-    task: u64,
-    usage: impl FnOnce() -> (Usage, Usage),
+    (from, to): (Usage, Usage),
+    task: impl FnOnce() -> u64,
 ) -> Verdict {
-    let Some(preferred) = group.preferred() else {
-        return Verdict::Unrestricted;
-    };
     if topology.share_llc(src, dst) {
         return Verdict::Unrestricted;
     }
@@ -551,8 +556,29 @@ fn can_migrate_task(
     if !to_preferred && !topology.share_llc(src, preferred) {
         return Verdict::Unrestricted;
     }
-    let (from, to) = usage();
-    can_migrate_llc(from, to, task, to_preferred, topology.smt_threads())
+    can_migrate_llc(from, to, task(), to_preferred, topology.smt_threads())
+}
+
+/// How long idle CPUs of other caches are kept from a task that an idle CPU of
+/// its own cache could run.
+const HOLD_NS: u64 = 10_000_000;
+/// How many times that long passes before they are kept from it again.
+const HOLD_PAUSE: u64 = 8;
+
+/// Whether the task whose [`crate::WakeCell`] has `held` may be held at cycle
+/// `now`: for [`HOLD_NS`] from the first time, and again later.
+///
+/// Not measured from when the task began to wait. A CPU that two busy tasks
+/// share dispatches each of them every few milliseconds, and neither would ever
+/// have waited for long.
+fn may_hold(held: &AtomicU64, now: u64) -> bool {
+    let since = held.load(Ordering::Relaxed);
+    let passed = narf_time::cycles_to_ns(now.saturating_sub(since));
+    if since == 0 || passed >= HOLD_NS * HOLD_PAUSE {
+        held.store(now.max(1), Ordering::Relaxed);
+        return true;
+    }
+    passed < HOLD_NS
 }
 
 /// An idle CPU that looks for work on a CPU with another last-level cache.
@@ -560,69 +586,97 @@ pub(crate) struct Pull {
     src: usize,
     dst: usize,
     now: u64,
-    usage: Cell<Option<(Usage, Usage)>>,
+    usage: (Usage, Usage),
+    /// The other idle CPUs of the cache of `src`, once a task needed them.
+    idle: Cell<Option<CpuMask>>,
+    /// Those of them that may run the task that was refused.
+    left_to: Cell<CpuMask>,
 }
 
 impl Pull {
     /// `None` when no preference can stand against a move from `src` to `dst`.
+    /// Call it before a lock of `src` is taken.
     #[inline]
-    pub(crate) fn between(src: usize, dst: usize, now: u64) -> Option<Self> {
+    pub(crate) fn between(src: usize, dst: usize) -> Option<Self> {
         if !active() || topology::current().share_llc(src, dst) {
             return None;
         }
+        let now = narf_time::now_cycles();
         Some(Self {
             src,
             dst,
             now,
-            usage: Cell::new(None),
+            usage: Usage::of_both(topology::current(), src, dst, now)?,
+            idle: Cell::new(None),
+            left_to: Cell::new(CpuMask::EMPTY),
         })
     }
 
     /// `migrate_degrades_llc`: whether the queued task `slot` stays with its
     /// cache. The caller holds the lock of the queue that `slot` is in.
     ///
-    /// Not for longer than an epoch. Linux ignores the preference once
-    /// balancing failed often enough (`nr_balance_failed`); here the time that
-    /// the task has waited limits it, so no task starves next to an idle CPU.
+    /// Only while another CPU of that cache is idle and may run the task, and
+    /// not for long ([`may_hold`]): no task waits on one cache while only CPUs
+    /// of others are idle. Linux lets such a task wait until the averages of the
+    /// two caches have moved, since a refusal does not count as a failure there
+    /// (`LBF_LLC_PINNED`).
     pub(crate) fn refuses(&self, slot: &crate::TaskSlot) -> bool {
-        if matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline) {
+        !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
+            && self.verdict(slot) == Verdict::Forbid
+            && self.holds(slot.spec.affinity.allowed.mask(), &slot.awake.cache_held)
+    }
+
+    /// Whether a task that should stay with its cache may be kept there now: a
+    /// CPU of `allowed` could run it, and [`may_hold`] says so of `held`.
+    fn holds(&self, allowed: CpuMask, held: &AtomicU64) -> bool {
+        let there = self.idle_beside_src() & allowed;
+        if there.is_empty() || !may_hold(held, self.now) {
             return false;
         }
-        let since = slot.awake.wake_cyc.load(Ordering::Relaxed);
-        if since == 0 || narf_time::cycles_to_ns(self.now.saturating_sub(since)) >= epoch_ns() {
-            return false;
-        }
-        let task = || (slot.awake.cputime.as_deref()).map_or(0, |time| time.contribution().1);
+        self.left_to.set(there);
+        true
+    }
+
+    fn verdict(&self, slot: &crate::TaskSlot) -> Verdict {
+        let time = slot.awake.cputime.as_deref();
         let verdict = slot.awake.mm.with(|space| {
             let group = space.sched_cache_group()?;
-            // Before the task's averages are worked out.
-            group.preferred()?;
             let topology = topology::current();
-            let threads = space.scheduler_user_tasks();
-            let usage = || self.usage(topology);
-            let ends = (self.src, self.dst);
+            let preferred = group.preferred()?;
             Some(can_migrate_task(
                 topology,
                 group,
-                threads,
-                ends,
-                task(),
-                usage,
+                space.scheduler_user_tasks(),
+                preferred,
+                (self.src, self.dst),
+                self.usage,
+                || time.map_or(0, |time| time.contribution().1),
             ))
         });
-        verdict.flatten() == Some(Verdict::Forbid)
+        verdict.flatten().unwrap_or(Verdict::Unrestricted)
     }
 
-    /// Worked out once for each victim.
-    fn usage(&self, topology: &SchedTopology) -> (Usage, Usage) {
-        let usage = self.usage.get().unwrap_or_else(|| {
-            (
-                Usage::of(topology, self.src, self.now),
-                Usage::of(topology, self.dst, self.now),
-            )
+    /// The idle CPUs of the cache of `src`, read once.
+    fn idle_beside_src(&self) -> CpuMask {
+        let idle = self.idle.get().unwrap_or_else(|| {
+            let cpus = isolation::balanced(topology::current().llc_span(self.src));
+            let cpus = cpus.without(self.src);
+            cpus.iter()
+                .filter(|&cpu| crate::cpu_available_idle(cpu))
+                .collect()
         });
-        self.usage.set(Some(usage));
-        usage
+        self.idle.set(Some(idle));
+        idle
+    }
+
+    /// After the attempt, without a lock of `src`: wake an idle CPU for the task
+    /// that was refused. The one that asks now may be the only one that was told
+    /// of it, and those of the task's own cache sleep.
+    pub(crate) fn hand_over(&self) {
+        let there = self.left_to.get();
+        if !there.is_empty() {
+            crate::kick_idle_puller(self.src, there);
+        }
     }
 }
 
@@ -642,40 +696,45 @@ pub(crate) fn push_target(
     let space = slot.as_ref()?;
     let group = space.sched_cache_group()?;
     let topology = topology::current();
+    let preferred = group.preferred()?;
+    let threads = space.scheduler_user_tasks();
     push_to_preferred(
         topology,
         group,
-        space.scheduler_user_tasks(),
-        src,
+        threads,
+        (src, preferred),
         candidates,
         view,
-        |dst| (Usage::of(topology, src, now), Usage::of(topology, dst, now)),
+        |dst| Usage::of_both(topology, src, dst, now),
     )
 }
 
+/// [`push_target`] from `src` to the cache of `preferred`.
 fn push_to_preferred(
     topology: &SchedTopology,
     group: &SchedCacheGroup,
     threads: u32,
-    src: usize,
+    (src, preferred): (usize, usize),
     candidates: CpuMask,
     view: &CpuView<'_>,
-    usage: impl FnOnce(usize) -> (Usage, Usage),
+    usage: impl FnOnce(usize) -> Option<(Usage, Usage)>,
 ) -> Option<ActivePush> {
-    let preferred = group.preferred()?;
     if topology.share_llc(src, preferred) {
         return None;
     }
     let sibling_idle = |cpu: usize| !(view.present)(cpu) || (view.idle)(cpu);
+    // Asym packing would bring the task back from a core that is ranked lower.
+    let outranked = |cpu: usize| topology.asym_packing() && topology.asym_prefer(src, cpu);
     let there = topology.llc_span(preferred) & candidates;
-    let dst = there
-        .iter_wrap(preferred)
-        .find(|&cpu| (view.idle)(cpu) && topology.is_core_idle(cpu, &sibling_idle))?;
-    // Asym packing would bring the task back.
-    if topology.asym_packing() && topology.asym_prefer(src, dst) {
+    let dst = there.iter_wrap(preferred).find(|&cpu| {
+        (view.idle)(cpu) && !outranked(cpu) && topology.is_core_idle(cpu, &sibling_idle)
+    })?;
+    if threads_do_not_fit(topology, group, threads, dst) {
+        group.set_preferred(None);
         return None;
     }
-    let verdict = can_migrate_task(topology, group, threads, (src, dst), 0, || usage(dst));
+    let (from, to) = usage(dst)?;
+    let verdict = can_migrate_llc(from, to, 0, true, topology.smt_threads());
     (verdict == Verdict::Llc).then_some(ActivePush {
         dst,
         immediate: true,

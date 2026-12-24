@@ -1787,6 +1787,10 @@ pub(crate) struct WakeCell {
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
     /// zero means the task has never run and remains freely placeable.
     last_run_cycles: AtomicU64,
+    /// Since when idle CPUs of other last-level caches have been kept from the
+    /// task ([`cache_aware::Pull::refuses`]), in cycles; zero for never. A
+    /// dispatch leaves it alone.
+    cache_held: AtomicU64,
     /// Whom the task wakes synchronously, and how often it changes partners.
     wakee_flips: wake_affine::WakeeFlips,
     /// One-shot CPU on which the running task asked to go on
@@ -2359,6 +2363,7 @@ fn new_wake_cell_with_cputime(
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
+        cache_held: AtomicU64::new(0),
         wakee_flips: wake_affine::WakeeFlips::new(),
         exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
@@ -9371,19 +9376,33 @@ fn refresh_idle_scan(cpu: usize, now: u64) {
     }
 }
 
-/// Linux takes the LLC's utilisation from PELT. NARF has no PELT and uses the
-/// share of time the CPUs were busy since the last refresh, as the cpufreq
+/// Linux takes the LLC's utilisation from PELT. The scan bound uses the share
+/// of time the CPUs were busy since the last refresh instead, as the cpufreq
 /// governor does, without the time that a hypervisor took. The interval is the
 /// LLC domain's `sd->min_interval`, one millisecond per CPU.
+///
+/// Where there is more than one LLC, their PELT sums are noted as well: what
+/// compares two caches reads them there and not CPU by CPU.
 #[cold]
 fn update_idle_scan(topology: &topology::SchedTopology, cpu: usize, now: u64) {
     let weight = topology.llc_span(cpu).count() as u64;
+    let compared = topology.several_llcs();
     let sample = |cpu: usize| {
         cpu_schedulable(cpu).then(|| {
             let times = cputime::cpu_times(cpu);
             let accounted = times.total().saturating_sub(times.steal);
             let idle = times.idle.saturating_add(times.iowait);
-            (accounted.saturating_sub(idle), accounted)
+            let (util, capacity) = if compared {
+                (pelt::QUEUES[cpu].averages(now).1, topology::CAPACITY_SCALE)
+            } else {
+                (0, 0)
+            };
+            topology::LlcSample {
+                busy_ns: accounted.saturating_sub(idle),
+                total_ns: accounted,
+                util,
+                capacity,
+            }
         })
     };
     topology.update_idle_scan(
@@ -11888,6 +11907,9 @@ fn try_steal_counted_mode(
     // dispatched now. Left `None` when a lock was contended.
     let mut ready_dispatchable = None;
     let mut ready_runnable = 0usize;
+    // What the victim runs may belong to its cache. How busy the two caches are
+    // is looked up here, before any lock of the victim is taken.
+    let pull = cache_aware::Pull::between(victim, cpu);
     let stolen = policy::try_with_scheduler(victim_id, |scheduler| {
         // Non-blocking: a contended victim queue is skipped, never spun
         // on. Spinning here holds IRQs masked (IrqSafeSpinLock), which on
@@ -11922,7 +11944,7 @@ fn try_steal_counted_mode(
         // `nr_balance_failed > cache_nice_tries`).
         let stalled = cpu_not_rescheduling(victim, now);
         // A victim that runs its queue may keep what belongs to its cache.
-        let pull = cache_aware::Pull::between(victim, cpu, now).filter(|_| !stalled);
+        let pull = pull.as_ref().filter(|_| !stalled);
         let mut dispatchable = 0usize;
         let mut pos: Option<(usize, StealKey)> = None;
         for (index, slot) in q.iter().enumerate() {
@@ -11938,7 +11960,7 @@ fn try_steal_counted_mode(
             // ([`migration_hot_for`]); a stalled victim lifts it for all.
             if !mode.admits(slot)
                 || (!stalled && migration_hot_for(slot, now, migration_cost))
-                || pull.as_ref().is_some_and(|pull| pull.refuses(slot))
+                || pull.is_some_and(|pull| pull.refuses(slot))
             {
                 continue;
             }
@@ -11999,17 +12021,21 @@ fn try_steal_counted_mode(
         // lifecycle notification, and the remote reschedule handshake remain
         // one ordered operation.
         enqueue_on(cpu, slot, policy::TaskEnqueueReason::Migrated);
+        if let Some(pull) = &pull {
+            pull.hand_over();
+        }
         return Some(ready_runnable);
     }
     // The ready queue offered nothing. If it was actually examined (not just
     // contended, which means its owner or another thief is at it right now),
     // look at the wakes the victim has staged but not yet activated.
-    match ready_dispatchable {
-        Some(dispatchable) => {
-            try_steal_staged(victim, cpu, strategy, dispatchable, mode).then_some(0)
-        }
-        None => None,
+    let staged = ready_dispatchable.is_some_and(|dispatchable| {
+        try_steal_staged(victim, cpu, strategy, dispatchable, mode, pull.as_ref())
+    });
+    if let Some(pull) = &pull {
+        pull.hand_over();
     }
+    staged.then_some(0)
 }
 
 /// Most staged entries one pull judges in each holding place. It bounds how
@@ -12147,6 +12173,7 @@ fn try_steal_staged(
     strategy: &dyn crate::steal::StealStrategy,
     ready_dispatchable: usize,
     mode: StealMode,
+    pull: Option<&cache_aware::Pull>,
 ) -> bool {
     let enqueued = WAKE_INBOX_LEN[victim].load(Ordering::Acquire);
     let woken = PARKED_WAKE_INBOX[victim].len.load(Ordering::Acquire);
@@ -12191,7 +12218,7 @@ fn try_steal_staged(
     // slot's steal key when it may be taken, so each holding place yields
     // its best candidate rather than its first. The preference for a cache is
     // lifted the same way.
-    let pull = cache_aware::Pull::between(victim, cpu, now).filter(|_| !stalled);
+    let pull = pull.filter(|_| !stalled);
     let stealable = |slot: &TaskSlot| -> Option<StealKey> {
         if !slot.awake.executor_runnable() || !mode.admits(slot) {
             return None;
@@ -12199,7 +12226,7 @@ fn try_steal_staged(
         let eligibility = user_policy::budget_view(slot, now).eligibility;
         if eligibility == BudgetEligibility::Throttled
             || (!stalled && migration_hot_for(slot, now, migration_cost))
-            || pull.as_ref().is_some_and(|pull| pull.refuses(slot))
+            || pull.is_some_and(|pull| pull.refuses(slot))
             || !strategy.allow_steal(thief, &crate::policy::TaskMeta::from_slot_at(slot, now))
         {
             return None;
@@ -13224,6 +13251,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
+        cache_held: AtomicU64::new(0),
         wakee_flips: wake_affine::WakeeFlips::new(),
         exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),

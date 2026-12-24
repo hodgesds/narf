@@ -1181,7 +1181,8 @@ since on arm64 every CPU starts that way.
 `smt_active()` (Linux `sched_smt_active()`) is true once two registered CPUs
 share a core. Each LLC has one cache line of shared state (Linux
 `sched_domain_shared`). It holds `nr_idle_scan`, the `SIS_UTIL` bound on the
-wake-time search (§3.3), and `has_idle_cores`: a CPU that enters its idle
+wake-time search (§3.3), with it, where `several_llcs()`, `util_avg` and
+`capacity`, the sums over the CPUs of the LLC, and `has_idle_cores`: a CPU that enters its idle
 wait with every SMT sibling idle sets it (`__update_idle_core`), raised
 after the final resched check and the deadline check, so a CPU whose
 deadline already passed never raises it; and a wake-time search that
@@ -1635,10 +1636,20 @@ pub struct TaskSpec {
   - A move towards or away from the preferred cache follows `can_migrate_llc`:
     a cache has room below `overaggr_pct` (50; half as much again without SMT)
     percent utilisation, and may be `imb_pct` (20) percent busier than the
-    other. An idle CPU of another cache does not steal a waiting thread that
-    this forbids, for at most one epoch from when the thread began to wait
-    (Linux: until `nr_balance_failed` has grown), and never from a CPU that
-    does not reschedule. Asym packing comes first.
+    other. The utilisation and the capacity of a cache are sums that are
+    refreshed together with its scan bound, once per millisecond and CPU of the
+    cache, by its own CPUs or, when they all sleep, by who compares it. No
+    balancing decision adds them up under a lock of the victim. Asym packing
+    comes first.
+  - *Nothing waits on one cache while only CPUs of others are idle.* An idle CPU
+    of another cache leaves a waiting thread that `can_migrate_llc` keeps where
+    it is only while another CPU of the thread's cache is idle and in its
+    affinity. It then wakes such a CPU for the thread. It does so for at most
+    10 ms, counted from the first time and not from when the thread began to
+    wait, since each of two busy threads that share a CPU is dispatched every
+    few milliseconds; for the 70 ms after that any CPU may take the thread. A
+    CPU that does not reschedule keeps nothing. Linux refuses as long as the
+    averages say so (`LBF_LLC_PINNED` keeps `nr_balance_failed` from growing).
   - On a node whose caches differ in size, a process with more memory resident
     than its cache holds prefers the largest cache that its running threads fit
     in and whose best core is not ranked lower. Not in Linux;

@@ -207,9 +207,16 @@ fn smoke_cache_aware_push() -> TestResult {
             util,
             capacity: 4096,
         };
-        push_to_preferred(&model, &group, 4, src, candidates, &view, |_| {
-            (usage(1024), usage(there))
-        })
+        let preferred = group.preferred()?;
+        push_to_preferred(
+            &model,
+            &group,
+            4,
+            (src, preferred),
+            candidates,
+            &view,
+            |_| Some((usage(1024), usage(there))),
+        )
         .map(|push| push.dst)
     };
     if push(1, 0b10, 0).is_some() {
@@ -235,9 +242,60 @@ fn smoke_cache_aware_push() -> TestResult {
     if push(1, 0b0010, 1024).is_some() {
         return TestResult::Fail("a thread left the more preferred cores");
     }
+    // One core of the preferred cache is ranked as high as that of the thread,
+    // the idle ones that are looked at before are not.
+    model.set_core_prio(200, 7);
+    if push(1, 0b0010, 1024) != Some(7) {
+        return TestResult::Fail("a core that is ranked lower ended the search");
+    }
     TestResult::Pass
 }
 kernel_test_in!("scheduler/cache_aware", smoke_cache_aware_push);
+
+/// A thread waits for its cache only while a CPU there is idle and may run it,
+/// and not for long, however often it is dispatched meanwhile.
+fn smoke_cache_aware_never_queues_beside_idle_cpus() -> TestResult {
+    const MS: u64 = 1_000_000;
+    let start = narf_time::ns_to_cycles(1_000 * MS);
+    // CPU 5 looks for work on CPU 1.
+    let pull = |after_ms: u64, idle: u64| Pull {
+        src: 1,
+        dst: 5,
+        now: start + narf_time::ns_to_cycles(after_ms * MS),
+        usage: (Usage::default(), Usage::default()),
+        idle: Cell::new(Some(CpuMask::from_u64(idle))),
+        left_to: Cell::new(CpuMask::EMPTY),
+    };
+    let held = AtomicU64::new(0);
+    let none_idle = pull(0, 0);
+    if none_idle.holds(CpuMask::FULL, &held) || !none_idle.left_to.get().is_empty() {
+        return TestResult::Fail("a thread waits though its cache has no idle CPU");
+    }
+    let one_idle = pull(0, 0b1000);
+    if one_idle.holds(CpuMask::FULL.without(3), &held) {
+        return TestResult::Fail("a thread waits for a CPU that it may not use");
+    }
+    if !one_idle.holds(CpuMask::FULL, &held) || one_idle.left_to.get() != CpuMask::single(3) {
+        return TestResult::Fail("the thread was not left to the idle CPU of its cache");
+    }
+    if !pull(9, 0b1000).holds(CpuMask::FULL, &held) {
+        return TestResult::Fail("the thread was given up too early");
+    }
+    for after_ms in [11, 40, 79] {
+        if pull(after_ms, 0b1000).holds(CpuMask::FULL, &held) {
+            return TestResult::Fail("the thread is held for ever");
+        }
+    }
+    if !pull(81, 0b1000).holds(CpuMask::FULL, &held) || pull(92, 0b1000).holds(CpuMask::FULL, &held)
+    {
+        return TestResult::Fail("the thread is not held again later");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/cache_aware",
+    smoke_cache_aware_never_queues_beside_idle_cpus
+);
 
 /// A process whose memory outgrows its cache prefers the larger one, unless the
 /// platform ranks that lower. One that fits stays.
