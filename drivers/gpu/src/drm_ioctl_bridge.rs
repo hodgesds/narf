@@ -317,6 +317,25 @@ impl crate::drm::syncobj::DmaFence for VirtGpuFence {
     fn context(&self) -> Option<u64> {
         Some(self.context)
     }
+
+    /// The virtqueue fence id, as the sync_file face reports it: what orders
+    /// two fences of one context.
+    fn seqno(&self) -> u64 {
+        self.transport.id()
+    }
+
+    fn driver_name(&self) -> &str {
+        "virtio_gpu"
+    }
+
+    /// A sync_file of a device fence holds the fence itself.
+    fn drm_leaves(
+        self: alloc::sync::Arc<Self>,
+    ) -> Option<Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>> {
+        Some(vec![
+            self as alloc::sync::Arc<dyn narf_filesystem::DrmFence>,
+        ])
+    }
 }
 
 /// Names follow Linux `virtgpu_fence.c`: driver `"virtio_gpu"`, timeline

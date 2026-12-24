@@ -15278,7 +15278,10 @@ paths; only the tables differ.
   shared `SyncObjCore` whose payload is a fence or a `FenceChain`
   (`dma_fence_chain`, with `find_seqno` / `query_point` and walk-time
   collection); `FenceArray` and the `to_drm_leaves` / `from_drm_leaves`
-  adapters bridge to sync_file leaves. `syncobj_ioctl::dispatch(nr, arg,
+  adapters bridge to sync_file leaves. A timeline point holds a plain fence
+  or a flat array, merged as `dma_fence_unwrap_merge` does (pending fences,
+  the latest of each context), and an exported or imported list names each
+  fence once. `syncobj_ioctl::dispatch(nr, arg,
   table, timeline, ctx)` (user opens; array waits park through
   `IoctlContext::restart_after`) and `dispatch_sync` (kernel callers, no fd
   ioctls, 15 s cap) serve CREATE, DESTROY, HANDLE_TO_FD / FD_TO_HANDLE
