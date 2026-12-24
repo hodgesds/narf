@@ -657,12 +657,13 @@ impl WirelessNetIface for IwlDevice {
         };
 
         // 2. Wait for SCAN_COMPLETE_UMAC notification via the pump.
+        // The waker goes first: the pump clears the flag on another CPU.
         core::future::poll_fn(|cx| {
-            if !self.scan_in_progress.load(Ordering::Acquire) {
-                core::task::Poll::Ready(())
-            } else {
-                *self.scan_waker.lock() = Some(cx.waker().clone());
+            *self.scan_waker.lock() = Some(cx.waker().clone());
+            if self.scan_in_progress.load(Ordering::Acquire) {
                 core::task::Poll::Pending
+            } else {
+                core::task::Poll::Ready(())
             }
         })
         .await;
@@ -776,9 +777,18 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
+    let rx = async move {
         iwl_rx_pump(d1, rx_prod).await;
-    });
+    };
+    // `iwl_pcie_irq_handler` and NAPI: on the CPU that takes the vector.
+    match device.irq_vector {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, rx);
+        }
+        None => {
+            narf_scheduler::spawn(rx);
+        }
+    }
 
     let d2 = device;
     narf_scheduler::spawn(async move {
