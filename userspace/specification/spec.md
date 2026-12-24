@@ -4089,7 +4089,10 @@ before creating a private network namespace.
 Two AF_INET stream sockets can bind and listen on the same wildcard address
 and port when `SO_BINDTODEVICE` names distinct interfaces. Each listener
 accepts connections arriving on its own interface. An unrestricted bind
-overlaps both device reservations.
+overlaps both device reservations. An AF_INET6 listener likewise accepts only
+connections arriving on the interface it is bound to, whether bound before or
+after `listen`. A connection to `::1` arrives on `lo`, and one to another
+address of this host on the interface that has the address.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,

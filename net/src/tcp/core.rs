@@ -228,9 +228,10 @@ pub struct Tcb {
     /// IPv4 next hop `remote_mac` belongs to (the route's gateway, or the
     /// peer itself on-link — `rt_nexthop`).
     pub nexthop: [u8; 4],
-    /// `sk_bound_dev_if` of an IPv4 connection: its segments leave through
-    /// this device and its next hop is that device's neighbour; 0 routes
-    /// each segment by destination.
+    /// `sk_bound_dev_if`: only segments that arrive on this device match the
+    /// socket; 0 is any device. An IPv4 connection's segments also leave
+    /// through it, with that device's neighbour as next hop; 0, and IPv6,
+    /// route each segment by destination.
     pub oif: u32,
     /// `sk->sk_priority` (`SO_PRIORITY`, `IP_TOS` through
     /// `rt_tos2priority`): every segment's `skb->priority`
@@ -2465,9 +2466,21 @@ pub fn listen6_in(
     local_port: u16,
     backlog: usize,
 ) -> Result<u32, ()> {
+    listen6_on_in(net_ns_id, local_addr, local_port, backlog, 0)
+}
+
+/// Publish an IPv6 listener with its current SO_BINDTODEVICE selection.
+pub fn listen6_on_in(
+    net_ns_id: u64,
+    local_addr: [u8; 16],
+    local_port: u16,
+    backlog: usize,
+    oif: u32,
+) -> Result<u32, ()> {
     let id = fresh_tcb_id();
     let backlog = narf_lib::sysctl::ipv4::clamp_backlog(backlog);
-    let tcb = Tcb::new_listener6(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    let mut tcb = Tcb::new_listener6(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    tcb.oif = oif;
     Ok(install_tcb(tcb).0)
 }
 
@@ -5888,7 +5901,10 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     send_stateless_rst(net_ns_id, 0, dif, src, dst, &hdr, payload_len);
 }
 
-pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8]) {
+/// An IPv6 segment that arrived on device `dif`; 0 when that is not known.
+/// `inet6_lookup_listener` and `inet6_match` compare the device a socket is
+/// bound to.
+pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8], dif: u32) {
     let (hdr, _) = match TcpHeader::decode(segment) {
         Ok(header) => header,
         Err(_) => return,
@@ -5897,9 +5913,9 @@ pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
     let listener = || {
         listen_index6_group(net_ns_id, dst, hdr.dst_port)
             .into_iter()
-            .next()
+            .find(|listen| bound_dev_matches(listen, dif))
     };
-    if let Some(arc) = conn_index6_lookup(key) {
+    if let Some(arc) = conn_index6_lookup(key).filter(|arc| bound_dev_matches(arc, dif)) {
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
@@ -5917,10 +5933,7 @@ pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         }
         return;
     }
-    if let Some(listener) = listen_index6_group(net_ns_id, dst, hdr.dst_port)
-        .into_iter()
-        .next()
-    {
+    if let Some(listener) = listener() {
         accept_into_listen6(&listener, src, dst, &hdr, segment);
         return;
     }
@@ -6162,9 +6175,9 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let (net_ns_id, priority, max_pacing_rate) = {
+    let (oif, net_ns_id, priority, max_pacing_rate) = {
         let l = listen_arc.lock();
-        (l.net_ns_id, l.priority, l.max_pacing_rate)
+        (l.oif, l.net_ns_id, l.priority, l.max_pacing_rate)
     };
     let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
     let (iface_name, neighbor) = match next_hop {
@@ -6184,6 +6197,7 @@ fn accept_into_listen6(
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
+    child.oif = oif;
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
     child.parent_listener = Some(parent_listener);
@@ -6844,13 +6858,12 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     // with one listener per worker thread, each its own kernel TCB)
     // installs several distinct Listen TCBs on the same port. The index
     // returns them in a deterministic order for a stable listener set.
-    let group = if ipv6 {
+    let mut group = if ipv6 {
         listen_index6_group(net_ns_id, local_addr6, local_port)
     } else {
-        let mut group = listen_index_group(net_ns_id, local_addr, local_port);
-        group.retain(|listener| listener.lock().oif == oif);
-        group
+        listen_index_group(net_ns_id, local_addr, local_port)
     };
+    group.retain(|listener| listener.lock().oif == oif);
     let listen_arc = match group.len() {
         // The listener is gone (closed mid-handshake, purge already
         // claimed or about to claim this child): reset and reap it
