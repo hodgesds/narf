@@ -124,10 +124,24 @@ pub(crate) mod wake_test_latch;
 /// on aarch64, and [`suspend_to_idle`] refuses with
 /// `NotImplemented` even when armed. This stays a query function
 /// — rather than callers assuming `true` — so the predicate
-/// narrows or widens in exactly one place, and so
-/// `/sys/power/state` can list exactly the states that exist.
+/// narrows or widens in exactly one place.
+///
+/// This is what the platform could do. Whether the state can be entered
+/// now is [`s2idle_available`].
 pub fn s2idle_supported() -> bool {
     cfg!(target_arch = "x86_64")
+}
+
+/// Whether suspend-to-idle can be entered now: the platform supports it and
+/// the park is armed, or a `pm_test` level is set, for a run that ends before
+/// the park. Every entry refuses the state while it is `false`, before a
+/// task or a device is touched.
+///
+/// LINUX-GAP: Linux always offers `freeze`, and `mem` with it
+/// (`pm_states_init`: "always present in /sys/power/state"). NARF hides them
+/// until a suspend can complete, so that nothing starts one that must fail.
+pub fn s2idle_available() -> bool {
+    s2idle_supported() && (s2idle_armed() || crate::pm_debug::testing())
 }
 
 // ── Production gate ─────────────────────────────────────────────────
@@ -135,8 +149,8 @@ pub fn s2idle_supported() -> bool {
 // Mirrors the S3 gate in `suspend.rs` one-for-one: a kernel-test
 // back-door arm for harness use, plus a production opt-in that a
 // user flips only after the park/wake chain has been validated on
-// their hardware. Default: off — an unarmed request walks the full
-// phase progression and returns `NotImplemented`, exactly like an
+// their hardware. Default: off — the state is then not available, and a
+// request is refused at once with `NotImplemented`, exactly like an
 // unarmed S3 request.
 
 static S2IDLE_TEST_ARMED: AtomicBool = AtomicBool::new(false);
@@ -178,12 +192,13 @@ pub fn production_s2idle_enabled() -> bool {
     PRODUCTION_S2IDLE_ENABLED.load(Ordering::Acquire)
 }
 
-/// Boot-time flip from a kernel cmdline / env entry. Looks for the
-/// magic string `S2IDLE_VALIDATED` — the analogue of S3's
-/// `S3_VALIDATED` token. No cap-check because it runs in the
-/// boot-time TCB before user authorities exist.
+/// Boot-time flip from the kernel cmdline: the bare word
+/// `S2IDLE_VALIDATED` — the analogue of S3's `S3_VALIDATED`. The
+/// `sleep-state-gates` initcall calls it with the kernel command line. No
+/// cap-check because it runs in the boot-time TCB before user authorities
+/// exist.
 pub fn boot_apply_s2idle_validated_flag(boot_cmdline: &str) -> bool {
-    if boot_cmdline.contains("S2IDLE_VALIDATED") {
+    if narf_boot::KernelCmdline::new(boot_cmdline).has_flag("S2IDLE_VALIDATED") {
         PRODUCTION_S2IDLE_ENABLED.store(true, Ordering::Release);
         true
     } else {
@@ -405,14 +420,12 @@ pub fn __test_reset() {
 /// Request a system-wide suspend-to-idle through the synchronous
 /// device-PM surface — the s2idle twin of [`suspend::suspend`].
 ///
-/// Walks the shared phase progression; when the platform supports
-/// s2idle and the park is armed (test back-door or production
-/// opt-in), it quiesces devices, masks non-wake IRQs, and parks in
+/// Unarmed or unsupported ([`s2idle_available`]), it returns
+/// `NotImplemented` and touches nothing, as it does with `UnsupportedTest`
+/// for the `pm_test` levels it has no step for. Otherwise it walks the shared
+/// phase progression, quiesces devices, masks non-wake IRQs, and parks in
 /// the wait-for-wake loop until a wake event is latched, then runs
-/// the resume fan-out and returns `Ok(())`. Unarmed or unsupported,
-/// it walks the phases, runs the paired resume fan-out so drivers
-/// observe a clean cycle, and returns `NotImplemented` — the same
-/// refusal shape as the S3 core.
+/// the resume fan-out and returns `Ok(())`.
 ///
 /// Drivers with interrupt-driven firmware exchanges must use
 /// [`suspend_to_idle_async`] instead, for the same reason as on the
@@ -420,6 +433,7 @@ pub fn __test_reset() {
 pub fn suspend_to_idle(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
     let result = (|| {
         cap.invoke(NoopOp)?;
+        check_available()?;
         suspend::claim_suspend_transition()?;
         s2idle_after_claim(cap, None).0
     })();
@@ -429,6 +443,34 @@ pub fn suspend_to_idle(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         crate::autosleep::on_resume();
     }
     result
+}
+
+/// `enter_state`'s checks, before the transition is claimed, after NARF's own
+/// ([`s2idle_available`]).
+fn check_available() -> Result<(), SuspendError> {
+    if !s2idle_available() {
+        return Err(SuspendError::NotImplemented);
+    }
+    check_test_level()
+}
+
+/// `enter_state`: `if (pm_test_level != TEST_NONE && pm_test_level <=
+/// TEST_CPUS) return -EAGAIN`. Suspend-to-idle has no step after the platform
+/// one that these levels could test.
+pub(crate) fn check_test_level() -> Result<(), SuspendError> {
+    use crate::pm_debug::PmTestLevel;
+    if !matches!(
+        crate::pm_debug::test_level(),
+        PmTestLevel::Processors | PmTestLevel::Core
+    ) {
+        return Ok(());
+    }
+    // KERN_WARNING.
+    narf_console::write_str_level(
+        4,
+        "PM: Unsupported test mode for suspend to idle, please choose none/freezer/devices/platform.\n",
+    );
+    Err(SuspendError::UnsupportedTest)
 }
 
 /// The asynchronous-preparation variant: runs the
@@ -447,6 +489,7 @@ async fn suspend_to_idle_async_entry(
     cap: &Cap<Power, narf_capabilities::Invoke>,
 ) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
+    check_available()?;
     suspend::claim_suspend_transition()?;
     // enter_state: `sync_on_suspend` (after `s2idle_begin`, before the
     // prepare), as for S3.
@@ -517,6 +560,7 @@ fn s2idle_after_claim(
         return (Err(SuspendError::Aborted), ParkExit::NotParked);
     }
     STAT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    let _transition = crate::device_pm::TransitionTask::enter();
     suspend::set_phase(SuspendPhase::QuiescingDrivers);
     // Same abort contract as S3: dpm_suspend_start stops at the first
     // device that fails, so nothing parks with an outstanding DMA/mailbox
@@ -551,14 +595,6 @@ fn s2idle_after_claim(
         suspend::set_phase(SuspendPhase::Idle);
         return (Err(SuspendError::Aborted), ParkExit::NotParked);
     }
-    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Processors) {
-        crate::nonboot_cpu::enable_nonboot_cpus();
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        let _ = crate::device_pm::resume_all_devices();
-        suspend::invoke_fb_resume();
-        suspend::set_phase(SuspendPhase::Idle);
-        return (Ok(()), ParkExit::NotParked);
-    }
     // Syscore phase (#4086), same position as the S3 core.
     if crate::syscore::syscore_suspend().is_err() {
         crate::nonboot_cpu::enable_nonboot_cpus();
@@ -567,15 +603,6 @@ fn s2idle_after_claim(
         suspend::invoke_fb_resume();
         suspend::set_phase(SuspendPhase::Idle);
         return (Err(SuspendError::Aborted), ParkExit::NotParked);
-    }
-    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Core) {
-        crate::syscore::syscore_resume();
-        crate::nonboot_cpu::enable_nonboot_cpus();
-        suspend::set_phase(SuspendPhase::ResumingDrivers);
-        let _ = crate::device_pm::resume_all_devices();
-        suspend::invoke_fb_resume();
-        suspend::set_phase(SuspendPhase::Idle);
-        return (Ok(()), ParkExit::NotParked);
     }
     suspend::set_phase(SuspendPhase::SyncingCache);
     suspend::set_phase(SuspendPhase::SavingCpuState);
@@ -588,9 +615,9 @@ fn s2idle_after_claim(
     // closed wherever it is false.
     let may_park = s2idle_armed() && (s2idle_supported() || max_halts.is_some());
     if !may_park {
-        // Unarmed / unsupported: ping-pong through the remaining
-        // phases without parking, so paired drivers observe a clean
-        // cycle — byte-for-byte the S3 core's unarmed shape.
+        // The entries refuse an unavailable state, so this is a gate that
+        // closed meanwhile, or hibernation's `suspend` mode under a `pm_test`
+        // level. Undo everything without parking, as the S3 core does.
         suspend::set_phase(SuspendPhase::RestoringCpuState);
         crate::syscore::syscore_resume();
         crate::nonboot_cpu::enable_nonboot_cpus();

@@ -80,14 +80,14 @@ pub(super) unsafe trait Port: power::Io {
     fn amsdu_allowed(&mut self) -> Result<Option<usize>, Error> {
         Ok(None)
     }
-    /// Enclose the final quiet-prefix proof, one-shot issue, descriptor writes
-    /// and doorbell in the SAME original device and full joint-program grants.
-    /// A refusal before issue is Busy; failures after issue retain ownership.
-    /// Last exact prefix/current part check AFTER every preceding callback/
-    /// virtual/current query and immediately before the one-shot part issue.
+    /// Last exact current part check AFTER every preceding callback/virtual/
+    /// current query and immediately before the one-shot part issue.
     fn fragment_ready(&mut self, _part: &super::command_native::FragmentPart) -> Result<(), Error> {
         Err(Error::Access)
     }
+    /// Enclose the one-shot issue, descriptor writes and doorbell in the SAME
+    /// original device and full joint-program grants. Failures after issue
+    /// retain ownership.
     fn fragment_publish<T>(
         &mut self,
         _part: &super::command_native::FragmentPart,
@@ -928,14 +928,9 @@ impl Core {
         self.rings.iter().any(|ring| ring.kind == queue)
     }
     fn completed(&mut self, completion: tx_transport::Completion<Packet>) -> Result<(), Error> {
-        // All non-success release statuses are terminal; ownership is no longer
-        // ambiguous but the station must never consume a success receipt.
-        // AP role: pci.c `rtw89_pci_tx_status` maps any non-TX_DONE release
-        // (retry limit, lifetime, MACID drop) to a frame without
-        // IEEE80211_TX_STAT_ACK; it is ordinary peer TX status.
-        if completion.status != 0 && !self.ap {
-            return Err(Error::Packet);
-        }
+        // pci.c `rtw89_pci_tx_status` maps any non-TX_DONE release (retry limit,
+        // lifetime, MACID drop) to a frame without IEEE80211_TX_STAT_ACK. That
+        // is ordinary TX status: ownership is not ambiguous.
         let acknowledged = completion.status == 0;
         let packet = completion.resource;
         let index = self

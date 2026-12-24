@@ -16,7 +16,9 @@
 //!
 //! 1. Snapshot PM1 status — emit a `PlatformEvent` for any set
 //!    PWRBTN_STS / SLPBTN_STS bit, then W1C-clear it.
-//! 2. Walk every GPE-block status register. For each set bit,
+//! 2. Walk every GPE-block status register. For each set bit, turn
+//!    the GPE off (`acpi_ev_gpe_dispatch`; the EC's stays on, its
+//!    handler is a raw one), and from the drain task
 //!    dispatch through `narf_aml::gpe::dispatch` — the single dispatch
 //!    table (Linux `acpi_ev_gpe_dispatch`): the EC's own GPE runs its
 //!    registered native handler (`EC_QUERY` drain + `<EC>._Qxx`,
@@ -25,7 +27,10 @@
 //!    nothing claims falls through to the implicit-notify /
 //!    `UnclaimedGpe` path. A registered native handler runs instead
 //!    of the AML method, never both.
-//!    - W1C-clear the GPE status bit.
+//!    - The status of an edge GPE (`_Exx`) is cleared before the
+//!      method, that of a level GPE after it; then the GPE is turned
+//!      on again (`acpi_ev_finish_gpe`). One that nothing serves
+//!      stays off.
 //!
 //! Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 //! drivers/acpi/ec.c::ec_install_handlers and
@@ -72,8 +77,8 @@ pub struct AcpiEc {
 }
 
 /// EC transactions (`read_byte` / `write_byte` / `query`) take the
-/// shared gate in `narf_aml::oregion` (issue #913): one gate for
-/// every EC command stream in the tree, spinning with interrupts
+/// shared gate in `narf_aml::oregion` (issue #913): one mutex for
+/// every EC command stream in the tree, held and waited for with interrupts
 /// enabled. This is what the transaction methods hold instead of the
 /// caller keeping `GLOBAL_EC` locked around them. `GLOBAL_EC` is an
 /// `IrqSafeSpinLock`, so holding it across `query`/`read_byte` —
@@ -85,9 +90,9 @@ pub struct AcpiEc {
 /// **Task-context only.** No IRQ handler may enter an EC
 /// transaction: `dispatch_sci` (the SCI ISR) only records pending
 /// bits and wakes `sci_drain_task`, which runs the actual EC
-/// queries from the async executor. An IRQ-context caller spinning
-/// on the shared gate while the interrupted task held it would
-/// deadlock a single CPU — keep deferring, as `dispatch_sci` does.
+/// queries. An IRQ-context caller waiting for the gate the
+/// interrupted task holds would deadlock a single CPU — keep
+/// deferring, as `dispatch_sci` does.
 impl AcpiEc {
     pub const fn new(control_port: u16, data_port: u16) -> Self {
         Self {
@@ -531,8 +536,8 @@ pub fn ec_query_timeouts() -> u64 {
 // debug assertion.
 //
 // Fix: the ISR records WHICH PM1 bits and GPE bits fired (bitmasks),
-// W1C-clears the hardware latches so the level-triggered line
-// deasserts, and wakes `sci_drain_task`. The drain task runs from
+// clears the PM1 latches and turns the GPEs off so the level-triggered
+// line deasserts, and wakes `sci_drain_task`. The drain task runs from
 // the async executor (non-IRQ context) where sleepable alloc is
 // allowed.
 
@@ -609,7 +614,7 @@ pub fn ec_query_count() -> u64 {
 //
 // These run from dispatch_sci which is a real hardware ISR. They
 // MUST NOT allocate (slab::alloc panics when in_irq > 0 in debug
-// builds). Instead they W1C-clear the hardware latches (so the
+// builds). Instead they clear the latch or turn the event off (so the
 // level-triggered SCI line deasserts) and record which events fired
 // in the PENDING_* atomics for sci_drain_task to process.
 
@@ -639,11 +644,14 @@ fn record_pm1_irq() -> bool {
     false
 }
 
-/// Record and W1C-clear the block's latched GPEs; returns whether any was
-/// found (`acpi_ev_gpe_detect`'s `ACPI_INTERRUPT_HANDLED`).
+/// Record the block's latched GPEs and turn them off until the drain task has
+/// served them; returns whether one of them can have raised the interrupt
+/// (`acpi_ev_gpe_detect`'s `ACPI_INTERRUPT_HANDLED`).
 #[cfg(target_arch = "x86_64")]
 fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) -> bool {
-    let mut found = false;
+    use narf_acpi::gpe_wake::begin_dispatch_irq;
+
+    let mut handled = false;
     // Read status registers inline — gpe_block_status_irq uses a
     // stack buffer, no heap allocation.
     let (buf, count) = narf_acpi::gpe_block_status_irq(block);
@@ -656,19 +664,15 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) -> bool {
                 continue;
             }
             let gpe_num = block.base_gsi + (byte_idx as u32 * 8) + bit;
-            // A masked GPE whose enable bit is off keeps its status
-            // latched for the unmask (`acpi_mask_gpe`); NARF otherwise
-            // dispatches a latched GPE even with its enable bit clear.
-            if narf_acpi::gpe_wake::masked_and_disabled_irq(block, gpe_num) {
+            let kind = narf_aml::gpe::dispatch_kind(gpe_num);
+            let Some(enabled) = begin_dispatch_irq(block, gpe_num, kind) else {
                 continue;
-            }
-            found = true;
+            };
+            handled |= enabled;
             // A parked executor cannot run deferred AML/notify. The real
             // platform wake lease's atomic observer must latch here, while
             // SCI is still deliverable through the s2idle IRQ allowlist.
             narf_power::pci_wake::note_gpe_irq(gpe_num);
-            // W1C-clear immediately so the line deasserts.
-            narf_acpi::gpe_status_clear_bit(gpe_num);
             // Record for the drain task (GPEs 0..127 only;
             // higher numbers are exotic and unsupported here).
             if gpe_num < 128 {
@@ -680,7 +684,7 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) -> bool {
             }
         }
     }
-    found
+    handled
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -741,14 +745,29 @@ async fn sci_drain_task() {
             let bits = gpe.swap(0, Ordering::AcqRel);
             for bit in 0..64u32 {
                 if bits & (1 << bit) != 0 {
-                    handle_gpe(word as u32 * 64 + bit);
+                    serve_gpe(word as u32 * 64 + bit);
                 }
             }
         }
     }
 }
 
-fn handle_gpe(gpe_num: u32) {
+/// `acpi_ev_asynch_execute_gpe_method`: run what the GPE is for, then turn it
+/// on again. Notify handlers run inside the method's evaluation, so they are
+/// done as well.
+fn serve_gpe(gpe_num: u32) {
+    let claimed = handle_gpe(gpe_num);
+    if narf_acpi::gpe_wake::finish_dispatch(gpe_num, claimed) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "acpi: no handler or method for GPE {gpe_num:02X}, disabling event"
+        );
+    }
+}
+
+/// Dispatch one GPE. Returns whether it has a handler, a method or a notify
+/// list, also when its method failed.
+fn handle_gpe(gpe_num: u32) -> bool {
     // Route every GPE through the single dispatch table
     // (`narf_aml::gpe`, populated at boot by `install_aml_handlers`
     // and by `init_sci` for the EC's own bit) — Linux
@@ -757,14 +776,16 @@ fn handle_gpe(gpe_num: u32) {
     // never both. `dispatch` returns `false` when nothing claimed
     // the GPE, and only then do we fall through below.
     if narf_aml::gpe::dispatch(gpe_num) {
-        return;
+        return true;
     }
     // No handler or method: ACPICA's implicit notify (Notify(dev, 2)
     // to the devices whose _PRW names this GPE) claims it; otherwise
     // it is unclaimed.
-    if !narf_power::acpi_device_pm::acpi_ev_implicit_notify(gpe_num) {
-        notify(PlatformEvent::UnclaimedGpe(gpe_num));
+    if narf_power::acpi_device_pm::acpi_ev_implicit_notify(gpe_num) {
+        return true;
     }
+    notify(PlatformEvent::UnclaimedGpe(gpe_num));
+    narf_aml::gpe::has_handler(gpe_num)
 }
 
 fn handle_ec_gpe(gpe_num: u32) {
@@ -970,21 +991,32 @@ impl AcpiEc {
     }
 }
 
-/// IRQ handler for the SCI vector. Records which PM1 and GPE bits
-/// fired (W1C-clears the hardware latches so the level-triggered
-/// line deasserts) then wakes `sci_drain_task` to process them
-/// outside IRQ context.
+/// `acpi_irq`: the handler on the SCI's vector. A line that stays asserted for
+/// a reason nothing here knows is reported as not handled, so that the
+/// unhandled-interrupt detector can turn it off.
+fn sci_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    if dispatch_sci() {
+        narf_interrupts::IrqStatus::Handled
+    } else {
+        narf_interrupts::IrqStatus::None
+    }
+}
+
+/// The SCI's work. Records which PM1 and GPE bits fired (clears the
+/// latch or turns the event off so the level-triggered line
+/// deasserts) then wakes `sci_drain_task` to process them outside
+/// IRQ context. Returns whether an enabled event was found.
 ///
 /// **Allocation-free by design**: every operation here — atomic
 /// stores, W1C port writes, `Waker::clone` (Arc refcount bump only),
 /// `wake_by_ref` (atomic store) — is safe from inside an ISR.
 /// The sleepable work (AML evaluation, `format!`, subscriber
 /// callbacks) happens in `sci_drain_task`.
-pub fn dispatch_sci() {
+pub fn dispatch_sci() -> bool {
     SCI_FIRES.fetch_add(1, Ordering::Release);
-    // Record + W1C-clear PM1 fixed events.
+    // Record + clear PM1 fixed events.
     let mut handled = record_pm1_irq();
-    // Record + W1C-clear GPE block bits.
+    // Record GPE block bits and turn them off.
     if let Some(b) = narf_acpi::gpe0_block() {
         handled |= record_gpe_bits_irq(b);
     }
@@ -1003,6 +1035,7 @@ pub fn dispatch_sci() {
     if let Some(w) = w {
         w.wake_by_ref();
     }
+    handled
 }
 
 /// Test helper: drain subscribers + reset counters so each smoke can
@@ -1148,7 +1181,7 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         ] {
             narf_acpi::events::install_fixed_event_handler(event);
         }
-        narf_interrupts::install_handler(vector, dispatch_sci);
+        narf_interrupts::install_handler_named(vector, "acpi", 0, sci_irq);
 
         // Route the GSI through the IOAPIC owning it. Dest = BSP
         // (APIC id 0). SAFETY: vector + handler installed above
@@ -1184,8 +1217,10 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
 
         // Spawn the drain task now that the SCI line is live.  All
         // AML evaluation, notify() calls, and format! happen here in
-        // task context (AllocContext::Sleepable is valid).
-        narf_scheduler::spawn(sci_drain_task());
+        // task context (AllocContext::Sleepable is valid). It has its
+        // own stack, so its waits for the EC and for AML mutexes sleep,
+        // as those of Linux's `kacpid` / `kec_query` workers do.
+        narf_scheduler::spawn_stackful(sci_drain_task());
         if let Some(b) = ec_gpe_bit {
             narf_scheduler::spawn(ec_resync_task(b as u32));
         }
@@ -1362,4 +1397,61 @@ mod global_lock_tests {
         TestResult::Pass
     }
     kernel_test_in!("platform/ec", smoke_ec_global_lock_follows_glk);
+}
+
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+mod gpe_dispatch_tests {
+    use super::*;
+    use narf_acpi::gpe_wake::__test_registers;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The SCI handler against a level source that stays asserted: the first
+    /// interrupt turns the GPE off and is handled, so the source raises no
+    /// second one, and an interrupt with nothing enabled behind it is not
+    /// handled. Nothing serves this GPE, so the drain task leaves it off.
+    fn smoke_sci_turns_a_level_gpe_off_until_served() -> TestResult {
+        const GPE: u32 = 70;
+        const PENDING: u64 = 1 << (GPE - 64);
+        let block = narf_acpi::GpeBlockInfo {
+            address: 0x700,
+            byte_count: 4,
+            base_gsi: 64,
+            address_space: 1,
+            bit_offset: 0,
+            access_size: 1,
+        };
+        if narf_aml::gpe::has_handler(GPE) || narf_power::acpi_device_pm::gpe_has_notify(GPE) {
+            return TestResult::Skip("the firmware uses the fixture's GPE");
+        }
+        let mut bytes = [0x40, 0, 0x40, 0];
+        // SAFETY: serialized smoke owning the scoped register model.
+        let mut registers = match unsafe { __test_registers(block, &mut bytes) } {
+            Ok(model) => model,
+            Err(_) => return TestResult::Fail("GPE byte model registration failed"),
+        };
+        let first = record_gpe_bits_irq(block);
+        let off = registers.byte(2) == 0 && registers.byte(0) == 0x40;
+        let second = record_gpe_bits_irq(block);
+        let queued = PENDING_GPES[1].fetch_and(!PENDING, Ordering::AcqRel) & PENDING != 0;
+        serve_gpe(GPE);
+        let left_off = registers.byte(2) == 0 && registers.byte(0) == 0;
+        registers.set_byte(0, 0x40);
+        let third = record_gpe_bits_irq(block);
+        PENDING_GPES[1].fetch_and(!PENDING, Ordering::AcqRel);
+        drop(registers);
+        if !first || !queued {
+            return TestResult::Fail("an enabled GPE's interrupt must be handled and queued");
+        }
+        if !off {
+            return TestResult::Fail("a level GPE stayed on before it was served");
+        }
+        if second || third {
+            return TestResult::Fail("an interrupt no enabled GPE raised must not be handled");
+        }
+        if !left_off {
+            return TestResult::Fail("a GPE without handler or method must stay off");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("platform/ec", smoke_sci_turns_a_level_gpe_off_until_served);
 }

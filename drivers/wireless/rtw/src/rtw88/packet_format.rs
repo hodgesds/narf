@@ -448,7 +448,7 @@ fn classify_profile(frame: &[u8], own: [u8; 6], profile: DataProfile) -> Result<
             && frame.len() == 33
             && frame[1] == 0
             && frame[24..26] == [3, 1]
-            && frame[27..29] == [37, 0] =>
+            && matches!(frame[27..29], [37 | 38, 0]) =>
         {
             Ok(Queue::Management)
         }
@@ -526,7 +526,7 @@ pub(super) fn recipient_control(b: &[u8]) -> bool {
         }
         (30, 2) => {
             let p = u16::from_le_bytes([b[26], b[27]]);
-            p & 0xfff == 0 && p >> 12 < 8 && b[28..30] == [39, 0]
+            p & 0xfff == 0 && p >> 12 < 8 && matches!(b[28..30], [38 | 39, 0])
         }
         _ => false,
     }

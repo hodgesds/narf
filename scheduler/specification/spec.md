@@ -135,6 +135,12 @@ pub fn spawn_stackful_with_spec(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> TaskId;
+/// Gives `f` back, unpolled, when there is no memory for a kernel stack.
+pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
+    f: F,
+    spec: TaskSpec,
+    options: StackfulOptions,
+) -> Result<TaskId, F>;
 pub fn spawn_user(
     id: TaskId,
     f: impl Future<Output=()> + Send + 'static,
@@ -193,12 +199,18 @@ pub fn clear_task_mems_allowed(task: u64);
 pub fn install_memory_pid_resolver(resolve: fn(task: u64) -> Option<u64>);
 pub fn install_process_task_resolver(resolve: fn(pid: u64) -> Option<u64>);
 pub fn online_cpu_set() -> CpuSet;
-/// Best-effort initial placement for a new process child. Samples allowed,
-/// online run queues without blocking. The current CPU wins a saturated
-/// least-load tie; otherwise a caller-provided rotating preference wins a
-/// minimum-load tie.
-pub fn select_fork_cpu(allowed: CpuSet, preferred: CpuId) -> Option<CpuId>;
+/// Best-effort initial placement for a new task (Linux `WF_FORK`). Samples
+/// allowed, online run queues without blocking; `first` breaks ties.
+pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
+/// The same for a task whose memory NUMA balancing found on `node`.
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
+    -> Option<CpuId>;
+/// Move the running task, which is about to exec, to the best CPU for it.
+pub fn sched_exec(node: Option<u32>) -> bool;
 pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
+/// Whether the task's CPUs are the kernel's decision (`PF_NO_SETAFFINITY`): a
+/// kernel task bound to some, or a workqueue worker or rescuer.
+pub fn task_affinity_is_bound(task: TaskId) -> bool;
 pub fn set_task_affinity(task: TaskId, requested: CpuSet)
     -> Result<(), SetAffinityError>;
 /// Distinct live user address spaces, including currently-polled tasks.
@@ -448,25 +460,63 @@ the direct path never moves a task or hardware address-space owner across run
 queues. Dispatch and stealing skip a locally claimed target until the final
 switch has completed.
 When an exact synchronous wake makes a sleeping, direct-eligible partner
-runnable on another CPU, the core first makes a non-blocking attempt to move
-the queued wakee to the waker's CPU only when that destination has no other
-runnable peer, matching Linux `wake_affine_idle(..., sync)` and its
-`rq->nr_running == 1` test after accounting for NARF's off-queue running waker.
-The source policy and ready-queue locks must both be immediately available,
-both CPUs must use built-in direct-handoff policies, and the destination must
-be online, active, and inside the wakee's live hard-affinity mask. The slot is
+runnable on another CPU, the core makes a non-blocking attempt to move the
+sleeping wakee to the waker's side, whichever CPU that is. It does so before the
+wakee's own CPU is told of the wake, so a wakee that moves costs that CPU no
+IPI. The conditions are those of Linux `select_task_rq_fair` and
+`wake_affine_idle(..., sync)`:
+
+- the waker is all its CPU runs (`rq->nr_running == 1`): a task runs there, so
+  the wake does not come from an interrupt of an idle CPU, and there is no other
+  runnable peer;
+- waker and wakee do not both have more partners than the last-level cache has
+  CPUs (`wake_wide`; each task counts how often a synchronous wake of it goes to
+  another partner than the last one, halved once a second, `record_wakee`). The
+  cache has its online CPUs (`sd_llc_size`); CPUs that report no cache, as all on
+  aarch64, share their node's;
+- neither CPU is isolated, their nodes are no further apart than
+  `node_reclaim_distance` (beyond it Linux clears `SD_WAKE_AFFINE`), the waker's
+  CPU is online and `Active` or `Idle`, and it is inside the wakee's live
+  hard-affinity mask.
+
+As in Linux, that only chooses the side; `select_idle_sibling` then chooses the
+CPU. The wakee stays on its own CPU if that is idle and shares the waker's
+cache, else it goes to an idle CPU of the waker's cache (`select_idle_in_cache`:
+the search of §3.3 within that cache, under the same `SIS_UTIL` bound), and only
+if there is none does it queue on the waker's CPU. One difference is deliberate:
+a waker that is about to block and switches to the wakee directly takes it to its
+own CPU without looking for an idle one, because that switch costs no IPI and no
+idle exit. Such a waker is itself direct-eligible on a uniform queue, and the
+last time it woke a partner synchronously it slept within 100 µs
+(`WakeeFlips::sleeps_soon`). One that ran on for longer is treated as in Linux
+until it sleeps soon after such a wake again. Linux's per-task `recent_used_cpu`
+does not exist here.
+
+The source policy and ready-queue locks must also be immediately available, and
+both CPUs must use built-in direct-handoff policies. The slot is
 removed under its source queue lock and requeued through the ordinary migration
 path, so policy events, virtual-runtime normalization, task ownership, and
-executor restore checks remain intact. If the wakee is already running,
-staged, contended, or otherwise ineligible, the running direct-eligible waker
-may instead publish that partner's observed home as a one-shot co-location
-hint. The waker does not migrate inside the wake path: it consumes the hint
-only after its poll returns to the executor and revalidates affinity and CPU
-lifecycle state before the same ordinary migration enqueue. Exact synchronous
-wakes do not publish the generic idle-sibling placement hint; allowing an idle
-thief to pull the just-woken endpoint would undo co-location and the local
-urgent-buddy handoff. Once the pair is co-located, the existing bounded local
-direct path may handle later exchanges.
+executor restore checks remain intact; `ttwu_move_affine` counts a move to the
+waker's CPU, `ttwu_move_balance` one to an idle CPU.
+In every other case the wake is an ordinary one (§3.3, "A wake or enqueue never
+waits"): the wakee stays on its CPU, or goes to an idle one if its CPU is busy.
+The waker itself never moves, as in Linux. A waker that goes on running does not
+keep the wakee: the enqueue kicks an idle CPU, and the tick does so again, and
+that CPU's steal pass takes the wakee once it is no longer cache-hot.
+Once the pair is co-located, the existing bounded local direct path may handle
+later exchanges. A synchronous wake of a fair wakee whose CPU is the waker's
+leaves it there, where Linux would look for an idle CPU first; if the waker runs
+on, the tick has an idle CPU come for the wakee. A realtime wakee that cannot
+preempt its waker is placed by priority like after any other wake (Linux
+`select_task_rq_rt` does not look at `WF_SYNC`).
+
+The wait-queue locks of pipes and sockets mask interrupts, and a wake with
+interrupts masked is not placed on an idle CPU (§3.3). Such a provider therefore
+collects the waiter it selected in `SyncWakes` and wakes it when its locks are
+gone, as Linux's `wake_q_add` and `wake_up_q` do. The waker cannot be preempted
+in between, because nobody else wakes a waiter that was taken off its queue. A
+provider that is called with interrupts masked already wakes in place.
+
 `wake_on` stores a one-shot destination in the task's `WakeCell` and then
 wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
 runnable `enqueue_on` (the activation of its staged wake, or wake
@@ -1307,20 +1357,21 @@ pub struct TaskSpec {
 - **Hints, not guarantees.** The executor honours `Affinity.preferred`
   for initial placement when possible; when `Affinity.preferred` is `None`
   and SMP work-stealing is enabled across multiple schedulable CPUs, initial
-  placement spreads across the least-loaded allowed online CPUs (using
-  `select_fork_cpu` with a rotating round-robin tie-breaker for zero-load
-  ties; a `WorkKind::UserThread` only once user SMP is enabled). A completed
+  placement balances like a fork (`select_fork_cpu` with a rotating
+  tie-breaker; a `WorkKind::UserThread` only once user SMP is enabled). A completed
   poll remains on its current CPU while that CPU is allowed, and a local
   enqueue that leaves a migratable task queued behind another wakes an idle
   allowed peer via `kick_idle_puller`. Work-stealing may move a task
   within `allowed` under load. Idle balancing does not detach a victim's
   final runnable task: the currently executing task and dispatchable queued
   slots together must exceed one before a thief may take a queued slot. A task
-  that was admitted or ran within the migration-cost window
+  that ran within the migration-cost window
   (`tunables::migration_cost_ns`, Linux `sysctl_sched_migration_cost`:
   500 us, `u32::MAX` every task hot, 0 none) is cache-hot and is not an
-  idle-steal or push candidate; explicit affinity and CPU-lifecycle moves are
-  exempt. A newly-idle steal moves one task (`detach_tasks` on a preemptible
+  idle-steal or push candidate; a new task that has not run yet is not hot
+  (Linux `__sched_fork`: `se.exec_start` is 0), and explicit affinity and
+  CPU-lifecycle moves are exempt.
+  A newly-idle steal moves one task (`detach_tasks` on a preemptible
   kernel); a pass run by a CPU an idle-balance kick woke moves half the
   victim's runnable tasks, at least one and at most `tunables::nr_migrate`
   (`sysctl_sched_nr_migrate`, 32; 0 stops idle balancing), each re-checked
@@ -1456,23 +1507,71 @@ pub struct TaskSpec {
   empty-queued donors, and a CPU stuck in executor maintenance reports `Idle`
   with an empty ready queue, so without this they would not visit it. The
   hints stay advisory; the pull applies every rule above.
-- Process-fork placement may take a non-blocking snapshot of every allowed,
-  online run queue. Its load includes dispatchable queued slots, staged wake
-  inbox entries, and the currently executing task. A contended queue is
-  conservatively busy. The caller's per-parent rotating preference wins a tie
-  or a one-task load difference, accounting for the parent which is still
-  executing the fork burst. This retains sibling distribution toward genuinely
-  idle CPUs when earlier children park during setup and disappear from
-  instantaneous runnable load. With SMT, an unloaded CPU whose whole core is
-  unloaded comes before one beside a loaded sibling (Linux
-  `sched_balance_find_dst_group`, `group_has_spare`: the group with the most
-  idle CPUs), and the rotating preference breaks ties among those when it
-  names a CPU on a fully idle core; otherwise the lowest-numbered fully
-  idle core wins. Fork placement does not read core priorities (`update_pick_idlest`:
-  `group_asym_packing` is "not used in the slow wakeup path").
+- **A changed affinity moves a task only when it has to.** `preferred` is the
+  spawner's wish for the first placement; it is never filled in when nobody
+  asked, and later changes do not read it. When a new mask
+  (`sched_setaffinity`, a cpuset change) still contains the task's CPU, the
+  task stays; otherwise it goes to the next allowed active CPU after the one
+  this CPU handed out last (Linux `__set_cpus_allowed_ptr_locked`,
+  `cpumask_any_and_distribute`), so a group moved into a cpuset is spread over
+  its CPUs.
+- **Kernel tasks and isolated CPUs.** A kernel task spawned with
+  `CpuSet::ALL`, a worker of an unbound workqueue among them, keeps off the
+  CPUs of `isolated` cpuset partitions (Linux
+  `housekeeping_cpumask(HK_TYPE_DOMAIN)`) as long as another one is online.
+  It starts on the others, and `isolation::set_isolated_cpus` moves the
+  existing ones when the set changes (`kthreads_update_housekeeping`,
+  `workqueue_unbound_housekeeping_update`), which also replaces a mask given to
+  one with `sched_setaffinity`. A kernel task spawned with a narrower mask is
+  bound (`kthread_bind`): it stays on its CPUs, isolated or not. Bound tasks,
+  and the workers and rescuers of every workqueue (`kthread_bind_mask`), are
+  not user space's to move: `task_affinity_is_bound` has
+  `sched_setaffinity(2)` and a cgroup move refuse them with `EINVAL` before any
+  permission check (`PF_NO_SETAFFINITY`). The kernel itself can still move one,
+  as an interrupt thread follows its interrupt.
+- **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
+  `select_task_rq_fair`, for a new process and a new thread alike
+  (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
+  spawns. It goes down the scheduling domains of the CPU that forks
+  (`sched_balance_find_dst_cpu`): the nodes within `node_reclaim_distance`
+  (30, on AMD Zen 32), the node, the last-level cache, the core. At each level
+  it compares the groups one level below (`sched_balance_find_dst_group`): the
+  one with the most idle CPUs wins, then the least used one; when none has
+  room, the one with the lowest load. It stays in its own group when no other
+  is better, and across nodes also while the imbalance is at most two CPUs and
+  the node runs no more than `imb_numa_nr` tasks (an eighth of a node with one
+  cache, else its number of caches). CPUs without a known cache count as one
+  cache per node (`cpu_coregroup_mask`), and those that the firmware names no
+  node for as one node, at `REMOTE_DISTANCE` from the others; a node on which NUMA balancing found most
+  of the task's memory is taken, or kept, while there is room. In a group
+  (`sched_balance_find_dst_group_cpu`) it takes a CPU that only has
+  `SCHED_IDLE` tasks, else the idle CPU with the lowest exit latency, else the
+  one with the lowest load.
+  A CPU counts its running task, its dispatchable queued tasks and the staged
+  ones; a throttled task does not count, and a direct handoff's target, which
+  keeps its place in the queue, counts once. The load and utilisation are the
+  CPU's PELT averages. A contended queue is conservatively busy. No global lock
+  is taken and nothing is allocated. Linux breaks a tie between idle CPUs at
+  random; here the caller's rotation does (per parent for user forks), which
+  keeps a burst of siblings spread when earlier children park during setup.
+  Core priorities are not read (`update_pick_idlest`: `group_asym_packing` is
+  "not used in the slow wakeup path"). A CPU of an isolated partition has no
+  domain: what is forked there starts there. Kernel tasks spawned there start
+  from the rotation's CPU instead, as Linux forks them from `kthreadd`.
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
   authoritative.
+- **Exec placement** is the same search with `WF_EXEC` (`sched_exec`, Linux
+  `kernel/sched/core.c`). `execve` calls it where `bprm_execve` does: after
+  the checks that depend on the old program, before the image is loaded. The
+  task's own load does not count against its CPU. When another CPU is better
+  the running task is requeued there and goes on from the same point; Linux
+  uses the CPU stopper for that. The task leaves the request in its wake cell
+  and gives up the CPU; the executor serves it once, if the CPU takes part in
+  scheduling and the affinity still allows it (`is_cpu_allowed`). The task's
+  state moves as it does when an idle CPU steals a task that stopped inside a
+  system call. Realtime tasks stay, and so does everything while user tasks are
+  kept on one CPU (`enable_user_task_smp`).
 - **Queued work goes to a fully idle core first.** The idle CPU an enqueuer
   or a stalled CPU's tick kicks to pull queued work (`kick_idle_puller`,
   `kick_idle_balance_from_tick`), and the peer `ClassScheduler`'s tick pass
@@ -2030,7 +2129,7 @@ contract.
   RCU-confirmed-dead path. An overflowed task is never resumed: outside
   kernel-test builds the report panics.
 - **The raw-waker path reserves no `TaskSlot`-sized frame.** Helpers that move
-  a `TaskSlot` (`try_activate_parked_local`, `try_sync_wake_affine`,
+  a `TaskSlot` (`try_activate_parked_local`, `try_bring_wakee`,
   `try_migrate_wakee_to`) stay out of line, so a wake that does not move a
   slot — the common case, and the one taken from interrupts on a deep task
   stack — pays only its own small frames.
@@ -2150,7 +2249,9 @@ contract.
   constraint; a mask change takes effect at the next cooperative poll
   boundary if the task is already executing.
 - `cpu_take_offline` is atomic from a running-task's perspective:
-  it sees either the old CPU or a new CPU; never a torn migration.
+  it sees either the old CPU or a new CPU; never a torn migration. The new
+  CPU is the first allowed one that takes part in scheduling on the same NUMA
+  node, else the first anywhere (Linux `__select_fallback_rq`).
 - Resource-budget accounting is never racy: a task that exceeds its
   budget cannot cause a refund to another task.
 - CPU-time accounting (§3.4.1) is observational: no scheduling, budget,
@@ -2199,13 +2300,12 @@ contract.
   executor selection.
   A remotely queued target is not admitted directly to context handoff. An
   exact synchronous wake may first move that sleeping slot to the waker's run
-  queue under non-blocking source-policy and source-queue locks; failure leaves
-  it on its authoritative home and may ask the running waker to join that home
-  through a one-shot hint consumed after poll return. Both cases check the live
-  allowed mask, online topology, and CPU lifecycle before the ordinary
-  `enqueue_on(..., Migrated)` path changes queue ownership. The wake path never
-  transfers a running continuation, address-space owner, saved domain state,
-  or FP/SIMD image across CPUs.
+  queue under non-blocking source-policy and source-queue locks; on failure the
+  wake is an ordinary one, and the running waker is never asked to move. The
+  move checks the live allowed mask, online topology, and CPU lifecycle before
+  the ordinary `enqueue_on(..., Migrated)` path changes queue ownership. The
+  wake path never transfers a running continuation, address-space owner, saved
+  domain state, or FP/SIMD image across CPUs.
   `donate_to` remains a separate capability-checked budget and queue operation;
   it does not branch directly to the donee.
 - **A task never polls across an await with a `ReadGuard` held
@@ -2410,7 +2510,8 @@ coherent domain-rights state from the first instruction.
 ## 9. ABI versioning
 
 `scheduler/` exports through SDK at `@v0`:
-- `spawn`, `spawn_with_spec`, `spawn_stackful_with_spec`, `spawn_user`.
+- `spawn`, `spawn_with_spec`, `spawn_stackful_with_spec`,
+  `try_spawn_stackful_with_spec`, `spawn_user`.
 - `run_until_empty`, `yield_now`.
 - `Scheduler`, `RunQueue`, `TaskHandle`, `TaskMeta`, `WorkKind`, `SchedClass`,
   `TaskQueueEvent`, `TaskEnqueueReason`, `TaskDequeueReason`, `CpuState`,

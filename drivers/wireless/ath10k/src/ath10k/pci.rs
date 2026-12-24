@@ -945,8 +945,8 @@ pub async fn associate_station(
 }
 
 /// Retire the current peer and stop its station vdev with native firmware
-/// correlation. This closes the retained radio permanently even on success;
-/// its DMA and firmware resources still need the future full reset owner.
+/// correlation. The registered Device then sees its station closed, and its
+/// worker opens the radio and joins a network it retained again.
 #[cfg(feature = "builtin")]
 pub async fn disconnect_station(
 ) -> Result<super::wmi_runtime::StationDisconnected, super::wmi_runtime::Error> {

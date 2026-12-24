@@ -467,7 +467,9 @@ kernel_test_in!(
 );
 
 /// The packet inside a well-formed BDC header is its sender's choice and
-/// never ends the session; the packets around it are delivered.
+/// never ends the session. As from Linux `brcmf_netif_rx`, any type and length
+/// is delivered; only a packet without a whole header, one past the receive
+/// buffer and the firmware's 802.11f notice are dropped.
 fn smoke_cyw_f2_packet_content_never_ends_the_session() -> TestResult {
     let mut runtime = Runtime::new(Bus::default());
     let good = ethernet();
@@ -481,7 +483,20 @@ fn smoke_cyw_f2_packet_content_never_ends_the_session() -> TestResult {
     // The firmware's own event EtherType as an ordinary packet.
     let mut event = good.clone();
     event[12..14].copy_from_slice(&[0x88, 0x6c]);
-    let packets = [bridge, tagged, event, good[..13].to_vec(), good.clone()];
+    let mut iapp = vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 6, 7, 8, 9, 10, 0, 6];
+    iapp.extend_from_slice(&[0, 1, 0xaf, 0x81, 1, 0]);
+    let mut oversize = good.clone();
+    oversize.resize(vif_demux::RX_FRAME_MAX, 0);
+    let delivered = [bridge.clone(), tagged.clone(), event.clone(), good.clone()];
+    let packets = [
+        bridge,
+        tagged,
+        event,
+        good[..13].to_vec(),
+        iapp,
+        oversize,
+        good,
+    ];
     for (sequence, packet) in packets.iter().enumerate() {
         let mut data = vec![0x20, 0, 0, 0];
         data.extend_from_slice(packet);
@@ -495,8 +510,9 @@ fn smoke_cyw_f2_packet_content_never_ends_the_session() -> TestResult {
     if runtime.poll() != Ok(packets.len()) || runtime.is_failed() {
         return TestResult::Fail("packet content ended a healthy session");
     }
-    if runtime.pop_data() != Some(good) || runtime.pop_data().is_some() {
-        return TestResult::Fail("ordinary packet lost, or a refused one delivered");
+    let received: Vec<_> = core::iter::from_fn(|| runtime.pop_data()).collect();
+    if received != delivered {
+        return TestResult::Fail("a packet was lost for its content, or a refused one delivered");
     }
     TestResult::Pass
 }

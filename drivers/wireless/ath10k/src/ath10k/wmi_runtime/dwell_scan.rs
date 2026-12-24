@@ -59,13 +59,8 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         self.scan_pending.is_some()
     }
 
-    /// Peer is removed only after the exact DELETE/UNMAP/VDEV_STOPPED chain.
-    /// Retained packet state distinguishes that receipt from an unused radio.
-    pub(in crate::ath10k) fn station_retired(&self) -> bool {
-        self.failed && self.station.peer.is_none() && self.station.data.is_some()
-    }
     pub(in crate::ath10k) fn failed_station_pending(&self) -> bool {
-        self.failed && self.station.peer.is_some()
+        self.failed && self.station.peer.is_some() && !self.sibling_lost()
     }
 
     pub(in crate::ath10k) fn prepare_associated_passive_scan(
@@ -120,11 +115,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         let validate = || plan.validate(&caps, &current()?);
         validate()?;
         self.check_scan_binding(plan.station.as_ref())?;
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .filter(|n| *n <= 4095)
-            .ok_or(Error::Exhausted)?;
+        let sequence = self.next_scan();
         let command = if plan.ssids.is_empty() {
             self.wire.scan(sequence, &plan.channels)?
         } else {
@@ -146,6 +137,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         self.scan_vdev = u32::from(self.primary.id());
         self.begin_beacon_hint_scan(sequence, &plan.channels);
         self.scan_terminal = None;
+        self.channels_stale = true;
         self.failed = true;
         for packet in plan
             .setup
@@ -188,6 +180,9 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         &self,
         domain: &RegulatoryDomain,
     ) -> Result<bool, Error> {
+        if self.sibling_lost() {
+            return Ok(false);
+        }
         if self.failed {
             return Err(Error::Failed);
         }

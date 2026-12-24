@@ -269,7 +269,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         associated_scan::receive_permission(domain, &state.channels)?;
         let known = cached.copy_owned()?;
         let report = self
-            .scan_run(&state.channels, (&[], &[]), &[], &[], || {
+            .scan_whole_list(&state.channels, || {
                 validate()?;
                 associated_scan::receive_permission(domain, &state.channels)
             })

@@ -43,7 +43,7 @@ pub(super) fn forget(socket: &SocketFile) {
     ));
 }
 
-pub(super) fn current_net_ns_id() -> u64 {
+pub(crate) fn current_net_ns_id() -> u64 {
     #[cfg(feature = "container")]
     if let Some(ns) = crate::namespaces::current_net_ns(crate::handlers::current_task_id()) {
         return ns.id();
