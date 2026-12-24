@@ -248,7 +248,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     }
 
     /// `fat_valid_entry`: a cluster number with a FAT entry of its own.
-    fn valid_entry(&self, cluster: u32) -> bool {
+    pub(crate) fn valid_entry(&self, cluster: u32) -> bool {
         (FAT_START_ENT..self.max_cluster()).contains(&cluster)
     }
 

@@ -81,6 +81,12 @@ Magic numbers:
 - 0x2478  V2, 30-byte names
 - 0x4D5A  V3 (`MINIX_SUPER_MAGIC3` per minix3.org)
 
+A mount uses only a superblock `Superblock::is_valid` accepts, the checks of
+Linux `minix_fill_super` and `minix_check_superblock`: a block size of 1024,
+2048 or 4096, zones of one block, and bitmaps that cover the inodes and
+zones. Any other is `InvalidData` (`EINVAL`). A directory larger than the
+data zones is `Corrupted` (`EUCLEAN`).
+
 ## 4. Inode layout
 
 V1 (`d1_inode`, 32 bytes):

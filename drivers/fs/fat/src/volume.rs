@@ -93,6 +93,8 @@ pub struct FatVolume<B: BlockDevice> {
     pub bpb: Bpb,
     pub fat32_ext: Option<Fat32ExtBpb>,
     pub version: FatVersion,
+    /// `sbi->max_cluster - FAT_START_ENT`, fixed at mount.
+    data_clusters: u32,
     pub domain: DomainId,
     pub self_weak: Weak<FatVolume<B>>,
     /// Per-volume scratch buffer + cap. Serialised by an async
@@ -413,6 +415,20 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             None
         };
 
+        if !bpb.is_valid(fat32_ext.as_ref()) {
+            return Err(FsError::InvalidData);
+        }
+        // Sectors are read by their number on the device. Linux refuses a
+        // logical sector smaller than the device's with `-EIO`; it can use a
+        // larger one, NARF cannot.
+        let bytes_per_sec = usize::from(bpb.bytes_per_sec);
+        if bytes_per_sec < lbs {
+            return Err(FsError::Io(BlockError::IOError));
+        }
+        if bytes_per_sec > lbs {
+            return Err(FsError::Unsupported);
+        }
+
         let version = bpb.detect_version(fat32_ext.as_ref());
 
         // `BPB_ExtFlags` with mirroring disabled must name an
@@ -444,14 +460,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             }
         }
 
-        let total_clusters = {
-            let root_dir_sectors =
-                (u32::from(bpb.root_ent_cnt) * 32).div_ceil(u32::from(bpb.bytes_per_sec));
-            let fat_sz = bpb.fat_size(fat32_ext.as_ref());
-            let meta =
-                u32::from(bpb.rsvd_sec_cnt) + u32::from(bpb.num_fats) * fat_sz + root_dir_sectors;
-            bpb.total_sectors().saturating_sub(meta) / u32::from(bpb.sec_per_clus).max(1)
-        };
+        let data_clusters = bpb.data_clusters(fat32_ext.as_ref(), version);
         // Volume state from FAT[1] of the active FAT copy
         // (#3687). A failed read reports no state rather than
         // failing the mount: the bits are advisory (checker
@@ -483,7 +492,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
 
         let fat = FatState::new(
             lbs,
-            total_clusters + super::fatent::FAT_START_ENT,
+            data_clusters + super::fatent::FAT_START_ENT,
             fsinfo.map(|info: FsInfo| (info.free_count, info.nxt_free)),
         );
 
@@ -492,6 +501,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             bpb,
             fat32_ext,
             version,
+            data_clusters,
             domain,
             self_weak: self_weak.clone(),
             io: Mutex::new(io),
@@ -637,19 +647,19 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         self.bpb.rsvd_sec_cnt as u32 + (self.bpb.num_fats as u32 * fat_sz) + root_dir_sectors
     }
 
+    /// First sector of `cluster`. Only a data cluster's number
+    /// (`2..max_cluster`) has one; for any other the result is some sector
+    /// number, which the callers that take `cluster` from the disk check.
     pub fn first_sector_of_cluster(&self, cluster: u32) -> u32 {
-        ((cluster - 2) * self.bpb.sec_per_clus as u32) + self.first_data_sector()
+        cluster
+            .wrapping_sub(2)
+            .wrapping_mul(u32::from(self.bpb.sec_per_clus))
+            .wrapping_add(self.first_data_sector())
     }
 
+    /// Data clusters of the volume ([`Bpb::data_clusters`]).
     pub fn total_data_clusters(&self) -> u32 {
-        let root_dir_sectors =
-            (self.bpb.root_ent_cnt as u32 * 32).div_ceil(self.bpb.bytes_per_sec as u32);
-        let fat_sz = self.bpb.fat_size(self.fat32_ext.as_ref());
-        let data_sectors = self.bpb.total_sectors()
-            - (self.bpb.rsvd_sec_cnt as u32
-                + (self.bpb.num_fats as u32 * fat_sz)
-                + root_dir_sectors);
-        data_sectors / self.bpb.sec_per_clus as u32
+        self.data_clusters
     }
 
     /// First sector of the FAT copy entries are read from and

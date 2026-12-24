@@ -75,6 +75,8 @@ struct Slot {
     fat_offset: AtomicU32,
     heap_offset: AtomicU32,
     cluster_count: AtomicU32,
+    /// `ExfatBootSector::clusters_on_device`.
+    device_clusters: AtomicU32,
     root_cluster: AtomicU32,
     bitmap_cluster: AtomicU32,
     bitmap_len: AtomicU64,
@@ -96,6 +98,7 @@ impl Slot {
             fat_offset: AtomicU32::new(0),
             heap_offset: AtomicU32::new(0),
             cluster_count: AtomicU32::new(0),
+            device_clusters: AtomicU32::new(0),
             root_cluster: AtomicU32::new(0),
             bitmap_cluster: AtomicU32::new(0),
             bitmap_len: AtomicU64::new(0),
@@ -410,11 +413,13 @@ extern "C" fn mount(
         || boot.must_be_zero.iter().any(|b| *b != 0)
         || boot.number_of_fats == 0
         || boot.number_of_fats > 2
-        || boot.cluster_count == 0
-        || boot.first_cluster_of_root_directory < 2
+        || !boot.regions_in_range()
     {
         return fail(EINVAL);
     }
+    let device_clusters = boot.clusters_on_device(
+        capacity.saturating_mul(u64::from(lba_size)) / u64::from(boot.bytes_per_sector()),
+    );
     for (idx, slot) in SLOTS.iter().enumerate() {
         if slot
             .state
@@ -443,6 +448,8 @@ extern "C" fn mount(
             .store(boot.cluster_heap_offset, Ordering::Release);
         slot.cluster_count
             .store(boot.cluster_count, Ordering::Release);
+        slot.device_clusters
+            .store(device_clusters, Ordering::Release);
         slot.root_cluster
             .store(boot.first_cluster_of_root_directory, Ordering::Release);
         slot.bitmap_cluster.store(0, Ordering::Release);
@@ -468,7 +475,7 @@ fn scan_root_bitmap(slot: &Slot) -> Result<(), i32> {
     let mut cluster = slot.root_cluster.load(Ordering::Acquire);
     let mut hops = 0u32;
     loop {
-        if cluster < 2 || cluster >= slot.cluster_count.load(Ordering::Acquire) + 2 {
+        if cluster < 2 || cluster >= slot.device_clusters.load(Ordering::Acquire) + 2 {
             return Err(EIO);
         }
         let start = slot.cluster_offset(cluster);
@@ -493,7 +500,7 @@ fn scan_root_bitmap(slot: &Slot) -> Result<(), i32> {
             }
         }
         hops += 1;
-        if hops > slot.cluster_count.load(Ordering::Acquire) + 2 {
+        if hops > slot.device_clusters.load(Ordering::Acquire) + 2 {
             return Err(EIO);
         }
         match next_cluster(slot, cluster)? {
@@ -546,7 +553,7 @@ extern "C" fn statfs(instance: u64, out: *mut u64) -> i32 {
         let mut cluster = bitmap_cluster;
         let mut hops = 0u32;
         while remaining > 0 {
-            if cluster < 2 || cluster >= slot.cluster_count.load(Ordering::Acquire) + 2 {
+            if cluster < 2 || cluster >= slot.device_clusters.load(Ordering::Acquire) + 2 {
                 return EIO;
             }
             let take = remaining.min(u64::from(slot.cluster_bytes.load(Ordering::Acquire)));
@@ -569,7 +576,7 @@ extern "C" fn statfs(instance: u64, out: *mut u64) -> i32 {
                 break;
             }
             hops += 1;
-            if hops > slot.cluster_count.load(Ordering::Acquire) + 2 {
+            if hops > slot.device_clusters.load(Ordering::Acquire) + 2 {
                 return EIO;
             }
             match next_cluster(slot, cluster) {
@@ -653,7 +660,10 @@ fn dir_entry_at(
     let mut cluster = first_cluster;
     let mut skip = byte / cluster_bytes;
     if no_fat_chain {
-        cluster = first_cluster + u32::try_from(skip).map_err(|_| EIO)?;
+        cluster = u32::try_from(skip)
+            .ok()
+            .and_then(|skip| first_cluster.checked_add(skip))
+            .ok_or(EIO)?;
     } else {
         let mut hops = 0u32;
         while skip > 0 {
@@ -663,12 +673,12 @@ fn dir_entry_at(
             }
             skip -= 1;
             hops += 1;
-            if hops > slot.cluster_count.load(Ordering::Acquire) + 2 {
+            if hops > slot.device_clusters.load(Ordering::Acquire) + 2 {
                 return Err(EIO);
             }
         }
     }
-    if cluster < 2 || cluster >= slot.cluster_count.load(Ordering::Acquire) + 2 {
+    if cluster < 2 || cluster >= slot.device_clusters.load(Ordering::Acquire) + 2 {
         return Err(EIO);
     }
     let mut raw = [0u8; 32];
@@ -692,7 +702,7 @@ fn scan_dir(
 ) -> Result<(), i32> {
     let mut index = 0u64;
     // Bound: entries in a directory cannot exceed the volume.
-    let max_entries = u64::from(slot.cluster_count.load(Ordering::Acquire))
+    let max_entries = u64::from(slot.device_clusters.load(Ordering::Acquire))
         * u64::from(slot.cluster_bytes.load(Ordering::Acquire))
         / 32
         + 1;
@@ -1013,10 +1023,13 @@ extern "C" fn read(
     let mut cluster = first;
     let mut skip = offset / cluster_bytes;
     if flags & 2 != 0 {
-        cluster = first + u32::try_from(skip).map_err(|_| EIO).unwrap_or(u32::MAX);
-        if cluster == u32::MAX {
-            return EIO;
-        }
+        cluster = match u32::try_from(skip)
+            .ok()
+            .and_then(|skip| first.checked_add(skip))
+        {
+            Some(cluster) => cluster,
+            None => return EIO,
+        };
     } else {
         let mut hops = 0u32;
         while skip > 0 {
@@ -1031,7 +1044,7 @@ extern "C" fn read(
             }
             skip -= 1;
             hops += 1;
-            if hops > slot.cluster_count.load(Ordering::Acquire) + 2 {
+            if hops > slot.device_clusters.load(Ordering::Acquire) + 2 {
                 return EIO;
             }
         }
@@ -1040,7 +1053,7 @@ extern "C" fn read(
     let mut within = (offset % cluster_bytes) as usize;
     let mut hops = 0u32;
     while done < want {
-        if cluster < 2 || cluster >= slot.cluster_count.load(Ordering::Acquire) + 2 {
+        if cluster < 2 || cluster >= slot.device_clusters.load(Ordering::Acquire) + 2 {
             return EIO;
         }
         let take = (cluster_bytes as usize - within).min(want - done);
@@ -1064,7 +1077,7 @@ extern "C" fn read(
                 }
             }
             hops += 1;
-            if hops > slot.cluster_count.load(Ordering::Acquire) + 2 {
+            if hops > slot.device_clusters.load(Ordering::Acquire) + 2 {
                 return EIO;
             }
         }

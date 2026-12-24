@@ -15,10 +15,10 @@
 //!
 //! Write support is gated at mount (the `write_barrier` verdict):
 //! a volume that is dirty, whose boot-region or up-case checksum
-//! does not verify, that has no allocation bitmap, or that sits on
-//! a read-only device mounts read-only rather than risking further
-//! damage. On a writable volume the first mutation sets
-//! `VolumeDirty` in both boot sectors and flushes before touching
+//! does not verify, that has no allocation bitmap, that is longer
+//! than its device, or that sits on a read-only device mounts
+//! read-only rather than risking further damage. On a writable
+//! volume the first mutation sets `VolumeDirty` in both boot sectors and flushes before touching
 //! anything else; `sync` clears it (and restamps `PercentInUse`)
 //! after a flush, so a power cut mid-write leaves the volume
 //! marked for fsck instead of silently torn. Allocation zeroes new
@@ -47,7 +47,7 @@ use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuf
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::boot::{ExfatBootSector, BOOT_SIGNATURE};
+use super::boot::{ExfatBootSector, BOOT_SIGNATURE, FIRST_CLUSTER};
 use super::dir::{
     entry_type, AllocationBitmapEntry, StreamExtensionEntry, UpcaseTableEntry, DIR_ENTRY_SIZE,
 };
@@ -89,6 +89,10 @@ pub struct ExfatVolume<B: BlockDevice> {
     pub bytes_per_sector: u32,
     pub sectors_per_cluster: u32,
     pub bytes_per_cluster: u32,
+    /// Heap clusters that lie whole on the device
+    /// ([`ExfatBootSector::clusters_on_device`]): lists of clusters are never
+    /// longer.
+    clusters_on_device: u32,
     /// Cached up-case table (decompressed). REQUIRED for correct
     /// case-insensitive name comparison — populated during mount.
     pub upcase: Arc<UpcaseTable>,
@@ -120,8 +124,8 @@ pub struct ExfatVolume<B: BlockDevice> {
     pub bitmap_first_cluster: u32,
     pub bitmap_len: u64,
     /// The mount-time `write_barrier` verdict: false mounts the
-    /// volume read-only (dirty, checksum failure, no bitmap, or a
-    /// read-only device).
+    /// volume read-only (dirty, checksum failure, no bitmap, a heap
+    /// past the end of the device, or a read-only device).
     pub writable: bool,
     /// `errors=remount-ro` poison: set on the first critical I/O
     /// error during a mutation; writes then refuse with `ReadOnly`.
@@ -284,10 +288,13 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             return Err(FsError::Unsupported);
         }
 
-        if !boot.has_exfat_signature() || !boot.shifts_in_range() {
+        if !boot.has_exfat_signature() {
             unregister(io.cap);
             core::mem::forget(io);
             return Err(FsError::Unsupported);
+        }
+        if !boot.shifts_in_range() {
+            return Err(FsError::InvalidData);
         }
 
         // Sanity: bytes-per-sector reported by the boot sector
@@ -302,12 +309,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             return Err(FsError::Unsupported);
         }
 
-        let root_first_cluster = boot.first_cluster_of_root_directory;
-        if !(2..=boot.cluster_count + 1).contains(&root_first_cluster) {
-            unregister(io.cap);
-            core::mem::forget(io);
-            return Err(FsError::Unsupported);
+        if !boot.regions_in_range() {
+            return Err(FsError::InvalidData);
         }
+        let clusters_on_device = boot.clusters_on_device(device.capacity_blocks());
 
         // Walk the root directory once at mount to find the
         // up-case table (§7.2) and the allocation bitmap (§7.1),
@@ -320,6 +325,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             && root_meta.upcase_checksum_ok
             && boot_checksum_ok
             && root_meta.bitmap.is_some()
+            && clusters_on_device == boot.cluster_count
             && !device.is_read_only();
         let (bitmap_first_cluster, bitmap_len) = root_meta.bitmap.unwrap_or((0, 0));
 
@@ -329,6 +335,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             bytes_per_sector,
             sectors_per_cluster,
             bytes_per_cluster,
+            clusters_on_device,
             upcase: Arc::new(root_meta.upcase),
             domain,
             self_weak: self_weak.clone(),
@@ -533,10 +540,21 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
     /// LBA of the first sector of `cluster` in the cluster heap.
     /// §3.1.8 fixes ClusterHeapOffset and §3.1.10 fixes the first
-    /// valid cluster index at 2.
+    /// valid cluster index at 2. For a cluster known to be in the heap, from
+    /// [`Self::chain_clusters`] or the allocator; a number from the disk goes
+    /// through [`ExfatBootSector::heap_sector`].
     pub fn first_sector_of_cluster(&self, cluster: u32) -> u64 {
-        self.boot.cluster_heap_offset as u64
-            + (cluster as u64 - 2) * self.sectors_per_cluster as u64
+        // Not `u64::MAX`: callers add a sector within the cluster.
+        self.boot.heap_sector(cluster).unwrap_or(u64::MAX / 2)
+    }
+
+    /// `EIO` for a sector past the end of the device: a volume can be longer
+    /// than the device it is on.
+    fn sector_on_device(&self, lba: u64) -> Result<(), FsError> {
+        if lba >= self.device.capacity_blocks() {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
+        Ok(())
     }
 
     /// Read one sector into `dst`. `dst.len()` must equal the
@@ -548,6 +566,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         }
         // Snapshot the cap (it's `Copy`); we cannot hold the
         // spinlock across the await.
+        self.sector_on_device(lba)?;
         let cap = { self.io.lock().cap };
         let req = BlockRequest {
             op: BlockOp::Read,
@@ -583,6 +602,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         if src.len() != lbs {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
+        self.sector_on_device(lba)?;
         // Stage into the DMA buffer.
         {
             let buf = self
@@ -625,6 +645,9 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         if dst.len() != io.lbs {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
+        if lba >= device.capacity_blocks() {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
         let req = BlockRequest {
             op: BlockOp::Read,
             lba,
@@ -647,14 +670,23 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         Ok(())
     }
 
-    /// Look up the next cluster in a chain via the FAT (§3.3).
+    /// Look up the next cluster in a chain via the FAT (§3.3). `EIO` when
+    /// `cluster`, or the one its entry links to, is not in the heap (Linux
+    /// `exfat_ent_get`).
     pub async fn next_cluster(&self, cluster: u32) -> Result<FatEntry, FsError> {
+        let io_err = FsError::Io(narf_block::BlockError::IOError);
+        if !self.boot.is_heap_cluster(cluster) {
+            return Err(io_err);
+        }
         let (sector, byte_in_sector) =
             fat::entry_location(self.boot.fat_offset, self.bytes_per_sector, cluster);
         let lbs = self.io.lock().lbs;
         let mut buf = vec![0u8; lbs];
         self.read_sector(sector, &mut buf).await?;
-        Ok(fat::parse_entry(&buf, byte_in_sector))
+        match fat::parse_entry(&buf, byte_in_sector) {
+            FatEntry::Next(next) if !self.boot.is_heap_cluster(next) => Err(io_err),
+            entry => Ok(entry),
+        }
     }
 
     /// Read up to `out.len()` bytes from a cluster chain starting
@@ -683,9 +715,17 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let mut byte_in_cluster = offset % bytes_per_cluster;
 
         // Resolve the starting cluster — for NoFatChain it's just
-        // arithmetic; otherwise walk the FAT.
+        // arithmetic; otherwise walk the FAT. No chain is longer than the
+        // clusters there are.
+        let io_err = || FsError::Io(narf_block::BlockError::IOError);
+        if cluster_idx_to_skip >= u64::from(self.clusters_on_device) {
+            return Err(io_err());
+        }
         let mut current_cluster = if no_fat_chain {
-            start_cluster + cluster_idx_to_skip as u32
+            u32::try_from(cluster_idx_to_skip)
+                .ok()
+                .and_then(|skip| start_cluster.checked_add(skip))
+                .ok_or_else(io_err)?
         } else {
             let mut c = start_cluster;
             for _ in 0..cluster_idx_to_skip {
@@ -702,7 +742,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let mut sector_buf = vec![0u8; lbs_us];
         let mut remaining = want;
         while remaining > 0 {
-            let lba_start = self.first_sector_of_cluster(current_cluster);
+            let lba_start = self.boot.heap_sector(current_cluster).ok_or_else(io_err)?;
             while byte_in_cluster < bytes_per_cluster && remaining > 0 {
                 let sector_in_cluster = byte_in_cluster / lbs;
                 let byte_in_sector = (byte_in_cluster % lbs) as usize;
@@ -718,7 +758,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             if remaining > 0 {
                 byte_in_cluster = 0;
                 if no_fat_chain {
-                    current_cluster += 1;
+                    current_cluster = current_cluster.checked_add(1).ok_or_else(io_err)?;
                 } else {
                     match self.next_cluster(current_cluster).await? {
                         FatEntry::Next(n) => current_cluster = n,
@@ -728,36 +768,6 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             }
         }
         Ok(total)
-    }
-
-    /// Read the entire byte stream described by a (first_cluster,
-    /// data_length, no_fat_chain) triple into a freshly-allocated
-    /// `Vec`. Used at mount to slurp the up-case table.
-    pub async fn read_stream_to_vec(
-        &self,
-        start_cluster: u32,
-        no_fat_chain: bool,
-        data_length: u64,
-    ) -> Result<Vec<u8>, FsError> {
-        let mut out = vec![0u8; data_length as usize];
-        let mut got = 0usize;
-        while (got as u64) < data_length {
-            let n = self
-                .read_chain(
-                    start_cluster,
-                    no_fat_chain,
-                    data_length,
-                    got as u64,
-                    &mut out[got..],
-                )
-                .await?;
-            if n == 0 {
-                break;
-            }
-            got += n;
-        }
-        out.truncate(got);
-        Ok(out)
     }
 
     /// Walk the root directory at mount time looking for the
@@ -772,6 +782,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         io: &VolumeIo,
         boot: &ExfatBootSector,
     ) -> Result<RootMetadata, FsError> {
+        let io_err = || FsError::Io(narf_block::BlockError::IOError);
         let bps = boot.bytes_per_sector();
         let spc = boot.sectors_per_cluster();
         let mut cluster = boot.first_cluster_of_root_directory;
@@ -788,9 +799,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let mut sector_in_cluster: u32 = 0;
 
         while sectors_scanned < MAX_SECTORS_TO_SCAN {
-            let lba = boot.cluster_heap_offset as u64
-                + (cluster as u64 - 2) * spc as u64
-                + sector_in_cluster as u64;
+            let lba = boot.heap_sector(cluster).ok_or_else(io_err)? + sector_in_cluster as u64;
             Self::read_sector_into(device, io, lba, &mut sector_buf).await?;
 
             let entries_per_sector = lbs / DIR_ENTRY_SIZE;
@@ -916,7 +925,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// Slurp the up-case table stream from the cluster heap by
     /// walking the FAT, returning the decompressed table and
     /// whether its §7.2.3 checksum matches the entry's stored
-    /// value. (Pre-Arc helper used at mount time.)
+    /// value. (Pre-Arc helper used at mount time.) A stream longer than any
+    /// table gives the ASCII fallback, as a table that does not verify.
     async fn read_upcase_stream(
         device: &B,
         io: &VolumeIo,
@@ -930,12 +940,17 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let spc = boot.sectors_per_cluster();
         let bytes_per_cluster = (bps as u64) * (spc as u64);
 
+        if data_length > super::upcase::MAX_STREAM_BYTES {
+            return Ok((UpcaseTable::ascii_fallback(), false));
+        }
         let mut bytes = vec![0u8; data_length as usize];
         let mut written: u64 = 0;
         let mut cluster = start_cluster;
         let mut sector_buf = vec![0u8; lbs];
         while written < data_length {
-            let lba_start = boot.cluster_heap_offset as u64 + (cluster as u64 - 2) * spc as u64;
+            let lba_start = boot
+                .heap_sector(cluster)
+                .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
             for s in 0..spc as u64 {
                 if written >= data_length {
                     break;
@@ -967,7 +982,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         if dst.len() != self.bytes_per_cluster as usize {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
-        let lba_start = self.first_sector_of_cluster(cluster);
+        let lba_start = self
+            .boot
+            .heap_sector(cluster)
+            .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
         let lbs = self.bytes_per_sector as usize;
         for s in 0..self.sectors_per_cluster as u64 {
             let off = (s as usize) * lbs;
@@ -983,7 +1001,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         if src.len() != self.bytes_per_cluster as usize {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
-        let lba_start = self.first_sector_of_cluster(cluster);
+        let lba_start = self
+            .boot
+            .heap_sector(cluster)
+            .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
         let lbs = self.bytes_per_sector as usize;
         for s in 0..self.sectors_per_cluster as u64 {
             let off = (s as usize) * lbs;
@@ -1100,7 +1121,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             .await?
             .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
         let cluster_count = self.boot.cluster_count;
-        let mut buf = vec![0u8; self.bytes_per_cluster as usize];
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(self.bytes_per_cluster as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
+        buf.resize(self.bytes_per_cluster as usize, 0u8);
         let mut bm_cluster = bm_first;
         let mut bm_off: u64 = 0;
         let mut counted = 0u32;
@@ -1216,8 +1240,9 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// for a `NoFatChain` stream of `data_length` bytes, otherwise
     /// the FAT chain from `first_cluster` (a zero `data_length`
     /// walks the whole chain, which is how directories and the
-    /// root are enumerated). Bounded by the heap size and range
-    /// checked, so a corrupt FAT cannot loop or escape the heap.
+    /// root are enumerated). Bounded by the heap clusters the device
+    /// holds and range checked, so a corrupt FAT cannot loop or
+    /// escape the heap.
     pub async fn chain_clusters(
         &self,
         first_cluster: u32,
@@ -1228,32 +1253,35 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         if first_cluster < 2 {
             return Ok(Vec::new());
         }
-        let max_cluster = self.boot.cluster_count + 1;
-        if first_cluster > max_cluster {
+        if !self.boot.is_heap_cluster(first_cluster) {
             return Err(io_err());
         }
-        if no_fat_chain {
-            let count = (data_length.div_ceil(u64::from(self.bytes_per_cluster)) as u32).max(1);
-            if first_cluster + count - 1 > max_cluster {
-                return Err(io_err());
-            }
-            return Ok((0..count).map(|i| first_cluster + i).collect());
-        }
-        let want = if data_length == 0 {
-            u32::MAX
-        } else {
-            data_length.div_ceil(u64::from(self.bytes_per_cluster)) as u32
-        };
+        let want = data_length.div_ceil(u64::from(self.bytes_per_cluster));
         let mut clusters = Vec::new();
+        if no_fat_chain {
+            // The clusters from `first_cluster` to the end of the heap.
+            let available = self
+                .clusters_on_device
+                .saturating_sub(first_cluster - FIRST_CLUSTER);
+            let count = u32::try_from(want.max(1))
+                .ok()
+                .filter(|&count| count <= available)
+                .ok_or_else(io_err)?;
+            clusters
+                .try_reserve_exact(count as usize)
+                .map_err(|_| FsError::OutOfMemory)?;
+            clusters.extend((0..count).map(|i| first_cluster + i));
+            return Ok(clusters);
+        }
         let mut current = first_cluster;
         loop {
-            if !(2..=max_cluster).contains(&current)
-                || clusters.len() as u32 > self.boot.cluster_count
-            {
+            // A chain longer than the heap has a loop in it.
+            if clusters.len() >= self.clusters_on_device as usize {
                 return Err(io_err());
             }
+            clusters.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
             clusters.push(current);
-            if clusters.len() as u32 >= want {
+            if data_length != 0 && clusters.len() as u64 >= want {
                 break;
             }
             match self.next_cluster(current).await? {
@@ -1297,6 +1325,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                         break;
                     }
                     if (byte >> bit) & 1 == 0 {
+                        free.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
                         free.push(bit_index + 2);
                         if free.len() as u32 == n {
                             break;
