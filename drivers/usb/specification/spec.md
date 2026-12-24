@@ -281,8 +281,9 @@ also consult upstream Linux GPL sources.
     turns itself on for a new device, so every other device has to answer
     with the device descriptor it had (`usbdev::still_there`,
     `finish_port_resume`). After a new connection on a port that is on, in a
-    sleep or not, its configurations and serial number count too
-    (`PortWalk::reconnected`, `descriptors_changed`).
+    sleep or not, its configurations count too, and so does its serial number
+    if the enumeration could read it (`PortWalk::reconnected`,
+    `descriptors_changed`).
   - USB audio: the `snd-usb-audio` hook stops the open streams before the bus
     goes down, and they do not refuse the sleep. Their users get `ESTRPIPE`
     until they resume or prepare them, which selects the interface and the

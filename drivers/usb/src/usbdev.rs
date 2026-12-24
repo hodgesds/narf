@@ -826,8 +826,21 @@ pub(crate) async fn still_there(xhci: &Xhci, slot: u8, reconnected: bool) -> boo
             return false;
         }
     }
-    let serial = crate::hid::identity::fetch_product_string(xhci, slot, descriptor[16]).await;
-    serial == dev.serial
+    let serial = crate::hid::identity::fetch_product_string(xhci, slot, descriptor[16]);
+    same_serial(dev.serial.as_deref(), serial).await
+}
+
+/// `descriptors_changed`: whether the serial number is the `known` one, by
+/// `read`ing it again. One that the enumeration could not read tells nothing,
+/// and is not read.
+pub(crate) async fn same_serial(
+    known: Option<&str>,
+    read: impl core::future::Future<Output = Option<String>>,
+) -> bool {
+    match known {
+        Some(known) => read.await.as_deref() == Some(known),
+        None => true,
+    }
 }
 
 /// The record named by bus and device number (usbfs's `BBB/DDD`).
