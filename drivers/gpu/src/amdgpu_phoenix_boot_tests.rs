@@ -586,106 +586,127 @@ kernel_test_in!(
     phoenix_grbm_selection_accepts_opaque_echo_and_restores
 );
 
-fn phoenix_power_gating_accepts_self_clearing_safe_mode_commands() -> TestResult {
-    use alloc::{collections::BTreeMap, vec::Vec};
-    use core::{
-        future::Future,
-        task::{Context, Poll, Waker},
-    };
-
-    const BASE: u32 = 0x28000;
-    const SAFE: u64 = (BASE + RLC_SAFE_MODE * 4) as u64;
-    const CNTL: u64 = (BASE + crate::amdgpu_cp_rdna3::RLC_CNTL * 4) as u64;
-    const PG: u64 = (BASE + crate::amdgpu_cp_rdna3::RLC_PG_CNTL * 4) as u64;
-    const DELAY: u64 = (BASE + RLC_PG_DELAY_3 * 4) as u64;
-    struct Model {
-        words: BTreeMap<u64, u32>,
-        writes: Vec<(u64, u32)>,
-        delay_reads: usize,
-        pending: usize,
-        gone: bool,
-    }
-    impl RegisterIo for Model {
-        fn read(&mut self, at: u64) -> Result<u32, Error> {
-            if self.gone {
-                return Err(Error::DeviceGone);
-            }
-            let value = self.words.entry(at).or_default();
-            if at == SAFE {
-                if self.pending == 0 {
-                    *value &= !1;
-                } else {
-                    self.pending -= 1;
-                }
-            }
-            Ok(*value)
-        }
-        fn write(&mut self, at: u64, value: u32) -> Result<(), Error> {
-            self.writes.push((at, value));
-            self.words.insert(at, value);
-            if at == SAFE {
-                self.pending = self.delay_reads;
-            }
-            Ok(())
+/// GC1 RLC registers behind a Phoenix [`GcPower`]. A write to
+/// `RLC_SAFE_MODE` leaves CMD set for `delay_reads` further reads.
+const RLC_BASE: u32 = 0x28000;
+const RLC_SAFE_AT: u64 = (RLC_BASE + RLC_SAFE_MODE * 4) as u64;
+const RLC_CNTL_AT: u64 = (RLC_BASE + crate::amdgpu_cp_rdna3::RLC_CNTL * 4) as u64;
+const RLC_PG_AT: u64 = (RLC_BASE + crate::amdgpu_cp_rdna3::RLC_PG_CNTL * 4) as u64;
+const RLC_DELAY_AT: u64 = (RLC_BASE + RLC_PG_DELAY_3 * 4) as u64;
+struct RlcModel {
+    words: alloc::collections::BTreeMap<u64, u32>,
+    writes: alloc::vec::Vec<(u64, u32)>,
+    delay_reads: usize,
+    pending: usize,
+    gone: bool,
+}
+impl RlcModel {
+    /// RLC_CNTL `cntl`; RLC_PG_CNTL 0xa4, power gating off.
+    fn new(cntl: u32, delay_reads: usize) -> Self {
+        Self {
+            words: alloc::collections::BTreeMap::from([(RLC_CNTL_AT, cntl), (RLC_PG_AT, 0xa4)]),
+            writes: alloc::vec::Vec::new(),
+            delay_reads,
+            pending: 0,
+            gone: false,
         }
     }
-    fn run<F: Future>(future: F) -> F::Output {
-        let mut future = core::pin::pin!(future);
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..16 {
-            if let Poll::Ready(result) = Future::poll(future.as_mut(), &mut cx) {
-                return result;
+}
+impl RegisterIo for RlcModel {
+    fn read(&mut self, at: u64) -> Result<u32, Error> {
+        if self.gone {
+            return Err(Error::DeviceGone);
+        }
+        let value = self.words.entry(at).or_default();
+        if at == RLC_SAFE_AT {
+            if self.pending == 0 {
+                *value &= !1;
+            } else {
+                self.pending -= 1;
             }
         }
-        panic!("safe-mode acknowledgement did not complete");
+        Ok(*value)
     }
+    fn write(&mut self, at: u64, value: u32) -> Result<(), Error> {
+        self.writes.push((at, value));
+        self.words.insert(at, value);
+        if at == RLC_SAFE_AT {
+            self.pending = self.delay_reads;
+        }
+        Ok(())
+    }
+}
+/// Poll a model-backed future to completion; it never waits on a waker.
+fn rlc_run<F: core::future::Future>(future: F) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    let mut future = core::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..16 {
+        if let Poll::Ready(result) = core::future::Future::poll(future.as_mut(), &mut cx) {
+            return result;
+        }
+    }
+    panic!("safe-mode acknowledgement did not complete");
+}
+/// An SMU over the inert fixture; the RLC path never messages it.
+fn rlc_smu(authority: Cap<BusDeviceCap, Write>) -> Smu {
     let mut gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let mut mp1 = gpu.ip_blocks[0];
     mp1.hw_id = ip::HW_ID_MP1;
     (mp1.major, mp1.minor, mp1.revision) = (13, 0, 4);
     gpu.ip_blocks.push(mp1);
-    let authority = Cap::bootstrap();
     // SAFETY: constructor only resolves the inert fixture; the RLC path
-    // below never sends an SMU message or accesses the fixture's BAR.
-    let mut smu = unsafe { Smu::new(&gpu, authority) }.unwrap();
+    // never sends an SMU message or accesses the fixture's BAR.
+    unsafe { Smu::new(&gpu, authority) }.unwrap()
+}
+fn rlc_banks() -> Banks {
+    Banks {
+        gc0: 0,
+        gc1: RLC_BASE,
+        sdma0: 0,
+        nbio: 0,
+        nbio_pcie: 0,
+        rsmu: 0,
+        sdma_range: 0,
+        nbio_common: 0,
+    }
+}
+
+fn phoenix_power_gating_accepts_self_clearing_safe_mode_commands() -> TestResult {
+    let authority = Cap::bootstrap();
+    let mut smu = rlc_smu(authority);
     for delay_reads in [0, 1, 3] {
         let mut hw = GcPower {
             smu: &mut smu,
-            banks: Banks {
-                gc0: 0,
-                gc1: BASE,
-                sdma0: 0,
-                nbio: 0,
-                nbio_pcie: 0,
-                rsmu: 0,
-                sdma_range: 0,
-                nbio_common: 0,
-            },
+            banks: rlc_banks(),
             authority,
-            io: Model {
-                words: BTreeMap::from([(CNTL, 1), (PG, 0xa4)]),
-                writes: Vec::new(),
-                delay_reads,
-                pending: 0,
-                gone: false,
-            },
+            io: RlcModel::new(1, delay_reads),
+            cg_flags: phoenix_cg_flags(&BootOptions::parse("")),
         };
-        assert_eq!(run(hw.set_power_gating(true)), Ok(()));
+        assert_eq!(rlc_run(hw.set_power_gating(true)), Ok(()));
         assert_eq!(
             hw.io.writes,
-            [(SAFE, 3), (PG, 0xa5), (DELAY, 0x1388), (SAFE, 1)]
+            [
+                (RLC_SAFE_AT, 3),
+                (RLC_PG_AT, 0xa5),
+                (RLC_DELAY_AT, 0x1388),
+                (RLC_SAFE_AT, 1)
+            ]
         );
-        assert_eq!(run(hw.set_power_gating(false)), Ok(()));
-        assert_eq!(hw.io.words[&PG], 0xa4);
-        assert_eq!(&hw.io.writes[4..], [(SAFE, 3), (PG, 0xa4), (SAFE, 1)]);
+        assert_eq!(rlc_run(hw.set_power_gating(false)), Ok(()));
+        assert_eq!(hw.io.words[&RLC_PG_AT], 0xa4);
+        assert_eq!(
+            &hw.io.writes[4..],
+            [(RLC_SAFE_AT, 3), (RLC_PG_AT, 0xa4), (RLC_SAFE_AT, 1)]
+        );
         hw.io.gone = true;
         let before = hw.io.writes.len();
-        assert_eq!(run(hw.set_power_gating(true)), Err(()));
+        assert_eq!(rlc_run(hw.set_power_gating(true)), Err(()));
         assert_eq!(hw.io.writes.len(), before);
         hw.io.gone = false;
         if delay_reads == 3 {
             authority.revoke();
-            assert_eq!(run(hw.set_power_gating(true)), Err(()));
+            assert_eq!(rlc_run(hw.set_power_gating(true)), Err(()));
             assert_eq!(hw.io.writes.len(), before);
         }
     }
@@ -694,4 +715,73 @@ fn phoenix_power_gating_accepts_self_clearing_safe_mode_commands() -> TestResult
 kernel_test_in!(
     "drivers/gpu/phoenix-boot",
     phoenix_power_gating_accepts_self_clearing_safe_mode_commands
+);
+
+/// `amdgpu_gfx_rlc_enter_safe_mode`: RLC power gating enters safe mode only
+/// when RLC runs and `cg_flags`, after `amdgpu.cg_mask`, keep GFX CGCG, MGCG
+/// or 3D CGCG. `amdgpu.cg_mask=0` (the 21ME's command line) programs
+/// RLC_PG_CNTL without touching RLC_SAFE_MODE.
+fn phoenix_power_gating_enters_safe_mode_only_under_cg_mask() -> TestResult {
+    use gating::cg;
+    let safe_flags = cg::GFX_CGCG | cg::GFX_MGCG | cg::GFX_3D_CGCG;
+    // The masks below must keep or drop what their comments say.
+    if gating::PHOENIX_CG & !safe_flags == 0 || gating::PHOENIX_CG & cg::GFX_3D_CGCG != 0 {
+        return TestResult::Fail("Phoenix cg flags changed under the cg_mask cases");
+    }
+    let mask = |bits: u64| alloc::format!("amdgpu.cg_mask={bits:#x}");
+    let cases = [
+        // (command line, RLC_CNTL, enters safe mode)
+        (alloc::string::String::new(), 1, true),
+        (mask(0), 1, false),
+        (mask(cg::GFX_CGCG), 1, true),
+        (mask(cg::GFX_MGCG), 1, true),
+        // Phoenix has no 3D CGCG: keeping only that bit leaves no flag.
+        (mask(cg::GFX_3D_CGCG), 1, false),
+        // Every other Phoenix flag stays; none of them asks for safe mode.
+        (mask(!safe_flags), 1, false),
+        // A halted RLC never enters safe mode, whatever the flags.
+        (alloc::string::String::new(), 0, false),
+    ];
+    if phoenix_cg_flags(&BootOptions::parse("quiet amdgpu.cg_mask=0 splash")) != 0 {
+        return TestResult::Fail("amdgpu.cg_mask=0 kept Phoenix clock-gating flags");
+    }
+    let authority = Cap::bootstrap();
+    let mut smu = rlc_smu(authority);
+    for (cmdline, cntl, safe) in cases {
+        let mut hw = GcPower {
+            smu: &mut smu,
+            banks: rlc_banks(),
+            authority,
+            io: RlcModel::new(cntl, 1),
+            cg_flags: phoenix_cg_flags(&BootOptions::parse(&cmdline)),
+        };
+        let (gate, ungate): (&[(u64, u32)], &[(u64, u32)]) = if safe {
+            (
+                &[
+                    (RLC_SAFE_AT, 3),
+                    (RLC_PG_AT, 0xa5),
+                    (RLC_DELAY_AT, 0x1388),
+                    (RLC_SAFE_AT, 1),
+                ],
+                &[(RLC_SAFE_AT, 3), (RLC_PG_AT, 0xa4), (RLC_SAFE_AT, 1)],
+            )
+        } else {
+            (
+                &[(RLC_PG_AT, 0xa5), (RLC_DELAY_AT, 0x1388)],
+                &[(RLC_PG_AT, 0xa4)],
+            )
+        };
+        if rlc_run(hw.set_power_gating(true)) != Ok(()) || hw.io.writes != gate {
+            return TestResult::Fail("RLC power gating GATE under cg_mask");
+        }
+        hw.io.writes.clear();
+        if rlc_run(hw.set_power_gating(false)) != Ok(()) || hw.io.writes != ungate {
+            return TestResult::Fail("RLC power gating UNGATE under cg_mask");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-boot",
+    phoenix_power_gating_enters_safe_mode_only_under_cg_mask
 );

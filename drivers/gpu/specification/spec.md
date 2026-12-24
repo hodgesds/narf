@@ -5458,10 +5458,14 @@ powered. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
 `GcPower`. Phoenix posts RLC safe-mode commands without requiring a command
 echo: CMD may already have cleared on the posting read. A bounded poll of CMD
 proves acknowledgement; stable configuration registers retain readback checks,
-and every access invokes current PCI authority. Native register models cover
-clock gating (`drivers/gpu/gc11-gating`) and Phoenix's immediate and delayed
-command acknowledgements (`drivers/gpu/phoenix-boot`). The acknowledgement fix
-still requires a laptop rerun.
+and every access invokes current PCI authority. As in
+`amdgpu_gfx_rlc_enter_safe_mode`, Phoenix power gating enters safe mode only
+while RLC runs and `PHOENIX_CG` under `amdgpu.cg_mask` keeps GFX CGCG, MGCG
+or 3D CGCG; with `amdgpu.cg_mask=0` it programs `RLC_PG_CNTL` without
+touching `RLC_SAFE_MODE`. Native register models cover clock gating
+(`drivers/gpu/gc11-gating`) and Phoenix's immediate and delayed command
+acknowledgements and the `cg_mask` safe-mode decision
+(`drivers/gpu/phoenix-boot`). Both fixes still require a laptop rerun.
 
 ### RDNA4 family: Navi48 and Navi44 (RX 9000)
 

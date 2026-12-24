@@ -286,12 +286,20 @@ impl SdmaRing {
     }
 }
 
+/// Phoenix's `adev->cg_flags`: [`gating::PHOENIX_CG`] under `amdgpu.cg_mask`
+/// (`cg_flags &= amdgpu_cg_mask` in `amdgpu_device_ip_early_init`).
+fn phoenix_cg_flags(options: &BootOptions<'_>) -> u64 {
+    gating::PHOENIX_CG & options.cg_mask
+}
+
 /// PMFW's GFXOFF messages and RLC's power gating, for `gfxoff`.
 struct GcPower<'a, I = Mmio> {
     smu: &'a mut Smu,
     banks: Banks,
     authority: Cap<BusDeviceCap, Write>,
     io: I,
+    /// `adev->cg_flags` after `amdgpu.cg_mask` ([`phoenix_cg_flags`]).
+    cg_flags: u64,
 }
 impl<I: RegisterIo + Send> crate::amdgpu_navi22_gfxoff::Control for GcPower<'_, I> {
     async fn control(&mut self, allow: bool) -> Result<(), ()> {
@@ -345,7 +353,8 @@ impl<I: RegisterIo + Send> PowerGating for GcPower<'_, I> {
     async fn set_power_gating(&mut self, enable: bool) -> Result<(), ()> {
         // `gfx_v11_cntl_pg`: enter safe mode, `gfx_v11_cntl_power_gating`,
         // exit safe mode. Safe mode only applies when RLC is enabled
-        // (`RLC_CNTL` bit 0) and the CG flags carry CGCG | MGCG | 3D_CGCG.
+        // (`RLC_CNTL` bit 0) and `cg_flags`, after `amdgpu.cg_mask`, carry
+        // CGCG | MGCG | 3D_CGCG (`amdgpu_gfx_rlc_enter_safe_mode`).
         // GFXOFF is disallowed for the call (the count is 1 before GATE,
         // and UNGATE ran first), so no other task is touching GC.
         let gc1 = self.banks.gc1;
@@ -357,7 +366,7 @@ impl<I: RegisterIo + Send> PowerGating for GcPower<'_, I> {
         let live_pg = self.read(u64::from(rlc_pg_cntl))?;
         let rlc_on = live_cntl & crate::amdgpu_cp_rdna3::RLC_ENABLE_F32 != 0;
         let cg = gating::cg::GFX_CGCG | gating::cg::GFX_MGCG | gating::cg::GFX_3D_CGCG;
-        let safe = rlc_on && (gating::PHOENIX_CG & cg) != 0;
+        let safe = rlc_on && self.cg_flags & cg != 0;
         if safe {
             // `gfx_v11_0_set_safe_mode` (enter): CMD | (1 << MESSAGE).
             self.command(u64::from(safe_mode), 0x1 | (1 << 1))?;
@@ -682,6 +691,9 @@ pub struct PhoenixColdBoot {
     /// ([`gating::PHOENIX_PG`] under `amdgpu.pg_mask`) are consumed at
     /// construction.
     gfxoff: gfxoff::GfxOff,
+    /// [`phoenix_cg_flags`]: whether RLC power gating enters safe mode.
+    /// Kept apart from `gating`, which is `None` when GC banks do not resolve.
+    cg_flags: u64,
     /// GC11 GFX clock gating ([`gc11::PHOENIX_CG`] under `amdgpu.cg_mask`),
     /// or `None` when its GC banks did not resolve (the clocks then stay
     /// ungated, as before the owner existed).
@@ -1071,6 +1083,7 @@ impl PhoenixColdBoot {
             }
             let options = BootOptions::parse(narf_boot::args().raw());
             let pg_flags = gating::PHOENIX_PG & options.pg_mask;
+            let cg_flags = phoenix_cg_flags(&options);
             // SAFETY (Gating::new): this coordinator alone writes the GFX
             // clock-gating registers for its lifetime; resolution does no access.
             let gating = match gc11::Gating::new(&gpu, authority, options.cg_mask) {
@@ -1115,6 +1128,7 @@ impl PhoenixColdBoot {
                 client_vmids_lent: false,
                 state: State::Prepared,
                 gfxoff: gfxoff::GfxOff::new(options.gfxoff, pg_flags & gating::pg::GFX_PG != 0),
+                cg_flags,
                 gating,
                 gfxoff_enabled: options.gfxoff,
             })
@@ -1543,12 +1557,14 @@ impl PhoenixColdBoot {
         banks: Banks,
         authority: Cap<BusDeviceCap, Write>,
         regs: MmioRegion,
+        cg_flags: u64,
     ) -> GcPower<'_> {
         GcPower {
             smu,
             banks,
             authority,
             io: Mmio(regs),
+            cg_flags,
         }
     }
 
@@ -2316,7 +2332,13 @@ impl PhoenixColdBoot {
         }
         // GFX is powered: the count is still 1 until the GATE below.
         let clocks = self.set_clock_gating(true).await;
-        let mut hw = Self::gc_power(&mut self.smu, self.banks, self.authority, self.gpu.regs);
+        let mut hw = Self::gc_power(
+            &mut self.smu,
+            self.banks,
+            self.authority,
+            self.gpu.regs,
+            self.cg_flags,
+        );
         let allow = self.gfxoff.gate(&mut hw).await.map_err(Error::GfxOff)?;
         schedule(allow);
         clocks
@@ -2346,7 +2368,13 @@ impl PhoenixColdBoot {
     /// reset: `set_pg_state(UNGATE)` (GFXOFF disallowed, then RLC power
     /// gating off), then `set_cg_state(UNGATE)`. GFX is powered on `Ok`.
     pub(crate) async fn ungate_gfx(&mut self) -> Result<(), Error> {
-        let mut hw = Self::gc_power(&mut self.smu, self.banks, self.authority, self.gpu.regs);
+        let mut hw = Self::gc_power(
+            &mut self.smu,
+            self.banks,
+            self.authority,
+            self.gpu.regs,
+            self.cg_flags,
+        );
         self.gfxoff.ungate(&mut hw).await.map_err(Error::GfxOff)?;
         self.set_clock_gating(false).await
     }
@@ -2354,7 +2382,13 @@ impl PhoenixColdBoot {
     /// scheduled; `Ok(false)` when it was cancelled or is from a lifetime
     /// before a re-arm.
     pub(crate) async fn delayed_gfx_off(&mut self, allow: gfxoff::Allow) -> Result<bool, Error> {
-        let mut hw = Self::gc_power(&mut self.smu, self.banks, self.authority, self.gpu.regs);
+        let mut hw = Self::gc_power(
+            &mut self.smu,
+            self.banks,
+            self.authority,
+            self.gpu.regs,
+            self.cg_flags,
+        );
         self.gfxoff
             .delayed(allow, &mut hw)
             .await
@@ -2366,7 +2400,13 @@ impl PhoenixColdBoot {
         reason = "no Phoenix s0ix path calls the flush yet; prepare_graphics_s0ix flushes Raphael's coordinator"
     )]
     pub(crate) async fn flush_gfx_off(&mut self) -> Result<bool, Error> {
-        let mut hw = Self::gc_power(&mut self.smu, self.banks, self.authority, self.gpu.regs);
+        let mut hw = Self::gc_power(
+            &mut self.smu,
+            self.banks,
+            self.authority,
+            self.gpu.regs,
+            self.cg_flags,
+        );
         self.gfxoff.flush(&mut hw).await.map_err(Error::GfxOff)
     }
     /// Quiesce for a mode 2 reset: disable the IH rings. No client queues
