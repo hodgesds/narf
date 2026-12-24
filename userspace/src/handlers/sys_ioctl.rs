@@ -139,6 +139,34 @@ impl narf_filesystem::ReservedFd for ReservedDeviceFd {
     }
 }
 
+/// A network namespace as a device file keeps it
+/// ([`narf_filesystem::IoctlContext::net_ns`]).
+#[derive(Debug)]
+struct CallerNetNs {
+    /// `None` is the initial network namespace.
+    #[cfg(feature = "container")]
+    ns: Option<Arc<crate::namespaces::NetNamespace>>,
+}
+
+impl narf_filesystem::NetNs for CallerNetNs {
+    fn id(&self) -> u64 {
+        #[cfg(feature = "container")]
+        if let Some(ns) = &self.ns {
+            return ns.id();
+        }
+        0
+    }
+
+    fn capable(&self, cap: u32) -> bool {
+        let task = current_task_id();
+        #[cfg(feature = "container")]
+        if let Some(ns) = &self.ns {
+            return task_ns_capable(task, &ns.owner_user_ns(), cap);
+        }
+        task_capable(task, cap)
+    }
+}
+
 pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
@@ -278,6 +306,25 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     }
     fn fsuid(&self) -> Option<u32> {
         Some(current_host_fsuid(current_task_id()))
+    }
+    fn euid(&self) -> Option<u32> {
+        Some(read_uidgid(current_task_id()).euid)
+    }
+    fn in_egroup(&self, gid: u32) -> bool {
+        let task = current_task_id();
+        read_uidgid(task).egid == gid || in_supplementary_groups(task, gid)
+    }
+    fn make_kuid(&self, uid: u32) -> Option<u32> {
+        uid_from_user(current_task_id(), uid)
+    }
+    fn make_kgid(&self, gid: u32) -> Option<u32> {
+        gid_from_user(current_task_id(), gid)
+    }
+    fn net_ns(&self) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        Some(Arc::new(CallerNetNs {
+            #[cfg(feature = "container")]
+            ns: crate::namespaces::current_net_ns(current_task_id()),
+        }))
     }
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         inode_owner_or_capable(current_task_id(), uid, gid)

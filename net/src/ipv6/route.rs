@@ -286,6 +286,11 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     ROUTES.lock().retain(|route| route.net_ns_id != net_ns_id);
 }
 
+/// Drop every route out of an interface that is unregistered.
+pub(crate) fn remove_interface(iface: &str) {
+    ROUTES.lock().retain(|entry| entry.route.iface != iface);
+}
+
 /// Reset the table. Test-only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
