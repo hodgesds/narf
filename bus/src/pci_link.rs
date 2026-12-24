@@ -629,11 +629,15 @@ mod tests {
         if vmd.nanos() != 3 << 20 {
             return TestResult::Fail("LTR nanos must be value << 5*scale");
         }
-        // Round-up encoding: 1000 ns needs scale 1 (32 ns units),
-        // value ceil(1000/32) = 32, never tighter than requested.
-        let enc = LtrLatency::from_nanos(1000, false);
-        if enc.map(|l| (l.value, l.scale)) != Some((32, 1))
-            || enc.map(|l| l.nanos()).unwrap_or(0) < 1000
+        // The value field holds up to 1023, so 1023 ns still fits the
+        // 1 ns units of scale 0 (Linux aspm.c `encode_l12_threshold`).
+        // 1025 ns needs scale 1 (32 ns units), value ceil(1025/32) = 33,
+        // never tighter than requested.
+        let exact = LtrLatency::from_nanos(1023, false);
+        let enc = LtrLatency::from_nanos(1025, false);
+        if exact.map(|l| (l.value, l.scale)) != Some((1023, 0))
+            || enc.map(|l| (l.value, l.scale)) != Some((33, 1))
+            || enc.map(|l| l.nanos()).unwrap_or(0) < 1025
         {
             return TestResult::Fail("LTR from_nanos must round up at the smallest scale");
         }
