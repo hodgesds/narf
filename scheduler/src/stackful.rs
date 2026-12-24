@@ -1793,33 +1793,6 @@ pub(crate) fn rearm_wake_after_preempt(task: &KernelTask) {
     }
 }
 
-/// Ask the currently-running direct-eligible task to requeue on `target_cpu`
-/// after its normal poll/yield boundary. This is the off-queue half of Linux's
-/// synchronous wake-affinity shape: the raw wake path cannot move the running
-/// slot itself, so it publishes a one-shot hint that the executor validates
-/// against the task's live affinity and CPU topology before migrating it.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn request_current_sync_requeue(target_cpu: u32) {
-    let cpu = this_cpu();
-    if target_cpu as usize == cpu || target_cpu as usize >= narf_lib::percpu::MAX_CPUS {
-        return;
-    }
-    let task = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
-    if task.is_null() {
-        return;
-    }
-    // SAFETY: CURRENT names the synchronously running task. Its in-flight
-    // poll pins both KernelTask and the Arc stored in `wake_cell` until this
-    // function returns.
-    let task = unsafe { &*task };
-    let Some(cell) = task_wake_cell(task) else {
-        return;
-    };
-    if cell.direct_eligible.load(Ordering::Acquire) {
-        cell.sync_requeue_cpu.store(target_cpu, Ordering::Release);
-    }
-}
-
 /// The running task's [`crate::cputime::TaskCputime::contribution`], which is
 /// nothing when it runs without an account. `None` for a realtime or deadline
 /// task, and when no task runs on a stack of its own here.
