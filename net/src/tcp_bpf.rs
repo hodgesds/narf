@@ -143,11 +143,14 @@ struct Conn {
 }
 
 impl Conn {
-    /// Whether bytes that left TCP may still come to this socket's reader:
-    /// taken and not judged, or judged and not yet in `ingress_msg`. Linux
-    /// does both under the socket lock, where no reader sees it.
+    /// Whether bytes of the stream may still come to this socket's reader:
+    /// in TCP for want of room in the psock, taken and not judged, or judged
+    /// and not yet in `ingress_msg`. Linux does all of it under the socket
+    /// lock, where no reader sees it.
     fn moving(&self) -> bool {
-        self.busy.load(Ordering::SeqCst) || self.psock.upgrade().is_some_and(|p| p.rx_pending())
+        self.busy.load(Ordering::SeqCst)
+            || self.psock.upgrade().is_some_and(|p| p.rx_pending())
+            || (self.rx_on.load(Ordering::Acquire) && tcp::queued_bytes(self.tcb) != 0)
     }
 
     /// [`Self::moving`], for a reader that then waits: it is notified once
@@ -196,8 +199,10 @@ fn conn(tcb: u32) -> Option<Arc<Conn>> {
 }
 
 /// Give connection `tcb` the psock of its socket, in place of any earlier
-/// one (`sock_map_init_proto`).
-pub fn attach(tcb: u32, psock: &Arc<Psock>) {
+/// one (`sock_map_init_proto`). True if someone waits for the bytes of the
+/// earlier one: the caller then calls [`wake`], once it holds no lock.
+#[must_use]
+pub fn attach(tcb: u32, psock: &Arc<Psock>) -> bool {
     let c = Arc::new(Conn {
         tcb,
         psock: Arc::downgrade(psock),
@@ -211,11 +216,17 @@ pub fn attach(tcb: u32, psock: &Arc<Psock>) {
     });
     let old = CONNS.lock().insert(tcb, c);
     match old {
-        Some(old) => old.gone(),
+        Some(old) => old.waited.swap(false, Ordering::SeqCst),
         None => {
             COUNT.fetch_add(1, Ordering::Relaxed);
+            false
         }
     }
+}
+
+/// Wake whoever waits on connection `tcb` (see [`attach`]).
+pub fn wake(tcb: u32) {
+    crate::readiness::notify(u64::from(tcb));
 }
 
 /// Take `psock` off connection `tcb` (`tcp_bpf_update_proto` with
@@ -471,7 +482,9 @@ pub fn recv(tcb: u32, buf: &mut [u8], peek: bool) -> Option<Result<usize, i32>> 
             Ok(0) if c.unfinished() => return again,
             Ok(0) if queued_in(&c) != 0 => {}
             Ok(0) => return Some(Ok(0)),
-            Ok(_) => return again,
+            // They came after that look: look again, which marks this reader
+            // as waiting for them unless they are here by now.
+            Ok(_) => {}
             Err(e) => return Some(Err(e)),
         }
     }

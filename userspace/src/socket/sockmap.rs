@@ -258,6 +258,7 @@ impl SocketFile {
         let cookie = self.sock_cookie();
         let tx = self.loopback_rings().map(|(_, tx)| tx);
         let tcb = if listener { None } else { self.kernel_tcb_id() };
+        let mut wake = None;
         let psock = {
             let mut g = self.psock.psock.lock();
             if let Some(p) = g.as_ref().filter(|p| p.is_live()) {
@@ -273,12 +274,16 @@ impl SocketFile {
                 tx.psock.set_writer(&p);
             }
             if let Some(tcb) = tcb {
-                narf_net::tcp_bpf::attach(tcb, &p);
+                wake = narf_net::tcp_bpf::attach(tcb, &p).then_some(tcb);
             }
             *g = Some(Arc::clone(&p));
             self.psock.on.store(true, Ordering::Release);
             p
         };
+        // Whoever waited for bytes of an earlier psock, without its lock.
+        if let Some(tcb) = wake {
+            narf_net::tcp_bpf::wake(tcb);
+        }
         // Linux adds the socket under its lock. A connection that ended before
         // the psock was in place was not unhashed.
         if !listener && !self.psock_tcp_state().0 {

@@ -94,7 +94,7 @@ fn psock_on(sock: &Arc<BpfSock>) -> Arc<Psock> {
     let me: Weak<BpfSock> = Arc::downgrade(sock);
     let me: Weak<dyn PsockSocket> = me;
     let p = Psock::new(me, u64::from(sock.tcb), false);
-    tcp_bpf::attach(sock.tcb, &p);
+    let _ = tcp_bpf::attach(sock.tcb, &p);
     p
 }
 
@@ -563,7 +563,8 @@ kernel_test_in!("net/sockmap", smoke_sockmap_eof_after_backlog);
 
 /// Every byte TCP took is judged before `sock_map_unhash` takes the socket out
 /// of its maps, also what waited in TCP for room in the psock; a redirect of
-/// it reaches its target although the source is gone.
+/// it reaches its target although the source is gone. Until then a reader is
+/// told to wait for it.
 fn stream_judged_at_unhash() -> Result<(), &'static str> {
     const LEFT: usize = 10_000;
     reset();
@@ -613,6 +614,10 @@ fn stream_judged_at_unhash() -> Result<(), &'static str> {
         check(
             held && p.backlog_bytes() == PSOCK_BACKLOG_MAX,
             "TCP did not hold what the psock had no room for",
+        )?;
+        check(
+            !tcp_core::readable(c.server) && read_all(c.server) == Err(EAGAIN),
+            "a reader got bytes that no verdict saw",
         )?;
 
         // Ours, then the peer's FIN: FIN-WAIT-2, TIME-WAIT.

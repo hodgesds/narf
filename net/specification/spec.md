@@ -3594,7 +3594,7 @@ Option<Result<usize, i32>>` returns before TCP's
 count as readable and `queue_ioctl(Inq)` reports (`tcp_bpf_ioctl`: TCP's
 own queue only without a receive verdict). TCP's error and end of stream
 come after the last byte that may be for this reader: while some are being
-judged or wait in the backlog a read is `EAGAIN`,
+judged, or wait in the backlog or in TCP for room in it, a read is `EAGAIN`,
 `poll` reports neither TCP's bytes nor its end of stream, and the reader is
 notified when that is over. A connection that reaches TIME-WAIT or CLOSED or
 whose socket closes is unhashed (`unhash(tcb)`, `sock_map_unhash`,
