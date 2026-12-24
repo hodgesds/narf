@@ -2157,8 +2157,18 @@ fn sync_hwp_policy(cpu: usize) -> Result<u32, CpuFreqError> {
     program_hwp(slot)
 }
 
+/// On the CPU that `slot` is of.
 fn program_hwp(slot: &mut PerCpu) -> Result<u32, CpuFreqError> {
-    update_hwp_request(slot, thermal_limit_permille(), |request| {
+    let thermal_limit = thermal_limit_permille();
+    // `cpufreq_update_pressure`: what the limits leave of the CPU, for the
+    // scheduler.
+    let (min, max) = effective_window(slot);
+    narf_scheduler::cpu_capacity::set_cpu_limit(
+        narf_lib::percpu::current_cpu() as u32,
+        u64::from(capped_max(min, max, thermal_limit)),
+        u64::from(cpuinfo_max_perf(slot)),
+    );
+    update_hwp_request(slot, thermal_limit, |request| {
         wrmsr_or_gp(MSR_IA32_HWP_REQUEST, u64::from(request)).map_err(|_| CpuFreqError::RequestGp)
     })
 }

@@ -1213,11 +1213,16 @@ A task's size is its PELT utilisation (`task_util_est`), and the PELT clock of a
 CPU runs slower by its capacity, so that the same work is the same size on every
 CPU. What a CPU has left (`capacity_of`) is its capacity less the PELT averages
 of its realtime and deadline tasks, and of interrupt and stolen time
-(`scale_rt_capacity`). A task fits when a fifth of that stays free
-(`fits_capacity`). No PMU counter is used. There are no utilisation clamps
+(`scale_rt_capacity`), and less what a frequency limit takes (`set_cpu_limit`,
+Linux `cpufreq_update_pressure`; the HWP driver reports it). A task fits when a
+fifth of that stays free (`fits_capacity`). No PMU counter is used. There are no utilisation clamps
 (Linux without `CONFIG_UCLAMP_TASK`), and no energy model, so
 `find_energy_efficient_cpu` has nothing to work with, as in Linux without one.
-Deadline admission does not weigh capacities (`dl_bw_capacity`).
+Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
+`dl_bw_capacity`), and a deadline task's runtime is used up slower on a CPU that
+gets less done (`dl_scaled_delta_exec`, without its part for the frequency). A
+deadline task whose CPU is too small for its density is not moved for that
+reason (`dl_task_fits_capacity`).
 
 **Extensibility by default (sched_ext posture).** The scheduler is
 extensible by default, in the shape of Linux `sched_ext`: a

@@ -37,10 +37,10 @@
 //!   do ([`crate::fork_balance`], [`SchedTopology::no_smaller`]).
 //!
 //! What a CPU has left for ordinary tasks ([`capacity_of`]) is less than its
-//! capacity by what realtime and deadline tasks, interrupts and the host take
-//! of it. How big a task is comes from its load average ([`crate::pelt`]),
-//! whose time runs slower on a CPU that gets less done. No performance counter
-//! of the PMU is used.
+//! capacity by what realtime and deadline tasks, interrupts, the host and a
+//! frequency limit take of it. How big a task is comes from its load average
+//! ([`crate::pelt`]), whose time runs slower on a CPU that gets less done. No
+//! performance counter of the PMU is used.
 //!
 //! Not here, as in a Linux without them: utilisation clamps
 //! (`CONFIG_UCLAMP_TASK`), and the energy model (`find_energy_efficient_cpu`),
@@ -88,7 +88,7 @@ fn scale_rt_capacity(max: u64, other: u64, irq: u64) -> u64 {
 /// balance pass; here it is worked out when it is asked for, which happens only
 /// on CPUs of unequal capacity.
 pub(crate) fn capacity_of(cpu: usize, now: u64) -> u64 {
-    let max = u64::from(crate::topology::current().cpu_capacity(cpu));
+    let max = crate::topology::current().actual_capacity(cpu);
     let Some(queue) = crate::pelt::QUEUES.get(cpu) else {
         return max;
     };
@@ -103,6 +103,30 @@ pub fn set_cpu_capacity(cpu: u32, capacity: u64, max_capacity: u64) {
     let scale = u64::from(SCHED_CAPACITY_SCALE);
     let scaled = (capacity.saturating_mul(scale) / max_capacity.max(1)).min(scale);
     crate::topology::current().set_cpu_capacity(cpu as usize, scaled as u32);
+}
+
+/// Linux `cpufreq_update_pressure`: a frequency limit, of the user or against
+/// heat, keeps `cpu` at `reachable` of its `highest` performance.
+pub fn set_cpu_limit(cpu: u32, reachable: u64, highest: u64) {
+    let topology = crate::topology::current();
+    topology.set_cpu_limit(cpu as usize, reachable, highest);
+}
+
+/// Linux `dl_bw_capacity`: what `cpus` can do together, 1024 for each one where
+/// they are equal.
+pub fn total_capacity(cpus: &CpuMask) -> u64 {
+    crate::topology::current().total_capacity(cpus)
+}
+
+/// Linux `dl_scaled_delta_exec`, the part for the CPU: a deadline task's runtime
+/// is that of the best CPU, and lasts longer on one that gets less done.
+pub(crate) fn scale_runtime(cpu: usize, cycles: u64) -> u64 {
+    let topology = crate::topology::current();
+    if !topology.asym_capacity() {
+        return cycles;
+    }
+    let capacity = u128::from(topology.cpu_capacity(cpu));
+    (u128::from(cycles) * capacity / u128::from(SCHED_CAPACITY_SCALE)) as u64
 }
 
 /// Linux `arch_scale_cpu_capacity(cpu)`, which is also what
@@ -132,6 +156,9 @@ const LEVEL_LLC: u8 = 2;
 pub(crate) struct CpuCapacities {
     /// [`SCHED_CAPACITY_SCALE`] less Linux's `cpu_scale`.
     missing: [AtomicU16; MAX_CPUS],
+    /// What frequency limits take of a CPU, in 1/1024 of its capacity (Linux
+    /// `cpufreq_pressure`).
+    limited: [AtomicU16; MAX_CPUS],
     /// `LEVEL_*`; of no meaning while `asym` is off.
     level: [AtomicU8; MAX_CPUS],
     /// Linux `sched_asym_cpucapacity`.
@@ -142,14 +169,15 @@ impl CpuCapacities {
     pub(crate) const fn new() -> Self {
         Self {
             missing: [const { AtomicU16::new(0) }; MAX_CPUS],
+            limited: [const { AtomicU16::new(0) }; MAX_CPUS],
             level: [const { AtomicU8::new(LEVEL_ALL) }; MAX_CPUS],
             asym: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn reset(&self) {
-        for missing in &self.missing {
-            missing.store(0, Ordering::SeqCst);
+        for taken in self.missing.iter().chain(&self.limited) {
+            taken.store(0, Ordering::SeqCst);
         }
         self.asym.store(false, Ordering::SeqCst);
     }
@@ -227,6 +255,39 @@ impl SchedTopology {
         if let Some(missing) = self.capacities.missing.get(cpu) {
             missing.store((SCHED_CAPACITY_SCALE - capacity) as u16, Ordering::Relaxed);
         }
+    }
+
+    /// See the function [`set_cpu_limit`].
+    pub(crate) fn set_cpu_limit(&self, cpu: usize, reachable: u64, highest: u64) {
+        let scale = u64::from(SCHED_CAPACITY_SCALE);
+        let left = reachable.saturating_mul(scale).checked_div(highest);
+        let left = left.map_or(scale, |left| left.min(scale));
+        let taken = (scale - left) as u16;
+        if let Some(limited) = self.capacities.limited.get(cpu) {
+            // CPUs share the line, and a limit rarely changes.
+            if limited.load(Ordering::Relaxed) != taken {
+                limited.store(taken, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Linux `get_actual_cpu_capacity(cpu)`: the capacity under the frequency
+    /// limits that are in force.
+    pub(crate) fn actual_capacity(&self, cpu: usize) -> u64 {
+        let limited = self.capacities.limited.get(cpu);
+        let taken = limited.map_or(0, |limited| u64::from(limited.load(Ordering::Relaxed)));
+        let scale = u64::from(SCHED_CAPACITY_SCALE);
+        u64::from(self.cpu_capacity(cpu)) * (scale - taken) / scale
+    }
+
+    /// See the function [`total_capacity`].
+    pub(crate) fn total_capacity(&self, cpus: &CpuMask) -> u64 {
+        if !self.asym_capacity() {
+            return cpus.count() as u64 * u64::from(SCHED_CAPACITY_SCALE);
+        }
+        cpus.iter()
+            .map(|cpu| u64::from(self.cpu_capacity(cpu)))
+            .sum()
     }
 
     /// Linux `asym_cpu_capacity_scan` and `asym_cpu_capacity_classify`: whether

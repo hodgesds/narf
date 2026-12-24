@@ -984,7 +984,8 @@ pub(crate) fn begin(slot: &crate::TaskSlot, cpu: usize, now: u64) -> Option<Budg
 pub(crate) fn charge(slot: &crate::TaskSlot, cpu: usize, cycles: u64) {
     if let Some(user) = slot.user_scheduling.as_ref() {
         if user.config.policy.is_deadline() {
-            dl_charge(&user.control, cycles);
+            let runtime = crate::cpu_capacity::scale_runtime(cpu, cycles);
+            dl_charge(&user.control, runtime);
         } else if user.config.policy.is_realtime() && crate::tunables::rt_runtime_us() >= 0 {
             // While throttling is disabled the pool is not charged, so
             // re-enabling it does not inherit an unbounded debt.

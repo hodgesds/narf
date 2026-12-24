@@ -205,6 +205,31 @@ fn smoke_sched_capacity_domains() -> TestResult {
 }
 kernel_test_in!("scheduler/capacity", smoke_sched_capacity_domains);
 
+/// `cpufreq_update_pressure` and `dl_bw_capacity`.
+fn smoke_sched_capacity_limits_and_sums() -> TestResult {
+    big_little(false);
+    let (one, all) = (CpuMask::single(4), CpuMask::from_u64(0xff));
+    if MODEL.total_capacity(&one) != 1024 || MODEL.total_capacity(&all) != 4 * 1024 + 4 * 446 {
+        return TestResult::Fail("small CPUs count as whole ones for deadline tasks");
+    }
+    MODEL.set_cpu_limit(4, 30, 60);
+    MODEL.set_cpu_limit(1, 60, 60);
+    MODEL.set_cpu_limit(2, 10, 0);
+    if MODEL.actual_capacity(4) != 512
+        || MODEL.actual_capacity(1) != 446
+        || MODEL.actual_capacity(2) != 446
+        || MODEL.cpu_capacity(4) != 1024
+    {
+        return TestResult::Fail("a frequency limit does not take its part of the capacity");
+    }
+    equal();
+    if MODEL.actual_capacity(4) != 1024 || MODEL.total_capacity(&all) != 8 * 1024 {
+        return TestResult::Fail("equal CPUs without a limit are not whole ones");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/capacity", smoke_sched_capacity_limits_and_sums);
+
 /// `select_idle_capacity` without SMT: the first idle CPU that fits, else the
 /// one with the most capacity.
 fn smoke_sched_wake_finds_a_cpu_that_fits() -> TestResult {
