@@ -2444,21 +2444,28 @@ impl<M: Platform> Device<M> {
     /// survey): wait for it, as Linux sleeps on the modeset locks. Any other
     /// refusal returns at once.
     pub(crate) fn legacy_wait(&self) -> Result<LegacyGuard<'_, M>, FsError> {
-        let mut guard = self.legacy();
-        if guard.is_err() {
+        // The failed `try_lock` itself says that the owner is held: a
+        // separate look at the lock can miss a holder that came between.
+        let mut state = self.state.try_lock();
+        if state.is_none() {
             narf_scheduler::responsive_spin_until(
                 || {
-                    let held = self.state.is_locked();
-                    guard = self.legacy();
-                    guard.is_ok() || !held
+                    state = self.state.try_lock();
+                    state.is_some()
                 },
                 narf_time::Deadline::after_ms(100),
             );
         }
-        guard
+        self.legacy_admit(state.ok_or(FsError::Busy)?)
     }
     pub(crate) fn legacy(&self) -> Result<LegacyGuard<'_, M>, FsError> {
-        let state = self.state.try_lock().ok_or(FsError::Busy)?;
+        self.legacy_admit(self.state.try_lock().ok_or(FsError::Busy)?)
+    }
+    /// The admission of [`Self::legacy`], with the owner's mutex taken.
+    fn legacy_admit<'a>(
+        &'a self,
+        state: MutexGuard<'a, State<M>>,
+    ) -> Result<LegacyGuard<'a, M>, FsError> {
         let _power = self.platform.display_power()?;
         if self.platform.reset_lost()
             || state.presenter.is_some()

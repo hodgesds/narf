@@ -630,17 +630,27 @@ and backlight workers run on any CPU. What kept them apart:
   pass that finds it held skips its round; the detection and the retirement
   before suspend wait for it; a synchronous caller waits at most 1 s and then
   reports `NotReady` or `Busy`.
+- The Gen9 suspend preparation (`narf.intel.gen9_suspend=1`) holds that pass
+  from its look at the external routes through the panel-off and the dark
+  check. A connect that ran on another CPU ends first, and its route is
+  retired too. From the end of the preparation to the relight a drain does
+  nothing and keeps its events (`intel_irq_suspend`, `intel_hpd_cancel_work`).
 - A caller without a next round takes the KMS owner through
   `Device::legacy_wait`, which waits at most 100 ms for another CPU's short
-  hold instead of failing a resume or losing a hotplug event.
+  hold instead of failing a resume or losing a hotplug event. The failed
+  `try_lock` says that the owner is held, not a second look at the lock; a
+  refusal of the owner itself returns at once.
 - Every read-modify-write of `PP_CONTROL` holds `PP_CONTROL_LOCK` (Linux
   `pps.mutex`): the panel power target, the backlight gate and the forced VDD
   share that register.
 - `FBIOBLANK` transitions run one at a time and each applies the last request.
 - The DPCD backlight's power steps wait at most 100 ms for the worker's
-  conversation.
+  conversation. The worker gives up its claim with a full exchange before its
+  last look at the requested level, so a level set meanwhile is applied by it
+  or by a new worker.
 
 `drivers/gpu/intel_gpu` `smoke_external_pass_runs_alone`,
+`drivers/gpu/intel_gpu_kms` `smoke_kms_legacy_wait_outlasts_a_short_hold`,
 `drivers/gpu/intel_dp_aux` `smoke_vdd_worker_keeps_a_newer_force` and
 `drivers/gpu/intel_gpu_aux`
 `smoke_intel_aux_backlight_power_step_waits_for_the_worker` cover it.

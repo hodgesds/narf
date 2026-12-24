@@ -617,7 +617,13 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
         struct Running<'a>(&'a AtomicBool);
         impl Drop for Running<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                // A swap, not a store: the look at `requested` that follows
+                // must not pass it. A setter on another CPU stores
+                // `requested` and then finds `scheduled` still set, so this
+                // worker has to see that value (Linux clears
+                // `WORK_STRUCT_PENDING` with a full barrier for the same
+                // reason, `set_work_pool_and_clear_pending`).
+                self.0.swap(false, Ordering::AcqRel);
             }
         }
         let running = Running(&self.scheduled);
