@@ -343,9 +343,10 @@ async fn serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, deli
             let _ = device.flush_management().await;
             let _ = device.apply_power_save().await;
         }
-        if device.cleanup_failed_scan().await.is_err() {
-            // Failed station or scan cleanup: whole-radio recovery retires
-            // this netdev with the generation.
+        if !matches!(device.cleanup_failed_scan().await, Ok(false)) {
+            // Failed station or scan cleanup, or a stopped scan that leaves
+            // the radio failed: whole-radio recovery retires this netdev
+            // with the generation.
             super::super::pci::scan_cleanup_failed(device.radio.clone());
             break;
         }

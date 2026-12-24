@@ -226,3 +226,55 @@ kernel_test_in!(
     "drivers/wireless/ath10k/restart",
     smoke_ath10k_scoped_supervisor_abandons_stale_without_busy_retry
 );
+
+/// A radio that comes back every time is never given up, however often its
+/// link is lost over one boot; one that never publishes is, after three.
+fn smoke_ath10k_recovery_budget_counts_from_the_last_published_station() -> TestResult {
+    let mut budget = Budget::new();
+    for _ in 0..4 * Budget::LIMIT {
+        if budget.begin() != Some(1) {
+            return TestResult::Fail("published station did not refill the attempts");
+        }
+        budget.retired(true);
+        budget.published();
+    }
+    for attempt in 1..=Budget::LIMIT {
+        if budget.begin() != Some(attempt) {
+            return TestResult::Fail("attempts without a station misnumbered");
+        }
+        budget.retired(true);
+    }
+    if budget.begin().is_some() {
+        return TestResult::Fail("a radio that never publishes was rebooted without bound");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/restart",
+    smoke_ath10k_recovery_budget_counts_from_the_last_published_station
+);
+
+/// Memory that stays pinned is never given back, so nothing refills the
+/// bound on the generations that hold it.
+fn smoke_ath10k_recovery_budget_bounds_pinned_generations_for_the_boot() -> TestResult {
+    let mut budget = Budget::new();
+    for _ in 0..Budget::LIMIT {
+        if budget.begin() != Some(1) {
+            return TestResult::Fail("pinned generation under the limit refused a boot");
+        }
+        budget.retired(false);
+        budget.published();
+    }
+    if budget.begin().is_some() {
+        return TestResult::Fail("pinned DMA of retired generations is unbounded");
+    }
+    budget.published();
+    if budget.begin().is_some() {
+        return TestResult::Fail("a published station released pinned DMA");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/restart",
+    smoke_ath10k_recovery_budget_bounds_pinned_generations_for_the_boot
+);

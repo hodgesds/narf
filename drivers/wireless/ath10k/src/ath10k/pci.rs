@@ -171,7 +171,8 @@ enum DriverSession {
 }
 static SESSION: crate::ath10k::platform::Mutex<Option<DriverSession>> =
     crate::ath10k::platform::Mutex::new(None);
-static RECOVERY_ATTEMPTS: IrqSafeSpinLock<u8> = IrqSafeSpinLock::new(0);
+static RECOVERY_BUDGET: IrqSafeSpinLock<super::restart::Budget> =
+    IrqSafeSpinLock::new(super::restart::Budget::new());
 
 fn live_radio(
     session: &mut Option<DriverSession>,
@@ -258,6 +259,11 @@ fn queue_recovery(request: RecoveryRequest, crash: bool) {
                 }
             };
             let delay = super::restart::BUSY_DELAY_MS * 1_000_000;
+            if request.owner.is_some() {
+                // A disconnect closes the station before it takes the radio.
+                // Let it get there, so that its frames go out first.
+                crate::ath10k::platform::time::sleep_ns(delay).await;
+            }
             let outcome = super::restart::supervise_scoped(
                 || recover_scoped(&request),
                 || crate::ath10k::platform::time::sleep_ns(delay),
@@ -286,7 +292,8 @@ pub(in crate::ath10k) fn firmware_crashed() {
     );
 }
 
-/// The registered native worker calls this after retained scan cleanup fails.
+/// The registered native worker calls this once its station is closed for good
+/// or retained scan cleanup fails.
 /// It creates no new firmware/board grant: only the existing PCI owner may
 /// silence that exact physical generation and arrange a fresh-ROM attempt.
 pub(in crate::ath10k) fn scan_cleanup_failed(
@@ -349,7 +356,8 @@ pub fn last_automatic_recovery() -> Option<super::restart::Outcome> {
 }
 
 /// Schedule fresh chip reset, authenticated ROM provisioning and a new runtime
-/// interface. Three attempts per boot bound permanently pinned old DMA.
+/// interface. `restart::Budget` bounds boots in a row that publish no station
+/// and, for the whole kernel boot, generations whose DMA stays pinned.
 /// Success reports scheduling, not readiness, RF quiescence or DMA reclamation.
 pub async fn recover() -> Result<RecoveryScheduled, RecoveryError> {
     recover_inner(None).await?.ok_or(RecoveryError::Busy)
@@ -385,15 +393,7 @@ async fn recover_inner(
             return Ok(None);
         }
     }
-    let attempt = {
-        let mut attempts = RECOVERY_ATTEMPTS.lock();
-        if *attempts >= 3 {
-            None
-        } else {
-            *attempts += 1;
-            Some(*attempts)
-        }
-    };
+    let attempt = RECOVERY_BUDGET.lock().begin();
     // A spent fresh-boot budget cannot skip the current owner's independent
     // physical silencing attempt after an autonomous scan cleanup failure.
     if attempt.is_none() && request.is_none() {
@@ -405,6 +405,7 @@ async fn recover_inner(
         retire_owner(owner).await
     }
     .map_err(RecoveryError::Transport)?;
+    RECOVERY_BUDGET.lock().retired(restart.reclaimable);
     *session = None;
     let revision = clear_generation().ok_or(RecoveryError::Busy)?;
     let Some(attempt) = attempt else {
@@ -1450,6 +1451,7 @@ pub(super) async fn boot_task(
                                                         match wait_publish(radio, quarantine).await
                                                         {
                                                             Ok(_) => {
+                                                                RECOVERY_BUDGET.lock().published();
                                                                 let _ = writeln!(crate::ath10k::platform::Console,"  ath10k: retained legacy RAW station interface registered, carrier closed");
                                                             }
                                                             Err(error) => {
