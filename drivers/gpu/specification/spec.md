@@ -16787,9 +16787,12 @@ survived is checked, as in `amdgpu_device_check_vram_lost`: 64 bytes that
 nothing writes (the start of the replaced owner's clear-state buffer) are read
 before the reset and compared after it. If they changed, `vram_losses()` moves
 and every context starts again. `recover()`
-holds the card's placement admission throughout. A CS, a GEM_VA or a commit
+holds the card's placement admission throughout. A CS or a GEM_VA
 made during the reset waits for its end (`Submitter::resetting`,
-`amdgpu_cs::lock_serving`) and goes to the new queues. A CS whose job was
+`amdgpu_cs::lock_serving`) and goes to the new queues. So does a KMS commit
+that has to move a buffer into VRAM. A commit whose buffers are there takes
+their pins without the admission and does not wait. The display shows it after
+the reset. A CS whose job was
 queued is not made again, even if its answer could not be stored. SIGKILL ends every such
 wait with `Interrupted`, also one for the gate alone (`lock_placement_live`).
 Everything that needs no queue goes on during the reset, as in Linux. The ended
