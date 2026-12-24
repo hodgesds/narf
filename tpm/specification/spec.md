@@ -223,7 +223,9 @@ contract:
   command, from the locality request to its release, and sleeps
   between two looks at a status register (`usleep_range`, as
   `tpm_crb.c`, `tpm_tis_core.c` and `tpm_try_transmit` do).
-  A TIS command goes out in lots of burstCount
+  A CRB command that was abandoned or ran out of time is cancelled
+  (`crb_cancel`) before the next one goes out, which waits until the
+  chip has let go of it. A TIS command goes out in lots of burstCount
   bytes; when EXPECT is not as it must be after a lot, the command is
   aborted and sent again, at most 50 times, then fails
   (`tpm_tis_send_data`, `tpm_tis_send_main`).

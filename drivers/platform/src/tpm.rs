@@ -249,15 +249,16 @@ struct ChipState {
     suspended: bool,
     /// `chip->ops == NULL`: `tpm_class_shutdown` ran.
     shut_down: bool,
-    /// A command is on the wire. Still set when the next submitter
-    /// takes the mutex, it was abandoned: its future was dropped
-    /// before the chip answered.
+    /// The chip may have a command in progress. Still set when the next
+    /// submitter takes the mutex, that command never ended: its future
+    /// was dropped before the chip answered, or the chip did not answer
+    /// in time.
     in_command: bool,
 }
 
 impl ChipState {
     /// Put `cmd` on the wire and wait for the answer, after taking
-    /// back a command that was abandoned.
+    /// back a command that never ended.
     async fn transmit<R: CrbRegs>(
         &mut self,
         regs: &R,
@@ -265,7 +266,7 @@ impl ChipState {
         cmd: &[u8],
     ) -> Result<Vec<u8>, TpmError> {
         if self.in_command {
-            cancel(regs, wire).await;
+            cancel(regs, wire).await?;
         }
         self.in_command = true;
         let resp = match wire {
@@ -277,25 +278,49 @@ impl ChipState {
             } => submit_crb_over(regs, cmd_buf, cmd_len, rsp, rsp_len, cmd).await,
             Wire::Tis => submit_tis_over(regs, cmd).await,
         };
-        self.in_command = false;
+        // A chip that ran out of time was asked to cancel, but may
+        // still be at it: the next command asks again and waits, or it
+        // would take the answer of this one for its own.
+        self.in_command = matches!(resp, Err(TpmError::BusyTimeout));
         resp
     }
 }
 
-/// Have the chip give up the command in progress (Linux `crb_cancel`).
-/// A TIS chip needs nothing here: the commandReady that starts every
-/// command aborts the one before (Linux `tpm_tis_ready`, that driver's
-/// `cancel`).
-async fn cancel<R: CrbRegs>(regs: &R, wire: Wire) {
-    if matches!(wire, Wire::Crb { .. }) {
-        regs.wr32(REG_CRB_CTRL_CANCEL, 1);
-        let _ = poll_sleeping_until(
-            || regs.rd32(REG_CRB_CTRL_START) & CTRL_START_GO == 0,
-            narf_time::Deadline::after_ms(750),
-            CRB_REG_POLL_US,
-        )
-        .await;
+/// Have the chip give up the command in progress (Linux `crb_cancel`)
+/// and wait until it has. An error means that it still runs: no other
+/// command may go out. A TIS chip needs nothing here: the commandReady
+/// that starts every command aborts the one before (Linux
+/// `tpm_tis_ready`, that driver's `cancel`).
+async fn cancel<R: CrbRegs>(regs: &R, wire: Wire) -> Result<(), TpmError> {
+    if matches!(wire, Wire::Tis) {
+        return Ok(());
     }
+    // A command that timed out gave the locality back, and without one
+    // the control area is not ours to write.
+    if regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED == 0 {
+        regs.wr32(REG_LOC_CTRL, LOC_CTRL_REQ_ACCESS);
+    }
+    let granted = poll_sleeping_until(
+        || regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED != 0,
+        narf_time::Deadline::after_ms(750),
+        CRB_REG_POLL_US,
+    )
+    .await;
+    if !granted {
+        return Err(TpmError::LocalityTimeout);
+    }
+    regs.wr32(REG_CRB_CTRL_CANCEL, 1);
+    let given_up = poll_sleeping_until(
+        || regs.rd32(REG_CRB_CTRL_START) & CTRL_START_GO == 0,
+        narf_time::Deadline::after_ms(750),
+        CRB_REG_POLL_US,
+    )
+    .await;
+    if !given_up {
+        crb_release(regs).await;
+        return Err(TpmError::BusyTimeout);
+    }
+    Ok(())
 }
 
 /// Linux `chip->tpm_mutex` and the states `tpm_try_get_ops`

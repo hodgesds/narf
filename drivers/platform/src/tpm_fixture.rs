@@ -470,7 +470,6 @@ impl DeviceState {
 struct FakeTpmDevice {
     state: IrqSafeSpinLock<DeviceState>,
     tis: bool,
-    wedge: core::sync::atomic::AtomicBool,
     /// Host command-buffer memory (fixture-owned). The device
     /// fetches commands from the address the host programmed into
     /// CMD_PA — in fixture space that address is this pointer,
@@ -533,7 +532,6 @@ impl FakeTpmDevice {
         Self {
             state: IrqSafeSpinLock::new(st),
             tis,
-            wedge: core::sync::atomic::AtomicBool::new(false),
             cmd_mem: core::ptr::null_mut(),
             cmd_mem_len: 0,
             rsp_mem: core::ptr::null_mut(),
@@ -557,14 +555,6 @@ impl FakeTpmDevice {
         self.cmd_mem_len = cmd_len;
         self.rsp_mem = rsp;
         self.rsp_mem_len = rsp_len;
-    }
-
-    /// Wedge the device: CTRL_START.GO never completes (the
-    /// command is never executed), so the production poll runs to
-    /// its timeout and must CANCEL.
-    fn set_wedge(&self, wedge: bool) {
-        self.wedge
-            .store(wedge, core::sync::atomic::Ordering::SeqCst);
     }
 
     fn cancel_seen(&self) -> bool {
@@ -1731,7 +1721,7 @@ impl CrbRegs for FakeTpmDevice {
                 x if x == tpm::REG_CRB_CTRL_START => {
                     if value & CRB_CTRL_START_GO != 0 {
                         st.go_count += 1;
-                        go = !self.wedge.load(core::sync::atomic::Ordering::SeqCst);
+                        go = true;
                     }
                 }
                 x if x == tpm::REG_CRB_CTRL_CANCEL => {
@@ -1910,8 +1900,7 @@ kernel_test_in!(
 
 /// Drive one CRB submit through the production seam against the
 /// model, synchronously (the model is self-waking: it completes
-/// inside the GO write, so the spin bridge never actually waits —
-/// except in the wedge fixture, where the wait is the point).
+/// inside the GO write, so the spin bridge never actually waits).
 fn submit_crb_sync(
     dev: &FakeTpmDevice,
     cmd_ptr: *mut u8,
@@ -2138,48 +2127,39 @@ kernel_test_in!(
     smoke_tpm_tis_submit_conversation
 );
 
+/// A command that the chip never ends runs to its 5 s limit, is
+/// cancelled and reported, and the chip is released (#942). The chip
+/// may take a while over the cancel: the next command waits for that,
+/// and then gets its own answer.
 fn smoke_tpm_crb_submit_wedged_device_cancels() -> TestResult {
-    let mut dev = FakeTpmDevice::crb();
-    let mut cmd_mem = alloc::vec![0u8; 4096];
-    let mut rsp_mem = alloc::vec![0u8; 4096];
-    let cmd_ptr = cmd_mem.as_mut_ptr();
-    let rsp_ptr = rsp_mem.as_mut_ptr();
-    dev.attach_buffers(cmd_ptr, 4096, rsp_ptr, 4096);
-    if tpm::crb_acquire_and_program(
-        &dev,
-        cmd_ptr as u64,
-        4096,
-        rsp_ptr as u64,
-        4096,
-        narf_time::Deadline::after_ms(750),
-    )
-    .is_err()
-    {
-        return TestResult::Fail("CRB bring-up failed against the model");
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let regs = &chip.regs;
+    let ops = tpm::ChipOps::new();
+    regs.stuck.store(SlowRegs::NEVER, Ordering::SeqCst);
+    let cmd = narf_tpm::tpm2::get_random(8);
+    let resp = narf_scheduler::block_on_spin(ops.submit(regs, chip.wire, &cmd));
+    if resp != Err(tpm::TpmError::BusyTimeout) {
+        return TestResult::Fail("wedged device did not produce BusyTimeout");
     }
-    // The device never completes the command: GO stays set. The
-    // production poll must run to its 5 s budget, write CANCEL,
-    // and report BusyTimeout — not hang the executor, not report
-    // success.
-    dev.set_wedge(true);
-    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
-    match submit_crb_sync(&dev, cmd_ptr, rsp_ptr, &startup) {
-        Err(tpm::TpmError::BusyTimeout) => {}
-        _ => return TestResult::Fail("wedged device did not produce BusyTimeout"),
-    }
-    if !dev.cancel_seen() {
+    if !regs.dev.cancel_seen() {
         return TestResult::Fail("production submit did not CANCEL the wedged command");
     }
-    // The timed-out submit still releases the device (#942): a
-    // wedged command must not leave the locality held or the
-    // device out of idle for the next command.
-    if dev.loc_assigned() {
+    if regs.dev.loc_assigned() {
         return TestResult::Fail("wedged submit left the locality assigned");
     }
-    if !dev.ctrl_idle() {
+    if !regs.dev.ctrl_idle() {
         return TestResult::Fail("wedged submit left the device out of idle");
     }
-    let _ = (cmd_mem, rsp_mem);
+    let cmd = narf_tpm::tpm2::get_random(24);
+    let resp = narf_scheduler::block_on_spin(ops.submit(regs, chip.wire, &cmd));
+    if regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("the next command went out before the cancel was through");
+    }
+    if !answers_random(&resp, 24) {
+        return TestResult::Fail("the next command did not get its own answer");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
@@ -4230,17 +4210,28 @@ struct SlowRegs {
     /// Looks at START left before the command runs; 0 when none is in
     /// progress.
     busy: AtomicU32,
+    /// Looks at START left until a command that never ends is given up;
+    /// [`Self::NEVER`] until it is cancelled, 0 when there is none.
+    stuck: AtomicU32,
     /// A register was written while a command was in progress.
     mixed: AtomicBool,
 }
 
 impl SlowRegs {
     const BUSY_LOOKS: u32 = 4;
+    const NEVER: u32 = u32::MAX;
 }
 
 impl CrbRegs for SlowRegs {
     fn rd32(&self, offset: u64) -> u32 {
         if offset == tpm::REG_CRB_CTRL_START {
+            let stuck = self.stuck.load(Ordering::SeqCst);
+            if stuck != 0 {
+                if stuck != Self::NEVER {
+                    self.stuck.store(stuck - 1, Ordering::SeqCst);
+                }
+                return CRB_CTRL_START_GO;
+            }
             let left = self.busy.load(Ordering::SeqCst);
             if left > 1 {
                 self.busy.store(left - 1, Ordering::SeqCst);
@@ -4258,6 +4249,14 @@ impl CrbRegs for SlowRegs {
         if offset == tpm::REG_CRB_CTRL_CANCEL && value & 1 != 0 {
             // The command in progress is given up, not run.
             self.busy.store(0, Ordering::SeqCst);
+            if self.stuck.load(Ordering::SeqCst) == Self::NEVER {
+                self.stuck.store(Self::BUSY_LOOKS, Ordering::SeqCst);
+            }
+        } else if (offset == tpm::REG_CRB_CTRL_CANCEL || offset == tpm::REG_CRB_CTRL_START)
+            && !matches!(self.stuck.load(Ordering::SeqCst), 0 | Self::NEVER)
+        {
+            // The cancel is not through yet.
+            self.mixed.store(true, Ordering::SeqCst);
         }
         if self.busy.load(Ordering::SeqCst) != 0 {
             self.mixed.store(true, Ordering::SeqCst);
@@ -4313,6 +4312,7 @@ fn slow_chip() -> Option<SlowChip> {
         regs: SlowRegs {
             dev,
             busy: AtomicU32::new(0),
+            stuck: AtomicU32::new(0),
             mixed: AtomicBool::new(false),
         },
         wire: tpm::Wire::Crb {
