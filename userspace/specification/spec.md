@@ -437,7 +437,16 @@ old root's procfs is at `/oldroot/proc`, and `/proc/self/fd/N` read through it
 names files relative to the caller's new root. The mount table is path-keyed,
 so the attachment copies each entry (filesystem, root, flags, peer group,
 source); the originals stay at their old paths outside the new root, where
-only a descriptor opened before the pivot still reaches them.
+only a descriptor opened before the pivot still reaches them. If the old root
+was the root of the mount namespace, the new one is from then on
+(`VfsRegistry::namespace_root`): no `..` leads out of it, neither from a
+working directory nor from a descriptor outside the root of the task, and a
+host path below it is walked from there. Nor does one lead out of a root that a
+further pivot left, for whoever is still in it. Both names are followed through
+links. The refusals are Linux's: `EBUSY` for
+a `new_root` or `put_old` on the mount of the old root, then `EINVAL` for an old
+or a new root that is no mount point, a `put_old` that is not below `new_root`
+and a `new_root` that is not below the old one.
 Mount listings — `/proc/<pid>/mountinfo`, `/proc/<pid>/mounts`, `listmount`
 and `statmount` — show the mounts the reader's root reaches, each once, with
 mount points relative to that root and unique ids in attachment order. After
@@ -460,6 +469,7 @@ A directory descriptor opened inside that old root follows it to `put_old`:
 `fchdir` to it lands at its `put_old` location while the attachment is
 mounted, as bubblewrap's `fchdir` back to the old root after its second
 `pivot_root(".", ".")`, before `umount2(".", MNT_DETACH)`, requires.
+`fchdir` to any other directory outside the root of the task goes there too.
 
 `narf_user_runtime::execve` does not return on success and returns the kernel's
 positive Linux errno on failure. `narf-libc::execve` publishes that exact value

@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Linux syscall ABI conformance — the root of a mount namespace: where
+//! `pivot_root` and `mount --move` put it, and that no `..` leads out of it.
+
+use core::ffi::CStr;
+
+use crate::abi_test_support::*;
+
+const CLONE_NEWNS: u64 = 0x0002_0000;
+const MS_MOVE: u64 = 1 << 13;
+const MS_REC: u64 = 1 << 14;
+const MS_PRIVATE: u64 = 1 << 18;
+const MNT_DETACH: u64 = 2;
+const NEW: &CStr = c"/abi-ns-root";
+
+fn check(ok: bool, failure: &'static str) -> Result<(), &'static str> {
+    if ok {
+        Ok(())
+    } else {
+        Err(failure)
+    }
+}
+
+fn path_call(nr: Syscall, path: &CStr) -> Option<i64> {
+    call(nr.raw(), a0(path.as_ptr() as u64))
+}
+
+fn mkdir(path: &CStr) -> bool {
+    call_mkdir(path.as_ptr() as u64, 0o755) == Some(0)
+}
+
+fn mount(source: &CStr, target: &CStr, fs_type: &CStr, flags: u64) -> Option<i64> {
+    call(
+        Syscall::Mount.raw(),
+        a4(
+            source.as_ptr() as u64,
+            target.as_ptr() as u64,
+            fs_type.as_ptr() as u64,
+            flags,
+            0,
+        ),
+    )
+}
+
+fn stat(path: &CStr) -> Option<i64> {
+    let mut sb = [0u8; STAT_SIZE];
+    call_stat(path.as_ptr() as u64, sb.as_mut_ptr() as u64)
+}
+
+/// `openat(dirfd, path, O_RDONLY)`.
+fn openat(dirfd: u64, path: &CStr) -> Option<i64> {
+    call(Syscall::Openat.raw(), a3(dirfd, path.as_ptr() as u64, 0, 0))
+}
+
+fn open_dir(dirfd: u64, path: &CStr) -> Result<u64, &'static str> {
+    (openat(dirfd, path).filter(|fd| *fd >= 0))
+        .map(|fd| fd as u64)
+        .ok_or("could not open a directory")
+}
+
+/// In a mount namespace of its own, a tmpfs with the directories `old`, `sub`
+/// and `mark`, for a new root.
+fn new_root() -> Result<(), &'static str> {
+    root_mount_points(&["/abi-ns-root"]);
+    crate::handlers::__test_cwd_reset();
+    check(
+        call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) == Some(0)
+            && mount(c"none", c"/", c"", MS_PRIVATE | MS_REC) == Some(0)
+            && mount(c"none", NEW, c"tmpfs", 0) == Some(0)
+            && mkdir(c"/abi-ns-root/old")
+            && mkdir(c"/abi-ns-root/sub")
+            && mkdir(c"/abi-ns-root/mark"),
+        "could not make a new root",
+    )
+}
+
+/// [`new_root`] that `pivot_root` made the root, with the old one unmounted.
+fn pivot() -> Result<(), &'static str> {
+    new_root()?;
+    check(
+        call(
+            Syscall::PivotRoot.raw(),
+            a1(NEW.as_ptr() as u64, c"/abi-ns-root/old".as_ptr() as u64),
+        ) == Some(0)
+            && path_call(Syscall::Chdir, c"/") == Some(0)
+            && call(
+                Syscall::Umount2.raw(),
+                a1(c"/old".as_ptr() as u64, MNT_DETACH),
+            ) == Some(0),
+        "could not pivot into the new root",
+    )
+}
+
+/// A task whose root is `/sub` of the root of its mount namespace, with a working
+/// directory and a descriptor from before: neither leads further up than to the
+/// root of the namespace, whichever way the walk goes.
+fn the_namespace_ends_at_its_root() -> Result<(), &'static str> {
+    let fd = open_dir(AT_FDCWD, c"/")?;
+    check(
+        path_call(Syscall::Chroot, c"/sub") == Some(0),
+        "chroot failed",
+    )?;
+    let at_root = || stat(c"mark") == Some(0) && stat(c"abi-ns-root") == Some(ENOENT);
+    check(
+        at_root(),
+        "the working directory did not stay with a chroot",
+    )?;
+    check(
+        stat(c"../mark") == Some(0)
+            && stat(c"../../../mark") == Some(0)
+            && stat(c"sub/../../../mark") == Some(0)
+            && stat(c"../../abi-ns-root") == Some(ENOENT),
+        "a .. from the working directory led out of the mount namespace",
+    )?;
+    for up in [c"..", c"../..", c"../../../.."] {
+        check(
+            path_call(Syscall::Chdir, up) == Some(0) && at_root(),
+            "a chdir to .. led out of the mount namespace",
+        )?;
+        let above = open_dir(fd, up)?;
+        check(
+            open_dir(above, c"mark").is_ok() && openat(above, c"abi-ns-root") == Some(ENOENT),
+            "a .. from a descriptor led out of the mount namespace",
+        )?;
+    }
+    check(
+        path_call(Syscall::Chdir, c"/") == Some(0)
+            && call(Syscall::Fchdir.raw(), a0(fd)) == Some(0)
+            && at_root(),
+        "fchdir did not lead to a directory outside the root of the task",
+    )?;
+    // The root of the task is one bound more, for a walk that starts below.
+    check(
+        path_call(Syscall::Chdir, c"/") == Some(0)
+            && stat(c"../mark") == Some(ENOENT)
+            && stat(c"/../mark") == Some(ENOENT),
+        "a .. led out of the root of the task",
+    )
+}
+
+fn smoke_abi_ns_root_dotdot_after_pivot_root() -> TestResult {
+    with_setup(|| {
+        pivot()?;
+        the_namespace_ends_at_its_root()
+    })
+}
+kernel_test_in!(
+    "syscall_abi/ns-root",
+    smoke_abi_ns_root_dotdot_after_pivot_root
+);
+
+/// The way without `pivot_root`: a mount moved over `/`, and a chroot into it.
+fn smoke_abi_ns_root_dotdot_after_a_move_to_the_root() -> TestResult {
+    with_setup(|| {
+        new_root()?;
+        check(
+            path_call(Syscall::Chdir, NEW) == Some(0)
+                && mount(c".", c"/", c"", MS_MOVE) == Some(0)
+                && path_call(Syscall::Chroot, c".") == Some(0)
+                && path_call(Syscall::Chdir, c"/") == Some(0),
+            "could not move the new root over the old one",
+        )?;
+        the_namespace_ends_at_its_root()
+    })
+}
+kernel_test_in!(
+    "syscall_abi/ns-root",
+    smoke_abi_ns_root_dotdot_after_a_move_to_the_root
+);
+
+/// Who still stands in a root that a second pivot left gets no further up than to
+/// that one, also when the mount of its own root is gone.
+fn smoke_abi_ns_root_dotdot_in_a_root_that_was_left() -> TestResult {
+    with_setup(|| {
+        pivot()?;
+        let fd = open_dir(AT_FDCWD, c"/mark")?;
+        let detach = |path: &CStr| {
+            call(Syscall::Umount2.raw(), a1(path.as_ptr() as u64, MNT_DETACH)) == Some(0)
+        };
+        check(
+            path_call(Syscall::Chdir, c"/mark") == Some(0)
+                && mount(c"none", c"/sub", c"tmpfs", 0) == Some(0)
+                && mkdir(c"/sub/old")
+                && mkdir(c"/sub/own")
+                && call(
+                    Syscall::PivotRoot.raw(),
+                    a1(c"/sub".as_ptr() as u64, c"/sub/old".as_ptr() as u64),
+                ) == Some(0)
+                && detach(c"/old"),
+            "could not pivot a second time",
+        )?;
+        check(
+            stat(c"../mark") == Some(0)
+                && stat(c"../../mark") == Some(0)
+                && stat(c"../../abi-ns-root") == Some(ENOENT),
+            "a .. from the working directory led out of a root that was left",
+        )?;
+        let fd_stays = || {
+            let above = open_dir(fd, c"../..")?;
+            check(
+                open_dir(above, c"mark").is_ok() && openat(above, c"abi-ns-root") == Some(ENOENT),
+                "a .. from a descriptor led out of a root that was left",
+            )
+        };
+        fd_stays()?;
+        check(
+            mount(c"none", c"/own", c"tmpfs", 0) == Some(0)
+                && path_call(Syscall::Chroot, c"/own") == Some(0)
+                && detach(c"/"),
+            "could not unmount the root of the task",
+        )?;
+        fd_stays()
+    })
+}
+kernel_test_in!(
+    "syscall_abi/ns-root",
+    smoke_abi_ns_root_dotdot_in_a_root_that_was_left
+);
+
+/// `user_path_at(.., LOOKUP_FOLLOW | LOOKUP_DIRECTORY)`: both names may lead
+/// through links, and what they lead to is the new root and the place for the
+/// old one.
+fn smoke_abi_ns_root_pivot_root_follows_links() -> TestResult {
+    with_setup(|| {
+        new_root()?;
+        let link = c"/abi-ns-root/link";
+        check(
+            call_symlink(NEW.as_ptr() as u64, link.as_ptr() as u64) == Some(0),
+            "could not make a link to the new root",
+        )?;
+        check(
+            call(
+                Syscall::PivotRoot.raw(),
+                a1(
+                    link.as_ptr() as u64,
+                    c"/abi-ns-root/link/old".as_ptr() as u64,
+                ),
+            ) == Some(0),
+            "pivot_root did not follow a link to the new root",
+        )?;
+        check(
+            stat(c"/mark") == Some(0) && stat(c"/old/abi-ns-root") == Some(0),
+            "pivot_root by a link did not lead to the new root",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi/ns-root",
+    smoke_abi_ns_root_pivot_root_follows_links
+);

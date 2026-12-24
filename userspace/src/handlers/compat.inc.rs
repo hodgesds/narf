@@ -190,18 +190,6 @@ pub(crate) fn mount_reference_at(
     }
 }
 
-/// Whether the host-absolute `path` is itself a mountpoint in `task`'s
-/// mount namespace — Linux `path_mounted()`: the covering mount is
-/// grafted exactly there, not at an ancestor. `pivot_root`'s
-/// `path_pivot_root` refuses a new root that is not one (`-EINVAL`).
-pub(crate) fn path_is_mountpoint(task: u64, path: &str) -> bool {
-    match mount_namespace_of(task) {
-        Some(ns) => ns.mount_reference_at(path),
-        None => narf_filesystem::registry().mount_reference_at(path),
-    }
-    .is_some_and(|(_, exact, _)| exact)
-}
-
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
 /// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
 ///
@@ -809,6 +797,43 @@ fn initial_fs_path(task: u64) -> Option<FsPath> {
     Some(FsPath { dentry, mount_id, active })
 }
 
+/// Run `f` on the table of `task`'s mount namespace.
+fn with_mount_table<R>(task: u64, f: impl FnOnce(&narf_filesystem::VfsRegistry) -> R) -> R {
+    match mount_namespace_of(task) {
+        Some(ns) => f(ns.store()),
+        None => f(narf_filesystem::registry()),
+    }
+}
+
+/// Where the root of `task`'s mount namespace is, as a host path: `/`, unless a
+/// `pivot_root` moved it ([`narf_filesystem::VfsRegistry::namespace_root`]).
+fn namespace_root_of(task: u64) -> alloc::string::String {
+    with_mount_table(task, narf_filesystem::VfsRegistry::namespace_root)
+}
+
+/// The root of `task`'s mount namespace: the mount there and its root
+/// directory.
+fn namespace_root_path(task: u64) -> Option<FsPath> {
+    let mount = with_mount_table(task, narf_filesystem::VfsRegistry::namespace_root_mount)?;
+    Some(FsPath {
+        dentry: mount.root,
+        mount_id: mount.id,
+        active: Some(mount.active),
+    })
+}
+
+/// [`normalize_abs`] of the host path `host`. No `..` leads out of the root of
+/// `task`'s mount namespace, or out of one that was it (`follow_dotdot`).
+fn normalize_host_path(task: u64, host: &str) -> alloc::string::String {
+    if path_has_dotdot(host) {
+        let root = with_mount_table(task, |table| table.root_above(host));
+        if let Some(rel) = host_path_below(host, &root) {
+            return compose_host_path(&root, &normalize_abs(rel));
+        }
+    }
+    normalize_abs(host)
+}
+
 /// `copy_mnt_ns`: the root and the working directory of `task`, which has an
 /// fs_struct of its own, are on the copies in `ns` of the mounts they were on.
 pub(crate) fn move_fs_paths_into_copy(task: u64, ns: &narf_filesystem::MountNamespace) {
@@ -1077,7 +1102,7 @@ fn proc_path_crosses_magic_link(task: u64, path: &str, follow_final: bool) -> bo
 /// task's current working directory; `.`/`..` are collapsed.
 pub(crate) fn resolve_cwd_path(task: u64, path: &str) -> alloc::string::String {
     if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
-        return normalize_abs(host);
+        return normalize_host_path(task, host);
     }
     match normalize_user_walk(task, &cwd_joined(task, path)) {
         // Re-root under the task's chroot (if any) so a chrooted process —
@@ -1345,8 +1370,11 @@ fn walked_to(
 /// A path under the task's root STARTS at that root, spelled as the task
 /// sees it: Linux walks an absolute name from `nd->root` (`path_init`),
 /// never down from the global root through the chroot's own mountpoint.
-/// Only a path outside the root — a descriptor opened before the chroot —
-/// starts at the global root.
+///
+/// A path outside the root — a descriptor opened before the chroot — starts at
+/// the root of the mount namespace, above which its `..` does not lead. Only
+/// one that is not below that either, in a root that a `pivot_root` left
+/// behind, starts at the global root.
 ///
 /// `search` collects the directories searched; where it starts at something
 /// held, the way there was counted along `host_path`.
@@ -1376,9 +1404,15 @@ fn resolve_host_pinned(
             }
         }
     }
-    let start = initial_fs_path(task)?;
-    let bound = root.unwrap_or_else(|| start.clone());
-    let rel = host_path.trim_start_matches('/');
+    let initial = initial_fs_path(task)?;
+    let bound = root.unwrap_or_else(|| initial.clone());
+    let top = namespace_root_of(task);
+    // At `/` it is where the walk starts anyway, and no walk names its start.
+    let below = host_path_below(host_path, &top)
+        .filter(|rel| top != "/" && !rel.is_empty())
+        .and_then(|rel| Some((namespace_root_path(task)?, rel)));
+    let (start, rel) = below.unwrap_or_else(|| (initial, host_path.trim_start_matches('/')));
+    exempt_below(search.as_deref_mut(), host_path, rel);
     run_pinned_walk(start, bound, rel, follow_final, scope, search)
 }
 
@@ -1620,7 +1654,7 @@ fn resolve_from_pin_through_links(
 /// act on it instead of on the link.
 pub(crate) fn resolve_from_pin(task: u64, path: &str) -> alloc::string::String {
     if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
-        return normalize_abs(host);
+        return normalize_host_path(task, host);
     }
     match resolve_from_pin_dentry(task, path, false) {
         Some(resolved) => resolved.host_path,
@@ -2625,12 +2659,16 @@ fn normalize_user_walk(task: u64, joined: &str) -> WalkedPath {
     let components: alloc::vec::Vec<&str> = joined.split('/').collect();
     let mut out: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     let mut host = false;
+    // How much of `out` no `..` takes off: a root of the mount namespace.
+    let mut fixed = 0usize;
     let mut jumps = 0usize;
     for (index, component) in components.iter().enumerate() {
         match *component {
             "" | "." => continue,
             ".." => {
-                out.pop();
+                if out.len() > fixed {
+                    out.pop();
+                }
                 continue;
             }
             name => out.push(alloc::string::String::from(name)),
@@ -2662,6 +2700,11 @@ fn normalize_user_walk(task: u64, joined: &str) -> WalkedPath {
             None => (target, true),
         };
         host = in_host;
+        fixed = if in_host {
+            path_components(&with_mount_table(task, |table| table.root_above(&view)))
+        } else {
+            0
+        };
         out = view
             .split('/')
             .filter(|part| !part.is_empty())
@@ -8568,6 +8611,8 @@ pub fn install_root_dir(task: u64, root: &str) -> bool {
 /// Test hook — drop every per-task entry.
 #[doc(hidden)]
 pub fn __test_root_dir_reset() {
+    // A pivot in the initial mount namespace moved the root of that as well.
+    narf_filesystem::registry().__test_reset_namespace_root();
     task_map_init(&ROOT_DIR_TABLE);
     ROOT_DIR_COUNT.store(0, core::sync::atomic::Ordering::Release);
     // The roots' mount references go too, after the shard locks.
