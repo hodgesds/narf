@@ -15215,6 +15215,12 @@ paths; only the tables differ.
   `DRM_IOCTL_AMDGPU_GEM_VA` accepts both the legacy 40-byte and modern 64-byte
   (DRM >= 3.64) layouts, waiting on `input_fence_syncobj_handles` and signaling
   `vm_timeline_syncobj_out` at `vm_timeline_point` once mapping operations complete.
+  As amdgpu_gem_va_ioctl, it checks the address, the flags and the operation
+  (EINVAL) and the buffer's handle (ENOENT) before it waits for an input fence,
+  and the output syncobj (ENOENT) before it changes the space; with
+  `AMDGPU_VM_DELAY_UPDATE` the syncobj gets no fence. UNMAP names a mapping by
+  its buffer (a PRT range with `AMDGPU_VM_PAGE_PRT`) and its first page, not by
+  its size (`amdgpu_vm_bo_unmap`, ENOENT).
   Once a job ran in an address space (`VmState::note_job`), what it drops —
   removed records' buffers, emptied page tables, and the whole space when
   its file closes — waits in the card's deferred list

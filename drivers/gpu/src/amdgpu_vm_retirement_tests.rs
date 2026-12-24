@@ -499,3 +499,143 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
     va_range_operations_take_whole_pages_only
 );
+
+/// A GTT buffer of `pages` pages, by its handle.
+fn buffer(gem: &crate::amdgpu_gem::GemState, pages: u64) -> u32 {
+    let mut create = [0u8; 32];
+    create[..8].copy_from_slice(&(pages * GPU_PAGE_SIZE).to_le_bytes());
+    create[16..24].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+    crate::amdgpu_gem::dispatch(
+        0xc020_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_CREATE),
+        create.as_mut_ptr() as usize,
+        gem,
+    )
+    .unwrap();
+    u32::from_le_bytes(create[..4].try_into().unwrap())
+}
+
+/// `amdgpu_gem_va_ioctl`'s order: the address, the flags, the operation and
+/// the buffer's handle are checked before an input fence is waited for, and
+/// the output syncobj before the address space changes.
+fn va_requests_are_checked_before_they_wait_or_change_anything() -> TestResult {
+    use crate::drm::syncobj::{BinaryFence, SyncObjTable};
+    let vm = VmState::new();
+    let gem = crate::amdgpu_gem::GemState::new();
+    let handle = buffer(&gem, 1);
+    let mut table = SyncObjTable::new();
+    let pending = table.create_with_fence(BinaryFence::new()).unwrap();
+    let out = table.create(0).unwrap();
+    let table = IrqSafeSpinLock::new(table);
+    let inputs = [pending];
+    let mut cx = Context::from_waker(Waker::noop());
+    let unknown = u32::MAX;
+    for (operation, name, flags, va, expected) in [
+        (uapi::AMDGPU_VA_OP_MAP, unknown, 0, 0, FsError::InvalidData),
+        (
+            uapi::AMDGPU_VA_OP_MAP,
+            unknown,
+            1 << 20,
+            VA,
+            FsError::InvalidData,
+        ),
+        (99, unknown, 0, VA, FsError::InvalidData),
+        (uapi::AMDGPU_VA_OP_MAP, unknown, 0, VA, FsError::NotFound),
+        (
+            uapi::AMDGPU_VA_OP_REPLACE,
+            unknown,
+            0,
+            VA,
+            FsError::NotFound,
+        ),
+        (uapi::AMDGPU_VA_OP_UNMAP, unknown, 0, VA, FsError::NotFound),
+    ] {
+        let mut req = input_request(name, va, &inputs);
+        req[..40].copy_from_slice(&request(operation, name, flags, va));
+        let mut future = Box::pin(dispatch_async(
+            INPUT_CMD,
+            req.as_ptr() as usize,
+            &vm,
+            &gem,
+            Some(&table),
+        ));
+        if future.as_mut().poll(&mut cx) != Poll::Ready(Some(Err(expected))) {
+            return TestResult::Fail("a request that cannot succeed waited, or got another errno");
+        }
+    }
+
+    let map = |syncobj: u32, flags: u32, va: u64| {
+        let mut req = input_request(handle, va, &[]);
+        req[12..16].copy_from_slice(&flags.to_le_bytes());
+        req[48..52].copy_from_slice(&syncobj.to_le_bytes());
+        dispatch(INPUT_CMD, req.as_ptr() as usize, &vm, &gem, Some(&table))
+    };
+    let read = uapi::AMDGPU_VM_PAGE_READABLE;
+    if map(unknown, read, VA) != Err(FsError::NotFound) || vm.mapping_count() != 0 {
+        return TestResult::Fail("a missing output syncobj is ENOENT and maps nothing");
+    }
+    let fence = || table.lock().get(out).unwrap().fence();
+    if map(out, read | uapi::AMDGPU_VM_DELAY_UPDATE, VA) != Ok(0) || fence().is_some() {
+        return TestResult::Fail("a delayed update gives the syncobj no fence");
+    }
+    if map(out, read, VA + 0x1_0000) != Ok(0) || !fence().is_some_and(|f| f.is_signalled()) {
+        return TestResult::Fail("a finished update signals the syncobj");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_requests_are_checked_before_they_wait_or_change_anything
+);
+
+/// `amdgpu_vm_bo_unmap`: UNMAP names a mapping by its buffer and its first
+/// page. The size does not count; another buffer's handle and a mapping of
+/// the other kind (PRT) are ENOENT.
+fn va_unmap_names_a_mapping_by_its_buffer_and_first_page() -> TestResult {
+    const PAGE: u64 = GPU_PAGE_SIZE;
+    const BASE: u64 = 0x1_0000_0000;
+    let vm = VmState::new();
+    let gem = crate::amdgpu_gem::GemState::new();
+    let (mapped, other) = (buffer(&gem, 2), buffer(&gem, 2));
+    let (read, prt) = (uapi::AMDGPU_VM_PAGE_READABLE, uapi::AMDGPU_VM_PAGE_PRT);
+    let va_op = |operation: u32, handle: u32, flags: u32, va: u64, size: u64| {
+        let mut req = request(operation, handle, flags, va);
+        req[32..40].copy_from_slice(&size.to_le_bytes());
+        dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None)
+    };
+    let (map, unmap) = (uapi::AMDGPU_VA_OP_MAP, uapi::AMDGPU_VA_OP_UNMAP);
+    va_op(map, mapped, read, BASE, 2 * PAGE).unwrap();
+    va_op(map, 0, prt, BASE + 2 * PAGE, 2 * PAGE).unwrap();
+    for (handle, flags, va) in [
+        (other, read, BASE),
+        (mapped, prt, BASE),
+        (mapped, read, BASE + PAGE),
+        (mapped, read, BASE + 2 * PAGE),
+    ] {
+        if va_op(unmap, handle, flags, va, 2 * PAGE) != Err(FsError::NotFound)
+            || vm.mapping_count() != 2
+        {
+            return TestResult::Fail("UNMAP of what is not mapped there is ENOENT");
+        }
+    }
+    let sequence = vm.tlb_seq();
+    if va_op(unmap, mapped, read, BASE + 8, PAGE) != Ok(0)
+        || vm.lookup(BASE).is_some()
+        || [BASE, BASE + PAGE]
+            .iter()
+            .any(|&va| vm.leaf_entry(va).is_some_and(|pte| pte & PTE_VALID != 0))
+        || vm.tlb_seq() == sequence
+    {
+        return TestResult::Fail("UNMAP takes the whole mapping, whatever the size");
+    }
+    if va_op(unmap, 0, prt, BASE + 2 * PAGE, 0) != Ok(0)
+        || vm.mapping_count() != 0
+        || vm.table_count() != 0
+    {
+        return TestResult::Fail("UNMAP of a PRT range");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_unmap_names_a_mapping_by_its_buffer_and_first_page
+);
