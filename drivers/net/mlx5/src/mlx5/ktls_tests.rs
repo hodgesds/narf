@@ -111,6 +111,8 @@ fn send(_: &[u8], _: narf_net::TxMeta) -> core::result::Result<(), ()> {
 /// A registered, up interface with checksum offload whose kTLS side is
 /// `drv` (`mlx5e_ktls_build_netdev`).
 fn ktls_netdev(drv: &Arc<Mlx5Ktls>) -> (String, iface::NetIfaceSnapshot) {
+    // Boot does this in `tcp_stack::init`, which the test harness skips.
+    kdev::tls_device_init();
     let name = iface::register("mlx5kt%d", [2, 0x4d, 0x4c, 0x58, 0x35, 1], send);
     iface::set_offloads(
         &name,

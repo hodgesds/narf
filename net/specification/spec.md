@@ -3466,15 +3466,18 @@ rec_seq sizes, crypto-info length, crypto API name).
   seq, rcd_sn, dir)`, and `tls_dev_xmit(netdev, ctx, seq, payload)` — the
   TLS step of its `ndo_start_xmit`, since NARF's transmit hook carries no
   socket) and installs it with `set_tlsdev_ops(name, ops)`
-  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier refuses
-  TLS features without ops (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs
-  `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
+  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier
+  (`tls_device_init`, at network init) refuses TLS features without ops
+  (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
   (TX to the fallback, RX degraded, driver contexts deleted, ops dropped
   on unregister). `TlsDevCtx::new(ns, flow)` is a socket's context;
   `set_tx_offload(dev, info, write_seq)` / `set_rx_offload(dev, info,
   copied_seq)` follow `tls_set_device_offload{,_rx}` (`EEXIST`,
-  `EOPNOTSUPP` without the feature bit / ops or not TLS 1.2, `EINVAL`
-  non-GCM TX or device down, the driver's errno) and count
+  `EOPNOTSUPP` without the feature bit / ops, not TLS 1.2, or the other
+  direction on another device or on one that went down
+  (`tls_device_can_attach`), `EINVAL` non-GCM TX or device down, the
+  driver's errno; a device that goes down while the driver installs the
+  keys takes the context down too, as under `device_offload_lock`) and count
   `Tls{Tx,Rx}Device` / `TlsCurr{Tx,Rx}Device`; `cleanup_tx` / `cleanup_rx`
   release them. TX: `tx_push(ctx, cipher, type, data)` (plaintext record
   onto the record list), `push_record`, `clean_acked(seq)`,
