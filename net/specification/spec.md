@@ -1379,7 +1379,7 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 `EADDRNOTAVAIL`.
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
-built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
+built in: `bond`, `bridge`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
 `IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
@@ -1388,7 +1388,7 @@ header's `ifi_index` (`ifindex`, the index a created device must get), plus
 `link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
 `changelink`, else `EOPNOTSUPP`; `IFLA_INFO_SLAVE_DATA` goes to the kind of
-its master (`link_ops::RtnlSlaveOps`: `bond`), else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
+its master (`link_ops::RtnlSlaveOps`: `bond`, `bridge`), else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
 `EOPNOTSUPP` with `IFLA_MAP` / `IFLA_PROTINFO` or without a kind ("Unknown
 device type"), needs CAP_NET_ADMIN over the namespace (`EPERM` for a
 handle delegated for one interface), runs `newlink`, then
