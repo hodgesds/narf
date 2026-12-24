@@ -3264,6 +3264,17 @@ impl State {
         self.data_profile = p;
         Ok(())
     }
+    /// [`Self::send_batch_inner`] with one frame, for [`Self::send_inner`],
+    /// which it calls in turn. The erased type keeps either future from
+    /// containing its own type, so their drop glue does not recurse.
+    fn send_as_batch<'a>(
+        &'a mut self,
+        io: &'a mut (impl Io + 'a),
+        frame: &'a [u8],
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<usize, Error>> + Send + 'a>>
+    {
+        Box::pin(async move { self.send_batch_inner(io, &[frame]).await })
+    }
     async fn send_inner(&mut self, io: &mut impl Io, frame: &[u8]) -> Result<(), Error> {
         self.coding_live(io)?;
         self.qos_live(io)?;
@@ -3286,7 +3297,7 @@ impl State {
             self.tx_ba.want(tid, g.tids());
         }
         if self.tx_ba.active(tid).is_some() {
-            alloc::boxed::Box::pin(self.send_batch_inner(io, &[frame])).await?;
+            self.send_as_batch(io, frame).await?;
             return Ok(());
         }
         if !self.ready() || !io.packet_ready() {
