@@ -566,10 +566,11 @@ pub fn apply_memslot<C: SlatCodec>(
         let gpa = desc.guest_phys_addr + done * PAGE_SIZE;
         let hpa = scratch[done as usize];
         if let Err(e) = builder.map_range(pool, gpa, hpa, run * PAGE_SIZE, perms, cache) {
-            // Best-effort rollback: the original error is the
-            // one reported. A rollback failure here means the
-            // tree was not in the documented precondition
-            // state (range already mapped).
+            // The failing run left no leaf (`map_range`); undo
+            // the runs before it. Best-effort: the original
+            // error is the one reported. A rollback failure
+            // here means the tree was not in the documented
+            // precondition state (range already mapped).
             let _ = builder.unmap_range(pool, desc.guest_phys_addr, done * PAGE_SIZE);
             unpin_range(authority, desc, pages);
             return Err(MapError::Slat(e));

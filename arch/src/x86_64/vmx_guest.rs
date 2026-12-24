@@ -70,7 +70,8 @@
 //! What is not here (and is said so where it bites): no
 //! APICv/posted interrupts or TPR shadow, no task-switch or
 //! string-I/O emulation, no nested VMX, no PML/dirty logging,
-//! no `SPEC_CTRL` swap (same gap as the SVM path), guest
+//! no guest `SPEC_CTRL` (the guest runs with the host's;
+//! accesses `#GP`), guest
 //! hardware breakpoints are recorded but not armed (DR7
 //! enables are masked in the VMCS), no XSAVES/XSS. The
 //! dispatch layer is pure over [`VmcsAccess`], so fixtures
@@ -82,6 +83,7 @@
 use core::arch::asm;
 use core::cell::Cell;
 
+use super::guest_spec::{GuestEntry, VcpuTag, ENTER_LAUNCH};
 use super::svm::XsaveAreas;
 use super::vmx::{
     self, field, pin, proc_primary, proc_secondary, BasicExitReason, ControlCaps,
@@ -1399,6 +1401,8 @@ pub struct GuestVcpu {
     pending_io: Option<IoExit>,
     last_insn_len: u32,
     flush_pending: bool,
+    /// This vCPU's name for the IBPB between vCPUs.
+    tag: VcpuTag,
 }
 
 impl GuestVcpu {
@@ -1446,6 +1450,7 @@ impl GuestVcpu {
             pending_io: None,
             last_insn_len: 0,
             flush_pending: true,
+            tag: VcpuTag::allocate(),
         })
     }
 
@@ -1739,7 +1744,8 @@ impl GuestVcpu {
     /// back), the SYSCALL MSRs, `KERNEL_GS_BASE` and
     /// `TSC_AUX` swapped, guest CR2 loaded (and saved), host
     /// DR7/`DEBUGCTL` restored (VM exit resets them), host
-    /// CR3/CR4/FS/GS bases refreshed in the VMCS. A host NMI
+    /// CR3/CR4/FS/GS bases refreshed in the VMCS, and the
+    /// speculation barriers of `guest_spec::GuestEntry`. A host NMI
     /// or #MC that caused the exit is re-raised before
     /// interrupts come back; an external interrupt is taken
     /// when they do.
@@ -1797,6 +1803,9 @@ impl GuestVcpu {
         }
 
         let saved_flags = save_flags_cli();
+        // SAFETY: CPL 0 and pinned; the host's TSC_AUX is still
+        // loaded.
+        let entry = unsafe { GuestEntry::begin(self.tag) };
         // SAFETY: CPL 0 MSR reads of architectural MSRs.
         let (host_fs, host_gs) = unsafe {
             (
@@ -1826,10 +1835,16 @@ impl GuestVcpu {
         // runs with guest values loaded.
         let host_msrs = unsafe { self.swap_msrs_in() };
         write_cr2(self.cr2);
+        let launch = if self.launched { 0 } else { ENTER_LAUNCH };
+        // SAFETY: CPL 0, on the CPU `begin` ran on.
+        unsafe { entry.flush_l1d() };
         // SAFETY: caller contract; the asm writes HOST_RSP/
         // HOST_RIP and restores host GPRs/RFLAGS on both the
         // exit and the entry-failure path.
-        let status = unsafe { vmx_enter(&mut self.regs, u64::from(!self.launched)) };
+        let status = unsafe { vmx_enter(&mut self.regs, launch | entry.asm_flags()) };
+        // SAFETY: CPL 0, on the CPU `begin` ran on; interrupts are
+        // still masked.
+        unsafe { entry.finish() };
         self.cr2 = read_cr2();
         // SAFETY: mirror of swap_msrs_in.
         unsafe { self.swap_msrs_out(host_msrs) };

@@ -30,7 +30,8 @@ On x86 without Automatic/enhanced IBRS, vendor guidance requires rewriting
 IBRS after a less-privileged→more-privileged predictor transition; NARF does
 not yet have that entry-stub hook or a retpoline build. IBPB between mutually
 untrusted same-privilege tasks, RSB filling/PBRSB, BHI, Spectre-v1 gadget
-hardening, MDS/TAA buffer clearing, and L1TF policy remain separate work. The
+hardening, MDS/TAA buffer clearing, and L1TF policy remain separate work
+outside what "Guest entry and exit" below describes. The
 status surface must not report those protections based on this baseline alone.
 
 The transition masks ordinary IRQs and restores the entry mask exactly. This
@@ -54,12 +55,13 @@ NARF reads Linux's global switch as Linux does (`kernel/cpu.c`,
 
 | `mitigations=` | global option | attack vectors mitigated | SMT mitigations |
 |---|---|---|---|
-| absent, or `auto` | `Auto` | user-to-kernel, user-to-user | `auto` |
+| absent, or `auto` | `Auto` | user-to-kernel, user-to-user; on x86_64 also guest-to-host, guest-to-guest | `auto` |
 | `auto,nosmt` | `AutoNosmt` | as `auto` | `on` |
 | `off` | `Off` | none | `off` |
 
-The two guest vectors start unmitigated: Linux mitigates them only when it is
-built with KVM, and NARF hosts no guests. On x86_64 (Linux
+The two guest vectors start mitigated on x86_64, where NARF runs guests, and
+unmitigated on aarch64, where it does not: Linux mitigates them when it is
+built with KVM. On x86_64 (Linux
 `CONFIG_ARCH_HAS_CPU_ATTACK_VECTORS`) a list of vectors to leave unmitigated
 may follow the global option: `no_user_kernel`, `no_user_user`,
 `no_guest_host`, `no_guest_guest`, and `no_cross_thread`, which turns the SMT
@@ -81,6 +83,10 @@ nothing changes it afterwards. What follows it on x86_64 (Linux
 | kernel Spectre v2 (Automatic IBRS, else IBRS) | user-to-kernel or guest-to-host is mitigated | `EFER.AIBRSE` and `SPEC_CTRL.IBRS` are cleared; `spectre_v2` reads `Vulnerable; IBPB: disabled; STIBP: ...` |
 | STIBP | user-to-user or guest-to-guest is mitigated, and SMT mitigations are not `off` | `SPEC_CTRL.STIBP` is cleared; `spectre_v2` reads `STIBP: disabled` |
 | Speculative Store Bypass, `auto` | user-to-user is mitigated | mode `None`, `Vulnerable` |
+| IBPB between vCPUs | user-to-user or guest-to-guest is mitigated | not issued |
+| return stack fill on guest exit | user-to-kernel or guest-to-host is mitigated | not done |
+| buffer clear on guest entry | any vector is mitigated | not done |
+| L1D flush on guest entry | guest-to-host or guest-to-guest is mitigated | not done |
 
 So `mitigations=off` leaves the kernel mitigation, STIBP and the per-task
 SSBD control all off, and `prctl(PR_SET_SPECULATION_CTRL)` then answers as
@@ -97,13 +103,35 @@ still owned: the transition clears a value firmware left set. A CPU that
 refuses to drop Automatic IBRS keeps it and reports it.
 
 `auto,nosmt` is recorded and changes nothing else: on Linux it disables SMT
-for MDS, TAA, MMIO Stale Data, L1TF and Retbleed, none of which NARF
-mitigates.
+for MDS, TAA, MMIO Stale Data, L1TF and Retbleed, and NARF does not disable
+SMT.
 
 aarch64 parses and records the parameter. NARF's one arm64 mitigation there,
 PSTATE.SSBS for Spectre v4, stays on under `mitigations=off` (Linux turns it
 off, `spectre_v4_mitigations_off`): NARF has no arm64 mode that runs tasks
 with speculative store bypass allowed. The boot log says so.
+
+### Guest entry and exit (x86_64)
+
+`x86_64::guest_spec` holds the barriers around `VMRUN`, `VMLAUNCH` and
+`VMRESUME`. Each CPU's needs are probed once from its vendor, CPUID and
+`IA32_ARCH_CAPABILITIES`; `mitigations=` then selects from them as in the
+table above.
+
+| barrier | needed by | Linux |
+|---|---|---|
+| IBPB before a CPU enters another vCPU than last time | Spectre v2, and IBPB enumerated | `switch_vcpu_ibpb` |
+| `IA32_FLUSH_CMD` L1D flush before every entry | Intel without `RDCL_NO` and `SKIP_VMENTRY_L1DFLUSH`, and `L1D_FLUSH` enumerated | `kvm-intel.vmentry_l1d_flush=always` (Linux's default is `cond`) |
+| `VERW` after the last host access before entry | Intel with `MD_CLEAR` and without `MDS_NO`, or with RTM and without `TAA_NO`; Intel with `RFDS_CLEAR` and without `RFDS_NO` | `CLEAR_CPU_BUFFERS` |
+| 32-entry return stack fill after every exit | Spectre v2 | `FILL_RETURN_BUFFER`; Linux fills only without enhanced IBRS and retires one call where that has PBRSB, which the fill covers |
+| `SPEC_CTRL` written again after every exit | a legacy IBRS baseline, no `IBRS_ALL` | `vmx_spec_ctrl_restore_host` |
+
+General-purpose registers are zeroed after an exit once the guest's values
+are stored. The guest runs with the host's `SPEC_CTRL`; a VMX guest cannot
+access the MSR, and an SVM guest only under `V_SPEC_CTRL`, where the CPU
+applies both values and restores the host's.
+
+The `vulnerabilities` files do not claim these barriers.
 
 ### Speculative Store Bypass (x86_64)
 
