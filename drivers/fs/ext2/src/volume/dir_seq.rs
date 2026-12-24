@@ -28,6 +28,7 @@
 //! [`DIR_READ_TRIES`] overlapped reads one runs holding that lock, so no
 //! read is starved.
 
+use alloc::boxed::Box;
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -52,16 +53,18 @@ struct Bucket {
 
 /// Directory change state of a volume, by directory inode number (hashed:
 /// a change to one directory also sends readers of the others in its
-/// bucket round again, which is only a retry).
+/// bucket round again, which is only a retry). On the heap, as in
+/// [`super::map_seq::MapChanges`].
 #[derive(Debug)]
 pub(crate) struct DirChanges {
-    buckets: [Bucket; BUCKETS],
+    /// [`BUCKETS`] of them.
+    buckets: Box<[Bucket]>,
 }
 
 impl Default for DirChanges {
     fn default() -> Self {
         Self {
-            buckets: core::array::from_fn(|_| Bucket::default()),
+            buckets: (0..BUCKETS).map(|_| Bucket::default()).collect(),
         }
     }
 }

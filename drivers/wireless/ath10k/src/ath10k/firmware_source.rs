@@ -8,7 +8,7 @@ use crate::firmware_asset::Asset;
 use alloc::{string::String, sync::Arc, vec::Vec};
 use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, CapError, CapOp, NoopOp, Read, Write};
-use narf_firmware::{FirmwareBlob, FirmwareError, FirmwareRegistry};
+use narf_firmware::{FirmwareError, FirmwareRegistry};
 use narf_lib::sync::IrqSafeSpinLock;
 const MAX_SOURCES: usize = 8;
 pub(super) fn invoke<T>(
@@ -60,29 +60,18 @@ impl<T, F: FnOnce() -> T> CapOp<BusDeviceCap, Write> for PciStep<F> {
         Ok((self.0)())
     }
 }
-impl<T> CapOp<FirmwareBlob, Read> for Step<'_, T> {
-    type Output = Result<T, FirmwareError>;
-    fn execute(self, _: &Cap<FirmwareBlob, Read>) -> Result<Self::Output, CapError> {
-        Ok(walk(self.assets, self.operation))
-    }
-}
+/// Run `operation` once every asset's cap was found live.
 fn walk<T>(
     assets: &[Option<Arc<Asset>>],
     operation: &mut dyn FnMut() -> T,
 ) -> Result<T, FirmwareError> {
-    let Some((first, rest)) = assets.split_first() else {
-        return Ok(operation());
-    };
-    let Some(first) = first else {
-        return walk(rest, operation);
-    };
-    first
-        .cap
-        .invoke(Step {
-            assets: rest,
-            operation,
-        })
-        .map_err(|_| FirmwareError::AuthorityRevoked)?
+    for asset in assets.iter().flatten() {
+        asset
+            .cap
+            .invoke(NoopOp)
+            .map_err(|_| FirmwareError::AuthorityRevoked)?;
+    }
+    Ok(operation())
 }
 impl Source {
     pub fn new(registry: Cap<FirmwareRegistry, Read>) -> Self {
@@ -230,7 +219,7 @@ impl Source {
 }
 
 #[cfg(feature = "kernel-test")]
-pub(super) type FixtureSources = (Source, [Cap<FirmwareBlob, Read>; 2]);
+pub(super) type FixtureSources = (Source, [Cap<narf_firmware::FirmwareBlob, Read>; 2]);
 #[cfg(feature = "kernel-test")]
 pub(super) fn fixture() -> Result<FixtureSources, &'static str> {
     use super::firmware::Files;

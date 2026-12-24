@@ -378,3 +378,81 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
     va_input_fence_validation_rejects_missing_dependencies
 );
+
+/// `amdgpu_vm_verify_parameters` for the range operations: whole GPU pages
+/// only, at least one, for a buffer mapping and for a PRT range. A refused
+/// request leaves the records and the entries as they were, so records and
+/// entries keep naming the same pages.
+fn va_range_operations_take_whole_pages_only() -> TestResult {
+    const PAGE: u64 = GPU_PAGE_SIZE;
+    const BASE: u64 = 0x1_0000_0000;
+    let vm = VmState::new();
+    let gem = crate::amdgpu_gem::GemState::new();
+    let mut create = [0u8; 32];
+    create[..8].copy_from_slice(&(2 * PAGE).to_le_bytes());
+    create[16..24].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+    crate::amdgpu_gem::dispatch(
+        0xc020_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_CREATE),
+        create.as_mut_ptr() as usize,
+        &gem,
+    )
+    .unwrap();
+    let handle = u32::from_le_bytes(create[..4].try_into().unwrap());
+    let va_op = |operation: u32, handle: u32, flags: u32, va: u64, offset: u64, size: u64| {
+        let mut req = request(operation, handle, flags, va);
+        req[24..32].copy_from_slice(&offset.to_le_bytes());
+        req[32..40].copy_from_slice(&size.to_le_bytes());
+        dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None)
+    };
+    let valid = |va: u64| vm.leaf_entry(va).is_some_and(|pte| pte & PTE_VALID != 0);
+
+    va_op(uapi::AMDGPU_VA_OP_MAP, handle, 0x0e, BASE, 0, 2 * PAGE).unwrap();
+    let entries = [vm.leaf_entry(BASE), vm.leaf_entry(BASE + PAGE)];
+    let record = vm.lookup(BASE);
+    let sequence = vm.tlb_seq();
+    for (operation, flags) in [
+        (uapi::AMDGPU_VA_OP_CLEAR, 0),
+        (uapi::AMDGPU_VA_OP_REPLACE, 0x0e),
+        (uapi::AMDGPU_VA_OP_REPLACE, uapi::AMDGPU_VM_PAGE_PRT),
+    ] {
+        for (va, size) in [
+            (BASE + PAGE / 2, 2 * PAGE - PAGE / 2),
+            (BASE + PAGE / 2, PAGE),
+            (BASE, PAGE / 2),
+            (BASE, PAGE + PAGE / 2),
+            (BASE, PAGE - 1),
+            (BASE, 0),
+        ] {
+            if va_op(operation, handle, flags, va, 0, size) != Err(FsError::InvalidData) {
+                return TestResult::Fail("a range that is not whole pages must be EINVAL");
+            }
+            if vm.mapping_count() != 1
+                || vm.lookup(BASE) != record
+                || [vm.leaf_entry(BASE), vm.leaf_entry(BASE + PAGE)] != entries
+                || vm.tlb_seq() != sequence
+            {
+                return TestResult::Fail("a refused range changed the address space");
+            }
+        }
+    }
+
+    // Whole pages keep working: one page goes, the other keeps its record,
+    // its entry and its offset; then both are gone, entries included.
+    va_op(uapi::AMDGPU_VA_OP_CLEAR, 0, 0, BASE, 0, PAGE).unwrap();
+    match vm.lookup(BASE + PAGE) {
+        Some(m) if (m.va, m.size, m.offset) == (BASE + PAGE, PAGE, PAGE) => {}
+        _ => return TestResult::Fail("CLEAR of one page must keep the other"),
+    }
+    if valid(BASE) || !valid(BASE + PAGE) {
+        return TestResult::Fail("CLEAR of one page must clear that page's entry alone");
+    }
+    va_op(uapi::AMDGPU_VA_OP_CLEAR, 0, 0, BASE, 0, 2 * PAGE).unwrap();
+    if vm.mapping_count() != 0 || valid(BASE) || valid(BASE + PAGE) {
+        return TestResult::Fail("CLEAR of the whole range must leave no entry");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_range_operations_take_whole_pages_only
+);
