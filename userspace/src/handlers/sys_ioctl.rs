@@ -2977,6 +2977,13 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::ArgumentListTooLong) => {
             ctx.set_return(errno_ret(E2BIG));
         }
+        // VHOST_SET_FEATURES with a bit that was not offered, and
+        // VHOST_SET_MEM_TABLE with padding set.
+        Err(narf_filesystem::FsError::OperationNotSupported)
+            if matches!(cmd, 0x4008_af00 | 0x4008_af03) =>
+        {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
+        }
         Err(narf_filesystem::FsError::NotFound)
             if matches!(
                 cmd,
