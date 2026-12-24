@@ -199,7 +199,7 @@ pub use topology::{
     ActivePush, CpuView, SchedTopology, ACTIVE_BALANCE_TRIES, MAX_CPUS,
 };
 pub use user_policy::{
-    alloc_user_task_id, core_sched_cookie, core_sched_create, core_sched_fork,
+    alloc_user_task_id, core_sched_cookie, core_sched_create, core_sched_exec, core_sched_fork,
     core_sched_set_group, core_sched_share, inherit_user_scheduling, release_user_scheduling,
     set_user_scheduling, take_dl_overrun, user_scheduling, user_task_cputime,
     yield_user_scheduling, DeadlineParams, UserPolicy, UserScheduling, UserSchedulingAuthority,

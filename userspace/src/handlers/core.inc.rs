@@ -19249,7 +19249,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     sched_exec_adopt(task, leader);
     let ids = [task, leader].map(narf_scheduler::TaskId);
     // The thread keeps its core scheduling cookie across the exec.
-    narf_scheduler::core_sched_fork(ids[0], ids[1]);
+    narf_scheduler::core_sched_exec(ids[0], ids[1]);
     if ids
         .iter()
         .any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some())

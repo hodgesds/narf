@@ -205,7 +205,25 @@ pub(crate) struct UserControl {
     dl: IrqSafeSpinLock<DlState>,
     /// The task's core scheduling cookie. Its number is also in the wake cell,
     /// where the dispatch reads it; both change under this lock.
-    core_cookie: IrqSafeSpinLock<Option<Arc<CoreCookie>>>,
+    core_cookie: IrqSafeSpinLock<CookieState>,
+}
+
+#[derive(Debug, Default)]
+struct CookieState {
+    cookie: Option<Arc<CoreCookie>>,
+    /// `PR_SCHED_CORE` said which cookie the task has, or that it has none.
+    given: bool,
+}
+
+/// Whose cookie a task gets.
+#[derive(Clone, Copy, Debug)]
+enum CookieSource {
+    /// The one that `PR_SCHED_CORE` names.
+    Prctl,
+    /// Its creator's, unless `PR_SCHED_CORE` came first.
+    Creator,
+    /// That of the thread that goes on as this task in an exec.
+    Thread,
 }
 
 /// One task's constant-bandwidth-server state. `abs_deadline == 0`
@@ -241,28 +259,37 @@ impl UserControl {
             waking: AtomicBool::new(false),
             continuous_cycles: AtomicU64::new(0),
             dl: IrqSafeSpinLock::new(DlState::default()),
-            core_cookie: IrqSafeSpinLock::new(None),
+            core_cookie: IrqSafeSpinLock::new(CookieState::default()),
         }
     }
 
     /// Linux `sched_core_clone_cookie`.
     fn core_cookie(&self) -> Option<Arc<CoreCookie>> {
-        self.core_cookie.lock().clone()
+        self.core_cookie.lock().cookie.clone()
     }
 
     /// The exchange of Linux `__sched_core_set`. Returns the old cookie, for the
     /// caller to drop where it holds no lock, and whether the task has a slot and
     /// another cookie than before: then the scheduler has to look at it
     /// (`core_sched::cookies_changed`).
-    fn set_core_cookie(&self, cookie: Option<Arc<CoreCookie>>) -> (Option<Arc<CoreCookie>>, bool) {
+    fn set_core_cookie(
+        &self,
+        cookie: Option<Arc<CoreCookie>>,
+        source: CookieSource,
+    ) -> (Option<Arc<CoreCookie>>, bool) {
         let id = cookie.as_ref().map_or(0, |cookie| cookie.id());
         let (old, cell) = {
             let mut current = self.core_cookie.lock();
+            match source {
+                CookieSource::Prctl => current.given = true,
+                CookieSource::Creator if current.given => return (cookie, false),
+                CookieSource::Creator | CookieSource::Thread => {}
+            }
             let cell = self.cell.lock().upgrade();
             if let Some(cell) = cell.as_ref() {
                 cell.core_cookie.store(id, Ordering::SeqCst);
             }
-            (core::mem::replace(&mut *current, cookie), cell)
+            (core::mem::replace(&mut current.cookie, cookie), cell)
         };
         let changed = cell.is_some() && old.as_ref().map_or(0, |cookie| cookie.id()) != id;
         (old, changed)
@@ -597,9 +624,9 @@ pub(crate) fn bind(user: &UserSlot, cell: &Arc<crate::WakeCell>) {
     *user.control.cell.lock() = Arc::downgrade(cell);
     // Given at fork, or since: `UserControl::set_core_cookie` holds this lock
     // while it looks for the cell.
-    let cookie = user.control.core_cookie.lock();
+    let current = user.control.core_cookie.lock();
     cell.core_cookie.store(
-        cookie.as_ref().map_or(0, |cookie| cookie.id()),
+        current.cookie.as_ref().map_or(0, |cookie| cookie.id()),
         Ordering::SeqCst,
     );
 }
@@ -634,7 +661,7 @@ pub fn core_sched_share(from: TaskId, task: TaskId) {
 
 fn set_core_cookie(task: TaskId, cookie: Option<Arc<CoreCookie>>) {
     let control = CONTROLS.lock().get(&task).cloned();
-    if control.is_some_and(|control| control.set_core_cookie(cookie).1) {
+    if control.is_some_and(|control| control.set_core_cookie(cookie, CookieSource::Prctl).1) {
         crate::core_sched::cookies_changed(&[task.raw()]);
     }
 }
@@ -666,7 +693,7 @@ pub fn core_sched_set_group<E>(
         for &task in tasks.iter() {
             let control = CONTROLS.lock().get(&TaskId(task)).cloned();
             if let Some(control) = control {
-                let (was, moved) = control.set_core_cookie(cookie.clone());
+                let (was, moved) = control.set_core_cookie(cookie.clone(), CookieSource::Prctl);
                 old.push(was);
                 if moved {
                     changed.push(task);
@@ -683,32 +710,40 @@ pub fn core_sched_set_group<E>(
 
 /// Linux `sched_core_fork`: `child` gets the cookie of `parent`, or none;
 /// `SCHED_RESET_ON_FORK` has no say in it. Called when others can find the child
-/// in all its groups already and it does not run yet. In an exec by a thread
-/// that is not the leader, `child` is the leader's task, which goes on as the
-/// thread and may be running.
+/// in all its groups already and it does not run yet.
+///
+/// Linux does this in the step that lets others find the child. Here a
+/// `PR_SCHED_CORE` may have reached it before, and what that did stands.
 pub fn core_sched_fork(parent: TaskId, child: TaskId) {
+    copy_core_cookie(parent, child, CookieSource::Creator);
+}
+
+/// `thread`, which is not its group's leader, execs and goes on as the task
+/// `leader`, which may be running: it keeps its cookie, whatever the leader had.
+pub fn core_sched_exec(thread: TaskId, leader: TaskId) {
+    copy_core_cookie(thread, leader, CookieSource::Thread);
+}
+
+fn copy_core_cookie(from: TaskId, to: TaskId, source: CookieSource) {
     // Pairs with `CoreCookie::alloc`: a cookie made since that is not seen here
-    // was made by a caller that finds the child.
+    // was made by a caller that finds the task `to`.
     fence(Ordering::SeqCst);
     if !crate::core_sched::enabled() {
         return;
     }
-    let (from, to) = {
+    let (giver, taker) = {
         let controls = CONTROLS.lock();
-        (
-            controls.get(&parent).cloned(),
-            controls.get(&child).cloned(),
-        )
+        (controls.get(&from).cloned(), controls.get(&to).cloned())
     };
-    let (Some(from), Some(to)) = (from, to) else {
+    let (Some(giver), Some(taker)) = (giver, taker) else {
         return;
     };
     let (_old, changed) = {
         let _groups = COOKIE_GROUPS.lock(IrqsEnabled);
-        to.set_core_cookie(from.core_cookie())
+        taker.set_core_cookie(giver.core_cookie(), source)
     };
     if changed {
-        crate::core_sched::cookies_changed(&[child.raw()]);
+        crate::core_sched::cookies_changed(&[to.raw()]);
     }
 }
 

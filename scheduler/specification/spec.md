@@ -1667,6 +1667,8 @@ pub fn core_sched_set_group<E>(
 ) -> Result<bool, E>;
 /// sched_core_fork(): the cookie of `parent`, or none, for its new `child`.
 pub fn core_sched_fork(parent: TaskId, child: TaskId);
+/// The cookie of `thread`, or none, for the task `leader` that it execs as.
+pub fn core_sched_exec(thread: TaskId, leader: TaskId);
 /// kvm_vcpu_exit_request(), the scheduler's part.
 pub fn stackful::guest_entry_must_wait() -> bool;
 pub fn stackful::resched_requests_served();
@@ -1687,7 +1689,10 @@ them, as Linux's kernel threads are.
 - **Groups.** A group-wide change lists its tasks, checks and changes them under
   one lock, which a new task's copy of its creator's cookie takes too, after the
   task can be found in all its groups and before it runs (`tasklist_lock` in
-  `sched_core_share_pid` and `copy_process`). No clone escapes a change.
+  `sched_core_share_pid` and `copy_process`). No clone escapes a change. Others
+  can find the new task a little before that step, which Linux makes one: a
+  cookie that `PR_SCHED_CORE` gave it by then, or took from it, stands
+  (`CookieState::given`).
 - **The pick.** Each CPU picks with its own policy, then asks its core
   (`core_sched::start`). A core has one seat per thread: idle, running, forced
   idle, or evicted. The strongest of the caller's task and what the siblings run

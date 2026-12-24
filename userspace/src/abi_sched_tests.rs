@@ -3220,9 +3220,11 @@ kernel_test_in!("syscall_abi", smoke_abi_sched_core_prctl);
 
 /// `PR_SCHED_CORE` for a process group (`sched_core_share_pid`): one cookie for
 /// all of its tasks and for no other, none of them if the caller may not trace
-/// one, and a task that is being cloned meanwhile does not escape.
+/// one, and a task that is being cloned meanwhile does not escape. A cookie that
+/// reaches the clone itself before its creator's does stands; in an exec the
+/// thread's replaces the leader's.
 fn smoke_abi_sched_core_prctl_process_group() -> TestResult {
-    use narf_scheduler::{core_sched_cookie, core_sched_fork, TaskId};
+    use narf_scheduler::{core_sched_cookie, core_sched_exec, core_sched_fork, TaskId};
 
     const PR_SCHED_CORE: u64 = 62;
     const GET: u64 = 0;
@@ -3299,6 +3301,27 @@ fn smoke_abi_sched_core_prctl_process_group() -> TestResult {
             core_sched_fork(TaskId(first.id()), TaskId(cloned.id()));
             if cloned.cookie() != made {
                 return Err("a task that was being cloned escaped the group's cookie");
+            }
+            // Two more clones of `first`, which a prctl reaches before it is done:
+            // it gives one a cookie of its own, and the other none.
+            let [own, bare] = [0x5b05, 0x5b06].map(Process::new);
+            if other.core(CREATE, own.pid, THREAD) != OK
+                || other.core(SHARE_TO, bare.pid, THREAD) != OK
+            {
+                return Err("PR_SCHED_CORE for a task that is being cloned failed");
+            }
+            let given = own.cookie();
+            for task in [&own, &bare] {
+                core_sched_fork(TaskId(first.id()), TaskId(task.id()));
+            }
+            if given == 0 || given == made || own.cookie() != given || bare.cookie() != 0 {
+                return Err("a clone lost what PR_SCHED_CORE had given it");
+            }
+            for task in [&own, &bare] {
+                core_sched_exec(TaskId(first.id()), TaskId(task.id()));
+            }
+            if [&own, &bare].map(Process::cookie) != [made; 2] {
+                return Err("a thread did not keep its cookie across an exec");
             }
             if first.core(CREATE, 0, PROCESS_GROUP) != OK
                 || first.cookie() == made
