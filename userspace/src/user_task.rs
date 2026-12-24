@@ -3994,6 +3994,13 @@ impl core::future::Future for UserTaskFuture {
             core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
         }
 
+        // Core scheduling: the way in is closed to a task that was evicted from
+        // its core since it was dispatched (Linux enters through
+        // `ret_from_fork` and its `exit_to_user_mode_loop`).
+        // SAFETY: the task's own stack with no lock held, and what the task has
+        // published above is what a switch restores. Interrupts stay masked.
+        unsafe { narf_scheduler::stackful::settle_core_before_user_entry() };
+
         // CPU time: every branch below enters user mode without passing the
         // trap/syscall return hooks, so start the user span here (Linux
         // `vtime_user_enter`). The trap that ends it closes it on entry. Runs

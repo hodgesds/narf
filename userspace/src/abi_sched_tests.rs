@@ -3103,3 +3103,122 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_sched_affinity_resolves_non_leader_tid
 );
+
+/// `PR_SCHED_CORE` (`sched_core_share_pid`): ENODEV without SMT before anything
+/// else is looked at, then the arguments, the task and the scope in Linux's
+/// order; and cookies are made, read, given, taken, and inherited by a child.
+fn smoke_abi_sched_core_prctl() -> TestResult {
+    use crate::abi_futex_pi_tests::Thread;
+    use narf_scheduler::{core_sched_cookie, TaskId};
+
+    const PR_SCHED_CORE: u64 = 62;
+    const GET: u64 = 0;
+    const CREATE: u64 = 1;
+    const SHARE_TO: u64 = 2;
+    const SHARE_FROM: u64 = 3;
+    const THREAD: u64 = 0;
+    const THREAD_GROUP: u64 = 1;
+    const EINVAL: Option<i64> = Some(-22);
+    const OK: Option<i64> = Some(0);
+
+    let core = |cmd: u64, pid: u64, scope: u64, uaddr: u64| {
+        call(
+            Syscall::Prctl.raw(),
+            a4(PR_SCHED_CORE, cmd, pid, scope, uaddr),
+        )
+    };
+    with_setup(|| {
+        if !narf_scheduler::core_sched_available() {
+            for cmd in [GET, CREATE, SHARE_TO, SHARE_FROM, 9] {
+                if core(cmd, 0, 7, 1) != Some(-19) {
+                    return Err("PR_SCHED_CORE without SMT was not -ENODEV");
+                }
+            }
+        }
+        narf_scheduler::__test_assume_smt(true);
+        let result = (|| {
+            if core(4, 0, THREAD, 0) != EINVAL
+                || core(CREATE, 0, 3, 0) != EINVAL
+                || core(CREATE, u64::from(-1i32 as u32), THREAD, 0) != EINVAL
+                || core(CREATE, 0, THREAD, 8) != EINVAL
+            {
+                return Err("a bad command, scope, pid or address was not -EINVAL");
+            }
+            if core(GET, 0x7fff_fff0, THREAD, 0) != Some(-3) {
+                return Err("a pid that names no task was not -ESRCH");
+            }
+            if core(GET, 0, THREAD_GROUP, 0) != EINVAL || core(GET, 0, THREAD, 4) != EINVAL {
+                return Err("PR_SCHED_CORE_GET took a group or a misaligned address");
+            }
+            if core(SHARE_FROM, 0, THREAD_GROUP, 0) != EINVAL {
+                return Err("PR_SCHED_CORE_SHARE_FROM took a group");
+            }
+            if core(GET, 0, THREAD, BAD_PTR) != Some(-14) {
+                return Err("PR_SCHED_CORE_GET to a bad pointer was not -EFAULT");
+            }
+
+            let first = Thread::new(0x5a01);
+            let second = Thread::new(0x5a02);
+            let cookie = |thread: &Thread| core_sched_cookie(TaskId(thread.id()));
+            let read = |thread: &Thread| {
+                let mut out = [u64::MAX; 1];
+                let address = out.as_mut_ptr() as u64;
+                match core(GET, u64::from(thread.tid), THREAD, address) {
+                    Some(0) => Ok(out[0]),
+                    _ => Err("PR_SCHED_CORE_GET failed"),
+                }
+            };
+            if read(&first)? != 0 {
+                return Err("a task had a cookie before one was made");
+            }
+            if first.run(|| core(CREATE, 0, THREAD, 0)) != OK {
+                return Err("PR_SCHED_CORE_CREATE for the caller failed");
+            }
+            let made = read(&first)?;
+            if made == 0 || made != cookie(&first) || read(&second)? != 0 {
+                return Err("PR_SCHED_CORE_CREATE did not give one task a cookie");
+            }
+            if first.run(|| core(SHARE_TO, u64::from(second.tid), THREAD, 0)) != OK
+                || read(&second)? != made
+            {
+                return Err("PR_SCHED_CORE_SHARE_TO did not give the caller's cookie");
+            }
+            if core(CREATE, u64::from(second.tid), THREAD, 0) != OK {
+                return Err("PR_SCHED_CORE_CREATE for another task failed");
+            }
+            let other = read(&second)?;
+            if other == 0 || other == made {
+                return Err("two cookies were the same");
+            }
+            if first.run(|| core(SHARE_FROM, u64::from(second.tid), THREAD, 0)) != OK
+                || read(&first)? != other
+            {
+                return Err("PR_SCHED_CORE_SHARE_FROM did not take the task's cookie");
+            }
+            let child = narf_scheduler::alloc_user_task_id();
+            let inherited = narf_scheduler::inherit_user_scheduling(
+                TaskId(first.id()),
+                child,
+                narf_scheduler::UserScheduling::default(),
+            )
+            .is_ok()
+                && core_sched_cookie(child) == other;
+            narf_scheduler::release_user_scheduling(child);
+            if !inherited {
+                return Err("a child did not inherit the cookie");
+            }
+            // The two are threads of one process.
+            if core(CREATE, u64::from(first.tid), THREAD_GROUP, 0) != OK
+                || read(&first)? != read(&second)?
+                || read(&first)? == other
+            {
+                return Err("the thread group did not get one new cookie");
+            }
+            Ok(())
+        })();
+        narf_scheduler::__test_assume_smt(false);
+        narf_scheduler::__test_clear_need_resched(narf_lib::percpu::current_cpu());
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_sched_core_prctl);

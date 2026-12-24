@@ -5612,8 +5612,15 @@ pub(crate) fn exec_commit(
         // registers the new image starts with.
         #[cfg(target_arch = "aarch64")]
         let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-        // This jump skips the syscall return path: its CPU-time hook, and the
-        // end of the mark that a call restarted after a wait leaves.
+        // This jump skips the syscall return path: its last look at who may
+        // share the core, its CPU-time hook, and the end of the mark that a
+        // call restarted after a wait leaves.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: this task's stack at the end of its exec, with no lock held;
+        // the jump below restores the user's interrupt state.
+        unsafe {
+            narf_scheduler::stackful::settle_core_before_user_entry();
+        }
         narf_scheduler::cputime::user_enter();
         if let Some(uctx) = crate::user_task::current_user_task() {
             // SAFETY: the task's own pinned context; atomic store only.

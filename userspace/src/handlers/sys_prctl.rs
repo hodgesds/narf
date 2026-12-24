@@ -664,6 +664,21 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             }
             ctx.set_return(SyscallReturn::ok(0));
         }
+        62 /* PR_SCHED_CORE */ => {
+            // `kernel/sys.c`: `sched_core_share_pid(arg2, arg3, arg4, arg5)`,
+            // whose first three are an `unsigned int`, a `pid_t` and an enum.
+            let result = sched_core_share_pid(
+                task,
+                arg_a as u32,
+                arg_b as i32,
+                args.arg3 as u32,
+                args.arg4,
+            );
+            ctx.set_return(match result {
+                Ok(()) => SyscallReturn::ok(0),
+                Err(errno) => errno_ret(errno),
+            });
+        }
         PR_FUTEX_HASH => {
             // `kernel/sys.c`: `prctl_get_futex_hash` returns the number
             // of slots in the process's private futex hash, or 0 when
@@ -695,6 +710,99 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EINVAL));
         }
     }
+}
+
+/// Linux `sched_core_share_pid` (`kernel/sched/core_sched.c`), the body of
+/// `PR_SCHED_CORE`: read, make, give or take the cookie that says which tasks
+/// may run on one core together. The scheduler's side is
+/// `narf_scheduler`'s `core_sched`.
+fn sched_core_share_pid(
+    current: u64,
+    cmd: u32,
+    pid: i32,
+    scope: u32,
+    uaddr: u64,
+) -> Result<(), i64> {
+    const PR_SCHED_CORE_GET: u32 = 0;
+    const PR_SCHED_CORE_CREATE: u32 = 1;
+    const PR_SCHED_CORE_SHARE_TO: u32 = 2;
+    const PR_SCHED_CORE_SHARE_FROM: u32 = 3;
+    const PR_SCHED_CORE_MAX: u32 = 4;
+    // `enum pid_type`, by which the scopes are numbered.
+    const PIDTYPE_PID: u32 = 0;
+    const PIDTYPE_TGID: u32 = 1;
+    const PIDTYPE_PGID: u32 = 2;
+
+    if !narf_scheduler::core_sched_available() {
+        return Err(ENODEV);
+    }
+    if scope > PIDTYPE_PGID
+        || cmd >= PR_SCHED_CORE_MAX
+        || pid < 0
+        || (cmd != PR_SCHED_CORE_GET && uaddr != 0)
+    {
+        return Err(EINVAL);
+    }
+    let task = if pid == 0 {
+        current
+    } else {
+        find_task_by_vpid(current, pid).ok_or(ESRCH)?
+    };
+    // `PTRACE_MODE_READ_REALCREDS`.
+    if !ptrace_may_access(current, task) {
+        return Err(EPERM);
+    }
+    let myself = narf_scheduler::TaskId(current);
+    match cmd {
+        PR_SCHED_CORE_GET => {
+            if scope != PIDTYPE_PID || uaddr & 7 != 0 {
+                return Err(EINVAL);
+            }
+            let cookie = narf_scheduler::core_sched_cookie(narf_scheduler::TaskId(task));
+            // SAFETY: `uaddr` is the user `u64 *`; copy_to_user validates the
+            // range and brackets the 8-byte write.
+            return unsafe { copy_to_user(uaddr, &cookie.to_ne_bytes()) }.map_err(|_| EFAULT);
+        }
+        PR_SCHED_CORE_SHARE_FROM => {
+            if scope != PIDTYPE_PID {
+                return Err(EINVAL);
+            }
+            narf_scheduler::core_sched_share(narf_scheduler::TaskId(task), &[myself]);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let members: alloc::vec::Vec<u64> = match scope {
+        PIDTYPE_PID => alloc::vec![task],
+        PIDTYPE_TGID => crate::task::task_ids()
+            .into_iter()
+            .filter(|&member| same_thread_group(member, task))
+            .collect(),
+        _ => {
+            let group = read_pgid(process_state_key(task));
+            crate::task::task_ids()
+                .into_iter()
+                .filter(|&member| read_pgid(process_state_key(member)) == group)
+                .collect()
+        }
+    };
+    // All of them, or none.
+    if scope != PIDTYPE_PID
+        && members
+            .iter()
+            .any(|&member| !ptrace_may_access(current, member))
+    {
+        return Err(EPERM);
+    }
+    let members: alloc::vec::Vec<narf_scheduler::TaskId> =
+        members.into_iter().map(narf_scheduler::TaskId).collect();
+    if cmd == PR_SCHED_CORE_CREATE {
+        narf_scheduler::core_sched_create(&members);
+    } else {
+        debug_assert_eq!(cmd, PR_SCHED_CORE_SHARE_TO);
+        narf_scheduler::core_sched_share(myself, &members);
+    }
+    Ok(())
 }
 
 // ── prctl / sigaltstack remainder (#3812) ───────────────────────────
