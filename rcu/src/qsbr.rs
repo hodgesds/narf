@@ -273,11 +273,11 @@ const NEXT: usize = SEGMENTS - 1;
 pub(super) struct DeferBucket {
     segments: [Chain; SEGMENTS],
     /// The epoch the first segment waits for, and since when: the start of the
-    /// wait, or the last time the CPUs that hold it up were asked.
+    /// wait, or the last time this CPU asked the ones that hold it up.
     gp_epoch: u64,
     gp_since_ns: u64,
-    /// Entries that waited when those CPUs were last asked because the list
-    /// had grown (Linux `rdp->qlen_last_fqs_check`).
+    /// Entries that waited when this CPU last asked because the list had grown
+    /// (Linux `rdp->qlen_last_fqs_check`).
     forced_len: usize,
     /// Entries looked at since boot. Entries that only wait add nothing.
     visits: u64,
@@ -400,7 +400,13 @@ impl DeferBucket {
     /// last did (`call_rcu_core`), or the grace period is old
     /// (`rcu_watching_snap_recheck`), which comes sooner when the list is very
     /// long (`rcu_state.cbovld`).
-    pub(super) fn should_force(&mut self, now_ns: u64) -> bool {
+    ///
+    /// `last_ns` is when any CPU last asked. Linux has one kthread that asks,
+    /// at that same pace, for every CPU's callbacks. So this list has to wait
+    /// as long after another CPU's request as after its own, and `last_ns` is
+    /// taken over by one CPU at a time. A list that is refused stays as it is,
+    /// so its next report tries again.
+    pub(super) fn should_force(&mut self, now_ns: u64, last_ns: &AtomicU64) -> bool {
         let waiting = self.len();
         if waiting + QHIMARK < self.forced_len {
             self.forced_len = waiting;
@@ -412,6 +418,14 @@ impl DeferBucket {
         };
         let grown = waiting > self.forced_len + QHIMARK;
         if !grown && now_ns.saturating_sub(self.gp_since_ns) < patience {
+            return false;
+        }
+        let last = last_ns.load(Ordering::Relaxed);
+        if now_ns.saturating_sub(last) < patience
+            || last_ns
+                .compare_exchange(last, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
             return false;
         }
         if grown {
@@ -1094,11 +1108,13 @@ fn advance_callbacks(now_ns: u64) -> Chain {
         let ready = bucket.advance(passed, now_ns);
         // Only for an epoch that is open: no CPU can report a later one.
         let target = bucket.due().saturating_add(1);
-        let force = target <= epoch && bucket.should_force(now_ns);
+        let force = target <= epoch && bucket.should_force(now_ns, &LAST_FORCED_NS);
         (ready, force.then_some(target))
     });
     if let Some(target) = waits_for {
-        force_quiescent_states(target, now_ns);
+        // Linux's `rcu_force_quiescent_state`, by the interrupt that an
+        // expedited grace period sends.
+        let _ = expedite_kick(target);
     }
     ready
 }
@@ -1132,24 +1148,9 @@ fn passed_epoch(cell: &CpuCell, due: u64) -> u64 {
     passed
 }
 
-/// When a CPU last asked others for a quiescent state on behalf of its
-/// waiting entries.
+/// When a CPU last asked others for a quiescent state on behalf of its waiting
+/// entries ([`DeferBucket::should_force`]).
 static LAST_FORCED_NS: AtomicU64 = AtomicU64::new(0);
-
-/// Ask every CPU that has not been quiescent in epoch `target` or later for a
-/// quiescent state — Linux's `rcu_force_quiescent_state`. The interrupt that
-/// an expedited grace period sends does it. One CPU at a time: not if another
-/// did within [`EXPEDITE_REKICK_NS`].
-fn force_quiescent_states(target: u64, now_ns: u64) {
-    let last = LAST_FORCED_NS.load(Ordering::Relaxed);
-    if now_ns.saturating_sub(last) >= EXPEDITE_REKICK_NS
-        && LAST_FORCED_NS
-            .compare_exchange(last, now_ns, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        let _ = expedite_kick(target);
-    }
-}
 
 /// Take over the entries that wait on CPU `from`, which went offline and will
 /// not report again — Linux's `rcutree_migrate_callbacks`. They wait on for
@@ -1290,7 +1291,7 @@ pub fn sync_expedited_until(deadline_ns: u64) -> bool {
 static EXPEDITE_KICK: AtomicUsize = AtomicUsize::new(0);
 
 /// Per CPU: an expedited grace period, or one that is overdue
-/// ([`force_quiescent_states`]), is waiting for this CPU.
+/// ([`DeferBucket::should_force`]), is waiting for this CPU.
 static EXPEDITE_REQUESTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 /// Expedited grace periods started (each kicks its lagging CPUs once, then

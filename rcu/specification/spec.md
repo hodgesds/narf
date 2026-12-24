@@ -354,8 +354,16 @@ finds entries still waiting asks the CPUs that hold them up for a quiescent
 state, through the marks and the interrupt of an expedited grace period
 (§3.3): when the grace period is 100 ms old (`jiffies_to_sched_qs`), at once
 when the list has grown by 10 000 entries since it last did (`qhimark`), and
-every millisecond from 20 000 entries on (`qovld`). All CPUs together ask at
-most once a millisecond.
+every millisecond from 20 000 entries on (`qovld`). Linux has one grace-period
+kthread that asks for all CPUs. Here every CPU asks for its own entries, so
+they share one pace: a CPU asks only when no other has within the same 100 ms,
+or 1 ms from 20 000 entries on. One that is refused tries again at its next
+report.
+
+The request makes the asked CPU reschedule. The switch away from a preempted
+kernel task is not a quiescent state (`scheduler/` §4), so that CPU reports
+when another task returns to its executor cooperatively, or when the tick
+interrupts user mode.
 
 LINUX-GAP: Linux checks the length in `call_rcu`, and its grace-period kthread
 checks the age. Here both wait for a report, so a CPU asks nobody while it is

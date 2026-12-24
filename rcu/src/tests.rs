@@ -544,7 +544,10 @@ kernel_test_in!("rcu", smoke_rcu_destructors_run_in_bounded_batches);
 /// every millisecond while it is very long.
 fn smoke_rcu_long_waits_ask_for_quiescent_states() -> TestResult {
     use crate::qsbr::{DeferBucket, OffloadQueue, EXPEDITE_REKICK_NS, QHIMARK, QOVLD, SCHED_QS_NS};
-    const START: u64 = 1_000_000;
+    use core::sync::atomic::AtomicU64;
+    // Nobody has asked for a long time.
+    const START: u64 = 10 * SCHED_QS_NS;
+    let last = AtomicU64::new(0);
     let log = DropLog::with_room_for(QOVLD);
     let mut bucket = DeferBucket::new();
     let fill = |bucket: &mut DeferBucket, count: usize| {
@@ -555,15 +558,16 @@ fn smoke_rcu_long_waits_ask_for_quiescent_states() -> TestResult {
         let _ = bucket.advance(0, START);
     };
     fill(&mut bucket, 1);
-    let young = bucket.should_force(START + SCHED_QS_NS - 1);
-    let old = bucket.should_force(START + SCHED_QS_NS);
+    let young = bucket.should_force(START + SCHED_QS_NS - 1, &last);
+    let old = bucket.should_force(START + SCHED_QS_NS, &last);
     let asked = START + SCHED_QS_NS;
-    let again = bucket.should_force(asked + SCHED_QS_NS - 1);
+    let again = bucket.should_force(asked + SCHED_QS_NS - 1, &last);
     fill(&mut bucket, QHIMARK + 1);
-    let grown = bucket.should_force(asked + 1);
-    let still = bucket.should_force(asked + 2);
+    last.store(0, core::sync::atomic::Ordering::Relaxed);
+    let grown = bucket.should_force(asked + 1, &last);
+    let still = bucket.should_force(asked + 2, &last);
     fill(&mut bucket, QOVLD);
-    let soon = bucket.should_force(asked + 1 + EXPEDITE_REKICK_NS);
+    let soon = bucket.should_force(asked + 1 + EXPEDITE_REKICK_NS, &last);
 
     let ready = OffloadQueue::new();
     // SAFETY: nothing reads this test's own nodes.
@@ -584,6 +588,54 @@ fn smoke_rcu_long_waits_ask_for_quiescent_states() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("rcu", smoke_rcu_long_waits_ask_for_quiescent_states);
+
+/// However many CPUs have entries that wait too long, all of them together ask
+/// as often as one would. A CPU that is refused because another one just asked
+/// asks once its turn has come, without waiting for its own time all over.
+fn smoke_rcu_cpus_share_one_pace_of_forcing() -> TestResult {
+    use crate::qsbr::{Chain, DeferBucket, OffloadQueue, SCHED_QS_NS};
+    use core::sync::atomic::AtomicU64;
+    const START: u64 = 10 * SCHED_QS_NS;
+    const LISTS: usize = 8;
+    const PERIODS: u64 = 4;
+
+    let log = DropLog::with_room_for(LISTS);
+    let last = AtomicU64::new(0);
+    let mut buckets = [const { DeferBucket::new() }; LISTS];
+    for (id, bucket) in buckets.iter_mut().enumerate() {
+        // SAFETY: the node is new and becomes the bucket's.
+        unsafe { bucket.push(log.node(id, 1)) };
+        let _ = bucket.advance(0, START);
+    }
+    let mut asked = 0;
+    for tenth in 0..10 * PERIODS {
+        let now = START + SCHED_QS_NS + tenth * SCHED_QS_NS / 10;
+        for bucket in &mut buckets {
+            asked += u64::from(bucket.should_force(now, &last));
+        }
+    }
+    // The first list asked each time. The last one is still due.
+    let turn = START + (1 + PERIODS) * SCHED_QS_NS;
+    let refused_asks = buckets[LISTS - 1].should_force(turn, &last);
+    let ready = OffloadQueue::new();
+    for bucket in &mut buckets {
+        let rest: Chain = bucket.advance(2, 0);
+        // SAFETY: nothing reads this test's own nodes.
+        unsafe { ready.push(rest) };
+    }
+    let _ = ready.drain();
+    if asked != PERIODS {
+        return TestResult::Fail("each CPU asked at its own pace");
+    }
+    if !refused_asks {
+        return TestResult::Fail("a refused request was forgotten");
+    }
+    if log.len() != LISTS {
+        return TestResult::Fail("the waiting entries were not each destroyed once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_cpus_share_one_pace_of_forcing);
 
 /// An offline CPU slot that a test can make lag a grace period.
 fn spare_cpu() -> Option<usize> {
