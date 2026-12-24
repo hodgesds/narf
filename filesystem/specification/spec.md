@@ -481,12 +481,23 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   exists: there is no cycle-counter or timer fallback, and a
   present-but-refusing higher rung (starvation or health latch) is
   never routed around via a weaker draw.
-- Reseeds (every 1 MiB of output) draw from the pool's own class only and
+- Every request replaces the pool's key (`crng_fast_key_erasure`), and the
+  pool's lock is held for one block of the cipher whatever the request's
+  length. The first request after the seed is a minute old
+  (`crng_reseed_interval`: sooner in the first two minutes), or after 1 MiB of
+  output, reseeds the pool. Reseeds draw from the pool's own class only and
   never downgrade it; a failed reseed leaves the pool serving from its
   existing key, counted in `PoolState::reseed_failures`.
+- `csprng::reseed()` (`crng_reseed`) does it at once: for `RNDRESEEDCRNG`, and
+  for a machine that may be running from a copy of its memory. What is written
+  to the devices or passed to `RNDADDENTROPY` is mixed into the input of the
+  next seed (`csprng::add_uncredited`); it is never credited, so userspace
+  cannot make an unseeded pool ready. The ioctls that change the pool need
+  `CAP_SYS_ADMIN`, and an unknown one is EINVAL (`random_ioctl`).
 - While unseeded, cryptographic fills fail: `csprng::try_fill` returns
   `CsprngError::EntropyUnavailable`, device reads fail with
-  `FsError::WouldBlock`, `getrandom(2)` returns `-EAGAIN`, and `AT_RANDOM`
+  `FsError::WouldBlock`, `getrandom(2)` without `GRND_INSECURE` returns
+  `-EAGAIN`, and `AT_RANDOM`
   is omitted from new processes. The in-kernel `csprng::fill`
   (`get_random_bytes`, the net stack's hook) always answers and returns
   whether the bytes are the pool's. While the pool is unseeded it answers

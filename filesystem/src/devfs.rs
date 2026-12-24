@@ -280,11 +280,11 @@ impl FileOps for DevNull {
 /// `FsError::WouldBlock` (`EAGAIN`) instead of serving predictable
 /// bytes — Linux's not-ready signal for an unseeded pool.
 ///
-/// Write = discard (matching `/dev/null` semantics for the write path).
-/// A write-to-stir-the-pool extension is deferred (Linux ref:
-/// `drivers/char/random.c::write_pool`).
+/// What is written is mixed into the pool's input without credit
+/// (`write_pool_user`): the next reseed takes it in, but it never makes an
+/// unseeded pool ready.
 ///
-/// Linux ref: `drivers/char/random.c::extract_crng`.
+/// Linux ref: `drivers/char/random.c::random_fops`.
 struct DevRandom;
 
 impl FileOps for DevRandom {
@@ -299,36 +299,47 @@ impl FileOps for DevRandom {
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        crate::csprng::add_uncredited(buf);
         let len = buf.len();
         Box::pin(async move { Ok(len) })
     }
 
-    /// RNG-pool management ioctls. The pool state reported here is
-    /// real (#1026): `RNDGETENTCNT` returns the csprng pool's
-    /// `entropy_avail_bits()` — a full 4096-bit pool once seeded, 0
-    /// while unseeded — so callers that gate on an entropy threshold
-    /// see the same truth reads and getrandom(2) enforce. There is
-    /// still no entropy pool to fill or drain from userspace, so the
-    /// mutating ioctls are accepted no-ops. `systemd-random-seed`
-    /// credits saved seed bytes via `RNDADDENTROPY` on shutdown/boot;
-    /// answering 0 (instead of the default `ENOTTY`) lets that unit
-    /// complete cleanly.
-    ///
-    /// Linux ref: `drivers/char/random.c::random_ioctl`.
+    /// The pool's ioctls (`random_ioctl`), with Linux's checks and errors.
+    /// `RNDGETENTCNT` returns `entropy_avail_bits()`: a full 4096-bit pool once
+    /// seeded, 0 before (#1026), the same truth that reads and getrandom(2)
+    /// enforce. The bytes of `RNDADDENTROPY` are mixed in, but no credit that
+    /// userspace gives counts: only a hardware source seeds the pool.
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        // _IOC(dir, 'R', nr, size) — the RNG ioctls all use type 'R'
-        // (0x52). Match on the type+nr and ignore dir/size so a 32- vs
-        // 64-bit caller (RNDADDENTROPY size differs) hits the same arm.
-        const RND_TYPE: u32 = 0x52;
-        let ioc_type = (cmd >> 8) & 0xFF;
-        let nr = cmd & 0xFF;
-        if ioc_type != RND_TYPE {
-            return Err(FsError::Unsupported);
-        }
-        match nr {
-            // RNDGETENTCNT — bits of entropy available, from the
-            // pool's real state (4096 once seeded, 0 while unseeded).
-            0x00 => {
+        const RNDGETENTCNT: u32 = 0x8004_5200;
+        const RNDADDTOENTCNT: u32 = 0x4004_5201;
+        const RNDADDENTROPY: u32 = 0x4008_5203;
+        const RNDZAPENTCNT: u32 = 0x5204;
+        const RNDCLEARPOOL: u32 = 0x5206;
+        const RNDRESEEDCRNG: u32 = 0x5207;
+        const CAP_SYS_ADMIN: u32 = 21;
+        let admin = || {
+            if crate::caller_capable(CAP_SYS_ADMIN) {
+                Ok(())
+            } else {
+                Err(FsError::OperationNotPermitted)
+            }
+        };
+        let int_at = |at: usize| -> Result<i32, FsError> {
+            let mut raw = [0u8; 4];
+            // SAFETY: an ioctl runs in the caller's context with no lock held;
+            // the copy checks the range and survives a fault.
+            unsafe { crate::uaccess::copy_in(at, &mut raw)? };
+            Ok(i32::from_ne_bytes(raw))
+        };
+        // The credit, which must not be negative.
+        let credit = || -> Result<(), FsError> {
+            match int_at(arg)? {
+                0.. => Ok(()),
+                _ => Err(FsError::InvalidData),
+            }
+        };
+        match cmd {
+            RNDGETENTCNT => {
                 // SAFETY: `arg` is the caller's `int*`; write_user_i32
                 // range-checks it and survives a fault on it.
                 unsafe {
@@ -337,14 +348,40 @@ impl FileOps for DevRandom {
                         crate::csprng::entropy_avail_bits() as i32,
                     )?
                 };
-                Ok(0)
             }
-            // RNDADDTOENTCNT (0x01), RNDADDENTROPY (0x03),
-            // RNDZAPENTCNT (0x04), RNDCLEARPOOL (0x06),
-            // RNDRESEEDCRNG (0x07) — accepted no-ops.
-            0x01 | 0x03 | 0x04 | 0x06 | 0x07 => Ok(0),
-            _ => Err(FsError::Unsupported),
+            RNDADDTOENTCNT => {
+                admin()?;
+                credit()?;
+            }
+            RNDADDENTROPY => {
+                admin()?;
+                credit()?;
+                let len = int_at(arg.wrapping_add(4))?;
+                let len = usize::try_from(len).map_err(|_| FsError::BadAddress)?;
+                let from = arg.wrapping_add(8);
+                let signals = crate::killable::SignalWatch::new();
+                let mut piece = zeroize::Zeroizing::new([0u8; 256]);
+                for done in (0..len).step_by(piece.len()) {
+                    // `write_pool_user` looks once a page, and what it leaves
+                    // out makes the call fail.
+                    if done != 0 && done % 4096 == 0 && signals.interrupted() {
+                        return Err(FsError::BadAddress);
+                    }
+                    let count = (len - done).min(piece.len());
+                    let piece = &mut piece[..count];
+                    // SAFETY: as in `int_at`.
+                    unsafe { crate::uaccess::copy_in(from.wrapping_add(done), piece)? };
+                    crate::csprng::add_uncredited(piece);
+                }
+            }
+            RNDZAPENTCNT | RNDCLEARPOOL => admin()?,
+            RNDRESEEDCRNG => {
+                admin()?;
+                crate::csprng::reseed().map_err(|_| FsError::NoData)?;
+            }
+            _ => return Err(FsError::InvalidData),
         }
+        Ok(0)
     }
 
     fn stat(&self) -> Stat {
@@ -3604,36 +3641,57 @@ fn smoke_dev_dir_iter_contains_symlinks() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs", smoke_dev_dir_iter_contains_symlinks);
 
-/// Smoke: the RNG-pool credit ioctls on /dev/urandom succeed (0)
-/// instead of the default `ENOTTY`, so `systemd-random-seed`'s
-/// `RNDADDENTROPY` completes cleanly. The arg-free arms are exercised
-/// here (RNDGETENTCNT needs a live user pointer, covered at boot).
-fn smoke_dev_random_rnd_ioctls_ok() -> TestResult {
+/// The ioctls that change the pool are for CAP_SYS_ADMIN, take their arguments
+/// from the caller, and answer EINVAL to every other number (`random_ioctl`).
+fn smoke_dev_random_ioctls_follow_random_ioctl() -> TestResult {
+    const RNDADDTOENTCNT: u32 = 0x4004_5201;
+    const RNDADDENTROPY: u32 = 0x4008_5203;
+    const RNDZAPENTCNT: u32 = 0x5204;
+    const RNDCLEARPOOL: u32 = 0x5206;
+    const RNDRESEEDCRNG: u32 = 0x5207;
     let dev = DevRandom;
-    // RNDADDTOENTCNT (_IOW('R', 0x01, int)) = 0x40045201.
-    if dev.ioctl(0x4004_5201, 0) != Ok(0) {
-        return TestResult::Fail("RNDADDTOENTCNT should be an accepted no-op (0)");
+    let hook = crate::__test_swap_caller_capable_hook(Some(|_| false));
+    let refused = [
+        RNDADDTOENTCNT,
+        RNDADDENTROPY,
+        RNDZAPENTCNT,
+        RNDCLEARPOOL,
+        RNDRESEEDCRNG,
+    ]
+    .iter()
+    .all(|&cmd| dev.ioctl(cmd, 0) == Err(FsError::OperationNotPermitted));
+    crate::__test_swap_caller_capable_hook(Some(|cap| cap == 21));
+    let bare = [
+        dev.ioctl(RNDZAPENTCNT, 0),
+        dev.ioctl(RNDCLEARPOOL, 0),
+        dev.ioctl(RNDRESEEDCRNG, 0),
+        dev.ioctl(RNDADDENTROPY, 0),
+        dev.ioctl(RNDADDTOENTCNT, 0),
+    ];
+    crate::__test_swap_caller_capable_hook(hook);
+    if !refused {
+        return TestResult::Fail("a pool ioctl did not ask for CAP_SYS_ADMIN");
     }
-    // RNDADDENTROPY (_IOW('R', 0x03, ...)) = 0x40085203 — the one
-    // systemd-random-seed issues to credit the saved seed.
-    if dev.ioctl(0x4008_5203, 0) != Ok(0) {
-        return TestResult::Fail("RNDADDENTROPY should be an accepted no-op (0)");
+    let reseeded = if crate::csprng::is_seeded() {
+        Ok(0)
+    } else {
+        Err(FsError::NoData)
+    };
+    let fault = Err(FsError::BadAddress);
+    if bare != [Ok(0), Ok(0), reseeded, fault, fault] {
+        return TestResult::Fail("the pool ioctls do not answer as random_ioctl does");
     }
-    // RNDRESEEDCRNG (_IO('R', 0x07)) = 0x5207.
-    if dev.ioctl(0x0000_5207, 0) != Ok(0) {
-        return TestResult::Fail("RNDRESEEDCRNG should be an accepted no-op (0)");
-    }
-    // A non-'R' ioctl still falls through to Unsupported (→ ENOTTY).
-    if dev.ioctl(0x0000_1234, 0) != Err(FsError::Unsupported) {
-        return TestResult::Fail("non-RNG ioctl should stay Unsupported");
-    }
-    // An unknown 'R' nr is also Unsupported.
-    if dev.ioctl(0x0000_5299, 0) != Err(FsError::Unsupported) {
-        return TestResult::Fail("unknown RNG ioctl nr should stay Unsupported");
+    if dev.ioctl(0x5401, 0) != Err(FsError::InvalidData)
+        || dev.ioctl(0x5299, 0) != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("an unknown ioctl number is not EINVAL");
     }
     TestResult::Pass
 }
-kernel_test_in!("filesystem/devfs", smoke_dev_random_rnd_ioctls_ok);
+kernel_test_in!(
+    "filesystem/devfs",
+    smoke_dev_random_ioctls_follow_random_ioctl
+);
 
 /// A non-empty read at the current end of `/dev/kmsg` is temporary
 /// emptiness, not EOF. `sys_read` turns this result into `EAGAIN` for an

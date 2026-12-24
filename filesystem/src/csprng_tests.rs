@@ -744,3 +744,106 @@ fn csprng_unseeded_answers_differ() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/csprng", csprng_unseeded_answers_differ);
+
+/// One request is the ChaCha20 stream of the pool's key from byte 32 on, whatever
+/// its length, and the 32 bytes before are the next key: the one it was made
+/// with is in the pool no more (`crng_fast_key_erasure`).
+fn csprng_every_request_replaces_the_key() -> TestResult {
+    let key = [0x42u8; 32];
+    let mut expected = [0u8; 192];
+    let mut whole = Stream::new(&key);
+    whole.fill(&mut expected);
+    if expected[..64] == expected[64..128] {
+        return TestResult::Fail("the stream repeats a block");
+    }
+    for len in [1usize, 31, 32, 33, 96, 160] {
+        let mut inner = CsprngInner::uninit();
+        inner.seed(&key);
+        let mut out = [0u8; 160];
+        inner.fill(&mut out[..len]);
+        if out[..len] != expected[32..32 + len] || out[len..].iter().any(|&b| b != 0) {
+            return TestResult::Fail("a request is not the stream of the pool's key");
+        }
+        if inner.key != expected[..32] || inner.bytes_since_reseed != len {
+            return TestResult::Fail("a request did not leave the next key behind");
+        }
+        let mut next = [0u8; 160];
+        inner.fill(&mut next[..len]);
+        if len >= 31 && next[..len] == out[..len] {
+            return TestResult::Fail("two requests are alike");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_every_request_replaces_the_key);
+
+/// Two pools in the same state part with the first input that one of them takes.
+fn csprng_copies_part_with_new_input() -> TestResult {
+    let (mut one, mut two) = (CsprngInner::uninit(), CsprngInner::uninit());
+    one.seed(&[0x17; 32]);
+    two.seed(&[0x17; 32]);
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    one.fill(&mut a);
+    two.fill(&mut b);
+    if a != b {
+        return TestResult::Fail("fixture: the pools were not alike");
+    }
+    one.mix(&[1; 32]);
+    one.fill(&mut a);
+    two.fill(&mut b);
+    if a == b {
+        return TestResult::Fail("new input did not change the output");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_copies_part_with_new_input);
+
+/// `crng_reseed_interval`: a second at first, then half the uptime, and a minute
+/// once the machine has been up for two.
+fn csprng_seed_gets_a_minute_old() -> TestResult {
+    const S: u64 = 1_000_000_000;
+    let expected = [
+        (0, S),
+        (S, S),
+        (10 * S, 5 * S),
+        (119 * S, 119 * S / 2),
+        (120 * S, 60 * S),
+        (1 << 50, 60 * S),
+    ];
+    if expected
+        .iter()
+        .any(|&(uptime, interval)| reseed_interval_ns(uptime) != interval)
+    {
+        return TestResult::Fail("the reseed interval is not Linux's");
+    }
+    let mut state = PoolState::uninit();
+    state.install(&[0x33; 32], SeedClass::SeedGrade);
+    state.seeded_at_ns = 1_000 * S;
+    if state.seed_is_old(1_060 * S - 1) || !state.seed_is_old(1_060 * S) {
+        return TestResult::Fail("a seed is not renewed after a minute");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_seed_gets_a_minute_old);
+
+/// A reseed on demand works on a seeded pool only, and leaves its class alone.
+fn csprng_reseed_on_demand() -> TestResult {
+    init_csprng();
+    let class = seed_class();
+    if reseed().is_ok() != class.is_some() || seed_class() != class {
+        return TestResult::Fail("reseed on demand disagrees with the state of the pool");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_reseed_on_demand);
+
+/// What is written to `/dev/random` goes into the input of the next seed.
+fn csprng_takes_in_what_is_written() -> TestResult {
+    let before = hwrng_input::digest();
+    add_uncredited(&[0x5a; 600]);
+    if hwrng_input::digest() == before {
+        return TestResult::Fail("written bytes did not reach the input");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_takes_in_what_is_written);

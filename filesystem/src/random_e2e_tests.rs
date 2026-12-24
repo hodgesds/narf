@@ -176,9 +176,9 @@ kernel_test_in!("filesystem/random_e2e", smoke_rand_random_read_32bytes);
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 5 — No two reads from /dev/urandom return identical bytes
 //
-// The ChaCha20 counter advances by 1 block (64 bytes) per call; two
-// successive 32-byte reads draw from different blocks.  The probability of
-// collision is astronomically small (2^-256).
+// Every call leaves a new key in the pool; two successive 32-byte reads
+// come from different streams.  The probability of collision is
+// astronomically small (2^-256).
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn smoke_rand_two_reads_differ() -> TestResult {
@@ -562,7 +562,7 @@ kernel_test_in!("filesystem/random_e2e", smoke_rand_read_after_reseed_valid);
 //
 // DevRandom is a zero-size struct; each call to DevDir::lookup returns a
 // fresh Arc<DevRandom>.  All three readers share the global POOL lock.
-// Because each read advances the ChaCha20 counter, consecutive reads from
+// Because each read takes a new ChaCha20 key, consecutive reads from
 // different handles will be distinct.
 //
 // Linux ref: drivers/char/random.c — /dev/urandom supports concurrent
@@ -684,9 +684,9 @@ kernel_test_in!("filesystem/random_e2e", smoke_rand_lcg_dead_code_removed);
 // ══════════════════════════════════════════════════════════════════════════
 // The unseeded pool must never reach a reader.
 //
-// `CsprngInner::uninit()` zeroes the whole ChaCha20 state — including the
-// constants `seed()` installs — so an unseeded pool does not merely emit a
-// computable keystream, it emits ALL ZEROS. `init_csprng` had no caller outside
+// `CsprngInner::uninit()` once zeroed the whole ChaCha20 state — including the
+// constants `seed()` installed — so an unseeded pool did not merely emit a
+// computable keystream, it emitted ALL ZEROS. `init_csprng` had no caller outside
 // the tests (devfs's doc claimed kernel init made one), `fill` consulted
 // `needs_reseed()` but never `CSPRNG_SEEDED`, and `needs_reseed` is false
 // until 1 MiB has been drawn. So a real boot served that fixed keystream to

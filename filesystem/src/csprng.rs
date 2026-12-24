@@ -9,22 +9,20 @@
 //!
 //! # Design
 //!
-//! ```text
-//! Csprng {
-//!     state: [u32; 16],          // ChaCha20 key-stream state (key + nonce + counter)
-//!     key:   [u8; 32],           // Current 256-bit ChaCha20 key
-//!     nonce: [u8; 12],           // 96-bit nonce (bytes 0..8 = boot entropy, 8..12 = 0)
-//!     counter: u64,              // 64-bit block counter (split across state[12..13])
-//!     bytes_since_reseed: usize, // bytes generated since last reseed
-//! }
-//! ```
+//! The pool is one 256-bit ChaCha20 key. Every request takes a block of the
+//! key's stream under the lock: its first half is the next key, and the rest,
+//! with the blocks that follow, is what the request gets, made after the lock
+//! is dropped ([`Stream`]). So the lock is held for one block whatever the size
+//! of the request, and what is left in memory after it says nothing about its
+//! bytes or earlier ones (Linux `crng_fast_key_erasure`).
 //!
 //! The pool is seeded from hardware entropy through `narf-crypto`'s
 //! entropy surface — the tree has exactly one entropy truth, and it is
-//! not probed privately here (issue #1026). Reseeding occurs
-//! automatically after every `RESEED_THRESHOLD` bytes; on each reseed
-//! another 32 bytes of hardware entropy are mixed in via XOR into the
-//! key material.
+//! not probed privately here (issue #1026). It is seeded again after a
+//! minute, sooner in the first two minutes (`crng_reseed_interval`), and after
+//! `RESEED_THRESHOLD` bytes; on each reseed another 32 bytes of hardware
+//! entropy are mixed in via XOR into the key. Linux's work item reseeds on
+//! time; here the first request after that does.
 //!
 //! # Seed discipline — the floor (issue #1026)
 //!
@@ -96,13 +94,11 @@
 //!   call until the CRNG initialises and `-EAGAIN` only a
 //!   `GRND_NONBLOCK` one; NARF syscall handlers have no readiness
 //!   source to park on, so both take `-EAGAIN` (the same failure mode
-//!   the compat read paths use). `GRND_INSECURE` waives blocking, not
-//!   provenance: it is served from the seeded pool like any other
-//!   request and takes the same `-EAGAIN` while unseeded — there is
-//!   no partial-entropy pool state to honour it with. On any machine
-//!   with a hardware RNG the pool seeds at `Stage::Subsys` init, long
-//!   before userspace runs, so the refusal window is "hardware with
-//!   no RNG source", not "early boot".
+//!   the compat read paths use). `GRND_INSECURE` waives the wait, as in
+//!   Linux: it is served by [`fill`], while unseeded without a seed.
+//!   On any machine with a hardware RNG the pool seeds at
+//!   `Stage::Subsys` init, long before userspace runs, so the refusal
+//!   window is "hardware with no RNG source", not "early boot".
 //! - `/dev/random` and `/dev/urandom` reads fail with
 //!   `FsError::WouldBlock` (`EAGAIN`), and `RNDGETENTCNT` plus
 //!   `/proc/sys/kernel/random/entropy_avail` report the real pool
@@ -124,17 +120,17 @@
 //! # Thread safety
 //!
 //! The global pool is protected by an `IrqSafeSpinLock`. Each `fill`
-//! call locks, generates bytes, and unlocks. Entropy draws (which may
-//! spin in the RDSEED bounded-retry loop, and run the 90B startup
-//! test on first use) are performed with the pool lock **dropped**,
-//! exactly as the previous gather path did. This is safe from IRQ
-//! context because ChaCha20 is pure computation.
+//! call locks, takes a key, and unlocks before it generates bytes.
+//! Entropy draws (which may spin in the RDSEED bounded-retry loop, and
+//! run the 90B startup test on first use) are performed with the pool
+//! lock **dropped**, exactly as the previous gather path did. This is
+//! safe from IRQ context because ChaCha20 is pure computation.
 //!
 //! # Linux refs
 //!
-//! - `linux/drivers/char/random.c::extract_crng` — output path
+//! - `linux/drivers/char/random.c::crng_fast_key_erasure` — output path
 //! - `linux/drivers/char/random.c::crng_reseed` — reseed discipline
-//! - `linux/drivers/char/random.c::crng_init_one` — per-CPU init
+//! - `linux/drivers/char/random.c::crng_reseed_interval` — when it is due
 //! - `linux/lib/crypto/chacha20.c` — ChaCha20 block function
 //!
 //! GPL-2.0-or-later — NARF is GPL-2.0-or-later as of 2026-05-20.
@@ -142,12 +138,12 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use zeroize::Zeroize;
 
 // ── Reseed threshold ─────────────────────────────────────────────────────────
 //
-// Linux uses 32 MiB (CHACHA_KEY_SIZE * 1024 * 1024) before reseeding.
-// NARF uses 1 MiB — conservative for an embedded/microkernel context where
-// boot sessions are short and hardware entropy is abundant.
+// Linux reseeds on time alone (`reseed_interval_ns`). NARF does so after 1 MiB
+// of output as well.
 const RESEED_THRESHOLD: usize = 1024 * 1024; // 1 MiB
 
 /// After a failed reseed the pool keeps serving from its current key
@@ -165,124 +161,53 @@ const SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
 // ── Inner CSPRNG state ───────────────────────────────────────────────────────
 
 struct CsprngInner {
-    /// ChaCha20 state: [constants(4), key(8), counter_lo, counter_hi, nonce(2)]
-    /// Layout: state[12] = counter_lo u32, state[13] = counter_hi u32,
-    ///         state[14..16] = nonce[0..8] as 2× u32.
-    state: [u32; 16],
-    /// Raw key bytes; kept so we can XOR in new entropy on reseed.
+    /// The key of the next request's stream. No output was made with it yet.
     key: [u8; 32],
-    /// Raw nonce bytes (first 8 bytes from initial seed, last 4 = 0).
-    nonce: [u8; 12],
-    /// 64-bit block counter (spans state[12] + state[13]).
-    counter: u64,
-    /// Bytes generated since last (re)seed.
+    /// Bytes handed out since the last (re)seed.
     bytes_since_reseed: usize,
-    /// Keystream block buffer (one 64-byte ChaCha20 block).
-    block_buf: [u8; 64],
-    /// How many bytes of `block_buf` have been consumed already.
-    block_pos: usize,
 }
 
 impl CsprngInner {
     /// Construct an un-seeded inner state.  `seed` must be called before
-    /// any `fill` call produces meaningful output.
+    /// any `draw` call produces meaningful output.
     const fn uninit() -> Self {
         Self {
-            state: [0u32; 16],
             key: [0u8; 32],
-            nonce: [0u8; 12],
-            counter: 0,
             bytes_since_reseed: 0,
-            block_buf: [0u8; 64],
-            block_pos: 64, // force a block generation on first fill
         }
     }
 
-    /// (Re)seed from a 32-byte entropy buffer.
-    ///
-    /// On initial seeding:  install key, derive nonce from the last 8 bytes
-    /// of the entropy buffer. The counter starts at 0 (from `uninit`).
-    ///
-    /// On reseed: XOR the new entropy into the existing key (same discipline
-    /// as Linux's `crng_reseed` — mix, don't replace) and re-derive nonce from
-    /// the high 8 bytes.
-    ///
-    /// The block counter is **never reset here** — it only advances (via
-    /// `advance_counter`) and wraps at 2^64. Resetting it on reseed would, if
-    /// a reseed's fresh entropy happened to net no change to the key/nonce
-    /// (e.g. a hardware source that momentarily returns zeros), replay the
-    /// exact `(key, nonce, counter)` of a prior block and reproduce its
-    /// keystream — a keystream-reuse flaw. Keeping the counter monotonic means
-    /// post-reseed output can never collide with anything already emitted,
-    /// regardless of entropy quality.
+    /// (Re)seed from a 32-byte entropy buffer: XOR it into the key (same
+    /// discipline as Linux's `crng_reseed` — mix, don't replace). Every request
+    /// leaves a new key behind, so a source that momentarily returns zeros
+    /// repeats nothing.
     fn seed(&mut self, entropy: &[u8; 32]) {
-        // Mix new entropy into key via XOR.
-        for (k, &e) in self.key.iter_mut().zip(entropy.iter()) {
+        self.mix(entropy);
+        self.bytes_since_reseed = 0;
+    }
+
+    /// XOR `input` into the key, which is no reseed.
+    fn mix(&mut self, input: &[u8; 32]) {
+        for (k, &e) in self.key.iter_mut().zip(input.iter()) {
             *k ^= e;
         }
-        // Derive a fresh nonce from the last 8 bytes of the entropy buffer,
-        // XOR'd with the existing nonce (mix rather than replace).
-        for i in 0..8 {
-            self.nonce[i] ^= entropy[24 + i];
-        }
-        // Bytes 8..12 of nonce stay 0 (the ChaCha20 RFC nonce model uses
-        // a 96-bit nonce; we use the lower 64 bits for boot entropy and
-        // leave the upper 32 bits as 0 to keep counter-in-state clean).
-        self.bytes_since_reseed = 0;
-        self.block_pos = 64; // invalidate buffer
-        self.rebuild_state();
     }
 
-    /// Rebuild the ChaCha20 state from key/nonce/counter.
-    fn rebuild_state(&mut self) {
-        // Constants.
-        self.state[0] = SIGMA[0];
-        self.state[1] = SIGMA[1];
-        self.state[2] = SIGMA[2];
-        self.state[3] = SIGMA[3];
-        // Key (8 × u32 little-endian).
-        for i in 0..8 {
-            self.state[4 + i] = u32::from_le_bytes([
-                self.key[i * 4],
-                self.key[i * 4 + 1],
-                self.key[i * 4 + 2],
-                self.key[i * 4 + 3],
-            ]);
-        }
-        // Counter (64-bit split across words 12 + 13, little-endian).
-        self.state[12] = self.counter as u32;
-        self.state[13] = (self.counter >> 32) as u32;
-        // Nonce (words 14 + 15, 8 bytes total; last 4 bytes of nonce are 0).
-        self.state[14] =
-            u32::from_le_bytes([self.nonce[0], self.nonce[1], self.nonce[2], self.nonce[3]]);
-        self.state[15] =
-            u32::from_le_bytes([self.nonce[4], self.nonce[5], self.nonce[6], self.nonce[7]]);
-    }
-
-    /// Advance the counter and re-sync state words 12 + 13.
-    fn advance_counter(&mut self) {
-        self.counter = self.counter.wrapping_add(1);
-        self.state[12] = self.counter as u32;
-        self.state[13] = (self.counter >> 32) as u32;
+    /// `crng_fast_key_erasure`: the stream for a request of `len` bytes. The key
+    /// it runs on is gone from the pool afterwards.
+    fn draw(&mut self, len: usize) -> Stream {
+        let mut stream = Stream::new(&self.key);
+        stream.next_block();
+        self.key.copy_from_slice(&stream.block[..32]);
+        stream.block[..32].fill(0);
+        stream.pos = 32;
+        self.bytes_since_reseed = self.bytes_since_reseed.saturating_add(len);
+        stream
     }
 
     /// Fill `buf` with CSPRNG bytes.
     fn fill(&mut self, buf: &mut [u8]) {
-        let mut pos = 0;
-        while pos < buf.len() {
-            if self.block_pos >= 64 {
-                chacha20_block(&self.state, &mut self.block_buf);
-                self.advance_counter();
-                self.block_pos = 0;
-            }
-            let avail = 64 - self.block_pos;
-            let want = buf.len() - pos;
-            let n = avail.min(want);
-            buf[pos..pos + n].copy_from_slice(&self.block_buf[self.block_pos..self.block_pos + n]);
-            pos += n;
-            self.block_pos += n;
-        }
-        self.bytes_since_reseed += buf.len();
+        self.draw(buf.len()).fill(buf);
     }
 
     /// True iff the pool needs a reseed.
@@ -291,11 +216,64 @@ impl CsprngInner {
     }
 }
 
+/// The ChaCha20 stream one request is answered from. Wiped when it is done.
+struct Stream {
+    /// [constants(4), key(8), counter_lo, counter_hi, nonce(2)], the nonce 0:
+    /// no key is used twice.
+    state: [u32; 16],
+    block: [u8; 64],
+    /// How many bytes of `block` are used up.
+    pos: usize,
+}
+
+impl Stream {
+    fn new(key: &[u8; 32]) -> Self {
+        let mut state = [0u32; 16];
+        state[..4].copy_from_slice(&SIGMA);
+        for (word, bytes) in state[4..12].iter_mut().zip(key.chunks_exact(4)) {
+            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        Self {
+            state,
+            block: [0; 64],
+            pos: 64,
+        }
+    }
+
+    fn next_block(&mut self) {
+        chacha20_block(&self.state, &mut self.block);
+        self.pos = 0;
+        let (low, carry) = self.state[12].overflowing_add(1);
+        self.state[12] = low;
+        self.state[13] = self.state[13].wrapping_add(u32::from(carry));
+    }
+
+    fn fill(&mut self, mut buf: &mut [u8]) {
+        while !buf.is_empty() {
+            if self.pos == 64 {
+                self.next_block();
+            }
+            let count = buf.len().min(64 - self.pos);
+            let (now, later) = buf.split_at_mut(count);
+            now.copy_from_slice(&self.block[self.pos..self.pos + count]);
+            self.pos += count;
+            buf = later;
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.state.zeroize();
+        self.block.zeroize();
+    }
+}
+
 // ── ChaCha20 block function ──────────────────────────────────────────────────
 //
 // Cleanroom implementation from RFC 8439. This remains a private copy
 // rather than a re-export from narf-crypto: the pool is a persistent
-// key + monotonic-counter stream with XOR-mix reseeding — a different
+// key that every request replaces, with XOR-mix reseeding — a different
 // state model from narf-crypto's fresh-seed-per-fill streams — and
 // coupling the pool's state semantics to that API would blur both.
 // The algorithm is identical to narf_crypto::chacha20::chacha20_block,
@@ -377,6 +355,8 @@ fn chacha20_block(state: &[u32; 16], out: &mut [u8; 64]) {
         let val = x[i].wrapping_add(state[i]);
         out[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
     }
+    // The rounds can be undone, down to the key (`chacha_zeroize_state`).
+    x.zeroize();
 }
 
 // ── Seed classes and the draw discipline ─────────────────────────────────────
@@ -563,6 +543,20 @@ struct PoolState {
     /// `inner.bytes_since_reseed` value at which a failed reseed may
     /// be retried.
     reseed_blocked_until: usize,
+    /// When the pool was last seeded, or a reseed that was due was put off.
+    seeded_at_ns: u64,
+}
+
+/// `crng_reseed_interval`: how old a seed may get `uptime_ns` after boot. A
+/// minute, but at first a second and then half the uptime.
+fn reseed_interval_ns(uptime_ns: u64) -> u64 {
+    const SECOND: u64 = 1_000_000_000;
+    const INTERVAL: u64 = 60 * SECOND;
+    if uptime_ns >= 2 * INTERVAL {
+        INTERVAL
+    } else {
+        (uptime_ns / 2).max(SECOND)
+    }
 }
 
 impl PoolState {
@@ -572,7 +566,13 @@ impl PoolState {
             class: None,
             reseed_failures: 0,
             reseed_blocked_until: 0,
+            seeded_at_ns: 0,
         }
+    }
+
+    /// Whether the seed is too old at `now_ns`.
+    fn seed_is_old(&self, now_ns: u64) -> bool {
+        now_ns.saturating_sub(self.seeded_at_ns) >= reseed_interval_ns(now_ns)
     }
 
     /// A reseed is due when the byte threshold is reached and a
@@ -625,7 +625,8 @@ fn seed_pool(state: &mut PoolState, draws: SeedDraws<'_>) -> Result<SeedClass, C
 }
 
 /// Fill `buf` from a pool, seeding/reseeding from scripted draws as
-/// needed. Mirrors the global [`try_fill`] discipline exactly.
+/// needed. Mirrors the global [`try_fill`] discipline but for the age of the
+/// seed.
 fn fill_pool(
     state: &mut PoolState,
     draws: SeedDraws<'_>,
@@ -843,7 +844,11 @@ fn global_seed_attempt() -> Result<SeedClass, CsprngError> {
             // `hwrng_input`).
             device_input::fold_into_seed(&mut seed);
             hwrng_input::fold_into_seed(&mut seed);
-            POOL.lock().install(&seed, class);
+            {
+                let mut pool = POOL.lock();
+                pool.install(&seed, class);
+                pool.seeded_at_ns = narf_time::monotonic_ns();
+            }
             wipe(&mut seed);
             publish_class(class);
             Ok(class)
@@ -853,6 +858,7 @@ fn global_seed_attempt() -> Result<SeedClass, CsprngError> {
             match pool.class {
                 Some(class) => {
                     pool.note_reseed_failure();
+                    pool.seeded_at_ns = narf_time::monotonic_ns();
                     drop(pool);
                     log_reseed_failure_once();
                     Ok(class)
@@ -895,11 +901,55 @@ pub fn try_fill(buf: &mut [u8]) -> Result<(), CsprngError> {
     if buf.is_empty() {
         return Ok(());
     }
-    if !is_seeded() || POOL.lock().reseed_due() {
+    if !is_seeded() || reseed_due() {
         global_seed_attempt()?;
     }
-    POOL.lock().inner.fill(buf);
+    // The guard goes with the statement: the bytes are made without it.
+    let mut stream = POOL.lock().inner.draw(buf.len());
+    stream.fill(buf);
     Ok(())
+}
+
+/// `crng_reseed`: seed the pool again now, for one that may have been copied. The
+/// clocks and the input that has come in go into the key at once, whatever the
+/// pool's source gives then. An error while it was never seeded.
+pub fn reseed() -> Result<(), CsprngError> {
+    use narf_crypto::sha256::Sha256;
+    if !is_seeded() {
+        return Err(CsprngError::EntropyUnavailable);
+    }
+    let mut input = [0u8; 32];
+    device_input::fold_into_seed(&mut input);
+    let mut h = Sha256::new();
+    h.update(b"narf reseed");
+    h.update(&input);
+    h.update(&hwrng_input::digest());
+    h.update(&narf_time::monotonic_ns().to_le_bytes());
+    h.update(&narf_time::now_cycles().to_le_bytes());
+    h.update(&narf_time::wall::wall_offset_ns().to_le_bytes());
+    let mut mixed = h.finalize();
+    wipe(&mut input);
+    let class = {
+        let mut pool = POOL.lock();
+        pool.inner.mix(&mixed);
+        pool.class
+    };
+    wipe(&mut mixed);
+    if class != Some(SeedClass::HwRng) || hwrng_input::seed_ready() {
+        global_seed_attempt()?;
+    }
+    Ok(())
+}
+
+/// Whether the seeded pool is to be seeded again first. One that lives on a
+/// hardware RNG device waits until that has fed enough.
+fn reseed_due() -> bool {
+    let now = narf_time::monotonic_ns();
+    let (due, old, class) = {
+        let pool = POOL.lock();
+        (pool.reseed_due(), pool.seed_is_old(now), pool.class)
+    };
+    due || (old && (class != Some(SeedClass::HwRng) || hwrng_input::seed_ready()))
 }
 
 /// Fill `buf` whatever the state of the pool (`get_random_bytes`): from the
@@ -920,10 +970,10 @@ static UNSEEDED_CHAIN: IrqSafeSpinLock<[u8; 32]> = IrqSafeSpinLock::new([0; 32])
 
 /// Bytes for [`fill`] without a seed: a SHA-256 chain that takes
 /// in, for every 32 bytes, the clocks, the device timings and what the CPU's
-/// random instruction gives. No two answers are the same and none leads back
+/// random instruction gives, and what the hardware RNG and writers to
+/// `/dev/random` have put in. No two answers are the same and none leads back
 /// to an earlier one, but nothing here is credited or reaches the pool. The
-/// hardware RNG input is left alone: it is kept for the seed it is credited
-/// to.
+/// input itself is left for the seed it is credited to.
 #[cold]
 #[inline(never)]
 fn fill_unseeded(buf: &mut [u8]) {
@@ -938,6 +988,7 @@ fn fill_unseeded(buf: &mut [u8]) {
         h.update(&*chain);
         h.update(&cpu);
         h.update(&device_input::digest());
+        h.update(&hwrng_input::digest());
         h.update(&narf_time::monotonic_ns().to_le_bytes());
         h.update(&narf_time::now_cycles().to_le_bytes());
         // `random_init`'s `ktime_get_real`: two boots alike differ in it.
@@ -973,7 +1024,7 @@ pub use device_input::add_device_randomness;
 
 #[path = "csprng_hwrng_input.rs"]
 mod hwrng_input;
-pub use hwrng_input::{add_hwgenerator_randomness, hwrng_credit_bits};
+pub use hwrng_input::{add_hwgenerator_randomness, add_uncredited, hwrng_credit_bits};
 
 // ── Tests ────────────────────────────────────────────────────────────
 
