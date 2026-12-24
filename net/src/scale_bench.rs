@@ -499,7 +499,7 @@ fn tune_tcb(id: u32, iss: u32, irs: u32, mss: u16, rcvbuf: usize) {
         t.send_buf.unacked_head_seq = iss;
         t.irs = irs;
         t.rcv_nxt = irs;
-        t.rcv_wup = irs;
+        t.first_window_advertised();
         t.snd_wl1 = irs;
         t.snd_wl2 = iss;
         t.snd_wnd = 256 * 1024;
