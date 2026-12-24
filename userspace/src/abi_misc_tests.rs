@@ -417,13 +417,16 @@ fn smoke_abi_misc_ptrace_neg() -> TestResult {
         const GONE: u64 = 0xB5FD;
         crate::ptrace::ptrace_init();
         crate::task::release_task(GONE);
+        let _ = crate::task::Task::new_registered(GONE, GONE);
+        crate::task::mark_zombie(GONE);
         crate::handlers::__test_inject_parent_of(FAKE_TASK, GONE);
-        for _ in 0..2 {
-            if call(Syscall::Ptrace.raw(), a0(0)) != Some(0) {
-                return Err("ptrace TRACEME with an exiting parent must return 0");
-            }
+        let answers = [0; 2].map(|_| call(Syscall::Ptrace.raw(), a0(0)));
+        let traced = crate::ptrace::is_task_traced(FAKE_TASK);
+        crate::task::release_task(GONE);
+        if answers != [Some(0); 2] {
+            return Err("ptrace TRACEME with an exiting parent must return 0");
         }
-        if crate::ptrace::is_task_traced(FAKE_TASK) {
+        if traced {
             return Err("an exiting parent became the caller's tracer");
         }
         Ok(())

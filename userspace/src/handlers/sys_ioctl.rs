@@ -2926,10 +2926,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 Some(Err(narf_filesystem::FsError::Io(_))) => {
                     ctx.set_return(errno_ret(EIO));
                 }
-                // EUCLEAN and EBADMSG: FITRIM over damaged bitmaps.
+                // EUCLEAN and EBADMSG: FITRIM over damaged bitmaps. EBADF:
+                // what a FUSE server answers.
                 Some(Err(
                     e @ (narf_filesystem::FsError::Corrupted
-                    | narf_filesystem::FsError::BadChecksum),
+                    | narf_filesystem::FsError::BadChecksum
+                    | narf_filesystem::FsError::BadFd),
                 )) => {
                     ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
                 }
