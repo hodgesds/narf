@@ -2999,7 +2999,8 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::NoSpace) => ctx.set_return(errno_ret(28)),
         Err(narf_filesystem::FsError::NoDeviceAddress) => ctx.set_return(errno_ret(6)),
         // EMLINK, EADDRNOTAVAIL and EOPNOTSUPP: a device ioctl
-        // (`bond_do_ioctl`).
+        // (`bond_do_ioctl`). EOPNOTSUPP is also VHOST_SET_FEATURES with a bit
+        // that was not offered and VHOST_SET_MEM_TABLE with padding set.
         Err(narf_filesystem::FsError::TooManyLinks) => ctx.set_return(errno_ret(31)),
         Err(narf_filesystem::FsError::AddressNotAvailable) => ctx.set_return(errno_ret(99)),
         Err(narf_filesystem::FsError::OperationNotSupported) => {
@@ -3033,13 +3034,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // arm it would fold into the blanket -EINVAL below.
         Err(narf_filesystem::FsError::ArgumentListTooLong) => {
             ctx.set_return(errno_ret(E2BIG));
-        }
-        // VHOST_SET_FEATURES with a bit that was not offered, and
-        // VHOST_SET_MEM_TABLE with padding set.
-        Err(narf_filesystem::FsError::OperationNotSupported)
-            if matches!(cmd, 0x4008_af00 | 0x4008_af03) =>
-        {
-            ctx.set_return(errno_ret(EOPNOTSUPP));
         }
         Err(narf_filesystem::FsError::NotFound)
             if matches!(
