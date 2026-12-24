@@ -2479,6 +2479,41 @@ impl PhoenixColdBoot {
         );
         self.gfxoff.flush(&mut hw).await.map_err(Error::GfxOff)
     }
+    /// `amdgpu_ring_soft_recovery`: kill the waves of `vmid` until `done`, for
+    /// 10 ms at most, with GFX kept out of GFXOFF. True once `done`.
+    pub(crate) async fn soft_recovery(
+        &mut self,
+        vmid: u8,
+        done: impl Fn() -> bool,
+    ) -> Result<bool, Error> {
+        const DEADLINE_NS: u64 = 10_000_000; // linux: n/a (ktime_add_us(ktime_get(), 10000))
+        let gating = self.gating.as_mut().ok_or(Error::Unsupported)?;
+        let mut hw = Self::gc_power(
+            &mut self.smu,
+            self.banks,
+            self.authority,
+            self.gpu.regs,
+            self.cg_flags,
+        );
+        self.gfxoff.hold(&mut hw).await.map_err(Error::GfxOff)?;
+        let deadline = narf_time::monotonic_ns().saturating_add(DEADLINE_NS);
+        let result = loop {
+            if done() {
+                break Ok(true);
+            }
+            if narf_time::monotonic_ns() >= deadline {
+                break Ok(false);
+            }
+            // SAFETY: the coordinator owns GC, and the hold above keeps it
+            // powered.
+            if let Err(error) = unsafe { gating.kill_waves(vmid) }.await {
+                break Err(Error::ClockGating(error));
+            }
+            narf_scheduler::yield_now().await;
+        };
+        schedule(self.gfxoff.release().map_err(Error::GfxOff)?);
+        result
+    }
     /// Quiesce for a mode 2 reset: disable the IH rings. No client queues
     /// exist yet (no submitter), so there is nothing else to park. The
     /// coordinator is spent after [`Self::mode2_reset`]; the platform must

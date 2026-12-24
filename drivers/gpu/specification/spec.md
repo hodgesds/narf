@@ -16714,8 +16714,15 @@ Unregister, cancellation and the hang watcher wake API waiters with errors
 while unconfirmed hardware resources remain retained. The watcher acts on a
 ring whose oldest job is pending for 10 seconds. `ring_fault(ring)`
 (`drm_sched_fault`) makes it act on that job at once, and on nothing if the
-ring runs no job. `request_reset()` asks for a reset with no job to blame. In
-each case the watcher withdraws the queues and runs
+ring runs no job. The watcher first kills the waves of the job's VMID for 10 ms
+at most (`soft_recover`, `amdgpu_ring_soft_recovery`). If the job's fence then
+signals, that job alone ends with `TimedOut` and all others go on.
+LINUX-GAP: Linux resets the hung queue alone through MES
+(`gfx_v11_0_reset_kgq`, `gfx_v11_0_reset_kcq`) and runs the other contexts'
+jobs again. That replaced soft recovery on GC 11 in Linux 6.17. Until it exists
+here a halted command processor, as after a bad opcode, needs a reset of the
+whole GPU, which cancels every unfinished job. `request_reset()` asks for a
+reset with no job to blame. For both the watcher withdraws the queues and runs
 `amdgpu_platform::recover()`, at most three times per boot, the budget Navi22
 and Raphael have (`claim_automatic_recovery`). With `amdgpu.gpu_recovery=0`,
 after the budget or after a failed reset the queues stay withdrawn, one line

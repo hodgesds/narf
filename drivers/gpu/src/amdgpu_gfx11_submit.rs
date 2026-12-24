@@ -1190,6 +1190,14 @@ impl Navi31Submitter {
                             hw as u32,
                             vmid,
                         );
+                        if crate::out_of_line::boxed!(engine.soft_recover(ring, ticket, vmid)).await
+                        {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "amdgpu: Phoenix client ring {ring} hung, but soft recovered"
+                            );
+                            continue;
+                        }
                         engine.jobs.lock().hang(ring);
                         let _ = writeln!(
                             narf_console::Writer,
@@ -1206,6 +1214,39 @@ impl Navi31Submitter {
                 return;
             }
         });
+    }
+    /// `amdgpu_job_timedout`'s step before a reset: kill the waves of the hung
+    /// job, so it alone fails and every other one goes on. False if its fence
+    /// does not signal, as when the command processor itself stopped.
+    /// Linux did this for GC 11 until its per-queue reset replaced it.
+    /// LINUX-GAP: that reset (`gfx_v11_0_reset_kgq`, `gfx_v11_0_reset_kcq`) is
+    /// missing here, so this step stands in for it.
+    async fn soft_recover(&self, ring: usize, ticket: u64, vmid: u8) -> bool {
+        if self.die != Gfx11Die::Phoenix
+            || vmid == 0
+            || !crate::amdgpu_platform::gpu_recovery_enabled()
+        {
+            return false;
+        }
+        let mut owner = crate::amdgpu_platform::graphics_owner().await;
+        let Some(boot) = owner.get_phoenix() else {
+            return false;
+        };
+        {
+            let mut jobs = self.jobs.lock();
+            if jobs.oldest(ring).is_none_or(|(oldest, _)| oldest != ticket) {
+                return true;
+            }
+            // The job reports the timeout once its fence signals.
+            jobs.time_out(ring);
+        }
+        let done = || {
+            let _ = self.progress_ring(ring);
+            self.jobs.lock().retired(ticket)
+        };
+        let recovered = matches!(boot.soft_recovery(vmid, done).await, Ok(true));
+        crate::amdgpu_fence_navi22::notify_all();
+        recovered
     }
     /// Reset the GPU after these queues failed, under the per-boot budget that
     /// Navi22 and Raphael have: each reset keeps the memory of the owner it

@@ -178,6 +178,7 @@ pub(crate) const CP_INT_CNTL_RING0: Reg = reg(Block::Gc0, 0x1e0a);
 pub(crate) const SDMA0_RLC_CGCG_CTRL: Reg = reg(Block::Gc0, 0x005c);
 // linux-lit: 0x065c=regSDMA1_RLC_CGCG_CTRL@gc1100
 pub(crate) const SDMA1_RLC_CGCG_CTRL: Reg = reg(Block::Gc0, 0x065c);
+pub(crate) const SQ_CMD: Reg = reg(Block::Gc0, 0x111b); // linux-lit: 0x111b=regSQ_CMD@gc1100
 pub(crate) const RLC_SAFE_MODE: Reg = reg(Block::Gc1, 0x0980); // linux-lit: 0x0980=regRLC_SAFE_MODE@gc1100
 pub(crate) const RLC_CNTL: Reg = reg(Block::Gc1, 0x4c00); // linux-lit: 0x4c00=regRLC_CNTL@gc1100
                                                           // linux-lit: 0x4c48=regRLC_CGTT_MGCG_OVERRIDE@gc1100
@@ -233,6 +234,10 @@ const WPTR_POLL_IDLE: u32 = 0x0100 | 0x0090 << 16;
 const GUI_IDLE_INTERRUPTS: u32 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21);
 // linux: SDMA0_RLC_CGCG_CTRL__CGCG_INT_ENABLE_MASK@gc1100
 const SDMA_CGCG_INT_ENABLE: u32 = 1 << 1;
+const SQ_CMD_CMD_SHIFT: u32 = 0x0; // linux: SQ_CMD__CMD__SHIFT@gc1100
+const SQ_CMD_MODE_SHIFT: u32 = 0x4; // linux: SQ_CMD__MODE__SHIFT@gc1100
+const SQ_CMD_CHECK_VMID_SHIFT: u32 = 0x7; // linux: SQ_CMD__CHECK_VMID__SHIFT@gc1100
+const SQ_CMD_VM_ID_SHIFT: u32 = 0x1c; // linux: SQ_CMD__VM_ID__SHIFT@gc1100
 /// `adev->usec_timeout` (AMDGPU_MAX_USEC_TIMEOUT): the RLC safe-mode wait.
 const SAFE_MODE_TIMEOUT_MS: u64 = 100; // linux: AMDGPU_MAX_USEC_TIMEOUT / 1000
 /// `amdgpu_gfx_rlc_enter_safe_mode` enters only with one of these.
@@ -452,6 +457,24 @@ impl<I: Io> Engine<I> {
         result??;
         exit
     }
+    /// `gfx_v11_0_ring_soft_recovery`: inside RLC safe mode, kill (CMD 3) the
+    /// waves of `vmid` on every shader engine (MODE 1).
+    async fn kill_waves(&mut self, vmid: u8) -> Result<(), Error> {
+        self.enter_safe_mode().await?;
+        let killed = self.access(|s| {
+            s.wr(
+                SQ_CMD,
+                // linux-lit: 0x03=SQ_CMD.CMD kill; 0x01=SQ_CMD.MODE broadcast
+                0x03 << SQ_CMD_CMD_SHIFT
+                    | 0x01 << SQ_CMD_MODE_SHIFT
+                    | 1 << SQ_CMD_CHECK_VMID_SHIFT
+                    | u32::from(vmid & 0xf) << SQ_CMD_VM_ID_SHIFT,
+            )
+        });
+        let exit = self.exit_safe_mode();
+        killed?;
+        exit
+    }
     async fn set_clockgating(&mut self, gate: bool) -> Result<(), Error> {
         if self.state == State::Failed {
             return Err(Error::Failed);
@@ -667,6 +690,13 @@ impl Gating {
     /// else programs the RLC concurrently.
     pub async unsafe fn set_clockgating(&mut self, gate: bool) -> Result<(), Error> {
         self.engine.set_clockgating(gate).await
+    }
+    /// Kill the waves of `vmid`, a client VMID whose job hangs.
+    ///
+    /// # Safety
+    /// As [`Self::set_clockgating`].
+    pub async unsafe fn kill_waves(&mut self, vmid: u8) -> Result<(), Error> {
+        self.engine.kill_waves(vmid).await
     }
 }
 
