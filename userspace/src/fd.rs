@@ -2363,11 +2363,13 @@ pub(crate) fn close_files(task: u64, closed: Vec<ClosedFile>) {
         // Closed even if the flush fails; only close(2) reports that.
         let _ = filp_close(task, file);
     }
+    crate::socket::collect_if_needed();
 }
 
 /// `filp_close`: tell the filesystem (`->flush`), drop the table's POSIX record
 /// locks on the file, and drop the description, which releases the file if it
-/// was the last reference. The result is the flush's.
+/// was the last reference. The result is the flush's. The caller has to call
+/// [`crate::socket::collect_if_needed`] after the last file it closes.
 pub(crate) fn filp_close(task: u64, file: ClosedFile) -> Result<(), FsError> {
     let flushed = if file.path_only || !file.ops.has_flush() {
         Ok(())
@@ -2388,6 +2390,7 @@ fn close_files_deferred(task: u64, closed: Vec<ClosedFile>) {
     for file in plain {
         release_closed(task, file);
     }
+    crate::socket::collect_if_needed();
     if flush.is_empty() {
         return;
     }
@@ -2396,6 +2399,7 @@ fn close_files_deferred(task: u64, closed: Vec<ClosedFile>) {
             let _ = file.ops.flush(file.owner).await;
             release_closed(task, file);
         }
+        crate::socket::collect_if_needed();
     });
 }
 
@@ -2409,6 +2413,7 @@ fn release_closed(task: u64, file: ClosedFile) {
         locks::remove_posix(locks::FileKey::of(&file.ops), file.owner);
     }
     release_registration(task, &file.ops);
+    crate::socket::note_close(&file.ops);
     // `__fput` drops the description's locks before it calls `->release`.
     drop(file.description);
     drop(file.ops);

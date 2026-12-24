@@ -15,7 +15,9 @@ pub(crate) fn sys_close(ctx: &mut dyn TrapContext) {
         return;
     };
     // `SYSCALL_DEFINE1(close)` returns what `filp_flush` did.
-    ctx.set_return(match fd::filp_close(task, file) {
+    let closed = fd::filp_close(task, file);
+    crate::socket::collect_if_needed();
+    ctx.set_return(match closed {
         Ok(()) => SyscallReturn::ok(0),
         Err(error) => errno_ret(copy_fs_errno(error)),
     });

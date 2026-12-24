@@ -30,9 +30,13 @@ pub(crate) enum Counted {
     /// Siginfos that wait in a queue and POSIX timers, against
     /// RLIMIT_SIGPENDING.
     Signals,
+    /// Files sent over AF_UNIX and not received yet, against RLIMIT_NOFILE.
+    /// Linux has this in `struct user_struct` (`unix_inflight`), a user's in
+    /// all namespaces, so it is counted in the initial one.
+    RightsInFlight,
 }
 
-const COUNTED: usize = 2;
+const COUNTED: usize = 3;
 
 /// A limit for each [`Counted`]. `i64::MAX` is none.
 pub(crate) type Limits = [i64; COUNTED];
@@ -211,7 +215,7 @@ fn smoke_ucounts_count_per_user_and_namespace() -> TestResult {
     let owner = Ucounts::of(0, 990_001, None);
     let above = Arc::new(Above {
         owner: owner.clone(),
-        limits: [i64::MAX, 3],
+        limits: [i64::MAX, 3, i64::MAX],
     });
     let inside = Ucounts::of(NS, 990_001, Some(&above));
     let other = Ucounts::of(NS, 990_002, Some(&above));
