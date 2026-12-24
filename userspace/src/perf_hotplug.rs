@@ -100,12 +100,8 @@ fn leave_counters(_: u64) -> u64 {
         return cross_cpu::AGAIN;
     }
     drop(contexts);
-    let orphans = core::mem::replace(&mut *ORPHANED_COUNTERS[cpu].lock(), [None; ORPHAN_SLOTS]);
-    cross_cpu::in_interrupt(|| {
-        for counter in orphans.into_iter().flatten() {
-            release_local_counter(counter);
-        }
-    });
+    #[cfg(target_arch = "x86_64")]
+    release_orphans(cpu);
     0
 }
 

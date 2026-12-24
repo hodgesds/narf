@@ -37,7 +37,6 @@ use narf_arch::x86_64::pmu as counter;
 pub(super) use counter::in_interrupt;
 
 /// The function did its work.
-#[cfg(target_arch = "x86_64")]
 const DONE: u64 = 0;
 /// `-EAGAIN`: a lock was taken, and nothing has changed. No function answers
 /// with this value otherwise.
@@ -71,24 +70,21 @@ pub(super) fn until(mut step: impl FnMut() -> bool) {
 }
 
 /// Work for the CPU that has one of an event's counters.
-#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 pub(super) enum EventOp {
-    /// `__perf_event_read`: add what the counter counted to the event's count.
+    /// `__perf_event_read`: bring what the event has counted up to date.
     Fold,
     /// `__perf_event_disable` of an event that is off by now: it leaves its
     /// counter, and a leader takes its group along.
     SchedOut,
 }
 
-#[cfg(target_arch = "x86_64")]
 struct EventCall {
     event: *const PerfEventFile,
     op: EventOp,
 }
 
 /// `event_function`.
-#[cfg(target_arch = "x86_64")]
 fn event_function(arg: u64) -> u64 {
     // SAFETY: `event_function_call` keeps the value until its call returns, and
     // a call that it gives up is never made.
@@ -112,7 +108,6 @@ fn event_function(arg: u64) -> u64 {
 
 /// `event_function_call`: do `op` for `event` on `cpu`. An error means that it
 /// was not done and will not be.
-#[cfg(target_arch = "x86_64")]
 pub(super) fn event_function_call(
     cpu: usize,
     event: &PerfEventFile,
@@ -123,12 +118,14 @@ pub(super) fn event_function_call(
 }
 
 /// A counter that its event has left already, still on its CPU.
+#[cfg(target_arch = "x86_64")]
 struct LeftCounter {
     event: *const PerfEventFile,
     slot: Slot<ArchCounter>,
 }
 
 /// Stop the counter, add what it counted to the event and give it back.
+#[cfg(target_arch = "x86_64")]
 fn retire_here(arg: u64) -> u64 {
     // SAFETY: `retire_on` keeps the value until its call returns, and a call
     // that it gives up is never made.
@@ -143,6 +140,7 @@ fn retire_here(arg: u64) -> u64 {
 /// [`PerfEventFile::retire_slot`] of a counter that `event` had on `cpu`, there.
 /// For any context but an NMI: `cpu` takes no lock for it that the caller can
 /// have.
+#[cfg(target_arch = "x86_64")]
 pub(super) fn retire_on(cpu: usize, event: &PerfEventFile, slot: Slot<ArchCounter>) {
     let left = LeftCounter { event, slot };
     if call_on_cpu(cpu as u32, retire_here, core::ptr::from_ref(&left) as u64).is_err() {
@@ -151,6 +149,14 @@ pub(super) fn retire_on(cpu: usize, event: &PerfEventFile, slot: Slot<ArchCounte
         clear_active_sample(cpu, sample_slot_of(&slot.counter), event);
         abandon_counter(cpu, slot.counter);
     }
+}
+
+/// [`PerfEventFile::retire_slot`] of a counter that `event` had on `cpu`. An
+/// arm64 counter stops and is given back on its CPU from wherever this is
+/// called, and if that CPU does not answer, its next owner stops it.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn retire_on(cpu: usize, event: &PerfEventFile, slot: Slot<ArchCounter>) {
+    event.retire_slot(cpu, slot);
 }
 
 /// `perf_events_lapic_init` on this CPU: overflows interrupt through `vector`, or
@@ -278,7 +284,7 @@ pub(super) fn probe_counter(
 
 /// Whether a read and a disable of `event`, which has no counter, leave it alone
 /// while something has it locked, and go through when nothing has.
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+#[cfg(feature = "kernel-test")]
 pub(super) fn locked_event_is_left_alone(event: &PerfEventFile) -> bool {
     let cpu = narf_lib::percpu::current_cpu();
     let locked = event.sched.lock();
