@@ -925,9 +925,37 @@ kernel_test_in!(
     smoke_btrfs_fsync_falls_back_when_the_log_runs_out_of_metadata_space
 );
 
+/// Log `file` with an index item of its directory `root` beside it, as Linux
+/// logs a directory: beyond what the read-write gate has replayed.
+fn log_a_directory_index(
+    vol: &Vol,
+    root: &Arc<dyn DirOps>,
+    file: &Arc<dyn FileOps>,
+) -> Result<(), &'static str> {
+    let (fs_root, _) = vol.fs_tree_root();
+    let index = poll_once(btree::collect_for(
+        &**vol,
+        fs_root,
+        root.ino(),
+        format::DIR_INDEX_KEY,
+    ))
+    .and_then(|r| r.ok())
+    .and_then(|items| items.into_iter().next())
+    .ok_or("the directory has no index item")?;
+    let key = BtrfsKey::new(file.ino(), format::INODE_ITEM_KEY, 0);
+    let inode = poll_once(btree::find_item(&**vol, fs_root, &key))
+        .and_then(|r| r.ok())
+        .flatten()
+        .ok_or("inode item missing")?;
+    match poll_once(crate::write::write_log(vol, &[(key, inode), index])) {
+        Some(Ok(())) => Ok(()),
+        _ => Err("write_log failed"),
+    }
+}
+
 /// A log this driver wrote passes the read-write gate (it is replayed in
-/// full); one holding a directory's entries, which only Linux writes, keeps
-/// the mount read-only with the log in place.
+/// full); one holding a directory's entries, which only Linux writes, does
+/// not.
 fn gate_admits_replayable_logs_only() -> Result<(), &'static str> {
     let device = writable_sparse(FIXTURE_FST_SPARSE);
     let vol = mount(&device)?;
@@ -941,39 +969,18 @@ fn gate_admits_replayable_logs_only() -> Result<(), &'static str> {
     let probe = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
     if !matches!(
         poll_once(crate::write::log_replay::replayable(&probe)),
-        Some(true)
+        Some(Ok(()))
     ) {
         return Err("a log written by fsync is not judged replayable");
     }
     drop(probe);
 
-    // The same file's log with a directory index beside it.
-    let (fs_root, _) = vol.fs_tree_root();
-    let index = poll_once(btree::collect_for(
-        &*vol,
-        fs_root,
-        root.ino(),
-        format::DIR_INDEX_KEY,
-    ))
-    .and_then(|r| r.ok())
-    .and_then(|items| items.into_iter().next())
-    .ok_or("the directory has no index item")?;
-    let key = BtrfsKey::new(file.ino(), format::INODE_ITEM_KEY, 0);
-    let inode = poll_once(btree::find_item(&*vol, fs_root, &key))
-        .and_then(|r| r.ok())
-        .flatten()
-        .ok_or("inode item missing")?;
-    if !matches!(
-        poll_once(crate::write::write_log(&vol, &[(key, inode), index])),
-        Some(Ok(()))
-    ) {
-        return Err("write_log failed");
-    }
+    log_a_directory_index(&vol, &root, &file)?;
     let image = crash_image(&device);
     let probe = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
     if !matches!(
         poll_once(crate::write::log_replay::replayable(&probe)),
-        Some(false)
+        Some(Err(FsError::Unsupported))
     ) {
         return Err("a log with directory items is judged replayable in full");
     }
@@ -1364,7 +1371,7 @@ fn gate_refuses_a_log_with_an_extref() -> Result<(), &'static str> {
     let probe = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
     if !matches!(
         poll_once(crate::write::log_replay::replayable(&probe)),
-        Some(false)
+        Some(Err(FsError::Unsupported))
     ) {
         return Err("a log with an extref the tree lacks is judged replayable");
     }
@@ -1384,7 +1391,8 @@ kernel_test_in!(
 fn gate_admits(device: &Arc<WritableSparseDevice>) -> Result<bool, &'static str> {
     let image = crash_image(device);
     let probe = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
-    poll_once(crate::write::log_replay::replayable(&probe)).ok_or("the gate did not finish")
+    let verdict = poll_once(crate::write::log_replay::replayable(&probe));
+    Ok(verdict.ok_or("the gate did not finish")?.is_ok())
 }
 
 /// The read-write gate refuses a log naming a data extent that cannot be
@@ -1452,6 +1460,28 @@ kernel_test_in!(
     smoke_btrfs_rw_gate_refuses_a_log_with_an_impossible_extent
 );
 
+/// Make the log tree `device` names loop: the log-root tree's leaf becomes a
+/// node at level 1 whose one pointer, under the leaf's first key, names the
+/// node itself.
+fn make_the_log_loop(vol: &Vol, device: &WritableSparseDevice) -> Result<(), &'static str> {
+    let addr = log_root(device);
+    let mut node = poll_once(vol.read_node(addr))
+        .and_then(|r| r.ok())
+        .ok_or("the log root did not read")?;
+    let gen = format::le64(&node, 80).map_err(|_| "node header short")?;
+    node[96..100].copy_from_slice(&1u32.to_le_bytes()); // nritems
+    node[100] = 1; // level
+    let pointer = btree::HEADER_SIZE + 17; // past the key
+    node[pointer..pointer + 8].copy_from_slice(&addr.to_le_bytes());
+    node[pointer + 8..pointer + 16].copy_from_slice(&gen.to_le_bytes());
+    crate::write::stamp_node(&mut node, addr, gen, vol.csum_type())
+        .map_err(|_| "the node was not stamped")?;
+    match poll_once(vol.write_node(addr, &node)) {
+        Some(Ok(())) => Ok(()),
+        _ => Err("the node was not written"),
+    }
+}
+
 /// The read-write gate refuses a log tree with a block that is its own
 /// child, and finishes.
 fn gate_refuses_a_log_tree_with_a_loop() -> Result<(), &'static str> {
@@ -1466,23 +1496,7 @@ fn gate_refuses_a_log_tree_with_a_loop() -> Result<(), &'static str> {
         return Err("a log written by fsync is not judged replayable");
     }
 
-    // The log-root tree's leaf becomes a node at level 1 whose one pointer,
-    // under the leaf's first key, names the node itself.
-    let addr = log_root(&device);
-    let mut node = poll_once(vol.read_node(addr))
-        .and_then(|r| r.ok())
-        .ok_or("the log root did not read")?;
-    let gen = format::le64(&node, 80).map_err(|_| "node header short")?;
-    node[96..100].copy_from_slice(&1u32.to_le_bytes()); // nritems
-    node[100] = 1; // level
-    let pointer = btree::HEADER_SIZE + 17; // past the key
-    node[pointer..pointer + 8].copy_from_slice(&addr.to_le_bytes());
-    node[pointer + 8..pointer + 16].copy_from_slice(&gen.to_le_bytes());
-    crate::write::stamp_node(&mut node, addr, gen, vol.csum_type())
-        .map_err(|_| "the node was not stamped")?;
-    if !matches!(poll_once(vol.write_node(addr, &node)), Some(Ok(()))) {
-        return Err("the node was not written");
-    }
+    make_the_log_loop(&vol, &device)?;
     if gate_admits(&device)? {
         return Err("a log tree with a loop is judged replayable");
     }
@@ -1495,6 +1509,198 @@ fn smoke_btrfs_rw_gate_refuses_a_log_tree_with_a_loop() -> TestResult {
 kernel_test_in!(
     "drivers/fs/btrfs/treelog",
     smoke_btrfs_rw_gate_refuses_a_log_tree_with_a_loop
+);
+
+/// `mount(2)` of `device`, under `narf.disks=root-rw` or without a policy.
+fn mount_as(
+    device: &Arc<WritableSparseDevice>,
+    root_rw: bool,
+    read_only: bool,
+) -> Result<Vol, FsError> {
+    use narf_block::disk_policy::{DiskPolicy, __set_policy_for_test};
+    let source = device.clone() as Arc<dyn narf_block::BlockDeviceSync>;
+    let members = alloc::vec![narf_block::SyncBlock::new(source.clone())];
+    __set_policy_for_test(root_rw.then_some(DiskPolicy::RootRw));
+    let mounted = poll_once(crate::registry::mount(&source, members, None, read_only));
+    __set_policy_for_test(None);
+    mounted.unwrap_or(Err(FsError::Busy))
+}
+
+/// A read-write mount whose log cannot be replayed fails with the reason,
+/// as on Linux (`btrfs_replay_log`), and not with EROFS, after which
+/// `mount(8)` would mount the filesystem read-only without its last
+/// `fsync`s. It writes nothing, and the log stays.
+fn mount_fails_for_a_log_it_cannot_replay() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_LAPTOP_SPARSE);
+    let vol = mount(&device)?;
+    let root = vol.root();
+    let file = create(&root, "logged.bin")?;
+    put(&file, 0, b"committed")?;
+    sync(&vol)?;
+    put(&file, 0, b"fsynced!!")?;
+    fsync(&file)?;
+
+    // The log fsync wrote is replayed under either policy.
+    for root_rw in [false, true] {
+        let image = crash_image(&device);
+        let vol = mount_as(&image, root_rw, false).map_err(|_| "a good log failed the mount")?;
+        if vol.is_read_only() || log_root(&image) != 0 {
+            return Err("a good log was not replayed");
+        }
+        holds(&vol, &lookup(&vol, "logged.bin")?, b"fsynced!!")?;
+    }
+
+    // A log tree that loops, and one with items the gate has not replayed
+    // (`write_log` commits what is open before it writes that one).
+    make_the_log_loop(&vol, &device)?;
+    let looped = crash_image(&device);
+    log_a_directory_index(&vol, &root, &file)?;
+    let directory = crash_image(&device);
+    for (image, root_rw, want, committed) in [
+        (&looped, false, FsError::InvalidData, b"committed"),
+        (&looped, true, FsError::InvalidData, b"committed"),
+        (&directory, true, FsError::Unsupported, b"fsynced!!"),
+    ] {
+        let named = log_root(image);
+        let before = image.overlay.lock().clone();
+        match mount_as(image, root_rw, false) {
+            Err(error) if error == want => {}
+            Err(_) => return Err("the mount failed with the wrong error"),
+            Ok(_) => return Err("a log that cannot be replayed did not fail the mount"),
+        }
+        if *image.overlay.lock() != before || named == 0 || log_root(image) != named {
+            return Err("the failed mount wrote to the device");
+        }
+        let reason = alloc::format!("fsync log tree at {named:#x}; it was not replayed");
+        if !crate::rw_gate::last_refusal().is_some_and(|line| line.contains(&reason)) {
+            return Err("the reason was not logged");
+        }
+        // Read-only, the last commit is still within reach.
+        let vol = mount_as(image, root_rw, true).map_err(|_| "the read-only mount failed")?;
+        holds(&vol, &lookup(&vol, "logged.bin")?, committed)?;
+        drop(vol);
+        if *image.overlay.lock() != before {
+            return Err("the read-only mount wrote to the device");
+        }
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_mount_fails_for_a_log_it_cannot_replay() -> TestResult {
+    test(mount_fails_for_a_log_it_cannot_replay())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_mount_fails_for_a_log_it_cannot_replay
+);
+
+/// A filesystem with a member missing is never written, so a read-write
+/// mount that finds a log on it fails; read-only it shows the last commit.
+fn degraded_mount_fails_for_a_pending_log() -> Result<(), &'static str> {
+    let devices = writable_sparse_devices(FIXTURE_RAID1);
+    let vol = mount_writable_devices(&devices).map_err(|_| "the image did not mount")?;
+    let file = lookup(&vol, "payload.bin")?;
+    let key = BtrfsKey::new(file.ino(), format::INODE_ITEM_KEY, 0);
+    let inode = poll_once(btree::find_item(&*vol, vol.fs_tree_root().0, &key))
+        .and_then(|r| r.ok())
+        .flatten()
+        .ok_or("inode item missing")?;
+    if !matches!(
+        poll_once(crate::write::write_log(&vol, &[(key, inode)])),
+        Some(Ok(()))
+    ) {
+        return Err("write_log failed");
+    }
+    for device in &devices {
+        let image = crash_image(device);
+        let before = image.overlay.lock().clone();
+        if log_root(&image) == 0 {
+            return Err("a member does not name the log");
+        }
+        if !matches!(mount_writable(image.clone()), Err(FsError::Unsupported)) {
+            return Err("the degraded mount did not fail with Unsupported");
+        }
+        let vol = mount_writable_ro(image.clone()).map_err(|_| "the read-only mount failed")?;
+        if read_all(&lookup(&vol, "payload.bin")?, FIXTURE_SPARSE.len() + 1).as_deref()
+            != Some(FIXTURE_SPARSE)
+        {
+            return Err("the committed file does not read back");
+        }
+        drop(vol);
+        if *image.overlay.lock() != before {
+            return Err("a degraded mount wrote to the device");
+        }
+    }
+    // With both members there the log is replayed.
+    let images: Vec<_> = devices.iter().map(|device| crash_image(device)).collect();
+    mount_writable_devices(&images).map_err(|_| "the complete filesystem did not mount")?;
+    if images.iter().any(|image| log_root(image) != 0) {
+        return Err("the log was not replayed");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_degraded_mount_fails_for_a_pending_log() -> TestResult {
+    test(degraded_mount_fails_for_a_pending_log())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_degraded_mount_fails_for_a_pending_log
+);
+
+/// A filesystem mounted read-only over a pending log does not become
+/// writable, by a remount or by another mount: only a new mount replays the
+/// log. Both fail with EINVAL, as `btrfs_remount_rw` does. On a device that
+/// takes no writes the answer is EROFS, log or not.
+fn pending_log_keeps_a_read_only_filesystem_read_only() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_LAPTOP_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "pending.bin")?;
+    put(&file, 0, b"committed")?;
+    sync(&vol)?;
+    put(&file, 0, b"fsynced!!")?;
+    fsync(&file)?;
+    let image = crash_image(&device);
+
+    for root_rw in [false, true] {
+        let before = image.overlay.lock().clone();
+        let vol = mount_as(&image, root_rw, true).map_err(|_| "the read-only mount failed")?;
+        if !matches!(
+            poll_once(vol.remount_read_write()),
+            Some(Err(FsError::InvalidData))
+        ) {
+            return Err("the remount did not fail with InvalidData");
+        }
+        if !matches!(mount_as(&image, root_rw, false), Err(FsError::InvalidData)) {
+            return Err("the second mount did not fail with InvalidData");
+        }
+        if !vol.is_read_only() || *image.overlay.lock() != before {
+            return Err("the filesystem did not stay read-only");
+        }
+    }
+
+    let guarded = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
+    narf_block::disk_policy::__set_policy_for_test(Some(
+        narf_block::disk_policy::DiskPolicy::BootOnly,
+    ));
+    let remounted = poll_once(guarded.remount_read_write());
+    narf_block::disk_policy::__set_policy_for_test(None);
+    if !matches!(remounted, Some(Err(FsError::ReadOnly))) {
+        return Err("a read-only device did not answer ReadOnly");
+    }
+    drop(guarded);
+
+    // With no mount left, a read-write one replays the log.
+    let vol = mount_as(&image, true, false).map_err(|_| "the read-write mount failed")?;
+    holds(&vol, &lookup(&vol, "pending.bin")?, b"fsynced!!")
+}
+
+fn smoke_btrfs_pending_log_keeps_a_read_only_filesystem_read_only() -> TestResult {
+    test(pending_log_keeps_a_read_only_filesystem_read_only())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_pending_log_keeps_a_read_only_filesystem_read_only
 );
 
 /// `commit=N` sets the interval the commit timer reads each tick, from

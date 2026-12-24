@@ -102,6 +102,7 @@ mod cputime_tests;
 pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
+mod fork_balance;
 pub mod isolation;
 pub mod loadavg;
 pub mod numa;
@@ -112,10 +113,13 @@ pub mod psi;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
+mod sync_wakes;
 mod task_mm;
 mod topology;
 pub mod tunables;
+pub mod unwind;
 mod user_policy;
+mod wake_affine;
 pub mod workqueue;
 mod workqueue_tests;
 
@@ -186,6 +190,7 @@ pub use steal::{
     set_default_steal_policy, LlcAwareSteal, NumaAwareSteal, Pick2Steal, RandomSteal, Steal,
     StealError, StealStrategy,
 };
+pub use sync_wakes::SyncWakes;
 pub use topology::{
     current, sched_clear_itmt_support, sched_set_itmt_core_prio, sched_set_itmt_support,
     ActivePush, CpuView, SchedTopology, ACTIVE_BALANCE_TRIES, MAX_CPUS,
@@ -596,7 +601,7 @@ static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static LIVE_USER_TASKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Live `TaskSlot` count (every kernel + user task), maintained by the
-/// three `TaskSlot` construction sites (`spawn_with_spec_in_domain`,
+/// three `TaskSlot` construction sites (`spawn_placed`,
 /// `spawn_realtime_with_options`, `spawn_user`) and `Drop for TaskSlot`
 /// — the O(1) source for `/proc/stat`'s `processes` and `/proc/loadavg`'s
 /// total, replacing the per-read `all_task_ids()` enumeration (issue
@@ -851,6 +856,8 @@ fn node_under_reclaim_pressure() -> bool {
 /// workqueue pool exists yet (pre-boot). `exit_mm` (process exit) keeps the
 /// inline path.
 fn mmput_deferred(space: &Arc<AddressSpace>) {
+    // `exec_mmap` is done with the old files before the new program starts.
+    space.release_unused();
     let previous = DEFERRED_AS_TEARDOWNS.fetch_add(1, Ordering::AcqRel);
     if previous >= MAX_DEFERRED_AS_TEARDOWNS || node_under_reclaim_pressure() {
         DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);
@@ -1207,7 +1214,8 @@ impl UrgentWakeHint {
 static URGENT_WAKE: [UrgentWakeHint; narf_lib::percpu::MAX_CPUS] =
     [const { UrgentWakeHint::NEW }; narf_lib::percpu::MAX_CPUS];
 
-const NO_SYNC_REQUEUE_CPU: u32 = u32::MAX;
+/// [`WakeCell::exec_cpu`]: the task has not asked to move.
+const NO_EXEC_CPU: u32 = u32::MAX;
 /// [`WakeCell::wake_cpu`]: no [`wake_on`] destination pending.
 const NO_WAKE_CPU: u32 = u32::MAX;
 
@@ -1781,11 +1789,13 @@ pub(crate) struct WakeCell {
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
     /// zero means the task has never run and remains freely placeable.
     last_run_cycles: AtomicU64,
-    /// One-shot destination requested by an exact synchronous wake of a remote
-    /// peer. The running waker consumes this only after it yields back to the
-    /// executor, where ordinary affinity and CPU-lifecycle validation plus the
-    /// normal migration enqueue path still own placement.
-    sync_requeue_cpu: AtomicU32,
+    /// Whom the task wakes synchronously, how often it changes partners, and
+    /// whether it sleeps right after.
+    wakee_flips: wake_affine::WakeeFlips,
+    /// One-shot CPU on which the running task asked to go on
+    /// (`stackful::migrate_current`), or [`NO_EXEC_CPU`]. The executor serves
+    /// it when it requeues the task ([`take_exec_request`]).
+    exec_cpu: AtomicU32,
     /// One-shot CPU a [`wake_on`] asked the woken task to run on, or
     /// [`NO_WAKE_CPU`]. Consumed by the task's next runnable [`enqueue_on`].
     wake_cpu: AtomicU32,
@@ -1865,6 +1875,8 @@ impl WakeCell {
         let now = narf_time::now_cycles();
         if runnable {
             self.wake_cyc.store(now, Ordering::Relaxed);
+        } else {
+            self.wakee_flips.note_sleep(now);
         }
         self.boost.depart(now);
         if let Some(cputime) = self.cputime.as_ref() {
@@ -1913,15 +1925,76 @@ pub(crate) fn direct_handoff_is_local(home: usize, destination: usize) -> bool {
     home == destination
 }
 
-/// Best-effort Linux `WF_SYNC` wake affinity for an exact sleeping partner.
+/// Whether a synchronous wake on `current` may bring over a wakee that last ran
+/// on `source`: Linux `select_task_rq_fair`, which wants a wake affine unless
+/// `wake_wide` says otherwise, and `wake_affine_idle` with `WF_SYNC`, which
+/// picks the waking CPU when `rq->nr_running == 1`.
+fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> bool {
+    wakee.direct_eligible.load(Ordering::Acquire)
+        && cpu_schedulable(current)
+        // The one running task is the waker, which is about to sleep. From an
+        // interrupt of an idle CPU there is none, and a CPU that takes many
+        // interrupts would collect the tasks they wake.
+        && cpu_running_task(CpuId(current as u32))
+        // NARF takes the running task off READY, so any published runnable
+        // peer is a second task. Decline before taking the remote queue locks:
+        // a batch of synchronous wakes must not migrate every sleeping
+        // endpoint onto one writer CPU.
+        && sync_wake_affine_has_local_capacity(
+            RUNNABLE_STATE[current].peer.load(Ordering::Acquire),
+        )
+        // An isolated CPU is in no scheduling domain with the other one, and
+        // the domains that hold far nodes together take no affine wakes.
+        && !isolation::is_isolated(current)
+        && !isolation::is_isolated(source)
+        && topology::current().wake_affine_spans(source, current)
+        && !wake_affine::current_wakes_wide(current, wakee)
+}
+
+/// Linux `select_idle_sibling` for a synchronous wake that is affine: the
+/// wakee's own CPU `source` if it is idle and shares a cache with the waker's
+/// CPU `current`, else an idle CPU that does. `None` if there is none, and the
+/// wakee then queues behind its waker.
+// Out of line: several CPU masks, which no other wake should reserve.
+#[inline(never)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option<u32> {
+    let topology = topology::current();
+    if (cpu_available_idle(source) || waker_cpu_idle(source))
+        && topology.llc_peers(current).contains(source)
+    {
+        return Some(source as u32);
+    }
+    let allowed_set = task_affinity(TaskId(wakee.task));
+    let allowed = |cpu: CpuId| {
+        allowed_set.is_none_or(|set| set.contains(cpu)) && !isolation::is_isolated(cpu.0 as usize)
+    };
+    let is_online = |cpu: CpuId| cpu_schedulable(cpu.0 as usize);
+    let is_idle = |cpu: CpuId| cpu_available_idle(cpu.0 as usize);
+    topology
+        .select_idle_in_cache(
+            CpuId(source as u32),
+            CpuId(current as u32),
+            &is_online,
+            &is_idle,
+            &allowed,
+        )
+        .map(|cpu| cpu.0)
+}
+
+/// Linux `WF_SYNC` wake affinity for an exact sleeping partner: it moves to
+/// the waker's side, either to an idle CPU of the waker's cache or to the
+/// waker's CPU, which is about to be free. Returns the CPU it moved to, or
+/// `None` when the wake is an ordinary one.
 ///
-/// The wakee is a queued slot, so unlike the running waker it can safely move
-/// at wake time. Cross-CPU locks are non-blocking: if the source policy or run
-/// queue is busy, ownership stays unchanged and the later waker-requeue hint
-/// remains the fallback. A successful move still uses the ordinary migration
-/// enqueue path, including policy events and affinity/lifecycle validation.
-// Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
-// inlined into the raw-waker path it made every wake reserve that frame.
+/// Linux takes the waker's CPU only when no CPU of its cache is idle
+/// (`wake_affine` chooses the target, `select_idle_sibling` the CPU). Here it
+/// also takes it when the waker is about to block and switches to the wakee
+/// directly ([`wake_affine::current_hands_over`]), with no IPI and no idle
+/// exit.
+///
+/// The two moves take cross-CPU locks without blocking: if the source policy or
+/// run queue is busy, ownership stays unchanged.
 #[inline(never)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
@@ -1931,25 +2004,44 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
         || source >= READY.len()
         || current >= READY.len()
         || source == current
-        || !narf_lib::smp::is_online(current as u32)
-        || !matches!(
-            policy::cpu_state(CpuId(current as u32)),
-            CpuState::Active | CpuState::Idle
-        )
-        // Linux's wake_affine_idle(sync) selects the waking CPU only when
-        // rq->nr_running == 1 (the running waker itself). NARF removes that
-        // task from READY while it executes, so a published runnable peer is
-        // the equivalent overloaded destination. Decline before taking the
-        // remote queue locks: a batch of synchronous wakes must not migrate
-        // every sleeping endpoint onto one writer CPU.
-        || !sync_wake_affine_has_local_capacity(
-            RUNNABLE_STATE[current].peer.load(Ordering::Acquire),
-        )
+        // SAFETY: the wake path's live Waker pins cell through this call.
+        || !sync_wake_affine_wanted(source, current, unsafe { &*cell })
         || !policy::direct_handoff_allowed(CpuId(current as u32))
     {
         return None;
     }
+    if STEAL_ENABLED.load(Ordering::Acquire)
+        && !wake_affine::current_hands_over(class_fifo_uniform(current))
+    {
+        // SAFETY: the wake path's live Waker pins cell through this call.
+        if let Some(idle) = sync_wake_idle_cpu(source, current, unsafe { &*cell }) {
+            // An idle CPU of its own keeps the wakee: an ordinary wake.
+            if idle == home || !try_migrate_wakee_to(home, idle, cell) {
+                return None;
+            }
+            note_wake_placement(WakePlacement::Moved);
+            schedstat::note_ttwu_move(home, idle, false);
+            return Some(idle);
+        }
+    }
+    if !try_bring_wakee(home, current, cell) {
+        return None;
+    }
+    schedstat::note_ttwu_move(home, current as u32, true);
+    Some(current as u32)
+}
 
+/// Move the sleeping wakee `cell` from `home` to `current`, the waker's CPU, if
+/// it may be switched to directly there. A successful move uses the ordinary
+/// migration enqueue path, including policy events and affinity/lifecycle
+/// validation, and an idle CPU that this enqueue kicks may take the wakee over
+/// from a waker that goes on running.
+// Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
+// inlined into the raw-waker path it made every wake reserve that frame.
+#[inline(never)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn try_bring_wakee(home: u32, current: usize, cell: *const WakeCell) -> bool {
+    let source = home as usize;
     let slot = policy::try_with_scheduler(CpuId(home), |scheduler| {
         if !policy::policy_allows_direct_handoff(scheduler) {
             return None;
@@ -1988,10 +2080,12 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
         let slot = slots.take(index, id)?.slot;
         unlink_parked_wake(source, &slot.awake);
         Some(slot)
-    })??;
-
+    });
+    let Some(Some(slot)) = slot else {
+        return false;
+    };
     enqueue_on(current, slot, policy::TaskEnqueueReason::Migrated);
-    Some(current as u32)
+    true
 }
 
 #[inline]
@@ -2252,9 +2346,8 @@ pub(crate) fn release_direct_handoff_target(cell: &WakeCell, completed: bool) {
 pub(crate) fn fallback_urgent_wake(cell: &Arc<WakeCell>) {
     let home = cell.cpu.load(Ordering::Acquire);
     hint_urgent_next_on(home, cell.task, Arc::as_ptr(cell));
-    // Urgent (exact) wake: co-locate on `home`, never migrate to an idle sibling
-    // (that would split the producer/consumer pair). Matches the urgent branch
-    // of `wake_by_ref_impl` — kick `home` only.
+    // The wake placed the task on `home` when it was issued, and the source
+    // that blocks now leaves that CPU to it: kick `home`, look for no other.
     notify_wake_cpu(home);
 }
 
@@ -2333,7 +2426,8 @@ fn new_wake_cell_with_cputime(
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
-        sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wakee_flips: wake_affine::WakeeFlips::new(),
+        exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: Some(cputime),
     })
@@ -2901,13 +2995,27 @@ pub(crate) enum CurrentPriority {
 /// `CURRENT_TASK` says is running there, so a task that has since blocked
 /// or exited reads `Idle`/`Unknown`, never its stale priority.
 pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
-    let Some(s) = CURRENT_SCHED.get(cpu) else {
+    let Some(running) = CURRENT_TASK.get(cpu) else {
         return CurrentPriority::Unknown;
     };
-    let running = CURRENT_TASK[cpu].0.load(Ordering::Acquire);
+    let running = running.0.load(Ordering::Acquire);
     if running == TaskId::NONE.raw() {
         return CurrentPriority::Idle;
     }
+    read_current_sched(cpu, running, |s| {
+        let class = SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed));
+        let priority = Priority(s.priority.load(Ordering::Relaxed));
+        CurrentPriority::Known(class, priority)
+    })
+    .unwrap_or(CurrentPriority::Unknown)
+}
+
+/// The reading side of the [`CurrentSched`] seqlock: `read` of `cpu`'s
+/// snapshot, from any CPU, if it is one whole snapshot and names `running`,
+/// the task that `CURRENT_TASK` says runs there.
+#[inline]
+fn read_current_sched<R>(cpu: usize, running: u64, read: impl Fn(&CurrentSched) -> R) -> Option<R> {
+    let s = CURRENT_SCHED.get(cpu)?;
     for _ in 0..4 {
         let seq = s.seq.load(Ordering::Acquire);
         if seq % 2 != 0 {
@@ -2915,17 +3023,14 @@ pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
             continue;
         }
         let id = s.id.load(Ordering::Relaxed);
-        let class = SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed));
-        let priority = Priority(s.priority.load(Ordering::Relaxed));
+        let value = read(s);
         if s.seq.load(Ordering::Acquire) != seq {
             continue;
         }
-        if id != running || CURRENT_TASK[cpu].0.load(Ordering::Acquire) != running {
-            return CurrentPriority::Unknown;
-        }
-        return CurrentPriority::Known(class, priority);
+        let same = id == running && CURRENT_TASK[cpu].0.load(Ordering::Acquire) == running;
+        return same.then_some(value);
     }
-    CurrentPriority::Unknown
+    None
 }
 
 /// Whether a task of (`class`, `priority`) would preempt `current`:
@@ -5389,6 +5494,7 @@ pub fn __waker_flag_for_test(waker: &Waker) -> Option<bool> {
 #[derive(Copy, Clone)]
 struct TaskAffinityEntry {
     id: TaskId,
+    placement: Placement,
     /// `sched_setaffinity(2)` mask (or the spawn mask until the task
     /// first sets one). Restored verbatim when the cpuset constraint
     /// is detached.
@@ -5407,6 +5513,36 @@ struct TaskAffinityEntry {
     /// the child to its cgroup before publishing it). Registration
     /// merges into such an entry instead of dropping its cpuset mask.
     registered: bool,
+}
+
+/// What decides where a task may run besides its own masks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Placement {
+    /// The task runs on the housekeeping CPUs, away from isolated ones, and
+    /// moves when that set changes: Linux does this for a kthread that may run
+    /// anywhere (`kthread_affine_node`) and for the workers of unbound
+    /// workqueues (`wq_unbound_cpumask`).
+    housekeeping: bool,
+    /// Its CPUs are the kernel's decision, not user space's
+    /// (`PF_NO_SETAFFINITY`).
+    fixed: bool,
+}
+
+impl Placement {
+    const USER: Self = Self {
+        housekeeping: false,
+        fixed: false,
+    };
+
+    /// Of a kernel task spawned with `affinity`. One that is not to run
+    /// everywhere is bound to its CPUs (`kthread_bind`).
+    fn of_kernel_task(affinity: &Affinity) -> Self {
+        let anywhere = affinity.allowed == CpuSet::ALL;
+        Self {
+            housekeeping: anywhere,
+            fixed: !anywhere,
+        }
+    }
 }
 
 /// Compose the effective dispatch mask from the user and cpuset masks.
@@ -5429,20 +5565,19 @@ fn compose_effective(user_mask: CpuSet, cpuset_mask: CpuSet) -> CpuSet {
     }
 }
 
-/// Effective [`Affinity`] for a mask pair, keeping `preferred` when it
-/// survives the composition and otherwise naming the lowest online
-/// CPU in the effective set.
+/// Effective [`Affinity`] for a mask pair. `preferred` is what the spawner
+/// asked for: it is kept while the composition allows it and is never made
+/// up, so `None` always means that nobody named a CPU.
 fn effective_affinity(
     user_mask: CpuSet,
     cpuset_mask: CpuSet,
     preferred: Option<CpuId>,
 ) -> Affinity {
     let allowed = compose_effective(user_mask, cpuset_mask);
-    let preferred = preferred
-        .filter(|cpu| allowed.contains(*cpu))
-        .or_else(|| lowest_allowed_cpu(allowed))
-        .or_else(|| allowed.first());
-    Affinity { allowed, preferred }
+    Affinity {
+        allowed,
+        preferred: preferred.filter(|cpu| allowed.contains(*cpu)),
+    }
 }
 
 const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<alloc::vec::Vec<TaskAffinityEntry>> =
@@ -5457,22 +5592,46 @@ fn task_affinity_shard(id: TaskId) -> usize {
     id.raw() as usize % narf_lib::percpu::MAX_CPUS
 }
 
+/// Register a kernel task.
 fn register_task_affinity(
     id: TaskId,
     affinity: Affinity,
     realtime_pinned: bool,
 ) -> (u64, Affinity) {
-    register_task_affinity_with_inheritance(id, affinity, realtime_pinned, false)
+    let placement = Placement::of_kernel_task(&affinity);
+    register_placed_task(id, placement, affinity, realtime_pinned, false)
 }
 
+/// Register a user task.
 fn register_task_affinity_with_inheritance(
     id: TaskId,
     affinity: Affinity,
     realtime_pinned: bool,
     inherit_request: bool,
 ) -> (u64, Affinity) {
+    register_placed_task(
+        id,
+        Placement::USER,
+        affinity,
+        realtime_pinned,
+        inherit_request,
+    )
+}
+
+fn register_placed_task(
+    id: TaskId,
+    placement: Placement,
+    mut affinity: Affinity,
+    realtime_pinned: bool,
+    inherit_request: bool,
+) -> (u64, Affinity) {
     let shard = task_affinity_shard(id);
     let mut entries = TASK_AFFINITY[shard].lock();
+    // Under the shard's lock: a change of the isolated CPUs either is seen
+    // here, or finds this entry (`update_unbound_kernel_tasks`).
+    if placement.housekeeping {
+        affinity.allowed = isolation::housekeeping_cpus();
+    }
     // A pending entry (cpuset attach and/or an explicit setaffinity
     // that landed before spawn publication) carries state newer than
     // the spawn spec: keep its cpuset mask, and keep its user mask
@@ -5494,6 +5653,7 @@ fn register_task_affinity_with_inheritance(
     let affinity = effective_affinity(user_mask, cpuset_mask, affinity.preferred);
     entries.push(TaskAffinityEntry {
         id,
+        placement,
         user_mask,
         cpuset_mask,
         affinity,
@@ -5518,160 +5678,213 @@ pub fn online_cpu_set() -> CpuSet {
     CpuSet::from_mask(narf_lib::smp::online_bitmap())
 }
 
-/// Select a CPU for a newly forked task using a non-blocking snapshot of each
-/// allowed online run queue. This mirrors Linux's `WF_FORK` load placement:
-/// use an idle/less-loaded CPU when one is available. The current CPU wins a
-/// saturated least-load tie to preserve fork/exit/wait cache locality;
-/// otherwise `preferred` breaks a minimum-load tie. Callers rotate that
-/// preference across siblings so a burst of children that park during setup
-/// does not collapse onto the first idle CPU.
+/// Select a CPU for a new task: Linux `select_task_rq` with `WF_FORK`, for a
+/// child of the task that runs here. `None` when no allowed CPU is online.
+///
+/// The search ([`fork_balance`]) goes from the nodes over the caches and cores
+/// to the idlest CPU, and stays with this CPU unless another place is really
+/// better. `first` breaks a tie between equal CPUs: callers rotate it across
+/// siblings, so a burst of children that park during setup does not collapse
+/// onto the first idle CPU. A child on an isolated CPU stays there, which has
+/// no scheduling domain to balance in.
 ///
 /// The result is only a soft initial-placement hint. Queue state can change as
 /// soon as it is observed, and normal affinity validation, stealing, and CPU
 /// lifecycle checks remain authoritative when the task is admitted.
-pub fn select_fork_cpu(allowed: CpuSet, preferred: CpuId) -> Option<CpuId> {
-    select_fork_cpu_inner(allowed, preferred, false)
+pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
+    let here = narf_lib::percpu::current_cpu();
+    select_balanced_cpu(here, allowed, first, None, None)
 }
 
-/// Fork-placement variant for a forking parent: the parent is about to
-/// wait for (or yield to) the child, so the parent's CPU is discounted by
-/// the about-to-park parent itself — but it wins only when strictly
-/// least-loaded after that discount; minimum-load ties spread via the
-/// rotating preference, see [`choose_fork_cpu`]. Generic spawns keep
-/// [`select_fork_cpu`].
-pub fn select_fork_cpu_prefer_current(allowed: CpuSet, preferred: CpuId) -> Option<CpuId> {
-    select_fork_cpu_inner(allowed, preferred, true)
+/// [`select_fork_cpu`] for a task that shares the memory of its parent, which
+/// NUMA balancing prefers to have on `node` (`p->numa_preferred_nid`).
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>) -> Option<CpuId> {
+    let here = narf_lib::percpu::current_cpu();
+    select_balanced_cpu(here, allowed, first, node, None)
 }
 
-fn select_fork_cpu_inner(allowed: CpuSet, preferred: CpuId, prefer_current: bool) -> Option<CpuId> {
-    // A contended queue is conservatively busy for this best-effort
-    // placement snapshot. The inbox is disjoint from READY until its owner
-    // drains it, and CURRENT_TASK accounts for the slot removed while it
-    // is executing, matching Linux rq->nr_running's three constituents.
-    let load_of = |cpu: usize| {
-        let queued = READY[cpu]
-            .try_lock()
-            .and_then(|ready| ready.as_ref().map(VecDeque::len))
-            .unwrap_or(usize::MAX / 4);
-        queued
-            .saturating_add(WAKE_INBOX_LEN[cpu].load(Ordering::Acquire))
-            .saturating_add(PARKED_WAKE_INBOX[cpu].len.load(Ordering::Acquire))
-            .saturating_add(usize::from(cpu_running_task(CpuId(cpu as u32))))
+/// What the task that execs adds to the averages of its CPU.
+#[derive(Copy, Clone)]
+struct ExecLoad {
+    load: u64,
+    util: u64,
+}
+
+/// Linux `select_task_rq`: [`fork_balance::find_dst_cpu`] from the CPU `from`,
+/// and `select_fallback_rq` when its answer is not allowed. `exec` is the load
+/// of the running task when that task itself is to be placed (`WF_EXEC`).
+#[inline(never)]
+fn select_balanced_cpu(
+    from: usize,
+    allowed: CpuSet,
+    first: CpuId,
+    numa_preferred: Option<u32>,
+    exec: Option<ExecLoad>,
+) -> Option<CpuId> {
+    let eligible = match schedulable_cpu_bits(allowed) {
+        active if active.is_empty() => allowed.intersection(online_cpu_set()).mask(),
+        active => active,
     };
-    let eligible = allowed.intersection(online_cpu_set()).mask();
-    // Isolated CPUs take a new task only when its affinity leaves nothing
-    // else (Linux's fork balance walks the domains, which leave them out).
-    let eligible = match isolation::balanced(eligible) {
-        balanced if balanced.is_empty() => eligible,
-        balanced => balanced,
+    let here = narf_lib::percpu::current_cpu();
+    let now = narf_time::now_cycles();
+    let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
+        topology: topology::current(),
+        domain: isolation::balanced(schedulable_cpu_bits(CpuSet::ALL)),
+        allowed: allowed.mask(),
+        cpu: from,
+        first: first.0 as usize,
+        // A child has its parent's policy.
+        idle_policy: current_is_sched_idle(here),
+        numa_preferred,
+        run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
+    });
+    if eligible.contains(cpu) {
+        return Some(CpuId(cpu as u32));
+    }
+    fork_balance::fallback_cpu(topology::current(), from, &eligible).map(|cpu| CpuId(cpu as u32))
+}
+
+/// Linux `sched_exec`: a task that is about to replace its program has the
+/// least memory and cache to lose, so it goes on on the CPU that suits it best
+/// now. `node` is the one that holds most of its memory, if NUMA balancing
+/// knows it. Returns whether it moved.
+///
+/// The running task calls this for itself, on its own kernel stack, at a point
+/// where it could sleep: a move is a trip through the executor.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[track_caller]
+pub fn sched_exec(node: Option<u32>) -> bool {
+    if !user_task_smp_enabled() || narf_lib::smp::online_count() < 2 {
+        return false;
+    }
+    // `select_task_rq_rt` and `select_task_rq_dl` leave the task of an exec
+    // where it is.
+    let Some((load, util)) = stackful::current_fair_contribution() else {
+        return false;
     };
-    let mut best: Option<(CpuId, usize)> = None;
-    let mut preferred_load = None;
-    let current = CpuId(narf_lib::percpu::current_cpu() as u32);
-    let mut current_load = None;
-    let mut unloaded = CpuMask::EMPTY;
-    for cpu in eligible.iter() {
-        let load = load_of(cpu);
-        if load == 0 {
-            unloaded.set(cpu);
-        }
-        let candidate = CpuId(cpu as u32);
-        if candidate == preferred {
-            preferred_load = Some(load);
-        }
-        if candidate == current {
-            current_load = Some(load);
-        }
-        let replace = best.is_none_or(|(_, selected_load)| load < selected_load);
-        if replace {
-            best = Some((candidate, load));
+    let Some(affinity) = registered_affinity(current_task_id()) else {
+        return false;
+    };
+    let here = narf_lib::percpu::current_cpu();
+    let first = CpuId(here as u32);
+    let exec = Some(ExecLoad { load, util });
+    match select_balanced_cpu(here, affinity.allowed, first, node, exec) {
+        Some(target) if target != first => stackful::migrate_current(target.0),
+        _ => false,
+    }
+}
+
+/// Without own-stack tasks there is no running task that could move.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn sched_exec(_node: Option<u32>) -> bool {
+    false
+}
+
+/// Queued tasks looked at one by one for their policy and budget. Those beyond
+/// count as ordinary tasks, so a long queue bounds the time its lock is held.
+const BALANCE_QUEUE_SCAN: usize = 32;
+
+/// `task_has_idle_policy`, or a task of a `cpu.idle` cgroup, which
+/// `cfs_rq->h_nr_idle` counts as well.
+fn slot_is_sched_idle(slot: &TaskSlot) -> bool {
+    slot.spec.class == SchedClass::Idle || slot.spec.cgroup.idle
+}
+
+/// [`slot_is_sched_idle`] for the task that runs on `cpu`, as it was
+/// dispatched. False while that cannot be told.
+fn current_is_sched_idle(cpu: usize) -> bool {
+    let Some(running) = CURRENT_TASK.get(cpu) else {
+        return false;
+    };
+    let running = running.load(Ordering::Acquire);
+    running != TaskId::NONE.raw()
+        && read_current_sched(cpu, running, |sched| {
+            sched.class_rank.load(Ordering::Relaxed) == SchedClass::Idle.rank()
+                || sched.cgroup_idle.load(Ordering::Relaxed)
+        })
+        .unwrap_or(false)
+}
+
+/// `cpu`'s run queue as fork and exec placement counts it (Linux
+/// `update_sg_wakeup_stats`): the running task, the queued ones, and those
+/// staged for it. A throttled task is not on Linux's queue and does not count.
+/// The CPU that asks (`here`) is running the caller, whether that is a task or
+/// not, unless the caller is the task to be placed (`exec`).
+fn balance_run_queue(
+    cpu: usize,
+    here: usize,
+    exec: Option<ExecLoad>,
+    now: u64,
+) -> fork_balance::RunQueue {
+    let (mut nr, mut idle) = (0usize, 0usize);
+    match READY[cpu].try_lock() {
+        // Someone is changing it: busy, for this best-effort snapshot.
+        None => nr = 1,
+        Some(ready) => {
+            if let Some(queue) = ready.as_ref() {
+                // Then there is neither a policy nor a budget to look for.
+                let uniform = class_fifo_uniform(cpu);
+                for slot in queue.iter().take(BALANCE_QUEUE_SCAN) {
+                    // A task that another one switched to directly keeps its
+                    // place here while it runs, and after it has blocked.
+                    if !slot.awake.executor_runnable() {
+                        continue;
+                    }
+                    if !uniform {
+                        if user_policy::throttled_hint(slot, now) {
+                            continue;
+                        }
+                        idle += usize::from(slot_is_sched_idle(slot));
+                    }
+                    nr += 1;
+                }
+                nr += queue.len().saturating_sub(BALANCE_QUEUE_SCAN);
+            }
         }
     }
-    let (mut best_cpu, best_load) = best?;
-    // With SMT, an unloaded CPU whose whole core is unloaded comes before one
-    // beside a loaded sibling: Linux's fork and exec placement descends into
-    // the group with the most idle CPUs (`sched_balance_find_dst_group`,
-    // `group_has_spare`), which at the multi-core level is a core. The
-    // rotating preference breaks the tie only when it names a CPU on a fully
-    // idle core; otherwise the lowest-numbered fully idle core wins below.
-    let topology = topology::current();
-    if !unloaded.is_empty() && topology.smt_active() {
-        let loaded = |cpu: usize| {
-            if eligible.contains(cpu) {
-                !unloaded.contains(cpu)
-            } else {
-                cpu_schedulable(cpu) && load_of(cpu) != 0
-            }
-        };
-        let mut idle_cores = CpuMask::EMPTY;
-        for cpu in unloaded.iter() {
-            if !topology.shares_loaded_core(cpu, &loaded) {
-                idle_cores.set(cpu);
-            }
+    nr = nr
+        .saturating_add(WAKE_INBOX_LEN[cpu].load(Ordering::Acquire))
+        .saturating_add(PARKED_WAKE_INBOX[cpu].len.load(Ordering::Acquire));
+    let (mut load, mut util) = pelt::QUEUES[cpu].averages(now);
+    let runs = match exec {
+        Some(own) if cpu == here => {
+            // `cpu_load_without`, `cpu_util_without`.
+            load = load.saturating_sub(own.load);
+            util = util.saturating_sub(own.util);
+            false
         }
-        if let Some(first_idle_core) = idle_cores.first() {
-            let on_idle_core = |cpu: CpuId| idle_cores.contains(cpu.0 as usize);
-            if !on_idle_core(best_cpu) {
-                best_cpu = CpuId(first_idle_core as u32);
-            }
-            if !on_idle_core(preferred) {
-                preferred_load = None;
-            }
-        }
+        _ => cpu == here || cpu_running_task(CpuId(cpu as u32)),
+    };
+    if runs {
+        nr += 1;
+        idle += usize::from(current_is_sched_idle(cpu));
     }
-    Some(choose_fork_cpu(
-        best_cpu,
-        best_load,
-        current,
-        current_load,
-        preferred,
-        preferred_load,
-        prefer_current,
-    ))
+    fork_balance::RunQueue {
+        nr_running: nr.min(u32::MAX as usize) as u32,
+        sched_idle: nr != 0 && idle == nr,
+        load,
+        util,
+        exit_latency: IDLE_EXIT_LATENCY[cpu]
+            .0
+            .load(Ordering::Relaxed)
+            .wrapping_sub(1),
+    }
 }
 
+/// `idle_get_state(rq)->exit_latency` of one CPU, in microseconds plus one;
+/// zero while it is in no idle state. The CPU writes it on every idle entry
+/// and exit, so each has a cache line of its own.
+#[repr(align(64))]
+struct IdleExitLatency(AtomicU32);
+static IDLE_EXIT_LATENCY: [IdleExitLatency; narf_lib::percpu::MAX_CPUS] =
+    [const { IdleExitLatency(AtomicU32::new(0)) }; narf_lib::percpu::MAX_CPUS];
+
+/// Linux `idle_set_state`: `cpu`, this CPU, enters the state of `plan`, or
+/// leaves it.
 #[inline]
-fn choose_fork_cpu(
-    best_cpu: CpuId,
-    best_load: usize,
-    current: CpuId,
-    current_load: Option<usize>,
-    preferred: CpuId,
-    preferred_load: Option<usize>,
-    prefer_current: bool,
-) -> CpuId {
-    // Fork load balancing (Linux `wake_up_new_task` / `select_task_rq`
-    // with `SD_BALANCE_FORK`: the idlest CPU in the idlest group wins, via
-    // `find_idlest_cpu`). The forking parent is the task running on
-    // `current` right now, so `current_load` counts it — and the parent is
-    // about to park, so do not count the parent itself as load against its
-    // own CPU. The parent CPU wins only when strictly least-loaded after
-    // that discount; a minimum-load tie spreads via the rotating
-    // `preferred` below, and a genuinely less-loaded CPU wins outright.
-    // Only fork callers that opt in via `select_fork_cpu_prefer_current`
-    // take this branch, so generic spawns are unaffected.
-    if prefer_current {
-        if let Some(current_load) = current_load {
-            if current_load.saturating_sub(1) < best_load {
-                return current;
-            }
-        }
-    }
-    // When every CPU is occupied and the parent's CPU is already one of
-    // the least-loaded choices, a generic spawn keeps the cache-local
-    // shape and does not rotate merely to break an equal-load tie. (For
-    // fork callers the strictly-least-loaded case already returned above,
-    // so a minimum-load tie falls through to the rotating preference and
-    // a fork burst spreads.) When a genuinely idle CPU exists, continue
-    // spreading a burst and use the parent's rotating preference only
-    // when that CPU is itself tied for the minimum load.
-    if best_load != 0 && current_load == Some(best_load) {
-        current
-    } else if preferred_load == Some(best_load) {
-        preferred
-    } else {
-        best_cpu
-    }
+fn note_idle_state(cpu: usize, plan: Option<&narf_power_core::executor::IdlePlan>) {
+    let latency = plan.map_or(0, |plan| plan.state().exit_latency_us.saturating_add(1));
+    IDLE_EXIT_LATENCY[cpu].0.store(latency, Ordering::Relaxed);
 }
 
 /// Return a live task's effective affinity mask: the user mask
@@ -5698,6 +5911,54 @@ pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
         .iter()
         .find(|entry| entry.id == id && entry.inherit_request)
         .map(|entry| entry.user_mask)
+}
+
+/// Whether the CPUs of `id` are the kernel's decision (Linux
+/// `PF_NO_SETAFFINITY`), so that a request from user space to move it is
+/// refused: a kernel task that is bound to some CPUs, and every worker and
+/// rescuer of a workqueue. The kernel itself may still move it with
+/// [`set_task_affinity`], as an interrupt thread follows its interrupt.
+pub fn task_affinity_is_bound(id: TaskId) -> bool {
+    TASK_AFFINITY[task_affinity_shard(id)]
+        .lock()
+        .iter()
+        .any(|entry| entry.id == id && entry.placement.fixed)
+}
+
+/// Move the kernel tasks that may run anywhere to the housekeeping CPUs after
+/// the isolated set changed: Linux `housekeeping_update` with
+/// `kthreads_update_housekeeping` and `workqueue_unbound_housekeeping_update`.
+/// Like Linux, this replaces a mask that `sched_setaffinity` gave such a task.
+///
+/// Takes one lock at a time and visits each task that has to change once.
+pub(crate) fn update_unbound_kernel_tasks() {
+    for (shard, tasks) in TASK_AFFINITY.iter().enumerate() {
+        loop {
+            let changed = {
+                let mut entries = tasks.lock();
+                let allowed = isolation::housekeeping_cpus();
+                entries
+                    .iter_mut()
+                    .find(|entry| entry.placement.housekeeping && entry.user_mask != allowed)
+                    .map(|entry| {
+                        entry.user_mask = allowed;
+                        entry.affinity = effective_affinity(
+                            allowed,
+                            entry.cpuset_mask,
+                            entry.affinity.preferred,
+                        );
+                        let generation = TASK_AFFINITY_GENERATION[shard]
+                            .fetch_add(1, Ordering::Release)
+                            .wrapping_add(1);
+                        (entry.id, entry.affinity, generation)
+                    })
+            };
+            let Some((id, affinity, generation)) = changed else {
+                break;
+            };
+            publish_task_affinity(id, affinity, generation);
+        }
+    }
 }
 
 /// Failure from [`set_task_affinity`].
@@ -5787,6 +6048,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
         if !entries.iter().any(|entry| entry.id == id) {
             entries.push(TaskAffinityEntry {
                 id,
+                placement: Placement::USER,
                 user_mask: CpuSet::ALL,
                 cpuset_mask: CpuSet::ALL,
                 affinity: Affinity::any(),
@@ -5889,7 +6151,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             let Some(moved) = moved else {
                 return;
             };
-            let target = target_cpu_for_affinity(affinity, cpu);
+            let target = requeue_cpu_for_affinity(affinity, cpu);
             enqueue_on(target, moved, policy::TaskEnqueueReason::Migrated);
             return;
         }
@@ -5914,7 +6176,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             // A wake may already have staged this task's activation node on
             // the CPU it is leaving; take the node along.
             unlink_parked_wake(cpu, &entry.slot.awake);
-            let target = target_cpu_for_affinity(affinity, cpu);
+            let target = requeue_cpu_for_affinity(affinity, cpu);
             enqueue_on(target, entry.slot, policy::TaskEnqueueReason::Migrated);
             return;
         }
@@ -5959,56 +6221,58 @@ fn refresh_slot_affinity(slot: &mut TaskSlot) {
     slot.affinity_generation = generation;
 }
 
-fn lowest_allowed_cpu(set: CpuSet) -> Option<CpuId> {
-    (0..narf_lib::percpu::MAX_CPUS as u32)
-        .find(|cpu| narf_lib::smp::is_online(*cpu) && set.contains(CpuId(*cpu)))
-        .map(CpuId)
+/// Where each CPU's last [`distribute_allowed_cpu`] ended: Linux
+/// `distribute_cpu_mask_prev`.
+static DISTRIBUTE_CPU_PREV: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+/// The CPU for a task that may not stay where it is: the next allowed active
+/// CPU after the one this CPU handed out last, so a group of tasks whose mask
+/// changes (a cpuset) is spread over the new mask. Linux
+/// `__set_cpus_allowed_ptr_locked`, `cpumask_any_and_distribute`.
+fn distribute_allowed_cpu(allowed: CpuSet) -> Option<CpuId> {
+    let active = schedulable_cpu_bits(allowed);
+    let candidates = if active.is_empty() {
+        allowed.intersection(online_cpu_set()).mask()
+    } else {
+        active
+    };
+    let here = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
+    let prev = &DISTRIBUTE_CPU_PREV[here];
+    let next = candidates.next_wrap(prev.load(Ordering::Relaxed) as usize)?;
+    prev.store(next as u32, Ordering::Relaxed);
+    Some(CpuId(next as u32))
 }
 
+fn cpu_allowed_online(allowed: CpuSet, cpu: usize) -> bool {
+    cpu < narf_lib::percpu::MAX_CPUS
+        && narf_lib::smp::is_online(cpu as u32)
+        && allowed.contains(CpuId(cpu as u32))
+}
+
+/// Where a new task starts when its placement is not balanced: the CPU its
+/// spawner asked for, else the spawning CPU, else any allowed one.
 fn target_cpu_for_affinity(affinity: Affinity, fallback: usize) -> usize {
     if let Some(preferred) = affinity.preferred {
         let cpu = preferred.0 as usize;
-        if cpu < narf_lib::percpu::MAX_CPUS
-            && narf_lib::smp::is_online(preferred.0)
-            && affinity.allowed.contains(preferred)
-        {
+        if cpu_allowed_online(affinity.allowed, cpu) {
             return cpu;
         }
     }
-    if fallback < narf_lib::percpu::MAX_CPUS
-        && narf_lib::smp::is_online(fallback as u32)
-        && affinity.allowed.contains(CpuId(fallback as u32))
-    {
-        return fallback;
-    }
-    lowest_allowed_cpu(affinity.allowed)
-        .map(|cpu| cpu.0 as usize)
-        .unwrap_or(0)
+    requeue_cpu_for_affinity(affinity, fallback)
 }
 
+/// Where a live task goes when its affinity may have changed: it stays while
+/// its CPU is allowed (Linux `affine_move_task`), else it moves to the next
+/// allowed CPU in rotation. `affinity.preferred` is the spawner's wish for
+/// the first placement and has no say here.
 fn requeue_cpu_for_affinity(affinity: Affinity, current: usize) -> usize {
-    if current < narf_lib::percpu::MAX_CPUS
-        && narf_lib::smp::is_online(current as u32)
-        && affinity.allowed.contains(CpuId(current as u32))
-    {
+    if cpu_allowed_online(affinity.allowed, current) {
         return current;
     }
-    target_cpu_for_affinity(affinity, current)
-}
-
-#[inline]
-fn sync_requeue_candidate(
-    requested: u32,
-    current: usize,
-    allowed: CpuSet,
-    online: CpuSet,
-) -> Option<usize> {
-    let target = requested as usize;
-    (target < narf_lib::percpu::MAX_CPUS
-        && target != current
-        && online.contains(CpuId(requested))
-        && allowed.contains(CpuId(requested)))
-    .then_some(target)
+    distribute_allowed_cpu(affinity.allowed)
+        .map(|cpu| cpu.0 as usize)
+        .unwrap_or(0)
 }
 
 /// Make an infallible spawn request runnable on the current online topology.
@@ -6043,40 +6307,15 @@ fn normalize_spawn_affinity(affinity: Affinity) -> Affinity {
 fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
     refresh_slot_affinity(&mut slot);
     refresh_slot_cgroup(&mut slot);
-    // Linux's WF_SYNC wake-affine path co-locates a waker that is about to
-    // sleep with its exact wakee. NARF cannot migrate the currently-running
-    // off-queue slot at wake time, so consume the one-shot request here, at
-    // the ordinary poll-return ownership boundary. A load first keeps the
-    // overwhelmingly common no-hint path free of a locked RMW.
-    let requested = slot.awake.sync_requeue_cpu.load(Ordering::Acquire);
-    let sync_target = if requested == NO_SYNC_REQUEUE_CPU {
-        None
-    } else if slot
-        .awake
-        .sync_requeue_cpu
-        .compare_exchange(
-            requested,
-            NO_SYNC_REQUEUE_CPU,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        // A newer exact wake replaced the hint. Leave it for the next safe
-        // requeue boundary rather than consuming the wrong destination.
-        None
-    } else {
-        sync_requeue_candidate(requested, cpu, slot.spec.affinity.allowed, online_cpu_set())
-            .filter(|_| cpu_lifecycle::cpu_online(CpuId(requested)))
-    };
+    let exec_target = take_exec_request(cpu, &slot);
     // An active-balance push decided on this CPU's tick for this task is
-    // carried out here as well; a sync hint, being the newer and more
-    // specific request, wins. The push is consumed either way.
+    // carried out here as well; what the task itself asked for comes first.
+    // The push is consumed either way.
     let push_target = active_push_target(cpu, &slot);
-    let target = sync_target
+    let target = exec_target
         .or(push_target)
         .unwrap_or_else(|| requeue_cpu_for_affinity(slot.spec.affinity, cpu));
-    // A hard-affinity update can move the live slot just as a sync hint can.
+    // A hard-affinity update can move the live slot just as a request can.
     // All of them must enter the destination's time domain through Migrated: an
     // ordinary requeue carries the old CPU's absolute vruntime and can strand
     // a runnable task behind a destination whose virtual-time floor is lower.
@@ -6088,27 +6327,29 @@ fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
     enqueue_on(target, slot, reason);
 }
 
+/// The CPU that `slot`, which just ran on `cpu`, asked to go on on, if it may
+/// run there: Linux `migration_cpu_stop`, where `__migrate_task` checks
+/// `is_cpu_allowed`. The request is used up either way. One load while there is
+/// none.
+fn take_exec_request(cpu: usize, slot: &TaskSlot) -> Option<usize> {
+    let request = &slot.awake.exec_cpu;
+    if request.load(Ordering::Acquire) == NO_EXEC_CPU {
+        return None;
+    }
+    let target = request.swap(NO_EXEC_CPU, Ordering::AcqRel) as usize;
+    (target != cpu
+        && cpu_schedulable(target)
+        && slot.spec.affinity.allowed.contains(CpuId(target as u32)))
+    .then_some(target)
+}
+
+/// Where a task of the CPU `source` goes when that one goes offline.
 fn offline_migration_target(slot: &TaskSlot, source: usize) -> Option<usize> {
     if slot.rt_reservation.is_some() {
         return None;
     }
-    let preferred = slot.spec.affinity.preferred.map(|cpu| cpu.0 as usize);
-    preferred
-        .filter(|cpu| {
-            *cpu != source
-                && *cpu < narf_lib::percpu::MAX_CPUS
-                && narf_lib::smp::is_online(*cpu as u32)
-                && cpu_lifecycle::cpu_online(CpuId(*cpu as u32))
-                && slot.spec.affinity.allowed.contains(CpuId(*cpu as u32))
-        })
-        .or_else(|| {
-            (0..narf_lib::percpu::MAX_CPUS).find(|cpu| {
-                *cpu != source
-                    && narf_lib::smp::is_online(*cpu as u32)
-                    && cpu_lifecycle::cpu_online(CpuId(*cpu as u32))
-                    && slot.spec.affinity.allowed.contains(CpuId(*cpu as u32))
-            })
-        })
+    let usable = schedulable_cpu_bits(slot.spec.affinity.allowed).without(source);
+    fork_balance::fallback_cpu(topology::current(), source, &usable)
 }
 
 /// Drain one quiesced CPU without holding its runnable/parked locks while
@@ -6213,22 +6454,18 @@ fn nth_set_cpu(mask: &CpuMask, ordinal: usize) -> Option<CpuId> {
 
 /// Pick the CPU index a task with `spec` should land on. Honours
 /// `affinity.preferred` when the named CPU is online; when unpreferred and SMP
-/// work-stealing is active with multiple schedulable CPUs, spreads across the
-/// least-loaded allowed CPUs (breaking zero-load ties round-robin) instead of
-/// piling onto the spawning CPU. Falls back to the current CPU, then CPU 0.
+/// work-stealing is active with multiple schedulable CPUs, balances like a fork
+/// ([`select_fork_cpu`], breaking ties round-robin) instead of piling onto the
+/// spawning CPU. Falls back to the current CPU, then any allowed one.
 ///
 /// Out of line: every generic `spawn*` instance calls this, and inlining the
 /// load scan into each would grow every spawning caller's stack frame.
-///
-/// `requested` is the preference of the spawner. Registering a task's affinity
-/// fills in a preferred CPU when there was none, so by then `spec.affinity`
-/// does not tell the two apart.
 #[inline(never)]
-fn target_cpu(spec: &TaskSpec, requested: Option<CpuId>) -> usize {
+fn target_cpu(spec: &TaskSpec) -> usize {
     let here = narf_lib::percpu::current_cpu();
     // A user task may leave the spawning CPU only once user SMP is enabled
     // (the same gate `enqueue_on` applies to pulling one).
-    if requested.is_none()
+    if spec.affinity.preferred.is_none()
         && (spec.work_kind != WorkKind::UserThread || user_task_smp_enabled())
         && STEAL_ENABLED.load(Ordering::Acquire)
         && narf_lib::smp::online_count() > 1
@@ -6236,8 +6473,17 @@ fn target_cpu(spec: &TaskSpec, requested: Option<CpuId>) -> usize {
         let schedulable = schedulable_cpu_bits(spec.affinity.allowed);
         if schedulable.count() > 1 {
             let seq = NEXT_KERNEL_CPU.fetch_add(1, Ordering::Relaxed) as usize;
-            if let Some(preferred) = nth_set_cpu(&schedulable, seq) {
-                if let Some(chosen) = select_fork_cpu(CpuSet::from_mask(schedulable), preferred) {
+            if let Some(first) = nth_set_cpu(&schedulable, seq) {
+                // Linux forks a kernel thread from `kthreadd`, which keeps off
+                // isolated CPUs. A spawner on one has no domain to search in,
+                // so the search starts from the rotation's CPU.
+                let from = if isolation::is_isolated(here) {
+                    first.0 as usize
+                } else {
+                    here
+                };
+                let allowed = spec.affinity.allowed;
+                if let Some(chosen) = select_balanced_cpu(from, allowed, first, None, None) {
                     return chosen.0 as usize;
                 }
             }
@@ -7234,6 +7480,17 @@ where
     spawn_with_spec_in_domain(f, spec, DomainId::FRAME)
 }
 
+/// [`spawn_with_spec`] for a worker or a rescuer of a workqueue, whose CPUs
+/// user space cannot change even when it may run anywhere: Linux
+/// `create_worker` and `init_rescuer` with `kthread_bind_mask`.
+#[track_caller]
+pub(crate) fn spawn_worker<F>(f: F, spec: TaskSpec) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_placed(f, spec, DomainId::FRAME, true)
+}
+
 /// [`spawn_with_spec`] with an explicit spawn-time active domain for
 /// the task-owned §8 step-5 authority. Plain tasks
 /// and start in `FRAME`; stackful spawns pass
@@ -7242,6 +7499,16 @@ where
 /// agree from the task's first poll.
 #[track_caller]
 fn spawn_with_spec_in_domain<F>(f: F, spec: TaskSpec, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_placed(f, spec, domain, false)
+}
+
+/// [`spawn_with_spec_in_domain`]; `fixed` keeps user space from changing the
+/// affinity of a task that may run anywhere ([`Placement::fixed`]).
+#[track_caller]
+fn spawn_placed<F>(f: F, spec: TaskSpec, domain: DomainId, fixed: bool) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -7264,12 +7531,12 @@ where
     // Registration merges any pending cpuset mask; the slot carries
     // the effective affinity so its first dispatch is already inside
     // the cpuset.
-    let requested = spec.affinity.preferred;
-    let (affinity_generation, effective) = register_task_affinity(id, spec.affinity, false);
+    let mut placement = Placement::of_kernel_task(&spec.affinity);
+    placement.fixed |= fixed;
+    let (affinity_generation, effective) =
+        register_placed_task(id, placement, spec.affinity, false, false);
     spec.affinity = effective;
-    // A wish outside the cpuset is none: the choice is among its CPUs.
-    let requested = requested.filter(|cpu| spec.affinity.allowed.contains(*cpu));
-    let cpu = target_cpu(&spec, requested);
+    let cpu = target_cpu(&spec);
     let awake = new_wake_cell(id, 0, false);
     #[cfg(feature = "native-ring")]
     let authority = authority::prepare(id, domain);
@@ -7337,7 +7604,7 @@ where
         return Err(AdmissionError::InvalidContract);
     }
     spec.affinity = normalize_spawn_affinity(spec.affinity);
-    let cpu = target_cpu(&spec, spec.affinity.preferred);
+    let cpu = target_cpu(&spec);
     let reservation = admission::reserve(authority, CpuId(cpu as u32), &spec.budget)?;
     spec.affinity = Affinity::pinned(reservation.cpu());
     spec.budget_cap = Some(*authority);
@@ -7486,6 +7753,20 @@ where
     spawn_with_spec_in_domain(adapter, spec, opts.domain)
 }
 
+/// [`spawn_stackful_with_spec`] for work that can do without the task: `f`
+/// comes back, unpolled, when there is no memory for a kernel stack.
+pub fn try_spawn_stackful_with_spec<F>(
+    f: F,
+    spec: TaskSpec,
+    opts: StackfulOptions,
+) -> Result<TaskId, F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let adapter = stackful::StackfulAdapter::try_with_options(f, opts)?;
+    Ok(spawn_with_spec_in_domain(adapter, spec, opts.domain))
+}
+
 /// Spawn a stackful task HARD-pinned to `cpu` (otherwise default
 /// preemption options). Used by the virtio-net per-queue RX forwarders
 /// to spread RX dispatch across cores instead of funneling every queue
@@ -7613,7 +7894,6 @@ where
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.
-    let requested = spec.affinity.preferred;
     let (affinity_generation, effective) = register_task_affinity_with_inheritance(
         id,
         spec.affinity,
@@ -7624,9 +7904,7 @@ where
             .load(Ordering::Acquire),
     );
     spec.affinity = effective;
-    // A wish outside the cpuset is none: the choice is among its CPUs.
-    let requested = requested.filter(|cpu| spec.affinity.allowed.contains(*cpu));
-    let cpu = target_cpu(&spec, requested);
+    let cpu = target_cpu(&spec);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let direct_eligible = spec.class == SchedClass::Default
         && spec.priority == Priority::NORMAL
@@ -7648,15 +7926,9 @@ where
             awake.boost.inherit(&parent.boost);
         }
     }
-    // Preserve the load-aware admission decision through the child's first
-    // dispatch. Without this short locality window, an idle CPU can steal a
-    // freshly admitted remote child while the forking parent is still filling
-    // the other CPUs, then receive its own child and create a lasting
-    // collision. Later dispatches refresh this same Linux `se.exec_start`-
-    // shaped timestamp normally.
-    awake
-        .last_run_cycles
-        .store(narf_time::now_cycles(), Ordering::Release);
+    // `last_run_cycles` stays 0 until the first dispatch, as Linux
+    // `__sched_fork` leaves `se.exec_start`: a task that never ran has no warm
+    // cache, so an idle CPU may take it at once.
     // Publish execution liveness before any registry or run-queue lookup can
     // expose the task to the OOM selector/reaper.
     addr_space.scheduler_attach_user_task();
@@ -8588,63 +8860,63 @@ unsafe fn wake_raw(data: *const ()) {
 
 unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
     let ptr = data as *const WakeCell;
-    let mut notified = None;
     // SAFETY: caller still holds a live Waker (hence a live Arc), so
     // the WakeCell behind `data` is valid for the duration of this call.
-    let prev_awake = unsafe {
-        let prev = (*ptr).publish_wake(Ordering::SeqCst);
-        if !prev {
-            let cell = &*ptr;
-            if urgent_task != Some(cell.task) || !try_activate_parked_local(cell) {
-                notified = parked_wake_push(cell);
+    let cell = unsafe { &*ptr };
+    let task = cell.task;
+    // A provider dequeued this exact exclusive waiter, and the waker is
+    // expected to sleep soon (Linux `WF_SYNC`).
+    let urgent = urgent_task == Some(task);
+    let prev_awake = cell.publish_wake(Ordering::SeqCst);
+    let mut notified = None;
+    if !prev_awake {
+        if urgent {
+            wake_affine::record_wakee(task);
+            // Place the wakee before anything tells its CPU of the wake (Linux
+            // `select_task_rq`, then `ttwu_queue`): one that comes here costs
+            // that CPU no interrupt.
+            let from = cell.cpu.load(Ordering::Acquire);
+            if let Some(to) = try_sync_wake_affine(from, ptr) {
+                schedstat::note_ttwu(from);
+                if to as usize == narf_lib::percpu::current_cpu() {
+                    hint_urgent_next_on(to, task, ptr);
+                    notify_wake_cpu(to);
+                }
+                return true;
             }
         }
-        prev
-    };
+        if !urgent || !try_activate_parked_local(cell) {
+            notified = parked_wake_push(cell);
+        }
+    }
     // Load the home AFTER the parked token. Observing token publication must
     // also observe the preceding home store, so the kick cannot target an old
     // CPU while activation is staged on the new one.
-    // SAFETY: the caller's live Waker pins ptr.
-    let (home, task) = unsafe { ((*ptr).cpu.load(Ordering::Acquire), (*ptr).task) };
+    let home = cell.cpu.load(Ordering::Acquire);
     if !prev_awake {
-        // SAFETY: the caller holds a live Waker, so `ptr`'s WakeCell is valid.
-        note_fresh_wake(unsafe { &*ptr }, home);
+        note_fresh_wake(cell, home);
     }
-    let mut dispatch_home = home;
-    if urgent_task == Some(task) {
-        // A provider dequeued this exact exclusive waiter. Unlike the generic
-        // opt-in wake-next policy, publish the one-shot hint unconditionally
-        // on the wakee's authoritative home. Direct handoff is deliberately
-        // local; a queued remote wakee first gets a non-blocking Linux
-        // WF_SYNC-shaped move to the waker's CPU, then proceeds through normal
-        // executor dispatch there.
-        if !prev_awake {
-            // SAFETY: the caller's live Waker pins `ptr` through this call.
-            let target_direct = unsafe { (*ptr).direct_eligible.load(Ordering::Acquire) };
-            if target_direct {
-                if let Some(local) = try_sync_wake_affine(home, ptr) {
-                    dispatch_home = local;
-                } else {
-                    // The target was already running/staged or its remote
-                    // queue was contended. Ask the running waker to join its
-                    // observed home at the next normal executor boundary.
-                    stackful::request_current_sync_requeue(home);
-                }
-            }
-        }
-        hint_urgent_next_on(dispatch_home, task, ptr);
-        // Exact synchronous wake: already co-located by try_sync_wake_affine —
-        // just kick its (local or home) CPU. No idle-sibling migrate here: that
-        // would split the producer/consumer pair this path is establishing.
-        notify_wake_cpu_once(dispatch_home, notified);
-    } else {
-        // Name this task its home CPU's next-buddy (Linux `set_next_buddy`).
-        record_wake_next(home, task);
-        // ttwu placement: the POLICY picks an idle sibling when `home` is busy
-        // and the CORE migrates the wakee there and kicks it (a PUSH at wake).
-        // Stealing is NOT used on the wake path (it stays the periodic balancer).
-        wake_place_and_kick(ptr, dispatch_home, task, notified);
+    if urgent
+        && home as usize == narf_lib::percpu::current_cpu()
+        && rt_wakee_blocked(cell, home as usize).is_none()
+    {
+        // A wakee of this CPU stays. Unlike the generic opt-in wake-next
+        // policy, publish the one-shot hint unconditionally: direct handoff is
+        // deliberately local. No idle-sibling search here: that would split
+        // the producer/consumer pair.
+        hint_urgent_next_on(home, task, ptr);
+        notify_wake_cpu_once(home, notified);
+        return !prev_awake;
     }
+    // Not affine: Linux goes on with the wakee's own CPU, as for any other
+    // wake. The running waker never moves. Nor does `WF_SYNC` keep a realtime
+    // wakee behind a waker it cannot preempt (`select_task_rq_rt`).
+    // Name this task its home CPU's next-buddy (Linux `set_next_buddy`).
+    record_wake_next(home, task);
+    // ttwu placement: the POLICY picks an idle sibling when `home` is busy
+    // and the CORE migrates the wakee there and kicks it (a PUSH at wake).
+    // Stealing is NOT used on the wake path (it stays the periodic balancer).
+    wake_place_and_kick(ptr, home, task, notified);
     !prev_awake
 }
 
@@ -8657,9 +8929,15 @@ unsafe fn wake_by_ref_raw(data: *const ()) {
 ///
 /// Readiness providers already know the selected waiter's task id, but only
 /// the task waker knows which run queue currently owns it. Recognizing NARF's
-/// own vtable lets the wake publish a one-shot next-buddy on that home queue,
-/// matching Linux's synchronous pipe wake. Foreign/test wakers retain ordinary
+/// own vtable lets the wake bring the waiter to this CPU, if it is not here
+/// already, and publish it as the one-shot next-buddy, like Linux's synchronous
+/// pipe wake. A waiter that does not come is woken like any other
+/// ([`try_sync_wake_affine`]). Foreign/test wakers retain ordinary
 /// `wake_by_ref` behavior.
+///
+/// With interrupts masked a waiter that does not come stays on its CPU
+/// ([`wake_place_and_kick`]). A provider that selects the waiter under its lock
+/// collects it in [`SyncWakes`] and wakes it after the lock.
 pub fn wake_urgent_task(waker: &Waker, expected_task: u64) {
     if expected_task != 0 && core::ptr::eq(waker.vtable(), &TASK_VTABLE) {
         // SAFETY: vtable identity proves `data` is the live WakeCell pointer
@@ -8735,7 +9013,7 @@ fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
 /// an RT task placed by priority. Non-blocking (`try_lock`): any contention
 /// returns `false` so the caller falls back to kicking `home` (and, for RT,
 /// asking `target` to pull), so a wake is never lost.
-/// This is the same non-blocking move as [`try_sync_wake_affine`], generalized
+/// This is the same non-blocking move as [`try_bring_wakee`], generalized
 /// to a policy-selected `target` instead of the waker's CPU.
 // Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
 // inlined into the raw-waker path it made every wake reserve that frame.
@@ -8793,6 +9071,19 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
         }
         _ => false,
     }
+}
+
+/// The priority of a realtime wakee that would wait on `cpu` for the equal or
+/// stronger realtime task running there; `None` for every other wakee. Reads
+/// only what the cell publishes, so it takes no queue lock.
+#[inline]
+fn rt_wakee_blocked(cell: &WakeCell, cpu: usize) -> Option<Priority> {
+    if !cell.user_rt.load(Ordering::Acquire) {
+        return None;
+    }
+    let raw = cell.rt_priority.load(Ordering::Acquire);
+    let priority = (1..=99).contains(&raw).then_some(Priority(-raw))?;
+    priority_blocked_by(SchedClass::Realtime, priority, current_priority(cpu)).then_some(priority)
 }
 
 /// Deduplicate only within this wake publication. The first notification follows
@@ -8873,24 +9164,12 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // task) is placed by priority, not by idle-sibling search: it may
     // preempt a busy fair CPU, so neither the backlog gate nor wake
     // affinity below may keep it queued behind the stronger RT task.
-    let rt_priority = {
-        // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
-        // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
-        // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
-        // its Arc until it returns — the same pin `try_migrate_wakee_to`
-        // already relies on. Only the atomic `user_rt`/`rt_priority`
-        // publications are read through the shared reference.
-        let cell = unsafe { &*cell };
-        if cell.user_rt.load(Ordering::Acquire) {
-            let raw = cell.rt_priority.load(Ordering::Acquire);
-            (1..=99).contains(&raw).then_some(Priority(-raw))
-        } else {
-            None
-        }
-    };
-    let rt_blocked = rt_priority.is_some_and(|priority| {
-        priority_blocked_by(SchedClass::Realtime, priority, current_priority(h))
-    });
+    // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
+    // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
+    // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
+    // its Arc until it returns — the same pin `try_migrate_wakee_to`
+    // already relies on.
+    let rt_blocked = rt_wakee_blocked(unsafe { &*cell }, h);
     let me = narf_lib::percpu::current_cpu();
     let remote = h != me;
     let not_rescheduling = remote && cpu_not_rescheduling(h, narf_time::now_cycles());
@@ -8907,7 +9186,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // wake too, so `< 2` means "only this wake". Without that gate the
     // futexbench5 cold-wake chain regressed 3.7 -> 9.5 µs/wake.
     let backlog = WAKE_PRESSURE[h].load(Ordering::Acquire) >= 2;
-    if !not_rescheduling && !running_other && !backlog && !rt_blocked {
+    if !not_rescheduling && !running_other && !backlog && rt_blocked.is_none() {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -8920,7 +9199,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // producer. Only scan for an idle CPU when the wakee's home is elsewhere.
     // A blocked RT wakee is the exception: the producer keeping the CPU is
     // exactly what blocks it.
-    if h == me && !rt_blocked {
+    if h == me && rt_blocked.is_none() {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -8959,8 +9238,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // queue, a slot staged where the move does not reach), ask that CPU
     // to pull it at its next executor round instead (Linux
     // `pull_rt_task`), and kick it so a fair task there yields promptly.
-    if rt_blocked {
-        let priority = rt_priority.expect("rt_blocked implies an RT wakee");
+    if let Some(priority) = rt_blocked {
         let allowed_mask = allowed_set.map_or(CpuMask::FULL, |set| set.mask());
         if let Some(t) = lowest_priority_allowed(h, allowed_mask, SchedClass::Realtime, priority) {
             if try_migrate_wakee_to(home, t as u32, cell) {
@@ -9041,11 +9319,11 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     }
 }
 
-/// Whether the waking CPU `cpu` is idle in Linux's `available_idle_cpu` sense:
-/// its executor runs no task (the wake comes from executor-context timer,
-/// deferred-IRQ or maintenance work), no other runnable task or staged wake is
-/// waiting for it, and it schedules normally. A stale `peer` reads busy, which
-/// only forgoes the wake-affine move.
+/// Whether `cpu`, awake in its executor, is idle in Linux's
+/// `available_idle_cpu` sense: it runs no task (a wake from there comes from
+/// executor-context timer, deferred-IRQ or maintenance work), no other runnable
+/// task or staged wake is waiting for it, and it schedules normally. A stale
+/// `peer` reads busy, which only forgoes the wake-affine move.
 #[inline]
 fn waker_cpu_idle(cpu: usize) -> bool {
     cpu < CURRENT_TASK.len()
@@ -10767,12 +11045,14 @@ pub fn run_until_empty() {
                     note_idle_core(cpu);
                     refresh_idle_scan(cpu, idle_t0);
                     let idle = cputime::idle_enter();
+                    note_idle_state(cpu, Some(&idle_plan));
                     // SAFETY: IRQs are masked and the final wake check passed;
                     // a polling plan waits on this CPU's idle word, which a
                     // waker changes instead of sending an IPI.
                     let entered = unsafe {
                         narf_power_core::executor::enter_idle(idle_plan, &IDLE_WORD[cpu].0, armed)
                     };
+                    note_idle_state(cpu, None);
                     cputime::idle_exit(idle);
                     entered
                 };
@@ -12477,11 +12757,13 @@ pub fn run_forever() -> ! {
                 note_idle_core(cpu);
                 refresh_idle_scan(cpu, idle_t0);
                 let idle = cputime::idle_enter();
+                note_idle_state(cpu, Some(&idle_plan));
                 // SAFETY: IRQs are masked and the final wake check passed;
                 // see run_until_empty for the polling wake word.
                 let entered = unsafe {
                     narf_power_core::executor::enter_idle(idle_plan, &IDLE_WORD[cpu].0, armed)
                 };
+                note_idle_state(cpu, None);
                 cputime::idle_exit(idle);
                 entered
             };
@@ -13001,7 +13283,8 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
-        sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wakee_flips: wake_affine::WakeeFlips::new(),
+        exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: None,
     });

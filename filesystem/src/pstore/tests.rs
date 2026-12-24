@@ -239,7 +239,7 @@ fn smoke_pstore_dump_compresses() -> TestResult {
             text.truncate(1024);
         }
         let name = format!("dmesg-efi_pstore-{}003", 500 + part);
-        if !root.lookup(&name).is_some_and(|file| read(&file) == text) {
+        if root.lookup(&name).is_none_or(|file| read(&file) != text) {
             return TestResult::Fail("a record does not read back as it was saved");
         }
     }
@@ -458,7 +458,7 @@ fn smoke_pstore_compressed_records() -> TestResult {
         ("dmesg-efi_pstore-502001.enc.z", b"\xffbad"),
         ("console-efi_pstore-503001.enc.z", HELLO),
     ] {
-        if !root.lookup(name).is_some_and(|file| read(&file) == data) {
+        if root.lookup(name).is_none_or(|file| read(&file) != data) {
             return TestResult::Fail("a compressed record has the wrong name or contents");
         }
     }

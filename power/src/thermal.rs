@@ -11,8 +11,10 @@
 //! Actuation is the inline active-cooling governor: on a band
 //! crossing `record_temp` runs the installed `CoolingPolicy`
 //! (default `StepPolicy`) and drives every registered
-//! `CoolingDevice` (the fans) without going through the event bus,
-//! so no subscriber callback can re-enter the registry lock.
+//! `CoolingDevice` (the fans) without going through the event bus.
+//! The devices are driven with the registry lock released and
+//! interrupts as the caller has them: an ACPI fan evaluates AML, which
+//! sleeps (Linux calls `set_cur_state` from its thermal workqueue).
 //! `subscribe()` is the observer surface for async consumers
 //! (logging, userspace notification); it is not the actuation path
 //! (#914).
@@ -36,7 +38,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant, NoopOp, Read, Write};
 use narf_event_bus::{
@@ -139,13 +141,12 @@ struct Registry {
     publisher: Option<BusPublisher<ThermalEvent>>,
     cooling_devices: Vec<alloc::sync::Arc<dyn CoolingDevice>>,
     /// Active-cooling governor. When set, each thermal-event dispatch
-    /// computes a level via the policy and drives every cooling
-    /// device under the same lock that fired the event — no lock
-    /// reentry from a subscriber callback is required.
+    /// computes a level via the policy, and [`drive_cooling`] brings every
+    /// cooling device there once the registry lock is released.
     policy: Option<Box<dyn CoolingPolicy>>,
-    /// Last cooling level actually driven to the devices, by either
-    /// the governor (on a band crossing) or an explicit
-    /// `set_cooling_level` call. `None` until the first drive.
+    /// The cooling level last asked of the devices, by either the
+    /// governor (on a band crossing) or an explicit `set_cooling_level`
+    /// call. `None` until the first one.
     /// The platform suspend/resume lifecycle reads this back on
     /// resume to re-assert the level firmware forgot across S3
     /// (#916): the governor only drives on crossings, so without a
@@ -219,29 +220,77 @@ pub fn register_cooling_device(
 /// Linux `thermal_cooling_device_unregister`: drop `dev` (the same
 /// `Arc` that was registered) from the cooling registry, so a device
 /// whose driver went away is no longer driven. `Ok(false)` when it was
-/// not registered.
+/// not registered. A drive in progress is waited for, so no call into
+/// `dev` is left when this returns.
 pub fn unregister_cooling_device(
     cap: &Cap<Thermal, Grant>,
     dev: &alloc::sync::Arc<dyn CoolingDevice>,
 ) -> Result<bool, ThermalError> {
     cap.invoke(NoopOp)?;
-    let mut r = REG.lock();
-    let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
-    let before = reg.cooling_devices.len();
-    reg.cooling_devices
-        .retain(|d| !alloc::sync::Arc::ptr_eq(d, dev));
-    Ok(reg.cooling_devices.len() != before)
+    let removed = {
+        let mut r = REG.lock();
+        let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
+        let before = reg.cooling_devices.len();
+        reg.cooling_devices
+            .retain(|d| !alloc::sync::Arc::ptr_eq(d, dev));
+        reg.cooling_devices.len() != before
+    };
+    if removed {
+        // A drive that began before the removal may have `dev` in its list.
+        narf_scheduler::responsive_spin_until(
+            || {
+                let idle = DRIVES.load(Ordering::Acquire) == 0;
+                if !idle && narf_arch::interrupts_enabled() && narf_scheduler::preempt_count() == 0
+                {
+                    // The drive may be a task of this CPU.
+                    narf_scheduler::cooperative_yield();
+                }
+                idle
+            },
+            narf_time::Deadline::after_ms(DRIVE_WAIT_MS),
+        );
+    }
+    Ok(removed)
 }
 
-/// Set cooling level for all registered devices.
+/// Set cooling level for all registered devices. Task context: a device may
+/// sleep.
 pub fn set_cooling_level(level: u8) -> Result<(), ThermalError> {
-    let mut r = REG.lock();
-    let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
-    for dev in &reg.cooling_devices {
-        dev.set_level(level);
-    }
-    reg.last_level = Some(level);
+    REG.lock()
+        .as_mut()
+        .ok_or(ThermalError::NotInitialised)?
+        .last_level = Some(level);
+    drive_cooling(level);
     Ok(())
+}
+
+/// [`drive_cooling`] calls in progress.
+static DRIVES: AtomicU32 = AtomicU32::new(0);
+
+/// Longest wait of [`unregister_cooling_device`] for them.
+const DRIVE_WAIT_MS: u64 = 5_000;
+
+/// Bring every cooling device to `level`, which the caller has recorded as
+/// [`Registry::last_level`]. The registry lock is not held meanwhile. A level
+/// recorded by someone else in between is driven too, so whoever finishes last
+/// leaves the devices at the newest one.
+fn drive_cooling(mut level: u8) {
+    DRIVES.fetch_add(1, Ordering::AcqRel);
+    loop {
+        let devices = REG
+            .lock()
+            .as_ref()
+            .map(|reg| reg.cooling_devices.clone())
+            .unwrap_or_default();
+        for dev in &devices {
+            dev.set_level(level);
+        }
+        match current_cooling_level() {
+            Some(newest) if newest != level => level = newest,
+            _ => break,
+        }
+    }
+    DRIVES.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Reset cached power state on all registered cooling devices.
@@ -259,8 +308,8 @@ pub fn reset_cooling_devices() -> Result<(), ThermalError> {
     Ok(())
 }
 
-/// Last cooling level driven to the devices, or `None` if the
-/// registry is uninitialised or no level has ever been driven.
+/// Last cooling level asked of the devices, or `None` if the
+/// registry is uninitialised or none has ever been.
 /// The platform suspend/resume lifecycle (#916) re-asserts this
 /// level on resume: the governor only drives on band crossings,
 /// so a level asserted before S3 would otherwise never be
@@ -304,12 +353,35 @@ pub fn subscribe(
     lookup_topic::<ThermalEvent>(reg, TOPIC).map_err(|_| ThermalError::NotInitialised)
 }
 
+/// Change the temperature at which `zone` becomes [`ThermalState::Warm`]
+/// (Linux `thermal_zone_set_trip_temp`): firmware moved a trip point.
+pub fn set_zone_warn(zone: u32, warn_milli: i32) -> Result<(), ThermalError> {
+    let mut r = REG.lock();
+    let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
+    reg.zones
+        .get_mut(zone as usize)
+        .ok_or(ThermalError::UnknownZone)?
+        .warn_milli = warn_milli;
+    Ok(())
+}
+
 /// Record a temperature reading on `zone`; synchronously emit any
-/// state-crossing events to subscribers. Designed to be called from
-/// a driver's periodic sensor poll or an IRQ handler — cheap and
-/// non-blocking when the new reading stays in the same band as the
-/// previous one.
+/// state-crossing events to subscribers and drive the cooling devices.
+/// Task context: cheap and non-blocking when the new reading stays in
+/// the same band as the previous one, but on a crossing a cooling device
+/// may sleep.
 pub fn record_temp(zone: u32, milli_c: i32) -> Result<ThermalState, ThermalError> {
+    let (state, drive) = classify_temp(zone, milli_c)?;
+    if let Some(level) = drive {
+        drive_cooling(level);
+    }
+    Ok(state)
+}
+
+/// [`record_temp`]'s part under the registry lock: the zone's new state, and
+/// the level the devices are to be driven to, already recorded.
+fn classify_temp(zone: u32, milli_c: i32) -> Result<(ThermalState, Option<u8>), ThermalError> {
+    let mut drive = None;
     let mut r = REG.lock();
     let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
     let z = reg
@@ -335,19 +407,15 @@ pub fn record_temp(zone: u32, milli_c: i32) -> Result<ThermalState, ThermalError
                 Ok(_) | Err(PublishError::CapRevoked) | Err(PublishError::NoArena) => {}
             }
         }
-        // Drive the active-cooling governor inline. Walking
-        // `cooling_devices` under the lock we already hold avoids any
-        // reentrant-lock hazard a subscriber-based hook would create.
+        // The active-cooling governor.
         if let Some(policy) = reg.policy.as_ref() {
             let level = policy.level_for(&event);
-            for dev in &reg.cooling_devices {
-                dev.set_level(level);
-            }
             reg.last_level = Some(level);
+            drive = Some(level);
         }
     }
 
-    Ok(new_state)
+    Ok((new_state, drive))
 }
 
 /// The cooling level the installed policy asks for while `zone` is in
@@ -395,6 +463,12 @@ pub fn zones_snapshot() -> Vec<(String, i32, ThermalState)> {
     }
 }
 
+/// Test helper: whether the registry lock is held right now.
+#[doc(hidden)]
+pub fn __test_registry_locked() -> bool {
+    REG.try_lock().is_none()
+}
+
 /// Test helper: reset registry to empty.
 #[doc(hidden)]
 pub fn __test_reset() {
@@ -437,7 +511,7 @@ impl CoolingPolicy for StepPolicy {
 }
 
 /// Install `policy` as the active-cooling governor. Every thermal
-/// state-crossing event runs the policy under the registry lock and
+/// state-crossing event runs the policy under the registry lock and then
 /// drives every registered cooling device to the resulting level.
 /// Replaces any previously-installed policy.
 pub fn install_active_cooling<P: CoolingPolicy>(

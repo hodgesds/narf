@@ -17,17 +17,17 @@
 //!
 //! `entropy_avail` reports the real state of the `csprng` pool
 //! (`entropy_avail_bits()`: 4096 once seeded, 0 while unseeded —
-//! issue #1026). `uuid` generates a fresh RFC-4122 v4-shaped UUID per
-//! read, seeded from `monotonic_ns()` + a static counter. This is NOT
-//! cryptographically random.
-//! `boot_id` is generated once at first read and then fixed for the
-//! session — matching Linux semantics.
+//! issue #1026). `uuid` is a fresh RFC 4122 version 4 UUID per read and
+//! `boot_id` one generated at first read and then fixed for the boot
+//! (`drivers/char/random.c` `proc_do_uuid`). Both are drawn from the
+//! `csprng` pool (`csprng::random_id_bytes`) and always answer, also while
+//! the pool is unseeded, as Linux's do.
 
 extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_observability::watchdog::{LockupKnob, LOCKUP_CONFIG};
@@ -77,9 +77,6 @@ static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAU
 
 static BOOT_ID: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
 
-/// UUID-counter for per-read uuid generation (not crypto-safe).
-static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 /// Format 16 bytes as an RFC-4122-shaped UUID string.
 /// Version bits (4) and variant bits (2) are set in the standard
 /// positions; the remaining bits come from `bytes`.
@@ -99,26 +96,30 @@ fn fmt_uuid(bytes: [u8; 16]) -> String {
     )
 }
 
-/// Cheap deterministic bytes from `monotonic_ns` + a counter.
-/// Not cryptographically random — real entropy driver deferred.
-fn cheap_uuid_bytes() -> [u8; 16] {
-    let t = narf_time::monotonic_ns();
-    let c = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    // Mix time and counter across all 16 bytes with a simple spread.
-    let mut b = [0u8; 16];
-    let hi = t ^ (c.wrapping_mul(0x9e3779b97f4a7c15));
-    let lo = t.wrapping_add(c).rotate_left(31) ^ 0xdeadbeefcafe1234;
-    b[0..8].copy_from_slice(&hi.to_le_bytes());
-    b[8..16].copy_from_slice(&lo.to_le_bytes());
-    b
+/// A version 4 UUID from the CSPRNG pool (Linux `generate_random_uuid`).
+fn random_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    crate::csprng::random_id_bytes(&mut bytes);
+    fmt_uuid(bytes)
 }
 
-fn ensure_boot_id() -> String {
-    let mut g = BOOT_ID.lock();
-    if g.is_empty() {
-        *g = fmt_uuid(cheap_uuid_bytes());
+/// The UUID of this boot: drawn by the first reader, the same for everyone
+/// afterwards.
+fn boot_id() -> String {
+    {
+        let id = BOOT_ID.lock();
+        if !id.is_empty() {
+            return id.clone();
+        }
     }
-    g.clone()
+    // Drawn with the lock dropped: a seed attempt may spin on the hardware
+    // source. A reader that lost the race returns the winner's value.
+    let fresh = random_uuid();
+    let mut id = BOOT_ID.lock();
+    if id.is_empty() {
+        *id = fresh;
+    }
+    id.clone()
 }
 
 // ── Initialise string defaults ───────────────────────────────────
@@ -718,6 +719,109 @@ pub fn set_perf_event_mlock_kb(kb: i32) {
     PERF_EVENT_MLOCK_KB.store(kb, Ordering::Release);
 }
 
+/// Boot value of `kernel.perf_event_max_stack` (`PERF_MAX_STACK_DEPTH`).
+pub const PERF_EVENT_MAX_STACK_DEFAULT: i32 = 127;
+/// Boot value of `kernel.perf_event_max_contexts_per_stack`
+/// (`PERF_MAX_CONTEXTS_PER_STACK`).
+pub const PERF_EVENT_MAX_CONTEXTS_DEFAULT: i32 = 8;
+
+/// The limits of perf's call chains and the events they hold for
+/// (`kernel/events/callchain.c`).
+struct PerfCallchain {
+    /// `nr_callchain_events`.
+    events: usize,
+    /// `sysctl_perf_event_max_stack`.
+    max_stack: i32,
+    /// `sysctl_perf_event_max_contexts_per_stack`.
+    max_contexts: i32,
+}
+
+/// `callchain_mutex` and what it guards.
+static PERF_CALLCHAIN: IrqSafeSpinLock<PerfCallchain> = IrqSafeSpinLock::new(PerfCallchain {
+    events: 0,
+    max_stack: PERF_EVENT_MAX_STACK_DEFAULT,
+    max_contexts: PERF_EVENT_MAX_CONTEXTS_DEFAULT,
+});
+
+/// The live `kernel.perf_event_max_stack`: how many addresses a call chain
+/// has at most, and what an event that names no limit gets.
+pub fn perf_event_max_stack() -> i32 {
+    PERF_CALLCHAIN.lock().max_stack
+}
+
+/// The live `kernel.perf_event_max_contexts_per_stack`: how many context
+/// markers a call chain has at most.
+pub fn perf_event_max_contexts_per_stack() -> i32 {
+    PERF_CALLCHAIN.lock().max_contexts
+}
+
+/// An event that samples call chains (`get_callchain_buffers`,
+/// `put_callchain_buffers` on drop). While there is one, neither limit can be
+/// changed.
+#[derive(Debug)]
+pub struct PerfCallchainUser {
+    max_contexts: i32,
+}
+
+impl PerfCallchainUser {
+    /// For an event of up to `max_stack` addresses; `None` if the limit is
+    /// lower, which `perf_event_open` reports as `EOVERFLOW`.
+    pub fn new(max_stack: i32) -> Option<Self> {
+        let mut callchain = PERF_CALLCHAIN.lock();
+        if max_stack > callchain.max_stack {
+            return None;
+        }
+        callchain.events += 1;
+        Some(Self {
+            max_contexts: callchain.max_contexts,
+        })
+    }
+
+    /// `kernel.perf_event_max_contexts_per_stack`, for as long as this lives.
+    pub fn max_contexts(&self) -> i32 {
+        self.max_contexts
+    }
+}
+
+impl Drop for PerfCallchainUser {
+    fn drop(&mut self) {
+        PERF_CALLCHAIN.lock().events -= 1;
+    }
+}
+
+/// `perf_event_max_stack_handler`: the value is checked first, and a good one
+/// is still refused, with `EBUSY`, while an event samples call chains.
+fn write_perf_callchain_limit(
+    v: &str,
+    max: i64,
+    limit: impl FnOnce(&mut PerfCallchain) -> &mut i32,
+) -> Result<(), FsError> {
+    let new = parse_dointvec_minmax(v, 0, max)?;
+    let mut guard = PERF_CALLCHAIN.lock();
+    let callchain: &mut PerfCallchain = &mut guard;
+    if callchain.events != 0 {
+        return Err(FsError::Busy);
+    }
+    *limit(callchain) = new as i32;
+    Ok(())
+}
+
+fn read_perf_event_max_stack() -> String {
+    format!("{}\n", perf_event_max_stack())
+}
+/// `extra1 = SYSCTL_ZERO`, `extra2 = &six_hundred_forty_kb`.
+fn write_perf_event_max_stack(v: &str) -> Result<(), FsError> {
+    write_perf_callchain_limit(v, 640 * 1024, |callchain| &mut callchain.max_stack)
+}
+
+fn read_perf_event_max_contexts_per_stack() -> String {
+    format!("{}\n", perf_event_max_contexts_per_stack())
+}
+/// `extra1 = SYSCTL_ZERO`, `extra2 = SYSCTL_ONE_THOUSAND`.
+fn write_perf_event_max_contexts_per_stack(v: &str) -> Result<(), FsError> {
+    write_perf_callchain_limit(v, 1000, |callchain| &mut callchain.max_contexts)
+}
+
 fn read_kptr_restrict() -> String {
     format!("{}\n", kptr_restrict())
 }
@@ -926,11 +1030,11 @@ fn read_poolsize() -> String {
 }
 
 fn read_random_uuid() -> String {
-    format!("{}\n", fmt_uuid(cheap_uuid_bytes()))
+    format!("{}\n", random_uuid())
 }
 
 fn read_boot_id() -> String {
-    format!("{}\n", ensure_boot_id())
+    format!("{}\n", boot_id())
 }
 
 // ── Public registration ─────────────────────────────────────────
@@ -1185,6 +1289,19 @@ pub fn register_all() {
         path: "kernel/perf_event_mlock_kb",
         read: read_perf_event_mlock_kb,
         write: Some(write_perf_event_mlock_kb),
+        perms: 0o644,
+    });
+    // `kernel/events/callchain.c::callchain_sysctl_table`.
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_stack",
+        read: read_perf_event_max_stack,
+        write: Some(write_perf_event_max_stack),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_contexts_per_stack",
+        read: read_perf_event_max_contexts_per_stack,
+        write: Some(write_perf_event_max_contexts_per_stack),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1529,6 +1646,45 @@ fn smoke_kernel_boot_id_stable() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_boot_id_stable);
 
+/// uuid and boot_id come out of the CSPRNG pool and always answer: with the
+/// pool put back to its unseeded state, reading either one gives a UUID, and
+/// has seeded the pool where the CPU has an entropy source to seed it from.
+fn smoke_kernel_random_uuids_come_from_the_pool() -> TestResult {
+    use crate::csprng::{self, SeedClass};
+    register_all();
+    let saved = core::mem::take(&mut *BOOT_ID.lock());
+    let verdict = (|| {
+        for path in ["kernel/random/uuid", "kernel/random/boot_id"] {
+            csprng::__test_unseed();
+            match read_sys(path) {
+                Some(line) if line.len() == 37 && line.ends_with('\n') => {}
+                _ => return Err("a UUID was not handed out while the pool was unseeded"),
+            }
+            let seeded = csprng::is_seeded();
+            csprng::init_csprng();
+            let cpu_source = matches!(
+                csprng::seed_class(),
+                Some(SeedClass::SeedGrade | SeedClass::Conditioned)
+            );
+            if cpu_source && !seeded {
+                return Err("a UUID was produced without the CSPRNG pool");
+            }
+        }
+        Ok(())
+    })();
+    if !saved.is_empty() {
+        *BOOT_ID.lock() = saved;
+    }
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_random_uuids_come_from_the_pool
+);
+
 /// uuid generates two different values on consecutive reads.
 fn smoke_kernel_uuid_unique_per_read() -> TestResult {
     register_all();
@@ -1609,6 +1765,79 @@ fn smoke_kernel_perf_event_mlock_kb() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_mlock_kb
+);
+
+/// The call-chain limits boot at 127 and 8, take 0 to 640 Ki and 0 to 1000,
+/// and refuse a change with EBUSY, after the range check, while an event
+/// samples call chains. An event over the limit is refused.
+fn smoke_kernel_perf_callchain_limits() -> TestResult {
+    register_all();
+    if PERF_CALLCHAIN.lock().events != 0 {
+        return TestResult::Skip("an event samples call chains");
+    }
+    let before = (perf_event_max_stack(), perf_event_max_contexts_per_stack());
+    let verdict = (|| {
+        if before
+            != (
+                PERF_EVENT_MAX_STACK_DEFAULT,
+                PERF_EVENT_MAX_CONTEXTS_DEFAULT,
+            )
+        {
+            return Err("the call-chain limits do not boot at 127 and 8");
+        }
+        for (path, top) in [
+            ("kernel/perf_event_max_stack", 655_360),
+            ("kernel/perf_event_max_contexts_per_stack", 1000),
+        ] {
+            let f = lookup_sys(path).ok_or("a call-chain limit is missing")?;
+            if f.perms() != 0o644 || !f.writable() {
+                return Err("a call-chain limit is not a writable 0644 file");
+            }
+            let over = format!("{}\n", top + 1);
+            if !matches!(f.write(over.as_bytes()), Err(FsError::InvalidData))
+                || !matches!(f.write(b"-1\n"), Err(FsError::InvalidData))
+            {
+                return Err("a call-chain limit took a value out of range");
+            }
+            let top = format!("{top}\n");
+            if f.write(b"0\n").is_err()
+                || f.write(top.as_bytes()).is_err()
+                || read_sys(path).as_deref() != Some(top.as_str())
+            {
+                return Err("a call-chain limit did not take the ends of its range");
+            }
+            if f.write(b"5\n").is_err() {
+                return Err("a call-chain limit did not take 5");
+            }
+            let user = PerfCallchainUser::new(5).ok_or("an event within the limit was refused")?;
+            if !matches!(f.write(b"6\n"), Err(FsError::Busy))
+                || !matches!(f.write(b"-1\n"), Err(FsError::InvalidData))
+                || read_sys(path).as_deref() != Some("5\n")
+            {
+                return Err("a call-chain limit changed under an event");
+            }
+            if PerfCallchainUser::new(perf_event_max_stack() + 1).is_some() {
+                return Err("an event over the limit was let in");
+            }
+            drop(user);
+            if f.write(b"6\n").is_err() {
+                return Err("a call-chain limit stayed busy after its last event");
+            }
+        }
+        Ok(())
+    })();
+    {
+        let mut callchain = PERF_CALLCHAIN.lock();
+        (callchain.max_stack, callchain.max_contexts) = before;
+    }
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_callchain_limits
 );
 
 /// domainname reads back the boot default, "(none)\n".

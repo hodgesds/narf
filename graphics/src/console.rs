@@ -43,6 +43,28 @@ pub const TOP_BAND_PX: u32 = TOP_PX_OFFSET;
 /// whole height. Packed into one atomic: `px << 16 | min_width`.
 static RESERVED_FOOTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// VT numbers go from 1 to 63 (`MAX_NR_CONSOLES`).
+const VT_SLOTS: usize = 64;
+
+/// The text of a VT that is not on the screen (`vc_screenbuf`, `state.x`,
+/// `state.y`), as large as the console's own.
+#[derive(Debug)]
+struct Screen {
+    chars: Vec<u8>,
+    cur_col: u32,
+    cur_row: u32,
+}
+
+impl Screen {
+    fn blank(chars: Vec<u8>) -> Self {
+        Self {
+            chars,
+            cur_col: 0,
+            cur_row: 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FbConsole {
     fb: Framebuffer,
@@ -59,6 +81,14 @@ pub struct FbConsole {
     chars: Vec<u8>,
     scroll_palette: (Pixel32, Pixel32),
     repaint_scroll: bool,
+    /// The VT whose text `chars` is.
+    vt: u32,
+    /// The screens of the other VTs, by VT number; `None` for one that has had
+    /// no output and has never been shown.
+    hidden: Vec<Option<Screen>>,
+    /// Off while output only changes `chars`: in [`Self::write_vt`], and for as
+    /// long as a display driver has the framebuffer ([`set_painting`]).
+    painting: bool,
     /// Extra pixels below the `TOP_PX_OFFSET` band pinned for a header
     /// (the end-of-boot splash's title bar + sloth row). Text never
     /// scrolls into it.
@@ -94,6 +124,9 @@ impl FbConsole {
             chars,
             scroll_palette: (fg, bg),
             repaint_scroll: false,
+            vt: 1,
+            hidden: core::iter::repeat_with(|| None).take(VT_SLOTS).collect(),
+            painting: true,
             header_px: 0,
             footer_px: 0,
         }
@@ -128,26 +161,35 @@ impl FbConsole {
         let new_rows = (usable - header_px - footer_px) / GLYPH_H;
         let old_top = self.text_top();
         let old_bottom = old_top + self.rows * GLYPH_H;
-        let cols = self.cols as usize;
+        let (cols, old_rows) = (self.cols as usize, self.rows);
         // Keep the newest rows (those up to and including the cursor's).
-        let used = if self.rows == 0 { 0 } else { self.cur_row + 1 };
-        let keep = used.min(new_rows);
-        let first = (used - keep) as usize;
-        let mut chars = vec![0u8; cols * new_rows as usize];
-        let src = &self.chars[first * cols..(first + keep as usize) * cols];
-        chars[..src.len()].copy_from_slice(src);
-        self.chars = chars;
+        let fit = |chars: &mut Vec<u8>, cur_col: &mut u32, cur_row: &mut u32| {
+            let used = if old_rows == 0 { 0 } else { *cur_row + 1 };
+            let keep = used.min(new_rows);
+            let first = (used - keep) as usize;
+            let mut new = vec![0u8; cols * new_rows as usize];
+            let src = &chars[first * cols..(first + keep as usize) * cols];
+            new[..src.len()].copy_from_slice(src);
+            *chars = new;
+            *cur_row = keep.saturating_sub(1);
+            if keep == 0 {
+                *cur_col = 0;
+            }
+        };
+        fit(&mut self.chars, &mut self.cur_col, &mut self.cur_row);
+        for s in self.hidden.iter_mut().flatten() {
+            fit(&mut s.chars, &mut s.cur_col, &mut s.cur_row);
+        }
         self.rows = new_rows;
         self.header_px = header_px;
         self.footer_px = footer_px;
-        self.cur_row = keep.saturating_sub(1);
-        if keep == 0 {
-            self.cur_col = 0;
-        }
         // Clear what the old text region covered outside the new one,
         // then redraw the new region from the grid.
         let new_top = self.text_top();
         let new_bottom = new_top + self.rows * GLYPH_H;
+        if !self.painting {
+            return (self.cols, self.rows);
+        }
         if old_top < new_top {
             let h = new_top.min(old_bottom).saturating_sub(old_top);
             self.fb.fill_rect(0, old_top, self.fb.width, h, self.bg);
@@ -189,6 +231,10 @@ impl FbConsole {
     }
     pub fn rows(&self) -> u32 {
         self.rows
+    }
+    /// Whether the console draws what is written.
+    pub fn painting(&self) -> bool {
+        self.painting
     }
     pub fn cursor(&self) -> (u32, u32) {
         (self.cur_col, self.cur_row)
@@ -237,7 +283,9 @@ impl FbConsole {
                     self.cur_col -= 1;
                     let x = self.cur_col * GLYPH_W;
                     let y = self.text_top() + self.cur_row * GLYPH_H;
-                    self.fb.fill_rect(x, y, GLYPH_W, GLYPH_H, self.bg);
+                    if self.painting {
+                        self.fb.fill_rect(x, y, GLYPH_W, GLYPH_H, self.bg);
+                    }
                     let idx = (self.cur_row * self.cols + self.cur_col) as usize;
                     if let Some(c) = self.chars.get_mut(idx) {
                         *c = 0;
@@ -250,8 +298,10 @@ impl FbConsole {
                 }
                 let x = self.cur_col * GLYPH_W;
                 let y = self.text_top() + self.cur_row * GLYPH_H;
-                let g = font8x8::lookup(b);
-                self.fb.draw_glyph_8x8(x, y, &g, self.fg, self.bg);
+                if self.painting {
+                    let g = font8x8::lookup(b);
+                    self.fb.draw_glyph_8x8(x, y, &g, self.fg, self.bg);
+                }
                 let idx = (self.cur_row * self.cols + self.cur_col) as usize;
                 if let Some(c) = self.chars.get_mut(idx) {
                     *c = b;
@@ -264,6 +314,78 @@ impl FbConsole {
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.write_byte(b);
+        }
+    }
+
+    /// Trade the text in `chars`, and its cursor, for `screen`'s.
+    fn swap_screen(&mut self, screen: &mut Screen) {
+        core::mem::swap(&mut self.chars, &mut screen.chars);
+        core::mem::swap(&mut self.cur_col, &mut screen.cur_col);
+        core::mem::swap(&mut self.cur_row, &mut screen.cur_row);
+    }
+
+    /// Whether VT `vt` is another than the one shown, with no screen yet.
+    fn lacks_screen(&self, vt: u32) -> bool {
+        vt != self.vt && self.hidden.get(vt as usize).is_some_and(Option::is_none)
+    }
+
+    /// Give VT `vt` its screen, with `chars` for a blank one, if it still
+    /// lacks one of this size.
+    fn add_screen(&mut self, vt: u32, chars: Vec<u8>) {
+        if self.lacks_screen(vt) && chars.len() == self.chars.len() {
+            self.hidden[vt as usize] = Some(Screen::blank(chars));
+        }
+    }
+
+    /// Write to the text of VT `vt` and paint nothing: the VT is in the
+    /// background, or what is on the screen is not the console's. Output for a
+    /// background VT that has no screen ([`prepare_vt`]) is lost.
+    pub fn write_vt(&mut self, vt: u32, bytes: &[u8]) {
+        let shown = vt == self.vt;
+        let mut screen = None;
+        if !shown {
+            screen = self.hidden.get_mut(vt as usize).and_then(Option::take);
+            match screen.as_mut() {
+                Some(screen) => self.swap_screen(screen),
+                None => return,
+            }
+        }
+        let painting = core::mem::replace(&mut self.painting, false);
+        self.write_bytes(bytes);
+        self.painting = painting;
+        // The shown text no longer matches the pixels.
+        self.repaint_scroll |= shown;
+        if let Some(mut screen) = screen {
+            self.swap_screen(&mut screen);
+            self.hidden[vt as usize] = Some(screen);
+        }
+    }
+
+    /// Make the text of VT `vt` the console's, and put away that of the VT
+    /// shown until now. Paints nothing.
+    fn show(&mut self, vt: u32) {
+        if vt == self.vt || vt as usize >= self.hidden.len() {
+            return;
+        }
+        let cells = self.chars.len();
+        let mut screen = self.hidden[vt as usize]
+            .take()
+            .unwrap_or_else(|| Screen::blank(vec![0u8; cells]));
+        self.swap_screen(&mut screen);
+        self.hidden[self.vt as usize] = Some(screen);
+        self.vt = vt;
+        self.repaint_scroll = true;
+    }
+
+    /// Catch up with the VT layer, which may have switched while this console
+    /// was not installed.
+    fn follow_vt(&mut self) {
+        let (vt, text) = narf_console::shown_vt();
+        if vt != self.vt {
+            self.show(vt);
+            if text {
+                self.repaint_all();
+            }
         }
     }
 }
@@ -297,15 +419,25 @@ impl FbConsole {
             self.cur_row += 1;
             // Clear the row we're about to write to so old text
             // doesn't bleed through.
-            let y = self.text_top() + self.cur_row * GLYPH_H;
-            self.fb.fill_rect(0, y, self.fb.width, GLYPH_H, self.bg);
+            if self.painting {
+                let y = self.text_top() + self.cur_row * GLYPH_H;
+                self.fb.fill_rect(0, y, self.fb.width, GLYPH_H, self.bg);
+            }
         }
     }
 
     /// Scroll from the RAM character grid, without device-memory reads or
     /// writes to cells whose rendered contents remain the same.
     fn scroll_up_one_row(&mut self) {
-        self.scroll_up_one_row_with(Self::paint_cell);
+        if self.painting {
+            self.scroll_up_one_row_with(Self::paint_cell);
+            return;
+        }
+        let cols = self.cols as usize;
+        self.chars.copy_within(cols.., 0);
+        let last = self.chars.len() - cols;
+        self.chars[last..].fill(0);
+        self.cur_row = self.rows - 1;
     }
 
     // The paint callback lets tests count actual cell redraws without adding
@@ -358,10 +490,15 @@ impl FbConsole {
     /// them. Also clears a pending `repaint_scroll` and re-syncs the
     /// scroll palette, since every cell was just painted with the current
     /// palette. Linux `complete_change_console` redraws the new console's
-    /// screen the same way (`redraw_screen`); NARF's VTs share one grid,
-    /// so the repaint redraws that grid.
+    /// screen the same way (`redraw_screen`).
+    ///
+    /// Without painting ([`set_painting`]) it is left for later.
     pub fn repaint_all(&mut self) {
-        self.repaint_all_with(Self::paint_cell);
+        if self.painting {
+            self.repaint_all_with(Self::paint_cell);
+        } else {
+            self.repaint_scroll = true;
+        }
     }
 
     // The paint callback lets tests count actual cell redraws without adding
@@ -482,6 +619,7 @@ pub fn install_fb_console(mut c: FbConsole) -> Option<(u32, u32)> {
     if footer != c.footer_px() {
         c.set_reserved(c.header_px(), footer);
     }
+    c.vt = narf_console::shown_vt().0;
     let (cols, rows) = (c.cols(), c.rows());
     {
         let mut admission = BOOT_CONSOLE_ADMISSION.lock();
@@ -520,11 +658,12 @@ pub unsafe fn rebase_installed(new_base: *mut u32) {
     }
 }
 
-/// Repaint the installed framebuffer console's whole text region from its
-/// character grid (see [`FbConsole::repaint_all`]). Installed as the
-/// VT-switch hook by the boot path: a completed VT switch calls this with
-/// the newly active VT, so the text console's grid is redrawn over
-/// whatever the previous scanout owner left in the pixels.
+/// Put the text of the VT in the foreground (`narf_console::shown_vt`) on the
+/// installed framebuffer console, and paint its whole text region from that
+/// (see [`FbConsole::repaint_all`]). Installed as the VT-switch hook by the
+/// boot path: a completed VT switch calls this, so the VT's text replaces the
+/// previous one's and whatever the previous scanout owner left in the pixels.
+/// Nothing is painted while the VT is in graphics mode.
 ///
 /// A header pinned by the end-of-boot splash is repainted with it.
 ///
@@ -532,6 +671,11 @@ pub unsafe fn rebase_installed(new_base: *mut u32) {
 pub fn repaint_installed(_vt: u32) {
     let mut g = GLOBAL_FB_CONSOLE.lock();
     if let Some(c) = g.as_mut() {
+        let (vt, text) = narf_console::shown_vt();
+        c.show(vt);
+        if !text || !c.painting {
+            return;
+        }
         c.repaint_all();
         // The header band above the text region was drawn over too.
         if c.header_px > 0 {
@@ -566,6 +710,26 @@ pub fn reserve_footer(px: u32, min_width: u32) {
     }
 }
 
+/// A display driver takes the pixels of the installed console away (`false`), or
+/// gives them back (`true`). Meanwhile the console keeps the text of every VT
+/// and touches no pixel; the caller has it painted afterwards
+/// ([`repaint_installed`]). When this returns, no write from before it is still
+/// drawing.
+pub fn set_painting(on: bool) {
+    if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+        c.painting = on;
+        c.repaint_scroll = true;
+    }
+}
+
+/// Whether a console is installed and draws what is written.
+pub fn is_painting() -> bool {
+    GLOBAL_FB_CONSOLE
+        .lock()
+        .as_ref()
+        .is_some_and(FbConsole::painting)
+}
+
 /// Hook for `narf-console` / kernel-log fan-out. Bytes go through
 /// the same path as a serial write — no formatting on this side.
 ///
@@ -584,7 +748,31 @@ pub fn write_bytes(bytes: &[u8]) {
         Some(GLOBAL_FB_CONSOLE.lock())
     };
     if let Some(c) = g.as_deref_mut().and_then(Option::as_mut) {
+        c.follow_vt();
         c.write_bytes(bytes);
+    }
+}
+
+/// `narf_console`'s hook for output of a VT that is not to be drawn (see
+/// [`FbConsole::write_vt`]).
+pub fn write_vt(vt: u32, bytes: &[u8]) {
+    let mut g = GLOBAL_FB_CONSOLE.lock();
+    if let Some(c) = g.as_mut() {
+        c.follow_vt();
+        c.write_vt(vt, bytes);
+    }
+}
+
+/// `narf_console`'s hook that makes sure VT `vt` has a screen to write to. The
+/// memory for it is allocated with no lock held.
+pub fn prepare_vt(vt: u32) {
+    let cells = match GLOBAL_FB_CONSOLE.lock().as_ref() {
+        Some(c) if c.lacks_screen(vt) => c.chars.len(),
+        _ => return,
+    };
+    let chars = vec![0u8; cells];
+    if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+        c.add_screen(vt, chars);
     }
 }
 

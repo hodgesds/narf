@@ -534,6 +534,12 @@ fn check_path(task: u64, path: &str, found: Found<'_>, request: u32) -> Result<(
     let Some(domain) = domain_that(task, |handled| handled.fs & request != 0) else {
         return Ok(());
     };
+    // In no directory (`is_nouser_or_private`), and reached by a `/proc` link.
+    if matches!(found, Found::File(file) if is_internal(file))
+        && crate::handlers::open_file_at(path).is_some()
+    {
+        return Ok(());
+    }
     let nodes = path::nodes_of(path, found).ok_or(EACCES)?;
     if LayerMasks::files(&domain, request).unmask_path(&domain, &nodes) {
         Ok(())

@@ -22,6 +22,7 @@ const O_WRONLY: u64 = 0o1;
 const O_RDWR: u64 = 0o2;
 const O_CREAT: u64 = 0o100;
 const LOCK_EX: u64 = 2;
+const LOCK_NB: u64 = 4;
 const LOCK_UN: u64 = 8;
 const USER: u32 = 1000;
 
@@ -294,6 +295,13 @@ fn smoke_abi_overlay_shared_mapping_leaves_lower() -> TestResult {
             return Err("flock failed");
         }
         store_through_mapping(fd)?;
+        // Who opens the copy finds the lock that was taken before there was one.
+        let other = open(c"/abi-ovw/file", O_RDWR)?;
+        let taken = call(Syscall::Flock.raw(), a1(other, LOCK_EX | LOCK_NB));
+        close(other);
+        if taken != Some(EAGAIN) {
+            return Err("a file was locked twice as it was copied up between");
+        }
         if call(Syscall::Flock.raw(), a1(fd, LOCK_UN)) != Some(0)
             || crate::fd::locks::snapshot().len() != locks
         {

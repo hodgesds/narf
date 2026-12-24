@@ -226,7 +226,7 @@ So the surface is small and grows deliberately. Today:
 | Symbol | Signature | Notes |
 |---|---|---|
 | `narf_printk` | `(*const u8, usize) -> i32` | UTF-8 bytes to the console; `-22` on null / empty / invalid UTF-8 |
-| `narf_kmalloc` | `(usize, usize) -> *mut u8` | size, align; null on failure or invalid layout |
+| `narf_kmalloc` | `(usize, usize) -> *mut u8` | size, align; null on failure or invalid layout. Up to 64 MiB in use per domain, shared by its modules |
 | `narf_kfree` | `(*mut u8, usize, usize) -> ()` | must repeat the exact size and align |
 | `narf_monotonic_ns` | `() -> u64` | monotonic clock |
 | `narf_register_pci_driver` | `(*const u8, usize, u16, u16, usize) -> i32` | register a PCI ID and C-ABI probe callback |

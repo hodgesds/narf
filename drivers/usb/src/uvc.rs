@@ -798,14 +798,15 @@ pub static UVC_DEVICES: IrqSafeSpinLock<Vec<UvcDevice>> = IrqSafeSpinLock::new(V
 
 impl UvcDevice {
     /// Reassembler configuration for the currently negotiated stream
-    /// (#1334): the negotiated `dwMaxVideoFrameSize` bounds
+    /// (#1334): the negotiated `dwMaxVideoFrameSize`, held to what a
+    /// frame can have ([`negotiated_frame_limit`]), bounds
     /// accumulation and completes stream-based segments on buffer
     /// fullness (UVC 1.5 §2.4.3.7); `stream_based` is true exactly
     /// when the negotiated format index names a
     /// `VS_FORMAT_STREAM_BASED` entry in the retained format table,
     /// in which case FID/EOF are honoured only per the negotiated
     /// `bmFramingInfo`. With no negotiation on record the legacy
-    /// config is returned (FID/EOF machine, unbounded) — the pump
+    /// config is returned (FID/EOF machine, no picture size) — the pump
     /// then behaves exactly as before this lane.
     pub(crate) fn reassembly_config(&self) -> ReassemblyConfig {
         let Some(negotiated) = self.negotiated else {
@@ -816,7 +817,7 @@ impl UvcDevice {
                 && f.pixel_fmt == narf_drivers_video::uvc::PixelFmt::StreamBased
         });
         ReassemblyConfig {
-            max_frame_size: negotiated.max_video_frame_size,
+            max_frame_size: negotiated_frame_limit(&self.formats, &negotiated),
             stream_based,
             framing_info: negotiated.framing_info,
         }
@@ -2246,8 +2247,8 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
     // loop: a stream-based stream completes on buffer fullness at
     // the negotiated dwMaxVideoFrameSize (#1334), and a bounded
     // frame-based stream caps accumulation there. The legacy
-    // default config never completes a stream-based segment that
-    // signals neither FID nor EOF.
+    // default config completes a stream-based segment that signals
+    // neither FID nor EOF only at `MAX_FRAME_BYTES`.
     let mut reassembler = UvcFrameReassembler::with_config(reassembly);
     let mut consecutive_errors = 0u8;
 
@@ -3144,21 +3145,26 @@ pub use narf_drivers_video::uvc::commit::{
     ProbeCommitError, VsProbeCommit, FRAMING_EOF, FRAMING_FID, FRAMING_RESERVED_MASK,
 };
 
+pub use narf_drivers_video::uvc::negotiate::negotiated_frame_limit;
+use narf_drivers_video::uvc::payload::append_within;
+pub use narf_drivers_video::uvc::payload::MAX_FRAME_BYTES;
+
 /// How a reassembler completes frames and bounds its buffer.
 ///
 /// Mirror of `narf_drivers_video::uvc::payload::ReassemblyConfig`:
 /// the default is the legacy frame-based machine (FID/EOF completion,
-/// no bound). A stream-based stream configures the negotiated
-/// `dwMaxVideoFrameSize` bound plus `bmFramingInfo`, so segments
-/// complete on buffer fullness (UVC 1.5 §2.4.3.7) when the device
-/// sends no usable FID/EOF. A frame-based stream may also configure
+/// no bound but [`MAX_FRAME_BYTES`]). A stream-based stream
+/// configures the negotiated `dwMaxVideoFrameSize` bound plus
+/// `bmFramingInfo`, so segments complete on buffer fullness (UVC 1.5
+/// §2.4.3.7) when the device sends no usable FID/EOF. A frame-based stream may also configure
 /// a bound: the FID/EOF machine is unchanged and the bound acts as a
 /// safety net (length completion + cap) if EOF is lost.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReassemblyConfig {
     /// Negotiated `dwMaxVideoFrameSize` in bytes: the maximum frame
     /// (frame-based) or codec-specific segment (stream-based) size.
-    /// 0 = unbounded (legacy behaviour: no length completion, no cap).
+    /// The camera chooses it, so it counts up to [`MAX_FRAME_BYTES`], and
+    /// 0 stands for that.
     pub max_frame_size: u32,
     /// True for `VS_FORMAT_STREAM_BASED` streams.
     pub stream_based: bool,
@@ -3169,6 +3175,14 @@ pub struct ReassemblyConfig {
 }
 
 impl ReassemblyConfig {
+    /// The length at which a frame is complete, marked so or not.
+    pub fn frame_limit(&self) -> usize {
+        match self.max_frame_size {
+            0 => MAX_FRAME_BYTES as usize,
+            size => size.min(MAX_FRAME_BYTES) as usize,
+        }
+    }
+
     /// Stream-based configuration: complete on buffer fullness at
     /// `max_frame_size`, honour FID/EOF only per `framing_info`.
     pub fn stream_based(max_frame_size: u32, framing_info: u8) -> Self {
@@ -3222,15 +3236,19 @@ pub struct UvcFrameReassembler {
     /// True if any payload in the current frame had BFH.ERR set —
     /// drop on EOF.
     pub frame_errored: bool,
+    /// The current frame ended at its limit, delivered or dropped. What the
+    /// camera still sends of it, up to an EOF or the next FID, is not another
+    /// frame.
+    pub frame_over: bool,
     /// Sequence number incremented on each completed frame.
     pub frames_completed: u64,
     /// Total frames dropped due to error since creation.
     pub frames_dropped: u64,
     /// Completion / cap configuration (default: legacy FID/EOF
-    /// machine, unbounded).
+    /// machine, bounded by [`MAX_FRAME_BYTES`] alone).
     pub config: ReassemblyConfig,
     /// Payload bytes dropped because a push would have grown the
-    /// buffer past `config.max_frame_size` (0 when unbounded).
+    /// buffer past `config.frame_limit()`.
     pub bytes_dropped_overflow: u64,
 }
 
@@ -3245,6 +3263,7 @@ impl UvcFrameReassembler {
             buffer: Vec::new(),
             current_fid: false,
             frame_errored: false,
+            frame_over: false,
             frames_completed: 0,
             frames_dropped: 0,
             config,
@@ -3255,14 +3274,16 @@ impl UvcFrameReassembler {
     /// What the reassembler did with the just-pushed packet.
     ///
     /// Completion, in order: a meaningful EOF; the accumulation
-    /// reaching `config.max_frame_size` (buffer-fullness completion,
+    /// reaching `config.frame_limit()` (buffer-fullness completion,
     /// the stream-based rule when the device signals no boundary);
     /// a meaningful FID flip, which drops any partial frame and
-    /// starts a new one. When a bound is configured the append is
-    /// clamped to the remaining room: the buffer never exceeds
-    /// `max_frame_size`, the frame completes at the bound, and the
-    /// excess bytes of that packet are dropped (counted in
-    /// `bytes_dropped_overflow`).
+    /// starts a new one. The append is clamped to the remaining room:
+    /// the buffer never exceeds the limit, and the bytes beyond it are
+    /// dropped (counted in `bytes_dropped_overflow`). A stream-based
+    /// segment completes there and the next one starts. Any other
+    /// frame that has bytes beyond the limit is dropped like an errored
+    /// one (`uvc_video_decode_data`), and so is a frame there is no
+    /// memory for.
     pub fn push(&mut self, packet: &[u8]) -> ReassemblerOutcome {
         let hdr = match UvcPayloadHeader::parse(packet) {
             Ok(h) => h,
@@ -3282,36 +3303,48 @@ impl UvcFrameReassembler {
         if fid_meaningful && hdr.fid() != self.current_fid {
             self.buffer.clear();
             self.frame_errored = false;
+            self.frame_over = false;
             self.current_fid = hdr.fid();
+        }
+        let eof = eof_meaningful && hdr.is_eof();
+        if self.frame_over {
+            self.bytes_dropped_overflow += payload.len() as u64;
+            self.frame_over = !eof;
+            return ReassemblerOutcome::Appended;
         }
         if hdr.is_error() {
             self.frame_errored = true;
         }
-        let room = if self.config.max_frame_size == 0 {
-            payload.len()
-        } else {
-            (self.config.max_frame_size as usize).saturating_sub(self.buffer.len())
-        };
-        let take = payload.len().min(room);
-        self.buffer.extend_from_slice(&payload[..take]);
-        self.bytes_dropped_overflow += (payload.len() - take) as u64;
+        let limit = self.config.frame_limit();
+        let take = payload.len().min(limit.saturating_sub(self.buffer.len()));
+        if take < payload.len() {
+            self.bytes_dropped_overflow += (payload.len() - take) as u64;
+            // A segment of a stream may end anywhere; a picture that has
+            // more than it can have is a broken one.
+            self.frame_errored |= !self.config.stream_based;
+        }
+        if !append_within(&mut self.buffer, &payload[..take], limit) {
+            self.buffer = Vec::new();
+            self.frame_errored = true;
+        }
 
-        let eof = eof_meaningful && hdr.is_eof();
-        let full = self.config.max_frame_size != 0
-            && self.buffer.len() >= self.config.max_frame_size as usize;
+        let full = self.buffer.len() >= limit;
         if eof || full {
+            self.frame_over = !eof && !self.config.stream_based;
             if self.frame_errored {
                 self.buffer.clear();
                 self.frame_errored = false;
                 self.frames_dropped += 1;
-                ReassemblerOutcome::Errored
-            } else {
-                self.frames_completed += 1;
-                ReassemblerOutcome::FrameComplete
+                return ReassemblerOutcome::Errored;
             }
-        } else {
-            ReassemblerOutcome::Appended
+            // An EOF with nothing before it ends no frame
+            // (`uvc_video_decode_end`).
+            if !self.buffer.is_empty() {
+                self.frames_completed += 1;
+                return ReassemblerOutcome::FrameComplete;
+            }
         }
+        ReassemblerOutcome::Appended
     }
 
     /// Take ownership of the just-completed frame buffer, leaving
@@ -3332,7 +3365,8 @@ impl Default for UvcFrameReassembler {
 /// What [`UvcFrameReassembler::push`] did with a packet.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ReassemblerOutcome {
-    /// Packet bytes appended to the in-flight buffer; frame not done yet.
+    /// Packet bytes appended to the in-flight buffer, or left out as the
+    /// rest of a frame that is over; no frame completed.
     Appended,
     /// EOF saw a clean frame — buffer has a full frame ready.
     FrameComplete,

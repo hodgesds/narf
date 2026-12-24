@@ -134,24 +134,6 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             return;
         }
     }
-    // `/proc/self/fd/N` is a magic link: following it lands on the open
-    // file itself, which may have no path at all (pipe, socket, memfd), so
-    // the textual link expansion below cannot reach it. Mirror the stat
-    // family's handling and check the descriptor's inode directly.
-    if follow {
-        // `/proc/<pid>/fd/N` is the pid's descriptor N, not the caller's.
-        if let Some((owner, n)) = proc_fd_link_owner(task, &effective) {
-            if owner != task && !ptrace_may_access_mode(task, owner, access_creds(eaccess)) {
-                ctx.set_return(errno_ret(EACCES));
-                return;
-            }
-            let ops = fd::with_table(owner, |t| t.get(n).map(|e| e.ops.clone())).flatten();
-            if let Some(file) = ops {
-                access_file(ctx, &file, mode, eaccess);
-                return;
-            }
-        }
-    }
     access_path(ctx, walked, mode, follow || dir_named, eaccess);
 }
 
@@ -185,16 +167,15 @@ fn access_path(
         path
     };
     let path: &str = &walked;
-    // The expansion stops AT a proc-fd magic link (`/dev/stdin` ->
-    // `/proc/self/fd/0`); following it lands on the descriptor's own file,
-    // which is what is checked — a pipe's or socket's inode included.
+    // A path that no dentry walk took may still be a proc-fd magic link
+    // (`/dev/stdin` -> `/proc/self/fd/0`); following it lands on the descriptor's
+    // own file, which is what is checked, a pipe's or socket's inode included.
+    // The walk has done so where there was one.
     let landed;
     let path = if walked.follows(follow) {
         let task = current_task_id();
         let creds = access_creds(eaccess);
-        let landing = walked.link_landing(creds).or_else(|| {
-            visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds))
-        });
+        let landing = visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds));
         match landing {
             Some(ProcFdLanding::Object(file)) => {
                 access_file(ctx, &file, mode, eaccess);
@@ -312,7 +293,12 @@ fn access_file(
     };
     let is_dir = st.mode.file_type == narf_filesystem::FileType::Dir;
     let owners = file.owners();
-    if !access_permitted(mode, st.mode.perms, owners, is_dir, acl.as_ref(), eaccess) {
+    let mut perms = st.mode.perms;
+    if file.grants_owner_mode() {
+        // As the owner's, whoever asks.
+        perms = ((perms >> 6) & 0o7) * 0o111;
+    }
+    if !access_permitted(mode, perms, owners, is_dir, acl.as_ref(), eaccess) {
         ctx.set_return(errno_ret(EACCES));
         return;
     }

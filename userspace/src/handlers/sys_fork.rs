@@ -39,19 +39,23 @@ fn parent_rotated_cpu(
     )
 }
 
-/// Place a parent's first process child on the next online allowed CPU, then
-/// rotate that parent's later process children over the remaining CPUs. This
-/// avoids initially queueing a runnable child behind its still-running parent,
-/// while a per-parent cursor prevents helper forks made by one child from
-/// consuming another parent's placement sequence. This is shared by `fork(2)`
-/// and process-creating `clone(2)`/`clone3(2)`; pthread siblings remain local.
+/// Place a parent's first child on the next online allowed CPU, then rotate
+/// that parent's later children over the remaining CPUs. This avoids initially
+/// queueing a runnable child behind its still-running parent, while a
+/// per-parent cursor prevents helper forks made by one child from consuming
+/// another parent's placement sequence. `fork(2)` and every
+/// `clone(2)`/`clone3(2)` share it, `CLONE_THREAD` included (Linux
+/// `wake_up_new_task`: WF_FORK whatever the flags).
 ///
-/// The rotation only supplies the *preferred* CPU. Placement itself goes
-/// through `select_fork_cpu_prefer_current`, which load-balances: the
-/// parent's CPU wins only when strictly least-loaded after discounting
-/// the about-to-park parent, minimum-load ties spread via the rotating
-/// preference, and a genuinely less-loaded CPU wins outright.
-pub(super) fn fork_cpu(allowed: narf_scheduler::CpuSet) -> Option<narf_scheduler::CpuId> {
+/// The rotation only breaks ties. Placement itself goes through
+/// `select_fork_cpu`, which balances over the nodes, caches and cores as Linux
+/// does and stays on the parent's CPU when no other place is better. A child
+/// that shares the parent's memory (`CLONE_VM`) also prefers the node on which
+/// NUMA balancing found most of it (`init_numa_balancing`).
+pub(super) fn fork_cpu(
+    allowed: narf_scheduler::CpuSet,
+    share_vm: bool,
+) -> Option<narf_scheduler::CpuId> {
     let candidates = allowed.intersection(narf_scheduler::online_cpu_set()).mask();
     let current_cpu = narf_lib::percpu::current_cpu() as u32;
     let rotated = match crate::task::current_next_fork_sequence(current_cpu) {
@@ -61,7 +65,8 @@ pub(super) fn fork_cpu(allowed: narf_scheduler::CpuSet) -> Option<narf_scheduler
         None => round_robin_cpu(candidates, NEXT_FORK_CPU.fetch_add(1, Ordering::Relaxed)),
     };
     let preferred = rotated.unwrap_or(narf_scheduler::CpuId(current_cpu));
-    narf_scheduler::select_fork_cpu_prefer_current(allowed, preferred).or(rotated)
+    let node = if share_vm { numa_preferred_node() } else { None };
+    narf_scheduler::select_fork_cpu_near(allowed, preferred, node).or(rotated)
 }
 
 /// Boot trace (level 7, debug): the first few forks record the child's allowed CPUs and
@@ -377,7 +382,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         child_spec.affinity.allowed = allowed;
     }
     trace_fork_affinity(parent_pid, child_spec.affinity.allowed, inherited.is_some());
-    if let Some(cpu) = fork_cpu(child_spec.affinity.allowed) {
+    if let Some(cpu) = fork_cpu(child_spec.affinity.allowed, vfork) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let pending_child = match child_state {

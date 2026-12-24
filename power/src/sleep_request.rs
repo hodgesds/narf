@@ -58,8 +58,8 @@ impl SleepState {
         }
     }
 
-    /// Parse one whitespace-delimited token from a `state` write.
-    /// Exact match, like Linux's `decode_state`.
+    /// Parse the label of a `state` write. Exact match, like Linux's
+    /// `decode_state`.
     pub fn parse(token: &str) -> Option<SleepState> {
         match token {
             "freeze" => Some(SleepState::Freeze),
@@ -69,14 +69,14 @@ impl SleepState {
         }
     }
 
-    /// Whether this state exists on the running platform right now.
-    /// The trigger refuses unsupported states at write time with
-    /// `EINVAL`, matching Linux (a state missing from the `show`
-    /// list cannot be written either). `mem` exists when the variant
-    /// `/sys/power/mem_sleep` selects does ([`crate::mem_sleep`]).
+    /// Whether this state can be entered on the running platform right
+    /// now. The trigger refuses unsupported states at write time, as
+    /// Linux refuses a state missing from the `show` list. `mem` exists
+    /// when the variant `/sys/power/mem_sleep` selects does
+    /// ([`crate::mem_sleep`]).
     pub fn supported(self) -> bool {
         match self {
-            SleepState::Freeze => crate::s2idle::s2idle_supported(),
+            SleepState::Freeze => crate::s2idle::s2idle_available(),
             SleepState::Mem => crate::mem_sleep::current().supported(),
             SleepState::Disk => crate::hibernate::available(),
         }
@@ -86,6 +86,12 @@ impl SleepState {
 /// Why a sleep request did not reach the policy path.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SleepRequestError {
+    /// The state cannot be entered on this machine now
+    /// ([`SleepState::supported`]); nothing was queued.
+    Unsupported,
+    /// Suspend-to-idle has no step for the `pm_test` level that is set
+    /// ([`crate::SuspendError::UnsupportedTest`]); nothing was queued.
+    UnsupportedTest,
     /// No hook installed: the composition root has not wired the
     /// policy service (or it has not started yet).
     NoConsumer,
@@ -118,9 +124,20 @@ pub fn sleep_request_hook_installed() -> bool {
 /// Forward one parsed sleep request to the policy path. A `mem` request
 /// is first resolved to the `/sys/power/mem_sleep` choice (Linux
 /// `state_store`: `state = mem_sleep_current`), so the consumer sees the
-/// state that will actually be entered.
+/// state that will actually be entered. A state that cannot be entered now
+/// is refused here, whoever asks.
 pub fn request_sleep(state: SleepState) -> Result<(), SleepRequestError> {
+    if !state.supported() {
+        return Err(SleepRequestError::Unsupported);
+    }
     let state = crate::mem_sleep::resolve(state);
+    if state == SleepState::Freeze {
+        if let Err(error) = crate::s2idle::check_test_level() {
+            // pm_suspend: dpm_save_errno(error).
+            crate::suspend_stats::record_suspend(Err(error));
+            return Err(SleepRequestError::UnsupportedTest);
+        }
+    }
     let h = SLEEP_REQUEST_HOOK.load(Ordering::Acquire);
     if h == 0 {
         return Err(SleepRequestError::NoConsumer);

@@ -144,7 +144,7 @@ fn write_panic_report(w: &mut ReportWriter, info: &PanicInfo<'_>) -> fmt::Result
     Ok(())
 }
 
-/// Best-effort RBP-chain walk. Rust kernels keep frame pointers by default;
+/// Best-effort RBP-chain walk. The kernel is built with frame pointers;
 /// each frame is `[saved_rbp, return_addr]`. Stops at null / unaligned /
 /// outside the kernel half, to avoid a fault during panic.
 #[cfg(target_arch = "x86_64")]
@@ -191,12 +191,10 @@ fn write_backtrace(w: &mut ReportWriter) -> fmt::Result {
         }
         rbp = next_rbp;
     }
-    // Stack-scan fallback: release builds omit frame pointers (rbp==0
-    // above), so also scan the stack from rsp for words that land in the
-    // kernel .text — approximate return addresses to symbolize with
-    // addr2line (`+off` from __text_start). Same technique as the trap
-    // handler; the only backtrace that works after a Rust panic! in a
-    // frame-pointer-less build.
+    // Stack-scan fallback for a chain that ends early (assembly, a frame that
+    // was overwritten): also scan the stack from rsp for words that land in the
+    // kernel .text — approximate return addresses to symbolize with addr2line
+    // (`+off` from __text_start). Same technique as the trap handler.
     extern "C" {
         static __text_start: u8;
         static __text_end: u8;

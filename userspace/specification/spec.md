@@ -158,7 +158,10 @@ administration permission for hardware binding and truthful `XDP_OPTIONS`.
 `XDP_UMEM_REG` takes a range that is all memory the caller may write
 (`xdp_umem_pin_pages`), faults it in and keeps its contents; `EFAULT` if the
 first page is not such memory and `ENOMEM` if a later one is not, after which
-the socket still has no UMEM.
+the socket still has no UMEM. Its pages count against the `RLIMIT_MEMLOCK` of
+the caller's user (`xdp_umem_account_pages`, `ENOBUFS`; not with
+`CAP_IPC_LOCK`) and are charged to the caller's memory cgroup, until the socket
+and every mapping of them is gone.
 
 `AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
 `EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or
@@ -174,8 +177,7 @@ when an address is requested); accepted before the key, it answers `ENOKEY`
 until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
 short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
 digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
-none of its input; a hash without one keeps its input, up to the queue limit
-of a cipher socket (`ENOMEM` past it). Cipher
+none of its input, so its message may be of any length. Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
@@ -186,8 +188,8 @@ instantiated on `bind` as on any crypto API lookup. AEAD
 input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
 sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
 `af_alg_poll` for cipher sockets and reports nothing for hash and rng
-sockets. Two concurrent requests on one operation socket: the second is
-`EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
+sockets. Of two concurrent calls on one operation socket the second sleeps
+until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
 
@@ -312,7 +314,9 @@ value above `INT_MAX` is `EINVAL`; other inotify-specific ioctl numbers are
 `ENOTTY`. Generic `FIONBIO` remains the VFS-wide nonblocking flag operation.
 A user has at most `fs.inotify.max_user_instances` instances
 (`inotify_init1` is `EMFILE`) and, in all of them, `max_user_watches` watches
-(`inotify_add_watch` of another file is `ENOSPC`). A watch ends when the last
+(`inotify_add_watch` of another file is `ENOSPC`). A file that no name leads to is
+watched by its inode (`mqueue::nameless_key`), and `IN_MODIFY` and `IN_ATTRIB` are
+what is reported of it. A watch ends when the last
 name of its file or directory is removed, with `IN_DELETE_SELF` if it asked for
 that, or after the first event with `IN_ONESHOT`; `IN_IGNORED` is its last event.
 LINUX-GAP: a watch or a fanotify mark is on a path. It ends also if the file is
@@ -381,8 +385,13 @@ unicast from another socket to a full queue waits, or returns `EAGAIN`
 A group message or a reply of the kernel that does not fit is lost, and the
 socket's next receive reports `ENOBUFS`, once until everything queued before
 was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
-handled one after the other, and a dump that starts with room is queued to its
-end. A datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
+handled one after the other, up to the first with an invalid `nlmsg_len`. A dump
+is made at once, charged to the memory cgroup of the task that asks for it, and
+queued as the socket is read: it goes on while half of `SO_RCVBUF` is free, to
+its end, and until then another request for a dump is `EBUSY`. A dump whose
+first message finds no room is answered with `ENOBUFS` and goes on later in the
+same way. A dump ends with `NLMSG_DONE` and is not acknowledged as well. A
+datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
 Other tasks, including UID 0, acquire none. The caller remains responsible
 for selecting/loading the service executable and presenting stack authority;
 these APIs never infer a grant from a process name or UID.
@@ -1013,19 +1022,40 @@ translated only by the querying `TIOCGPGRP`/`TIOCGSID` syscall. A slave query
 requires that slave to be the caller's controlling tty; a master query bypasses
 that ownership check. `TIOCSPGRP` on either endpoint requires the caller to
 control the slave and distinguishes `ENOTTY`, `EFAULT`, `EINVAL`, `ESRCH`, and
-`EPERM` in Linux order. NARF has no authenticated ambient `CAP_SYS_ADMIN`
-bridge, so for a pty, tty stealing and the unreadable-fd privileged bypass fail
-closed with `EPERM`; emulated capset masks and uid zero never authorize them.
+`EPERM` in Linux order. `CAP_SYS_ADMIN` takes a pty that another session has
+when the `TIOCSCTTY` argument is 1, which leaves that session without a
+terminal, and acquires one through an unreadable fd. `TIOCNOTTY` is `ENOTTY`
+unless the fd is a slave that is the caller's controlling tty. A member of the
+session gives it up for itself; the leader gives it up for the session, with
+`SIGHUP` and `SIGCONT` to the foreground process group. A leader that exits
+does the same with `SIGHUP` alone. When the slave is hung up (the master
+closes, `TIOCVHANGUP`, or `vhangup(2)` by a process whose controlling tty it
+is) the session loses it, its leader gets `SIGHUP` and `SIGCONT`, and the
+foreground process group gets both when that leader exits, or at once if it is
+gone. Every one of these leaves the terminal free for another session.
+A process whose group is not in the foreground of its controlling tty stops
+with `SIGTTIN` when it reads it and with `SIGTTOU` when it changes it
+(`TCSETS*`, `TIOCSPGRP`, `TCSBRK`, `TCXONC`, `TCFLSH`, `TIOCSETD`), before the
+argument is looked at, and makes the call again when it continues
+(`tty_check_change`). With `SIGTTOU` blocked or ignored the change goes ahead;
+with `SIGTTIN` blocked or ignored the read is `EIO`. An orphaned group gets no
+signal but `EIO` (`TIOCSPGRP` `ENOTTY`). A group that an exit orphans while one
+of its processes is stopped gets `SIGHUP` and `SIGCONT`
+(`kill_orphaned_pgrp`).
 A console tty follows the same rules for the same ioctls. A session has it
 through its leader, and loses it when the leader gives it up or exits; a
 process that never had a terminal recorded keeps the boot console until a
-session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
-acquires a console tty that another session holds (or through an unreadable
-fd) whatever the argument, and leaves it to both. Opening a console tty other
-than `/dev/console` and `/dev/tty0` for reading without `O_NOCTTY` acquires it
-for a session leader that has no terminal, if no session holds it. A read from
-the background is checked with the same test of ownership, and `TIOCNOTTY` on a
-console tty that is not the caller's terminal is `ENOTTY`.
+session acquires it. Each `/dev/tty<n>` is a terminal of its own, recorded
+under `narf_filesystem::tty_id_vt(n)`. `CAP_SYS_ADMIN` acquires a console tty
+through an unreadable fd, and with a `TIOCSCTTY` argument of 1 one that another
+session holds, whose processes then have no terminal. Opening a tty other than
+`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`, by
+path or with `TIOCGPTPEER`, acquires it for a session leader that has no
+terminal, if no session holds it. A read from the background is checked with
+the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
+caller's terminal is `ENOTTY`. When a session leader exits, the foreground
+process group of its console gets `SIGHUP`, but the files that are still open
+on it are not hung up.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
@@ -1056,6 +1086,14 @@ them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
 or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
 `si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
 mapping that nothing can access.
+
+A blocking `write(2)` or `writev(2)` to either end of a pty waits until all of
+it is written; `O_NONBLOCK`, a signal, a hangup or a fault ends it with the
+count so far, or, when that is 0, with `EAGAIN`, the restart of an interrupted
+call, `EIO` or `EFAULT`. One such call at a time writes to an end. A write to
+any tty with `TOSTOP` set asks first whether the caller's group may change it
+(`tty_check_change`), a pty for each 2048 bytes, the part that is copied in and
+written at once.
 
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the
@@ -1436,9 +1474,9 @@ These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
 the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 `UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
 exclusive. The peer's publication selects one such waiter per event, wakes
-it with the scheduler's synchronous handoff (Linux `sock_def_readable` /
+it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) and takes its entry off the ring, so later sends do not
+preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
 a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
@@ -1588,9 +1626,11 @@ reads its class: `pipe:[ino]`, `socket:[ino]`, `<nstype>:[ino]`,
 `anon_inode:<class>` with the class name Linux's creator passes to
 `anon_inode_getfile`, `/memfd:<name> (deleted)`, `/secretmem (deleted)`,
 `/dmabuf:`. The helpers that re-resolve a descriptor (`fd_path_for_task`: a
-`*at` directory, a reopen or `stat` through the magic link, `fexecve`) return
+`*at` directory, `fexecve`; a call that follows the link goes by the walk) return
 a path only while it leads to the file; one whose name was removed is reached
-as an object, like one that never had a name. Following `/proc/<pid>/fd/<n>`
+as an object, like one that never had a name. So is one that something was
+mounted over since it was opened, or that only another mount namespace has at its
+path (`leads_to`), when it is reached by a link. Following `/proc/<pid>/fd/<n>`
 names the descriptor of the task that `<pid>` is in the caller's PID namespace
 (`find_task_by_vpid`, the namespace procfs lists pids in), checked with
 `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` unless it is the caller's own
@@ -1620,11 +1660,23 @@ at a time. Socket sends and receives (at most 16 MiB per buffer), `move_pages`,
 `bpf` map lookups, the `execve` argument arrays and the imported `pollfd` array
 use a buffer whose allocation can fail with `ENOMEM`.
 
+The `mq_*` calls take a descriptor of a queue from `mq_open(2)` or from a mounted
+mqueue filesystem and go by the access it was opened for: sending needs one open
+for writing and receiving one open for reading, and an `O_PATH` descriptor is no
+queue (`EBADF`). `O_NONBLOCK` is the open file's as well.
+
 The NARF-only `sock_register_buf` and `sock_send_zc` follow io_uring's rules for
 registered buffers. A buffer has a non-null base in the user half and 1 byte to
 1 GiB, else `EFAULT`. A task has at most 16384 (`IORING_MAX_REG_BUFFERS`), else
 `EINVAL`, and they are dropped when it exits. A send copies at most 16 MiB of a
 registered buffer, as `send(2)` does.
+
+`quotactl(2)` and `quotactl_fd(2)` ask for CAP_SYS_ADMIN in the initial user
+namespace, whoever owns the mount namespace. Without it a caller may ask for the
+usage of its own effective uid or of a group it is in, numbered as in its user
+namespace, and for what concerns no user. `quotactl_fd` acts on the filesystem
+that the descriptor was opened on, and one that is on no mount has no quotas
+(`ENOSYS`).
 
 The native send-family preserves Linux validation and errno ordering.
 Fallible socket queue growth reports `ENOMEM` without publishing a partial
@@ -1634,15 +1686,27 @@ stream write, ancillary record, or datagram.
 before distinguishing `EBADF` from `ENOTSOCK`, then import the complete native
 message header, address, iovec array, ancillary data, and payload without
 discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE`. An
-ancillary length above `INT_MAX`, or one above 36 bytes that is not below
-`net.core.optmem_max`, returns `ENOBUFS`. `sendmmsg` resolves its
+ancillary length above `INT_MAX`, or one above 36 bytes for which the socket
+has no option memory left, returns `ENOBUFS`. The option memory of a socket
+(`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
+messages and `AF_ALG` keys of the calls being served; all of it stays below
+`net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
+`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
+`recvmmsg` returns the number of messages that it received before an error, and
+the socket keeps the error: the next `recvmmsg` returns it before it looks at a
+message, as do `SO_ERROR` and the next receive on a UDP, AF_UNIX datagram or
+seqpacket, or netlink socket.
 `sendto(2)` retains a non-null address with length zero so the protocol returns
 `EINVAL`; `sendmsg(2)` instead treats a zero `msg_namelen` as no address. A
 nonzero short sockaddr is copied before its protocol length check, so an
-unreadable byte returns `EFAULT` rather than `EINVAL`. `recvfrom(2)` imports a
+unreadable byte returns `EFAULT` rather than `EINVAL`. An `AF_PACKET` socket
+judges the device and the length of a frame before its data (`packet_snd`): a
+write or send past the MTU is `EMSGSIZE` also if its buffer cannot be read, and a
+datagram without a destination `EINVAL`.
+`recvfrom(2)` imports a
 non-empty destination buffer before descriptor lookup, making `EFAULT` precede
 `EBADF` when both arguments are invalid.
 `sendfile(2)` imports and later writes back its optional 64-bit offset even
@@ -2497,7 +2561,8 @@ poll and persistent epoll observers still wake. This mirrors Linux's
 thundering herd without changing readiness or errno semantics. Final endpoint
 closure uses the corresponding wake-all path so every blocked peer runs to
 observe EOF or `EPIPE`. A normal pipe event wakes the exact exclusive blocker
-selected by the readiness cell with an ordinary wake and no preemption request,
+selected by the readiness cell with a synchronous wake and no preemption request,
+after the locks of the pipe are released (`narf_scheduler::SyncWakes`),
 for every transfer size: Linux's `WF_SYNC` pipe wakeup does not preempt the
 waker while `NEXT_BUDDY` is off, so a streaming writer keeps the CPU and fills
 the ring before the reader runs. A blocked read or write does not set
@@ -2562,16 +2627,15 @@ own-stack task folds scheduler slices and syscall spans directly through its
 published task pointer, while compatibility ledgers remain only as a fallback
 for legacy/test contexts and are included in read/reset operations. A task
 never charges another task through this pointer: an expected TID must match.
-`CLONE_THREAD` children inherit the creator CPU as a soft initial preference
-while retaining the full allowed affinity mask, preserving shared-mm locality
-without preventing idle-CPU stealing. Process children use the scheduler's
-non-blocking allowed-queue load snapshot, including running and staged-wake
-work. A per-parent cursor rotates the preferred queue across the allowed mask;
-that preference wins ties and a one-task load difference (the still-running
-forking parent), so a burst of siblings stays distributed even if earlier
-children park during setup, and helper forks cannot consume another parent's
-sequence. The same rotation is the fallback if no queue snapshot is available.
-Process-local thread clones retain shared-memory locality.
+Every new task, a `CLONE_THREAD` sibling as much as a process child, is placed
+by the scheduler's non-blocking allowed-queue load snapshot, including running
+and staged-wake work (Linux `wake_up_new_task` passes `WF_FORK` for both).
+A per-parent cursor rotates the CPU at which that search starts across the
+allowed mask, which decides between equal CPUs, so a burst of siblings stays
+distributed even if earlier children park during setup, and helper forks
+cannot consume another parent's sequence. The same rotation is the fallback if
+no queue snapshot is available. `execve` places the task once more, without its
+own load, before it loads the new image (Linux `bprm_execve`, `sched_exec`).
 Fork/clone children inherit the parent's live FP/SIMD image on both
 architectures. On x86_64 this includes x87 control/data plus the boot-enabled
 XMM/YMM/ZMM xstate, matching Linux `fpu_clone`; fork also snapshots live
@@ -2890,6 +2954,23 @@ only the mount table says. Landlock finds the directories above by a walk of its
 own, which has to end at the inode that the call uses. The calls that change the
 mount table, which is keyed by path, keep the path alone: the value holds a
 reference on the superblock, whose shutdown would wait for it.
+Where a followed `/proc/<pid>/fd/N` or `exe` link leads to a file that no name
+leads the caller to, the open file is the place (`End::OpenFile`), listed under the
+path of the link. `resolve_file_absolute_ext`, `resolve_dir_absolute`, the path
+`stat` and the functions that ask for the mount answer for it, so `chmod`, `chown`,
+`utimensat`, `truncate`, `statfs`, `access`, `stat`, `file_getattr`, `file_setattr`,
+the xattr calls, `inotify_add_watch`, `fanotify_mark`, `swapon` and `quotactl` act on the
+file as on one with a name: its mode, the flags of the mount that it was opened on
+(`FileName::mount_flags`, also once that is mounted nowhere), and
+Landlock's rules for the directory that it is or was in count. A call that needs a name
+(`CheckedPath::follow`: the source of a `mount`, `umount2`, `open_tree`, a `#!`
+interpreter) is `ENOENT`. A mount on a file that has one on it already goes on top
+of that (`mount_point_of`), and a remount by the link of such a file is `EINVAL`. A handle with the inode number is made for such a file
+(`name_to_handle_at`); one that carries the path is `EOPNOTSUPP`.
+A link is known by the directory it is in. What only has the form of one, in a root
+whose `/proc` is no procfs, is the file or directory that is there (`is_on_procfs`),
+also in the middle of a path, and a link in a procfs mounted elsewhere is one all the
+same.
 `linkat(2)` checks the directory that gains the name alike for a source named
 by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
 name, a read-only mount, a source on another mount, write and search
@@ -3015,12 +3096,28 @@ is in another mount namespace. Its mode and the flags of the mount it is on coun
 either way, and so do Landlock's rules, except that a file whose directory the
 caller has not at that path gets none of the handled rights. A descriptor opened
 from a file that its name does not lead to shows that name but is never followed
-by it (`FileName::covered`). Opening the link for writing is ETXTBSY. The link of a
-task without a program, such as a kernel thread, is ENOENT, and so is that of one
-which runs an image built into the kernel. `linkat(2)` with `AT_SYMLINK_FOLLOW`
-gives the running file another name. The link is told by
-the directory that the walk ended in, so a file of that name in an ordinary
-directory is only a file.
+by it (`FileName::covered`). `O_TRUNC` empties such a file as any other. The
+attributes of a descriptor (`f*xattr`) are its own file's. Opening the link for
+writing is ETXTBSY. The link of a task without a program, such as a kernel thread, is
+ENOENT, and so is that of one which runs an image built into the kernel. `linkat(2)`
+with `AT_SYMLINK_FOLLOW` gives the running file another name. The link is told by the
+directory that the walk ended in, so a file of that name in an ordinary directory is
+only a file.
+
+A regular file is not written to and run at once (`inode->i_writecount`): the second
+of the two is `ETXTBSY`. Each open description that was opened for writing holds a
+`narf_filesystem::write_count::WriteCount` (`fd::get_write_access`), and so does each
+mapping made from one, until the last of them is gone; `truncate(2)` and an `O_TRUNC`
+open take one while they last. The open description of a running program holds the
+opposite (`fd::deny_write_access`). `execve` takes it for the program, for a `#!`
+script until its interpreter was opened, and for the ELF interpreter until that was
+loaded; `finit_module` takes it for the module. A `fork` shares it with the
+description. An exit gives it back before the parent is told
+(`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
+program may be replaced as soon as it was waited for. A usermode helper of the kernel
+is held to the same. A memfd counts from when it is opened again, not from
+`memfd_create`, and an active swap file does not run. A file of an overlay stays the
+same one when it is copied up while it is in use.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;
@@ -3400,9 +3497,16 @@ offers no user counter access
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
 hard-IRQ handler acknowledges/reloads the counter and captures task, IP, time,
-the native user register snapshot, up to 8 KiB of resident user
-stack, counter identity, and the overflow's exact period into a bounded
-64-entry per-CPU ring without allocation or user faults. A dedicated task is
+the interrupted registers, the call chain, the block of user stack that a
+`STACK_USER` event asks for, counter identity, and the overflow's exact period
+into a bounded 64-entry per-CPU ring without allocation or user faults
+(`perf_callchain.rs`). A slot holds chains of up to 127 kernel and 127 user
+frames itself; longer ones and stack copies take a buffer (8 to 64 KiB, 512 KiB
+of each size per CPU, allocated by the first event that can need the size and
+kept). A sample for which no buffer is free is lost and counted. The locks
+involved, those of the running address space, are only tried, in the clock and
+PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
+address alone and the stack copy is empty. A dedicated task is
 woken through an IRQ-safe readiness cell; timer and PMI callbacks do not call
 the allocating global I/O-waiter wake hook. Tracepoint producers, including
 loss-only publications, wake the same task. A release/acquire CPU mask limits
@@ -3489,21 +3593,42 @@ Sample records also serialize `ADDR`, `CALLCHAIN`, `RAW`, `REGS_USER`,
 field order. In particular, `ID`, `STREAM_ID`, `CPU` and `PERIOD` precede the
 variable-length `READ` and `CALLCHAIN` blocks, regardless of sample-bit order.
 Counting PMUs provide no sampled memory address or load/store
-metadata, so those fields carry Linux's unavailable value (`0`). Callchains
-start at the exact interrupted IP and walk validated, monotonically increasing
-x86 RBP or aarch64 X29 frames only within the captured stack. The register and
-stack payload also gives upstream perf the real input needed for offline DWARF
-and symbol unwind; mapping records name the corresponding ELF images.
+metadata, so those fields carry Linux's unavailable value (`0`).
+A call chain is Linux's `get_perf_callchain`: for a sample of the kernel,
+`PERF_CONTEXT_KERNEL`, the interrupted IP and the return addresses that
+`narf_scheduler::unwind::walk_kernel` finds; then, for every task that has a user
+mode, `PERF_CONTEXT_USER`, its user IP (of the entry into the kernel, for a
+sample of the kernel) and its callers by frame pointer. The addresses of both
+parts together are at most `sample_max_stack`, the marks at most
+`kernel.perf_event_max_contexts_per_stack`. User frames are read in the
+interrupt, two words each, up to the first that cannot be read; x86 follows RBP
+wherever it points, 32-bit tasks with the bases of their CS and SS, and aarch64
+follows X29 only upwards and strips pointer authentication codes. The register
+and stack payload also gives upstream perf the real input needed for offline
+DWARF and symbol unwind; mapping records name the corresponding ELF images.
+A `sample_max_stack` of 0 is `kernel.perf_event_max_stack`, and one above it is
+`EOVERFLOW` for an event that samples call chains; such an event keeps both
+limits from being changed (`PerfCallchainUser`). The kernel's part of a chain,
+like a physical address, needs what sampling the kernel needs, also for an event
+that excludes the kernel. `defer_callchain` and `defer_output` are accepted as in
+Linux without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
 The exporter translates the compact x86 trap register image to Linux indices:
 AX..SS at 0..11, R8..R15 at 16..23 (mask `0xff0fff`); DS/ES/FS/GS and XMM
-registers remain unsupported. Native 64-bit register records use Linux's
-`PERF_SAMPLE_REGS_ABI_64` tag (2). Without a captured user image, the record
-contains `ABI_NONE` (0) and no register words, preserving the kernel sample.
+registers remain unsupported. Register records carry Linux's
+`PERF_SAMPLE_REGS_ABI_64` tag (2), or `ABI_32` (1) for a task in 32-bit code and,
+as x86's `perf_reg_abi` goes by the user CS, for an x86 kernel thread.
+`REGS_USER` of a kernel sample are the registers the task entered the kernel
+with; a task without a user mode has `ABI_NONE` (0) and no register words.
+`REGS_INTR` are the interrupted registers, the kernel's too. An event that
+excludes the kernel but whose interrupt arrives there reports IP 0 and
+`ABI_NONE` for them.
 Callchain user/kernel exclusions suppress only the selected callchain context,
 independently of register/stack collection and counting exclusions. In
 particular, DWARF's `exclude_callchain_user` keeps the requested user register
-and stack payload. Stack records never exceed `sample_stack_user`; an empty
-stack omits Linux's conditional `dyn_size` word.
+and stack payload. `sample_stack_user` is a multiple of 8 below 65535, else
+`EINVAL`. The dump has that size, less what lies past the end of the address
+space or does not fit a record's 16-bit size; bytes past `dyn_size`, which could
+not be read, are zero. An empty dump omits the `dyn_size` word, as in Linux.
 Sample headers identify user versus kernel context through `misc`, and their
 CPU field identifies the captured source CPU even when another CPU drains it.
 Sample and COMM/MMAP/FORK/EXIT records export Linux process/thread IDs;
@@ -4121,6 +4246,20 @@ connections arriving on the interface it is bound to, whether bound before or
 after `listen`. A connection to `::1` arrives on `lo`, and one to another
 address of this host on the interface that has the address.
 
+Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
+bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
+(`sk_uid`), or when both have `SO_REUSEADDR` and the other one does not listen
+(`inet_bind_conflict`, `socket/inet_listen.rs`). The options count as they are
+at the time of the test, for both sockets. A port that the kernel picks is shared
+with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
+when another socket began to listen on the port since the bind
+(`inet_csk_listen_start`); the socket stays bound. The listeners of an
+`SO_REUSEPORT` group share the connections that arrive over loopback. A listener
+holds one of those more than its backlog (`sk_acceptq_is_full`). A blocking
+`connect` then waits for room as long as Linux would send the SYN again
+(`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
+socket, it is `ETIMEDOUT`.
+
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
 `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_THIN_DUPACK`, `TCP_FASTOPEN_NO_COOKIE`,
@@ -4193,10 +4332,14 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   drops the arriving datagram.
 - `recv` supports `MSG_PEEK`, `MSG_TRUNC` (and sets it in `msg_flags`), and
   `MSG_DONTWAIT`; `MSG_ERRQUEUE` reads the error queue (`ip_recv_error`:
-  ICMP / local errors and timestamp reports), `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
+  ICMP errors with the payload they quote, local errors and timestamp reports),
+  `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
   `SHUT_RD`. A connected socket whose datagram reaches no local socket gets
   `ECONNREFUSED` once, from the next `recv`/`send`/`SO_ERROR`, and polls
-  `POLLERR`.
+  `POLLERR`. A soft ICMP error (host or network unreachable, time exceeded)
+  reaches only a socket with `IP_RECVERR` / `IPV6_RECVERR`
+  (`__udp4_lib_err`, `__udp6_lib_err`), and reading an error from the error
+  queue makes the next one there the pending one (`sock_dequeue_err_skb`).
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned
@@ -4478,9 +4621,12 @@ channel-open exchange is #889's — and stays EOPNOTSUPP; SCO has no
 transport (#817) and its listen/accept behavior is unchanged. Poll
 reports POLL_IN on a listener with a pending channel and on a channel
 socket with staged data (local queue or pump peek), POLL_OUT on a
-channel socket while its link's transmit queue has room; the pump
-publishes a channel event when a socket-claimable channel opens, data
-lands or a full transmit queue drains, waking parked waiters.
+channel socket while less than half of its SO_SNDBUF is in use (Linux
+`sock_writeable`); the pump publishes a channel
+event when a socket-claimable channel opens, data lands or a send buffer
+drains, waking parked waiters. AF_BLUETOOTH sockets start with
+`net.core.{w,r}mem_default`, RFCOMM ones with 50,800 bytes, and
+SO_SNDBUF and SO_RCVBUF count for a connected one at once.
 
 `SOL_BLUETOOTH`/`BT_SECURITY` (`struct bt_security`), `SOL_L2CAP`/`L2CAP_LM`
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the
@@ -4794,8 +4940,13 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
 `compat_cmsghdr` control messages (`compat32::socket`):
 
 - Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`: the
-  record lengths are read first, and native records that would reach
-  `net.core.optmem_max` are `ENOMEM`. `msg_controllen` alone allocates nothing.
+  record lengths are read first, and native records for which the socket has no
+  option memory left (`net.core.optmem_max`) are `ENOMEM`. `msg_controllen`
+  alone allocates nothing.
+- sendmmsg converts a message when the ones before it have been sent. For it and
+  recvmmsg a message that cannot be converted ends the call, which returns how
+  many came before, or the error if it is the first and the descriptor is a
+  socket. After a recvmmsg that received something the socket keeps the error.
 - Coming out, it follows `put_cmsg_compat`, narrowing the old SCM_TIMESTAMP*
   payloads, and `scm_detach_fds_compat`. A cut SCM_RIGHTS record sets
   MSG_CTRUNC, and the fds that did not fit are closed again.
@@ -4914,16 +5065,22 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   → `EMSGSIZE` / `EBADMSG` / `EINVAL` once, then the parser stays stopped;
   after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
   Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
-  record. A blocking receive that must wait consumes nothing and parks
-  until another whole record arrives. Decrypted records nobody read hold at
-  most `SO_RCVBUF` bytes of kernel memory, or twice the size of the receive
-  at hand; the rest stays encrypted, first in 64 KiB beside the socket and
-  then in TCP's queue, whose window closes. A `MSG_WAITALL` receive of records
-  so small that they reach that bound first returns what it has. Consecutive
-  empty data records are kept as one.
-- `read(2)` / `write(2)` on a TLS socket report protocol errors through
-  the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
-  that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
+  record. `recv`, `recvmsg`, `read` and `readv` run in passes
+  (`handlers::sys_socket_recv::tls_recv` over `SocketFile::ktls_recv_pass`):
+  each hands the records that are there to the user, and the receive goes on
+  while another is ready, and sleeps for the next while short of its target
+  (`MSG_WAITALL`, `SO_RCVLOWAT`). A signal or `SO_RCVTIMEO`, which starts anew
+  with each record, ends it with what it got. A receive that cannot go on
+  after a pass (`MSG_PEEK`, a message of a `recvmmsg`) consumes nothing when it
+  must wait and parks until another whole record arrives. Decrypted records
+  nobody read hold at most `SO_RCVBUF` bytes of kernel memory, or twice the size
+  of such a receive; the rest stays encrypted, first in 64 KiB beside the
+  socket and then in TCP's queue, whose window closes. A `MSG_WAITALL` receive
+  that keeps records so small that they reach that bound first returns what it
+  has. Consecutive empty data records are kept as one.
+- `write(2)` on a TLS socket reports protocol errors through the generic file
+  path, so `EBADMSG` surfaces as that path's errno; `read`, `readv`, `recv`,
+  `recvmsg`, `send` and `sendmsg` carry them exactly.
 - `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
   network namespace.
 - Device offload (`do_tls_setsockopt_conf`): on a kernel-TCP socket, the
@@ -5286,7 +5443,10 @@ lock and with the flush of each close. `F_GETLK` reports the process that took
 the lock, as the caller's pid namespace sees it.
 
 `flock`, record and `F_OFD_*` locks share one table (`fd::locks`, Linux
-`fs/locks.c`). A waiter queues on the lock that blocks it, or behind the waiter
+`fs/locks.c`). A lock is on the inode (`locks::FileKey`: `FileOps::inode_key` and what it is
+unique in, `SuperActive::inode_identity` of the open file description's superblock), so a file of one overlay has nothing to do
+with that of another on the same lower layer, and a copy-up changes nothing. Locking
+a file of an overlay does not copy it up. A waiter queues on the lock that blocks it, or behind the waiter
 that does, and sleeps until that one is gone: released, downgraded, closed or
 exited. There is no retry timer. Before a record lock waits, the kernel follows
 what its blockers wait for; if that leads back to the caller the request fails

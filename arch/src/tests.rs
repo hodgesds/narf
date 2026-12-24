@@ -4650,10 +4650,10 @@ fn smoke_vmx_guest_fixture() -> TestResult {
     use crate::x86_64::vmx::{field, ControlCaps, CrFixedBits, VmxCapabilityMsrs};
     use crate::x86_64::vmx_guest::{
         compute_guest_controls, dispatch_exit, read_guest_state, real_mode_state,
-        write_guest_state, CpuMode, Dispatch, Exit, GpaKind, GuestEnv, GuestVcpu, HostFeatures,
-        SoftVmcs, VmcsAccess,
+        write_guest_state, CpuMode, Dispatch, EventInjection, Exit, GpaKind, GuestEnv, GuestVcpu,
+        HostFeatures, SoftVmcs, VmcsAccess, DR6_RESET,
     };
-    use crate::x86_64::vmx_run::HostState;
+    use crate::x86_64::vmx_run::{HostState, PinnedPage};
     macro_rules! check {
         ($cond:expr, $msg:expr) => {
             if !($cond) {
@@ -4706,15 +4706,29 @@ fn smoke_vmx_guest_fixture() -> TestResult {
             may_be_one: u32::MAX,
         },
         fixed,
-        HostFeatures::default(),
+        HostFeatures { rdtscp: true },
         1,
         None,
+        // No guest is entered, so nothing writes to it.
+        Some(PinnedPage {
+            virt: core::ptr::null_mut(),
+            phys: 0x7000,
+        }),
     ) {
         Ok(v) => v,
         Err(_) => return TestResult::Fail("GuestVcpu::new refused a valid config"),
     };
     let mut vmcs = SoftVmcs::new();
     vcpu.setup_vmcs(&mut vmcs, &HostState::default(), 0x1E);
+    // TSC_AUX changes with the entry and the exit themselves.
+    check!(
+        vcpu.controls().rdtscp
+            && vmcs.read(field::VM_ENTRY_MSR_LOAD_COUNT) == 1
+            && vmcs.read(field::VM_EXIT_MSR_LOAD_COUNT) == 1
+            && vmcs.read(field::VM_ENTRY_MSR_LOAD_ADDRESS) == 0x7000
+            && vmcs.read(field::VM_EXIT_MSR_LOAD_ADDRESS) == 0x7010,
+        "TSC_AUX is not in the MSR-load lists"
+    );
     let state = real_mode_state(0x7C00, 0x1000);
     write_guest_state(&mut vmcs, &state, fixed, [0; 4]);
     let back = read_guest_state(&vmcs);
@@ -4760,10 +4774,182 @@ fn smoke_vmx_guest_fixture() -> TestResult {
         vmcs.read(field::GUEST_RIP) == 0x7C04,
         "I/O completion did not advance RIP"
     );
+
+    // #AC, #DB and #MC exit; the first two go back to the guest.
+    check!(
+        vmcs.read(field::EXCEPTION_BITMAP) == (1 << 17) | (1 << 1) | (1 << 18),
+        "#AC, #DB and #MC must exit, and nothing else"
+    );
+    const VALID: u64 = 1 << 31;
+    const EXCEPTION: u64 = 3 << 8;
+    const ERROR_CODE: u64 = 1 << 11;
+    const AC: u64 = VALID | EXCEPTION | ERROR_CODE | 17;
+    vmcs.write(field::VM_EXIT_REASON, 0);
+    vmcs.write(field::EXIT_QUALIFICATION, 0);
+    let alignment = EventInjection::exception(17, Some(0));
+    for (delivering, displaced) in [
+        (0, None),
+        // It replaces an exception or software interrupt that RIP
+        // brings back, itself included.
+        (AC, None),
+        (VALID | EXCEPTION | ERROR_CODE | 14, None),
+        (VALID | (4 << 8) | 0x80, None),
+        // An interrupt does not come back: it is kept, to follow.
+        (VALID | 0x41, Some(EventInjection::external(0x41))),
+        (VALID | (2 << 8) | 2, Some(EventInjection::nmi())),
+    ] {
+        vcpu.reset();
+        vmcs.write(field::VM_EXIT_INTERRUPTION_INFORMATION, AC);
+        vmcs.write(field::IDT_VECTORING_INFORMATION, delivering);
+        check!(
+            dispatch_exit(&mut vcpu, &mut vmcs, &Env) == Dispatch::Reenter,
+            "#AC exit not handled internally"
+        );
+        check!(
+            vcpu.pending_event() == Some(alignment),
+            "#AC exit queued the wrong event"
+        );
+        check!(
+            vcpu.take_displaced() == displaced,
+            "#AC exit lost the event it interrupted"
+        );
+    }
+    vmcs.write(field::IDT_VECTORING_INFORMATION, 0);
+    // A single step that also hit breakpoint 0: a trap, so RIP
+    // stays, and DR6 says why.
+    vcpu.reset();
+    vcpu.dr6 = DR6_RESET | 0b10;
+    vmcs.write(
+        field::VM_EXIT_INTERRUPTION_INFORMATION,
+        VALID | EXCEPTION | 1,
+    );
+    vmcs.write(field::EXIT_QUALIFICATION, (1 << 14) | 1);
+    check!(
+        dispatch_exit(&mut vcpu, &mut vmcs, &Env) == Dispatch::Reenter
+            && vcpu.pending_event() == Some(EventInjection::exception(1, None)),
+        "#DB exit did not go back to the guest"
+    );
+    check!(
+        vcpu.dr6 == DR6_RESET | (1 << 14) | 1,
+        "#DB left the wrong DR6"
+    );
+    check!(vmcs.read(field::GUEST_RIP) == 0x7C04, "#DB trap moved RIP");
+    // INT1 exits on the instruction, and its #DB comes after it.
+    vcpu.reset();
+    vmcs.write(
+        field::VM_EXIT_INTERRUPTION_INFORMATION,
+        VALID | (5 << 8) | 1,
+    );
+    vmcs.write(field::EXIT_QUALIFICATION, 0);
+    vmcs.write(field::VM_EXIT_INSTRUCTION_LENGTH, 1);
+    check!(
+        dispatch_exit(&mut vcpu, &mut vmcs, &Env) == Dispatch::Reenter
+            && vcpu.pending_event() == Some(EventInjection::exception(1, None))
+            && vmcs.read(field::GUEST_RIP) == 0x7C05,
+        "INT1 did not become a #DB after the instruction"
+    );
+
+    // VMCALL: the guest kernel's reaches the host, a guest
+    // program's is refused.
+    vcpu.reset();
+    vmcs.write(field::VM_EXIT_REASON, 18);
+    vmcs.write(field::VM_EXIT_INSTRUCTION_LENGTH, 3);
+    vcpu.regs.rax = 10;
+    check!(
+        matches!(
+            dispatch_exit(&mut vcpu, &mut vmcs, &Env),
+            Dispatch::Exit(Exit::Hypercall { nr: 10, .. })
+        ),
+        "hypercall from the guest kernel lost"
+    );
+    // Protected mode, SS.DPL 3.
+    vmcs.write(field::CR0_READ_SHADOW, 0x21);
+    vmcs.write(field::GUEST_SS_ACCESS_RIGHTS, 0xC0F3);
+    vcpu.regs.rax = 10;
+    check!(
+        dispatch_exit(&mut vcpu, &mut vmcs, &Env) == Dispatch::Reenter,
+        "hypercall from a guest program reached the host"
+    );
+    check!(
+        vcpu.regs.rax == 0xFFFF_FFFF,
+        "hypercall from a guest program must return -EPERM"
+    );
+    check!(
+        vmcs.read(field::GUEST_RIP) == 0x7C0B,
+        "VMCALL did not advance RIP"
+    );
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/vmx", smoke_vmx_guest_fixture);
+
+/// A VM exit leaves the GDTR limit at 0xFFFF. The reload the VMX run
+/// paths do after every exit brings back the limit the CPU had, and with
+/// it a table that ends where it should. No VM is needed for that.
+#[cfg(target_arch = "x86_64")]
+fn smoke_vmx_host_gdtr_reload() -> TestResult {
+    use crate::x86_64::segments::GDT_ENTRIES;
+    use crate::x86_64::vmx_run::HostGdtr;
+    #[repr(C, packed)]
+    struct Pseudo {
+        limit: u16,
+        base: u64,
+    }
+    let (before, widened, after) = narf_lib::sync::without_interrupts(|| {
+        let before = HostGdtr::read();
+        let exit = Pseudo {
+            limit: 0xFFFF,
+            base: before.base(),
+        };
+        // SAFETY: the same live table with the limit a VM exit sets.
+        // Nothing loads a selector before the reload just below:
+        // interrupts are masked and an NMI uses only selectors the table
+        // has.
+        unsafe {
+            core::arch::asm!(
+                "lgdt [{p}]",
+                p = in(reg) core::ptr::addr_of!(exit),
+                options(readonly, nostack, preserves_flags)
+            );
+        }
+        let widened = HostGdtr::read();
+        // SAFETY: CPL 0 with interrupts masked, so on the CPU `before`
+        // was read on.
+        unsafe { before.load() };
+        (before, widened, HostGdtr::read())
+    });
+    if widened.limit() != 0xFFFF || widened.base() != before.base() {
+        return TestResult::Fail("test could not set the limit a VM exit sets");
+    }
+    if after != before {
+        return TestResult::Fail("GDTR not as it was before the exit");
+    }
+    if usize::from(after.limit()) != GDT_ENTRIES * 8 - 1 {
+        return TestResult::Fail("GDTR limit is not the end of the table");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/vmx", smoke_vmx_host_gdtr_reload);
+
+/// The page of the MSR-load lists: the guest's TSC_AUX for the entry,
+/// the host's for the exit, in the layout the CPU reads.
+#[cfg(target_arch = "x86_64")]
+fn smoke_vmx_tsc_aux_lists() -> TestResult {
+    use crate::x86_64::vmx_guest::write_tsc_aux_lists;
+    const TSC_AUX: u64 = 0xC000_0103;
+    #[repr(C, align(16))]
+    struct Lists([u64; 6]);
+    let mut lists = Lists([u64::MAX; 6]);
+    // SAFETY: aligned and larger than the two entries; no CPU uses it.
+    unsafe { write_tsc_aux_lists(lists.0.as_mut_ptr().cast(), 0x1234, 5) };
+    if lists.0 != [TSC_AUX, 0x1234, TSC_AUX, 5, u64::MAX, u64::MAX] {
+        return TestResult::Fail("the TSC_AUX lists are not what the CPU expects");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/vmx", smoke_vmx_tsc_aux_lists);
 
 /// Live general-guest run: a real-mode payload through
 /// `vmx_guest` (port I/O, CPUID, an MMIO store via an EPT
@@ -4790,12 +4976,12 @@ fn smoke_vmx_guest_real_mode() -> TestResult {
     }
     #[repr(align(4096))]
     struct Page(#[allow(dead_code)] [u8; 4096]);
-    static mut PAGES: [Page; 7] = [const { Page([0; 4096]) }; 7];
+    static mut PAGES: [Page; 8] = [const { Page([0; 4096]) }; 8];
     let base = core::ptr::addr_of_mut!(PAGES) as *mut Page;
     let mut pages = [PinnedPage {
         virt: core::ptr::null_mut(),
         phys: 0,
-    }; 7];
+    }; 8];
     for (i, slot) in pages.iter_mut().enumerate() {
         // SAFETY: RUNNING gives this run exclusive use of the
         // static pages; each is 4 KiB aligned by repr.
@@ -4817,6 +5003,7 @@ fn smoke_vmx_guest_real_mode() -> TestResult {
         ept_pd: pages[4],
         ept_pt: pages[5],
         guest_ram: pages[6],
+        msr_lists: pages[7],
     };
     // SAFETY: CPL 0; pages static and exclusively held under
     // RUNNING; the probe masks interrupts for its bounded run.
@@ -6427,6 +6614,67 @@ fn smoke_arch_xsave_ymm_round_trip() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/xsave", smoke_arch_xsave_ymm_round_trip);
+
+/// The swap around a guest entry takes any XCR0 a guest may choose: one
+/// with fewer components than the guest's image has in use neither faults
+/// nor loses the ones it leaves out, and the host gets its own back.
+#[cfg(target_arch = "x86_64")]
+fn smoke_arch_xsave_guest_swap_with_smaller_xcr0() -> TestResult {
+    use crate::x86_64::kernel_fpu::{with_simd, SimdLevel};
+    use crate::x86_64::svm::XsaveAreas;
+    use crate::x86_64::xsave;
+
+    #[derive(Copy, Clone)]
+    #[repr(align(64))]
+    struct Line([u8; 64]);
+    /// XSTATE_BV, the first word of the XSAVE header.
+    const XSTATE_BV: usize = 512;
+    let mask = xsave::task_xfeatures();
+    if mask & xsave::XSAVE_AVX == 0 {
+        return TestResult::Skip("AVX not enabled on this host");
+    }
+    let mut host = alloc::vec![Line([0; 64]); xsave::FPU_AREA_SIZE / 64];
+    let mut guest = host.clone();
+    // FCW and MXCSR as after a reset, and AVX state in use.
+    guest[0].0[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+    guest[0].0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    let in_use = xsave::XSAVE_X87 | xsave::XSAVE_SSE | xsave::XSAVE_AVX;
+    guest[XSTATE_BV / 64].0[..8].copy_from_slice(&in_use.to_le_bytes());
+    let (offset, size) = xsave::component_layout(2);
+    let ymm = offset / 64..(offset + size) / 64;
+    guest[ymm.clone()].fill(Line([0xa5; 64]));
+    let areas = XsaveAreas {
+        host: host.as_mut_ptr().cast(),
+        guest: guest.as_mut_ptr().cast(),
+        host_mask: mask,
+    };
+    let swapped = with_simd(SimdLevel::Avx, || {
+        // SAFETY: `with_simd` freed the registers, cleared CR0.TS and
+        // masked interrupts; both areas are whole and aligned, `mask` is
+        // the boot-selected XCR0, and x87 alone is a valid one.
+        unsafe {
+            let before = areas.enter_guest(xsave::XSAVE_X87);
+            let inside = xsave::read_xcr0();
+            areas.leave_guest(xsave::XSAVE_X87, before);
+            (before, inside, xsave::read_xcr0())
+        }
+    });
+    let Ok((before, inside, after)) = swapped else {
+        return TestResult::Skip("no SIMD section on this host");
+    };
+    if inside != xsave::XSAVE_X87 || after != before {
+        return TestResult::Fail("XCR0 was not swapped in and back");
+    }
+    // AVX is bit 2 of the first byte.
+    if u64::from(guest[XSTATE_BV / 64].0[0]) & xsave::XSAVE_AVX == 0
+        || guest[ymm].iter().any(|line| line.0 != [0xa5; 64])
+    {
+        return TestResult::Fail("a component the guest had turned off lost its state");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/xsave", smoke_arch_xsave_guest_swap_with_smaller_xcr0);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_arch_xsave_avx512_evex_no_ud() -> TestResult {

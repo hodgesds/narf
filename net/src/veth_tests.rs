@@ -116,3 +116,52 @@ fn smoke_veth_pair_create_xmit_delete() -> TestResult {
     }
 }
 kernel_test_in!("net/veth", smoke_veth_pair_create_xmit_delete);
+
+/// `veth_newlink`: without a namespace of its own in `VETH_INFO_PEER` the peer
+/// is made in the namespace of the request, as the device itself. The pair
+/// works there and goes with the namespace (`default_device_exit_batch`).
+fn smoke_veth_peer_is_in_the_namespace() -> TestResult {
+    const NS: u64 = 0x7665_7468;
+    let run = (|| -> Result<(), &'static str> {
+        teardown();
+        crate::create_network_namespace(NS);
+        let ops = rtnl_link_ops_get("veth").ok_or("veth kind not registered")?;
+        let req = LinkReq {
+            ifname: Some(A),
+            net_ns_id: NS,
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&req, Some(&peer_data(B))).map_err(|_| "veth newlink")?;
+        for name in [A, B] {
+            if iface::lookup_in(NS, name).is_none() || iface::lookup_in(0, name).is_some() {
+                return Err("an end of the pair is not in the namespace of the request");
+            }
+            iface::set_link_state(name, true);
+        }
+        let before = iface::lookup(B).ok_or("B gone")?.stats.rx_packets;
+        let mut frame = [0u8; 60];
+        frame[..6].copy_from_slice(&iface::lookup(B).ok_or("B gone")?.mac);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        iface::lookup(A)
+            .ok_or("A gone")?
+            .xmit(&frame)
+            .map_err(|_| "veth xmit")?;
+        if iface::lookup(B).ok_or("B gone")?.stats.rx_packets != before + 1 {
+            return Err("frame not received on the peer");
+        }
+        crate::release_network_namespace(NS);
+        for name in [A, B] {
+            if veth::is_veth(name) || iface::lookup(name).is_some() {
+                return Err("the pair outlived its namespace");
+            }
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NS);
+    teardown();
+    match run {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/veth", smoke_veth_peer_is_in_the_namespace);

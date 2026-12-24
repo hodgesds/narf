@@ -906,6 +906,7 @@ pub fn update_irq_enable(enabled: bool) -> Result<(), i32> {
 pub fn irq_set_state(enabled: bool) {
     let mut core = CORE.lock();
     while !update_pie_hrtimer(enabled, core.irq_freq) {
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     core.pie_enabled = enabled;
@@ -919,6 +920,7 @@ pub fn irq_set_freq(freq: i32) -> Result<(), i32> {
     let mut core = CORE.lock();
     core.irq_freq = freq as u32;
     while core.pie_enabled && !update_pie_hrtimer(true, core.irq_freq) {
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     Ok(())

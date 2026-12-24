@@ -189,6 +189,16 @@ pub(super) fn backing(
 ) -> Result<MmapBacking, FsError> {
     // Validate before registering any ownership or advertising a provider.
     let frames = object.cpu_frames(offset, len)?;
+    if object.is_purged() {
+        // No alias to count: every access is SIGBUS, as for the EFAULT of
+        // Linux's `i915_gem_object_get_pages` in `vm_fault_cpu`, and the
+        // object never gets pages again.
+        return Ok(MmapBacking {
+            frames,
+            lifetime: Some(object),
+            memory_type: narf_memory::MemoryType::WriteBack,
+        });
+    }
     let whole = object.cpu_frames(0, object.size as usize)?;
     narf_filesystem::mmap_relocation::register_alias_hooks(retain_cpu_frame, release_cpu_frame)?;
     let mut index = BACKINGS.lock();

@@ -9,7 +9,7 @@ use super::{
 };
 #[cfg(feature = "module")]
 use crate::ath9k::platform::compat::{narf_lib, narf_time};
-use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
@@ -190,9 +190,6 @@ struct Entry {
 struct Incoming {
     frame: Mpdu,
     admitted: bool,
-    /// It came through the reorder buffer or the stage of a Block Ack session.
-    /// It stays valid when that session ends, as in mac80211.
-    ordered: bool,
     epoch: u64,
 }
 struct Attempt {
@@ -219,6 +216,10 @@ pub(super) struct Radio<P: Port, E: Environment, K: Engine = Packet<P>> {
     publication: Arc<IrqSafeSpinLock<()>>,
     cache: Vec<Entry>,
     peer: Option<ObservedBss>,
+    /// `last_seq_ctrl` of the peer.
+    repeats: narf_wireless::reorder::Repeats,
+    /// Received fragments of an open link; Security keeps those of others.
+    fragments: Option<Box<narf_wireless::packet_key::fragment::Reassembly>>,
     plan: Option<JoinPlan>,
     security: Option<Security>,
     incoming: VecDeque<Incoming>,
@@ -237,7 +238,7 @@ pub(super) struct Radio<P: Port, E: Environment, K: Engine = Packet<P>> {
     /// the ring counted as idle.
     ps_fence: Option<usize>,
     // Bounded unpublished BA replies while an actual PS receipt owns TX.
-    // Key/peer epoch retirement withdraws these before any publication.
+    // Stopping, or a DELBA for its TID, withdraws one before any publication.
     ps_controls: VecDeque<(Vec<u8>, Kind)>,
     rx_idle: bool,
     tx_sequence: Option<u16>,
@@ -251,7 +252,11 @@ pub(super) struct Radio<P: Port, E: Environment, K: Engine = Packet<P>> {
     rates: Option<super::rates::Control>,
     ht: Option<u8>,
     force_twenty: bool,
+    /// Receive epoch: changes when the port opens for the first time and when
+    /// the station stops.
     epoch: u64,
+    /// Transmit epoch: changes with every key as well.
+    tx_epoch: u64,
     /// `ATH_OP_HW_RESET`: an `ath9k_queue_reset` cause awaiting the owner's
     /// in-place reset. No packet operation runs until it completes.
     reset_wanted: Option<ResetType>,
@@ -282,6 +287,8 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             publication: Arc::new(IrqSafeSpinLock::new(())),
             cache: Vec::new(),
             peer: None,
+            repeats: narf_wireless::reorder::Repeats::default(),
+            fragments: None,
             plan: None,
             security: None,
             incoming: VecDeque::new(),
@@ -311,6 +318,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             ht: None,
             force_twenty: false,
             epoch: 1,
+            tx_epoch: 1,
             reset_wanted: None,
             rx_active_count: 0,
             rx_active_check_ms: 0,
@@ -443,6 +451,15 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
     }
     pub(super) fn receive_open(&self) -> bool {
         self.peer().is_some() && self.security.as_ref().is_none_or(Security::port_open)
+    }
+    /// Linux goes on with data while it answers a key exchange. What comes in
+    /// between waits for the reply, on this side of the port.
+    fn data_admitted(&self) -> bool {
+        self.peer().is_some()
+            && self
+                .security
+                .as_ref()
+                .is_none_or(|s| s.port_open() || s.pending_frame().is_some())
     }
     /// Factual idle admission, not a hardware quiet receipt. The retained RX
     /// tail is intentionally allowed; actual retirement owns its DMA proof.
@@ -579,7 +596,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             if self.ps.is_none() {
                 let source = self.packet.ps_grant().ok_or(Error::Profile)?;
                 source.check()?;
-                self.ps = Some(super::ps::Owner::new(source, self.epoch));
+                self.ps = Some(super::ps::Owner::new(source, self.tx_epoch));
             }
             self.ps.as_mut().ok_or(Error::State)?.set(desired)?;
             if let Some(signal) = self.packet.interrupt() {
@@ -615,25 +632,31 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             return Ok(false);
         }
         self.packet.check_transmit()?;
-        Ok(self.epoch == epoch && self.receive_open())
+        Ok(self.epoch == epoch && self.data_admitted())
     }
+    /// Forget what was received before the port opened for the first time. A
+    /// later key exchange drops nothing received: `ieee80211_pairwise_rekey`
+    /// leaves the Block Ack sessions alone when software does the crypto, as
+    /// here, and a group key never touches them. A frame under a replaced key
+    /// fails its MIC. The sender's repeats under the old key end at each key.
     fn retire_receive(&mut self) -> Result<(), Error> {
-        self.epoch = self.epoch.checked_add(1).ok_or(Error::State)?;
+        self.tx_epoch = self.tx_epoch.checked_add(1).ok_or(Error::State)?;
         self.packet.periodic_epoch();
         if let Some(owner) = &mut self.ps {
-            owner.key_epoch(self.epoch);
-        }
-        self.received.clear();
-        self.ps_controls.clear();
-        // Retain only exact unprotected EAPOL for the supplicant, never data
-        // captured before this key/controlled-port boundary.
-        self.incoming.retain(|i| plaintext_eapol(i.frame.bytes()));
-        if let Some(ba) = &mut self.ba {
-            ba.key_epoch(self.last_now.saturating_mul(1_000_000))?;
+            owner.key_epoch(self.tx_epoch);
         }
         if let (Some(ba), Some(next)) = (&mut self.tx_ba, self.tx_sequence) {
             ba.key_epoch(next, self.last_now.saturating_mul(1_000_000))?;
         }
+        if self.established {
+            return Ok(());
+        }
+        self.epoch = self.epoch.checked_add(1).ok_or(Error::State)?;
+        self.received.clear();
+        self.ps_controls.clear();
+        // Retain only exact unprotected EAPOL for the supplicant, never data
+        // captured before this controlled-port boundary.
+        self.incoming.retain(|i| plaintext_eapol(i.frame.bytes()));
         Ok(())
     }
     pub(super) fn start(&mut self) -> Result<(), Error> {
@@ -668,6 +691,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             ba.retire();
         }
         self.epoch = self.epoch.saturating_add(1);
+        self.tx_epoch = self.tx_epoch.saturating_add(1);
         if self.packet.phase() != packet::Phase::Stopped {
             self.packet.stop()?;
         }
@@ -820,7 +844,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
     /// A completed PS native TX receipt must drain all queued key/peer
     /// updates before AP PM commit. Retain BA replies without publishing or
     /// activating their tickets; blocking this RX loop would deadlock that
-    /// fresh-idle fence. The same epoch owner clears this queue on rekey.
+    /// fresh-idle fence.
     fn transmit_or_defer_ps_control(&mut self, bytes: Vec<u8>, kind: Kind) -> Result<(), Error> {
         if self.delivered_ps.is_some() {
             if self.ps_controls.len() >= PS_CONTROLS {
@@ -917,7 +941,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             bytes,
             security_original,
             kind,
-            epoch: self.epoch,
+            epoch: self.tx_epoch,
         });
         Ok(())
     }
@@ -1051,7 +1075,11 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 return Err(Error::State);
             }
             if let Some(ba) = &mut self.tx_ba {
-                ba.pair_delivered(d.acked, self.last_now.saturating_mul(1_000_000), self.epoch)?;
+                ba.pair_delivered(
+                    d.acked,
+                    self.last_now.saturating_mul(1_000_000),
+                    self.tx_epoch,
+                )?;
             }
             self.pair_pending = None;
             return Ok(());
@@ -1063,7 +1091,14 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         if pending.id != delivery.id || pending.bytes != delivery.bytes {
             return Err(Error::State);
         }
-        if !delivery.delivered && !matches!(pending.kind, Kind::Data | Kind::TxRetry(..)) {
+        // `ieee80211_tx_status_ext`: without an ACK the frame counts as sent. The
+        // peer may have it all the same, and asks again for what it still needs.
+        if !delivery.delivered
+            && matches!(
+                pending.kind,
+                Kind::Probe | Kind::Authentication | Kind::Association
+            )
+        {
             return Err(Error::State);
         }
         if matches!(pending.kind, Kind::Data | Kind::TxRetry(..)) && self.ht.is_some() {
@@ -1091,7 +1126,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     index,
                     delivery.delivered,
                     self.last_now.saturating_mul(1_000_000),
-                    self.epoch,
+                    self.tx_epoch,
                 )?;
             } else if pending.kind == Kind::Data
                 && pending.bytes.first() == Some(&0x88)
@@ -1103,13 +1138,23 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     u16::from_le_bytes([pending.bytes[22], pending.bytes[23]]) >> 4,
                     delivery.delivered,
                     self.last_now.saturating_mul(1_000_000),
-                    self.epoch,
+                    self.tx_epoch,
                     pending.epoch,
                 )?;
+            } else if matches!(pending.kind, Kind::TxBar(_)) && !delivery.delivered {
+                ba.bar_unacknowledged();
             }
         }
-        if matches!(pending.kind, Kind::PsNull(_) | Kind::PsPoll(_)) {
-            self.delivered_ps = Some(pending);
+        if let Kind::PsNull(ticket) | Kind::PsPoll(ticket) = pending.kind {
+            if delivery.delivered
+                || self
+                    .ps
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .unacknowledged(ticket, self.last_now.saturating_mul(1_000_000))?
+            {
+                self.delivered_ps = Some(pending);
+            }
         } else if pending.kind == Kind::Security {
             self.delivered_reply = Some(pending);
         } else if matches!(
@@ -1316,6 +1361,12 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 self.rx_active_count = self.rx_active_count.saturating_add(1);
             }
             if let Some(frame) = step.frame {
+                let ap = self.peer.as_ref().map(|peer| peer.bss.bssid);
+                if frame.bytes().get(10..16) == ap.as_ref().map(|ap| &ap[..])
+                    && self.repeats.repeated(frame.bytes())
+                {
+                    continue;
+                }
                 if self.lost(&frame) {
                     return Err(Error::PeerLost);
                 }
@@ -1333,8 +1384,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 }
                 if let (Some(peer), Some(_)) = (peer, &mut self.ba) {
                     if frame.bytes().first() == Some(&0x84) {
-                        self.ba.as_mut().ok_or(Error::State)?.discard_ppdu();
-                        if self.receive_open() {
+                        if self.data_admitted() {
                             let released = self.ba.as_mut().ok_or(Error::State)?.bar(
                                 frame.bytes(),
                                 self.own,
@@ -1349,12 +1399,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     }
                 }
                 if self.phase != Phase::Passive {
-                    let admitted = self.receive_open();
-                    if !admitted {
-                        if let Some(ba) = &mut self.ba {
-                            ba.discard_ppdu();
-                        }
-                    }
+                    let admitted = self.data_admitted();
                     if admitted
                         || (self.security.is_some() && plaintext_eapol(frame.bytes()))
                         || matches!(self.phase, Phase::Authentication | Phase::Association)
@@ -1373,10 +1418,9 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         } else {
                             super::rx_ba::Route::Pass
                         };
-                        let mut item = Incoming {
+                        let item = Incoming {
                             frame,
                             admitted,
-                            ordered: false,
                             epoch: self.epoch,
                         };
                         match route {
@@ -1385,7 +1429,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 self.queue_originals(vec![item])?;
                             }
                             super::rx_ba::Route::Ordered { tid, sequence } => {
-                                item.ordered = true;
                                 let batch = self.ba.as_mut().ok_or(Error::State)?.push(
                                     tid,
                                     sequence,
@@ -1398,7 +1441,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 sequence,
                                 generation,
                             } => {
-                                item.ordered = true;
                                 self.ba.as_mut().ok_or(Error::State)?.stage(
                                     generation,
                                     sequence,
@@ -1409,8 +1451,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         }
                     }
                 }
-            } else if let Some(ba) = &mut self.ba {
-                ba.discard_ppdu();
             }
         }
         self.rx_idle = idle;
@@ -1444,7 +1484,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 } else if let Some(ba) = &mut self.tx_ba {
                     match receipt.kind {
                         Kind::TxRequest(t) => ba.request_delivered(t)?,
-                        Kind::TxBar(t) => ba.bar_delivered(t, self.epoch)?,
+                        Kind::TxBar(t) => ba.bar_delivered(t, self.tx_epoch)?,
                         Kind::TxDelba(t) => ba.delba_delivered(t),
                         _ => {}
                     }
@@ -1464,26 +1504,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 }
                 security.reply_delivered(original.len())?;
                 self.retire_receive()?;
-            }
-        }
-        if self.established
-            && self.pending.is_none()
-            && self.pair_pending.is_none()
-            && self.delivered_ps.is_none()
-            && self.ps_controls.is_empty()
-            && self.delivered_reply.is_none()
-            && self.delivered_ba.is_none()
-            && self
-                .security
-                .as_ref()
-                .is_none_or(|s| s.pending_frame().is_none())
-        {
-            if let Some((ticket, bytes)) = self
-                .ba
-                .as_mut()
-                .and_then(super::rx_ba::Owner::take_teardown)
-            {
-                self.transmit(bytes, Kind::Delba(ticket))?;
             }
         }
         let receive_budget = self.incoming.len().min(64);
@@ -1506,7 +1526,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             let Some(Incoming {
                 frame,
                 admitted,
-                ordered,
                 epoch,
             }) = self.incoming.pop_front()
             else {
@@ -1523,7 +1542,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 self.incoming.push_back(Incoming {
                     frame,
                     admitted,
-                    ordered,
                     epoch,
                 });
                 continue;
@@ -1640,7 +1658,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 self.own,
                                 self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                 now.saturating_mul(1_000_000),
-                                self.epoch,
+                                self.tx_epoch,
                             )? {
                                 continue;
                             }
@@ -1698,10 +1716,11 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     if !admitted && !plaintext_eapol(frame.bytes()) {
                         continue;
                     }
+                    let fragment = narf_wireless::packet_key::fragment::is_fragment(frame.bytes());
                     if frame.bytes().first() == Some(&0x88)
                         && frame.bytes().get(24).is_some_and(|b| b & 0x80 != 0)
                     {
-                        if self.ht.is_none() || !admitted || !self.receive_open() {
+                        if fragment || self.ht.is_none() || !admitted || !self.receive_open() {
                             continue;
                         }
                         let f = frame.bytes();
@@ -1721,15 +1740,14 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                             .try_reserve(narf_wireless::amsdu::MAX_SUBFRAMES)
                             .map_err(|_| Error::State)?;
                         let batch = if let Some(security) = &mut self.security {
-                            if frame.bytes()[24] & 0xf0 == 0xe0 {
-                                if ordered {
-                                    security.receive_amsdu_block_ack(&frame).ok().flatten()
-                                } else {
-                                    None
-                                }
-                            } else {
-                                security.receive_amsdu(&frame).ok().flatten()
-                            }
+                            // Linux looks at the Ack Policy only to choose
+                            // between reordering and plain delivery.
+                            let any = narf_wireless::packet_key::AmsduAdmission::any();
+                            security
+                                .receive_amsdu_with(&frame, any)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.frames)
                         } else if frame.bytes()[1] & 0x40 == 0 {
                             narf_wireless::amsdu::decode(
                                 &frame.bytes()[26..],
@@ -1750,13 +1768,29 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         }
                         continue;
                     }
+                    let whole = if fragment && self.security.is_none() {
+                        let cache = self.fragments.get_or_insert_with(
+                            narf_wireless::packet_key::fragment::Reassembly::boxed,
+                        );
+                        let Some(whole) = cache.push_open(frame.bytes(), now) else {
+                            continue;
+                        };
+                        Some(whole)
+                    } else {
+                        None
+                    };
+                    let open = whole.as_deref().unwrap_or(frame.bytes());
                     if let Some(security) = &mut self.security {
                         let handshake_active = security.handshake_active();
                         let environment = &self.environment;
                         let initial = &mut self.initial_nonce;
-                        match security.receive_with_nonce(&frame, || {
-                            initial.take().or_else(|| environment.nonce())
-                        })? {
+                        let nonce = || initial.take().or_else(|| environment.nonce());
+                        let result = if fragment {
+                            security.receive_fragment_with_nonce(&frame, now, nonce)
+                        } else {
+                            security.receive_with_nonce(&frame, nonce)
+                        }?;
+                        match result {
                             station_security::Rx::Data(bytes) => {
                                 if let Some(bytes) = ethernet(
                                     &bytes,
@@ -1780,13 +1814,13 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                             station_security::Rx::Ignored => {}
                         }
                     } else if let Some(bytes) = eapol_ethernet(
-                        frame.bytes(),
+                        open,
                         self.own,
                         self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                     )
                     .or_else(|| {
                         ethernet(
-                            frame.bytes(),
+                            open,
                             self.own,
                             self.peer.as_ref().map(|p| p.bss.bssid).unwrap_or([0; 6]),
                         )
@@ -1814,6 +1848,28 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 .map(|bytes| bytes.to_vec())
             {
                 self.transmit(reply, Kind::Security)?;
+            }
+        }
+        // After the frames that were read before it: a control frame in flight
+        // holds the queue.
+        if self.established
+            && self.pending.is_none()
+            && self.pair_pending.is_none()
+            && self.delivered_ps.is_none()
+            && self.ps_controls.is_empty()
+            && self.delivered_reply.is_none()
+            && self.delivered_ba.is_none()
+            && self
+                .security
+                .as_ref()
+                .is_none_or(|s| s.pending_frame().is_none())
+        {
+            if let Some((ticket, bytes)) = self
+                .ba
+                .as_mut()
+                .and_then(super::rx_ba::Owner::take_teardown)
+            {
+                self.transmit(bytes, Kind::Delba(ticket))?;
             }
         }
         if drained
@@ -1853,7 +1909,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 if let Some(false) = self.ps.as_mut().ok_or(Error::State)?.delivered(
                     ticket,
                     now.saturating_mul(1_000_000),
-                    self.epoch,
+                    self.tx_epoch,
                 )? {
                     self.packet.ps_awake_mode()?;
                 }
@@ -1902,7 +1958,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 .ps
                 .as_mut()
                 .ok_or(Error::State)?
-                .next(now.saturating_mul(1_000_000), self.epoch)?
+                .next(now.saturating_mul(1_000_000), self.tx_epoch)?
             {
                 let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
                 let (bytes, kind) = match action {
@@ -1961,7 +2017,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                     next,
                     now.saturating_mul(1_000_000),
-                    self.epoch,
+                    self.tx_epoch,
                 )? {
                     use super::tx_ba::Action;
                     let (bytes, kind) = match action {
@@ -2215,6 +2271,8 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             armed: true,
         };
         self.peer = Some(candidate);
+        self.repeats = narf_wireless::reorder::Repeats::default();
+        self.fragments = None;
         self.rates = Some(rates);
         self.deadline = self.now()?.saturating_add(5000);
         self.last_peer = self.last_now;
@@ -2374,7 +2432,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     .map(Vec::as_slice)
                     .collect();
                 let permit = ba.permit(&refs, self.own, peer, mcs)?;
-                ba.begin_pair(permit, frames.clone(), self.epoch)?;
+                ba.begin_pair(permit, frames.clone(), self.tx_epoch)?;
                 let id = self.packet.submit_aggregate(
                     &frames,
                     mcs,
@@ -2542,7 +2600,8 @@ fn ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
     let h = if frame.first() == Some(&0x88) { 26 } else { 24 };
     if !(h + 8..=h + 1508).contains(&frame.len())
         || !matches!(frame[0], 8 | 0x88)
-        || h == 26 && (!matches!(frame[24] & 0xf0, 0 | 0x60) || frame[25] != 0)
+        // mac80211 reads only the TID and the A-MSDU bit of QoS Control.
+        || h == 26 && frame[24] & 0x80 != 0
         || frame[1] & 0xc7 != 2
         || frame[22] & 15 != 0
         || frame[10..16] != peer

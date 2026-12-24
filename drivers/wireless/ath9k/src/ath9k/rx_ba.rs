@@ -17,7 +17,6 @@ use narf_capabilities::{Cap, CapError, CapOp, NoopOp, Read};
 use narf_firmware::FirmwareBlob;
 use narf_wireless::reorder::Reorder;
 const HOLE_NS: u64 = 100_000_000;
-const MAX_PPDU: usize = 8191; // LocalHt AMPDU factor0, not a BA-disable bit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub identity: [u8; 32],
@@ -213,8 +212,25 @@ struct Agreement {
 struct Session<T> {
     agreement: Agreement,
     reorder: Reorder<T>,
-    generation: u64,
     last_rx: u64,
+    /// A frame of the session's own sequence range was seen.
+    started: bool,
+}
+/// Retry, PwrMgt and MoreData change nothing about a control frame. A peer that
+/// missed the ACK sends the same frame again with Retry set.
+pub(super) const RESENT: u8 = 0x38;
+/// `IEEE80211_MAX_AMPDU_BUF_HT`.
+pub(super) const MAX_BUF: u16 = 64;
+/// `WLAN_REASON_QSTA_TIMEOUT` and `WLAN_REASON_QSTA_REQUIRE_SETUP`.
+const REASON_TIMEOUT: u16 = 39;
+const REASON_REQUIRE_SETUP: u16 = 38;
+/// `ieee80211_sta_manage_reorder_buf`: until a session has started, a frame
+/// older than its SSN was sent before it and is delivered as it came.
+fn precedes(started: &mut bool, sequence: u16, head: Option<u16>) -> bool {
+    if !*started {
+        *started = head.is_none_or(|head| sequence.wrapping_sub(head) & 4095 <= 2048);
+    }
+    !*started
 }
 struct Teardown {
     ticket: u64,
@@ -226,16 +242,9 @@ struct Pending<T> {
     reorder: Reorder<T>,
     ready: Vec<T>,
     epoch: u64,
-}
-#[derive(Clone, Copy)]
-struct Ppdu {
-    tid: u8,
-    rate: usize,
-    stbc: bool,
-    bytes: usize,
-    members: usize,
-    started: u64,
-    generation: u64,
+    started: bool,
+    /// A later fragment has ended it: what follows is not put in order.
+    ended: bool,
 }
 pub(super) struct Reply {
     pub bytes: Vec<u8>,
@@ -251,9 +260,10 @@ pub(super) struct Owner<T> {
     sessions: Vec<Option<Session<T>>>,
     pending: Option<Pending<T>>,
     serial: u64,
-    ppdu: Option<Ppdu>,
     window: u8,
     teardowns: Vec<Option<Teardown>>,
+    /// TIDs whose peer was told that it has no session (`unexpected_agg`).
+    unexpected: u16,
 }
 impl<T> Owner<T> {
     pub(super) fn new(window: u8) -> Result<Self, Error> {
@@ -270,10 +280,39 @@ impl<T> Owner<T> {
             sessions,
             pending: None,
             serial: 0,
-            ppdu: None,
             window,
             teardowns,
+            unexpected: 0,
         })
+    }
+    /// A BlockAckReq or a Block Ack policy frame for a TID without a session:
+    /// one DELBA until a session starts (`ieee80211_rx_h_ctrl`,
+    /// `ieee80211_rx_reorder_ampdu`).
+    fn without_session(&mut self, tid: u8, own: [u8; 6], ap: [u8; 6]) -> Result<(), Error> {
+        let (index, bit) = (usize::from(tid & 15), 1u16 << (tid & 15));
+        if self.unexpected & bit != 0
+            || self.sessions[index].is_some()
+            || self.teardowns[index].is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.agreement.tid == tid)
+        {
+            return Ok(());
+        }
+        self.refuse(tid, own, ap)?;
+        self.unexpected |= bit;
+        Ok(())
+    }
+    fn refuse(&mut self, tid: u8, own: [u8; 6], ap: [u8; 6]) -> Result<(), Error> {
+        let ticket = self.serial.checked_add(1).ok_or(Error::State)?;
+        let bytes = delba(own, ap, tid, REASON_REQUIRE_SETUP)?;
+        self.serial = ticket;
+        self.teardowns[usize::from(tid & 15)] = Some(Teardown {
+            ticket,
+            bytes: Some(bytes),
+        });
+        Ok(())
     }
     /// Parse the actual bound immediate ADDBA, including its TU inactivity.
     pub(super) fn request(
@@ -284,16 +323,14 @@ impl<T> Owner<T> {
         now: u64,
         epoch: u64,
     ) -> Result<Option<Reply>, Error> {
-        if f.len() != 33 || !action(f, own, ap, 0) {
+        // Elements, such as ADDBA Extension, may follow the fixed fields.
+        if f.len() < 33 || !action(f, own, ap, 0) {
             return Ok(None);
         }
         let parameter = u16::from_le_bytes([f[27], f[28]]);
         let start = u16::from_le_bytes([f[31], f[32]]);
-        if parameter & 2 == 0 || start & 15 != 0 {
-            return Ok(None);
-        }
         let requested = parameter >> 6;
-        if requested > 64 {
+        if parameter & 2 == 0 || requested > MAX_BUF {
             return Ok(ht::decline(f, own, ap).map(|bytes| Reply {
                 bytes,
                 ticket: None,
@@ -312,20 +349,22 @@ impl<T> Owner<T> {
             amsdu: parameter & 1 != 0,
             timeout: u16::from_le_bytes([f[29], f[30]]),
         };
-        if self.teardowns[usize::from(agreement.tid)].is_some() {
-            return Ok(ht::decline(f, own, ap).map(|bytes| Reply {
-                bytes,
-                ticket: None,
-            }));
-        }
-        // One proposal at a time. The answer to it can wait for a power-save
-        // receipt while the peer asks for another TID or repeats its request.
-        let current = self.sessions[usize::from(agreement.tid)]
+        let index = usize::from(agreement.tid);
+        // __ieee80211_start_rx_ba_session: the token of the live session, or of
+        // the proposal, changes nothing, and the timeout cannot change. Another
+        // token replaces either.
+        let current = self.sessions[index]
             .as_ref()
             .map(|session| session.agreement)
-            .or_else(|| self.pending.as_ref().map(|pending| pending.agreement));
+            .or_else(|| {
+                self.pending
+                    .as_ref()
+                    .filter(|pending| !pending.ended)
+                    .map(|pending| pending.agreement)
+            })
+            .filter(|current| current.tid == agreement.tid && current.dialog == agreement.dialog);
         if let Some(current) = current {
-            if current != agreement {
+            if current.timeout != agreement.timeout {
                 return Ok(ht::decline(f, own, ap).map(|bytes| Reply {
                     bytes,
                     ticket: None,
@@ -336,6 +375,27 @@ impl<T> Owner<T> {
                 ticket: None,
             }));
         }
+        // One proposal at a time. The answer to it can wait for a power-save
+        // receipt while the peer asks for another TID.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.agreement.tid != agreement.tid)
+        {
+            return Ok(ht::decline(f, own, ap).map(|bytes| Reply {
+                bytes,
+                ticket: None,
+            }));
+        }
+        // A DELBA for the old session that is still to be sent would end the
+        // new one.
+        if self.teardowns[index]
+            .as_ref()
+            .is_some_and(|teardown| teardown.bytes.is_some())
+        {
+            self.teardowns[index] = None;
+        }
+        self.sessions[index] = None;
         let ticket = self.serial.checked_add(1).ok_or(Error::State)?;
         let mut reorder =
             Reorder::new(u16::from(agreement.window), HOLE_NS).map_err(|_| Error::Memory)?;
@@ -346,8 +406,11 @@ impl<T> Owner<T> {
         {
             return Err(Error::State);
         }
-        let mut ready = Vec::new();
-        ready.try_reserve_exact(64).map_err(|_| Error::Memory)?;
+        // The replaced proposal's frames that no longer wait for others.
+        let mut ready = self.pending.take().map(|p| p.ready).unwrap_or_default();
+        ready
+            .try_reserve(64usize.saturating_sub(ready.len()))
+            .map_err(|_| Error::Memory)?;
         self.serial = ticket;
         self.pending = Some(Pending {
             ticket,
@@ -355,6 +418,8 @@ impl<T> Owner<T> {
             reorder,
             ready,
             epoch,
+            started: false,
+            ended: false,
         });
         Ok(Some(Reply {
             bytes: response(own, ap, agreement),
@@ -369,11 +434,15 @@ impl<T> Owner<T> {
             return Ok(Vec::new());
         };
         if p.ticket != ticket {
-            return Err(Error::State);
+            // The answer to a request that a newer one has replaced.
+            self.pending = Some(p);
+            return Ok(Vec::new());
         }
         if p.epoch != epoch {
-            self.ppdu = None;
             return Ok(Vec::new());
+        }
+        if p.ended {
+            return Ok(p.ready);
         }
         if self.sessions[usize::from(p.agreement.tid)].is_some() {
             return Err(Error::State);
@@ -386,13 +455,14 @@ impl<T> Owner<T> {
         self.sessions[usize::from(p.agreement.tid)] = Some(Session {
             agreement: p.agreement,
             reorder: p.reorder,
-            generation: ticket,
             last_rx: now,
+            started: p.started,
         });
+        self.unexpected &= !(1 << p.agreement.tid);
         Ok(p.ready)
     }
     pub(super) fn delba(&mut self, f: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
-        if f.len() != 30 || !action(f, own, ap, 2) {
+        if f.len() < 30 || !action(f, own, ap, 2) {
             return false;
         }
         let p = u16::from_le_bytes([f[26], f[27]]);
@@ -408,9 +478,11 @@ impl<T> Owner<T> {
         {
             self.pending = None;
         }
-        self.ppdu = None;
         true
     }
+    /// `ath_rx_tasklet` hands every good MPDU up by itself, and
+    /// `ieee80211_rx_reorder_ampdu` never looks at its neighbours: the MAC has
+    /// acknowledged it, so the peer will not send it again.
     pub(super) fn route(
         &mut self,
         f: &Mpdu,
@@ -420,108 +492,70 @@ impl<T> Owner<T> {
         epoch: u64,
     ) -> Route {
         let b = f.bytes();
-        let flags = f.aggregation();
         if b.first() != Some(&0x88) {
-            self.ppdu = None;
-            if flags.aggregate || flags.first || flags.more {
-                self.ppdu = None;
-                return Route::Drop;
-            }
             return Route::Pass;
         }
-        if b.len() < 26
-            || b[1] & 0xc7 != if b[1] & 0x40 != 0 { 0x42 } else { 2 }
-            || b[4..10] != own && b[4] & 1 == 0
-            || b[10..16] != ap
-            || b[22] & 15 != 0
-            || !matches!(b[24] & 0x70, 0 | 0x60)
-            || b[25] != 0
-        {
-            self.ppdu = None;
+        if b.len() < 26 || b[1] & 0x83 != 2 || b[4..10] != own && b[4] & 1 == 0 || b[10..16] != ap {
             return Route::Drop;
         }
-        if b[4] & 1 != 0 {
-            self.ppdu = None;
-            return if !flags.aggregate && !flags.first && !flags.more && b[24] & 0x60 == 0 {
-                Route::Pass
-            } else {
-                Route::Drop
-            };
+        // Group and No Ack frames have no place in the session's order.
+        if b[4] & 1 != 0 || b[24] & 0x60 == 0x20 {
+            return Route::Pass;
         }
         let tid = b[24] & 15;
-        let target = if let Some(session) = self.sessions[usize::from(tid)].as_ref() {
-            Some((session.agreement, session.generation, true))
-        } else {
-            self.pending
-                .as_ref()
+        if b[22] & 15 != 0 {
+            // A later fragment ends the session, and is lost, so that the next
+            // fragmented frame passes (`ieee80211_rx_reorder_ampdu`,
+            // `ieee80211_iface_process_skb`). The first one stays in order.
+            // mac80211 has the session before its answer is out.
+            if let Some(p) = self
+                .pending
+                .as_mut()
                 .filter(|p| p.agreement.tid == tid && p.epoch == epoch)
-                .map(|p| (p.agreement, p.ticket, false))
-        };
-        let Some((agreement, generation, active)) = target else {
-            self.ppdu = None;
-            if flags.aggregate || flags.first || flags.more || b[24] & 0x60 != 0 {
-                self.ppdu = None;
-                return Route::Drop;
-            }
-            return Route::Pass;
-        };
-        if !flags.aggregate {
-            self.ppdu = None;
-            if flags.first || flags.more {
-                return Route::Drop;
-            }
-        } else {
-            if f.rate < 12 || b[24] & 0x80 != 0 && !agreement.amsdu {
-                self.ppdu = None;
-                return Route::Drop;
-            }
-            // Captured MPDU+FCS+delimiter extent. The final member need not
-            // carry inter-member padding; null delimiters are not payload.
-            let cost = if flags.more {
-                (b.len() + 8).next_multiple_of(4)
-            } else {
-                b.len() + 8
-            };
-            let mut ppdu = if flags.first {
-                Ppdu {
-                    tid,
-                    rate: f.rate,
-                    stbc: f.stbc,
-                    bytes: 0,
-                    members: 0,
-                    started: now,
-                    generation,
-                }
-            } else {
-                let Some(p) = self.ppdu else {
-                    return Route::Drop;
-                };
-                p
-            };
-            if ppdu.tid != tid
-                || ppdu.generation != generation
-                || ppdu.rate != f.rate
-                || ppdu.stbc != f.stbc
-                || now < ppdu.started
-                || now - ppdu.started >= HOLE_NS
-                || ppdu.bytes + cost > MAX_PPDU
-                || ppdu.members >= 64
             {
-                self.ppdu = None;
+                if p.ended {
+                    return Route::Pending {
+                        sequence: u16::from_le_bytes([b[22], b[23]]) >> 4,
+                        generation: p.ticket,
+                    };
+                }
+                p.ended = true;
+                p.reorder.clear();
+                let _ = self.refuse(tid, own, ap);
                 return Route::Drop;
             }
-            ppdu.bytes += cost;
-            ppdu.members += 1;
-            self.ppdu = flags.more.then_some(ppdu);
+            if self.sessions[usize::from(tid)].take().is_none() {
+                return Route::Pass;
+            }
+            // Without memory the peer hears of it with its next frame.
+            let _ = self.refuse(tid, own, ap);
+            return Route::Drop;
         }
         let sequence = u16::from_le_bytes([b[22], b[23]]) >> 4;
-        if active {
-            self.sessions[usize::from(tid)].as_mut().unwrap().last_rx = now;
-            Route::Ordered { tid, sequence }
-        } else {
-            Route::Pending {
-                sequence,
-                generation,
+        if let Some(session) = self.sessions[usize::from(tid)].as_mut() {
+            session.last_rx = now;
+            if precedes(&mut session.started, sequence, session.reorder.head()) {
+                return Route::Pass;
+            }
+            return Route::Ordered { tid, sequence };
+        }
+        match &mut self.pending {
+            Some(p) if p.agreement.tid == tid && p.epoch == epoch => {
+                if !p.ended && precedes(&mut p.started, sequence, p.reorder.head()) {
+                    return Route::Pass;
+                }
+                Route::Pending {
+                    sequence,
+                    generation: p.ticket,
+                }
+            }
+            // No session: mac80211 delivers the frame as it came.
+            _ => {
+                if b[24] & 0x60 == 0x60 {
+                    // Without memory the peer's next frame asks again.
+                    let _ = self.without_session(tid, own, ap);
+                }
+                Route::Pass
             }
         }
     }
@@ -539,6 +573,10 @@ impl<T> Owner<T> {
             .ok_or(Error::State)?;
         if p.ready.len() + p.reorder.buffered() >= 64 {
             // The peer keeps sending until it has our response. Drop the frame.
+            return Ok(());
+        }
+        if p.ended {
+            p.ready.push(item);
             return Ok(());
         }
         let mut output = p
@@ -567,12 +605,6 @@ impl<T> Owner<T> {
             .map_err(|_| Error::Memory)
     }
     pub(super) fn expire(&mut self, now: u64, own: [u8; 6], ap: [u8; 6]) -> Result<Vec<T>, Error> {
-        if self
-            .ppdu
-            .is_some_and(|p| now < p.started || now - p.started >= HOLE_NS)
-        {
-            self.ppdu = None;
-        }
         let mut result = Vec::new();
         for tid in 0..16 {
             if result.len() >= 64 {
@@ -584,14 +616,13 @@ impl<T> Owner<T> {
                     && now - s.last_rx >= u64::from(s.agreement.timeout) * 1_024_000
             }) {
                 let ticket = self.serial.checked_add(1).ok_or(Error::State)?;
-                let bytes = delba(own, ap, tid as u8)?;
+                let bytes = delba(own, ap, tid as u8, REASON_TIMEOUT)?;
                 self.sessions[tid] = None;
                 self.serial = ticket;
                 self.teardowns[tid] = Some(Teardown {
                     ticket,
                     bytes: Some(bytes),
                 });
-                self.ppdu = None;
             }
             let Some(session) = self.sessions[tid].as_mut() else {
                 continue;
@@ -624,8 +655,12 @@ impl<T> Owner<T> {
         ap: [u8; 6],
         now: u64,
     ) -> Result<Option<Vec<T>>, Error> {
-        self.ppdu = None;
-        if f.len() != 20 || f[..2] != [0x84, 0] || f[4..10] != own || f[10..16] != ap {
+        if f.len() != 20
+            || f[0] != 0x84
+            || f[1] & !RESENT != 0
+            || f[4..10] != own
+            || f[10..16] != ap
+        {
             return Ok(None);
         }
         let control = u16::from_le_bytes([f[16], f[17]]);
@@ -633,10 +668,11 @@ impl<T> Owner<T> {
         if control & 0xfff != 4 || seq & 15 != 0 {
             return Ok(None);
         }
-        let Some(session) = self.sessions[usize::from(control >> 12)].as_mut() else {
+        let tid = (control >> 12) as u8;
+        let Some(session) = self.sessions[usize::from(tid)].as_mut() else {
+            self.without_session(tid, own, ap)?;
             return Ok(Some(Vec::new()));
         };
-        self.ppdu = None;
         session.last_rx = now;
         session
             .reorder
@@ -644,28 +680,7 @@ impl<T> Owner<T> {
             .map(Some)
             .map_err(|_| Error::Memory)
     }
-    pub(super) fn discard_ppdu(&mut self) {
-        self.ppdu = None;
-    }
-    pub(super) fn key_epoch(&mut self, now: u64) -> Result<(), Error> {
-        self.ppdu = None;
-        self.pending = None;
-        for s in self.sessions.iter_mut().flatten() {
-            let head = s.reorder.head().ok_or(Error::State)?;
-            s.reorder.clear();
-            if !s
-                .reorder
-                .advance(head, now)
-                .map_err(|_| Error::State)?
-                .is_empty()
-            {
-                return Err(Error::State);
-            }
-        }
-        Ok(())
-    }
     pub(super) fn retire(&mut self) {
-        self.ppdu = None;
         self.pending = None;
         for s in &mut self.sessions {
             *s = None;
@@ -673,11 +688,13 @@ impl<T> Owner<T> {
         for t in &mut self.teardowns {
             *t = None;
         }
+        self.unexpected = 0;
     }
 }
 fn action(f: &[u8], own: [u8; 6], ap: [u8; 6], kind: u8) -> bool {
     f.len() >= 26
-        && f[..2] == [0xd0, 0]
+        && f[0] == 0xd0
+        && f[1] & !RESENT == 0
         && f[4..10] == own
         && f[10..16] == ap
         && f[16..22] == ap
@@ -695,7 +712,7 @@ fn response(own: [u8; 6], ap: [u8; 6], a: Agreement) -> Vec<u8> {
     f.extend_from_slice(&a.timeout.to_le_bytes());
     f
 }
-fn delba(own: [u8; 6], ap: [u8; 6], tid: u8) -> Result<Vec<u8>, Error> {
+fn delba(own: [u8; 6], ap: [u8; 6], tid: u8, reason: u16) -> Result<Vec<u8>, Error> {
     let mut f = Vec::new();
     f.try_reserve_exact(30).map_err(|_| Error::Memory)?;
     f.extend_from_slice(&[0xd0, 0, 0, 0]);
@@ -704,7 +721,7 @@ fn delba(own: [u8; 6], ap: [u8; 6], tid: u8) -> Result<Vec<u8>, Error> {
     f.extend_from_slice(&ap);
     f.extend_from_slice(&[0, 0, 3, 2]);
     f.extend_from_slice(&(u16::from(tid) << 12).to_le_bytes());
-    f.extend_from_slice(&39u16.to_le_bytes());
+    f.extend_from_slice(&reason.to_le_bytes());
     Ok(f)
 }
 

@@ -88,6 +88,7 @@ pub mod mount_api;
 pub mod mqueue;
 #[cfg(feature = "container")]
 pub mod namespaces;
+mod net_sysctl;
 pub mod network_daemon;
 mod new_frames;
 pub mod ns_ucount;
@@ -98,6 +99,7 @@ pub mod pid_idr;
 #[cfg(feature = "container")]
 pub mod pid_ns;
 pub mod pidfd;
+mod ping_group;
 pub mod pipe;
 pub mod poll;
 pub mod posix_timer;
@@ -232,6 +234,7 @@ mod abi_misc_tests;
 // The owners of namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_mount_owner_tests;
+mod abi_mq_descriptor_tests;
 mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
@@ -250,6 +253,7 @@ mod abi_perf_tests;
 mod abi_pid_alloc_tests;
 mod abi_pidfd_signal_tests;
 mod abi_pidns_tests;
+mod abi_ping_group_tests;
 mod abi_pkey_tests;
 mod abi_populate_tests;
 mod abi_proc2_tests;
@@ -258,6 +262,9 @@ mod abi_procfd_tests;
 mod abi_propagation_tests;
 mod abi_ptrace_seize_tests;
 mod abi_pty_tests;
+// The owner of a user namespace is who may not.
+#[cfg(feature = "container")]
+mod abi_quota_owner_tests;
 mod abi_readahead_tests;
 mod abi_readdir_tests;
 mod abi_record_lock_tests;
@@ -278,6 +285,7 @@ mod abi_swap_tests;
 mod abi_sync_file_tests;
 mod abi_test_support;
 mod abi_tests;
+mod abi_text_busy_tests;
 mod abi_thp_tests;
 mod abi_tid_lookup_tests;
 mod abi_time_tests;
@@ -309,6 +317,12 @@ pub use fd::{FdEntry, FdTable, FD_CLOEXEC};
 
 pub use handlers::StatBuf;
 pub use pipe::{pipe_pair, PipeRead, PipeWrite};
+
+/// The last user of an address space is gone, or is about to be: its mappings no
+/// longer keep a file open for writing.
+pub fn release_mapped_file_writers(address_space_id: u64) {
+    mapped_file::release_writers(address_space_id);
+}
 
 /// Retire file-backed VMA ownership after memory has invalidated the last
 /// translations belonging to an address space.

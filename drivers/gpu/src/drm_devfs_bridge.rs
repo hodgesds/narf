@@ -7,7 +7,9 @@
 //! so that `/dev/dri/` resolves through `DirOps` backed by the DRM card
 //! registry.
 //!
-//! Two `FileOps` per card:
+//! A path walk finds a `DriNode`: the device inode, with its mode, owners,
+//! ACL and number and no state of an open. `open(2)` makes one of two
+//! `FileOps` out of it once the permission check has passed:
 //!
 //! - `DriCardFile`   — full DRM master access (modeset privileged).
 //!   It starts `0600 root:root`; udev applies the distribution's device policy.
@@ -189,14 +191,17 @@ fn device_opened(index: u32) {
 }
 
 /// drm_lastclose when device `index`'s last open goes: the console takes
-/// the framebuffer back and, as drm_fb_helper restores the fbdev mode, a
-/// native display a client switched off lights again for it.
+/// the framebuffer back, with the text that was written meanwhile, and, as
+/// drm_fb_helper restores the fbdev mode, a native display a client switched
+/// off lights again for it.
 fn device_closed(index: u32) {
     let Some(count) = OPEN_COUNT.get(index as usize) else {
         return;
     };
     if count.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) == 1 {
-        narf_console::fb_release_from_user();
+        if narf_console::fb_release_from_user() {
+            narf_console::notify_vt_switch(narf_console::shown_vt().0);
+        }
         #[cfg(feature = "amdgpu")]
         if crate::drm_registry::driver_name(index) == Some("amdgpu") {
             crate::amdgpu_native_kms::restore_displays();
@@ -236,6 +241,9 @@ static NEXT_OPEN_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 pub(crate) const NO_MASTER_OPEN_ID: u64 = 0;
 
 impl DriCardFile {
+    /// `drm_open_helper` for a primary node: a new open of card `index`,
+    /// its master if no other open is. `None` while an Intel card refuses
+    /// clients for a compute-slice change or a reset.
     pub(crate) fn new(index: u32) -> Option<Self> {
         let metadata = crate::drm_registry::node_metadata(index, false)?;
         #[cfg(feature = "intel")]
@@ -247,8 +255,8 @@ impl DriCardFile {
         if let Some(ms) = crate::drm_registry::mode_state(index) {
             ms.lock().master_open(open_id);
         }
-        // amdgpu_driver_open_kms: runtime-resume the card (queued; devfs
-        // lookup is synchronous and the first ioctl waits for it).
+        // amdgpu_driver_open_kms: runtime-resume the card (queued; the open
+        // is synchronous and the first ioctl waits for it).
         #[cfg(feature = "amdgpu")]
         crate::amdgpu_navi48_runtime_pm::on_open(index);
         let event_wait = crate::drm::card::DrmEventWait::new();
@@ -784,6 +792,19 @@ impl FileOps for DriCardFile {
                         arg,
                         context,
                     );
+                }
+                // drm_setmaster_ioctl and drm_dropmaster_ioctl ask who the
+                // caller is before they look at the master. An unplugged
+                // device is ENODEV to everyone, from the dispatcher.
+                if matches!(
+                    crate::drm::ioctl::IoctlCmd::from_raw(crate::drm_uapi::ioc_nr(cmd)),
+                    crate::drm::ioctl::IoctlCmd::SetMaster
+                        | crate::drm::ioctl::IoctlCmd::DropMaster
+                ) && crate::drm_registry::is_present(self.index)
+                {
+                    self.drm_file
+                        .file()
+                        .check_master_perm(context.capable(crate::drm_file::CAP_SYS_ADMIN))?;
                 }
                 #[cfg(feature = "intel")]
                 if let Some(result) = self
@@ -1865,6 +1886,39 @@ pub struct DriRenderFile {
     _intel_client: Option<crate::intel_gpu_ccs_control::ClientLease>,
 }
 
+impl DriRenderFile {
+    /// `drm_open_helper` for a render node: a new open of card `index`.
+    /// `None` when [`DriCardFile::new`] is.
+    fn new(index: u32) -> Option<Self> {
+        let metadata = crate::drm_registry::node_metadata(index, true)?;
+        #[cfg(feature = "intel")]
+        let intel_client = crate::intel_gpu_ccs_control::client_open(index).ok()?;
+        #[cfg(feature = "amdgpu")]
+        crate::amdgpu_navi48_runtime_pm::on_open(index);
+        device_opened(index);
+        Some(DriRenderFile {
+            index,
+            metadata,
+            virtgpu: crate::drm_ioctl_bridge::VirtGpuRenderState::new(),
+            #[cfg(feature = "intel")]
+            intel: crate::intel_gpu_render::RenderFile::new(),
+            #[cfg(feature = "amdgpu")]
+            amdgpu_gem: crate::amdgpu_gem::GemState::for_card(index),
+            #[cfg(feature = "amdgpu")]
+            amdgpu_vm: crate::amdgpu_vm::VmState::for_card(index),
+            #[cfg(feature = "amdgpu")]
+            amdgpu_ctx: crate::amdgpu_ctx::CtxState::new(),
+            #[cfg(feature = "amdgpu")]
+            amdgpu_bo_lists: crate::amdgpu_bo_list::BoListTable::new(),
+            client_caps: crate::drm_ioctl_bridge::DrmClientCaps::new(),
+            drm_file: crate::drm_file::DrmFileHandle::open(index, index + 128, NO_MASTER_OPEN_ID),
+            event_wait: narf_lib::readiness::WaitQueue::new(),
+            #[cfg(feature = "intel")]
+            _intel_client: intel_client,
+        })
+    }
+}
+
 impl Drop for DriRenderFile {
     fn drop(&mut self) {
         device_closed(self.index);
@@ -2336,12 +2390,163 @@ impl FileOps for DriRenderFile {
     }
 }
 
+// ── DriNode ────────────────────────────────────────────────────────────────
+
+/// The device node `/dev/dri/card<N>` or `renderD<N+128>` as a path walk
+/// finds it. `stat`, `chmod`, an ACL change and an `O_PATH` descriptor work
+/// on this and leave the device alone: only `open(2)`, after its permission
+/// check, makes a `drm_file` ([`DriCardFile`], [`DriRenderFile`]), which can
+/// become master and counts for the device's last close.
+#[derive(Debug)]
+struct DriNode {
+    index: u32,
+    render: bool,
+    metadata: DrmMeta,
+}
+
+impl DriNode {
+    fn find(index: u32, render: bool) -> Option<Arc<dyn FileOps>> {
+        let metadata = crate::drm_registry::node_metadata(index, render)?;
+        Some(Arc::new(Self {
+            index,
+            render,
+            metadata,
+        }))
+    }
+
+    /// A new `drm_file` of the node; `None` while the driver refuses clients.
+    fn new_file(&self) -> Option<Arc<dyn FileOps>> {
+        if self.render {
+            DriRenderFile::new(self.index).map(|file| Arc::new(file) as Arc<dyn FileOps>)
+        } else {
+            DriCardFile::new(self.index).map(|file| Arc::new(file) as Arc<dyn FileOps>)
+        }
+    }
+}
+
+impl FileOps for DriNode {
+    /// `drm_open`: ENODEV for a device unplugged since the walk
+    /// (`drm_minor_acquire`). An Intel card's start, or a change of its
+    /// compute slices with the recovery after one, keeps the caller waiting
+    /// (`WouldBlock`), as `drm_open_helper` waits for `filelist_mutex`; EBUSY
+    /// where a failure left the card without clients.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        if !crate::drm_registry::is_present(self.index) {
+            return Err(FsError::NoDevice);
+        }
+        // Twice: what refused the first try may have ended before the look
+        // at the gate.
+        for _ in 0..2 {
+            if let Some(file) = self.new_file() {
+                return Ok(Some(file));
+            }
+            #[cfg(feature = "intel")]
+            if crate::intel_gpu_ccs_control::reopening(self.index) {
+                return Err(FsError::WouldBlock);
+            }
+        }
+        Err(FsError::Busy)
+    }
+
+    /// `drm_open_helper`: "No exclusive opens".
+    fn open_with(
+        &self,
+        flags: u32,
+        _context: &dyn narf_filesystem::IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        const O_EXCL: u32 = 0o200;
+        if flags & O_EXCL != 0 && crate::drm_registry::is_present(self.index) {
+            return Err(FsError::Busy);
+        }
+        self.open_instance_checked(flags & 3 != 0)
+    }
+
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::InvalidData) })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::InvalidData) })
+    }
+
+    fn stat(&self) -> Stat {
+        let perms = self.metadata.lock().perms;
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Special,
+                perms,
+            },
+            mtime_cycles: 0,
+        }
+    }
+
+    fn rdev(&self) -> u64 {
+        if self.render {
+            render_rdev(self.index)
+        } else {
+            card_rdev(self.index)
+        }
+    }
+
+    /// The inode an open file of this node reports too.
+    fn ino(&self) -> u64 {
+        narf_filesystem::devfs::char_device_inode(self.rdev())
+    }
+
+    fn owners(&self) -> (u32, u32) {
+        let m = self.metadata.lock();
+        (m.uid, m.gid)
+    }
+
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        let mut metadata = self.metadata.lock();
+        metadata.uid = uid;
+        metadata.gid = gid;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.metadata.lock().perms = perms & 0o7777;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        let r = drm_node_get_xattr(&self.metadata, name);
+        Box::pin(async move { r })
+    }
+
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], _flags: u32) -> FsFuture<'a, ()> {
+        let r = drm_node_set_xattr(&self.metadata, name, value);
+        Box::pin(async move { r })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        let out = drm_node_list_xattr(&self.metadata);
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        let r = drm_node_remove_xattr(&self.metadata, name);
+        Box::pin(async move { r })
+    }
+}
+
+/// `open(2)` of a node [`DriDir`] found, for kernel tests: `None` when the
+/// device refuses it.
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn open_node(node: Arc<dyn FileOps>) -> Option<Arc<dyn FileOps>> {
+    node.open_instance_checked(true).ok().flatten()
+}
+
 // ── DriDir ─────────────────────────────────────────────────────────────────
 
 /// The `/dev/dri/` directory delegate.
 ///
-/// `lookup("card0")` → `DriCardFile { index: 0 }`
-/// `lookup("renderD128")` → `DriRenderFile { index: 0 }`
+/// `lookup("card0")` → the node a `DriCardFile { index: 0 }` is opened from
+/// `lookup("renderD128")` → the node of a `DriRenderFile { index: 0 }`
 ///
 /// Linux ref: `drivers/gpu/drm/drm_drv.c::drm_dev_register` allocates
 /// `DRM_MINOR_PRIMARY` at index N and `DRM_MINOR_RENDER` at N+128.
@@ -2367,7 +2572,7 @@ impl DirOps for DriDir {
             if let Ok(idx) = rest.parse::<u32>() {
                 // Only expose registered cards that are still plugged in.
                 if crate::drm_registry::is_present(idx) {
-                    return DriCardFile::new(idx).map(|file| Arc::new(file) as Arc<dyn FileOps>);
+                    return DriNode::find(idx, false);
                 }
             }
         }
@@ -2379,36 +2584,7 @@ impl DirOps for DriDir {
                     // A driver without DRIVER_RENDER (simpledrm) has no
                     // render minor at all.
                     if crate::drm_registry::has_render_node(idx) {
-                        let metadata = crate::drm_registry::node_metadata(idx, true)?;
-                        #[cfg(feature = "intel")]
-                        let intel_client = crate::intel_gpu_ccs_control::client_open(idx).ok()?;
-                        #[cfg(feature = "amdgpu")]
-                        crate::amdgpu_navi48_runtime_pm::on_open(idx);
-                        device_opened(idx);
-                        return Some(Arc::new(DriRenderFile {
-                            index: idx,
-                            metadata,
-                            virtgpu: crate::drm_ioctl_bridge::VirtGpuRenderState::new(),
-                            #[cfg(feature = "intel")]
-                            intel: crate::intel_gpu_render::RenderFile::new(),
-                            #[cfg(feature = "amdgpu")]
-                            amdgpu_gem: crate::amdgpu_gem::GemState::for_card(idx),
-                            #[cfg(feature = "amdgpu")]
-                            amdgpu_vm: crate::amdgpu_vm::VmState::for_card(idx),
-                            #[cfg(feature = "amdgpu")]
-                            amdgpu_ctx: crate::amdgpu_ctx::CtxState::new(),
-                            #[cfg(feature = "amdgpu")]
-                            amdgpu_bo_lists: crate::amdgpu_bo_list::BoListTable::new(),
-                            client_caps: crate::drm_ioctl_bridge::DrmClientCaps::new(),
-                            drm_file: crate::drm_file::DrmFileHandle::open(
-                                idx,
-                                render_idx,
-                                NO_MASTER_OPEN_ID,
-                            ),
-                            event_wait: narf_lib::readiness::WaitQueue::new(),
-                            #[cfg(feature = "intel")]
-                            _intel_client: intel_client,
-                        }));
+                        return DriNode::find(idx, true);
                     }
                 }
             }
@@ -3176,3 +3352,6 @@ impl crate::drm_registry::DrmCard for IntelGpuCard {
 #[cfg(feature = "kernel-test")]
 #[path = "drm_event_wait_tests.rs"]
 mod event_wait_tests;
+#[cfg(feature = "kernel-test")]
+#[path = "drm_node_open_tests.rs"]
+mod node_open_tests;

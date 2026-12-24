@@ -99,9 +99,11 @@ fn smoke_intel_cpu_mapping_actual_primary_render_and_prime_publication_hooks() -
     ));
     let primary = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("card{index}"))
+        .and_then(crate::drm_devfs_bridge::open_node)
         .unwrap();
     let render = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("renderD{}", index + 128))
+        .and_then(crate::drm_devfs_bridge::open_node)
         .unwrap();
     let gem = GemState::new();
     let (_, object) = create(&gem, 1);

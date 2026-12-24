@@ -1121,7 +1121,10 @@ proving NARF's cross-domain security properties. See
   qualification is still open. The QEMU simpledrm greeter uses llvmpipe
   and does not qualify native rendering.
 - **Suspend/resume is not a first-boot test.** Avoid it during initial
-  hardware testing.
+  hardware testing. It is off unless the kernel command line has
+  `S2IDLE_VALIDATED` (suspend-to-idle) or `S3_VALIDATED` (suspend to
+  RAM): without them `/sys/power/state` offers neither `freeze` nor
+  `mem`, and the desktop's automatic suspend finds nothing to use.
 - **A driver in the tree is not a validated device.** Match the exact
   PCI ID and firmware revision; laptop touchpads and platform wiring
   still need machine-specific validation.
