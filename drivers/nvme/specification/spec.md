@@ -377,6 +377,32 @@ multipath / fabrics (defer).
   are allowed only under `narf.disks=all` or when every namespace of that
   controller is the identified boot medium. Device PM registers `nvme<C>`
   per instance (`DevicePmOps`).
+- **Who may send which command** (Linux `nvme_cmd_allowed`, `-EACCES`).
+  Command flags, and on `/dev/nvme<C>n<N>` an nsid other than N's, are
+  `EINVAL` first. `CAP_SYS_ADMIN` in the initial user namespace opens
+  reset, rescan and, whatever the descriptor's access mode, every command
+  but Set Features of what the driver manages itself: FID 07h, 0Ch, 0Dh,
+  0Fh and 16h. Without it:
+  - admin commands: Identify with CNS 00h, 01h, 05h, 06h or 08h only.
+  - I/O commands on `/dev/nvme<C>n<N>` (`NVME_IOCTL_IO_CMD`,
+    `NVME_IOCTL_IO64_CMD`): those the controller's Commands Supported and
+    Effects log (LID 05h, read when first needed) lists as supported and
+    without effects beyond the contents of blocks; one that sends data or
+    changes blocks needs a descriptor open for writing. No vendor or
+    fabrics command, and none at all on a controller without the log or
+    whose log command timed out (asked again after a reset).
+  - `NVME_IOCTL_SUBMIT_IO`: the same rule as `NVME_IOCTL_IO_CMD`.
+  - Stricter than Linux: the buffer must be exactly as long as the
+    command's transfer (`EINVAL`), and a command whose length the driver
+    does not know, such as Copy, needs the capability.
+- **Block size of a passthrough buffer.** A Format NVM, Namespace
+  Management or Namespace Attachment sent through `admin_passthrough_at`
+  is followed, whatever its outcome, by a namespace rescan under the same
+  gate. A length worked out from a block size (SUBMIT_IO always, the other
+  I/O ioctls without the capability) is checked again under the gate: the
+  command fails with `EIO` if the namespace's block size differs by then,
+  if no scan has succeeded since such a command, or, after one that timed
+  out and may still be running, until the controller has been reset.
 - Loadable module (`--no-default-features --features module`,
   `src/module_probe.rs`): a polled NVMe host written only against KSYMTAB
   exports. It matches PCI class `01:08:02`, prepares the function and resets

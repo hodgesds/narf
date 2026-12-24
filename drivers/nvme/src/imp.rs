@@ -713,6 +713,17 @@ pub struct Controller {
     apst_psd: [Option<apst::PowerStateDesc>; apst::MAX_POWER_STATES],
     /// Whether the last APST Set Features left APSTE set.
     apst_enabled: bool,
+    /// Commands Supported and Effects log, I/O commands by opcode (Linux
+    /// `nvme_ctrl.effects`); empty if the controller has none. `None` until
+    /// [`Controller::io_command_effects`] is first asked.
+    io_effects: Option<Vec<u32>>,
+    /// A command that may change block sizes ([`changes_namespaces`]) ended
+    /// and no namespace scan has succeeded since: `namespaces` may be out of
+    /// date.
+    geometry_unknown: bool,
+    /// Such a command timed out. The controller may still be at it, so no
+    /// scan settles the block sizes before the next bring-up.
+    format_outstanding: bool,
 }
 
 impl Drop for Controller {
@@ -1104,6 +1115,9 @@ pub struct IdentifyController {
     /// Dataset Management command, bit 3 = the Write Zeroes command
     /// (see [`ONCS_DATASET_MGMT`] / [`ONCS_WRITE_ZEROES`]).
     pub oncs: u16,
+    /// Log Page Attributes (byte 261). Bit 1 = the Commands Supported and
+    /// Effects log is there (see [`LPA_CMD_EFFECTS_LOG`]).
+    pub lpa: u8,
     /// Asynchronous Event Request Limit (byte 259): the most AERs
     /// the controller takes outstanding at once, minus one (0's
     /// based, NVMe Base Spec 2.0c §5.2). Sizes bring-up's AER post
@@ -1127,6 +1141,9 @@ pub const ONCS_DATASET_MGMT: u16 = 1 << 2;
 /// (NVM Command Set Specification, Write Zeroes command; the WZSL
 /// field's semantics key off this bit).
 pub const ONCS_WRITE_ZEROES: u16 = 1 << 3;
+/// LPA bit 1: the controller has the Commands Supported and Effects log
+/// (`NVME_CTRL_LPA_CMD_EFFECTS_LOG`).
+pub const LPA_CMD_EFFECTS_LOG: u8 = 1 << 1;
 
 /// Controllers, by PCI vendor and device, that advertise Write Zeroes but
 /// must not be sent it. From Linux `drivers/nvme/host/pci.c`,
@@ -1208,8 +1225,9 @@ pub struct AerDrain {
     /// AER completions processed (stashed + live-CQ).
     pub drained: u8,
     /// At least one drained event was a namespace-attribute-changed
-    /// Notice: the namespace set may have changed and the caller
-    /// should rescan (see [`Controller::rescan_namespaces`]).
+    /// Notice, or a command completed late while one that changes
+    /// namespaces had timed out: the namespace set may have changed and
+    /// the caller should rescan (see [`Controller::rescan_namespaces`]).
     pub ns_changed: bool,
 }
 
@@ -1253,6 +1271,9 @@ impl Controller {
             apst_supported: false,
             apst_psd: [None; apst::MAX_POWER_STATES],
             apst_enabled: false,
+            io_effects: None,
+            geometry_unknown: false,
+            format_outstanding: false,
         }
     }
 
@@ -1387,18 +1408,28 @@ impl Controller {
     /// I/O queue). Same staging and status contract as
     /// [`Self::admin_passthrough`]; the opcode is interpreted in the
     /// I/O command set, never the admin one. The caller (chardev)
-    /// forces `cmd.nsid` to the opened namespace and applies the
-    /// destructive-opcode gate before this runs.
+    /// has checked that `cmd.nsid` is the opened namespace and that
+    /// userspace may send the command. `lba_bytes` is the block size
+    /// it sized `data` with, if it did: a namespace that no longer has
+    /// it, or may not, is refused ([`NvmeError::BadTransfer`]).
     pub fn io_passthrough(
         &mut self,
         cmd: &admin::AdminSqe,
         data: &mut [u8],
+        lba_bytes: Option<u32>,
     ) -> Result<PassthruResult, NvmeError> {
         if self.dead {
             return Err(NvmeError::ControllerDead);
         }
         if self.io_queues.is_empty() {
             return Err(NvmeError::NoIoQueue);
+        }
+        if lba_bytes.is_some()
+            && (self.geometry_unknown
+                || self.format_outstanding
+                || lba_bytes != self.ns_geom(cmd.nsid).map(|n| n.lba_bytes))
+        {
+            return Err(NvmeError::BadTransfer);
         }
         let dir = cmd.opcode & 0x3;
         let to_host = dir == 0b10 || dir == 0b11;
@@ -2135,6 +2166,9 @@ impl Controller {
 
         self.max_transfer = prp::max_transfer_bytes(id.mdts, caps.mpsmin);
         self.identify = Some(id);
+        self.io_effects = None;
+        self.geometry_unknown = false;
+        self.format_outstanding = false;
         match namespaces.first() {
             Some(p) => {
                 self.primary_nsid = p.nsid;
@@ -3069,6 +3103,65 @@ impl Controller {
         Ok(cqe.cmd_specific)
     }
 
+    /// The effects of I/O command `opcode` (`NVME_CMD_EFFECTS_*`): what the
+    /// controller's Commands Supported and Effects log says, and that the
+    /// write commands change blocks whatever it says (Linux
+    /// `nvme_command_effects`, `nvme_init_known_nvm_effects`). Without the
+    /// log no command counts as supported.
+    pub(crate) fn io_command_effects(&mut self, opcode: u8) -> u32 {
+        if self.io_effects.is_none() {
+            self.io_effects = self.read_io_effects();
+        }
+        let logged = self
+            .io_effects
+            .as_ref()
+            .and_then(|log| log.get(usize::from(opcode)))
+            .copied()
+            .unwrap_or(0);
+        let known = match opcode {
+            // Write, Write Uncorrectable, Write Zeroes.
+            0x01 | 0x04 | 0x08 => chardev::EFFECTS_LBCC,
+            _ => 0,
+        };
+        (logged & !chardev::EFFECTS_CSE_MASK) | known
+    }
+
+    /// The I/O half of the Commands Supported and Effects log
+    /// (`nvme_init_effects`): empty if the controller has no such log,
+    /// refuses to give it or does not answer (so that the next caller does
+    /// not wait for it again), `None` if it could not be asked.
+    fn read_io_effects(&mut self) -> Option<Vec<u32>> {
+        /// `struct nvme_effects_log`: 256 admin entries, then 256 I/O ones.
+        const LOG_BYTES: usize = 4096;
+        const IOCS: core::ops::Range<usize> = 1024..2048;
+        if self.dead {
+            return None;
+        }
+        if self.identify.as_ref()?.lpa & LPA_CMD_EFFECTS_LOG == 0 {
+            return Some(Vec::new());
+        }
+        let mut log = alloc::vec![0u8; LOG_BYTES];
+        let cmd = admin::get_log_page(
+            0,
+            0xFFFF_FFFF,
+            admin::LID_COMMANDS_SUPPORTED_AND_EFFECTS,
+            (LOG_BYTES / 4 - 1) as u32,
+            0,
+            0,
+        );
+        match self.admin_passthrough(&cmd, &mut log) {
+            Ok(PassthruResult { status: 0, .. }) => {}
+            Ok(_) | Err(NvmeError::CompletionTimeout) => return Some(Vec::new()),
+            Err(_) => return None,
+        }
+        Some(
+            log[IOCS]
+                .chunks_exact(4)
+                .map(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]))
+                .collect(),
+        )
+    }
+
     // ── Admin: arbitrary passthrough (NVME_IOCTL_ADMIN_CMD) ───────────
 
     /// Execute an arbitrary admin command on behalf of userspace
@@ -3183,11 +3276,20 @@ impl Controller {
                     // the allocator. Leak them instead.
                     core::mem::forget(_data_pages);
                     core::mem::forget(_prp_list_keepalive);
+                    if changes_namespaces(cmd.opcode) {
+                        self.geometry_unknown = true;
+                        self.format_outstanding = true;
+                    }
                 }
                 return Err(e);
             }
         };
         let status = cqe.status >> 1;
+        // Whatever the status: a command that failed may be partly done
+        // (`nvme_passthru_end`).
+        if changes_namespaces(cmd.opcode) {
+            self.geometry_unknown = true;
+        }
 
         // Controller -> host: copy the device's reply back out, only on a
         // successful transfer; a failed command leaves `data` untouched.
@@ -3428,7 +3530,9 @@ impl Controller {
                 }
             }
             self.namespaces = fresh;
+            self.io_path_dirty = true;
         }
+        self.geometry_unknown = false;
         Ok(changed)
     }
 
@@ -3606,6 +3710,8 @@ impl Controller {
                     break;
                 }
                 orphans += 1;
+                // It may be the Format that timed out.
+                out.ns_changed |= self.format_outstanding;
                 let (head, phase) = (admin.cq_head, admin.cq_phase);
                 admin.advance_head(bar0);
                 note_stray_cqe(bar0.phys.raw(), admin.qid, head, phase, None, &cqe);
@@ -4644,6 +4750,8 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
         vwc: unsafe { core::ptr::read_volatile(base.add(525)) },
         // Not bytes 256..258: those are OACS, the optional ADMIN commands.
         oncs: read_u16(520),
+        // SAFETY: byte 261 of the same page.
+        lpa: unsafe { core::ptr::read_volatile(base.add(261)) },
         // SAFETY: byte 259 of the same page (after OACS 256..258 and
         // ACL 258).
         aerl: unsafe { core::ptr::read_volatile(base.add(259)) },
@@ -6418,14 +6526,22 @@ pub(crate) fn reset_controller_at(instance: u32) -> Result<(), NvmeError> {
 /// Synchronous for the same reason as [`reset_controller_at`].
 pub(crate) fn rescan_controller_at(instance: u32) -> Result<(), NvmeError> {
     let slot = slot_of(instance).ok_or(NvmeError::NotReady)?;
-    let (changed, device) = {
-        let mut ctrl = acquire(slot)?;
-        if slot.removed.load(Ordering::Acquire) {
-            return Err(NvmeError::NotReady);
-        }
-        let changed = ctrl.rescan_namespaces()?;
-        (changed, ctrl.bus_device())
-    };
+    rescan_held(slot, acquire(slot)?)
+}
+
+/// [`rescan_controller_at`] under a gate the caller already holds. The gate
+/// is released once the scan is done, before anything is re-published.
+fn rescan_held(
+    slot: &'static InstalledController,
+    mut ctrl: ControllerGuard,
+) -> Result<(), NvmeError> {
+    let instance = slot.instance;
+    if slot.removed.load(Ordering::Acquire) {
+        return Err(NvmeError::NotReady);
+    }
+    let changed = ctrl.rescan_namespaces()?;
+    let device = ctrl.bus_device();
+    drop(ctrl);
     if !changed {
         return Ok(());
     }
@@ -7022,6 +7138,15 @@ pub fn with_controller_at<R>(instance: u32, f: impl FnOnce(&Controller) -> R) ->
     Some(f(&g))
 }
 
+/// Admin commands after which a namespace may have another block size, or be
+/// new or gone: Format NVM, Namespace Management, Namespace Attachment.
+fn changes_namespaces(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        admin::OPC_FORMAT_NVM | admin::OPC_NAMESPACE_MANAGEMENT | admin::OPC_NAMESPACE_ATTACHMENT
+    )
+}
+
 /// Outcome of an admin passthrough command.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassthruResult {
@@ -7047,25 +7172,43 @@ pub fn admin_passthrough(
 /// `with_controller_at`), runs the command, and returns the raw status +
 /// CQE DW0. `None` if the controller is not installed. This is the entry
 /// point the `/dev/nvme<C>` char device's `ioctl_user` handler calls for
-/// `NVME_IOCTL_ADMIN_CMD`.
+/// `NVME_IOCTL_ADMIN_CMD`. A command that may have changed the namespaces
+/// (Format NVM, Namespace Management or Attachment), one that timed out
+/// included, is followed by a rescan under the same gate (Linux `nvme_passthru_end`).
 pub fn admin_passthrough_at(
     instance: u32,
     cmd: &admin::AdminSqe,
     data: &mut [u8],
 ) -> Option<Result<PassthruResult, NvmeError>> {
-    let mut g = controller_at(instance)?;
-    Some(g.admin_passthrough(cmd, data))
+    let slot = slot_of(instance)?;
+    let mut ctrl = acquire(slot).ok()?;
+    let outcome = ctrl.admin_passthrough(cmd, data);
+    if changes_namespaces(cmd.opcode) && ctrl.geometry_unknown {
+        // The command's own outcome is the caller's answer. After a failed
+        // scan `geometry_unknown` stays set.
+        let _ = rescan_held(slot, ctrl);
+    }
+    Some(outcome)
 }
 
 /// I/O-queue counterpart of [`admin_passthrough_at`]
-/// (`NVME_IOCTL_IO_CMD` on a namespace handle).
+/// (`NVME_IOCTL_IO_CMD` on a namespace handle); `lba_bytes` as in
+/// [`Controller::io_passthrough`].
 pub fn io_passthrough_at(
     instance: u32,
     cmd: &admin::AdminSqe,
     data: &mut [u8],
+    lba_bytes: Option<u32>,
 ) -> Option<Result<PassthruResult, NvmeError>> {
     let mut g = controller_at(instance)?;
-    Some(g.io_passthrough(cmd, data))
+    Some(g.io_passthrough(cmd, data, lba_bytes))
+}
+
+/// [`Controller::io_command_effects`] of controller `instance`, if it is
+/// installed.
+pub(crate) fn io_command_effects_at(instance: u32, opcode: u8) -> Option<u32> {
+    let mut g = controller_at(instance)?;
+    Some(g.io_command_effects(opcode))
 }
 
 /// Logical block size of namespace `nsid` on controller `instance`
