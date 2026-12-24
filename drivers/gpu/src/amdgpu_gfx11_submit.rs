@@ -543,9 +543,10 @@ pub struct Frame<'a> {
     pub ibs: &'a [Ib],
     pub fence: u64,
     pub seq: u32,
-    /// Ring-written user fence (`AMDGPU_CHUNK_ID_FENCE`): the GPU address
-    /// of the client's 8-byte slot and the full ticket to write there once
-    /// the IBs complete. `None` keeps the CPU fallback on retire.
+    /// A second, 64-bit fence the ring writes once the IBs complete: its
+    /// GPU address and value. The packet runs in VMID 0, so the address is
+    /// one of the kernel's address space (Linux's `job->uf_addr`), never
+    /// one a client chose.
     pub user_fence: Option<(u64, u64)>,
 }
 
@@ -929,9 +930,6 @@ struct Emit<'a> {
     grant: Grant,
     context: u64,
     ibs: &'a [Ib],
-    /// Ring-written user fence: the client's fence slot and this ring's
-    /// scheduler ticket (`None`: CPU fallback on retire).
-    user_fence: Option<(u64, u64)>,
 }
 
 impl Navi31Submitter {
@@ -1366,7 +1364,8 @@ impl Navi31Submitter {
             ibs: job.ibs,
             fence,
             seq,
-            user_fence: job.user_fence,
+            // `amdgpu_cs::UserFence` stores a client's when its job retires.
+            user_fence: None,
         };
         let words = encode_cp(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;
@@ -1455,12 +1454,6 @@ impl Navi31Submitter {
         let request = grab_request(vm, page_table_base, pasid, index);
         let context = entity(request.owner, submission.ctx_id);
         let deadline = narf_time::monotonic_ns().saturating_add(THROTTLE_NS);
-        // The ring writes the user fence after the job fence when the
-        // slot is 8-byte aligned (a 64-bit RELEASE_MEM needs it);
-        // otherwise the CPU fallback writes on retire.
-        let user_fence = submission
-            .aligned_user_fence()
-            .map(|address| (address, job.ticket));
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
             // The admission permit is held only around one emit
@@ -1511,7 +1504,6 @@ impl Navi31Submitter {
                         grant,
                         context,
                         ibs: &ibs,
-                        user_fence,
                     },
                     completed,
                 )
@@ -1693,6 +1685,9 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         let _ = self.progress_ring(id);
         self.jobs.lock().retired(ticket)
     }
+    fn gone(&self, ticket: u64) -> bool {
+        self.retired(ticket) || self.jobs.lock().gone(ticket)
+    }
     fn error(&self, ticket: u64) -> Option<FsError> {
         if let Some(error) = self.jobs.lock().error(ticket) {
             return Some(error);
@@ -1703,9 +1698,6 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
     }
     fn signal_time(&self, ticket: u64) -> Option<u64> {
         self.jobs.lock().signal_time(ticket)
-    }
-    fn writes_user_fence(&self, submission: &crate::amdgpu_cs::Submission) -> bool {
-        submission.aligned_user_fence().is_some()
     }
     fn submit<'a>(
         &'a self,
