@@ -1231,6 +1231,27 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/bridge", smoke_bridge_port_device_goes_away);
 
+    /// The same while another task holds rtnl and nothing makes it let go: the
+    /// port goes without waiting for ever, and its link with it.
+    fn smoke_bridge_port_goes_away_without_rtnl() -> TestResult {
+        result((|| {
+            setup()?;
+            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            let bridge = iface::ifindex_of(BRIDGE).ok_or("no bridge")?;
+            let other = crate::rtnl::__lock_as_other_for_test().ok_or("rtnl is taken")?;
+            iface::unregister(P0);
+            drop(other);
+            if iface::lookup(P0).is_some()
+                || port_names(port).is_some()
+                || crate::netdev_adj::netdev_lower_devs(bridge).contains(&port)
+            {
+                return Err("something of the port stayed");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_port_goes_away_without_rtnl);
+
     /// A driver that refuses any receive mode, as `ndo_set_rx_mode` cannot.
     #[derive(Debug)]
     struct Refuses;

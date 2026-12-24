@@ -43,6 +43,7 @@ use crate::iface::{self, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
+use crate::rtnl::{rtnl_lock, rtnl_trylock, wait_for};
 
 mod port;
 mod stp;
@@ -593,7 +594,7 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
 
 fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
-    let _rtnl = crate::rtnl::rtnl_lock();
+    let _rtnl = rtnl_lock();
     stp::with(|b| b.name == name, |stp| change(stp, &data)).ok_or(ENODEV)??;
     if data.fdb_flush {
         fdb_of(name).ok_or(ENODEV)?.retain(|e| e.is_static);
@@ -922,9 +923,18 @@ fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
     sysfs::sync(port_name);
     iface::netdev_rx_handler_unregister(port_name);
     if let Some(port) = iface::lookup_ifindex(ifindex) {
-        if let Some(bridge_dev) = iface::lookup(bridge_name) {
+        // Files closed for a task that is no more take a tap device away where
+        // nothing can yield to the holder of rtnl. Without the lock the link
+        // is left to `netdev_unregistered`.
+        let rtnl = if stay {
+            Some(rtnl_lock())
+        } else {
+            wait_for(100, rtnl_trylock)
+        };
+        if let Some(bridge_dev) = iface::lookup(bridge_name).filter(|_| rtnl.is_some()) {
             crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
         }
+        drop(rtnl);
         if stay {
             rx.give_back(&port);
         }
