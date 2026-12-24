@@ -178,6 +178,28 @@ async fn suspend_async_entry(
     .await
 }
 
+/// The kernel threads a system sleep stops before the tasks are frozen and
+/// starts again after they are thawed: Linux's PM notifiers on
+/// `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE` and, when this drops, on
+/// `PM_POST_SUSPEND` / `PM_POST_HIBERNATION`. The one subscriber is the hwrng
+/// feeder (`hwrng_pm_notifier`, drivers/char/hw_random/core.c).
+pub(crate) struct SleepNotifiers;
+
+impl SleepNotifiers {
+    pub(crate) async fn prepare() -> Self {
+        // Before the first await: a caller dropped in it gets the undo.
+        let notified = Self;
+        narf_crypto::hwrng::pm_suspend_prepare().await;
+        notified
+    }
+}
+
+impl Drop for SleepNotifiers {
+    fn drop(&mut self) {
+        narf_crypto::hwrng::pm_post_suspend();
+    }
+}
+
 /// `suspend_prepare` to `suspend_finish` around `enter`, the part that takes the
 /// devices and the platform down: freeze the tasks, prepare the firmware that
 /// needs interrupts, and undo both. The caller has claimed the transition, and
@@ -190,6 +212,9 @@ pub(crate) async fn suspend_frozen(
     enter: impl FnOnce() -> Result<(), SuspendError>,
 ) -> Result<(), SuspendError> {
     use crate::suspend_stats::{self, SuspendStep};
+    // `pm_notifier_call_chain_robust(PM_SUSPEND_PREPARE, PM_POST_SUSPEND)`;
+    // the end follows the thaw on every way out, as in `suspend_finish`.
+    let _notified = SleepNotifiers::prepare().await;
     // A failed freeze has thawed what it froze.
     if crate::freezer::freeze_processes().await.is_err() {
         suspend_stats::dpm_save_failed_step(SuspendStep::Freeze);

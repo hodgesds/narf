@@ -180,6 +180,9 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     // come back if this one stops before it writes its own. (Linux takes no
     // swap file that still holds one: its signature is not a swap file's.)
     unmark(&file.store(), None).map_err(HibernateError::Seal)?;
+    // `hibernate()`: `PM_HIBERNATION_PREPARE` before the sync, and
+    // `PM_POST_HIBERNATION` after the thaw, in the restored image too.
+    let _notified = suspend::SleepNotifiers::prepare().await;
     // `pm_sleep_fs_sync()`, unconditionally for hibernation (Linux does
     // not consult `sync_on_suspend` here), the image file's own metadata
     // included.

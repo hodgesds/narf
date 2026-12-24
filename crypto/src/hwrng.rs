@@ -12,8 +12,8 @@
 //   Taken: the selection rules (hwrng_register, enable_best_rng,
 //   set_current_rng, rng_current_store, rng_quality_store), the
 //   feeder's credit arithmetic and ten-second back-off
-//   (hwrng_fillfn), reading_mutex, the wait in hwrng_unregister
-//   and RNG_BUFFER_SIZE.
+//   (hwrng_fillfn), reading_mutex, the wait in hwrng_unregister,
+//   hwrng_pm_notifier and RNG_BUFFER_SIZE.
 // - drivers/char/random.c (GPL-2.0 OR BSD-3-Clause)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/char/random.c
 //   Original authors: Jason A. Donenfeld; Matt Mackall; Theodore Ts'o
@@ -82,7 +82,9 @@
 //! second growing to a minute over the first two minutes of uptime,
 //! Linux `crng_reseed_interval`), and after a failed or empty read it
 //! sleeps ten seconds (Linux `hwrng_msleep(rng, 10000)`). It never
-//! spins.
+//! spins. A system sleep stops it before the tasks are frozen and
+//! starts it again after they are thawed ([`pm_suspend_prepare`],
+//! [`pm_post_suspend`]; Linux `hwrng_pm_notifier`).
 //!
 //! Each source's feeder output also passes the SP 800-90B §4.4
 //! continuous health tests (repetition count and adaptive proportion,
@@ -105,7 +107,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::{poll_fn, Future};
 use core::pin::{pin, Pin};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::mutex::Mutex;
@@ -279,6 +281,10 @@ struct Core {
     /// the feeder and by [`Core::read_sleeping`]. Never taken under
     /// `reg` or `config`.
     reading: Mutex<()>,
+    /// Linux `hwrng_fillfn_stopped`: how many system sleeps in progress
+    /// have stopped the feeder (one may still be ending when the next
+    /// begins).
+    fill_stopped: AtomicU32,
     /// Fractional feeder credit carried between reads, 1/1024 bit.
     remainder: AtomicU64,
     /// This core drives the kernel's feeder task.
@@ -318,6 +324,7 @@ impl Core {
             }),
             config: AtomicBool::new(false),
             reading: Mutex::new(()),
+            fill_stopped: AtomicU32::new(0),
             remainder: AtomicU64::new(0),
             feeds,
         }
@@ -634,6 +641,11 @@ impl Core {
         let src = &cur.src;
         let mut buf = zeroize::Zeroizing::new([0u8; RNG_BUFFER_SIZE]);
         let reading = self.reading.lock().await;
+        // `pm_suspend_prepare` takes the mutex after it stopped the
+        // feeder, so no read starts behind its back.
+        if self.feeder_is_stopped() {
+            return Feed::Stopped;
+        }
         let r = src.rng.read_sleeping(&mut buf[..], true).await;
         drop(reading);
         let quality = src.quality.load(Ordering::Relaxed);
@@ -662,6 +674,33 @@ impl Core {
             bytes: n,
             bits,
             ready,
+        }
+    }
+
+    /// Whether a system sleep has the feeder stopped.
+    fn feeder_is_stopped(&self) -> bool {
+        self.fill_stopped.load(Ordering::Acquire) != 0
+    }
+
+    /// `hwrng_pm_notifier` on `PM_SUSPEND_PREPARE`: stop the feeder and
+    /// wait for the read it has in flight.
+    async fn pm_suspend_prepare(&self) {
+        self.fill_stopped.fetch_add(1, Ordering::AcqRel);
+        if self.feeds {
+            wake_feeder();
+        }
+        drop(self.reading.lock().await);
+    }
+
+    /// `hwrng_pm_notifier` on `PM_POST_SUSPEND`: let the feeder run
+    /// again, or start one for a source that arrived meanwhile.
+    fn pm_post_suspend(&self) {
+        self.fill_stopped.fetch_sub(1, Ordering::AcqRel);
+        if self.feeds {
+            wake_feeder();
+            if self.reg.lock().current.is_some() {
+                start_feeder();
+            }
         }
     }
 }
@@ -701,6 +740,23 @@ pub async fn read_sleeping(buf: &mut [u8], wait: bool) -> Result<usize, HwRngErr
 /// [`read_sleeping`] for a synchronous caller in process context.
 pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
     drive(CORE.read_sleeping(buf, wait))
+}
+
+// ── System sleep (Linux `hwrng_pm_notifier`) ─────────────────────────
+
+/// Before a system sleep freezes the tasks (`PM_SUSPEND_PREPARE`,
+/// `PM_HIBERNATION_PREPARE`): stop the feeder, and return once its read
+/// in flight has. Nothing starts it until [`pm_post_suspend`].
+pub async fn pm_suspend_prepare() {
+    CORE.pm_suspend_prepare().await;
+}
+
+/// After the tasks are thawed (`PM_POST_SUSPEND`,
+/// `PM_POST_HIBERNATION`), or when the sleep was given up: the feeder
+/// runs again if a source is current. Once for each
+/// [`pm_suspend_prepare`].
+pub fn pm_post_suspend() {
+    CORE.pm_post_suspend();
 }
 
 // ── sysfs (`/sys/class/misc/hw_random/`) ─────────────────────────────
@@ -784,6 +840,8 @@ static FEEDER_NEXT: AtomicU64 = AtomicU64::new(1);
 static FEEDER_AUTOSTART: AtomicBool = AtomicBool::new(true);
 /// Total bits credited to the sink since boot.
 static CREDITED_BITS: AtomicU64 = AtomicU64::new(0);
+/// The sleeping feeder's waker, for [`wake_feeder`].
+static FEEDER_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
 
 /// Install the pool's entropy sink and, when a source is current,
 /// start the feeder. The CSPRNG pool installs
@@ -811,7 +869,8 @@ pub fn credited_bits() -> u64 {
     CREDITED_BITS.load(Ordering::Relaxed)
 }
 
-/// Whether the feeder task is running.
+/// Whether the feeder task exists: running, or stopped for a system
+/// sleep.
 pub fn feeder_running() -> bool {
     FEEDER_GEN.load(Ordering::Acquire) != 0
 }
@@ -823,6 +882,8 @@ pub enum Feed {
     NoSource,
     /// The source returned nothing or failed.
     Empty,
+    /// The feeder is stopped for a system sleep; nothing was read.
+    Stopped,
     /// `bytes` were delivered with a credit of `bits`; `ready` is the
     /// sink's answer.
     Fed {
@@ -868,6 +929,54 @@ pub fn reseed_interval_ms(uptime_ns: u64) -> u64 {
     }
 }
 
+/// Sleep between two feeder reads (Linux `hwrng_msleep`, and the
+/// throttle in `add_hwgenerator_randomness`). A system sleep ends it, as
+/// `kthread_stop` does, so that no timer of the feeder is left to run
+/// out while the machine sleeps; so does the end of generation `gen`.
+async fn feeder_sleep(gen: u64, ms: u64) {
+    let mut sleep = pin!(narf_scheduler::narf_time::sleep_ms(ms));
+    poll_fn(|cx| {
+        if !feeder_listens(gen, cx) || CORE.feeder_is_stopped() {
+            return Poll::Ready(());
+        }
+        sleep.as_mut().poll(cx)
+    })
+    .await;
+}
+
+/// Wait, without a timer, for the end of the system sleep that stopped
+/// the feeder.
+async fn feeder_stopped(gen: u64) {
+    poll_fn(|cx| {
+        if feeder_listens(gen, cx) && CORE.feeder_is_stopped() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+/// Register the feeder of generation `gen` for [`wake_feeder`]; false
+/// when that generation is over. The caller looks at its condition
+/// afterwards, so a wake before that is not missed.
+fn feeder_listens(gen: u64, cx: &Context<'_>) -> bool {
+    let mut slot = FEEDER_WAKER.lock();
+    if FEEDER_GEN.load(Ordering::Acquire) != gen {
+        return false;
+    }
+    *slot = Some(cx.waker().clone());
+    true
+}
+
+/// Have a sleeping feeder look at its state again.
+fn wake_feeder() {
+    let waker = FEEDER_WAKER.lock().take();
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
 async fn feeder_task(gen: u64) {
     use narf_scheduler::narf_time;
     loop {
@@ -876,11 +985,12 @@ async fn feeder_task(gen: u64) {
         }
         match feed_once().await {
             Feed::NoSource => break,
-            Feed::Empty => narf_time::sleep_ms(10_000).await,
+            Feed::Stopped => feeder_stopped(gen).await,
+            Feed::Empty => feeder_sleep(gen, 10_000).await,
             Feed::Fed { bits, ready, .. } => {
                 if ready || bits == 0 {
                     let ms = reseed_interval_ms(narf_time::monotonic_ns());
-                    narf_time::sleep_ms(ms).await;
+                    feeder_sleep(gen, ms).await;
                 } else {
                     narf_scheduler::yield_now().await;
                 }
@@ -891,6 +1001,11 @@ async fn feeder_task(gen: u64) {
 }
 
 fn start_feeder() {
+    // `hwrng_start_hwrng_fillfn`: not between a system sleep's
+    // preparation and its end; [`pm_post_suspend`] starts it then.
+    if CORE.feeder_is_stopped() {
+        return;
+    }
     if !FEEDER_AUTOSTART.load(Ordering::Acquire) || sink().is_none() {
         return;
     }
@@ -905,6 +1020,7 @@ fn start_feeder() {
 
 fn stop_feeder() {
     FEEDER_GEN.store(0, Ordering::Release);
+    wake_feeder();
 }
 
 /// Test support: turn feeder spawning on or off, returning the old

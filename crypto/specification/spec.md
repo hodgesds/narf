@@ -244,6 +244,8 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   pub fn store_current(name: &str) -> Result<(), HwRngError>;            // rng_current
   pub fn store_quality(quality: u16) -> Result<(), HwRngError>;          // rng_quality
   pub fn set_entropy_sink(sink: EntropySink);
+  pub async fn pm_suspend_prepare();                                     // hwrng_pm_notifier
+  pub fn pm_post_suspend();
   ```
 
   One read runs at a time (Linux `reading_mutex`), so a source needs no
@@ -255,7 +257,10 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   The best-quality source is current unless the user chose one. A
   feeder task moves the current source's output into the kernel pool
   with `bytes × quality / 1024` bits of credit (Linux `hwrng_fillfn`),
-  on a reseed interval that lengthens with uptime. The pool records a
+  on a reseed interval that lengthens with uptime. A suspend or
+  hibernation stops the feeder before the tasks are frozen, waits for its
+  read in flight, and lets it run again after they are thawed (Linux
+  `hwrng_pm_notifier`). The pool records a
   pool seeded this way as the `HwRng` seed class (`filesystem/` spec),
   never as architectural entropy.
 - **Crypto API RNGs.** `stdrng` resolves to the SP 800-90A DRBGs

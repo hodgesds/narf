@@ -466,3 +466,30 @@ fn smoke_hwrng_unregister_waits_for_the_read() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/rng", smoke_hwrng_unregister_waits_for_the_read);
+
+/// Linux `hwrng_pm_notifier`: the preparation of a system sleep waits
+/// for the feeder's read and lets no other start until its end.
+fn smoke_hwrng_system_sleep_stops_the_feeder() -> TestResult {
+    let core = Core::new(false);
+    let slow = Slow::new();
+    kt_assert!(core.register("kt-slow", 1024, slow.clone()).is_ok());
+    {
+        let mut feeder = pin!(core.feed_once_into(test_sink));
+        let mut prepare = pin!(core.pm_suspend_prepare());
+        kt_assert!(poll_once(feeder.as_mut()).is_pending());
+        kt_assert!(poll_once(prepare.as_mut()).is_pending());
+        kt_assert!(matches!(drive(feeder.as_mut()), Feed::Fed { .. }));
+        drive(prepare.as_mut());
+    }
+    kt_assert_eq!(slow.reads.load(Ordering::SeqCst), 1);
+    kt_assert_eq!(drive(core.feed_once_into(test_sink)), Feed::Stopped);
+    kt_assert_eq!(slow.reads.load(Ordering::SeqCst), 1);
+    core.pm_post_suspend();
+    kt_assert!(matches!(
+        drive(core.feed_once_into(test_sink)),
+        Feed::Fed { .. }
+    ));
+    kt_assert!(core.unregister("kt-slow"));
+    TestResult::Pass
+}
+kernel_test_in!("crypto/rng", smoke_hwrng_system_sleep_stops_the_feeder);
