@@ -1082,9 +1082,15 @@ pub fn wakeup::device_may_wakeup(device: impl Into<WakeupDevice>) -> bool;
 // wakeup sources and the power/wakeup* sysfs group:
 pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_count,
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
-pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */) } // From<&BusDevice>
+pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */),
+    Acpi(&'static str /* dev_name */), Usb(UsbName) }                                  // From<&BusDevice>
 pub fn wakeup::platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, WakeupError>;
 pub fn wakeup::platform_device_set_wakeup_capable(name: &'static str) -> WakeupDevice; // no source yet
+// a USB device, by its place: bus, root port, route string. Displays as its dev_name (`1-2.3`).
+pub fn wakeup::UsbName::new(bus: u8, root_port: u8, route: u32) -> UsbName;
+// starts anew at each new device; `enable` counts only for a capable one
+pub fn wakeup::usb_device_init_wakeup(name: UsbName, capable: bool, enable: bool) -> WakeupDevice;
+pub fn wakeup::usb_device_remove_wakeup(name: UsbName);
 pub fn wakeup::pm_wakeup_event(device: impl Into<WakeupDevice>, msec: u32);
 pub fn wakeup::pm_wakeup_hard_event(device: impl Into<WakeupDevice>);
 pub fn wakeup::wakeup_stats(device: impl Into<WakeupDevice>) -> Option<WakeupStats>;

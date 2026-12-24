@@ -424,6 +424,55 @@ fn smoke_bus_wakeup_platform_device() -> TestResult {
 }
 kernel_test_in!("bus/wakeup", smoke_bus_wakeup_platform_device);
 
+/// A USB device is known by its place. It wakes only if it can, and only once
+/// its driver or its file enables it. The next device at its place starts
+/// anew.
+fn smoke_bus_wakeup_usb_device() -> TestResult {
+    let name = wakeup::UsbName::new(250, 12, 0x31);
+    if alloc::format!("{name}") != "250-12.1.3"
+        || alloc::format!("{}", wakeup::UsbName::new(250, 12, 0)) != "250-12"
+    {
+        return TestResult::Fail("the name is not the device's dev_name");
+    }
+    let saved_hook = wakeup::__test_swap_class_hook(None);
+    let r = (|| {
+        let device = wakeup::usb_device_init_wakeup(name, false, true);
+        if wakeup::device_may_wakeup(device) || wakeup::wakeup_store(device, b"enabled").is_ok() {
+            return Err("a device without remote wakeup was enabled");
+        }
+        let device = wakeup::usb_device_init_wakeup(name, true, false);
+        if wakeup::device_may_wakeup(device) || wakeup::wakeup_show(device) != "disabled\n" {
+            return Err("a device may wake the system by default");
+        }
+        if wakeup::wakeup_store(device, b"enabled\n").is_err() || !wakeup::device_may_wakeup(device)
+        {
+            return Err("power/wakeup did not enable the device");
+        }
+        wakeup::pm_wakeup_event(device, 0);
+        if wakeup::wakeup_stats(device).is_none_or(|s| s.event_count != 1) {
+            return Err("the event was not counted");
+        }
+        let device = wakeup::usb_device_init_wakeup(name, true, true);
+        if !wakeup::device_may_wakeup(device)
+            || wakeup::wakeup_stats(device).is_none_or(|s| s.event_count != 0)
+        {
+            return Err("the next device kept the wakeup source of the last");
+        }
+        wakeup::usb_device_remove_wakeup(name);
+        if wakeup::wakeup_show(device) != "\n" {
+            return Err("a removed device can still wake the system");
+        }
+        Ok(())
+    })();
+    wakeup::usb_device_remove_wakeup(name);
+    wakeup::__test_swap_class_hook(saved_hook);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_usb_device);
+
 /// `pm_wakeup_hard_event` ends the suspend in progress whether or not anyone
 /// saved the event count, until the next one begins. A device without a source
 /// has no events.
