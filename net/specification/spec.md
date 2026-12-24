@@ -633,7 +633,10 @@ lease. Drivers release leases only after terminal DD or a proven quiescence.
 Direct queue claims exclude competing software claims on that interface.
 Both the native `AF_BYPASS` capability/ring contract and the Linux `AF_XDP`
 user-UMEM + shared `mmap` ring layout (`XDP_PGOFF_*`, `XDP_MMAP_OFFSETS`,
-`XDP_STATISTICS`) are supported, alongside `NETLINK_ROUTE` `tc` (`taprio`,
+`XDP_STATISTICS`) are supported. The RX ring page is writable by
+the program, so `recv` uses an entry of it only if it names a whole frame of the
+UMEM and at most one frame of bytes, and counts and skips any other. They exist
+alongside `NETLINK_ROUTE` `tc` (`taprio`,
 `cbs`, `etf`, offloaded `mqprio`) and `NETLINK_GENERIC` `ethtool` MAC Merge (`ETHTOOL_MSG_MM_*`).
 
 

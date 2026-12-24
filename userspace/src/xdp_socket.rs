@@ -162,6 +162,11 @@ pub enum XdpOpError {
     AccessDenied,
     /// The socket's network namespace has no such device.
     NoDevice,
+    /// `EFAULT`: the UMEM's address range does not start with memory that the
+    /// caller may write.
+    Fault,
+    /// `ENOMEM`: it does, but a later page is not such memory.
+    NoMemory,
 }
 
 // ── setsockopt dispatch ────────────────────────────────────────────
@@ -198,35 +203,28 @@ pub fn handle_umem_reg_with_owner(
             let Some(as_ref) = crate::handlers::active_user_as() else {
                 return Err(XdpOpError::InvalidArg);
             };
-            let map_len = (u64::from(size) + 4095) & !4095;
-            let pages = (map_len >> 12) as usize;
-            for idx in 0..pages {
-                let page_va = reg.addr + (idx as u64) * 4096;
-                let Some(region) = as_ref.lookup(narf_memory::VirtAddr::new(page_va)) else {
-                    return Err(XdpOpError::InvalidArg);
-                };
-                let region_idx = ((page_va - region.base.as_u64()) >> 12) as usize;
-                if let Some(phys) = region
-                    .phys
-                    .get(region_idx)
-                    .map(|p| p.raw())
-                    .filter(|&p| p != 0)
-                {
-                    let src_ptr = narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>();
-                    let copy_off = idx * 4096;
-                    let copy_len = (size as usize).saturating_sub(copy_off).min(4096);
-                    if copy_len > 0 {
-                        // SAFETY: `src_ptr` is the direct-map alias of a live 4096-byte frame,
-                        // and `umem.desc().base_virt + copy_off` lies within the `size`-byte UMEM.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                src_ptr,
-                                (umem.desc().base_virt as *mut u8).add(copy_off),
-                                copy_len,
-                            );
-                        }
-                    }
-                }
+            // `pin_user_pages(.., FOLL_WRITE | FOLL_LONGTERM, ..)`
+            // (`xdp_umem_pin_pages`): every page must be one that the caller
+            // may write. Each is faulted in and copied while the address
+            // space holds it in place, so the bytes are the caller's own
+            // whatever another thread unmaps meanwhile.
+            let access = narf_memory::RemoteAccess {
+                write: true,
+                force: false,
+                expand_stack: None,
+            };
+            // SAFETY: `base_virt` addresses the `size` bytes of this UMEM's own
+            // allocation, which nothing else can reach before it is published.
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(umem.desc().base_virt as *mut u8, size as usize)
+            };
+            let buf = narf_memory::RemoteBuf::Read(bytes);
+            // SAFETY: `as_ref` is the calling task's own live address space.
+            match unsafe { as_ref.access_remote(reg.addr, buf, access) } {
+                done if done == size as usize => {}
+                // The errno of `pin_user_pages` if it gets no page at all.
+                0 => return Err(XdpOpError::Fault),
+                _ => return Err(XdpOpError::NoMemory),
             }
             if !try_remap_user_umem(&as_ref, reg.addr, size, &umem, owner) {
                 return Err(XdpOpError::InvalidArg);
@@ -527,7 +525,9 @@ pub fn try_recv(
     let bytes = umem
         .frame_bytes(slot.frame_idx)
         .ok_or(XdpOpError::AccessDenied)?;
-    let payload = bytes[..slot.len as usize].to_vec();
+    // Never more than the frame, whatever the entry says.
+    let len = (slot.len as usize).min(bytes.len());
+    let payload = bytes[..len].to_vec();
     Ok(Some((slot, payload)))
 }
 

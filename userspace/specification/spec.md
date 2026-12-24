@@ -155,6 +155,10 @@ UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,
 `XDP_MMAP_OFFSETS`, `XDP_STATISTICS`, and `mmap` of RX/TX/FILL/COMPLETION rings)
 and direct queue binding through `XDP_ZEROCOPY` (flag 4), with network
 administration permission for hardware binding and truthful `XDP_OPTIONS`.
+`XDP_UMEM_REG` takes a range that is all memory the caller may write
+(`xdp_umem_pin_pages`), faults it in and keeps its contents; `EFAULT` if the
+first page is not such memory and `ENOMEM` if a later one is not, after which
+the socket still has no UMEM.
 
 `AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
 `EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or

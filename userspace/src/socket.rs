@@ -9377,10 +9377,15 @@ impl SocketFile {
                 }
                 _ => return SocketOpResult::Err(SockError::NoProtoOpt),
             };
-            return if result.is_ok() {
-                SocketOpResult::Ok(0)
-            } else {
-                SocketOpResult::Err(SockError::InvalidArg)
+            return match result {
+                Ok(()) => SocketOpResult::Ok(0),
+                Err(crate::xdp_socket::XdpOpError::Fault) => {
+                    SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32))
+                }
+                Err(crate::xdp_socket::XdpOpError::NoMemory) => {
+                    SocketOpResult::Err(SockError::NoMemory)
+                }
+                Err(_) => SocketOpResult::Err(SockError::InvalidArg),
             };
         }
         let read_u32 = |slot: &[u8]| -> Result<u32, SockError> {
