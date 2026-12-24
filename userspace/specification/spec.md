@@ -2816,8 +2816,11 @@ by weight under weighted interleave, any other to the policy's nearest node,
 and the rest of the binding, or of the cpuset for any other mode, is the
 fallback (`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
 outside the mask as `EIO`; without a MOVE flag one page outside it is enough,
-and then nothing is bound (`strictly_unmovable`). `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; it moves
-what `MPOL_MF_MOVE` moves (Linux also moves pages other processes map).
+and then nothing is bound (`strictly_unmovable`). `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; with it a
+System V page that other processes map moves too, for all of them, where
+`MPOL_MF_MOVE` only moves one with a single mapping. LINUX-GAP: the pages of
+tmpfs, memfd and shared anonymous memory do not move, and count for
+`MPOL_MF_STRICT`.
 A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
 under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the
 policy of what they unmap; every new mapping (`mmap`, including a

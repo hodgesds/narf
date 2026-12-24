@@ -7425,7 +7425,7 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
             VirtAddr::new(USER_VA),
             2 * HUGEPAGE_2M_BYTES,
             0,
-            crate::Conform::Move(&place),
+            crate::Conform::Move(&place, &|_, _| false),
         )
     };
     if places.get() != (5, 6) || stayed != 2 * (HUGEPAGE_2M_BYTES as usize >> 12) {
@@ -14336,8 +14336,14 @@ fn smoke_numa_migrate_page_preserves_contents() -> TestResult {
     let node1_free_before = crate::node_free(1);
     // SAFETY: root/direct map are live, the range is fully mapped, and the
     // region is private.
-    if unsafe { a.conform_range_to_nodes(va, 4096, 0b10, crate::Conform::Move(&|_, _| (1, 0b10))) }
-        != 0
+    if unsafe {
+        a.conform_range_to_nodes(
+            va,
+            4096,
+            0b10,
+            crate::Conform::Move(&|_, _| (1, 0b10), &|_, _| false),
+        )
+    } != 0
     {
         return TestResult::Fail("range node 0 -> node 1 migration failed");
     }

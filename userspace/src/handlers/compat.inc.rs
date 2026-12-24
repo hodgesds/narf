@@ -22791,7 +22791,9 @@ pub(crate) use handler_sys_mount::mount_point_of;
 mod handler_sys_mount_for_test;
 #[path = "sys_move_pages.rs"]
 mod handler_sys_move_pages;
-pub(crate) use handler_sys_move_pages::move_registry_frame;
+pub(crate) use handler_sys_move_pages::{
+    migrate_registry_shared_page, move_registry_frame, registry_page_mappings,
+};
 #[path = "sys_mprotect.rs"]
 mod handler_sys_mprotect;
 #[path = "sys_mremap.rs"]

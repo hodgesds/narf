@@ -5,9 +5,17 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// How many mappings the page has that `current` maps at `va`, if it is one of
+/// the shared-memory registry.
+pub(crate) fn registry_page_mappings(current: &AddressSpace, va: u64) -> Option<usize> {
+    let vtable = shmem_vtable()?;
+    let phys = mapped_phys(current, va).filter(|&phys| (vtable.owns_frame)(phys))?;
+    Some((vtable.frame_refs)(phys))
+}
+
 /// Move the page of the shared-memory registry that `current` maps at `va` to
 /// `target`.
-fn migrate_registry_shared_page(
+pub(crate) fn migrate_registry_shared_page(
     current: &Arc<AddressSpace>,
     va: u64,
     target: usize,

@@ -198,10 +198,18 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             let target = new_policy.unwrap_or_else(|| task_policy(task));
             let place =
                 |va: VirtAddr, index: Option<u64>| mpol_target_nodes(target, allowed, va, index);
+            // `migrate_folio_add`: a page that others map too only moves with
+            // MPOL_MF_MOVE_ALL. Pages of the shared-memory registry (System V)
+            // can move at all; a tmpfs file keeps its pages.
+            let all = flags & MPOL_MF_MOVE_ALL != 0;
+            let shared = |va: VirtAddr, node: usize| {
+                registry_page_mappings(space, va.as_u64()).is_some_and(|count| all || count == 1)
+                    && migrate_registry_shared_page(space, va.as_u64(), node).is_ok()
+            };
             // A range that was not bound to its end leaves the pages where they
             // are; those that could not have moved still count.
             let conform = if stopped.is_none() {
-                Conform::Move(&place)
+                Conform::Move(&place, &shared)
             } else {
                 Conform::CountUnmovable
             };

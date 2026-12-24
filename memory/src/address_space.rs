@@ -3163,6 +3163,11 @@ impl MremapLimits {
 /// first, and the mask of nodes to fall back on.
 pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
 
+/// How [`AddressSpace::conform_range_to_nodes`] moves a page of shared memory,
+/// which belongs to its owner: to try the page at an address on a node, and to
+/// say whether it is there now.
+pub type MoveShared<'a> = dyn Fn(VirtAddr, usize) -> bool + 'a;
+
 /// What [`AddressSpace::conform_range_to_nodes`] does with a page on the wrong
 /// node.
 #[derive(Copy, Clone)]
@@ -3171,8 +3176,9 @@ pub enum Conform<'a> {
     Audit,
     /// Count it if it cannot be moved, and move none.
     CountUnmovable,
-    /// Move it, or count it if that fails.
-    Move(&'a PlacePage<'a>),
+    /// Move it to where the first says, or count it if that fails. The second
+    /// is for the base pages of shared mappings.
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
 }
 
 impl core::fmt::Debug for Conform<'_> {
@@ -3180,7 +3186,7 @@ impl core::fmt::Debug for Conform<'_> {
         f.write_str(match self {
             Self::Audit => "Audit",
             Self::CountUnmovable => "CountUnmovable",
-            Self::Move(_) => "Move",
+            Self::Move(..) => "Move",
         })
     }
 }
@@ -16628,7 +16634,6 @@ impl AddressSpace {
     /// `MPOL_MF_INVERT`, then `migrate_pages`). Holes are passed over.
     ///
     /// The return value is the number of base pages counted ([`Conform`]).
-    /// Only private pages can be moved.
     ///
     /// # Safety
     /// Same address-space and direct-map prerequisites as
@@ -16642,10 +16647,11 @@ impl AddressSpace {
     ) -> usize {
         let begin = start.as_u64();
         let end = begin.saturating_add(len);
-        let mut candidates: Vec<(VirtAddr, Option<u64>, usize)> = Vec::new();
+        // Address, index of a hugetlb page, base pages, shared.
+        let mut candidates: Vec<(VirtAddr, Option<u64>, usize, bool)> = Vec::new();
         let mut failed = 0usize;
         let audit = matches!(conform, Conform::Audit);
-        let moves = matches!(conform, Conform::Move(_));
+        let moves = matches!(conform, Conform::Move(..));
         self.regions
             .lock()
             .for_each_overlapping(begin, end, |region| {
@@ -16666,10 +16672,12 @@ impl AddressSpace {
                     if (keep_nodes >> node) & 1 != 0 {
                         continue;
                     }
-                    if audit || region.perms.contains(RegionPerms::SHARED) {
+                    let shared = region.perms.contains(RegionPerms::SHARED);
+                    if moves {
+                        let va = VirtAddr::new(rbase + (idx as u64) * 4096);
+                        candidates.push((va, None, 1, shared));
+                    } else if audit || shared {
                         failed += 1;
-                    } else if moves {
-                        candidates.push((VirtAddr::new(rbase + (idx as u64) * 4096), None, 1));
                     }
                 }
             });
@@ -16698,15 +16706,16 @@ impl AddressSpace {
                     failed += pages;
                 } else if moves {
                     let va = VirtAddr::new(rbase + index * page_size);
-                    candidates.push((va, Some(region.index.wrapping_add(index)), pages));
+                    let index = region.index.wrapping_add(index);
+                    candidates.push((va, Some(index), pages, false));
                 }
             }
         }
 
-        let Conform::Move(place) = conform else {
+        let Conform::Move(place, move_shared) = conform else {
             return failed;
         };
-        for (va, index, pages) in candidates {
+        for (va, index, pages, shared) in candidates {
             let (first, others) = place(va, index);
             // The policy's node first, then the rest of its mask, as
             // `folio_alloc_mpol` falls back.
@@ -16715,10 +16724,15 @@ impl AddressSpace {
                     (0..crate::frame::MAX_NUMA_NODES)
                         .filter(|&node| node != first && (others >> node) & 1 != 0),
                 )
-                // SAFETY: each VA came from this AS's locked backing snapshot
-                // and migrate_page_to_node revalidates it under the same
-                // region lock.
-                .any(|node| unsafe { self.migrate_page_to_node(va, node) }.is_ok());
+                .any(|node| {
+                    if shared {
+                        return move_shared(va, node);
+                    }
+                    // SAFETY: each VA came from this AS's locked backing
+                    // snapshot and migrate_page_to_node revalidates it under
+                    // the same region lock.
+                    unsafe { self.migrate_page_to_node(va, node) }.is_ok()
+                });
             if !moved {
                 failed += pages;
             }
