@@ -1963,8 +1963,11 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   Without a hook, and on aarch64, nothing is scaled.
 - A new task starts with its full load and, once it comes to a CPU, with the use
   that the tasks there have for its weight, but at most half of what they leave
-  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages, and
-  no scheduling decision reads them.
+  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages.
+  Fork and exec placement read those of the CPUs, and on CPUs of unequal capacity
+  so does every placement.
+- A kernel task with a realtime reservation is no fair task, like one with
+  `SCHED_FIFO`: it is in the CPU's realtime average, not in its load.
 - Writers are the owning CPU only, with interrupts masked, inside a
   sequence-count section; a transition costs one TSC read and stores to the
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs

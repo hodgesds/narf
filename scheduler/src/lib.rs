@@ -7777,6 +7777,10 @@ where
     let (affinity_generation, effective) = register_task_affinity(id, spec.affinity, true);
     spec.affinity = effective;
     let awake = new_wake_cell(id, cpu as u32, false);
+    // What it uses is taken off the CPU's capacity (`avg_rt`).
+    if let Some(cputime) = awake.cputime.as_deref() {
+        cputime.set_fair(false);
+    }
     #[cfg(feature = "native-ring")]
     let authority = authority::prepare(id, opts.domain);
     #[cfg(feature = "native-ring")]
