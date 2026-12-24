@@ -282,6 +282,10 @@ fixed-mode KMS card when no native display driver registered one.
     `close_dumb_handle` drops the handle's own; a second close is EINVAL and
     drops nothing. The device file's last close drops the handles left
     (`release_file_dumb_handles`, as drm_gem_release).
+  - The kernel copies such a buffer to the screen: SETCRTC, PAGE_FLIP,
+    DIRTYFB and an atomic commit take a reference (`DumbPin`) in the lock
+    section that reads its address and drop it after the copy, as the atomic
+    state holds the framebuffer until `commit_tail` is done.
   - CREATE_DUMB, MAP_DUMB and DESTROY_DUMB on a render node are EACCES.
     CREATE_DUMB refuses a pitch or size past 32 bits (EINVAL).
   - A mapping's frames and its reference are taken in one hold of the card's
