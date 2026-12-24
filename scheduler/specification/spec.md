@@ -463,7 +463,9 @@ of Linux `select_task_rq_fair` and `wake_affine_idle(..., sync)`:
   runnable peer;
 - waker and wakee do not both have more partners than the last-level cache has
   CPUs (`wake_wide`; each task counts how often a synchronous wake of it goes to
-  another partner than the last one, halved once a second, `record_wakee`);
+  another partner than the last one, halved once a second, `record_wakee`). The
+  cache has its online CPUs (`sd_llc_size`); CPUs that report no cache, as all on
+  aarch64, share their node's;
 - neither CPU is isolated, the waker's CPU is online and `Active` or `Idle`, and
   it is inside the wakee's live hard-affinity mask.
 

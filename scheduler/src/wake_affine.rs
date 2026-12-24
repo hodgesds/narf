@@ -17,6 +17,9 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use narf_lib::cpumask::CpuMask;
+
+use crate::topology::SchedTopology;
 use crate::{stackful, topology, WakeCell};
 
 /// Linux `task_struct::{last_wakee, wakee_flips, wakee_flip_decay_ts}`. Only
@@ -80,9 +83,19 @@ pub(crate) fn current_wakes_wide(current: usize, wakee: &WakeCell) -> bool {
         return false;
     }
     let waker = stackful::with_current_wake_cell(|waker| waker.wakee_flips.flips()).unwrap_or(0);
-    // `sd_llc_size`: 1 for a CPU without a cache domain.
-    let llc_size = topology::current().llc_span(current).count().max(1) as u32;
+    let llc_size = llc_size(
+        topology::current(),
+        current,
+        &narf_lib::smp::online_bitmap(),
+    );
     wake_wide(waker, wakee, llc_size)
+}
+
+/// Linux `sd_llc_size` of `cpu`: the `online` CPUs of its last-level cache.
+/// CPUs that report no cache share their node's, as in the domains Linux builds
+/// for them (`cpu_coregroup_mask`).
+fn llc_size(topology: &SchedTopology, cpu: usize, online: &CpuMask) -> u32 {
+    (topology.llc_peers(cpu) & *online).count().max(1) as u32
 }
 
 /// The decision of [`current_wakes_wide`] on the two counts.
@@ -96,7 +109,10 @@ fn wake_wide(waker: u32, wakee: u32, llc_size: u32) -> bool {
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    use super::{wake_wide, WakeeFlips};
+    use narf_lib::cpumask::CpuMask;
+
+    use super::{llc_size, wake_wide, WakeeFlips};
+    use crate::topology::SchedTopology;
 
     /// `record_wakee`: another partner than last time counts, the same one does
     /// not, and the count halves once a second at most.
@@ -152,4 +168,38 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/wake", smoke_wake_affine_wide_needs_both_sides);
+
+    /// The size of the cache that `wake_wide` measures partners against: the
+    /// online CPUs of it. CPUs that report none (every aarch64 machine) share
+    /// their node's. They counted as one CPU each, so two partners already made
+    /// a wake wide there.
+    fn smoke_wake_affine_cache_size_without_a_cache_id() -> TestResult {
+        let online = CpuMask::first_n(6);
+        let known = SchedTopology::new_boxed();
+        for cpu in 0..8usize {
+            known.register(cpu, None, Some(cpu as u64 / 4));
+        }
+        let unknown = SchedTopology::new_boxed();
+        for cpu in 0..8usize {
+            unknown.register(cpu, None, None);
+        }
+        if llc_size(&known, 0, &online) != 4 || llc_size(&known, 4, &online) != 2 {
+            return TestResult::Fail("the cache size is not its online CPUs");
+        }
+        if llc_size(&unknown, 0, &online) != 6 {
+            return TestResult::Fail("CPUs without a cache identity count alone");
+        }
+        unknown.set_nodes(|cpu| (cpu < 8).then_some(cpu as u32 / 4));
+        if llc_size(&unknown, 0, &online) != 4 || llc_size(&unknown, 7, &online) != 2 {
+            return TestResult::Fail("CPUs without a cache identity do not share their node's");
+        }
+        if llc_size(&unknown, 0, &CpuMask::EMPTY) != 1 {
+            return TestResult::Fail("a cache has no CPU");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/wake",
+        smoke_wake_affine_cache_size_without_a_cache_id
+    );
 }
