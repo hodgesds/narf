@@ -121,6 +121,7 @@ mod sync_wakes;
 mod task_mm;
 mod topology;
 pub mod tunables;
+pub mod unwind;
 mod user_policy;
 mod wake_affine;
 pub mod workqueue;
@@ -7417,6 +7418,22 @@ fn find_deadline_cpu(home: usize, allowed: CpuMask, needed: u32) -> Option<usize
     topology::current().deadline_target(home, needed, &free, &idle)
 }
 
+/// The CPUs that may take `slot` from the queue of `cpu`: of a deadline task not
+/// those that would leave it to `cpu`, as the bigger one
+/// ([`StealMode::admits`]).
+fn pullers_for(cpu: usize, slot: &TaskSlot) -> CpuMask {
+    let allowed = slot.spec.affinity.allowed.mask();
+    let topology = topology::current();
+    if slot.spec.class != SchedClass::Deadline || !topology.asym_capacity() {
+        return allowed;
+    }
+    let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
+    allowed
+        .iter()
+        .filter(|&other| !topology.bigger_for_deadline_task(cpu, other, needed))
+        .collect()
+}
+
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
 fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
     // A [`wake_on`] destination: one relaxed load unless one is pending.
@@ -7541,7 +7558,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         policy::cpu_state(CpuId(cpu as u32)),
         policy::CpuState::Active | policy::CpuState::Idle
     );
-    let allowed = slot.spec.affinity.allowed.mask();
+    let allowed = pullers_for(cpu, &slot);
     let pullable = user_task_smp_enabled() || !slot.awake.mm.is_user();
     if cpu != me && cpu < narf_lib::percpu::MAX_CPUS && target_drains {
         // A target that is awake but not rescheduling drains its inbox only

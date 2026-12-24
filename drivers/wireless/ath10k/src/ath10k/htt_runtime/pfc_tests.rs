@@ -228,3 +228,71 @@ kernel_test_in!(
     "drivers/wireless/ath10k/pfc",
     smoke_ath10k_pfc_full_request_validation_and_29_record_native_boundary
 );
+
+/// Removing a peer gives back the frames firmware never fetched; the ones it
+/// has keep waiting for their receipt, and the peer's id can go. Requests for
+/// its frames get an empty answer.
+fn smoke_ath10k_pfc_peer_removal_frees_unfetched_frames() -> TestResult {
+    (|| {
+        let mut owner = mapped();
+        let key = owner.key(0, AP, 0).map_err(|_| "queue owner")?;
+        for id in [4, 5, 6] {
+            owner
+                .enqueue(key, id, 300, vec![id as u8])
+                .map_err(|_| "retained original")?;
+        }
+        let work = owner
+            .next(AP, &ids(), 0)
+            .map_err(|_| "push mode")?
+            .ok_or("no frame to publish")?;
+        owner.published(work).map_err(|_| "native publication")?;
+        if owner.retire_peer(&[0; 32]) != Ok(Vec::new()) || owner.pending() != 2 {
+            return Err("another peer's removal dropped this one's frames");
+        }
+        if owner.retire_peer(&ids()) != Ok(vec![5, 6])
+            || owner.pending() != 0
+            || owner.flights.len() != 1
+        {
+            return Err("peer removal kept a queued frame or freed a published one");
+        }
+        if owner.observe(&[4, 0, 17, 0]) != Ok(false) || owner.key(0, AP, 0).is_ok() {
+            return Err("peer with a frame on the air could not be unmapped");
+        }
+        owner.complete(&[4]);
+        if !owner.flights.is_empty() {
+            return Err("late receipt did not end the last frame");
+        }
+        // What firmware still asks for is answered at once, with nothing.
+        if owner.observe(&[0x30, 0, 1, 0, 1, 0, 0, 0]) != Ok(true) {
+            return Err("pull mode");
+        }
+        for sequence in 0..MAX_FETCHES as u16 {
+            if owner.observe(&fetch(sequence, 29)) != Ok(true) || !owner.requested() {
+                return Err("fetch request refused");
+            }
+        }
+        for sequence in 0..MAX_FETCHES as u16 {
+            let work = owner
+                .refusal()
+                .map_err(|_| "refusal")?
+                .ok_or("a fetch request got no answer")?;
+            let body = work.bytes();
+            if body[4..6] != sequence.to_le_bytes()
+                || body.len() != 12 + 29 * 8
+                || body[12..].chunks_exact(8).any(|r| r[2..] != [0; 6])
+            {
+                return Err("an answer named a frame of the removed peer");
+            }
+            owner.published(work).map_err(|_| "published refusal")?;
+        }
+        if owner.requested() || !matches!(owner.refusal(), Ok(None)) {
+            return Err("an answered request stayed");
+        }
+        Ok(())
+    })()
+    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/pfc",
+    smoke_ath10k_pfc_peer_removal_frees_unfetched_frames
+);

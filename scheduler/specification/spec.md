@@ -1533,6 +1533,11 @@ pub struct TaskSpec {
   takes no tick and sends no kick, so the tick-side kick is only a second
   line: wakers and enqueuers act first (next item), and nothing relies on the
   stalled CPU's own tick or on any periodic backstop.
+  One case is left out of the next item, and of the lifted floor above: a
+  deadline task that was sent to a bigger CPU is not taken back by a smaller
+  one, also when the bigger one is inside a long system call. It waits until
+  that call ends or reaches a scheduling point, as it does in Linux without
+  kernel preemption.
 - **A wake or enqueue never waits behind a CPU that is not rescheduling**
   (Linux `try_to_wake_up` → `select_task_rq` → `select_idle_sibling`, and
   `nohz_balancer_kick` → `kick_ilb`). The waker classifies the wakee's
@@ -2235,6 +2240,21 @@ Departures, each because of the executor: a synchronous work that spins
 holds its CPU as a non-preemptible kthread would; the rescuer is started on
 mayday (task creation does not fail). `__reset_queues_for_test` forgets every
 pool with the workers it drops.
+
+### 3.7 Kernel call chains (`narf_scheduler::unwind`)
+
+```rust
+pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+```
+
+The kernel is built with frame pointers (`-C force-frame-pointers=yes`, Linux
+`CONFIG_UNWINDER_FRAME_POINTER`), and an exception entry links its handler's
+frame record to the trap frame, marked by bit 0. For an interrupt or NMI
+handler, `walk_kernel` gives the return addresses of the kernel code it
+interrupted on this CPU. It takes no lock, does not allocate and cannot fault:
+it reads the stacks of `kstack::cpu_stacks()` and the current task's own, only
+upwards in each, does not return to one it left, and stops at an address that is
+not kernel text.
 
 ### Live Linux user-thread policies
 
