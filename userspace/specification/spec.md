@@ -3240,8 +3240,8 @@ nothing, and pausing it, or an event with no ring, is `EINVAL`.
 `PERF_EVENT_IOC_SET_OUTPUT` is Linux `perf_event_set_output`: an argument of
 -1 sends the event's records back to its own ring, anything else that is not
 a perf event's descriptor is `EBADF`, and `EINVAL` refuses the event itself,
-another CPU, another task when the target is per-task (`cpu == -1`),
-opposite `write_backward`, a source with an active mapping of its own (for
+another CPU, another task when the target is per-task (`cpu == -1`), a
+different record clock (`use_clockid`), opposite `write_backward`, a source with an active mapping of its own (for
 -1 too), and a target with no ring or whose ring has no mapping left. A target
 that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping
