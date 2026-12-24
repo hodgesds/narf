@@ -1539,7 +1539,6 @@ pub mod v4l2_tests {
                 frame_index: 1,
                 width: 1920,
                 height: 1080,
-                max_frame_buffer_size: 1920 * 1080 * 2,
                 frame_intervals: alloc::vec![333_333], // 30 fps in 100 ns units
                 continuous_min: None,
                 continuous_max: None,
@@ -1772,7 +1771,6 @@ pub mod v4l2_tests {
                 frame_index: 1,
                 width: 1280,
                 height: 720,
-                max_frame_buffer_size: 1280 * 720 * 2,
                 frame_intervals: alloc::vec::Vec::new(),
                 // 60 fps to 5 fps in 1/60 s steps.
                 continuous_min: Some(166_666),

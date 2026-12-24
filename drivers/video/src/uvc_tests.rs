@@ -371,49 +371,6 @@ kernel_test_in!(
     smoke_uvc_frame_reassembly_three_payloads
 );
 
-/// A bounded frame's buffer never grows past the bound, whether it was reserved
-/// or grew with the frame.
-fn smoke_uvc_bounded_frame_buffer() -> TestResult {
-    use crate::uvc::payload::{
-        FrameReassembler, PushResult, ReassemblyConfig, BFH_EOF, BFH_EOH, BFH_FID,
-    };
-
-    // A size no heap can hold is an error to report, not a crash.
-    if FrameReassembler::with_config(ReassemblyConfig::bounded(u32::MAX))
-        .reserve_frame()
-        .is_ok()
-    {
-        return TestResult::Fail("a 4 GiB frame buffer was granted");
-    }
-
-    const FRAME: usize = 5000;
-    let mut r = FrameReassembler::with_config(ReassemblyConfig::bounded(FRAME as u32));
-    if r.reserve_frame().is_err() {
-        return TestResult::Fail("no memory for a 5000-byte frame");
-    }
-    // The first frame uses the reserved buffer, the second grows its own.
-    for fid in [0, BFH_FID] {
-        let mut last = PushResult::Skipped;
-        for (len, eof) in [(2000, 0), (2000, 0), (1000, BFH_EOF)] {
-            let mut packet = vec![2u8, BFH_EOH | fid | eof];
-            packet.resize(2 + len, 0x5A);
-            last = r.push(&packet);
-        }
-        if last != PushResult::FrameComplete {
-            return TestResult::Fail("a frame of exactly the bound did not complete");
-        }
-        let frame = r.take_frame();
-        if frame.len() != FRAME || frame.iter().any(|&b| b != 0x5A) {
-            return TestResult::Fail("the frame's data is wrong");
-        }
-        if frame.capacity() > FRAME {
-            return TestResult::Fail("the buffer grew past the frame bound");
-        }
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/video/uvc", smoke_uvc_bounded_frame_buffer);
-
 // ── Smoke 9b: Frame-based (1.5) header decode + H.264 reassembly ─────
 // UVC 1.5 §2.4.3.3 (shared header) + §2.4.3.7 (frame-based class
 // requires FID; temporally-encoded requires EOF). A spec-shaped
@@ -741,9 +698,7 @@ kernel_test_in!("drivers/video/uvc", smoke_uvc_stream_based_framing_bits);
 // EOF never arrives. `new()` (no bound) never completes on length.
 
 fn smoke_uvc_frame_based_bound_caps_legacy_machine() -> TestResult {
-    use crate::uvc::payload::{
-        FrameReassembler, PushResult, ReassemblyConfig, BFH_EOF, BFH_EOH, BFH_FID,
-    };
+    use crate::uvc::payload::{FrameReassembler, PushResult, ReassemblyConfig, BFH_EOF, BFH_EOH};
 
     let mut r = FrameReassembler::with_config(ReassemblyConfig::bounded(8));
     if r.push(&[2u8, BFH_EOH, 1, 2, 3]) != PushResult::Appended {
@@ -768,22 +723,6 @@ fn smoke_uvc_frame_based_bound_caps_legacy_machine() -> TestResult {
     }
     if r.bytes_dropped_overflow != 2 {
         return TestResult::Fail("bounded: 2 excess bytes must be counted");
-    }
-
-    // The rest of that frame belongs to no frame, up to its EOF ...
-    if r.push(&[2u8, BFH_EOH, 11, 12]) != PushResult::Skipped
-        || r.push(&[2u8, BFH_EOH | BFH_EOF, 13]) != PushResult::Skipped
-        || !r.buffer.is_empty()
-    {
-        return TestResult::Fail("bounded: the tail of a full frame started a new one");
-    }
-    if r.push(&[2u8, BFH_EOH, 1, 2, 3, 4, 5, 6, 7, 8]) != PushResult::FrameComplete {
-        return TestResult::Fail("bounded: the frame after a full one was lost");
-    }
-    // ... or up to the FID flip.
-    r.buffer.clear();
-    if r.push(&[2u8, BFH_EOH | BFH_FID, 21]) != PushResult::FidReset || r.buffer != [21] {
-        return TestResult::Fail("bounded: a FID flip must start the next frame");
     }
 
     // Legacy `new()`: no bound, no length completion.
@@ -910,7 +849,6 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
             frame_index: 1,
             width: 640,
             height: 480,
-            max_frame_buffer_size: 640 * 480 * 2,
             frame_intervals: alloc::vec![333_333],
             continuous_min: None,
             continuous_max: None,
@@ -1023,7 +961,6 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
                 frame_index: 1,
                 width: 1280,
                 height: 720,
-                max_frame_buffer_size: 1280 * 720 * 2,
                 frame_intervals: vec![333_333],
                 continuous_min: None,
                 continuous_max: None,
@@ -1034,7 +971,6 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
                 frame_index: 2,
                 width: 640,
                 height: 480,
-                max_frame_buffer_size: 640 * 480 * 2,
                 frame_intervals: vec![333_333, 666_666],
                 continuous_min: None,
                 continuous_max: None,

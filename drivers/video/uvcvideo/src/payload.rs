@@ -66,7 +66,6 @@
 //! `uvc_video_decode_data()` (around line 590) and `uvc_video_decode_start()`
 //! (around line 520) — decode BFH byte, detect FID flip, accumulate payload.
 
-use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 // ── BFH bit positions ────────────────────────────────────────────────
@@ -280,8 +279,7 @@ pub enum PushResult {
     FrameComplete,
     /// EOF seen but the frame had errors — data discarded.
     Errored,
-    /// Payload header couldn't be decoded, or the payload is what follows a
-    /// length-completed frame: packet skipped.
+    /// Payload header couldn't be decoded — packet skipped.
     Skipped,
     /// FID flipped mid-accumulation without prior EOF — partial frame
     /// dropped, new frame started with this payload already appended.
@@ -325,15 +323,11 @@ pub struct FrameReassembler {
     pub frames_completed: u64,
     /// Total frames dropped due to error since creation.
     pub frames_dropped: u64,
-    /// The frame completed on its length: what still comes under its FID
-    /// belongs to no frame.
-    pub out_of_sync: bool,
     /// Completion / cap configuration (default: legacy FID/EOF
     /// machine, unbounded).
     pub config: ReassemblyConfig,
     /// Payload bytes dropped because a push would have grown the
-    /// buffer past `config.max_frame_size` (0 when unbounded), or because
-    /// they followed a frame that had completed there.
+    /// buffer past `config.max_frame_size` (0 when unbounded).
     pub bytes_dropped_overflow: u64,
 }
 
@@ -350,42 +344,9 @@ impl FrameReassembler {
             frame_errored: false,
             frames_completed: 0,
             frames_dropped: 0,
-            out_of_sync: false,
             config,
             bytes_dropped_overflow: 0,
         }
-    }
-
-    /// Take the memory for a whole bounded frame up front, so that a stream of
-    /// frames that all have the full size fails with `ENOMEM` when it starts and
-    /// not at every frame.
-    pub fn reserve_frame(&mut self) -> Result<(), TryReserveError> {
-        let missing = (self.config.max_frame_size as usize).saturating_sub(self.buffer.len());
-        self.buffer.try_reserve_exact(missing)
-    }
-
-    /// Append to the frame, growing its buffer by doubling but not past the
-    /// bound. With no memory for it the frame is given up, not the kernel: its
-    /// buffer goes back and it ends as an errored one.
-    fn append(&mut self, payload: &[u8]) {
-        let len = self.buffer.len();
-        let need = len + payload.len();
-        if need > self.buffer.capacity() {
-            let mut target = self.buffer.capacity().saturating_mul(2);
-            if self.config.max_frame_size != 0 {
-                target = target.min(self.config.max_frame_size as usize);
-            }
-            if self
-                .buffer
-                .try_reserve_exact(target.max(need) - len)
-                .is_err()
-            {
-                self.buffer = Vec::new();
-                self.frame_errored = true;
-                return;
-            }
-        }
-        self.buffer.extend_from_slice(payload);
     }
 
     /// Feed one ISO / bulk packet into the reassembler.
@@ -401,9 +362,7 @@ impl FrameReassembler {
     /// `max_frame_size`, the frame completes at the bound, and the
     /// excess bytes of that packet are dropped (counted in
     /// `bytes_dropped_overflow`) — they belong to no frame the
-    /// reassembler can attribute once the packet boundary is lost. So are
-    /// the packets after it, up to an EOF or a FID flip, when FID is
-    /// meaningful.
+    /// reassembler can attribute once the packet boundary is lost.
     pub fn push(&mut self, packet: &[u8]) -> PushResult {
         let (hdr, payload_off) = match PayloadHeader::decode(packet) {
             Ok(p) => p,
@@ -425,17 +384,7 @@ impl FrameReassembler {
             // New frame detected — drop any partial accumulation.
             self.buffer.clear();
             self.frame_errored = false;
-            self.out_of_sync = false;
             self.current_fid = hdr.fid();
-        }
-        let eof = eof_meaningful && hdr.is_eof();
-        if self.out_of_sync {
-            // Linux `uvc_video_decode_start()`: "Dropping payload (out of
-            // sync)" until the FID flips. EOF ends it too, for a camera that
-            // never flips the bit.
-            self.out_of_sync = !eof;
-            self.bytes_dropped_overflow += payload.len() as u64;
-            return PushResult::Skipped;
         }
         if hdr.is_error() {
             self.frame_errored = true;
@@ -446,13 +395,13 @@ impl FrameReassembler {
             (self.config.max_frame_size as usize).saturating_sub(self.buffer.len())
         };
         let take = payload.len().min(room);
-        self.append(&payload[..take]);
+        self.buffer.extend_from_slice(&payload[..take]);
         self.bytes_dropped_overflow += (payload.len() - take) as u64;
 
+        let eof = eof_meaningful && hdr.is_eof();
         let full = self.config.max_frame_size != 0
             && self.buffer.len() >= self.config.max_frame_size as usize;
         if eof || full {
-            self.out_of_sync = full && !eof && fid_meaningful;
             if self.frame_errored {
                 self.buffer.clear();
                 self.frame_errored = false;
