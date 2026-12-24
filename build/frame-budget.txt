@@ -51,7 +51,6 @@ narf_drivers_wireless_ath10k::ath10k::pci::boot_task::{{closure}} # probe/boot a
 narf_drivers_net_ixgbe::ixgbe::Ixgbe::bring_up_with_config # driver probe/attach cold path; large bring-up state by value, runs once at bind
 <narf_drivers_wireless_core::future_heap::HeapFuture<F> as core::future::future::Future>::poll # poll inlines the heap-retained rtl8xxxu park/resume_parked state machine (29464 bytes, ci 50467393407); shrink by type-erasing the inner future or splitting the park stages
 aarch64 narf_drivers_wireless_rtw::rtw89::pci_reset::<impl narf_drivers_wireless_rtw::rtw89::startup::Startup>::claim_reset # driver probe/attach cold path; large bring-up state by value, runs once at bind (aarch64 frame only)
-aarch64 narf_crypto::mldsa::sample::expand_mask_polys # ML-DSA mask sampling: SHAKE256x4 lock-step state inlined on aarch64; secret seed buffers zeroized in place, shrink by outlining the quad step
 aarch64 narf_drivers_gpu::amdgpu_mes12_hw::Mes::new # GPU MES bring-up cold path with large by-value scheduler state (aarch64 frame only)
 aarch64 narf_crypto::mldsa::sign_mu_internal # ML-DSA signing workspace by value on aarch64; shrink by boxing the polynomial workspace
 aarch64 narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prove_media_transport::{{closure}}::{{closure}} # GPU cold-boot proof async closure state machine held by value across awaits (aarch64 frame only)

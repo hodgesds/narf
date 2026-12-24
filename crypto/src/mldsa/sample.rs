@@ -13,6 +13,7 @@
 use super::poly::{Poly, N, Q};
 use crate::sha3::{Shake128, Shake256};
 use crate::sha3x4::{shake256x4, Shake128x4, Shake256x4};
+use zeroize::Zeroize;
 
 /// Algorithm 29, `SampleInBall(ρ)`: the challenge `c` with `τ`
 /// coefficients ±1 and the rest 0, from the commitment hash `c̃`.
@@ -144,7 +145,7 @@ pub(crate) fn rej_bounded_poly(a: &mut Poly, seed: &[u8; 64], r: u16, eta: i32) 
         xof.squeeze(&mut buf);
         rej_bounded_block(&buf, a, &mut j, eta);
     }
-    buf.fill(0);
+    buf.zeroize();
 }
 
 /// Algorithm 31's loop body over one squeezed block: append the
@@ -189,15 +190,28 @@ pub(crate) fn rej_bounded_polys(out: &mut [Poly], seed: &[u8; 64], r0: u16, eta:
                 rej_bounded_block(b, a, c, eta);
             }
         }
-        for b in buf.iter_mut() {
-            b.fill(0);
-        }
-        seeds.iter_mut().for_each(|s| s.fill(0));
+        buf.zeroize();
+        seeds.zeroize();
         r += 4;
     }
     for a in quads.into_remainder() {
         rej_bounded_poly(a, seed, r, eta);
         r += 1;
+    }
+}
+
+/// Algorithm 19, `BitUnpack(v, γ1 − 1, γ1)`: the coefficients
+/// `γ1 − z` for the 256 `bits`-bit fields `z` of `v`.
+///
+/// Out of line: the loop is vectorised and unrolled, and with strict
+/// alignment (aarch64) each vector load and store goes through a stack
+/// slot of its own. Inlined, that would be 2 KiB per copy in the frame
+/// of [`expand_mask_polys`], below the SHAKE calls.
+#[inline(never)]
+fn unpack_mask(y: &mut Poly, v: &[u8], gamma1: i32, bits: u32) {
+    super::encode::unpack(v, bits, &mut y.c);
+    for x in y.c.iter_mut() {
+        *x = gamma1 - *x;
     }
 }
 
@@ -212,11 +226,8 @@ pub(crate) fn expand_mask_poly(y: &mut Poly, seed: &[u8; 64], nonce: u16, gamma1
     let mut buf = [0u8; 32 * 20];
     let len = 32 * bits as usize;
     xof.squeeze(&mut buf[..len]);
-    super::encode::unpack(&buf[..len], bits, &mut y.c);
-    for x in y.c.iter_mut() {
-        *x = gamma1 - *x;
-    }
-    buf.fill(0);
+    unpack_mask(y, &buf[..len], gamma1, bits);
+    buf.zeroize();
 }
 
 /// [`expand_mask_poly`] for every entry of `y`: `y[r]` from nonce
@@ -252,15 +263,10 @@ pub(crate) fn expand_mask_polys(
             );
         }
         for (b, yr) in buf.iter().zip(q.iter_mut()) {
-            super::encode::unpack(&b[..len], bits, &mut yr.c);
-            for x in yr.c.iter_mut() {
-                *x = gamma1 - *x;
-            }
+            unpack_mask(yr, &b[..len], gamma1, bits);
         }
-        for b in buf.iter_mut() {
-            b.fill(0);
-        }
-        seeds.iter_mut().for_each(|s| s.fill(0));
+        buf.zeroize();
+        seeds.zeroize();
         nonce = nonce.wrapping_add(4);
     }
     for yr in quads.into_remainder() {
