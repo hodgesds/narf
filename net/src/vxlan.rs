@@ -48,6 +48,8 @@ pub struct VxlanParams {
     pub tos: u8,
     /// FDB ageing seconds (0 = no ageing).
     pub ageing: u32,
+    /// `IFLA_VXLAN_LIMIT`: FDB entries (0 = no limit).
+    pub addrmax: u32,
 }
 
 impl Default for VxlanParams {
@@ -65,6 +67,7 @@ impl Default for VxlanParams {
             ttl: 0,
             tos: 0,
             ageing: 300,
+            addrmax: 0,
         }
     }
 }
@@ -189,6 +192,79 @@ mod kernel_smoke {
         }
     }
     kernel_test_in!("net/vxlan", smoke_vxlan);
+
+    const NAME: &str = "vxfdbt0";
+    const NET_NS: u64 = 0;
+    const PORT: u16 = 47_890;
+    const VNI: u32 = 0x5f_d001;
+
+    /// The UDP datagram of a frame from `mac(i)`.
+    fn datagram(i: u8) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; 8];
+        out[2..4].copy_from_slice(&PORT.to_be_bytes());
+        out.extend_from_slice(&encode_header(VNI).unwrap_or_default());
+        let mut frame = [0u8; 60];
+        frame[..6].fill(0xff);
+        frame[6..12].copy_from_slice(&mac(i));
+        frame[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        out.extend_from_slice(&frame);
+        out
+    }
+
+    fn mac(i: u8) -> [u8; 6] {
+        [0x02, 0, 0, 0xfe, 0, i]
+    }
+
+    /// `IFLA_VXLAN_LIMIT` limits what a device learns and what can be added
+    /// (-ENOSPC); learned addresses leave after `IFLA_VXLAN_AGEING`.
+    fn smoke_vxlan_fdb_limit_and_ageing() -> TestResult {
+        let run = (|| -> Result<(), &'static str> {
+            let _ = vxlan_dellink(NAME);
+            let mut data = Vec::new();
+            put_attr(&mut data, IFLA_VXLAN_ID, &VNI.to_ne_bytes());
+            put_attr(&mut data, IFLA_VXLAN_PORT, &PORT.to_be_bytes());
+            put_attr(&mut data, IFLA_VXLAN_LIMIT, &3u32.to_ne_bytes());
+            let req = LinkReq {
+                ifname: Some(NAME),
+                ..LinkReq::default()
+            };
+            vxlan_newlink(&req, Some(&data)).map_err(|_| "could not create the device")?;
+            iface::set_link_state(NAME, true);
+            vxlan_fdb_add(NAME, mac(1), [192, 0, 2, 1]).map_err(|_| "static entry")?;
+            let received = || iface::lookup(NAME).map_or(0, |d| d.stats.rx_packets);
+            let before = received();
+            for i in 2..=6 {
+                if !encap_rcv_v4(NET_NS, [192, 0, 2, i], [192, 0, 2, 9], &datagram(i), 0) {
+                    return Err("the device did not take its datagram");
+                }
+            }
+            if received() != before + 5 {
+                return Err("the inner frames were not received in the call");
+            }
+            if vxlan_fdb_dump(NAME).len() != 3 {
+                return Err("want the static entry and two learned addresses");
+            }
+            if vxlan_fdb_add(NAME, mac(7), [192, 0, 2, 7]) != Err(ENOSPC) {
+                return Err("adding to a full table must be -ENOSPC");
+            }
+            let now = l2_fdb::now_ms();
+            vxlan_tick(now + 290_000);
+            if vxlan_fdb_dump(NAME).len() != 3 {
+                return Err("an address left before 300 seconds");
+            }
+            vxlan_tick(now + 301_000);
+            if vxlan_fdb_dump(NAME) != [(mac(1), [192, 0, 2, 1], true)] {
+                return Err("want only the static entry after 300 seconds");
+            }
+            Ok(())
+        })();
+        let _ = vxlan_dellink(NAME);
+        match run {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/vxlan", smoke_vxlan_fdb_limit_and_ageing);
 }
 
 // ── link kind + datapath ─────────────────────────────────────────
@@ -205,21 +281,25 @@ mod kernel_smoke {
 // IPv6 outer addresses are stored (`LOCAL6`/`GROUP6`) and the
 // receive path accepts v6-encapsulated frames (`encap_rcv_v6`);
 // VNI filtering, GBP and label are stored and reported; the FDB
-// ages via `vxlan_tick` and is manageable via
+// (`crate::l2_fdb`) ages after `IFLA_VXLAN_AGEING` (300 s), holds at
+// most `IFLA_VXLAN_LIMIT` entries and is manageable via
 // `vxlan_fdb_add`/`del`/`dump` (bridge-family neighbour ops).
 
 extern crate alloc;
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
+use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 
 const EINVAL: i32 = 22;
+const ENOSPC: i32 = 28;
 const ENODEV: i32 = 19;
 const EEXIST: i32 = 17;
 const EOPNOTSUPP: i32 = 95;
@@ -256,6 +336,9 @@ pub const IFLA_VXLAN_GBP: u16 = 26;
 /// unicast remote as `IFLA_VXLAN_GROUP` with a unicast address.
 const IFLA_VXLAN_REMOTE: u16 = IFLA_VXLAN_GROUP;
 
+/// MAC to remote address.
+type VxlanFdb = Fdb<[u8; 4]>;
+
 #[derive(Clone, Debug)]
 struct VxlanDev {
     id: u64,
@@ -266,7 +349,8 @@ struct VxlanDev {
     remote: Option<[u8; 4]>,
     link: u32,
     udp_csum: bool,
-    fdb: Vec<([u8; 6], [u8; 4], u64, bool)>,
+    /// Shared with the per-frame copies of this structure.
+    fdb: Arc<VxlanFdb>,
     local6: Option<[u8; 16]>,
     remote6: Option<[u8; 16]>,
     vnifilter: bool,
@@ -358,7 +442,7 @@ fn parse_data(raw: &[u8]) -> Result<VxlanData, i32> {
                 data.params.dst_port = u16::from_be_bytes(a);
             }
             IFLA_VXLAN_UDP_CSUM => data.udp_csum = u8v(value)? != 0,
-            IFLA_VXLAN_LIMIT if u32v(value)? == 0 => {}
+            IFLA_VXLAN_LIMIT => data.params.addrmax = u32v(value)?,
             IFLA_VXLAN_EXTERNAL if u8v(value)? == 0 => {}
             IFLA_VXLAN_VNIFILTER => data.vnifilter = u8v(value)? != 0,
             IFLA_VXLAN_GBP => data.gbp = u8v(value)? != 0,
@@ -483,7 +567,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
             remote: data.remote,
             link: data.link,
             udp_csum: data.udp_csum,
-            fdb: Vec::new(),
+            fdb: Arc::new(Fdb::new()),
             local6: data.local6,
             remote6: data.remote6,
             vnifilter: data.vnifilter,
@@ -534,6 +618,7 @@ fn vxlan_fill_info(name: &str) -> Option<Vec<u8>> {
     put_attr(&mut out, IFLA_VXLAN_TOS, &[p.tos]);
     put_attr(&mut out, IFLA_VXLAN_LEARNING, &[u8::from(p.learning)]);
     put_attr(&mut out, IFLA_VXLAN_AGEING, &p.ageing.to_ne_bytes());
+    put_attr(&mut out, IFLA_VXLAN_LIMIT, &p.addrmax.to_ne_bytes());
     let mut range = Vec::new();
     range.extend_from_slice(&p.src_port_min.to_be_bytes());
     range.extend_from_slice(&p.src_port_max.to_be_bytes());
@@ -597,13 +682,7 @@ fn vxlan_hard_start_xmit(
         .cloned()
         .ok_or(())?;
     let dst_mac: [u8; 6] = frame[..6].try_into().unwrap();
-    let dst_ip = dev
-        .fdb
-        .iter()
-        .find(|(m, _, _, _)| *m == dst_mac)
-        .map(|(_, ip, _, _)| *ip)
-        .or(dev.remote)
-        .ok_or(())?;
+    let dst_ip = dev.fdb.lookup(&dst_mac).or(dev.remote).ok_or(())?;
     let header = encode_header(dev.params.vni).ok_or(())?;
     let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
     payload.extend_from_slice(&header);
@@ -659,36 +738,36 @@ pub fn encap_rcv_v4(
     if inner.len() < crate::pkt::ETH_HDR_LEN {
         return false;
     }
-    let dev = {
-        let mut g = DEVS.lock();
-        let Some(dev) = g.iter_mut().find(|d| {
+    let (name, fdb, params) = {
+        let g = DEVS.lock();
+        let Some(dev) = g.iter().find(|d| {
             d.net_ns_id == net_ns_id
                 && d.params.dst_port == dst_port
                 && (d.params.vni == vni || (d.vnifilter && d.vni_list.contains(&vni)))
         }) else {
             return false;
         };
-        if dev.params.learning {
-            let src_mac: [u8; 6] = inner[6..12].try_into().unwrap();
-            if src_mac[0] & 1 == 0 {
-                let now = narf_scheduler::narf_time::monotonic_ns() / 1_000_000;
-                if let Some(entry) = dev.fdb.iter_mut().find(|(m, _, _, _)| *m == src_mac) {
-                    if !entry.3 {
-                        entry.1 = src_ip;
-                        entry.2 = now;
-                    }
-                } else {
-                    dev.fdb.push((src_mac, src_ip, now, false));
-                }
-            }
-        }
-        dev.clone()
+        (dev.name.clone(), dev.fdb.clone(), dev.params)
     };
-    if iface::lookup(&dev.name).is_some_and(|d| d.link_up) {
+    if params.learning {
+        // `vxlan_snoop`.
+        let src_mac: [u8; 6] = inner[6..12].try_into().unwrap();
+        if src_mac[0] & 1 == 0 {
+            fdb.learn(src_mac, src_ip, l2_fdb::now_ms(), limits(&params));
+        }
+    }
+    if iface::lookup(&name).is_some_and(|d| d.link_up) {
         let mut buf = inner.to_vec();
-        iface::on_native_rx_frame(&dev.name, &mut buf);
+        iface::on_native_rx_frame(&name, &mut buf);
     }
     true
+}
+
+fn limits(params: &VxlanParams) -> FdbLimits {
+    FdbLimits {
+        learned: 0,
+        total: params.addrmax,
+    }
 }
 
 /// Every vxlan device, for tests.
@@ -712,39 +791,44 @@ pub fn encap_rcv_v6(net_ns_id: u64, src_ip6: [u8; 16], datagram: &[u8]) -> bool 
     encap_rcv_v4(net_ns_id, mapped, [0; 4], datagram, 0)
 }
 
-/// FDB add (`bridge fdb add dev vxlan0 ... dst <ip>`).
+/// The table and limits of a vxlan device.
+fn fdb_of(name: &str) -> Option<(Arc<VxlanFdb>, FdbLimits)> {
+    DEVS.lock()
+        .iter()
+        .find(|d| d.name == name)
+        .map(|d| (d.fdb.clone(), limits(&d.params)))
+}
+
+/// FDB add (`bridge fdb add dev vxlan0 ... dst <ip>`): -ENOSPC when the
+/// table holds `IFLA_VXLAN_LIMIT` entries.
 pub fn vxlan_fdb_add(name: &str, mac: [u8; 6], dst: [u8; 4]) -> Result<(), i32> {
-    let mut g = DEVS.lock();
-    let dev = g.iter_mut().find(|d| d.name == name).ok_or(ENODEV)?;
-    if let Some(entry) = dev.fdb.iter_mut().find(|(m, _, _, _)| *m == mac) {
-        entry.1 = dst;
-        entry.3 = true;
+    let (fdb, limits) = fdb_of(name).ok_or(ENODEV)?;
+    if fdb.set(mac, dst, true, limits) {
+        Ok(())
     } else {
-        dev.fdb.push((mac, dst, 0, true));
+        Err(ENOSPC)
     }
-    Ok(())
 }
 
 /// FDB delete.
 pub fn vxlan_fdb_del(name: &str, mac: [u8; 6]) -> Result<(), i32> {
-    let mut g = DEVS.lock();
-    let dev = g.iter_mut().find(|d| d.name == name).ok_or(ENODEV)?;
-    let before = dev.fdb.len();
-    dev.fdb.retain(|(m, _, _, _)| *m != mac);
-    if dev.fdb.len() == before {
-        Err(2)
-    } else {
+    let (fdb, _) = fdb_of(name).ok_or(ENODEV)?;
+    if fdb.remove(&mac) {
         Ok(())
+    } else {
+        Err(2)
     }
 }
 
 /// FDB dump: (mac, dst, static).
 pub fn vxlan_fdb_dump(name: &str) -> Vec<([u8; 6], [u8; 4], bool)> {
-    DEVS.lock()
-        .iter()
-        .find(|d| d.name == name)
-        .map(|d| d.fdb.iter().map(|(m, ip, _, s)| (*m, *ip, *s)).collect())
-        .unwrap_or_default()
+    let Some((fdb, _)) = fdb_of(name) else {
+        return Vec::new();
+    };
+    fdb.dump()
+        .into_iter()
+        .map(|(mac, e)| (mac, e.dst, e.is_static))
+        .collect()
 }
 
 /// Add a VNI to the vnifilter list (`bridge vni add`).
@@ -757,15 +841,18 @@ pub fn vxlan_vni_add(name: &str, vni: u32) -> Result<(), i32> {
     Ok(())
 }
 
-/// FDB ageing tick (`vxlan_fdb_cleanup`).
+/// FDB ageing (`vxlan_cleanup`), from [`crate::l2_fdb`]'s periodic work. An
+/// ageing time of 0 keeps every entry.
 pub fn vxlan_tick(now_ms: u64) {
-    let mut g = DEVS.lock();
-    for dev in g.iter_mut() {
-        let ageing_ms = u64::from(dev.params.ageing) * 1000;
-        if ageing_ms > 0 {
-            dev.fdb.retain(|(_, _, learned, is_static)| {
-                *is_static || now_ms.saturating_sub(*learned) < ageing_ms
-            });
-        }
+    if !active() {
+        return;
+    }
+    let tables: Vec<_> = DEVS
+        .lock()
+        .iter()
+        .map(|d| (d.fdb.clone(), u64::from(d.params.ageing) * 1000))
+        .collect();
+    for (fdb, ageing_ms) in tables {
+        fdb.age(now_ms, ageing_ms);
     }
 }

@@ -1266,11 +1266,7 @@ impl SocketFile {
             if let (Err(e), Some(req)) = (&sent, tstamp) {
                 // Failed before `__ip_append_data` queued the datagram: the
                 // key goes back (`hold_tskey`).
-                if !matches!(
-                    e,
-                    narf_net::udp_sock::UdpError::QueueFull
-                        | narf_net::udp_sock::UdpError::NetworkUnreachable
-                ) {
+                if !matches!(e, narf_net::udp_sock::UdpError::NetworkUnreachable) {
                     req.abort(&sockc);
                 }
             }
@@ -1297,9 +1293,6 @@ impl SocketFile {
                 // (`neigh_resolve_output`), so report the bytes as sent.
                 Err(narf_net::udp_sock::UdpError::NetworkUnreachable) => {
                     SocketOpResult::Ok(buf.len() as u64)
-                }
-                Err(narf_net::udp_sock::UdpError::QueueFull) => {
-                    SocketOpResult::Err(SockError::NoBufs)
                 }
                 Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                     SocketOpResult::Err(SockError::InvalidArg)
@@ -1590,7 +1583,6 @@ impl SocketFile {
             Err(narf_net::udp_sock::UdpError::NetworkUnreachable) => {
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            Err(narf_net::udp_sock::UdpError::QueueFull) => SocketOpResult::Err(SockError::NoBufs),
             Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                 SocketOpResult::Err(SockError::InvalidArg)
             }

@@ -1864,8 +1864,12 @@ No IPv4 output path waits for ARP (Linux `neigh_output` /
 `__neigh_event_send`). `tcp_stack::neigh_output_in(ns, nexthop, len, cont)`
 runs the send continuation `cont` with the MAC at once on a cache hit; on a
 miss it queues `cont` on the neighbour (`arp_cache::queue_pending`, at most
-`arp_cache::UNRES_QLEN_BYTES` = 212992 bytes per neighbour, oldest dropped
-first and never run) and starts resolution. A new send after FAILED starts a
+`arp_cache::UNRES_QLEN_BYTES` = 212992 bytes per neighbour, each frame
+charged with its `skb->truesize` share, oldest dropped first and never run)
+and starts resolution. At most `arp_cache::GC_THRESH3` = 1024 neighbours hold
+a queue at once, machine-wide: one more ends the resolution of the neighbour
+that has waited longest and drops its queue, and `queue_pending` returns that
+neighbour to its caller. A new send after FAILED starts a
 fresh probe cycle, shared by subsequent sends on the same device.
 An ARP reply runs the queued continuations with the MAC
 (`neigh_resolved`); the neighbour timer `neigh_tick` (in the net timer pump)
@@ -1922,12 +1926,11 @@ gateway. TCP active opens, UDP and ICMP echo requests use the route's preferred
 source unless the caller supplies a source address. An echo reply to a local
 unicast address uses the address that received the request. ARP solicitation
 prefers an address on the egress interface that covers the next hop.
-A UDP send to an unresolved next hop retains the complete post-netfilter
-frame in a namespace/interface/neighbor-scoped bounded queue, starts ARP, and
-reports success without blocking. Learning the neighbor MAC patches and
-transmits every matching queued frame after releasing the queue lock. The
-queue is bounded to 256 packets and 1 MiB; overflow is `UdpError::QueueFull`
-and the Linux socket ABI reports `ENOBUFS`. Interface unregister, interface
+A UDP send to an unresolved next hop queues each complete post-netfilter
+frame on that neighbour through `neigh_output_on`, as the other protocols do,
+and reports success without blocking. Learning the neighbor MAC patches and
+transmits every queued frame after releasing the queue lock. A frame the full
+queue drops is not reported to the sender. Interface unregister, interface
 movement between network namespaces, and network namespace teardown discard
 their pending frames; resolution giving up discards them too.
 ICMP errors quoting a UDP datagram reach sockets bound to the exact source
@@ -3149,6 +3152,16 @@ registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/macvlan/vxlan kinds).
 
+Bridge and VXLAN forwarding tables age: an address not seen for
+`IFLA_BR_AGEING_TIME` / `IFLA_VXLAN_AGEING` (300 s) leaves within 10 s after
+that; entries an administrator added stay. `IFLA_BR_FDB_MAX_LEARNED` limits
+what a bridge learns (`IFLA_BR_FDB_N_LEARNED` reports the count) and
+`IFLA_VXLAN_LIMIT` all entries of a VXLAN device (`-ENOSPC` when adding past
+it); both default to 0, no limit, as on Linux. All tables together learn at
+most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
+groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
+260 s; one more group turns snooping off.
+
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
 `tun_set_iff(name, flags, &TunCaller) -> (id, name)` runs under `rtnl_lock` in
@@ -3798,18 +3811,21 @@ References (public-only, all IETF documents):
   A unicast cache miss installs an `Incomplete` NDP entry and emits a Neighbor
   Solicitation to the target's solicited-node multicast address with IPv6 hop
   limit 255; repeated sends do not flood duplicate solicitations while that
-  resolution is pending. The complete UDP segment is retained in a bounded,
-  namespace-keyed queue and emitted when the Neighbor Advertisement updates
-  the cache; queue exhaustion returns `ENOBUFS` rather than reporting a
-  datagram as sent and dropping it.
+  resolution is pending. The complete UDP segment is retained on that
+  neighbour's queue and emitted when the Neighbor Advertisement updates the
+  cache. The queues have the limits of the IPv4 ones
+  (`arp_cache::UNRES_QLEN_BYTES` per neighbour, oldest packet dropped first and
+  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). A neighbour
+  that has not answered within 3 s loses its queue and its `Incomplete` entry
+  by the next IPv6 packet that has to wait, or by the neighbour table's
+  periodic collection.
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup otherwise),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
-  cache miss queues the complete message in a bounded,
-  namespace-keyed pending queue (same shape as the UDP one) and
-  solicits the neighbor; `neighbor_resolved` flushes it when the NA
+  cache miss queues the complete message on the neighbour's queue (the one
+  its UDP segments wait in) and solicits the neighbor; `neighbor_resolved` flushes it when the NA
   arrives. Typed wrappers: `send_echo_request_in` (RFC 4443 §4.1),
   `send_ns_in` (RFC 4861 §7.2.2), `send_unsolicited_na[_in]` — one
   unsolicited NA per Preferred/Deprecated address to ff02::1, Solicited

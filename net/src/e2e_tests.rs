@@ -96,7 +96,6 @@ fn full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     arp_cache::__reset_for_test();
     crate::ifaddr::__reset_for_test();
     crate::bypass::__reset_for_test();
-    crate::udp_sock::__reset_pending_udp4_for_test();
     // netfilter and the ipv4 sysctls are process-global too, and `full_reset`
     // used to leave them alone — so a prior case's leaked OUTPUT drop rule or a
     // cleared `send_redirects` silently reached across test boundaries. That is
@@ -2893,7 +2892,7 @@ fn smoke_udp_first_datagram_flushes_after_arp_reply() -> TestResult {
     }) {
         return TestResult::Fail("UDP cache miss did not emit an ARP request");
     }
-    if crate::udp_sock::__pending_udp4_test_count(0) != 1 {
+    if crate::arp_cache::__pending_count_in(0) != 1 {
         return TestResult::Fail("first UDP datagram was not retained during ARP");
     }
 
@@ -2926,7 +2925,7 @@ fn smoke_udp_first_datagram_flushes_after_arp_reply() -> TestResult {
     {
         return TestResult::Fail("flushed UDP datagram was altered or misaddressed");
     }
-    if crate::udp_sock::__pending_udp4_test_count(0) != 0 {
+    if crate::arp_cache::__pending_count_in(0) != 0 {
         return TestResult::Fail("ARP-resolved UDP datagram remained queued");
     }
     TestResult::Pass
@@ -3371,13 +3370,13 @@ fn smoke_udp_pending_datagram_dropped_on_iface_namespace_move() -> TestResult {
         &UdpOptions::default(),
         None,
     );
-    if sent != Ok(19) || crate::udp_sock::__pending_udp4_test_count(0) != 1 {
+    if sent != Ok(19) || crate::arp_cache::__pending_count_in(0) != 1 {
         return TestResult::Fail("UDP datagram was not pending before namespace move");
     }
     if !crate::iface::set_net_ns(IFACE, 0x24) {
         return TestResult::Fail("could not move the test interface");
     }
-    if crate::udp_sock::__pending_udp4_test_count(0) != 0 {
+    if crate::arp_cache::__pending_count_in(0) != 0 {
         return TestResult::Fail("namespace move retained an old-namespace UDP datagram");
     }
     TestResult::Pass

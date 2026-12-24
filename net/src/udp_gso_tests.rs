@@ -83,7 +83,6 @@ fn reset() {
     crate::netfilter::__reset_all_for_test();
     narf_lib::sysctl::ipv4::__reset_for_test();
     crate::ip_fragment::__reset_for_test();
-    crate::udp_sock::__reset_pending_udp4_for_test();
     crate::ip_output::__reset_frag_stats_for_test();
     crate::ipv6_stack::__reset_for_test();
     TX.lock().clear();
@@ -410,13 +409,13 @@ fn smoke_udp_gso_v4_arp_pending_queues_every_segment() -> TestResult {
         if send(&payload, &opts(IP_PMTUDISC_DO, 1200), UNRESOLVED) != Ok(4800) {
             return Err("a GSO send to an unresolved neighbour was not accepted");
         }
-        if crate::udp_sock::__pending_udp4_test_count(0) != 4 {
+        if crate::arp_cache::__pending_count_in(0) != 4 {
             return Err("not every segment was queued on the unresolved neighbour");
         }
         if !drain_ipv4().is_empty() {
             return Err("a segment left before the neighbour resolved");
         }
-        crate::udp_sock::neighbor_resolved(0, IFACE, UNRESOLVED, LATE_MAC);
+        crate::tcp_stack::neigh_resolved(0, IFACE, UNRESOLVED, LATE_MAC);
         let frames = drain_frames();
         if frames.len() != 4 || frames.iter().any(|f| f[0..6] != LATE_MAC) {
             return Err("the four segments did not leave with the resolved MAC");

@@ -94,7 +94,6 @@ fn reset() {
     crate::netfilter::__reset_all_for_test();
     narf_lib::sysctl::ipv4::__reset_for_test();
     crate::ip_fragment::__reset_for_test();
-    crate::udp_sock::__reset_pending_udp4_for_test();
     ip_output::__reset_frag_stats_for_test();
     TX.lock().clear();
 
@@ -499,15 +498,15 @@ fn smoke_ipout_arp_pending_flushes_all_fragments() -> TestResult {
         if sent != Ok(4000) {
             return Err("a send to an unresolved neighbour was not accepted");
         }
-        if crate::udp_sock::__pending_udp4_test_count(0) != 3 {
+        if crate::arp_cache::__pending_count_in(0) != 3 {
             return Err("not every fragment was queued on the unresolved neighbour");
         }
         if !drain_ipv4().is_empty() {
             return Err("a fragment left before the neighbour resolved");
         }
-        crate::udp_sock::neighbor_resolved(0, IFACE, UNRESOLVED, LATE_MAC);
+        crate::tcp_stack::neigh_resolved(0, IFACE, UNRESOLVED, LATE_MAC);
         let frames = drain_frames();
-        if crate::udp_sock::__pending_udp4_test_count(0) != 0 {
+        if crate::arp_cache::__pending_count_in(0) != 0 {
             return Err("fragments stayed queued after resolution");
         }
         if frames.len() != 3 || frames.iter().any(|f| f[0..6] != LATE_MAC) {
@@ -528,6 +527,49 @@ fn smoke_ipout_arp_pending_flushes_all_fragments() -> TestResult {
 kernel_test_in!(
     "net/ip_output",
     smoke_ipout_arp_pending_flushes_all_fragments
+);
+
+/// Datagrams wait on their own neighbour's queue: many of them for one
+/// address that does not answer leave the first datagram to another accepted,
+/// and it goes out when that one resolves.
+fn smoke_ipout_unanswered_neighbour_does_not_block_others() -> TestResult {
+    run((|| {
+        reset();
+        const OTHER: [u8; 4] = [10, 0, 92, 9];
+        let send = |dst: [u8; 4]| {
+            udp_send_from(
+                0,
+                39215,
+                SocketAddrV4::new(dst, 39216),
+                b"x",
+                &UdpOptions::default(),
+                None,
+            )
+        };
+        for _ in 0..300 {
+            if send(UNRESOLVED) != Ok(1) {
+                return Err("a send to an unresolved neighbour was not accepted");
+            }
+        }
+        if send(OTHER) != Ok(1) {
+            return Err("one neighbour's queue refused another neighbour's datagram");
+        }
+        let _ = drain_frames();
+        crate::tcp_stack::neigh_resolved(0, IFACE, OTHER, LATE_MAC);
+        let frames = drain_frames();
+        if frames.len() != 1 || frames[0][0..6] != LATE_MAC {
+            return Err("the resolved neighbour's datagram did not leave alone");
+        }
+        if crate::arp_cache::__pending_count(IFACE, UNRESOLVED) != 300 {
+            return Err("the other neighbour's datagrams did not stay queued");
+        }
+        crate::arp_cache::__reset_for_test();
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "net/ip_output",
+    smoke_ipout_unanswered_neighbour_does_not_block_others
 );
 
 // ── ICMP ────────────────────────────────────────────────────────────────────

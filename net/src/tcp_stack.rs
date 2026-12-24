@@ -143,7 +143,12 @@ pub fn neigh_output_on(
         return;
     }
     // Queue before asking so a reply cannot overtake this frame.
-    arp_cache::queue_pending(net_ns_id, iface_name, nexthop, len, cont);
+    if let Some((ns, name, ip)) =
+        arp_cache::queue_pending(net_ns_id, iface_name, nexthop, len, cont)
+    {
+        arp_cache::forget_unresolved(ns, &name, ip);
+        neigh_del_timer(&name, ip);
+    }
     if let Some(mac) = neigh_start_on(net_ns_id, iface_name, nexthop) {
         neigh_resolved(net_ns_id, iface_name, nexthop, mac);
     }
@@ -181,7 +186,6 @@ pub fn neigh_resolved(net_ns_id: u64, iface_name: &str, ip: [u8; 4], mac: [u8; 6
     for cont in arp_cache::take_pending(net_ns_id, iface_name, ip) {
         cont(Some(mac));
     }
-    crate::udp_sock::neighbor_resolved(net_ns_id, iface_name, ip, mac);
 }
 
 // ── Neighbour timers (`neigh_timer_handler`) ────────────────────
@@ -305,7 +309,6 @@ fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
     let mut failed = alloc::vec::Vec::new();
     let step = arp_cache::poll_resolution_with_failure(name, ip, || {
         failed = arp_cache::take_pending(net_ns_id, name, ip);
-        crate::udp_sock::neighbor_failed(net_ns_id, name, ip);
     });
     match step {
         arp_cache::ResolutionStep::Retransmit => {
@@ -1205,7 +1208,8 @@ static TIMER_PUMP_INSTALLED: AtomicUsize = AtomicUsize::new(0);
 // ── Init ────────────────────────────────────────────────────────
 
 /// Wire the RX handler into the kernel scaffolding and start the neighbour
-/// table's garbage collection. Called once at boot.
+/// table's garbage collection and the bridge and VXLAN tables' ageing. Called
+/// once at boot.
 pub fn init() {
     iface::install_rx_handler(rx_handler);
     iface::install_native_rx_handler(rx_handler_native);
@@ -1222,6 +1226,7 @@ pub fn init() {
         .is_ok()
     {
         arp_cache::start_periodic_gc();
+        crate::l2_fdb::start_ageing();
     }
 }
 
