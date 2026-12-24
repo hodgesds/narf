@@ -3567,8 +3567,9 @@ out of every map (`PsockMap::unlink`).
   (`PsockStats::drops`).
 - Redirect chains are drained at most `MAX_REDIRECT_DEPTH` psocks deep in
   one call; the rest, a long backlog and a failed allocation go on in the
-  psock's work item (`sk_psock_backlog`, `schedule(psock, delay)`). Stream
-  messages are at most `STRP_MAX_MSG` bytes.
+  psock's work item (`sk_psock_backlog`, `schedule(psock, delay)`), which
+  also puts the last reference to a socket that was closed while its backlog
+  was drained. Stream messages are at most `STRP_MAX_MSG` bytes.
 - A listener's psock takes no programs (`sock_map_link`, `no_progs`).
 
 `narf_net::tcp_bpf` puts a psock on a kernel-TCP connection

@@ -567,6 +567,9 @@ pub struct Psock {
     rx_again: AtomicBool,
     /// `psock->work`. Queued, it holds a strong reference to the psock.
     work: DelayedWork,
+    /// The last reference to the socket, left to the work item by
+    /// [`put_socket`].
+    last_ref: IrqSafeSpinLock<Option<Arc<dyn PsockSocket>>>,
     /// Id of the psock whose `waiters` hold this one, or 0.
     parked_on: AtomicU32,
     /// Released: the socket closed or left every map.
@@ -608,6 +611,7 @@ impl Psock {
             rx_busy: AtomicBool::new(false),
             rx_again: AtomicBool::new(false),
             work: DelayedWork::new(WorkFn::Sync(backlog_work), false),
+            last_ref: IrqSafeSpinLock::new(None),
             parked_on: AtomicU32::new(0),
             dead: AtomicBool::new(false),
             drops: AtomicU64::new(0),
@@ -800,7 +804,7 @@ impl Psock {
     /// this psock. Stops the receive side if that map brought a receive
     /// verdict. Returns whether the psock has no links left — the caller then
     /// releases it from its socket.
-    pub fn unlink_from(&self, map: *const (), key: &[u8]) -> bool {
+    pub fn unlink_from(self: &Arc<Self>, map: *const (), key: &[u8]) -> bool {
         // Dropped with no lock held, as in [`release`].
         let mut old = PsockProgs::default();
         let (stop_rx, empty) = {
@@ -830,6 +834,7 @@ impl Psock {
         if stop_rx {
             if let Some(sock) = self.socket() {
                 let _ = sock.psock_set_rx(None);
+                put_socket(self, sock);
             }
         }
         empty
@@ -983,6 +988,7 @@ pub fn release(psock: &Arc<Psock>) {
     if let Some(sock) = psock.socket() {
         let _ = sock.psock_set_rx(None);
         sock.psock_detach(psock);
+        put_socket(psock, sock);
     }
     // sk_psock_destroy (net/core/skmsg.c) puts the programs and the redirect
     // target from a work item, holding nothing. Here too no lock may be held:
@@ -990,6 +996,17 @@ pub fn release(psock: &Arc<Psock>) {
     // the last map, whose free takes the lock of every psock still in it, this
     // one's included.
     drop((progs, cork, redir));
+}
+
+/// Give back the reference to `psock`'s socket that kept it open while its
+/// backlog was worked on. If the socket was closed meanwhile this is the last
+/// one, and closing may be far too much for where it happens, TCP's receive
+/// path say: the work item does it, as `sk_psock_destroy` runs from one.
+fn put_socket(psock: &Arc<Psock>, sock: Arc<dyn PsockSocket>) {
+    if Arc::strong_count(&sock) == 1 {
+        *psock.last_ref.lock() = Some(sock);
+        schedule(psock, 0);
+    }
 }
 
 /// `sk_psock_map_verd`: a pass with a redirect is a redirect.
@@ -1114,7 +1131,7 @@ fn redirect_send(r: &Redirect, data: &[u8], depth: u32) -> (usize, Option<i32>) 
     let Some(target) = r.target.socket().filter(|_| r.target.is_live()) else {
         return (0, Some(EPIPE));
     };
-    if r.ingress {
+    let done = if r.ingress {
         // bpf_tcp_ingress: -ENOMEM past the receive buffer
         // (sk_rmem_schedule).
         match copy_of(data).map(|v| r.target.enqueue(v, true, None)) {
@@ -1129,7 +1146,9 @@ fn redirect_send(r: &Redirect, data: &[u8], depth: u32) -> (usize, Option<i32>) 
             Ok(()) => (data.len(), None),
             Err((sent, e)) => (sent, Some(e)),
         }
-    }
+    };
+    put_socket(&r.target, target);
+    done
 }
 
 /// `tcp_bpf_send_verdict`.
@@ -1319,6 +1338,8 @@ fn backlog_work(r: WorkRef) {
             (r.as_ptr() as *const u8).sub(core::mem::offset_of!(Psock, work)) as *const Psock,
         )
     };
+    let last = psock.last_ref.lock().take();
+    drop(last);
     let told = core::mem::take(&mut psock.inner.lock().rx_wait);
     drain(&psock, 0);
     if let Some(sock) = psock.socket().filter(|_| told && psock.is_live()) {
@@ -1463,6 +1484,7 @@ fn drain(psock: &Arc<Psock>, depth: u32) {
                 let _zapped = psock.inner.lock().zap();
             } else if let Some(sock) = psock.socket() {
                 drain_lanes(psock, sock.as_ref(), depth, &mut budget);
+                put_socket(psock, sock);
             }
             // Otherwise the socket is closing: [`release`] deals with what is
             // here.
@@ -1621,7 +1643,7 @@ fn deliver_redirect(
     depth: u32,
 ) -> Result<(), Vec<u8>> {
     // The target must still be in a map and open (`SK_PSOCK_TX_ENABLED`).
-    if !r.target.is_live() || r.target.socket().is_none() {
+    if !r.target.is_live() || r.target.sock.strong_count() == 0 {
         from.drop_bytes(data.len());
         return Ok(());
     }

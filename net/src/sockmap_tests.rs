@@ -701,3 +701,68 @@ fn smoke_skmsg_link_and_unlink_programs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/sockmap", smoke_skmsg_link_and_unlink_programs);
+
+/// A socket that lets go of the reference in `me` while it sends, as a
+/// close(2) on another CPU would.
+struct Closing {
+    me: IrqSafeSpinLock<Option<Arc<Closing>>>,
+    sent: AtomicBool,
+}
+
+impl PsockSocket for Closing {
+    fn psock_ingress(&self, _data: &[u8]) -> Option<usize> {
+        None
+    }
+
+    fn psock_egress(&self, data: &[u8], _depth: u32) -> Result<usize, i32> {
+        let me = self.me.lock().take();
+        drop(me);
+        self.sent.store(true, Ordering::Relaxed);
+        Ok(data.len())
+    }
+
+    fn psock_meta(&self) -> SkMeta {
+        SkMeta::default()
+    }
+
+    fn psock_set_rx(&self, _psock: Option<&Arc<Psock>>) -> bool {
+        true
+    }
+
+    fn psock_detach(&self, _psock: &Psock) {}
+}
+
+/// A socket closed while its psock's backlog is drained is not destroyed by
+/// the drain, which may run on TCP's receive path: the psock keeps the last
+/// reference for its work item (`sk_psock_destroy` is one).
+fn smoke_skmsg_last_reference_waits_for_work() -> TestResult {
+    let m = map();
+    let closing = Arc::new(Closing {
+        me: IrqSafeSpinLock::new(None),
+        sent: AtomicBool::new(false),
+    });
+    let weak: Weak<Closing> = Arc::downgrade(&closing);
+    let target = Psock::new(weak.clone(), 0, false);
+    let sock = FakeSock::new(1 << 20);
+    let psock = psock_for(&sock);
+    if link(&target, &m, &PsockProgs::default()).is_err()
+        || forwarder(&sock, &psock, &target, &m).is_err()
+    {
+        return TestResult::Fail("setup");
+    }
+    *closing.me.lock() = Some(Arc::clone(&closing));
+    drop(closing);
+    if skmsg::rx_input(&psock, b"last", 0) != Some(4) {
+        return TestResult::Fail("the redirect was refused");
+    }
+    let Some(sock) = weak.upgrade() else {
+        return TestResult::Fail("the drain destroyed the socket it worked for");
+    };
+    if !sock.sent.load(Ordering::Relaxed) {
+        return TestResult::Fail("the redirect was not sent");
+    }
+    skmsg::release(&psock);
+    skmsg::release(&target);
+    TestResult::Pass
+}
+kernel_test_in!("net/sockmap", smoke_skmsg_last_reference_waits_for_work);

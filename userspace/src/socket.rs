@@ -14885,11 +14885,15 @@ impl Drop for SocketFile {
             _ => None,
         };
         if let Some(id) = wired_tcb {
-            let (linger_on, linger_sec) = {
+            // `inet_release`: "If the close is due to the process exiting, we
+            // never linger". Nor may a destructor wait at all: it runs
+            // wherever the last reference goes. close(2) waited in
+            // `unregister`.
+            let abort = {
                 let opts = self.options.lock();
-                (opts.linger_on, opts.linger_sec)
+                opts.linger_on && opts.linger_sec == 0
             };
-            let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
+            let _ = narf_net::tcp_stack::close_linger(id, abort);
             crate::handlers::clear_tcb_owner(id);
         }
         // Closing this endpoint deads BOTH directions of the connection:
