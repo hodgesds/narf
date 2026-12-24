@@ -2604,6 +2604,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 Some(Err(narf_filesystem::FsError::PermissionDenied)) => {
                     ctx.set_return(errno_ret(EACCES));
                 }
+                Some(Err(narf_filesystem::FsError::OperationNotPermitted)) => {
+                    ctx.set_return(errno_ret(EPERM));
+                }
                 Some(Err(narf_filesystem::FsError::Busy)) => {
                     let errno = match cmd {
                         0x5000_940f | 0x5000_943f => -ENOTEMPTY,
@@ -2642,6 +2645,13 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 Some(Err(narf_filesystem::FsError::Io(_))) => {
                     ctx.set_return(errno_ret(EIO));
+                }
+                // EUCLEAN and EBADMSG: FITRIM over damaged bitmaps.
+                Some(Err(
+                    e @ (narf_filesystem::FsError::Corrupted
+                    | narf_filesystem::FsError::BadChecksum),
+                )) => {
+                    ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
                 }
                 _ => ctx.set_return(errno_ret(EINVAL)),
             }
@@ -2779,8 +2789,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         }
         // The fscrypt ioctls' remaining errors are the filesystem's own
         // (EOPNOTSUPP without the `encrypt` feature, EROFS, EUCLEAN): the
-        // full FsError map, not the blanket EINVAL below.
-        Err(e) if narf_filesystem::fscrypt::ioctl::is_fscrypt_ioctl(cmd) => {
+        // full FsError map, not the blanket EINVAL below. FITRIM's likewise
+        // (EROFS for a journal that was not loaded, EUCLEAN).
+        Err(e) if narf_filesystem::fscrypt::ioctl::is_fscrypt_ioctl(cmd) || cmd == 0xC018_5879 => {
             ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
         }
         Err(_) => {

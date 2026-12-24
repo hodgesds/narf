@@ -306,6 +306,9 @@ pub enum GeometryError {
     BadDescSize(u16),
     /// S1: `s_blocks_per_group == 0` (`ext4_block_group_meta_init`).
     BlocksPerGroupZero,
+    /// `s_blocks_per_group` is more than one block's worth of bits
+    /// (`ext4_handle_clustersize`); a `bigalloc` bitmap counts clusters.
+    BlocksPerGroupTooLarge(u32),
     /// S2: `s_inodes_per_group` is zero, below one block's worth of
     /// inodes, above one block bitmap's worth, or misaligned
     /// (`ext4_block_group_meta_init`).
@@ -688,6 +691,9 @@ impl Superblock {
         // is nonzero here: S7 already bounded `inode_size <= block_size`.
         if self.blocks_per_group == 0 {
             return Err(GeometryError::BlocksPerGroupZero);
+        }
+        if self.feature_ro_compat & ro_compat::BIGALLOC == 0 && self.blocks_per_group > bs * 8 {
+            return Err(GeometryError::BlocksPerGroupTooLarge(self.blocks_per_group));
         }
         let inodes_per_block = bs / u32::from(self.inode_size);
         if self.inodes_per_group < inodes_per_block

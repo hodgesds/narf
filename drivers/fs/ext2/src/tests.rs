@@ -9423,8 +9423,10 @@ fn fitrim_fixture() -> Option<(
 )> {
     use narf_block::ram::RamBlockDevice;
     use narf_lib::id::DomainId;
+    let mut image = build_ext2_image(b"page cache");
+    set_free_counts(&mut image, 64, 32);
     let device = alloc::sync::Arc::new(RecordingDiscardBlock {
-        inner: RamBlockDevice::from_image(512, build_ext2_image(b"page cache")),
+        inner: RamBlockDevice::from_image(512, image),
         discards: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
     });
     let volume = poll_once(crate::volume::Ext2Volume::mount(
@@ -9655,6 +9657,21 @@ impl narf_filesystem::IoctlContext for FitrimTestCtx {
     }
 }
 
+/// The caller's capabilities as a test sets them, put back when dropped.
+struct CapableHook(Option<fn(u32) -> bool>);
+
+impl CapableHook {
+    fn set(hook: fn(u32) -> bool) -> Self {
+        Self(narf_filesystem::__test_swap_caller_capable_hook(Some(hook)))
+    }
+}
+
+impl Drop for CapableHook {
+    fn drop(&mut self) {
+        narf_filesystem::__test_swap_caller_capable_hook(self.0);
+    }
+}
+
 /// FITRIM reaches the volume through both ioctl transports: the
 /// directory fd (`DirOps::ioctl_async`, the path `fstrim(8)` uses
 /// on the mount point) and a regular-file fd
@@ -9673,8 +9690,27 @@ fn smoke_ext2_fitrim_ioctl_paths() -> TestResult {
         minlen: 0,
     }
     .encode();
-    // Directory fd.
     let root = volume.root();
+    // Without CAP_SYS_ADMIN both are EPERM, and nothing is discarded.
+    let _hook = CapableHook::set(|_| false);
+    let ctx = FitrimTestCtx {
+        input,
+        output: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+    };
+    let refused = Err(narf_filesystem::FsError::OperationNotPermitted);
+    let by_dir = poll_once(root.ioctl_async(crate::fitrim::FITRIM, 0, &input, 24));
+    let by_file = match poll_once(root.lookup_async("data")) {
+        Some(Ok(file)) => poll_once(file.ioctl_user(crate::fitrim::FITRIM, 0x1000, &ctx)),
+        _ => return TestResult::Fail("lookup of the fitrim fixture file failed"),
+    };
+    if by_dir.map(|r| r.map(|_| 0)) != Some(refused) || by_file != Some(refused) {
+        return TestResult::Fail("FITRIM without CAP_SYS_ADMIN must be EPERM");
+    }
+    if !device.discards.lock().is_empty() {
+        return TestResult::Fail("a refused FITRIM reached the device");
+    }
+    narf_filesystem::__test_swap_caller_capable_hook(Some(|cap| cap == 21));
+    // Directory fd.
     let reply = match poll_once(root.ioctl_async(crate::fitrim::FITRIM, 0, &input, 24)) {
         Some(Ok(reply)) => reply,
         _ => return TestResult::Fail("FITRIM on the root directory fd failed"),
@@ -9720,6 +9756,92 @@ fn smoke_ext2_fitrim_ioctl_paths() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_fitrim_ioctl_paths);
+
+/// FITRIM discards only what the bitmaps can vouch for: `noload` leaves a
+/// journal that may hold files they do not show (EROFS, as `ext4_ioctl`
+/// answers), as does one on another device; a `bigalloc` bitmap counts
+/// clusters; and a bitmap that disagrees with its descriptor is damaged.
+/// Nothing is discarded. A group of more blocks than its bitmap has bits is
+/// refused at mount (`ext4_handle_clustersize`).
+fn smoke_ext4_fitrim_refuses_bitmaps_it_cannot_trust() -> TestResult {
+    use crate::superblock::ro_compat;
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    let mut bigalloc = build_ext4_extent_image(b"x");
+    put_u32(&mut bigalloc, 1024 + 28, 4); // s_log_cluster_size: 16 KiB
+    put_u32(&mut bigalloc, 1024 + 36, 64 / 16); // s_clusters_per_group
+    put_u32(&mut bigalloc, 1024 + 100, ro_compat::BIGALLOC);
+    let mut journaled = crate::journal_tests::ext3_image(true, 1, 0x8000 | 0o600);
+    let blocks = journaled.len() as u32 / 1024;
+    set_free_counts(&mut journaled, blocks, 32);
+    let mut external = journaled.clone();
+    put_u32(&mut external, 1024 + 224, 0); // s_journal_inum
+    let mut damaged = build_ext2_image(b"x");
+    set_free_counts(&mut damaged, 64, 32);
+    damaged[3 * 1024..4 * 1024].fill(0);
+    let mut oversized = damaged.clone();
+    oversized.resize(9000 * 1024, 0);
+    put_u32(&mut oversized, 1024 + 4, 9000); // s_blocks_count
+    put_u32(&mut oversized, 1024 + 32, 16384); // s_blocks_per_group
+    if !matches!(
+        poll_once(crate::volume::Ext2Volume::mount(
+            RamBlockDevice::from_image(512, oversized),
+            narf_lib::id::DomainId::DRIVER_0,
+        )),
+        Some(Err(FsError::InvalidData))
+    ) {
+        return TestResult::Fail("a group larger than its bitmap must not mount");
+    }
+    let cases = [
+        (journaled.clone(), true, Err(FsError::ReadOnly)),
+        (external, false, Err(FsError::ReadOnly)),
+        (damaged, false, Err(FsError::Corrupted)),
+        (bigalloc, false, Err(FsError::Unsupported)),
+        // The same filesystem with its journal loaded is trimmed.
+        (journaled, false, Ok(())),
+    ];
+    for (image, noload, want) in cases {
+        let device = alloc::sync::Arc::new(RecordingDiscardBlock {
+            inner: RamBlockDevice::from_image(512, image),
+            discards: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+        });
+        let volume = match poll_once(crate::volume::Ext2Volume::mount_with_options(
+            device.clone(),
+            narf_lib::id::DomainId::DRIVER_0,
+            true,
+            noload,
+            Default::default(),
+        )) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("read-only mount failed"),
+        };
+        let got = poll_once(volume.fitrim(0, u64::MAX, 0));
+        if got.map(|r| r.map(|_| ())) != Some(want) {
+            return TestResult::Fail("fitrim gave the wrong answer for its bitmaps");
+        }
+        if device.discards.lock().is_empty() != want.is_err() {
+            return TestResult::Fail("a refused fitrim must discard nothing");
+        }
+        // Once the journal aborts, what it had not committed is free in the
+        // bitmaps and not on disk.
+        if want.is_ok() {
+            device.discards.lock().clear();
+            let writable = poll_once(volume.remount_read_write());
+            volume.journal_abort();
+            if writable != Some(Ok(()))
+                || poll_once(volume.fitrim(0, u64::MAX, 0)) != Some(Err(FsError::ReadOnly))
+                || !device.discards.lock().is_empty()
+            {
+                return TestResult::Fail("fitrim trusted the bitmaps of an aborted journal");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_fitrim_refuses_bitmaps_it_cannot_trust
+);
 
 /// #3590: the bitmap checksum covers `s_blocks_per_group / 8` bytes
 /// (floor, as Linux `ext4_block_bitmap_csum_set` and e2fsprogs hash
