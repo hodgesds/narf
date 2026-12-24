@@ -161,19 +161,19 @@ fn allocate_zeroed_frames(len: u64) -> Result<(u64, Vec<u64>), ShmemError> {
         // LINUX-GAP: Linux makes a page at its first touch, where an `mbind`
         // after `shmat` still places it. All are made here, so only the
         // creator's own policy and cpuset do.
-        let frame = match narf_memory::alloc_shared_anonymous_frame(None, index) {
-            Ok(frame) => frame,
-            Err(_) => {
-                free_phys_frames(frames);
-                return Err(ShmemError::OutOfMemory);
-            }
-        };
-        // Charged like the shmem page it is; its final free returns that.
-        if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
-            narf_memory::free_frame(frame);
+        // With the creator's nodes or memory cgroup full, wait for room there,
+        // as the touch does in Linux.
+        let made = narf_memory::reclaim::alloc_waiting(|| {
+            let frame = narf_memory::alloc_shared_anonymous_frame(None, index)?;
+            // Charged like the shmem page it is; its final free returns that.
+            narf_memory::frame::charge_shmem_frame_to_current(frame, 0)
+                .inspect_err(|_| narf_memory::free_frame(frame))?;
+            Ok(frame)
+        });
+        let Ok(frame) = made else {
             free_phys_frames(frames);
             return Err(ShmemError::OutOfMemory);
-        }
+        };
         let phys = frame.start_address().raw();
         // SAFETY: this freshly allocated frame is exclusively owned here and
         // is reachable through the kernel direct map.

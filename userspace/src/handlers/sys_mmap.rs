@@ -124,8 +124,10 @@ fn prepare_anonymous_population(
 /// frames that `new_frame` gives for a page's index in the file.
 ///
 /// The returned physical addresses remain owned by the caller until they are
-/// either published into a VMA or the shared-file cache. Allocation failure
-/// releases every page already prepared by this attempt.
+/// either published into a VMA or the shared-file cache. When the nodes of the
+/// memory policy are full, it waits for room there, as Linux reclaims for each
+/// page. A failure after that releases every page already prepared by this
+/// attempt.
 pub(crate) fn load_file_mapping_pages(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     offset: u64,
@@ -139,7 +141,8 @@ pub(crate) fn load_file_mapping_pages(
     }
     let epoch = crate::mapped_file::read_epoch();
     for i in 0..pages {
-        let frame = match new_frame((offset >> 12).wrapping_add(i as u64)) {
+        let position = (offset >> 12).wrapping_add(i as u64);
+        let frame = match narf_memory::reclaim::alloc_waiting(|| new_frame(position)) {
             Ok(frame) => frame.start_address(),
             Err(_) => {
                 for frame in frames {

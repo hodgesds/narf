@@ -2760,6 +2760,10 @@ a file with 65536 ranges of different policies, the mappings before it bound.
 A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
 System V segment are made in `shmget`, by the creator's policy and cpuset, where
 Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+and the pages that `MCL_FUTURE` locks wait for a full node as a fault does;
+after 16 waits `shmget` and `mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the
+others go on without the page.
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
