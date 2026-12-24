@@ -656,7 +656,11 @@ fn smoke_module_video_control_relay_and_interval() -> TestResult {
             return TestResult::Fail("the start request must carry the S_PARM interval");
         }
         let _ = crate::module_video::done(0, 0, node, seq, 0);
-        if narf_scheduler::block_on(start) != Ok(()) {
+        // The driver polls with a 1 ms sleep, and the CPU that runs the
+        // kernel tests has no timer started on x86_64: a halting `block_on`
+        // would wait for an unrelated interrupt (as the HID keyboard smoke
+        // in `tests.rs` notes).
+        if narf_scheduler::block_on_spin(start) != Ok(()) {
             return TestResult::Fail("an answered start request must let STREAMON succeed");
         }
         TestResult::Pass
