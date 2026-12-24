@@ -1831,7 +1831,24 @@ a creator's included and 0 for one it does not own, which `move_pages(2)`
 compares with the mappings it found. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
-dispatched before the shared-file cache without scanning either registry.
+dispatched before the shared-file cache without scanning either registry. Every
+page of the registry is charged to the memory cgroup of the task that allocates
+it, as Linux charges shmem.
+A region of the native `ShmemCreate` call belongs to the calling process: all its
+threads can map and destroy it, no other process can, and it ends with the
+process, while mappings keep its pages. Its bytes count against the user's
+`RLIMIT_MEMLOCK` together with those of `SHM_LOCK`, with the same capability
+to go past it, from creation until the last page is freed; a region over the
+limit is refused.
+The native framebuffer calls take their handles in the same way:
+`FbSyscallVtable` gets the calling process with every handle and treats that of
+another process as a bad one, commands read only regions of the process whose
+ring they are in, and one pass over a ring takes at most as many commands as it
+holds. `FbConnect` is for a caller with `CAP_SYS_ADMIN` or one that can open
+`/dev/fb0` (character device 29:0) for reading and writing, in its own mounts
+and with every check of `open(2)`. A connection ends with its process, which
+gives the screen back to the kernel console as `FbDisconnect` does; the ring's
+page is freed with the last mapping of it.
 AF_UNIX listeners likewise advance a readable token whenever `connect(2)`
 queues an accept-ready endpoint. Accepting the final pending endpoint followed
 by a new connection before the next epoll scan remains a deliverable

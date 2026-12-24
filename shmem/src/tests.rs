@@ -462,3 +462,40 @@ fn smoke_shmem_error_variants_distinct() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("shmem", smoke_shmem_error_variants_distinct);
+
+/// Pages that the kernel took stay until it lets them go, also when their
+/// region is destroyed meanwhile; only the owner's region can be taken.
+fn smoke_shmem_pinned_pages_outlive_the_region() -> TestResult {
+    use crate::{create, destroy, phys_at, pin, syscall_vtable};
+    const PID: u64 = 9601;
+    let owns = syscall_vtable().owns_frame;
+    let Ok(handle) = create(PID, 8192) else {
+        return TestResult::Fail("create");
+    };
+    let last = phys_at(handle, 8191);
+    let stranger = pin(handle, PID + 1).is_some();
+    let pinned = pin(handle, PID);
+    let destroyed = destroy(handle);
+    let Some(pinned) = pinned else {
+        return TestResult::Fail("the owner's region was not found");
+    };
+    if stranger {
+        return TestResult::Fail("another process's region was taken");
+    }
+    if !destroyed || pin(handle, PID).is_some() {
+        return TestResult::Fail("a destroyed region was taken");
+    }
+    if pinned.phys_at(8191) != last || pinned.phys_at(8192).is_some() {
+        return TestResult::Fail("wrong addresses");
+    }
+    let page = last.unwrap_or(0) & !4095;
+    if !owns(page) {
+        return TestResult::Fail("a page went while the kernel had it");
+    }
+    drop(pinned);
+    if owns(page) {
+        return TestResult::Fail("the last user did not free the page");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("shmem", smoke_shmem_pinned_pages_outlive_the_region);

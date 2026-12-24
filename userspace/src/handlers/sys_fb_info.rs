@@ -17,7 +17,7 @@ pub(crate) fn sys_fb_info(ctx: &mut dyn TrapContext) {
         }
     };
     let mut out = [0u32; 6];
-    if !(v.info)(handle, &mut out) {
+    if !(v.info)(current_process_id(), handle, &mut out) {
         ctx.set_return(SyscallReturn::invalid_op());
         return;
     }

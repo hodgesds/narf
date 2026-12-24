@@ -9,7 +9,12 @@
 //! the region via `SYS_SHMEM_MAP`. Anonymous `MAP_SHARED` backing instead has
 //! no public handle and carries per-page references in a sharded registry.
 //! Kernel-side consumers (audio's tx ring, fb's blit source) read pixel/PCM
-//! data through named objects' same frames via the identity map.
+//! data through named objects' same frames via the identity map; [`pin`] keeps
+//! those from being freed meanwhile and asks for the owner.
+//!
+//! An owner is a process, by the id that its exit observers get, so that its
+//! regions end with it. A program's regions count against its user's
+//! `RLIMIT_MEMLOCK`, and every page is charged to a memory cgroup.
 //!
 //! Surface mirrors `narf-fb`'s registry pattern: a static
 //! registry, a monotonic id allocator, and an exit-observer
@@ -160,6 +165,12 @@ fn allocate_zeroed_frames(len: u64) -> Result<(u64, Vec<u64>), ShmemError> {
                 return Err(ShmemError::OutOfMemory);
             }
         };
+        // Charged like the shmem page it is; its final free returns that.
+        if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
+            narf_memory::free_frame(frame);
+            free_phys_frames(frames);
+            return Err(ShmemError::OutOfMemory);
+        }
         let phys = frame.start_address().raw();
         // SAFETY: this freshly allocated frame is exclusively owned here and
         // is reachable through the kernel direct map.
@@ -172,7 +183,8 @@ fn allocate_zeroed_frames(len: u64) -> Result<(u64, Vec<u64>), ShmemError> {
 }
 
 /// Allocate a fresh shared-memory region of `len` bytes (rounded
-/// up to a page). Returns the new handle id (>0).
+/// up to a page) for process `pid`, or for no process if that is 0. Returns
+/// the new handle id (>0).
 pub fn create(pid: u64, len: u64) -> Result<u64, ShmemError> {
     let (len_pg, frames) = allocate_zeroed_frames(len)?;
     let pages = frames.len();
@@ -227,6 +239,88 @@ fn vt_create_anonymous(len: u64, out: &mut Vec<u64>) -> bool {
     }
     out.extend_from_slice(&frames);
     true
+}
+
+/// The pages of a region while the kernel uses them: they are not freed before
+/// this is dropped, also when the region ends. What keeps a migration from
+/// replacing them is the lock that every region of a program has from its
+/// creation on: `frame_locked` refuses the move.
+#[derive(Debug)]
+pub struct Pinned {
+    handle: u64,
+    frames: Vec<u64>,
+}
+
+impl Pinned {
+    /// Phys addr at `byte_offset` into the region.
+    pub fn phys_at(&self, byte_offset: u64) -> Option<u64> {
+        let page = usize::try_from(byte_offset / PAGE).ok()?;
+        Some(self.frames.get(page)? + (byte_offset & (PAGE - 1)))
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        let reclaim = with_registry(|registry| {
+            // Only a test reset leaves no region here, or another one.
+            let entry = registry.entries.get_mut(&self.handle)?;
+            for (page, phys) in self.frames.iter().enumerate() {
+                if entry.frames.get(page) == Some(phys) && entry.refs[page] > 0 {
+                    entry.refs[page] -= 1;
+                }
+            }
+            Some(reap_removed_entry(registry, self.handle))
+        });
+        free_phys_frames(reclaim.unwrap_or_default());
+    }
+}
+
+/// Take the pages of process `pid`'s region. `None` for a bad handle and for
+/// one that is not that process's.
+pub fn pin(handle: u64, pid: u64) -> Option<Pinned> {
+    with_registry(|registry| {
+        let entry = registry
+            .entries
+            .get_mut(&handle)
+            .filter(|e| !e.removed && e.pid == pid)?;
+        for refs in &mut entry.refs {
+            *refs = refs
+                .checked_add(1)
+                .expect("shmem mapping reference overflow");
+        }
+        Some(Pinned {
+            handle,
+            frames: entry.frames.clone(),
+        })
+    })
+}
+
+/// One zeroed page that the kernel shares with a program: it is freed when this
+/// is dropped and the last mapping of it is gone.
+#[derive(Debug)]
+pub struct SharedPage(u64);
+
+impl SharedPage {
+    pub fn new() -> Result<Self, ShmemError> {
+        let (_, frames) = allocate_zeroed_frames(PAGE)?;
+        let phys = frames[0];
+        ANONYMOUS_PAGES[anonymous_page_shard(phys)]
+            .refs
+            .lock()
+            .get_or_insert_with(BTreeMap::new)
+            .insert(phys, 1);
+        Ok(Self(phys))
+    }
+
+    pub fn phys(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for SharedPage {
+    fn drop(&mut self) {
+        let _ = vt_release_frame(self.0);
+    }
 }
 
 /// Phys addr at `byte_offset` into the region. Used by kernel-

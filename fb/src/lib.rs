@@ -1081,11 +1081,12 @@ impl FbWriter {
         Ok(())
     }
 
-    /// Blit from a `narf-shmem` region. `buffer` is the shmem
-    /// handle; `src_offset` is the byte offset of the top-left
+    /// Blit from a `narf-shmem` region of process `owner`. `buffer` is
+    /// the shmem handle; `src_offset` is the byte offset of the top-left
     /// source pixel; `src_stride` is bytes per source row
     /// (typically `w * 4`, but may be larger to blit a sub-rect
-    /// of a wider image). The source format is XRGB8888.
+    /// of a wider image). The source format is XRGB8888, and both are
+    /// whole pixels.
     ///
     /// Out-of-bounds destination rects are clipped; clipped
     /// pixels skip the source read so an off-screen edge of the
@@ -1093,14 +1094,17 @@ impl FbWriter {
     pub fn blit_from_shmem(
         &self,
         rect: Rect,
+        owner: u64,
         buffer: u64,
         src_offset: u32,
         src_stride: u32,
     ) -> Result<(), FbWriteError> {
         self.check_live()?;
-        if src_stride < rect.w.saturating_mul(4) {
+        if src_stride < rect.w.saturating_mul(4) || (src_offset | src_stride) % 4 != 0 {
             return Err(FbWriteError::OutOfBounds);
         }
+        // Held to the end, so that the pages stay while they are read.
+        let source = narf_shmem::pin(buffer, owner).ok_or(FbWriteError::OutOfBounds)?;
         let clipped = rect
             .clip(self.scanout.width(), self.scanout.height())
             .ok_or(FbWriteError::OutOfBounds)?;
@@ -1113,7 +1117,7 @@ impl FbWriter {
         let last_col = dx + clipped.w - 1;
         let last_off =
             src_offset as u64 + last_row as u64 * src_stride as u64 + last_col as u64 * 4 + 3;
-        if narf_shmem::phys_at(buffer, last_off).is_none() {
+        if source.phys_at(last_off).is_none() {
             return Err(FbWriteError::OutOfBounds);
         }
         // SAFETY: cap-checked above; FbWriter owns exclusive Write.
@@ -1127,13 +1131,13 @@ impl FbWriter {
                 // pre-validated `last_off`, so every (row, col)
                 // pair within the clipped region maps to a valid
                 // phys we own (kernel-allocated shmem frames).
-                let phys = match narf_shmem::phys_at(buffer, off) {
+                let phys = match source.phys_at(off) {
                     Some(p) => p,
                     None => return Err(FbWriteError::OutOfBounds),
                 };
                 // SAFETY: `phys` was just resolved by `phys_at` for this in-bounds
                 // (row, col) offset, so it is a valid direct-mapped address of a
-                // kernel-allocated shmem frame we own; the 4-byte u32 read is within
+                // shmem frame that `source` keeps; the 4-byte u32 read is within
                 // that frame and naturally aligned (offset is a multiple of 4).
                 // SAFETY: Valid memory or trusted environment
                 let pix = unsafe {
@@ -1338,7 +1342,8 @@ pub fn register_initcalls() {
     // pages + handle entries until reboot.
     narf_init::register(Stage::Subsys, "fb-exit-observer", || {
         narf_userspace::user_task::register_process_exit_observer(|pid, _tid| {
-            let _ = registry::disconnect_all_for_pid(pid);
+            let closed = registry::disconnect_all_for_pid(pid);
+            narf_userspace::handlers::release_fb_console(closed);
         });
         InitResult::Ok
     });

@@ -14,46 +14,16 @@ pub(crate) fn sys_fb_ring_map(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let phys = (v.ring_map)(handle);
-    if phys == 0 {
-        ctx.set_return(SyscallReturn::invalid_op());
-        return;
+    // The frame is the framebuffer subsystem's, which counts the references
+    // of its mappings: the page goes with the last of them and the connection.
+    let mut base = None;
+    let known = (v.ring_map)(current_process_id(), handle, &mut |phys| {
+        base = handler_sys_shmem_map::map_shared_frames(4096, || {
+            Some(alloc::vec![narf_memory::PhysAddr::new(phys)])
+        });
+    });
+    match base {
+        Some(base) if known => ctx.set_return(SyscallReturn::ok(base)),
+        _ => ctx.set_return(SyscallReturn::invalid_op()),
     }
-    let as_ref = match current_address_space() {
-        Some(a) => a,
-        None => {
-            ctx.set_return(SyscallReturn::invalid_op());
-            return;
-        }
-    };
-    let len = 4096u64;
-    let base = MMAP_CURSOR.fetch_add(len, Ordering::Relaxed);
-    if as_ref
-        .map_region(Region {
-            base: VirtAddr::new(base),
-            len,
-            // SHARED: `phys` is the framebuffer subsystem's ring-buffer
-            // frame, owned externally and never allocated by this AS.
-            // Without SHARED the teardown paths would `free_frame` this
-            // borrowed frame on munmap/exit and return it to the buddy —
-            // the same double-free class as `sys_shmem_map`.
-            perms: RegionPerms::READ
-                | RegionPerms::WRITE
-                | RegionPerms::SHARED
-                | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![narf_memory::PhysAddr::new(phys)].into(),
-        })
-        .is_err()
-    {
-        ctx.set_return(SyscallReturn::invalid_op());
-        return;
-    }
-    // SAFETY: `as_ref` is the calling task's AddressSpace (valid root); the region
-    // was just registered via `map_region`, so materialize installs only its PTEs.
-    // SAFETY: Valid memory or trusted environment
-    if unsafe { as_ref.materialize() }.is_err() {
-        ctx.set_return(SyscallReturn::invalid_op());
-        return;
-    }
-    ctx.set_return(SyscallReturn::ok(base));
 }

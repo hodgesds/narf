@@ -14,7 +14,7 @@ pub(crate) fn sys_fb_disconnect(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    if (v.disconnect)(handle) {
+    if (v.disconnect)(current_process_id(), handle) {
         // Pair with on_connect: when the last live handle goes
         // away, restore the kernel FB console hook so subsequent
         // kernel prints render to screen again.

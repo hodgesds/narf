@@ -44,8 +44,8 @@ const SLOT_BYTES: usize = 32;
 /// the open.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FbError {
-    /// Kernel rejected `fb_connect` — no FB backend, OOM, or the
-    /// scanout id is out of range.
+    /// Kernel rejected `fb_connect` — no FB backend, no right to
+    /// draw on it, OOM, or the scanout id is out of range.
     NoBackend,
     /// `fb_info` / `fb_ring_map` failed against an open handle.
     /// Most often means the kernel torn down the handle out from
