@@ -162,9 +162,10 @@ impl Sender for CurrentTask<'_> {
                     member.queue_netlink_message(group, message);
                 }
             }
-        }
-        if echo {
-            self.socket.queue_netlink_message(0, message);
+            if *echo {
+                self.socket.queue_netlink_message(0, message);
+            }
+            self.rest();
         }
     }
 
@@ -365,11 +366,7 @@ impl SocketFile {
                 let mut messages = dump.fill(task);
                 Self::stamp_netlink_reply_portid(&mut messages, self.ensure_netlink_portid());
                 let ended = dump.ended();
-                if ended {
-                    // Before its reader can see the end and ask for another.
-                    *self.netlink_dump.lock() = RunningDump::None;
-                }
-                self.queue_netlink_dump(messages);
+                self.queue_netlink_dump(messages, ended);
                 if ended {
                     return true;
                 }
@@ -386,10 +383,12 @@ impl SocketFile {
         }
     }
 
-    /// Queue `messages` of a listing. They may exceed the receive buffer by as
-    /// much as one [`Dump::fill`], as an skb of `netlink_dump` may.
-    fn queue_netlink_dump(&self, messages: Vec<Vec<u8>>) {
-        if let Some(queue) = self.state.lock().netlink_queue() {
+    /// Queue `messages` of a listing, the last ones if it has `ended`. They may
+    /// exceed the receive buffer by as much as one [`Dump::fill`], as an skb of
+    /// `netlink_dump` may.
+    fn queue_netlink_dump(&self, messages: Vec<Vec<u8>>, ended: bool) {
+        let mut state = self.state.lock();
+        if let Some(queue) = state.netlink_queue() {
             let truesize: usize = messages
                 .iter()
                 .map(|message| skb_truesize(message.len(), 0))
@@ -400,6 +399,12 @@ impl SocketFile {
                 .extend(core::iter::repeat_n(0, messages.len()));
             queue.extend(messages);
         }
+        if ended {
+            // With the queue locked: a reader that sees the end can ask for
+            // another listing, whose messages come behind these.
+            *self.netlink_dump.lock() = RunningDump::None;
+        }
+        drop(state);
         self.wake_netlink_readable();
     }
 }
