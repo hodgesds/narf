@@ -43,6 +43,7 @@ use crate::iface::{self, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
+use crate::rx_mode::retry_busy;
 
 mod port;
 mod stp;
@@ -52,6 +53,7 @@ const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 const EEXIST: i32 = 17;
 const EBUSY: i32 = 16;
+const ELOOP: i32 = 40;
 const EOPNOTSUPP: i32 = 95;
 const EADDRNOTAVAIL: i32 = 99;
 
@@ -157,6 +159,7 @@ struct Port {
     message_age_timer: Option<u64>,
     forward_delay_timer: Option<u64>,
     hold_timer: Option<u64>,
+    rx: RxRefs,
 }
 
 #[derive(Clone, Debug)]
@@ -740,6 +743,38 @@ fn recalculate_address(name: &str) {
     crate::netlink_route::rtnetlink_event(nn::NETDEV_CHANGEADDR, &dev);
 }
 
+/// The references on a device's receive mode that a bridge port holds.
+#[derive(Clone, Copy, Debug, Default)]
+struct RxRefs {
+    allmulti: bool,
+    promisc: bool,
+}
+
+impl RxRefs {
+    /// `dev_set_allmulti` and `br_port_set_promisc`: the bridge needs the
+    /// frames for all stations behind its other ports. A driver that cannot do
+    /// it does not stop Linux (`ndo_set_rx_mode` returns nothing), so it does
+    /// not stop the port here either.
+    fn take(port: &NetIfaceSnapshot) -> Self {
+        let (ns, ifindex) = (port.net_ns_id, port.ifindex);
+        Self {
+            allmulti: retry_busy(|| iface::dev_set_allmulti(ns, ifindex, 1)).is_ok(),
+            promisc: retry_busy(|| iface::dev_set_promiscuity(ns, ifindex, 1)).is_ok(),
+        }
+    }
+
+    /// `nbp_delete_promisc`.
+    fn give_back(self, port: &NetIfaceSnapshot) {
+        let (ns, ifindex) = (port.net_ns_id, port.ifindex);
+        if self.allmulti {
+            let _ = retry_busy(|| iface::dev_set_allmulti(ns, ifindex, -1));
+        }
+        if self.promisc {
+            let _ = retry_busy(|| iface::dev_set_promiscuity(ns, ifindex, -1));
+        }
+    }
+}
+
 /// `br_add_if`: make `port_name` a port of bridge `bridge_name`
 /// (`ip link set <port> master <bridge>`).
 pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
@@ -748,13 +783,13 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         return Err(EOPNOTSUPP);
     }
     let port = iface::lookup(port_name).ok_or(ENODEV)?;
-    if port.ifindex == bridge_dev.ifindex || is_bridge_master(port_name) {
-        link_ops::set_extack("bridge: cannot enslave a bridge to a bridge");
+    // "Don't allow bridging non-ethernet like devices."
+    if port.hatype() != crate::raw_sock::ARPHRD_ETHER || !valid_ether_addr(&port.mac) {
         return Err(EINVAL);
     }
-    if port.hatype() != crate::raw_sock::ARPHRD_ETHER {
-        link_ops::set_extack("bridge: port is not an Ethernet device");
-        return Err(EOPNOTSUPP);
+    if is_bridge_master(port_name) {
+        link_ops::set_extack("Can not enslave a bridge to a bridge");
+        return Err(ELOOP);
     }
     if port.net_ns_id != bridge_dev.net_ns_id {
         return Err(EINVAL);
@@ -770,14 +805,32 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         iface::netdev_rx_handler_unregister(port_name);
         return Err(e);
     }
+    let rx = RxRefs::take(&port);
+    let leave = || {
+        iface::netdev_rx_handler_unregister(port_name);
+        crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
+        rx.give_back(&port);
+    };
+    // "Ask for permission to use this MAC address now, even if we don't end up
+    // choosing it below."
+    if bridge_dev.addr_assign_type != NET_ADDR_SET {
+        if let Err(e) = iface::netif_pre_changeaddr(&bridge_dev, port.mac) {
+            leave();
+            return Err(e);
+        }
+    }
     let joined = stp::with(
         |b| b.name == bridge_name,
-        |stp| Port::new(stp.br, &port).map(|new| stp.add_port(new)),
+        |stp| {
+            Port::new(stp.br, &port).map(|mut new| {
+                new.rx = rx;
+                stp.add_port(new);
+            })
+        },
     )
     .unwrap_or(Err(ENODEV));
     if let Err(e) = joined {
-        iface::netdev_rx_handler_unregister(port_name);
-        crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
+        leave();
         return Err(e);
     }
     recalculate_address(bridge_name);
@@ -802,20 +855,22 @@ pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
     };
     stp::with(|b| b.name == bridge_name, disable);
     crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_DELLINK, ifindex);
-    let fdb = stp::with(
+    let gone = stp::with(
         |b| b.name == bridge_name,
         |stp| {
             disable(stp);
-            stp.br.ports.retain(|p| p.ifindex != ifindex);
-            stp.br.fdb.clone()
+            let rx = stp.port_of(ifindex).map(|at| stp.br.ports.remove(at).rx);
+            (stp.br.fdb.clone(), rx.unwrap_or_default())
         },
     );
-    if let Some(fdb) = fdb {
-        fdb.retain(|e| e.dst != ifindex);
-    }
+    let (fdb, rx) = gone.ok_or(ENODEV)?;
+    fdb.retain(|e| e.dst != ifindex);
     iface::netdev_rx_handler_unregister(port_name);
-    if let (Some(port), Some(bridge_dev)) = (iface::lookup(port_name), iface::lookup(bridge_name)) {
-        crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
+    if let Some(port) = iface::lookup_ifindex(ifindex) {
+        if let Some(bridge_dev) = iface::lookup(bridge_name) {
+            crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
+        }
+        rx.give_back(&port);
     }
     recalculate_address(bridge_name);
     Ok(())

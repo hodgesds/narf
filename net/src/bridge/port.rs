@@ -164,6 +164,7 @@ impl Port {
             message_age_timer: None,
             forward_delay_timer: None,
             hold_timer: None,
+            rx: super::RxRefs::default(),
         })
     }
 
@@ -1127,6 +1128,32 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_stp_times);
+
+    /// `br_add_if` and `del_nbp`: a port hears everything while it is one, and
+    /// a bridge or a device without an Ethernet address is none.
+    fn smoke_bridge_port_receive_mode() -> TestResult {
+        result((|| {
+            setup()?;
+            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            if iface::dev_promisc_counts(0, port) != Some((1, 1)) {
+                return Err("a port does not hear every frame");
+            }
+            crate::bridge::remove_port(BRIDGE, P0).map_err(|_| "remove a port")?;
+            if iface::dev_promisc_counts(0, port) != Some((0, 0)) {
+                return Err("a former port still hears every frame");
+            }
+            if add_port(BRIDGE, BRIDGE) != Err(40) {
+                return Err("want ELOOP for a bridge as a port");
+            }
+            iface::unregister(P0);
+            iface::register(P0, [0; 6], send0);
+            if add_port(BRIDGE, P0) != Err(EINVAL) {
+                return Err("want EINVAL for a device without an address");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_port_receive_mode);
 
     /// `br_stp_recalculate_bridge_id`: the bridge has the lowest address of its
     /// ports, until it is given one.

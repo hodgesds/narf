@@ -1129,6 +1129,7 @@ mod kernel_smoke {
             message_age_timer: None,
             forward_delay_timer: None,
             hold_timer: None,
+            rx: super::super::RxRefs::default(),
         }
     }
 
