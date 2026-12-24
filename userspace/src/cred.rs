@@ -239,6 +239,16 @@ impl FileCred {
     pub(crate) fn user_ns(&self) -> Option<&Arc<crate::namespaces::UserNamespace>> {
         self.0.as_ref()?.user_ns.as_ref()
     }
+
+    /// `file_ns_capable(file, &init_user_ns, cap)`.
+    pub(crate) fn capable(&self, cap: u32) -> bool {
+        let cred = self.0.as_deref().unwrap_or(&INIT_CRED);
+        #[cfg(feature = "container")]
+        if cred.user_ns.as_ref().is_some_and(|ns| !ns.is_initial()) {
+            return false;
+        }
+        cred.caps.effective & (1u64 << cap) != 0
+    }
 }
 
 /// Read `task`'s credential. `read` runs with a spin lock held, so it should

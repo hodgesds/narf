@@ -349,8 +349,11 @@ an interpreted program reports length zero. The caller supplies capacities in
 `xlated_prog_len` / `jited_prog_len`; each buffer receives at most that prefix,
 while both returned lengths report the complete images. Zero capacity performs
 a sizing query without touching its pointer, and a non-zero copy to an invalid
-pointer returns `EFAULT`. The syscall-wide privileged BPF credential gate also
-guards native dumps, which can contain resolved kernel addresses.
+pointer returns `EFAULT`. A native dump can contain resolved kernel addresses,
+so it is copied only where the `/proc/kallsyms` policy shows those to the opener
+of the descriptor (Linux `bpf_dump_raw_ok`, by the credential that loaded the
+program or opened it by id or pin), whoever asks; otherwise `jited_prog_insns`
+returns zero, with the length still reported and no error.
 
 ### 3.8 Program tags
 
