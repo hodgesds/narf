@@ -1373,16 +1373,34 @@ fn gfx11_fence_park_wakes_on_notify_not_poll_cap() -> TestResult {
     // A park with a far deadline must stay pending until a fence notify
     // (the IH EOP path), then resolve on the next poll — the wait no
     // longer sleeps out a fixed 1 ms interval after completion.
-    let observed = crate::amdgpu_fence_navi22::change_sequence();
     let deadline = narf_time::monotonic_ns().saturating_add(60_000_000_000);
-    let mut park = alloc::boxed::Box::pin(Navi31Submitter::park(observed, deadline));
     let mut cx = Context::from_waker(Waker::noop());
-    if park.as_mut().poll(&mut cx).is_ready() {
-        return TestResult::Fail("a fence park must wait for a notify or its cap");
+    let mut proven = false;
+    // The sequence is shared by every fence user, and the cap is real time:
+    // another CPU's notify, or this CPU losing its host for a millisecond,
+    // ends a park as well. A try that either got into proves nothing.
+    for _ in 0..100 {
+        let observed = crate::amdgpu_fence_navi22::change_sequence();
+        let armed = narf_time::monotonic_ns();
+        let below_cap = || narf_time::monotonic_ns().saturating_sub(armed) < POLL_NS;
+        let mut park = alloc::boxed::Box::pin(Navi31Submitter::park(observed, deadline));
+        if park.as_mut().poll(&mut cx).is_ready() {
+            if crate::amdgpu_fence_navi22::change_sequence() == observed && below_cap() {
+                return TestResult::Fail("a fence park must wait for a notify or its cap");
+            }
+            continue;
+        }
+        crate::amdgpu_fence_navi22::notify_all();
+        if park.as_mut().poll(&mut cx).is_pending() {
+            return TestResult::Fail("a fence notify must wake the park at once");
+        }
+        if below_cap() {
+            proven = true;
+            break;
+        }
     }
-    crate::amdgpu_fence_navi22::notify_all();
-    if park.as_mut().poll(&mut cx).is_pending() {
-        return TestResult::Fail("a fence notify must wake the park at once");
+    if !proven {
+        return TestResult::Fail("no park was left alone for the test's own notify");
     }
     // A notify that landed between the caller's sample and the park is
     // not lost: the observed sequence is already stale, so the park

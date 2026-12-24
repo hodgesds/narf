@@ -314,7 +314,9 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
     result((|| {
         crate::__parse_body_for_test(&fixture(), "\\").map_err(|_| "fixture parse")?;
 
-        let r0 = negotiate_root("\\R0__", NARF_REQUEST).ok_or("R0 skipped")?;
+        // Namespace paths drop a NameSeg's trailing `_` padding: Device
+        // `R0__` is `\R0`.
+        let r0 = negotiate_root("\\R0", NARF_REQUEST).ok_or("R0 skipped")?;
         if r0.outcome != OscOutcome::Granted(NARF_REQUEST) {
             return Err("R0 must grant the full request");
         }
@@ -322,7 +324,7 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
             return Err("R0 must take its bus range from _CRS");
         }
 
-        let r1 = negotiate_root("\\R1__", NARF_REQUEST).ok_or("R1 skipped")?;
+        let r1 = negotiate_root("\\R1", NARF_REQUEST).ok_or("R1 skipped")?;
         if r1.outcome != OscOutcome::Granted(NARF_REQUEST & !control::AER) {
             return Err("R1 must grant everything but AER");
         }
@@ -330,7 +332,7 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
             return Err("R1 has no _CRS or _BBN: bus 0 up to 255");
         }
 
-        if negotiate_root("\\R2__", NARF_REQUEST)
+        if negotiate_root("\\R2", NARF_REQUEST)
             .ok_or("R2 skipped")?
             .outcome
             != OscOutcome::Failed
@@ -338,7 +340,7 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
             return Err("R2's error bit must fail the negotiation");
         }
 
-        let r3 = negotiate_root("\\R3__", NARF_REQUEST).ok_or("R3 skipped")?;
+        let r3 = negotiate_root("\\R3", NARF_REQUEST).ok_or("R3 skipped")?;
         if r3.outcome != OscOutcome::Absent {
             return Err("R3 has no _OSC");
         }
@@ -346,7 +348,7 @@ fn smoke_pci_osc_aml_roots() -> TestResult {
             return Err("R3 must fall back to _SEG and _BBN");
         }
 
-        let r4 = negotiate_root("\\R4__", NARF_REQUEST).ok_or("R4 skipped")?;
+        let r4 = negotiate_root("\\R4", NARF_REQUEST).ok_or("R4 skipped")?;
         if r4.outcome != OscOutcome::Refused(NARF_REQUEST & !control::PCIE_CAPABILITY) {
             return Err("R4 must be refused for withholding PCIe Capability control");
         }

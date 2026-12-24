@@ -1204,7 +1204,7 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         stream
             .as_mut()
             .is_some_and(|s| s.write(&[0u8; 4]) == Err(SoundError::BadState)),
-        narf_drivers_sound::open_playback(card, 0).is_err(),
+        narf_drivers_sound::open_playback(card, 3).is_err(),
     ];
     drop(stream);
     // Re-registration of the same function is a new generation;
@@ -1232,7 +1232,7 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
     // the owner's unload sweep withdraws it.
     let virtual_ok = match card_register(OWNER, 0, &encoded, abi::CTL_ABI_VERSION, card_ops, 7) {
         Ok((vcard, vgeneration)) => {
-            let answers = narf_drivers_sound::open_playback(vcard, 0).is_ok_and(|mut s| {
+            let answers = narf_drivers_sound::open_playback(vcard, 3).is_ok_and(|mut s| {
                 s.hw_params(HwParams {
                     format: SampleFormat::S16LE,
                     rate: SampleRate::R48000,

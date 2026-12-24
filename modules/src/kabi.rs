@@ -6700,19 +6700,17 @@ fn smoke_kabi_printk_rejects_bad_input() -> TestResult {
 kernel_test_in!("modules/kabi", smoke_kabi_printk_rejects_bad_input);
 
 /// The heap pair must round-trip, including the layouts it documents as
-/// rejected.
+/// rejected. A module calls it from its domain's scope, so this does too: from
+/// FRAME it is refused (`smoke_kabi_kmalloc_refuses_without_fallback`).
 fn smoke_kabi_kmalloc_round_trip() -> TestResult {
-    // SAFETY: valid layout.
-    let p = unsafe { narf_kmalloc(64, 8) };
-    if p.is_null() {
-        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
-    }
-    // SAFETY: `p` names 64 writable bytes just allocated.
-    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
-    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
-    let readback = unsafe { *p };
-    // SAFETY: as above; freed exactly once.
-    unsafe { narf_kfree(p, 64, 8) };
+    let scope = crate::domain::enter(narf_lib::id::DomainId::SCRATCH);
+    let result = kmalloc_round_trip_in_scope();
+    crate::domain::exit(scope);
+    result
+}
+
+fn kmalloc_round_trip_in_scope() -> TestResult {
+    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
 
     // Zero size and a non-power-of-two alignment are both invalid layouts.
     // SAFETY: no allocation is performed for either.
@@ -6721,12 +6719,27 @@ fn smoke_kabi_kmalloc_round_trip() -> TestResult {
     let bad_align = unsafe { narf_kmalloc(64, 3) };
     // SAFETY: null is documented as a no-op.
     unsafe { narf_kfree(core::ptr::null_mut(), 64, 8) };
-
-    if readback != 0xA5 {
-        return TestResult::Fail("kmalloc'd memory did not hold what was written");
-    }
     if !zero.is_null() || !bad_align.is_null() {
         return TestResult::Fail("narf_kmalloc accepted an invalid layout");
+    }
+
+    let unprotected = refusal_count(AllocRefusal::NoProtectionBackend);
+    // SAFETY: valid layout.
+    let p = unsafe { narf_kmalloc(64, 8) };
+    if p.is_null() {
+        if refusal_count(AllocRefusal::NoProtectionBackend) != unprotected {
+            return TestResult::Skip("no domain protection backend on this CPU");
+        }
+        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
+    }
+    // SAFETY: `p` names 64 writable bytes just allocated.
+    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
+    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
+    let readback = unsafe { *p };
+    // SAFETY: as above; freed exactly once.
+    unsafe { narf_kfree(p, 64, 8) };
+    if readback != 0xA5 {
+        return TestResult::Fail("kmalloc'd memory did not hold what was written");
     }
     TestResult::Pass
 }
@@ -7067,8 +7080,9 @@ fn smoke_kabi_bar_len_validates_arguments() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_bar_len_validates_arguments);
 
-/// Device-bound additions need their manifest cap to resolve; the
-/// device-independent services need none.
+/// Device-bound additions need their manifest cap to resolve, and so do
+/// entropy and the firmware's tables; the ambient services
+/// ([`AMBIENT_EXPORTS`]) need none.
 fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
     use narf_capabilities::CapKind;
     register_all();
@@ -7080,18 +7094,15 @@ fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
         ("narf_pcie_aspm", CapKind::BusDevice),
         ("narf_dma_alloc_mapped", CapKind::DmaBuffer),
         ("narf_firmware_signed", CapKind::Firmware),
+        ("narf_random_bytes", CapKind::Rng),
+        ("narf_smbios_read", CapKind::Firmware),
     ] {
         match crate::symbols::resolve(name, None, &denied) {
             Err(crate::symbols::ResolveError::CapMissing(k)) if k == kind => {}
-            _ => return TestResult::Fail("a device export resolved without its cap"),
+            _ => return TestResult::Fail("a gated export resolved without its cap"),
         }
     }
-    for name in [
-        "narf_udelay",
-        "narf_random_bytes",
-        "narf_smbios_read",
-        "narf_module_param",
-    ] {
+    for name in ["narf_udelay", "narf_module_param"] {
         if crate::symbols::resolve(name, None, &denied).is_err() {
             return TestResult::Fail("a runtime service export required a cap");
         }

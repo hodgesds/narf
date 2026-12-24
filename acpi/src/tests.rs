@@ -2343,8 +2343,13 @@ fn smoke_acpi_srat_synthetic_memory_entry() -> TestResult {
     if n != 1 {
         return TestResult::Fail("expected 1 entry");
     }
-    if crate::memory_node(0x1_0000_1000) != Some(1) {
-        return TestResult::Fail("addr inside range should map to node 1");
+    // The first proximity domain seen is dense node 0, whatever its
+    // number (Linux `acpi_map_pxm_to_node`).
+    if crate::memory_node(0x1_0000_1000) != Some(0) {
+        return TestResult::Fail("addr inside range should map to dense node 0");
+    }
+    if crate::node_for_pxm(1) != Some(0) || crate::pxm_for_node(0) != Some(1) {
+        return TestResult::Fail("dense node 0 should be proximity domain 1");
     }
     if crate::memory_node(0).is_some() {
         return TestResult::Fail("addr outside range should be None");

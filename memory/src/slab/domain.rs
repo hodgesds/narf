@@ -1367,13 +1367,14 @@ fn smoke_domain_slab_large() -> TestResult {
 /// Self-isolating like the quota smoke: both domains' policies are
 /// reset before arming and restored afterwards, so a tight limit left
 /// by an earlier smoke (or a live `domain_slab` boot) cannot refuse
-/// the arming allocations. The claim pair is retried a bounded number
-/// of times with both domains re-armed per attempt, because the
-/// background drain (`drain_over_watermark`, on the slab maintenance
-/// tick) legitimately races this smoke: it can claim and clear one
-/// armed domain between arming and claiming, which is the drain
-/// working as designed, not a claim defect. A genuinely broken claim
-/// path — never two distinct domains — still fails after the bound.
+/// the arming allocations. The background drain (`drain_over_watermark`,
+/// on the slab maintenance tick) legitimately races this smoke: it can
+/// claim one of the domains, and hold it for as long as its CPU is
+/// without a host, or clear one between arming and claiming. So each
+/// attempt first disarms both and waits for the drain to let go of
+/// them, and a pair it still got into is claimed again, a bounded number
+/// of times. A genuinely broken claim path fails: at once when two
+/// claims name one domain, after the bound when there are never two.
 fn smoke_domain_slab_parallel_reclaim_claims() -> TestResult {
     mark_domains_ready();
     let domains = [DomainId::DRIVER_2, DomainId::DRIVER_3];
@@ -1409,7 +1410,11 @@ fn smoke_domain_slab_parallel_reclaim_claims_inner(domains: [DomainId; 2]) -> Te
             }
         }
     }
+    // How many looks to give the drain to finish a claim: seconds of them.
+    const CLAIM_LOOKS: u32 = 1 << 28;
     let mut distinct = false;
+    let mut same = false;
+    let mut stuck = false;
     if armed {
         // Bounded retry against the background drain (see above):
         // re-arm both domains, then claim a pair. Claims from a
@@ -1417,21 +1422,35 @@ fn smoke_domain_slab_parallel_reclaim_claims_inner(domains: [DomainId; 2]) -> Te
         // retry can claim the same domains again.
         for _ in 0..1024 {
             for domain in domains {
+                state(domain).wants_reclaim.store(false, Ordering::Relaxed);
+            }
+            let claimed =
+                |domain: &DomainId| state(*domain).reclaim_claimed.load(Ordering::Acquire);
+            let mut looks = 0;
+            while domains.iter().any(claimed) && looks < CLAIM_LOOKS {
+                looks += 1;
+                core::hint::spin_loop();
+            }
+            if looks == CLAIM_LOOKS {
+                stuck = true;
+                break;
+            }
+            for domain in domains {
                 state(domain).wants_reclaim.store(true, Ordering::Relaxed);
             }
             let first = claim_reclaim_work();
             let second = claim_reclaim_work();
-            distinct = match (first, second) {
-                (Some(a), Some(b)) => a != b,
-                _ => false,
-            };
+            if let (Some(a), Some(b)) = (first, second) {
+                distinct = a != b;
+                same = a == b;
+            }
             if let Some(d) = first {
                 finish_reclaim_claim(d);
             }
             if let Some(d) = second {
                 finish_reclaim_claim(d);
             }
-            if distinct {
+            if distinct || same {
                 break;
             }
         }
@@ -1445,6 +1464,10 @@ fn smoke_domain_slab_parallel_reclaim_claims_inner(domains: [DomainId; 2]) -> Te
     }
     if !armed {
         TestResult::Fail("arming a domain for parallel reclaim failed")
+    } else if stuck {
+        TestResult::Fail("a domain's reclaim claim was never finished")
+    } else if same {
+        TestResult::Fail("two reclaim claims were given the same domain")
     } else if distinct {
         TestResult::Pass
     } else {

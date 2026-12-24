@@ -178,9 +178,9 @@ struct Store {
     syslog_seq: u64,
     syslog_partial: usize,
     cont: Cont,
-    /// Caller ids (bit [`caller_bit`]) whose last line was cut short; their
-    /// next record is a `LOG_CONT` fragment.
-    cont_broken: u128,
+    /// One bit per caller id ([`CALLER_IDS`]) whose last line was cut short;
+    /// its next record is a `LOG_CONT` fragment.
+    cont_broken: [u64; CALLER_IDS.div_ceil(64)],
 }
 
 impl Store {
@@ -205,7 +205,7 @@ impl Store {
                 flags: 0,
                 owner: 0,
             },
-            cont_broken: 0,
+            cont_broken: [0; CALLER_IDS.div_ceil(64)],
         }
     }
 
@@ -328,7 +328,8 @@ impl Store {
         self.cont.active = false;
         self.cont.len = 0;
         if !newline {
-            self.cont_broken |= caller_bit(self.cont.owner);
+            let (word, bit) = caller_bit(self.cont.owner);
+            self.cont_broken[word] |= bit;
         }
     }
 
@@ -342,18 +343,18 @@ impl Store {
         let mut rest = s;
         while !rest.is_empty() {
             if !self.cont.active {
-                let bit = caller_bit(caller);
+                let (word, bit) = caller_bit(caller);
                 self.cont.active = true;
                 self.cont.len = 0;
                 self.cont.level = level & 7;
                 self.cont.ts_nsec = ts_nsec;
                 self.cont.owner = caller;
-                self.cont.flags = if self.cont_broken & bit != 0 {
+                self.cont.flags = if self.cont_broken[word] & bit != 0 {
                     LOG_CONT
                 } else {
                     0
                 };
-                self.cont_broken &= !bit;
+                self.cont_broken[word] &= !bit;
             }
             let nl = rest.iter().position(|&b| b == b'\n');
             let seg_end = nl.unwrap_or(rest.len());
@@ -554,7 +555,7 @@ impl Store {
         self.cont.active = false;
         self.cont.len = 0;
         self.cont.flags = 0;
-        self.cont_broken = 0;
+        self.cont_broken = [0; CALLER_IDS.div_ceil(64)];
     }
 }
 
@@ -573,8 +574,13 @@ fn trap_caller(cpu: usize) -> usize {
     narf_lib::percpu::MAX_CPUS + task_caller(cpu)
 }
 
-fn caller_bit(caller: usize) -> u128 {
-    1u128 << (caller % 128)
+/// How many caller ids there are: a task's and a trap's per CPU.
+const CALLER_IDS: usize = 2 * narf_lib::percpu::MAX_CPUS;
+
+/// Where `Store::cont_broken` keeps the bit of `caller`: (word, mask).
+fn caller_bit(caller: usize) -> (usize, u64) {
+    let caller = caller % CALLER_IDS;
+    (caller / 64, 1 << (caller % 64))
 }
 
 /// Commit the "messages dropped" notice for every record attempt that could
