@@ -310,7 +310,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     pub group_descs: Vec<GroupDesc>,
     /// `s_system_blks`: the blocks only metadata and the journal may use
     /// ([`Self::setup_system_zone`]), sorted and disjoint.
-    system_zone: IrqSafeSpinLock<Arc<[super::extent::ZoneRange]>>,
+    system_zone: IrqSafeSpinLock<Arc<Vec<super::extent::ZoneRange>>>,
     pub domain: DomainId,
     pub self_weak: Weak<Ext2Volume<B>>,
     /// Per-volume scratch buffer pool + free list. Wrapped in a spinlock
@@ -865,7 +865,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let superblock = Superblock::parse(&sb_bytes).ok_or(FsError::Unsupported)?;
         // Geometry first: Linux rejects impossible geometry at mount
         // (`ext4_fill_super`); the divisions and allocations below
-        // (`block_size`, `block_group_count`, the BGDT `vec!`) assume it.
+        // (`block_size`, `block_group_count`, the descriptor table) assume it.
         // A corrupt superblock is EINVAL here, never a mount-time panic
         // (audit cluster A, rows S1–S9 + M3; Linux v7.3 `fs/ext4/super.c`).
         if superblock
@@ -899,10 +899,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let bgdt_size_bytes = (group_count * desc_size) as u64;
         let bgdt_block_offset = (superblock.first_data_block + 1) as u64 * bs;
 
-        let mut bgdt_bytes = vec![0u8; bgdt_size_bytes as usize];
+        // The group count comes from the disk: a table there is no memory for
+        // fails the mount (`ext4_group_desc_init`, ENOMEM).
+        let mut bgdt_bytes = Vec::new();
+        bgdt_bytes
+            .try_reserve_exact(bgdt_size_bytes as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
+        bgdt_bytes.resize(bgdt_size_bytes as usize, 0u8);
         Self::read_byte_range_into(device, io, bgdt_block_offset, &mut bgdt_bytes).await?;
 
-        let mut group_descs = Vec::with_capacity(group_count);
+        let mut group_descs = Vec::new();
+        group_descs
+            .try_reserve_exact(group_count)
+            .map_err(|_| FsError::OutOfMemory)?;
         for i in 0..group_count {
             let off = i * desc_size;
             if !metadata_csum::verify_group_desc_checksum(
@@ -1063,7 +1072,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             device,
             superblock,
             group_descs,
-            system_zone: IrqSafeSpinLock::new(Arc::from(Vec::new())),
+            system_zone: IrqSafeSpinLock::new(Arc::new(Vec::new())),
             domain,
             self_weak: self_weak.clone(),
             io: IrqSafeSpinLock::new(io),
@@ -1336,7 +1345,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 first_data: u64::from(sb.first_data_block),
                 total: sb.total_blocks(),
                 block_max: ((sb.block_size() as usize - 12) / 12) as u16,
-                zone: Arc::from(Vec::new()),
+                zone: Arc::new(Vec::new()),
                 ino: 0,
             });
             loop {
@@ -4141,6 +4150,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut zone = Vec::new();
         for (group, gd) in self.group_descs.iter().enumerate() {
             let group = group as u32;
+            // At most one run for each `zone_add` below.
+            zone.try_reserve(4).map_err(|_| FsError::OutOfMemory)?;
             let meta = u64::from(uninit::base_meta_blocks(sb, group));
             let ok = zone_add(&mut zone, uninit::group_first_block(sb, group), meta, 0)
                 .and_then(|()| zone_add(&mut zone, gd.block_bitmap, 1, 0))
@@ -4184,7 +4195,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 return Err(FsError::Corrupted);
             }
         }
-        *self.system_zone.lock() = Arc::from(zone);
+        *self.system_zone.lock() = Arc::new(zone);
         Ok(())
     }
 

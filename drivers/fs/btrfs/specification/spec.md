@@ -287,6 +287,10 @@ overwrite's `EXTENT_DATA` and `INODE_ITEM`) patches a copy of the leaf
 instead of decoding and re-tiling its items (`write::patch_leaf`,
 `smoke_btrfs_patch_leaf_matches_retile`).
 
+A compressed extent takes at most 128 KiB on disk and holds at most 128 KiB,
+and a zstd frame asks for a window of at most 128 KiB
+(`ZSTD_BTRFS_MAX_WINDOWLOG`); any other is `InvalidData`.
+
 Uncompressed reads covered entirely by valid data checksums retain windows up to
 128 KiB in the shared extent cache. Keys include shared-core identity,
 logical byte range, compression tag and file-extent generation. Reads never
@@ -903,6 +907,9 @@ a filesystem with a pending log only when `log_replay::replayable` finds
 nothing in it beyond what this replay covers in full (regular files; names
 only for files the committed tree lacks): a log Linux wrote for a directory
 keeps the mount read-only, with the log in place for Linux to replay.
+A log tree names each of its blocks once, every child is verified against its
+parent, and a data extent it names is whole sectors inside one chunk: any
+other log is not replayable.
 Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 
 Operations of different inodes run side by side (`txn_gate`, Linux

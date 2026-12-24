@@ -139,6 +139,8 @@ A device without `BlockFeature::Discard` fails the ioctl with
 ## 4. Invariants
 
 - **Magic check:** Mount fails if `s_magic != 0xEF53`.
+- **Descriptor table:** its size comes from the superblock; a table there is
+  no memory for fails the mount with ENOMEM (`ext4_group_desc_init`).
 - **Block 0 of group 0** holds the superblock (at offset 1024) and is
   never returned as data.
 - **Cap-bound I/O:** A fixed pool of `Cap<DmaBuffer, Write>` values is minted
