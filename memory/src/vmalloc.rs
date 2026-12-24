@@ -369,8 +369,8 @@ unsafe fn unmap_and_free(base: u64, count: usize) {
     }
     // Fully reclaim page tables: free any last-level table the freed range
     // leaves empty (checked once per 2 MiB granule; a table still holding a
-    // live allocation's leaves is kept). Every leaf above was unmapped with a
-    // global TLB/PWC invalidation, so freeing the now-empty table is safe.
+    // live allocation's leaves is kept). `free_empty_pt` needs the leaves gone,
+    // and retires what CPUs cached of the walk to the table before it frees it.
     if count != 0 {
         if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
             let end = base + (count as u64) * 4096;

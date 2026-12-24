@@ -885,9 +885,9 @@ unsafe fn unmap_and_free(base: u64, count: usize) {
             }
         }
     }
-    // Reclaim now-empty last-level tables, once per 2 MiB granule. Every leaf
-    // above was unmapped with a broadcast invalidation, so no CPU can still
-    // walk a table we free here. The shared PDPT/PD levels are kept.
+    // Reclaim now-empty last-level tables, once per 2 MiB granule. The leaves
+    // above are gone; `free_empty_pt` retires what CPUs cached of the walk to
+    // a table before it frees it. The shared top level is kept.
     if count != 0 {
         let end = base + (count as u64) * 4096;
         let mut granule = base & !0x1F_FFFFu64;

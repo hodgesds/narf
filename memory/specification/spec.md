@@ -3077,6 +3077,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - Page-table mutation invalidates by VA for every ASID across the
   inner-shareable domain (`VAAE1IS` / `VAALE1IS`). This is required because
   the mutated root need not be the TTBR0 context active on the issuing CPU.
+  The last-level form drops leaf entries only: a table page that was detached
+  is freed after a `VAAE1IS`, which also drops the walk-cache entries naming it.
+  Operands carry VA[55:12] alone, so the FEAT_TTL level hint stays zero.
   Mutators take a 64-way root-physical lock; contiguous base-page teardown
   batches the required barrier sequence around the complete run rather than
   paying it once per leaf, while still issuing one last-level TLBI operand per
