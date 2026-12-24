@@ -1343,6 +1343,9 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
         "server holds the burst",
     )?;
     let high = __with_tcb(c.client, |t| t.snd_high).ok_or("client gone")?;
+    // A tail loss probe runs on the real clock and would resend the last
+    // segment first. This test is about the RTO.
+    __with_tcb_mut(c.client, |t| t.tlp_deadline_cycles = 0).ok_or("client gone")?;
     set_fault(Fault::None);
     clear_log();
     // The RTO fires, rewinds, resends the head; the server's ACK covers all.

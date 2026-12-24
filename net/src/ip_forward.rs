@@ -913,7 +913,8 @@ mod ip6_forward_tests {
             || frame[6..12] != [3; 6]
             || frame[12..14] != crate::pkt::ETHERTYPE_IPV6.to_be_bytes()
             || frame[ETH_HDR_LEN + 7] != 63
-            || frame[ETH_HDR_LEN..ETH_HDR_LEN + 40] != p[..40]
+            || frame[ETH_HDR_LEN..ETH_HDR_LEN + 7] != p[..7]
+            || frame[ETH_HDR_LEN + 8..] != p[8..44]
         {
             return TestResult::Fail("forward frame shape drift");
         }

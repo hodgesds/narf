@@ -1084,6 +1084,7 @@ fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
     let sent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
     let stats = q0.qdisc_stats();
     let _ = q0.wake();
+    q0.run_wakeups();
     let posted = nic.posted.lock().clone();
     // `bfifo` on the same class, then a `change` of its byte limit.
     let rb = tc(
@@ -1109,6 +1110,7 @@ fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
     let bsent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
     let bstats = q0.qdisc_stats();
     let _ = q0.wake();
+    q0.run_wakeups();
     iface::unregister(&name);
     kt_assert_eq!(r, 0);
     kt_assert!(kind == QdiscKind::PfifoHeadDrop && limit == 2);

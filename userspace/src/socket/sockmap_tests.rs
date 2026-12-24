@@ -424,11 +424,16 @@ fn smoke_sockmap_update_lookup_delete() -> TestResult {
         if lookup(&map, 0) != Err(ENOENT) || delete(&narrow, 0) != Some(EINVAL) {
             return Err("a closed socket stayed in its sockmap");
         }
-        // Sockhash: a missing key is ENOENT.
+        // Sockhash: a missing key is ENOENT. The peer's close left `client` in
+        // CLOSE_WAIT, which a map does not take (`sock_map_sk_state_allowed`).
         let hash = fd_of(
             map_create(BPF_MAP_TYPE_SOCKHASH, 4, 8, 2, 0),
             "sockhash create failed",
         )?;
+        if update(&hash, 7, client.0, 0) != Some(EOPNOTSUPP) {
+            return Err("a socket in CLOSE_WAIT went into a sockhash");
+        }
+        let (_l2, client, _server) = tcp_pair(47_611)?;
         if update(&hash, 7, client.0, 0) != Some(0)
             || lookup(&hash, 7) != Ok(cookie(&client))
             || delete(&hash, 8) != Some(ENOENT)

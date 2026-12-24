@@ -1181,6 +1181,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         crate::perf_event::on_mmap(task, -1, 0x5000_0000, 0x3000, 0, 3, 0x21);
         crate::perf_event::on_comm(task, "worker");
         crate::perf_event::on_fork(pid, 77, task, 88);
+        // Every thread's exit is one record; the process's exit adds none.
+        crate::perf_event::on_thread_exit(pid, task);
         crate::perf_event::on_process_exit(pid, task);
         // SAFETY: metadata_ring, the mapping owner, keeps these
         // identity-mapped frames live.
