@@ -72,12 +72,15 @@ impl core::fmt::Debug for DevWatchdog {
 /// idle.
 fn arm(inner: &Arc<Inner>) {
     let j = timer::jiffies() + inner.timeo_jiffies;
+    // The pending timer's reference comes first: the callback may run, and
+    // give it back, before this function goes on.
+    let pending = Arc::into_raw(Arc::clone(inner));
     // SAFETY: the timer lives in the `Arc` allocation, kept alive by the
     // reference a pending timer holds.
-    if unsafe { timer::mod_timer_checked(&inner.timer, j, false) } == 0 {
-        // SAFETY: the caller holds a strong reference; the callback gives
-        // this one back.
-        unsafe { Arc::increment_strong_count(Arc::as_ptr(inner)) };
+    if unsafe { timer::mod_timer_checked(&inner.timer, j, false) } != 0 {
+        // Pending already, with a reference of its own, or shut down.
+        // SAFETY: from `Arc::into_raw` above; the timer did not take it.
+        drop(unsafe { Arc::from_raw(pending) });
     }
 }
 
@@ -101,12 +104,15 @@ fn watchdog_timer_fn(r: TimerRef) {
         return;
     };
     if dev.tx_timed_out(narf_scheduler::narf_time::now_cycles()) {
+        // As in `arm`: the work function gives this reference back.
+        let queued = Arc::into_raw(Arc::clone(&inner));
         // SAFETY: the work lives in the `Arc` allocation, kept alive by the
-        // reference a queued work holds (taken below).
+        // reference a queued work holds.
         if unsafe { workqueue::queue_work(workqueue::system_wq(), &inner.work) } {
-            // SAFETY: as in `arm`; the work function gives it back.
-            unsafe { Arc::increment_strong_count(Arc::as_ptr(&inner)) };
             inner.fired.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // SAFETY: from `Arc::into_raw` above; the work did not take it.
+            drop(unsafe { Arc::from_raw(queued) });
         }
     }
     drop(dev);

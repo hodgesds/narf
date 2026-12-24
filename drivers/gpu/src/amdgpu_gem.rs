@@ -1433,6 +1433,46 @@ impl GemPlacement {
         Some(())
     }
 
+    /// Copy `data` to byte `offset` of a buffer the CPU reaches, as
+    /// [`Self::read_bytes`] reads it.
+    fn write_bytes(&self, offset: u64, data: &[u8]) -> Option<()> {
+        let end = offset.checked_add(data.len() as u64)?;
+        if end > self.byte_len {
+            return None;
+        }
+        match &self.backing {
+            Backing::Unmapped { .. } => return None,
+            Backing::Vram { _held } => {
+                let at = _held.mapping().virt + offset;
+                // SAFETY: the reservation's BAR window covers `byte_len`
+                // bytes and lives while `self` does; bounds checked above.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len());
+                }
+            }
+            _ => {
+                let mut done = 0;
+                while done < data.len() {
+                    let (phys, run) = self.locate(offset + done as u64)?;
+                    let count = (run as usize).min(data.len() - done);
+                    // SAFETY: locate bounds the run inside this buffer's
+                    // retained frames, which the kernel maps.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(done),
+                            narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>(),
+                            count,
+                        );
+                    }
+                    done += count;
+                }
+            }
+        }
+        // Drain the write-combining stores.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        Some(())
+    }
+
     /// The 64-bit value at byte `offset`, read by the CPU.
     pub fn load_u64(&self, offset: u64) -> Option<u64> {
         let at = self.cpu_ptr(offset)?;

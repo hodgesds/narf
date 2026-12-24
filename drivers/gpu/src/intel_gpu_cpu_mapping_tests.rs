@@ -255,6 +255,84 @@ kernel_test_in!(
     smoke_intel_cpu_mapping_cpu_bar_census_retains_local_allocation
 );
 
+/// A fence that signals when it is told to.
+#[derive(Debug)]
+struct Told(AtomicBool);
+impl narf_filesystem::DrmFence for Told {
+    fn is_signalled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+    fn wait(&self, _: u64) -> bool {
+        self.is_signalled()
+    }
+}
+
+/// The kernel's mapping of a dma-buf writes the object in the LMEM BAR and in
+/// system memory, waits for no fence, stays inside the object and holds it as
+/// a process's mapping does.
+fn smoke_intel_dma_buf_kernel_mapping_writes_bar_and_system() -> TestResult {
+    use crate::intel_gpu_vram::{Vram, VramLayout};
+    let frame = match narf_memory::frame::alloc_pages_on(0, 4) {
+        Ok(frame) => frame,
+        Err(_) => return TestResult::Skip("64 KiB fixture allocation"),
+    };
+    let bar = narf_bus::bar::MmioRegion {
+        phys: frame.start_address(),
+        virt: frame.start_address().kernel_mut_ptr::<u8>() as u64,
+        len: 65536,
+        kind: narf_bus::bar::BarKind::Mmio64 { prefetchable: true },
+    };
+    // SAFETY: private fixture RAM stands in for one exclusively owned BAR.
+    let pool = unsafe {
+        Vram::new(
+            bar,
+            VramLayout {
+                tile_size: 65536,
+                tile_offset: 0,
+                usable: 65536,
+            },
+        )
+    }
+    .unwrap();
+    let gem = GemState::new();
+    let pending = gem.prepare_vram(65536, None, &pool).unwrap();
+    let local = pending.object();
+    let mut clear = local.begin_cpu_vram_clear().unwrap();
+    // SAFETY: test-owned RAM is not hardware and outlives clear and every BO.
+    let fence = unsafe { clear.clear_next() }.unwrap();
+    drop(clear);
+    gem.publish_vram(pending, &fence, |_, _| Ok(())).unwrap();
+    let (_, system) = create(&gem, 2);
+
+    for object in [local, system] {
+        let prime = crate::drm_devfs_bridge::intel_dma_buf_file(u32::MAX, object.clone());
+        let map = narf_scheduler::block_on_spin(prime.dma_buf_vmap().unwrap()).unwrap();
+        drop(prime);
+        let reader = Arc::new(Told(AtomicBool::new(false)));
+        let resv = &object.dma_buf.resv;
+        resv.add_fence(reader.clone(), DmaResvUsage::Read);
+        assert_eq!(object.write(0, &[1]), Err(FsError::WouldBlock));
+        map.write(PAGE - 2, &[1, 2, 3, 4]).unwrap();
+        assert!(map.write(object.size() - 1, &[5, 6]).is_err());
+        let mut bytes = [0; 6];
+        object.read(PAGE - 3, &mut bytes).unwrap();
+        assert_eq!(bytes, [0, 1, 2, 3, 4, 0]);
+        assert_eq!(counts(&object), Some((1, 0)));
+        drop(map);
+        assert!(!has_active_aliases(&object));
+        reader.0.store(true, Ordering::Release);
+    }
+    drop(gem);
+    assert_eq!(pool.used(), 0);
+    drop(pool);
+    narf_memory::frame::free_pages(frame, 4);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_gem",
+    smoke_intel_dma_buf_kernel_mapping_writes_bar_and_system
+);
+
 /// The VM owner substituted for the window-revocation smoke: exactly the
 /// address spaces the test names.
 static REVOCATION_SPACES: IrqSafeSpinLock<Vec<Arc<AddressSpace>>> =
