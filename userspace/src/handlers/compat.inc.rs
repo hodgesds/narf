@@ -2836,7 +2836,9 @@ pub(crate) fn inherit_acls_from_parent(
     }
 }
 
-fn resolve_dir_absolute(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+pub(crate) fn resolve_dir_absolute(
+    path: &str,
+) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
     if let Some(place) = checked_path::place_of(path) {
         if let Some(dir) = place.end_directory() {
             return dir.directory();
@@ -3415,9 +3417,6 @@ pub(crate) struct LookedUpPath {
     /// Host-view absolute path (chroot applied), for resolver calls. A final
     /// symlink was followed, if it was to be.
     pub(crate) path: CheckedPath,
-    /// Caller-view absolute path (no chroot prefix), for keys the caller's
-    /// later syscalls will name again.
-    pub(crate) user_path: alloc::string::String,
     pub(crate) stat: narf_filesystem::Stat,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
@@ -3447,7 +3446,6 @@ pub(crate) fn user_path_lookup(
         return Err(ENOENT);
     }
     let mut path = walk_path_at(task, dirfd, raw).map_err(|errno| -errno)?;
-    let mut user_path = user_view_of_host(task, alloc::string::String::from(&*path));
     // A trailing slash forces the final component to be followed and to be
     // a directory (`LOOKUP_FOLLOW | LOOKUP_DIRECTORY` in `path_lookupat`).
     let trailing_slash = raw.len() > 1 && raw.ends_with('/');
@@ -3460,13 +3458,12 @@ pub(crate) fn user_path_lookup(
     // /proc/self/fd/N). Re-walking the text followed /etc/localtime to its
     // target, or failed with ENOENT, which systemd reports as EBADF.
     if follow_final {
+        let user_path = user_view_of_host(task, alloc::string::String::from(&*path));
         if let Some(target) = walk_fd_link(task, &user_path).map_err(|errno| -errno)? {
-            user_path = user_view_of_host(task, alloc::string::String::from(&*target));
             path = target;
             follow_final = false;
         } else {
             path = path.follow_for_stat().map_err(|errno| -errno)?;
-            user_path = user_view_of_host(task, alloc::string::String::from(&*path));
         }
     }
     let follow_final = path.follows(follow_final);
@@ -3480,7 +3477,6 @@ pub(crate) fn user_path_lookup(
     }
     Ok(LookedUpPath {
         path,
-        user_path,
         stat,
         uid,
         gid,
@@ -3537,7 +3533,7 @@ pub(crate) fn looked_up_object(
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     alloc::sync::Arc<narf_filesystem::SuperActive>,
 )> {
-    let path = resolve_vfs_symlink_path(&found.path, follow)?;
+    let path = resolve_vfs_symlink_path(&found.path, found.path.follows(follow))?;
     let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
             alloc::sync::Arc::new(DirFdFile {

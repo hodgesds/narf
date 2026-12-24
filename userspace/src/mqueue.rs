@@ -26,10 +26,12 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_filesystem::{
-    mqueuefs, FileOps, FsError, FsFuture, Mode, MqueueAttr, MqueueOpenOptions, Stat,
+    mqueuefs, FileOps, FsError, FsFuture, InodeKey, Mode, MountView, MqueueAttr, MqueueOpenOptions,
+    Stat, WeakMountView,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -627,15 +629,16 @@ pub(crate) const IN_MOVED_TO: u32 = 0x0000_0080;
 pub(crate) const IN_CREATE: u32 = 0x0000_0100;
 pub(crate) const IN_DELETE: u32 = 0x0000_0200;
 const IN_DELETE_SELF: u32 = 0x0000_0400;
+const IN_MOVE_SELF: u32 = 0x0000_0800;
 const IN_ISDIR: u32 = 0x4000_0000;
 
 /// One registered watch: the absolute path it covers and the mask of
 /// events the caller asked to be told about.
 struct Watch {
     path: String,
+    /// What was there when the caller named it.
+    at: WatchedAt,
     mask: u32,
-    /// Where `path` led when the caller named it.
-    place: Option<Place>,
     /// The instance's user has it (`inc_inotify_watches`).
     _held: Holding,
 }
@@ -713,18 +716,19 @@ impl WatchSet {
         Some(watch)
     }
 
-    /// The watches an event on `path` reaches: the one on the object itself,
+    /// The watches `event` reaches: the one on the object itself,
     /// reported without a name, and the one on its `parent` directory,
     /// reported with the leaf name, each only if its mask takes `mask`.
     /// Descriptor order, which is the order a scan of `by_wd` produced.
-    fn matching(&self, path: &str, parent: &str, mask: u32) -> [Option<(i32, bool)>; 2] {
+    fn matching(&self, event: &Event<'_>, parent: &str, mask: u32) -> [Option<(i32, bool)>; 2] {
         let hit = |at: &str, named: bool| {
             let wd = *self.by_path.get(at)?;
-            (self.by_wd.get(&wd)?.mask & mask != 0).then_some((wd, named))
+            let watch = self.by_wd.get(&wd)?;
+            (watch.mask & mask != 0 && event.reaches(&watch.at, named)).then_some((wd, named))
         };
-        let object = hit(path, false);
+        let object = hit(event.path, false);
         // `/` is its own parent: one watch, reported without a name.
-        let dir = if parent == path {
+        let dir = if parent == event.path {
             None
         } else {
             hit(parent, true)
@@ -743,8 +747,6 @@ struct InotifyState {
     watches: WatchSet,
     /// Pre-serialized `struct inotify_event` records awaiting read(2).
     events: VecDeque<Vec<u8>>,
-    /// Monotonic cookie source for pairing IN_MOVED_FROM/IN_MOVED_TO.
-    next_cookie: u32,
     /// True while an `IN_Q_OVERFLOW` record sits in `events`. Linux tracks
     /// this by testing whether its single pre-allocated overflow event is
     /// still linked; the effect is the same — at most one overflow record is
@@ -902,7 +904,7 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
         description.hold_mount(active);
         description.opened_by(task);
         let at = names::OpenedOn::of(task, mount_id);
-        names::bind(&description, path, at, mount_root, is_dir);
+        names::bind(&description, path, at, mount_root, is_dir, ops.inode_key());
     }
 }
 
@@ -999,11 +1001,268 @@ fn serialize_event(wd: i32, mask: u32, cookie: u32, name: &str) -> Vec<u8> {
     buf
 }
 
+/// What the path of a watch or a mark led to when the caller named it.
+///
+/// Linux's marks belong to the inode (`inode->i_fsnotify_marks`): whoever uses
+/// it is reported, by whichever mount. NARF finds a watch by path, and one path
+/// leads to different objects in two mount namespaces, so what is used at the
+/// path of a watch is compared with this ([`Event::reaches`]).
+#[derive(Default)]
+struct WatchedAt {
+    /// The directory that the path is in.
+    place: Option<Place>,
+    /// `None` if the path was on no mount by then.
+    mount: Option<WeakMountView>,
+    /// [`MountView::superblock_id`] of `mount`.
+    superblock: Option<usize>,
+    /// `None` if the filesystem cannot tell its inodes apart.
+    inode: Option<InodeKey>,
+    /// Whether it was in the initial mount namespace.
+    initial: bool,
+}
+
+impl WatchedAt {
+    /// `inode`, which `path` leads to: on `mount`, if that is known, or else on
+    /// the mount that the calling task has there. Looks the path up, which may
+    /// sleep.
+    #[inline(never)]
+    fn new(path: &str, mount: Option<MountView>, inode: Option<InodeKey>) -> Self {
+        let (here, initial) = caller_mount_at(path);
+        let mount = mount.or(here);
+        Self {
+            place: place_of(path),
+            superblock: mount.as_ref().and_then(MountView::superblock_id),
+            mount: mount.as_ref().map(MountView::downgrade),
+            inode: inode.filter(names_an_inode),
+            initial,
+        }
+    }
+}
+
+/// What is at `path` on `mount`, a directory or not. Unless the caller
+/// `may_wait`, only if the dentry cache has it.
+fn inode_on(mount: &MountView, path: &str, may_wait: bool) -> Option<InodeKey> {
+    if let Some(dir) = directory_inode_on(mount, path, may_wait) {
+        return Some(dir);
+    }
+    if !may_wait {
+        let (root, way) = mount.way_to(path)?;
+        return narf_filesystem::cached_file_inode(root, way);
+    }
+    let (dir, name) = parent_and_base(path);
+    let dir = names::directory_on(mount, dir)?;
+    let file = crate::handlers::poll_blocking(dir.lookup_async(name))?.ok()?;
+    Some(file.inode_key())
+}
+
+/// The directory of the object at `path`, `object`, which `mount` shows there
+/// and nothing else: such a mount has no directory above it. The object is still
+/// in the one that it was mounted from (`dentry->d_parent`), and a watch of that
+/// is told of it if that is where the mount is.
+fn directory_above(
+    mount: &MountView,
+    path: &str,
+    object: InodeKey,
+    may_wait: bool,
+) -> Option<InodeKey> {
+    let (dir, _) = parent_and_base(path);
+    let above = caller_mount_at(dir).0?;
+    if !above.is_same_superblock(mount) || inode_on(&above, path, may_wait)? != object {
+        return None;
+    }
+    directory_inode_on(&above, dir, may_wait)
+}
+
+/// Whether the filesystem that gave `key` can tell its inodes apart.
+fn names_an_inode(key: &InodeKey) -> bool {
+    key.ino != 0
+}
+
+/// The mount that covers `path` for the calling task, and whether that task is
+/// in the initial mount namespace.
+fn caller_mount_at(path: &str) -> (Option<MountView>, bool) {
+    let (mounts, initial) = match crate::handlers::current_mount_namespace() {
+        Some(ns) => (
+            ns.store().mount_views(path, None),
+            ns.id() == narf_filesystem::NS_INIT_ID_MNT,
+        ),
+        None => (narf_filesystem::registry().mount_views(path, None), true),
+    };
+    (mounts.into_iter().next(), initial)
+}
+
+/// What the object at `path`, itself and not what it links to, is for the
+/// calling task. May sleep.
+fn inode_at(path: &str) -> Option<InodeKey> {
+    match crate::handlers::resolve_dir_absolute(path) {
+        Some(dir) => Some(dir.inode_key()),
+        None => {
+            crate::handlers::resolve_file_absolute_ext(path, false).map(|file| file.inode_key())
+        }
+    }
+}
+
+/// The directory at `path` on `mount`. Unless the caller `may_wait`, only if
+/// the dentry cache has it.
+fn directory_inode_on(mount: &MountView, path: &str, may_wait: bool) -> Option<InodeKey> {
+    if may_wait {
+        return names::directory_on(mount, path).map(|dir| dir.inode_key());
+    }
+    let (root, way) = mount.way_to(path)?;
+    narf_filesystem::cached_directory_inode(root, way)
+}
+
+/// The path that events on what was `found` come by.
+fn event_path(found: crate::handlers::LookedUpPath) -> String {
+    let mut path = found.path.into_path();
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    path
+}
+
+/// What an [`Event`] knows of an inode. `None` in it: the filesystem cannot tell
+/// its inodes apart, or there is none.
+#[derive(Clone, Copy)]
+enum Inode {
+    /// Nobody has looked yet.
+    Unknown,
+    /// The caller had it.
+    Known(Option<InodeKey>),
+    /// [`Event::look_up`] found it.
+    LookedUp(Option<InodeKey>),
+}
+
+/// How the object of an [`Event`] was used.
+enum Used {
+    /// By this mount.
+    By(MountView),
+    /// By a file that was opened on no mount.
+    ByNoMount,
+    /// By the kernel, which changed it on the filesystem with this
+    /// [`MountView::superblock_id`].
+    OnFilesystem(usize),
+}
+
+/// Something that happens to the object at `path`.
+struct Event<'a> {
+    path: &'a str,
+    used: Used,
+    /// The inode of the object, and that of the directory it is in.
+    inodes: [Inode; 2],
+    /// There is a watch that cannot be judged without an inode that is unknown.
+    unsure: Cell<bool>,
+    /// The watches that could be judged without are told.
+    looked_up: bool,
+}
+
+impl<'a> Event<'a> {
+    fn new(path: &'a str, used: Used, inodes: [Inode; 2]) -> Self {
+        Self {
+            path,
+            used,
+            inodes,
+            unsure: Cell::new(false),
+            looked_up: false,
+        }
+    }
+
+    /// The calling task did it by `path`.
+    fn by_caller(path: &'a str) -> Self {
+        let used = caller_mount_at(path).0.map_or(Used::ByNoMount, Used::By);
+        Self::new(path, used, [Inode::Unknown; 2])
+    }
+
+    /// Whether this happens to what is watched at `at`, where the path of the
+    /// watch is that of the object or, with `parent`, of its directory.
+    ///
+    /// Two mounts of one filesystem may or may not show one object at a path.
+    /// Such a watch is not reached before the inode is known.
+    fn reaches(&self, at: &WatchedAt, parent: bool) -> bool {
+        let same = |inode: Option<InodeKey>| inode.is_some_and(|key| Some(key) == at.inode);
+        let inode = self.inodes[usize::from(parent)];
+        let mount = match &self.used {
+            Used::By(mount) => mount,
+            // As `crate::fd::names` has it: what is on no mount is named in the
+            // initial namespace.
+            Used::ByNoMount => return at.initial && !self.looked_up,
+            Used::OnFilesystem(superblock) => {
+                let (Inode::Known(inode) | Inode::LookedUp(inode)) = inode else {
+                    return false;
+                };
+                return at.superblock == Some(*superblock) && same(inode);
+            }
+        };
+        let Some(watched) = &at.mount else {
+            return false;
+        };
+        if watched.is_same_mount(mount) {
+            return !self.looked_up;
+        }
+        if !watched.is_same_superblock(mount) {
+            return false;
+        }
+        match inode {
+            Inode::Unknown => {
+                self.unsure.set(true);
+                false
+            }
+            Inode::Known(inode) => !self.looked_up && same(inode),
+            Inode::LookedUp(inode) => same(inode),
+        }
+    }
+
+    /// Find out which inodes this is about, for the watches that could not be
+    /// judged. From here on it reaches no others.
+    ///
+    /// LINUX-GAP: a watch by another mount of the filesystem is not told of
+    /// something at a path that differs from its own, such as the one that a
+    /// file is mounted at from another directory.
+    #[inline(never)]
+    fn look_up(&mut self, may_wait: bool) {
+        let [object, parent] = &mut self.inodes;
+        if matches!(object, Inode::Unknown) {
+            *object = Inode::LookedUp(if may_wait { inode_at(self.path) } else { None });
+        }
+        if matches!(parent, Inode::Unknown) {
+            let (dir, _) = parent_and_base(self.path);
+            let object = match *object {
+                Inode::Known(key) | Inode::LookedUp(key) => key.filter(names_an_inode),
+                Inode::Unknown => None,
+            };
+            *parent = Inode::LookedUp(match &self.used {
+                Used::By(mount) if mount.way_to(dir).is_none() => {
+                    object.and_then(|object| directory_above(mount, self.path, object, may_wait))
+                }
+                Used::By(mount) => directory_inode_on(mount, dir, may_wait),
+                Used::ByNoMount | Used::OnFilesystem(_) => None,
+            });
+        }
+        self.unsure.set(false);
+        self.looked_up = true;
+    }
+
+    /// Tell every inotify instance and fanotify group that watches the object
+    /// or its directory. The mask bits for the events we deliver
+    /// (MODIFY/CLOSE_WRITE/OPEN/MOVED/CREATE/DELETE) are numerically identical
+    /// between the two ABIs, so one `mask` drives both.
+    fn send(mut self, mask: u32, is_dir: bool, may_wait: bool) {
+        self.dispatch(mask, is_dir);
+        if self.unsure.get() {
+            self.look_up(may_wait);
+            self.dispatch(mask, is_dir);
+        }
+    }
+
+    fn dispatch(&self, mask: u32, is_dir: bool) {
+        inotify_dispatch(self, mask, is_dir);
+        fanotify_dispatch(self, u64::from(mask));
+    }
+}
+
 /// Central filesystem-change dispatch. Called from the syscall handlers
 /// after a successful mutation; fans out to both the inotify and fanotify
-/// notification groups. The mask bits for the events we deliver
-/// (MODIFY/CLOSE_WRITE/OPEN/MOVED/CREATE/DELETE) are numerically identical
-/// between the two ABIs, so one `mask` drives both.
+/// notification groups.
 fn fs_notify(abs_path: &str, mask: u32, is_dir: bool) {
     if !fs_notify_active() || !event_maybe_watched(abs_path) {
         return;
@@ -1020,14 +1279,26 @@ fn fs_notify(abs_path: &str, mask: u32, is_dir: bool) {
     // storm: every parked poll/epoll waiter (kwin, dbus, the whole session) woke
     // on each unrelated open, re-scanned, found nothing, and re-parked — a
     // system-wide busy-poll livelock that never let the greeter present.
-    inotify_dispatch(abs_path, mask, is_dir);
-    fanotify_dispatch(abs_path, mask as u64);
+    Event::by_caller(abs_path).send(mask, is_dir, true);
+}
+
+/// [`fs_notify`] for an open file, which has its name on the mount that it was
+/// opened on, wherever the calling task is. Without `may_wait` the caller may
+/// not sleep: a description can be dropped anywhere.
+fn fs_notify_file(name: &names::FileName, mask: u32, is_dir: bool, may_wait: bool) {
+    if !name.leads_there() || !fs_notify_active() || !event_maybe_watched(&name.path) {
+        return;
+    }
+    let used = name.mount().cloned().map_or(Used::ByNoMount, Used::By);
+    let inodes = [Inode::Known(name.inode), Inode::Unknown];
+    Event::new(&name.path, used, inodes).send(mask, is_dir, may_wait);
 }
 
 /// inotify half of [`fs_notify`]: for every instance, every watch whose
 /// mask includes `mask` and whose path is the object itself (no name) or
 /// its parent directory (name = leaf) gets a serialized event queued.
-fn inotify_dispatch(abs_path: &str, mask: u32, is_dir: bool) {
+fn inotify_dispatch(event: &Event<'_>, mask: u32, is_dir: bool) {
+    let abs_path = event.path;
     let full_mask = if is_dir { mask | IN_ISDIR } else { mask };
     let (parent, base) = parent_and_base(abs_path);
     let woken = with_inotify(|m| {
@@ -1036,7 +1307,7 @@ fn inotify_dispatch(abs_path: &str, mask: u32, is_dir: bool) {
             let mut produced = false;
             for (wd, named) in st
                 .watches
-                .matching(abs_path, parent, mask)
+                .matching(event, parent, mask)
                 .into_iter()
                 .flatten()
             {
@@ -1111,7 +1382,7 @@ fn notify_inode_gone(abs_path: &str, place: Place) {
             let Some((wd, watch)) = st.watches.by_path_mut(abs_path) else {
                 continue;
             };
-            if watch.place != Some(place) {
+            if watch.at.place != Some(place) {
                 continue;
             }
             if watch.mask & IN_DELETE_SELF != 0 {
@@ -1122,12 +1393,14 @@ fn notify_inode_gone(abs_path: &str, place: Place) {
         }
         woken
     });
-    let pid = current_task_id() as i32;
+    let task = current_task_id();
+    let process = process_of(task);
+    let thread = crate::handlers::task_to_linux_tid_raw(task).unwrap_or(process);
     let marks = with_fanotify(|m| {
         let mut marks = Vec::new();
         for group in m.values_mut() {
             let mark = group.marks.get(abs_path);
-            if mark.is_none_or(|mark| mark.place != Some(place)) {
+            if mark.is_none_or(|mark| mark.at.place != Some(place)) {
                 continue;
             }
             let Some((path, mark)) = group.marks.remove_entry(abs_path) else {
@@ -1135,11 +1408,12 @@ fn notify_inode_gone(abs_path: &str, place: Place) {
             };
             watched_path_remove(&path);
             let mask = mark.mask & u64::from(IN_DELETE_SELF);
+            let pid = if group.reports_tid { thread } else { process };
             // There is nothing left to open.
             let event = FanEvent {
                 path,
                 mask,
-                pid,
+                pid: pid as i32,
                 object: None,
             };
             if mask != 0 && group.enqueue(event) {
@@ -1157,8 +1431,8 @@ fn notify_inode_gone(abs_path: &str, place: Place) {
 }
 
 /// IN_OPEN on `abs_path`.
-pub(crate) fn notify_open(abs_path: &str) {
-    fs_notify(abs_path, IN_OPEN, false);
+pub(crate) fn notify_open(abs_path: &str, is_dir: bool) {
+    fs_notify(abs_path, IN_OPEN, is_dir);
 }
 
 /// IN_ATTRIB on `abs_path` — metadata changed (chmod/chown/utimes). Used
@@ -1173,8 +1447,8 @@ pub(crate) fn notify_attrib_fd(task: u64, fd: u32) {
     if !fs_notify_active() {
         return;
     }
-    if let Some(name) = fd_name(task, fd).filter(|name| name.leads_there()) {
-        fs_notify(&name.path, IN_ATTRIB, false);
+    if let Some(name) = fd_name(task, fd) {
+        fs_notify_file(&name, IN_ATTRIB, false, true);
     }
 }
 
@@ -1184,13 +1458,31 @@ pub fn notify_modify_path(abs_path: &str) {
     fs_notify(abs_path, IN_MODIFY, false);
 }
 
+/// IN_MODIFY for a file of the cgroup hierarchy that the kernel changed
+/// (`kernfs_notify`). Does not sleep.
+pub fn notify_modify_inode(file: &narf_filesystem::ModifiedFile<'_>) {
+    if !fs_notify_active() || !event_maybe_watched(file.path) {
+        return;
+    }
+    let inode = |ino| {
+        Inode::Known(Some(InodeKey {
+            dev: 0,
+            space: 0,
+            ino,
+        }))
+    };
+    let used = Used::OnFilesystem(file.superblock);
+    let inodes = [inode(file.ino), inode(file.dir)];
+    Event::new(file.path, used, inodes).send(IN_MODIFY, false, false);
+}
+
 /// IN_MODIFY for the file behind `fd`, looked up via the name it carries.
 pub(crate) fn notify_modify_fd(task: u64, fd: u32) {
     if !fs_notify_active() {
         return;
     }
-    if let Some(name) = fd_name(task, fd).filter(|name| name.leads_there()) {
-        fs_notify(&name.path, IN_MODIFY, false);
+    if let Some(name) = fd_name(task, fd) {
+        fs_notify_file(&name, IN_MODIFY, false, true);
     }
 }
 
@@ -1201,8 +1493,8 @@ pub(crate) fn notify_modify_description(description: &crate::fd::OpenFileDescrip
     if !fs_notify_active() {
         return;
     }
-    if let Some(name) = description.name().filter(|name| name.leads_there()) {
-        fs_notify(&name.path, IN_MODIFY, false);
+    if let Some(name) = description.name() {
+        fs_notify_file(&name, IN_MODIFY, false, true);
     }
 }
 
@@ -1212,8 +1504,8 @@ pub(crate) fn flush_file(task: u64, handle_id: u64) {
     mqueuefs::close_notification(handle_id, process_of(task));
 }
 
-/// `fsnotify_close` for a description opened on `path`.
-pub(crate) fn notify_close(path: &str, writable: bool, is_dir: bool) {
+/// `fsnotify_close` for a description that had the name `name`. Does not sleep.
+pub(crate) fn notify_close(name: &names::FileName, writable: bool) {
     if !fs_notify_active() {
         return;
     }
@@ -1222,42 +1514,56 @@ pub(crate) fn notify_close(path: &str, writable: bool, is_dir: bool) {
     } else {
         IN_CLOSE_NOWRITE
     };
-    fs_notify(path, mask, is_dir);
+    fs_notify_file(name, mask, name.is_dir, false);
 }
 
-/// Paired IN_MOVED_FROM/IN_MOVED_TO sharing a cookie, for a rename.
-pub(crate) fn notify_moved(from: &str, to: &str) {
+/// Paired IN_MOVED_FROM/IN_MOVED_TO sharing a cookie, for a rename, and
+/// IN_MOVE_SELF for what moved (`fsnotify_move`).
+pub(crate) fn notify_moved(from: &str, to: &str, is_dir: bool) {
     if !fs_notify_active() || (!event_maybe_watched(from) && !event_maybe_watched(to)) {
         return;
     }
-    // Allocate one cookie per rename and stamp both legs with it.
+    // `fsnotify_get_cookie`: one for both halves, whoever is told of them.
+    static COOKIE: AtomicU32 = AtomicU32::new(0);
+    let cookie = COOKIE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let (mut from, mut to) = (Event::by_caller(from), Event::by_caller(to));
+    send_moved(&from, &to, cookie, is_dir);
+    if from.unsure.get() || to.unsure.get() {
+        from.look_up(true);
+        to.look_up(true);
+        send_moved(&from, &to, cookie, is_dir);
+    }
+    narf_net::readiness::notify(0);
+}
+
+fn send_moved(moved_from: &Event<'_>, moved_to: &Event<'_>, cookie: u32, is_dir: bool) {
+    let (from, to) = (moved_from.path, moved_to.path);
     let (fp, fb) = parent_and_base(from);
     let (tp, tb) = parent_and_base(to);
+    // The directories are told with the name, and the object itself without.
+    let events = [
+        (moved_from, fp, IN_MOVED_FROM, Some(fb)),
+        (moved_to, tp, IN_MOVED_TO, Some(tb)),
+        (moved_from, fp, IN_MOVE_SELF, None),
+    ];
     let woken = with_inotify(|m| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
         for st in m.values_mut() {
-            let cookie = st.next_cookie.wrapping_add(1);
-            st.next_cookie = cookie;
             let mut produced = false;
-            for (wd, named) in st
-                .watches
-                .matching(from, fp, IN_MOVED_FROM)
-                .into_iter()
-                .flatten()
-            {
-                let name = if named { fb } else { "" };
-                st.enqueue(serialize_event(wd, IN_MOVED_FROM, cookie, name));
-                st.spend(wd);
-                produced = true;
-            }
-            for (wd, named) in st
-                .watches
-                .matching(to, tp, IN_MOVED_TO)
-                .into_iter()
-                .flatten()
-            {
-                let name = if named { tb } else { "" };
-                st.enqueue(serialize_event(wd, IN_MOVED_TO, cookie, name));
+            for (event, parent, mask, name) in events {
+                let hits = st.watches.matching(event, parent, mask);
+                let mut hits = hits.into_iter().flatten();
+                let Some((wd, _)) = hits.find(|&(_, named)| named == name.is_some()) else {
+                    continue;
+                };
+                let full_mask = if is_dir { mask | IN_ISDIR } else { mask };
+                let cookie = if name.is_some() { cookie } else { 0 };
+                st.enqueue(serialize_event(
+                    wd,
+                    full_mask,
+                    cookie,
+                    name.unwrap_or_default(),
+                ));
                 st.spend(wd);
                 produced = true;
             }
@@ -1275,10 +1581,9 @@ pub(crate) fn notify_moved(from: &str, to: &str) {
         // re-fires even when the fd stays readable at the same level.
         cell.wake(narf_filesystem::POLL_IN);
     }
-    // fanotify sees the same move as two events on the affected objects.
-    fanotify_dispatch(from, IN_MOVED_FROM as u64);
-    fanotify_dispatch(to, IN_MOVED_TO as u64);
-    narf_net::readiness::notify(0);
+    // A mark is on the object, which FAN_MOVED_FROM and FAN_MOVED_TO are not
+    // about.
+    fanotify_dispatch(moved_from, u64::from(IN_MOVE_SELF));
 }
 
 struct InotifyFile {
@@ -1568,7 +1873,6 @@ fn inotify_init_common(ctx: &mut dyn TrapContext, flags: u64) {
                 watches: WatchSet::default(),
                 events: VecDeque::new(),
                 overflow_queued: false,
-                next_cookie: 0,
                 // Fresh instance: no events queued, never writable → mask 0.
                 readiness: Arc::new(narf_lib::readiness::WaitQueue::new()),
             },
@@ -1695,11 +1999,9 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
     // watching `/run` inside a chroot receives changes published as
     // `<root>/run/...`. Relative and absolute spellings still collapse to the
     // same key through `user_path_lookup`.
-    let place = place_of(&found.path);
-    let mut path = found.path.into_path();
-    while path.len() > 1 && path.ends_with('/') {
-        path.pop();
-    }
+    let object = crate::handlers::looked_up_object(task, &found, follow);
+    let at = WatchedAt::new(&found.path, None, object.map(|(file, _)| file.inode_key()));
+    let path = event_path(found);
     let wd = with_inotify(|m| {
         let st = m.get_mut(&id)?;
         // Re-adding an already-watched path returns the existing wd and
@@ -1709,12 +2011,13 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
             if mask & IN_MASK_CREATE != 0 {
                 return Some(Err(EEXIST));
             }
+            // LINUX-GAP: an instance has one watch at a path, whatever is there.
+            w.at = at;
             if mask & IN_MASK_ADD != 0 {
                 w.mask |= mask;
             } else {
                 w.mask = mask;
             }
-            w.place = place;
             return Some(Ok(wd));
         }
         // `inotify_new_watch`: the user may have no more, in any instance.
@@ -1727,8 +2030,8 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
         watched_path_add(&path);
         let watch = Watch {
             path,
+            at,
             mask,
-            place,
             _held: held,
         };
         st.watches.insert(wd, watch);
@@ -1877,12 +2180,12 @@ impl FanObject {
     }
 }
 
-/// An inode mark: the events it asks for, and the object their descriptors
-/// refer to, in a group that hands out descriptors.
+/// An inode mark: the events it asks for, what its path led to when the caller
+/// named it, and the object their descriptors refer to, in a group that hands
+/// out descriptors.
 struct FanMark {
     mask: u64,
-    /// Where the path of the mark led when the caller named it.
-    place: Option<Place>,
+    at: WatchedAt,
     object: Option<Arc<FanObject>>,
     /// The group's user has it, but in a group with `FAN_UNLIMITED_MARKS`.
     _held: Option<Holding>,
@@ -1893,7 +2196,8 @@ pub(crate) struct FanEvent {
     /// The mark's own, so that an event takes little memory however long it is.
     pub(crate) path: Arc<str>,
     pub(crate) mask: u64,
-    /// The task that caused it.
+    /// The process that caused it, or the thread in a group with
+    /// `FAN_REPORT_TID`. From [`fanotify_drain`], as the reader is to see it.
     pub(crate) pid: i32,
     pub(crate) object: Option<Arc<FanObject>>,
 }
@@ -1920,6 +2224,10 @@ struct FanGroup {
     /// the global `FANOTIFY` lock: `FanotifyFile` clones the `Arc` out under
     /// it and arms or wakes OFF it.
     readiness: Arc<narf_lib::readiness::WaitQueue>,
+    /// `FANOTIFY_UNPRIV`: made without CAP_SYS_ADMIN.
+    unprivileged: bool,
+    /// `FAN_REPORT_TID`: an event tells of the thread that caused it.
+    reports_tid: bool,
 }
 
 /// `FAN_Q_OVERFLOW`: events were lost.
@@ -2040,21 +2348,25 @@ fn with_fanotify_active<R>(f: impl FnOnce(&mut BTreeMap<u64, FanGroup>, &AtomicB
 
 /// fanotify half of [`fs_notify`]: queue an event on every group holding
 /// an inode mark for `abs_path` whose mark mask intersects the event.
-fn fanotify_dispatch(abs_path: &str, mask: u64) {
+fn fanotify_dispatch(event: &Event<'_>, mask: u64) {
     if !FANOTIFY_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let pid = current_task_id() as i32;
+    let abs_path = event.path;
+    let task = current_task_id();
+    let process = process_of(task);
+    let thread = crate::handlers::task_to_linux_tid_raw(task).unwrap_or(process);
     let woken = with_fanotify(|m| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
         for group in m.values_mut() {
             if let Some((path, mark)) = group.marks.get_key_value(abs_path) {
                 let hit = mark.mask & mask;
-                if hit != 0 {
+                if hit != 0 && event.reaches(&mark.at, false) {
+                    let pid = if group.reports_tid { thread } else { process };
                     let event = FanEvent {
                         path: Arc::clone(path),
                         mask: hit,
-                        pid,
+                        pid: pid as i32,
                         object: mark.object.clone(),
                     };
                     if group.enqueue(event) {
@@ -2230,18 +2542,30 @@ impl FileOps for FanotifyFile {
 /// fd-table lock is free.
 pub(crate) fn fanotify_drain(group_id: u64, max: usize) -> Vec<FanEvent> {
     let mut out = Vec::new();
-    with_fanotify(|m| {
-        if let Some(g) = m.get_mut(&group_id) {
-            for _ in 0..max {
-                match g.dequeue() {
-                    Some(e) => out.push(e),
-                    None => break,
-                }
+    let unprivileged = with_fanotify(|m| {
+        let Some(g) = m.get_mut(&group_id) else {
+            return false;
+        };
+        for _ in 0..max {
+            match g.dequeue() {
+                Some(e) => out.push(e),
+                None => break,
             }
         }
+        g.unprivileged
     });
     // Consume site: nothing to publish; the group's wait queue keeps no level.
-    let _ = group_id;
+    // `copy_event_to_user`: `pid_vnr(event->pid)`. An unprivileged group learns
+    // of its reader alone, "without disclosing the pids of other processes".
+    let reader = current_task_id();
+    for event in &mut out {
+        let pid = event.pid as u32 as u64;
+        event.pid = if pid == 0 || (unprivileged && pid != process_of(reader)) {
+            0
+        } else {
+            crate::handlers::report_pid_to(reader, pid) as i32
+        };
+    }
     out
 }
 
@@ -2299,7 +2623,8 @@ pub(crate) fn build_fan_metadata(mask: u64, fd: i32, pid: i32) -> [u8; FAN_EVENT
 pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
     let flags = ctx.args().arg0 as u32 as u64;
     let event_f_flags = ctx.args().arg1 as u32 as u64;
-    if !crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN)
+    let unprivileged = !crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN);
+    if unprivileged
         && (flags & FANOTIFY_ADMIN_INIT_FLAGS != 0
             || flags & (FANOTIFY_FID_BITS | FAN_REPORT_MNT) == 0)
     {
@@ -2348,6 +2673,8 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
                 overflow_queued: false,
                 // Fresh group: no events queued, never writable → mask 0.
                 readiness: Arc::new(narf_lib::readiness::WaitQueue::new()),
+                unprivileged,
+                reports_tid: flags & FAN_REPORT_TID != 0,
             },
         );
         active.store(true, Ordering::Relaxed);
@@ -2455,7 +2782,10 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
     let wants_object =
         cmd == FAN_MARK_ADD && with_fanotify(|m| m.get(&id).is_some_and(|group| group.reports_fd));
     let mut object = None;
-    let (path, place) = if a.arg4 == 0 {
+    // What a new mark is on.
+    let mut at = WatchedAt::default();
+    // The path that events on the object come by.
+    let path = if a.arg4 == 0 {
         // A NULL pathname marks the object `dfd` itself refers to. `fdget`
         // does not see an `O_PATH` descriptor.
         let target = u32::try_from(dirfd)
@@ -2485,8 +2815,13 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
                     .and_then(|superblock| FanObject::new(&target.ops, &superblock));
             }
         }
-        let place = name.as_ref().and_then(|name| place_of(&name.path));
-        (name.map(|name| String::from(&*name.path)), place)
+        name.map(|name| {
+            if cmd == FAN_MARK_ADD {
+                let inode = target.ops.inode_key();
+                at = WatchedAt::new(&name.path, name.mount().cloned(), Some(inode));
+            }
+            String::from(&*name.path)
+        })
     } else {
         let raw = match copy_user_cstr_checked(a.arg4, 4096) {
             Ok(p) => p,
@@ -2507,15 +2842,19 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
             ctx.set_return(err(errno));
             return;
         }
-        if wants_object {
-            object = crate::handlers::looked_up_object(task, &found, follow)
+        if cmd == FAN_MARK_ADD {
+            let marked = crate::handlers::looked_up_object(task, &found, follow);
+            let inode = marked.as_ref().map(|(file, _)| file.inode_key());
+            at = WatchedAt::new(&found.path, None, inode);
+            object = marked
                 .filter(|(file, _)| {
-                    crate::handlers::open_file_permission(task, file.as_ref(), may_read).is_ok()
+                    wants_object
+                        && crate::handlers::open_file_permission(task, file.as_ref(), may_read)
+                            .is_ok()
                 })
                 .and_then(|(file, superblock)| FanObject::new(&file, &superblock));
         }
-        let place = place_of(&found.path);
-        (Some(found.user_path), place)
+        Some(event_path(found))
     };
     // An anonymous object (no path to key an inode mark on) is accepted, as
     // Linux accepts it; NARF simply has no path event that could match it.
@@ -2530,7 +2869,7 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
         if cmd == FAN_MARK_ADD {
             if let Some(mark) = g.marks.get_mut(&path) {
                 mark.mask |= mask;
-                mark.place = place;
+                mark.at = at;
                 return Some(Ok(core::mem::replace(&mut mark.object, object.take())));
             }
             // `fanotify_add_new_mark`: the user may have no more, in any group.
@@ -2545,7 +2884,7 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
             watched_path_add(&path);
             let mark = FanMark {
                 mask,
-                place,
+                at,
                 object: object.take(),
                 _held: held,
             };

@@ -3528,6 +3528,7 @@ fn open_impl_reserved(
         return;
     }
 
+    let is_dir = ops.as_dir().is_some();
     let new_fd = match reservation.install(crate::fd::FdEntry {
         ops,
         offset: 0,
@@ -3550,7 +3551,7 @@ fn open_impl_reserved(
         if created {
             crate::mqueue::notify_create(path, false);
         }
-        crate::mqueue::notify_open(path);
+        crate::mqueue::notify_open(path, is_dir);
         crate::mqueue::register_fd_path(task, new_fd, path, fd_mount_id);
     }
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
@@ -4253,6 +4254,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
     let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
     let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
     reservation.deny_landlock(landlock_denied);
+    let is_dir = ops.as_dir().is_some();
     let entry = fd::FdEntry {
         ops,
         offset: 0,
@@ -4260,7 +4262,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         status_flags: crate::fd::O_RDONLY,
     };
     let fd = reservation.install(entry).ok_or(EMFILE)?;
-    crate::mqueue::notify_open(abs);
+    crate::mqueue::notify_open(abs, is_dir);
     crate::mqueue::register_fd_path(task, fd, abs, current_mount_id_at(abs));
     Ok(fd)
 }
@@ -7692,6 +7694,9 @@ fn copy_fd_to_fd(
         }
     }
 
+    if total != 0 {
+        crate::mqueue::notify_modify_description(&output.description);
+    }
     // `generic_write_sync` for the sink: a description opened `O_SYNC`/
     // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
     // not return until the bytes moved are on stable storage. Streams

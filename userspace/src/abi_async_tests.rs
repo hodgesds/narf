@@ -2080,6 +2080,7 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_inotify_rm_watch_neg);
 const IN_MODIFY: u64 = 0x0000_0002;
 const IN_MOVED_FROM: u64 = 0x0000_0040;
 const IN_MOVED_TO: u64 = 0x0000_0080;
+const IN_MOVE_SELF: u64 = 0x0000_0800;
 const IN_CREATE: u64 = 0x0000_0100;
 const IN_DELETE: u64 = 0x0000_0200;
 const O_CREAT: u64 = 0o100;
@@ -2353,11 +2354,11 @@ kernel_test_in!(
 /// order, the directory's naming the child. A removed watch stops receiving;
 /// the path re-added gets a fresh descriptor that does receive, and adding it
 /// once more returns that descriptor. A rename reaches both watches the same
-/// way.
+/// way, the directory's with IN_MOVED_FROM and the file's with IN_MOVE_SELF.
 #[cfg(feature = "kernel-test")]
 fn smoke_abi_fsnotify_object_and_parent_watch_index() -> TestResult {
     with_memfs("/inoidx", "inoidx", &[("f", b"....")], || {
-        let mask = IN_MODIFY | IN_MOVED_FROM;
+        let mask = IN_MODIFY | IN_MOVED_FROM | IN_MOVE_SELF;
         let (ifd, dir_wd) = watch(b"/inoidx\0", mask)?;
         let add = |path: &[u8]| match call(
             Syscall::InotifyAddWatch.raw(),
@@ -2403,13 +2404,16 @@ fn smoke_abi_fsnotify_object_and_parent_watch_index() -> TestResult {
         {
             return Err("rename failed");
         }
-        let moved: alloc::vec::Vec<(i32, alloc::string::String)> = read_events(ifd)
+        let moved: alloc::vec::Vec<(i32, u64, alloc::string::String)> = read_events(ifd)
             .into_iter()
-            .filter(|e| e.mask & IN_MOVED_FROM as u32 != 0)
-            .map(|e| (e.wd, e.name))
+            .map(|e| (e.wd, u64::from(e.mask), e.name))
             .collect();
         let _ = call(Syscall::Close.raw(), a0(ifd));
-        if moved != [(dir_wd, "f".into()), (again, "".into())] {
+        let want = [
+            (dir_wd, IN_MOVED_FROM, alloc::string::String::from("f")),
+            (again, IN_MOVE_SELF, alloc::string::String::new()),
+        ];
+        if moved != want {
             return Err("a rename missed the file or its directory watch");
         }
         Ok(())
@@ -2438,7 +2442,7 @@ fn smoke_abi_async_inotify_cgroup_events_modify() -> TestResult {
         // A filesystem-only test may have installed its observation callback
         // earlier in the shared kernel-test image. Restore the production
         // userspace bridge so this test covers actual inotify delivery.
-        narf_filesystem::set_modify_notifier(crate::mqueue::notify_modify_path);
+        narf_filesystem::set_modify_notifier(crate::mqueue::notify_modify_inode);
 
         narf_filesystem::cgroupfs::task_exited(PID);
         let _ = call_rmdir(dir.as_ptr() as u64);

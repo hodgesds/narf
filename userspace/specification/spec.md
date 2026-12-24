@@ -301,6 +301,27 @@ such a task can make therefore has the one number that Linux gives it on that
 architecture. A filter that names a private number to allow it does not get it
 back.
 
+An inotify watch and a fanotify mark tell of what is used at the path they were
+made on, in any mount namespace, if it is on the mount that the caller had there,
+on a namespace copy of that mount, or on another mount of the superblock and the
+very inode that the path led to for the caller. That another filesystem or
+another part of the same one has the path elsewhere does not concern them. An
+open file is used on the mount that it was opened on. What a mount shows at its
+mountpoint alone, such as a file that is bound to itself, is in the directory above
+the mount if the same object is there without it, and a watch on that directory is
+told. What the kernel changes in `cgroup.events` is told by superblock and inode.
+A rename tells the two directories (`IN_MOVED_FROM`, `IN_MOVED_TO`, with one
+cookie) and what was moved (`IN_MOVE_SELF`).
+LINUX-GAP: a use of the object by another path does not reach them, and a use of
+another object that took the path on the same mount does. The last close of a
+file on another mount reaches a watch on its directory only if the dentry cache
+leads to that directory. Two mounts that `mount(2)` made of devtmpfs, sysfs,
+securityfs or cgroup2 are two superblocks, so a watch on one is not told of a use
+by the other.
+A fanotify event has the pid of the process that caused it, or with
+`FAN_REPORT_TID` the tid of the thread, in the reader's PID namespace. In a group
+made without CAP_SYS_ADMIN it is 0 for a process other than the reader.
+
 An inotify descriptor implements `FIONREAD` / `TIOCINQ` (`0x541b`), returning
 the bounded `int` byte count of its unread serialized event records. This is
 the size a caller must be able to read without splitting an event; it remains

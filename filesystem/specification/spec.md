@@ -869,6 +869,11 @@ pub fn resolve_directory_dentry_async(
     path: &str,
 ) -> FsFuture<'_, Arc<Dentry>>;
 
+// Which inode is at path, by the dentry cache alone; None if that lacks any of
+// the way. Never waits.
+pub fn cached_directory_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey>;
+pub fn cached_file_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey>;
+
 pub fn resolve_absolute_single_mount(
     abs: &str,
     f: impl FnOnce(&dyn FsInstance, &str, u64) -> R,
@@ -1869,8 +1874,11 @@ hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
 `IN_MODIFY` whenever its `populated` value changes, including changes caused
 by descendants. Kernel-side content changes cross the filesystem/userspace
-dependency boundary through `set_modify_notifier(fn(&str))`; the boot-installed
-notifier queues the event for watches on the absolute `cgroup.events` path.
+dependency boundary through `set_modify_notifier(ModifyNotifier)`; for every mount
+of the hierarchy the boot-installed notifier gets a `ModifiedFile` (the absolute
+`cgroup.events` path there, the mounted filesystem's `backing_identity`, and the
+inode numbers of the directory and the file) and queues the event for watches at
+that path that are on that filesystem and inode.
 The callback runs after the filesystem notifier lock is released.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within

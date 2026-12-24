@@ -99,6 +99,9 @@ pub(crate) struct FileName {
     pub(crate) mount_root: bool,
     /// Whether it names a directory (the close event says so).
     pub(crate) is_dir: bool,
+    /// The inode, for a file that was opened by path on a filesystem that can
+    /// tell its inodes apart.
+    pub(crate) inode: Option<InodeKey>,
     /// `d_unlinked`: the name was removed, or replaced by a rename, while
     /// the file stayed open. The link reads `<path> (deleted)` and the path
     /// no longer leads to the file. It keeps naming a place in the same
@@ -114,6 +117,13 @@ pub(crate) struct FileName {
     /// The directory that a `deleted` file was in, if that is known. A move of
     /// it shows in `path` a moment later.
     pub(crate) parent: Option<Parent>,
+}
+
+impl FileName {
+    /// The mount that [`Self::path`] is on.
+    pub(crate) fn mount(&self) -> Option<&MountView> {
+        self.view.as_ref()
+    }
 }
 
 /// What the files that lost their name are listed under, so that they are not
@@ -205,6 +215,7 @@ pub(crate) fn bind(
     on: OpenedOn,
     mount_root: bool,
     is_dir: bool,
+    inode: InodeKey,
 ) {
     let path: Arc<str> = Arc::from(path);
     let OpenedOn { mount_id, view } = on;
@@ -214,6 +225,7 @@ pub(crate) fn bind(
         view,
         mount_root,
         is_dir,
+        inode: Some(inode).filter(|inode| inode.ino != 0),
         deleted: false,
         covered: false,
         orphan: false,
@@ -243,6 +255,7 @@ pub(crate) fn bind_unlinked(
         view,
         mount_root: false,
         is_dir: false,
+        inode: None,
         deleted: true,
         covered: false,
         orphan: false,
@@ -305,7 +318,7 @@ struct CallerView {
 }
 
 /// The directory `dir` on the mount `view`.
-fn directory_on(view: &MountView, dir: &str) -> Option<Arc<dyn DirOps>> {
+pub(crate) fn directory_on(view: &MountView, dir: &str) -> Option<Arc<dyn DirOps>> {
     let (root, way) = view.way_to(dir)?;
     let found = narf_filesystem::resolve_directory_dentry_async(root, way);
     crate::handlers::poll_blocking(found)?.ok()?.directory()

@@ -459,21 +459,38 @@ pub struct FsMappingRange {
 /// when a task enters or leaves a cgroup, and systemd watches it with
 /// `inotify_add_watch(..., IN_MODIFY)` to learn a service's cgroup has
 /// settled. With no event, `Type=forking` start jobs never complete.
-static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
+static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<ModifyNotifier>> = IrqSafeSpinLock::new(None);
+
+/// A file that the kernel changed the contents of.
+#[derive(Debug)]
+pub struct ModifiedFile<'a> {
+    /// Where it is in some mount namespace. The same path leads elsewhere in
+    /// another one, so it goes with what is there.
+    pub path: &'a str,
+    /// The filesystem it is on ([`FsInstance::backing_identity`]).
+    pub superblock: usize,
+    /// The inode number of the directory it is in.
+    pub dir: u64,
+    /// Its own inode number.
+    pub ino: u64,
+}
+
+/// What [`set_modify_notifier`] takes.
+pub type ModifyNotifier = fn(&ModifiedFile<'_>);
 
 /// Register the inotify-modify emitter. Called once from `userspace` init.
-pub fn set_modify_notifier(f: fn(&str)) {
+pub fn set_modify_notifier(f: ModifyNotifier) {
     *MODIFY_NOTIFIER.lock() = Some(f);
 }
 
-/// Emit `IN_MODIFY` for `abs_path` if a notifier is registered.
+/// Emit `IN_MODIFY` for `file` if a notifier is registered.
 ///
 /// The guard is dropped before the call: the notifier reaches into the
 /// inotify tables and must not run under this lock.
-pub fn notify_modify(abs_path: &str) {
+pub fn notify_modify(file: &ModifiedFile<'_>) {
     let f = *MODIFY_NOTIFIER.lock();
     if let Some(f) = f {
-        f(abs_path);
+        f(file);
     }
 }
 
@@ -4672,6 +4689,24 @@ fn resolve_directory_cached(root: Arc<Dentry>, path: &str) -> Option<Arc<dyn Dir
     resolve_directory_dentry(root, path).ok()?.directory()
 }
 
+/// Which inode the directory at `path` below `root` is, if the dentry cache
+/// has all of the way there. Never waits for the filesystem, for a caller that
+/// may not.
+pub fn cached_directory_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey> {
+    match pathwalk::resolve_directory(root, path) {
+        pathwalk::FastDirectory::Hit(found) => Some(found.directory()?.inode_key()),
+        pathwalk::FastDirectory::Negative | pathwalk::FastDirectory::Retry => None,
+    }
+}
+
+/// [`cached_directory_inode`] for what is not a directory.
+pub fn cached_file_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey> {
+    match pathwalk::resolve_file(root, path) {
+        pathwalk::FastFile::Hit(found) => Some(found.inode_key()),
+        pathwalk::FastFile::Negative | pathwalk::FastFile::Retry => None,
+    }
+}
+
 /// Resolve a directory path through the dentry/reference-walk state machine.
 ///
 /// This is the directory-only counterpart of [`resolve_async_dentry`]. It is
@@ -8289,6 +8324,50 @@ impl MountView {
     pub fn way_to<'a>(&self, dir: &'a str) -> Option<(Arc<Dentry>, &'a str)> {
         let below = dir.get(self.at..)?;
         Some((Arc::clone(&self.root), below.trim_start_matches('/')))
+    }
+
+    /// [`FsInstance::backing_identity`] of the filesystem it is a mount of.
+    /// `None` once that is shut down.
+    pub fn superblock_id(&self) -> Option<usize> {
+        let active = self.superblock.upgrade()?;
+        active.filesystem().map(|fs| fs.backing_identity())
+    }
+
+    /// The same view, to compare others with.
+    pub fn downgrade(&self) -> WeakMountView {
+        WeakMountView {
+            root: Arc::downgrade(&self.root),
+            superblock: Weak::clone(&self.superblock),
+            at: self.at,
+        }
+    }
+}
+
+/// A [`MountView`] that holds nothing, so it may be dropped under any lock.
+#[derive(Clone)]
+pub struct WeakMountView {
+    root: Weak<Dentry>,
+    superblock: Weak<super_active::SuperActive>,
+    at: usize,
+}
+
+impl core::fmt::Debug for WeakMountView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WeakMountView")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WeakMountView {
+    /// [`MountView::is_same_mount`].
+    pub fn is_same_mount(&self, other: &MountView) -> bool {
+        self.at == other.at && core::ptr::eq(self.root.as_ptr(), Arc::as_ptr(&other.root))
+    }
+
+    /// [`MountView::is_same_superblock`].
+    pub fn is_same_superblock(&self, other: &MountView) -> bool {
+        Weak::ptr_eq(&self.superblock, &other.superblock)
     }
 }
 
