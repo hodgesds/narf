@@ -48,6 +48,7 @@ const POOL: usize = 8;
 /// is the ceiling. brcmfmac has no NAPI in Linux; the number is adopted as
 /// the uniform per-pass bound.
 pub(crate) const BUDGET: usize = 64;
+const _: () = assert!(BUDGET / 3 <= super::vif_demux::DATA_POLL);
 const EVENTS: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -1532,15 +1533,25 @@ impl<B: Bus> Runtime<B> {
             data.vif.push_data(complete.hdr.ifidx, frame);
             return Ok(());
         }
-        if data.received.len() == 32 {
-            data.dropped += 1;
-        } else {
+        if super::vif_demux::admits(
+            data.received.len(),
+            super::vif_demux::DATA_QUEUE_DEPTH,
+            &frame,
+        ) {
             data.received.push_back(frame);
+        } else {
+            data.dropped += 1;
         }
         Ok(())
     }
     pub fn pop_received(&mut self) -> Option<Vec<u8>> {
         self.resources.as_mut()?.data.as_mut()?.received.pop_front()
+    }
+    pub fn received_pending(&self) -> usize {
+        self.resources
+            .as_ref()
+            .and_then(|resources| resources.data.as_ref())
+            .map_or(0, |data| data.received.len())
     }
     /// Admit received data for secondary `ifidx` (its owner's link is up).
     pub fn vif_rx_open(&mut self, ifidx: u8) -> Result<(), Error> {
@@ -1559,6 +1570,12 @@ impl<B: Bus> Runtime<B> {
         {
             data.vif.close(ifidx);
         }
+    }
+    pub fn vif_received_pending(&self) -> usize {
+        self.resources
+            .as_ref()
+            .and_then(|resources| resources.data.as_ref())
+            .map_or(0, |data| data.vif.data_pending())
     }
     pub fn pop_vif_received(&mut self, ifidx: u8) -> Option<Vec<u8>> {
         self.resources.as_mut()?.data.as_mut()?.vif.pop_data(ifidx)

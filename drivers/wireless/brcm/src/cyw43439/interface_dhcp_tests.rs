@@ -85,7 +85,10 @@ impl Bus {
     }
 
     fn downlink(&self, ethernet: &[u8]) {
-        let mut payload = vec![0x20, 0, 0, 0];
+        self.downlink_on(0, ethernet);
+    }
+    fn downlink_on(&self, if_idx: u8, ethernet: &[u8]) {
+        let mut payload = vec![0x20, 0, if_idx, 0];
         payload.extend_from_slice(ethernet);
         let mut bus = self.firmware.lock();
         let maximum = bus.credit_window(8);

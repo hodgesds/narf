@@ -501,32 +501,37 @@ impl ModuleNetdev {
 
     /// One service step (the built-in `Device::step` + `State::progress`,
     /// station subset): consume firmware events and link state, move
-    /// queued TX into the flow rings and deliver received frames.
-    fn step(&self) {
+    /// queued TX into the flow rings and deliver received frames. True if it
+    /// took anything from the bus or from the packet queue: more may be left
+    /// there, and no interrupt announces that.
+    fn step(&self) -> bool {
         if self.failed.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let Some(mut station) = self.station.try_lock() else {
-            return;
+            return false;
         };
         if station.runtime.transport_failed() {
             drop(station);
             self.fail("transport", Error::Failed);
-            return;
+            return false;
         }
-        if let Err(error) = station.poll() {
-            // A policy or channel-adoption refusal closes the link; only a
-            // terminal transport needs the reset (the built-in supervisor
-            // also acts on `transport_failed` alone).
-            let terminal = station.runtime.transport_failed();
-            drop(station);
-            if terminal {
-                self.fail("station poll", error);
-            } else {
-                self.link_down(wifi::REASON_UNSPECIFIED, false);
+        let mut busy = match station.poll() {
+            Ok(consumed) => consumed != 0,
+            Err(error) => {
+                // A policy or channel-adoption refusal closes the link; only a
+                // terminal transport needs the reset (the built-in supervisor
+                // also acts on `transport_failed` alone).
+                let terminal = station.runtime.transport_failed();
+                drop(station);
+                if terminal {
+                    self.fail("station poll", error);
+                } else {
+                    self.link_down(wifi::REASON_UNSPECIFIED, false);
+                }
+                return false;
             }
-            return;
-        }
+        };
         let bssid = station.bssid;
         if bssid.is_none() {
             drop(station);
@@ -534,11 +539,11 @@ impl ModuleNetdev {
                 // Firmware reported the peer gone (deauth/disassoc/link).
                 self.link_down(wifi::REASON_UNSPECIFIED, false);
             }
-            return;
+            return busy;
         }
         if !self.up.load(Ordering::Acquire) {
             // An association still completing in its own task.
-            return;
+            return busy;
         }
         for _ in 0..STEP_BUDGET {
             let Some(frame) = self.tx.lock().pop_front() else {
@@ -559,7 +564,7 @@ impl ModuleNetdev {
                     station.bssid = None;
                     drop(station);
                     self.fail("transmit", error);
-                    return;
+                    return false;
                 }
             }
         }
@@ -569,6 +574,7 @@ impl ModuleNetdev {
             let Some(bytes) = station.runtime.pop_data() else {
                 break;
             };
+            busy = true;
             if receive_admitted(&bytes, mac) {
                 received.push(bytes);
             }
@@ -585,10 +591,11 @@ impl ModuleNetdev {
                 )
             };
         }
+        busy
     }
 
-    /// The service loop: one step per wake of the runtime's interrupt
-    /// signal, or every millisecond without a delivered vector.
+    /// The service loop: steps until the bus is idle, then waits for the
+    /// runtime's interrupt signal, or a millisecond without a delivered vector.
     async fn run(self: Arc<Self>) {
         loop {
             if self.dead.load(Ordering::Acquire) {
@@ -603,14 +610,18 @@ impl ModuleNetdev {
                     return;
                 }
             }
-            self.step();
+            // Sampled before the step, so a vector raised during it runs another.
             let wake = self
                 .station
                 .try_lock()
-                .and_then(|station| station.runtime.wake_source());
+                .and_then(|station| station.runtime.wake_source())
+                .map(|(signal, delivered)| (signal.count(), signal, delivered));
+            if self.step() {
+                platform::time::yield_now().await;
+                continue;
+            }
             match wake {
-                Some((signal, delivered)) => {
-                    let seen = signal.count();
+                Some((seen, signal, delivered)) => {
                     let fallback = crate::brcmfmac::irq::fallback_ms(delivered);
                     let sleep = platform::time::sleep_cycles(platform::time::wall::ns_to_cycles(
                         fallback * 1_000_000,

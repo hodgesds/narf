@@ -7,6 +7,7 @@
 //! traffic can never satisfy its waiter. Host FIFO access is explicit.
 
 use super::{events, ioctl, sdpcm::*, PacketTransport, TransportError};
+use crate::brcmfmac::vif_demux;
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,13 +17,7 @@ const MAX_CONTROL_INPUT: usize = 1502;
 pub const MAX_PACKET: usize = 12 + 16 + MAX_CONTROL;
 pub const QUEUE_DEPTH: usize = 32;
 const RECEIVE_BUDGET: usize = 16;
-/// Received Ethernet frames held for the interface: room for the 64 frames
-/// one `interface::Device::step` drains (`RX_STEP_BUDGET`) and one more poll.
-/// Handing a frame up polls as well, so a longer backlog on the bus can still
-/// overfill the queue, which then drops its oldest frames. LINUX-GAP:
-/// `brcmf_sdio_readframes` hands each frame to `netif_rx` as it is read and
-/// has no queue of its own.
-const DATA_QUEUE_DEPTH: usize = 64 + RECEIVE_BUDGET;
+const _: () = assert!(RECEIVE_BUDGET <= vif_demux::DATA_POLL);
 
 #[path = "runtime_ap.rs"]
 mod ap;
@@ -236,6 +231,10 @@ impl<T: PacketTransport> Runtime<T> {
         self.data.pop_front()
     }
 
+    pub fn data_pending(&self) -> usize {
+        self.data.len()
+    }
+
     fn credits(&self) -> u8 {
         let count = self.tx_max.wrapping_sub(self.tx_sequence);
         if count & 0x80 == 0 {
@@ -376,10 +375,9 @@ impl<T: PacketTransport> Runtime<T> {
                         self.vif.push_data(if_idx, body.to_vec());
                         return Ok(());
                     }
-                    if self.data.len() == DATA_QUEUE_DEPTH {
-                        self.data.pop_front();
+                    if vif_demux::admits(self.data.len(), vif_demux::DATA_QUEUE_DEPTH, body) {
+                        self.data.push_back(body.to_vec());
                     }
-                    self.data.push_back(body.to_vec());
                 }
                 Ok(())
             }
@@ -652,6 +650,9 @@ impl<T: PacketTransport> Runtime<T> {
     }
     pub fn pop_vif_data(&mut self, if_idx: u8) -> Option<Vec<u8>> {
         self.vif.pop_data(if_idx)
+    }
+    pub fn vif_data_pending(&self) -> usize {
+        self.vif.data_pending()
     }
     fn send_data_inner(
         &mut self,

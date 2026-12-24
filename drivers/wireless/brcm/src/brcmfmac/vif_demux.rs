@@ -32,6 +32,29 @@ use alloc::{collections::VecDeque, vec::Vec};
 
 /// Bound for both the secondary event queue and the secondary data queue.
 pub const QUEUE_DEPTH: usize = 32;
+/// Interface-0 frames a transport holds for `interface::Device::step`: twice
+/// the 64 that one step delivers. Delivery stops polling at one step's worth.
+/// The rest is room for the polls that read on whatever is queued: the first
+/// one of a step, those of a secondary interface and those of a command wait.
+/// LINUX-GAP: Linux hands each frame to `netif_rx` as it is read, and the
+/// backlog behind that holds 1000.
+pub const DATA_QUEUE_DEPTH: usize = 128;
+/// The most data frames one transport poll reads: a third of the msgbuf budget
+/// of 64. An SDIO poll reads 16.
+pub const DATA_POLL: usize = 21;
+/// Delivery of interface-0 frames polls the bus only while the frames of one
+/// more poll fit the secondary data queue, too.
+pub const DATA_POLL_LIMIT: usize = QUEUE_DEPTH - DATA_POLL;
+/// Room for EAPOL in a queue that is full of data. Losing a key frame there
+/// would leave the peer to time out and end the connection.
+const EAPOL_ROOM: usize = 8;
+/// Whether a queue of `queued` frames that holds data up to `bound` takes the
+/// Ethernet `frame` too. If not, `frame` itself is dropped, as in Linux
+/// `netif_rx` with a full backlog, and what is queued stays.
+pub fn admits(queued: usize, bound: usize, frame: &[u8]) -> bool {
+    let eapol = frame.get(12..14) == Some(&[0x88, 0x8e][..]);
+    queued < bound + if eapol { EAPOL_ROOM } else { 0 }
+}
 
 /// Where a decoded firmware event belongs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,7 +163,7 @@ impl Demux {
     /// Retain a secondary received frame only for an open ifidx; a full
     /// queue drops the frame (no head-of-line authority over ifidx 0).
     pub fn push_data(&mut self, ifidx: u8, frame: Vec<u8>) {
-        if !self.is_open(ifidx) || self.data.len() == QUEUE_DEPTH {
+        if !self.is_open(ifidx) || !admits(self.data.len(), QUEUE_DEPTH, &frame) {
             self.dropped += 1;
             return;
         }
@@ -165,6 +188,9 @@ impl Demux {
     }
     pub fn has_data(&self) -> bool {
         !self.data.is_empty()
+    }
+    pub fn data_pending(&self) -> usize {
+        self.data.len()
     }
     pub fn dropped(&self) -> usize {
         self.dropped
