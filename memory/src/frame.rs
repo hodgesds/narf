@@ -567,10 +567,15 @@ pub fn double_frees_refused() -> u64 {
     DOUBLE_FREES_REFUSED.load(Ordering::Relaxed)
 }
 
+/// Bytes in a [`ReportBuf`]. A failed allocation reports from the end of the
+/// kernel's deepest call path (`build/frame-worst-path.txt`), so this counts
+/// in full towards it.
+const REPORT_BYTES: usize = 1472;
+
 /// Fixed-size text sink: the failure report below runs when memory is
 /// exhausted, so it must not allocate.
 struct ReportBuf {
-    bytes: [u8; 1536],
+    bytes: [u8; REPORT_BYTES],
     len: usize,
 }
 
@@ -672,7 +677,7 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
         return;
     }
     let mut buf = ReportBuf {
-        bytes: [0; 1536],
+        bytes: [0; REPORT_BYTES],
         len: 0,
     };
     let _ = fmt::Write::write_fmt(
@@ -722,7 +727,7 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
         return;
     }
     let mut buf = ReportBuf {
-        bytes: [0; 1536],
+        bytes: [0; REPORT_BYTES],
         len: 0,
     };
     let held = match refusal {
