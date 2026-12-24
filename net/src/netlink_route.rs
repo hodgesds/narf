@@ -2471,7 +2471,8 @@ fn resolve_link(
 /// `IFLA_MAP` / `IFLA_PROTINFO` are -EOPNOTSUPP, an unknown kind is
 /// "Unknown device type" -EOPNOTSUPP; the kind's `newlink` creates the
 /// device (CAP_NET_ADMIN only: a delegated handle names an existing
-/// interface), then `rtnl_configure_link` applies the header's flags.
+/// interface), then `rtnl_configure_link` applies the header's flags and
+/// `IFLA_MASTER` enslaves it.
 fn rtnl_newlink_create(
     request: &[u8],
     ops: Option<&'static link_ops::RtnlLinkOps>,
@@ -2484,13 +2485,14 @@ fn rtnl_newlink_create(
     if find_attr(request, 16, 12).is_some() || find_attr(request, 16, 14).is_some() {
         return Err(EOPNOTSUPP);
     }
-    // Creating a device already enslaved (`IFLA_MASTER` on the create
-    // request) is not wired; enslave it after creation instead.
-    if find_attr(request, 16, IFLA_MASTER)
-        .is_some_and(|raw| raw.get(..4).is_some_and(|v| v != [0, 0, 0, 0]))
-    {
-        return Err(EOPNOTSUPP);
-    }
+    const ERANGE: i32 = 34;
+    let master = match find_attr(request, 16, IFLA_MASTER) {
+        Some(raw) => {
+            let raw: [u8; 4] = raw.get(..4).ok_or(ERANGE)?.try_into().map_err(|_| ERANGE)?;
+            Some(u32::from_ne_bytes(raw))
+        }
+        None => None,
+    };
     let Some(ops) = ops else {
         *msg = Some("Unknown device type");
         return Err(EOPNOTSUPP);
@@ -2521,7 +2523,49 @@ fn rtnl_newlink_create(
             return Err(e);
         }
     }
+    if let Some(master) = master {
+        if let Err(e) = do_set_master(authority.net_ns_id, &name, master) {
+            *msg = link_ops::take_extack();
+            if let Some(dellink) = ops.dellink {
+                let _ = dellink(&name);
+            }
+            return Err(e);
+        }
+    }
     Ok(name)
+}
+
+/// `do_set_master`: a device that has another master leaves it first
+/// (`ndo_del_slave`); then the new one takes it (`ndo_add_slave`). Index 0 is
+/// `nomaster`. -EINVAL for a master that does not exist, -EOPNOTSUPP for a
+/// device that takes no slaves, both after the old master let go.
+fn do_set_master(net_ns_id: u64, name: &str, master: u32) -> Result<(), i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    let dev = crate::iface::lookup(name).ok_or(ENODEV)?;
+    if let Some(upper) = crate::netdev_adj::netdev_master_upper_dev_get(dev.ifindex) {
+        if upper == master {
+            return Ok(());
+        }
+        if let Some(bond) = crate::bonding::bond_of_slave(name) {
+            crate::bonding::release_slave(&bond, name)?;
+        } else if let Some(bridge) = crate::bridge::bridge_of_port(name) {
+            crate::bridge::remove_port(&bridge, name)?;
+        } else {
+            return Err(EOPNOTSUPP);
+        }
+    }
+    if master == 0 {
+        return Ok(());
+    }
+    let upper = iface_name_for_index_in(net_ns_id, master).ok_or(EINVAL)?;
+    if crate::bonding::is_bond_master(&upper) {
+        crate::bonding::enslave(&upper, name)
+    } else if crate::bridge::is_bridge_master(&upper) {
+        crate::bridge::add_port(&upper, name)
+    } else {
+        link_ops::set_extack("master device is not a bond or bridge");
+        Err(EOPNOTSUPP)
+    }
 }
 
 /// `rtnl_dellink`: the device by index, else by `IFLA_IFNAME`; its kind's
@@ -2747,44 +2791,18 @@ fn apply_mutation(
                     .ok_or(EOPNOTSUPP)?;
                 changelink(&iface_name, Some(data))?;
             }
-            // `IFLA_MASTER` (`rtnl_setlink` → `netdev_master_upper_dev_link`
-            // through the master's `ndo_add_slave`): enslave to a bond, or
-            // release with index 0 (`nomaster`). Before the flags, so one
-            // request can enslave a down slave and bring it up. A master
-            // that is not a bond is -EOPNOTSUPP, never a silent no-op.
+            // `IFLA_MASTER`: before the flags, so one request can enslave a
+            // down slave and bring it up.
             if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
                 if !authority.net_admin {
                     return Err(EPERM);
                 }
                 let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
-                let master = u32::from_ne_bytes(master);
-                let current = crate::bonding::bond_of_slave(&iface_name)
-                    .or_else(|| crate::bridge::bridge_of_port(&iface_name));
-                if master == 0 {
-                    if let Some(bond) = crate::bonding::bond_of_slave(&iface_name) {
-                        crate::bonding::release_slave(&bond, &iface_name)?;
-                    } else if let Some(bridge) = crate::bridge::bridge_of_port(&iface_name) {
-                        crate::bridge::remove_port(&bridge, &iface_name)?;
-                    }
-                } else {
-                    let bond =
-                        iface_name_for_index_in(authority.net_ns_id, master).ok_or(ENODEV)?;
-                    if current.as_deref() != Some(bond.as_str()) {
-                        let _ = link_ops::take_extack();
-                        if crate::bonding::is_bond_master(&bond) {
-                            crate::bonding::enslave(&bond, &iface_name).inspect_err(|_| {
-                                *msg = link_ops::take_extack();
-                            })?;
-                        } else if crate::bridge::is_bridge_master(&bond) {
-                            crate::bridge::add_port(&bond, &iface_name).inspect_err(|_| {
-                                *msg = link_ops::take_extack();
-                            })?;
-                        } else {
-                            *msg = Some("master device is not a bond or bridge");
-                            return Err(EOPNOTSUPP);
-                        }
-                    }
-                }
+                let _ = link_ops::take_extack();
+                do_set_master(authority.net_ns_id, &iface_name, u32::from_ne_bytes(master))
+                    .inspect_err(|_| {
+                        *msg = link_ops::take_extack();
+                    })?;
             }
             let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
             let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);

@@ -3197,6 +3197,9 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Release (`release_slave`; `nomaster`; `-<slave>`; the slave's
   unregistration): the slave is closed and gets its own address and MTU
   back; a bond without slaves takes a random address again.
+- `IFLA_MASTER` (`do_set_master`, also on creation): a device leaves its
+  current master before it joins the new one; -EINVAL for no such device,
+  -EOPNOTSUPP for one that takes no slaves.
 - Options (`options`, `bond_opts[]`): one table for netlink and sysfs with
   each option's names, range, modes and state. -EINVAL for a value outside
   it, -EACCES in a mode that has no such option, -ENOTEMPTY with slaves,

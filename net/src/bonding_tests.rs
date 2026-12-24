@@ -467,6 +467,7 @@ fn rtnl(msg_type: u16, flags: u16, ifindex: u32, attrs: &[(u16, Vec<u8>)]) -> i3
 
 fn smoke_bond_rtnetlink_master() -> TestResult {
     result((|| {
+        const OTHER: &str = "bondt1";
         bonding::__set_manual_works_for_test(true);
         bonding::__reset_for_test();
         iface::unregister(BOND);
@@ -512,6 +513,50 @@ fn smoke_bond_rtnetlink_master() -> TestResult {
         );
         if err != -95 {
             return Err("non-bond master not -EOPNOTSUPP");
+        }
+        // Nor is an index of no device.
+        let master = |slave: u32, index: u32| {
+            let attrs = [(rt::IFLA_MASTER, index.to_ne_bytes().to_vec())];
+            rtnl(rt::RTM_NEWLINK, 1 | 4, slave, &attrs)
+        };
+        if master(s1_idx, 0x7fff_fff0) != -22 {
+            return Err("a master that does not exist not -EINVAL");
+        }
+        // Another master: the slave leaves the first one (`do_set_master`).
+        bonding::masters_store(0, b"+bondt1").map_err(|_| "second bond")?;
+        let other_idx = iface::ifindex_of(OTHER).ok_or("second bond index")?;
+        if master(s0_idx, other_idx) != 0
+            || bonding::bond_of_slave(S0).as_deref() != Some(OTHER)
+            || !bonding::bond_info(BOND).is_some_and(|(_, _, _, slaves)| slaves.is_empty())
+        {
+            return Err("a new master did not take the slave from the old one");
+        }
+        // A bond can be the slave of another, but not in a circle.
+        if master(other_idx, bond_idx) != 0
+            || bonding::bond_of_slave(OTHER).as_deref() != Some(BOND)
+        {
+            return Err("a bond was not enslaved to a bond");
+        }
+        if bonding::enslave(OTHER, BOND) != Err(16) {
+            return Err("bonds enslaved to each other");
+        }
+        // ip link add bondt2 master bondt0 type bond: made and enslaved, or
+        // not made at all.
+        let create = |index: u32| {
+            let mut info = Vec::new();
+            attr(&mut info, 1, b"bond\0");
+            let attrs = [
+                (rt::IFLA_IFNAME, b"bondt2\0".to_vec()),
+                (rt::IFLA_LINKINFO, info),
+                (rt::IFLA_MASTER, index.to_ne_bytes().to_vec()),
+            ];
+            rtnl(rt::RTM_NEWLINK, 1 | 4 | 0x400 | 0x200, 0, &attrs)
+        };
+        if create(s1_idx) != -95 || iface::lookup("bondt2").is_some() {
+            return Err("a device whose master was refused was created");
+        }
+        if create(bond_idx) != 0 || bonding::bond_of_slave("bondt2").as_deref() != Some(BOND) {
+            return Err("a device was not enslaved as it was created");
         }
         // ip link set bondts0 nomaster
         let err = rtnl(
