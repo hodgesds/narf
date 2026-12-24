@@ -847,13 +847,32 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
 
 /// `br_del_if`: release `port_name` from bridge `bridge_name`.
 pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
+    del_nbp(bridge_name, port_name, true)?;
+    recalculate_address(bridge_name);
+    Ok(())
+}
+
+/// `br_device_event` NETDEV_UNREGISTER for device `name`, which goes away but
+/// is still registered. Not part of [`iface::unregister`], which is on the
+/// kernel's deepest call path.
+#[inline(never)]
+pub(crate) fn port_unregister(name: &str) {
+    if let Some(bridge) = bridge_of_port(name) {
+        if del_nbp(&bridge, name, false).is_ok() {
+            recalculate_address(&bridge);
+        }
+    }
+}
+
+/// `del_nbp`. A device that does not `stay` keeps its receive mode, which goes
+/// with it: its driver may have let go of the hardware already.
+fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
     let ifindex = {
         let g = BRIDGES.lock();
         let bridge = g.iter().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
         let port = bridge.ports.iter().find(|p| p.name == port_name);
         port.ok_or(EINVAL)?.ifindex
     };
-    // `del_nbp`.
     let disable = |stp: &mut stp::Stp<'_>| {
         if let Some(at) = stp.port_of(ifindex) {
             stp.disable_port(at);
@@ -877,9 +896,10 @@ pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         if let Some(bridge_dev) = iface::lookup(bridge_name) {
             crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
         }
-        rx.give_back(&port);
+        if stay {
+            rx.give_back(&port);
+        }
     }
-    recalculate_address(bridge_name);
     Ok(())
 }
 

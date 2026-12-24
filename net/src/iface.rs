@@ -1743,10 +1743,11 @@ fn register_inner(
     Ok(name)
 }
 
-/// What was configured on the device `name`, which is gone: its place in a
-/// bridge (`br_device_event` NETDEV_UNREGISTER), and its addresses, routes and
-/// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
-/// [`unregister`], which is on the kernel's deepest call path.
+/// What was configured on the device `name`, which is gone or leaves its
+/// namespace: its place in a bridge (`br_device_event` NETDEV_UNREGISTER), and
+/// its addresses, routes and neighbours (`inetdev_destroy`,
+/// `addrconf_ifdown`). Not part of [`unregister`], which is on the kernel's
+/// deepest call path.
 #[inline(never)]
 pub(crate) fn forget_configuration(name: &str) {
     if let Some(bridge) = crate::bridge::bridge_of_port(name) {
@@ -1765,6 +1766,8 @@ pub(crate) fn forget_configuration(name: &str) {
 /// call retain only the permanent in-tree dispatch trampoline; their cookie
 /// resolves fail-closed once the owning device context is removed.
 pub fn unregister(name: &str) -> bool {
+    // While the device is still there: `del_nbp` tells about the port.
+    crate::bridge::port_unregister(name);
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
     let Some(entries) = g.as_mut() else {

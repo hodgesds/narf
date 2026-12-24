@@ -3483,7 +3483,7 @@ what it learned and its multicast groups, and the root and designated ports are
 chosen again. With a link it is listening, learning and forwarding, each for the
 forward delay; without STP it forwards at once. The bridge has carrier while a
 port forwards. Every change of a port's state is told in a link message of the
-bridge family.
+bridge family, and so is its end, also when its device goes away.
 
 With `stp_state 1` the bridge sends BPDUs from its designated ports every hello
 time and after a better one came in, one a second and port at most

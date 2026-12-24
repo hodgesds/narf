@@ -529,6 +529,20 @@ mod kernel_smoke {
         }
     }
 
+    /// Run `f`; the bridge-family link messages it caused are in [`NOTES`].
+    fn noted<R>(f: impl FnOnce() -> R) -> R {
+        NOTES.lock().clear();
+        let old = rt::install_event_sink(note);
+        let result = f();
+        match old {
+            Some(old) => {
+                let _ = rt::install_event_sink(old);
+            }
+            None => rt::clear_event_sink(),
+        }
+        result
+    }
+
     fn send0(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
         *TX0.lock() += 1;
         Ok(())
@@ -643,8 +657,6 @@ mod kernel_smoke {
     /// A bridge-family request for a device, answered with its errno, and the
     /// notifications of the bridge family it caused.
     fn request(msg_type: u16, ifindex: u32, attrs: &[u8]) -> Result<i32, &'static str> {
-        NOTES.lock().clear();
-        let old = rt::install_event_sink(note);
         let mut msg = Vec::new();
         msg.extend_from_slice(&((32 + attrs.len()) as u32).to_ne_bytes());
         msg.extend_from_slice(&msg_type.to_ne_bytes());
@@ -659,13 +671,7 @@ mod kernel_smoke {
             net_admin: true,
             ..rt::ReplyOptions::default()
         };
-        let replies = rt::build_replies_with_options(&msg, None, options);
-        match old {
-            Some(old) => {
-                let _ = rt::install_event_sink(old);
-            }
-            None => rt::clear_event_sink(),
-        }
+        let replies = noted(|| rt::build_replies_with_options(&msg, None, options));
         let replies = replies.map_err(|_| "no reply")?;
         let errno = replies
             .first()
@@ -1003,15 +1009,7 @@ mod kernel_smoke {
             }
             // The root port loses its link: the other one takes over, and until
             // it forwards the bridge has no carrier.
-            NOTES.lock().clear();
-            let old = rt::install_event_sink(note);
-            iface::set_link_state(P1, false);
-            match old {
-                Some(old) => {
-                    let _ = rt::install_event_sink(old);
-                }
-                None => rt::clear_event_sink(),
-            }
+            noted(|| iface::set_link_state(P1, false));
             let p0 = iface::ifindex_of(P0).ok_or("the port is gone")?;
             let told = NOTES.lock().iter().any(|message| {
                 let info = find(message.get(32..).unwrap_or_default(), rt::IFLA_PROTINFO);
@@ -1186,6 +1184,52 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_port_sysfs);
+
+    /// `del_nbp` for a device that goes away (NETDEV_UNREGISTER): the port is
+    /// disabled and then gone, and the bridge family is told both.
+    fn smoke_bridge_port_device_goes_away() -> TestResult {
+        result((|| {
+            setup()?;
+            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            let bridge = iface::ifindex_of(BRIDGE).ok_or("no bridge")?;
+            noted(|| iface::unregister(P0));
+            let told: Vec<_> = NOTES
+                .lock()
+                .iter()
+                .filter(|message| message.get(20..24) == Some(&port.to_ne_bytes()[..]))
+                .map(|message| {
+                    let attrs = message.get(32..).unwrap_or_default();
+                    let info = find(attrs, rt::IFLA_PROTINFO);
+                    (
+                        message.get(4..6).map(<[u8]>::to_vec),
+                        info.and_then(|info| find(&info, IFLA_BRPORT_STATE)),
+                        find(attrs, rt::IFLA_MASTER),
+                    )
+                })
+                .collect();
+            let kind = |kind: u16| Some(kind.to_ne_bytes().to_vec());
+            let master = Some(bridge.to_ne_bytes().to_vec());
+            let want = [
+                (
+                    kind(rt::RTM_NEWLINK),
+                    Some(alloc::vec![super::super::BR_STATE_DISABLED]),
+                    master.clone(),
+                ),
+                (kind(rt::RTM_DELLINK), None, master),
+            ];
+            if told != want {
+                return Err("want the port disabled, then deleted");
+            }
+            if iface::lookup(P0).is_some()
+                || port_names(port).is_some()
+                || crate::netdev_adj::netdev_master_upper_dev_get(port).is_some()
+            {
+                return Err("something of the port stayed");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_port_device_goes_away);
 
     /// `br_add_if` and `del_nbp`: a port hears everything while it is one, and
     /// a bridge or a device without an Ethernet address is none.
