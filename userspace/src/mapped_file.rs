@@ -2743,7 +2743,11 @@ fn demand_frame_inner(
     };
     if private_copy {
         let watch = FillWatch::start();
-        let phys = crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
+        // The mapping keeps this copy, so its own policy places it.
+        let phys = crate::handlers::load_file_demand_page(&ops, offset, || {
+            narf_memory::alloc_private_file_frame(address_space_id, page)
+        })
+        .map_err(fault_error)?;
         note_file_fault(fault_task, watch.was_read());
         // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
         // that page are `.bss` and must read as zero, not as whatever the file
@@ -2807,8 +2811,10 @@ fn demand_frame_inner(
                 expected_generation,
             );
         }
+        // A page of the file's cache, which only the task's policy places.
         let candidate =
-            crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
+            crate::handlers::load_file_demand_page(&ops, offset, narf_memory::alloc_cache_frame)
+                .map_err(fault_error)?;
         let mut candidates = Vec::new();
         if candidates.try_reserve_exact(1).is_err() {
             narf_memory::free_frame(narf_memory::PhysFrame::new(candidate));
@@ -3077,7 +3083,11 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
             if candidates.try_reserve_exact(1).is_err() {
                 break;
             }
-            let candidate = match crate::handlers::load_file_demand_page(ops, page) {
+            let candidate = match crate::handlers::load_file_demand_page(
+                ops,
+                page,
+                narf_memory::alloc_cache_frame,
+            ) {
                 Ok(frame) => frame,
                 Err(_) => break,
             };

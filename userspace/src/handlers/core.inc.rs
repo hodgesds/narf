@@ -12735,6 +12735,12 @@ pub fn __test_io_accounting_reset() {
     });
 }
 
+/// Test accessor: the node of the page at physical address `phys`.
+#[doc(hidden)]
+pub fn __test_node_of_phys(phys: u64) -> u32 {
+    numa_node_for_phys(phys)
+}
+
 /// Test accessor: the interleave cursor stored for `task`, if any.
 #[doc(hidden)]
 pub fn __test_interleave_index(task: u64) -> Option<u64> {

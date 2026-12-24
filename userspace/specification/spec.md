@@ -2744,9 +2744,10 @@ another node. `migrate_pages(2)` moves the caller's resident private pages
 between node masks. `set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
 covers private anonymous pages, pages read back from swap, copy-on-write
-copies, pages that `mlock` and `MAP_POPULATE` fill, and shared anonymous and
-tmpfs pages (the mapping's policy, else the task's), and page-cache pages (the
-task's own policy only, as in Linux). When every node a binding or
+copies, the pages a private mapping of a file keeps, pages that `mlock` fills,
+and shared anonymous and tmpfs pages (the mapping's policy, else the task's),
+and page-cache pages (the task's own policy only, as in Linux). `mmap` fills
+`MAP_POPULATE` pages by the task's policy, since a new mapping has none. When every node a binding or
 `cpuset.mems` allows is full, the allocation asks the reclaimer of the policy's
 nearest node for room: a page fault, a write to tmpfs or ext2 and `fallocate`
 wait for it and try again, up to 16 times. A copy-on-write break waits for one

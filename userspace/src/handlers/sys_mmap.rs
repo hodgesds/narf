@@ -105,11 +105,8 @@ fn prepare_anonymous_population(
         return;
     }
     for (index, slot) in phys.iter_mut().enumerate() {
-        let va = base.saturating_add((index as u64) << 12);
-        publish_mempolicy_for_fault(va);
-        let allocated = narf_memory::alloc_frame_policied(narf_memory::frame::local_node());
-        clear_mempolicy_for_fault();
-        let Ok(frame) = allocated else {
+        let position = (base >> 12).wrapping_add(index as u64);
+        let Ok(frame) = narf_memory::alloc_new_mapping_frame(position, false) else {
             break;
         };
         let frame_phys = frame.start_address();
@@ -123,7 +120,8 @@ fn prepare_anonymous_population(
     }
 }
 
-/// Populate the fallback backing for a file mapping one page at a time.
+/// Populate the fallback backing for a file mapping one page at a time, in
+/// frames that `new_frame` gives for a page's index in the file.
 ///
 /// The returned physical addresses remain owned by the caller until they are
 /// either published into a VMA or the shared-file cache. Allocation failure
@@ -133,6 +131,7 @@ pub(crate) fn load_file_mapping_pages(
     offset: u64,
     len_bytes: usize,
     pages: usize,
+    new_frame: impl Fn(u64) -> Result<narf_memory::PhysFrame, narf_memory::FrameAllocError>,
 ) -> Result<alloc::vec::Vec<narf_memory::PhysAddr>, ()> {
     let mut frames = alloc::vec::Vec::new();
     if frames.try_reserve_exact(pages).is_err() {
@@ -140,7 +139,7 @@ pub(crate) fn load_file_mapping_pages(
     }
     let epoch = crate::mapped_file::read_epoch();
     for i in 0..pages {
-        let frame = match narf_memory::alloc_frame() {
+        let frame = match new_frame((offset >> 12).wrapping_add(i as u64)) {
             Ok(frame) => frame.start_address(),
             Err(_) => {
                 for frame in frames {
@@ -180,7 +179,8 @@ pub(crate) fn load_file_mapping_pages(
     Ok(frames)
 }
 
-/// Load one faulted file page into a fresh private frame.
+/// Load one faulted file page into a fresh private frame that `new_frame` gives,
+/// from the node that the page's memory policy names.
 ///
 /// Unlike the historical eager mmap fallback, a demand fault must not turn an
 /// I/O error into a readable zero page. Bytes after the current EOF within the
@@ -193,12 +193,13 @@ pub(crate) fn load_file_mapping_pages(
 pub(crate) fn load_file_demand_page(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     offset: u64,
+    new_frame: impl FnOnce() -> Result<narf_memory::PhysFrame, narf_memory::FrameAllocError>,
 ) -> Result<narf_memory::PhysAddr, narf_filesystem::FsError> {
     let file_size = ops.stat().size;
     if offset >= file_size {
         return Err(narf_filesystem::FsError::BadAddress);
     }
-    let frame = narf_memory::alloc_frame()
+    let frame = new_frame()
         .map_err(|_| narf_filesystem::FsError::OutOfMemory)?
         .start_address();
     // SAFETY: `frame` is a fresh exclusively-owned direct-mapped frame.
@@ -1627,7 +1628,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 shared_publication = Some(publication);
                 frames
             } else {
-                match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
+                // Pages of the file's cache: the task's policy.
+                let cache = |_: u64| narf_memory::alloc_cache_frame();
+                match load_file_mapping_pages(&ops, offset, len_bytes, pages, cache) {
                     Ok(frames) => frames,
                     Err(()) => {
                         ctx.set_return(errno_ret(ENOMEM));
@@ -1657,7 +1660,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             private_file_ops = Some(Arc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-            match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
+            let private = |position: u64| narf_memory::alloc_new_mapping_frame(position, true);
+            match load_file_mapping_pages(&ops, offset, len_bytes, pages, private) {
                 Ok(frames) => frames,
                 Err(()) => {
                     ctx.set_return(errno_ret(ENOMEM));
@@ -2128,7 +2132,7 @@ mod tests {
 
     fn smoke_file_demand_io_error_fails_closed() -> TestResult {
         let file: Arc<dyn FileOps> = Arc::new(ReadErrorFile);
-        if load_file_demand_page(&file, 0).is_ok() {
+        if load_file_demand_page(&file, 0, narf_memory::alloc_cache_frame).is_ok() {
             return TestResult::Fail("file demand I/O error became readable backing");
         }
         TestResult::Pass

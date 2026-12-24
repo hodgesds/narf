@@ -948,6 +948,29 @@ pub(crate) fn alloc_cow_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAll
     copy.or_else(|_| u_alloc_on(frame::local_node(), Charge::CowBreak))
 }
 
+/// The page a private mapping of a file keeps at `va` of address space `space`
+/// (`do_cow_fault` → `vma_alloc_folio`).
+pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(policy_of(PolicyOf::Mapping { space, va }), Charge::Kernel)
+}
+
+/// The page of a mapping that `mmap` fills before it is there, at interleave
+/// position `position`. A new VMA has no policy of its own, so it is the task's,
+/// whatever was mapped at the address before. `file`: a private copy of a file's
+/// page, which no memory cgroup is charged for.
+pub fn alloc_new_mapping_frame(position: u64, file: bool) -> Result<PhysFrame, FrameAllocError> {
+    let policy = policy_of(PolicyOf::File {
+        file: None,
+        position,
+    });
+    let charge = if file {
+        Charge::Kernel
+    } else {
+        Charge::CurrentTask
+    };
+    alloc_by(policy, charge)
+}
+
 /// One page of a batch that fills a mapping ahead of its faults: each goes
 /// where a fault at its own address `va` would put it.
 pub(crate) fn alloc_demand_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {

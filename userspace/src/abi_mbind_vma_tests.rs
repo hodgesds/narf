@@ -474,12 +474,20 @@ kernel_test_in!(
     smoke_abi_mempolicy_cache_page_takes_task_position
 );
 
-/// The task's binding places page-cache and shared anonymous pages too, not
-/// only private anonymous ones.
+/// The task's binding places page-cache pages, shared anonymous ones and the
+/// private copies of a file too, not only private anonymous ones.
 #[cfg(target_arch = "x86_64")]
 fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
     if !narf_memory::is_numa_aware() || narf_memory::node_free(1) < 8 {
         return TestResult::Skip("requires two NUMA memory nodes");
+    }
+    let node_of = |frame: narf_memory::PhysFrame| {
+        crate::handlers::__test_node_of_phys(frame.start_address().raw())
+    };
+    // Kept, as the ones below.
+    let known = narf_memory::alloc_frame_on_strict(1).map(node_of);
+    if known != Ok(1) {
+        return TestResult::Skip("another test left a different memory topology");
     }
     with_setup(|| {
         let nodes = [NODE0 << 1];
@@ -490,18 +498,23 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
         {
             return Err("set_mempolicy(MPOL_BIND, node 1) failed");
         }
-        let before = narf_memory::node_free(1);
-        let cache = narf_memory::alloc_cache_frame();
-        let shared = narf_memory::alloc_shared_anonymous_frame(None, 0);
-        let after = narf_memory::node_free(1);
+        let frames = [
+            narf_memory::alloc_cache_frame(),
+            narf_memory::alloc_shared_anonymous_frame(None, 0),
+            narf_memory::alloc_private_file_frame(u64::MAX, 0x1000),
+            narf_memory::alloc_new_mapping_frame(0, true),
+        ];
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        // Where each came from, by its address. Free counts would also move
+        // with what other CPUs allocate meanwhile.
+        let nodes = frames.map(|frame| frame.map(node_of));
         // The frames stay allocated: the ACPI parser smokes change the live
         // SRAT, after which a free could go to the wrong node's zone.
-        if cache.is_err() || shared.is_err() {
+        if nodes.iter().any(Result::is_err) {
             return Err("a bound allocation failed");
         }
-        if after + 2 != before {
-            return Err("a page-cache or shared page ignored the task's binding");
+        if nodes != [Ok(1); 4] {
+            return Err("a page of a file or of shared memory ignored the task's binding");
         }
         Ok(())
     })
