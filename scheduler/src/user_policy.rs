@@ -25,10 +25,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_capabilities::{Cap, Spend};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
 
 use crate::core_sched::CoreCookie;
 use crate::{BudgetEligibility, BudgetView, CpuBudget, Priority, SchedClass, TaskId};
@@ -250,10 +250,11 @@ impl UserControl {
         self.core_cookie.lock().clone()
     }
 
-    /// The exchange of Linux `__sched_core_set`. Returns whether the task has a
-    /// slot and another cookie than before: then the scheduler has to look at it
+    /// The exchange of Linux `__sched_core_set`. Returns the old cookie, for the
+    /// caller to drop where it holds no lock, and whether the task has a slot and
+    /// another cookie than before: then the scheduler has to look at it
     /// (`core_sched::cookies_changed`).
-    fn set_core_cookie(&self, cookie: Option<Arc<CoreCookie>>) -> bool {
+    fn set_core_cookie(&self, cookie: Option<Arc<CoreCookie>>) -> (Option<Arc<CoreCookie>>, bool) {
         let id = cookie.as_ref().map_or(0, |cookie| cookie.id());
         let (old, cell) = {
             let mut current = self.core_cookie.lock();
@@ -263,9 +264,8 @@ impl UserControl {
             }
             (core::mem::replace(&mut *current, cookie), cell)
         };
-        // Both go here, outside the lock: either may be the last reference, and
-        // the last cookie turns core scheduling off.
-        cell.is_some() && old.map_or(0, |cookie| cookie.id()) != id
+        let changed = cell.is_some() && old.as_ref().map_or(0, |cookie| cookie.id()) != id;
+        (old, changed)
     }
 
     /// RT or DL: the policies whose dispatch is budget-gated and whose
@@ -384,15 +384,6 @@ pub fn inherit_user_scheduling(
         .and_then(|control| control.desired.lock().authority.clone());
     if config.policy.needs_authority() && parent_control.is_none() {
         return Err(UserSchedulingError::TaskNotFound);
-    }
-    // Linux `sched_core_fork`; `SCHED_RESET_ON_FORK` has no say in it. A child
-    // of an exec is the exec's own task, which may be running.
-    if crate::core_sched::enabled() {
-        if let Some(parent) = parent_control.as_ref() {
-            if child_control.set_core_cookie(parent.core_cookie()) {
-                crate::core_sched::cookies_changed(&[child.raw()]);
-            }
-        }
     }
     publish_with_control(
         child,
@@ -622,30 +613,102 @@ pub fn core_sched_cookie(id: TaskId) -> u64 {
         .map_or(0, |cookie| cookie.id())
 }
 
-/// Give all of `tasks` one new cookie (`PR_SCHED_CORE_CREATE`).
-pub fn core_sched_create(tasks: &[TaskId]) {
-    set_core_cookies(tasks, Some(CoreCookie::alloc()));
+/// Held from the listing of the tasks of a group-wide `PR_SCHED_CORE` to the
+/// last of their new cookies, and while a new task takes its creator's. Linux
+/// holds `tasklist_lock` for both (`sched_core_share_pid`, `copy_process`). A
+/// task that is being cloned is so either in the list or copies the new cookie.
+/// Taken in process context, with no other lock held.
+static COOKIE_GROUPS: SpinLock<()> = SpinLock::new(());
+
+/// Give `task` a new cookie (`PR_SCHED_CORE_CREATE`).
+pub fn core_sched_create(task: TaskId) {
+    set_core_cookie(task, Some(CoreCookie::alloc()));
 }
 
-/// Give each of `tasks` the cookie of `from`, or none if it has none
+/// Give `task` the cookie of `from`, or none if it has none
 /// (`PR_SCHED_CORE_SHARE_TO`, `PR_SCHED_CORE_SHARE_FROM`).
-pub fn core_sched_share(from: TaskId, tasks: &[TaskId]) {
+pub fn core_sched_share(from: TaskId, task: TaskId) {
     let control = CONTROLS.lock().get(&from).cloned();
-    set_core_cookies(tasks, control.and_then(|control| control.core_cookie()));
+    set_core_cookie(task, control.and_then(|control| control.core_cookie()));
 }
 
-/// The caller's `cookie` keeps core scheduling on until the CPUs have been told.
-fn set_core_cookies(tasks: &[TaskId], cookie: Option<Arc<CoreCookie>>) {
-    let mut changed: Vec<u64> = Vec::new();
-    for task in tasks {
-        let control = CONTROLS.lock().get(task).cloned();
-        if control.is_some_and(|control| control.set_core_cookie(cookie.clone())) {
-            changed.push(task.raw());
+fn set_core_cookie(task: TaskId, cookie: Option<Arc<CoreCookie>>) {
+    let control = CONTROLS.lock().get(&task).cloned();
+    if control.is_some_and(|control| control.set_core_cookie(cookie).1) {
+        crate::core_sched::cookies_changed(&[task.raw()]);
+    }
+}
+
+/// Give a group of tasks one cookie: a new one (`PR_SCHED_CORE_CREATE`) or, with
+/// `from`, the one of that task, or none if it has none (`PR_SCHED_CORE_SHARE_TO`).
+///
+/// `list` fills `tasks` with the group. It runs under the lock that keeps a task
+/// cloned meanwhile from escaping ([`core_sched_fork`]), so it must not allocate:
+/// it answers `false` if `tasks` has no room, and so does this function then. An
+/// error of `list` changes nothing.
+pub fn core_sched_set_group<E>(
+    from: Option<TaskId>,
+    tasks: &mut Vec<u64>,
+    list: impl FnOnce(&mut Vec<u64>) -> Result<bool, E>,
+) -> Result<bool, E> {
+    // Memory is allocated before the lock and freed after it.
+    let made = from.is_none().then(CoreCookie::alloc);
+    let from = from.and_then(|from| CONTROLS.lock().get(&from).cloned());
+    let mut old = Vec::with_capacity(tasks.capacity());
+    let mut changed = Vec::with_capacity(tasks.capacity());
+    let cookie: Option<Arc<CoreCookie>>;
+    {
+        let _groups = COOKIE_GROUPS.lock(IrqsEnabled);
+        if !list(tasks)? {
+            return Ok(false);
+        }
+        cookie = from.as_ref().map_or(made, |from| from.core_cookie());
+        for &task in tasks.iter() {
+            let control = CONTROLS.lock().get(&TaskId(task)).cloned();
+            if let Some(control) = control {
+                let (was, moved) = control.set_core_cookie(cookie.clone());
+                old.push(was);
+                if moved {
+                    changed.push(task);
+                }
+            }
         }
     }
     if !changed.is_empty() {
         changed.sort_unstable();
         crate::core_sched::cookies_changed(&changed);
+    }
+    Ok(true)
+}
+
+/// Linux `sched_core_fork`: `child` gets the cookie of `parent`, or none;
+/// `SCHED_RESET_ON_FORK` has no say in it. Called when others can find the child
+/// in all its groups already and it does not run yet. In an exec by a thread
+/// that is not the leader, `child` is the leader's task, which goes on as the
+/// thread and may be running.
+pub fn core_sched_fork(parent: TaskId, child: TaskId) {
+    // Pairs with `CoreCookie::alloc`: a cookie made since that is not seen here
+    // was made by a caller that finds the child.
+    fence(Ordering::SeqCst);
+    if !crate::core_sched::enabled() {
+        return;
+    }
+    let (from, to) = {
+        let controls = CONTROLS.lock();
+        (
+            controls.get(&parent).cloned(),
+            controls.get(&child).cloned(),
+        )
+    };
+    let (Some(from), Some(to)) = (from, to) else {
+        return;
+    };
+    let (_old, changed) = {
+        let _groups = COOKIE_GROUPS.lock(IrqsEnabled);
+        to.set_core_cookie(from.core_cookie())
+    };
+    if changed {
+        crate::core_sched::cookies_changed(&[child.raw()]);
     }
 }
 

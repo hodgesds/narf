@@ -16324,6 +16324,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
     }
+    // `copy_process` calls `sched_core_fork` under tasklist_lock, once the child
+    // can be found in all its groups.
+    narf_scheduler::core_sched_fork(narf_scheduler::TaskId(parent_pid), child_tid);
     pending_child.spawn();
     ctx.set_return(SyscallReturn::ok(ret_val));
     const CLONE: u32 = Syscall::Clone.raw();
@@ -19222,6 +19225,8 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     };
     sched_exec_adopt(task, leader);
     let ids = [task, leader].map(narf_scheduler::TaskId);
+    // The thread keeps its core scheduling cookie across the exec.
+    narf_scheduler::core_sched_fork(ids[0], ids[1]);
     if ids
         .iter()
         .any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some())

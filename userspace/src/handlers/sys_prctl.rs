@@ -767,42 +767,53 @@ fn sched_core_share_pid(
             if scope != PIDTYPE_PID {
                 return Err(EINVAL);
             }
-            narf_scheduler::core_sched_share(narf_scheduler::TaskId(task), &[myself]);
+            narf_scheduler::core_sched_share(narf_scheduler::TaskId(task), myself);
             return Ok(());
         }
         _ => {}
     }
-    let members: alloc::vec::Vec<u64> = match scope {
-        PIDTYPE_PID => alloc::vec![task],
-        PIDTYPE_TGID => crate::task::task_ids()
-            .into_iter()
-            .filter(|&member| same_thread_group(member, task))
-            .collect(),
-        _ => {
+    if scope == PIDTYPE_PID {
+        let task = narf_scheduler::TaskId(task);
+        if cmd == PR_SCHED_CORE_CREATE {
+            narf_scheduler::core_sched_create(task);
+        } else {
+            narf_scheduler::core_sched_share(myself, task);
+        }
+        return Ok(());
+    }
+    // A group is listed, checked and changed under one lock, as Linux does under
+    // `tasklist_lock`: a task cloned meanwhile does not escape.
+    let list = |members: &mut alloc::vec::Vec<u64>| -> Result<bool, i64> {
+        if !crate::task::task_ids_into(members) {
+            return Ok(false);
+        }
+        if scope == PIDTYPE_TGID {
+            members.retain(|&member| same_thread_group(member, task));
+        } else {
             let group = read_pgid(process_state_key(task));
-            crate::task::task_ids()
-                .into_iter()
-                .filter(|&member| read_pgid(process_state_key(member)) == group)
-                .collect()
+            members.retain(|&member| read_pgid(process_state_key(member)) == group);
+        }
+        // All of them, or none.
+        if members
+            .iter()
+            .all(|&member| ptrace_may_access(current, member))
+        {
+            Ok(true)
+        } else {
+            Err(EPERM)
         }
     };
-    // All of them, or none.
-    if scope != PIDTYPE_PID
-        && members
-            .iter()
-            .any(|&member| !ptrace_may_access(current, member))
-    {
-        return Err(EPERM);
+    let mut members: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    loop {
+        // Room for all tasks, and for some that are cloned before the lock.
+        let tasks = crate::task::task_ids().len();
+        members.clear();
+        members.reserve(tasks + tasks / 8 + 16);
+        let from = (cmd == PR_SCHED_CORE_SHARE_TO).then_some(myself);
+        if narf_scheduler::core_sched_set_group(from, &mut members, list)? {
+            return Ok(());
+        }
     }
-    let members: alloc::vec::Vec<narf_scheduler::TaskId> =
-        members.into_iter().map(narf_scheduler::TaskId).collect();
-    if cmd == PR_SCHED_CORE_CREATE {
-        narf_scheduler::core_sched_create(&members);
-    } else {
-        debug_assert_eq!(cmd, PR_SCHED_CORE_SHARE_TO);
-        narf_scheduler::core_sched_share(myself, &members);
-    }
-    Ok(())
 }
 
 // ── prctl / sigaltstack remainder (#3812) ───────────────────────────
