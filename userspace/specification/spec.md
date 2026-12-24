@@ -1624,6 +1624,11 @@ at a time. Socket sends and receives (at most 16 MiB per buffer), `move_pages`,
 `bpf` map lookups, the `execve` argument arrays and the imported `pollfd` array
 use a buffer whose allocation can fail with `ENOMEM`.
 
+The `mq_*` calls take a descriptor of a queue from `mq_open(2)` or from a mounted
+mqueue filesystem and go by the access it was opened for: sending needs one open
+for writing and receiving one open for reading, and an `O_PATH` descriptor is no
+queue (`EBADF`). `O_NONBLOCK` is the open file's as well.
+
 The NARF-only `sock_register_buf` and `sock_send_zc` follow io_uring's rules for
 registered buffers. A buffer has a non-null base in the user half and 1 byte to
 1 GiB, else `EFAULT`. A task has at most 16384 (`IORING_MAX_REG_BUFFERS`), else
