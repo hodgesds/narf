@@ -11,6 +11,43 @@ use narf_bus::{
 };
 use narf_capabilities::{Cap, Write};
 
+/// Ring slots of every RX queue in a fixture. Linux's counts (2048 to 8192,
+/// `rx_rfh::CompletionFormat::rx_depth`) post 8 to 32 MiB per queue, and a
+/// fixture has up to three queues, more than a small test guest can spare
+/// late in a boot. The device side below reuses the ring as hardware
+/// does, so the depth bounds only the packets the host has yet to drain. The
+/// Linux depths themselves are covered by the `runtime_tests.rs` ring tests.
+pub(in crate::iwlwifi) const RX_DEPTH: usize = 1024;
+/// Initial write index of such a ring: the posted prefix, in groups of eight.
+pub(in crate::iwlwifi) const RX_FREE_WRITE: u32 = (RX_DEPTH as u32 - 1) & !7;
+
+/// Take the free descriptor in ring slot `index`, as the device does, and
+/// return its buffer tag. The slot is cleared, so that taking it again before
+/// the host has restocked it fails here instead of corrupting a packet.
+///
+/// # Safety
+/// `free` is the live free ring of a fixture queue with `format`, `index` is
+/// inside it, and no host access to the ring runs at the same time.
+unsafe fn take_posted(format: rx_rfh::CompletionFormat, free: *mut u8, index: usize) -> u16 {
+    let size = format.free_size();
+    // SAFETY: the caller guarantees a live ring and an in-bounds slot; the
+    // slots are 8-byte aligned.
+    let tag = unsafe {
+        let slot = free.add(index * size);
+        let tag = u16::from_le(core::ptr::read_volatile(slot.cast::<u16>()));
+        core::ptr::write_bytes(slot, 0, size);
+        tag
+    };
+    // A Qu descriptor is the page address with the tag in its low 12 bits.
+    let tag = if format == rx_rfh::CompletionFormat::Qu {
+        tag & 0x0fff
+    } else {
+        tag
+    };
+    assert!(tag != 0, "fixture RX ring overrun");
+    tag
+}
+
 /// Bounded device-side observation of bytes copied into real command/TX DMA.
 /// Snapshots are recorded only after descriptor/doorbell publication, never
 /// instead of it. No observer is installed on a physical transport.
@@ -111,8 +148,10 @@ impl TxTrace {
                 .iter()
                 .map(|buffer| buffer.as_mut_ptr() as usize)
                 .collect(),
+            free: queue.free.as_mut_ptr() as usize,
             used: queue.used.as_mut_ptr() as usize,
             status: queue.status.as_mut_ptr() as usize,
+            depth: queue.depth as u16,
             next: 0,
             format: queue.format,
         });
@@ -140,9 +179,11 @@ pub(in crate::iwlwifi) struct ReceiveFirmware {
     pub dma: [u64; 3], // actual retained status/free/used DMA identities
     pub free_write: u32,
     buffers: Vec<usize>,
+    free: usize,
     used: usize,
     status: usize,
-    next: u16,
+    depth: u16,
+    next: u16, // ring slot, wrapped to the depth
     format: rx_rfh::CompletionFormat,
 }
 impl ReceiveFirmware {
@@ -154,7 +195,6 @@ impl ReceiveFirmware {
         payload: &[u8],
     ) {
         let index = usize::from(self.next);
-        assert!(index < self.buffers.len() && index < self.free_write as usize);
         assert!(8 + payload.len() <= RX_BUFFER_BYTES);
         let mut header = [0; 8];
         boot_context::put32(&mut header, 0, payload.len() as u32 + 4);
@@ -163,9 +203,11 @@ impl ReceiveFirmware {
         boot_context::put16(&mut header, 6, sequence);
         // SAFETY: the constructor's fixture contract keeps these actual CPU
         // allocation views live and excludes a concurrent host copy. The
-        // posted initial prefix and complete copied extents are checked above.
+        // slot is wrapped to the ring depth, its descriptor names a posted
+        // buffer, and the complete copied extents are checked above.
         unsafe {
-            let buffer = self.buffers[index] as *mut u8;
+            let tag = take_posted(self.format, self.free as *mut u8, index);
+            let buffer = self.buffers[usize::from(tag) - 1] as *mut u8;
             core::ptr::write_bytes(buffer, 0, RX_BUFFER_BYTES);
             core::ptr::copy_nonoverlapping(header.as_ptr(), buffer, 8);
             core::ptr::copy_nonoverlapping(payload.as_ptr(), buffer.add(8), payload.len());
@@ -178,10 +220,10 @@ impl ReceiveFirmware {
                 (self.used as *mut u8)
                     .add(index * self.format.size() + tag_offset)
                     .cast::<u16>(),
-                (self.next + 1).to_le(),
+                tag.to_le(),
             );
             dma_barrier();
-            self.next += 1;
+            self.next = (self.next + 1) & (self.depth - 1);
             core::ptr::write_volatile((self.status as *mut u8).cast::<u16>(), self.next.to_le());
         }
     }
@@ -190,9 +232,11 @@ impl ReceiveFirmware {
 pub(in crate::iwlwifi) struct Firmware {
     _registers: Box<[u32]>,
     buffers: Vec<*mut u8>,
+    free: *mut u8,
     used: *mut u8,
     status: *mut u8,
-    next: u16,
+    depth: u16,
+    next: u16, // ring slot, wrapped to the depth
     format: rx_rfh::CompletionFormat,
 }
 impl Firmware {
@@ -217,12 +261,15 @@ impl Firmware {
     /// returning fewer than64 buffers does not bound notification count to64.
     pub(in crate::iwlwifi) fn inject_packed(&mut self, packets: &[(u8, u8, u16, &[u8])]) {
         let index = usize::from(self.next);
-        assert!(index < self.buffers.len() && !packets.is_empty());
+        assert!(!packets.is_empty());
         // SAFETY: this single-threaded fixture is the sole device-side
         // writer of a still-posted buffer. Injection occurs between future
-        // polls, never during a host copy; all complete extents are checked.
+        // polls, never during a host copy; the slot is wrapped to the ring
+        // depth and all complete extents are checked.
         unsafe {
-            core::ptr::write_bytes(self.buffers[index], 0, RX_BUFFER_BYTES);
+            let tag = take_posted(self.format, self.free, index);
+            let buffer = self.buffers[usize::from(tag) - 1];
+            core::ptr::write_bytes(buffer, 0, RX_BUFFER_BYTES);
             let mut offset = 0;
             for &(command, group, sequence, payload) in packets {
                 assert!(offset + 8 + payload.len() <= RX_BUFFER_BYTES);
@@ -231,10 +278,10 @@ impl Firmware {
                 header[4] = command;
                 header[5] = group;
                 boot_context::put16(&mut header, 6, sequence);
-                core::ptr::copy_nonoverlapping(header.as_ptr(), self.buffers[index].add(offset), 8);
+                core::ptr::copy_nonoverlapping(header.as_ptr(), buffer.add(offset), 8);
                 core::ptr::copy_nonoverlapping(
                     payload.as_ptr(),
-                    self.buffers[index].add(offset + 8),
+                    buffer.add(offset + 8),
                     payload.len(),
                 );
                 offset = (offset + 8 + payload.len()).next_multiple_of(64);
@@ -250,10 +297,10 @@ impl Firmware {
                             },
                     )
                     .cast::<u16>(),
-                (self.next + 1).to_le(),
+                tag.to_le(),
             );
             dma_barrier();
-            self.next += 1;
+            self.next = (self.next + 1) & (self.depth - 1);
             core::ptr::write_volatile(self.status.cast::<u16>(), self.next.to_le());
         }
     }
@@ -285,13 +332,15 @@ pub(in crate::iwlwifi) fn create_for_format(
         },
     };
     let mut mmio = super::super::IwlMmioImpl::new(region, cap);
-    let mut rx = ReceiveQueue::new(format)?;
+    let mut rx = ReceiveQueue::for_queue(format, 0, RX_DEPTH)?;
     rx.publish(&mut mmio)?;
     let firmware = Firmware {
         _registers: registers,
         buffers: rx.buffers.iter().map(DmaBuffer::as_mut_ptr).collect(),
+        free: rx.free.as_mut_ptr(),
         used: rx.used.as_mut_ptr(),
         status: rx.status.as_mut_ptr(),
+        depth: rx.depth as u16,
         next: 0,
         format,
     };
