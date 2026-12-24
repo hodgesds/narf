@@ -1365,6 +1365,9 @@ unsafe fn user_regs_below(top: u64, sp: u64) -> Option<narf_interrupts::Interrup
     use narf_arch::x86_64::trap_frame::TrapFrame;
     use narf_arch::x86_64::user_mode::UserState as X86State;
     const FLAGS_IF: u64 = 1 << 9;
+    // Linux's entry code puts -ENOSYS in `pt_regs.ax` until the call returns
+    // (`PUSH_AND_CLEAR_REGS rax=$-ENOSYS`, `do_int80_emulation`).
+    const AX_IN_SYSCALL: u64 = (-38_i64) as u64;
     let saved_at = |size: usize| {
         let at = top - size as u64;
         (sp <= at || sp > top).then_some(at)
@@ -1380,9 +1383,14 @@ unsafe fn user_regs_below(top: u64, sp: u64) -> Option<narf_interrupts::Interrup
         if t.cs & 3 != 3 {
             return None;
         }
+        let ax = if t.vector == 0x80 {
+            AX_IN_SYSCALL
+        } else {
+            t.rax
+        };
         regs[..20].copy_from_slice(&[
-            t.rax, t.rbx, t.rcx, t.rdx, t.rsi, t.rdi, t.rbp, t.rsp, t.rip, t.rflags, t.cs, t.ss,
-            t.r8, t.r9, t.r10, t.r11, t.r12, t.r13, t.r14, t.r15,
+            ax, t.rbx, t.rcx, t.rdx, t.rsi, t.rdi, t.rbp, t.rsp, t.rip, t.rflags, t.cs, t.ss, t.r8,
+            t.r9, t.r10, t.r11, t.r12, t.r13, t.r14, t.r15,
         ]);
         (t.rip, t.rsp)
     } else {
@@ -1394,7 +1402,7 @@ unsafe fn user_regs_below(top: u64, sp: u64) -> Option<narf_interrupts::Interrup
         }
         // SYSCALL leaves the user's RIP in RCX and its RFLAGS in R11.
         regs[..20].copy_from_slice(&[
-            s.rax,
+            AX_IN_SYSCALL,
             s.rbx,
             s.rip,
             s.rdx,
