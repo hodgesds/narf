@@ -400,6 +400,9 @@ impl PerfEventFile {
             if registered {
                 perf_task_filter_remove(task);
             }
+            if let Some(breakpoint) = &self.breakpoint {
+                breakpoint.disinherit(task);
+            }
         }
         drop(inherited);
         // "Kick perf_poll() for is_event_hup()".

@@ -13,6 +13,18 @@ use core::sync::atomic::AtomicU32;
 pub(super) enum Breakpoint {}
 
 impl Breakpoint {
+    pub(super) fn inherit(&self, _: u64) {
+        match *self {}
+    }
+
+    pub(super) fn disinherit(&self, _: u64) {
+        match *self {}
+    }
+
+    pub(super) fn exec_transfer(&self, _: u64, _: u64) {
+        match *self {}
+    }
+
     pub(super) fn modify(&self, _: &PerfEventAttr, _: &PerfEventAttr) -> Result<(), i64> {
         match *self {}
     }

@@ -6,7 +6,8 @@
 //! debug register reports.
 //!
 //! An event reserves a register when it is opened ([`Slots`]) and gives it back
-//! when it is closed. On each CPU, the breakpoints of the CPU's own events and
+//! when it is closed. It has one for each child that inherited it, until the
+//! child exits ([`Breakpoint::inherit`]). On each CPU, the breakpoints of the CPU's own events and
 //! of the task that runs there are in the CPU's registers ([`INSTALLED`]):
 //! [`on_switch`] puts them there with the task, and [`settle`] wherever an event
 //! was enabled, disabled or changed. The #DB handler counts a hit
@@ -194,11 +195,16 @@ impl Slots {
         if self.taken(task, cpu, cpus, ptrace) >= REGISTERS {
             return Err(ENOSPC);
         }
-        *match task {
-            Some(task) => self.task.entry((task, cpu)).or_insert(0),
-            None => self.cpu.entry(cpu as usize).or_insert(0),
-        } += 1;
+        match task {
+            Some(task) => self.add(task, cpu),
+            None => *self.cpu.entry(cpu as usize).or_insert(0) += 1,
+        }
         Ok(())
+    }
+
+    /// `__reserve_bp_slot` of a breakpoint that is known to fit.
+    fn add(&mut self, task: u64, cpu: i32) {
+        *self.task.entry((task, cpu)).or_insert(0) += 1;
     }
 
     /// `__release_bp_slot`.
@@ -351,11 +357,13 @@ impl Core {
     }
 }
 
-/// The breakpoint of an event, with the register reserved for it.
+/// The breakpoint of an event, with the registers reserved for it.
 pub(super) struct Breakpoint {
     core: Arc<Core>,
-    /// What it was reserved for.
-    task: Option<u64>,
+    /// The tasks that have a register reserved for it: the one that the event was
+    /// opened for, also once that has exited, and the children that inherited it.
+    /// `None` for an event of the CPU `cpu`. Lock order: after [`SLOTS`].
+    tasks: Option<IrqSafeSpinLock<Vec<u64>>>,
     cpu: i32,
     /// `attr.disabled`, which [`Self::modify`] can change.
     disabled: AtomicBool,
@@ -403,6 +411,9 @@ impl Breakpoint {
             cpus: AtomicCpuMask::new(),
         })
         .map_err(|_| ENOMEM)?;
+        let mut tasks = Vec::new();
+        tasks.try_reserve_exact(1).map_err(|_| ENOMEM)?;
+        tasks.extend(task);
         {
             let mut slots = SLOTS.lock();
             let ptrace = crate::ptrace::debugreg::breakpoints();
@@ -412,7 +423,7 @@ impl Breakpoint {
         // Gives the register back if the rest fails.
         let breakpoint = Self {
             core,
-            task,
+            tasks: task.map(|_| IrqSafeSpinLock::new(tasks)),
             cpu,
             disabled: AtomicBool::new(attr.flags & PERF_ATTR_FLAG_DISABLED != 0),
         };
@@ -427,6 +438,55 @@ impl Breakpoint {
             core.id = id;
             core.group = group;
             core.clock = clock;
+        }
+    }
+
+    /// `register_perf_hw_breakpoint` for the copy of the event that the new task
+    /// `child` inherits (`inherit_event`). There is always room: the parent has
+    /// as many, and the breakpoints of a CPU fit beside those of any task
+    /// ([`Slots::busiest_task`]). The parent keeps its own meanwhile.
+    pub(super) fn inherit(&self, child: u64) {
+        let Some(tasks) = &self.tasks else {
+            return;
+        };
+        let mut slots = SLOTS.lock();
+        slots.add(child, self.cpu);
+        tasks.lock().push(child);
+    }
+
+    /// `bp_perf_event_destroy` for the copy of the event that `child` inherited.
+    pub(super) fn disinherit(&self, child: u64) {
+        let Some(tasks) = &self.tasks else {
+            return;
+        };
+        let mut slots = SLOTS.lock();
+        let mut tasks = tasks.lock();
+        if let Some(index) = tasks.iter().position(|&task| task == child) {
+            tasks.swap_remove(index);
+            slots.release(Some(child), self.cpu);
+        }
+    }
+
+    /// The thread `task` execs and is `leader` from now on, whose old thread is
+    /// gone. What an event has reserved for that thread stays until it is closed,
+    /// under the id that nothing has any more.
+    pub(super) fn exec_transfer(&self, task: u64, leader: u64) {
+        let Some(tasks) = &self.tasks else {
+            return;
+        };
+        let mut slots = SLOTS.lock();
+        let mut tasks = tasks.lock();
+        for held in tasks.iter_mut() {
+            let to = if *held == task {
+                leader
+            } else if *held == leader {
+                task
+            } else {
+                continue;
+            };
+            slots.release(Some(*held), self.cpu);
+            slots.add(to, self.cpu);
+            *held = to;
         }
     }
 
@@ -526,7 +586,17 @@ impl Drop for Breakpoint {
             // another list. It counts no more.
             let _ = cross_cpu::cpu_function_call(cpu, remove_here, core);
         }
-        SLOTS.lock().release(self.task, self.cpu);
+        {
+            let mut slots = SLOTS.lock();
+            match &self.tasks {
+                Some(tasks) => {
+                    for &task in tasks.lock().iter() {
+                        slots.release(Some(task), self.cpu);
+                    }
+                }
+                None => slots.release(None, self.cpu),
+            }
+        }
         OPEN.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -900,6 +970,57 @@ fn smoke_perf_breakpoint_slots() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("syscall_abi/perf_breakpoint", smoke_perf_breakpoint_slots);
+
+/// `inherit_event`: a child has a register reserved for each breakpoint that it
+/// inherited until it exits, and after an exec under the id that it then has.
+fn smoke_perf_breakpoint_children() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const PARENT: u64 = 0x7fff_0001;
+    const CHILD: u64 = 0x7fff_0002;
+    const LEADER: u64 = 0x7fff_0003;
+    let attr = PerfEventAttr {
+        type_: PERF_TYPE_BREAKPOINT,
+        flags: PERF_ATTR_FLAG_INHERIT | PERF_ATTR_FLAG_DISABLED,
+        bp_type: narf_linux_perf_uapi::HW_BREAKPOINT_W,
+        bp_addr_or_config1: 0x1000,
+        bp_len_or_config2: 1,
+        ..PerfEventAttr::default()
+    };
+    let room = |task: u64| {
+        let slots = SLOTS.lock();
+        REGISTERS - slots.of_task(task, 0)
+    };
+    let (Ok(first), Ok(second)) = (
+        Breakpoint::open(&attr, Some(PARENT), -1),
+        Breakpoint::open(&attr, Some(PARENT), -1),
+    ) else {
+        return TestResult::Fail("two breakpoints of a task were refused");
+    };
+    first.inherit(CHILD);
+    second.inherit(CHILD);
+    if [PARENT, CHILD].map(room) != [2, 2] {
+        return TestResult::Fail("a child's breakpoints have no registers");
+    }
+    second.exec_transfer(CHILD, LEADER);
+    if [PARENT, CHILD, LEADER].map(room) != [2, 3, 3] {
+        return TestResult::Fail("an exec left a register with the old id");
+    }
+    second.disinherit(LEADER);
+    second.disinherit(PARENT + 0x10);
+    if [PARENT, CHILD, LEADER].map(room) != [2, 3, 4] {
+        return TestResult::Fail("a child that exits does not give up its register alone");
+    }
+    drop(first);
+    drop(second);
+    if [PARENT, CHILD, LEADER].map(room) != [4, 4, 4] {
+        return TestResult::Fail("a closed event left a register reserved");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "syscall_abi/perf_breakpoint",
+    smoke_perf_breakpoint_children
+);
 
 /// The register settings of `arch_build_bp_info`.
 fn smoke_perf_breakpoint_registers() -> narf_kernel_test::TestResult {

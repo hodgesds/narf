@@ -4972,6 +4972,9 @@ pub(crate) fn on_clone(
             if let Some(clock) = &event.software_clock {
                 clock.inherit(child_tid);
             }
+            if let Some(breakpoint) = &event.breakpoint {
+                breakpoint.inherit(child_tid);
+            }
         }
         drop(inherited);
         registry.track(child_tid, event);
@@ -5044,6 +5047,9 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
                 state.tasks.rename(leader, DEAD_TASK);
             }
             state.tasks.rename(task, leader);
+        }
+        if let Some(breakpoint) = &event.breakpoint {
+            breakpoint.exec_transfer(task, leader);
         }
         // A reader of the software clocks sees all of this or nothing.
         let mut inherited = event.inherited_tasks.lock();
@@ -5277,6 +5283,9 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
             inherited.live.swap_remove(index);
             if event.target_task() != u64::MAX && event.registered.load(Ordering::Acquire) {
                 perf_task_filter_remove(tid);
+            }
+            if let Some(breakpoint) = &event.breakpoint {
+                breakpoint.disinherit(tid);
             }
             // "Kick perf_poll() for is_event_hup()".
             exited = true;

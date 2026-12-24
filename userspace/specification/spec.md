@@ -3458,7 +3458,9 @@ and stay 0: NARF emulates no instruction and has no program that writes them.
 Linux's lists of addresses that must not trap. The register is reserved at open
 and given back at close: `ENOSPC` when a CPU's own breakpoints and those of the
 task, ptrace's included, would be more than four on any CPU that the event can be
-on (`max_bp_pinned_slots`). ptrace's breakpoints find the same count, and
+on (`max_bp_pinned_slots`). A child has a register of its own reserved for each
+breakpoint that it inherits, until it exits (`inherit_event`); there is always
+one, since its parent has as many. ptrace's breakpoints find the same count, and
 `ENOSPC`. A hit counts, samples by period with the breakpoint's address as
 `PERF_SAMPLE_ADDR`, and with `sigtrap` raises SIGTRAP before the task goes on; it
 is no SIGTRAP otherwise. `PERF_EVENT_IOC_MODIFY_ATTRIBUTES` changes the address,
