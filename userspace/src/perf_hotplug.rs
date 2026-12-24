@@ -21,6 +21,7 @@
 //!   `__perf_remove_from_context`, `perf_group_detach`.
 //! - `arch/x86/events/core.c`: `x86_pmu_dying_cpu`, `x86_pmu_starting_cpu`,
 //!   `perf_events_lapic_init`.
+//! - `drivers/perf/arm_pmu.c`: `cpu_pm_pmu_notify`, `arm_perf_starting_cpu`.
 
 use super::*;
 
@@ -102,6 +103,18 @@ fn leave_counters(_: u64) -> u64 {
     drop(contexts);
     #[cfg(target_arch = "x86_64")]
     release_orphans(cpu);
+    // `cpu_pm_pmu_notify(CPU_PM_ENTER)`, for a counter that is left without an
+    // event.
+    #[cfg(target_arch = "aarch64")]
+    narf_arch::aarch64::pmu::cpu_pm_enter();
+    0
+}
+
+/// `cpu_pm_pmu_notify(CPU_PM_EXIT)` and `arm_perf_starting_cpu` on this CPU:
+/// what its PMU's registers hold is unknown.
+#[cfg(target_arch = "aarch64")]
+fn reset_pmu(_: u64) -> u64 {
+    narf_arch::aarch64::pmu::cpu_pm_exit();
     0
 }
 
@@ -114,6 +127,9 @@ fn up(cpu: usize) {
     // Its APIC may have forgotten the entry of the overflow interrupt.
     #[cfg(target_arch = "x86_64")]
     PMI_ROUTED_CPUS.clear(cpu, Ordering::Release);
+    // One that does not answer resets its PMU when it comes up.
+    #[cfg(target_arch = "aarch64")]
+    let _ = cross_cpu::cpu_function_call(cpu, reset_pmu, 0);
     DOWN.clear(cpu, Ordering::Release);
     if ACTIVE_PERF_EVENTS.load(Ordering::Acquire) != 0 {
         perf_mux_kick(cpu);

@@ -3811,7 +3811,9 @@ those of its cgroups (`perf_event_exit_cpu`): they are off, leave their context
 and their group for good, keep their count, and count nothing if they are
 enabled again. An event of a task counts again as soon as its task runs, there
 or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
-CPU, the events only pause. An event for a CPU that is down is `ENODEV`.
+CPU, the events only pause. An event for a CPU that is down is `ENODEV`. On
+aarch64 the PMU of a CPU that runs again is reset before any event gets a
+counter there (`cpu_pm_pmu_notify`, `arm_perf_starting_cpu`).
 `time_enabled` advances while the event is enabled and its context is
 switched in (for a task event: only while a tracked task runs; a sleep adds
 nothing) and `time_running` while it owns a counter (`__perf_update_times`);

@@ -7997,6 +7997,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let ops: Arc<dyn FileOps> = file.clone();
     {
         let mut registry = PERF_EVENT_REGISTRY.lock();
+        // "Check if the @cpu we're creating an event for is online", where its
+        // CPU going down cannot come in between.
+        if !has_task && (!online || hotplug::is_down(cpu as usize)) {
+            ctx.set_return(errno_ret(ENODEV));
+            return;
+        }
         // Groups grow under the registry lock only.
         if group_leader
             .as_ref()
@@ -8004,12 +8010,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             .is_some_and(|leader| !leader.group_read_fits(file.attr.read_format))
         {
             ctx.set_return(errno_ret(E2BIG));
-            return;
-        }
-        // "Check if the @cpu we're creating an event for is online", where its
-        // CPU going down cannot come in between.
-        if !has_task && (!online || hotplug::is_down(cpu as usize)) {
-            ctx.set_return(errno_ret(ENODEV));
             return;
         }
         // Publish registry membership and the fast-path gate as one serialized
