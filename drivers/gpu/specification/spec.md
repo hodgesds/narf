@@ -617,6 +617,34 @@ on, as Linux's `intel_atomic_commit_tail` does for an inactive crtc
   `DisplayResourceUnavailable` before the PLL, the DDI or the transcoder.
 - No connector `DPMS` property is exposed.
 
+### Intel display tasks on more than one CPU
+
+No Intel task needs the boot CPU: the hotplug drain, the Gen9 service task,
+the GT owners, the display commit worker, the DC-state re-entry, the VDD-off
+and backlight workers run on any CPU. What kept them apart:
+
+- One external-output pass at a time (`intel_gpu::external_pass`, Linux's
+  `mode_config.mutex`): the hotplug drains, the GT owner's external service,
+  the out-of-band detection, the Type-C bridge's enter and exit, and the
+  panel's suspend and relight. It is taken before the KMS owner. A periodic
+  pass that finds it held skips its round; the detection and the retirement
+  before suspend wait for it; a synchronous caller waits at most 1 s and then
+  reports `NotReady` or `Busy`.
+- A caller without a next round takes the KMS owner through
+  `Device::legacy_wait`, which waits at most 100 ms for another CPU's short
+  hold instead of failing a resume or losing a hotplug event.
+- Every read-modify-write of `PP_CONTROL` holds `PP_CONTROL_LOCK` (Linux
+  `pps.mutex`): the panel power target, the backlight gate and the forced VDD
+  share that register.
+- `FBIOBLANK` transitions run one at a time and each applies the last request.
+- The DPCD backlight's power steps wait at most 100 ms for the worker's
+  conversation.
+
+`drivers/gpu/intel_gpu` `smoke_external_pass_runs_alone`,
+`drivers/gpu/intel_dp_aux` `smoke_vdd_worker_keeps_a_newer_force` and
+`drivers/gpu/intel_gpu_aux`
+`smoke_intel_aux_backlight_power_step_waits_for_the_worker` cover it.
+
 ### Meteor/Arrow, Lunar and Panther Lake external DP SST, Type-C and hotplug
 
 `intel_gpu_xelpg_external` owns at most one external DisplayPort SST route on
@@ -13536,8 +13564,9 @@ system workqueues do; the IH drains and fence routers are irq threads of
 their vector. What the tasks share is behind the platform's `OWNER` mutex,
 the SMU, IH-service and placement mutexes or IRQ-safe locks, and a worker
 started on demand is claimed by a swap or under its queue's lock. A worker
-that ends gives its claim back with a swap (or under the lock) before it
-looks for late work. A lease or a buffer is dropped with the IRQ-safe queue
+that ends gives its claim back, then looks once more: under the lock that
+the requester filled the queue with, or, where flags alone carry the request,
+with a swap on both sides. A lease or a buffer is dropped with the IRQ-safe queue
 locks released. The hang detector of an earlier owner neither registers for
 nor consumes an emitted job (`amdgpu_navi22_tdr`: its epoch is checked under
 the waker's lock).
