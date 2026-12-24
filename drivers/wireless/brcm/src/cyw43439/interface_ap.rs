@@ -641,6 +641,7 @@ impl<R: Fullmac + 'static> Device<R> {
             original
                 .publish(|| {
                     if starting {
+                        self.lifecycle.worked.store(true, Ordering::Release);
                         *self.lifecycle.ap.events.lock() = event;
                         self.closing.store(false, Ordering::Release);
                         self.ap_carrier(true);

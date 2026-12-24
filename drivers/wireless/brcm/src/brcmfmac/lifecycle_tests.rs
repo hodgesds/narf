@@ -306,6 +306,65 @@ kernel_test_in!(
     smoke_brcmf_reset_failures_stay_terminal_or_pinned
 );
 
+/// The reset budget counts generations in a row that never worked: one that
+/// completed a scan or an association starts it again, and a function whose
+/// budget is spent without either stays down with its mappings freed.
+fn smoke_brcmf_working_generation_restarts_the_reset_budget() -> TestResult {
+    for join in [true, false] {
+        let harness = match Harness::new(6, false, false) {
+            Ok(harness) => harness,
+            Err(error) => return TestResult::Fail(error),
+        };
+        let worked = if join {
+            harness.associate(false)
+        } else {
+            harness.scan()
+        };
+        if let Err(error) = worked {
+            return TestResult::Fail(error);
+        }
+        harness.bus.fwhalt();
+        harness.device.drain();
+        let generation = Generation::with_publisher(harness.device.clone(), publisher());
+        generation.spend_resets_for_test();
+        if drive_reset_model(generation.recover()).is_err()
+            || generation.resets() != 1
+            || generation.current().is_none()
+        {
+            return TestResult::Fail("a card that had worked was retired");
+        }
+        harness.bus.d3_ack(true);
+        if narf_scheduler::block_on(generation.remove()) != Removal::Reclaimed {
+            return TestResult::Fail("reset generation was not reclaimed on removal");
+        }
+        restore(&harness);
+    }
+    let harness = match Harness::new(6, false, false) {
+        Ok(harness) => harness,
+        Err(error) => return TestResult::Fail(error),
+    };
+    harness.bus.fwhalt();
+    harness.device.drain();
+    let generation = Generation::with_publisher(harness.device.clone(), publisher());
+    generation.spend_resets_for_test();
+    if drive_reset_model(generation.recover()).is_ok()
+        || generation.resets() != 0
+        || generation.current().is_some()
+    {
+        return TestResult::Fail("a card that never worked was reset without bound");
+    }
+    let (allocated, dropped) = harness.bus.mappings();
+    if allocated != dropped {
+        return TestResult::Fail("spent budget kept the stopped generation's mappings");
+    }
+    restore(&harness);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac/station",
+    smoke_brcmf_working_generation_restarts_the_reset_budget
+);
+
 /// Cold resume (Linux v7.2 `brcmf_pcie_pm_leave_D3` with `INTMASK` == 0):
 /// the D3-suspended dongle lost power, so the firmware is gone. Resume
 /// performs the remove + probe equivalent: dead stop, reset, fresh download

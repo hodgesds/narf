@@ -466,6 +466,45 @@ kernel_test_in!(
     smoke_cyw_f2_bounded_events_and_bad_packets
 );
 
+/// The packet inside a well-formed BDC header is its sender's choice and
+/// never ends the session; the packets around it are delivered.
+fn smoke_cyw_f2_packet_content_never_ends_the_session() -> TestResult {
+    let mut runtime = Runtime::new(Bus::default());
+    let good = ethernet();
+    // An 802.3 length frame: a bridge's spanning-tree packet over LLC.
+    let mut bridge = vec![1, 0x80, 0xc2, 0, 0, 0, 2, 6, 7, 8, 9, 10, 0, 0x26];
+    bridge.extend_from_slice(&[0x42; 0x26]);
+    // A full-size packet that kept its 802.1Q tag.
+    let mut tagged = good[..12].to_vec();
+    tagged.extend_from_slice(&[0x81, 0, 0, 5, 8, 0]);
+    tagged.resize(1518, 0xa5);
+    // The firmware's own event EtherType as an ordinary packet.
+    let mut event = good.clone();
+    event[12..14].copy_from_slice(&[0x88, 0x6c]);
+    let packets = [bridge, tagged, event, good[..13].to_vec(), good.clone()];
+    for (sequence, packet) in packets.iter().enumerate() {
+        let mut data = vec![0x20, 0, 0, 0];
+        data.extend_from_slice(packet);
+        runtime.transport.as_mut().unwrap().rx.push_back(frame(
+            sequence as u8,
+            CHANNEL_DATA,
+            8,
+            &data,
+        ));
+    }
+    if runtime.poll() != Ok(packets.len()) || runtime.is_failed() {
+        return TestResult::Fail("packet content ended a healthy session");
+    }
+    if runtime.pop_data() != Some(good) || runtime.pop_data().is_some() {
+        return TestResult::Fail("ordinary packet lost, or a refused one delivered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/runtime",
+    smoke_cyw_f2_packet_content_never_ends_the_session
+);
+
 fn vif_event_body(event_type: u32, if_idx: u8, bsscfg_idx: u8) -> Vec<u8> {
     let mut bytes = event_body();
     let e = &mut bytes[4..];
