@@ -1554,9 +1554,12 @@ ring or a read that drains it publishes the level without waking anyone; any
 other transfer by a caller that did not block makes no wake call and takes no
 lock. A caller that blocked earlier in the syscall relays one exclusive waiter
 on its own side while work remains (`wake_next_reader`/`wake_next_writer`).
-Callers that may have re-executed after a park pass `slept = true`. Wakes are
-plain targeted wakes for every size: like Linux's `WF_SYNC` pipe wakeup with
-`NEXT_BUDDY` off, they never ask the scheduler to preempt the waker.
+Callers that may have re-executed after a park pass `slept = true`. The wake of
+the peer on an empty or full edge is a synchronous one (`WF_SYNC`) for every
+size, issued through `narf_scheduler::SyncWakes` once the locks of the pipe are
+released, so that the scheduler can place the peer; relays are plain targeted
+wakes. Like Linux's with `NEXT_BUDDY` off, none asks the scheduler to preempt the
+waker.
 `FifoShared::publish_transfer` uses these rules for named FIFOs; open and final
 close wake every affected blocker.
 

@@ -2962,11 +2962,12 @@ kernel_test_in!(
 /// A synchronous wake that is not affine, here because the waker's CPU has
 /// other work, is an ordinary wake: a partner whose own CPU is busy goes to an
 /// idle one (Linux `select_idle_sibling`). It used to stay behind its CPU's
-/// running task.
+/// running task. The wake comes from a wait queue, as that of a pipe does: its
+/// lock masks interrupts, and the wake is placed all the same.
 fn smoke_scheduler_sync_wake_finds_an_idle_cpu() -> TestResult {
     reset_probes();
     if !narf_arch::interrupts_enabled() {
-        return TestResult::Skip("a wake with interrupts masked is not placed");
+        return TestResult::Skip("a caller with interrupts masked places no wake");
     }
     let aps = live_aps();
     if aps.is_empty() {
@@ -2989,8 +2990,16 @@ fn smoke_scheduler_sync_wake_finds_an_idle_cpu() -> TestResult {
         let waker = waker.clone();
         crate::spawn_with_spec(
             async move {
+                const READABLE: u32 = 1;
                 crate::publish_runnable_peer(me, true);
-                crate::wake_urgent_task(&waker, id.raw());
+                let queue = narf_lib::readiness::Readiness::new(0);
+                let _ = queue.arm_exclusive(id.raw(), READABLE, &waker);
+                let mut wakes = crate::SyncWakes::new();
+                let _ =
+                    queue.set_event_with_exclusive_wake(READABLE, 0, READABLE, |task, waker| {
+                        wakes.add(task, waker)
+                    });
+                drop(wakes);
             },
             TaskSpec {
                 affinity: Affinity::pinned(CpuId(me as u32)),

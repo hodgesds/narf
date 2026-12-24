@@ -482,6 +482,14 @@ cache with the waker's, Linux `select_idle_sibling` leaves the wakee there. NARF
 moves it, because a waker that blocks then switches to it directly, with no IPI
 and no idle exit. Once the pair is co-located, the existing bounded local
 direct path may handle later exchanges.
+
+The wait-queue locks of pipes and sockets mask interrupts, and a wake with
+interrupts masked is not placed on an idle CPU (§3.3). Such a provider therefore
+collects the waiter it selected in `SyncWakes` and wakes it when its locks are
+gone, as Linux's `wake_q_add` and `wake_up_q` do. The waker cannot be preempted
+in between, because nobody else wakes a waiter that was taken off its queue. A
+provider that is called with interrupts masked already wakes in place.
+
 `wake_on` stores a one-shot destination in the task's `WakeCell` and then
 wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
 runnable `enqueue_on` (the activation of its staged wake, or wake

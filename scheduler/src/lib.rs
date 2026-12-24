@@ -113,6 +113,7 @@ pub mod psi;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
+mod sync_wakes;
 mod task_mm;
 mod topology;
 pub mod tunables;
@@ -188,6 +189,7 @@ pub use steal::{
     set_default_steal_policy, LlcAwareSteal, NumaAwareSteal, Pick2Steal, RandomSteal, Steal,
     StealError, StealStrategy,
 };
+pub use sync_wakes::SyncWakes;
 pub use topology::{
     current, sched_clear_itmt_support, sched_set_itmt_core_prio, sched_set_itmt_support,
     ActivePush, CpuView, SchedTopology, ACTIVE_BALANCE_TRIES, MAX_CPUS,
@@ -8849,6 +8851,10 @@ unsafe fn wake_by_ref_raw(data: *const ()) {
 /// pipe wake. A waiter that does not come is woken like any other
 /// ([`try_sync_wake_affine`]). Foreign/test wakers retain ordinary
 /// `wake_by_ref` behavior.
+///
+/// With interrupts masked a waiter that does not come stays on its CPU
+/// ([`wake_place_and_kick`]). A provider that selects the waiter under its lock
+/// collects it in [`SyncWakes`] and wakes it after the lock.
 pub fn wake_urgent_task(waker: &Waker, expected_task: u64) {
     if expected_task != 0 && core::ptr::eq(waker.vtable(), &TASK_VTABLE) {
         // SAFETY: vtable identity proves `data` is the live WakeCell pointer
