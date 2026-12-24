@@ -1883,24 +1883,10 @@ impl State {
                         continue;
                     }
                     let qos = frame.bytes().get(24..26);
-                    // The session that released the frame may have ended since.
-                    let live_ba = ordered;
                     let aggregate = frame.bytes().first() == Some(&0x88)
                         && qos.is_some_and(|q| q[0] & 0x80 != 0);
                     if frame.bytes().first() == Some(&0x88)
-                        && (!self.data_profile.qos
-                            || if self.ht.is_some() {
-                                qos.is_none_or(|q| {
-                                    q[0] & 0x10 != 0
-                                        || q[1] != 0
-                                        || q[0] & 0x60 != 0 && !(live_ba && q[0] & 0x60 == 0x60)
-                                })
-                            } else if self.data_profile.acs != 0 {
-                                // N2xQ: any TID0..7 with normal ack.
-                                qos.is_none_or(|q| q[0] & 0xf8 != 0 || q[1] != 0)
-                            } else {
-                                qos != Some(&[0, 0])
-                            })
+                        && (!self.data_profile.qos || qos.is_none())
                     {
                         continue;
                     }
@@ -1931,11 +1917,8 @@ impl State {
                             if !s.port_open() {
                                 continue;
                             }
-                            if live_ba && qos.is_some_and(|q| q[0] & 0x60 == 0x60) {
-                                s.receive_amsdu_block_ack(&frame)?
-                            } else {
-                                s.receive_amsdu(&frame)?
-                            }
+                            let any = narf_wireless::packet_key::AmsduAdmission::any();
+                            s.receive_amsdu_with(&frame, any)?.map(|r| r.frames)
                         } else if b[1] & 0x40 == 0 {
                             narf_wireless::amsdu::decode(
                                 &b[26..],
@@ -1968,7 +1951,6 @@ impl State {
                                     self.own,
                                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                     self.data_profile.qos,
-                                    self.ht.is_some() || self.data_profile.acs != 0,
                                 ) {
                                     self.last_peer = now;
                                     if self.received.len() == RECEIVE_OUTPUTS {
@@ -2007,7 +1989,6 @@ impl State {
                             self.own,
                             self.peer.as_ref().map(|p| p.bss.bssid).unwrap_or([0; 6]),
                             self.data_profile.qos,
-                            self.ht.is_some() || self.data_profile.acs != 0,
                         )
                     }) {
                         self.last_peer = now;
@@ -3436,29 +3417,16 @@ pub(super) fn admitted(frame: &[u8], own: [u8; 6]) -> bool {
         )
 }
 fn ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
-    ethernet_profile(frame, own, peer, false, false)
+    ethernet_profile(frame, own, peer, false)
 }
-fn ethernet_profile(
-    frame: &[u8],
-    own: [u8; 6],
-    peer: [u8; 6],
-    qos: bool,
-    ht: bool,
-) -> Option<Vec<u8>> {
-    let header = if frame.first() == Some(&0x88)
-        && qos
-        && frame.get(24..26).is_some_and(|q| {
-            q[1] == 0
-                && if ht {
-                    q[0] & 0x90 == 0 && matches!(q[0] & 0x60, 0 | 0x60)
-                } else {
-                    q[0] == 0
-                }
-        }) {
-        26
-    } else {
-        24
-    };
+fn ethernet_profile(frame: &[u8], own: [u8; 6], peer: [u8; 6], qos: bool) -> Option<Vec<u8>> {
+    // mac80211 reads only the TID and the A-MSDU bit of QoS Control.
+    let header =
+        if frame.first() == Some(&0x88) && qos && frame.get(24).is_some_and(|q| q & 0x80 == 0) {
+            26
+        } else {
+            24
+        };
     if !(header + 8..=header + 1508).contains(&frame.len())
         || frame[0] != if header == 26 { 0x88 } else { 8 }
         || frame[1] & 0xc7 != 2

@@ -414,12 +414,11 @@ impl<T> Owner<T> {
             || b[4..10] != own && b[4] & 1 == 0
             || b[10..16] != ap
             || b[22] & 15 != 0
-            || !matches!(b[24] & 0x70, 0 | 0x60)
-            || b[25] != 0
         {
             return Route::Drop;
         }
-        if b[4] & 1 != 0 {
+        // Group and No Ack frames have no place in the session's order.
+        if b[4] & 1 != 0 || b[24] & 0x60 == 0x20 {
             return Route::Pass;
         }
         let tid = b[24] & 15;

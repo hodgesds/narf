@@ -222,6 +222,9 @@ fn composition(protected: bool, wmm: bool, narrow: bool) -> Result<(), &'static 
         b"C21 N21L native downlink",
     );
     let wire = e.h.peer.lock().downlink(&down)?;
+    // mac80211 reads only the TID and the A-MSDU bit of QoS Control. On a
+    // protected link the TID is part of the MIC and a packet number passes once.
+    let passed = if wmm && !protected { 4 } else { 1 };
     if wmm {
         for (a, b) in [(1, 0), (0x80, 0), (0x20, 0), (0, 1)] {
             let mut bad = wire.clone();
@@ -239,7 +242,7 @@ fn composition(protected: bool, wmm: bool, narrow: bool) -> Result<(), &'static 
     }
     e.h.port.0.lock().packet_model.receive(&wire, false, false);
     e.h.pump();
-    if e.h.received().iter().filter(|b| *b == &down).count() != 1 {
+    if e.h.received().iter().filter(|b| *b == &down).count() != passed {
         return Err("C21 raw QoS/RX/CCMP failed or unsupported TID consumed valid PN");
     }
     if protected {

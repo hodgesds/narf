@@ -1724,7 +1724,12 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         let batch = if let Some(security) = &mut self.security {
                             // Linux looks at the Ack Policy only to choose
                             // between reordering and plain delivery.
-                            security.receive_amsdu_block_ack(&frame).ok().flatten()
+                            let any = narf_wireless::packet_key::AmsduAdmission::any();
+                            security
+                                .receive_amsdu_with(&frame, any)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.frames)
                         } else if frame.bytes()[1] & 0x40 == 0 {
                             narf_wireless::amsdu::decode(
                                 &frame.bytes()[26..],
@@ -2537,7 +2542,8 @@ fn ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
     let h = if frame.first() == Some(&0x88) { 26 } else { 24 };
     if !(h + 8..=h + 1508).contains(&frame.len())
         || !matches!(frame[0], 8 | 0x88)
-        || h == 26 && (!matches!(frame[24] & 0xf0, 0 | 0x60) || frame[25] != 0)
+        // mac80211 reads only the TID and the A-MSDU bit of QoS Control.
+        || h == 26 && frame[24] & 0x80 != 0
         || frame[1] & 0xc7 != 2
         || frame[22] & 15 != 0
         || frame[10..16] != peer

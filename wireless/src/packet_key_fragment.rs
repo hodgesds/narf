@@ -80,7 +80,8 @@ fn shape(header: &[u8]) -> Result<Shape, Error> {
         return Err(Error::Header);
     }
     if header[0] == 0x88 {
-        if header.len() != 26 || header[24] & 0xf0 != 0 || header[25] != 0 {
+        // mac80211 reads only the TID and the A-MSDU bit of QoS Control.
+        if header.len() != 26 || header[24] & 0x80 != 0 {
             return Err(Error::Header);
         }
         Ok(Shape {
@@ -336,7 +337,7 @@ impl Reassembly {
             return Err(Error::Header);
         }
         let index = if header[0] == 0x88 {
-            if header.len() != 26 || header[24] & 0xf0 != 0 || header[25] != 0 {
+            if header.len() != 26 || header[24] & 0x80 != 0 {
                 return Err(Error::Header);
             }
             usize::from(header[24] & 15)

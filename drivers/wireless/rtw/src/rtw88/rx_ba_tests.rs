@@ -311,10 +311,11 @@ pub(super) fn original_amsdu<F: Fixture>() -> Result<(), &'static str> {
     let retired = ht::aggregate_block_ack(&f, &expected, 4, 7, 3)?;
     f.inject(&retired, 19, 0);
     f.pump();
-    if !f.received().is_empty() {
-        return Err("BlockAck aggregate admitted without a live recipient agreement");
+    // mac80211 looks at the Ack Policy only to order the frame.
+    if f.received() != expected {
+        return Err("BlockAck aggregate lost without a live recipient agreement");
     }
-    let standalone = ht::aggregate_sequence(&f, &expected, 4, 7, 3)?;
+    let standalone = ht::aggregate_sequence(&f, &expected, 5, 7, 4)?;
     f.inject(&standalone, 19, 0);
     f.pump();
     if f.received() != expected {

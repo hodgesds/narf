@@ -2432,14 +2432,13 @@ impl State {
                             && b[10..16] == peer
                             && b[16..22] != [0; 6]
                             && b[16] & 1 == 0
-                            && b[24] & 0x10 == 0
-                            && b[25] == 0
                         {
                             let decoded = if let Some(s) = &mut self.security {
                                 if !s.port_open() {
                                     None
                                 } else {
-                                    s.receive_amsdu_block_ack(&frame)?
+                                    let any = narf_wireless::packet_key::AmsduAdmission::any();
+                                    s.receive_amsdu_with(&frame, any)?.map(|r| r.frames)
                                 }
                             } else if b[1] & 0x40 == 0 {
                                 narf_wireless::amsdu::decode(
@@ -3610,7 +3609,8 @@ fn ethernet(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Vec<u8>> {
     }
     let offset = if frame[0] == 0x88 {
         let qos = frame.get(24..26)?;
-        if qos[0] & 0xe0 != 0 || qos[1] != 0 {
+        // mac80211 reads only the TID and the A-MSDU bit.
+        if qos[0] & 0x80 != 0 {
             return None;
         }
         26 + if frame[1] & 0x80 != 0 { 4 } else { 0 }

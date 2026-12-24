@@ -108,9 +108,9 @@ pub(super) fn data(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<(u8, u16)> {
         || b[16] & 1 != 0
         || b[16..22] == [0; 6]
         || b[22] & 15 != 0
-        || b[25] != 0
-        || b[24] & 0x10 != 0
-        || !matches!(b[24] & 0x60, 0 | 0x60)
+        // No Ack frames are not in the session's order
+        // (ieee80211_rx_reorder_ampdu).
+        || b[24] & 0x60 == 0x20
         || b[24] & 15 >= 8
     {
         return None;

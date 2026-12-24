@@ -756,12 +756,7 @@ fn receive_inner(
     if fc & 0x8403 != 0 || bytes[22] & 15 != 0 {
         return Ok(None);
     }
-    let qos = ht
-        && (fc >> 2) & 3 == 2
-        && fc & 0x03f0 == 0x0280
-        && bytes.len() >= 28
-        && (bytes[24] & 0x70 == 0 || ba && bytes[24] & 0x70 == 0x60)
-        && bytes[25] == 0;
+    let qos = ht && (fc >> 2) & 3 == 2 && fc & 0x03f0 == 0x0280 && bytes.len() >= 28;
     // Only the distinct S entry admits a native plaintext AP Null that
     // can finish a PS-Poll wait. It never supplies DATA/crypto authority;
     // Radio still requires exact current own/AP identities and pending wait.
