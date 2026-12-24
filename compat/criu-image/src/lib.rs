@@ -6,7 +6,10 @@
 //! ([`executor`]), executes the mapped-file seams against a real
 //! OS binding ([`mapped_exec`]: open/identity-verify/map/populate,
 //! ghost materialisation, shared write-through vs file-private COW
-//! overlay, unwind), and builds the restorer blob's sigreturn frame
+//! overlay, unwind), executes the socket seams the same way
+//! ([`socket_exec`]: create at the exact fd, v6only, bind,
+//! sockname verification, listen, recorded shutdown, unwind),
+//! and builds the restorer blob's sigreturn frame
 //! ([`restorer`]). Fork/stdio/signals/resume integration is the
 //! remaining #4157 backend, so the crate alone still resumes no
 //! process by itself.
@@ -50,6 +53,7 @@ pub mod restore;
 pub mod restore_order;
 pub mod restore_seams;
 pub mod restorer;
+pub mod socket_exec;
 pub mod sockets;
 pub mod tree_restore;
 
