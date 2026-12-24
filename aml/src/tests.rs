@@ -2300,6 +2300,18 @@ fn smoke_aml_gpe_install_aml_handlers() -> TestResult {
     if crate::gpe::handler_count() != 2 {
         return TestResult::Fail("handler_count() should be 2");
     }
+    // What the SCI handler goes by: the method's name gives the trigger, a
+    // native handler clears the GPE itself, an unknown GPE counts as level.
+    use narf_acpi::gpe_wake::GpeDispatch;
+    let kinds = [0x01, 0x0F, 0x44].map(crate::gpe::dispatch_kind);
+    if kinds != [GpeDispatch::Level, GpeDispatch::Edge, GpeDispatch::Level] {
+        return TestResult::Fail("dispatch_kind must follow the _Lxx / _Exx name");
+    }
+    crate::gpe::register_native_handler(0x01, |_| {});
+    if crate::gpe::dispatch_kind(0x01) != GpeDispatch::Raw {
+        return TestResult::Fail("a native handler must be dispatched raw");
+    }
+    crate::gpe::__reset_for_test();
     TestResult::Pass
 }
 kernel_test_in!("aml", smoke_aml_gpe_install_aml_handlers);

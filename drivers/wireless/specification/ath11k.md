@@ -102,14 +102,48 @@ rings each 25 ms slice, counting events that arrived without an MSI.
 After mission mode the runtime keeps servicing the controller
 (`MhiController::service`, through `QrtrPipe::service` from
 `QmiFw::service`): on an MHI MSI (`MhiBus::irqs_pending`) at the next
-runtime pass, else every 100 ms — the intvec handler (SYS_ERR, RDDM),
-the control ring (M0, M1 → M2 + MHI_CB_IDLE, M3, EE events, command
-completions) and IPCR. `status_cb` is ath11k's
+runtime pass, else every 100 ms — the control ring (M0, M1 → M2 +
+MHI_CB_IDLE, M3, EE events, command completions), IPCR and, only when
+`irq[0]` was taken, the intvec handler (SYS_ERR, RDDM).
+
+MHI register reads follow Linux. The rings are host memory and may be
+polled; MHISTATUS and `BHI_EXECENV` are device registers, and Linux
+notes that reading them in M2 can hang the system
+(`ath11k_pci_start`). They are read for a taken `irq[0]`
+(`mhi_intvec_threaded_handler`), never by the periodic service. A
+SYS_ERR state change event is handled from the event alone, as
+`mhi_process_ctrl_ev_ring` does. The one poll is inside
+`sync_power_up`, where ASPM is off and MSI delivery is not proven yet.
+A wake from M2 waits for the M0 state change on the control ring:
+`MhiController::device_get_sync` by processing it, `DevWake::device_get_sync`
+(the synchronous register accessors) by looking at the unprocessed
+elements, which it leaves for the controller. With the reads fixed,
+`pci::aspm_restore` puts ASPM back with one vector per user, as Linux does.
+With one shared vector every CE / DP interrupt counts as `irq[0]`, so ASPM
+stays off.
+
+A lost `irq[0]` is not worked around, as in Linux: a crash reported only
+through it stays unseen until the radio is powered down. Until SYS_ERR is
+seen, M0 / M1 / M3 changes, command completions and an RDDM event on the
+control ring are still found by the ring poll. In SYS_ERR_DETECT the rings
+are no longer processed (`MHI_EVENT_ACCESS_INVALID`), so only `irq[0]` can
+report RDDM. The interrupt is reliable by
+construction: the pending bit is latched until the owner takes it, and the
+device raises the MHI vectors (`BHI_INTVEC` 0, the event contexts'
+`msivec` 1 and 2) from the message in its own MSI capability, which is
+correct under interrupt remapping whatever data the host gives to the CE
+and DP rings. The remapping entries of the block are consecutive and
+aligned to its size.
+
+`status_cb` is ath11k's
 `ath11k_mhi_op_status_cb`: EE_RDDM (intvec with the EE already RDDM
 while `mhi_is_active`, or the RDDM EE event) queues `reset_work` unless
 the previous reason was EE_RDDM. An RDDM-capable controller does not
-reset on the earlier SYS_ERROR indication: it waits for the RDDM event,
-including a second interrupt that races the PM-state transition. SYS_ERROR
+reset on the earlier SYS_ERROR indication: it waits for RDDM, normally a
+second interrupt taken in SYS_ERR_DETECT. An interrupt that finds SYS_ERR
+moves the host to SYS_ERR_DETECT first, also when the EE already reads
+RDDM, so a register access before the power-down fails its wake at once
+instead of waiting for an M0 that never comes. SYS_ERROR
 itself is only logged by `status_cb`, as ath11k does; without an RDDM image
 (its allocation failed) the MHI core's `mhi_pm_sys_error_transition`
 calls back, moves to SYS_ERR_PROCESS (so a further SYS_ERR interrupt cannot
@@ -794,7 +828,8 @@ never replace it),
   for callers that wait outside the core (the runtime ports).
 - `QmiFw::service() -> Option<FwNotice>` (default none; `Wlfw`: MHI
   service + QRTR pump + late indications) and `irq_pending()` — the
-  runtime calls it on the transport's interrupt or every 100 ms.
+  runtime calls it on the transport's interrupt or every 100 ms. The
+  periodic call reads no device register (§2.3).
   `FwNotice`: `Reset(MhiNotify)` (`reset_work`), `ServerExit`
   (`ATH11K_QMI_EVENT_SERVER_EXIT`), `Restart` (FW_INIT_DONE with
   REGISTERED → `restart_work`). `QmiFw::collect_crash_dump()` is a default
@@ -2963,10 +2998,12 @@ RF acceptance must come from real platform inputs, never this inventory.
   ready is the bring-up case; the shadow registers the hot path writes are
   below 0xFE0. Deliberate difference: the accessor is synchronous and cannot
   run the MHI event worker, so in host M2 it waits (≤ `timeout_ms`, 1 ms
-  steps) for the device's own `MHISTATUS` to read M0 rather than for the
-  host `pm_state`, which the controller's next service pass updates; in
-  DISABLE / POR / M3 (no runtime PM in NARF) the wakeup fails at once with
-  `-EIO` where Linux would time out.
+  steps) for the M0 state change to appear on the control event ring in host
+  memory, or for the host `pm_state`, which the controller's next service
+  pass updates from that event. A SYS_ERR event, or SYS_ERR read once for a
+  pending `irq[0]`, ends the wait with `-EIO`. In DISABLE / POR / M3 (no
+  runtime PM in NARF) the wakeup fails at once with `-EIO` where Linux would
+  time out.
 - CE ↔ HTC wiring (decided, `core.rs`): RX by the pipe's `recv_cb`
   (HTC handler for CE1/CE2, HTT T2H straight from CE5); TX on the
   endpoint's `ul_pipe` with `transfer_id = eid`, credits reverted when

@@ -149,6 +149,13 @@ pub(super) struct Device<T: Hif + HostMemory + HttMemory> {
     policy: Policy,
     up: AtomicBool,
     closed: AtomicBool,
+    /// Counts `reopen`, under `publication`: what began before a teardown has
+    /// no part in the association after it.
+    epoch: AtomicU64,
+    /// `closed` for good: something other than the association failed.
+    ended: AtomicBool,
+    /// A lost link's network is still retained: the worker joins it again.
+    rejoin: AtomicBool,
     retired: AtomicBool,
     publication: IrqSafeSpinLock<()>,
     #[cfg(any(test, feature = "kernel-test"))]
@@ -200,8 +207,28 @@ struct Attempt<'a> {
     device: &'a dyn HostClose,
     armed: bool,
 }
+/// A station operation: dropped or failed, it closes the association only,
+/// and only the one of its own `epoch`.
+struct StationAttempt<'a> {
+    device: &'a dyn HostClose,
+    epoch: u64,
+    armed: bool,
+}
 trait HostClose: Sync {
+    /// The end of this radio generation: only a full reset follows.
     fn close(&self);
+    /// The end of the association: its teardown follows, and the radio is
+    /// used again if firmware confirms that.
+    fn close_station(&self);
+    /// `close_station`, unless the radio was opened again since `epoch`.
+    fn close_station_since(&self, epoch: u64);
+}
+impl Drop for StationAttempt<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.device.close_station_since(self.epoch);
+        }
+    }
 }
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
@@ -218,6 +245,10 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> HostClose for Device<T> {
         if let Some(wdev) = wdev {
             wdev.withdraw();
         }
+        self.ended.store(true, Ordering::Release);
+        self.close_station();
+    }
+    fn close_station(&self) {
         {
             let _publication = self.publication.lock();
             self.closed.store(true, Ordering::Release);
@@ -225,8 +256,22 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> HostClose for Device<T> {
         }
         self.kick();
     }
+    fn close_station_since(&self, epoch: u64) {
+        {
+            let _publication = self.publication.lock();
+            if self.epoch() != epoch {
+                return;
+            }
+            self.closed.store(true, Ordering::Release);
+            self.publish_link(None);
+        }
+        self.kick();
+    }
 }
 impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
     pub(super) fn new(
         name: &str,
         mac: [u8; 6],
@@ -324,6 +369,9 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             policy,
             up: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
+            rejoin: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             publication: IrqSafeSpinLock::new(()),
             #[cfg(any(test, feature = "kernel-test"))]
@@ -438,7 +486,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         }
         if !radio.scan_in_progress() {
             if radio.failed_station_pending() {
-                self.close();
+                self.close_station();
                 radio.retire_station_receive();
                 self.state.lock().await.clear();
                 return Err(Error::Failed);
@@ -448,10 +496,12 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         if self.closed.load(Ordering::Acquire) {
             radio.fail_station_data();
         }
-        if !radio.failed_scan_pending() {
+        if !radio.failed_scan_pending()
+            || !self.closed.load(Ordering::Acquire) && radio.sibling_lost()
+        {
             return Ok(false);
         }
-        self.close();
+        self.close_station();
         radio.retire_station_receive();
         self.state.lock().await.clear();
         radio
@@ -465,23 +515,70 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             .await?;
         Ok(true)
     }
-    /// One production-used cleanup decision. Only a proven AP teardown may
-    /// reopen this same physical worker, and `Ok(true)` ends the worker of a
-    /// retired generation. Any other closure is final for the generation,
-    /// also after a proven scan stop, a completed disconnect or a join that
-    /// failed before it had a peer: `Err` has the worker request recovery, so
-    /// that the radio comes back.
+    /// One production-used cleanup decision. A proven AP teardown, or a
+    /// station's (`reuse_radio`), reopens this same physical worker, and
+    /// `Ok(true)` ends the worker of a retired generation. Any other closure
+    /// is final for the generation: `Err` has the worker request recovery,
+    /// so that the radio comes back.
     pub(in crate::ath10k) async fn cleanup_worker_step(&self) -> Result<bool, Error> {
         // A closure that arrives during the step is the next step's.
         let closed = self.closed.load(Ordering::Acquire);
-        let terminal = self.cleanup_failed_scan().await?;
+        let cleaned = self.cleanup_failed_scan().await;
         if self.retired.load(Ordering::Acquire) {
-            return Ok(true);
+            return cleaned.map(|_| true);
         }
-        if terminal || (closed && self.closed.load(Ordering::Acquire)) {
+        if cleaned == Ok(false) && !(closed && self.closed.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
+        match Box::pin(self.reuse_radio()).await {
+            Err(_) if self.retired.load(Ordering::Acquire) => Ok(true),
+            result => result.map(|()| false),
+        }
+    }
+    /// Linux `ieee80211_set_disassoc` ends the association and nothing else:
+    /// retire what is left of the closed station, and open the same radio for
+    /// the next join. `Err` when firmware does not confirm that, or when it
+    /// was not the association that failed.
+    async fn reuse_radio(&self) -> Result<(), Error> {
+        let mut radio = self.station().await.map_err(|_| Error::Failed)?;
+        if !self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.ended.load(Ordering::Acquire) || self.mode.load(Ordering::Acquire) != 2 {
             return Err(Error::Failed);
         }
-        Ok(false)
+        self.state.lock().await.clear();
+        wmi_runtime::checked_policy(radio.release_station(), &|| {
+            if self.retired.load(Ordering::Acquire) {
+                Err(Error::Failed)
+            } else {
+                Ok(())
+            }
+        })
+        .await?;
+        self.reopen()
+    }
+    /// The caller holds the radio, whose station was retired.
+    fn reopen(&self) -> Result<(), Error> {
+        let rejoin =
+            !self.client && narf_wireless::reconnect::retained(&self.name, self.reconnect_owner());
+        let _publication = self.publication.lock();
+        if self.retired.load(Ordering::Acquire) || self.ended.load(Ordering::Acquire) {
+            return Err(Error::Failed);
+        }
+        self.rejoin.store(rejoin, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.closed.store(false, Ordering::Release);
+        Ok(())
+    }
+    /// A request that meets a teardown still to be done waits for it, as one
+    /// waits for the wiphy lock in Linux. What cannot be settled here is the
+    /// worker's, and the request then fails.
+    async fn settle(&self) {
+        if self.closed.load(Ordering::Acquire) && !self.retired.load(Ordering::Acquire) {
+            // Boxed: the teardown is rare, and its state is large.
+            let _ = Box::pin(self.reuse_radio()).await;
+        }
     }
     fn link(&self, peer: Option<[u8; 6]>) {
         let _publication = self.publication.lock();
@@ -654,11 +751,12 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         let Some(mut radio) = self.try_station() else {
             return Ok(());
         };
-        if radio.roc_active() {
+        if radio.roc_active() || radio.sibling_lost() {
             return Ok(());
         }
-        let mut attempt = Attempt {
+        let mut attempt = StationAttempt {
             device: self,
+            epoch: self.epoch(),
             armed: true,
         };
         let result = match self.policy.current() {
@@ -707,8 +805,9 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         if radio.station_link().is_none() {
             return Ok(());
         }
-        let mut attempt = Attempt {
+        let mut attempt = StationAttempt {
             device: self,
+            epoch: self.epoch(),
             armed: true,
         };
         if let Err(cause) = self
@@ -762,7 +861,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                 state.clear();
                 return None;
             }
-            if radio.roc_active() {
+            if radio.roc_active() || radio.sibling_lost() {
                 return None;
             }
             (|| {
@@ -859,7 +958,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             Err(_) => {
                 radio.fail_station_data();
                 state.clear();
-                self.close();
+                self.close_station();
                 None
             }
         }
@@ -875,10 +974,13 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         if self.mode.load(Ordering::Acquire) == 3 {
             return self.ap_drain();
         }
+        let epoch = self.epoch();
         let Some(batch) = self.progress() else {
             return false;
         };
-        if self.closed.load(Ordering::Acquire) {
+        // What the old association received does not reach the next one.
+        let ended = || self.closed.load(Ordering::Acquire) || self.epoch() != epoch;
+        if ended() {
             return false;
         }
         let progressed = !batch.frames.is_empty();
@@ -888,12 +990,12 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             #[cfg(any(test, feature = "kernel-test"))]
             self.receive_point_for_test(ReceivePoint::BeforeCallbackAdmission);
             let admission: Result<bool, Error> = (|| {
-                if self.closed.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
                 let Some(radio) = self.try_station() else {
                     return Ok(false);
                 };
+                if ended() {
+                    return Ok(false);
+                }
                 radio.check_data_policy(&self.policy.current()?)?;
                 Ok(radio.data_permission().as_ref() == Some(&batch.permission))
             })();
@@ -901,7 +1003,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
-                    self.close();
+                    self.close_station_since(epoch);
                     break;
                 }
             }
@@ -911,7 +1013,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                 if let Some(scan) = &batch.scan_policy {
                     scan.check(&domain)?;
                 }
-                if self.closed.load(Ordering::Acquire) {
+                if ended() {
                     return Err(Error::Failed);
                 }
                 if batch.coexistence.0.load(Ordering::Acquire) != batch.coexistence.1 {
@@ -921,7 +1023,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                 Ok::<_, Error>(())
             });
             if !matches!(published, Ok(Ok(()))) {
-                self.close();
+                self.close_station_since(epoch);
                 break;
             }
         }
@@ -991,6 +1093,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         &self,
         mut request: ScanRequest,
     ) -> Result<Vec<BssInfo>, WirelessError> {
+        let epoch = self.epoch();
         if self.mode.load(Ordering::Acquire) != 2 {
             return Err(WirelessError::NotSupported);
         }
@@ -999,7 +1102,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         }
         let (mut frequencies, implicit) = self.scan_frequencies(&mut request)?;
         let mut radio = self.station().await?;
-        if radio.roc_active() {
+        if radio.roc_active() || self.epoch() != epoch {
             return Err(WirelessError::Busy);
         }
         if radio.prepared_peer().is_some() && radio.station_link().is_none() {
@@ -1037,12 +1140,13 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         } else {
             None
         };
-        let mut attempt = Attempt {
+        let mut attempt = StationAttempt {
             device: self,
+            epoch,
             armed: true,
         };
         let current = || {
-            if self.closed.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) || self.epoch() != epoch {
                 return Err(Error::Failed);
             }
             self.policy.current()
@@ -1095,7 +1199,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         Ok(result)
     }
     pub(super) async fn associate(&self, request: AssociateRequest) -> Result<(), WirelessError> {
-        self.associate_inner(request, || {
+        self.associate_inner(request, self.epoch(), || {
             let mut nonce = [0; 32];
             narf_crypto::try_fill_random_bytes(&mut nonce)
                 .ok()
@@ -1109,11 +1213,15 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         request: AssociateRequest,
         nonce: [u8; 32],
     ) -> Result<(), WirelessError> {
-        self.associate_inner(request, || Some(nonce)).await
+        self.associate_inner(request, self.epoch(), || Some(nonce))
+            .await
     }
+    /// `epoch`: the radio's when this join was asked for. A teardown since
+    /// then ended the request too.
     async fn associate_inner(
         &self,
         request: AssociateRequest,
+        epoch: u64,
         nonce: impl FnMut() -> Option<[u8; 32]>,
     ) -> Result<(), WirelessError> {
         // wpa_supplicant's network block for this connection, kept for a
@@ -1154,11 +1262,17 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             _ => return Err(WirelessError::NotSupported),
         };
         let mut radio = self.station().await?;
-        if radio.roc_active() {
+        // Another join may have had the radio first; its link stays.
+        if radio.roc_active()
+            || self.epoch() != epoch
+            || self.up.load(Ordering::Acquire)
+            || radio.prepared_peer().is_some()
+        {
             return Err(WirelessError::Busy);
         }
-        let mut attempt = Attempt {
+        let mut attempt = StationAttempt {
             device: self,
+            epoch,
             armed: true,
         };
         self.state.lock().await.clear();
@@ -1306,6 +1420,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         &self,
         nonce: impl FnMut() -> Option<[u8; 32]>,
     ) -> Result<bool, WirelessError> {
+        // An operator disconnect from here on ends this too.
+        let epoch = self.epoch();
         let Some(profile) = narf_wireless::reconnect::take(&self.name, self.reconnect_owner())
         else {
             return Ok(false);
@@ -1336,7 +1452,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         }) {
             return Err(WirelessError::Timeout);
         }
-        self.associate_inner(profile.request(), nonce).await?;
+        self.associate_inner(profile.request(), epoch, nonce)
+            .await?;
         Ok(true)
     }
     /// This radio's identity for its retained network block.
@@ -1349,8 +1466,10 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         }
         // An operator disconnect ends the network block's automatic reuse.
         narf_wireless::reconnect::forget(&self.name);
-        self.close();
+        self.close_station();
         let mut radio = self.station().await?;
+        // Also what a join that was just completing retained.
+        narf_wireless::reconnect::forget(&self.name);
         self.state.lock().await.clear();
         if self.retired.load(Ordering::Acquire) {
             return Err(WirelessError::HardwareError);
@@ -1363,10 +1482,14 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             self.kick();
             return Err(WirelessError::Busy);
         }
-        if radio.station_retired() {
+        if radio.prepared_peer().is_some() {
+            radio.disconnect_station().await.map_err(error)?;
+        }
+        radio.release_station().await.map_err(error)?;
+        if self.ended.load(Ordering::Acquire) {
             return Ok(());
         }
-        radio.disconnect_station().await.map(|_| ()).map_err(error)
+        self.reopen().map_err(error)
     }
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) fn close_before_lock_for_test(&self) {
@@ -1603,10 +1726,7 @@ fn publish_with_mac(
         narf_net::iface::install_rx_drain(drain);
         narf_wireless::registry::register(device.clone());
         if rebound && narf_wireless::reconnect::retained(name, reconnect_owner(mac)) {
-            let replay = device.clone();
-            narf_scheduler::spawn(async move {
-                let _ = replay.replay_retained().await;
-            });
+            spawn_replay(device.clone());
         }
         let (signal, delivered) = wake;
         *device.wake.lock() = Some(signal.clone());
@@ -1622,7 +1742,11 @@ fn publish_with_mac(
                     break;
                 }
                 match worker.cleanup_worker_step().await {
-                    Ok(false) => {}
+                    Ok(false) => {
+                        if worker.rejoin.swap(false, Ordering::AcqRel) {
+                            spawn_replay(worker.clone());
+                        }
+                    }
                     Ok(true) => break,
                     Err(_) => {
                         super::pci::scan_cleanup_failed(worker.radio.clone());
@@ -1649,6 +1773,11 @@ fn publish_with_mac(
         });
         Ok(device)
     })
+}
+fn spawn_replay(device: Arc<Native>) {
+    narf_scheduler::spawn(async move {
+        let _ = device.replay_retained().await;
+    });
 }
 /// Called under ACTIVE for the entire registration transaction, so retirement
 /// either prevents publication or observes its complete registered generation.
@@ -2199,12 +2328,21 @@ impl WirelessNetIface for Native {
         }
     }
     async fn scan(&self, r: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
+        self.settle().await;
         Device::scan(self, r).await
     }
     async fn associate(&self, r: AssociateRequest) -> Result<(), WirelessError> {
-        Device::associate(self, r).await
+        self.settle().await;
+        // This join replaces the worker's own.
+        self.rejoin.store(false, Ordering::Release);
+        let result = Device::associate(self, r).await;
+        if result.is_err() {
+            self.settle().await;
+        }
+        result
     }
     async fn disassociate(&self) -> Result<(), WirelessError> {
+        self.settle().await;
         Device::disassociate(self).await
     }
     async fn set_config(&self, _: WirelessConfig) -> Result<(), WirelessError> {

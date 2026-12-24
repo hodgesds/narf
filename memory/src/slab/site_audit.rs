@@ -12,10 +12,10 @@
 //! as `.text` offsets for `addr2line` (the same offsets the crash printer
 //! uses).
 //!
-//! Release kernels omit frame pointers, so a site is the first
-//! [`SITE_DEPTH`] stack words that land in kernel `.text`, scanned upward
-//! from the allocator's stack pointer. That is the crash printer's heuristic:
-//! the leading words are the allocator's own frames, the rest the caller's.
+//! A site is the first [`SITE_DEPTH`] stack words that land in kernel `.text`,
+//! scanned upward from the allocator's stack pointer. That is the crash
+//! printer's heuristic: the leading words are the allocator's own frames, the
+//! rest the caller's.
 //! A stale word can split one caller into several sites; the reader merges
 //! them offline by symbol.
 //!

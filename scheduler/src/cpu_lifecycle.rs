@@ -75,7 +75,10 @@ impl From<CapError> for HotPlugError {
     }
 }
 
-/// Is `cpu` currently online?
+/// Whether `cpu` was brought up with [`cpu_bring_up`] and not taken offline
+/// since. Boot starts the secondary CPUs without that call, so of those this
+/// knows nothing. Whether a CPU runs tasks is for `narf_lib::smp::is_online`
+/// and [`policy::cpu_state`] to say (`crate::cpu_schedulable`).
 #[inline]
 pub fn cpu_online(cpu: CpuId) -> bool {
     ONLINE_MASK.contains(cpu.0 as usize, Ordering::Acquire)

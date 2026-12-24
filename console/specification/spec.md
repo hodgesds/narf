@@ -114,6 +114,14 @@ pub fn set_vt_switch_hook(hook: VtSwitchHook);
 pub fn notify_vt_switch(vt: u32);                 // no-op when uninstalled
 pub fn take_vt_switch_hook() -> usize;            // test-only detach
 pub fn restore_vt_switch_hook(prior: usize);
+// VT screens: which VT's text is drawn, and where the other output goes.
+pub fn shown_vt() -> (u32, bool);                 // VT, false in KD_GRAPHICS
+pub fn set_shown_vt(vt: u32, text: bool);         // by the VT layer
+pub fn write_vt_raw(vt: u32, bytes: &[u8]);       // a VT tty's write path
+pub type VtPrepareHook = fn(u32);
+pub type VtWriteHook = fn(u32, &[u8]);
+pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook);
+pub fn prepare_vt(vt: u32);
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's
@@ -199,20 +207,29 @@ Linux's `vc_cols`/`vc_rows` reaching `tty_do_resize` through `vc_do_resize`.
 `narf_graphics::install_fb_console` publishes every new console's grid; the
 userspace crate installs `narf_filesystem::console_tty::grid_changed` as the
 hook at syscall init, which makes the grid the `TIOCGWINSZ` answer of
-`/dev/console`, `/dev/ttyN` and fds 0/1/2 and raises SIGWINCH on the
-foreground process group when it changed. The hook is called right away with
+every `/dev/ttyN` (and of `/dev/console` and fds 0/1/2 when those are one) and
+raises SIGWINCH on the foreground process group of each whose size changed. The hook is called right away with
 the current grid, so installing it after the console came up loses nothing.
 Without a framebuffer console the tty keeps 80x24.
 
 `set_vt_switch_hook` is how the framebuffer console repaints on VT-switch
 completion: the VT layer calls `notify_vt_switch` with the newly active VT
 after the switch completes and the VT state lock is released, and the
-installed hook redraws the text console's character grid over whatever the
-previous scanout owner left in the pixels. The frame boot path installs
+installed hook puts the character grid of that VT on the screen, over whatever
+the previous VT or scanout owner left in the pixels. The frame boot path installs
 `narf_graphics::console::repaint_installed` as the hook alongside the FB
 hook, so every console install carries the repaint with it. With no hook
 installed (serial-only boot) the notification is a no-op, and the hook never
 waits or re-enters VT state.
+
+`write_vt_raw(vt, bytes)` draws the output of a VT's tty through the FB hook
+while that VT is the one `shown_vt` names, its text is on the screen and the
+hook is attached. Otherwise the `write` hook of `set_vt_screen_hooks` changes
+only the screen kept for the VT, after the `prepare` hook, called with no console
+lock held, made sure there is one. Kernel log text goes to the foreground VT, and
+not to the framebuffer while that VT is in graphics mode; the panic report does
+then too, unless a program has the display. The VT layer calls `set_shown_vt` under a lock of its own before
+`notify_vt_switch`, also when the foreground VT enters or leaves graphics mode.
 
 `dynamic_debug` is Linux dynamic debug (`lib/dynamic_debug.c`).
 `pr_debug!(fmt, ..)`, `pr_debug!(class: "NAME", fmt, ..)` and

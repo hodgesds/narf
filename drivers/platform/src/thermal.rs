@@ -18,8 +18,9 @@
 //!   1. register every ACPI zone with the generic `narf_power::thermal`
 //!      registry via the ACPI layer's bridge
 //!      (`register_with_generic_registry`), and
-//!   2. run the single `_TMP` poll task that feeds the registry through
-//!      the bridge's `sample_all()`.
+//!   2. run the bridge's `monitor()` task, which reads `_TMP` when a zone
+//!      is due: on a firmware notification, after a resume, and at the
+//!      firmware's `_TZP` / `_TSP` rates where it gives any.
 //!
 //! The generic registry itself is created earlier — power's
 //! `thermal-registry` initcall at Stage::PostCore (#907) — so by the
@@ -31,13 +32,8 @@ extern crate alloc;
 
 use core::fmt::Write;
 
-use narf_power::acpi_thermal::{register_with_generic_registry, sample_all};
+use narf_power::acpi_thermal::{monitor, register_with_generic_registry};
 use narf_power::bootstrap_thermal_authority;
-
-/// `_TMP` poll interval, in cycles as passed to
-/// `narf_time::sleep_cycles`. Matches the interval the retired
-/// per-zone poll tasks used (nominal 5 s).
-const POLL_CYCLES: u64 = 5_000_000_000;
 
 pub fn init() {
     let cap = bootstrap_thermal_authority();
@@ -53,19 +49,12 @@ pub fn init() {
     );
     if registered == 0 {
         // No usable zones (or a repeat call — the bridge is
-        // idempotent). Don't spawn a poll task with nothing to sample.
+        // idempotent). Don't spawn a task with nothing to read.
         return;
     }
 
-    // One poll task for every bridged zone (the bridge keeps the
-    // path → registry-id map). Stackful: ACPI _TMP evaluation can be
-    // expensive on real silicon; preemption-capped.
-    narf_scheduler::spawn_stackful(async move {
-        loop {
-            sample_all();
-
-            // Poll every 5 seconds (standard ACPI interval).
-            narf_time::sleep_cycles(POLL_CYCLES).await;
-        }
-    });
+    // One task for every bridged zone. On its own stack: `_TMP` is AML,
+    // which sleeps for the EC and for AML mutexes, and a long evaluation
+    // must not keep the CPU from other tasks.
+    narf_scheduler::spawn_stackful(monitor());
 }

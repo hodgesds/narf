@@ -1685,6 +1685,9 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
         if now >= deadline_ns {
             return false;
         }
+        // A caller with interrupts masked may be what a peer waits for before
+        // it reaches its quiescent state.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 

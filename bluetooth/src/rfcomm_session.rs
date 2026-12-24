@@ -20,7 +20,9 @@
 //!   convention is deliberately not interpreted here), so SABM on
 //!   any DLCI is answered on that same DLCI.
 //! - Responses flip the incoming frame's C/R bit (command/response
-//!   distinction, TS 07.10 §5.1.1); the session never initiates.
+//!   distinction, TS 07.10 §5.1.1). Once a DLC is open, whoever asked for
+//!   it, the session sends its MSC: peers hold their data until they have
+//!   seen it (Linux `RFCOMM_MSCEX_OK`).
 //! - Multiplexer-control UIH commands on DLCI 0 (TS 07.10 §5.4
 //!   MCCs: PN, MSC, RPN, RLS, FCon, FCOff, Test) are answered and
 //!   their state recorded per DLC; an unknown MCC type gets NSC
@@ -34,18 +36,20 @@
 //!   this session never returns credits, so accepting credit flow
 //!   would stall the peer once its initial grant ran out.
 //! - UIH data on a closed DLC gets DM (not silent drop); SABM on a
-//!   closed multiplexer gets DM; SABM re-opens a DLC with a cleared
-//!   receive queue. An empty UIH carries no data and is not staged.
+//!   closed multiplexer gets DM; SABM re-opens a closed DLC with a cleared
+//!   receive queue, and changes nothing on an open one. An empty UIH carries no data and is not staged.
 //! - A DLC whose reader falls behind stops its peer with an MSC that
-//!   sets FC when the receive queue reaches [`RX_QUEUE_LIMIT`], and
-//!   lets it go on once the queue is read. What was already on its way
-//!   is still taken, up to as much again; a peer that keeps sending
-//!   after that has its DLC closed.
+//!   sets FC when the bytes in its receive queue reach the socket's
+//!   `SO_RCVBUF`, or its frames [`RX_CHARGE_FACTOR`] times that, and
+//!   lets it go on once no more than a quarter waits. What was already on
+//!   its way is still taken; a peer that keeps sending past
+//!   [`RX_AFTER_STOP`] has its DLC closed.
 
 use alloc::vec::Vec;
 
-use crate::l2cap_server::{RxQueue, RX_QUEUE_LIMIT};
+use crate::l2cap_server::RxQueue;
 use crate::rfcomm::{Frame, FRAME_DISC, FRAME_DM, FRAME_SABM, FRAME_UA, FRAME_UIH};
+use narf_filesystem::bluetooth::RFCOMM_SOCKET_BUFFER;
 
 /// Maximum DLCs per session (DLCI 1..=61 are user channels).
 const MAX_DLCS: usize = 61;
@@ -56,17 +60,27 @@ const MAX_DLCS: usize = 61;
 /// simply sends smaller UIH frames.
 pub const MAX_NEGOTIATED_MTU: u16 = 127;
 
+/// Linux counts only bytes against an RFCOMM socket's receive buffer. So
+/// that a DLC of very short frames is bounded too, their overhead stops
+/// the peer at this many times the buffer; frames of the default size
+/// reach the buffer first.
+const RX_CHARGE_FACTOR: usize = 8;
+
+/// What a peer may still have on its way when it is told to stop, with
+/// each frame's overhead: twice an L2CAP socket's default buffer.
+const RX_AFTER_STOP: usize = 2 * 212_992;
+
 // MCC type values (TS 07.10 §5.4): the type octet is
 // `type | C/R<<1 | EA`, with the type already shifted into
 // bits 2..8. C/R=1 is a command, C/R=0 a response.
-const MCC_NSC: u8 = 0x04;
-const MCC_TEST: u8 = 0x08;
-const MCC_RLS: u8 = 0x14;
-const MCC_FCOFF: u8 = 0x18;
-const MCC_PN: u8 = 0x20;
-const MCC_RPN: u8 = 0x24;
-const MCC_FCON: u8 = 0x28;
-const MCC_MSC: u8 = 0x38;
+const MCC_NSC: u8 = 0x04 << 2;
+const MCC_TEST: u8 = 0x08 << 2;
+const MCC_RLS: u8 = 0x14 << 2;
+const MCC_FCOFF: u8 = 0x18 << 2;
+const MCC_PN: u8 = 0x20 << 2;
+const MCC_RPN: u8 = 0x24 << 2;
+const MCC_FCON: u8 = 0x28 << 2;
+const MCC_MSC: u8 = 0x38 << 2;
 
 /// MSC V.24 signal bits (TS 07.10 §5.4.6.3.7): FC set means the
 /// sender cannot accept more data on that DLC.
@@ -137,7 +151,7 @@ impl SessionDlc {
             dlci,
             open,
             initiator,
-            rx: RxQueue::new(),
+            rx: RxQueue::with_limit(RFCOMM_SOCKET_BUFFER),
             rx_stopped: false,
             modem_signals: None,
             line_status: None,
@@ -158,7 +172,7 @@ impl SessionDlc {
 
     /// Start with nothing staged and the peer free to send.
     fn clear_rx(&mut self) {
-        self.rx = RxQueue::new();
+        self.rx = RxQueue::with_limit(RFCOMM_SOCKET_BUFFER);
         self.rx_stopped = false;
     }
 }
@@ -233,8 +247,9 @@ impl RfcommSession {
 
     /// Initiator side (#1532): record that the peer answered our
     /// SABM on `dlci` with UA — the DLC is open, initiated by us
-    /// (C/R=1 on our frames), with a cleared receive queue.
-    pub fn dlc_opened(&mut self, dlci: u8) {
+    /// (C/R=1 on our frames), with a cleared receive queue. The MSC
+    /// returned is for the peer, which may wait for it.
+    pub fn dlc_opened(&mut self, dlci: u8) -> Frame {
         match self.dlcs.iter_mut().find(|d| d.dlci == dlci) {
             Some(dlc) => {
                 dlc.open = true;
@@ -247,6 +262,7 @@ impl RfcommSession {
                 }
             }
         }
+        self.msc_command(dlci, false)
     }
 
     /// Close `dlci` from our side (the socket layer sends the DISC
@@ -263,8 +279,13 @@ impl RfcommSession {
     /// was told to stop may go on now; the frame that says so comes from
     /// [`Self::take_flow_resume`].
     pub fn drain_rx(&mut self, dlci: u8) -> Vec<Vec<u8>> {
+        self.drain_rx_up_to(dlci, usize::MAX)
+    }
+
+    /// [`Self::drain_rx`] for no more than `most` payloads.
+    pub fn drain_rx_up_to(&mut self, dlci: u8, most: usize) -> Vec<Vec<u8>> {
         match self.dlcs.iter_mut().find(|d| d.dlci == dlci) {
-            Some(dlc) => dlc.rx.take(),
+            Some(dlc) => dlc.rx.take_up_to(most),
             None => Vec::new(),
         }
     }
@@ -275,9 +296,17 @@ impl RfcommSession {
         let dlc = self
             .dlcs
             .iter_mut()
-            .find(|d| d.dlci == dlci && d.open && d.rx_stopped && !d.rx.is_full())?;
+            .find(|d| d.dlci == dlci && d.open && d.rx_stopped)
+            .filter(|d| d.rx.bytes() <= d.rx.limit() / 4)?;
         dlc.rx_stopped = false;
         Some(self.msc_command(dlci, false))
+    }
+
+    /// Hold the receive queue of `dlci` to a socket's `SO_RCVBUF`.
+    pub fn set_rx_limit(&mut self, dlci: u8, limit: usize) {
+        if let Some(dlc) = self.dlcs.iter_mut().find(|d| d.dlci == dlci) {
+            dlc.rx.set_limit(limit);
+        }
     }
 
     /// Our MSC command for `dlci`: ready, and with FC set when `stop`
@@ -320,6 +349,12 @@ impl RfcommSession {
     pub fn dlc_flow_stopped(&self, dlci: u8) -> bool {
         self.dlc_modem_signals(dlci)
             .is_some_and(|sig| sig & MSC_FC != 0)
+    }
+
+    /// Whether the peer takes data on `dlci`: it has stopped neither that
+    /// DLC nor the session.
+    pub fn peer_takes_data(&self, dlci: u8) -> bool {
+        self.aggregate_flow_on && !self.dlc_flow_stopped(dlci)
     }
 
     /// Last RLS line-status octet the peer sent for `dlci`.
@@ -572,6 +607,10 @@ impl RfcommSession {
                     return alloc::vec![Frame::dm(frame.dlci, !frame.cr)];
                 }
                 match idx {
+                    // Its data and its socket's buffer size stay.
+                    Some(i) if self.dlcs[i].open => {
+                        return alloc::vec![Frame::ua(frame.dlci, !frame.cr)];
+                    }
                     Some(i) => {
                         self.dlcs[i].open = true;
                         self.dlcs[i].initiator = false;
@@ -584,7 +623,10 @@ impl RfcommSession {
                         self.dlcs.push(SessionDlc::new(frame.dlci, true, false));
                     }
                 }
-                alloc::vec![Frame::ua(frame.dlci, !frame.cr)]
+                alloc::vec![
+                    Frame::ua(frame.dlci, !frame.cr),
+                    self.msc_command(frame.dlci, false),
+                ]
             }
             FRAME_DISC => match idx {
                 Some(i) if self.dlcs[i].open => {
@@ -610,17 +652,20 @@ impl RfcommSession {
     }
 
     /// Queue one UIH's data for the DLC's reader, telling the peer to
-    /// stop when the queue reaches its limit.
+    /// stop when the queue is full.
     fn stage_uih(&mut self, idx: usize, frame: &Frame) -> Vec<Frame> {
         if frame.info.is_empty() {
             return Vec::new();
         }
         let dlc = &mut self.dlcs[idx];
-        if !dlc.rx.push_below(frame.info.clone(), 2 * RX_QUEUE_LIMIT) {
+        let most_charge = dlc.rx.limit().saturating_mul(RX_CHARGE_FACTOR);
+        let cut_off = most_charge.saturating_add(RX_AFTER_STOP);
+        if !dlc.rx.push_below(frame.info.clone(), cut_off) {
             dlc.close();
             return alloc::vec![Frame::disc(frame.dlci, !frame.cr)];
         }
-        if dlc.rx_stopped || !dlc.rx.is_full() {
+        let full = dlc.rx.bytes() >= dlc.rx.limit() || dlc.rx.charge() >= most_charge;
+        if dlc.rx_stopped || !full {
             return Vec::new();
         }
         dlc.rx_stopped = true;
@@ -677,8 +722,8 @@ mod tests {
             return TestResult::Fail("mux SABM should get UA and open");
         }
         let rsp = session.feed(&Frame::sabm(2, true));
-        if rsp.len() != 1 || rsp[0].frame_type != FRAME_UA || rsp[0].dlci != 2 {
-            return TestResult::Fail("DLC SABM should get UA on the same DLCI");
+        if rsp != [Frame::ua(2, false), our_msc(false)] {
+            return TestResult::Fail("DLC SABM should get UA on the same DLCI, then MSC");
         }
         // Data stages; DISC closes; UIH after close gets DM.
         let rsp = session.feed(&Frame::uih(2, true, alloc::vec![b'h', b'i']));
@@ -761,7 +806,10 @@ mod tests {
             return TestResult::Fail("mux_opened should open the mux");
         }
         // Our SABM on DLCI 3 answered with UA: DLC opens, initiator.
-        session.dlc_opened(3);
+        let msc = session.dlc_opened(3);
+        if msc.dlci != 0 || !msc.cr || msc.info != [0xE3, 0x05, (3 << 2) | 0x03, 0x8D] {
+            return TestResult::Fail("an open DLC's peer should be told that it may send");
+        }
         if !session.is_dlc_open(3) || !session.is_dlc_initiator(3) {
             return TestResult::Fail("dlc_opened should open an initiator DLC");
         }
@@ -772,7 +820,7 @@ mod tests {
         }
         // A peer SABM on DLCI 4 opens a responder DLC (C/R=0).
         let rsp = session.feed(&Frame::sabm(4, true));
-        if rsp.len() != 1 || rsp[0].frame_type != FRAME_UA {
+        if rsp.len() != 2 || rsp[0].frame_type != FRAME_UA {
             return TestResult::Fail("peer SABM should get UA");
         }
         if !session.is_dlc_open(4) || session.is_dlc_initiator(4) {
@@ -996,6 +1044,45 @@ mod tests {
         rfcomm_mcc_flow_test_nsc_and_batch
     );
 
+    /// The type octets are those of the wire (TS 07.10 §5.4.6.3): a peer's
+    /// MSC with FC is recorded and answered, and stops what goes to it.
+    fn rfcomm_mcc_types_are_the_wire_values() -> TestResult {
+        let types = [
+            (MCC_PN, 0x83),
+            (MCC_TEST, 0x23),
+            (MCC_FCON, 0xA3),
+            (MCC_FCOFF, 0x63),
+            (MCC_MSC, 0xE3),
+            (MCC_NSC, 0x13),
+            (MCC_RPN, 0x93),
+            (MCC_RLS, 0x53),
+        ];
+        if types.iter().any(|(ours, wire)| ours | 0x03 != *wire) {
+            return TestResult::Fail("a command type octet is wrong");
+        }
+        let mut session = RfcommSession::new();
+        open_mux(&mut session);
+        let _ = session.feed(&Frame::sabm(2, true));
+        for (signals, takes_data) in [(0x8F, false), (0x8D, true)] {
+            let rsp = session.feed(&Frame::uih(0, true, alloc::vec![0xE3, 0x05, 0x0B, signals]));
+            if rsp.len() != 1 || rsp[0].info != [0xE1, 0x05, 0x0B, signals] {
+                return TestResult::Fail("MSC was not answered");
+            }
+            if session.peer_takes_data(2) != takes_data || !session.peer_takes_data(3) {
+                return TestResult::Fail("the peer's FC was not followed");
+            }
+        }
+        let _ = session.feed(&Frame::uih(0, true, alloc::vec![0x63, 0x01]));
+        if session.peer_takes_data(2) || session.peer_takes_data(3) {
+            return TestResult::Fail("FCOff should stop every DLC");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/rfcomm-session",
+        rfcomm_mcc_types_are_the_wire_values
+    );
+
     /// The MSC command a session sends for DLCI 2.
     fn our_msc(stop: bool) -> Frame {
         let flow = if stop { MSC_FC } else { 0 };
@@ -1010,6 +1097,46 @@ mod tests {
             ],
         )
     }
+
+    /// A DLC's peer is stopped at the socket's buffer size, counted in
+    /// bytes, and one that sends single bytes before their overhead has
+    /// grown without bound.
+    fn rfcomm_session_stops_at_the_socket_buffer() -> TestResult {
+        for (limit, len) in [
+            (RFCOMM_SOCKET_BUFFER, MAX_NEGOTIATED_MTU as usize),
+            (2304, 100),
+            (2304, 1),
+        ] {
+            let mut session = RfcommSession::new();
+            open_mux(&mut session);
+            let _ = session.feed(&Frame::sabm(2, true));
+            session.set_rx_limit(2, limit);
+            // Asking again for a DLC that is open changes nothing.
+            if session.feed(&Frame::sabm(2, true)) != [Frame::ua(2, false)] {
+                return TestResult::Fail("a second SABM should get UA alone");
+            }
+            let mut sent = 0usize;
+            while session
+                .feed(&Frame::uih(2, true, alloc::vec![0x5A; len]))
+                .is_empty()
+            {
+                sent += 1;
+                if sent > limit {
+                    return TestResult::Fail("the peer was never told to stop");
+                }
+            }
+            sent += 1;
+            let by_bytes = limit.div_ceil(len);
+            if (len > 1 && sent != by_bytes) || (len == 1 && sent >= by_bytes) {
+                return TestResult::Fail("the peer was stopped at the wrong size");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/rfcomm-session",
+        rfcomm_session_stops_at_the_socket_buffer
+    );
 
     /// A DLC nobody reads stops its peer once, lets it go on when the
     /// queue is read, and is closed when the peer does not stop. Empty
@@ -1031,7 +1158,7 @@ mod tests {
             if !rsp.is_empty() {
                 break rsp;
             }
-            if sent > RX_QUEUE_LIMIT {
+            if sent > RFCOMM_SOCKET_BUFFER {
                 return TestResult::Fail("the peer was never told to stop");
             }
         };
@@ -1051,7 +1178,7 @@ mod tests {
         }
 
         // A peer that ignores the stop loses the DLC.
-        for _ in 0..RX_QUEUE_LIMIT {
+        for _ in 0..RFCOMM_SOCKET_BUFFER {
             let rsp = session.feed(&data());
             if rsp == [Frame::disc(2, false)] {
                 if session.is_dlc_open(2) || session.rx_pending(2) {

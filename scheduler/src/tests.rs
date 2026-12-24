@@ -1228,6 +1228,10 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
                             v.eligibility == crate::BudgetEligibility::Throttled
                                 && v.replenish_at_cycles.is_some_and(|at| at > now)
                         });
+                        // Placement's look at the same group agrees.
+                        let later = now.saturating_add(narf_time::ns_to_cycles(100_000_000));
+                        throttled &= crate::cgroup::cgroup_quota_exhausted_hint(slot, now)
+                            && !crate::cgroup::cgroup_quota_exhausted_hint(slot, later);
                         replenished = crate::cgroup::cgroup_quota_view(
                             slot,
                             now.saturating_add(narf_time::ns_to_cycles(100_000_000)),
@@ -1331,72 +1335,47 @@ fn smoke_scheduler_cpu_set_membership() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_scheduler_cpu_set_membership);
 
-fn smoke_scheduler_fork_cpu_tie_policy() -> TestResult {
-    use crate::{choose_fork_cpu, CpuId};
+/// What fork and exec placement reads of a run queue (Linux
+/// `update_sg_wakeup_stats`): the CPU that asks counts its caller, unless the
+/// caller is the task to be placed, and a queue that holds only `SCHED_IDLE`
+/// tasks is told apart. The choice itself is tested in `fork_balance`.
+fn smoke_scheduler_fork_balance_counts_run_queues() -> TestResult {
+    use crate::{SchedClass, TaskSpec};
 
-    let cpu0 = CpuId(0);
-    let cpu1 = CpuId(1);
-    let cpu2 = CpuId(2);
-    let cpu3 = CpuId(3);
-
-    // A saturated tie stays with the forking task for cache locality.
-    if choose_fork_cpu(cpu0, 1, cpu1, Some(1), cpu2, Some(1), false) != cpu1 {
-        return TestResult::Fail("saturated fork placement did not retain current CPU");
+    crate::__reset_queues_for_test();
+    let me = narf_lib::percpu::current_cpu();
+    let now = narf_time::now_cycles();
+    let empty = crate::balance_run_queue(me, me, None, now);
+    if empty.nr_running != 1 || empty.sched_idle {
+        return TestResult::Fail("the forking CPU did not count its caller");
     }
-    // Any idle candidate wins over a busy current CPU; the rotating preference
-    // breaks the minimum-load tie so setup bursts still spread.
-    if choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), false) != cpu2 {
-        return TestResult::Fail("idle fork placement did not honor rotating preference");
+    let own = crate::ExecLoad {
+        load: u64::MAX,
+        util: u64::MAX,
+    };
+    let exec = crate::balance_run_queue(me, me, Some(own), now);
+    if exec.nr_running != 0 || exec.load != 0 || exec.util != 0 {
+        return TestResult::Fail("the task that execs counted against its own CPU");
     }
-    // A preferred CPU that is not minimum-loaded cannot override the best CPU.
-    if choose_fork_cpu(cpu0, 1, cpu1, Some(2), cpu2, Some(2), false) != cpu0 {
-        return TestResult::Fail("fork placement selected a busier CPU");
+    let local = |class| TaskSpec {
+        affinity: crate::Affinity::pinned(crate::CpuId(me as u32)),
+        class,
+        ..TaskSpec::unthrottled()
+    };
+    let _ = crate::spawn_with_spec(async {}, local(SchedClass::Idle));
+    let idle = crate::balance_run_queue(me, me, Some(own), narf_time::now_cycles());
+    let _ = crate::spawn_with_spec(async {}, local(SchedClass::Batch));
+    let mixed = crate::balance_run_queue(me, me, Some(own), narf_time::now_cycles());
+    crate::__reset_queues_for_test();
+    if idle.nr_running != 1 || !idle.sched_idle {
+        return TestResult::Fail("a queue of SCHED_IDLE tasks was not recognised");
     }
-    // An affinity-excluded current or preferred CPU has no recorded load.
-    if choose_fork_cpu(cpu0, 1, cpu1, None, cpu2, None, false) != cpu0 {
-        return TestResult::Fail("fork placement escaped its sampled candidates");
+    if mixed.nr_running != 2 || mixed.sched_idle {
+        return TestResult::Fail("an ordinary task did not make the queue busy");
     }
-    // Fork load balancing (`prefer_current`): the load on the parent CPU is
-    // the forking parent itself, so it does not count against that CPU —
-    // but the parent CPU wins only when strictly least-loaded after that
-    // discount. On an idle tie the rotating preference breaks the tie and
-    // the burst spreads instead of collapsing onto the parent.
-    if choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), true) != cpu2 {
-        return TestResult::Fail(
-            "idle-tie fork placement did not spread to the rotating preference",
-        );
-    }
-    // A strictly least-loaded parent CPU still keeps its child.
-    if choose_fork_cpu(cpu0, 2, cpu1, Some(1), cpu2, Some(2), true) != cpu1 {
-        return TestResult::Fail("fork placement left a strictly least-loaded parent CPU");
-    }
-    // A fork burst spreads across idle CPUs instead of collapsing onto the
-    // parent: thread the evolving loads through successive placements,
-    // modelling what the placement snapshot sees as children land.
-    let burst = [
-        choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), true),
-        choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu0, Some(0), true),
-        choose_fork_cpu(cpu3, 0, cpu1, Some(1), cpu3, Some(0), true),
-    ];
-    if burst[0] == burst[1] || burst[1] == burst[2] || burst[0] == burst[2] || burst.contains(&cpu1)
-    {
-        return TestResult::Fail(
-            "fork burst collapsed onto the parent CPU instead of spreading across idle CPUs",
-        );
-    }
-    // ...but a parent CPU with genuinely queued work besides the parent
-    // still spreads to the idle CPU.
-    if choose_fork_cpu(cpu0, 0, cpu1, Some(2), cpu2, Some(0), true) != cpu2 {
-        return TestResult::Fail("parent-local fork placement kept a child on a busy parent CPU");
-    }
-    // An affinity-excluded parent CPU cannot take the child either way.
-    if choose_fork_cpu(cpu0, 0, cpu1, None, cpu2, Some(0), true) != cpu2 {
-        return TestResult::Fail("parent-local fork placement escaped its sampled candidates");
-    }
-
     TestResult::Pass
 }
-kernel_test_in!("scheduler", smoke_scheduler_fork_cpu_tie_policy);
+kernel_test_in!("scheduler", smoke_scheduler_fork_balance_counts_run_queues);
 
 fn smoke_scheduler_steal_disabled_returns_clean() -> TestResult {
     // With work-stealing off (the default), an empty BSP queue causes
@@ -1944,6 +1923,19 @@ fn smoke_scheduler_spawn_user_carries_address_space() -> TestResult {
             }
         }
         None => return TestResult::Fail("spawn_user did not attach AS"),
+    }
+    // It has not run yet, so no warm cache holds it here, whatever the
+    // migration cost (Linux `__sched_fork`: `se.exec_start` is 0).
+    let hot = crate::READY.iter().any(|queue| {
+        queue.lock().as_ref().is_some_and(|ready| {
+            ready.iter().any(|slot| {
+                slot.id == tid
+                    && crate::migration_hot_for(slot, narf_time::now_cycles(), u64::MAX - 1)
+            })
+        })
+    });
+    if hot {
+        return TestResult::Fail("a user task was cache-hot before its first run");
     }
 
     crate::run_until_empty();
@@ -3693,6 +3685,56 @@ fn smoke_scheduler_requeue_keeps_allowed_current_cpu() -> TestResult {
 kernel_test_in!(
     "scheduler",
     smoke_scheduler_requeue_keeps_allowed_current_cpu
+);
+
+/// Linux `__set_cpus_allowed_ptr_locked`: a task that must leave its CPU goes
+/// to the next allowed CPU in rotation (`cpumask_any_and_distribute`), so a
+/// group of tasks confined to a new mask does not pile up on its lowest CPU.
+fn smoke_scheduler_affinity_change_rotates_over_the_mask() -> TestResult {
+    use crate::{Affinity, CpuId, CpuSet};
+
+    // Nobody asked for a CPU: composing the masks must not make a wish up,
+    // and a wish outside the cpuset is none.
+    let two = CpuSet::from_mask(crate::CpuMask::single(1).with(2));
+    if crate::effective_affinity(CpuSet::ALL, two, None)
+        .preferred
+        .is_some()
+        || crate::effective_affinity(CpuSet::ALL, two, Some(CpuId(0)))
+            .preferred
+            .is_some()
+    {
+        return TestResult::Fail("affinity composition named a CPU nobody asked for");
+    }
+    if crate::effective_affinity(CpuSet::ALL, two, Some(CpuId(2))).preferred != Some(CpuId(2)) {
+        return TestResult::Fail("affinity composition dropped an allowed wish");
+    }
+
+    let me = narf_lib::percpu::current_cpu();
+    let targets = crate::schedulable_cpu_bits(CpuSet::ALL).without(me);
+    let Some(wish) = targets.first() else {
+        return TestResult::Skip("rotation needs a second schedulable CPU");
+    };
+    // The spawner's wish decides the first placement only.
+    let affinity = Affinity {
+        allowed: CpuSet::from_mask(targets),
+        preferred: Some(CpuId(wish as u32)),
+    };
+    let mut seen = crate::CpuMask::EMPTY;
+    for _ in 0..targets.count() {
+        let cpu = crate::requeue_cpu_for_affinity(affinity, me);
+        if !targets.contains(cpu) {
+            return TestResult::Fail("affinity change chose a CPU outside the mask");
+        }
+        seen.set(cpu);
+    }
+    if seen != targets {
+        return TestResult::Fail("affinity changes did not rotate over the allowed CPUs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_affinity_change_rotates_over_the_mask
 );
 
 fn smoke_scheduler_affinity_any_and_pinned() -> TestResult {
@@ -8480,31 +8522,6 @@ kernel_test_in!(
     smoke_scheduler_try_with_scheduler_is_non_blocking
 );
 
-/// A synchronous wake may request co-location only at the waker's ordinary
-/// requeue boundary. The destination remains a hint: the live allowed mask and
-/// online topology are authoritative, and a same-CPU request is a no-op.
-fn smoke_sync_requeue_candidate_respects_affinity_and_online() -> TestResult {
-    let allowed = crate::CpuSet::from_mask(crate::CpuMask::from_u64((1 << 1) | (1 << 3)));
-    let online = crate::CpuSet::from_mask(crate::CpuMask::from_u64((1 << 0) | (1 << 1) | (1 << 2)));
-    if crate::sync_requeue_candidate(1, 0, allowed, online) != Some(1) {
-        return TestResult::Fail("valid synchronous requeue destination was rejected");
-    }
-    if crate::sync_requeue_candidate(1, 1, allowed, online).is_some() {
-        return TestResult::Fail("same-CPU synchronous requeue was treated as migration");
-    }
-    if crate::sync_requeue_candidate(2, 0, allowed, online).is_some() {
-        return TestResult::Fail("synchronous requeue bypassed the affinity mask");
-    }
-    if crate::sync_requeue_candidate(3, 0, allowed, online).is_some() {
-        return TestResult::Fail("synchronous requeue selected an offline CPU");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "scheduler",
-    smoke_sync_requeue_candidate_respects_affinity_and_online
-);
-
 fn smoke_sync_wake_affine_requires_an_empty_local_queue() -> TestResult {
     if !crate::sync_wake_affine_has_local_capacity(false) {
         return TestResult::Fail("sole running waker lost synchronous wake affinity");
@@ -9357,16 +9374,16 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         crate::policy::__test_set_cpu_state(crate::CpuId(1), crate::policy::CpuState::Idle);
         crate::__test_set_cpu_halted(1, true);
 
-        let c0 = crate::target_cpu(&crate::TaskSpec::kernel_any(), None);
-        let c1 = crate::target_cpu(&crate::TaskSpec::kernel_any(), None);
+        let c0 = crate::target_cpu(&crate::TaskSpec::kernel_any());
+        let c1 = crate::target_cpu(&crate::TaskSpec::kernel_any());
 
         // A user task spawned while user SMP is off stays on the spawning CPU.
         let user_spec = crate::TaskSpec {
             work_kind: crate::WorkKind::UserThread,
             ..crate::TaskSpec::kernel_any()
         };
-        let user_stays = crate::user_task_smp_enabled()
-            || (0..4).all(|_| crate::target_cpu(&user_spec, None) == me);
+        let user_stays =
+            crate::user_task_smp_enabled() || (0..4).all(|_| crate::target_cpu(&user_spec) == me);
 
         // Two migratable runnable tasks queued locally on `me` must kick
         // halted AP 1 (the first alone leaves nothing behind the running one).
@@ -9392,10 +9409,11 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         if !user_stays {
             return TestResult::Fail("user task spread off the spawning CPU with user SMP off");
         }
-        if c0 == c1 {
-            return TestResult::Fail(
-                "successive kernel_any target_cpu calls collapsed onto one CPU",
-            );
+        // Nothing was queued in between, so CPU 1 is the idle CPU both times:
+        // Linux `sched_balance_find_dst_group` leaves the busy CPU of the
+        // spawner for it and does not alternate back.
+        if (c0, c1) != (1, 1) {
+            return TestResult::Fail("kernel_any did not go to the idle CPU");
         }
         if sent_one != sent_before || sent_two != sent_before + 1 {
             return TestResult::Fail("local multi-slot backlog did not kick idle puller");

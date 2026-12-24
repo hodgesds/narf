@@ -845,6 +845,10 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
     console::set_fb_hook(narf_graphics::console::write_bytes);
     console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+    console::set_vt_screen_hooks(
+        narf_graphics::console::prepare_vt,
+        narf_graphics::console::write_vt,
+    );
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -4742,6 +4746,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     let _ = narf_graphics::install_fb_console(con);
                     console::set_fb_hook(narf_graphics::console::write_bytes);
                     console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+                    console::set_vt_screen_hooks(
+                        narf_graphics::console::prepare_vt,
+                        narf_graphics::console::write_vt,
+                    );
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -5065,6 +5073,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
                 console::set_fb_hook(narf_graphics::console::write_bytes);
                 console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+                console::set_vt_screen_hooks(
+                    narf_graphics::console::prepare_vt,
+                    narf_graphics::console::write_vt,
+                );
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
@@ -6214,6 +6226,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             } else {
                 narf_init::set_initcall_hook(init_depth::hook);
             }
+            #[cfg(target_arch = "x86_64")]
+            x86_64::boot_stack::register();
+            #[cfg(target_arch = "aarch64")]
+            aarch64::boot_stack::register();
             let init_depth =
                 narf_scheduler::stackful::run_on_kernel_stack(INIT_STACK_BYTES, move || {
                     // Run stages one at a time.
@@ -7863,6 +7879,11 @@ fn boot_userspace_init() {
                 (
                     "pty_wake_glibc",
                     narf_verification::NARF_PTY_WAKE_SMOKE_GLIBC_ELF,
+                ),
+                // Writes to a pty that wait for room, until all is written.
+                (
+                    "pty_write_smoke",
+                    narf_verification::NARF_PTY_WRITE_SMOKE_ELF,
                 ),
                 // /proc/self/fd/N magic link to an O_PATH fd, incl. a symlink
                 // opened O_NOFOLLOW (systemd's /etc/localtime watch).
