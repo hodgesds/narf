@@ -65,6 +65,11 @@
 //! nothing, returns `WouldBlock`, and leaves a mark so readiness reports
 //! `POLLIN` only once another whole record has arrived.
 //!
+//! Decrypted records wait in `list` only up to `SO_RCVBUF` (or what the
+//! receive at hand asks for). Past that, records stay encrypted in `raw` and
+//! then in TCP's queue, which closes the window; a run of empty data records
+//! takes the place of one.
+//!
 //! Keys, IVs and decrypted plaintext live in `Zeroizing` buffers, scrubbed
 //! when the context is dropped (socket close) or a direction is rekeyed.
 
@@ -185,6 +190,16 @@ impl RxRec {
     fn left(&self) -> usize {
         self.data.len() - self.off
     }
+
+    /// What the record holds of kernel memory (its `skb->truesize`).
+    fn charge(&self) -> usize {
+        self.data.capacity() + core::mem::size_of::<Self>()
+    }
+
+    /// An empty data record, which gives a reader nothing but `MSG_EOR`.
+    fn is_empty_data(&self) -> bool {
+        self.content_type == k::TLS_RECORD_TYPE_DATA && self.data.is_empty()
+    }
 }
 
 /// What follows the decrypted records.
@@ -219,6 +234,8 @@ struct RxState {
     /// request completed (`tls_decrypt_done`).
     decrypt_counted: bool,
     list: VecDeque<RxRec>,
+    /// What `list` holds of kernel memory ([`RxRec::charge`]).
+    held: usize,
     stop: RxStop,
     eof: bool,
     /// A TCP error the pull hit, reported when the reader reaches it.
@@ -286,6 +303,7 @@ impl Ktls {
                 dev_seq: 0,
                 decrypt_counted: false,
                 list: VecDeque::new(),
+                held: 0,
                 stop: RxStop::More,
                 eof: false,
                 transport: None,
@@ -359,6 +377,19 @@ impl Drop for Ktls {
 }
 
 impl RxState {
+    /// Append a decrypted record to `list`.
+    fn push_record(&mut self, rec: RxRec) {
+        self.held += rec.charge();
+        self.list.push_back(rec);
+    }
+
+    /// Drop record `i` of `list`, which was read.
+    fn drop_record(&mut self, i: usize) {
+        if let Some(rec) = self.list.remove(i) {
+            self.held -= rec.charge();
+        }
+    }
+
     /// A whole record (or a parser error) at the head of `raw`.
     fn raw_ready(&self) -> bool {
         let Some(c) = &self.cipher else {
@@ -974,14 +1005,15 @@ impl SocketFile {
     }
 
     /// Cut and decrypt every whole record in `raw` into `list`, stopping at
-    /// a parser or decrypt failure or after a KeyUpdate.
-    fn ktls_prefetch(ctx: &Ktls, rx: &mut RxState) {
+    /// a parser or decrypt failure, after a KeyUpdate, or once `list` holds
+    /// `limit` bytes.
+    fn ktls_prefetch(ctx: &Ktls, rx: &mut RxState, limit: usize) {
         let dev = if ctx.rx_hw() {
             ctx.dev.lock().clone()
         } else {
             None
         };
-        while rx.stop == RxStop::More && !rx.ku_blocked {
+        while rx.stop == RxStop::More && !rx.ku_blocked && rx.held < limit {
             let Some(cipher) = rx.cipher.as_mut() else {
                 return;
             };
@@ -1048,15 +1080,25 @@ impl SocketFile {
         }
         let key_update = opened.content_type == k::TLS_RECORD_TYPE_HANDSHAKE
             && opened.data.first() == Some(&k::TLS_HANDSHAKE_KEYUPDATE);
-        rx.list.push_back(RxRec {
+        let mut data = Zeroizing::new(opened.data);
+        if data.capacity() > 2 * data.len() {
+            // Keep none of the room the record's padding took.
+            data = Zeroizing::new(data.to_vec());
+        }
+        let rec = RxRec {
             content_type: opened.content_type,
-            data: Zeroizing::new(opened.data),
+            data,
             off: 0,
             listed: false,
             key_update,
             seen: false,
-        });
+        };
         rx.records += 1;
+        // To a reader two empty data records in a row are one.
+        if rec.is_empty_data() && rx.list.back().is_some_and(RxRec::is_empty_data) {
+            return;
+        }
+        rx.push_record(rec);
         if key_update {
             rx.ku_blocked = true;
         }
@@ -1138,8 +1180,9 @@ impl SocketFile {
 
     /// A blocking receive would sleep before it reached `target`: every
     /// decrypted record is data and they fall short, with nothing that
-    /// would end the wait (an error, EOF, KeyUpdate).
-    fn ktls_would_wait(ctx: &Ktls, rx: &RxState, target: usize) -> bool {
+    /// would end the wait (an error, EOF, KeyUpdate, or no room for more
+    /// than `limit` bytes of records).
+    fn ktls_would_wait(ctx: &Ktls, rx: &RxState, target: usize, limit: usize) -> bool {
         if rx
             .list
             .iter()
@@ -1149,12 +1192,22 @@ impl SocketFile {
         }
         let have: usize = rx.list.iter().map(RxRec::left).sum();
         have < target
+            && rx.held < limit
             && !rx.key_update_pending
             && !rx.ku_blocked
             && rx.stop == RxStop::More
             && rx.transport.is_none()
             && !rx.eof
             && ctx.sk_err.load(Ordering::Acquire) == 0
+    }
+
+    /// The kernel memory decrypted records may hold while a receive of `len`
+    /// bytes runs: `sk_rcvbuf`, or twice what was asked for, since a receive
+    /// that waits (`MSG_WAITALL`) or peeks leaves its records in the list.
+    fn ktls_rx_limit(&self, len: usize) -> usize {
+        (self.options.lock().rcvbuf as usize)
+            .max(len.saturating_mul(2))
+            .max(1)
     }
 
     /// `tls_sw_recvmsg`.
@@ -1170,14 +1223,15 @@ impl SocketFile {
         let nonblock = flags & MSG_DONTWAIT_ != 0 || self.is_nonblock();
         let len = buf.len();
         let target = self.ktls_target(len, flags & MSG_WAITALL_ != 0);
+        let limit = self.ktls_rx_limit(len);
         let mut rx = ctx.rx.lock();
         rx.wait_mark = None;
         self.ktls_pull(&mut rx);
-        Self::ktls_prefetch(ctx, &mut rx);
+        Self::ktls_prefetch(ctx, &mut rx, limit);
         if len == 0 {
             return Ok(0);
         }
-        if !nonblock && Self::ktls_would_wait(ctx, &rx, target) {
+        if !nonblock && Self::ktls_would_wait(ctx, &rx, target, limit) {
             rx.wait_mark = Some(rx.records);
             return Err(SockError::WouldBlock);
         }
@@ -1230,7 +1284,7 @@ impl SocketFile {
                 break;
             }
             meta.eor = true;
-            rx.list.remove(i);
+            rx.drop_record(i);
         }
         let control = meta.record_type;
         if let Some(e) = failure {
@@ -1340,7 +1394,7 @@ impl SocketFile {
                 rec.off += chunk;
                 rec.listed = true;
             } else {
-                rx.list.remove(j);
+                rx.drop_record(j);
                 eor = true;
             }
             if ty != k::TLS_RECORD_TYPE_DATA {
@@ -1435,10 +1489,11 @@ impl SocketFile {
     ) -> Result<usize, SockError> {
         let ctx = self.ktls().ok_or(SockError::InvalidArg)?;
         let _ = self.ktls_flush(&ctx);
+        let limit = self.ktls_rx_limit(0);
         let mut rx = ctx.rx.lock();
         rx.wait_mark = None;
         self.ktls_pull(&mut rx);
-        Self::ktls_prefetch(&ctx, &mut rx);
+        Self::ktls_prefetch(&ctx, &mut rx, limit);
         if rx.list.is_empty() {
             if rx.key_update_pending {
                 return Err(err(errno::EKEYEXPIRED));
@@ -1489,7 +1544,7 @@ impl SocketFile {
         let n = sink(&rec.data[rec.off..rec.off + chunk])?;
         rec.off += n.min(chunk);
         if rec.left() == 0 {
-            rx.list.pop_front();
+            rx.drop_record(0);
         }
         Ok(n)
     }
@@ -1638,4 +1693,119 @@ impl SocketFile {
 /// `/proc/net/tls_stat` for one network namespace.
 pub(crate) fn render_tls_stat(namespace: u64) -> Vec<u8> {
     stats::render(namespace)
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The keys of `tls_crypto_info_init(TLS 1.3, AES-GCM-128)`.
+    fn cipher() -> Option<RecordCipher> {
+        let desc = k::cipher_desc(k::TLS_CIPHER_AES_GCM_128)?;
+        let mut info = alloc::vec![0u8; desc.info_len];
+        info[..2].copy_from_slice(&k::TLS_1_3_VERSION.to_ne_bytes());
+        info[2..4].copy_from_slice(&k::TLS_CIPHER_AES_GCM_128.to_ne_bytes());
+        RecordCipher::new(desc, &info).ok()
+    }
+
+    /// A receiver, and the sender's half of the keys.
+    fn receiver() -> Option<(Ktls, RecordCipher)> {
+        let ctx = Ktls::new(0, 0);
+        ctx.rx.lock().cipher = Some(cipher()?);
+        Some((ctx, cipher()?))
+    }
+
+    fn feed(ctx: &Ktls, sender: &mut RecordCipher, content_type: u8, data: &[u8]) -> bool {
+        let Ok(sealed) = sender.seal(content_type, data) else {
+            return false;
+        };
+        ctx.rx.lock().raw.extend_from_slice(&sealed.wire);
+        true
+    }
+
+    /// Empty data records take the place of one between other records, and a
+    /// reader waiting for data goes on waiting.
+    fn smoke_ktls_empty_records_take_one_place() -> TestResult {
+        let Some((ctx, mut sender)) = receiver() else {
+            return TestResult::Fail("setup: no AES-GCM-128");
+        };
+        const LIMIT: usize = 1 << 20;
+        for _ in 0..4 {
+            for _ in 0..500 {
+                if !feed(&ctx, &mut sender, k::TLS_RECORD_TYPE_DATA, &[]) {
+                    return TestResult::Fail("setup: seal failed");
+                }
+            }
+            let mut rx = ctx.rx.lock();
+            SocketFile::ktls_prefetch(&ctx, &mut rx, LIMIT);
+            if !rx.raw.is_empty() || rx.list.len() != 1 {
+                return TestResult::Fail("empty records were not taken as one");
+            }
+            if !SocketFile::ktls_would_wait(&ctx, &rx, 1, LIMIT) {
+                return TestResult::Fail("empty records ended the wait for data");
+            }
+        }
+        let records: [(u8, &[u8]); 5] = [
+            (k::TLS_RECORD_TYPE_DATA, b"data"),
+            (k::TLS_RECORD_TYPE_DATA, &[]),
+            (k::TLS_RECORD_TYPE_DATA, &[]),
+            (k::TLS_RECORD_TYPE_ALERT, &[1, 0]),
+            (k::TLS_RECORD_TYPE_DATA, &[]),
+        ];
+        for (content_type, data) in records {
+            if !feed(&ctx, &mut sender, content_type, data) {
+                return TestResult::Fail("setup: seal failed");
+            }
+        }
+        let mut rx = ctx.rx.lock();
+        SocketFile::ktls_prefetch(&ctx, &mut rx, LIMIT);
+        let lens: Vec<usize> = rx.list.iter().map(RxRec::left).collect();
+        if lens != [0, 4, 0, 2, 0] {
+            return TestResult::Fail("records around empty ones were lost or moved");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ktls", smoke_ktls_empty_records_take_one_place);
+
+    /// Decryption stops when the unread records hold the limit, leaves the
+    /// rest encrypted, and goes on where it stopped once they were read.
+    fn smoke_ktls_unread_records_are_bounded() -> TestResult {
+        let Some((ctx, mut sender)) = receiver() else {
+            return TestResult::Fail("setup: no AES-GCM-128");
+        };
+        const LIMIT: usize = 8192;
+        const RECORDS: u8 = 40;
+        for n in 0..RECORDS {
+            if !feed(&ctx, &mut sender, k::TLS_RECORD_TYPE_DATA, &[n; 1000]) {
+                return TestResult::Fail("setup: seal failed");
+            }
+        }
+        let mut rx = ctx.rx.lock();
+        let mut next = 0;
+        while next < RECORDS {
+            // Again and again, as a reader that only peeks does.
+            for _ in 0..8 {
+                SocketFile::ktls_prefetch(&ctx, &mut rx, LIMIT);
+            }
+            if rx.list.is_empty() || rx.list.len() * 1000 > LIMIT + 1000 {
+                return TestResult::Fail("unread records are not held to the limit");
+            }
+            if !rx.raw.is_empty() && SocketFile::ktls_would_wait(&ctx, &rx, 1 << 20, LIMIT) {
+                return TestResult::Fail("a full list waits for a record it cannot take");
+            }
+            while let Some(rec) = rx.list.front() {
+                if rec.data[..] != [next; 1000] {
+                    return TestResult::Fail("a record was lost or changed");
+                }
+                rx.drop_record(0);
+                next += 1;
+            }
+        }
+        if rx.held != 0 || !rx.raw.is_empty() {
+            return TestResult::Fail("reading everything left something held");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ktls", smoke_ktls_unread_records_are_bounded);
 }

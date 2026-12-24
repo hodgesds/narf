@@ -4875,7 +4875,12 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
   Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
   record. A blocking receive that must wait consumes nothing and parks
-  until another whole record arrives.
+  until another whole record arrives. Decrypted records nobody read hold at
+  most `SO_RCVBUF` bytes of kernel memory, or twice the size of the receive
+  at hand; the rest stays encrypted, first in 64 KiB beside the socket and
+  then in TCP's queue, whose window closes. A `MSG_WAITALL` receive of records
+  so small that they reach that bound first returns what it has. Consecutive
+  empty data records are kept as one.
 - `read(2)` / `write(2)` on a TLS socket report protocol errors through
   the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
   that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
