@@ -46,6 +46,8 @@ mod inet_listen;
 mod inet_port;
 mod inet_raw;
 mod ktls;
+#[cfg(feature = "kernel-test")]
+mod lock_order_tests;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
@@ -1327,6 +1329,7 @@ pub struct SocketFile {
     /// unix_dgram_connect marks both endpoints established, even when only
     /// one of them has an outgoing peer. A self-connect needs no second lock.
     unix_dgram_established: AtomicBool,
+    /// Taken before [`Self::options`], never with it held.
     state: IrqSafeSpinLock<SocketState>,
     /// Per-socket option storage. Setsockopt writes here; getsockopt
     /// reads. Values that affect packet shape (TCP_NODELAY,
@@ -2259,6 +2262,36 @@ pub(crate) fn copy_ethtool_request(
     Ok(request)
 }
 
+/// Linux v6.12 net/ipv4/devinet.c, `inet_abc_len`: the initial prefix
+/// before ifconfig supplies an explicit mask. Multicast has no such prefix.
+fn ifreq_default_prefix(addr: [u8; 4]) -> Result<u8, FsError> {
+    match addr {
+        [0, ..] | [255, 255, 255, 255] => Ok(0),
+        [1..=127, ..] => Ok(8),
+        [128..=191, ..] => Ok(16),
+        [192..=223, ..] => Ok(24),
+        [224..=239, ..] => Err(FsError::InvalidPath),
+        _ => Ok(32),
+    }
+}
+
+/// The first binding supplies the transmit address. A boot-time address
+/// (in particular the initial lo) can exist only in the device snapshot.
+fn ifreq_prefix(dev: &narf_net::iface::NetIfaceSnapshot) -> Result<u8, FsError> {
+    if dev.ipv4 == [0; 4] {
+        return Err(FsError::NoData);
+    }
+    if dev.net_ns_id != 0 && dev.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+        return narf_net::iface::namespace_loopback(dev.net_ns_id)
+            .and_then(|lo| lo.ipv4.first().map(|&(_, prefix)| prefix))
+            .ok_or(FsError::NoData);
+    }
+    match narf_net::ifaddr::iface_primary_addr(&dev.name) {
+        Some(binding) if binding.addr.0 == dev.ipv4 => Ok(binding.prefix_len),
+        _ => ifreq_default_prefix(dev.ipv4),
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -2347,6 +2380,41 @@ struct NetlinkUserPacket {
     group_mask: u32,
 }
 
+/// The options that a TCB takes as a number, as `options` stores them.
+fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
+    [
+        (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
+        (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
+        (narf_net::tcp_stack::TCP_KEEPIDLE, opts.tcp_keepidle as i32),
+        (
+            narf_net::tcp_stack::TCP_KEEPINTVL,
+            opts.tcp_keepintvl as i32,
+        ),
+        (narf_net::tcp_stack::TCP_KEEPCNT, opts.tcp_keepcnt as i32),
+        (
+            narf_net::tcp_stack::TCP_USER_TIMEOUT,
+            opts.tcp_user_timeout as i32,
+        ),
+        (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
+        (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
+        (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
+        (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
+        (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
+        (
+            narf_net::tcp_stack::TCP_DEFER_ACCEPT,
+            opts.tcp_defer_accept as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
+            opts.tcp_thin_linear_timeouts as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_NOTSENT_LOWAT,
+            opts.tcp_notsent_lowat as i32,
+        ),
+    ]
+}
+
 impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
@@ -2377,38 +2445,7 @@ impl SocketFile {
         crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
         let opts = self.options.lock();
-        let int_opts = [
-            (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
-            (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
-            (narf_net::tcp_stack::TCP_KEEPIDLE, opts.tcp_keepidle as i32),
-            (
-                narf_net::tcp_stack::TCP_KEEPINTVL,
-                opts.tcp_keepintvl as i32,
-            ),
-            (narf_net::tcp_stack::TCP_KEEPCNT, opts.tcp_keepcnt as i32),
-            (
-                narf_net::tcp_stack::TCP_USER_TIMEOUT,
-                opts.tcp_user_timeout as i32,
-            ),
-            (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
-            (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
-            (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
-            (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
-            (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
-            (
-                narf_net::tcp_stack::TCP_DEFER_ACCEPT,
-                opts.tcp_defer_accept as i32,
-            ),
-            (
-                narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
-                opts.tcp_thin_linear_timeouts as i32,
-            ),
-            (
-                narf_net::tcp_stack::TCP_NOTSENT_LOWAT,
-                opts.tcp_notsent_lowat as i32,
-            ),
-        ];
-        for (name, value) in int_opts {
+        for (name, value) in tcb_int_options(&opts) {
             let _ = narf_net::tcp_stack::setsockopt_int(id, name, value);
         }
         let _ = narf_net::tcp_stack::setsockopt_str(
@@ -2427,10 +2464,34 @@ impl SocketFile {
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
         let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+        narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
         narf_net::tcp::core::set_pmtudisc6(id, opts.ipv6_mtu_discover);
+    }
+
+    /// Give the TCB of this connection or listener, if there is one, what
+    /// `options` says now. A `setsockopt` calls this once it has stored the
+    /// value. `state` stays locked meanwhile, as it does in
+    /// [`Self::inet_connect_begun`]: a connect that begins now has copied the
+    /// value itself, or its TCB is found here. Of two calls, the later value
+    /// is the one that stays. `give` must send nothing.
+    fn update_tcb(&self, give: impl FnOnce(u32, &SockOptions)) {
+        let state = self.state.lock();
+        if let SocketState::InetWired { tcb_id: id, .. }
+        | SocketState::Inet6Wired { tcb_id: id, .. }
+        | SocketState::InetListener {
+            listen_id: Some(id),
+            ..
+        }
+        | SocketState::Inet6Listener {
+            listen_id: Some(id),
+            ..
+        } = &*state
+        {
+            give(*id, &self.options.lock());
+        }
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -4452,9 +4513,8 @@ impl SocketFile {
         // `dispatch_inet6_stream` Connect arms — whichever takes the
         // lock first wins, and a connect that enqueued first raced a
         // live listener. The registry locks are released before this
-        // lock is taken, so the LISTENERS→state order the connect
-        // paths use is preserved and no new lock order is introduced.
-        // The pending queue drops with the listener `Arc` once the
+        // lock is taken, because `state` comes before them. The
+        // pending queue drops with the listener `Arc` once the
         // racing connect's clone is released. Idempotent: a second
         // release re-runs the self-guarded unpublish above (it cannot
         // evict a new listener that rebound the address since — the
@@ -4485,11 +4545,9 @@ impl SocketFile {
         // the enqueue-time state check in `dispatch_unix_stream`
         // Connect — whichever takes the lock first wins, and a connect
         // that enqueued first raced a live listener. The registry locks
-        // are released before this lock is taken, so the
-        // LISTENERS→state order the connect path uses is preserved and
-        // no new lock order is introduced. The pending queue drops with
-        // the old state. Idempotent: a second release finds the dead
-        // state (the `Reg::None` path above) and skips this.
+        // are released before this lock is taken. The pending queue
+        // drops with the old state. Idempotent: a second release finds
+        // the dead state (the `Reg::None` path above) and skips this.
         let is_listener = matches!(&*self.state.lock(), SocketState::UnixListener { .. });
         if is_listener {
             // What was not accepted is closed after the lock is released.
@@ -4644,6 +4702,14 @@ pub(crate) fn inet_port_denied(port: u16) -> bool {
     port != 0
         && port < INET_PROT_SOCK
         && !crate::handlers::task_capable(crate::handlers::current_task_id(), CAP_NET_BIND_SERVICE)
+}
+
+/// The `int` of an option value; a shorter one is EINVAL.
+fn read_u32(value: &[u8]) -> Result<u32, SockError> {
+    value
+        .first_chunk()
+        .map(|int| u32::from_ne_bytes(*int))
+        .ok_or(SockError::InvalidArg)
 }
 
 /// `do_ip_setsockopt`'s int decode: a full int when `optlen >= 4`, else the
@@ -4999,25 +5065,36 @@ impl FileOps for SocketFile {
         const SIOCGIFFLAGS: u32 = 0x8913;
         const SIOCSIFFLAGS: u32 = 0x8914;
         const SIOCGIFADDR: u32 = 0x8915;
+        const SIOCSIFADDR: u32 = 0x8916;
         const SIOCGIFNETMASK: u32 = 0x891b;
+        const SIOCSIFNETMASK: u32 = 0x891c;
         const SIOCGIFMTU: u32 = 0x8921;
         const SIOCSIFMTU: u32 = 0x8922;
         const SIOCSIFHWADDR: u32 = 0x8924;
         const SIOCGIFHWADDR: u32 = 0x8927;
         const SIOCGIFINDEX: u32 = 0x8933;
+        const SIOCGIFTXQLEN: u32 = 0x8942;
         if matches!(
             cmd,
             SIOCGIFNAME
                 | SIOCGIFFLAGS
                 | SIOCSIFFLAGS
                 | SIOCGIFADDR
+                | SIOCSIFADDR
                 | SIOCGIFNETMASK
+                | SIOCSIFNETMASK
                 | SIOCGIFMTU
                 | SIOCSIFMTU
                 | SIOCSIFHWADDR
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
+                | SIOCGIFTXQLEN
         ) {
+            // AF_INET6 SIOCSIFADDR takes a different, shorter in6_ifreq.
+            let set_ipv4 = matches!(cmd, SIOCSIFADDR | SIOCSIFNETMASK);
+            if set_ipv4 && self.domain == AF_INET6 {
+                return Err(FsError::Unsupported);
+            }
             let mut ifreq = [0u8; 40];
             // SAFETY: Linux's 64-bit `struct ifreq` is 40 bytes. The common
             // name field is input and the selected union member is output.
@@ -5058,7 +5135,13 @@ impl FileOps for SocketFile {
             // namespace. Linux checks the capability before it looks the
             // device up, so a refused caller gets -EPERM even for a name
             // that does not exist.
-            let delegated = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR) {
+            let rtnl = matches!(
+                cmd,
+                SIOCGIFADDR | SIOCSIFADDR | SIOCGIFNETMASK | SIOCSIFNETMASK
+            )
+            .then(narf_net::rtnl::rtnl_lock);
+            let delegated = if set_ipv4 || matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR)
+            {
                 let delegated = self.netlink_admin.lock().clone().filter(|admin| {
                     admin.iface_name() == name && admin.net_ns_id().ok() == Some(self.net_ns_id())
                 });
@@ -5069,6 +5152,9 @@ impl FileOps for SocketFile {
             } else {
                 None
             };
+            if set_ipv4 && ifreq[16..18] != AF_INET.to_ne_bytes() {
+                return Err(FsError::InvalidPath);
+            }
             let iface =
                 narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NotFound)?;
             match cmd {
@@ -5099,20 +5185,69 @@ impl FileOps for SocketFile {
                     }
                     ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
                 }
+                SIOCSIFADDR | SIOCSIFNETMASK => {
+                    // Linux devinet_ioctl: sin_addr is in network byte order.
+                    // Validate the entire replacement before changing the FIB.
+                    let value = ifreq[20..24].try_into().unwrap();
+                    let (addr, prefix) = if cmd == SIOCSIFADDR {
+                        if value == iface.ipv4 {
+                            return Ok(0);
+                        }
+                        (value, ifreq_default_prefix(value)?)
+                    } else {
+                        let current = ifreq_prefix(&iface)?;
+                        let mask = u32::from_be_bytes(value);
+                        let prefix = mask.leading_ones() as u8;
+                        if narf_net::ifaddr::prefix_to_mask(prefix) != mask {
+                            return Err(FsError::InvalidPath);
+                        }
+                        if prefix == current {
+                            return Ok(0);
+                        }
+                        (iface.ipv4, prefix)
+                    };
+                    if self.net_ns_id() != 0 && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+                        use narf_net::iface::LoopbackChange;
+                        let change = if addr == [0; 4] {
+                            LoopbackChange::DelIpv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            LoopbackChange::SetPrimaryIpv4(addr, prefix)
+                        };
+                        narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
+                            .ok_or(FsError::NoDevice)?;
+                    } else {
+                        let admin = delegated
+                            .or_else(|| narf_net::kernel_admin(&name))
+                            .ok_or(FsError::NotFound)?;
+                        admin
+                            .authorize_interface(&name, self.net_ns_id())
+                            .map_err(map_admin_ioctl_error)?;
+                        if addr == [0; 4] {
+                            admin.del_ipv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            admin.set_primary_ipv4(addr, prefix)
+                        }
+                        .map_err(map_admin_ioctl_error)?;
+                    }
+                    return Ok(0);
+                }
                 SIOCGIFADDR | SIOCGIFNETMASK => {
+                    let prefix = ifreq_prefix(&iface)?;
                     ifreq[16..40].fill(0);
                     ifreq[16..18].copy_from_slice(&AF_INET.to_ne_bytes());
                     let addr = if cmd == SIOCGIFADDR {
                         iface.ipv4
-                    } else if name == "lo" {
-                        [255, 0, 0, 0]
                     } else {
-                        [255, 255, 255, 0]
+                        narf_net::ifaddr::prefix_to_mask(prefix).to_be_bytes()
                     };
                     ifreq[20..24].copy_from_slice(&addr);
                 }
                 SIOCGIFMTU => {
                     ifreq[16..20].copy_from_slice(&(iface.mtu as i32).to_ne_bytes());
+                }
+                SIOCGIFTXQLEN => {
+                    // BusyBox ip reads ifr_qlen separately from its link dump.
+                    ifreq[16..20].copy_from_slice(&iface.tx_queue_len.to_ne_bytes());
                 }
                 SIOCGIFHWADDR => {
                     const ARPHRD_ETHER: u16 = 1;
@@ -5191,6 +5326,7 @@ impl FileOps for SocketFile {
                 }
                 _ => unreachable!(),
             }
+            drop(rtnl);
             // SAFETY: the same validated fixed-size ifreq is copied back.
             if unsafe { crate::handlers::copy_to_user(arg as u64, &ifreq) }.is_err() {
                 return Err(FsError::InvalidData);
@@ -6548,6 +6684,15 @@ impl SocketFile {
                     if staged {
                         bits |= narf_filesystem::POLL_IN;
                     }
+                    // `BT_SK_SUSPEND`: the link is being secured.
+                    if narf_filesystem::bluetooth::bt_sends_wait(
+                        ch.dev,
+                        ch.handle,
+                        ch.local_cid,
+                        ch.dlci,
+                    ) {
+                        bits &= !narf_filesystem::POLL_OUT;
+                    }
                     bits
                 } else if let Some(c) = connect {
                     let ready = if self.protocol == BTPROTO_RFCOMM {
@@ -7770,10 +7915,11 @@ impl SocketFile {
     /// `BT_SECURITY` (`struct bt_security { u8 level; u8 key_size; }`),
     /// `L2CAP_LM` and `RFCOMM_LM` in `l2cap_sock_setsockopt` and
     /// `rfcomm_sock_setsockopt`. The level holds for the channels the
-    /// socket opens or accepts from here on. A connected L2CAP socket can
-    /// ask for what its link gives already, and for no more: the link is
-    /// not authenticated again under a channel in use, and a program must
-    /// not go on believing that it was.
+    /// socket opens or accepts from here on, and for the one an L2CAP
+    /// socket has. `BT_SECURITY` on a connected L2CAP socket has the link
+    /// secured again where it gives less, and the socket's sends wait
+    /// until it is. While the socket is connecting it is EINVAL, though
+    /// the level is kept.
     fn bt_set_security(&self, level: u32, value: &[u8]) -> SocketOpResult {
         use narf_filesystem::bluetooth as bt;
         let rfcomm = self.protocol == BTPROTO_RFCOMM;
@@ -7820,27 +7966,34 @@ impl SocketFile {
             sec_level,
             listen,
             channel,
+            connect,
             ..
         } = &mut *state
         else {
             return SocketOpResult::Err(SockError::InvalidArg);
         };
-        if let Some(ch) = channel.filter(|_| !rfcomm && wanted > *sec_level) {
-            let given =
-                bt::bt_link_state(ch.dev, ch.handle).is_some_and(|link| link.sec_level >= wanted);
-            if !given {
-                return SocketOpResult::Err(SockError::NotSupported);
-            }
-        }
         *sec_level = wanted;
         if let Some(l) = listen {
             bt::bt_update_listener(l.dev, l.listener(rfcomm, wanted));
+        }
+        if rfcomm {
+            return SocketOpResult::Ok(0);
+        }
+        let ask = level == SOL_BLUETOOTH;
+        let (connected, connecting) = (*channel, connect.is_some());
+        // Securing a link talks to its controller, which may sleep.
+        drop(state);
+        if let Some(ch) = connected {
+            bt::bt_secure_channel(ch.dev, ch.handle, ch.local_cid, wanted, ask);
+        } else if connecting && ask {
+            return SocketOpResult::Err(SockError::InvalidArg);
         }
         SocketOpResult::Ok(0)
     }
 
     /// The reading half of [`Self::bt_set_security`]. A connected L2CAP
-    /// socket reports the level and key length its link has.
+    /// socket reports the level its channel has, which is what it asked for
+    /// last or what the link was given since, and the link's key length.
     fn bt_get_security(&self, level: u32, buf: &mut [u8]) -> SocketOpResult {
         use narf_filesystem::bluetooth as bt;
         if level == SOL_BLUETOOTH && !self.bt_type_has_security() {
@@ -7856,7 +8009,7 @@ impl SocketFile {
         let (value, len) = if level == SOL_BLUETOOTH {
             let link = channel
                 .filter(|_| self.protocol == BTPROTO_L2CAP)
-                .and_then(|ch| bt::bt_link_state(ch.dev, ch.handle));
+                .and_then(|ch| bt::bt_link_state(ch.dev, ch.handle, ch.local_cid));
             let (level, key_size) = link.map_or((*sec_level, 0), |l| (l.sec_level, l.key_size));
             ([level, key_size, 0, 0], 2)
         } else {
@@ -9702,12 +9855,6 @@ impl SocketFile {
                 Err(_) => SocketOpResult::Err(SockError::InvalidArg),
             };
         }
-        let read_u32 = |slot: &[u8]| -> Result<u32, SockError> {
-            if slot.len() < 4 {
-                return Err(SockError::InvalidArg);
-            }
-            Ok(u32::from_ne_bytes([slot[0], slot[1], slot[2], slot[3]]))
-        };
         // Linux `do_sock_setsockopt`: a non-SOL_SOCKET level on a family whose
         // proto_ops has no `setsockopt` (AF_UNIX) is -EOPNOTSUPP.
         if self.domain == AF_UNIX && level != SOL_SOCKET {
@@ -9786,37 +9933,24 @@ impl SocketFile {
             }
             return SocketOpResult::Ok(0);
         }
+        let result = self.store_sockopt(level, name, value);
+        if !matches!(result, SocketOpResult::Ok(_)) {
+            return result;
+        }
         // Kernel TCB pushdown: when the socket is bound to a real
         // narf_net::tcp_stack TCB, forward TCP-layer options through
         // the kernel API so the negotiation actually takes effect on
-        // the wire. Options we don't recognise here fall through and
-        // are stored in `self.options` for round-trip purposes.
+        // the wire. This comes after the value is stored: see
+        // `update_tcb`.
         if level == IPPROTO_TCP {
-            let tcb_id = {
-                let state = self.state.lock();
-                if let SocketState::InetWired { tcb_id, .. }
-                | SocketState::Inet6Wired { tcb_id, .. } = &*state
-                {
-                    Some(*tcb_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(id) = tcb_id {
+            self.update_tcb(|id, opts| {
                 if name == TCP_CONGESTION {
-                    if let Ok(s) = core::str::from_utf8(value) {
-                        let name = s.trim_end_matches('\0');
-                        let _ = narf_net::tcp_stack::setsockopt_str(
-                            id,
-                            narf_net::tcp_stack::TCP_CONGESTION,
-                            name,
-                        );
-                    }
+                    let _ = narf_net::tcp_stack::setsockopt_str(
+                        id,
+                        narf_net::tcp_stack::TCP_CONGESTION,
+                        &opts.tcp_congestion,
+                    );
                 } else {
-                    let raw = match read_u32(value) {
-                        Ok(v) => v as i32,
-                        Err(_) => 0,
-                    };
                     let kid: Option<i32> = match name {
                         TCP_NODELAY => Some(narf_net::tcp_stack::TCP_NODELAY),
                         TCP_KEEPIDLE => Some(narf_net::tcp_stack::TCP_KEEPIDLE),
@@ -9837,34 +9971,33 @@ impl SocketFile {
                         _ => None,
                     };
                     if let Some(opt) = kid {
-                        let _ = narf_net::tcp_stack::setsockopt_int(id, opt, raw);
+                        let stored = tcb_int_options(opts)
+                            .into_iter()
+                            .find_map(|(o, v)| (o == opt).then_some(v));
+                        // One that `options` does not keep goes as it came.
+                        let value = stored.or_else(|| read_u32(value).ok().map(|v| v as i32));
+                        if let Some(value) = value {
+                            let _ = narf_net::tcp_stack::setsockopt_int(id, opt, value);
+                        }
                     }
                 }
-            }
+            });
         }
         if level == SOL_SOCKET && name == SO_KEEPALIVE {
-            let tcb_id = {
-                let state = self.state.lock();
-                if let SocketState::InetWired { tcb_id, .. }
-                | SocketState::Inet6Wired { tcb_id, .. } = &*state
-                {
-                    Some(*tcb_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(id) = tcb_id {
-                let raw = match read_u32(value) {
-                    Ok(v) => v as i32,
-                    Err(_) => 0,
-                };
+            self.update_tcb(|id, opts| {
                 let _ = narf_net::tcp_stack::setsockopt_int(
                     id,
                     narf_net::tcp_stack::TCP_KEEPALIVE,
-                    raw,
+                    i32::from(opts.keepalive),
                 );
-            }
+            });
         }
+        result
+    }
+
+    /// Check an option of the levels that [`Self::handle_setsockopt`] leaves,
+    /// and store it in `options`.
+    fn store_sockopt(&self, level: u32, name: u32, value: &[u8]) -> SocketOpResult {
         if level == SOL_SOCKET && name == SO_ATTACH_FILTER {
             // Linux `copy_bpf_fprog_from_user` requires the native 16-byte
             // sock_fprog exactly: u16 len, six bytes padding, u64 filter.
@@ -9927,29 +10060,12 @@ impl SocketFile {
             o.classic_filter = None;
             return SocketOpResult::Ok(0);
         }
-        // `do_ipv6_setsockopt(IPV6_V6ONLY)` rejects a short integer and any
-        // socket that already owns a local port (`inet->inet_num`). Check
-        // before taking `options`: datagram bind lookup takes state before
-        // options, so reversing that order here would deadlock concurrent
-        // bind/setsockopt calls.
         if level == IPPROTO_IPV6 && name == IPV6_V6ONLY && self.domain == AF_INET6 {
-            if value.len() < 4 {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
-            let bound = match &*self.state.lock() {
-                SocketState::Inet6Dgram { local_port, .. } => *local_port != 0,
-                SocketState::Inet6Listener { port, .. } => *port != 0,
-                _ => false,
+            return match read_u32(value) {
+                Ok(v) => self.set_ipv6_v6only(v != 0),
+                Err(e) => SocketOpResult::Err(e),
             };
-            if bound {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
         }
-        // The connection `IP_TOS` re-prioritises, looked up before taking
-        // `options` (state before options, as above).
-        let tos_tcb = (level == IPPROTO_IP && name == IP_TOS)
-            .then(|| self.kernel_tcb_id())
-            .flatten();
         let mut opts = self.options.lock();
         match (level, name) {
             (SOL_SOCKET, SO_REUSEADDR) => match read_u32(value) {
@@ -10157,8 +10273,12 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => match read_u32(value) {
                 Ok(0) => {
+                    // `state` before `options`, and held until the value is
+                    // stored.
+                    drop(opts);
+                    let state = self.state.lock();
                     let is_close = matches!(
-                        &*self.state.lock(),
+                        &*state,
                         SocketState::Fresh
                             | SocketState::InetListener {
                                 listening: false,
@@ -10172,7 +10292,7 @@ impl SocketFile {
                     if !is_close {
                         SocketOpResult::Err(SockError::InvalidArg)
                     } else {
-                        opts.tcp_window_clamp = 0;
+                        self.options.lock().tcp_window_clamp = 0;
                         SocketOpResult::Ok(0)
                     }
                 }
@@ -10235,8 +10355,10 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_FASTOPEN_NO_COOKIE) => match read_u32(value) {
                 Ok(v) if v <= 1 => {
+                    drop(opts);
+                    let state = self.state.lock();
                     let valid_state = matches!(
-                        &*self.state.lock(),
+                        &*state,
                         SocketState::Fresh
                             | SocketState::InetListener { .. }
                             | SocketState::Inet6Listener { .. }
@@ -10244,7 +10366,7 @@ impl SocketFile {
                     if !valid_state {
                         SocketOpResult::Err(SockError::InvalidArg)
                     } else {
-                        opts.tcp_fastopen_no_cookie = v != 0;
+                        self.options.lock().tcp_fastopen_no_cookie = v != 0;
                         SocketOpResult::Ok(0)
                     }
                 }
@@ -10318,13 +10440,14 @@ impl SocketFile {
                     // `__ip_sock_set_tos`: a changed TOS also sets
                     // `sk->sk_priority = rt_tos2priority(tos)`.
                     if opts.ip_tos != tos {
+                        opts.ip_tos = tos;
                         opts.ext.priority = narf_net::txq::rt_tos2priority(tos as u8);
-                        if let Some(id) = tos_tcb {
+                        drop(opts);
+                        self.update_tcb(|id, opts| {
                             let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
                             let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
-                        }
+                        });
                     }
-                    opts.ip_tos = tos;
                     SocketOpResult::Ok(0)
                 }
                 None => {
@@ -10350,13 +10473,6 @@ impl SocketFile {
                     _ => SocketOpResult::Err(SockError::InvalidArg),
                 }
             }
-            (IPPROTO_IPV6, IPV6_V6ONLY) if self.domain == AF_INET6 => match read_u32(value) {
-                Ok(v) => {
-                    opts.ipv6_v6only = v != 0;
-                    SocketOpResult::Ok(0)
-                }
-                Err(e) => SocketOpResult::Err(e),
-            },
             // Linux's protocol option handlers return ENOPROTOOPT from their
             // default arm. Never claim an unknown feature was enabled: doing
             // so is especially dangerous for transport/security offloads.
@@ -10594,6 +10710,9 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => write_u32(buf, opts.tcp_window_clamp),
             (IPPROTO_TCP, TCP_INFO) => {
+                // Nothing here comes from `options`, which `state` is not
+                // taken under.
+                drop(opts);
                 // Linux UAPI `struct tcp_info`; retain the current full size so
                 // newer callers can probe it, while unknown metrics stay zero.
                 let mut info = [0u8; 288];
@@ -10677,8 +10796,10 @@ impl SocketFile {
             // `do_ip_getsockopt` IP_MTU: no cached route (unconnected) →
             // ENOTCONN.
             (IPPROTO_IP, IP_MTU) => {
+                drop(opts);
+                let state = self.state.lock();
                 let connected = matches!(
-                    &*self.state.lock(),
+                    &*state,
                     SocketState::InetConnected { .. }
                         | SocketState::InetWired { .. }
                         | SocketState::Inet6Wired { .. }
@@ -10688,15 +10809,18 @@ impl SocketFile {
                 if !connected {
                     return SocketOpResult::Err(SockError::NotConnected);
                 }
-                write_ip(buf, opts.ip_mtu)
+                let mtu = self.options.lock().ip_mtu;
+                write_ip(buf, mtu)
             }
             (IPPROTO_IP, IP_MULTICAST_TTL) => write_ip(buf, opts.ip_multicast_ttl),
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.domain == AF_INET6 => {
                 write_bool(buf, opts.ipv6_v6only)
             }
             (IPPROTO_IPV6, IPV6_MTU) if self.domain == AF_INET6 => {
+                drop(opts);
+                let state = self.state.lock();
                 let connected = matches!(
-                    &*self.state.lock(),
+                    &*state,
                     SocketState::Inet6Connected { .. }
                         | SocketState::Inet6Wired { .. }
                         | SocketState::Inet6Dgram { peer: Some(_), .. }
@@ -10705,7 +10829,8 @@ impl SocketFile {
                 if !connected {
                     return SocketOpResult::Err(SockError::NotConnected);
                 }
-                write_u32(buf, opts.ipv6_mtu)
+                let mtu = self.options.lock().ipv6_mtu;
+                write_u32(buf, mtu)
             }
             (SOL_NETLINK, NETLINK_PKTINFO) => {
                 write_bool(buf, self.netlink_pktinfo.load(Ordering::Acquire))
@@ -12751,14 +12876,18 @@ impl SocketFile {
     /// is SS_CONNECTING with its TCB, and this connect returns EINPROGRESS (a
     /// blocking caller then waits). A socket that stopped being connectable
     /// meanwhile keeps its state; the new TCB is aborted and it is EISCONN.
+    ///
+    /// `state` is locked before the options are copied and until the TCB can be
+    /// found by it, so an option that is set meanwhile is not lost (see
+    /// [`Self::update_tcb`]).
     fn inet_connect_begun(&self, tcb_id: u32, wired: SocketState) -> SocketOpResult {
-        self.apply_tcp_options_to_tcb(tcb_id);
         let mut state = self.state.lock();
         if !Self::inet_stream_connectable(&state) {
             drop(state);
             let _ = narf_net::tcp_stack::close_linger(tcb_id, true);
             return SocketOpResult::Err(SockError::AlreadyConnected);
         }
+        self.apply_tcp_options_to_tcb(tcb_id);
         *state = wired;
         self.inet_connecting.store(true, Ordering::Release);
         drop(state);

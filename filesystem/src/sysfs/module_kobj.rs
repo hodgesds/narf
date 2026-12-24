@@ -122,6 +122,19 @@ where
     }
 }
 
+/// A writable `core_param`: `/sys/module/kernel/parameters/<param>`. On the
+/// command line it has no module in front (`panic=`), so whoever owns it reads
+/// it there.
+pub fn add_core_param_rw<F, G>(param: &'static str, mode: u16, show: F, store: G)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+    G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
+{
+    let p = builtin_parameters("kernel");
+    p.modes.lock().insert(param, mode);
+    super::kobject_add_writable_attr(&p, param, show, store);
+}
+
 /// The values `module.param` takes on the command line `cmdline`, in
 /// order, as kernel/params.c `parse_args` walks it at boot: arguments
 /// split at unquoted whitespace (lib/cmdline.c `next_arg`, which also
@@ -233,6 +246,12 @@ pub fn param_set_bool(buf: &[u8]) -> Result<bool, FsError> {
 pub fn param_set_int(buf: &[u8]) -> Result<i32, FsError> {
     let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
     crate::fsopts::kstrtoint(s, 0).ok_or(FsError::InvalidData)
+}
+
+/// `param_set_ulong`: `kstrtoul(val, 0, ...)`.
+pub fn param_set_ulong(buf: &[u8]) -> Result<u64, FsError> {
+    let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+    crate::fsopts::kstrtou64(s, 0).ok_or(FsError::InvalidData)
 }
 
 #[doc(hidden)]

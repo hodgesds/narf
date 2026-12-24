@@ -2188,6 +2188,10 @@ process is the process's: its parent, or the tracer of any of its threads under
 that thread's id, takes it once with `WCONTINUED`; SIGCHLD tells only the parent
 and the leader's tracer, as on Linux. `PTRACE_DETACH` resumes it
 with the signal in `data`, which must be 0 to 64 (`EIO`).
+Lock order: `TASKLIST`, then the reports of stops and continues that wait for a
+parent (`PENDING_STOPCONT`), the ptrace registry (`PTRACE_STATE`), the stop lock
+of the process (`siglock`), and the sets of pending signals. A report is made,
+or taken back, and a thread is woken, only after the registry is unlocked.
 `PTRACE_GETSIGMASK` and `PTRACE_SETSIGMASK` take the size of a sigset, 8, in
 `addr` (`EINVAL`). A thread in sigsuspend, ppoll and the like shows the mask that
 it goes back to, and a new mask, without SIGKILL and SIGSTOP, replaces that one.
@@ -4387,7 +4391,12 @@ not arise from truncating an IPv6 address into the IPv4 table. The
 reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
-guard. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
+guard; connected stream sockets and raw sockets have one too. A datagram bind
+reads the option, and looks whether the socket is bound, with
+`INET6_DGRAM_BOUND` locked, and stores the port before it unlocks. The option is
+checked and stored with that lock and `state` held, so neither comes in the
+middle of the other. A connect autobinds first, and then checks the option
+against a mapped peer. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
 UDP route/ARP/checksum path and IPv4 receive fallback reports the peer as
 `::ffff:a.b.c.d`; V6ONLY rejects a mapped bind with `EINVAL` and mapped
 connect/send with `ENETUNREACH`.
@@ -4398,6 +4407,22 @@ reservation space. This mirrors Linux's `udp_v4_get_port` and
 while a V6ONLY reservation remains independent. NARF's family demux lock may
 nest the reservation lock, but the reservation layer never enters either
 family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
+
+**Lock order of a socket.** `lock_sock` of Linux is two spinlocks here. A
+socket's `state` (what it is bound and connected to, its queues) is taken
+before its `options` (what `setsockopt` stored), never with `options` held.
+The bound UDP sockets of a family (`INET_DGRAM_BOUND`, `INET6_DGRAM_BOUND`)
+come before both; TCP's listeners, and then its bind records, come after
+`state` and before `options`. A path that needs one lock after the other lets
+go of the first. An option that goes by the connection, such as `TCP_INFO`,
+`IP_MTU`, `IPV6_V6ONLY` or `TCP_WINDOW_CLAMP` with 0, looks at `state` first and
+keeps it until the value is read or stored, so that no `connect` or `listen`
+comes in between. An option that a TCB has a copy of is stored in `options`
+first; then `state` is locked and the TCB that it names, if any, gets what
+`options` says (`SocketFile::update_tcb`). A connect keeps `state` locked from
+the copy of the options until the TCB is in it, so an option set meanwhile is in
+that copy or finds the TCB. A listener's TCB gets its options the same way. A
+kTLS context's transmit side is taken before its receive side.
 
 `AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
 caller’s transport header and payload on the selected IPv4 route. A raw UDP
@@ -4430,20 +4455,31 @@ requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc
 
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
-`SIOCGIFHWADDR`, and `SIOCGIFINDEX`. `SIOCGIFNAME` consumes `ifr_ifindex` and
+`SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
+device transmit queue length in `ifr_qlen`. `SIOCGIFNAME` consumes `ifr_ifindex` and
 writes the matching NUL-terminated interface name; an absent or nonpositive
 index is `ENODEV`. The other getters consume the interface name. Each consumes
 and returns the native
 64-bit 40-byte `struct ifreq`, resolves the interface in the socket's network
 namespace, returns `ENODEV` for an unknown name and `EFAULT` for an invalid
 ifreq pointer, and reports the same registry fields used by rtnetlink.
-`SIOCSIFFLAGS`, `SIOCSIFMTU`, and `SIOCSIFHWADDR` invoke the same typed
+`SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, and
+`SIOCSIFHWADDR` invoke the same typed
 interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
 return `EINVAL`.
+
+The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
+netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
+prefix to a new address, preserves the prefix on a repeated address, and
+removes the primary on `0.0.0.0`. `SIOCSIFNETMASK` changes its prefix and
+connected route. Both getters report the configured binding. Reading either
+field or setting the mask without an address returns `EADDRNOTAVAIL`.
+A wrong sockaddr family, multicast address, or noncontiguous mask returns
+`EINVAL` without changing the binding.
 
 Device-backed MTU/MAC changes invoke the driver's `iface::DeviceControl`
 callback before publishing new metadata. A busy hardware transaction returns
@@ -4513,6 +4549,12 @@ value is `< 1` or `>= pid_max`, `EEXIST` when it is in use; it does not move
 the cyclic cursor. In a child pid namespace whose init has exited, allocation
 is `ENOMEM` after the per-level `EINVAL`/`EEXIST`/`EAGAIN` checks, as Linux's
 `PIDNS_ADDING` test is.
+
+Two tables map a task to its pid namespace and to the one of its future
+children (`task_active_pid_ns`, `nsproxy->pid_ns_for_children`). Each has a
+spinlock, and neither is taken with the other one held. A task that has no
+entry in the second table is looked up in the first after the second is
+unlocked. A namespace that an entry held is let go of with both unlocked.
 
 `/proc/sys/kernel/ns_last_pid` (mode 0666) reads `cursor - 1` of the caller's
 active pid namespace; a write requires `CAP_SYS_ADMIN` or
@@ -4660,9 +4702,12 @@ SO_SNDBUF and SO_RCVBUF count for a connected one at once.
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the
 socket's channels: LOW (the default) to FIPS on L2CAP, SDP to HIGH on RFCOMM,
 anything else EINVAL. Listeners, connects and accepted sockets carry it. A
-connected L2CAP socket reads its link's level and key length; asking it for
-more than it opened with is EOPNOTSUPP unless the link gives that level
-already, as the link is not authenticated again under an open channel.
+connected L2CAP socket reads its channel's level, which is what it asked for
+last or what the link got since, and the link's key length. Asking it for
+more with `BT_SECURITY` has the link secured again, and what the socket sends
+waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
+`L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
+is EINVAL, though the level is kept.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time

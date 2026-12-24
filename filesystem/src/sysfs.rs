@@ -100,9 +100,9 @@ mod vulnerabilities_arm64;
 mod zram;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
-    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
-    is_builtin_module, module_kobject, param_bool_text, param_set_bool, param_set_int,
-    remove_module_kobject,
+    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, add_core_param_rw,
+    cmdline_param_values, find_module_kobject, is_builtin_module, module_kobject, param_bool_text,
+    param_set_bool, param_set_int, param_set_ulong, remove_module_kobject,
 };
 pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 

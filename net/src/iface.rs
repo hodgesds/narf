@@ -2633,6 +2633,8 @@ pub enum LoopbackChange {
     Link(bool),
     /// `__inet_insert_ifa` of `(address, prefix length)`.
     AddIpv4([u8; 4], u8),
+    /// `devinet_ioctl`: set the primary without promoting a secondary.
+    SetPrimaryIpv4([u8; 4], u8),
     /// `inet_del_ifa` of `(address, prefix length)`.
     DelIpv4([u8; 4], u8),
     /// `dev_set_mtu`.
@@ -2659,6 +2661,19 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
                 changed
             }
             LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len),
+            LoopbackChange::SetPrimaryIpv4(addr, prefix_len) => {
+                let new = (addr, prefix_len);
+                if lo.ipv4.first() == Some(&new) {
+                    return Some(false);
+                }
+                if !lo.ipv4.is_empty() {
+                    lo.ipv4.remove(0);
+                }
+                lo.ipv4.retain(|a| *a != new);
+                lo.ipv4.insert(0, new);
+                lo.entry.ipv4 = addr;
+                true
+            }
             LoopbackChange::DelIpv4(addr, prefix_len) => {
                 let at = lo.ipv4.iter().position(|a| *a == (addr, prefix_len));
                 if let Some(at) = at {
@@ -5052,6 +5067,28 @@ pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_rou
         if entry.ipv4 == [0; 4] {
             entry.ipv4 = addr;
         }
+    }
+}
+
+/// Keep the source used by transmit in sync with the address table. The
+/// gateway belongs to route configuration and is independent of this change.
+pub(crate) fn set_primary_ipv4(dev: &NetIfaceSnapshot, addr: [u8; 4], prefix_len: u8) {
+    use crate::ipv4::Ipv4Addr;
+    crate::ifaddr::replace_primary(
+        dev.net_ns_id,
+        &dev.name,
+        Ipv4Addr(dev.ipv4),
+        crate::ifaddr::IfaceAddr {
+            addr: Ipv4Addr(addr),
+            prefix_len,
+        },
+    );
+    if let Some(entry) = IFACES.lock().as_mut().and_then(|ifaces| {
+        ifaces
+            .iter_mut()
+            .find(|e| e.name == dev.name && e.net_ns_id == dev.net_ns_id)
+    }) {
+        entry.ipv4 = addr;
     }
 }
 

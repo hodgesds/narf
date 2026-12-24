@@ -35,11 +35,47 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+use narf_console::klog;
+
 use super::{
-    add_builtin_param, get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
-    Kobject,
+    add_builtin_param, add_builtin_param_rw, add_core_param_rw, get_or_create_child, get_root,
+    kobject_add_attr, kobject_add_writable_attr, param_bool_text, param_set_bool, param_set_int,
+    param_set_ulong, Kobject,
 };
 use crate::FsError;
+
+/// The `core_param`s of `kernel/panic.c`, over the values the panic path reads,
+/// and `printk.console_no_auto_verbose`.
+fn add_panic_params() {
+    add_core_param_rw(
+        "panic",
+        0o644,
+        || int_text(narf_console::panic_timeout()),
+        |buf| param_set_int(buf).map(narf_console::set_panic_timeout),
+    );
+    add_core_param_rw(
+        "panic_print",
+        0o644,
+        || format!("{}\n", narf_console::panic_print()),
+        |buf| {
+            narf_console::note_panic_print_deprecated();
+            param_set_ulong(buf).map(narf_console::set_panic_print)
+        },
+    );
+    add_core_param_rw(
+        "panic_console_replay",
+        0o644,
+        || param_bool_text(narf_console::panic_console_replay()),
+        |buf| param_set_bool(buf).map(narf_console::set_panic_console_replay),
+    );
+    add_builtin_param_rw(
+        "printk",
+        "console_no_auto_verbose",
+        0o644,
+        || param_bool_text(klog::console_no_auto_verbose()),
+        |buf| param_set_bool(buf).map(klog::set_console_no_auto_verbose),
+    );
+}
 
 /// `address_bits_show`: `sizeof(void *) * 8`.
 fn address_bits() -> String {
@@ -101,6 +137,7 @@ pub(super) fn populate(kernel: &Arc<Kobject>) {
     add_builtin_param("rcupdate", "rcu_normal_after_boot", 0o444, || {
         int_text(gp_mode::normal_after_boot())
     });
+    add_panic_params();
     super::kernel_irq::populate(kernel);
     #[cfg(feature = "cgroup")]
     {
@@ -172,3 +209,41 @@ fn smoke_sysfs_ksysfs_attrs() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/sysfs/kernel", smoke_sysfs_ksysfs_attrs);
+
+/// `/sys/module/kernel/parameters`: a write reaches the panic path.
+fn smoke_sysfs_panic_core_params() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    add_panic_params();
+    let Some(params) =
+        super::find_module_kobject("kernel").and_then(|module| module.get_child("parameters"))
+    else {
+        return TestResult::Fail("no /sys/module/kernel/parameters");
+    };
+    let saved = (
+        narf_console::panic_timeout(),
+        narf_console::panic_print(),
+        narf_console::panic_console_replay(),
+    );
+    let mut wrong = false;
+    for (param, value, shown, bad) in [
+        ("panic", "-5\n", "-5\n", "soon"),
+        ("panic_print", "0x22", "34\n", "-1"),
+        ("panic_console_replay", "1", "Y\n", "?"),
+    ] {
+        wrong |= params.attr_mode(param) != Some(0o644)
+            || params.attr_store(param, value.as_bytes()) != Some(Ok(()))
+            || params.attr_store(param, bad.as_bytes()) != Some(Err(FsError::InvalidData))
+            || params.attr_show(param).as_deref() != Some(shown);
+    }
+    wrong |= narf_console::panic_timeout() != -5
+        || narf_console::panic_print() != 0x22
+        || !narf_console::panic_console_replay();
+    narf_console::set_panic_timeout(saved.0);
+    narf_console::set_panic_print(saved.1);
+    narf_console::set_panic_console_replay(saved.2);
+    if wrong {
+        return TestResult::Fail("a panic parameter does not show or set the live value");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/sysfs/kernel", smoke_sysfs_panic_core_params);

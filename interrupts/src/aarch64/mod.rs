@@ -6,6 +6,7 @@
 
 pub mod gic;
 pub mod its;
+mod panic_stop;
 pub mod sgi;
 pub mod timer;
 

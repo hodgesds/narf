@@ -1010,6 +1010,7 @@ pub fn set_link(admin: &AdminHandle, up: bool) -> Result<(), AdminError>;
 pub fn set_mtu (admin: &AdminHandle, mtu: u32) -> Result<(), AdminError>;
 pub fn set_mac (admin: &AdminHandle, mac: [u8; 6]) -> Result<(), AdminError>;
 pub fn add_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
+pub fn set_primary_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
@@ -1025,6 +1026,12 @@ pub fn stats   (iface: &Cap<NetIface, Read>) -> IfaceStats;
 Admin is deliberately separate from Rx/Tx: a stack daemon needs Rx+Tx but
 usually not Admin. `AdminHandle` binds the revocable authority to exactly one
 interface; every operation checks current cap validity before mutation.
+
+`set_primary_ipv4` replaces the transmit address and prefix under RTNL.
+It preserves secondary bindings and the primary's prefix-route policy,
+updates the connected routes for the affected prefixes, and leaves the
+gateway unchanged. A non-initial namespace stores its own loopback primary
+through `LoopbackChange::SetPrimaryIpv4`.
 
 The legacy Linux-compatibility registry retains the `register_netdevice`
 metadata that sysfs and rtnetlink expose: name/address assignment types,
@@ -2588,7 +2595,14 @@ encapsulations).
   `IP_IPSEC_POLICY`/`IPV6_IPSEC_POLICY` (an `sadb_x_policy` with
   `sadb_x_ipsecrequest`s); the first to succeed sets the socket policy,
   else the last error stands (so a malformed `IP_XFRM_POLICY` is
-  `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
+  `-EOPNOTSUPP`, as on Linux with both built in). The table of these
+  sockets has the innermost lock: a packet copies the sockets it may belong
+  to, and asks each for its binding (`XfrmSock::xfrm_binding`), or lets go of
+  the last reference to one, after the table is unlocked. It takes references
+  only to sockets of its namespace and protocol (`XfrmSock::xfrm_proto`), so
+  the segments of a closing TCP socket keep no other socket. Only UDP sockets
+  have a binding: a policy on a TCP, raw or ping socket is stored and does not
+  apply to its packets, unlike on Linux. `UDP_ENCAP` takes 0,
   `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
   reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
   counters (Linux 7.3's 32, through `XfrmInIptfsError` and
