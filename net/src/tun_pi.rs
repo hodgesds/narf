@@ -510,6 +510,20 @@ pub fn is_tun(name: &str) -> bool {
     active() && DEVS.lock().iter().any(|d| d.name == name)
 }
 
+/// `IFF_NOARP` for the neighbour layers (`tun_net_initialize`): if `name` is a
+/// tun device proper, what stands for a neighbour's address in the Ethernet
+/// header that [`tun_hard_start_xmit`] takes off again.
+pub(crate) fn noarp_ha(name: &str) -> Option<[u8; 6]> {
+    // Not zero, which is an address that is not known yet.
+    const PEER: [u8; 6] = [0x02, 0, 0, 0, 0, 0];
+    let tun = active()
+        && DEVS
+            .lock()
+            .iter()
+            .any(|d| d.name == name && d.kind == TunKind::Tun);
+    tun.then_some(PEER)
+}
+
 /// Who issues a `TUNSETIFF`, as `tun_set_iff` and `tun_not_capable` ask.
 pub struct TunCaller<'a> {
     /// Network namespace the tun file was opened in (`sock_net(&tfile->sk)`).

@@ -664,6 +664,7 @@ static KILL_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::killa
     current: crate::killable_wait::hook_current,
     pending: crate::killable_wait::hook_pending,
     interrupted: has_interrupting_signal,
+    freezing: narf_power::freezer::freezing,
     interruptible: |task| {
         let _ = crate::task::with_task_ref(task, |t| {
             t.uctx
@@ -1756,6 +1757,8 @@ pub fn init_per_task_state() {
         // CTTY table. Hook is global; filesystem crate calls back through
         // a fn pointer to avoid a userspace→filesystem dep cycle.
         narf_filesystem::devfs_pty::set_controlling_tty_hook(set_controlling_tty);
+        // A hangup of the slave takes it from the session that has it.
+        narf_filesystem::devfs_pty::install_pty_hangup_hook(pty_session_hung_up);
         // Route /dev/console TIOCSCTTY / TIOCNOTTY / TIOCGSID into the same
         // per-task CTTY + session tables so getty/login can claim the console
         // as their session's controlling terminal via /dev/console (or
@@ -3535,7 +3538,7 @@ fn open_impl_reserved(
 
     if flags & 0o400 == 0 {
         // Without O_NOCTTY.
-        console_open_set_tty(task, &*ops, want_r);
+        tty_open_set_tty(task, &*ops, crate::fd::opened_for_reading(flags as u32));
     }
 
     // Directory fd: a real fs directory resolves to its raw node, whose
@@ -8088,6 +8091,12 @@ impl CapCred {
             euid: cred.ids.euid,
             effective: cred.caps.effective,
         })
+    }
+
+    /// CAP_NET_ADMIN over the network namespaces that `target` owns.
+    #[cfg(feature = "container")]
+    pub(crate) fn has_net_admin_over(self, target: &crate::namespaces::UserNamespace) -> bool {
+        self.ns_capable(target, CAP_NET_ADMIN)
     }
 
     #[cfg(feature = "container")]
@@ -18632,7 +18641,7 @@ pub(crate) fn children_of(task: u64) -> alloc::vec::Vec<u64> {
     })
 }
 
-fn parent_of_remove(child: u64) {
+pub(crate) fn parent_of_remove(child: u64) {
     let removed = {
         let mut links = PARENT_OF.lock();
         match links.as_mut().and_then(|m| m.remove(&child)) {
@@ -18871,6 +18880,14 @@ fn leader_of_living_group(tid: u64) -> Option<Arc<crate::group_exec::GroupExec>>
 /// gone (`process_tables_exit_observer`). Other threads hold copies that go
 /// with them.
 fn release_process_tables(tid: u64) {
+    if read_sid(tid) == tid && process_state_key(tid) == tid {
+        // `do_exit`: `if (group_dead) disassociate_ctty(1);`.
+        disassociate_ctty(tid, true);
+    }
+    if process_state_key(tid) == tid {
+        // `exit_notify`.
+        kill_orphaned_pgrp(tid, None);
+    }
     if let Some(m) = PGID_TABLE.lock().as_mut() {
         m.remove(&tid);
     }
@@ -18879,6 +18896,12 @@ fn release_process_tables(tid: u64) {
     }
     if let Some(m) = CTTY_TABLE.lock().as_mut() {
         m.remove(&tid);
+    }
+    // The terminal was hung up after the leader had given up the one it had:
+    // its session row is gone now, so nothing is added any more.
+    let old_pgrp = TTY_OLD_PGRP.lock().remove(&tid);
+    if let Some(pgrp) = old_pgrp {
+        hang_up_pgrp(pgrp, true, Some(tid));
     }
     if let Some(m) = PRCTL_TABLE.lock().as_mut() {
         m.remove(&tid);
@@ -19172,7 +19195,7 @@ fn move_children(
     }
     match reaper {
         Some(r) => {
-            for child_pid in children {
+            for &child_pid in &children {
                 if let Some(link) = child_link_get(child_pid) {
                     parent_of_set_with_signal(
                         child_pid,
@@ -19187,9 +19210,16 @@ fn move_children(
             }
         }
         None => {
-            for child_pid in children {
+            for &child_pid in &children {
                 parent_of_remove(child_pid);
             }
+        }
+    }
+    if dying && reset_exit_signal {
+        // `reparent_leader`.
+        for child_pid in children {
+            let child = pid_to_task_raw(child_pid).unwrap_or(child_pid);
+            kill_orphaned_pgrp(child, Some(parent_tid));
         }
     }
     release_after
@@ -20426,7 +20456,7 @@ fn read_pgid(target: u64) -> u64 {
 // `getpgrp()`, the userspace value is a visible pid while the kernel
 // table is a task id. Under the `container` feature those two spaces
 // diverge (e.g. getty task 14 ↔ visible pid 2), and the mismatch makes
-// `tty_background_access` see a foreground leader as "background" and
+// `tty_check_change` see a foreground leader as "background" and
 // SIGTTIN-stop it — which hung getty at the login read.
 //
 // These two helpers translate at the syscall boundary so the internal
@@ -20578,13 +20608,22 @@ fn session_of_pgrp(pgrp: u64) -> Option<u64> {
         })
 }
 
-/// `is_current_pgrp_orphaned` → `will_become_orphaned_pgrp(task_pgrp(current),
-/// NULL)`: no process of the running thread's process group has a parent in
-/// another group of the same session, init's children aside. A stop signal
-/// from the terminal does not stop such a group: nobody could continue it.
+/// `is_current_pgrp_orphaned`, of the running thread's process group. A stop
+/// signal from the terminal does not stop such a group: nobody could continue
+/// it.
 pub(crate) fn is_current_pgrp_orphaned() -> bool {
     let pgrp = read_pgid(process_state_key(current_task_id()));
-    !pgrp_processes(pgrp).into_iter().any(|(process, _)| {
+    will_become_orphaned_pgrp(&pgrp_processes(pgrp), pgrp, None)
+}
+
+/// `will_become_orphaned_pgrp`: no process of group `pgrp`, whose `members` are
+/// given, has a parent in another group of the same session, init's children
+/// and the process `ignored` aside.
+fn will_become_orphaned_pgrp(members: &[(u64, u64)], pgrp: u64, ignored: Option<u64>) -> bool {
+    !members.iter().any(|&(process, _)| {
+        if ignored == Some(process) {
+            return false;
+        }
         let pid = task_to_pid_raw(process).unwrap_or(process);
         let Some(parent) = parent_of_get(pid) else {
             return false;
@@ -20595,6 +20634,30 @@ pub(crate) fn is_current_pgrp_orphaned() -> bool {
         let parent = process_state_key(parent);
         read_pgid(parent) != pgrp && read_sid(parent) == read_sid(process)
     })
+}
+
+/// `kill_orphaned_pgrp(tsk, parent)`: the group of `process` lost what tied it
+/// to the rest of its session. If that was the last such tie and a process of
+/// the group is stopped, nobody is left to continue it: the group gets SIGHUP
+/// and SIGCONT. `parent` is the exiting process that `process` was a child of,
+/// or None if it is `process` that exits.
+#[inline(never)]
+fn kill_orphaned_pgrp(process: u64, parent: Option<u64>) {
+    let ignored = parent.is_none().then_some(process);
+    let pid = task_to_pid_raw(process).unwrap_or(process);
+    let Some(parent) = parent.or_else(|| parent_of_get(pid)).map(process_state_key) else {
+        return;
+    };
+    let pgrp = read_pgid(process);
+    if read_pgid(parent) == pgrp || read_sid(parent) != read_sid(process) {
+        return;
+    }
+    let members = pgrp_processes(pgrp);
+    // `has_stopped_jobs`.
+    let stopped = |&(leader, _): &(u64, u64)| crate::jobctl::group_stop(leader).stopped;
+    if members.iter().any(stopped) && will_become_orphaned_pgrp(&members, pgrp, ignored) {
+        hang_up_pgrp(pgrp, true, ignored);
+    }
 }
 
 /// The session id of the current task, in the visible-pid space userspace
@@ -20664,11 +20727,10 @@ pub fn sid_fork(parent: u64, child: u64) {
 
 // ── Per-task controlling-tty table (Wave-76) ───────────────────────
 //
-// `TIOCSCTTY` on a PTY slave records the slave's PTY index here.
-// `setsid()` clears the slot (a new session has no controlling tty).
-// Close-of-master would normally deliver SIGHUP to every task in
-// the slave's session; that wiring is deferred — the slot is read
-// only by the controlling-tty smoke test for now.
+// `signal->tty`, by the thread group's leader. A pty is named by its
+// system-wide id. `setsid()` clears the slot (a new session has no
+// controlling tty); `disassociate_ctty` and a hangup clear it for the whole
+// session ([`session_clear_tty`]).
 
 static CTTY_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u32>>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -20686,6 +20748,12 @@ pub const CTTY_SERIAL0: u32 = narf_filesystem::TTY_ID_SERIAL0;
 /// detached via setsid). Distinct from an absent entry, which means "the
 /// boot-console default".
 pub const CTTY_DETACHED: u32 = 0xFFFF_FFFF;
+
+/// `signal->tty_old_pgrp`, by session leader: the foreground process group of
+/// the terminal that was hung up on the leader. The group gets its SIGHUP when
+/// the leader exits.
+static TTY_OLD_PGRP: narf_lib::sync::IrqSafeSpinLock<BTreeMap<u64, u64>> =
+    narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new());
 
 /// The controlling terminal of `task`, resolved against the boot default:
 /// absent → the boot console (every task starts attached to it);
@@ -20715,6 +20783,7 @@ pub fn set_controlling_tty_console(task: u64) {
 /// controlling terminal — the `TIOCSCTTY` path of those ttys' nodes.
 pub fn set_controlling_console_tty(task: u64, tty_id: u32) {
     let task = process_state_key(task);
+    TTY_OLD_PGRP.lock().remove(&task);
     if let Some(m) = CTTY_TABLE.lock().as_mut() {
         m.insert(task, tty_id);
     }
@@ -20730,6 +20799,118 @@ pub fn detach_controlling_tty(task: u64) {
     if let Some(m) = CTTY_TABLE.lock().as_mut() {
         m.insert(task, CTTY_DETACHED);
     }
+}
+
+/// `session_clear_tty`: no process of session `sid` has `tty_id` as its
+/// controlling terminal any more.
+///
+/// The session table stays locked across both, so that a child being forked
+/// either has its session row and is found here, or copies a cleared terminal
+/// ([`job_control_fork`]). The order is that of `sys_setsid`: SID, then CTTY.
+fn session_clear_tty(sid: u64, tty_id: u32) {
+    let sids = SID_TABLE.lock();
+    if let Some(cttys) = CTTY_TABLE.lock().as_mut() {
+        for (task, tty) in cttys.iter_mut() {
+            let of = sids.as_ref().and_then(|m| m.get(task)).unwrap_or(task);
+            if *tty == tty_id && *of == sid {
+                *tty = CTTY_DETACHED;
+            }
+        }
+    }
+}
+
+const SIGHUP: u32 = 1;
+
+/// Tell process group `pgrp` that its terminal is gone, with SIGCONT for the
+/// processes in it that are stopped if `wake`. `exiting` is a process that no
+/// signal can reach any more.
+fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
+    if pgrp == 0 {
+        return;
+    }
+    for (process, member) in pgrp_processes(pgrp) {
+        if exiting == Some(process) {
+            continue;
+        }
+        let _ = raise_group_signal(member, SIGHUP, GroupSigInfo::Kernel);
+        if wake {
+            let _ = raise_group_signal(member, SIGCONT, GroupSigInfo::Kernel);
+        }
+    }
+}
+
+/// `disassociate_ctty`: the session of `leader`, which is its leader, gives up
+/// its controlling terminal, because the leader asked for it or `on_exit`.
+/// The foreground process group is told.
+///
+/// LINUX-GAP: the files that are still open on a console tty are not hung up
+/// when its session leader exits (`tty_vhangup_session`). All `/dev/ttyN` are
+/// one terminal here, so that would hang up those of the others too.
+pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
+    let exiting = on_exit.then_some(leader);
+    let old_pgrp = TTY_OLD_PGRP.lock().remove(&leader);
+    match ctty_for(leader) {
+        Some(CTTY_DETACHED) => {
+            if let (true, Some(pgrp)) = (on_exit, old_pgrp) {
+                hang_up_pgrp(pgrp, true, exiting);
+            }
+        }
+        // The console that it was born with is no session's.
+        None => {}
+        Some(tty_id) => match narf_filesystem::console_tty::port_by_id(tty_id) {
+            Some(port) => {
+                session_clear_tty(leader, tty_id);
+                // The foreground group may be of a session on another VT.
+                let pgrp = port.fg_pgrp();
+                if session_of_pgrp(pgrp) == Some(leader) {
+                    port.set_fg_pgrp(0);
+                    hang_up_pgrp(pgrp, !on_exit, exiting);
+                }
+            }
+            None => {
+                let pgrp = narf_filesystem::devfs_pty::pty_release_session(tty_id, leader);
+                session_clear_tty(leader, tty_id);
+                hang_up_pgrp(pgrp, !on_exit, exiting);
+            }
+        },
+    }
+}
+
+/// `no_tty`, the `TIOCNOTTY` of a process whose controlling terminal it is: a
+/// session leader gives it up for its session, anyone else for itself.
+fn no_tty(task: u64) {
+    let task = process_state_key(task);
+    if read_sid(task) == task {
+        disassociate_ctty(task, false);
+    }
+    detach_controlling_tty(task);
+}
+
+/// `tty_signal_session_leader`: pty `tty_id`, the controlling terminal of the
+/// session of `leader`, was hung up. `pgrp` was its foreground process group,
+/// which hears of it when the leader exits, or now if the leader is gone.
+/// Installed in `init_per_task_state`.
+fn pty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
+    session_clear_tty(leader, tty_id);
+    let alive = crate::task::task_get(leader).is_some();
+    let left_to_leader = alive && {
+        // Under the lock, so that a leader that exits meanwhile finds the row
+        // (`release_process_tables`), or is found to be gone here.
+        let mut old = TTY_OLD_PGRP.lock();
+        let leads = is_session_leader(leader);
+        if leads && pgrp != 0 {
+            old.insert(leader, pgrp);
+        }
+        leads
+    };
+    if !left_to_leader {
+        hang_up_pgrp(pgrp, true, Some(leader));
+    }
+    if !alive {
+        return;
+    }
+    let _ = raise_group_signal(leader, SIGHUP, GroupSigInfo::Kernel);
+    let _ = raise_group_signal(leader, SIGCONT, GroupSigInfo::Kernel);
 }
 
 /// Child inherits the parent's controlling terminal (POSIX fork). Only an
@@ -20796,11 +20977,12 @@ pub(crate) fn job_control_fork(parent: u64, child: u64) {
 
 pub fn ctty_init() {
     *CTTY_TABLE.lock() = Some(BTreeMap::new());
+    TTY_OLD_PGRP.lock().clear();
 }
 
 #[doc(hidden)]
 pub fn __test_ctty_reset() {
-    *CTTY_TABLE.lock() = Some(BTreeMap::new());
+    ctty_init();
 }
 
 /// Look up the controlling tty for `task`. Returns the PTY index or
@@ -20820,8 +21002,8 @@ pub fn ctty_for(task: u64) -> Option<u32> {
 /// `arg` is the Linux TIOCSCTTY argument. Linux permits acquisition only by a
 /// session leader without a controlling tty. Repeating the operation for the
 /// leader of the tty's existing session succeeds. Stealing another session's
-/// tty requires `arg == 1` and trusted `CAP_SYS_ADMIN`; NARF currently exposes
-/// no ambient trusted POSIX capability, so that branch is denied with EPERM.
+/// tty requires `arg == 1` and `CAP_SYS_ADMIN`, and leaves that session without
+/// a terminal.
 ///
 /// The returned session and process-group IDs remain in task-id space. The
 /// querying syscall translates them into its caller's PID namespace, matching
@@ -20851,19 +21033,18 @@ pub fn set_controlling_tty(
     }
 
     if tty_sid != 0 {
-        // `arg == 1` is necessary but not sufficient: Linux also requires
-        // CAP_SYS_ADMIN. The emulated capget/capset masks are explicitly not
-        // trusted authority, so no NARF caller can currently steal a tty.
-        let _ = arg;
+        if arg as i32 != 1 || !capable(CAP_SYS_ADMIN) {
+            return Err(narf_filesystem::FsError::OperationNotPermitted);
+        }
+        session_clear_tty(tty_sid, pty_index);
+    }
+
+    // Linux performs this after the session/ownership checks.
+    if !readable && !capable(CAP_SYS_ADMIN) {
         return Err(narf_filesystem::FsError::OperationNotPermitted);
     }
 
-    // Linux performs this after the session/ownership checks. There is no
-    // authenticated CAP_SYS_ADMIN bridge to bypass FMODE_READ in NARF.
-    if !readable {
-        return Err(narf_filesystem::FsError::OperationNotPermitted);
-    }
-
+    TTY_OLD_PGRP.lock().remove(&task);
     if let Some(m) = CTTY_TABLE.lock().as_mut() {
         m.insert(task, pty_index);
     }
@@ -20951,17 +21132,16 @@ fn console_tiocsctty(tty_id: u32, readable: bool) -> Result<(), narf_filesystem:
     Ok(())
 }
 
-/// `tty_open_proc_set_tty` for the console ttys: a session leader without a
-/// controlling terminal that opens one for reading, while no session holds
-/// it, acquires it. `/dev/console` and `/dev/tty0` are never acquired this
-/// way (`tty_open`'s `noctty`); the caller has tested `O_NOCTTY`.
+/// `tty_open_proc_set_tty`: a session leader without a controlling terminal
+/// that opens a tty for reading, while no session has it, acquires it.
+/// `/dev/console` and `/dev/tty0` are never acquired this way, nor is a pty
+/// through its master (`tty_open`'s `noctty`); the caller has tested
+/// `O_NOCTTY`.
 #[inline(never)]
-fn console_open_set_tty(task: u64, ops: &dyn narf_filesystem::FileOps, readable: bool) {
+fn tty_open_set_tty(task: u64, ops: &dyn narf_filesystem::FileOps, readable: bool) {
     use narf_filesystem::devfs::linux_makedev;
-    let Some(tty_id) = ops
-        .tty_id()
-        .filter(|&id| narf_filesystem::is_console_tty_id(id))
-    else {
+    // A pty master has no tty id.
+    let Some(tty_id) = ops.tty_id() else {
         return;
     };
     let task = process_state_key(task);
@@ -20969,11 +21149,15 @@ fn console_open_set_tty(task: u64, ops: &dyn narf_filesystem::FileOps, readable:
         || [linux_makedev(5, 1), linux_makedev(4, 0)].contains(&ops.rdev())
         || !is_session_leader(task)
         || ctty_for(task) != Some(CTTY_DETACHED)
-        || console_held_by_other(task, tty_id)
     {
         return;
     }
-    console_proc_set_tty(task, tty_id);
+    if !narf_filesystem::is_console_tty_id(tty_id) {
+        // Refused if another session has it: `arg` is not 1.
+        let _ = ops.tty_acquire_controlling(0, true);
+    } else if !console_held_by_other(task, tty_id) {
+        console_proc_set_tty(task, tty_id);
+    }
 }
 
 /// A console tty's ISIG character: ^C → SIGINT, ^\ → SIGQUIT, ^Z → SIGTSTP
@@ -21001,9 +21185,9 @@ fn vt_signal_controller(task: u64, signum: u32) -> bool {
     true
 }
 
-/// `TIOCNOTTY`-on-console hook: detach the calling task's controlling tty.
+/// `TIOCNOTTY`-on-console hook: the calling task gives up its controlling tty.
 fn console_tiocnotty() {
-    detach_controlling_tty(current_task_id());
+    no_tty(current_task_id());
 }
 
 /// `TIOCGSID`-on-console hook: the caller's session id (visible-pid space).

@@ -547,6 +547,7 @@ impl PipeShared {
         if self.readiness_active.load(Ordering::Acquire) {
             return;
         }
+        let mut wakes = narf_scheduler::SyncWakes::new();
         let _publish = self.publish.lock();
         if !self.readiness_active.swap(true, Ordering::AcqRel) {
             let (add, clear) = self.level();
@@ -556,6 +557,7 @@ impl PipeShared {
                 clear,
                 queue::Transfer::LEVEL,
                 self.poll_usage.load(Ordering::Acquire),
+                &mut wakes,
             );
         }
     }
@@ -598,6 +600,8 @@ impl PipeShared {
         if transfer.is_silent(poll_usage) {
             return;
         }
+        // Dropped, and the peer woken, after the lock.
+        let mut wakes = narf_scheduler::SyncWakes::new();
         let _publish = self.publish.lock();
         // Serialize the inactive decision with first activation too: either
         // activation samples this completed mutation, or we see it active and
@@ -606,7 +610,14 @@ impl PipeShared {
             return;
         }
         let (add, clear) = self.level();
-        queue::publish(&self.readiness, add, clear, transfer, poll_usage);
+        queue::publish(
+            &self.readiness,
+            add,
+            clear,
+            transfer,
+            poll_usage,
+            &mut wakes,
+        );
     }
 
     /// Publish the terminal level after the last reader or writer closed and
@@ -1377,7 +1388,10 @@ mod wake_tests {
     }
 
     fn write(pipe: &PipeWrite, bytes: &[u8], slept: bool) -> Result<usize, u64> {
-        let end = Endpoint::Write(pipe);
+        write_end(&Endpoint::Write(pipe), bytes, slept)
+    }
+
+    fn write_end(end: &Endpoint<'_>, bytes: &[u8], slept: bool) -> Result<usize, u64> {
         let copy = |offset: usize, dst: *mut u8, len: usize| {
             // SAFETY: the pipe hands out `len` writable bytes at `dst`, and
             // `offset + len` never exceeds the requested `bytes.len()`.
@@ -1386,7 +1400,7 @@ mod wake_tests {
         };
         // SAFETY: `copy` initializes exactly the requested range and retains
         // no pointer beyond the call.
-        unsafe { write_from_raw_iter(&end, bytes.len(), slept, copy) }.map(|(n, _)| n)
+        unsafe { write_from_raw_iter(end, bytes.len(), slept, copy) }.map(|(n, _)| n)
     }
 
     fn read(pipe: &PipeRead, max: usize, slept: bool) -> Result<usize, u64> {
@@ -1717,13 +1731,91 @@ mod wake_tests {
         smoke_pipe_empty_edge_write_takes_sync_handoff
     );
 
-    /// #3111 gating: a relay — a non-edge transfer — keeps the plain wake
-    /// even when the relayed waiter is a real scheduler waker. Only the
-    /// empty-to-non-empty edge takes the sync handoff, so streaming
-    /// (same-level writes, relays) never gains a handoff it did not ask
-    /// for. The first reader's foreign waker also proves a non-scheduler
-    /// waker never takes the sync path.
-    fn smoke_pipe_relay_keeps_plain_wake() -> TestResult {
+    /// The blocked peer is woken after the locks of the pipe, with interrupts
+    /// enabled: with them masked the scheduler looks for no idle CPU for it,
+    /// where Linux `pipe_write` and `pipe_read` do (`select_task_rq`). A named
+    /// FIFO does the same.
+    fn smoke_pipe_wakes_the_peer_after_its_locks() -> TestResult {
+        if !narf_arch::interrupts_enabled() {
+            return TestResult::Skip("needs interrupts enabled");
+        }
+        #[derive(Default)]
+        struct Seen {
+            open: AtomicU32,
+            masked: AtomicU32,
+        }
+        impl Wake for Seen {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let count = if narf_arch::interrupts_enabled() {
+                    &self.open
+                } else {
+                    &self.masked
+                };
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let seen = Arc::new(Seen::default());
+        let waker = Waker::from(seen.clone());
+        let woken = || {
+            (
+                seen.open.load(Ordering::Relaxed),
+                seen.masked.load(Ordering::Relaxed),
+            )
+        };
+        let (r, w) = pipe_pair();
+        if r.arm_readiness_exclusive(0x91_0201, POLL_IN | POLL_HUP, &waker) != Some(Poll::Pending) {
+            return TestResult::Fail("empty pipe did not park a blocking reader");
+        }
+        let wrote = write(&w, &[1; 64], false);
+        r.disarm_readiness(0x91_0201);
+        if wrote != Ok(64) || woken() != (1, 0) {
+            return TestResult::Fail("a write woke its reader under the locks of the pipe");
+        }
+        let fifo = narf_filesystem::fifo::FifoHandle::open(
+            narf_filesystem::fifo::FifoShared::for_inode(),
+            0,
+            0o600,
+            0,
+            0,
+            true,
+            true,
+        );
+        if fifo.arm_readiness_exclusive(0x91_0202, POLL_IN, &waker) != Some(Poll::Pending) {
+            return TestResult::Fail("empty FIFO did not park a blocking reader");
+        }
+        let wrote = write_end(&Endpoint::Named(&fifo), &[1; 64], false);
+        fifo.disarm_readiness(0x91_0202);
+        if wrote != Ok(64) || woken() != (2, 0) {
+            return TestResult::Fail("a write woke its reader under the locks of the FIFO");
+        }
+        // The reader that was woken leaves data and wakes the next one.
+        let (r, w) = pipe_pair();
+        for id in [0x91_0203, 0x91_0204] {
+            if r.arm_readiness_exclusive(id, POLL_IN | POLL_HUP, &waker) != Some(Poll::Pending) {
+                return TestResult::Fail("empty pipe did not park both readers");
+            }
+        }
+        let wrote = write(&w, &[1; 64], false);
+        let left = read(&r, 32, true);
+        r.disarm_readiness(0x91_0203);
+        r.disarm_readiness(0x91_0204);
+        if wrote != Ok(64) || left != Ok(32) || woken() != (4, 0) {
+            return TestResult::Fail("a reader woke the next one under the locks of the pipe");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/pipe", smoke_pipe_wakes_the_peer_after_its_locks);
+
+    /// A relay is a synchronous wake too: Linux `anon_pipe_read` wakes the next
+    /// reader with `wake_up_interruptible_sync_poll`, like the peer. This test
+    /// used to expect a plain wake, which was issued under the locks of the
+    /// pipe and so left the next reader behind a busy CPU. The first reader's
+    /// foreign waker also proves a non-scheduler waker never takes the sync
+    /// path.
+    fn smoke_pipe_relay_takes_sync_handoff() -> TestResult {
         narf_scheduler::__reset_queues_for_test();
         let cpu = narf_lib::percpu::current_cpu();
         const TID: u64 = 0x91_1002;
@@ -1758,8 +1850,10 @@ mod wake_tests {
             if narf_scheduler::__waker_flag_for_test(&probe) != Some(true) {
                 break 'checks TestResult::Fail("the relay did not wake the next reader");
             }
-            if narf_scheduler::__take_urgent_wake_waker_for_test(cpu).is_some() {
-                break 'checks TestResult::Fail("a relay took the sync handoff");
+            if !narf_scheduler::__take_urgent_wake_waker_for_test(cpu)
+                .is_some_and(|hint| hint.will_wake(&probe))
+            {
+                break 'checks TestResult::Fail("the relay was not a synchronous wake");
             }
             TestResult::Pass
         };
@@ -1768,7 +1862,7 @@ mod wake_tests {
         narf_scheduler::__reset_queues_for_test();
         result
     }
-    kernel_test_in!("userspace/pipe", smoke_pipe_relay_keeps_plain_wake);
+    kernel_test_in!("userspace/pipe", smoke_pipe_relay_takes_sync_handoff);
 
     /// #2710: the sync handoff must not ask the writer to yield. The old
     /// per-small-write urgent handoff forced a switch per message

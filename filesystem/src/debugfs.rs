@@ -404,6 +404,9 @@ impl crate::FsInstance for DebugFs {
     fn name(&self) -> &str {
         "debugfs"
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::DEBUGFS
+    }
 }
 
 // Inode identity. Linux debugfs is one superblock (`get_tree_single`) whose

@@ -546,3 +546,35 @@ fn smoke_cputime_kernel_task_starts_heavy() -> TestResult {
     }
 }
 kernel_test_in!("scheduler/cputime", smoke_cputime_kernel_task_starts_heavy);
+
+/// A kernel task with a realtime reservation is no fair task: it adds nothing to
+/// the load that fair tasks are placed by.
+fn smoke_cputime_realtime_kernel_task_is_not_fair() -> TestResult {
+    use narf_capabilities::{Cap, Spend};
+    crate::__reset_queues_for_test();
+    let authority: Cap<crate::CpuBudget, Spend> = Cap::bootstrap();
+    let me = narf_lib::percpu::current_cpu();
+    let deadline = narf_time::now_cycles().saturating_add(10_000_000);
+    let spec = crate::TaskSpec {
+        affinity: crate::Affinity::pinned(crate::CpuId(me as u32)),
+        ..crate::TaskSpec::realtime_periodic(1, 1_000, deadline)
+    };
+    let Ok(id) = crate::spawn_realtime(async {}, spec, &authority) else {
+        crate::__reset_queues_for_test();
+        return TestResult::Fail("realtime task admission failed");
+    };
+    let load = crate::READY[me].lock().as_ref().and_then(|queue| {
+        let slot = queue.iter().find(|slot| slot.id == id)?;
+        Some(slot.awake.cputime.as_deref()?.contribution().0)
+    });
+    crate::__reset_queues_for_test();
+    match load {
+        Some(0) => TestResult::Pass,
+        Some(_) => TestResult::Fail("a realtime kernel task counts as a fair one"),
+        None => TestResult::Fail("the realtime task is not in this CPU's queue"),
+    }
+}
+kernel_test_in!(
+    "scheduler/cputime",
+    smoke_cputime_realtime_kernel_task_is_not_fair
+);

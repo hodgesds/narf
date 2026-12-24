@@ -165,16 +165,16 @@ kernel_test_in!(
 /// domain is the smallest one that has every capacity.
 fn smoke_sched_capacity_domains() -> TestResult {
     equal();
-    if MODEL.asym_capacity() || MODEL.scale_clock(0, Some(512)) != 512 {
+    if MODEL.asym_capacity() || MODEL.scale_clock(0, 512) != 512 {
         return TestResult::Fail("a machine of equal CPUs counts as asymmetric");
     }
     big_little(false);
     if !MODEL.asym_capacity() || MODEL.capacity_span(1) != CpuMask::from_u64(0xff) {
         return TestResult::Fail("the domain of two clusters is not their node");
     }
-    if MODEL.scale_clock(0, None) != LITTLE
-        || MODEL.scale_clock(0, Some(512)) != LITTLE / 2
-        || MODEL.scale_clock(4, Some(512)) != 512
+    if MODEL.scale_clock(0, SCHED_CAPACITY_SCALE) != LITTLE
+        || MODEL.scale_clock(0, 512) != LITTLE / 2
+        || MODEL.scale_clock(4, 512) != 512
     {
         return TestResult::Fail("the clock of the load averages does not follow the capacity");
     }
@@ -204,7 +204,7 @@ fn smoke_sched_capacity_domains() -> TestResult {
         return TestResult::Fail("equal capacities did not end the asymmetry");
     }
     // Nothing measures the frequency: the next tick has to end the slow clock.
-    if MODEL.scale_clock(0, None) != SCHED_CAPACITY_SCALE {
+    if MODEL.scale_clock(0, SCHED_CAPACITY_SCALE) != SCHED_CAPACITY_SCALE {
         return TestResult::Fail("a CPU that is a whole one again keeps its slow clock");
     }
     TestResult::Pass
@@ -331,6 +331,15 @@ fn smoke_sched_deadline_runtime_follows_capacity() -> TestResult {
         || !MODEL.fits_deadline_task(4, BIG)
     {
         return TestResult::Fail("dl_task_fits_capacity differs from Linux");
+    }
+    if !MODEL.bigger_for_deadline_task(4, 0, heavy.needed_capacity())
+        || MODEL.bigger_for_deadline_task(0, 4, heavy.needed_capacity())
+        || MODEL.bigger_for_deadline_task(4, 5, BIG)
+        || MODEL.bigger_for_deadline_task(4, 0, light.needed_capacity())
+    {
+        return TestResult::Fail(
+            "what a CPU has beyond the need of a task counts, or its lack not",
+        );
     }
     let window = MODEL.runtime_window(0, light.runtime_cycles, &light);
     if window <= light.runtime_cycles

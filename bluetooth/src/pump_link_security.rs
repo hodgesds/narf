@@ -423,24 +423,64 @@ impl PumpCore {
                 *read = None;
             }
         }
+        for (_, link) in self.security_commands.iter_mut() {
+            if *link == Some(handle) {
+                *link = None;
+            }
+        }
     }
 
-    /// A Command Status refused one of the commands that secure a link,
-    /// so no completion event will come for it.
+    /// The controller was reset (§7.3.2) and answers none of the commands
+    /// from before.
+    pub(super) fn on_controller_reset(&mut self) {
+        self.key_size_reads.clear();
+        self.security_commands.clear();
+    }
+
+    /// Remember which link a command that secures one is for: its Command
+    /// Status names none (§7.7.15). Linux looks at the command it sent for
+    /// this too (`hci_cs_auth_requested`, `hci_cs_set_conn_encrypt`).
+    pub(super) fn note_security_command(&mut self, cmd: &crate::hci::Command) {
+        if !matches!(
+            cmd.opcode,
+            op::HCI_AUTHENTICATION_REQUESTED
+                | op::HCI_SET_CONNECTION_ENCRYPTION
+                | op::HCI_LE_START_ENCRYPTION
+        ) {
+            return;
+        }
+        if let [lo, hi, ..] = cmd.params[..] {
+            let handle = u16::from_le_bytes([lo, hi]) & 0x0FFF;
+            self.security_commands.push_back((cmd.opcode, Some(handle)));
+        }
+    }
+
+    /// A Command Status came for one of the commands that secure a link.
+    /// When it refuses the command, no completion event will come, and the
+    /// link it was for fails. Statuses come in the order of the commands;
+    /// one more than were sent here is for a raw socket's command and may
+    /// be about any link at that step, so that all of those fail.
     pub(super) fn on_security_command_refused(&mut self, opcode: u16, status: u8) {
+        let sent = self
+            .security_commands
+            .iter()
+            .position(|(o, _)| *o == opcode)
+            .and_then(|i| self.security_commands.remove(i));
         if status == 0 {
             return;
         }
         self.on_key_size_read(opcode, status, &[]);
+        let concerns = |handle: u16| sent.is_none_or(|(_, link)| link == Some(handle));
         if opcode == op::HCI_LE_START_ENCRYPTION {
             for conn_idx in 0..self.connections.len() {
-                if self.connections[conn_idx].cipher.starting {
+                let conn = &self.connections[conn_idx];
+                if conn.cipher.starting && concerns(conn.handle) {
                     self.le_encryption_refused(conn_idx);
                 }
             }
             return;
         }
-        for handle in self.classic_security_refused(opcode, status) {
+        for handle in self.classic_security_refused(opcode, status, concerns) {
             self.link_security_settled(handle);
         }
     }

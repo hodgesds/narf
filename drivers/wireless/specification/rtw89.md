@@ -1603,12 +1603,17 @@ and aarch64.
 
 ### Recipient Block Ack and RX reordering
 
-On an open HT link the station acts as the mac80211 recipient for rtw89
+On an open HT or HE link the station acts as the mac80211 recipient for rtw89
 (`AMPDU_AGGREGATION` without `SUPPORTS_REORDERING_BUFFER`). `block_ack.rs`
 decodes unprotected Block Ack actions from the bound AP and admits ADDBA
-Requests like `__ieee80211_start_rx_ba_session`: non-HT links decline (37),
-delayed policy or a buffer above `max_rx_agg_num` 64 is invalid (38), a zero
-buffer means 64. A repeated request on a live TID replaces the session.
+Requests like `__ieee80211_start_rx_ba_session`: a link without HT and HE
+declines (37), and delayed policy or a buffer above what the peer may have (64
+for HT, 256 for HE) is invalid (38). On 6 GHz the peer has HE and no HT. A valid
+buffer above `max_rx_agg_num` 64 is accepted as 64, and a zero buffer means 64.
+A request that repeats the live session's dialog token changes nothing: it is
+answered with success, or with 37 if it asks for another timeout. Another token
+replaces the session, whose BA CAM entry is cleared first. An HE peer's answer
+ends with the ADDBA Extension element of `ieee80211_add_addbaext`.
 The async owner then issues `rtw89_fw_h2c_ba_cam` through
 `Controller::configure_ba` (BA CAM v0: VALID, INIT_REQ, ENTRY_IDX, TID,
 MACID0, BMAP_SIZE, SSN; DONE_ACK) with the Linux static-entry policy (two
@@ -1617,9 +1622,17 @@ creates a dynamic entry), creates the shared `Reorder` window with head SSN
 and 100ms release timeout (`HT_RX_REORDER_BUF_TIMEOUT`), and queues the
 ADDBA Response (immediate policy, A-MSDU supported, request timeout). QoS DATA on a
 session TID is ordered before CCMP/replay; old or duplicate sequences are
-dropped; compressed single-TID BlockAckReq advances the window; DELBA from
-the originator drops the window and invalidates the CAM entry; a session
-timeout sends DELBA (reason 39) like `sta_rx_agg_session_timer_expired`.
+dropped, except that a frame older than the SSN passes until the session has seen
+one of its own; compressed single-TID BlockAckReq advances the window; DELBA from
+the originator drops the window and invalidates the CAM entry, or drops a
+request that still waits for its programming; a session timeout sends DELBA
+(reason 39) like `sta_rx_agg_session_timer_expired`. A BlockAckReq or a Block
+Ack policy frame for a TID without a session gets one DELBA, reason 38, until a
+session starts (`unexpected_agg`); the data itself goes up. The first fragment
+of a frame keeps its place in the window. A later one ends the session with a
+DELBA, reason 38, and is lost, so the next fragmented frame passes
+(`ieee80211_rx_reorder_ampdu`). A DELBA that is still unsent when a new session
+starts on its TID is dropped, because it would end that session.
 The RX assembler surfaces `AX_RXD_AMPDU` subframes and ignores the
 `AX_RXD_AMSDU`/`AMSDU_CUT` bits, as Linux does; the packet owner admits them only under the HT
 program. Block Ack actions use a non-fatal ACK policy like data. Smokes:
@@ -1631,7 +1644,9 @@ response, hole fill, BAR flush, DELBA, non-HT decline).
 
 One station step reads up to 64 events and hands up the Ethernet frames they
 hold, also when more are waiting: like `rtw89_pci_napi_poll`, it does not wait
-for an empty ring. Only key admission and the move to the open state do. The
+for an empty ring. Key admission and the move to the open state wait until the
+ring was empty once after the last receipt, or 256 more entries (the largest
+ring) were read: either way all that came before the receipt is read. The
 peer controls the traffic, so every queue has a bound, and received frames that
 reach one do not end the connection:
 - From 64 queued frames on, a step leaves the rest in the ring. One reorder
@@ -1649,8 +1664,11 @@ reach one do not end the connection:
   ignored, and the peer repeats them.
 
 A DELBA ends its session when it is read. Frames that the session has already
-put in order still go up, also protected A-MSDUs with the Block Ack policy, which
-are accepted only from a session.
+put in order still go up.
+
+A unicast frame with the Retry bit and the sequence control of the peer's last
+one with its TID is a repeat and is dropped before anything looks at it
+(`narf_wireless::reorder::Repeats`, mac80211 `ieee80211_rx_h_check_dup`).
 
 The worker runs the next step at once after one that delivered frames or left
 input it can work on, in the ring or in the queue: nothing raises a new
@@ -1663,14 +1681,13 @@ stack sends from the delivery fails while the owner is locked. The wait ends
 after one fallback period at the latest, so that Block Ack answers and WMM
 updates still go out while a socket wait keeps taking the turn.
 
-Limit: a software fragment needs an idle ring. The station and the native
-doorbell refuse it while input is unread, because that input can end the
-connection or replace the key. While every step uses its whole budget, a frame
-above the fragmentation threshold therefore waits, and all uplink data waits
-behind it. Without a threshold (the default) nothing waits.
+Unread input holds no uplink frame back, whole or in fragments: mac80211 sends
+regardless of what waits to be received. A lost peer or a new key is acted on
+when its frame is read.
 Smokes: `drivers/wireless/rtw89/receive`,
 `smoke_rtw8852b_receive_reorder_release_fits_the_queue`,
-`smoke_rtw8852b_receive_session_start_and_end` and
+`smoke_rtw8852b_receive_session_start_and_end`,
+`smoke_rtw8852b_receive_session_repeats_and_refusals` and
 `smoke_rtw89_b_command_wait_receive_backlog_keeps_the_owner`.
 
 ### Originator Block Ack and TX A-MPDU
@@ -2768,19 +2785,16 @@ base/native PHY/source admission.
 
 The station captures an opaque binding to the SAME actual device capability,
 qualification object, controller peer and source admission before any crypto,
-PN or SN. A management input that encounters a late prefix/credit refusal
-retains its original unprotected logical bytes until that same owner is quiet,
+PN or SN. A management input that encounters a credit refusal
+retains its original unprotected logical bytes until that same owner has room,
 without assigning SN/PN. The complete immutable train and original key-color denial proof are
-retained once before first issue. Native queue pressure or a final completed
-RX-prefix refusal reuses these exact bytes. Every part is one-shot: prepared
+retained once before first issue. Native queue pressure reuses these exact bytes. Every part is one-shot: prepared
 and issued checks differ, descriptor/ring publication records issued ownership
 before any descriptor write, and the final native doorbell rechecks the
-original issued part AND actual pending RX/backlog inside its actual fixed
-capability scopes. After all other queries/callbacks, the last pre-issue native
-RX/backlog check immediately precedes issue; a strictly unpublished Busy aborts the reservation without
-ring/doorbell/part advancement. New pending input at the final doorbell after
-issue is terminal/retained, never converted to unpublished Busy; failures after
-issue retain uncertain DMA and close admission. Neither TXBD consumption nor firmware RPQ alone advances the
+original issued part inside its actual fixed capability scopes. A strictly
+unpublished Busy aborts the reservation without ring/doorbell/part advancement;
+failures after issue retain uncertain DMA and close admission. Input that is
+pending or arrives at any point of this neither refuses nor ends anything. Neither TXBD consumption nor firmware RPQ alone advances the
 train. Only the exact same body/identity with BOTH actual DMA consumption and
 successful RPQ release advances to the next original MPDU. Key/peer/source or
 physical owner loss denies future parts; cleanup can retire terminal ownership
@@ -2820,8 +2834,9 @@ actually qualified generation uses it; old role/source shells cannot retarget
 its replacement. The station samples one preference for each new logical input;
 changes never rewrite an owned train or consume another PN/SN on retry.
 
-Eight cases cover N52F identity/revocation, actual Native/
-NativeIo/Core descriptor/DMA/RPQ and final-producer fences, public Open/WPA2
+Ten cases cover N52F identity/revocation, actual Native/
+NativeIo/Core descriptor/DMA/RPQ and current-grant fences, fragments beside
+unread input and on a ring that never runs empty, public Open/WPA2
 threshold/immutable terminal trains, original RX MIC/PN/timeout with no TX
 companion, actual PMF2346→2358 management/software-SN, operational BA DONTFRAG,
 source retirement, and genuine fragmented initial M1/M3 plus dropped held-M4
@@ -5172,9 +5187,10 @@ unicast only. `tx_transport::prepare_header_ap` admits only FromDS data,
 QoS data with EOSP (no +HTC), Null/QoS-Null, the AP management subtypes
 and host CCMP on FromDS data/robust management; the station validator is
 untouched. RPQ releases match pending frames by MACID as well as WD
-sequence/queue; in the AP role a non-TX_DONE release is ordinary TX status
+sequence/queue; in both roles a non-TX_DONE release is ordinary TX status
 (`radio_acknowledged = false`, pci.c `rtw89_pci_tx_status`) instead of a
-failure. RX in the AP role reports the long-RXD `AX_RXD_MAC_ID` beside
+failure. A station that gets no ACK for data, a Block Ack action or a key reply
+goes on; only an authentication or association request ends its attempt. RX in the AP role reports the long-RXD `AX_RXD_MAC_ID` beside
 each frame (`Step::rx_mac_id`) for MACID classification of the peer.
 
 The interface, signed AP channel admission, `ap_ps` wiring and

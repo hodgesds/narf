@@ -2701,7 +2701,7 @@ fn smoke_fat_mount_refuses_impossible_geometry() -> TestResult {
     use narf_filesystem::FsError;
 
     type Damage = (&'static str, fn(&mut [u8]));
-    let cases: [Damage; 11] = [
+    let cases: [Damage; 14] = [
         ("an empty boot sector was mounted", |img| {
             img[..510].fill(0);
         }),
@@ -2727,6 +2727,11 @@ fn smoke_fat_mount_refuses_impossible_geometry() -> TestResult {
                 img[17..19].copy_from_slice(&0xFFF0u16.to_le_bytes());
             },
         ),
+        ("17 root directory entries were accepted", |img| {
+            img[17..19].copy_from_slice(&17u16.to_le_bytes());
+        }),
+        ("media 0 was accepted", |img| img[21] = 0),
+        ("media 0xF7 was accepted", |img| img[21] = 0xF7),
         ("a FAT of 0 sectors was accepted", |img| img[22..24].fill(0)),
     ];
     for (what, damage) in cases {
@@ -2736,21 +2741,91 @@ fn smoke_fat_mount_refuses_impossible_geometry() -> TestResult {
             return TestResult::Fail(what);
         }
     }
-    // A sector larger than the device's is valid FAT, but not supported.
-    let mut img = build_fat12_image(128, b"narf\n");
-    img[11..13].copy_from_slice(&1024u16.to_le_bytes());
-    if mount_error(img) != Some(FsError::Unsupported) {
-        return TestResult::Fail("a sector size other than the device's was accepted");
-    }
-    // The undamaged image mounts.
-    if mount_error(build_fat12_image(128, b"narf\n")).is_some() {
-        return TestResult::Fail("the undamaged image did not mount");
+    // The undamaged image mounts, with a removable disk's media byte and
+    // without the 0xAA55 signature too, which Linux does not look at.
+    let mut plain = build_fat12_image(128, b"narf\n");
+    plain[21] = 0xF0;
+    plain[510..512].fill(0);
+    if mount_error(plain).is_some() || mount_error(build_fat12_image(128, b"narf\n")).is_some() {
+        return TestResult::Fail("an undamaged image did not mount");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/fat",
     smoke_fat_mount_refuses_impossible_geometry
+);
+
+/// A volume whose logical sector is larger than the device's block mounts, as
+/// with Linux `sb_set_blocksize`, and is read and written at the right place.
+/// One with a smaller sector is `EIO`.
+fn smoke_fat_sector_larger_than_the_device_block() -> TestResult {
+    use narf_block::{ram::RamBlockDevice, BlockError};
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    const SECTOR: usize = 4096;
+    let text = b"sixteen bytes...";
+    // The 512-byte fixture's regions, each moved to a sector of 4096 bytes.
+    let small = build_fat12_image(16, text);
+    let mut img = alloc::vec![0u8; 16 * SECTOR];
+    for (from, to) in small.chunks_exact(512).zip(img.chunks_exact_mut(SECTOR)) {
+        to[..512].copy_from_slice(from);
+    }
+    img[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+    img[17..19].copy_from_slice(&128u16.to_le_bytes()); // one sector of root entries
+
+    for lbs in [512u32, 2048, 4096] {
+        let device = RamBlockDevice::from_image(lbs, img.clone());
+        let volume = match poll_once(FatVolume::mount(device.clone(), DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("a volume with 4096-byte sectors did not mount"),
+        };
+        let file = match poll_once(volume.root().lookup_async("NARF.TXT")) {
+            Some(Ok(f)) => f,
+            _ => return TestResult::Fail("lookup failed"),
+        };
+        let mut buf = [0u8; 16];
+        if poll_once(file.read(0, &mut buf)) != Some(Ok(16)) || &buf != text {
+            return TestResult::Fail("the file was read from the wrong place");
+        }
+        // Into the second cluster, which is allocated here: sector 5.
+        let data = alloc::vec![0x5Au8; SECTOR];
+        let mut at = 0;
+        while at < 2 * SECTOR {
+            match poll_once(file.write(at as u64, &data[..SECTOR.min(2 * SECTOR - at)])) {
+                Some(Ok(n)) if n != 0 => at += n,
+                _ => return TestResult::Fail("write failed"),
+            }
+        }
+        if !matches!(poll_once(volume.sync()), Some(Ok(()))) {
+            return TestResult::Fail("sync failed");
+        }
+        let after = device.snapshot();
+        if after[4 * SECTOR..6 * SECTOR].iter().any(|&b| b != 0x5A)
+            || after[6 * SECTOR..].iter().any(|&b| b != 0)
+            // Cluster 2 links to 3, which ends the chain, in both FAT copies.
+            || after[SECTOR + 3..SECTOR + 6] != [0x03, 0xF0, 0xFF]
+            || after[2 * SECTOR + 3..2 * SECTOR + 6] != [0x03, 0xF0, 0xFF]
+        {
+            return TestResult::Fail("the file was written to the wrong place");
+        }
+    }
+
+    let device = RamBlockDevice::from_image(4096, build_fat12_image(128, text));
+    if !matches!(
+        poll_once(FatVolume::mount(device, DomainId::DRIVER_0)),
+        Some(Err(FsError::Io(BlockError::IOError)))
+    ) {
+        return TestResult::Fail("a sector smaller than the device's block was accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat",
+    smoke_fat_sector_larger_than_the_device_block
 );
 
 /// The width of a FAT entry and the number of clusters follow Linux

@@ -548,8 +548,9 @@ impl OutputTerminal2 {
 }
 
 /// UAC2 FEATURE_UNIT descriptor (§4.7.2.8). Control bitmaps are
-/// 4 bytes per logical channel (channel 0 = master), in the same
-/// bit positions as v1 (bit 0 mute, bit 1 volume, …).
+/// 4 bytes per logical channel (channel 0 = master) with two bits
+/// per control (§4.7.2.8: bits 1..0 mute, bits 3..2 volume, …):
+/// 0b00 absent, 0b01 read-only, 0b11 programmable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeatureUnit2 {
     pub unit_id: u8,
@@ -579,10 +580,16 @@ impl FeatureUnit2 {
         })
     }
 
-    /// Master-channel (logical channel 0) control bitmap, widened
-    /// to the v1 `u16` shape the shared bind/card code consumes.
+    /// The master channel's (logical channel 0) mute and volume in
+    /// the v1 shape the shared bind/card code consumes, one bit per
+    /// control. Only what the host can program counts
+    /// (`uac_v2v3_control_is_writeable`).
     pub fn master_controls(&self) -> u16 {
-        self.controls.first().map(|c| *c as u16).unwrap_or(0)
+        let bits = self.controls.first().copied().unwrap_or(0);
+        [(FU_CS_MUTE, FEATURE_MUTE), (FU_CS_VOLUME, FEATURE_VOLUME)]
+            .into_iter()
+            .filter(|&(control, _)| (bits >> (2 * (control - 1))) & 0b11 == 0b11)
+            .fold(0, |controls, (_, bit)| controls | bit)
     }
 }
 
@@ -1131,9 +1138,10 @@ pub struct UacAlt {
     pub ep_addr: u8,
     pub ep_max_packet: u16,
     pub ep_interval: u8,
-    /// Sampling-frequency control present on the endpoint
-    /// (CS_ENDPOINT bmAttributes bit 0; assumed true when the
-    /// device carries no CS_ENDPOINT descriptor).
+    /// Sampling-frequency control present on the endpoint (UAC1
+    /// CS_ENDPOINT bmAttributes bit 0). False without a whole
+    /// CS_ENDPOINT descriptor (`parse_uac_endpoint_attributes`);
+    /// the rate is then not programmed.
     pub ep_freq_control: bool,
     /// Isochronous synchronization type of the data endpoint
     /// (`bmAttributes` bits 3..2, USB 2.0 §9.6.6); 0 when the alt
@@ -1295,7 +1303,7 @@ impl UacTopology {
                             ep_addr: 0,
                             ep_max_packet: 0,
                             ep_interval: 0,
-                            ep_freq_control: true,
+                            ep_freq_control: false,
                             ep_sync_type: 0,
                             ep_implicit_feedback: false,
                             feedback_ep_addr: 0,
@@ -1347,7 +1355,7 @@ impl UacTopology {
                         }
                     }
                 }
-                0x25 if ctx == Ctx::As && len >= 3 => {
+                0x25 if ctx == Ctx::As && len >= 7 && version == UacVersion::V1 => {
                     // CS_ENDPOINT (EP_GENERAL): bmAttributes bit 0
                     // = sampling-frequency control.
                     if let Some(si) = cur_stream {
@@ -1367,6 +1375,33 @@ impl UacTopology {
         // `resolve_mixer_gains`).
         topo.resolve_mixer_gains();
         Ok(topo)
+    }
+
+    /// The devices whose descriptors are wrong about the
+    /// sampling-frequency control of their endpoints
+    /// (`snd_usb_audioformat_attributes_quirk`).
+    pub fn apply_rate_control_quirk(&mut self, vendor: u16, product: u16) {
+        let freq_control = match (vendor, product) {
+            // AudioTrak Optoplay: says it has the control, and has not.
+            (0x0A92, 0x0053) => false,
+            // Creative SB Audigy 2 NX and M-Audio Audiophile USB: the
+            // other way round.
+            (0x041E, 0x3020) | (0x0763, 0x2003) => true,
+            _ => return,
+        };
+        for alt in self.streams.iter_mut().flat_map(|s| &mut s.alts) {
+            alt.ep_freq_control = freq_control && alt.ep_addr != 0;
+        }
+    }
+
+    /// Whether the endpoint of `choice` has a sampling-frequency
+    /// control ([`UacAlt::ep_freq_control`]).
+    fn has_freq_control(&self, choice: &StreamChoice) -> bool {
+        self.streams
+            .iter()
+            .filter(|s| s.iface == choice.iface)
+            .flat_map(|s| &s.alts)
+            .any(|a| a.alt_setting == choice.alt_setting && a.ep_freq_control)
     }
 
     /// Resolve every mixer's input-channel count (n) from its
@@ -1411,34 +1446,34 @@ impl UacTopology {
     /// selector unit, whose inputs all share one cluster — the
     /// first resolvable input's count. 0 when the entity is
     /// unknown or carries no cluster. Cycle-safe: an entity is
-    /// expanded at most once per call.
+    /// expanded at most once per call. The device sets how many
+    /// selectors follow one another, so they wait in a list and not
+    /// on the stack.
     fn output_channels(&self, id: u8) -> u8 {
-        let mut seen = Vec::new();
-        self.output_channels_inner(id, &mut seen)
-    }
-
-    fn output_channels_inner(&self, id: u8, seen: &mut Vec<u8>) -> u8 {
-        if seen.contains(&id) {
-            return 0;
-        }
-        seen.push(id);
-        if let Some(t) = self.terminals.iter().find(|t| t.id == id) {
-            return t.nr_channels;
-        }
-        if let Some(f) = self.feature_units.iter().find(|f| f.id == id) {
-            // `channels` counts the master entry plus one per
-            // logical channel.
-            return f.channels.saturating_sub(1);
-        }
-        if let Some(m) = self.mixers.iter().find(|m| m.id == id) {
-            return m.nr_out_channels;
-        }
-        if let Some(s) = self.selectors.iter().find(|s| s.id == id) {
-            for src in &s.sources {
-                let c = self.output_channels_inner(*src, seen);
-                if c != 0 {
-                    return c;
+        let mut seen: Vec<u8> = Vec::new();
+        let mut waiting: Vec<u8> = alloc::vec![id];
+        while let Some(id) = waiting.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let channels = if let Some(t) = self.terminals.iter().find(|t| t.id == id) {
+                t.nr_channels
+            } else if let Some(f) = self.feature_units.iter().find(|f| f.id == id) {
+                // `channels` counts the master entry plus one per
+                // logical channel.
+                f.channels.saturating_sub(1)
+            } else if let Some(m) = self.mixers.iter().find(|m| m.id == id) {
+                m.nr_out_channels
+            } else {
+                if let Some(s) = self.selectors.iter().find(|s| s.id == id) {
+                    // The first pin comes off the end first.
+                    waiting.extend(s.sources.iter().rev());
                 }
+                0
+            };
+            if channels != 0 {
+                return channels;
             }
         }
         0
@@ -2024,9 +2059,11 @@ fn rate_pref(hz: u32) -> u32 {
 //
 // The bind is a pure, ordered plan of control transfers built
 // from the topology; the executor is a trivial loop over it.
-// Fatal steps abort the bind (no half-configured card is ever
-// registered); informational GETs are non-fatal and fall back to
-// spec defaults.
+// Fatal steps abort the bind: the configuration, the alternate
+// setting and the clock selector, without which nothing could play.
+// Informational GETs are non-fatal and fall back to spec defaults. So
+// are the rate, the volume and the mute, as in Linux: a device that
+// refuses one has a card all the same.
 
 /// One control transfer in a bind plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2038,7 +2075,8 @@ pub struct ControlStep {
     pub data: StepData,
     /// A failed fatal step aborts the bind.
     pub fatal: bool,
-    /// What an IN response means, for the outcome record.
+    /// What an IN response, or a refusal, means for the outcome
+    /// record.
     pub slot: ResponseSlot,
     /// For a UAC2 clock SET_CUR: resolve the OUT payload against
     /// this direction's stored RANGE response at execution time.
@@ -2050,6 +2088,11 @@ pub struct ControlStep {
     /// means "unknown — issue it". `Some(capture)` names the
     /// direction whose recorded pin is compared.
     pub set_selector_pin_if_differs: Option<bool>,
+    /// For a Feature Unit volume SET_CUR: at execution time, issue
+    /// the transfer only when the direction has a volume control
+    /// ([`BindOutcome::has_volume`]), and send
+    /// [`BindOutcome::bind_volume`].
+    pub only_with_volume: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2072,6 +2115,11 @@ pub enum ResponseSlot {
     ClockCur {
         capture: bool,
     },
+    /// The rate SET_CUR, on the endpoint (UAC1) or the clock. It has
+    /// no response; a refusal is recorded (`record_refusal`).
+    RateSet {
+        capture: bool,
+    },
     /// Current pin of the stream's clock selector (1-byte
     /// Layout 1 payload, 1-based pin number).
     ClockSelectorCur {
@@ -2086,7 +2134,16 @@ pub enum ResponseSlot {
     FuVolumeRes {
         capture: bool,
     },
+    /// RANGE response of a UAC2 Feature Unit's volume: all three in
+    /// one.
+    FuVolumeRange {
+        capture: bool,
+    },
 }
+
+/// The volume range of a Feature Unit that does not say: −128 dB ..
+/// 0 dB, 1 dB steps.
+pub(crate) const DEFAULT_VOLUME_RANGE: (i32, i32, i32) = (i16::MIN as i32, 0, 256);
 
 /// Facts gathered while executing a bind plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2095,7 +2152,9 @@ pub struct BindOutcome {
     /// dB×256 as read from the Feature Unit.
     pub volume_range: [Option<(i32, i32, i32)>; 2],
     /// Rate actually programmed (or read back) on a UAC2 clock,
-    /// per direction [playback, capture].
+    /// per direction [playback, capture]. 0 when the device refused
+    /// the rate, on a UAC1 endpoint too: the first `prepare` then
+    /// sends it again and reports the error.
     pub clock_rate_hz: [Option<u32>; 2],
     /// Clock subranges seen (UAC2), per direction.
     pub clock_ranges: [Vec<ClockSubrange>; 2],
@@ -2105,8 +2164,8 @@ pub struct BindOutcome {
     /// no selector control) or failed.
     pub selector_pin_cur: [Option<u8>; 2],
     /// Steps completed (attempted non-fatal failures included; a
-    /// selector SET_CUR skipped because the pin already matches
-    /// counts as completed).
+    /// selector SET_CUR skipped because the pin already matches, and
+    /// a volume SET_CUR without a volume control, count as completed).
     pub steps_executed: usize,
 }
 
@@ -2117,6 +2176,23 @@ impl BindOutcome {
         } else {
             0
         }
+    }
+
+    /// Whether the volume range read from the direction's Feature
+    /// Unit is one a control can have: `__build_feature_ctl` leaves
+    /// out a control whose maximum is not above its minimum. A range
+    /// that could not be read is not held against it.
+    pub fn has_volume(&self, capture: bool) -> bool {
+        self.volume_range[Self::dir_idx(capture)].is_none_or(|(min, max, _)| min < max)
+    }
+
+    /// The volume the bind leaves the direction at: 0 dB, or what the
+    /// range read from its Feature Unit has nearest to that.
+    pub fn bind_volume(&self, capture: bool) -> i32 {
+        let (min, max, _) =
+            self.volume_range[Self::dir_idx(capture)].unwrap_or(DEFAULT_VOLUME_RANGE);
+        let loudest = max.min(0);
+        loudest.max(min)
     }
 }
 
@@ -2154,6 +2230,7 @@ pub fn build_bind_plan(
                 slot: ResponseSlot::None,
                 resolve_rate_from_range: None,
                 set_selector_pin_if_differs: None,
+                only_with_volume: None,
             }
         };
     let mut steps = alloc::vec![plain(
@@ -2175,15 +2252,22 @@ pub fn build_bind_plan(
         ));
         // Sampling frequency.
         match topo.version {
+            // `set_sample_rate_v1`: an endpoint without the control
+            // has one rate, and may stall the request.
+            UacVersion::V1 if !topo.has_freq_control(choice) => {}
             UacVersion::V1 => {
-                steps.push(plain(
+                let mut set_cur = plain(
                     0x22,
                     REQ_SET_CUR,
                     (SAMPLING_FREQUENCY_CONTROL as u16) << 8,
                     choice.ep_addr as u16,
                     StepData::Out(encode_sampling_freq(choice.rate_hz).to_vec()),
-                    true,
-                ));
+                    false,
+                );
+                set_cur.slot = ResponseSlot::RateSet {
+                    capture: choice.capture,
+                };
+                steps.push(set_cur);
             }
             UacVersion::V2 => {
                 if let Some(clock) = topo.clock_for_terminal(choice.terminal_link) {
@@ -2239,8 +2323,11 @@ pub fn build_bind_plan(
                             val,
                             idx,
                             StepData::Out(choice.rate_hz.to_le_bytes().to_vec()),
-                            true,
+                            false,
                         );
+                        set_cur.slot = ResponseSlot::RateSet {
+                            capture: choice.capture,
+                        };
                         set_cur.resolve_rate_from_range = Some(choice.capture);
                         steps.push(set_cur);
                     } else {
@@ -2257,51 +2344,47 @@ pub fn build_bind_plan(
             }
         }
         // Feature Unit on this direction's path: learn the volume
-        // range, then program 0 dB (the card clamps against the
-        // learned range) and unmute.
+        // range, then program 0 dB (or what the range has nearest)
+        // and unmute. A device that refuses keeps what it has:
+        // mixer errors do not undo a card.
         if let Some(fu) = topo.feature_unit_for(choice.terminal_link) {
             let idx = fu_windex(fu.id, topo.ac_iface);
             let mc = fu.master_controls;
             if mc & FEATURE_VOLUME != 0 {
-                for (req, slot) in [
-                    (
-                        REQ_GET_MIN,
-                        ResponseSlot::FuVolumeMin {
-                            capture: choice.capture,
-                        },
-                    ),
-                    (
-                        REQ_GET_MAX,
-                        ResponseSlot::FuVolumeMax {
-                            capture: choice.capture,
-                        },
-                    ),
-                    (
-                        REQ_GET_RES,
-                        ResponseSlot::FuVolumeRes {
-                            capture: choice.capture,
-                        },
-                    ),
-                ] {
+                let capture = choice.capture;
+                // UAC2 has one request for the three (`get_ctl_range_v2`).
+                let uac1 = [
+                    (REQ_GET_MIN, 2, ResponseSlot::FuVolumeMin { capture }),
+                    (REQ_GET_MAX, 2, ResponseSlot::FuVolumeMax { capture }),
+                    (REQ_GET_RES, 2, ResponseSlot::FuVolumeRes { capture }),
+                ];
+                let uac2 = [(REQ_RANGE, 8, ResponseSlot::FuVolumeRange { capture })];
+                let reads: &[(u8, usize, ResponseSlot)] = match topo.version {
+                    UacVersion::V1 => &uac1,
+                    UacVersion::V2 => &uac2,
+                };
+                for &(req, len, slot) in reads {
                     let mut s = plain(
                         0xA1,
                         req,
                         fu_wvalue(FU_CS_VOLUME, CHANNEL_MASTER),
                         idx,
-                        StepData::In(2),
+                        StepData::In(len),
                         false,
                     );
                     s.slot = slot;
                     steps.push(s);
                 }
-                steps.push(plain(
+                let mut set_cur = plain(
                     0x21,
                     REQ_SET_CUR,
                     fu_wvalue(FU_CS_VOLUME, CHANNEL_MASTER),
                     idx,
                     StepData::Out(encode_volume(0).to_vec()),
-                    true,
-                ));
+                    false,
+                );
+                set_cur.only_with_volume = Some(choice.capture);
+                steps.push(set_cur);
             }
             if mc & FEATURE_MUTE != 0 {
                 steps.push(plain(
@@ -2310,7 +2393,7 @@ pub fn build_bind_plan(
                     fu_wvalue(FU_CS_MUTE, CHANNEL_MASTER),
                     idx,
                     StepData::Out(encode_mute(false).to_vec()),
-                    true,
+                    false,
                 ));
             }
         }
@@ -2343,9 +2426,19 @@ pub async fn execute_bind_plan(
                 continue;
             }
         }
+        if step
+            .only_with_volume
+            .is_some_and(|c| !outcome.has_volume(c))
+        {
+            outcome.steps_executed += 1;
+            continue;
+        }
         let res: Result<Vec<u8>, UacError> = match &step.data {
             StepData::Out(bytes) => {
                 let mut payload = bytes.clone();
+                if let Some(capture) = step.only_with_volume {
+                    payload = encode_volume(outcome.bind_volume(capture) as i16).to_vec();
+                }
                 if let Some(capture) = step.resolve_rate_from_range {
                     let i = BindOutcome::dir_idx(capture);
                     if !outcome.clock_ranges[i].is_empty() {
@@ -2398,6 +2491,7 @@ pub async fn execute_bind_plan(
                     return Err(e);
                 }
                 outcome.steps_executed += 1; // attempted; defaults apply
+                record_refusal(&mut outcome, step.slot);
             }
         }
     }
@@ -2412,10 +2506,8 @@ pub(crate) fn record_response(outcome: &mut BindOutcome, slot: ResponseSlot, dat
             None
         }
     };
-    // Default FU range until a read lands: −128 dB .. 0 dB, 1 dB steps.
-    const DEFAULT_RANGE: (i32, i32, i32) = (i16::MIN as i32, 0, 256);
     match slot {
-        ResponseSlot::None => {}
+        ResponseSlot::None | ResponseSlot::RateSet { .. } => {}
         ResponseSlot::ClockRange { capture } => {
             let i = BindOutcome::dir_idx(capture);
             outcome.clock_ranges[i] = parse_clock_ranges(data);
@@ -2435,25 +2527,43 @@ pub(crate) fn record_response(outcome: &mut BindOutcome, slot: ResponseSlot, dat
         }
         ResponseSlot::FuVolumeMin { capture } => {
             let i = BindOutcome::dir_idx(capture);
-            let cur = outcome.volume_range[i].unwrap_or(DEFAULT_RANGE);
             if let Some(v) = rd_i16(data) {
+                // A maximum that cannot be read is above the minimum,
+                // whatever that is.
+                let above = (v + 1).clamp(0, i16::MAX as i32);
+                let cur = outcome.volume_range[i].unwrap_or((v, above, DEFAULT_VOLUME_RANGE.2));
                 outcome.volume_range[i] = Some((v, cur.1, cur.2));
             }
         }
         ResponseSlot::FuVolumeMax { capture } => {
             let i = BindOutcome::dir_idx(capture);
-            let cur = outcome.volume_range[i].unwrap_or(DEFAULT_RANGE);
+            let cur = outcome.volume_range[i].unwrap_or(DEFAULT_VOLUME_RANGE);
             if let Some(v) = rd_i16(data) {
                 outcome.volume_range[i] = Some((cur.0, v, cur.2));
             }
         }
         ResponseSlot::FuVolumeRes { capture } => {
             let i = BindOutcome::dir_idx(capture);
-            let cur = outcome.volume_range[i].unwrap_or(DEFAULT_RANGE);
+            let cur = outcome.volume_range[i].unwrap_or(DEFAULT_VOLUME_RANGE);
             if let Some(v) = rd_i16(data) {
-                outcome.volume_range[i] = Some((cur.0, cur.1, v));
+                outcome.volume_range[i] = Some((cur.0, cur.1, v.max(1)));
             }
         }
+        ResponseSlot::FuVolumeRange { capture } => {
+            let i = BindOutcome::dir_idx(capture);
+            // wNumSubRanges, then the first subrange's three.
+            let word = |at: usize| data.get(at..).and_then(rd_i16);
+            if let (Some(min), Some(max), Some(res)) = (word(2), word(4), word(6)) {
+                outcome.volume_range[i] = Some((min, max, res.max(1)));
+            }
+        }
+    }
+}
+
+/// Record that the device refused a step the bind goes on without.
+pub(crate) fn record_refusal(outcome: &mut BindOutcome, slot: ResponseSlot) {
+    if let ResponseSlot::RateSet { capture } = slot {
+        outcome.clock_rate_hz[BindOutcome::dir_idx(capture)] = Some(0);
     }
 }
 
@@ -2490,13 +2600,16 @@ pub fn find_audio_control_interface(cfg: &[u8]) -> Option<u8> {
 ///
 /// AudioControl-only devices (USB volume knobs and friends, no
 /// usable stream) still bind registry-only after
-/// SET_CONFIGURATION, exactly as before.
+/// SET_CONFIGURATION, exactly as before. `ids` are the device's
+/// idVendor and idProduct.
 pub async fn try_bind_audio_already_addressed(
     xhci_dev: &crate::xhci::Xhci,
     slot_id: u8,
+    ids: (u16, u16),
     cfg: &[u8],
 ) -> Result<usize, UacError> {
-    let topo = UacTopology::parse(cfg)?;
+    let mut topo = UacTopology::parse(cfg)?;
+    topo.apply_rate_control_quirk(ids.0, ids.1);
     let ac_iface = topo.ac_iface;
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
 

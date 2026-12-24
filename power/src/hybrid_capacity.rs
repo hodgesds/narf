@@ -29,7 +29,9 @@
 //!
 //! A CPU that comes online or back from a system sleep reads its capabilities
 //! again, and one that goes offline is left out: then the capacities are told
-//! anew (`hybrid_update_capacity`, `intel_pstate_hwp_offline`).
+//! anew (`hybrid_update_capacity`, `intel_pstate_hwp_offline`). The second does
+//! not happen today: the CPU's governor worker is bound to it, and
+//! `cpu_take_offline` refuses a CPU with a bound task.
 //!
 //! LINUX-GAP: the energy model that `hybrid_register_perf_domain` adds is not
 //! here (NARF has none), and neither is the HWP interrupt, after which Linux

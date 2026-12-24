@@ -138,6 +138,12 @@ pub fn spawn_stackful_with_spec(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> TaskId;
+/// Gives `f` back, unpolled, when there is no memory for a kernel stack.
+pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
+    f: F,
+    spec: TaskSpec,
+    options: StackfulOptions,
+) -> Result<TaskId, F>;
 pub fn spawn_user(
     id: TaskId,
     f: impl Future<Output=()> + Send + 'static,
@@ -459,35 +465,80 @@ queues. Dispatch and stealing skip a locally claimed target until the final
 switch has completed.
 When an exact synchronous wake makes a sleeping, direct-eligible partner
 runnable on another CPU, the core makes a non-blocking attempt to move the
-queued wakee to the waker's CPU, whichever CPU that is. The conditions are those
-of Linux `select_task_rq_fair` and `wake_affine_idle(..., sync)`:
+sleeping wakee to the waker's side, whichever CPU that is. It does so before the
+wakee's own CPU is told of the wake, so a wakee that moves costs that CPU no
+IPI. The conditions are those of Linux `select_task_rq_fair` and
+`wake_affine_idle(..., sync)`:
 
 - the waker is all its CPU runs (`rq->nr_running == 1`): a task runs there, so
   the wake does not come from an interrupt of an idle CPU, and there is no other
   runnable peer;
 - waker and wakee do not both have more partners than the last-level cache has
   CPUs (`wake_wide`; each task counts how often a synchronous wake of it goes to
-  another partner than the last one, halved once a second, `record_wakee`);
-- neither CPU is isolated, the waker's CPU is online and `Active` or `Idle`, and
-  it is inside the wakee's live hard-affinity mask;
+  another partner than the last one, halved once a second, `record_wakee`). The
+  cache has its online CPUs (`sd_llc_size`); CPUs that report no cache, as all on
+  aarch64, share their node's;
+- neither CPU is isolated, their nodes are no further apart than
+  `node_reclaim_distance` (beyond it Linux clears `SD_WAKE_AFFINE`), the waker's
+  CPU is online and `Active` or `Idle`, and it is inside the wakee's live
+  hard-affinity mask;
 - where CPUs are of unequal capacity, the waker's CPU is big enough for the
   wakee (`asym_fits_cpu`).
+
+As in Linux, that only chooses the side; `select_idle_sibling` then chooses the
+CPU. The wakee stays on its own CPU if that is idle and shares the waker's
+cache, else it goes to an idle CPU of the waker's cache (`select_idle_in_cache`:
+the search of §3.3 within that cache, under the same `SIS_UTIL` bound), and only
+if there is none does it queue on the waker's CPU. On CPUs of unequal capacity
+the first of these has to be big enough, and the second is the one that
+`select_idle_capacity` finds from the waker's CPU on. One difference is
+deliberate: a waker that is about to block and switches to the wakee directly
+takes it to its own CPU without looking for an idle one, because that switch
+costs no IPI and no idle exit. Such a waker is itself direct-eligible on a
+uniform queue, and the last time it woke a partner synchronously it slept within
+100 µs (`WakeeFlips::sleeps_soon`). One that ran on for longer is treated as in
+Linux until it sleeps soon after such a wake again. Linux's per-task
+`recent_used_cpu` does not exist here.
 
 The source policy and ready-queue locks must also be immediately available, and
 both CPUs must use built-in direct-handoff policies. The slot is
 removed under its source queue lock and requeued through the ordinary migration
 path, so policy events, virtual-runtime normalization, task ownership, and
-executor restore checks remain intact; `ttwu_move_affine` counts it.
+executor restore checks remain intact; `ttwu_move_affine` counts a move to the
+waker's CPU, `ttwu_move_balance` one to an idle CPU.
 In every other case the wake is an ordinary one (§3.3, "A wake or enqueue never
 waits"): the wakee stays on its CPU, or goes to an idle one if its CPU is busy.
 The waker itself never moves, as in Linux. A waker that goes on running does not
 keep the wakee: the enqueue kicks an idle CPU, and the tick does so again, and
 that CPU's steal pass takes the wakee once it is no longer cache-hot.
-One difference is deliberate: where the wakee's own CPU is idle and shares a
-cache with the waker's, Linux `select_idle_sibling` leaves the wakee there. NARF
-moves it, because a waker that blocks then switches to it directly, with no IPI
-and no idle exit. Once the pair is co-located, the existing bounded local
-direct path may handle later exchanges.
+Once the pair is co-located, the existing bounded local direct path may handle
+later exchanges. A synchronous wake of a fair wakee whose CPU is the waker's
+leaves it there, where Linux would look for an idle CPU first; if the waker runs
+on, the tick has an idle CPU come for the wakee. A realtime wakee that cannot
+preempt its waker is placed by priority like after any other wake (Linux
+`select_task_rq_rt` does not look at `WF_SYNC`).
+
+The wait-queue locks of pipes and sockets mask interrupts, and a wake with
+interrupts masked is not placed on an idle CPU (§3.3): an affine one takes the
+wakee to the waker's CPU, any other leaves it on its own. A pipe, a FIFO or a
+connected AF_UNIX socket therefore collects the blocked reader or writer that it
+selected in `SyncWakes`, for every transfer size and for a relay to the next one
+too, and wakes it when its locks are gone, as Linux's `wake_q_add` and `wake_up_q`
+do. The waker is not preempted in between, because nobody else wakes a waiter
+that was taken off its queue: a user task is not preempted in a system call at
+all, and any other task holds a `PreemptGuard` from the first waiter on. A
+transfer that wakes nobody touches no preemption count. A provider that is called
+with interrupts masked already wakes in place.
+
+Still different from Linux, whose `select_task_rq` runs under the wait-queue lock
+with interrupts off: poll, select and epoll observers, the waiters that a last
+close wakes, and every waiter of another file with a readiness cell, such as an
+INET socket, are woken under such a lock. No idle CPU is looked for, so an epoll
+server whose CPU runs another task waits until it is dispatched there or a tick
+has an idle CPU come for it. The number of observers has no bound, and an epoll
+registration passes the wake on under a lock of its own, so `SyncWakes` cannot
+take them. The other files do not use it yet.
+
 `wake_on` stores a one-shot destination in the task's `WakeCell` and then
 wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
 runnable `enqueue_on` (the activation of its staged wake, or wake
@@ -1250,9 +1301,13 @@ Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
 `dl_bw_capacity`). A deadline task needs a CPU of `runtime * 1024 / deadline`
 (`dl_task_fits_capacity`). When it wakes up on a smaller one it goes to a CPU
 that is big enough and runs no deadline task, idle ones first, or else to the
-biggest such CPU (`cpudl_find`). On a CPU that is big enough its runtime is used
-up slower the less the CPU gets done (`dl_scaled_delta_exec`, without its part
-for the frequency), and the window of a dispatch is longer by the same factor.
+biggest such CPU (`cpudl_find`). A wake with interrupts masked, such as a
+timer's, is not placed; there the enqueue sends the task on when its CPU
+activates it, as it does with a task that has outgrown the CPU that it ran on
+(`push_dl_task`), but only to a bigger CPU. On a CPU that is big enough its
+runtime is used up slower the less the CPU gets done (`dl_scaled_delta_exec`,
+without its part for the frequency), and the window of a dispatch is longer by
+the same factor.
 On one that is too small the runtime runs at full speed, unlike in Linux: slowed
 down, it would never be used up before the deadline fills it up again, and there
 is no deadline server here that would let ordinary tasks run.
@@ -1646,7 +1701,10 @@ pub struct TaskSpec {
   and without a ranking the choice is unchanged (the nearest halted CPU
   above the victim). On CPUs of unequal capacity one that is not smaller than
   the victim comes first, and a smaller one is asked when no such CPU is idle:
-  queued work never waits for a big CPU while another one idles.
+  queued work never waits for a big CPU while another one idles. Deadline tasks
+  are the exception: a thief leaves one that gets more done on the victim, even
+  when the victim runs another deadline task. Linux would then take a smaller
+  CPU that is free (`find_later_rq`).
 - **A task running alone is moved when a better core is idle** (active
   balance; Linux `need_active_balance` → `active_load_balance_cpu_stop`). A
   running task is in no queue, so no idle CPU can pull it. Its own CPU's tick
@@ -2017,11 +2075,16 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   clock falls behind by is made up when the CPU becomes idle, unless it was fully
   used (`lost_idle_time`). A task's run loses its share of that, its wait is
   scaled by the current frequency, and its sleep gets back what the CPU made up.
-  Without a hook, and on aarch64, nothing is scaled.
+  Without a hook, and on aarch64, the frequency always counts as the highest. A
+  hook that cannot tell in one tick leaves the last one in force. The capacity of
+  the CPU comes on top (§3, "CPUs of unequal capacity").
 - A new task starts with its full load and, once it comes to a CPU, with the use
   that the tasks there have for its weight, but at most half of what they leave
-  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages, and
-  no scheduling decision reads them.
+  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages.
+  Fork and exec placement read those of the CPUs, and on CPUs of unequal capacity
+  so does every placement.
+- A kernel task with a realtime reservation is no fair task, like one with
+  `SCHED_FIFO`: it is in the CPU's realtime average, not in its load.
 - Writers are the owning CPU only, with interrupts masked, inside a
   sequence-count section; a transition costs one TSC read and stores to the
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs
@@ -2108,6 +2171,12 @@ pub fn set_park_syscall_hook(hook: ParkSyscallHook);
 pub fn set_park_violation_hook(hook: fn(&ParkViolation));
 pub fn park_violation_count() -> u64;
 ```
+
+`preempt_disable` puts off the switch and not the tick, as `preempt_count` does
+for Linux `sched_tick`: a tick that lands under a guard still runs the policy's
+`on_tick`, and a user task finds the reschedule request when it returns to user
+mode. A kernel task is switched at the first tick after the guard; Linux does it
+in `preempt_enable`. The count of each CPU has a cache line of its own.
 
 `CpuDemand` reads only one CPU-local queue and copied/atomic counters. It
 reports runnable work-kind counts, RT reservation, next deadline, state, and
@@ -2239,7 +2308,7 @@ contract.
   RCU-confirmed-dead path. An overflowed task is never resumed: outside
   kernel-test builds the report panics.
 - **The raw-waker path reserves no `TaskSlot`-sized frame.** Helpers that move
-  a `TaskSlot` (`try_activate_parked_local`, `try_sync_wake_affine`,
+  a `TaskSlot` (`try_activate_parked_local`, `try_bring_wakee`,
   `try_migrate_wakee_to`) stay out of line, so a wake that does not move a
   slot — the common case, and the one taken from interrupts on a deep task
   stack — pays only its own small frames.
@@ -2612,7 +2681,8 @@ coherent domain-rights state from the first instruction.
 ## 9. ABI versioning
 
 `scheduler/` exports through SDK at `@v0`:
-- `spawn`, `spawn_with_spec`, `spawn_stackful_with_spec`, `spawn_user`.
+- `spawn`, `spawn_with_spec`, `spawn_stackful_with_spec`,
+  `try_spawn_stackful_with_spec`, `spawn_user`.
 - `run_until_empty`, `yield_now`.
 - `Scheduler`, `RunQueue`, `TaskHandle`, `TaskMeta`, `WorkKind`, `SchedClass`,
   `TaskQueueEvent`, `TaskEnqueueReason`, `TaskDequeueReason`, `CpuState`,

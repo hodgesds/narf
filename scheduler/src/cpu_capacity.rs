@@ -319,11 +319,11 @@ impl SchedTopology {
     }
 
     /// The clock of `cpu`'s load averages in 1/1024 (Linux
-    /// `update_rq_clock_pelt`): the frequency that its tick has measured, if it
-    /// can, and its capacity. Every tick says it anew, also on equal CPUs, so
-    /// that a clock from the time when they were not lasts one tick at most.
-    pub(crate) fn scale_clock(&self, cpu: usize, frequency: Option<u32>) -> u32 {
-        let frequency = frequency.unwrap_or(SCHED_CAPACITY_SCALE);
+    /// `update_rq_clock_pelt`): the frequency that its tick has measured
+    /// ([`crate::pelt::measured_frequency`]), and its capacity. Every tick that
+    /// has one says it anew, also on equal CPUs, so that no clock stays from the
+    /// time when they were not.
+    pub(crate) fn scale_clock(&self, cpu: usize, frequency: u32) -> u32 {
         if !self.asym_capacity() {
             return frequency;
         }
@@ -335,6 +335,14 @@ impl SchedTopology {
     #[inline]
     pub(crate) fn fits_deadline_task(&self, cpu: usize, needed: u32) -> bool {
         !self.asym_capacity() || self.cpu_capacity(cpu) >= needed
+    }
+
+    /// Whether `cpu` gets more of a deadline task that needs `needed` done than
+    /// `other`. What it has beyond that makes no difference.
+    #[inline]
+    pub(crate) fn bigger_for_deadline_task(&self, cpu: usize, other: usize, needed: u32) -> bool {
+        self.asym_capacity()
+            && self.cpu_capacity(cpu).min(needed) > self.cpu_capacity(other).min(needed)
     }
 
     /// How fast a deadline task that needs `needed` uses up its runtime on

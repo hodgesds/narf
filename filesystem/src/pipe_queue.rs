@@ -93,12 +93,14 @@ impl Transfer {
 /// Publish `transfer` into a pipe's durable readiness cell whose current
 /// level is `add` (bits to set) / `clear` (bits to clear). Callers hold their
 /// publication lock so a delayed older transfer cannot overwrite a newer level.
+/// The waiters to wake go into `wakes`, which they drop after that lock.
 pub fn publish(
     cell: &narf_lib::readiness::Readiness,
     add: u32,
     clear: u32,
     transfer: Transfer,
     poll_usage: bool,
+    wakes: &mut narf_scheduler::SyncWakes,
 ) {
     // A wake event is an explicit wait-queue wakeup: it reaches ordinary
     // observers and one exclusive blocker even when the level did not rise.
@@ -112,26 +114,18 @@ pub fn publish(
     } else {
         0
     };
-    // WF_SYNC-shaped handoff (#3111): on the empty-to-non-empty (write) or
-    // freed-room (read) edge — the transfer that wakes the peer — route the
-    // selected exclusive waiter through the scheduler's synchronous handoff
-    // (`wake_urgent_task`) instead of the generic wake, so a ping-pong peer
-    // is co-located with its producer instead of being kicked remotely
-    // (IPI + HLT exit + remote dispatch). The handoff never preempts the
-    // waker: it only moves the wakee's slot onto the waker's CPU (when the
-    // wakee is eligible and the CPU has capacity) and publishes a next-buddy
-    // hint, so a streaming writer keeps filling the ring until it blocks
-    // (#2710). Non-edge transfers — same-level poll-observer notifies and
-    // relays — keep the plain wake. No size gate: Linux issues the same
-    // WF_SYNC wake for every transfer size, and the no-preemption property
-    // above (not size) is what protects streaming.
-    let sync_handoff = transfer.wake_peer;
+    // Every waiter that one transfer selects, the peer and the next one on the
+    // caller's own side, is woken synchronously, for every transfer size: Linux
+    // `anon_pipe_read` and `anon_pipe_write` call
+    // `wake_up_interruptible_sync_poll` for `wake_writer`, `wake_next_reader`,
+    // `was_empty || poll_usage` and `wake_next_writer`. Such a wake never
+    // preempts the waker, so a streaming writer keeps filling the ring until it
+    // blocks (#2710). It only places the wakee: on the waker's CPU, or on an
+    // idle one. It runs once the caller has dropped its lock and interrupts are
+    // on again, because a wake with interrupts masked is not placed on an idle
+    // CPU. Poll and epoll observers are woken under the lock.
     let _ = cell.set_event_with_continuation(add, clear, notify, continuation, |id, waker| {
-        if sync_handoff {
-            narf_scheduler::wake_urgent_task(waker, id);
-        } else {
-            waker.wake_by_ref();
-        }
+        wakes.add(id, waker);
     });
 }
 

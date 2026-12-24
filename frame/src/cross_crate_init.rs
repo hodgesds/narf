@@ -545,6 +545,7 @@ fn install_procfs_net_hooks() {
     narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
         open: narf_drivers_virtio::vhost_model::vhost_open,
         close: narf_drivers_virtio::vhost_model::vhost_close,
+        owned: narf_drivers_virtio::vhost_model::vhost_owned,
         ioctl: narf_drivers_virtio::vhost_model::vhost_ioctl_bytes,
     });
     // Builtin virtio leaf drivers claim bound mmio devices.

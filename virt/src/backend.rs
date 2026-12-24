@@ -136,11 +136,10 @@ pub const KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON: u32 = 4;
 /// Bounded internal-exit loop per `KVM_RUN`: CPUID/MSR/CR8
 /// exits are handled inside dispatch and re-enter without
 /// returning to the VMM, but a guest spinning on them must
-/// not hold the host CPU forever. On exhaustion the run
-/// returns `KVM_EXIT_INTR` so the VMM/scheduler regains
-/// control (Linux bounds this with signals/preemption; the
-/// forced-exit flag is the equivalent here, checked by
-/// [`crate::vcpu::Vcpu::run_once`] before entry).
+/// not hold the host CPU forever. On exhaustion the run ends
+/// as after a host interrupt: other tasks get the CPU and the
+/// guest is entered again (see [`crate::host::KVM_RUN_AGAIN`];
+/// Linux needs no bound, since its loop can be preempted).
 pub const MAX_INTERNAL_EXITS: u32 = 1024;
 
 // ── Guest-memory access + PV page production (#4155) ───────
@@ -1396,7 +1395,7 @@ pub fn msrs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
         (MSR_SPEC_CTRL, vmcb.save.spec_ctrl),
     ];
     for (index, value) in pairs {
-        let _ = vcpu.msrs.set(index, value);
+        vcpu.msrs.record(index, value);
     }
 }
 
@@ -1727,28 +1726,12 @@ pub fn xsave_area_pages(host_mask: u64) -> Option<usize> {
 /// value entry must refuse (`EINVAL`, before any state is
 /// touched — the storage layer has no host mask, so this
 /// is where Linux's `SET_XCRS` validation lands).
-///
-/// The SVM backend's floor is x87+SSE: the reset image
-/// stores XCR0 = 1 and `svm::Vcpu` starts at `0b11`, and
-/// the XSETBV dispatch already requires both bits, so a
-/// stored 1 enters as `0b11` (and syncs back out as such)
-/// rather than leaving host SSE registers live in a guest
-/// that sets CR4.OSFXSR. Everything past the floor must
-/// fit the host mask, AVX requires SSE (implied by the
-/// floor), and the AVX-512 group (opmask/ZMM_Hi/Hi16_ZMM)
-/// is all-or-none with AVX — the `validate_xcr0` rules in
-/// Linux arch/x86/kvm/x86.c, with component bits from
-/// `narf_arch::x86_64::xsave`.
+/// Without one the guest enters with the reset value, x87 alone.
+/// The rules are those of the guest's own XSETBV
+/// (`xsave::xcr0_valid`, Linux `__kvm_set_xcr`).
 pub fn effective_guest_xcr0(stored: Option<u64>, host_mask: u64) -> Option<u64> {
-    let value = stored.unwrap_or(0b11) | 0b11;
-    if value & !host_mask != 0 {
-        return None;
-    }
-    let avx512 = value & xsave::XSAVE_AVX512_GROUP;
-    if avx512 != 0 && (avx512 != xsave::XSAVE_AVX512_GROUP || value & xsave::XSAVE_AVX == 0) {
-        return None;
-    }
-    Some(value)
+    let value = stored.unwrap_or(xsave::XSAVE_X87);
+    xsave::xcr0_valid(value, host_mask).then_some(value)
 }
 
 /// Sync the stored `kvm_xsave`/`kvm_xcrs` state into the
@@ -1758,7 +1741,8 @@ pub fn effective_guest_xcr0(stored: Option<u64>, host_mask: u64) -> Option<u64> 
 /// compacted-format image (`xcomp_bv` nonzero — XRSTOR in
 /// standard format would #GP; Linux stores the standard
 /// format for `kvm_xsave` too). The copied header's
-/// `xstate_bv` is masked to the effective XCR0 so XRSTOR
+/// `xstate_bv` is masked to the host mask, which the area is
+/// loaded with whatever the guest's XCR0 is, so XRSTOR
 /// never sees a component bit outside its RFBM, and its
 /// MXCSR to the bits this CPU has, for the same reason; the
 /// stored image itself is untouched.
@@ -1776,7 +1760,7 @@ pub(crate) unsafe fn sync_in_xsave(vcpu: &Vcpu, areas: XsaveAreas) -> KvmResult<
     // the 4096-byte `kvm_xsave` region.
     unsafe {
         core::ptr::copy_nonoverlapping(vcpu.xsave.image.as_ptr(), areas.guest, 4096);
-        let bv = get_u64(&vcpu.xsave.image, 512) & xcr0;
+        let bv = get_u64(&vcpu.xsave.image, 512) & areas.host_mask;
         core::ptr::copy_nonoverlapping(bv.to_le_bytes().as_ptr(), areas.guest.add(512), 8);
         let mxcsr = get_u32(&vcpu.xsave.image, 24) & xsave::mxcsr_mask();
         core::ptr::copy_nonoverlapping(mxcsr.to_le_bytes().as_ptr(), areas.guest.add(24), 4);
@@ -1801,6 +1785,10 @@ pub(crate) unsafe fn sync_out_xsave(vcpu: &mut Vcpu, areas: XsaveAreas, guest_xc
 }
 
 impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
+    fn owes_completion(&self) -> bool {
+        !matches!(self.pending, PendingCompletion::None)
+    }
+
     fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
         self.pv.set_run_clock(clock, now_ns, host_tsc_khz);
     }
@@ -1924,32 +1912,17 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
             guest.state = svm::VcpuState::Faulted;
             return Ok(emulation_error(&[vmcb.save.rip]));
         }
-
-        // Interrupt injection: one pending vector per entry,
-        // only when the guest can take it; otherwise arm the
-        // interrupt window. NMI is not IF-gated.
-        let if_flag = vmcb.save.rflags & (1 << 9) != 0;
-        let mut injected = false;
-        if let Some(head) = vcpu.pending.first().copied() {
-            let (vector, ty, gated) = match head {
-                PendingIrq::Vector(v) => (v, EventType::ExternalInterrupt, true),
-                PendingIrq::Nmi => (2, EventType::Nmi, false),
-                PendingIrq::Msi { data, .. } => {
-                    ((data & 0xff) as u8, EventType::ExternalInterrupt, true)
-                }
-            };
-            if (!gated || if_flag) && svm::inject_event(vmcb, vector, ty, None) {
-                vcpu.pending.remove(0);
-                injected = true;
-            }
-        }
-        if (!vcpu.pending.is_empty() && !injected) || vcpu.interrupt_window_requested() {
-            svm::request_interrupt_window(vmcb);
+        if vcpu.stop_before_entry() {
+            // The owed instruction is finished; the guest is not
+            // entered.
+            sync_out(vcpu, vmcb, guest, self.xsave);
+            return Ok(Exit::Intr);
         }
 
         // Entry loop: internal exits re-enter; exits for the
         // VMM sync state out and return.
         for _ in 0..MAX_INTERNAL_EXITS {
+            inject_pending(vmcb, guest, vcpu);
             // Internal re-entry modifications since the last
             // exit (dispatch WRMSR EFER/PAT, interrupt-window
             // clear/inject) do not clear VMCB clean bits, and
@@ -1968,10 +1941,11 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
             }
             // SAFETY: constructor contract (SVM enabled on
             // this CPU, VMCB/IOPM/MSRPM/NPT/memslot pages
-            // pinned and live). A guest that never exits
-            // holds this CPU; the INTR intercept bounds that
-            // to the next host interrupt.
-            unsafe { guest.run_once() };
+            // pinned and live, `KVM_RUN` made the caller's
+            // FPU state live). The next host interrupt ends the
+            // guest's turn whatever the guest does with its own
+            // interrupt flag.
+            unsafe { guest.run_once(core::ptr::from_ref(vmcb)) };
             // CPUID exits consult the VMM's installed
             // SET_CPUID2 table first (filtered at install),
             // falling back to the arch policy filter for
@@ -1987,28 +1961,27 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
                 },
                 &|leaf, subleaf| crate::vcpu::lookup_cpuid(&vcpu.cpuid, leaf, subleaf),
             );
+            // An interrupt or NMI that an exception of the guest's
+            // own interrupted waits again, to follow it.
+            if let Some(event) = guest.take_displaced() {
+                vcpu.pending.push(match event.ty {
+                    EventType::Nmi => PendingIrq::Nmi,
+                    _ => PendingIrq::Vector(event.vector),
+                });
+            }
             let exit = match dispatch {
                 Dispatch::Reenter => continue,
                 Dispatch::Exit(exit) => exit,
             };
-            // Interrupt window: inject now if we can and
-            // re-enter; otherwise hand the window to the VMM.
+            // Interrupt window: inject what waits and re-enter;
+            // the VMM gets the window if it asked for it and
+            // nothing goes first.
             if exit == SvmExit::InterruptWindow {
-                let if_now = vmcb.save.rflags & (1 << 9) != 0;
-                if if_now {
-                    if let Some(head) = vcpu.pending.first().copied() {
-                        let (vector, ty) = match head {
-                            PendingIrq::Vector(v) => (v, EventType::ExternalInterrupt),
-                            PendingIrq::Nmi => (2, EventType::Nmi),
-                            PendingIrq::Msi { data, .. } => {
-                                ((data & 0xff) as u8, EventType::ExternalInterrupt)
-                            }
-                        };
-                        if svm::inject_event(vmcb, vector, ty, None) {
-                            vcpu.pending.remove(0);
-                            continue;
-                        }
-                    }
+                if inject_pending(vmcb, guest, vcpu)
+                    || vcpu.pending.vector().is_some()
+                    || !vcpu.interrupt_window_requested()
+                {
+                    continue;
                 }
                 pv_msrs_from_svm(&guest.pv_msrs, vcpu);
                 let phys = self.phys;
@@ -2056,6 +2029,53 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
     }
 }
 
+/// Inject the next waiting interrupt if the guest can take it:
+/// the one of `KVM_INTERRUPT`, an NMI, which RFLAGS.IF does not
+/// hold back, or the highest other vector, in this order (Linux
+/// `kvm_check_and_inject_events`). The interrupt window is armed
+/// while anything still waits that it can let in, or the VMM
+/// asks for it. Returns whether an event was queued for entry.
+fn inject_pending(vmcb: &mut Vmcb, guest: &mut svm::Vcpu, vcpu: &mut Vcpu) -> bool {
+    if guest.nmi_masked() {
+        vcpu.pending.nmi_in_progress();
+    }
+    // Each is refused while an event is queued, the one before it
+    // included.
+    let mut injected = vcpu.pending.external() && inject_vector(vmcb, vcpu);
+    if vcpu.pending.nmi() && svm::inject_nmi(vmcb, guest) {
+        vcpu.pending.take_nmi();
+        injected = true;
+    }
+    injected |= inject_vector(vmcb, vcpu);
+    let interrupts_on = vmcb.save.rflags & (1 << 9) != 0;
+    // An NMI that waits for the end of the handler for the last
+    // one needs no window: the handler's IRET exits. The window
+    // then opens right after that IRET, which turns interrupts
+    // on. If they are on already the window would open before it,
+    // again and again, so the NMI goes in at the exit after it.
+    let nmi_waits =
+        vcpu.pending.nmi() && (!guest.nmi_masked() || (guest.awaits_iret() && !interrupts_on));
+    if nmi_waits || vcpu.pending.vector().is_some() || vcpu.interrupt_window_requested() {
+        svm::request_interrupt_window(vmcb);
+    }
+    injected
+}
+
+/// Inject the next waiting vector if the guest's interrupts are
+/// on and no event is queued.
+fn inject_vector(vmcb: &mut Vmcb, vcpu: &mut Vcpu) -> bool {
+    let Some(vector) = vcpu.pending.vector() else {
+        return false;
+    };
+    let injected = vmcb.save.rflags & (1 << 9) != 0
+        && !svm::interrupt_shadow(vmcb)
+        && svm::inject_event(vmcb, vector, EventType::ExternalInterrupt, None);
+    if injected {
+        vcpu.pending.take_vector(vector);
+    }
+    injected
+}
+
 fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu, xsave: Option<XsaveAreas>) {
     vcpu.regs = regs_from_svm(vmcb, &guest.regs);
     vcpu.sregs = sregs_from_svm(vmcb, guest.cr8, &vcpu.sregs);
@@ -2063,6 +2083,7 @@ fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu, xsave: Option<Xsave
     let _ = vcpu.msrs.set(MSR_TSC_AUX, u64::from(guest.tsc_aux));
     debugregs_from_svm(vmcb, vcpu);
     pv_msrs_from_svm(&guest.pv_msrs, vcpu);
+    vcpu.interrupt_blocked = svm::interrupt_shadow(vmcb) || vmcb.control.event_inj & (1 << 31) != 0;
     if let Some(areas) = xsave {
         // SAFETY: constructor contract, as sync-in; the
         // guest area holds the image `run_once` XSAVEd on
@@ -2306,6 +2327,10 @@ impl CheckedOutBackend {
 }
 
 impl VcpuBackend for CheckedOutBackend {
+    fn owes_completion(&self) -> bool {
+        self.backend.owes_completion()
+    }
+
     fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
         self.backend.set_run_clock(clock, now_ns, host_tsc_khz);
     }
@@ -3096,9 +3121,9 @@ mod tests {
         assert_eq!(back.image[SREG_CS + 14], 0xb); // CS type
 
         let mut vcpu = Vcpu::new(0);
-        vcpu.msrs.set(MSR_LSTAR, 0xffff_8000_1000).unwrap();
+        vcpu.msrs.set(MSR_LSTAR, 0xffff_8000_0000_1000).unwrap();
         msrs_to_svm(&vcpu, &mut vmcb);
-        assert_eq!({ vmcb.save.lstar }, 0xffff_8000_1000);
+        assert_eq!({ vmcb.save.lstar }, 0xffff_8000_0000_1000);
         vmcb.save.star = 0x23;
         msrs_from_svm(&vmcb, &mut vcpu);
         assert_eq!(vcpu.msrs.get(MSR_STAR), Ok(0x23));
@@ -4084,13 +4109,12 @@ mod tests {
 
     #[test]
     fn effective_guest_xcr0_validation() {
-        // Host mask: x87 + SSE + AVX. Reset image (1) and
-        // absent entry enter at the
-        // x87+SSE floor; stored values inside the mask
-        // pass.
+        // Host mask: x87 + SSE + AVX. Values inside it pass,
+        // x87 alone too; an absent entry is the reset value.
         let host = 0b111;
-        assert_eq!(effective_guest_xcr0(Some(1), host), Some(0b011));
-        assert_eq!(effective_guest_xcr0(None, host), Some(0b011));
+        assert_eq!(effective_guest_xcr0(Some(1), host), Some(1));
+        assert_eq!(effective_guest_xcr0(None, host), Some(1));
+        assert_eq!(effective_guest_xcr0(Some(0b10), host), None);
         assert_eq!(effective_guest_xcr0(Some(0b111), host), Some(0b111));
         // Outside the host mask: refused.
         assert_eq!(effective_guest_xcr0(Some(1 << 9), host), None);
@@ -4183,11 +4207,11 @@ mod tests {
         crate::abi::put_u32(&mut vcpu.xsave.image, 24, u32::MAX);
         // SAFETY: boxed 4096-byte areas above.
         let xcr0 = unsafe { sync_in_xsave(&vcpu, areas) }.unwrap();
-        assert_eq!(xcr0, 0b011, "reset XCR0 enters at the floor");
+        assert_eq!(xcr0, 1, "reset XCR0");
         assert_eq!(guest[160], 0x5a);
-        // xstate_bv masked to the effective XCR0 in the
-        // guest copy; the stored image is untouched.
-        assert_eq!(get_u64(&guest, 512), 0b011);
+        // xstate_bv masked to the host mask in the guest
+        // copy; the stored image is untouched.
+        assert_eq!(get_u64(&guest, 512), 0b111);
         assert_eq!(vcpu.xsave.xstate_bv(), 0b1111);
         // So is MXCSR, to the bits the CPU has; one it has
         // enters as stored.
@@ -4195,7 +4219,7 @@ mod tests {
         assert_eq!(get_u32(&vcpu.xsave.image, 24), u32::MAX);
         crate::abi::put_u32(&mut vcpu.xsave.image, 24, 0x1f80);
         // SAFETY: as above.
-        assert_eq!(unsafe { sync_in_xsave(&vcpu, areas) }, Ok(0b011));
+        assert_eq!(unsafe { sync_in_xsave(&vcpu, areas) }, Ok(1));
         assert_eq!(get_u32(&guest, 24), 0x1f80);
         // Guest ran and XSETBV'd to AVX: sync-out lands
         // both the image and the live XCR0 in storage.

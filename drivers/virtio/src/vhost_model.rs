@@ -10,7 +10,7 @@
 //! userspace ABI is fixed by Linux `drivers/vhost/vhost.c` and
 //! `include/uapi/linux/vhost.h`. This module is that ABI's
 //! validation core: ioctl numbers, the memory-table region rules
-//! (alignment, overlap, wrapping), vring sizing, and the feature
+//! (no empty or wrapping region), vring sizing, and the feature
 //! acknowledgement subset rule, plus the per-open device state
 //! machine the ioctls drive. The `/dev/vhost-*` chardev binding
 //! (filesystem `DevVhost` + frame hooks into the registry below)
@@ -19,22 +19,22 @@
 
 /// `VHOST_GET_FEATURES` (`_IOR(VHOST_VIRTIO, 0x00, __u64)`).
 pub const VHOST_GET_FEATURES: u32 = 0x8008_af00;
-/// `VHOST_SET_FEATURES` (`_IOW(VHOST_VIRTIO, 0x02, __u64)`).
-pub const VHOST_SET_FEATURES: u32 = 0x4008_af02;
+/// `VHOST_SET_FEATURES` (`_IOW(VHOST_VIRTIO, 0x00, __u64)`).
+pub const VHOST_SET_FEATURES: u32 = 0x4008_af00;
 /// `VHOST_SET_OWNER` (`_IO(VHOST_VIRTIO, 0x01)`).
 pub const VHOST_SET_OWNER: u32 = 0x0000_af01;
-/// `VHOST_RESET_OWNER` (`_IO(VHOST_VIRTIO, 0x03)`).
-pub const VHOST_RESET_OWNER: u32 = 0x0000_af03;
-/// `VHOST_SET_MEM_TABLE` (`_IOW(VHOST_VIRTIO, 0x05, struct vhost_memory)`).
-pub const VHOST_SET_MEM_TABLE: u32 = 0x4008_af05;
+/// `VHOST_RESET_OWNER` (`_IO(VHOST_VIRTIO, 0x02)`).
+pub const VHOST_RESET_OWNER: u32 = 0x0000_af02;
+/// `VHOST_SET_MEM_TABLE` (`_IOW(VHOST_VIRTIO, 0x03, struct vhost_memory)`).
+pub const VHOST_SET_MEM_TABLE: u32 = 0x4008_af03;
 /// `VHOST_SET_VRING_NUM` (`_IOW(VHOST_VIRTIO, 0x10, struct vhost_vring_state)`).
 pub const VHOST_SET_VRING_NUM: u32 = 0x4008_af10;
 /// `VHOST_SET_VRING_ADDR` (`_IOW(VHOST_VIRTIO, 0x11, struct vhost_vring_addr)`).
 pub const VHOST_SET_VRING_ADDR: u32 = 0x4028_af11;
 /// `VHOST_SET_VRING_BASE` (`_IOW(VHOST_VIRTIO, 0x12, struct vhost_vring_state)`).
 pub const VHOST_SET_VRING_BASE: u32 = 0x4008_af12;
-/// `VHOST_GET_VRING_BASE` (`_IOR(VHOST_VIRTIO, 0x13, struct vhost_vring_state)`).
-pub const VHOST_GET_VRING_BASE: u32 = 0x8008_af13;
+/// `VHOST_GET_VRING_BASE` (`_IOWR(VHOST_VIRTIO, 0x12, struct vhost_vring_state)`).
+pub const VHOST_GET_VRING_BASE: u32 = 0xc008_af12;
 /// `VHOST_SET_VRING_KICK` (`_IOW(VHOST_VIRTIO, 0x20, struct vhost_vring_file)`).
 pub const VHOST_SET_VRING_KICK: u32 = 0x4008_af20;
 /// `VHOST_SET_VRING_CALL` (`_IOW(VHOST_VIRTIO, 0x21, struct vhost_vring_file)`).
@@ -45,8 +45,6 @@ pub const VHOST_SET_VRING_ERR: u32 = 0x4008_af22;
 /// Largest vring size Linux accepts (`VHOST_VRING_MAX` is the
 /// virtqueue limit, 32768 entries).
 pub const VRING_MAX_NUM: u32 = 32_768;
-/// Most memory regions in one table (`VHOST_MEMORY_MAX_NREGIONS`).
-pub const MEM_MAX_REGIONS: usize = 509;
 
 /// One `struct vhost_memory_region`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,64 +60,42 @@ pub struct MemRegion {
 /// Why a memory table was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemError {
-    /// No regions, or more than [`MEM_MAX_REGIONS`].
-    BadCount,
     /// A region has size 0.
     EmptyRegion,
     /// Guest or userspace range wraps the address space.
     Wraps,
-    /// Guest ranges overlap each other.
-    Overlap,
-    /// Regions are not sorted by guest address (Linux requires
-    /// the table sorted for its binary search).
-    Unsorted,
 }
 
 /// Validate a `VHOST_SET_MEM_TABLE` region list the way
-/// `vhost_set_memory` does before pinning anything.
+/// `vhost_set_memory` does. An empty table is a table, and regions
+/// may come in any order and overlap.
 pub fn validate_mem_table(regions: &[MemRegion]) -> Result<(), MemError> {
-    if regions.is_empty() || regions.len() > MEM_MAX_REGIONS {
-        return Err(MemError::BadCount);
-    }
-    let mut prev_end: Option<u64> = None;
     for r in regions {
-        if r.memory_size == 0 {
-            return Err(MemError::EmptyRegion);
+        let last = r.memory_size.checked_sub(1).ok_or(MemError::EmptyRegion)?;
+        if r.guest_phys_addr.checked_add(last).is_none()
+            || r.userspace_addr.checked_add(r.memory_size).is_none()
+        {
+            return Err(MemError::Wraps);
         }
-        let guest_end = r
-            .guest_phys_addr
-            .checked_add(r.memory_size)
-            .ok_or(MemError::Wraps)?;
-        r.userspace_addr
-            .checked_add(r.memory_size)
-            .ok_or(MemError::Wraps)?;
-        if let Some(end) = prev_end {
-            if r.guest_phys_addr < end {
-                // Distinguish overlap from merely unsorted for the
-                // caller's diagnostics; both refuse.
-                return Err(if r.guest_phys_addr + r.memory_size <= end {
-                    MemError::Unsorted
-                } else {
-                    MemError::Overlap
-                });
-            }
-        }
-        prev_end = Some(guest_end);
     }
     Ok(())
 }
 
 /// Translate a guest physical address through the table to the
-/// host userspace address, or `None` if unmapped.
+/// host userspace address, or `None` if unmapped. Of the regions
+/// that have it the one with the lowest start answers (Linux
+/// `vhost_iotlb_itree_first`).
 pub fn translate(regions: &[MemRegion], guest_phys: u64) -> Option<u64> {
-    regions.iter().find_map(|r| {
-        let offset = guest_phys.checked_sub(r.guest_phys_addr)?;
-        if offset < r.memory_size {
-            Some(r.userspace_addr + offset)
-        } else {
-            None
-        }
-    })
+    let offset = |r: &MemRegion| {
+        guest_phys
+            .checked_sub(r.guest_phys_addr)
+            .filter(|offset| *offset < r.memory_size)
+    };
+    regions
+        .iter()
+        .filter(|r| offset(r).is_some())
+        .min_by_key(|r| r.guest_phys_addr)
+        .and_then(|r| Some(r.userspace_addr + offset(r)?))
 }
 
 /// `VHOST_SET_VRING_NUM` validation: power of two, 1..=32768.
@@ -134,7 +110,8 @@ pub fn features_ack_ok(offered: u64, acked: u64) -> bool {
 }
 
 /// Owner state machine: most ioctls refuse before `SET_OWNER`
-/// and after `RESET_OWNER` (Linux `-EINVAL` / `-EBUSY` shape).
+/// and after `RESET_OWNER` (Linux `-EPERM` / `-EBUSY` shape). The
+/// two feature ioctls need no owner (`vhost_net_ioctl`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OwnerState {
     /// No owner yet.
@@ -150,7 +127,9 @@ impl OwnerState {
     pub fn apply(self, ioctl: u32) -> Option<OwnerState> {
         match (self, ioctl) {
             (OwnerState::Unowned, VHOST_SET_OWNER) => Some(OwnerState::Owned),
-            (OwnerState::Unowned, VHOST_GET_FEATURES) => Some(OwnerState::Unowned),
+            (OwnerState::Unowned, VHOST_GET_FEATURES | VHOST_SET_FEATURES) => {
+                Some(OwnerState::Unowned)
+            }
             (OwnerState::Owned, VHOST_RESET_OWNER) => Some(OwnerState::Unowned),
             (OwnerState::Owned, VHOST_SET_OWNER) => None,
             (OwnerState::Owned, _) => Some(OwnerState::Owned),
@@ -178,7 +157,7 @@ mod tests {
             region(0x10_0000, 0x1000, 0x7f10_0000),
         ];
         assert_eq!(validate_mem_table(&ok), Ok(()));
-        assert_eq!(validate_mem_table(&[]), Err(MemError::BadCount));
+        assert_eq!(validate_mem_table(&[]), Ok(()));
         assert_eq!(
             validate_mem_table(&[region(0, 0, 0x1000)]),
             Err(MemError::EmptyRegion)
@@ -188,7 +167,11 @@ mod tests {
             Err(MemError::Wraps)
         );
         let overlap = [region(0, 0x2000, 0x1000), region(0x1000, 0x2000, 0x3000)];
-        assert_eq!(validate_mem_table(&overlap), Err(MemError::Overlap));
+        assert_eq!(validate_mem_table(&overlap), Ok(()));
+        assert_eq!(translate(&overlap, 0x1800), Some(0x2800));
+        let unsorted = [region(0x1000, 0x1000, 0x1000), region(0, 0x2000, 0x3000)];
+        assert_eq!(validate_mem_table(&unsorted), Ok(()));
+        assert_eq!(translate(&unsorted, 0x1800), Some(0x4800));
     }
 
     #[test]
@@ -232,6 +215,74 @@ pub mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("drivers/virtio", smoke_vhost_model);
+
+    /// A memory table is taken only from an owner and with every region its
+    /// count names.
+    fn smoke_vhost_mem_table_payload() -> TestResult {
+        let handle = vhost_open(0);
+        let set = |payload: &[u8]| vhost_ioctl_bytes(handle, VHOST_SET_MEM_TABLE, 0, payload);
+        let mut table = [0u8; 8 + 32];
+        table[..4].copy_from_slice(&1u32.to_ne_bytes());
+        table[16..24].copy_from_slice(&0x1000u64.to_ne_bytes()); // memory_size
+        let early = (vhost_owned(handle), set(&table));
+        let owned = vhost_ioctl_bytes(handle, VHOST_SET_OWNER, 0, &[]);
+        let owned = owned.map(|_| vhost_owned(handle));
+        let good = set(&table);
+        let short = set(&table[..8 + 31]);
+        table[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        let many = set(&table);
+        table[..4].copy_from_slice(&0u32.to_ne_bytes());
+        let none = set(&table);
+        table[..4].copy_from_slice(&1u32.to_ne_bytes());
+        table[16..24].copy_from_slice(&0u64.to_ne_bytes());
+        let empty = set(&table);
+        vhost_close(handle);
+        if early != (false, Err(EPERM)) {
+            return TestResult::Fail("a vhost device without an owner took a memory table");
+        }
+        if owned != Ok(true) || good != Ok(0) || none != Ok(0) {
+            return TestResult::Fail("a good vhost memory table was refused");
+        }
+        if short != Err(EINVAL) || many != Err(EINVAL) {
+            return TestResult::Fail("a vhost memory table without its regions was taken");
+        }
+        if empty != Err(EFAULT) {
+            return TestResult::Fail("a vhost memory region of size 0 was taken");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/virtio", smoke_vhost_mem_table_payload);
+
+    /// The numbers of `include/uapi/linux/vhost.h`, and what a VMM does with
+    /// them from the open to the first ring.
+    fn smoke_vhost_ioctl_numbers() -> TestResult {
+        let handle = vhost_open(0);
+        let ioctl = |cmd, payload: &[u8]| vhost_ioctl_bytes(handle, cmd, 0, payload);
+        let offered = ioctl(0x8008_af00, &[]);
+        let features = offered.unwrap_or(0);
+        let unowned = ioctl(0x4008_af00, &features.to_ne_bytes());
+        let unknown = ioctl(0x4008_af00, &(1u64 << 63).to_ne_bytes());
+        let owned = ioctl(0xaf01, &[]);
+        let table = ioctl(0x4008_af03, &[0; 8]);
+        // `struct vhost_vring_state`: ring 1, index 7.
+        let state = 1 | (7u64 << 32);
+        let set = ioctl(0x4008_af12, &state.to_ne_bytes());
+        let got = ioctl(0xc008_af12, &1u64.to_ne_bytes());
+        let reset = ioctl(0xaf02, &[]);
+        let left = vhost_owned(handle);
+        vhost_close(handle);
+        if offered.is_err() || unowned != Ok(0) || unknown != Err(EOPNOTSUPP) {
+            return TestResult::Fail("vhost features are not negotiated before the owner is set");
+        }
+        if owned != Ok(0) || table != Ok(0) || reset != Ok(0) || left {
+            return TestResult::Fail("a vhost ioctl does not have Linux's number");
+        }
+        if set != Ok(0) || got != Ok(state) {
+            return TestResult::Fail("VHOST_GET_VRING_BASE does not name the ring and its base");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/virtio", smoke_vhost_ioctl_numbers);
 }
 
 // ── device state + ioctl dispatch ────────────────────────────────
@@ -313,9 +364,12 @@ pub struct VringAddr {
     pub log_guest_addr: u64,
 }
 
+const EPERM: i32 = 1;
+const EFAULT: i32 = 14;
 const EINVAL: i32 = 22;
 const EBUSY: i32 = 16;
 const ENOSYS: i32 = 38;
+const EOPNOTSUPP: i32 = 95;
 
 /// Per-open vhost device state.
 #[derive(Clone, Debug)]
@@ -373,7 +427,8 @@ impl VhostDevice {
         let next = self.owner.apply(cmd).ok_or(if cmd == VHOST_SET_OWNER {
             EBUSY
         } else {
-            EINVAL
+            // `vhost_dev_check_owner`.
+            EPERM
         })?;
         match cmd {
             VHOST_GET_FEATURES => Ok(self.kind.offered_features()),
@@ -395,14 +450,14 @@ impl VhostDevice {
             }
             VHOST_SET_FEATURES => {
                 if !features_ack_ok(self.kind.offered_features(), arg) {
-                    return Err(EINVAL);
+                    return Err(EOPNOTSUPP);
                 }
                 self.features = arg;
                 Ok(0)
             }
             VHOST_SET_MEM_TABLE => {
                 let regions = mem.ok_or(EINVAL)?;
-                validate_mem_table(regions).map_err(|_| EINVAL)?;
+                validate_mem_table(regions).map_err(|_| EFAULT)?;
                 self.mem = regions.to_vec();
                 Ok(0)
             }
@@ -453,7 +508,8 @@ impl VhostDevice {
             VHOST_GET_VRING_BASE => {
                 let index = arg as u32;
                 let v = self.vrings.get(index as usize).ok_or(EINVAL)?;
-                Ok(u64::from(v.base))
+                // `struct vhost_vring_state`: `index`, then `num`.
+                Ok(u64::from(index) | (u64::from(v.base) << 32))
             }
             VHOST_SET_VRING_KICK | VHOST_SET_VRING_CALL | VHOST_SET_VRING_ERR => {
                 let index = arg as u32;
@@ -478,15 +534,17 @@ mod device_tests {
     #[test]
     fn ioctl_ordering_and_state() {
         let mut dev = VhostDevice::new(VhostKind::Net);
-        // Before owner: only GET_FEATURES.
-        assert!(dev.ioctl(VHOST_SET_FEATURES, 0, None, None).is_err());
+        // Before owner: only the two for the features.
         let offered = dev.ioctl(VHOST_GET_FEATURES, 0, None, None).unwrap();
         assert!(offered & (1 << 32) != 0);
+        assert_eq!(dev.ioctl(VHOST_SET_FEATURES, offered, None, None), Ok(0));
+        assert_eq!(dev.ioctl(VHOST_RESET_OWNER, 0, None, None), Err(EPERM));
         dev.ioctl(VHOST_SET_OWNER, 0, None, None).unwrap();
         assert_eq!(dev.ioctl(VHOST_SET_OWNER, 0, None, None), Err(EBUSY));
-        assert!(dev
-            .ioctl(VHOST_SET_FEATURES, offered | (1 << 40), None, None)
-            .is_err());
+        assert_eq!(
+            dev.ioctl(VHOST_SET_FEATURES, offered | (1 << 40), None, None),
+            Err(EOPNOTSUPP)
+        );
         dev.ioctl(VHOST_SET_FEATURES, offered, None, None).unwrap();
         let mem = [MemRegion {
             guest_phys_addr: 0,
@@ -509,6 +567,9 @@ mod device_tests {
         };
         dev.ioctl(VHOST_SET_VRING_ADDR, 0, None, Some(&addr))
             .unwrap();
+        let state = (7u64 << 32) | 1;
+        dev.ioctl(VHOST_SET_VRING_BASE, state, None, None).unwrap();
+        assert_eq!(dev.ioctl(VHOST_GET_VRING_BASE, 1, None, None), Ok(state));
         dev.ioctl(VHOST_RESET_OWNER, 0, None, None).unwrap();
         assert_eq!(dev.features(), 0);
         assert!(dev.mem_table().is_empty());
@@ -536,6 +597,15 @@ pub fn vhost_close(handle: u64) {
     VHOST_OPEN.lock().retain(|(h, _)| *h != handle);
 }
 
+/// Whether the device has an owner, without which it takes no ioctl but
+/// `VHOST_SET_OWNER` and the two for its features.
+pub fn vhost_owned(handle: u64) -> bool {
+    VHOST_OPEN
+        .lock()
+        .iter()
+        .any(|(h, dev)| *h == handle && dev.owner() == OwnerState::Owned)
+}
+
 /// Chardev ioctl entry: `payload` carries the userspace struct
 /// bytes for pointer ioctls (mem table / vring addr / state).
 pub fn vhost_ioctl_bytes(handle: u64, cmd: u32, arg: u64, payload: &[u8]) -> Result<u64, i32> {
@@ -554,7 +624,12 @@ pub fn vhost_ioctl_bytes(handle: u64, cmd: u32, arg: u64, payload: &[u8]) -> Res
         VHOST_SET_FEATURES => (u64_at(0), None, None),
         VHOST_SET_MEM_TABLE => {
             let nregions = u32_at(0) as usize;
-            let mut regions = Vec::new();
+            // The payload has the regions it says it has; how many it may
+            // have was the reader's to check (`max_mem_regions`).
+            if nregions > payload.len().saturating_sub(8) / 32 {
+                return Err(EINVAL);
+            }
+            let mut regions = Vec::with_capacity(nregions);
             for i in 0..nregions {
                 let off = 8 + i * 32;
                 regions.push(MemRegion {

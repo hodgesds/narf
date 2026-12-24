@@ -200,9 +200,10 @@ pub struct DomainScope {
 /// Enter `domain` — deny every PKS domain except the kernel's and this one.
 ///
 /// Called around each entry into module code (`narf_module_init`,
-/// `narf_module_exit`). While the scope is open a module can reach its own
-/// image and the kernel, and faults on the other fourteen domains. That is
-/// the isolation DESIGN.md §2 describes: a buggy module cannot corrupt
+/// `narf_module_exit`). While the scope is open under PKS a module can reach its
+/// own image and the kernel, and faults on the other fourteen domains (PCID
+/// confines only regions with a PML4 slot of their own, not module images). That
+/// is the isolation DESIGN.md §2 describes: a buggy module cannot corrupt
 /// another driver's memory.
 ///
 /// The kernel's domain deliberately stays reachable. A module that could not

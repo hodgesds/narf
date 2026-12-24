@@ -235,10 +235,13 @@ pub const KVM_FEATURE_CLOCKSOURCE_STABLE_BIT: u32 = 1 << 24;
 /// honours in-kernel (#4171): `KVM_HC_KICK_CPU` is the
 /// PV_UNHALT wake (arg0 = target APIC id), `KVM_HC_SEND_IPI`
 /// is PV_SEND_IPI (args = bitmap low, bitmap high, min APIC
-/// id, ICR low word — Linux `__send_ipi_mask` order). Every
-/// other hypercall number still exits to the VMM.
+/// id, ICR low word — Linux `__send_ipi_mask` order).
+/// `KVM_HC_VAPIC_POLL_IRQ` does nothing. Every other number is
+/// `-KVM_ENOSYS` for the guest.
+pub const KVM_HC_VAPIC_POLL_IRQ: u64 = 1;
 pub const KVM_HC_KICK_CPU: u64 = 5;
 pub const KVM_HC_SEND_IPI: u64 = 10;
+pub const KVM_ENOSYS: i64 = 1000;
 
 /// Features a guest may be told about (#4155, #4171):
 /// kvmclock both generations, steal time, PV_TLB_FLUSH,

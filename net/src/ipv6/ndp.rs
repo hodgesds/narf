@@ -353,8 +353,9 @@ pub fn neigh_lookup(iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
 /// whether it still has it (`neigh_event_send`, RFC 4861 §7.3.3).
 pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
     // `IFF_NOARP` (`ndisc_constructor`: NUD_NOARP).
-    if let Some(ha) =
-        crate::wireguard::device::noarp_ha(iface).or_else(|| crate::xfrm::dev::noarp_ha(iface))
+    if let Some(ha) = crate::wireguard::device::noarp_ha(iface)
+        .or_else(|| crate::xfrm::dev::noarp_ha(iface))
+        .or_else(|| crate::tun_pi::noarp_ha(iface))
     {
         return Some(ha);
     }
@@ -695,6 +696,10 @@ pub fn on_ns_in(
     let addrs = addrs::list_iface_in(net_ns_id, iface);
     if let Some(local) = addrs.iter().find(|a| a.addr == target) {
         use super::addrs::AddrState;
+        if local.state == AddrState::Duplicate {
+            // It is the other node's to answer for.
+            return NdRxResult::Ignored;
+        }
         if local.state == AddrState::Tentative {
             // A peer's DAD probe for the same address is a conflict; our own
             // that the link returned is not, and any other solicitation is
@@ -802,11 +807,30 @@ pub fn on_na_in(net_ns_id: u64, iface: &str, body: &[u8]) -> NdRxResult {
             create: false,
         },
     );
+    // RFC 4861 §7.2.5: a router that says that it is none any more, at the
+    // address we know or from now on know for it, is no default router.
+    // LINUX-GAP: `ndisc_recv_na` takes the neighbour from the IPv6 source.
+    if known && flags & pkt_ipv6::NA_FLAG_ROUTER == 0 && has_address(net_ns_id, iface, &target, tll)
+    {
+        router_remove_in(net_ns_id, iface, &target);
+        route::clean_tohost_in(net_ns_id, iface, &target);
+    }
     if known {
         NdRxResult::Updated
     } else {
         NdRxResult::Ignored
     }
+}
+
+/// Whether the link-layer address of a neighbour is known, and is `mac` if one
+/// is given.
+fn has_address(net_ns_id: u64, iface: &str, ip: &[u8; 16], mac: Option<[u8; 6]>) -> bool {
+    NEIGH
+        .lock()
+        .iter()
+        .find(|e| e.is(net_ns_id, iface, ip))
+        .and_then(|e| e.neigh.mac)
+        .is_some_and(|known| mac.is_none_or(|mac| mac == known))
 }
 
 /// `ndisc_opt_addr_data`: the Ethernet address in the first option of type
