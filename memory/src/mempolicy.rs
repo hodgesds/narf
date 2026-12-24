@@ -1030,12 +1030,12 @@ pub(crate) fn with_mapping_policy<R>(space: u64, va: u64, fault: impl FnOnce() -
 fn smoke_mempolicy_full_binding_waits_for_its_node() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let node = frame::online_node_mask().trailing_zeros() as usize;
+    // The request stays for the node's reclaimer: a task may have joined its own
+    // to it. It is for one page, and lets nobody be killed without a waiter.
     let ticket = match nodes_full(1 << node, node, Charge::CurrentTask) {
         FrameAllocError::ReservePressure(ticket) => ticket,
         _ => return TestResult::Fail("a full node with memory gave no ticket"),
     };
-    // Nobody waits for it here.
-    let _ = crate::reclaim::take_reclaim_request(node);
     if ticket.node != node || ticket.memcg {
         return TestResult::Fail("the ticket is for another node, or for a cgroup");
     }

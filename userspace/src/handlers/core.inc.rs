@@ -12124,8 +12124,8 @@ fn mpol_get_nodes(nmask: u64, maxnode: u64) -> Result<u64, i64> {
     Ok(nodes)
 }
 
-/// Linux `put_nodes`: write a node mask into a user mask of `maxnode - 1`
-/// bits, in whole words, and clear the words beyond the kernel's own.
+/// Write a node mask into a user mask of `maxnode - 1` bits, in whole words, and
+/// clear the words beyond the kernel's own.
 fn mpol_put_nodes(mask: u64, nodes: u64, maxnode: u64) -> Result<(), i64> {
     let bits = maxnode.wrapping_sub(1);
     if bits > 4096 * 8 {

@@ -2778,7 +2778,7 @@ queries fault in valid lazy pages and report their actual SRAT node. An
 address without a policy of its own answers `MPOL_DEFAULT`, not the task's
 policy. The mask it writes is the user's own under the static and relative
 flags, else the nodes in use; words past the kernel's are cleared
-(`put_nodes`) and a failed copy is `EFAULT`.
+and a failed copy is `EFAULT`.
 A node mask is read as Linux `get_nodes` does: `maxnode` is one more than its
 bits, it may be up to a page long if every id the kernel does not have
 (`MAX_NUMNODES`, 16) is clear, and an id without memory is left out of the

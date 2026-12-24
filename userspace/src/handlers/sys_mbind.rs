@@ -124,7 +124,11 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                 return Err(EFAULT);
             }
             // `strictly_unmovable`: without a MOVE flag one page outside the
-            // mask ends the walk with EIO, and nothing is bound.
+            // mask ends the walk with EIO, and nothing is bound. It is asked
+            // once. A page that a fault brings in between this and the binding
+            // is placed by the old policy and not counted, as if the fault had
+            // come after the call's walk; Linux's lock on the mappings keeps
+            // this process's faults out, but not another's on a shared file.
             if strict && flags & MPOL_MF_STRICT != 0 && !moves {
                 // SAFETY: the current task uses this live address space, and
                 // an audit changes nothing.
@@ -176,7 +180,8 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
     // ends in between, or unmap a part of it.
     let asked = in_vma_transaction(space.as_deref(), || -> Result<_, i64> {
         let (end, stopped) = check(true)?;
-        let files = crate::mapped_file::shared_policy_files(scope, addr, end).map_err(|_| ENOMEM)?;
+        let files =
+            crate::mapped_file::shared_policy_files(scope, addr, end).map_err(|_| ENOMEM)?;
         if files.is_empty() {
             bind(end);
         }

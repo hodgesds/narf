@@ -345,8 +345,8 @@ fn smoke_abi_mempolicy_maxnode_is_get_nodes() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_mempolicy_maxnode_is_get_nodes);
 
 /// `do_get_mempolicy` does not fall back to the task's policy for an address
-/// without one, and `put_nodes` clears the user's words past the kernel's and
-/// reports a mask it cannot write.
+/// without one, and it clears the user's words past the kernel's and reports a
+/// mask it cannot write.
 fn smoke_abi_get_mempolicy_addr_and_mask() -> TestResult {
     const MPOL_F_ADDR: u64 = 1 << 1;
     with_space(|| {
