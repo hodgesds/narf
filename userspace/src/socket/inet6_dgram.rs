@@ -103,10 +103,12 @@ fn lookup(
     let socks = map.get(&(ns, dport))?;
     for wanted in [dst, UNSPEC] {
         if let Some(found) = socks.iter().find(|sock| {
-            let options = sock.options.lock();
-            let bound_dev = options.bindtodevice_index;
+            let (bound_dev, v6only) = {
+                let options = sock.options.lock();
+                (options.bindtodevice_index, options.ipv6_v6only)
+            };
             (bound_dev == 0 || dif == 0 || bound_dev == dif)
-                && !(mapped_v4(&dst).is_some() && options.ipv6_v6only)
+                && !(mapped_v4(&dst).is_some() && v6only)
                 && state_view(sock).is_some_and(|(local, scope, peer)| {
                     local == wanted
                         && (scope == 0 || dif == 0 || scope == dif)

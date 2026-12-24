@@ -4327,6 +4327,16 @@ while a V6ONLY reservation remains independent. NARF's family demux lock may
 nest the reservation lock, but the reservation layer never enters either
 family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
 
+**Lock order of a socket.** `lock_sock` of Linux is two spinlocks here. A
+socket's `state` (what it is bound and connected to, its queues) is taken
+before its `options` (what `setsockopt` stored), never with `options` held.
+The bound UDP sockets of a family (`INET_DGRAM_BOUND`, `INET6_DGRAM_BOUND`)
+come before both; TCP's listeners, and then its bind records, come after
+`state` and before `options`. A path that needs one lock after the other lets go of the
+first. An option that goes by the connection, such as `TCP_INFO`, `IP_MTU` or
+`TCP_WINDOW_CLAMP` with 0, looks at `state` first and keeps it until the value
+is read or stored, so that no `connect` or `listen` comes in between.
+
 `AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
 caller’s transport header and payload on the selected IPv4 route. A raw UDP
 probe supplies its own ports, length and checksum and can select its hop

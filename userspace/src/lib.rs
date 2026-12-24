@@ -80,6 +80,8 @@ pub mod keyring;
 mod killable_wait;
 pub mod landlock;
 pub mod loader;
+#[cfg(feature = "kernel-test")]
+mod lock_order_test;
 mod locked_vm;
 pub mod lsm;
 mod mapped_file;

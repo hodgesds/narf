@@ -46,6 +46,8 @@ mod inet_listen;
 mod inet_port;
 mod inet_raw;
 mod ktls;
+#[cfg(feature = "kernel-test")]
+mod lock_order_tests;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
@@ -1282,6 +1284,7 @@ pub struct SocketFile {
     /// unix_dgram_connect marks both endpoints established, even when only
     /// one of them has an outgoing peer. A self-connect needs no second lock.
     unix_dgram_established: AtomicBool,
+    /// Taken before [`Self::options`], never with it held.
     state: IrqSafeSpinLock<SocketState>,
     /// Per-socket option storage. Setsockopt writes here; getsockopt
     /// reads. Values that affect packet shape (TCP_NODELAY,
@@ -10086,8 +10089,12 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => match read_u32(value) {
                 Ok(0) => {
+                    // `state` before `options`, and held until the value is
+                    // stored.
+                    drop(opts);
+                    let state = self.state.lock();
                     let is_close = matches!(
-                        &*self.state.lock(),
+                        &*state,
                         SocketState::Fresh
                             | SocketState::InetListener {
                                 listening: false,
@@ -10101,7 +10108,7 @@ impl SocketFile {
                     if !is_close {
                         SocketOpResult::Err(SockError::InvalidArg)
                     } else {
-                        opts.tcp_window_clamp = 0;
+                        self.options.lock().tcp_window_clamp = 0;
                         SocketOpResult::Ok(0)
                     }
                 }
@@ -10164,8 +10171,10 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_FASTOPEN_NO_COOKIE) => match read_u32(value) {
                 Ok(v) if v <= 1 => {
+                    drop(opts);
+                    let state = self.state.lock();
                     let valid_state = matches!(
-                        &*self.state.lock(),
+                        &*state,
                         SocketState::Fresh
                             | SocketState::InetListener { .. }
                             | SocketState::Inet6Listener { .. }
@@ -10173,7 +10182,7 @@ impl SocketFile {
                     if !valid_state {
                         SocketOpResult::Err(SockError::InvalidArg)
                     } else {
-                        opts.tcp_fastopen_no_cookie = v != 0;
+                        self.options.lock().tcp_fastopen_no_cookie = v != 0;
                         SocketOpResult::Ok(0)
                     }
                 }
@@ -10523,6 +10532,9 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => write_u32(buf, opts.tcp_window_clamp),
             (IPPROTO_TCP, TCP_INFO) => {
+                // Nothing here comes from `options`, which `state` is not
+                // taken under.
+                drop(opts);
                 // Linux UAPI `struct tcp_info`; retain the current full size so
                 // newer callers can probe it, while unknown metrics stay zero.
                 let mut info = [0u8; 288];
@@ -10606,8 +10618,10 @@ impl SocketFile {
             // `do_ip_getsockopt` IP_MTU: no cached route (unconnected) →
             // ENOTCONN.
             (IPPROTO_IP, IP_MTU) => {
+                drop(opts);
+                let state = self.state.lock();
                 let connected = matches!(
-                    &*self.state.lock(),
+                    &*state,
                     SocketState::InetConnected { .. }
                         | SocketState::InetWired { .. }
                         | SocketState::Inet6Wired { .. }
@@ -10617,15 +10631,18 @@ impl SocketFile {
                 if !connected {
                     return SocketOpResult::Err(SockError::NotConnected);
                 }
-                write_ip(buf, opts.ip_mtu)
+                let mtu = self.options.lock().ip_mtu;
+                write_ip(buf, mtu)
             }
             (IPPROTO_IP, IP_MULTICAST_TTL) => write_ip(buf, opts.ip_multicast_ttl),
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.domain == AF_INET6 => {
                 write_bool(buf, opts.ipv6_v6only)
             }
             (IPPROTO_IPV6, IPV6_MTU) if self.domain == AF_INET6 => {
+                drop(opts);
+                let state = self.state.lock();
                 let connected = matches!(
-                    &*self.state.lock(),
+                    &*state,
                     SocketState::Inet6Connected { .. }
                         | SocketState::Inet6Wired { .. }
                         | SocketState::Inet6Dgram { peer: Some(_), .. }
@@ -10634,7 +10651,8 @@ impl SocketFile {
                 if !connected {
                     return SocketOpResult::Err(SockError::NotConnected);
                 }
-                write_u32(buf, opts.ipv6_mtu)
+                let mtu = self.options.lock().ipv6_mtu;
+                write_u32(buf, mtu)
             }
             (SOL_NETLINK, NETLINK_PKTINFO) => {
                 write_bool(buf, self.netlink_pktinfo.load(Ordering::Acquire))
