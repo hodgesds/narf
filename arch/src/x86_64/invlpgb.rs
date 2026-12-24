@@ -86,7 +86,9 @@ pub unsafe fn invlpgb(rax: u64, ecx: u32, edx: u32) {
 /// Block until this CPU's outstanding INVLPGBs have drained.
 ///
 /// # Safety
-/// CPL = 0; INVLPGB supported.
+/// CPL = 0; INVLPGB supported. It waits for the INVLPGBs of the executing CPU
+/// alone, so the caller must not have been able to move to another CPU since
+/// it issued them (Linux `__tlbsync` checks `cant_migrate`).
 #[inline]
 pub unsafe fn tlbsync() {
     // SAFETY: caller-asserted. Encoding `0F 01 FF`.
@@ -101,11 +103,13 @@ pub unsafe fn tlbsync() {
 /// # Safety
 /// CPL = 0; INVLPGB supported.
 pub unsafe fn invalidate_all_global() {
-    // SAFETY: caller-asserted.
-    unsafe {
-        invlpgb(INVLPGB_INCLUDE_GLOBAL, 0, 0);
-        tlbsync();
-    }
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: caller-asserted; masked, so both run on one CPU.
+        unsafe {
+            invlpgb(INVLPGB_INCLUDE_GLOBAL, 0, 0);
+            tlbsync();
+        }
+    });
 }
 
 /// Broadcast invalidation of every entry tagged with `asid`.
@@ -115,9 +119,11 @@ pub unsafe fn invalidate_all_global() {
 /// CPL = 0; INVLPGB supported; `asid` fits in `asid_max()`.
 pub unsafe fn invalidate_asid(asid: u16) {
     let ecx = (asid as u32) << 16;
-    // SAFETY: caller-asserted.
-    unsafe {
-        invlpgb(INVLPGB_PCID_VALID, ecx, 0);
-        tlbsync();
-    }
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: caller-asserted; masked, so both run on one CPU.
+        unsafe {
+            invlpgb(INVLPGB_PCID_VALID, ecx, 0);
+            tlbsync();
+        }
+    });
 }
