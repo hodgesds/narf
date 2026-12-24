@@ -3502,7 +3502,7 @@ fn open_impl_reserved(
 
     if flags & 0o400 == 0 {
         // Without O_NOCTTY.
-        tty_open_set_tty(task, &*ops, crate::fd::opened_for_reading(flags));
+        tty_open_set_tty(task, &*ops, crate::fd::opened_for_reading(flags as u32));
     }
 
     // Directory fd: a real fs directory resolves to its raw node, whose
