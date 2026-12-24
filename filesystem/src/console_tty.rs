@@ -942,12 +942,26 @@ fn is_callers_ctty(port: &TtyPort) -> bool {
     owns(port.tty_id())
 }
 
-/// `vt_ioctl`'s `perm`, for the ioctls that switch VTs, decide over a switch
-/// or set the display mode: "either have to be the owner of the tty, or have
-/// CAP_SYS_TTY_CONFIG".
-pub fn may_switch_vt(port: &TtyPort) -> bool {
+/// `vt_ioctl`'s `perm`, for the ioctls that change a VT, its keyboard or its
+/// font: "To have permissions to do most of the vt ioctls, we either have to
+/// be the owner of the tty, or have CAP_SYS_TTY_CONFIG".
+pub fn vt_perm(port: &TtyPort) -> bool {
     const CAP_SYS_TTY_CONFIG: u32 = 26;
     is_callers_ctty(port) || crate::caller_capable(CAP_SYS_TTY_CONFIG)
+}
+
+/// `KDSIGACCEPT`: the caller asks for signal `arg` at a kbrequest. NARF has no
+/// keyboard source to send it from, so this only answers.
+pub fn kdsigaccept(port: &TtyPort, arg: usize) -> Result<u64, crate::FsError> {
+    const CAP_KILL: u32 = 5;
+    const SIGKILL: usize = 9;
+    if !vt_perm(port) || !crate::caller_capable(CAP_KILL) {
+        return Err(crate::FsError::OperationNotPermitted);
+    }
+    if !(1..=64).contains(&arg) || arg == SIGKILL {
+        return Err(crate::FsError::InvalidData);
+    }
+    Ok(0)
 }
 
 /// `TIOCNOTTY` on a console tty: detach the caller from it via the installed

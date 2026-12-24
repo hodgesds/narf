@@ -2154,18 +2154,13 @@ impl FileOps for ConsoleFile {
                 console_port().set_fg_pgrp(pgrp);
                 Ok(0)
             }
-            KDSIGACCEPT => {
-                // No VT kbrequest source to route a signal through — accept
-                // and no-op so systemd's early-init arming step succeeds
-                // instead of logging "Inappropriate ioctl for device".
-                Ok(0)
-            }
+            // systemd arms this in early init.
+            KDSIGACCEPT => narf_filesystem::console_tty::kdsigaccept(console_port(), arg),
             KDSKBMODE => {
                 // `vt_do_kdskbmode` on the console's VT (the active one),
                 // sharing state with `/dev/ttyN`: one of the five modes, else
-                // -EINVAL; `perm` required (CAP_SYS_TTY_CONFIG here — see
-                // `devfs_vt`'s LINUX-GAP).
-                if !narf_filesystem::caller_capable(26) {
+                // -EINVAL; `perm` required.
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 narf_filesystem::vt::set_kbd_mode(narf_filesystem::vt::active_vt(), arg as u32)
@@ -2240,7 +2235,7 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             VT_ACTIVATE => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 let target = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
@@ -2249,7 +2244,7 @@ impl FileOps for ConsoleFile {
                     .map_err(|()| FsError::InvalidData)
             }
             VT_WAITACTIVE => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 // The synchronous ioctl: succeed only when the target is
@@ -2281,7 +2276,7 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             VT_SETMODE => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 let mut bytes = [0u8; 8];
@@ -2304,7 +2299,7 @@ impl FileOps for ConsoleFile {
                     .map_err(|()| FsError::InvalidData)
             }
             VT_RELDISP => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 narf_filesystem::vt::release_display(narf_filesystem::vt::active_vt(), arg as u64)

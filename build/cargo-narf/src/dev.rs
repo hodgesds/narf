@@ -11466,6 +11466,7 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("tiocgptpeer_glibc", "tiocgptpeer-ok"),
         ("pts_chown_smoke", "pts-chown-ok"),
         ("pts_chown_glibc", "pts-chown-ok"),
+        ("pty_session_smoke", "pty-session-ok"),
         ("devpts_instances_smoke", "devpts-instances-ok"),
         ("devpts_instances_glibc", "devpts-instances-ok"),
         ("overmount_pseudo_smoke", "overmount-pseudo-ok"),
