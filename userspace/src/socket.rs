@@ -391,19 +391,21 @@ fn kernel_nl_sockaddr_body() -> Vec<u8> {
     alloc::vec![0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0]
 }
 
-/// Durable readiness cells of every subscribed uevent monitor. Registered at
-/// subscribe time (group-1 bind on NETLINK_KOBJECT_UEVENT); `uevent_wake_hook`
+/// Durable readiness cells of every subscribed uevent monitor. Registered when
+/// the socket joins group 1 of NETLINK_KOBJECT_UEVENT; `uevent_wake_hook`
 /// sets POLL_IN on each so a uevent emit wakes ONLY the monitors. Weak so a
 /// closed monitor's cell is pruned lazily and never leaks.
 static UEVENT_READINESS_SUBS: IrqSafeSpinLock<
     alloc::vec::Vec<alloc::sync::Weak<narf_lib::readiness::Readiness>>,
 > = IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// Register a monitor's cell for `uevent_wake_hook` to fire. Idempotent enough:
-/// a re-bind pushes a second Weak to the same cell, which `set` handles (the
-/// pruning pass drops dead ones).
+/// Register a monitor's cell for `uevent_wake_hook` to fire, once. The cells of
+/// closed monitors go at the same time.
 fn register_uevent_readiness(cell: &Arc<narf_lib::readiness::Readiness>) {
-    UEVENT_READINESS_SUBS.lock().push(Arc::downgrade(cell));
+    let cell = Arc::downgrade(cell);
+    let mut subs = UEVENT_READINESS_SUBS.lock();
+    subs.retain(|held| held.strong_count() != 0 && !held.ptr_eq(&cell));
+    subs.push(cell);
 }
 
 /// Post-uevent-emit wake. A new uevent makes EVERY subscribed monitor readable
@@ -1585,7 +1587,8 @@ pub struct SocketFile {
     netlink_send_waiters: IrqSafeSpinLock<send_room::SendWaiters>,
     /// Membership in the KERNEL uevent multicast group (group 1) for a
     /// `NETLINK_KOBJECT_UEVENT` socket. False until a `bind` whose
-    /// `sockaddr_nl.nl_groups` has bit 0 set.
+    /// `sockaddr_nl.nl_groups` has bit 0 set, or `NETLINK_ADD_MEMBERSHIP` for
+    /// group 1.
     ///
     /// Linux ref: `net/netlink/af_netlink.c` — `netlink_bind` is what
     /// establishes multicast membership, and kernel broadcast
@@ -3219,6 +3222,42 @@ impl SocketFile {
         }
     }
 
+    /// Whether this socket is a member of the group that the kernel sends its
+    /// uevents to, if it is one of NETLINK_KOBJECT_UEVENT.
+    fn subscribe_uevents(&self, on: bool) {
+        if self.protocol != NETLINK_KOBJECT_UEVENT {
+            return;
+        }
+        if on {
+            let scope = self.uevent_scope();
+            if let SocketState::NetlinkUevent { reader } = &mut *self.state.lock() {
+                reader.set_scope(scope);
+            }
+            // Register this monitor's durable cell so a uevent emit wakes it
+            // directly (targeted) instead of via the notify(0) herd.
+            register_uevent_readiness(&self.uevent_readiness);
+        }
+        self.netlink_uevent_subscribed.store(on, Ordering::Release);
+    }
+
+    /// The uevents of this socket's network namespace.
+    fn uevent_scope(&self) -> narf_filesystem::uevent::UeventScope {
+        use narf_filesystem::uevent::UeventScope;
+        if self.net_ns_id() == 0 {
+            return UeventScope::Initial;
+        }
+        #[cfg(feature = "container")]
+        if self
+            .net_namespace
+            .lock()
+            .as_ref()
+            .is_some_and(|ns| ns.owner_user_ns().is_initial())
+        {
+            return UeventScope::Untagged;
+        }
+        UeventScope::Nothing
+    }
+
     fn bind_netlink(&self, addr: &SockAddr) -> SocketOpResult {
         let (requested, groups) = match Self::netlink_addr(addr) {
             Some(v) => v,
@@ -3255,13 +3294,7 @@ impl SocketFile {
         // socket to the KERNEL uevent multicast (Linux: `netlink_bind` →
         // `netlink_update_subscriptions`). A groups=0 bind — udev's
         // MONITOR_GROUP_NONE worker monitor — deliberately joins nothing.
-        if self.protocol == NETLINK_KOBJECT_UEVENT && (groups & 1) != 0 {
-            self.netlink_uevent_subscribed
-                .store(true, Ordering::Release);
-            // Register this monitor's durable cell so a uevent emit wakes it
-            // directly (targeted) instead of via the notify(0) herd.
-            register_uevent_readiness(&self.uevent_readiness);
-        }
+        self.subscribe_uevents(groups & 1 != 0);
         {
             let mut memberships = self.netlink_memberships.lock();
             memberships.retain(|group| *group > 32);
@@ -9917,6 +9950,9 @@ impl SocketFile {
                     } else {
                         self.netlink_memberships.lock().remove(&value);
                     }
+                    if value == 1 {
+                        self.subscribe_uevents(name == NETLINK_ADD_MEMBERSHIP);
+                    }
                     if value <= 32 {
                         let bit = 1u32 << (value - 1);
                         if name == NETLINK_ADD_MEMBERSHIP {
@@ -10170,8 +10206,8 @@ impl SocketFile {
                     // Loopback owns ifindex 1 even when the link is synthetic.
                     let idx = if name == "lo" {
                         1
-                    } else if let Some(idx) = narf_net::iface::ifindex_of(name) {
-                        idx
+                    } else if let Some(dev) = narf_net::iface::lookup_in(self.net_ns_id(), name) {
+                        dev.ifindex
                     } else {
                         return SocketOpResult::Err(SockError::NoDevice);
                     };
@@ -19341,6 +19377,30 @@ kernel_test_in!(
     "userspace/socket",
     smoke_netlink_group_broadcast_fires_durable_waker
 );
+
+/// A monitor is told of each uevent once, however often it joined the group.
+fn smoke_uevent_monitor_registers_once() -> TestResult {
+    let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    for _ in 0..3 {
+        if !matches!(
+            sock.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &1u32.to_ne_bytes()),
+            SocketOpResult::Ok(0)
+        ) {
+            return TestResult::Fail("NETLINK_ADD_MEMBERSHIP rejected the uevent group");
+        }
+    }
+    let cell = Arc::downgrade(&sock.uevent_readiness);
+    let held = UEVENT_READINESS_SUBS
+        .lock()
+        .iter()
+        .filter(|held| held.ptr_eq(&cell))
+        .count();
+    if held != 1 {
+        return TestResult::Fail("a uevent monitor is not registered exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_uevent_monitor_registers_once);
 
 fn smoke_netlink_lists_high_membership_groups() -> TestResult {
     let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);

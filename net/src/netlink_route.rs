@@ -2493,16 +2493,15 @@ fn resolve_link(
 /// `IFLA_MAP` / `IFLA_PROTINFO` are -EOPNOTSUPP, an unknown kind is
 /// "Unknown device type" -EOPNOTSUPP; the kind's `newlink` creates the
 /// device (CAP_NET_ADMIN only: a delegated handle names an existing
-/// interface), which moves to `target` when the request names a namespace,
-/// then `rtnl_configure_link` applies the header's flags and `IFLA_MASTER`
-/// enslaves it.
+/// interface) in the namespace that the request names for it
+/// ([`link_ops::LinkReq::dev_net`]), then `rtnl_configure_link` applies the
+/// header's flags and `IFLA_MASTER` enslaves it.
 fn rtnl_newlink_create(
     request: &[u8],
     ops: Option<&'static link_ops::RtnlLinkOps>,
     req: &link_ops::LinkReq<'_>,
     data: Option<&[u8]>,
     authority: &MutationAuthority<'_>,
-    target: Option<&link_ops::LinkNet>,
     msg: &mut Option<&'static str>,
 ) -> Result<alloc::string::String, i32> {
     // IFLA_PROTINFO (12), IFLA_MAP (14).
@@ -2536,11 +2535,7 @@ fn rtnl_newlink_create(
     } else {
         flags & change & IFF_UP != 0
     };
-    let configured = target
-        .map_or(Ok(()), |net| {
-            crate::iface::dev_change_net_namespace(&name, net.net_ns_id)
-        })
-        .and_then(|()| if up { configure_link_up(&name) } else { Ok(()) });
+    let configured = if up { configure_link_up(&name) } else { Ok(()) };
     if let Err(e) = configured {
         if let Some(dellink) = ops.dellink {
             let _ = dellink(&name);
@@ -2548,9 +2543,8 @@ fn rtnl_newlink_create(
         return Err(e);
     }
     if let Some(master) = master {
-        // One of the namespace that the device is in now.
-        let net_ns_id = target.map_or(authority.net_ns_id, |net| net.net_ns_id);
-        if let Err(e) = do_set_master(net_ns_id, &name, master) {
+        // One of the device's own namespace.
+        if let Err(e) = do_set_master(req.dev_net(), &name, master) {
             *msg = link_ops::take_extack();
             if let Some(dellink) = ops.dellink {
                 let _ = dellink(&name);
@@ -2887,9 +2881,7 @@ fn apply_mutation(
                 .unwrap_or(authority.net_ns_id);
             let Some(iface_name) = resolve_link(request, hdr.msg_type, hdr.flags, device_ns)?
             else {
-                let target = target.as_ref();
-                let name =
-                    rtnl_newlink_create(request, ops, &req, info_data, authority, target, msg)?;
+                let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
                 // `register_netdevice`'s RTM_NEWLINK for the new device.
                 match target_ns {
                     Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),

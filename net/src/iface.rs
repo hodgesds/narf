@@ -1399,7 +1399,10 @@ pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
 /// entry of its earlier registration.
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
     names::check_new(name)?;
-    let claim = Claim::User { kept: false };
+    let claim = Claim::User {
+        net_ns_id: 0,
+        kept: false,
+    };
     register_inner(name, mac, send, None, None, ifindex, claim).map_err(|(_, e)| e)
 }
 
@@ -1457,7 +1460,8 @@ pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCt
 
 /// [`register_with_context`] for a device that user space asked the driver for
 /// under the name `name` (`cfg80211_register_netdevice`). The rules and the
-/// errors are those of [`try_register`]. The caller keeps the name with
+/// errors are those of [`try_register`], and like there the device is one of the
+/// initial namespace, where all radios are. The caller keeps the name with
 /// [`keep_name`] while the driver prepares the device.
 #[inline(never)]
 pub fn register_requested(
@@ -1474,14 +1478,19 @@ pub fn register_requested(
         Some((cookie, send)),
         None,
         0,
-        Claim::User { kept: true },
+        Claim::User {
+            net_ns_id: 0,
+            kept: true,
+        },
     )
     .map_err(|(_, e)| e)
 }
 
 /// [`register_with_context`] with [`try_register`]'s requested ifindex and
-/// result (the rtnl link kinds' `register_netdevice`).
+/// result (the rtnl link kinds' `register_netdevice`). The device is one of the
+/// network namespace `net_ns_id` from the start (`dev_net_set`).
 pub fn try_register_with_context(
+    net_ns_id: u64,
     name: &str,
     mac: [u8; 6],
     cookie: u64,
@@ -1496,7 +1505,10 @@ pub fn try_register_with_context(
         Some((cookie, send)),
         None,
         ifindex,
-        Claim::User { kept: false },
+        Claim::User {
+            net_ns_id,
+            kept: false,
+        },
     )
     .map_err(|(_, e)| e)
 }
@@ -1529,17 +1541,18 @@ fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
     }
 }
 
-/// Who registers a device, which decides about its name.
+/// Who registers a device, which decides about its name and its network
+/// namespace.
 #[derive(Clone, Copy, Debug)]
 enum Claim {
     /// A driver, for its hardware. It takes over the entry of its earlier
     /// registration, and never one that user space asked for: where user space
     /// has the name, the device gets the next free one.
     Driver,
-    /// User space asked for a new device, and no other one has the name. With
-    /// `kept`, a driver makes the device, and its name may be in
+    /// User space asked for a new device in `net_ns_id`, and no other one has the
+    /// name. With `kept`, a driver makes the device, and its name may be in
     /// [`crate::registry`] and with [`keep_name`] already.
-    User { kept: bool },
+    User { net_ns_id: u64, kept: bool },
 }
 
 /// `register_netdevice`. `Err` carries the name with the errno of a
@@ -1566,7 +1579,7 @@ fn register_inner(
     let v = g.get_or_insert_with(Vec::new);
     let mut name = alloc_name(v, &RESERVED.lock(), name, Some(mac));
     match claim {
-        Claim::User { kept } => {
+        Claim::User { kept, .. } => {
             if let Err(e) = names::check_free(v, &typed, &name, kept) {
                 return Err((name, e));
             }
@@ -1622,7 +1635,10 @@ fn register_inner(
         None => ([0; 4], [0; 4], name == "lo"),
     };
     let mtu = old.as_ref().map_or(1500, |old| old.mtu);
-    let net_ns_id = old.as_ref().map_or(0, |old| old.net_ns_id);
+    let net_ns_id = match claim {
+        Claim::User { net_ns_id, .. } => net_ns_id,
+        Claim::Driver => old.as_ref().map_or(0, |old| old.net_ns_id),
+    };
     let name_assign_type = old.as_ref().map_or_else(
         || {
             if name == "lo" {
@@ -1794,6 +1810,10 @@ fn register_inner(
     // this lock.
     dev_conf_register(&name);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
+    // Sysfs makes the queues of the initial namespace's devices.
+    if net_ns_id != 0 {
+        crate::rps::register_queues(net_ns_id, ifindex, &name);
+    }
     if let Some(dev) = registered {
         use crate::netdev_notifier as nn;
         let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &dev));
@@ -2511,6 +2531,9 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if !move_net_ns(name, net_ns_id) {
         return Err(19);
     }
+    // KOBJ_REMOVE in the old namespace and KOBJ_ADD in the new one: sysfs has the
+    // devices of the initial namespace.
+    net_sysfs_notify(NetSysfsEvent::Updated(name));
     // "Notify protocols, that a new device appeared."
     if let Some(moved) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
@@ -2602,8 +2625,9 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::route::move_iface_routes(&entry.name, 0);
     }
     drop(_capture);
-    for (_, retirement) in moved {
+    for (entry, retirement) in moved {
         retirement.notify();
+        net_sysfs_notify(NetSysfsEvent::Updated(&entry.name));
     }
 }
 

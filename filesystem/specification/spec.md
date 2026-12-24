@@ -4423,6 +4423,10 @@ it.
 An event takes its variables from the lines of the device's `uevent` attribute.
 `uevent::uevent_value(text)` makes a string that a device, its firmware or user
 space supplied (an input or HID device's name, an ACPI ID) a value of one line.
+`uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
+the network namespace of its socket: `Initial` all of them; `Untagged`, for another
+namespace that the initial user namespace owns, all but those of the classes `net`
+and `ieee80211`; `Nothing` for the rest.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,

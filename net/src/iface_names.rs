@@ -151,9 +151,10 @@ mod tests {
     const NET: u64 = 0x6e61_6d65;
     const CARD: &str = "namecard0";
     const MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6e, 0x61];
-    /// `IFLA_XFRM_IF_ID` 0x6e61, and `IFLA_VXLAN_ID` 0x6e61.
+    /// `IFLA_XFRM_IF_ID` 0x6e61, `IFLA_VXLAN_ID` 0x6e61, and `IFLA_VLAN_ID` 97.
     const XFRM: &[u8] = &[8, 0, 2, 0, 0x61, 0x6e, 0, 0];
     const VXLAN: &[u8] = &[8, 0, 1, 0, 0x61, 0x6e, 0, 0];
+    const VLAN: &[u8] = &[6, 0, 1, 0, 97, 0, 0, 0];
     /// The link kinds that need no other device, with their data.
     const KINDS: [(&str, Option<&[u8]>); 7] = [
         ("wireguard", None),
@@ -184,6 +185,23 @@ mod tests {
         let req = LinkReq {
             ifname: Some(name),
             net_ns_id: NET,
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&req, data).map(drop)
+    }
+
+    /// The same from the initial namespace, over the device `link`.
+    fn newlink_from_initial(
+        kind: &str,
+        name: &str,
+        link: Option<u32>,
+        data: Option<&[u8]>,
+    ) -> Result<(), i32> {
+        let ops = rtnl_link_ops_get(kind).ok_or(95)?;
+        let req = LinkReq {
+            ifname: Some(name),
+            link,
+            target_ns: Some(NET),
             ..LinkReq::default()
         };
         (ops.newlink)(&req, data).map(drop)
@@ -339,6 +357,67 @@ mod tests {
         })())
     }
     kernel_test_in!("net/iface", smoke_names_that_no_device_has);
+
+    /// `dev_net_set` before `register_netdevice`: a new device is one of the
+    /// namespace that it is made for when `NETDEV_REGISTER` tells of it, and it
+    /// was never one of another.
+    fn smoke_new_device_registers_in_its_namespace() -> TestResult {
+        use crate::netdev_notifier as nn;
+        use core::sync::atomic::{AtomicU32, Ordering};
+        const DEV: &str = "namens0";
+        static HERE: AtomicU32 = AtomicU32::new(0);
+        static ELSEWHERE: AtomicU32 = AtomicU32::new(0);
+        fn count(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+            if info.dev.name == DEV {
+                let here = event == nn::NETDEV_REGISTER && info.dev.net_ns_id == NET;
+                let other = info.dev.net_ns_id != NET || event == nn::NETDEV_UNREGISTER;
+                HERE.fetch_add(u32::from(here), Ordering::Relaxed);
+                ELSEWHERE.fetch_add(u32::from(other), Ordering::Relaxed);
+            }
+            nn::NOTIFY_DONE
+        }
+        static COUNT: nn::NotifierBlock = nn::NotifierBlock {
+            notifier_call: count,
+            priority: 0,
+        };
+        crate::create_network_namespace(NET);
+        let registered = nn::register_netdevice_notifier(&COUNT);
+        iface::register(CARD, MAC, discard);
+        let result = (|| -> Result<(), &'static str> {
+            registered.map_err(|_| "no notifier")?;
+            for (kind, data) in KINDS {
+                HERE.store(0, Ordering::Relaxed);
+                ELSEWHERE.store(0, Ordering::Relaxed);
+                newlink(kind, DEV, data).map_err(|_| "newlink failed")?;
+                if HERE.load(Ordering::Relaxed) != 1 || ELSEWHERE.load(Ordering::Relaxed) != 0 {
+                    return Err("a new device was not registered in its namespace alone");
+                }
+                let dellink = rtnl_link_ops_get(kind).and_then(|ops| ops.dellink);
+                dellink.ok_or("dellink")?(DEV).map_err(|_| "dellink failed")?;
+            }
+            // Asked for from the initial namespace, over a device of that one.
+            let link = iface::ifindex_of(CARD);
+            for (kind, data) in [("vlan", Some(VLAN)), ("macsec", None), ("macvlan", None)] {
+                HERE.store(0, Ordering::Relaxed);
+                ELSEWHERE.store(0, Ordering::Relaxed);
+                newlink_from_initial(kind, DEV, link, data).map_err(|_| "newlink failed")?;
+                if HERE.load(Ordering::Relaxed) != 1 || ELSEWHERE.load(Ordering::Relaxed) != 0 {
+                    return Err("a device over another was not registered in its namespace alone");
+                }
+                let dellink = rtnl_link_ops_get(kind).and_then(|ops| ops.dellink);
+                dellink.ok_or("dellink")?(DEV).map_err(|_| "dellink failed")?;
+            }
+            // `xfrmi_newlink`: the interface is one of the namespace it is made in.
+            newlink_from_initial("xfrm", DEV, None, Some(XFRM)).map_err(|_| "xfrm failed")?;
+            if newlink("xfrm", "namens1", Some(XFRM)) != Err(EEXIST) {
+                return Err("an xfrm interface belongs to the namespace of the request");
+            }
+            Ok(())
+        })();
+        let _ = nn::unregister_netdevice_notifier(&COUNT);
+        outcome(result)
+    }
+    kernel_test_in!("net/iface", smoke_new_device_registers_in_its_namespace);
 
     /// `ifla_policy` for `IFLA_IFNAME`.
     fn smoke_ifname_attribute() -> TestResult {

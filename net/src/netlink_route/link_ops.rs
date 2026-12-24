@@ -62,9 +62,7 @@ pub struct LinkReq<'a> {
     pub link: Option<u32>,
     /// `IFLA_ADDRESS`.
     pub address: Option<[u8; 6]>,
-    /// The sender's network namespace: `IFLA_LINK` names a device of it, and
-    /// `newlink` leaves the new device there. One that the request wants in
-    /// another namespace moves there afterwards.
+    /// The sender's network namespace: `IFLA_LINK` names a device of it.
     pub net_ns_id: u64,
     /// Resolves the namespaces that the kind's own attributes name.
     pub nets: Option<&'a dyn LinkNets>,
@@ -78,6 +76,14 @@ pub struct LinkReq<'a> {
     /// The header's `ifi_index` (`rtnl_newlink_create`: `dev->ifindex =
     /// ifm->ifi_index`): the index the new device must get, 0 for any.
     pub ifindex: u32,
+}
+
+impl LinkReq<'_> {
+    /// `dev_net(dev)` for the new device: the namespace that the request names
+    /// for it, else the sender's.
+    pub fn dev_net(&self) -> u64 {
+        self.target_ns.unwrap_or(self.net_ns_id)
+    }
 }
 
 /// `rtnl_ensure_unique_netns` and `rtnl_link_get_net_capable`: the namespace

@@ -571,14 +571,9 @@ pub fn tun_set_iff(
     };
     // `dev_get_valid_name`. NARF names are unique across namespaces: one that
     // another namespace uses is taken (-EEXIST).
-    let name = iface::try_register_with_context(template, mac, id, tun_xmit_ctx, 0)?;
+    let name =
+        iface::try_register_with_context(caller.net_ns_id, template, mac, id, tun_xmit_ctx, 0)?;
     iface::set_send_info(&name, id, tun_hard_start_xmit);
-    if caller.net_ns_id != 0 {
-        if let Err(e) = iface::dev_change_net_namespace(&name, caller.net_ns_id) {
-            iface::unregister(&name);
-            return Err(e);
-        }
-    }
     iface::set_driver_info(
         &name,
         match kind {

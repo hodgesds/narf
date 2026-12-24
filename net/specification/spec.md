@@ -688,6 +688,7 @@ pub fn register_with_context(
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32)
     -> Result<String, i32>;
 pub fn try_register_with_context(
+    net_ns_id: u64,
     name: &str,
     mac: [u8; 6],
     cookie: u64,
@@ -740,7 +741,11 @@ nothing else gets it.
 
 `ifname_attr` reads an `IFLA_IFNAME` as `ifla_policy` and `nla_strscpy` do: an
 empty one or one of more than 15 bytes is -ERANGE, and the name ends at the first
-NUL.
+NUL. `try_register_with_context` makes the device in the network namespace
+`net_ns_id`: no other one, the initial one included, sees it, hears of it by
+`NETDEV_REGISTER` or gets an event. Sysfs has the devices of the initial
+namespace, so a device that leaves it is removed there and one that returns is
+added.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive

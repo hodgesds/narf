@@ -430,6 +430,76 @@ kernel_test_in!(
     smoke_abi_netlink_messages_stay_in_the_namespace
 );
 
+/// `kobject_uevent_net_broadcast`: a monitor in another network namespace hears of
+/// no network device of the initial one, however it joined the group; a device
+/// that is no network device is everybody's.
+#[cfg(feature = "container")]
+fn smoke_abi_uevents_of_network_devices_stay_in_the_namespace() -> TestResult {
+    use narf_filesystem::uevent::{emit, UeventAction};
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    let event = |subsystem: &str| {
+        emit(
+            UeventAction::Change,
+            "/devices/virtual/ns-smoke".into(),
+            subsystem.into(),
+        )
+    };
+    with_setup(|| {
+        let mut buf = [0u8; 512];
+        let outer = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        if setsockopt(
+            outer,
+            SOL_NETLINK,
+            NETLINK_ADD_MEMBERSHIP,
+            &1u32.to_ne_bytes(),
+        ) != 0
+        {
+            return Err("NETLINK_ADD_MEMBERSHIP");
+        }
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != 0 {
+            return Err("unshare(CLONE_NEWNET)");
+        }
+        let inner = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        if bind(inner, &sockaddr_nl(1)) != 0 {
+            return Err("netlink bind failed");
+        }
+        event("net");
+        if recv(outer, &mut buf) <= 0 {
+            return Err("the initial namespace did not hear of its own device");
+        }
+        if recv(inner, &mut buf) != EAGAIN {
+            return Err("a namespace heard of a network device of another one");
+        }
+        event("ns-smoke");
+        for fd in [outer, inner] {
+            if recv(fd, &mut buf) <= 0 {
+                return Err("a device of no namespace was not told to everybody");
+            }
+        }
+        if setsockopt(
+            outer,
+            SOL_NETLINK,
+            NETLINK_DROP_MEMBERSHIP,
+            &1u32.to_ne_bytes(),
+        ) != 0
+        {
+            return Err("NETLINK_DROP_MEMBERSHIP");
+        }
+        event("ns-smoke");
+        if recv(outer, &mut buf) != EAGAIN {
+            return Err("a socket that left the group got an event");
+        }
+        close(outer);
+        close(inner);
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_uevents_of_network_devices_stay_in_the_namespace
+);
+
 /// `netlink_autobind`: the first socket of a protocol that does not ask for a
 /// port id gets the process id, the next ones ids that no process has.
 #[cfg(feature = "container")]
