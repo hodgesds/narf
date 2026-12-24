@@ -273,7 +273,7 @@ try-lock reads only):
 | Report | Linux | Threshold (boot parameter) |
 | --- | --- | --- |
 | `BUG: soft lockup - CPU#N stuck for Ns! [comm:pid]` | `watchdog_timer_fn` | `2 * watchdog_thresh` |
-| `CPUr: Watchdog detected hard LOCKUP on cpu N (...)` | buddy detector | `watchdog_thresh` (10 s) |
+| `CPUr: Watchdog detected hard LOCKUP on cpu N (...)` | buddy detector | `watchdog_thresh` (10 s); `nmi_watchdog=panic` or `sysctl.kernel.hardlockup_panic=1` also panics, `nmi_watchdog=0` turns it off |
 | `BUG: executor lockup - CPU#N idle with runnable work for Ns! [comm:pid]` | workqueue lockup | `2 * watchdog_thresh` |
 | `BUG: CPU#N: task [comm:pid] runnable for Ns without running` | `wq_watchdog_timer_fn` per task | `workqueue.watchdog_thresh` (10 s; Linux's workqueue default is 30) |
 | `INFO: task comm:pid blocked for more than N seconds.` (user and kernel tasks) | `check_hung_uninterruptible_tasks` | `sysctl.kernel.hung_task_timeout_secs` (120), `sysctl.kernel.hung_task_warnings` (10) |

@@ -52,6 +52,39 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// `watchdog_thresh` default, seconds (`kernel/watchdog.c`).
 pub const WATCHDOG_THRESH_SECS: u64 = 10;
 
+/// What `nmi_watchdog=` says about the hard-lockup detector.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HardlockupParam {
+    /// `watchdog_hardlockup_user_enabled`.
+    pub enabled: bool,
+    /// `hardlockup_panic`: a report also panics.
+    pub panic: bool,
+}
+
+/// Parse a `nmi_watchdog=` value (`hardlockup_panic_setup`,
+/// `kernel/watchdog.c`): `panic`, `nopanic`, `0` and `1`, separated by commas,
+/// the last of each pair winning. Other items (`rNNN`, the counter event of
+/// Linux's perf detector) have nothing to set here. An empty value is the
+/// default: on, without a panic.
+pub fn hardlockup_panic_setup(value: &str) -> HardlockupParam {
+    let mut param = HardlockupParam {
+        enabled: true,
+        panic: false,
+    };
+    for item in value.split(',') {
+        if item.starts_with("panic") {
+            param.panic = true;
+        } else if item.starts_with("nopanic") {
+            param.panic = false;
+        } else if item.starts_with('0') {
+            param.enabled = false;
+        } else if item.starts_with('1') {
+            param.enabled = true;
+        }
+    }
+    param
+}
+
 /// One CPU as the watchdog sampled it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CpuSample {

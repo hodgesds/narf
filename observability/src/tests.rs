@@ -1284,3 +1284,30 @@ kernel_test_in!(
     "observability/watchdog",
     smoke_obs_watchdog_irq_storm_reported_once
 );
+
+/// `nmi_watchdog=` as Linux's `hardlockup_panic_setup` reads it: items in any
+/// order, the last of a pair wins, unknown ones change nothing.
+fn smoke_obs_watchdog_nmi_watchdog_param() -> TestResult {
+    use crate::watchdog::{hardlockup_panic_setup, HardlockupParam};
+    for (value, enabled, panic) in [
+        ("", true, false),
+        ("1", true, false),
+        ("0", false, false),
+        ("panic", true, true),
+        ("panic,1", true, true),
+        ("0,panic", false, true),
+        ("panic,nopanic", true, false),
+        ("nopanic,panic", true, true),
+        ("r1a2,panic", true, true),
+        ("off", true, false),
+    ] {
+        if hardlockup_panic_setup(value) != (HardlockupParam { enabled, panic }) {
+            return TestResult::Fail("nmi_watchdog= value read wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "observability/watchdog",
+    smoke_obs_watchdog_nmi_watchdog_param
+);

@@ -95,6 +95,7 @@ unsafe fn signal_copy_bytes_to_user(dst: u64, src: &[u8]) -> bool {
 ///
 /// Boot parameters keep Linux's names: `watchdog_thresh=N` (0 or
 /// `nowatchdog` disables both lockup detectors), `softlockup_panic=1`,
+/// `nmi_watchdog=[panic,][0|1]`, `sysctl.kernel.hardlockup_panic=1`,
 /// `hung_task_panic=1`, `sysctl.kernel.hung_task_timeout_secs=N` (0
 /// disables), `sysctl.kernel.hung_task_warnings=N` (-1 unlimited),
 /// `workqueue.watchdog_thresh=N` (0 disables) and `rcu_stall_panic`.
@@ -115,8 +116,9 @@ mod stall_wd {
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
     use narf_console::TrapWriter;
     use narf_observability::watchdog::{
-        per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup, LockupWatch, RunnableSample,
-        RunnableWatch, IRQ_TOP_N, RUNNABLE_THRESH_SECS, WATCHDOG_THRESH_SECS,
+        hardlockup_panic_setup, per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup,
+        LockupWatch, RunnableSample, RunnableWatch, IRQ_TOP_N, RUNNABLE_THRESH_SECS,
+        WATCHDOG_THRESH_SECS,
     };
 
     const NVEC: usize = narf_interrupts::NUM_VECTORS;
@@ -318,6 +320,9 @@ mod stall_wd {
         /// runnable-but-not-dispatched report.
         runnable_thresh_ns: u64,
         softlockup_panic: bool,
+        /// `watchdog_hardlockup_user_enabled`.
+        hardlockup: bool,
+        hardlockup_panic: bool,
         hung_task_panic: bool,
         /// Linux's `rcu_cpu_stall_panic` (warn-and-continue by default).
         rcu_stall_panic: bool,
@@ -347,11 +352,16 @@ mod stall_wd {
             HUNG_WARNINGS.store(warnings, Ordering::Relaxed);
             let runnable_secs =
                 num("workqueue.watchdog_thresh").map_or(RUNNABLE_THRESH_SECS, |v| v.max(0) as u64);
+            let hardlockup = hardlockup_panic_setup(args.value("nmi_watchdog").unwrap_or(""));
             Params {
                 thresh_ns: thresh_secs.saturating_mul(1_000_000_000),
                 hung_timeout_ns: hung_secs.saturating_mul(1_000_000_000),
                 runnable_thresh_ns: runnable_secs.saturating_mul(1_000_000_000),
                 softlockup_panic: on("softlockup_panic"),
+                hardlockup: hardlockup.enabled,
+                // The sysctl parameters apply after the early `nmi_watchdog=`.
+                hardlockup_panic: num("sysctl.kernel.hardlockup_panic")
+                    .map_or(hardlockup.panic, |v| v != 0),
                 hung_task_panic: on("hung_task_panic"),
                 rcu_stall_panic: args.has_flag("rcu_stall_panic")
                     || args.value("rcu_stall_panic") == Some("1"),
@@ -738,6 +748,7 @@ mod stall_wd {
         let reporter = narf_lib::percpu::current_cpu();
         let mut dump_due = false;
         let mut soft = false;
+        let mut hard = false;
         for (cpu, c) in st.cpus.iter().enumerate() {
             let online = cpu == 0 || narf_lib::smp::is_online(cpu as u32);
             let (passes, halted) = narf_scheduler::dbg_cpu_sched_passes(cpu);
@@ -775,6 +786,7 @@ mod stall_wd {
                     irq_line(cpu);
                     dump_due |= first;
                 }
+                Some(Lockup::Hard { .. }) if !p.hardlockup => {}
                 Some(Lockup::Hard { stuck_ns }) => {
                     let _ = writeln!(
                         TrapWriter,
@@ -782,12 +794,18 @@ mod stall_wd {
                         stuck_ns / 1_000_000_000
                     );
                     irq_line(cpu);
+                    hard = true;
                     dump_due = true;
                 }
             }
         }
         if dump_due {
             dump();
+        }
+        // `watchdog_hardlockup_check`, whose buddy detector panics on the
+        // CPU that found the lockup.
+        if hard && p.hardlockup_panic {
+            panic!("Hard LOCKUP");
         }
         if soft && p.softlockup_panic {
             panic!("softlockup: hung tasks");
