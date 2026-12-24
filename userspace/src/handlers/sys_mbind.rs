@@ -195,7 +195,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                     VirtAddr::new(addr),
                     len,
                     nodemask,
-                    moves.then_some(&place as &dyn Fn(VirtAddr, Option<u64>) -> (usize, u64)),
+                    moves.then_some(&place as &narf_memory::PlacePage<'_>),
                 )
             };
         }
@@ -235,7 +235,8 @@ fn mpol_target_nodes(
             let weighted = mode == narf_memory::MPOL_WEIGHTED_INTERLEAVE;
             (
                 narf_memory::interleave_node_at(nodes, weighted, index),
-                nodes,
+                // `policy_nodemask` has no mask for these modes.
+                allowed,
             )
         }
         narf_memory::MPOL_BIND => (nearest(nodes), nodes),

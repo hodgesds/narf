@@ -24,8 +24,8 @@
 //!   to the policy home node (or faulting CPU), then allowed fallbacks.
 //! - `MPOL_BIND` → restrict strictly to the nodemask, nearest-first;
 //!   only nodes in the mask are tried.
-//! - `MPOL_INTERLEAVE` → round-robin across the nodemask, advancing a
-//!   per-CPU counter each allocation.
+//! - `MPOL_INTERLEAVE` → the nodemask in turn, by the page's place in its
+//!   mapping, with nearest-by-distance fallback to any allowed node.
 //!
 //! An allocation that is not a fault's own (page cache, tmpfs through a system
 //! call, a copy-on-write break, `mlock` and `MAP_POPULATE`) asks the syscall
@@ -471,11 +471,14 @@ fn alloc_with(
             } else {
                 interleave_pick(mask, policy.interleave_index)
             };
-            // Linux interleave falls back only within the policy
-            // nodemask. The unconstrained path used to spill to
-            // any node nearest-first, so cpuset users got stricter
-            // semantics than everyone else.
-            let result = alloc_preferred_within(node, mask, charge);
+            // The cycle only names the node to try first: `policy_nodemask`
+            // leaves the mask empty for both interleave modes, so a full node
+            // spills to the nearest one of the cpuset, in the policy or not.
+            let result = if unconstrained {
+                u_alloc_on(node, charge)
+            } else {
+                alloc_preferred_within(node, allowed, charge)
+            };
             if let Ok(allocated) = result {
                 // SAFETY: the topology hook is provided by the kernel and
                 // allocation returned a valid physical frame.
@@ -813,7 +816,7 @@ pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
             let weighted = policy.mode == MPOL_WEIGHTED_INTERLEAVE;
             (
                 Some(interleave_node_at(nodes, weighted, policy.interleave_index)),
-                nodes,
+                policy.allowed,
             )
         }
         _ => (nearest_node(policy.allowed, local), policy.allowed),

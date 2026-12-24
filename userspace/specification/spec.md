@@ -2777,7 +2777,9 @@ nearest member of its preferred set by SLIT distance and falls back only
 after preferred nodes are exhausted.
 `MPOL_WEIGHTED_INTERLEAVE` distributes new base-page and hardware-huge-page
 allocations according to the global per-node weights, while still intersecting
-the policy mask with `cpuset.mems`. Weights are configured through Linux's
+the policy mask with `cpuset.mems`. Both interleave modes only name the node to
+try first: when it is full, the page comes from the nearest node of the cpuset,
+in the policy's mask or not (`policy_nodemask` gives them no mask). Weights are configured through Linux's
 `/sys/kernel/mm/mempolicy/weighted_interleave/nodeN` ABI.
 Automatic mode consumes real local-node HMAT access-bandwidth coordinates,
 reduces them to bounded integer ratios, and is controlled by the sibling
@@ -2802,8 +2804,8 @@ pages are not sampled; allocation failure restores the original mapping.
 `mbind(MPOL_MF_MOVE)` immediately conforms resident private pages in the
 range: an interleaved page goes to the node its place in the mapping names,
 by weight under weighted interleave, any other to the policy's nearest node,
-and the rest of the policy's nodes are the fallback
-(`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
+and the rest of the binding, or of the cpuset for any other mode, is the
+fallback (`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
 outside the mask as `EIO`. `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; it moves
 what `MPOL_MF_MOVE` moves (Linux also moves pages other processes map).
 A range policy is Linux's `vma->vm_policy` and lives as long as the VMA

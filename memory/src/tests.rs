@@ -14472,12 +14472,12 @@ fn smoke_mempolicy_allowed_mask_is_hard_boundary() -> TestResult {
 kernel_test_in!("memory", smoke_mempolicy_allowed_mask_is_hard_boundary);
 
 #[cfg(target_arch = "x86_64")]
-fn smoke_mempolicy_interleave_mask_is_hard_boundary() -> TestResult {
+fn smoke_mempolicy_interleave_goes_to_its_node() -> TestResult {
     if !crate::is_numa_aware() || crate::node_free(1) == 0 {
         return TestResult::Skip("requires two NUMA memory nodes");
     }
     // Unconstrained allowed mask: interleave {1} must still land
-    // on node 1, never spill to node 0.
+    // on node 1 while that has room.
     let before = crate::node_free(1);
     let policy = crate::Mempolicy {
         mode: crate::MPOL_INTERLEAVE,
@@ -14491,7 +14491,7 @@ fn smoke_mempolicy_interleave_mask_is_hard_boundary() -> TestResult {
         Err(_) => return TestResult::Fail("interleave allocation failed"),
     };
     if crate::node_free(1) + 1 != before {
-        return TestResult::Fail("interleave escaped its nodemask");
+        return TestResult::Fail("interleave passed over its node");
     }
     let _leaked_frame = frame;
     // Empty BIND mask allocates nowhere.
@@ -14508,7 +14508,40 @@ fn smoke_mempolicy_interleave_mask_is_hard_boundary() -> TestResult {
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
-kernel_test_in!("memory", smoke_mempolicy_interleave_mask_is_hard_boundary);
+kernel_test_in!("memory", smoke_mempolicy_interleave_goes_to_its_node);
+
+/// `policy_nodemask` gives the allocator no mask under either interleave mode:
+/// when the node whose turn it is has nothing, the page comes from another
+/// node of the cpuset, in the policy or not. A binding stays inside its mask.
+fn smoke_mempolicy_interleave_falls_back_past_its_mask() -> TestResult {
+    // The last node id has no memory on any machine the tests boot.
+    let empty = crate::FRAME_MAX_NUMA_NODES - 1;
+    if crate::node_free(empty) != 0 {
+        return TestResult::Skip("requires a node without memory");
+    }
+    let policy = |mode| crate::Mempolicy {
+        mode,
+        nodemask: 1 << empty,
+        allowed: (1 << empty) | 1,
+        home_node: u32::MAX,
+        interleave_index: 0,
+    };
+    for mode in [crate::MPOL_INTERLEAVE, crate::MPOL_WEIGHTED_INTERLEAVE] {
+        match crate::mempolicy::alloc_frame_with(policy(mode), 0) {
+            Ok(frame) => crate::free_frame(frame),
+            Err(_) => return TestResult::Fail("interleave did not fall back past its node mask"),
+        }
+    }
+    if let Ok(frame) = crate::mempolicy::alloc_frame_with(policy(crate::MPOL_BIND), 0) {
+        crate::free_frame(frame);
+        return TestResult::Fail("a binding fell back past its node mask");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory",
+    smoke_mempolicy_interleave_falls_back_past_its_mask
+);
 
 fn smoke_mempolicy_active_default_sentinel_round_trip() -> TestResult {
     let custom = crate::Mempolicy {

@@ -119,9 +119,9 @@ pub use address_space::{
     set_max_map_count, with_address_space_shared_mapping_transaction,
     with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
     FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageView, Region,
-    RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits,
-    ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageView, PlacePage,
+    Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
+    StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 

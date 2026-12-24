@@ -629,9 +629,9 @@ fn plan_policy(policy: Mempolicy, local: usize) -> Result<HugePolicyPlan, HugeAl
         }
         _ => anchor,
     };
-    let candidates = if policy.mode == MPOL_BIND
-        || (matches!(policy.mode, MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE) && requested != 0)
-    {
+    // `huge_node`: only a binding filters the nodes. An interleave policy
+    // names the first one to try.
+    let candidates = if policy.mode == MPOL_BIND {
         requested
     } else {
         allowed

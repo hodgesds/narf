@@ -3153,6 +3153,11 @@ impl MremapLimits {
     };
 }
 
+/// Where [`AddressSpace::conform_range_to_nodes`] moves the page at an address,
+/// which has this index in its mapping if it is a hugetlb page: the node to try
+/// first, and the mask of nodes to fall back on.
+pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
+
 /// Outcome of one serialized `brk(2)` address-space transaction.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BrkUpdateResult {
@@ -16592,9 +16597,7 @@ impl AddressSpace {
     ///
     /// Without `place` this is a placement audit and the return value is the
     /// number of such pages. With it, private pages are migrated and the
-    /// return value is the number that stayed. `place` is given the page's
-    /// address, and its index in its mapping for a hugetlb page, and answers
-    /// the node to try first and the mask of nodes to fall back on.
+    /// return value is the number that stayed.
     ///
     /// # Safety
     /// Same address-space and direct-map prerequisites as
@@ -16604,7 +16607,7 @@ impl AddressSpace {
         start: VirtAddr,
         len: u64,
         keep_nodes: u64,
-        place: Option<&dyn Fn(VirtAddr, Option<u64>) -> (usize, u64)>,
+        place: Option<&PlacePage<'_>>,
     ) -> usize {
         let begin = start.as_u64();
         let end = begin.saturating_add(len);
