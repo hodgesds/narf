@@ -924,7 +924,8 @@ pub(crate) fn cond_resched() -> bool {
     if narf_scheduler::stackful::current_stackful_waker().is_none() {
         return false;
     }
-    yield_at_this_site(narf_scheduler::stackful::sched_yield_current)
+    let _site = YieldSite::enter();
+    narf_scheduler::stackful::sched_yield_current()
 }
 
 /// Linux `sched_exec()`, which `bprm_execve` calls before it loads the image:
@@ -934,7 +935,8 @@ pub(crate) fn cond_resched() -> bool {
 fn sched_exec() {
     if narf_scheduler::stackful::current_stackful_waker().is_some() {
         let node = numa_preferred_node();
-        yield_at_this_site(|| narf_scheduler::sched_exec(node));
+        let _site = YieldSite::enter();
+        narf_scheduler::sched_exec(node);
     }
 }
 
@@ -943,33 +945,42 @@ fn numa_preferred_node() -> Option<u32> {
     crate::task::with_task_local(current_task_id(), |task| task.numa.preferred()).flatten()
 }
 
-/// Run `switch`, which may take the calling task off its CPU and bring it
-/// back, here or on another one. While it is off, `/proc/<pid>/stack` names
-/// the caller. Returns what `switch` does.
-#[track_caller]
-fn yield_at_this_site(switch: impl FnOnce() -> bool) -> bool {
-    let caller = core::panic::Location::caller();
-    let uctx = crate::user_task::current_user_task();
-    if let Some(uctx) = uctx {
-        // SAFETY: as in `park_pending_future`: the in-flight task's
-        // poller-pinned context.
-        let uc = unsafe { &*uctx };
-        uc.yield_site.store(
-            caller as *const _ as usize,
-            core::sync::atomic::Ordering::Relaxed,
-        );
+/// Held by the running task around a call that may take it off its CPU and
+/// bring it back, here or on another one: `/proc/<pid>/stack` names who made
+/// it. The call itself stays in the caller's body, so that the scheduler's own
+/// `#[track_caller]` reports name the same place.
+struct YieldSite(Option<*mut crate::user_task::UserTaskCtx>);
+
+impl YieldSite {
+    #[track_caller]
+    fn enter() -> Self {
+        let caller = core::panic::Location::caller();
+        let uctx = crate::user_task::current_user_task();
+        if let Some(uctx) = uctx {
+            // SAFETY: as in `park_pending_future`: the in-flight task's
+            // poller-pinned context.
+            let uc = unsafe { &*uctx };
+            uc.yield_site.store(
+                caller as *const _ as usize,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Self(uctx)
     }
-    let yielded = switch();
-    if let Some(uctx) = uctx {
-        // The continuation resumes here without re-entering
-        // `UserTaskFuture::poll`: restore the publication a peer replaced.
-        crate::user_task::install_current(uctx);
-        // SAFETY: as above.
-        let uc = unsafe { &*uctx };
-        uc.yield_site
-            .store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+impl Drop for YieldSite {
+    fn drop(&mut self) {
+        if let Some(uctx) = self.0 {
+            // The continuation resumes here without re-entering
+            // `UserTaskFuture::poll`: restore the publication a peer replaced.
+            crate::user_task::install_current(uctx);
+            // SAFETY: as in `enter`; the guard lives in a frame of that task.
+            let uc = unsafe { &*uctx };
+            uc.yield_site
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+        }
     }
-    yielded
 }
 
 /// Waits that found no task to park and fell back to polling in place.
