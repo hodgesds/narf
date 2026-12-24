@@ -32,7 +32,8 @@ use super::{
     Address, HookPoint, L3Proto, L4Proto, PktCtx, Tuple, Verdict, NFPROTO_IPV4, NFPROTO_IPV6,
 };
 
-/// `nf_conntrack_max`: the most flows one namespace tracks. The lower bound
+/// `nf_conntrack_max`: the most flows one namespace tracks, IPv4 and IPv6
+/// together. The lower bound
 /// until [`set_max_from_ram`] ran.
 static MAX_ENTRIES: AtomicUsize = AtomicUsize::new(1024);
 
@@ -199,9 +200,30 @@ impl<A: Address> ConntrackEntry<A> {
     }
 }
 
+/// `nf_conntrack_net::count`: the flows of a namespace, those of IPv4 and of
+/// IPv6 packets together, which is what `nf_conntrack_max` bounds.
+#[derive(Clone, Debug)]
+enum Count {
+    Initial,
+    Of(Arc<AtomicUsize>),
+}
+
+/// [`Count`] of the initial namespace.
+static INITIAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+impl Count {
+    fn get(&self) -> &AtomicUsize {
+        match self {
+            Self::Initial => &INITIAL_COUNT,
+            Self::Of(count) => count,
+        }
+    }
+}
+
 /// The flows of a table, under its one lock (then an entry's).
 #[derive(Debug)]
 struct Flows<A> {
+    count: Count,
     /// Tuple → Entry id. Both `original` and `reply` tuples are keyed
     /// to the same id so a lookup from either side finds the flow.
     by_tuple: BTreeMap<Tuple<A>, u64>,
@@ -213,8 +235,9 @@ struct Flows<A> {
 }
 
 impl<A: Address> Flows<A> {
-    const fn new() -> Self {
+    const fn new(count: Count) -> Self {
         Self {
+            count,
             by_tuple: BTreeMap::new(),
             by_id: BTreeMap::new(),
             next_id: 1,
@@ -226,6 +249,7 @@ impl<A: Address> Flows<A> {
         let Some(entry) = self.by_id.remove(&id) else {
             return;
         };
+        self.count.get().fetch_sub(1, Ordering::Relaxed);
         let (original, reply) = {
             let e = entry.lock();
             (e.original, e.reply)
@@ -238,7 +262,7 @@ impl<A: Address> Flows<A> {
     }
 
     /// Look at the next few entries, dropping the expired ones and, when the
-    /// table holds `max`, one more that is not assured: the one idle for
+    /// namespace holds `max`, one more that is not assured: the one idle for
     /// longest (`early_drop`, `gc_worker`). Every insertion pays for one
     /// sweep, so expired entries go as new ones come, at a fixed cost.
     fn sweep(&mut self, now_ns: u64, max: usize) {
@@ -262,7 +286,7 @@ impl<A: Address> Flows<A> {
         for id in expired.into_iter().flatten() {
             self.remove(id);
         }
-        if self.by_id.len() >= max {
+        if self.count.get().load(Ordering::Relaxed) >= max {
             if let Some((_, id)) = spare {
                 self.remove(id);
             }
@@ -278,17 +302,34 @@ pub struct Conntrack<A = [u8; 4]> {
     max_entries: usize,
 }
 
+/// The tables of a namespace for IPv4 and for IPv6 packets, of `max_entries`
+/// flows together; 0 is `nf_conntrack_max`.
+pub(super) fn tables(max_entries: usize) -> (Conntrack, Conntrack<[u8; 16]>) {
+    let count = Count::Of(Arc::default());
+    (
+        Conntrack::counted(max_entries, count.clone()),
+        Conntrack::counted(max_entries, count),
+    )
+}
+
 impl<A: Address> Conntrack<A> {
-    pub const fn new(max_entries: usize) -> Self {
+    /// A table of its own of at most `max_entries` flows.
+    pub fn new(max_entries: usize) -> Self {
+        Self::counted(max_entries, Count::Of(Arc::default()))
+    }
+
+    const fn counted(max_entries: usize, count: Count) -> Self {
         Self {
-            flows: IrqSafeSpinLock::new(Flows::new()),
+            flows: IrqSafeSpinLock::new(Flows::new(count)),
             max_entries,
         }
     }
 
-    /// A table bounded by `nf_conntrack_max`.
-    pub const fn sized_by_ram() -> Self {
-        Self::new(0)
+    fn max(&self) -> usize {
+        match self.max_entries {
+            0 => MAX_ENTRIES.load(Ordering::Relaxed),
+            max => max,
+        }
     }
 
     /// Look up an entry by tuple. Honors both original and reply
@@ -335,10 +376,7 @@ impl<A: Address> Conntrack<A> {
         if let Some(e) = self.find(&original, now_ns) {
             return Some(e);
         }
-        let max = match self.max_entries {
-            0 => MAX_ENTRIES.load(Ordering::Relaxed),
-            max => max,
-        };
+        let max = self.max();
         let entry = Arc::new(IrqSafeSpinLock::new(ConntrackEntry::new(
             0, original, now_ns,
         )));
@@ -352,7 +390,9 @@ impl<A: Address> Conntrack<A> {
             return Some(e.clone());
         }
         flows.sweep(now_ns, max);
-        if flows.by_id.len() >= max {
+        let count = flows.count.get();
+        if count.fetch_add(1, Ordering::Relaxed) >= max {
+            count.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
         let id = flows.next_id;
@@ -363,6 +403,17 @@ impl<A: Address> Conntrack<A> {
         flows.by_tuple.entry(original.invert()).or_insert(id);
         flows.by_id.insert(id, entry.clone());
         Some(entry)
+    }
+
+    /// Give up a few entries that have expired, or one that is not assured, for
+    /// a flow of the namespace's other table: `early_drop` looks at the flows
+    /// of both. False when there were none.
+    pub(super) fn make_room(&self, now_ns: u64) -> bool {
+        let max = self.max();
+        let mut flows = self.flows.lock();
+        let before = flows.by_id.len();
+        flows.sweep(now_ns, max);
+        flows.by_id.len() < before
     }
 
     /// Find entry `id` by the reply tuple NAT gave it as well. The reply to
@@ -388,15 +439,34 @@ impl<A: Address> Conntrack<A> {
         stale.len()
     }
 
+    /// The live flow of a packet with tuple `t`, either way, for a listing.
+    fn snapshot_of(&self, t: &Tuple<A>) -> Option<ConntrackSnapshot<A>> {
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let entry = self.find(t, now)?;
+        let e = entry.lock();
+        Some(snapshot_entry(&e, now))
+    }
+
+    /// Forget all flows.
+    pub(super) fn clear(&self) {
+        let old = {
+            let mut flows = self.flows.lock();
+            let empty = Flows::new(flows.count.clone());
+            core::mem::replace(&mut *flows, empty)
+        };
+        let gone = old.by_id.len();
+        old.count.get().fetch_sub(gone, Ordering::Relaxed);
+    }
+
     /// Reset the table — wipe entries and id counter.
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
-        *self.flows.lock() = Flows::new();
+        self.clear();
     }
 }
 
-static CT: Conntrack = Conntrack::sized_by_ram();
-static CT6: Conntrack<[u8; 16]> = Conntrack::sized_by_ram();
+static CT: Conntrack = Conntrack::counted(0, Count::Initial);
+static CT6: Conntrack<[u8; 16]> = Conntrack::counted(0, Count::Initial);
 
 pub fn ct() -> &'static Conntrack {
     &CT
@@ -461,30 +531,78 @@ pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<ConntrackSnapshot<[u8; 16
 }
 
 fn snapshot_from<A: Address>(table: &Conntrack<A>) -> alloc::vec::Vec<ConntrackSnapshot<A>> {
-    let now = narf_scheduler::narf_time::monotonic_ns();
     let mut out = alloc::vec::Vec::new();
-    let mut next = 0u64;
-    // A few entries at a time: packets wait for the table's lock.
-    loop {
-        let page: alloc::vec::Vec<_> = table
-            .flows
-            .lock()
-            .by_id
-            .range(next..)
-            .take(64)
-            .map(|(_, entry)| entry.clone())
-            .collect();
-        if page.is_empty() {
-            return out;
-        }
-        for entry in &page {
-            let e = entry.lock();
-            next = e.id + 1;
-            if e.expires_at_ns > now {
-                out.push(snapshot_entry(&e, now));
-            }
-        }
+    let mut next = 0;
+    while let Some(mut flows) = page(table, &mut next) {
+        out.append(&mut flows);
     }
+    out
+}
+
+/// The flows among the next few entries, from number `next` on, which is moved
+/// behind them; packets wait for the table's lock. `None` behind the last.
+fn page<A: Address>(
+    table: &Conntrack<A>,
+    next: &mut u64,
+) -> Option<alloc::vec::Vec<ConntrackSnapshot<A>>> {
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let entries: alloc::vec::Vec<_> = table
+        .flows
+        .lock()
+        .by_id
+        .range(*next..)
+        .take(64)
+        .map(|(id, entry)| (*id, entry.clone()))
+        .collect();
+    *next = entries.last()?.0 + 1;
+    let flows = entries.iter().filter_map(|(_, entry)| {
+        let e = entry.lock();
+        (e.expires_at_ns > now).then(|| snapshot_entry(&e, now))
+    });
+    Some(flows.collect())
+}
+
+/// [`page`] of the IPv4 flows of namespace `net_ns_id`.
+pub(crate) fn page_in(
+    net_ns_id: u64,
+    next: &mut u64,
+) -> Option<alloc::vec::Vec<ConntrackSnapshot>> {
+    if net_ns_id == 0 {
+        return page(&CT, next);
+    }
+    page(&super::namespace::lookup(net_ns_id)?.conntrack, next)
+}
+
+/// [`page`] of its IPv6 flows.
+pub(crate) fn page6_in(
+    net_ns_id: u64,
+    next: &mut u64,
+) -> Option<alloc::vec::Vec<ConntrackSnapshot<[u8; 16]>>> {
+    if net_ns_id == 0 {
+        return page(&CT6, next);
+    }
+    page(&super::namespace::lookup(net_ns_id)?.conntrack6, next)
+}
+
+/// The IPv4 flow of namespace `net_ns_id` with tuple `t` in either direction
+/// (`nf_conntrack_find_get`).
+pub(crate) fn find_in(net_ns_id: u64, t: &Tuple) -> Option<ConntrackSnapshot> {
+    if net_ns_id == 0 {
+        return CT.snapshot_of(t);
+    }
+    super::namespace::lookup(net_ns_id)?
+        .conntrack
+        .snapshot_of(t)
+}
+
+/// [`find_in`] for an IPv6 flow.
+pub(crate) fn find6_in(net_ns_id: u64, t: &Tuple<[u8; 16]>) -> Option<ConntrackSnapshot<[u8; 16]>> {
+    if net_ns_id == 0 {
+        return CT6.snapshot_of(t);
+    }
+    super::namespace::lookup(net_ns_id)?
+        .conntrack6
+        .snapshot_of(t)
 }
 
 fn snapshot_entry<A: Address>(e: &ConntrackEntry<A>, now: u64) -> ConntrackSnapshot<A> {
@@ -648,8 +766,15 @@ fn whole_tuple<A: Address>(packet: &[u8]) -> Option<Tuple<A>> {
 
 /// `nf_conntrack_in`: find the packet's flow, note the packet in it and tag
 /// `ctx.conntrack_id` for downstream hooks. With `create`, a flow's first
-/// packet gets its entry, or is dropped when the table is full.
-fn track<A: Address>(table: &Conntrack<A>, ctx: &mut PktCtx<'_>, create: bool) -> Verdict {
+/// packet gets its entry, or is dropped when the namespace has too many and
+/// `other`, the [`Conntrack::make_room`] of its other table, has none to spare
+/// either.
+fn track<A: Address>(
+    table: &Conntrack<A>,
+    other: &dyn Fn(u64) -> bool,
+    ctx: &mut PktCtx<'_>,
+    create: bool,
+) -> Verdict {
     let Some(tuple) = whole_tuple::<A>(ctx.packet()) else {
         return Verdict::Accept;
     };
@@ -679,7 +804,11 @@ fn track<A: Address>(table: &Conntrack<A>, ctx: &mut PktCtx<'_>, create: bool) -
         Some(entry) => entry,
         None if !create || !begins_flow(&tuple, flags) => return Verdict::Accept,
         None => {
-            let Some(entry) = table.insert_new(tuple, now) else {
+            let mut entry = table.insert_new(tuple, now);
+            if entry.is_none() && other(now) {
+                entry = table.insert_new(tuple, now);
+            }
+            let Some(entry) = entry else {
                 return Verdict::Drop;
             };
             if tcp && !syn {
@@ -776,36 +905,42 @@ pub(super) fn packet_state<A: Address>(table: &Conntrack<A>, packet: &[u8]) -> C
 
 /// Run `f` on the table of namespace `net_ns_id` if anything there needs
 /// connection tracking: a rule that reads its state or an address
-/// translation (`nf_ct_netns_get`).
-fn if_used(net_ns_id: u64, f: impl FnOnce(&Conntrack) -> Verdict) -> Verdict {
+/// translation (`nf_ct_netns_get`). It gets the [`Conntrack::make_room`] of
+/// the namespace's other table too.
+fn if_used(net_ns_id: u64, f: impl FnOnce(&Conntrack, &dyn Fn(u64) -> bool) -> Verdict) -> Verdict {
     if net_ns_id == 0 {
         return if super::filter::filter().uses_conntrack(NFPROTO_IPV4)
             || super::nat::nat().has_rules()
         {
-            f(&CT)
+            f(&CT, &|now| CT6.make_room(now))
         } else {
             Verdict::Accept
         };
     }
     match super::namespace::lookup(net_ns_id) {
         Some(ns) if ns.filter.uses_conntrack(NFPROTO_IPV4) || ns.nat.has_rules() => {
-            f(&ns.conntrack)
+            f(&ns.conntrack, &|now| ns.conntrack6.make_room(now))
         }
         _ => Verdict::Accept,
     }
 }
 
 /// [`if_used`] for IPv6 packets, whose addresses are not translated.
-fn if_used6(net_ns_id: u64, f: impl FnOnce(&Conntrack<[u8; 16]>) -> Verdict) -> Verdict {
+fn if_used6(
+    net_ns_id: u64,
+    f: impl FnOnce(&Conntrack<[u8; 16]>, &dyn Fn(u64) -> bool) -> Verdict,
+) -> Verdict {
     if net_ns_id == 0 {
         return if super::filter::filter().uses_conntrack(NFPROTO_IPV6) {
-            f(&CT6)
+            f(&CT6, &|now| CT.make_room(now))
         } else {
             Verdict::Accept
         };
     }
     match super::namespace::lookup(net_ns_id) {
-        Some(ns) if ns.filter.uses_conntrack(NFPROTO_IPV6) => f(&ns.conntrack6),
+        Some(ns) if ns.filter.uses_conntrack(NFPROTO_IPV6) => {
+            f(&ns.conntrack6, &|now| ns.conntrack.make_room(now))
+        }
         _ => Verdict::Accept,
     }
 }
@@ -816,24 +951,38 @@ pub fn conntrack_hook(ctx: &mut PktCtx<'_>) -> Verdict {
     let ipv6 = ctx.l3_proto == L3Proto::Ipv6;
     if ctx.net_ns_id == 0 {
         return if ipv6 {
-            track(&CT6, ctx, true)
+            track(&CT6, &|now| CT.make_room(now), ctx, true)
         } else {
-            track(&CT, ctx, true)
+            track(&CT, &|now| CT6.make_room(now), ctx, true)
         };
     }
-    let namespace = super::namespace::get(ctx.net_ns_id);
+    let ns = super::namespace::get(ctx.net_ns_id);
     if ipv6 {
-        track(&namespace.conntrack6, ctx, true)
+        track(
+            &ns.conntrack6,
+            &|now| ns.conntrack.make_room(now),
+            ctx,
+            true,
+        )
     } else {
-        track(&namespace.conntrack, ctx, true)
+        track(
+            &ns.conntrack,
+            &|now| ns.conntrack6.make_room(now),
+            ctx,
+            true,
+        )
     }
 }
 
 /// PRE_ROUTING and LOCAL_OUT: note the packet in the flow it belongs to.
 fn conntrack_in(ctx: &mut PktCtx<'_>) -> Verdict {
     match ctx.l3_proto {
-        L3Proto::Ipv4 => if_used(ctx.net_ns_id, |table| track(table, ctx, false)),
-        L3Proto::Ipv6 => if_used6(ctx.net_ns_id, |table| track(table, ctx, false)),
+        L3Proto::Ipv4 => if_used(ctx.net_ns_id, |table, other| {
+            track(table, other, ctx, false)
+        }),
+        L3Proto::Ipv6 => if_used6(ctx.net_ns_id, |table, other| {
+            track(table, other, ctx, false)
+        }),
     }
 }
 
@@ -847,12 +996,16 @@ fn conntrack_confirm(ctx: &mut PktCtx<'_>) -> Verdict {
         return Verdict::Accept;
     }
     match ctx.l3_proto {
-        L3Proto::Ipv4 => if_used(ctx.net_ns_id, |table| confirm(table, ctx)),
-        L3Proto::Ipv6 => if_used6(ctx.net_ns_id, |table| confirm(table, ctx)),
+        L3Proto::Ipv4 => if_used(ctx.net_ns_id, |table, other| confirm(table, other, ctx)),
+        L3Proto::Ipv6 => if_used6(ctx.net_ns_id, |table, other| confirm(table, other, ctx)),
     }
 }
 
-fn confirm<A: Address>(table: &Conntrack<A>, ctx: &mut PktCtx<'_>) -> Verdict {
+fn confirm<A: Address>(
+    table: &Conntrack<A>,
+    other: &dyn Fn(u64) -> bool,
+    ctx: &mut PktCtx<'_>,
+) -> Verdict {
     let known = A::tuple(ctx.packet()).is_some_and(|tuple| {
         let now = narf_scheduler::narf_time::monotonic_ns();
         table.find(&tuple, now).is_some()
@@ -860,7 +1013,7 @@ fn confirm<A: Address>(table: &Conntrack<A>, ctx: &mut PktCtx<'_>) -> Verdict {
     if known {
         return Verdict::Accept;
     }
-    track(table, ctx, true)
+    track(table, other, ctx, true)
 }
 
 /// Register the conntrack hooks at PRE_ROUTING and LOCAL_OUT with

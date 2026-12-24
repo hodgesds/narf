@@ -113,11 +113,12 @@ pub enum NetfilterAuthorityError {
 
 impl NetfilterNamespace {
     fn new(id: u64) -> Self {
+        let (conntrack, conntrack6) = super::conntrack::tables(0);
         Self {
             id,
             filter: Filter::new(),
-            conntrack: Conntrack::sized_by_ram(),
-            conntrack6: Conntrack::sized_by_ram(),
+            conntrack,
+            conntrack6,
             nat: Nat::new(),
         }
     }
@@ -146,14 +147,22 @@ pub(crate) fn lookup(id: u64) -> Option<Arc<NetfilterNamespace>> {
 }
 
 pub(crate) fn remove(id: u64) {
-    if id != 0 {
-        NAMESPACES.lock().remove(&id);
+    if id == 0 {
+        return;
+    }
+    let gone = NAMESPACES.lock().remove(&id);
+    // Not under the lock, which every packet of a namespace takes. A packet on
+    // another CPU may still hold the namespace: it finds little to free.
+    if let Some(gone) = gone {
+        gone.conntrack.clear();
+        gone.conntrack6.clear();
     }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn reset_all() {
-    NAMESPACES.lock().clear();
+    let ids: alloc::vec::Vec<u64> = NAMESPACES.lock().keys().copied().collect();
+    ids.into_iter().for_each(remove);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

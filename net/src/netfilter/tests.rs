@@ -182,6 +182,35 @@ kernel_test_in!(
     ct_expired_flows_go_as_new_ones_come
 );
 
+/// `nf_conntrack_net::count` counts IPv4 and IPv6 flows together, and room
+/// for one comes from either (`early_drop`).
+fn ct_tables_share_the_maximum() -> TestResult {
+    let (ipv4, ipv6) = conntrack::tables(4);
+    for n in 1..=4u8 {
+        let tuple = Tuple {
+            src_ip: [n; 16],
+            dst_ip: [9; 16],
+            src_port: 1,
+            dst_port: 53,
+            proto: 17,
+        };
+        kt_assert!(ipv6.insert_new(tuple, u64::from(n)).is_some());
+    }
+    kt_assert!(ipv4.insert_new(udp_tuple(1), 10).is_none());
+    kt_assert!(!ipv4.make_room(10));
+    kt_assert!(ipv6.make_room(10));
+    kt_assert!(ipv4.insert_new(udp_tuple(1), 10).is_some());
+    kt_assert!(ipv4.insert_new(udp_tuple(2), 10).is_some());
+    kt_assert_eq!((ipv4.len(), ipv6.len()), (1, 3));
+    ipv6.clear();
+    for n in 3..=5 {
+        kt_assert!(ipv4.insert_new(udp_tuple(n), 11).is_some());
+    }
+    kt_assert_eq!(ipv4.len(), 4);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/conntrack", ct_tables_share_the_maximum);
+
 /// `nf_conntrack_init_start`.
 fn ct_table_is_sized_by_ram() -> TestResult {
     const MIB: u64 = 1 << 20;
