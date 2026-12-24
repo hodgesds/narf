@@ -1761,22 +1761,38 @@ It accepts conntrack `IPCTNL_MSG_CT_GET` dumps and
 emits Linux nfnetlink `IPCTNL_MSG_CT_NEW` records with original/reply tuples,
 status, timeout, and flow ID from the canonical conntrack table. Dumps end
 with `NLMSG_DONE`; one datagram may hold several requests and `NLM_F_ACK`
-produces a zero-error acknowledgement after a successful query. Non-dump point queries
-select an entry by `CTA_ID` or complete `CTA_TUPLE_ORIG`, return a
-non-multipart record, and report `ENOENT` when the canonical table has no
-match. A dump lists the IPv4 or the IPv6 flows, of family `NFPROTO_UNSPEC` both,
+produces a zero-error acknowledgement after a successful query. A query without
+`NLM_F_DUMP` names one flow by `CTA_TUPLE_ORIG` or `CTA_TUPLE_REPLY`, in either
+direction (`ctnetlink_get_conntrack`): `EINVAL` without one, `EOPNOTSUPP` for a
+family other than IPv4 and IPv6, `ENOENT` when no flow has it. A dump lists the IPv4 or the IPv6 flows, of family `NFPROTO_UNSPEC` both,
 and of another nothing. A flow of ICMP or ICMPv6 has its identifier, type and
 code in place of ports. A dump ends with `NLMSG_DONE` and has no
 acknowledgement behind it (`netlink_dump_start`).
 
+A socket reads one dump at a time: while it does, another is `EBUSY`, and
+nothing of it is made. A dump is made as it is read, some 16 KiB when it is
+asked for and again whenever half of the receive buffer is free after a message
+was read (`netlink_dump`, `netlink_recvmsg`); one asked for when the buffer is
+full is `ENOBUFS` and goes on once there is room. A dump of nf_tables shows the
+ruleset of the moment it was asked for, whatever changes meanwhile, so it never
+carries `NLM_F_DUMP_INTR`. Between two messages of a datagram, and between two
+of a dump, the sending task has a scheduling point, and a fatal signal ends its
+work: a batch is then not applied and not answered (`nfnetlink_rcv_batch`).
+
 nf_tables messages (`net/src/netlink_nft.rs`) change the ruleset in a batch
 only: outside one a change, and inside one a `GET`, is `EINVAL`
 (`nfnetlink_rcv_msg`, `nfnetlink_rcv_batch`). A delegated handle needs the
-ruleset right for a batch and the read right for anything else. The messages
-between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a private copy of the ruleset, which replaces the ruleset at the end as
-one new generation; a batch that changes nothing makes none. After an error in
-any message, or without the end, nothing is changed. The answers are errors, of
-every message that has one, and the acknowledgements asked for. A batch in
+ruleset right for a batch and for `NFT_MSG_GETRULE_RESET`, and the read right
+for anything else. The messages between `NFNL_MSG_BATCH_BEGIN` and
+`NFNL_MSG_BATCH_END` change a private copy of the ruleset, which replaces the
+ruleset at the end as one new generation; a batch that changes nothing makes
+none. One batch at a time does so in a namespace, and others wait
+(`nft_net->commit_mutex`). After an error in any message, or without the end,
+nothing is changed. A batch without its end (`nft -c`) hears of jumps that go
+too far all the same (`NFNL_ABORT_VALIDATE`). The answers are errors, of every
+message that has one, and the acknowledgements asked for. Jumps that go too far
+are the error of the message that makes them so and of each behind it that adds
+a rule or an element to the same table (`NFT_VALIDATE_DO`). A batch in
 which another begins, or a message is cut short, is not answered.
 `NFNL_BATCH_GENID` of another generation is `ERESTART`, and a subsystem other
 than nf_tables in the batch's header `EOPNOTSUPP`.
@@ -1791,7 +1807,9 @@ name.
 
 A table or chain is deleted with what it contains, or under `NLM_F_NONREC` only
 when empty (`EBUSY`); a chain that something jumps to or a set that a rule
-looks into is `EBUSY`. `NFT_MSG_DESTROY*` is the same without `ENOENT`.
+looks into is `EBUSY`. `NFT_MSG_DESTROY*` passes over a table, chain, rule, set
+or element that is not there; it is `ENOENT` where the table of a chain, rule or
+set, or the set of an element, is missing.
 `NFT_MSG_DELTABLE` of family `NFPROTO_UNSPEC` or without a name deletes every
 table it matches (`nft_flush`), and `NFT_MSG_DELRULE` without a handle every
 rule of the chain, or without a chain every rule of the table. Creating a
@@ -1806,10 +1824,19 @@ An IPv6 packet meets the same five hooks as an IPv4 one: PRE_ROUTING before the
 routing decision and LOCAL_IN before its protocol, FORWARD and POST_ROUTING with
 the hop limit it leaves with, LOCAL_OUT and POST_ROUTING before IPsec and before
 it is cut into fragments. That holds for TCP, UDP, ICMPv6 and neighbour
-discovery and for a packet that IPsec made or unwrapped. A UDP datagram, or an
-ICMPv6 message of a raw socket, that the socket layer hands to a socket of the
-same host meets the hooks of `lo`, out and in, in both versions of IP. A UDP, ICMP or raw send that a rule drops on its way
-out is `EPERM` (`nf_hook_slow`).
+discovery and for a packet that IPsec made or unwrapped. The output hooks come
+before the neighbour is looked up: nobody is asked for the address of a packet
+that a rule drops, and one that waits for a neighbour has passed them. ICMP and
+ICMPv6 errors that this host sends meet them like any packet of its own.
+
+A UDP datagram, or an ICMPv6 message of a raw socket, that the socket layer
+hands to a socket of the same host meets the hooks of `lo`, out and in, in both
+versions of IP. The copy of a broadcast or multicast datagram that comes back to
+this host meets those of the device that it is sent on. The datagram itself
+passes LOCAL_OUT again when it is sent, so a rule there counts it twice; Linux
+makes the copy behind LOCAL_OUT. A UDP, ICMP or raw send that a rule drops on
+its way out is `EPERM` (`nf_hook_slow`); one that is dropped on its way in is
+not reported.
 
 A TCP connection of a host to itself (127.0.0.0/8, `::1`, an address of its own
 that a socket listens on) joins two sockets without segments. The hooks of `lo`
@@ -1844,17 +1871,18 @@ with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION` or
 itself included (`NFT_JUMP_STACK_SIZE`); a rule or element that makes them go
 further, or back into a chain, is `EMLINK` (`nft_chain_validate`).
 
-Jumps can also multiply the rules a packet meets: 16 chains with two jumps each
-to the next come to some 100000 evaluations of 31 rules. Linux takes such a
+Jumps can also multiply the work for a packet: 16 chains with two jumps each to
+the next have 31 rules, of which a packet meets some 65000. Linux takes such a
 ruleset; NARF refuses it with `EMLINK`, in every namespace. At the end of a
-batch the most rules a packet can meet at each hook is computed in one pass
-that looks at each chain and map once (a chain costs its own rules and what
-each jumps to, of a verdict map the costliest element, and of a `goto` the
-costlier way). What is above meeting every rule in reach once may be 65536 at
-most. A list without repeated jumps has nothing above that and loads at any
-length; the rulesets of Docker, firewalld and kube-proxy repeat only chains of
-a rule or two, once for each service and endpoint, and stay below. There is no
-sysctl for the bound.
+batch the most that a packet can cost at each hook is computed in one pass that
+looks at each chain and map once. A rule costs one and one for each expression,
+a look-up as much more as it takes steps in its set; a chain costs its rules and
+what each jumps to, of a verdict map the costliest element, and of a `goto` the
+costlier way. What is above meeting every rule in reach once may be 131072 at
+most, about a millisecond. A list without repeated jumps has nothing above that
+and loads at any length; the rulesets of Docker, firewalld and kube-proxy repeat
+only chains of a rule or two, once for each service and endpoint, which fits some
+26000 times for a rule that marks a packet. There is no sysctl for the bound.
 
 Tables, chains, rules, sets and elements are charged to the memory cgroup of
 the task that makes them (`GFP_KERNEL_ACCOUNT`), and the bytes go back to it
@@ -1876,44 +1904,60 @@ sets the counts to zero.
 A set has keys of 1 to 64 bytes and may be anonymous, constant, a map or a
 verdict map, and hold ranges, each as the element where it begins and the one
 where it ends (`NFT_SET_ELEM_INTERVAL_END`). An element that is there already
-is an error only under `NLM_F_EXCL` or with other data (`EEXIST`), as is a range
-that overlaps another; one that is not there cannot be deleted (`ENOENT`). More
-elements than `NFTA_SET_DESC_SIZE` are `ENFILE`. An anonymous set gets the first
+is an error only under `NLM_F_EXCL` or with other data (`EEXIST`); one that is
+not there cannot be deleted (`ENOENT`). Beginnings and ends go in one by one
+(`__nft_rbtree_insert`): it is `EEXIST` to begin a range within another, to end
+one behind or before the end of another, and to give a range again with another
+end. In an anonymous set a range may begin where the one before it has not been
+ended, which ends it there. The end that only says that nothing begins at zero is
+never an error. A set given again may have another size (`NFTA_SET_DESC_SIZE`)
+and policy, but no other keys, data or flags (`EEXIST`); more elements than its
+size are `ENFILE`. An anonymous set gets the first
 free name of its pattern, belongs to one rule (`EBUSY`) and goes with it; a
 batch that leaves one without a rule is `EINVAL`. A constant or anonymous set in
 use changes no more (`EBUSY`). Timeouts, sets that rules add to, objects,
 expressions of elements and ranges of concatenated keys are `EOPNOTSUPP`, and so
-are flowtables, stateful objects, tables with flags, notifications
-(`NLM_F_ECHO`), chain counters and chains bound to a rule.
+are flowtables, stateful objects, tables with flags, chain counters and chains
+bound to a rule.
+
+A committed batch tells the members of `NFNLGRP_NFTABLES` in its namespace of
+each table, chain, rule, set and element that it made or deleted, in the order of
+its messages, and then of the new generation (`nf_tables_commit`; `nft monitor`).
+A table that is deleted goes from the inside out: its rules, each with its
+anonymous sets, its named sets, its chains and the table. An event is a
+`NFT_MSG_NEW*` or `NFT_MSG_DEL*` message with the port and the sequence number of
+the sender's message, zero for an element. A message with `NLM_F_ECHO` has its
+events sent to the sender too, before the acknowledgements. `NFTA_CHAIN_USE` and
+`NFTA_TABLE_USE` are those of the moment of the message, not of the batch's end.
+Events share a datagram up to 3776 bytes (`nft_commit_notify`); of one batch 4
+MiB are kept, and `ENOBUFS` tells the listeners when there were more. The groups
+of conntrack can be joined, and nothing is sent to them yet.
 
 `NFT_MSG_GETGEN` returns the namespace's nonzero ruleset generation as
-`NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply. All records carry the low 16
-bits of their snapshot's generation in `nfgenmsg.res_id`. The messages between
-`NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a private copy of the
-ruleset, which replaces the ruleset at the end as one new generation. After an
-error in any of them, or without the end, nothing is changed. A batch is
-answered with errors and acknowledgements only (`nfnetlink_rcv_batch`).
+`NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply, with the thread id and the name
+of the task that asks (`NFTA_GEN_PROC_PID`, `NFTA_GEN_PROC_NAME`). All records
+carry the low 16 bits of the generation they show in `nfgenmsg.res_id`.
 Conntrack mutations return `EOPNOTSUPP` and unknown nfnetlink subsystems
 `EINVAL`.
 
 Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
 the packet alone. For IPv6 a rule in a table of family `ip6` or `inet` has to
-read it. The flows of each version have a table of their own, each with the
-bound below. A flow gets its entry when its first packet has passed
+read it. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
 or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP or ICMPv6 request, any other
-protocol. Multicast listener and neighbour discovery have no flow and are
-`untracked` (`nf_conntrack_icmpv6_error`).
+protocol. Multicast listener, neighbour and multicast router discovery have no
+flow and are `untracked` (`nf_conntrack_icmpv6_error`).
 `ct state` is `established` for every packet of a flow whose responder answered
 and for every answer, `related` for an ICMP error to the sender of the packet
 of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
 that may begin a flow, and `invalid` otherwise. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
-namespace tracks at most `nf_conntrack_max` flows, sized by RAM as in
-`nf_conntrack_init_start`; when it is full the longest-idle unassured entry of
-those eight makes room, and with none the packet is dropped (`early_drop`).
-Assured flows are never evicted.
+namespace tracks at most `nf_conntrack_max` flows, IPv4 and IPv6 together, sized
+by RAM as in `nf_conntrack_init_start`; when it is full the longest-idle
+unassured entry of those eight makes room, then one of eight of the other
+version, and with none the packet is dropped (`early_drop`). Assured flows are
+never evicted. `/proc/net/nf_conntrack` lists them as `ct_seq_show` does.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
