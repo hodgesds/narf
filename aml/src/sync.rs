@@ -135,7 +135,10 @@ impl core::fmt::Debug for NotifyEntry {
 
 static MUTEXES: IrqSafeSpinLock<Vec<MutexState>> = IrqSafeSpinLock::new(Vec::new());
 static EVENTS: IrqSafeSpinLock<Vec<EventState>> = IrqSafeSpinLock::new(Vec::new());
-static EVALUATIONS: IrqSafeSpinLock<Vec<Evaluation>> = IrqSafeSpinLock::new(Vec::new());
+static EVALUATIONS: IrqSafeSpinLock<Evaluations> = IrqSafeSpinLock::new(Evaluations {
+    running: Vec::new(),
+    closed: None,
+});
 static HANDLERS: IrqSafeSpinLock<Vec<NotifyEntry>> = IrqSafeSpinLock::new(Vec::new());
 
 /// `struct acpi_thread_state`, one per owner that is evaluating AML.
@@ -148,7 +151,39 @@ struct Evaluation {
     sync_level: u8,
 }
 
-/// Tasks asleep until a Mutex or method mutex is free or an Event is signaled.
+#[derive(Debug)]
+struct Evaluations {
+    running: Vec<Evaluation>,
+    /// Set from [`stop_evaluations`] to [`allow_evaluations`].
+    closed: Option<Closed>,
+}
+
+/// Who may begin an evaluation while a system sleep has the other CPUs parked.
+#[derive(Clone, Copy, Debug)]
+struct Closed {
+    /// The task that puts the system to sleep, and its CPU.
+    owner: ExecutionOwner,
+    cpu: usize,
+    /// It still waits for the evaluations that run. Then no other task begins
+    /// one, not even on `cpu`, which it could still leave.
+    draining: bool,
+}
+
+impl Evaluations {
+    /// Whether `owner`, which evaluates nothing yet, may begin now.
+    /// `synchronous`: it cannot sleep, so it is done before its CPU does
+    /// anything else, and the sleeping system need not wait for it.
+    fn admits(&self, owner: ExecutionOwner, synchronous: bool) -> bool {
+        self.closed.is_none_or(|closed| {
+            closed.owner == owner
+                || (closed.cpu == narf_lib::percpu::current_cpu()
+                    && (synchronous || !closed.draining))
+        })
+    }
+}
+
+/// Tasks asleep until a Mutex or method mutex is free, an Event is signaled, or
+/// evaluations are allowed again.
 static WAITERS: WaitQueue = WaitQueue::new();
 /// [`WAITERS`]' only event.
 const CHANGED: u32 = 1;
@@ -176,15 +211,62 @@ pub(crate) struct EvaluationScope {
 }
 
 pub(crate) fn evaluation_scope() -> Result<EvaluationScope, AmlError> {
-    let interpreter = crate::interpreter::enter()?;
-    let mut scope = evaluation_scope_for_owner(execution_owner());
-    scope.interpreter = Some(interpreter);
+    let mut scope = begin_evaluation()?;
+    scope.interpreter = Some(crate::interpreter::enter()?);
     Ok(scope)
 }
 
+/// An [`EvaluationScope`] without the interpreter. Waits while a system sleep
+/// has evaluations stopped ([`stop_evaluations`]), unless the caller is in one.
+pub(crate) fn begin_evaluation() -> Result<EvaluationScope, AmlError> {
+    /// The queue wakes the task; this only bounds one sleep.
+    const RECHECK_MS: u64 = 1_000;
+
+    let owner = execution_owner();
+    if let Some(scope) = try_begin_evaluation(owner, false) {
+        return Ok(scope);
+    }
+    let synchronous =
+        !may_leave_cpu() || narf_scheduler::stackful::current_stackful_waker().is_none();
+    loop {
+        if let Some(scope) = try_begin_evaluation(owner, synchronous) {
+            return Ok(scope);
+        }
+        // No limit: the system may sleep for days.
+        let soon = narf_time::Deadline::after_ms(RECHECK_MS);
+        if !sleep_on(&WAITERS, CHANGED, soon, || {
+            EVALUATIONS.lock().admits(owner, synchronous)
+        }) {
+            break;
+        }
+    }
+    // On another CPU than the one that stays. That CPU will not park with this
+    // task spinning on it, so the system sleep gives up and lets it on.
+    let mut scope = None;
+    let mut spins = 0u32;
+    narf_scheduler::responsive_spin_until(
+        || {
+            // A caller with interrupts masked takes no shootdown IPI.
+            if spins & 0xFF == 0 {
+                narf_lib::sync::service_masked_spin();
+            }
+            spins = spins.wrapping_add(1);
+            scope = try_begin_evaluation(owner, synchronous);
+            scope.is_some()
+        },
+        narf_time::Deadline::after_ms(crate::interpreter::WAIT_MS),
+    );
+    scope.ok_or(AmlError::ExecutionLimit)
+}
+
 fn evaluation_scope_for_owner(owner: ExecutionOwner) -> EvaluationScope {
+    try_begin_evaluation(owner, false).expect("evaluations are stopped")
+}
+
+fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<EvaluationScope> {
     let mut evaluations = EVALUATIONS.lock();
-    let outer_level = if let Some(entry) = evaluations.iter_mut().find(|e| e.owner == owner) {
+    let running = evaluations.running.iter_mut().find(|e| e.owner == owner);
+    let outer_level = if let Some(entry) = running {
         // Firmware's method/nesting bounds are many orders below this limit.
         entry.depth = entry
             .depth
@@ -193,35 +275,95 @@ fn evaluation_scope_for_owner(owner: ExecutionOwner) -> EvaluationScope {
         // ACPICA creates a thread state for each evaluation from outside AML.
         core::mem::replace(&mut entry.sync_level, 0)
     } else {
-        evaluations.push(Evaluation {
+        if !evaluations.admits(owner, synchronous) {
+            return None;
+        }
+        evaluations.running.push(Evaluation {
             owner,
             depth: 1,
             sync_level: 0,
         });
         0
     };
-    EvaluationScope {
+    Some(EvaluationScope {
         owner,
         outer_level,
         interpreter: None,
         _not_send: core::marker::PhantomData,
+    })
+}
+
+/// The caller is about to park the other CPUs for a system sleep. Wait, for at
+/// most `limit_ms`, until no other task evaluates AML, and let none begin: one
+/// that sleeps in a method on a parked CPU keeps the method's mutex, for which
+/// `_PTS` and `_WAK` would then wait in vain. Linux needs none of this. It
+/// evaluates the platform's methods while every CPU runs.
+///
+/// Call [`cpus_are_parked`] when they are, and [`allow_evaluations`] when they
+/// run again or could not be parked. After an error, which is
+/// [`AmlError::ExecutionLimit`] when the time is up, evaluations are allowed.
+pub fn stop_evaluations(limit_ms: u64) -> Result<(), AmlError> {
+    let owner = execution_owner();
+    {
+        let mut evaluations = EVALUATIONS.lock();
+        if evaluations.closed.is_some() {
+            return Err(AmlError::ExecutionLimit);
+        }
+        evaluations.closed = Some(Closed {
+            owner,
+            cpu: narf_lib::percpu::current_cpu(),
+            draining: true,
+        });
+    }
+    let idle = wait_until(u16::MAX, narf_time::Deadline::after_ms(limit_ms), || {
+        let mut evaluations = EVALUATIONS.lock();
+        // This wait may have moved the caller.
+        if let Some(closed) = evaluations.closed.as_mut() {
+            closed.cpu = narf_lib::percpu::current_cpu();
+        }
+        Ok(evaluations.running.iter().all(|e| e.owner == owner))
+    });
+    if let Err(error) = idle {
+        allow_evaluations();
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// After [`stop_evaluations`]: only the caller's CPU still runs, so its tasks
+/// may evaluate AML again. None of them can end up on a parked one.
+pub fn cpus_are_parked() {
+    if let Some(closed) = EVALUATIONS.lock().closed.as_mut() {
+        closed.draining = false;
+    }
+    released();
+}
+
+/// Undo [`stop_evaluations`]; does nothing without it.
+pub fn allow_evaluations() {
+    let closed = EVALUATIONS.lock().closed.take();
+    if closed.is_some() {
+        released();
     }
 }
 
 impl Drop for EvaluationScope {
     fn drop(&mut self) {
+        let stopping;
         let outermost = {
             let mut evaluations = EVALUATIONS.lock();
-            let Some(index) = evaluations.iter().position(|e| e.owner == self.owner) else {
+            stopping = evaluations.closed.is_some();
+            let running = &mut evaluations.running;
+            let Some(index) = running.iter().position(|e| e.owner == self.owner) else {
                 return;
             };
-            let entry = &mut evaluations[index];
+            let entry = &mut running[index];
             entry.depth -= 1;
             entry.sync_level = self.outer_level;
             if entry.depth != 0 {
                 false
             } else {
-                evaluations.swap_remove(index);
+                running.swap_remove(index);
                 true
             }
         };
@@ -242,7 +384,8 @@ impl Drop for EvaluationScope {
                 }
             }
         }
-        if freed {
+        // `stopping`: a system sleep waits for this evaluation.
+        if freed || stopping {
             released();
         }
         drop(self.interpreter.take());
@@ -255,6 +398,7 @@ pub(crate) fn sync_level() -> u8 {
     let owner = execution_owner();
     EVALUATIONS
         .lock()
+        .running
         .iter()
         .find(|e| e.owner == owner)
         .map_or(0, |e| e.sync_level)
@@ -262,7 +406,8 @@ pub(crate) fn sync_level() -> u8 {
 
 pub(crate) fn set_sync_level(level: u8) {
     let owner = execution_owner();
-    if let Some(entry) = EVALUATIONS.lock().iter_mut().find(|e| e.owner == owner) {
+    let mut evaluations = EVALUATIONS.lock();
+    if let Some(entry) = evaluations.running.iter_mut().find(|e| e.owner == owner) {
         entry.sync_level = level;
     }
 }
@@ -849,7 +994,11 @@ pub fn __reset_for_test() {
     MUTEXES.lock().clear();
     EVENTS.lock().clear();
     HANDLERS.lock().clear();
-    EVALUATIONS.lock().clear();
+    {
+        let mut evaluations = EVALUATIONS.lock();
+        evaluations.running.clear();
+        evaluations.closed = None;
+    }
     NOTIFIES.lock().clear();
 }
 
@@ -1097,3 +1246,7 @@ fn sync_outer_error_releases_all_owned_depths() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("aml/sync", sync_outer_error_releases_all_owned_depths);
+
+#[cfg(feature = "kernel-test")]
+#[path = "sync_stop_tests.rs"]
+mod stop_tests;

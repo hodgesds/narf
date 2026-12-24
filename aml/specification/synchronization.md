@@ -104,6 +104,32 @@ order, before that call returns; ACPICA has `kacpi_notify_wq` run them. What a
 handler's own evaluation notifies joins the same queue. At most 256 run for one
 evaluation.
 
+### 3.4 System sleep (`sync::stop_evaluations`)
+
+NARF evaluates `_PTS`, `_WAK`, `_SST` and the LPS0 `_DSM`s with the other CPUs
+parked, Linux with all of them running. A task that slept inside a method on a
+parked CPU would keep the method's mutex, and the platform methods would wait
+for it in vain. So before the CPUs are parked, `stop_evaluations(limit)` lets no
+other task begin an evaluation and waits until those that run have ended; what
+they call themselves goes on. When the limit passes it gives up, and the system
+sleep fails like one with a busy device. `cpus_are_parked` lets the tasks of the
+remaining CPU evaluate again, since none of them can be moved to a parked one.
+`allow_evaluations` ends it, after the CPUs run again and on each error.
+
+A task that wants to begin meanwhile sleeps, without a limit. One that cannot
+sleep is let in on the CPU that stays, because it is done before that CPU does
+anything else; on another one it spins, and since such a CPU cannot be parked
+the system sleep fails and lets it on.
+
+### 3.5 Mutexes held across a method (`sleep_mutex::SleepMutex`)
+
+For kernel state that a method changes: the count of an ACPI power resource and
+its `_ON` and `_OFF`. A task on its own stack sleeps for it, others poll as in
+§3.2, with the same exception for a task above the holder on one stack; a wait
+ends after a minute. The holder may lock again. Holder and waiters count as
+evaluating AML, so §3.4 waits for them, and the Notify handlers of the holder's
+methods run after it let go.
+
 ## 4. Invariants
 
 An owner is tagged `Task(TaskId)` or `BootCpu(cpu)`; boot IDs cannot collide

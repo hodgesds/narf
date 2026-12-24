@@ -331,8 +331,9 @@ fn call_handler<T>(
 /// Hold the interpreter over one field access: ACPICA's "op_region access
 /// code assumes that the interpreter is locked" (nseval.c), which keeps the
 /// steps of an index/data pair, a bank select or a read-modify-write together.
-fn enter_interpreter() -> Result<crate::interpreter::Entered, FieldAccessError> {
-    crate::interpreter::enter().map_err(|_| FieldAccessError::Timeout)
+/// From outside AML it counts as an evaluation.
+fn enter_interpreter() -> Result<crate::sync::EvaluationScope, FieldAccessError> {
+    crate::sync::evaluation_scope().map_err(|_| FieldAccessError::Timeout)
 }
 
 fn serial_handler(space: RegionSpace) -> Option<(SerialRegionHandler, usize)> {

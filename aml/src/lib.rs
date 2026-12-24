@@ -71,6 +71,7 @@ pub mod resource;
 pub mod serial_bus;
 #[doc(hidden)]
 pub mod serial_bus_fixture;
+pub mod sleep_mutex;
 pub mod sync;
 pub mod table_load;
 pub mod wmi;
