@@ -5,6 +5,7 @@
 //! Exact amdgpu prepare_fb targets, decoded once before any async work.
 //! Placement admission spans target resolution, migration and the commit's
 //! pin handoff; the KMS spinlock is held only for snapshots and commit.
+//! While a GPU reset holds that admission, pins stand in for it.
 use super::*;
 #[cfg(feature = "amdgpu")]
 use crate::amdgpu_gem::{GemObject, GemState};
@@ -206,6 +207,31 @@ impl Request {
             _ => Err(FsError::Unsupported),
         }
     }
+    /// `drm_atomic_crtc_set_property`: setting OUT_FENCE_PTR stores -1 there.
+    /// Before the placement gate is taken, as the store may have to wait for
+    /// its page.
+    fn clear_out_fence(&self, mode: &ModeState, open: u64) -> Result<(), FsError> {
+        let Self::Property {
+            object,
+            kind,
+            prop: CRTC_OUT_FENCE_PTR_PROP_ID,
+            value: value @ 1..,
+        } = self
+        else {
+            return Ok(());
+        };
+        {
+            let c = mode.lock();
+            if !c.is_master(open) {
+                return Err(FsError::PermissionDenied);
+            }
+            if set_property_object(&c, *object, *kind)? != DRM_MODE_OBJECT_CRTC {
+                return Ok(());
+            }
+        }
+        // SAFETY: original checked UAPI output; guarded copy faults cleanly.
+        unsafe { copy_out(*value as usize, &(-1i32).to_le_bytes()) }
+    }
     fn test_only(&self) -> bool {
         matches!(self,Self::Atomic(a) if a.flags & 0x0100 != 0)
     }
@@ -328,19 +354,12 @@ impl Request {
                 prop,
                 value,
             } => {
-                let kind = {
+                {
                     let c = mode.lock();
                     if let Some(a) = admission {
                         a.check(&c)?;
                     }
-                    set_property_object(&c, *object, *kind)?
-                };
-                if kind == DRM_MODE_OBJECT_CRTC
-                    && *prop == CRTC_OUT_FENCE_PTR_PROP_ID
-                    && *value != 0
-                {
-                    // SAFETY: original checked UAPI output; guarded copy faults cleanly.
-                    unsafe { copy_out(*value as usize, &(-1i32).to_le_bytes())? };
+                    set_property_object(&c, *object, *kind)?;
                 }
                 atomic_commit(
                     card,
@@ -587,6 +606,73 @@ impl Targets {
             && same(&self.cursor, &other.cursor)
     }
 }
+/// The targets of a commit, kept in VRAM until it has its own pins: by the
+/// placement gate, or by pins while a GPU reset holds that gate.
+#[cfg(feature = "amdgpu")]
+struct Placed {
+    targets: Targets,
+    _gate: Option<crate::amdgpu_gem::ScanoutPreparation>,
+    _pins: Vec<crate::amdgpu_gem::ScanoutPin>,
+}
+#[cfg(feature = "amdgpu")]
+impl Request {
+    /// Check the request and bring its targets into VRAM. As in Linux a GPU
+    /// reset does not hold up a commit whose buffers are there already. One
+    /// that has to move a buffer waits for the end of the reset.
+    async fn place(
+        &self,
+        nr: u32,
+        card: u32,
+        mode: &ModeState,
+        open: u64,
+        events: Option<&Events>,
+    ) -> Result<Placed, FsError> {
+        use crate::amdgpu_cs::{lock_serving, resetting};
+        let resolve = || -> Result<Targets, FsError> {
+            self.validate(card, mode, open, events)
+                .map_err(|e| note_kms_step(nr, "validate", e))?;
+            let c = mode.lock();
+            if !c.is_master(open) {
+                return Err(note_kms_step(nr, "master", FsError::PermissionDenied));
+            }
+            self.targets(&c)
+                .map_err(|e| note_kms_step(nr, "targets", e))
+        };
+        loop {
+            if resetting(card) {
+                let targets = resolve()?;
+                let pins: Result<Vec<_>, FsError> = targets
+                    .objects()
+                    .iter()
+                    .map(GemObject::pin_scanout)
+                    .collect();
+                if let Ok(pins) = pins {
+                    return Ok(Placed {
+                        targets,
+                        _gate: None,
+                        _pins: pins,
+                    });
+                }
+            }
+            let gate = lock_serving(card)
+                .await
+                .map_err(|e| note_kms_step(nr, "placement-gate", e))?;
+            let targets = resolve()?;
+            match crate::amdgpu_gem::prepare_scanout_locked(gate, targets.objects()).await {
+                Ok(prepared) => {
+                    return Ok(Placed {
+                        targets,
+                        _gate: Some(prepared),
+                        _pins: Vec::new(),
+                    });
+                }
+                // A reset began and stopped the move. Try again after it.
+                Err(_) if resetting(card) => {}
+                Err(e) => return Err(note_kms_step(nr, "prepare-scanout", e)),
+            }
+        }
+    }
+}
 /// Rechecked under the actual synchronous commit's card lock, before any
 /// state/event mutation. Framebuffer ownership controls close cleanup, not
 /// lookup permission for an authorized DRM master.
@@ -669,26 +755,13 @@ pub(crate) async fn dispatch(
             };
             return req.commit(card, &mode, &ctx, events, out, Some(&admission));
         }
-        let gate = crate::amdgpu_gem::lock_placement_live(card)
-            .await
-            .map_err(|e| note_kms_step(nr, "placement-gate", e))?;
-        req.validate(card, &mode, open, events)
-            .map_err(|e| note_kms_step(nr, "validate", e))?;
-        let targets = {
-            let c = mode.lock();
-            if !c.is_master(open) {
-                return Err(note_kms_step(nr, "master", FsError::PermissionDenied));
-            }
-            req.targets(&c)
-                .map_err(|e| note_kms_step(nr, "targets", e))?
-        };
-        let _prepared = crate::amdgpu_gem::prepare_scanout_locked(gate, targets.objects())
-            .await
-            .map_err(|e| note_kms_step(nr, "prepare-scanout", e))?;
+        req.clear_out_fence(&mode, open)
+            .map_err(|e| note_kms_step(nr, "out-fence", e))?;
+        let placed = req.place(nr, card, &mode, open, events).await?;
         let admission = CommitAdmission {
             open,
             request: &req,
-            targets: Some(&targets),
+            targets: Some(&placed.targets),
         };
         req.commit(card, &mode, &ctx, events, out, Some(&admission))
             .map_err(|e| note_kms_step(nr, "commit", e))
