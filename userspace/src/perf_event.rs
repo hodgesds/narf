@@ -2182,9 +2182,7 @@ impl PerfEventFile {
                 break;
             }
         }
-        if self.is_group_leader() {
-            self.group_members.lock().clear();
-        }
+        self.detach_group();
     }
 
     fn is_pinned(&self) -> bool {
@@ -4707,8 +4705,8 @@ fn perf_event_cgroup(cgroup: &Arc<narf_filesystem::cgroupfs::Cgroup>) {
     let path = &path.as_bytes()[..path.len().min(CGROUP_RECORD_PATH_MAX)];
     let task = current_task_id();
     let (pid, tid) = perf_task_identity(task);
-    let cpu = narf_lib::percpu::current_cpu();
     let registry = PERF_EVENT_REGISTRY.lock();
+    let cpu = narf_lib::percpu::current_cpu();
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
         if event.attr.flags & PERF_ATTR_FLAG_CGROUP != 0 && event.takes_sideband(task, cpu) {
             let _ = event.cgroup_record(pid, tid, cgroup.cgroup_id(), path);
@@ -4733,8 +4731,8 @@ pub(crate) fn on_comm(task: u64, comm: &str) {
         return;
     }
     let (pid, tid) = perf_task_identity(task);
-    let cpu = narf_lib::percpu::current_cpu();
     let registry = PERF_EVENT_REGISTRY.lock();
+    let cpu = narf_lib::percpu::current_cpu();
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
         if event.takes_sideband(task, cpu) && event.attr.flags & PERF_ATTR_FLAG_COMM != 0 {
             let _ = event.comm_record(pid, tid, comm, false);
@@ -4787,8 +4785,8 @@ pub(crate) fn on_mmap(task: u64, fd: i32, addr: u64, len: u64, pgoff: u64, prot:
         },
         filename: &filename,
     };
-    let cpu = narf_lib::percpu::current_cpu();
     let registry = PERF_EVENT_REGISTRY.lock();
+    let cpu = narf_lib::percpu::current_cpu();
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
         if event.takes_sideband(task, cpu) {
             let _ = event.mmap_record(&mapping);

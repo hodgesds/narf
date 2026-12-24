@@ -147,10 +147,18 @@ pub(super) fn retire_on(cpu: usize, event: &PerfEventFile, slot: Slot<ArchCounte
         return counted;
     }
     // The CPU is off, or does not answer. Its counter interrupts for no event
-    // from here on, and goes when its mux timer runs next.
-    clear_active_sample(cpu, sample_slot_of(&slot.counter), event);
+    // from here on, and goes when its mux timer runs next. What a sampling
+    // counter counted up to its last overflow is in memory.
+    let sample_slot = sample_slot_of(&slot.counter);
+    let counted = if event.sample_period.load(Ordering::Acquire) != 0 {
+        narf_arch::x86_64::pmu::slot_count(cpu, sample_slot).wrapping_sub(slot.prev)
+    } else {
+        0
+    };
+    event.count_accumulated.fetch_add(counted, Ordering::AcqRel);
+    clear_active_sample(cpu, sample_slot, event);
     abandon_counter(cpu, slot.counter);
-    0
+    counted
 }
 
 /// [`PerfEventFile::retire_slot`] of a counter that `event` had on `cpu`. An
