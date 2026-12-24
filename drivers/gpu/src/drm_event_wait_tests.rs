@@ -252,7 +252,10 @@ kernel_test_in!(
 /// non-blocking file, not an end-of-file read of zero bytes.
 fn drm_render_fd_poll_parks_and_read_would_block() -> TestResult {
     let index = register_card();
-    let Some(render) = DriDir.lookup(&alloc::format!("renderD{}", 128 + index)) else {
+    let Some(render) = DriDir
+        .lookup(&alloc::format!("renderD{}", 128 + index))
+        .and_then(super::open_node)
+    else {
         return TestResult::Fail("could not open the test render node");
     };
     if render.poll_readiness() != 0 {
