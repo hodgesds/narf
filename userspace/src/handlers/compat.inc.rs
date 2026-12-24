@@ -7748,13 +7748,24 @@ pub fn mount_namespace_of(task: u64) -> Option<alloc::sync::Arc<narf_filesystem:
 
 /// Mint the real namespace fd named by `/proc/<pid>/ns/<flavour>` or the
 /// equivalent pidfd ioctl. Mount and cgroup namespaces are bridged here
-/// because their backing objects live outside `userspace::namespaces`.
+/// because their backing objects live outside `userspace::namespaces`. `None`
+/// for a task that has exited: only its PID and user namespaces are left
+/// (`exit_task_namespaces`).
 #[cfg(feature = "container")]
 pub fn namespace_fd_for_task(
     task: u64,
     flavour: crate::namespaces::NsFlavour,
 ) -> Option<alloc::sync::Arc<crate::namespaces::NsFd>> {
     use crate::namespaces::{HeldNs, NsFd, NsFlavour};
+    // Exit marks the task before it gives up its namespaces, so the test
+    // comes after the reference is taken.
+    let subject = crate::task::task_get(task);
+    let gone = || {
+        !matches!(flavour, NsFlavour::Pid | NsFlavour::User)
+            && subject.as_ref().is_some_and(|t| {
+                t.state.load(core::sync::atomic::Ordering::Acquire) == crate::task::TASK_ZOMBIE
+            })
+    };
     let held = match flavour {
         NsFlavour::Mnt => HeldNs::Mnt(
             mount_namespace_of(task).unwrap_or_else(narf_filesystem::initial_mount_ns),
@@ -7779,9 +7790,9 @@ pub fn namespace_fd_for_task(
                 return None;
             }
         }
-        other => return crate::namespaces::ns_fd_for(task, other),
+        other => return crate::namespaces::ns_fd_for(task, other).filter(|_| !gone()),
     };
-    Some(NsFd::new(held))
+    Some(NsFd::new(held)).filter(|_| !gone())
 }
 
 /// `kernel/nscommon.c::may_see_all_namespaces`.

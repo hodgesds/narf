@@ -247,6 +247,13 @@ pub fn list() -> Vec<Arc<dyn WirelessNetIface>> {
         .map(|entry| entry.iface.clone())
         .collect()
 }
+/// Whether netdev `name` belongs to a registered wiphy.
+pub(crate) fn owns_netdev(name: &str) -> bool {
+    REGISTRY
+        .lock()
+        .iter()
+        .any(|entry| entry.control.is_none() && entry.name == name)
+}
 /// One representative per physical radio, preserving legacy order/indices.
 pub fn wiphys() -> Vec<Arc<dyn WirelessNetIface>> {
     let mut ids = Vec::new();

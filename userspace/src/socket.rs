@@ -48,6 +48,7 @@ mod ktls;
 mod netlink_queue;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
+mod rtnl_net;
 mod scm;
 mod send_room;
 mod sockmap;
@@ -1498,6 +1499,10 @@ pub struct SocketFile {
     /// `file_ns_capable(file, &init_user_ns, ...)` half of Linux
     /// `netlink_capable`, which generic netlink's `GENL_ADMIN_PERM` ops use.
     opener_init_net_admin: AtomicBool,
+    /// The opener's credential, for `file_ns_capable` over the network
+    /// namespaces that a request names.
+    #[cfg(feature = "container")]
+    opener_cred: IrqSafeSpinLock<crate::handlers::CapCred>,
     netfilter_admin: IrqSafeSpinLock<Option<narf_net::netfilter::NetfilterAdminHandle>>,
     /// Userspace-to-userspace unicast datagrams, independent of each
     /// protocol's kernel reply queue so sender port IDs remain attributable.
@@ -2673,6 +2678,8 @@ impl SocketFile {
             netlink_controls: IrqSafeSpinLock::new(Vec::new()),
             opener_net_admin: AtomicBool::new(false),
             opener_init_net_admin: AtomicBool::new(false),
+            #[cfg(feature = "container")]
+            opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
             netfilter_admin: IrqSafeSpinLock::new(None),
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
@@ -2734,6 +2741,10 @@ impl SocketFile {
             crate::handlers::task_capable(task, crate::handlers::CAP_NET_ADMIN),
             Ordering::Release,
         );
+        #[cfg(feature = "container")]
+        {
+            *self.opener_cred.lock() = crate::handlers::CapCred::of(task);
+        }
     }
 
     /// `ioctl(fd, SIOCETHTOOL, &ifreq)` — Linux `dev_ioctl` + `dev_ethtool`.
@@ -8910,6 +8921,7 @@ impl SocketFile {
                                 cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
                                 strict_check: self.netlink_strict_check.load(Ordering::Acquire),
                                 net_admin: self.netlink_net_admin(),
+                                nets: Some(&**self),
                             },
                         ) {
                             Ok(out) => out,

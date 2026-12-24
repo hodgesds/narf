@@ -8052,6 +8052,12 @@ impl CapCred {
         })
     }
 
+    /// CAP_NET_ADMIN over the network namespaces that `target` owns.
+    #[cfg(feature = "container")]
+    pub(crate) fn has_net_admin_over(self, target: &crate::namespaces::UserNamespace) -> bool {
+        self.ns_capable(target, CAP_NET_ADMIN)
+    }
+
     #[cfg(feature = "container")]
     fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
         if u64::from(cap) > CAP_LAST_CAP {
