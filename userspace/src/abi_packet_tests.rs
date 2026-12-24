@@ -3035,6 +3035,115 @@ fn smoke_abi_af_xdp_user_umem_and_mmap_rings() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_af_xdp_user_umem_and_mmap_rings);
 
+/// `XDP_UMEM_REG` (`xdp_umem_pin_pages`) takes memory that the caller may
+/// write, all of it, and keeps what is in it. -EFAULT if the first page is not,
+/// -ENOMEM if a later one is not, after which the socket can still have a UMEM.
+fn smoke_abi_af_xdp_umem_is_memory_the_caller_may_write() -> TestResult {
+    const SOL_XDP: u64 = 283;
+    const XDP_UMEM_REG: u64 = 4;
+    const LEN: u64 = 2 * 4096;
+    const PROT_NONE: u64 = 0;
+    const PROT_READ: u64 = 1;
+    const PROT_READ_WRITE: u64 = 3;
+    static UMEM_TEST_AS: IrqSafeSpinLock<Option<alloc::sync::Arc<narf_memory::AddressSpace>>> =
+        IrqSafeSpinLock::new(None);
+    fn lookup_umem_as() -> Option<alloc::sync::Arc<narf_memory::AddressSpace>> {
+        UMEM_TEST_AS.lock().clone()
+    }
+    fn map(prot: u64) -> Result<u64, &'static str> {
+        match sys(Syscall::Mmap, a5(0, LEN, prot, 0x22, (-1i64) as u64, 0)) {
+            Some(addr) if addr > 0 => Ok(addr as u64),
+            _ => Err("mmap failed"),
+        }
+    }
+    fn register(fd: u64, addr: u64) -> Option<i64> {
+        let mut reg = [0u8; 32];
+        reg[0..8].copy_from_slice(&addr.to_ne_bytes());
+        reg[8..16].copy_from_slice(&LEN.to_ne_bytes());
+        reg[16..20].copy_from_slice(&4096u32.to_ne_bytes());
+        setsockopt(fd, SOL_XDP, XDP_UMEM_REG, &reg)
+    }
+    with_setup(|| {
+        // SAFETY: kernel tests run with paging enabled; the new root
+        // inherits only the kernel half and is owned by this fixture.
+        let aspace = match unsafe { narf_memory::AddressSpace::new_for_user() } {
+            Ok(a) => alloc::sync::Arc::new(a),
+            Err(_) => return Err("failed to create user AddressSpace"),
+        };
+        *UMEM_TEST_AS.lock() = Some(aspace.clone());
+        crate::handlers::install_address_space_lookup(lookup_umem_as);
+        let access = |addr: u64, buf: narf_memory::RemoteBuf<'_>| {
+            let access = narf_memory::RemoteAccess {
+                write: matches!(buf, narf_memory::RemoteBuf::Write(_)),
+                force: false,
+                expand_stack: None,
+            };
+            // SAFETY: `aspace` is a live user root and paging is enabled.
+            unsafe { aspace.access_remote(addr, buf, access) }
+        };
+        let res = (|| {
+            let fd = open(44, SOCK_RAW, 0)?;
+            let read_only = map(PROT_READ)?;
+            expect(
+                register(fd, read_only) == Some(EFAULT),
+                "a UMEM the caller may only read is EFAULT",
+            )?;
+            let no_access = map(PROT_NONE)?;
+            expect(
+                register(fd, no_access) == Some(EFAULT),
+                "a UMEM the caller may not read is EFAULT",
+            )?;
+            let half = map(PROT_READ_WRITE)?;
+            expect(
+                sys(Syscall::Munmap, a1(half + 4096, 4096)) == Some(0),
+                "munmap of the second page",
+            )?;
+            expect(
+                register(fd, half) == Some(ENOMEM),
+                "a UMEM with a hole after its first page is ENOMEM",
+            )?;
+
+            // The first page has data, the second was never touched.
+            let whole = map(PROT_READ_WRITE)?;
+            let data = b"written before XDP_UMEM_REG";
+            expect(
+                access(whole + 100, narf_memory::RemoteBuf::Write(data)) == data.len(),
+                "write to the first page",
+            )?;
+            expect(register(fd, whole) == Some(0), "XDP_UMEM_REG")?;
+            let mut first = [0u8; 27];
+            let mut second = [0xffu8; 64];
+            expect(
+                access(whole + 100, narf_memory::RemoteBuf::Read(&mut first)) == first.len()
+                    && access(whole + 4096, narf_memory::RemoteBuf::Read(&mut second))
+                        == second.len(),
+                "read the registered pages",
+            )?;
+            expect(
+                &first == data && second == [0; 64],
+                "registration changed what the pages hold",
+            )?;
+            for (addr, len) in [
+                (read_only, LEN),
+                (no_access, LEN),
+                (half, 4096),
+                (whole, LEN),
+            ] {
+                let _ = sys(Syscall::Munmap, a1(addr, len));
+            }
+            close(fd);
+            Ok(())
+        })();
+        crate::handlers::restore_address_space_lookup(None);
+        *UMEM_TEST_AS.lock() = None;
+        res
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_af_xdp_umem_is_memory_the_caller_may_write
+);
+
 /// A `BPF_PROG_TYPE_SOCKET_FILTER` program in NARF's socket-filter context
 /// (word 2 is `__sk_buff.protocol`): keep 20 bytes of IPv4, drop the rest.
 fn ip_snap20_socket_filter() -> [u8; 48] {
