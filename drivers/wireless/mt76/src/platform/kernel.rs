@@ -113,8 +113,11 @@ pub mod iommu {
         narf_io::iommu::block_device_dma(bdf).map_err(|_| false)
     }
 
-    /// Re-attach a function blocked by an earlier stop to its retained
-    /// default domain. A no-op outside `PerDomain` and when not blocked.
+    /// Attach the function for a new generation. One blocked by an earlier
+    /// stop is re-attached to its retained default domain. One that was
+    /// never attached is blocked too (`IommuHw::block_unattached`) and has
+    /// no domain to return to, so its default domain is created first.
+    /// A no-op outside `PerDomain` and when not blocked.
     /// `Err(true)`: no requester ID; `Err(false)`: the attach was refused.
     pub fn restore(device: &BusDevice) -> Result<(), bool> {
         if !per_domain() {
@@ -123,6 +126,9 @@ pub mod iommu {
         let bdf = bdf(device).ok_or(true)?;
         if !narf_io::iommu::device_dma_blocked(bdf) {
             return Ok(());
+        }
+        if narf_io::iommu::restore_device_dma(bdf) == Err(narf_io::IoError::NotMapped) {
+            narf_bus::dma::configure(device).map_err(|_| false)?;
         }
         narf_io::iommu::restore_device_dma(bdf).map_err(|_| false)
     }
