@@ -85,6 +85,10 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
     /// reads first populates it for all of them.
     async fn ensure_inode(&self) -> Result<Inode, FsError> {
         if let Some(i) = self.inode.get() {
+            if i.mode == 0 && self.inode.is_orphaned() {
+                // The unmount freed it.
+                return Err(FsError::NotFound);
+            }
             return Ok(i);
         }
         let i = self.volume.read_inode(self.ino).await?;
@@ -124,12 +128,27 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
     }
 
-    /// Read every populated `(name, ino)` entry of this directory.
-    async fn read_entries(&self) -> Result<Vec<(String, u32)>, FsError> {
+    /// This directory's inode, to look at its names or change them. One that
+    /// was removed while it is open has none any more (`IS_DEADDIR`).
+    async fn live_dir(&self) -> Result<Inode, FsError> {
         let inode = self.ensure_inode().await?;
         if !inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        if self.inode.is_orphaned() {
+            return Err(FsError::NotFound);
+        }
+        Ok(inode)
+    }
+
+    /// [`Self::live_dir`] of the directory `ino`.
+    async fn other_dir(&self, ino: u32) -> Result<Inode, FsError> {
+        MinixNode::new(self.volume.clone(), ino).live_dir().await
+    }
+
+    /// Read every populated `(name, ino)` entry of this directory.
+    async fn read_entries(&self) -> Result<Vec<(String, u32)>, FsError> {
+        let inode = self.live_dir().await?;
         let bytes = self.volume.read_dir_bytes(&inode).await?;
         let entries = super::dir::DirEntry::decode_all(self.volume.sb.name_len, &bytes);
         Ok(entries
@@ -173,27 +192,25 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         Ok(entries.iter().all(|e| e.name == "." || e.name == ".."))
     }
 
-    /// Drop one link from `ino`: persist the decremented count, or
-    /// release the zones and the inode itself when it reaches zero
-    /// (the `unlink` victim path, shared by rename replacement).
-    /// A replaced directory arrives with `nlinks == 2` (its name and
-    /// its `.`); `extra` accounts for the `.` so the count reaches
-    /// zero exactly when the last name goes.
-    async fn drop_link(&self, ino: u32, extra: u16) -> Result<(), FsError> {
-        let mut victim = self.volume.read_inode(ino).await?;
-        victim.nlinks = victim.nlinks.saturating_sub(1 + extra);
+    /// Drop one link from `ino` (`inode_dec_link_count`), after its name is
+    /// gone. An inode without a link is freed when nobody has it open any
+    /// more. A directory has one name, and is empty: its `.` goes with it.
+    async fn drop_link(&self, ino: u32) -> Result<(), FsError> {
+        let mut victim = self.volume.current_inode(ino).await?;
+        victim.nlinks = if victim.is_dir() {
+            // `shrink_dcache_parent`: a name that was looked up in it holds
+            // its node.
+            let dir = MinixNode::new(self.volume.clone(), ino);
+            drop(narf_filesystem::begin_path_mutation(&dir, &[]));
+            0
+        } else {
+            victim.nlinks.saturating_sub(1)
+        };
+        victim.ctime = Self::now_secs();
+        self.volume.write_inode(ino, &victim).await?;
         if victim.nlinks == 0 {
             self.volume.bump_cache_generation(ino);
-            // Device inodes carry rdev in zone[0], not a data zone;
-            // truncating one would free a zone number that is
-            // really a device number.
-            let ifmt = victim.mode & mode::IFMT;
-            if ifmt != mode::IFCHR && ifmt != mode::IFBLK {
-                self.volume.truncate_inode(&mut victim).await?;
-            }
-            self.volume.free_inode(ino).await?;
-        } else {
-            self.volume.write_inode(ino, &victim).await?;
+            self.volume.orphan_inode(ino, victim).await;
         }
         Ok(())
     }
@@ -333,10 +350,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         if same_dir && old_name == new_name {
             return Ok(());
         }
-        let mut old_dir = self.ensure_inode().await?;
-        if !old_dir.is_dir() {
-            return Err(FsError::InvalidPath);
-        }
+        let _update = self.volume.lock_updates().await;
+        let mut old_dir = self.live_dir().await?;
         let mut old_bytes = self.volume.read_dir_bytes(&old_dir).await?;
         let old_off = find_entry(nl, &old_bytes, old_name).ok_or(FsError::NotFound)?;
         let moved_ino = u32::from(
@@ -349,11 +364,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         let mut new_dir = if same_dir {
             old_dir
         } else {
-            self.volume.read_inode(new_parent).await?
+            self.other_dir(new_parent).await?
         };
-        if !new_dir.is_dir() {
-            return Err(FsError::InvalidPath);
-        }
         let mut new_bytes = if same_dir {
             Vec::new()
         } else {
@@ -375,6 +387,16 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             }
             if victim.is_dir() && !same_dir {
                 self.check_not_own_subtree(victim_ino, self.ino).await?;
+            }
+            // `vfs_rename`: a directory that changes places with another
+            // kind of file takes the link of its `..` along.
+            let gains_link = match (moved.is_dir(), victim.is_dir()) {
+                (true, false) => new_dir.nlinks,
+                (false, true) => old_dir.nlinks,
+                _ => 0,
+            };
+            if !same_dir && gains_link >= self.volume.max_links() {
+                return Err(FsError::TooManyLinks);
             }
             // Swap the two slots' inode numbers; names stay put.
             let victim_off = victim_off.ok_or(FsError::NotFound)?;
@@ -450,6 +472,9 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
         if moved.is_dir() && !same_dir {
             self.check_not_own_subtree(moved_ino, new_parent).await?;
+            if victim_ino.is_none() && new_dir.nlinks >= self.volume.max_links() {
+                return Err(FsError::TooManyLinks);
+            }
         }
 
         // Directory bodies first: the new name exists before the
@@ -494,10 +519,10 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             if victim.is_dir() {
                 // The victim's `.` was its second link; its `..`
                 // also held the target parent's count up.
-                self.drop_link(victim_ino, 1).await?;
+                self.drop_link(victim_ino).await?;
                 self.adjust_dir_nlinks(new_parent, -1).await?;
             } else {
-                self.drop_link(victim_ino, 0).await?;
+                self.drop_link(victim_ino).await?;
             }
         }
         Ok(())
@@ -549,7 +574,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             return Err(FsError::InvalidPath);
         }
         let nl = self.volume.sb.name_len;
-        let old_dir = self.ensure_inode().await?;
+        let _update = self.volume.lock_updates().await;
+        let old_dir = self.live_dir().await?;
         let old_bytes = self.volume.read_dir_bytes(&old_dir).await?;
         let old_off = find_entry(nl, &old_bytes, old_name).ok_or(FsError::NotFound)?;
         let target_ino = u32::from(
@@ -557,18 +583,15 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
                 .ok_or(FsError::NotFound)?
                 .ino,
         );
-        let mut target = self.volume.read_inode(target_ino).await?;
+        let mut target = self.volume.current_inode(target_ino).await?;
         if target.is_dir() {
             return Err(FsError::OperationNotPermitted);
         }
         let mut new_dir = if new_parent == self.ino {
             old_dir
         } else {
-            self.volume.read_inode(new_parent).await?
+            self.other_dir(new_parent).await?
         };
-        if !new_dir.is_dir() {
-            return Err(FsError::InvalidPath);
-        }
         let mut new_bytes = if new_parent == self.ino {
             old_bytes
         } else {
@@ -580,7 +603,10 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         // Count first, then name it: a crash between leaves an
         // unreferenced link count, never a name pointing at an
         // inode a later unlink could free under it.
-        target.nlinks = target.nlinks.checked_add(1).ok_or(FsError::Busy)?;
+        if target.nlinks >= self.volume.max_links() {
+            return Err(FsError::TooManyLinks);
+        }
+        target.nlinks += 1;
         self.volume.write_inode(target_ino, &target).await?;
         self.place_entry(&mut new_bytes, target_ino, new_name);
         self.volume.write_file(&mut new_dir, 0, &new_bytes).await?;
@@ -605,6 +631,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         if uid > u32::from(u16::MAX) || gid > gid_max {
             return Err(FsError::InvalidData);
         }
+        let _update = self.volume.lock_updates().await;
         let mut inode = self.ensure_inode().await?;
         inode.uid = uid as u16;
         inode.gid = gid as u16;
@@ -612,16 +639,17 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             inode.mode &= !0o6000;
         }
         inode.ctime = Self::now_secs();
-        self.store_attrs(inode).await
+        self.volume.write_inode(self.ino, &inode).await
     }
 
     /// `minix_setattr` mode half: replace the low 12 bits, keep
     /// the type bits, stamp `i_ctime`.
     async fn apply_perms(&self, perms: u16) -> Result<(), FsError> {
+        let _update = self.volume.lock_updates().await;
         let mut inode = self.ensure_inode().await?;
         inode.mode = (inode.mode & mode::IFMT) | (perms & 0o7777);
         inode.ctime = Self::now_secs();
-        self.store_attrs(inode).await
+        self.volume.write_inode(self.ino, &inode).await
     }
 
     /// `utimensat` on a whole-second format: store atime/mtime
@@ -637,6 +665,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             let (secs, _) = narf_filesystem::wall_ns_split(ns);
             secs.clamp(0, i64::from(u32::MAX)) as u32
         };
+        let _update = self.volume.lock_updates().await;
         let mut inode = self.ensure_inode().await?;
         if let Some(ns) = atime_ns {
             inode.atime = secs(ns);
@@ -645,17 +674,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             inode.mtime = secs(ns);
         }
         inode.ctime = Self::now_secs();
-        self.store_attrs(inode).await
-    }
-
-    /// Write back an inode whose attributes changed. One that was removed while
-    /// it is open has no slot on disk, and changes for those who hold it.
-    async fn store_attrs(&self, inode: Inode) -> Result<(), FsError> {
-        if !self.inode.is_freed() {
-            self.volume.write_inode(self.ino, &inode).await?;
-        }
-        self.inode.store(inode);
-        Ok(())
+        self.volume.write_inode(self.ino, &inode).await
     }
 
     /// Create a special inode (device/FIFO/socket) named `name`:
@@ -670,10 +689,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(FsError::InvalidPath);
         }
-        let mut dir_inode = self.ensure_inode().await?;
-        if !dir_inode.is_dir() {
-            return Err(FsError::InvalidPath);
-        }
+        let _update = self.volume.lock_updates().await;
+        let mut dir_inode = self.live_dir().await?;
         let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
         if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
             return Err(FsError::AlreadyExists);
@@ -742,8 +759,8 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
         u64::from(self.ino)
     }
 
-    /// The number of a removed file is used again, even while the file is open.
-    /// Its cell is not.
+    /// The number of a removed file is used again after its last close, when
+    /// nothing has this cell any more.
     fn inode_key(&self) -> narf_filesystem::InodeKey {
         narf_filesystem::InodeKey {
             dev: 0,
@@ -765,6 +782,7 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            let _reading = self.volume.lock_reads().await;
             let inode = self.ensure_inode().await?;
             if inode.is_dir() {
                 return Err(FsError::InvalidPath);
@@ -775,6 +793,7 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            let _update = self.volume.lock_updates().await;
             let mut inode = self.ensure_inode().await?;
             if inode.is_dir() {
                 return Err(FsError::InvalidPath);
@@ -805,32 +824,58 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
         Box::pin(async move {
+            let _reading = self.volume.lock_reads().await;
             let inode = self.ensure_inode().await?;
             Ok(self.stat_for(&inode))
         })
     }
 
+    /// `generic_file_fsync`: a write goes to the device before it returns, so
+    /// what is left is the device's cache.
+    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.flush())
+    }
+
+    fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.sync())
+    }
+
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            let update = self.volume.lock_updates().await;
             let mut inode = self.ensure_inode().await?;
             if inode.is_dir() {
                 return Err(FsError::InvalidPath);
             }
             self.volume.bump_cache_generation(self.ino);
-            if len < u64::from(inode.size) {
+            let _update = if len < u64::from(inode.size) {
                 // Publish the new EOF in the cached inode, then revoke
                 // every installed PTE past it before any zone is retired —
                 // the ordering ext2's truncate uses. Without the revoke,
                 // an already-mapped page keeps serving its frame instead
-                // of faulting SIGBUS.
+                // of faulting SIGBUS. The fault or the writeback of such a
+                // page may wait for the lock, so it is let go meanwhile.
+                let old_size = inode.size;
                 let mut published = inode;
                 published.size = len as u32;
                 self.inode.store(published);
-                if let Err(error) = narf_filesystem::unmap_mapping_range(self, len) {
-                    self.inode.store(inode);
+                drop(update);
+                let revoked = narf_filesystem::unmap_mapping_range(self, len);
+                let update = self.volume.lock_updates().await;
+                // The size is still the old one, but for a write that made
+                // the file longer in between.
+                inode = self.ensure_inode().await?;
+                if inode.size <= len as u32 {
+                    inode.size = old_size;
+                }
+                if let Err(error) = revoked {
+                    self.volume.write_inode(self.ino, &inode).await?;
                     return Err(error);
                 }
-            }
+                update
+            } else {
+                update
+            };
             if len == 0 {
                 self.volume.truncate_inode(&mut inode).await?;
             } else if (len as u32) <= inode.size {
@@ -937,8 +982,8 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         u64::from(self.ino)
     }
 
-    /// The number of a removed file is used again, even while the file is open.
-    /// Its cell is not.
+    /// The number of a removed file is used again after its last close, when
+    /// nothing has this cell any more.
     fn inode_key(&self) -> narf_filesystem::InodeKey {
         narf_filesystem::InodeKey {
             dev: 0,
@@ -949,6 +994,14 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         self.attrs()
+    }
+
+    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.flush())
+    }
+
+    fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(self.volume.sync())
     }
 
     /// The directory's on-disk `i_mtime` (V1: `i_time`), whole seconds.
@@ -987,6 +1040,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
+            let _reading = self.volume.lock_reads().await;
             let entries = self.read_entries().await?;
             for (n, ino) in entries {
                 if n == name {
@@ -1007,6 +1061,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
+            let _reading = self.volume.lock_reads().await;
             let entries = self.read_entries().await?;
             for (n, ino) in entries {
                 if n == name {
@@ -1040,6 +1095,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move {
+            let _reading = self.volume.lock_reads().await;
             let entries = self.read_entries().await?;
             let mut out = Vec::new();
             for (i, (name, ino)) in entries.into_iter().enumerate() {
@@ -1072,10 +1128,8 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         max: usize,
     ) -> FsFuture<'a, Vec<narf_filesystem::ReaddirEntry>> {
         Box::pin(async move {
-            let inode = self.ensure_inode().await?;
-            if !inode.is_dir() {
-                return Err(FsError::InvalidPath);
-            }
+            let _reading = self.volume.lock_reads().await;
+            let inode = self.live_dir().await?;
             let nl = self.volume.sb.name_len;
             let entry_sz = nl.entry_size() as u64;
             let from = if pos <= narf_filesystem::DIR_POS_FIRST {
@@ -1111,10 +1165,8 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(FsError::InvalidPath);
             }
-            let mut dir_inode = self.ensure_inode().await?;
-            if !dir_inode.is_dir() {
-                return Err(FsError::InvalidPath);
-            }
+            let _update = self.volume.lock_updates().await;
+            let mut dir_inode = self.live_dir().await?;
             // Refuse duplicate.
             let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
             if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
@@ -1148,13 +1200,14 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(FsError::InvalidPath);
             }
-            let mut dir_inode = self.ensure_inode().await?;
-            if !dir_inode.is_dir() {
-                return Err(FsError::InvalidPath);
-            }
+            let _update = self.volume.lock_updates().await;
+            let mut dir_inode = self.live_dir().await?;
             let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
             if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
                 return Err(FsError::Busy);
+            }
+            if dir_inode.nlinks >= self.volume.max_links() {
+                return Err(FsError::TooManyLinks);
             }
             let new_ino = self.volume.alloc_inode().await?;
             let mut child_inode = Inode::new_directory(0o755, dir_inode.mtime);
@@ -1200,40 +1253,24 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if name == "." || name == ".." || name.is_empty() {
                 return Err(FsError::InvalidPath);
             }
-            let mut dir_inode = self.ensure_inode().await?;
+            let _update = self.volume.lock_updates().await;
+            let mut dir_inode = self.live_dir().await?;
             let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
             let off = find_entry(self.volume.sb.name_len, &bytes, name).ok_or(FsError::NotFound)?;
             let entry = MxDirEntry::decode(self.volume.sb.name_len, &bytes, off)
                 .ok_or(FsError::NotFound)?;
-            let mut victim = self.volume.read_inode(entry.ino as u32).await?;
-            if victim.is_dir() {
+            if self.volume.read_inode(entry.ino as u32).await?.is_dir() {
                 return Err(FsError::InvalidPath);
             }
-            victim.nlinks = victim.nlinks.saturating_sub(1);
-            if victim.nlinks == 0 {
-                // The inode's zones are about to be released under
-                // any node still holding the file open: its retained
-                // cache pages no longer describe what a read through
-                // that node would return.
-                self.volume.bump_cache_generation(entry.ino as u32);
-                // Device inodes carry rdev in zone[0] (see
-                // `drop_link`); never truncate those.
-                let ifmt = victim.mode & mode::IFMT;
-                if ifmt != mode::IFCHR && ifmt != mode::IFBLK {
-                    self.volume.truncate_inode(&mut victim).await?;
-                }
-                self.volume.free_inode(entry.ino as u32).await?;
-            } else {
-                self.volume.write_inode(entry.ino as u32, &victim).await?;
-            }
-            // Clear directory slot in place. We don't compact — Linux
-            // doesn't either; future inserts reuse the hole.
+            // `minix_delete_entry`, before the inode loses its link: a name
+            // must never lead to an inode that is free. The slot is
+            // cleared in place. We don't compact — Linux doesn't
+            // either; future inserts reuse the hole.
             clear_entry(self.volume.sb.name_len, &mut bytes, off);
             // Rewrite the directory body up to its original size.
             self.volume.write_file(&mut dir_inode, 0, &bytes).await?;
             self.volume.write_inode(self.ino, &dir_inode).await?;
-            self.inode.store(dir_inode);
-            Ok(())
+            self.drop_link(entry.ino as u32).await
         })
     }
 
@@ -1243,12 +1280,13 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if name == "." || name == ".." || name.is_empty() {
                 return Err(FsError::InvalidPath);
             }
-            let mut dir_inode = self.ensure_inode().await?;
+            let _update = self.volume.lock_updates().await;
+            let mut dir_inode = self.live_dir().await?;
             let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
             let off = find_entry(self.volume.sb.name_len, &bytes, name).ok_or(FsError::NotFound)?;
             let entry = MxDirEntry::decode(self.volume.sb.name_len, &bytes, off)
                 .ok_or(FsError::NotFound)?;
-            let mut victim = self.volume.read_inode(entry.ino as u32).await?;
+            let victim = self.volume.read_inode(entry.ino as u32).await?;
             if !victim.is_dir() {
                 return Err(FsError::InvalidPath);
             }
@@ -1262,14 +1300,11 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if user_count != 0 {
                 return Err(FsError::Busy);
             }
-            self.volume.truncate_inode(&mut victim).await?;
-            self.volume.free_inode(entry.ino as u32).await?;
             clear_entry(self.volume.sb.name_len, &mut bytes, off);
             self.volume.write_file(&mut dir_inode, 0, &bytes).await?;
             dir_inode.nlinks = dir_inode.nlinks.saturating_sub(1);
             self.volume.write_inode(self.ino, &dir_inode).await?;
-            self.inode.store(dir_inode);
-            Ok(())
+            self.drop_link(entry.ino as u32).await
         })
     }
 
@@ -1279,10 +1314,8 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(FsError::InvalidPath);
             }
-            let mut dir_inode = self.ensure_inode().await?;
-            if !dir_inode.is_dir() {
-                return Err(FsError::InvalidPath);
-            }
+            let _update = self.volume.lock_updates().await;
+            let mut dir_inode = self.live_dir().await?;
             let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
             if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
                 return Err(FsError::Busy);
