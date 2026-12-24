@@ -686,6 +686,37 @@ fn smoke_bond_tagged_frame_reaches_vlan() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_tagged_frame_reaches_vlan);
 
+/// `check_vlan_id` comes before the exact delivery of a backup slave's frame:
+/// a socket bound to the slave sees a VLAN id that no device takes as
+/// PACKET_OTHERHOST, an untagged and a priority-tagged frame as PACKET_HOST.
+fn smoke_bond_backup_slave_socket_packet_type() -> TestResult {
+    use crate::raw_sock::{PacketSock, PACKET_HOST, PACKET_OTHERHOST, SOCK_RAW};
+    let sock = PacketSock::create(0, SOCK_RAW, 0, 212_992);
+    let r = (|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        crate::tcp_stack::init();
+        let index = iface::ifindex_of(S1).ok_or("s1 gone")?;
+        sock.bind(None, index as i32, 0x0800u16.to_be())
+            .map_err(|_| "bind")?;
+        let plain = frame(mac_of(S1));
+        for (mut f, want) in [
+            (plain.clone(), PACKET_HOST),
+            (crate::vlan_reinsert(&plain, 200), PACKET_OTHERHOST),
+            (crate::vlan_reinsert(&plain, 0), PACKET_HOST),
+        ] {
+            crate::tcp_stack::rx_handler(S1, &mut f);
+            if sock.recv(false).map(|r| r.pkttype) != Ok(want) {
+                return Err("wrong packet type on a backup slave");
+            }
+        }
+        Ok(())
+    })();
+    sock.release();
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_backup_slave_socket_packet_type);
+
 /// The up and down delays count rounds of the monitor
 /// (`bond_miimon_inspect`), rounded down to its interval.
 fn smoke_bond_updelay_downdelay() -> TestResult {

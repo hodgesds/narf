@@ -2953,7 +2953,9 @@ and the recorded queue. In Linux's order:
 - `skb->dev->rx_handler` (`iface::run_rx_handler`, MACsec) after
   `vlan_do_receive` found no VLAN device and before `check_vlan_id` (Linux's
   order): consumed stops, a window passed on
-  becomes the frame.
+  becomes the frame, and after `RxHandlerResult::Exact` the frame goes
+  through `check_vlan_id` like any other and then only to hooks bound to a
+  device (`deliver_exact`).
 - The protocol-specific hooks (`raw_sock::deliver_ptype_base(dev, orig,
   skb)`: unbound hooks, hooks bound to `orig_dev` and to `skb->dev`;
   `PACKET_ORIGDEV` reports `orig_dev` as `sll_ifindex`).
