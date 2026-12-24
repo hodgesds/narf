@@ -277,6 +277,134 @@ fn smoke_connect_leaves_out_bound_ports() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_connect_leaves_out_bound_ports);
 
+/// A connection from a port that was bound keeps other connections off it,
+/// whoever they go to, until nothing is left of it. One from a port that
+/// connect() chose does not.
+fn smoke_connect_leaves_out_ports_of_bound_connections() -> TestResult {
+    use crate::tcp::port_users;
+    let local = [10, 0, 91, 1];
+    let peer = reset("tcp-rob-inherit", local);
+    let connect = |rport, local_port| {
+        let options = tcp_core::ConnectOptions {
+            local_port,
+            port_range: 41010 | (41011 << 16),
+            ..Default::default()
+        };
+        tcp_core::connect_start_in(0, peer, rport, options)
+    };
+    let port_of = |id| tcp_core::endpoints(id).map(|(_, port, _, _)| port);
+    let Ok(bound) = connect(80, 41010) else {
+        return TestResult::Fail("connect from a bound port failed");
+    };
+    let others = [connect(81, 0), connect(82, 0)];
+    let ports = others.map(|id| id.ok().and_then(port_of));
+    let held = port_users::is_bound(0, 41010) && !port_users::is_bound(0, 41011);
+    let mut users = 0;
+    let _ = port_users::any(0, 41011, |_| {
+        users += 1;
+        false
+    });
+    tcp_core::remove_tcb(bound);
+    let freed = !port_users::is_bound(0, 41010);
+    for id in others.into_iter().flatten() {
+        tcp_core::remove_tcb(id);
+    }
+    if ports != [Some(41011); 2] {
+        return TestResult::Fail("connect took the port of a bound connection");
+    }
+    if !held || users != 2 {
+        return TestResult::Fail("the connections do not have their ports");
+    }
+    if !freed || port_users::any(0, 41011, |_| true) {
+        return TestResult::Fail("a connection that is gone has its port");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_connect_leaves_out_ports_of_bound_connections
+);
+
+/// `__inet_inherit_port`: a connection that a listener accepted has its port as
+/// one that was bound, and shares it with whom the listener does.
+fn smoke_accepted_connection_has_the_port_of_its_listener() -> TestResult {
+    use crate::tcp::port_users::{self, LocalAddr, PortSharing};
+    let local = [10, 0, 90, 1];
+    let peer = reset("tcp-rob-share", local);
+    let Ok(listener) = listen(local, 7_796, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    let sharing = PortSharing {
+        reuseaddr: true,
+        ..PortSharing::default()
+    };
+    let shared = tcp_core::set_port_sharing(listener, sharing).is_ok();
+    let before = port_users::is_bound(0, 7_796);
+    inject(syn(local, 7_796, peer, 40_110, 1_000));
+    let bound = port_users::is_bound(0, 7_796) && port_users::all_reuse_address(0, 7_796);
+    let mut children = Vec::new();
+    let _ = port_users::any(0, 7_796, |user| {
+        children.push((user.addr, user.sharing));
+        false
+    });
+    tcp_core::remove_tcb(listener);
+    if !shared || before || !bound || children != [(LocalAddr::V4(local), sharing)] {
+        return TestResult::Fail("a passive connection does not have its listener's port");
+    }
+    if port_users::is_bound(0, 7_796) || port_users::any(0, 7_796, |_| true) {
+        return TestResult::Fail("a connection that ended with its listener has the port");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_accepted_connection_has_the_port_of_its_listener
+);
+
+/// SO_REUSEADDR of the connections of a port counts as each has it now, and an
+/// orphan in FIN-WAIT-2 is one that is waiting (`tcp_time_wait`).
+fn smoke_port_users_follow_their_connections() -> TestResult {
+    use crate::tcp::port_users::{self, PortSharing};
+    let local = [10, 0, 89, 1];
+    let peer = reset("tcp-rob-users", local);
+    let ids = [80, 81].map(|rport| established(local, 40_120, peer, rport));
+    let set = |id, reuseaddr| {
+        let sharing = PortSharing {
+            reuseaddr,
+            ..PortSharing::default()
+        };
+        let _ = tcp_core::set_port_sharing(id, sharing);
+        port_users::all_reuse_address(0, 40_120)
+    };
+    let steps = [
+        port_users::all_reuse_address(0, 40_120),
+        set(ids[0], true),
+        set(ids[1], true),
+        set(ids[1], true),
+        set(ids[0], false),
+    ];
+    if steps != [false, false, true, true, false] {
+        return TestResult::Fail("SO_REUSEADDR of a port is not that of its connections");
+    }
+    tcp_core::remove_tcb(ids[0]);
+    if !port_users::all_reuse_address(0, 40_120) {
+        return TestResult::Fail("a connection that is gone keeps others off its port");
+    }
+    let waiting = || port_users::any(0, 40_120, |user| user.time_wait);
+    let before = waiting();
+    __with_tcb_mut(ids[1], |t| {
+        t.state = TcpState::FinWait2;
+        t.orphan = true;
+    });
+    let after = waiting();
+    tcp_core::remove_tcb(ids[1]);
+    if before || !after {
+        return TestResult::Fail("an orphan in FIN-WAIT-2 is not one that waits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_port_users_follow_their_connections);
+
 // ── MSS and options ─────────────────────────────────────────────────────
 
 /// With timestamps negotiated every data segment carries 12 option bytes,

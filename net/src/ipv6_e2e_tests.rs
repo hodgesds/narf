@@ -2984,6 +2984,12 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
     let Ok(listener) = crate::tcp::core::listen6_in(0, local, TCP6_PORT, 4) else {
         return TestResult::Fail("setup: listen failed");
     };
+    // What the connection shares its port by, from its listener.
+    let sharing = crate::tcp::port_users::PortSharing {
+        reuseaddr: true,
+        ..Default::default()
+    };
+    let _ = crate::tcp::core::set_port_sharing(listener, sharing);
     // Inject one segment; the `(flags, sequence)` of each one sent back.
     let exchange = |seq, ack, flags| -> Vec<(u8, u32)> {
         let packet = tcp6_packet(peer, local, 51_301, seq, ack, flags);
@@ -3023,6 +3029,13 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
         let _ = exchange(101, iss.wrapping_add(1), FLAG_ACK);
         if !crate::tcp::core::listen_has_pending(listener) {
             return TestResult::Fail("the exact acknowledgement did not complete the handshake");
+        }
+        let addr = crate::tcp::port_users::LocalAddr::V6(local);
+        let has_port = crate::tcp::port_users::any(0, TCP6_PORT, |user| {
+            user.addr == addr && user.sharing == sharing
+        });
+        if !has_port || !crate::tcp::port_users::is_bound(0, TCP6_PORT) {
+            return TestResult::Fail("a passive connection does not have its listener's port");
         }
         TestResult::Pass
     })();

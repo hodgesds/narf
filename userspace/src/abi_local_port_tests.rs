@@ -592,3 +592,200 @@ kernel_test_in!(
     "syscall_abi/local_ports",
     smoke_abi_privileged_ports_belong_to_the_namespaces_root
 );
+
+/// `inet_bind_bucket`: a port is held for as long as a connection has it. The
+/// ones a closed listener has accepted and one in TIME-WAIT keep bind() off,
+/// unless both sides set SO_REUSEADDR.
+fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
+    use narf_net::tcp::core as tcp_core;
+    use narf_net::tcp::port_users::PortSharing;
+    use narf_net::tcp::state_machine::TcpState;
+    with_setup(|| {
+        for (family, port) in [(AF_INET, 43100), (AF_INET6, 43101)] {
+            let mut sockets = Sockets::default();
+            let server = sockets.with_option(family, SOL_SOCKET, SO_REUSEADDR)?;
+            if bind(server, family, port) != Some(0)
+                || call(Syscall::SocketListen.raw(), a1(server, 1)) != Some(0)
+            {
+                return Err("cannot listen");
+            }
+            if sockets.connected(family, port)?.is_err() {
+                return Err("connect() failed");
+            }
+            let accepted = match call(Syscall::SocketAccept.raw(), a2(server, 0, 0)) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("accept() failed"),
+            };
+            if call(Syscall::Close.raw(), a0(server)) != Some(0) {
+                return Err("close() failed");
+            }
+            sockets.0.retain(|fd| *fd != server);
+            let plain = sockets.open(family, SOCK_STREAM)?;
+            let reusing = sockets.with_option(family, SOL_SOCKET, SO_REUSEADDR)?;
+            let while_connected = [bind(plain, family, port), bind(reusing, family, port)];
+            let _ = call(Syscall::Close.raw(), a0(accepted));
+            if while_connected != [Some(EADDRINUSE), Some(0)] {
+                return Err("an accepted connection does not hold the listener's port");
+            }
+        }
+
+        let peer = [192, 0, 2, 1];
+        let id = tcp_core::__install_test_tcb(
+            LOOPBACK.to_be_bytes(),
+            43102,
+            peer,
+            80,
+            TcpState::TimeWait,
+        );
+        let result = (|| -> Result<(), &'static str> {
+            let mut sockets = Sockets::default();
+            let fd = sockets.with_option(AF_INET, SOL_SOCKET, SO_REUSEADDR)?;
+            if bind(fd, AF_INET, 43102) != Some(EADDRINUSE) {
+                return Err("bind() did not see a connection in TIME-WAIT");
+            }
+            let sharing = PortSharing {
+                reuseaddr: true,
+                ..PortSharing::default()
+            };
+            if tcp_core::set_port_sharing(id, sharing).is_err()
+                || bind(fd, AF_INET, 43102) != Some(0)
+            {
+                return Err("SO_REUSEADDR does not share the port of a connection");
+            }
+            // SO_REUSEPORT needs one uid, but in TIME-WAIT nobody has it any more.
+            let sharing = PortSharing {
+                reuseport: true,
+                uid: 12345,
+                ..PortSharing::default()
+            };
+            let _ = tcp_core::set_port_sharing(id, sharing);
+            drop(core::mem::take(&mut sockets));
+            for (state, expected) in [(TcpState::Established, EADDRINUSE), (TcpState::TimeWait, 0)]
+            {
+                let _ = tcp_core::__with_tcb_mut(id, |t| t.state = state);
+                let fd = sockets.with_option(AF_INET, SOL_SOCKET, SO_REUSEPORT)?;
+                if bind(fd, AF_INET, 43102) != Some(expected) {
+                    return Err("SO_REUSEPORT with another uid's connection went wrong");
+                }
+            }
+            Ok(())
+        })();
+        tcp_core::remove_tcb(id);
+        result?;
+        let mut sockets = Sockets::default();
+        if sockets.bound(AF_INET, SOCK_STREAM, 43102)? != 43102 {
+            return Err("a connection that is gone holds its port");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/local_ports",
+    smoke_abi_tcp_connections_hold_their_port
+);
+
+/// `inet_csk_find_open_port`: bind() to port 0 gives no port that a connection
+/// has, to `[::]` also none of an IPv4 connection.
+fn smoke_abi_bind_to_port_0_passes_over_connections() -> TestResult {
+    use narf_net::tcp::core as tcp_core;
+    use narf_net::tcp::state_machine::TcpState;
+    with_setup(|| {
+        with_sysctl(RANGE, "43110 43111\n", || {
+            // The port that the walk comes to first.
+            let id = tcp_core::__install_test_tcb(
+                LOOPBACK.to_be_bytes(),
+                43111,
+                [192, 0, 2, 1],
+                80,
+                TcpState::Established,
+            );
+            let mut any = loopback(AF_INET6, 0);
+            any[23] = 0;
+            let result = [(AF_INET, loopback(AF_INET, 0)), (AF_INET6, any)]
+                .into_iter()
+                .try_for_each(|(family, addr)| {
+                    let mut sockets = Sockets::default();
+                    let fd = sockets.open(family, SOCK_STREAM)?;
+                    let args = a2(fd, addr.as_ptr() as u64, addr.len() as u64);
+                    if call(Syscall::SocketBind.raw(), args) != Some(0) || port_of(fd)? != 43110 {
+                        return Err("bind() to port 0 gave the port of a connection");
+                    }
+                    Ok(())
+                });
+            tcp_core::remove_tcb(id);
+            result
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/local_ports",
+    smoke_abi_bind_to_port_0_passes_over_connections
+);
+
+/// `inet_csk_listen_start` asks for the port as bind() does: a socket that
+/// stopped listening may not start again while a connection it accepted is open,
+/// unless both have SO_REUSEADDR, which the connection has from it.
+fn smoke_abi_listen_again_asks_for_the_port() -> TestResult {
+    const SHUT_RDWR: u64 = 2;
+    with_setup(|| {
+        for (family, port) in [(AF_INET, 43112), (AF_INET6, 43114)] {
+            for (reuseaddr, port, expected) in [(false, port, EADDRINUSE), (true, port + 1, 0)] {
+                let mut sockets = Sockets::default();
+                let server = if reuseaddr {
+                    sockets.with_option(family, SOL_SOCKET, SO_REUSEADDR)?
+                } else {
+                    sockets.open(family, SOCK_STREAM)?
+                };
+                let listen = || call(Syscall::SocketListen.raw(), a1(server, 1));
+                if bind(server, family, port) != Some(0) || listen() != Some(0) {
+                    return Err("cannot listen");
+                }
+                if sockets.connected(family, port)?.is_err() {
+                    return Err("connect() failed");
+                }
+                match call(Syscall::SocketAccept.raw(), a2(server, 0, 0)) {
+                    Some(fd) if fd >= 0 => sockets.0.push(fd as u64),
+                    _ => return Err("accept() failed"),
+                }
+                if call(Syscall::SocketShutdown.raw(), a1(server, SHUT_RDWR)) != Some(0) {
+                    return Err("shutdown() of a listener failed");
+                }
+                if listen() != Some(expected) {
+                    return Err("listen() did not ask for the port like bind()");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/local_ports",
+    smoke_abi_listen_again_asks_for_the_port
+);
+
+/// `inet_csk_listen_start`: of the sockets that share a port by SO_REUSEADDR
+/// one may listen.
+fn smoke_abi_one_of_the_sharing_sockets_may_listen() -> TestResult {
+    with_setup(|| {
+        for (family, port) in [(AF_INET, 43105), (AF_INET6, 43106)] {
+            let mut sockets = Sockets::default();
+            let mut reusing = || sockets.with_option(family, SOL_SOCKET, SO_REUSEADDR);
+            let (first, second) = (reusing()?, reusing()?);
+            if bind(first, family, port) != Some(0) || bind(second, family, port) != Some(0) {
+                return Err("SO_REUSEADDR does not share a port");
+            }
+            let listen = |fd| call(Syscall::SocketListen.raw(), a1(fd, 1));
+            if listen(first) != Some(0) || listen(second) != Some(EADDRINUSE) {
+                return Err("two sockets listen on one port");
+            }
+            if listen(first) != Some(0) {
+                return Err("a listening socket may not set its backlog again");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/local_ports",
+    smoke_abi_one_of_the_sharing_sockets_may_listen
+);

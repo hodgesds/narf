@@ -4295,7 +4295,13 @@ to. `bind` is `EADDRINUSE` when another socket of the family has the port, an
 address that overlaps and a compatible device, unless both set `SO_REUSEPORT`
 and have one uid, or both set `SO_REUSEADDR` and the other one does not listen
 (`inet_bind_conflict`). With `IP_BIND_ADDRESS_NO_PORT`, `bind` to port 0 takes
-the address alone, and `connect` or `listen` the port.
+the address alone, and `connect` or `listen` the port. Connections count like
+sockets that do not listen, for as long as they have the port: the ones a closed
+listener has accepted, the ones `connect` gave a port, and those in TIME-WAIT,
+whose uid no longer matters. `listen` asks for the port once more by the same
+rule (`inet_csk_listen_start`): it is `EADDRINUSE` when another socket that
+shares the port by `SO_REUSEADDR` listens already, or after `shutdown` while a
+connection that the socket accepted is open and does not set `SO_REUSEADDR`.
 
 `/proc/sys/net/ipv4/{ip_local_port_range, ip_local_reserved_ports,
 ip_unprivileged_port_start, ip_autobind_reuse}` (`local_port_files.rs`) are

@@ -2467,6 +2467,7 @@ impl SocketFile {
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
         crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
+        self.tcp_share_port(id);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
         let opts = self.options.lock();
         for (name, value) in tcb_int_options(&opts) {
@@ -12586,6 +12587,7 @@ impl SocketFile {
                                 oif,
                                 priority,
                                 mark,
+                                port_sharing: self.tcp_port_sharing(),
                                 ..Default::default()
                             };
                             // `tcp_v4_connect` sends the SYN and returns; the
@@ -12666,6 +12668,7 @@ impl SocketFile {
                         local_port: port,
                     };
                 }
+                server_end.tcp_inherit_port(&listener, TcpAddr::V4(dst_ip), port);
                 {
                     let mut lst = listener.state.lock();
                     if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
@@ -14091,6 +14094,7 @@ impl SocketFile {
                             local_addr6: bound.map(|(addr, _)| addr),
                             local_port: bound.map_or(0, |(_, port)| port),
                             port_range,
+                            port_sharing: self.tcp_port_sharing(),
                             ..Default::default()
                         };
                         match narf_net::tcp_stack::connect6_start_in(
@@ -14167,6 +14171,7 @@ impl SocketFile {
                         local_port: port,
                     };
                 }
+                server_end.tcp_inherit_port(&listener, TcpAddr::V6(dst_ip), port);
                 {
                     let mut lst = listener.state.lock();
                     if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0

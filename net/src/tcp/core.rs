@@ -71,6 +71,7 @@ use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
     DEFAULT_WSCALE, MIN_MSS,
 };
+use super::port_users::{self, PortSharing};
 use super::retransmit::{OutSeg, RttEstimator};
 
 // ── RX→TX in-guest latency instrument (boot flag `rxtx_hist`) ───────────
@@ -241,6 +242,11 @@ pub struct Tcb {
     pub priority: u32,
     /// `sk->sk_mark` (SO_MARK): fwmark policy routing for egress.
     pub mark: u32,
+    /// Who may be bound to the local port beside this connection.
+    pub port_sharing: PortSharing,
+    /// The local port came from a bind(), this connection's or its
+    /// listener's.
+    pub port_bound: bool,
     /// `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE`): the ceiling on
     /// the pacing rate, `u64::MAX` when unset. Inherited by a passive
     /// child from its listener (`sk_clone_lock`).
@@ -1180,6 +1186,8 @@ impl Tcb {
             oif: 0,
             priority: 0,
             mark: 0,
+            port_sharing: PortSharing::default(),
+            port_bound: false,
             max_pacing_rate: u64::MAX,
             pacing_rate: u64::MAX,
             wstamp_ns: 0,
@@ -1643,6 +1651,7 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
         tcb.local_addr6,
         tcb.local_port,
     ));
+    let port_user = (!is_listen).then_some((tcb.net_ns_id, tcb.local_port, tcb.port_bound));
     let listen_k =
         (is_listen && !tcb.is_ipv6).then_some((tcb.net_ns_id, tcb.local_addr, tcb.local_port));
     let listen_k6 =
@@ -1654,6 +1663,11 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
         let mut t = arc.lock();
         t.timer.set_owner(Arc::as_ptr(&arc));
         t.tcp_timer_reduce();
+    }
+    // Before the table: whoever finds the connection there may remove it, and
+    // then from here too.
+    if let Some((ns, port, bound)) = port_user {
+        port_users::insert(ns, port, id, bound, &arc);
     }
     {
         let mut g = TCB_TABLE[tcb_shard(id)].lock();
@@ -1759,7 +1773,11 @@ fn pick_local_port4(
         local,
         remote,
         rport,
-        |port| bound.contains(port) || local_port4_in_use(net_ns_id, local, remote, rport, port),
+        |port| {
+            bound.contains(port)
+                || port_users::is_bound(net_ns_id, port)
+                || local_port4_in_use(net_ns_id, local, remote, rport, port)
+        },
     )
 }
 
@@ -1835,6 +1853,7 @@ fn pick_local_port6(
         rport,
         |port| {
             bound.contains(port)
+                || port_users::is_bound(net_ns_id, port)
                 || conn_index6_lookup((net_ns_id, remote, rport, local, port)).is_some()
                 || !listen_index6_group(net_ns_id, local, port).is_empty()
         },
@@ -2037,6 +2056,9 @@ pub fn remove_tcb(id: u32) {
                 t.remote_port,
             )
         };
+        if !is_listen {
+            port_users::remove(ns, lp, id);
+        }
         if is_listen && ipv6 {
             listen_index6_remove(ns, la6, lp, &arc);
         } else if is_listen {
@@ -2195,6 +2217,7 @@ pub fn release(id: u32) {
 /// Test-only: drop every TCB.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    port_users::clear();
     if let Some(m) = TOMBSTONES.lock().as_mut() {
         m.clear();
     }
@@ -2696,6 +2719,8 @@ pub struct ConnectOptions {
     pub priority: u32,
     /// `sk->sk_mark` (SO_MARK) of the connecting socket.
     pub mark: u32,
+    /// Who may be bound to the local port beside the connection.
+    pub port_sharing: PortSharing,
 }
 
 impl Default for ConnectOptions {
@@ -2709,6 +2734,7 @@ impl Default for ConnectOptions {
             oif: 0,
             priority: 0,
             mark: 0,
+            port_sharing: PortSharing::default(),
         }
     }
 }
@@ -2820,6 +2846,8 @@ pub fn connect_start_in(
         tcb.nexthop = nexthop;
         tcb.oif = options.oif;
         tcb.priority = options.priority;
+        tcb.port_bound = options.local_port != 0;
+        tcb.port_sharing = options.port_sharing;
         tcb.egress = Some(iface.into());
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
@@ -3131,6 +3159,8 @@ pub fn connect6_start_in(
         )
         .with_net_ns(net_ns_id);
         tcb.priority = options.priority;
+        tcb.port_bound = options.local_port != 0;
+        tcb.port_sharing = options.port_sharing;
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
         break install_tcb(tcb);
@@ -4197,6 +4227,18 @@ fn tcb_skb_info(t: &Tcb) -> crate::iface::TxSkbInfo {
 pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
     arc.lock().priority = priority;
+    Ok(())
+}
+
+/// SO_REUSEADDR, SO_REUSEPORT and the owner of a connection or a listener:
+/// who may be bound to its port beside it.
+pub fn set_port_sharing(id: u32, sharing: PortSharing) -> Result<(), ()> {
+    let arc = lookup_tcb(id).ok_or(())?;
+    let mut t = arc.lock();
+    t.port_sharing = sharing;
+    if t.state != TcpState::Listen {
+        port_users::set_reuseaddr(t.net_ns_id, t.local_port, id, sharing.reuseaddr);
+    }
     Ok(())
 }
 
@@ -6330,13 +6372,14 @@ fn accept_into_listen(
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
     // (RFC 9293 §3.10.7.2); anything else is silently dropped.
-    let (oif, net_ns_id, priority, max_pacing_rate) = {
+    let (oif, net_ns_id, priority, max_pacing_rate, port_sharing) = {
         let listener = listen_arc.lock();
         (
             listener.oif,
             listener.net_ns_id,
             listener.priority,
             listener.max_pacing_rate,
+            listener.port_sharing,
         )
     };
     if hdr.flags & FLAG_SYN == 0 {
@@ -6376,6 +6419,9 @@ fn accept_into_listen(
     child.nexthop = nexthop;
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
+    // `__inet_inherit_port`.
+    child.port_sharing = port_sharing;
+    child.port_bound = true;
     child.oif = oif;
     child.egress = Some(dev.into());
     child.parent_listener = Some(parent_listener);
@@ -6425,9 +6471,15 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let (oif, net_ns_id, priority, max_pacing_rate) = {
+    let (oif, net_ns_id, priority, max_pacing_rate, port_sharing) = {
         let l = listen_arc.lock();
-        (l.oif, l.net_ns_id, l.priority, l.max_pacing_rate)
+        (
+            l.oif,
+            l.net_ns_id,
+            l.priority,
+            l.max_pacing_rate,
+            l.port_sharing,
+        )
     };
     let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
     let (iface_name, neighbor) = match next_hop {
@@ -6449,6 +6501,9 @@ fn accept_into_listen6(
     child.oif = oif;
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
+    // `__inet_inherit_port`.
+    child.port_sharing = port_sharing;
+    child.port_bound = true;
     child.parent_listener = Some(parent_listener);
     child.in_syn_queue = true;
     child.state = TcpState::SynReceived;

@@ -2069,6 +2069,12 @@ none, 1024, 0) and picks every port the kernel hands out, for IPv4 and IPv6.
   default) lets sockets with `SO_REUSEADDR` that do not listen share one.
 - `udp_port`: from a random port on in random odd steps (`udp_lib_get_port`).
 A bound address and port are kept by an active open of either family.
+`tcp::port_users` has every connection by its local port until nothing is left
+of it, TIME-WAIT included, with what decides who may share the port
+(`tcp::core::set_port_sharing`, inherited from a listener). `any` is the walk of
+`inet_csk_bind_conflict` for a `bind` above this stack, which
+`all_reuse_address` spares one that sets `SO_REUSEADDR`; `is_bound` keeps an
+active open off a port that a `bind` took, also after the listener is closed.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link
