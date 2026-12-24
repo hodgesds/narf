@@ -414,6 +414,22 @@ delivery fails while the radio is locked. If another CPU uses the radio during a
 delivery, for example to send, the rest of the batch waits: the next pass
 delivers it before it runs a step.
 
+#### Frames without an ACK
+
+As in `ieee80211_tx_status_ext`, a lost ACK never closes an open link.
+
+| Frame | Without an ACK |
+|---|---|
+| ADDBA response, DELBA, key reply | counts as sent; the peer repeats what it needs an answer to |
+| ADDBA request | counts as sent; no response within100ms ends in a DELBA (reason37) and single frames |
+| BAR | data goes on; the BAR is sent again after the next acknowledged frame of the TID |
+| Null, PM=1 | the station stays awake and sends data; another notice after10ms |
+| Null, PM=0 | counts as sent; every later frame has PM=0 |
+| PS-Poll | repeated, within the8 polls of a beacon |
+
+An acknowledged PS-Poll that brings no data within1024TU ends the wait. The TIM of
+the next beacon decides whether to poll again.
+
 A peer DELBA ends the session when it is read. What the reorder buffer released
 before it is still delivered; what the buffer still holds is discarded, as in
 mac80211.
@@ -477,8 +493,8 @@ Foreign/partial/wrong-dialog/TID/policy/window responses create no session.
 Declines retain single-MPDU HT. An accepted window below4 receives an actual
 initiator DELBA before that fallback. Setup and BAR recovery have bounded
 100ms deadlines; nonzero negotiated inactivity is exactly TU*1024us and
-produces native sender DELBA(initiator1, reason39). Ambiguous control failure
-closes the owner. No implicit success is inferred from enqueue or Drop.
+produces native sender DELBA(initiator1, reason39). A contradictory control
+status closes the owner; a missing ACK does not. No implicit success is inferred from enqueue or Drop.
 
 The existing two retained payload maps and two descriptors form one real
 two-MPDU aggregate when two valid IPC packets are already available. A lone

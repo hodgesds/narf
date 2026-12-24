@@ -67,6 +67,8 @@ pub(in crate::ath9k) struct Owner {
     session: Option<Session>,
     flight: Option<Flight>,
     recovery: Option<u16>,
+    /// The last BAR got no ACK.
+    bar_again: bool,
     bar: Option<Bar>,
     delba: Option<Delba>,
     disabled: bool,
@@ -104,6 +106,7 @@ impl Owner {
             session: None,
             flight: None,
             recovery: None,
+            bar_again: false,
             bar: None,
             delba: None,
             disabled: false,
@@ -153,11 +156,18 @@ impl Owner {
         epoch: u64,
     ) -> Result<Option<Action>, Error> {
         self.grant.check()?;
-        if let Some(p) = &self.proposal {
-            if now >= p.deadline {
-                return Err(Error::Timeout);
+        if let Some(p) = &mut self.proposal {
+            if now < p.deadline {
+                return Ok(None);
             }
-            return Ok(None);
+            if !p.receipt {
+                // `request_delivered` sends the DELBA.
+                p.cancelled = true;
+                return Ok(None);
+            }
+            // `sta_addba_resp_timer_expired`: no answer stops the session, not
+            // the link.
+            self.begin_delba(37)?;
         }
         if let Some(b) = &self.bar {
             if now >= b.deadline {
@@ -477,6 +487,9 @@ impl Owner {
                 let s = self.session.as_mut().ok_or(Error::State)?;
                 s.head = f.end;
                 s.last = now;
+                if core::mem::take(&mut self.bar_again) {
+                    self.recovery = Some(f.end);
+                }
             }
         }
         Ok(())
@@ -496,6 +509,9 @@ impl Owner {
                 }
                 s.head = (seq + 1) & 4095;
                 s.last = now;
+                if core::mem::take(&mut self.bar_again) {
+                    self.recovery = Some(s.head);
+                }
             } else {
                 self.recovery = Some((seq + 1) & 4095);
             }
@@ -512,6 +528,11 @@ impl Owner {
             b.receipt = true;
         }
         Ok(())
+    }
+    /// `ieee80211_set_bar_pending`: go on with data, and send another BAR once
+    /// the peer has acknowledged a frame of this TID (`ieee80211_check_pending_bar`).
+    pub(in crate::ath9k) fn bar_unacknowledged(&mut self) {
+        self.bar_again = true;
     }
     pub(in crate::ath9k) fn progress_bar(&mut self, now: u64) -> Result<(), Error> {
         if self.bar.as_ref().is_some_and(|b| now >= b.deadline) {
@@ -592,6 +613,7 @@ impl Owner {
         self.flight = None;
         self.bar = None;
         self.recovery = None;
+        self.bar_again = false;
         self.delba = None;
         self.disabled = true;
     }

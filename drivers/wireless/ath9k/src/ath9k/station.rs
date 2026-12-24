@@ -1060,7 +1060,14 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         if pending.id != delivery.id || pending.bytes != delivery.bytes {
             return Err(Error::State);
         }
-        if !delivery.delivered && !matches!(pending.kind, Kind::Data | Kind::TxRetry(..)) {
+        // `ieee80211_tx_status_ext`: without an ACK the frame counts as sent. The
+        // peer may have it all the same, and asks again for what it still needs.
+        if !delivery.delivered
+            && matches!(
+                pending.kind,
+                Kind::Probe | Kind::Authentication | Kind::Association
+            )
+        {
             return Err(Error::State);
         }
         if matches!(pending.kind, Kind::Data | Kind::TxRetry(..)) && self.ht.is_some() {
@@ -1103,10 +1110,20 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     self.epoch,
                     pending.epoch,
                 )?;
+            } else if matches!(pending.kind, Kind::TxBar(_)) && !delivery.delivered {
+                ba.bar_unacknowledged();
             }
         }
-        if matches!(pending.kind, Kind::PsNull(_) | Kind::PsPoll(_)) {
-            self.delivered_ps = Some(pending);
+        if let Kind::PsNull(ticket) | Kind::PsPoll(ticket) = pending.kind {
+            if delivery.delivered
+                || self
+                    .ps
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .unacknowledged(ticket, self.last_now.saturating_mul(1_000_000))?
+            {
+                self.delivered_ps = Some(pending);
+            }
         } else if pending.kind == Kind::Security {
             self.delivered_reply = Some(pending);
         } else if matches!(

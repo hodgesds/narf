@@ -548,10 +548,57 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_native_tu_activity_bar_refresh_and_delba_receipt_are_real
 );
+/// mac80211 sends its ADDBA responses, DELBAs and key replies without asking
+/// whether they were acknowledged. The peer repeats what it needs an answer to.
+fn smoke_ar9285_rx_ba_unacknowledged_control_frames_keep_the_link() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    f.peer.lock().hold_ba = true;
+    f.model.inject(&addba(7, 1, 64, 1, false), 0).unwrap();
+    f.radio.poll().unwrap();
+    let (wire, expected) = raw(&f, 1, 7, 1, 0x60, None);
+    inject(&f, &wire, AGGR | FIRST);
+    assert!(f.radio.poll().unwrap().is_empty());
+    f.model.complete(false).unwrap();
+    if f.radio.poll().ok() != Some(vec![expected]) {
+        return TestResult::Fail("an ADDBA response without an ACK ended its session or the link");
+    }
+    f.peer.lock().hold_ba = false;
+    f.peer.lock().hold_delba = true;
+    tick(&f, 2);
+    f.radio.poll().unwrap();
+    if f.peer.lock().delbas.len() != 1 {
+        return TestResult::Fail("an idle session sent no DELBA");
+    }
+    f.model.complete(false).unwrap();
+    if f.radio.poll().is_err() || f.radio.peer().is_none() {
+        return TestResult::Fail("a DELBA without an ACK ended the link");
+    }
+    f.peer.lock().hold_delba = false;
+    f.peer.lock().hold_group = true;
+    let group = f.peer.lock().group_rekey();
+    f.model.inject(&group, 0).unwrap();
+    f.radio.poll().unwrap();
+    f.model.complete(false).unwrap();
+    if f.radio.poll().is_err() || !f.radio.receive_open() {
+        return TestResult::Fail("a key reply without an ACK ended the link");
+    }
+    begin(&mut f, 7, 2, 64, 0, false);
+    let (wire, expected) = raw(&f, 2, 7, 2, 0, None);
+    inject(&f, &wire, 0);
+    if f.radio.poll().unwrap() != vec![expected] {
+        return TestResult::Fail("no new session after control frames without an ACK");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_unacknowledged_control_frames_keep_the_link
+);
 fn smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_close() -> TestResult
 {
     let _policy = ht::tests::Policy::install();
-    for mode in 0..5 {
+    for mode in 1..5 {
         let mut f = fixture(true, 64);
         let cap = f.model.ba.borrow().as_ref().unwrap().cap;
         f.peer.lock().hold_ba = true;
@@ -573,7 +620,6 @@ fn smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_c
             .map(|r| (r.bus, r.cpu, r.len))
             .collect::<Vec<_>>();
         match mode {
-            0 => f.model.complete(false).unwrap(),
             1 => {
                 let addr = f.model.word(d + 4).unwrap();
                 let old = f.model.word(addr + 28).unwrap();
@@ -604,16 +650,14 @@ fn smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_c
             return TestResult::Fail("restored BA policy reopened or released retained owner");
         }
     }
-    for fault in 0..3 {
+    for fault in 1..3 {
         let mut f = fixture(true, 64);
         begin(&mut f, 7, 1, 64, 1, false);
         f.peer.lock().hold_delba = true;
         tick(&f, 2);
         f.radio.poll().unwrap();
         assert!(!f.peer.lock().delbas.is_empty());
-        if fault == 0 {
-            f.model.complete(false).unwrap();
-        } else if fault == 1 {
+        if fault == 1 {
             f.model.ba.borrow().as_ref().unwrap().cap.revoke();
         } else {
             f.model.allowed.set(false);
