@@ -3249,7 +3249,9 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - 802.3ad does not negotiate yet: LACPDUs are checked and consumed, none is
   sent. balance-alb does not balance received traffic yet.
 - `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
-  and `/proc/net/bonding/<bond>` report the state in Linux's formats.
+  and `/proc/net/bonding/<bond>` report the state in Linux's formats. The
+  files `ad_actor_*`, `ad_partner_*` and `ad_user_port_key` read empty
+  without CAP_NET_ADMIN.
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 

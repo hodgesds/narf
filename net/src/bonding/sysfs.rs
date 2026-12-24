@@ -115,8 +115,10 @@ pub fn masters_store(net_ns_id: u64, buf: &[u8]) -> Result<(), i32> {
 }
 
 /// The `show` functions of `per_bond_attrs`; `None` for an unknown file or a
-/// bond that is gone.
-pub fn bonding_sysfs_show(bond_name: &str, attr: &str) -> Option<String> {
+/// bond that is gone. Without `net_admin`, the reader's
+/// `capable(CAP_NET_ADMIN)`, the keys, the partner's address and the actor's
+/// settings of 802.3ad read empty.
+pub fn bonding_sysfs_show(bond_name: &str, attr: &str, net_admin: bool) -> Option<String> {
     let bond = bond_by_name(bond_name)?;
     let carrier = bond.dev().is_some_and(|d| d.carrier);
     let s = bond.state.lock();
@@ -163,7 +165,7 @@ pub fn bonding_sysfs_show(bond_name: &str, attr: &str) -> Option<String> {
         "mii_status" => {
             return Some(String::from(if carrier { "up\n" } else { "down\n" }));
         }
-        "ad_actor_system" if ad => {
+        "ad_actor_system" if ad && net_admin => {
             let m = p.ad_actor_system;
             let _ = writeln!(
                 out,
@@ -173,11 +175,12 @@ pub fn bonding_sysfs_show(bond_name: &str, attr: &str) -> Option<String> {
             return Some(out);
         }
         // `bond_3ad_get_active_agg_info` fails: there is no aggregator.
-        "ad_aggregator" | "ad_num_ports" | "ad_actor_key" | "ad_partner_key" if ad => 0,
-        "ad_actor_sys_prio" if ad => p.ad_actor_sys_prio.into(),
-        "ad_user_port_key" if ad => p.ad_user_port_key.into(),
-        // The files of another mode read empty, and so does the partner of no
-        // aggregator.
+        "ad_aggregator" | "ad_num_ports" if ad => 0,
+        "ad_actor_key" | "ad_partner_key" if ad && net_admin => 0,
+        "ad_actor_sys_prio" if ad && net_admin => p.ad_actor_sys_prio.into(),
+        "ad_user_port_key" if ad && net_admin => p.ad_user_port_key.into(),
+        // The files of another mode, or of no administrator, read empty, and
+        // so does the partner of no aggregator.
         "ad_aggregator" | "ad_num_ports" | "ad_actor_key" | "ad_partner_key" | "ad_partner_mac"
         | "ad_actor_sys_prio" | "ad_actor_system" | "ad_user_port_key" => return Some(out),
         "arp_interval" => p.arp_interval,

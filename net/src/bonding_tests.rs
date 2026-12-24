@@ -156,7 +156,7 @@ fn store(attr: &str, value: &str) -> Result<(), i32> {
 }
 
 fn show(attr: &str) -> String {
-    bonding::bonding_sysfs_show(BOND, attr).unwrap_or_default()
+    bonding::bonding_sysfs_show(BOND, attr, true).unwrap_or_default()
 }
 
 fn mac_of(name: &str) -> [u8; 6] {
@@ -1075,7 +1075,7 @@ fn smoke_bond_sysfs_files() -> TestResult {
             setup(mode)?;
             enslave_and_up()?;
             for &(attr, _) in bonding::BOND_SYSFS_ATTRS {
-                if bonding::bonding_sysfs_show(BOND, attr).is_none() {
+                if bonding::bonding_sysfs_show(BOND, attr, true).is_none() {
                     return Err(attr);
                 }
             }
@@ -1323,3 +1323,27 @@ fn smoke_bond_macvlan_port_is_busy() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/bonding", smoke_bond_macvlan_port_is_busy);
+
+/// `capable(CAP_NET_ADMIN)`: the actor's settings, the keys and the partner
+/// of an 802.3ad bond read empty for others; the rest does not.
+fn smoke_bond_sysfs_ad_needs_net_admin() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_8023AD)?;
+        for (attr, admin, other) in [
+            ("ad_actor_sys_prio", "65535\n", ""),
+            ("ad_actor_system", "00:00:00:00:00:00\n", ""),
+            ("ad_user_port_key", "0\n", ""),
+            ("ad_actor_key", "0\n", ""),
+            ("ad_partner_key", "0\n", ""),
+            ("ad_aggregator", "0\n", "0\n"),
+            ("ad_num_ports", "0\n", "0\n"),
+        ] {
+            let read = |net_admin| bonding::bonding_sysfs_show(BOND, attr, net_admin);
+            if read(true).as_deref() != Some(admin) || read(false).as_deref() != Some(other) {
+                return Err(attr);
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_sysfs_ad_needs_net_admin);

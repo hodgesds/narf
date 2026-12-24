@@ -518,6 +518,12 @@ fn bond_store_errno(errno: i32) -> narf_filesystem::FsError {
     }
 }
 
+/// `capable(CAP_NET_ADMIN)` of the task reading a file.
+fn caller_net_admin() -> bool {
+    const CAP_NET_ADMIN: u32 = 12;
+    narf_filesystem::caller_capable(CAP_NET_ADMIN)
+}
+
 fn install_procfs_net_hooks() {
     use narf_filesystem::procfs::net as pn;
 
@@ -545,7 +551,7 @@ fn install_procfs_net_hooks() {
     narf_filesystem::sysfs::install_bonding_attrs(narf_filesystem::sysfs::BondingAttrHooks {
         is_bond: narf_net::bonding::is_bond_netdev,
         attrs: narf_net::bonding::BOND_SYSFS_ATTRS,
-        show: narf_net::bonding::bonding_sysfs_show,
+        show: |bond, attr| narf_net::bonding::bonding_sysfs_show(bond, attr, caller_net_admin()),
         store: |bond, attr, buf| {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
