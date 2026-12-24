@@ -22,6 +22,7 @@
 //!   `ext2_rename`.
 //! - OSDev Wiki, "Ext2 — Directory Entry" — wire format reference.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -32,6 +33,7 @@ use super::dir::{check_dir_entry, ftype, splice};
 use super::htree::{self, DxRoot};
 use super::inode::{Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
+use super::node::Ext2Node;
 use super::superblock::compat;
 use super::volume::Ext2Volume;
 
@@ -1190,6 +1192,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ) -> Result<u32, FsError> {
         self.dir_create_leaf(parent_inode_no, name, Inode::new_regular(mode), 0, 0, None)
             .await
+            .map(|node| node.inode_no)
     }
 
     /// Publish a regular file or pathname socket with its final type and
@@ -1204,7 +1207,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         uid: u32,
         gid: u32,
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<u32, FsError> {
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
@@ -1252,7 +1255,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // was modified.
         parent_inode.touch_ctime_mtime(now);
         self.write_inode(parent_inode_no, &parent_inode).await?;
-        Ok(new_ino)
+        // Before `inode_update_lock` goes: an unlink of the new name must
+        // find the inode held.
+        self.iget(new_ino).await
     }
 
     /// Create a fresh subdirectory inode, seed it with `.` and `..`,
@@ -1266,6 +1271,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ) -> Result<u32, FsError> {
         self.dir_create_directory_crypt(parent_inode_no, name, mode, None)
             .await
+            .map(|node| node.inode_no)
     }
 
     /// [`Self::dir_create_directory`] for an encrypted directory: `name`
@@ -1277,7 +1283,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         mode: u16,
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<u32, FsError> {
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         let bs = self.block_size();
@@ -1392,7 +1398,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inc_count(&mut parent_inode);
         parent_inode.touch_ctime_mtime(now);
         self.write_inode(parent_inode_no, &parent_inode).await?;
-        Ok(new_ino)
+        // Before `inode_update_lock` goes: an unlink of the new name must
+        // find the inode held.
+        self.iget(new_ino).await
     }
 
     /// Remove a file dirent. Decrements the target's link count; if
@@ -1499,6 +1507,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut target = self.authoritative_inode(target_ino).await?;
         if target.is_dir() {
             return Err(FsError::InvalidPath);
+        }
+        // `vfs_link`: ENOENT for an inode whose last name is gone.
+        if target.links_count == 0 {
+            return Err(FsError::NotFound);
         }
         // `link(2)` onto an existing name is EEXIST (`filename_create`).
         self.check_name_free(parent_inode_no, &parent_inode, name)
@@ -1779,6 +1791,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ) -> Result<u32, FsError> {
         self.dir_create_symlink_crypt(parent_inode_no, name, target, None)
             .await
+            .map(|node| node.inode_no)
     }
 
     /// [`Self::dir_create_symlink`] for an encrypted symlink: `name` is
@@ -1791,7 +1804,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         target: &[u8],
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<u32, FsError> {
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         if target.is_empty() {
@@ -1916,7 +1929,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // was modified.
         parent_inode.touch_ctime_mtime(now);
         self.write_inode(parent_inode_no, &parent_inode).await?;
-        Ok(new_ino)
+        // Before `inode_update_lock` goes: an unlink of the new name must
+        // find the inode held.
+        self.iget(new_ino).await
     }
 
     /// Read the textual target of a symlink. For fast symlinks the

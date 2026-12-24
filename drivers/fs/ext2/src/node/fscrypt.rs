@@ -228,6 +228,21 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .await
     }
 
+    /// The entry for `name` and its inode, both read with no change to this
+    /// directory in between. Linux's `ext4_lookup` holds the directory's
+    /// `i_rwsem` from finding the name to `iget`; without that, an unlink
+    /// in between leaves the number free, or naming another file.
+    pub(crate) async fn find_child(&self, name: &str) -> Result<(Arc<Ext2Node<B>>, u8), FsError> {
+        let (ino, ftype, child) = self
+            .volume
+            .dir_read(self.inode_no, || async {
+                let (_, ino, ftype) = self.find_entry_once(name).await?;
+                Ok((ino, ftype, self.volume.iget_unrecorded(ino).await))
+            })
+            .await?;
+        Ok((self.volume.record_bad_inode(ino, child).await?, ftype))
+    }
+
     /// [`Self::find_entry`], once, whatever changes meanwhile.
     async fn find_entry_once(&self, name: &str) -> Result<(Vec<u8>, u32, u8), FsError> {
         let inode = self.load_inode().await?;

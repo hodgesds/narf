@@ -7181,6 +7181,145 @@ kernel_test_in!(
     smoke_ext4_dir_read_retries_overlapped_changes
 );
 
+/// Runs `hook` once, before the first read that covers filesystem block
+/// `block` (1 KiB blocks on 512-byte sectors) once it is set.
+struct HookedRam {
+    inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
+    block: u64,
+    hook: narf_lib::sync::IrqSafeSpinLock<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
+}
+
+impl core::fmt::Debug for HookedRam {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HookedRam").finish_non_exhaustive()
+    }
+}
+
+impl narf_block::BlockDevice for HookedRam {
+    fn logical_block_size(&self) -> u32 {
+        self.inner.logical_block_size()
+    }
+    fn physical_block_size(&self) -> u32 {
+        self.inner.physical_block_size()
+    }
+    fn capacity_blocks(&self) -> u64 {
+        self.inner.capacity_blocks()
+    }
+    fn supports(&self, feature: narf_block::BlockFeature) -> bool {
+        self.inner.supports(feature)
+    }
+    async fn submit(&self, request: narf_block::BlockRequest) -> narf_block::BlockCompletion {
+        let (first, end) = (request.lba, request.lba + u64::from(request.blocks));
+        if request.op == narf_block::BlockOp::Read
+            && first < self.block * 2 + 2
+            && end > self.block * 2
+        {
+            let hook = self.hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.inner.submit(request).await
+    }
+    async fn flush(&self) {
+        self.inner.flush().await
+    }
+    async fn discard(&self, range: narf_block::LbaRange) {
+        self.inner.discard(range).await
+    }
+    async fn cancel(&self, tag: u64) -> narf_block::CancelResult {
+        self.inner.cancel(tag).await
+    }
+}
+
+/// A lookup reads the name, then its inode. An unlink that runs in between
+/// leaves it an inode with no links, which is the race and not damage: the
+/// lookup is made again and finds the name gone (Linux keeps the two apart
+/// with the directory's `i_rwsem`). The same inode under a name that stays
+/// is EFSCORRUPTED and recorded.
+fn smoke_ext2_lookup_racing_unlink_is_not_corruption() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    // `data` names inode 40, whose slot in group 1's table (block 37) is
+    // already the freed inode the racing unlink leaves.
+    for unlinked in [true, false] {
+        let mut image = build_ext2_image_2group();
+        put_u32(&mut image, 9 * 1024 + 24, 40);
+        put_u16(&mut image, 37 * 1024 + 7 * 128, 0x8000 | 0o644);
+        let device = alloc::sync::Arc::new(HookedRam {
+            inner: RamBlockDevice::from_image(512, image),
+            block: 37,
+            hook: narf_lib::sync::IrqSafeSpinLock::new(None),
+        });
+        let volume = match poll_once(crate::volume::Ext2Volume::mount(
+            device.clone(),
+            narf_lib::id::DomainId::DRIVER_0,
+        )) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        let racing = volume.clone();
+        *device.hook.lock() = Some(alloc::boxed::Box::new(move || {
+            let _change = racing.dir_change(crate::EXT2_ROOT_INO);
+            if unlinked {
+                // The entry's inode number goes to 0: the name is unused.
+                let _ = poll_once(racing.write_byte_range(9 * 1024 + 24, &[0; 4]));
+            }
+        }));
+        let found = poll_once(volume.root().lookup_async("data"));
+        if device.hook.lock().is_some() {
+            return TestResult::Fail("the lookup never read the inode");
+        }
+        let recorded = device.inner.snapshot()[1024 + 58] & 0x02 != 0;
+        match (unlinked, found) {
+            (true, Some(Err(FsError::NotFound))) if !recorded => {}
+            (false, Some(Err(FsError::Corrupted))) if recorded => {}
+            (true, _) => {
+                return TestResult::Fail("a lookup racing an unlink was taken for corruption")
+            }
+            (false, _) => {
+                return TestResult::Fail("a name of a deleted inode must be EFSCORRUPTED")
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_lookup_racing_unlink_is_not_corruption
+);
+
+/// `link` of a file whose last name went while it was open is ENOENT
+/// (`vfs_link`), not a new name for an inode about to be released.
+fn smoke_ext2_link_of_an_unlinked_inode_is_enoent() -> TestResult {
+    use narf_filesystem::{FsError, FsInstance};
+    let device = narf_block::ram::RamBlockDevice::from_image(512, build_ext2_image(b"x"));
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device,
+        narf_lib::id::DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    let file = match poll_once(root.lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+        return TestResult::Fail("unlink failed");
+    }
+    let linked = poll_once(volume.dir_hardlink(crate::EXT2_ROOT_INO, b"again", file.ino() as u32));
+    if linked != Some(Err(FsError::NotFound)) {
+        return TestResult::Fail("an inode with no links was given a new name");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_link_of_an_unlinked_inode_is_enoent
+);
+
 /// `write(2)` updates the cached page in place (Linux
 /// `generic_perform_write` copies into the page-cache folio) and dirties
 /// it for writeback: a read after the write is served from the same

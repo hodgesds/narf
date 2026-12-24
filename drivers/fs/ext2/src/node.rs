@@ -77,7 +77,7 @@ pub struct Ext2NodeState {
 #[derive(Debug)]
 pub struct Ext2Node<B: BlockDevice + 'static> {
     pub volume: Arc<Ext2Volume<B>>,
-    inode_no: u32,
+    pub(crate) inode_no: u32,
     /// This node's own `Arc`, for handing out `Arc<dyn …>` views of it
     /// (`as_dir`) without minting a second node.
     self_weak: Weak<Ext2Node<B>>,
@@ -241,11 +241,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent = self.state.lock().inode_no;
             let (disk, ctx) = self.new_entry(name, inode.is_regular()).await?;
-            let ino = self
+            let node = self
                 .volume
                 .dir_create_leaf(parent, &disk, inode, uid, gid, ctx.as_deref())
                 .await?;
-            Ok(self.volume.iget(ino).await? as Arc<dyn FileOps>)
+            Ok(node as Arc<dyn FileOps>)
         })
     }
 
@@ -298,10 +298,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         new_name: &str,
     ) -> Result<(), FsError> {
         debug_assert_eq!(old_parent, self.inode_no);
-        let (_, target, _) = self.find_entry(old_name).await?;
-        if target == 0 {
-            return Err(FsError::NotFound);
-        }
+        // Held until the link is made: an unlink meanwhile leaves the inode
+        // with no links, never freed or another file's.
+        let (node, _) = self.find_child(old_name).await?;
+        let target = node.inode_no;
         let new_dir = if new_parent == self.inode_no {
             None
         } else {
@@ -2210,8 +2210,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let (_, found_ino, _) = self.find_entry(name).await?;
-            let node = self.volume.iget(found_ino).await?;
+            let (node, _) = self.find_child(name).await?;
             self.check_lookup_child(&node).await?;
             Ok(node as Arc<dyn FileOps>)
         })
@@ -2225,8 +2224,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            let (_, found_ino, found_type) = self.find_entry(name).await?;
-            let node = self.volume.iget(found_ino).await?;
+            let (node, found_type) = self.find_child(name).await?;
             // Honour the on-disk inode mode rather than the rev-0
             // dirent type byte, which is unreliable on rev-0 volumes
             // (overlap with the high byte of `name_len`).
@@ -2420,11 +2418,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
             let (disk, ctx) = self.new_entry(name, true).await?;
-            let new_ino = self
+            let node = self
                 .volume
                 .dir_create_directory_crypt(parent_ino, &disk, 0o755, ctx.as_deref())
                 .await?;
-            Ok(self.volume.iget(new_ino).await? as Arc<dyn DirOps>)
+            Ok(node as Arc<dyn DirOps>)
         })
     }
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -2535,11 +2533,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
             let (disk, ctx) = self.new_entry(name, true).await?;
-            let new_ino = self
+            let node = self
                 .volume
                 .dir_create_symlink_crypt(parent_ino, &disk, target.as_bytes(), ctx.as_deref())
                 .await?;
-            Ok(self.volume.iget(new_ino).await? as Arc<dyn FileOps>)
+            Ok(node as Arc<dyn FileOps>)
         })
     }
 
