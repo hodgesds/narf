@@ -1464,9 +1464,10 @@ the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 exclusive. The peer's publication selects one such waiter per event, wakes
 it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
+preempt the waker), for every transfer size and after the cell's lock is
+released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
-a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
+a woken waiter hands the wake on in the same way (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
 next sleeper is woken only if data or room is still there. Poll and epoll
 keep their keyed, non-exclusive registrations and are woken by every event.
