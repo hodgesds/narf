@@ -313,13 +313,22 @@ impl Core {
         own.since = now;
         own.state = State::Waiting;
 
-        // A tie goes to the CPU that picks.
+        // Of equals, one that runs keeps the core. In Linux nobody picks again
+        // while it runs, but here a refused CPU does, and two realtime tasks of
+        // one priority would evict each other for ever. One that waits loses to
+        // the CPU that picks, as in Linux.
         let mine = self.seats[at].rank(now);
         let (mut max, mut best) = (mine, at);
         for (index, seat) in self.seats.iter().enumerate() {
-            let competes = matches!(seat.state, State::Running | State::Waiting);
-            if index != at && competes && max.less(seat.rank(now)) {
-                (max, best) = (seat.rank(now), index);
+            if index == at || !matches!(seat.state, State::Running | State::Waiting) {
+                continue;
+            }
+            let rank = seat.rank(now);
+            let keeps = rank == max
+                && seat.state == State::Running
+                && self.seats[best].state != State::Running;
+            if max.less(rank) || keeps {
+                (max, best) = (rank, index);
             }
         }
         let cookie = self.seats[best].entity.cookie;
@@ -399,8 +408,9 @@ impl Core {
         {
             return latest;
         }
+        // Past it, not level with it: a running task keeps a tie.
         let gap = mine.order.saturating_sub(rank.order).max(0) as u64;
-        now.saturating_add(real_cycles(gap, winner.entity.weight).max(1))
+        now.saturating_add(real_cycles(gap.saturating_add(1), winner.entity.weight))
             .max(winner.since.saturating_add(limits.turn))
             .min(latest)
     }
@@ -1165,6 +1175,50 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/core_sched", smoke_core_sched_strongest_decides);
+
+    /// Two realtime tasks of one priority and different cookies: the one that runs
+    /// keeps the core until it gives it up, however often the other asks, and one
+    /// that only waits is no obstacle.
+    fn smoke_core_sched_equals_do_not_evict_each_other() -> TestResult {
+        let mut core = two_threads();
+        if !core.picks(0, realtime(1, 7, 5), 100).run {
+            return TestResult::Fail("a free core refused a task");
+        }
+        for now in [200, 2_000_000, 4_000_000] {
+            let equal = core.picks(1, realtime(2, 8, 5), now);
+            if equal.run || equal.evict != 0 || equal.retry_at != now + LIMITS.recheck {
+                return TestResult::Fail("a task took the core from its equal");
+            }
+            // The one that runs is picked again, as after a tick.
+            let again = core.picks(0, realtime(1, 7, 5), now + 1);
+            if !again.run || again.evict != 0 || !core.is_sound() {
+                return TestResult::Fail("a task lost the core to its equal that waits");
+            }
+        }
+        if core.release(0, 5_000_000) != 0b10 {
+            return TestResult::Fail("the equal that waited was not asked again");
+        }
+        if !core.picks(1, realtime(2, 8, 5), 5_000_001).run {
+            return TestResult::Fail("the equal that waited did not get the free core");
+        }
+        if !core.picks(0, realtime(3, 9, 6), 5_000_002).run || !core.is_sound() {
+            return TestResult::Fail("a higher priority did not win");
+        }
+        // A weaker CPU that asks does not take the core from one that runs to
+        // give it to its equal that waits.
+        let mut wide = Core::new(0..3);
+        wide.picks(1, realtime(1, 7, 5), 100);
+        wide.picks(0, realtime(2, 8, 5), 100);
+        let weaker = wide.picks(2, fair(3, 9, 0), 200);
+        if weaker.run || weaker.cookie != 7 || weaker.evict != 0 {
+            return TestResult::Fail("a third CPU moved the core between two equals");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_equals_do_not_evict_each_other
+    );
 
     /// A forced idle task wins once the other has run for long enough, and the
     /// two then take turns: neither starves, whatever their weights.
