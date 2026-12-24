@@ -294,8 +294,13 @@ fn controller_sources() -> Result<(), &'static str> {
         backend.inject(&ack, 0)?;
         backend.inject(&ack, 1 << 9)?;
         backend.inject(&ack, 4)?;
-        backend.inject(&ack, 1 << 6)?;
-        if controller.poll(&mut backend).map_err(|_| "raw RX poll")? != vec![ack.to_vec()] {
+        // AX_RXD_AMSDU_CUT: `rtw89_core_query_rxdesc` does not read it, so
+        // this frame is captured like the first one. The other two are not.
+        let cut = [0xd4, 0, 0, 0, 6, 5, 4, 3, 2, 1];
+        backend.inject(&cut, 1 << 6)?;
+        if controller.poll(&mut backend).map_err(|_| "raw RX poll")?
+            != vec![ack.to_vec(), cut.to_vec()]
+        {
             return Err("raw FCS/error/crypto/cut admission changed original ACK");
         }
         controller.stop(&mut backend).map_err(|_| "monitor stop")?;

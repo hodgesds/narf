@@ -785,7 +785,7 @@ out-of-range producer index or a host half that is not ours is no work and is
 read again by the next poll; an all-ones word ends the owner. `rx_packet::Assembler` checks actual RXBD write
 extents, short/long RXD and driver-info offsets and bounded FS/LS assembly.
 It strips exactly four FCS bytes only from native Wi-Fi packets, and drops bad
-CRC/ICV or unsupported aggregate/hardware-crypto/nonlegacy profiles. RPQ uses
+CRC/ICV or unsupported hardware-crypto/nonlegacy profiles. RPQ uses
 the actual RXBD write length for complete four-byte release records, independently
 of RXD packet length. C2H envelopes retain their full bytes and decode receive
 versus execution ACK identities separately; neither a transport read pointer
@@ -1615,13 +1615,13 @@ MACID0, BMAP_SIZE, SSN; DONE_ACK) with the Linux static-entry policy (two
 entries, TID0/5 may replace another TID, otherwise no H2C because hardware
 creates a dynamic entry), creates the shared `Reorder` window with head SSN
 and 100ms release timeout (`HT_RX_REORDER_BUF_TIMEOUT`), and queues the
-ADDBA Response (immediate policy, no A-MSDU, request timeout). QoS DATA on a
+ADDBA Response (immediate policy, A-MSDU supported, request timeout). QoS DATA on a
 session TID is ordered before CCMP/replay; old or duplicate sequences are
 dropped; compressed single-TID BlockAckReq advances the window; DELBA from
 the originator drops the window and invalidates the CAM entry; a session
 timeout sends DELBA (reason 39) like `sta_rx_agg_session_timer_expired`.
-The RX assembler surfaces `AX_RXD_AMPDU` subframes (hardware A-MSDU
-bits remain dropped); the packet owner admits them only under the HT
+The RX assembler surfaces `AX_RXD_AMPDU` subframes and ignores the
+`AX_RXD_AMSDU`/`AMSDU_CUT` bits, as Linux does; the packet owner admits them only under the HT
 program. Block Ack actions use a non-fatal ACK policy like data. Smokes:
 `drivers/wireless/rtw89/block_ack` (codecs, admission) and
 `smoke_rtw8852b_recipient_block_ack_reorders_and_tears_down` (BA CAM H2C,
@@ -2658,7 +2658,8 @@ prefix, including partial/dropped progress and pre-start copied events.
 Only that same Native can mint the original fixed capture source. RXBD/RXD
 assembly preserves original MPDUs, strips exactly four actual FCS bytes,
 accepts ten-octet ACKs and keeps protected ciphertext raw. CRC/ICV failures,
-hardware-decrypted/A-MSDU-cut bytes and unsupported PHY layouts are dropped.
+hardware-decrypted bytes and unsupported PHY layouts are dropped. The
+A-MSDU and A-MSDU-cut bits are ignored, as in `rtw89_core_query_rxdesc`.
 Radiotap includes the sealed actually observed channel and original frame
 flags. Uncorrelated PHY signal/rate/GI/TSF metadata is omitted; PHYSTS from
 another PPDU is never attached to a frame.
