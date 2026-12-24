@@ -557,15 +557,18 @@ low bits must be zero.
 
 The x86 shootdown mask is a logical-CPU bitmap. Implementations intersect it
 with the online set and remove the sender, publish pending state only for the
-remaining CPUs, send fixed-destination x2APIC IPIs only to those CPUs, and wait
-only for the corresponding per-request completion bits. Concurrent senders own
-disjoint source lanes; a target-side pending-source bitmap coalesces only the
-IPI while preserving every request, and each source serializes reuse of its
-lane until all requested targets complete. The cumulative ACK, ever-received,
-and INVPCID-path counters live in one cache-line-isolated record per CPU. The
-receiver updates only its local record, and readers aggregate across CPUs only
-when a total is requested. The unmasked `shoot_range`, `shoot_tag_only`, and
-`shoot_full` helpers remain all-online-peer compatibility wrappers.
+remaining CPUs, send fixed-destination x2APIC IPIs only to those CPUs, and
+wait only for the corresponding per-request completion bits. While it waits,
+the sender serves the shootdowns, `membarrier` rendezvous and single-CPU
+calls that other CPUs ask of it, since a target may be waiting for the sender
+with interrupts masked. Concurrent senders own disjoint source lanes; a
+target-side pending-source bitmap coalesces only the IPI while preserving
+every request, and each source serializes reuse of its lane until all
+requested targets complete. The cumulative ACK, ever-received, and
+INVPCID-path counters live in one cache-line-isolated record per CPU. The
+receiver updates only its local record, and readers aggregate across CPUs
+only when a total is requested. The unmasked `shoot_range`, `shoot_tag_only`,
+and `shoot_full` helpers remain all-online-peer compatibility wrappers.
 
 On aarch64, tagged memory requests use Inner Shareable TLBI operations and do
 not enter the SGI bridge. The bridge remains responsible for untagged local

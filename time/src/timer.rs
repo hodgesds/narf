@@ -596,7 +596,10 @@ fn lock_timer_base(t: &TimerList) -> Locked {
     loop {
         let c = t.cpu.load(Ordering::Acquire);
         match c {
-            MIGRATING => core::hint::spin_loop(),
+            MIGRATING => {
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
+            }
             NO_CPU => {
                 if t.cpu
                     .compare_exchange(NO_CPU, MIGRATING, Ordering::AcqRel, Ordering::Acquire)
@@ -763,11 +766,16 @@ pub fn try_to_del_timer_sync(t: &TimerList) -> i32 {
 }
 
 /// `timer_delete_sync` / `del_timer_sync`: deactivate and wait for a running
-/// callback (`base->running_timer`). Not from the timer's own callback.
+/// callback (`base->running_timer`). Not from the timer's own callback. As in
+/// `hrtimer_cancel`, a caller with interrupts masked serves other CPUs' requests
+/// meanwhile.
 pub fn del_timer_sync(t: &TimerList) -> bool {
     loop {
         match try_to_del_timer_sync(t) {
-            -1 => core::hint::spin_loop(),
+            -1 => {
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
+            }
             r => return r == 1,
         }
     }
