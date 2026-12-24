@@ -407,9 +407,12 @@ pub struct FrameClosePrerequisites {
     /// alias audit done, so "FRAME closed" denies something real
     /// instead of only denying key 0 while aliases stay open.
     pub frame_tcb_tagged: bool,
-    /// Trap entry saves domain rights and switches to FRAME before
-    /// Rust runs. Without this, an IRQ interrupting a FRAME-closed
-    /// scope runs frame code with FRAME denied.
+    /// A trap survives a FRAME-closed scope: trap entry saves domain
+    /// rights and switches to FRAME before Rust runs, and on PKS the
+    /// IDT, GDT, TSS and trap stacks are on a key the scope leaves
+    /// open. The CPU uses those with the interrupted rights before the
+    /// entry stub's first instruction, so while they are FRAME memory
+    /// an interrupt or fault in the scope triple faults.
     pub trap_entry_switch: bool,
     /// A domain fault quarantines the domain instead of panicking
     /// the kernel, for built-in drivers (module containment exists

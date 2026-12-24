@@ -223,14 +223,15 @@ pub const fn pkrs_for_only(domain: u8) -> u64 {
 /// FRAME stack faults on the first push, and no fault or interrupt
 /// can be delivered inside it: the IDT, GDT, TSS and trap stacks are
 /// FRAME memory too, so the CPU triple faults. The deliberate-fault
-/// fixture in the NVMe pilot proves the rights and the recovery shape
-/// (restore PKRS from a register, never from the stack).
+/// fixture in the NVMe pilot shows this PKRS value going live and the
+/// recovery shape (restore PKRS from a register, never from the stack).
 ///
 /// # Safety
 /// CR4.PKS must be enabled and `domain` in 0..=15. The caller must
 /// not touch FRAME-keyed memory (including its own stack) between
 /// this call and the matching [`exit_domain`], and must keep
-/// interrupts masked for as long.
+/// interrupts masked for as long. Masking does not hold off an NMI or
+/// a machine check.
 #[inline]
 pub unsafe fn enter_domain_only(domain: u8) -> SavedPkrs {
     debug_assert!(domain < 16);

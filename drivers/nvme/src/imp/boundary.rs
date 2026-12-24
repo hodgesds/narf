@@ -194,8 +194,9 @@ mod tests {
     /// and TSS and pushes the trap frame with supervisor data accesses,
     /// which IA32_PKRS checks as any other, and all of those are FRAME
     /// memory. The #PF of a FRAME load there cannot be delivered, nor the
-    /// #DF after it, and the CPU shuts down (triple fault). That is
-    /// prerequisite 4 of the gate (`FrameClosePrerequisites`), still unmet.
+    /// #DF after it, and the CPU shuts down (triple fault). Those tables
+    /// and stacks need a key the scope leaves open first, which is part of
+    /// `FrameClosePrerequisites::trap_entry_switch`.
     ///
     /// Skips without live PKS (PCID/MTE cannot express closure;
     /// `enter_domain_only` refuses there).

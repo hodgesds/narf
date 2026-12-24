@@ -55,6 +55,8 @@ const WORST_WORDS: usize = 192;
 struct Worst {
     depth: usize,
     len: usize,
+    /// The stack held more addresses than `words` does.
+    truncated: bool,
     words: [(usize, u64); WORST_WORDS],
 }
 
@@ -62,6 +64,7 @@ struct Worst {
 static WORST: IrqSafeSpinLock<Worst> = IrqSafeSpinLock::new(Worst {
     depth: 0,
     len: 0,
+    truncated: false,
     words: [(0, 0); WORST_WORDS],
 });
 
@@ -150,10 +153,15 @@ pub fn hook(stage: narf_init::Stage, name: &'static str, entering: bool) {
             worst.depth = depth;
             worst.len = 0;
             let mut at = deepest;
-            while worst.len < WORST_WORDS && at < entry {
+            worst.truncated = false;
+            while at < entry {
                 let w = word(at);
                 if w >= base + image_start && w < base + image_end {
                     let len = worst.len;
+                    if len == WORST_WORDS {
+                        worst.truncated = true;
+                        break;
+                    }
                     worst.words[len] = (entry - at, w);
                     worst.len = len + 1;
                 }
@@ -214,7 +222,10 @@ pub fn print_top(w: &mut impl Write) {
 #[cfg(feature = "kernel-test")]
 fn print_worst(w: &mut impl Write) {
     use narf_observability::kallsyms;
-    let len = WORST.lock().len;
+    let (len, truncated) = {
+        let worst = WORST.lock();
+        (worst.len, worst.truncated)
+    };
     let mut name = kallsyms::NameBuf::new();
     for i in 0..len {
         let (below, addr) = WORST.lock().words[i];
@@ -229,6 +240,9 @@ fn print_worst(w: &mut impl Write) {
             "    {below:>6} {}+{offset:#x}",
             name.as_str().unwrap_or("?")
         );
+    }
+    if truncated {
+        let _ = writeln!(w, "    (the rest, nearer the call point, is not kept)");
     }
 }
 

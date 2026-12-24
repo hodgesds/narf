@@ -9724,8 +9724,9 @@ fn bridge_idle_wait(awake: &WakeCell) {
     let woke = awake.flag.load(Ordering::SeqCst)
         || NEED_RESCHED[cpu].swap(false, Ordering::SeqCst)
         // A timer interrupt since the loop's last `bridge_pump` raised a
-        // timer softirq. Its due event is no longer the clockevent's next
-        // event, so with the tick stopped nothing would end the halt; the
+        // timer softirq. A due soft hrtimer is then no longer the
+        // clockevent's next event, so with the tick stopped nothing would
+        // end the halt (the timer wheel would end it a jiffy late); the
         // caller's next `bridge_pump` runs it (Linux runs it at `irq_exit`,
         // and `can_stop_idle_tick` refuses to idle over one).
         || narf_time::softirq_pending_local();
