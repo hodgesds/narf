@@ -15,7 +15,7 @@
 
 extern crate alloc;
 
-use core::fmt::{self, Write};
+use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
