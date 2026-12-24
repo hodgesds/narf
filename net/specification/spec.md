@@ -3504,6 +3504,19 @@ ring empty; the pump's next run completes it.
 
 The igc, igb and e1000 receive pumps use this model.
 
+A pump without softirq bounds follows its vector with
+`narf_interrupts::irq_thread::spawn_irq_thread`. One without a vector polls
+on the CPU that `napi::polled_pump_cpu()` picks when the device comes up, with
+the spec `napi::polled_pump_spec()`. It stays there: what GRO holds between two
+polls belongs to a CPU, so a pump that moved would reorder flows. No receive
+pump runs with the any-CPU default.
+
+`napi::PollGate` keeps the pump and the control path (reset, suspend, resume)
+of a device apart when they run on two CPUs, as `napi_disable` does. The pump
+calls `enter()` for each pass and skips it on `None`; the pass ends when the
+result is dropped, before any `.await`. The control path calls `stop()`, which
+waits for a pass under way and keeps the pump out until its result is dropped.
+
 ### 3.8 Kernel TLS record layer (`ktls`)
 
 `narf_net::ktls` is the socket-free half of Linux's `net/tls` software
