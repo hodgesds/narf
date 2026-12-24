@@ -4146,6 +4146,7 @@ pub mod shared_inodes {
     pub const CGROUP2: usize = 4;
     pub const DEBUGFS: usize = 5;
     pub const SECURITYFS: usize = 6;
+    pub const MQUEUE: usize = 7;
 }
 
 /// One mounted filesystem.

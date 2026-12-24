@@ -12870,6 +12870,13 @@ fn smoke_btrfs_shared_instance_views() -> TestResult {
     if at_top("@home", "h-0") != in_view(&home.root(), "h-0") {
         return TestResult::Fail("a file of @home is another inode from the top");
     }
+    let home_at_top = poll_once(top.root().lookup_dir_async("@home")).and_then(Result::ok);
+    let home_key = home.root().inode_key();
+    if home_at_top.map(|dir| dir.inode_key()) != Some(home_key)
+        || root.root().inode_key() == home_key
+    {
+        return TestResult::Fail("the root of a subvolume is not one inode of its own");
+    }
     if top.inode_identity() != root.inode_identity()
         || top.backing_identity() == root.backing_identity()
     {

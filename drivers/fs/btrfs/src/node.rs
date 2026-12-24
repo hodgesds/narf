@@ -1732,6 +1732,10 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         self.ino
     }
 
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        <Self as FileOps>::inode_key(self)
+    }
+
     /// A directory's `fsync`/`syncfs` makes every returned write durable, as
     /// a file's does (see [`FileOps::fsync`] above): `sync(2)`, `syncfs` on a
     /// directory fd and `fsync` of a directory after a rename all land here.

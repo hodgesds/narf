@@ -85,6 +85,10 @@ impl Ord for FileKey {
 
 impl FileKey {
     /// The open file `ops` on the superblock `active`, if it is on one.
+    ///
+    /// LINUX-GAP: a file in the upper layer of an overlay is that layer's own, so
+    /// on a filesystem with an `st_dev` (tmpfs) a lock through the overlay meets
+    /// one in the layer.
     pub fn of(ops: &Arc<dyn FileOps>, active: Option<&Arc<SuperActive>>) -> Self {
         let object = Arc::as_ptr(ops) as *const () as usize;
         let (dev, ino) = (ops.inode_attrs().dev, ops.ino());

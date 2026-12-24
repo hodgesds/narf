@@ -3197,8 +3197,8 @@ mount attachment. Bind-mount adapters preserve their source value so a VFS
 consumer can recognise aliases of the same `(filesystem, inode)` pair.
 `inode_identity` says what `InodeKey`s are unique in. It is the same as
 `backing_identity`, except where every mount is an object of its own over the same
-inodes: the views of a btrfs, and devtmpfs, sysfs, proc, cgroup2, debugfs and
-securityfs. Advisory locks and `write_count` go by it.
+inodes: the views of a btrfs, and devtmpfs, sysfs, proc, cgroup2, debugfs,
+securityfs and mqueue. Advisory locks and `write_count` go by it.
 
 ### 3.7 Page cache (optional per fs)
 
