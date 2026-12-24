@@ -2909,13 +2909,27 @@ pub(crate) enum CurrentPriority {
 /// `CURRENT_TASK` says is running there, so a task that has since blocked
 /// or exited reads `Idle`/`Unknown`, never its stale priority.
 pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
-    let Some(s) = CURRENT_SCHED.get(cpu) else {
+    let Some(running) = CURRENT_TASK.get(cpu) else {
         return CurrentPriority::Unknown;
     };
-    let running = CURRENT_TASK[cpu].0.load(Ordering::Acquire);
+    let running = running.0.load(Ordering::Acquire);
     if running == TaskId::NONE.raw() {
         return CurrentPriority::Idle;
     }
+    read_current_sched(cpu, running, |s| {
+        let class = SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed));
+        let priority = Priority(s.priority.load(Ordering::Relaxed));
+        CurrentPriority::Known(class, priority)
+    })
+    .unwrap_or(CurrentPriority::Unknown)
+}
+
+/// The reading side of the [`CurrentSched`] seqlock: `read` of `cpu`'s
+/// snapshot, from any CPU, if it is one whole snapshot and names `running`,
+/// the task that `CURRENT_TASK` says runs there.
+#[inline]
+fn read_current_sched<R>(cpu: usize, running: u64, read: impl Fn(&CurrentSched) -> R) -> Option<R> {
+    let s = CURRENT_SCHED.get(cpu)?;
     for _ in 0..4 {
         let seq = s.seq.load(Ordering::Acquire);
         if seq % 2 != 0 {
@@ -2923,17 +2937,14 @@ pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
             continue;
         }
         let id = s.id.load(Ordering::Relaxed);
-        let class = SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed));
-        let priority = Priority(s.priority.load(Ordering::Relaxed));
+        let value = read(s);
         if s.seq.load(Ordering::Acquire) != seq {
             continue;
         }
-        if id != running || CURRENT_TASK[cpu].0.load(Ordering::Acquire) != running {
-            return CurrentPriority::Unknown;
-        }
-        return CurrentPriority::Known(class, priority);
+        let same = id == running && CURRENT_TASK[cpu].0.load(Ordering::Acquire) == running;
+        return same.then_some(value);
     }
-    CurrentPriority::Unknown
+    None
 }
 
 /// Whether a task of (`class`, `priority`) would preempt `current`:
@@ -5685,16 +5696,18 @@ fn slot_is_sched_idle(slot: &TaskSlot) -> bool {
 }
 
 /// [`slot_is_sched_idle`] for the task that runs on `cpu`, as it was
-/// dispatched.
+/// dispatched. False while that cannot be told.
 fn current_is_sched_idle(cpu: usize) -> bool {
-    let (Some(sched), Some(current)) = (CURRENT_SCHED.get(cpu), CURRENT_TASK.get(cpu)) else {
+    let Some(running) = CURRENT_TASK.get(cpu) else {
         return false;
     };
-    let current = current.load(Ordering::Acquire);
-    current != TaskId::NONE.raw()
-        && sched.id.load(Ordering::Relaxed) == current
-        && (sched.class_rank.load(Ordering::Relaxed) == SchedClass::Idle.rank()
-            || sched.cgroup_idle.load(Ordering::Relaxed))
+    let running = running.load(Ordering::Acquire);
+    running != TaskId::NONE.raw()
+        && read_current_sched(cpu, running, |sched| {
+            sched.class_rank.load(Ordering::Relaxed) == SchedClass::Idle.rank()
+                || sched.cgroup_idle.load(Ordering::Relaxed)
+        })
+        .unwrap_or(false)
 }
 
 /// `cpu`'s run queue as fork and exec placement counts it (Linux

@@ -912,6 +912,41 @@ kernel_test_in!(
     smoke_scheduler_placement_counts_a_direct_target_once
 );
 
+/// Placement reads the policy of another CPU's running task as one whole
+/// snapshot: not while it is being written, and not that of another task.
+fn smoke_scheduler_placement_reads_a_whole_current_task() -> TestResult {
+    reset_probes();
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let mut snapshot = crate::current_sched_snapshot(stuck.0);
+    let before = snapshot;
+    snapshot.id = TaskId(u64::MAX);
+    snapshot.class = crate::SchedClass::Idle;
+    crate::publish_sched_snapshot(stuck.0, snapshot);
+    let whole = crate::current_is_sched_idle(stuck.0);
+    let seq = &crate::CURRENT_SCHED[stuck.0].seq;
+    seq.fetch_add(1, Ordering::AcqRel);
+    let torn = crate::current_is_sched_idle(stuck.0);
+    seq.fetch_add(1, Ordering::AcqRel);
+    snapshot.id = TaskId(1);
+    crate::publish_sched_snapshot(stuck.0, snapshot);
+    let foreign = crate::current_is_sched_idle(stuck.0);
+    crate::publish_sched_snapshot(stuck.0, before);
+    stuck.release();
+    if !whole {
+        return TestResult::Fail("a running SCHED_IDLE task was not recognised");
+    }
+    if torn || foreign {
+        return TestResult::Fail("half a snapshot, or another task's, was believed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_placement_reads_a_whole_current_task
+);
+
 /// Mesa's CPU discovery changes the running worker's hard affinity. At poll
 /// return that off-queue slot must enter the destination's virtual-time domain,
 /// in either skew direction; a same-CPU yield must retain its existing debt.
