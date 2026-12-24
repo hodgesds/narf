@@ -212,6 +212,11 @@ pub(super) fn delba(own: [u8; 6], peer: [u8; 6], tid: u8, reason: u16) -> Vec<u8
     bytes
 }
 
+/// One of our `delba` frames for `tid`.
+pub(super) fn ends_session(frame: &[u8], tid: u8) -> bool {
+    frame.get(24..26) == Some(&[3, 2][..]) && le16(frame, 26) == Some(u16::from(tid & 0xf) << 12)
+}
+
 /// `ieee80211_send_delba` from the originator side (`WLAN_BACK_INITIATOR`).
 pub(super) fn delba_initiator(own: [u8; 6], peer: [u8; 6], tid: u8, reason: u16) -> Vec<u8> {
     let mut bytes = header(own, peer);

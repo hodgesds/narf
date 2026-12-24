@@ -2095,6 +2095,10 @@ impl State {
                             started: false,
                         });
                         self.unexpected &= !(1 << request.tid);
+                        // An unsent DELBA of an earlier session would end this
+                        // one: the answer goes out behind it.
+                        self.mgmt_out
+                            .retain(|frame| !super::block_ack::ends_session(frame, request.tid));
                         self.mgmt_out.push_back(super::block_ack::addba_response(
                             self.own,
                             peer,

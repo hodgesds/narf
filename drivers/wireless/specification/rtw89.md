@@ -1631,7 +1631,8 @@ Ack policy frame for a TID without a session gets one DELBA, reason 38, until a
 session starts (`unexpected_agg`); the data itself goes up. The first fragment
 of a frame keeps its place in the window. A later one ends the session with a
 DELBA, reason 38, and is lost, so the next fragmented frame passes
-(`ieee80211_rx_reorder_ampdu`).
+(`ieee80211_rx_reorder_ampdu`). A DELBA that is still unsent when a new session
+starts on its TID is dropped, because it would end that session.
 The RX assembler surfaces `AX_RXD_AMPDU` subframes and ignores the
 `AX_RXD_AMSDU`/`AMSDU_CUT` bits, as Linux does; the packet owner admits them only under the HT
 program. Block Ack actions use a non-fatal ACK policy like data. Smokes:

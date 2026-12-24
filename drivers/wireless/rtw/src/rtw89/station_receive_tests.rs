@@ -619,3 +619,53 @@ kernel_test_in!(
     "drivers/wireless/rtw89/block_ack",
     smoke_rtw8852b_receive_session_repeats_and_refusals
 );
+
+/// The DELBA of an ended session that is still to be sent does not go out ahead
+/// of the answer that starts the next one: the access point would end that.
+fn unsent_delba() -> Result<(), &'static str> {
+    const RATES: [u8; 12] = [0x82, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
+    let h = Harness::build(false, true, false, Some(&RATES), true);
+    joined(&h)?;
+    let ask = |token: u8| -> Result<(), &'static str> {
+        h.model(|io| io.packets.inject(&addba_token(token, 0, 0)))
+            .map_err(|_| "ADDBA descriptor")?;
+        h.pump();
+        complete(h.device.apply_edca());
+        h.pump();
+        Ok(())
+    };
+    ask(1)?;
+    // Until this frame is done, no answer can go out.
+    h.peer.lock().hold_data = true;
+    uplink(&h, 1400)?;
+    let actions = h.peer.lock().actions.len();
+    let (wire, _) = downlink_seq(&h, 0, 7)?;
+    let mut last = wire[..26].to_vec();
+    last[22] |= 1;
+    last.extend_from_slice(&wire[46..]);
+    h.model(|io| io.packets.inject(&last))
+        .map_err(|_| "fragment descriptor")?;
+    h.pump();
+    ask(2)?;
+    if h.peer.lock().actions.len() != actions {
+        return Err("an answer went out while a frame was in flight");
+    }
+    h.peer.lock().hold_data = false;
+    h.model(|io| io.packets.complete())
+        .map_err(|_| "uplink completion")?;
+    for _ in 0..3 {
+        h.pump();
+    }
+    let answers = h.peer.lock().actions[actions..].to_vec();
+    if answers.len() != 1 || answers[0].get(24..29) != Some(&[3, 1, 2, 0, 0][..]) {
+        return Err("a new session was not answered alone");
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_receive_session_replaces_an_unsent_delba() -> TestResult {
+    unsent_delba().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/block_ack",
+    smoke_rtw8852b_receive_session_replaces_an_unsent_delba
+);

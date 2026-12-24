@@ -157,3 +157,32 @@ kernel_test_in!(
     "drivers/wireless/rtw89/block_ack",
     smoke_rtw89_block_ack_addba_delba_bar_codecs
 );
+/// Only the recipient's DELBA of the same TID gives way to a new session.
+fn smoke_rtw89_block_ack_unsent_delba_of_an_old_session() -> TestResult {
+    let request = Request {
+        token: 1,
+        amsdu: true,
+        policy: 1,
+        tid: 5,
+        buf_size: 64,
+        timeout: 0,
+        ssn: 0,
+        ext: 0,
+    };
+    let kept = [
+        delba(OWN, PEER, 4, REASON_REQUIRE_SETUP),
+        delba_initiator(OWN, PEER, 5, REASON_NOT_USE),
+        addba_response(OWN, PEER, &request, STATUS_SUCCESS, 64, false),
+        addba_request(OWN, PEER, 1, 5, 0, false),
+    ];
+    if !ends_session(&delba(OWN, PEER, 5, REASON_TIMEOUT), 5)
+        || kept.iter().any(|frame| ends_session(frame, 5))
+    {
+        return TestResult::Fail("wrong DELBA taken back for a new session");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/block_ack",
+    smoke_rtw89_block_ack_unsent_delba_of_an_old_session
+);
