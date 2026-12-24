@@ -169,6 +169,7 @@ mod ucounts;
 pub mod umh;
 pub mod user_task;
 pub mod vdso;
+mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;

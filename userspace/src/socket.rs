@@ -1733,9 +1733,11 @@ pub struct SockOptions {
 }
 
 impl SockOptions {
-    /// Those of a new socket (`sock_init_data`, `tcp_init_sock`).
-    fn of_new_socket(domain: u16, kind: u32) -> Self {
-        let tcp = matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM;
+    /// Those of a new socket (`sock_init_data`, `tcp_init_sock`,
+    /// `mptcp_init_sock`).
+    fn of_new_socket(domain: u16, kind: u32, protocol: u32) -> Self {
+        let tcp =
+            matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP;
         let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults(tcp);
         Self {
             sndbuf,
@@ -2567,10 +2569,10 @@ impl SocketFile {
                 && matches!(protocol, IPPROTO_SCTP | IPPROTO_DCCP | IPPROTO_MPTCP))
         {
             let alt_kind = if domain == AF_VSOCK {
-                if kind == SOCK_DGRAM {
-                    narf_net::alt_proto::AltKind::VsockDgram
-                } else {
-                    narf_net::alt_proto::AltKind::VsockStream
+                match kind {
+                    SOCK_DGRAM => narf_net::alt_proto::AltKind::VsockDgram,
+                    SOCK_SEQPACKET => narf_net::alt_proto::AltKind::VsockSeqpacket,
+                    _ => narf_net::alt_proto::AltKind::VsockStream,
                 }
             } else if protocol == IPPROTO_SCTP {
                 narf_net::alt_proto::AltKind::Sctp
@@ -2732,7 +2734,7 @@ impl SocketFile {
         } else {
             SocketState::Fresh
         };
-        let options = SockOptions::of_new_socket(domain, kind);
+        let options = SockOptions::of_new_socket(domain, kind, protocol);
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,
@@ -2839,6 +2841,10 @@ impl SocketFile {
             psock: sockmap::PsockSlot::new(),
         });
         if let Some(id) = socket.alt_id() {
+            // An accepted endpoint has the sizes of its listener.
+            if alt_id.is_none() {
+                socket.set_alt_buffers(id);
+            }
             alt::register_alt_socket(id, &socket);
         }
         if proc_sockets::tracked(domain, kind) && !pending_accept {
@@ -4510,13 +4516,7 @@ impl SocketFile {
                 let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
                 crate::handlers::clear_tcb_owner(id);
             }
-            Reg::Alt(id) => {
-                let peer = narf_net::alt_proto::alt_peer_id(id);
-                narf_net::alt_proto::alt_close(id);
-                if let Some(peer) = peer {
-                    alt::wake_alt_socket(peer);
-                }
-            }
+            Reg::Alt(id) => alt::close_alt_endpoint(id),
             Reg::None => {}
         }
         // #1995: retiring the listener's state is what closes the
@@ -5754,7 +5754,7 @@ impl SocketFile {
             SocketState::Key { sock } => Arm::Key(sock.clone()),
             SocketState::Can { sock } => Arm::Can(sock.clone()),
             SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
-            SocketState::AltProto { id } => Arm::Alt(alt::alt_poll_bits_for(*id, self.kind)),
+            SocketState::AltProto { id } => Arm::Alt(*id),
             _ => Arm::Legacy,
         };
         match arm {
@@ -6010,15 +6010,12 @@ impl SocketFile {
                 }
                 Some(ready)
             }
-            Arm::Alt(mask) => {
-                let both = narf_filesystem::POLL_IN
-                    | narf_filesystem::POLL_OUT
-                    | narf_filesystem::POLL_HUP
-                    | crate::epoll::EPOLLRDHUP;
-                let interested = interest & both;
+            Arm::Alt(id) => {
+                let interested = interest & alt::LEVELS;
+                self.publish_alt_level(id);
                 let armed = arm_one(&self.dgram_readiness, interested);
-                self.dgram_readiness.set(mask & both, both & !mask);
-                let ready = armed | (self.dgram_readiness.mask() & interested);
+                // The level again, now that a change wakes whoever was armed.
+                let ready = armed | (self.publish_alt_level(id) & interested);
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
                         self.dgram_readiness.disarm(id);
@@ -6322,7 +6319,7 @@ impl SocketFile {
             SocketState::Fresh | SocketState::UnixBound { .. } => self.unconnected_poll_bits(),
             // AF_VSOCK / SCTP / DCCP / MPTCP endpoint: the registry
             // snapshot's level (`socket/alt.rs`).
-            SocketState::AltProto { id } => alt::alt_poll_bits_for(*id, self.kind),
+            SocketState::AltProto { id } => alt::alt_poll_bits(*id, self.kind) & !alt::SEND_SHUT,
             // A listener whose last descriptor closed is never ready:
             // its queue is gone and no fd can accept from it (#1103).
             SocketState::UnixListenerClosed => 0,
@@ -15077,11 +15074,7 @@ impl Drop for SocketFile {
         // (idempotent with `unregister` on the close path); the
         // peer sees EOF and is woken to observe it.
         if let Some(id) = self.alt_id() {
-            let peer = narf_net::alt_proto::alt_peer_id(id);
-            narf_net::alt_proto::alt_close(id);
-            if let Some(peer) = peer {
-                alt::wake_alt_socket(peer);
-            }
+            alt::close_alt_endpoint(id);
         }
         // Reports for frames still in flight would reach a socket nobody
         // reads.
