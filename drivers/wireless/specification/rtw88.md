@@ -1328,7 +1328,8 @@ Null frames without an ACK, or 500 ms without a report, close the link as
 `Error::ConnectionLost`, event reason 4. Missed beacons also raise the CQM
 beacon-loss event. No poll starts while an announced channel switch waits or
 its retune runs (`ieee80211_is_csa_in_progress`); the switch restarts the
-monitor. During the retune replies and received frames wait in the station
+monitor. During the retune replies and up to 512 received frames, as many as
+the receive ring holds, wait in the station
 (`smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end`). After
 a switch that stops TX until the first beacon only that beacon ends a poll, as
 Linux drops frames of the stopped queues. No LPS window opens during a poll. A

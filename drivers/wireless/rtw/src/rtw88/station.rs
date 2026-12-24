@@ -27,7 +27,8 @@ use zeroize::Zeroizing;
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
 /// Entries of the receive ring (`RTK_MAX_RX_DESC_NUM`).
 const RX_RING: u16 = 512;
-/// Frames kept while a key reply is out: all that the ring held.
+/// Frames kept while a key reply is out or a retune waits: all that the ring
+/// held.
 const HELD: usize = RX_RING as usize;
 /// Refused ADDBA requests that wait for their answer's turn.
 const DECLINES: usize = 8;
@@ -2451,7 +2452,8 @@ impl State {
     ) -> Result<(), Error> {
         self.retuning = true;
         let mut quiet = false;
-        // Received by the link meanwhile. The next step hands it up.
+        // Received by the link meanwhile. The next step hands it up. What goes
+        // beyond a full receive ring is dropped, as the hardware would.
         let mut kept = Vec::new();
         for _ in 0..1000 {
             let g = grant.clone();
@@ -2465,7 +2467,7 @@ impl State {
                 break;
             }
             let frames = self.poll(io).await?;
-            if kept.len() < RX_POLL_BUDGET {
+            if kept.len() < HELD {
                 kept.extend(frames);
             }
             self.environment.pause().await;
