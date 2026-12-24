@@ -12,7 +12,9 @@
 //! no interrupt to say so.
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_time::hrtimer::{hrtimer_start_on, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
+use narf_time::hrtimer::{
+    hrtimer_cancel, hrtimer_start_on, ClockId, HrTimer, HrtimerMode, HrtimerRestart,
+};
 
 use super::*;
 
@@ -46,6 +48,12 @@ pub(super) fn start(cpu: usize) {
             MODE,
         );
     }
+}
+
+/// No event counts on `cpu` any more, which is about to stop.
+pub(crate) fn stop(cpu: usize) {
+    hrtimer_cancel(&TIMERS[cpu]);
+    ACTIVE[cpu].store(false, Ordering::Release);
 }
 
 fn expired(timer: &HrTimer) -> HrtimerRestart {

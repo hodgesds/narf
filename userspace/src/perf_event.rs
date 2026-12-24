@@ -300,6 +300,41 @@ impl EventRegistry {
         context::take_from_task(task, id);
     }
 
+    /// The event `id` of the CPU `from`, which has it on no counter any more, is
+    /// one of the CPU `to` from now on.
+    #[cfg(target_arch = "x86_64")]
+    fn move_to_cpu(&mut self, id: u64, from: usize, to: usize) {
+        let Some(file) = self.lists.remove(&(EventList::Cpu(from), id)) else {
+            return;
+        };
+        if let Some(event) = file.upgrade() {
+            // Nothing turns it on or off meanwhile. PERF_EVENT_STATE_INACTIVE: its
+            // time goes on while it waits for a counter.
+            let _lifecycle = event.lifecycle.lock();
+            context::take_from_cpu(from, id);
+            {
+                let now = narf_time::local_clock();
+                let mut state = event.sched.lock();
+                state.stop_all(now);
+                event.target_cpu.store(to as i32, Ordering::Release);
+                if event.enabled.load(Ordering::Acquire) {
+                    if event.is_slot_event() {
+                        state.times.start_enabled(to, now);
+                    } else {
+                        state.times.start_running(to, now);
+                    }
+                }
+            }
+            context::add_to_cpu(to, &event);
+            if event.trace.is_some() {
+                trace::forget(id);
+                trace::publish(&event);
+            }
+        }
+        self.lists.insert((EventList::Cpu(to), id), file);
+        PERF_REGISTRY_GENERATION.fetch_add(1, Ordering::Release);
+    }
+
     /// Take `file` out of every list.
     fn remove(&mut self, file: &PerfEventFile) {
         context::forget(file);
@@ -1707,7 +1742,8 @@ struct PerfEventFile {
     /// `inherited_tasks` locked.
     target_task: AtomicU64,
     target_pid: u64,
-    /// `event->cpu`, -1 for any.
+    /// `event->cpu`, -1 for any. It changes when the CPU goes down and another
+    /// one has the same counters ([`EventRegistry::move_to_cpu`]).
     target_cpu: AtomicI32,
     /// `event->cgrp`: the id of the cgroup a `PERF_FLAG_PID_CGROUP` event
     /// counts, 0 for every other event. Such an event's `target_task` is

@@ -30,6 +30,7 @@ use narf_linux_perf_uapi::{
 
 use super::super::*;
 use scope::Scope;
+pub(crate) use update::stop as stop_updates;
 
 #[path = "perf_pmu_scope.rs"]
 mod scope;
@@ -42,8 +43,8 @@ enum Driver {
     Ibs(IbsUnit, IbsModel),
     Msr,
     /// `power`, `power_core`, `cstate_*`: registers that count by themselves and
-    /// that CPUs share.
-    Shared(FreeEvents),
+    /// that the CPUs of a scope share.
+    Shared(FreeEvents, Scope),
     Uncore(UncoreDriver),
 }
 
@@ -167,19 +168,20 @@ fn register_rapl() {
             attrs.extend(files);
         }
     }
+    let package_scope = if rapl.whole_package {
+        Scope::Package
+    } else {
+        Scope::Die
+    };
     register(
-        Driver::Shared(rapl.package),
+        Driver::Shared(rapl.package, package_scope),
         PmuDescription {
             name: String::from("power"),
             context: PmuContext::Uncore,
             caps,
             attrs,
             groups: &["format", "events"],
-            cpumask: cpumask_of(if rapl.whole_package {
-                Scope::Package
-            } else {
-                Scope::Die
-            }),
+            cpumask: cpumask_of(package_scope),
         },
     );
     let Some(core) = rapl.core else {
@@ -194,7 +196,7 @@ fn register_rapl() {
         ]);
     }
     register(
-        Driver::Shared(core),
+        Driver::Shared(core, Scope::Core),
         PmuDescription {
             name: String::from("power_core"),
             context: PmuContext::Uncore,
@@ -487,7 +489,7 @@ fn register_cstate() {
                 .map(|(_, file)| file.clone()),
         );
         register(
-            Driver::Shared(events),
+            Driver::Shared(events, scope),
             PmuDescription {
                 name: String::from(name),
                 context: PmuContext::Uncore,
@@ -501,6 +503,28 @@ fn register_cstate() {
             },
         );
     }
+}
+
+/// `perf_event_clear_cpumask`, `amd_uncore_ctx_move`: another CPU that has the
+/// counters of the PMU `type_id` which `cpu` has, for when that one goes down.
+/// `None` for a PMU of each CPU for itself. Linux moves the events of the CPU
+/// that counts for the others; here an event may be on another one of them, and
+/// moves as well.
+pub(crate) fn another_cpu_of(type_id: u32, cpu: usize) -> Option<usize> {
+    let driver = (DRIVERS.lock().iter())
+        .find(|(pmu, _)| pmu.type_id() == type_id)
+        .map(|&(_, driver)| driver)?;
+    let scope = match driver {
+        Driver::Shared(_, scope) => scope,
+        Driver::Uncore(driver) => driver.scope,
+        Driver::Ibs(..) | Driver::Msr => return None,
+    };
+    (0..narf_lib::smp::cpu_id_bound()).find(|&other| {
+        other != cpu
+            && narf_lib::smp::is_online(other as u32)
+            && !hotplug::is_down(other)
+            && scope.shared(cpu, other)
+    })
 }
 
 /// `event_has_any_exclude_flag`.
@@ -559,7 +583,7 @@ fn event_init(
             pmu_extra::ExtraEvent::Free(msr_event_init(attr)?.counter()),
             0,
         ),
-        Driver::Shared(events) => (
+        Driver::Shared(events, _) => (
             pmu_extra::ExtraEvent::Free(shared_event_init(&events, attr, cpu)?),
             0,
         ),
@@ -910,6 +934,37 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/perf_pmus", smoke_perf_shared_event_init);
+
+    /// Where the events of a CPU go when it goes down: to another one that shares
+    /// the counters of their PMU, and nowhere if each CPU has its own.
+    fn smoke_perf_pmu_migration_target() -> TestResult {
+        super::super::register_perf_pmus();
+        let drivers: Vec<(u32, Driver)> = (DRIVERS.lock().iter())
+            .map(|(pmu, driver)| (pmu.type_id(), *driver))
+            .collect();
+        let cpu = narf_lib::percpu::current_cpu();
+        for (type_id, driver) in drivers {
+            let scope = match driver {
+                Driver::Shared(_, scope) => Some(scope),
+                Driver::Uncore(driver) => Some(driver.scope),
+                Driver::Ibs(..) | Driver::Msr => None,
+            };
+            let right = match (scope, another_cpu_of(type_id, cpu)) {
+                (None, to) => to.is_none(),
+                (Some(scope), Some(to)) => to != cpu && scope.shared(cpu, to),
+                (Some(scope), None) => (narf_lib::smp::online_bitmap().iter())
+                    .all(|other| other == cpu || !scope.shared(cpu, other)),
+            };
+            if !right {
+                return TestResult::Fail("the CPU that a PMU's events go to");
+            }
+        }
+        if another_cpu_of(PERF_TYPE_RAW, cpu).is_some() {
+            return TestResult::Fail("events of the core PMU went to another CPU");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/perf_pmus", smoke_perf_pmu_migration_target);
 
     /// amd_uncore_event_init: the CPU that counts for the one asked for.
     fn smoke_perf_uncore_event_init() -> TestResult {

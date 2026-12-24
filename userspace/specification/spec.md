@@ -3940,8 +3940,10 @@ runs again (`perf_hotplug.rs`, which the kernel calls through
 secondary CPU is in a suspend to RAM or to disk, also ends its own events and
 those of its cgroups (`perf_event_exit_cpu`): they are off, leave their context
 and their group for good, keep their count, and count nothing if they are
-enabled again. An event of a task counts again as soon as its task runs, there
-or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
+enabled again. An event of a PMU that several CPUs share, and with it its group,
+goes on at another online one of those, if there is one, with the count and the
+times it has (`perf_pmu_migrate_context`). An event of a task counts again as
+soon as its task runs, there or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
 CPU, the events only pause. An event for a CPU that is down is `ENODEV`. On
 aarch64 the PMU of a CPU that runs again is reset before any event gets a
 counter there (`cpu_pm_pmu_notify`, `arm_perf_starting_cpu`).
@@ -4036,8 +4038,10 @@ online CPU that reaches the same counters, whichever was asked for (`event->cpu`
 A CPU that does not reach the controller is `ENODEV`, a group with more events than
 the PMU has counters `EINVAL`. The timer that `power` has looks at these too, and
 sets a memory controller's counter back before it reaches its end. Groups of
-different PMUs do not wait for each other's counters. An event ends
-with the CPU that counts it when that one is unplugged.
+different PMUs do not wait for each other's counters. When the CPU that counts is
+unplugged, its events go to another one that reaches the same counters
+(`amd_uncore_ctx_move`), as do those of `power` and `cstate_*`
+(`perf_event_clear_cpumask`).
 
 `cstate_core`, `cstate_pkg` (`cstate_die` with several dies in a package) and
 `cstate_module` (`intel/cstate.c`) have the idle-state residencies that an Intel CPU
