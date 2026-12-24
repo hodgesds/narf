@@ -71,7 +71,7 @@ pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_pat
     };
     match poll_blocking(ops.set_perms(mode)) {
         Some(Ok(())) => {
-            crate::mqueue::notify_attrib_fd(task, fd);
+            crate::mqueue::notify_attrib_fd(task, fd, &*ops);
             ctx.set_return(SyscallReturn::ok(0));
         }
         Some(Err(error)) => {
@@ -135,7 +135,7 @@ pub(crate) fn fchown_fd(
     match poll_blocking(ops.set_owners(uid, gid)) {
         Some(Ok(())) => {
             chown_drop_sgid(task, &*ops, (old_uid, old_gid));
-            crate::mqueue::notify_attrib_fd(task, fd);
+            crate::mqueue::notify_attrib_fd(task, fd, &*ops);
             ctx.set_return(SyscallReturn::ok(0));
         }
         Some(Err(error)) => {

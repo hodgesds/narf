@@ -98,7 +98,7 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     match outcome {
         Some(Ok(())) => {
             // inotify: truncate changes file content → IN_MODIFY.
-            crate::mqueue::notify_modify_fd(task, fd);
+            crate::mqueue::notify_modify_fd(task, fd, &*endpoint.ops);
             ctx.set_return(SyscallReturn::ok(0));
         }
         Some(Err(error)) => ctx.set_return(errno_ret(copy_fs_errno(error))),
