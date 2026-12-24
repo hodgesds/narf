@@ -41,7 +41,7 @@ use crate::{
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, PrivatePfnMap,
-    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -442,6 +442,17 @@ impl DirOps for IdmappedDir {
         })
     }
 
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.dir_owners())?;
+            self.inner.set_dir_times_async(atime_ns, mtime_ns).await
+        })
+    }
+
     fn dir_owners(&self) -> (u32, u32) {
         self.map.owners_in(self.inner.dir_owners())
     }
@@ -658,7 +669,7 @@ impl DirOps for IdmappedDir {
         self.inner.default_acl().map(|acl| self.map.acl_in(acl))
     }
 
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> WallNs {
         self.inner.dir_mtime_ns()
     }
 
@@ -785,15 +796,15 @@ impl FileOps for IdmappedFile {
         self.inner.stat()
     }
 
-    fn set_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) -> Result<(), FsError> {
+    fn set_times(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) -> Result<(), FsError> {
         self.map.check_owned(self.inner.owners())?;
         self.inner.set_times(atime_ns, mtime_ns)
     }
 
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.map.check_owned(self.inner.owners())?;

@@ -4038,6 +4038,51 @@ fn fake_msix_cap(cfg: &FakeWindow, entries: u16) {
     cfg.write32(0x88, 0x800);
 }
 
+#[cfg(feature = "kernel-test")]
+fn smoke_msi_programmed_data_is_independent_of_cpu_vector() -> TestResult {
+    use crate::msi::{enable_msi, program_msi_message, MsiError};
+    use crate::registry::BusDeviceCap;
+    use narf_capabilities::{Cap, Write};
+
+    for wide in [false, true] {
+        let cfg = FakeWindow::new(0x1000);
+        // SAFETY: this test owns the complete config window through the reads.
+        let _mapping = unsafe {
+            crate::ecam::__test_windows(&[(
+                narf_memory::PhysAddr::new(cfg.phys),
+                cfg.ptr,
+                cfg.len as u64,
+            )])
+        };
+        cfg.write32(0x04, 0x0010_0000);
+        cfg.write32(0x34, 0x80);
+        cfg.write32(0x80, (if wide { 0x0080_0000 } else { 0 }) | 0x05);
+        let device = fake_pcie(0x7fa9, 0, 0x17cb, 0x1103, 0x028000, cfg.phys);
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let mut msi = enable_msi(&cap, &device, 1).expect("discover synthetic MSI");
+        let addr = if wide { 0x1_fee0_0000 } else { 0xfee0_0000 };
+        // A remapping entry index need not equal the allocated CPU vector
+        // (64 on the laptop). Preserve both zero and nonzero message data.
+        for data in [0, 0x120] {
+            // SAFETY: exclusive fixture config; no real interrupt source.
+            unsafe { program_msi_message(&mut msi, addr, data) }.unwrap();
+            assert_eq!(msi.message_data(&cap), Ok(data));
+            // The data is u16, not the adjacent mask/reserved bits.
+            let offset = if wide { 0x8c } else { 0x88 };
+            cfg.write32(offset, 0xa5a5_0000 | data);
+            assert_eq!(msi.message_data(&cap), Ok(data));
+        }
+        cap.revoke();
+        assert_eq!(msi.message_data(&cap), Err(MsiError::AuthorityRevoked));
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "bus/msi",
+    smoke_msi_programmed_data_is_independent_of_cpu_vector
+);
+
 fn smoke_vmd_domain_membar_assignment() -> TestResult {
     use crate::bar::{assign_unprogrammed_bars, map_bar, pool_snapshot, BarError};
     use crate::vmd_domain::{

@@ -403,6 +403,38 @@ fn smoke_9p_loopback_mount_and_enumerate() -> TestResult {
 }
 kernel_test_in!("drivers/fs/9p", smoke_9p_loopback_mount_and_enumerate);
 
+/// A server that answers with an msize below 4096 is refused (`EREMOTEIO`), as
+/// by Linux `p9_client_version`; 4096 is enough to read a file through.
+fn smoke_9p_small_msize_is_refused() -> TestResult {
+    use narf_filesystem::FsError;
+
+    for (msize, accepted) in [(64, false), (4095, false), (4096, true)] {
+        let transport = LoopbackTransport::new(&[("file", b"hello 9p")]);
+        transport.set_server_msize(msize);
+        let t: Arc<dyn crate::session::Transport> = transport.clone();
+        match poll_once(NinepVolume::mount(t, DomainId::DRIVER_0)) {
+            Some(Err(FsError::RemoteIo)) if !accepted => {
+                // Nothing was asked of the server after its answer.
+                if transport.rpc_count() != 1 {
+                    return TestResult::Fail("a refused server was attached to");
+                }
+            }
+            Some(Ok(vol)) if accepted => {
+                let Some(Ok(file)) = poll_once(vol.root().lookup_async("file")) else {
+                    return TestResult::Fail("lookup failed");
+                };
+                let mut buf = [0u8; 16];
+                if poll_once(file.read(0, &mut buf)) != Some(Ok(8)) || &buf[..8] != b"hello 9p" {
+                    return TestResult::Fail("read failed");
+                }
+            }
+            _ => return TestResult::Fail("wrong answer to the server's msize"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/9p", smoke_9p_small_msize_is_refused);
+
 fn smoke_9p_loopback_lookup_missing_returns_notfound() -> TestResult {
     use narf_filesystem::FsError;
     let transport = LoopbackTransport::new(&[("present", b"x")]);
@@ -577,10 +609,12 @@ fn smoke_9p_file_reports_server_times() -> TestResult {
         _ => return TestResult::Fail("lookup failed"),
     };
     let attrs = file.inode_attrs();
-    if attrs.mtime_ns != u64::from(MTIME) * NS || attrs.atime_ns != u64::from(ATIME) * NS {
+    if attrs.mtime_ns != (u64::from(MTIME) * NS).into()
+        || attrs.atime_ns != (u64::from(ATIME) * NS).into()
+    {
         return TestResult::Fail("lookup did not carry the server's atime/mtime");
     }
-    if attrs.ctime_ns != u64::from(MTIME) * NS {
+    if attrs.ctime_ns != (u64::from(MTIME) * NS).into() {
         return TestResult::Fail("9P2000 ctime must mirror mtime (v9fs_stat2inode)");
     }
     if file.stat().mtime_cycles != narf_time::ns_to_cycles(u64::from(MTIME) * NS) {
@@ -600,7 +634,7 @@ fn smoke_9p_file_reports_server_times() -> TestResult {
     if st.mtime_cycles == u64::from(MTIME2) {
         return TestResult::Fail("stat_async still reports raw seconds as cycles");
     }
-    if file.inode_attrs().mtime_ns != u64::from(MTIME2) * NS {
+    if file.inode_attrs().mtime_ns != (u64::from(MTIME2) * NS).into() {
         return TestResult::Fail("stat_async did not refresh the cached mtime");
     }
     TestResult::Pass
@@ -621,11 +655,11 @@ fn smoke_9p_dir_reports_mtime() -> TestResult {
     };
     let root = vol.root();
     let want = u64::from(ROOT_MTIME) * NS;
-    if root.dir_mtime_ns() != want {
+    if root.dir_mtime_ns() != want.into() {
         return TestResult::Fail("root dir_mtime_ns is not the server's mtime");
     }
     let attrs = root.inode_attrs();
-    if attrs.mtime_ns != want || attrs.atime_ns != u64::from(ROOT_ATIME) * NS {
+    if attrs.mtime_ns != want.into() || attrs.atime_ns != (u64::from(ROOT_ATIME) * NS).into() {
         return TestResult::Fail("root InodeAttrs times are not the server's");
     }
     // Negative: a server reporting the epoch is reported as the epoch, not

@@ -25,16 +25,19 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::{BlockDevice, BlockError};
-use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::{
+    dir_ordinal, entries_from_ordinal, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture,
+    Mode, ReaddirEntry, Stat,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::descriptor::read_descriptor_tag;
-use super::fid::{decode_fid, Fid};
+use super::fid::{decode_fid, fid_record_length, Fid, FID_HEADER_LEN};
 use super::icb::{
     ad_type, decode_entry_layout, decode_entry_times, file_type, read_long_ad, EntryLayout,
     EntryTimes, LongAd,
 };
-use super::volume::{read_extent_into, UdfVolume};
+use super::volume::UdfVolume;
 use super::SECTOR_SIZE;
 
 /// Per-node state.
@@ -173,8 +176,67 @@ impl<B: BlockDevice + 'static> UdfNode<B> {
             atime_ns: times.atime_ns,
             ctime_ns: times.ctime_ns,
             mtime_ns: times.mtime_ns,
+            has_times: true,
             ..Default::default()
         }
+    }
+
+    /// The first entry of this directory that `wanted` accepts
+    /// (`udf_fiiter_find_entry`: one that comes before the damage is found,
+    /// for any other the damage is the answer).
+    async fn find_fid(&self, wanted: impl Fn(&Fid) -> bool + Send + Sync) -> Result<Fid, FsError> {
+        let mut found = None;
+        let scanned = scan_directory(&self.volume, &self.state, &mut |fid| {
+            if !fid.is_deleted() && !fid.is_parent() && wanted(&fid) {
+                found = Some(fid);
+            }
+            found.is_none()
+        })
+        .await;
+        match found {
+            Some(fid) => Ok(fid),
+            None => scanned.and(Err(FsError::NotFound)),
+        }
+    }
+
+    /// Up to `max` entries from the `cursor`-th on, and the error that the
+    /// scan stopped at, if it did before that.
+    async fn list(
+        &self,
+        cursor: usize,
+        max: usize,
+    ) -> (Vec<(String, FileType)>, Result<(), FsError>) {
+        let mut entries = Vec::new();
+        let mut skip = cursor;
+        let mut out_of_memory = false;
+        let scanned = scan_directory(&self.volume, &self.state, &mut |fid| {
+            if fid.is_deleted() || fid.is_parent() {
+                return true;
+            }
+            if skip != 0 {
+                skip -= 1;
+                return true;
+            }
+            if entries.len() >= max {
+                return false;
+            }
+            out_of_memory = entries.try_reserve(1).is_err();
+            if out_of_memory {
+                return false;
+            }
+            let file_type = if fid.is_directory() {
+                FileType::Dir
+            } else {
+                FileType::File
+            };
+            entries.push((fid.identifier, file_type));
+            entries.len() < max
+        })
+        .await;
+        if out_of_memory {
+            return (Vec::new(), Err(FsError::OutOfMemory));
+        }
+        (entries, scanned)
     }
 }
 
@@ -242,7 +304,7 @@ async fn read_and_decode_icb<B: BlockDevice + 'static>(
 /// which it DOES record, unlike FAT or ISO 9660 — were invisible.
 pub(crate) fn stat_from_layout(
     layout: &EntryLayout,
-    mtime_ns: u64,
+    mtime_ns: narf_filesystem::WallNs,
     opts: &crate::mount_opts::UdfOpts,
 ) -> Stat {
     let is_dir = layout.file_type == file_type::DIRECTORY;
@@ -258,7 +320,7 @@ pub(crate) fn stat_from_layout(
         size: layout.information_length,
         blocks: layout.information_length.div_ceil(SECTOR_SIZE as u64),
         mode,
-        mtime_cycles: narf_time::ns_to_cycles(mtime_ns),
+        mtime_cycles: narf_filesystem::wall_ns_to_cycles(mtime_ns),
     }
 }
 
@@ -450,7 +512,7 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
 
     /// The directory entry's modificationTime. Without it every UDF
     /// directory stat'd as the epoch.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         self.state.lock().times.mtime_ns
     }
 
@@ -476,17 +538,11 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let entries = scan_directory(&self.volume, &self.state).await?;
-            for fid in entries {
-                if fid.is_deleted() || fid.is_parent() {
-                    continue;
-                }
-                if names_match(&fid.identifier, name) {
-                    let node = UdfNode::load_fid(&self.volume, &fid).await?;
-                    return Ok(Arc::new(node) as Arc<dyn FileOps>);
-                }
-            }
-            Err(FsError::NotFound)
+            let fid = self
+                .find_fid(|fid| names_match(&fid.identifier, name))
+                .await?;
+            let node = UdfNode::load_fid(&self.volume, &fid).await?;
+            Ok(Arc::new(node) as Arc<dyn FileOps>)
         })
     }
 
@@ -496,17 +552,11 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            let entries = scan_directory(&self.volume, &self.state).await?;
-            for fid in entries {
-                if fid.is_deleted() || fid.is_parent() {
-                    continue;
-                }
-                if names_match(&fid.identifier, name) && fid.is_directory() {
-                    let node = UdfNode::load_fid(&self.volume, &fid).await?;
-                    return Ok(Arc::new(node) as Arc<dyn DirOps>);
-                }
-            }
-            Err(FsError::NotFound)
+            let fid = self
+                .find_fid(|fid| names_match(&fid.identifier, name) && fid.is_directory())
+                .await?;
+            let node = UdfNode::load_fid(&self.volume, &fid).await?;
+            Ok(Arc::new(node) as Arc<dyn DirOps>)
         })
     }
 
@@ -526,27 +576,23 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move {
-            let entries = scan_directory(&self.volume, &self.state).await?;
-            let visible: Vec<_> = entries
-                .into_iter()
-                .filter(|f| !f.is_deleted() && !f.is_parent())
-                .collect();
-            let mut out = Vec::new();
-            for (i, fid) in visible.into_iter().enumerate() {
-                if i < cursor {
-                    continue;
-                }
-                if out.len() >= max {
-                    break;
-                }
-                let ft = if fid.is_directory() {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                };
-                out.push((fid.identifier, ft));
+            let (entries, scanned) = self.list(cursor, max).await;
+            scanned.map(|()| entries)
+        })
+    }
+
+    /// `udf_readdir`: the entries before the damage, whose error the call at
+    /// its position returns.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        Box::pin(async move {
+            let Some(ordinal) = dir_ordinal(pos) else {
+                return Ok(Vec::new());
+            };
+            let (entries, scanned) = self.list(ordinal, max).await;
+            if entries.is_empty() {
+                scanned?;
             }
-            Ok(out)
+            Ok(entries_from_ordinal(ordinal, entries))
         })
     }
 
@@ -583,12 +629,59 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
 
 // ── Directory scan ─────────────────────────────────────────────────
 
-/// Read the directory's File Entry, follow its long_ad extents to
-/// pull the FID stream into RAM, then walk and decode every FID.
+/// The bytes of a directory's FID stream, read a sector at a time from its
+/// long_ad extents.
+struct FidStream<'a, B: BlockDevice> {
+    volume: &'a UdfVolume<B>,
+    /// The extent being read and those after it.
+    extents: core::slice::Iter<'a, LongAd>,
+    /// Next sector and bytes left of the extent being read.
+    lsn: u64,
+    left: usize,
+    sector: Vec<u8>,
+    /// Bytes read and not yet consumed.
+    ahead: Vec<u8>,
+}
+
+impl<B: BlockDevice + 'static> FidStream<'_, B> {
+    /// Have at least `len` bytes in `ahead`. `Corrupted` when no recorded
+    /// extent holds them, `EIO` when they are past the end of the device.
+    async fn fill(&mut self, len: usize) -> Result<(), FsError> {
+        while self.ahead.len() < len {
+            if self.left == 0 {
+                let ad = self
+                    .extents
+                    .next()
+                    .filter(|ad| ad.extent_type() == ad_type::RECORDED)
+                    .ok_or(FsError::Corrupted)?;
+                self.lsn = self.volume.translate_long_ad(ad)?;
+                self.left = ad.extent_length() as usize;
+                continue;
+            }
+            if self.lsn >= self.volume.device.capacity_blocks() {
+                return Err(FsError::Io(BlockError::IOError));
+            }
+            self.volume.read_sector(self.lsn, &mut self.sector).await?;
+            let take = self.left.min(SECTOR_SIZE);
+            self.ahead.extend_from_slice(&self.sector[..take]);
+            self.lsn += 1;
+            self.left -= take;
+        }
+        Ok(())
+    }
+}
+
+/// Read the directory's File Entry, then decode the FIDs of its stream in
+/// order and hand each to `visit`, until that returns `false`.
+///
+/// The stream is read as the walk comes to it, so whatever comes before damage
+/// is visited, and the error says what stopped the walk (Linux
+/// `udf_fiiter_init`, `udf_fiiter_advance`).
 async fn scan_directory<B: BlockDevice + 'static>(
     volume: &Arc<UdfVolume<B>>,
     state: &IrqSafeSpinLock<UdfNodeState>,
-) -> Result<Vec<Fid>, FsError> {
+    visit: &mut (dyn FnMut(Fid) -> bool + Send),
+) -> Result<(), FsError> {
     let icb_lsn = { state.lock().icb_lsn };
     let icb = read_and_decode_icb(volume, icb_lsn).await?;
     if icb.layout.file_type != file_type::DIRECTORY {
@@ -598,53 +691,37 @@ async fn scan_directory<B: BlockDevice + 'static>(
         return Err(FsError::Unsupported);
     }
 
-    // The FID stream is recorded on the medium, so it is no longer than it.
-    let on_device = volume
-        .device
-        .capacity_blocks()
-        .saturating_mul(SECTOR_SIZE as u64);
-    if icb.layout.information_length > on_device {
-        return Err(FsError::Corrupted);
-    }
-
-    // Concatenate the body of every recorded extent.
-    let mut body: Vec<u8> = Vec::new();
-    let mut remaining = icb.layout.information_length as usize;
-    for ad in &icb.long_ads {
-        if remaining == 0 {
-            break;
+    let mut stream = FidStream {
+        volume,
+        extents: icb.long_ads.iter(),
+        lsn: 0,
+        left: 0,
+        sector: alloc::vec![0u8; SECTOR_SIZE],
+        ahead: Vec::with_capacity(2 * SECTOR_SIZE),
+    };
+    let mut left = icb.layout.information_length;
+    while left > 0 {
+        stream.fill(FID_HEADER_LEN).await?;
+        // `udf_verify_fi`: a whole entry of the directory, no longer than a
+        // block, whose CRC covers all of it.
+        let len = fid_record_length(&stream.ahead).ok_or(FsError::Corrupted)?;
+        if len > SECTOR_SIZE || len as u64 > left {
+            return Err(FsError::Corrupted);
         }
-        let ext_len = ad.extent_length() as usize;
-        if ext_len == 0 {
-            continue;
+        stream.fill(len).await?;
+        let fid = decode_fid(&stream.ahead, 0).map_err(|_| FsError::Corrupted)?;
+        if usize::from(fid.tag.descriptor_crc_length) != len - 16
+            || fid.length_of_implementation_use % 4 != 0
+        {
+            return Err(FsError::Corrupted);
         }
-        if ad.extent_type() != ad_type::RECORDED {
-            // Reads as zeros, which hold no FID: the stream ends here.
-            break;
-        }
-        let take = core::cmp::min(remaining, ext_len);
-        let lsn = volume.translate_long_ad(ad)?;
-        read_extent_into(volume, lsn, take, &mut body).await?;
-        remaining -= take;
-    }
-
-    let mut fids: Vec<Fid> = Vec::new();
-    let mut off: usize = 0;
-    while off + 38 <= body.len() {
-        match decode_fid(&body, off) {
-            Ok(fid) => {
-                let step = fid.record_length;
-                if step == 0 || off + step > body.len() {
-                    break;
-                }
-                fids.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-                fids.push(fid);
-                off += step;
-            }
-            Err(_) => break,
+        stream.ahead.drain(..len);
+        left -= len as u64;
+        if !visit(fid) {
+            return Ok(());
         }
     }
-    Ok(fids)
+    Ok(())
 }
 
 /// Compare a stored UDF identifier against a user-supplied lookup

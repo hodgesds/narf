@@ -42,18 +42,18 @@ use core::fmt;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// A UUID in XDomain wire order: the 16 bytes of a Linux `uuid_t`,
-/// whose first three fields are little-endian in the byte array.
-/// The canonical text form is only used for display.
+/// whose first three fields are big-endian in the byte array, as in
+/// the canonical text form. That form is only used for display.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Uuid(pub [u8; 16]);
 
 impl Uuid {
-    /// Build from the canonical fields, applying the `uuid_t`
-    /// little-endian field order used on the wire.
+    /// Build from the canonical fields, in the byte order of
+    /// `UUID_INIT`.
     pub const fn from_fields(a: u32, b: u16, c: u16, d: [u8; 8]) -> Self {
-        let a = a.to_le_bytes();
-        let b = b.to_le_bytes();
-        let c = c.to_le_bytes();
+        let a = a.to_be_bytes();
+        let b = b.to_be_bytes();
+        let c = c.to_be_bytes();
         Self([
             a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5],
             d[6], d[7],
@@ -90,9 +90,9 @@ impl Uuid {
 impl fmt::Debug for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let b = &self.0;
-        let a = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let mid = u16::from_le_bytes([b[4], b[5]]);
-        let hi = u16::from_le_bytes([b[6], b[7]]);
+        let a = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let mid = u16::from_be_bytes([b[4], b[5]]);
+        let hi = u16::from_be_bytes([b[6], b[7]]);
         write!(
             f,
             "{a:08x}-{mid:04x}-{hi:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -149,6 +149,15 @@ pub(crate) const XDP_TIMEOUT_MS: u64 = 5000;
 
 /// Maximum property block size, in dwords (`TB_XDOMAIN_PROPERTIES_MAX`).
 pub(crate) const MAX_PROPERTY_BLOCK_DWORDS: usize = 500;
+
+/// How deep directories may nest below the root (`TB_PROPERTY_MAX_DEPTH`).
+/// Real blocks have one level, the services.
+const MAX_PROPERTY_DEPTH: usize = 8;
+
+/// The most dwords read from one block, counting again what several entries
+/// share. A block whose directories have a part each cannot reach it, even if
+/// all its entries have the whole block for their data.
+const MAX_PROPERTY_DWORDS: usize = 1 << 16;
 
 /// Property payload dwords one properties response can carry
 /// (`TB_XDP_PROPERTIES_MAX_DATA_LENGTH` =
@@ -288,7 +297,11 @@ pub(crate) fn encode_xdp(route: u64, sequence: u8, msg: &XdpMessage) -> Vec<u32>
     let mut body: Vec<u32> = Vec::new();
     match msg {
         XdpMessage::UuidRequest | XdpMessage::PropertiesChangedResponse => {}
-        XdpMessage::UuidResponse { src } => body.extend_from_slice(&src.dwords()),
+        XdpMessage::UuidResponse { src } => {
+            body.extend_from_slice(&src.dwords());
+            // `src_route_hi` and `src_route_lo`: the route as we have it.
+            body.extend_from_slice(&[(route >> 32) as u32, route as u32]);
+        }
         XdpMessage::PropertiesRequest { src, dst, offset } => {
             body.extend_from_slice(&src.dwords());
             body.extend_from_slice(&dst.dwords());
@@ -340,7 +353,9 @@ pub(crate) fn decode_xdp(words: &[u32]) -> Option<(XdHead, XdpMessage)> {
             XdpMessage::UuidRequest
         }
         XDP_UUID_RESPONSE => {
-            if words.len() != 12 {
+            // Linux ends the answer with the route the peer has for us,
+            // which nothing here needs. One without it is as good.
+            if !matches!(words.len(), 12 | 14) {
                 return None;
             }
             XdpMessage::UuidResponse {
@@ -416,11 +431,12 @@ pub(crate) fn decode_xdp(words: &[u32]) -> Option<(XdHead, XdpMessage)> {
 /// Maximum property key length in bytes (`TB_PROPERTY_KEY_SIZE`).
 pub(crate) const PROP_KEY_SIZE: usize = 8;
 
-/// Property entry type codes (`tb_property_type`).
-pub(crate) const PROP_TYPE_DIRECTORY: u8 = 1;
-pub(crate) const PROP_TYPE_DATA: u8 = 2;
-pub(crate) const PROP_TYPE_TEXT: u8 = 3;
-pub(crate) const PROP_TYPE_VALUE: u8 = 4;
+/// Property entry type codes (`tb_property_type`): the letters `D`, `d`, `t`
+/// and `v`.
+pub(crate) const PROP_TYPE_DIRECTORY: u8 = 0x44;
+pub(crate) const PROP_TYPE_DATA: u8 = 0x64;
+pub(crate) const PROP_TYPE_TEXT: u8 = 0x74;
+pub(crate) const PROP_TYPE_VALUE: u8 = 0x76;
 
 const PROP_ROOT_MAGIC: u32 = 0x5558_4401;
 
@@ -616,6 +632,10 @@ pub(crate) enum PropError {
     BadRootLength,
     OutOfBounds,
     BadValueLength,
+    /// Directories nest deeper than [`MAX_PROPERTY_DEPTH`].
+    TooDeep,
+    /// The block has its entries share more than [`MAX_PROPERTY_DWORDS`].
+    TooLong,
 }
 
 /// Parse a complete property block into its root directory.
@@ -627,20 +647,34 @@ pub(crate) fn parse_block(block: &[u32]) -> Result<PropDir, PropError> {
         return Err(PropError::BadMagic);
     }
     let entries_dwords = block[1] as usize;
-    // Stricter than the reference check (`length > block_len`):
-    // the entries region must fit after the 2-dword root header.
-    if entries_dwords % 4 != 0 || 2 + entries_dwords > block.len() {
+    // The entries region must fit after the 2-dword root header.
+    if 2 + entries_dwords > block.len() {
         return Err(PropError::BadRootLength);
     }
-    parse_dir(block, 0, entries_dwords, true)
+    let mut left = MAX_PROPERTY_DWORDS;
+    parse_dir(block, 0, entries_dwords, 0, &mut left)
 }
 
+/// Count `dwords` more against what may be `left` of a block to read.
+fn count_dwords(left: &mut usize, dwords: usize) -> Result<(), PropError> {
+    *left = left.checked_sub(dwords).ok_or(PropError::TooLong)?;
+    Ok(())
+}
+
+/// Parse the directory at `start`, `depth` levels below the root. The peer
+/// says where each directory and its data are, which may be anywhere in the
+/// block and in several entries at once: `left` bounds the work.
 fn parse_dir(
     block: &[u32],
     start: usize,
     entries_region: usize,
-    is_root: bool,
+    depth: usize,
+    left: &mut usize,
 ) -> Result<PropDir, PropError> {
+    if depth > MAX_PROPERTY_DEPTH {
+        return Err(PropError::TooDeep);
+    }
+    let is_root = depth == 0;
     let header = if is_root { 2 } else { 4 };
     let uuid = if is_root {
         None
@@ -654,6 +688,7 @@ fn parse_dir(
     if content + entries_region > block.len() {
         return Err(PropError::OutOfBounds);
     }
+    count_dwords(left, header + entries_region)?;
     let mut entries = Vec::new();
     for i in 0..entries_region / 4 {
         let at = content + 4 * i;
@@ -675,13 +710,23 @@ fn parse_dir(
                 if length < 4 {
                     return Err(PropError::OutOfBounds);
                 }
-                let child = parse_dir(block, value as usize, (length - 4) as usize, false)?;
+                let child = parse_dir(
+                    block,
+                    value as usize,
+                    (length - 4) as usize,
+                    depth + 1,
+                    left,
+                )?;
                 PropKind::Dir(Box::new(child))
             }
             PROP_TYPE_DATA | PROP_TYPE_TEXT => {
-                if length as usize > block.len() || value as usize + length as usize > block.len() {
+                if length == 0
+                    || length as usize > block.len()
+                    || value as usize + length as usize > block.len()
+                {
                     return Err(PropError::OutOfBounds);
                 }
+                count_dwords(left, length as usize)?;
                 let mut bytes = read_be_payload(block, value as usize, length as usize);
                 if ty == PROP_TYPE_TEXT {
                     // Force NUL termination, like the reference

@@ -22,12 +22,14 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
+use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
+use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -155,22 +157,36 @@ fn random_mac(id: u64) -> [u8; 6] {
     mac
 }
 
+/// `macvlan_common_newlink`: the lower device is one of the request's own
+/// network namespace, and an Ethernet one (`macvlan_port_create`).
 fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
-    let lower_ifindex = req.link.ok_or(EINVAL)?;
-    let lower = iface::lookup_ifindex(lower_ifindex).ok_or(ENODEV)?;
-    let mode = parse_mode(data)?;
-    // `macvlan_port_create`: `netdev_is_rx_handler_busy`, a slave of a bond or
-    // bridge or a device with MACsec on it.
-    if !is_macvlan_port(lower.ifindex) && iface::netdev_rx_handler(&lower.name).is_some() {
+    let mut lower = iface::by_index_in(req.net_ns_id, req.link.ok_or(EINVAL)?).ok_or(ENODEV)?;
+    // "When creating macvlans or macvtaps on top of other macvlans - use the
+    // real device as the lowerdev."
+    if let Some(real) = lower_ifindex(&lower.name) {
+        lower = iface::lookup_ifindex(real).ok_or(ENODEV)?;
+    }
+    if lower.hatype() != crate::raw_sock::ARPHRD_ETHER {
+        return Err(EINVAL);
+    }
+    let mtu = req.mtu.unwrap_or(lower.mtu);
+    if mtu > lower.mtu {
+        return Err(EINVAL);
+    }
+    // `netdev_is_rx_handler_busy`: a port of a bridge or bond, or below MACsec.
+    if iface::netdev_rx_handler(&lower.name).is_some() {
         return Err(EBUSY);
     }
+    let mode = parse_mode(data)?;
     let pattern = match req.ifname {
-        Some(name) => String::from(name),
+        Some(name) if crate::veth::dev_valid_name(name) => String::from(name),
+        Some(_) => return Err(EINVAL),
         None => String::from("macvlan%d"),
     };
     if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
         return Err(EEXIST);
     }
+    ensure_notifier();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
     let name = iface::try_register_with_context(&pattern, mac, id, macvlan_xmit_ctx, req.ifindex)?;
@@ -181,7 +197,6 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
             return Err(e);
         }
     }
-    let mtu = req.mtu.unwrap_or(lower.mtu);
     if let Err(e) = iface::try_set_mtu(&name, mtu) {
         iface::unregister(&name);
         return Err(e);
@@ -192,13 +207,66 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
         g.push(Macvlan {
             id,
             name: name.clone(),
-            lower_ifindex,
+            lower_ifindex: lower.ifindex,
             mode,
         });
         NR_MACVLANS.store(g.len(), Ordering::Release);
     }
+    let linked = iface::lookup(&name)
+        .ok_or(ENODEV)
+        .and_then(|dev| crate::netdev_adj::netdev_upper_dev_link(&lower, &dev))
+        // The lower device may have left before the notifier knew this one.
+        .and_then(|()| iface::lookup_ifindex(lower.ifindex).ok_or(ENODEV));
+    if let Err(e) = linked {
+        let _ = macvlan_dellink(&name);
+        return Err(e);
+    }
     iface::set_link_metadata(&name, lower.carrier, None, None);
     Ok(name)
+}
+
+/// `macvlan_device_event`: a macvlan device goes with its lower device
+/// (NETDEV_UNREGISTER), so its frames never leave through another device
+/// that gets the same ifindex later. One unregistered by another path than
+/// `dellink` is forgotten.
+fn macvlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+    // "twiddle thumbs on netns device moves": the device is registered still.
+    if event != nn::NETDEV_UNREGISTER
+        || !active()
+        || iface::lookup_ifindex(info.dev.ifindex).is_some()
+    {
+        return nn::NOTIFY_DONE;
+    }
+    let above: Vec<String> = {
+        let mut g = MACVLANS.lock();
+        g.retain(|m| m.name != info.dev.name);
+        NR_MACVLANS.store(g.len(), Ordering::Release);
+        g.iter()
+            .filter(|m| m.lower_ifindex == info.dev.ifindex)
+            .map(|m| m.name.clone())
+            .collect()
+    };
+    for name in above {
+        if let Some(dev) = iface::lookup(&name) {
+            rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
+        }
+        let _ = macvlan_dellink(&name);
+    }
+    nn::NOTIFY_DONE
+}
+
+static MACVLAN_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
+    notifier_call: macvlan_device_event,
+    priority: 0,
+};
+
+/// `register_netdevice_notifier(&macvlan_notifier_block)`, done when the
+/// first macvlan device is created.
+fn ensure_notifier() {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = nn::register_netdevice_notifier(&MACVLAN_NOTIFIER);
+    }
 }
 
 fn macvlan_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
@@ -232,6 +300,7 @@ fn macvlan_dellink(name: &str) -> Result<(), i32> {
         g.remove(at);
         NR_MACVLANS.store(g.len(), Ordering::Release);
     }
+    // Drops the link to the lower device too (`netdev_unregistered`).
     iface::unregister(name);
     Ok(())
 }

@@ -4872,10 +4872,11 @@ fn smoke_abi_proc_exe_fd_image_pins_source_before_fd_reuse() -> TestResult {
             let expected_mount = registry()
                 .mount_identity_at("/exe-fd-source/original")
                 .ok_or("original image mount facts")?;
-            let image = crate::handlers::read_fd_image(FAKE_TASK, FAKE_TASK, fd as u32)
+            let link = crate::handlers::OpenLink::Fd(fd as u32);
+            let image = crate::handlers::read_linked_image(FAKE_TASK, FAKE_TASK, link)
                 .ok()
                 .flatten()
-                .ok_or("copy pinned fd image")?;
+                .ok_or("pinned fd image")?;
             if call(Syscall::Close.raw(), a0(fd)) != Some(0) {
                 return Err("close original descriptor");
             }
@@ -4888,8 +4889,11 @@ fn smoke_abi_proc_exe_fd_image_pins_source_before_fd_reuse() -> TestResult {
             .flatten()
             .ok_or("replacement inode")?;
             let replacement_ino = replacement_ops.ino();
+            let mut bytes = [0u8; 96];
+            let read = crate::elf::ExecBytes::read_exact_at(&image.source, 0, &mut bytes);
             let same = alloc::sync::Arc::ptr_eq(&original, &image.file.ops)
-                && image.bytes == original_bytes
+                && read.is_ok()
+                && bytes == original_bytes
                 && image.file.ops.ino() != replacement_ino
                 && image.file.mount_id == Some(expected_mount.0)
                 && image.file.mount_root == expected_mount.1;

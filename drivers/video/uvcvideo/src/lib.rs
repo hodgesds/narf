@@ -124,7 +124,7 @@ pub use probe::{is_video_interface, probe_uvc, EndpointInfo, ProbeError, UvcProb
 
 pub use payload::{
     FrameReassembler, PayloadError, PayloadHeader, PushResult, ReassemblyConfig, BFH_EOF, BFH_EOH,
-    BFH_ERR, BFH_FID, BFH_PTS, BFH_SCR, BFH_STI, FRAMING_EOF, FRAMING_FID,
+    BFH_ERR, BFH_FID, BFH_PTS, BFH_SCR, BFH_STI, FRAMING_EOF, FRAMING_FID, MAX_FRAME_BYTES,
 };
 
 pub use xfer::{

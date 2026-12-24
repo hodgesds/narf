@@ -305,6 +305,8 @@ pub struct MemFdFile {
     name: alloc::string::String,
     /// Its permission bits, which decide whether it may be executed.
     perms: u16,
+    /// The filesystem ids of its creator (`inode_init_owner`).
+    owners: (u32, u32),
     /// Its extended attributes (`shmem_xattr_handlers`). `None` for a file of
     /// `secretmem`, which has no handler for any.
     xattrs: Option<MemFdXattrs>,
@@ -372,6 +374,7 @@ impl MemFdFile {
             inode,
             name,
             perms,
+            owners: crate::handlers::current_fs_ids(),
             xattrs,
         })
     }
@@ -431,8 +434,27 @@ impl FileOps for MemFdFile {
         Some(self.name.clone())
     }
 
+    fn owners(&self) -> (u32, u32) {
+        self.owners
+    }
+
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        self.inode.attrs()
+        let file = self.file.inode_attrs();
+        narf_filesystem::InodeAttrs {
+            atime_ns: file.atime_ns,
+            ctime_ns: file.ctime_ns,
+            mtime_ns: file.mtime_ns,
+            has_times: file.has_times,
+            ..self.inode.attrs()
+        }
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        self.file.set_times_async(atime_ns, mtime_ns)
     }
 
     // LINUX-GAP: Linux charges a memfd's attributes to the memory cgroup, which

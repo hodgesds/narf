@@ -1235,9 +1235,22 @@ fn smoke_bond_namespace() -> TestResult {
         if iface::dev_change_net_namespace("bondn0", 0) != Err(22) {
             return Err("moving a bond to another namespace not -EINVAL");
         }
-        bonding::net_exit(OTHER_NS);
+        crate::netlink_route::link_ops::remove_namespace(OTHER_NS);
         if bonding::is_bond_master("bondn0") || iface::lookup("bondn0").is_some() {
             return Err("the bond outlived its namespace");
+        }
+        // `ip link add bondn0 netns other type bond`: made there, as it could
+        // not move.
+        let ops = rtnl_link_ops_get("bond").ok_or("ops")?;
+        let elsewhere = LinkReq {
+            target_ns: Some(OTHER_NS),
+            ..req("bondn0")
+        };
+        (ops.newlink)(&elsewhere, None).map_err(|_| "newlink for another namespace")?;
+        let ns = iface::lookup("bondn0").map(|d| d.net_ns_id);
+        crate::netlink_route::link_ops::remove_namespace(OTHER_NS);
+        if ns != Some(OTHER_NS) {
+            return Err("the bond was not made in the namespace it is for");
         }
         Ok(())
     })())

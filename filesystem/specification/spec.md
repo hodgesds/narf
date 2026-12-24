@@ -497,6 +497,12 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   (4096 seeded, 0 unseeded) rather than constants. The read-only
   `/proc/sys/kernel/random/poolsize` reports that capacity in bits
   independently of readiness, so seedrng can size its saved seed.
+- `/proc/sys/kernel/random/uuid` (a new version 4 UUID per read) and
+  `boot_id` (one per boot, drawn at the first read) are pool output, as in
+  Linux's `proc_do_uuid`, and always answer: `csprng::random_id_bytes` is
+  for identifiers only. While the pool is unseeded it answers from a hash
+  chain over the clocks, the device timings and the CPU's random
+  instruction, which is not credited and never reaches the pool.
 
 ### 3.0b Inode timestamps
 
@@ -589,7 +595,9 @@ attribute with a mode other than the default 0444 (0644 with a store)
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
-root, so the open path's mode check keeps a 0400 attribute root-only.
+root, so the open path's mode check keeps a 0400 attribute root-only. A write
+to an attribute whose declared mode has no write bit is `PermissionDenied`
+even when it has a store, which is then the boot command line's alone.
 
 `sysfs::publish_dmi(&RawTable)` projects an SMBIOS table as Linux's
 `dmi-id.c` and `dmi_scan.c::dmi_init` do, and the built-in `dmi` provider
@@ -954,8 +962,9 @@ pub fn rename_dentry_same_dir(
 
 pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
 // d_prune_aliases + shrink_dcache_parent for the inodes whose FileOps/DirOps
-// data addresses are `targets`: unhashes every cached dentry naming one and
-// every cached child of one, then awaits one RCU grace period (only when any
+// data addresses are `targets`: unhashes cache-only dentries naming one and
+// cache-only children of one; referenced paths remain live. Awaits one RCU
+// grace period (only when any
 // went) so retired bucket snapshots drop their references. fscrypt key
 // removal (`FscryptInode::lock_files`) uses it.
 ```
@@ -994,7 +1003,14 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   It has stable parent/name identity while hashed, carries either positive
   inode-operation references or an explicit negative state, and has a
   per-dentry sequence. A mount owns its root dentry. Child dentries retain a
-  referenced parent, while the bounded global hash is the lookup index.
+  referenced parent, while the global hash is the lookup index. Each bucket
+  targets eight entries; cache pressure only reclaims entries with no owned
+  references beyond the current and proposed hash snapshots. Referenced
+  directories and their ancestors stay hashed, so unrelated lookups cannot
+  make a live cwd appear deleted. Positive entries may exceed the target
+  while pinned; later insertions reclaim unused excess entries. Negative
+  probes skip publication when pinned entries fill the bucket. Inode-cache
+  pruning also retains referenced dentries.
   Replacing or unlinking a name first unhashes its dentry and advances that
   sequence; a same-directory rename instead moves the dentry in place (see
   below). Old bucket snapshots and their objects are reclaimed only after a
@@ -1038,7 +1054,10 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
   the same interlocking validation chain as `__d_lookup_rcu`; the final child
-  is converted to owned `Arc` references only after its sequence validates.
+  is converted to an owned dentry `Arc` under its bucket's writer lock after
+  its sequence validates. Cache-pressure eviction rechecks reference counts
+  under that lock, excluding a race with the first owned reference. Cloning
+  an already owned reference needs no lock because the original pins it.
   Intermediate dentries stay borrowed from the pinned hash snapshots, so the
   fast walk performs no per-component reference-count stores.
   A miss, symlink, non-directory component, concurrent mutation, or `DirOps`
@@ -1103,6 +1122,9 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
   cannot name its inodes. Landlock rules are kept by this key.
+- `write_count::WriteCount` is one open for writing or one run of a regular file
+  (`i_writecount`), by its `InodeKey` in a table that its `SuperActive` has. A file
+  that is run is refused to a writer, and the other way round (`TextFileBusy`).
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
   active: the shutdown lets every held inode go before its final sync, as
@@ -1583,7 +1605,9 @@ to ENXIO (6), `StreamSuspended` to ESTRPIPE (86), and `StreamXrun` to EPIPE
 
 `mmap_backing` returns physical frames and an optional `Arc<dyn MmapLifetime>`
 together. Providers with replaceable storage must acquire both under the same
-lock. `MmapBacking { frames, lifetime, memory_type }`: `memory_type:
+lock. `MmapBacking { frames, lifetime, memory_type }`: a 0 in `frames` of a
+`MAP_SHARED` mapping is a page the device has nothing for, where an access is
+`SIGBUS`; `memory_type:
 narf_memory::MemoryType` is the device's typed request for its user leaves
 (Linux `pgprot_writecombine` / `pgprot_noncached` on `vm_page_prot`);
 `WriteBack` keeps today's mapping. `sys_mmap` records it in the VMA and the
@@ -2259,6 +2283,8 @@ pub struct ReaddirEntry { pub name: String, pub file_type: FileType, pub next: u
 pub trait DirOps {
     // `->iterate_shared` from directory position `pos` (>= DIR_POS_FIRST):
     // up to `max` entries, each with the position that resumes after it.
+    // Fewer than `max` entries may mean that damage follows: the call at the
+    // position after them returns the error.
     fn readdir_async(&self, pos: u64, max: usize) -> FsFuture<'_, Vec<ReaddirEntry>>;
     // The same for an open directory whose per-open state is `stream`
     // (`file->private_data`); default: `readdir_async`.
@@ -2456,10 +2482,10 @@ and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
 `in_root`, `nd_jump_root`). The pinned root is the directory, not one
 dentry of it: on a filesystem outside the dcache, or after an eviction, a
 walk reaches it through another, and two dentries of one mount with the
-same inode or the same path are the same directory. Proc-fd
-magic links stop the walk with `PinnedTarget::MagicLink` and
-`/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
-`PinnedScope.stop_at_exe` asks for it) instead of being spelled. A
+same inode or the same path are the same directory. The links to open files,
+`/proc/[pid]/fd/N` and `/proc/[pid]/exe`, stop the walk with
+`PinnedTarget::MagicLink` instead of being spelled, and a final `exe` link with
+`PinnedTarget::ExeLink` when `PinnedScope.stop_at_exe` asks for it. A
 followed `/proc/<pid>` link of either kind, `root` and `cwd` included, stops
 the walk with `SymlinkLoop` under `PinnedScope.no_magiclinks` and with
 `CrossDevice` under `PinnedScope.no_jumps` (`nd_jump_link`). A symlink that is
@@ -2470,7 +2496,7 @@ it, before it uses the result. `PinnedSearch::start_at` says that the next
 components only spell the way to an object the caller holds (`HeldInode`: a
 `dirfd`, the target of a proc-fd link); that way is dropped from the record
 when the walk does arrive at that inode, and kept otherwise. The walk calls
-it itself for `/proc/[pid]/{root,cwd,exe}`, with the inode that
+it itself for `/proc/[pid]/{root,cwd}`, with the inode that
 `PinnedSearch::new`'s callback names.
 Partial progress is reported (`PinnedWalk { dir, mount, remaining,
 error, target }`), so a path that does not exist yet still renders

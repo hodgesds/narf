@@ -478,6 +478,9 @@ fn netdev_event(name: &str, event: u32) {
 /// device again.
 fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let _rtnl = rtnl_lock();
+    // Linux creates every device in the namespace it is meant for; a bond
+    // cannot move there afterwards.
+    let net_ns_id = req.target_ns.unwrap_or(req.net_ns_id);
     let pattern = match req.ifname {
         Some(name) => {
             if !dev_valid_name(name) {
@@ -514,7 +517,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     // Before the bond exists: from then on it does not change its namespace
     // (`netns_immutable`, see `netns_immutable`).
-    let mut set_up = iface::dev_change_net_namespace(&name, req.net_ns_id);
+    let mut set_up = iface::dev_change_net_namespace(&name, net_ns_id);
     if let (Ok(()), Some(mtu)) = (set_up, req.mtu) {
         set_up = iface::try_set_mtu(&name, mtu);
     }
@@ -558,7 +561,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     iface::set_ndo_open_stop(&name, main::bond_open_stop);
     // `netif_carrier_off(bond_dev)`.
     iface::set_link_metadata(&name, false, None, None);
-    proc::proc_add_dev(&name, req.net_ns_id);
+    proc::proc_add_dev(&name, net_ns_id);
     if let Some(raw) = data {
         if let Err(e) = netlink::bond_changelink(&name, Some(raw)) {
             bond_destroy(&bond);
@@ -602,14 +605,6 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
     let mut g = BONDS.lock();
     g.retain(|b| b.id != bond.id);
     NR_BONDS.store(g.len(), Ordering::Release);
-}
-
-/// `bond_net_exit_rtnl`: a namespace that goes takes its bonds with it (their
-/// slaves are released and move to the initial namespace).
-pub(crate) fn net_exit(net_ns_id: u64) {
-    for bond in bonds_in(net_ns_id) {
-        bond_destroy(&bond);
-    }
 }
 
 /// The bonds of one namespace (`bond_net->dev_list`), oldest first.

@@ -675,6 +675,8 @@ impl Bind {
             {
                 return Err(FsError::InvalidData);
             }
+            // xe_vma_create: a new mapping needs the pages to stay.
+            object.check_purgeable()?;
             Some(object)
         };
         Ok(Self {
@@ -794,6 +796,16 @@ impl State {
             if bind.op == 4 {
                 if !svm::covered(&mappings, &mirrors, bind.address, bind.length) {
                     return Err(FsError::InvalidData);
+                }
+                // op_lock_and_prep checks a PREFETCH as a new mapping. Taking
+                // part of a mapping away leaves the rest whatever the advice.
+                for mapping in mappings
+                    .iter()
+                    .filter(|m| m.va < bind.address + bind.length && bind.address < m.va + m.length)
+                {
+                    if let Some(object) = &mapping.object {
+                        object.check_purgeable()?;
+                    }
                 }
                 continue;
             }
@@ -1062,6 +1074,119 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_xe",
         smoke_xe_vm_bind_decompress_flag_refused
+    );
+
+    /// A MAP of an object marked DONTNEED is EBUSY, and EINVAL once it was
+    /// purged; after WILLNEED it binds. A wrong argument is EINVAL first.
+    fn smoke_xe_vm_bind_refuses_a_purgeable_object() -> TestResult {
+        let gem = GemState::new();
+        let handle = gem.create(4096, |_, _| Ok(())).unwrap();
+        let vm = Vm::new(false, false, false).unwrap();
+        let mut wire = [0u8; 80];
+        wire[8..12].copy_from_slice(&handle.to_le_bytes());
+        wire[12..14].copy_from_slice(&2u16.to_le_bytes());
+        wire[24..32].copy_from_slice(&4096u64.to_le_bytes());
+        wire[32..40].copy_from_slice(&0x10000u64.to_le_bytes());
+        let bind =
+            |wire: &[u8; 80]| Bind::read(wire, &vm, &gem, GtPlatform::Battlemage).map(|_| ());
+        let mut long = wire;
+        long[24..32].copy_from_slice(&8192u64.to_le_bytes());
+        assert!(gem.object(handle).unwrap().madvise_purgeable(true));
+        assert_eq!(bind(&wire), Err(FsError::Busy));
+        assert_eq!(bind(&long), Err(FsError::InvalidData));
+        assert!(gem.object(handle).unwrap().madvise_purgeable(false));
+        assert_eq!(bind(&wire), Ok(()));
+        assert!(gem.object(handle).unwrap().madvise_purgeable(true));
+        assert_eq!(gem.fixture_shrink_purgeable(), 4096);
+        assert_eq!(bind(&wire), Err(FsError::InvalidData));
+        gem.close(handle).unwrap();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_xe",
+        smoke_xe_vm_bind_refuses_a_purgeable_object
+    );
+
+    /// A PREFETCH over a mapping of an object marked DONTNEED is EBUSY.
+    /// Taking a part of that mapping away goes on working.
+    fn smoke_xe_vm_prefetch_refuses_a_purgeable_object() -> TestResult {
+        let gem = GemState::new();
+        let handle = gem.create(8192, |_, _| Ok(())).unwrap();
+        let mut state = State {
+            mappings: Vec::new(),
+            active: Vec::new(),
+        };
+        state.publish(alloc::vec![VmMapping {
+            dumpable: false,
+            object: Some(gem.object(handle).unwrap()),
+            va: 0x10000,
+            offset: 0,
+            length: 8192,
+            writable: true,
+            pat: 2,
+        }]);
+        let change = |op| {
+            [Bind {
+                object: None,
+                address: 0x11000,
+                length: 4096,
+                op,
+                mapping: None,
+                userptr: None,
+                mirror: None,
+                prefetch_region: 0,
+                mirror_vma: None,
+            }]
+        };
+        let left = |op| state.prepare(&change(op), false).map(|left| left.len());
+        assert_eq!(left(4), Ok(1));
+        assert!(gem.object(handle).unwrap().madvise_purgeable(true));
+        assert_eq!(left(4), Err(FsError::Busy));
+        assert_eq!(left(1), Ok(1));
+        drop(state);
+        gem.close(handle).unwrap();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_xe",
+        smoke_xe_vm_prefetch_refuses_a_purgeable_object
+    );
+
+    /// An execbuffer that names a purged object is EFAULT; one that is only
+    /// DONTNEED still has its pages and is built.
+    fn smoke_execbuffer_refuses_a_purged_object() -> TestResult {
+        use crate::intel_gpu_exec::{ExecObject, ExecRequest};
+        let gem = GemState::new();
+        let handle = gem.create(4096, |_, _| Ok(())).unwrap();
+        // The error of building the batch, which holds the object meanwhile.
+        let build = || {
+            ExecRequest {
+                context_id: 0,
+                ring: 0,
+                no_preempt: false,
+                batch_va: 0x10000,
+                batch_len: 4096,
+                objects: alloc::vec![ExecObject {
+                    object: gem.object(handle).unwrap(),
+                    va: 0x10000,
+                    writable: true,
+                    asynchronous: false,
+                    capture: false,
+                }],
+            }
+            .prepare_for_gt(GtPlatform::Battlemage)
+            .err()
+        };
+        assert!(gem.object(handle).unwrap().madvise_purgeable(true));
+        assert_eq!(build(), None);
+        assert_eq!(gem.fixture_shrink_purgeable(), 4096);
+        assert_eq!(build(), Some(FsError::BadAddress));
+        gem.close(handle).unwrap();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_xe",
+        smoke_execbuffer_refuses_a_purged_object
     );
 
     /// A read-only object takes no writable GPU page: the Xe VM's tables,

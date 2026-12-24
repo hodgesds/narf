@@ -8101,7 +8101,7 @@ fn smoke_overlay_link_lower_file() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_link_lower_file);
 
-/// Copy-up carries mode, owners, mtime, and ordinary xattrs with file data.
+/// Copy-up carries mode, owners, times, and ordinary xattrs with file data.
 fn smoke_overlay_copy_up_metadata() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
     use alloc::sync::Arc;
@@ -8116,7 +8116,7 @@ fn smoke_overlay_copy_up_metadata() -> TestResult {
         poll_once_overlay(lower_file.set_owners(12, 34)),
         Some(Ok(()))
     ) || !matches!(poll_once_overlay(lower_file.set_perms(0o640)), Some(Ok(())))
-        || lower_file.set_times(None, Some(123_456)).is_err()
+        || lower_file.set_times(Some(-7), Some(123_456)).is_err()
         || !matches!(
             poll_once_overlay(lower_file.set_xattr("user.test", b"value", 0)),
             Some(Ok(()))
@@ -8139,9 +8139,10 @@ fn smoke_overlay_copy_up_metadata() -> TestResult {
     let copied = upper.root().lookup("file").expect("upper copy missing");
     if copied.owners() != (12, 34)
         || copied.stat().mode.perms != 0o640
-        || copied.stat().mtime_cycles != lower_file.stat().mtime_cycles
+        || copied.inode_attrs().atime_ns != -7
+        || copied.inode_attrs().mtime_ns != 123_456
     {
-        return TestResult::Fail("copy-up lost ownership, mode, or mtime");
+        return TestResult::Fail("copy-up lost ownership, mode, or times");
     }
     if !matches!(
         poll_once_overlay(copied.get_xattr("user.test")),
@@ -8152,6 +8153,67 @@ fn smoke_overlay_copy_up_metadata() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_overlay_copy_up_metadata);
+
+/// `touch` on an overlay sets the times of the copy in the upper layer, and
+/// the overlay shows them. Copying up shows on neither the directories above
+/// nor the ones it copies (`ovl_copy_up_one`).
+fn smoke_overlay_set_times() -> TestResult {
+    use crate::{DirOps, FsInstance, MemFs, OverlayFs};
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    fn done(future: crate::FsFuture<'_, ()>) -> bool {
+        matches!(poll_once_overlay(future), Some(Ok(())))
+    }
+
+    let lower = Arc::new(MemFs::with_seeds("ov-times-lower", &[]));
+    let lower_root = lower.root();
+    let Some(Ok(lower_dir)) = poll_once_overlay(lower_root.mkdir("dir")) else {
+        return TestResult::Fail("could not seed the lower directory");
+    };
+    if !matches!(poll_once_overlay(lower_dir.create("file")), Some(Ok(_)))
+        || !done(lower_dir.set_dir_times_async(Some(10), Some(20)))
+    {
+        return TestResult::Fail("could not seed the lower times");
+    }
+    let upper = Arc::new(MemFs::new("ov-times-upper"));
+    let ov = OverlayFs::new(
+        "ov-times",
+        upper.root(),
+        vec![lower.root() as Arc<dyn DirOps>],
+    );
+    let (Some(Ok(dir)), true) = (
+        poll_once_overlay(ov.root().lookup_dir_async("dir")),
+        done(ov.root().set_dir_times_async(Some(30), Some(40))),
+    ) else {
+        return TestResult::Fail("overlay setup failed");
+    };
+    let Some(Ok(file)) = poll_once_overlay(dir.lookup_async("file")) else {
+        return TestResult::Fail("overlay file missing");
+    };
+    let mtime = file.inode_attrs().mtime_ns;
+    if !done(file.set_times_async(Some(-5), None)) {
+        return TestResult::Fail("the overlay refused to set a file's times");
+    }
+    let attrs = file.inode_attrs();
+    if (attrs.atime_ns, attrs.mtime_ns) != (-5, mtime) {
+        return TestResult::Fail("the overlay does not show the file's times");
+    }
+    for (dir, want) in [(&dir, (10, 20)), (&ov.root(), (30, 40))] {
+        let attrs = dir.inode_attrs();
+        if (attrs.atime_ns, attrs.mtime_ns) != want || dir.dir_mtime_ns() != want.1 {
+            return TestResult::Fail("copying a file up changed the times of a directory");
+        }
+    }
+    if !done(dir.set_dir_times_async(None, Some(50))) || dir.dir_mtime_ns() != 50 {
+        return TestResult::Fail("the overlay did not set a directory's mtime");
+    }
+    if lower_dir.dir_mtime_ns() != 20 {
+        return TestResult::Fail("setting times reached the lower layer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_set_times);
 
 // ── /dev/console + /dev/tty1 terminal ioctls (getty/agetty path) ────────
 //

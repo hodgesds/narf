@@ -644,7 +644,7 @@ fn smoke_iso9660_file_exact_mtime() -> TestResult {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("lookup TEST.TXT failed"),
     };
-    let want = 1_700_000_000u64 * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(1_700_000_000, 0);
     let attrs = file.inode_attrs();
     if attrs.mtime_ns != want {
         return TestResult::Fail("file mtime is not the GMT-corrected recording date");
@@ -652,7 +652,7 @@ fn smoke_iso9660_file_exact_mtime() -> TestResult {
     if attrs.atime_ns != want || attrs.ctime_ns != want {
         return TestResult::Fail("file atime/ctime differ from the recording date");
     }
-    if file.stat().mtime_cycles != narf_time::ns_to_cycles(want) {
+    if file.stat().mtime_cycles != narf_filesystem::wall_ns_to_cycles(want) {
         return TestResult::Fail("Stat::mtime_cycles does not derive from the exact mtime");
     }
     TestResult::Pass
@@ -671,7 +671,7 @@ fn smoke_iso9660_dir_exact_mtime() -> TestResult {
         return TestResult::Fail("dated image did not mount");
     };
     let root = volume.root();
-    let root_want = 1_650_000_123u64 * 1_000_000_000;
+    let root_want = narf_filesystem::wall_ns(1_650_000_123, 0);
     if root.dir_mtime_ns() != root_want || root.inode_attrs().mtime_ns != root_want {
         return TestResult::Fail("root mtime is not its \".\" record's date");
     }
@@ -679,7 +679,7 @@ fn smoke_iso9660_dir_exact_mtime() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup_dir SUB failed"),
     };
-    let want = 1_622_548_800u64 * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(1_622_548_800, 0);
     if sub.dir_mtime_ns() != want || sub.inode_attrs().mtime_ns != want {
         return TestResult::Fail("SUB mtime is not its \".\" record's date");
     }
@@ -696,7 +696,7 @@ kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_dir_exact_mtime);
 /// applies only within ±52 quarter-hours (13 h) and is otherwise ignored;
 /// a leap day and the last representable year (1900 + 255) decode through
 /// `mktime64`; an all-zero date goes through `mktime64`'s month wrap to
-/// 1899-11-30 (negative, so the unsigned ns form clamps to 0). Negative: a
+/// 1899-11-30, before the epoch. Negative: a
 /// directory whose "." record is shorter than a record header fails with
 /// EIO, as `isofs_read_inode` does, instead of reporting a time.
 fn smoke_iso9660_timezone_edges() -> TestResult {
@@ -719,7 +719,10 @@ fn smoke_iso9660_timezone_edges() -> TestResult {
     if iso_date_seconds(&iso_date(2155, 12, 31, 23, 59, 59, 0)) != 5_869_583_999 {
         return TestResult::Fail("year 2155 decoded wrong");
     }
-    if iso_date_seconds(&[0; 7]) != -25_599 * 86_400 || recording_time_ns(&[0; 7]) != 0 {
+    let zero = -25_599 * 86_400;
+    if iso_date_seconds(&[0; 7]) != zero
+        || recording_time_ns(&[0; 7]) != narf_filesystem::wall_ns(zero, 0)
+    {
         return TestResult::Fail("all-zero date did not follow mktime64's month wrap");
     }
 
@@ -751,30 +754,103 @@ fn smoke_iso9660_always_read_only() -> TestResult {
 }
 kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_always_read_only);
 
-/// A directory whose extent runs past the end of the medium reads as `EIO`,
-/// whatever length its record gives.
-fn smoke_iso9660_directory_past_the_medium_is_eio() -> TestResult {
-    use narf_block::BlockError;
-    use narf_filesystem::{FsError, FsInstance};
+/// The entries `readdir_async` gives from `pos` on, by name, and the position
+/// after them.
+fn names_from(
+    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    pos: u64,
+) -> Result<(Vec<alloc::string::String>, u64), narf_filesystem::FsError> {
+    let entries =
+        poll_once(dir.readdir_async(pos, 64)).ok_or(narf_filesystem::FsError::Interrupted)??;
+    let next = entries.last().map_or(pos, |entry| entry.next);
+    Ok((entries.into_iter().map(|entry| entry.name).collect(), next))
+}
 
+/// A directory is read sector by sector: what comes before damage is listed
+/// and found. As with Linux `isofs_readdir`, a sector that cannot be read ends
+/// the listing, and a malformed record is `EIO` at the position after the
+/// entries before it.
+fn smoke_iso9660_damaged_directory_lists_what_comes_before() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::{FsError, FsInstance, DIR_POS_FIRST};
+
+    const EIO: FsError = FsError::Io(BlockError::IOError);
     // The fixture's root directory starts at sector 18 of 24.
-    for length in [7 * SECTOR_SIZE as u32, u32::MAX] {
+    let root_with = |length: u32, damage: Option<u8>| {
         let (mut img, _) = build_iso9660_image();
         // §8.4.18 root directory record, §9.1.4 data length.
         write_u32_be_le(&mut img, 16 * SECTOR_SIZE + 156 + 10, length);
-        let Some(volume) = mount_dated(img) else {
+        // No records in the sectors after the first, but for the damage.
+        img[19 * SECTOR_SIZE..].fill(0);
+        img[19 * SECTOR_SIZE] = damage.unwrap_or(0);
+        mount_dated(img).map(|volume| volume.root())
+    };
+
+    for (length, damage) in [
+        (7 * SECTOR_SIZE as u32, None),
+        (u32::MAX, None),
+        (2 * SECTOR_SIZE as u32, Some(20)),
+    ] {
+        let Some(root) = root_with(length, damage) else {
             return TestResult::Fail("mount failed");
         };
+        let next = match names_from(&root, DIR_POS_FIRST) {
+            Ok((names, next)) if names == ["TEST.TXT"] => next,
+            _ => return TestResult::Fail("the entry before the damage was not listed"),
+        };
+        let after = names_from(&root, next).map(|(names, _)| names.len());
+        let end: Result<usize, FsError> = damage.map_or(Ok(0), |_| Err(EIO));
+        if after != end {
+            return TestResult::Fail("wrong end of a damaged directory");
+        }
+        let whole = poll_once(root.enumerate_async(0, 16)).map(|r| r.map(|e| e.len()));
+        if whole != Some(end.map(|_| 1)) {
+            return TestResult::Fail("wrong result of a read of the whole directory");
+        }
+        if !matches!(poll_once(root.lookup_async("test.txt")), Some(Ok(_))) {
+            return TestResult::Fail("the entry before the damage was not found");
+        }
         if !matches!(
-            poll_once(volume.root().enumerate_async(0, 16)),
-            Some(Err(FsError::Io(BlockError::IOError)))
+            poll_once(root.lookup_async("other.txt")),
+            Some(Err(FsError::NotFound))
         ) {
-            return TestResult::Fail("a directory past the medium was listed");
+            return TestResult::Fail("a name that is not there was not ENOENT");
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/iso9660",
-    smoke_iso9660_directory_past_the_medium_is_eio
+    smoke_iso9660_damaged_directory_lists_what_comes_before
 );
+
+/// A record that crosses into the next sector is read on both sides.
+fn smoke_iso9660_record_across_sectors() -> TestResult {
+    use narf_filesystem::{FsInstance, DIR_POS_FIRST};
+
+    let (mut img, _) = build_iso9660_image();
+    write_u32_be_le(
+        &mut img,
+        16 * SECTOR_SIZE + 156 + 10,
+        2 * SECTOR_SIZE as u32,
+    );
+    // 34 + 34 + 44 bytes of the fixture's records, then 48 bytes each: the
+    // last starts 16 bytes before the end of the sector.
+    let root = &mut img[18 * SECTOR_SIZE..20 * SECTOR_SIZE];
+    let mut at = 112;
+    for i in 0..41 {
+        let name = alloc::format!("LONG{i:04}.BIN;1");
+        at += write_dir_record(root, at, 20, 9, 0, name.as_bytes());
+    }
+    if at != SECTOR_SIZE + 32 {
+        return TestResult::Fail("the fixture's last record does not cross");
+    }
+    let Some(volume) = mount_dated(img) else {
+        return TestResult::Fail("mount failed");
+    };
+    match names_from(&volume.root(), DIR_POS_FIRST) {
+        Ok((names, _)) if names.len() == 42 && names[41] == "LONG0040.BIN" => TestResult::Pass,
+        _ => TestResult::Fail("a record across two sectors was not listed"),
+    }
+}
+kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_record_across_sectors);

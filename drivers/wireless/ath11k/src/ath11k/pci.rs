@@ -1628,13 +1628,24 @@ unsafe fn alloc_msi(
                 return None;
             }
         };
+        // Linux pci_read_msi_msg: AMD-Vi encodes an IRTE index in message
+        // data, independently of the IDT vector. CE/DP must emit that index;
+        // handler installation below still uses base_irq.
+        let ep_base_data = match bus_cfg.message_data(cap) {
+            Ok(data) => data,
+            Err(_) => {
+                // Revocation prevents proving that the source is disabled.
+                quarantine_msi_vectors(n, base_irq);
+                return None;
+            }
+        };
         Some(MsiState {
             bus_cfg,
             config,
             base_irq,
             n_vectors: n,
             addr,
-            ep_base_data: base_irq as u32,
+            ep_base_data,
         })
     };
     let state = attempt(want)

@@ -151,6 +151,7 @@ pub mod sysfs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
+pub mod write_count;
 pub mod writeback;
 
 mod cgroupfs_tests;
@@ -158,6 +159,7 @@ mod debugfs_tests;
 mod devfs_block_tests;
 mod devfs_pty_tests;
 mod devfs_uhid_tests;
+mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
@@ -346,6 +348,36 @@ pub const FS_APPEND_FL: u32 = 0x0000_0020;
 /// (`fs/file_attr.c::fileattr_set_prepare`).
 pub const FS_PRIVILEGED_FL: u32 = FS_IMMUTABLE_FL | FS_APPEND_FL;
 
+/// A wall-clock time in nanoseconds since the epoch, negative before it.
+/// Linux keeps an inode's times in a `timespec64`: ext4 reaches 1901 to 2446
+/// and btrfs takes any 64-bit second, which 64 bits of nanoseconds cannot
+/// hold.
+pub type WallNs = i128;
+
+const NS_PER_SEC: WallNs = 1_000_000_000;
+
+/// The [`WallNs`] of a `timespec64`. `nanos` counts forward from `secs`,
+/// before the epoch too.
+#[must_use]
+pub fn wall_ns(secs: i64, nanos: u32) -> WallNs {
+    WallNs::from(secs) * NS_PER_SEC + WallNs::from(nanos)
+}
+
+/// `(tv_sec, tv_nsec)` of a [`WallNs`], with `tv_nsec` in 0..1e9.
+#[must_use]
+pub fn wall_ns_split(ns: WallNs) -> (i64, u32) {
+    let secs = ns.div_euclid(NS_PER_SEC);
+    let secs = secs.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+    (secs, ns.rem_euclid(NS_PER_SEC) as u32)
+}
+
+/// A [`WallNs`] for [`Stat::mtime_cycles`], which starts at the epoch and is
+/// not exact; [`InodeAttrs::mtime_ns`] carries the time itself.
+#[must_use]
+pub fn wall_ns_to_cycles(ns: WallNs) -> u64 {
+    narf_time::ns_to_cycles(ns.clamp(0, u64::MAX.into()) as u64)
+}
+
 /// Inode attributes Linux reports in `struct stat` that [`Stat`] does not
 /// carry.
 ///
@@ -372,16 +404,21 @@ pub struct InodeAttrs {
     /// across them EXDEV, `find -xdev` prune, and `du -x` stop.
     pub dev: u64,
     /// `st_atim` in wall-clock nanoseconds since the epoch.
-    pub atime_ns: u64,
+    pub atime_ns: WallNs,
     /// `st_ctim` in wall-clock nanoseconds since the epoch. Distinct from
     /// mtime: a `chmod` moves ctime and leaves mtime alone.
-    pub ctime_ns: u64,
+    pub ctime_ns: WallNs,
     /// `st_mtim` in wall-clock nanoseconds since the epoch, exactly as the
-    /// filesystem stores it. When non-zero it takes precedence over
+    /// filesystem stores it. With [`Self::has_times`], or when it is not 0, it
+    /// takes precedence over
     /// [`Stat::mtime_cycles`], whose ns→cycles→ns round trip is not exact:
     /// an on-disk whole second came back a few nanoseconds short, and
     /// fontconfig's cache check compares `st_mtim` to the nanosecond.
-    pub mtime_ns: u64,
+    pub mtime_ns: WallNs,
+    /// Whether the three times are the inode's own, whatever their values: 0
+    /// is a time that `touch -d @0` gives, and an image can hold it in every
+    /// inode. Without it `stat` reports mtime for all three.
+    pub has_times: bool,
     /// Whether this filesystem fills the struct at all. Without it a real
     /// `nlink` of 0 (an unlinked `O_TMPFILE` inode) is indistinguishable
     /// from "not tracked".
@@ -1114,6 +1151,8 @@ impl<T: core::any::Any + Send + Sync> MmapLifetime for T {}
 /// both under one lock, preventing reconfiguration between an ownership
 /// lookup and a frame lookup.
 pub struct MmapBacking {
+    /// One physical address for each page. For a `MAP_SHARED` mapping 0 is a
+    /// page the device has nothing for: an access there is `SIGBUS`.
     pub frames: Vec<u64>,
     pub lifetime: Option<Arc<dyn MmapLifetime>>,
     /// Memory type the device asks for its user leaves — the typed form of
@@ -1679,24 +1718,35 @@ pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(
     pos: u64,
     max: usize,
 ) -> Result<Vec<ReaddirEntry>, FsError> {
-    let first = pos.max(DIR_POS_FIRST);
-    if first >= DIR_POS_MAX {
+    let Some(ordinal) = dir_ordinal(pos) else {
         return Ok(Vec::new());
-    }
-    let ordinal = usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX);
+    };
     let entries = match dir.enumerate_async(ordinal, max).await {
         Err(FsError::Unsupported) => dir.enumerate(ordinal, max),
         other => other?,
     };
-    Ok(entries
+    Ok(entries_from_ordinal(ordinal, entries))
+}
+
+/// The ordinal that [`readdir_by_ordinal`] lists from at position `pos`;
+/// `None` past the last position.
+pub fn dir_ordinal(pos: u64) -> Option<usize> {
+    let first = pos.max(DIR_POS_FIRST);
+    (first < DIR_POS_MAX).then(|| usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX))
+}
+
+/// `entries`, the first of them the `ordinal`-th of its directory, with the
+/// positions of [`readdir_by_ordinal`].
+pub fn entries_from_ordinal(ordinal: usize, entries: Vec<(String, FileType)>) -> Vec<ReaddirEntry> {
+    entries
         .into_iter()
-        .zip(first + 1..)
+        .zip(DIR_POS_FIRST + ordinal as u64 + 1..)
         .map(|((name, file_type), next)| ReaddirEntry {
             name,
             file_type,
             next: next.min(DIR_POS_MAX),
         })
-        .collect())
+        .collect()
 }
 
 /// What an open directory keeps between reads — Linux's `file->private_data`
@@ -2059,12 +2109,18 @@ pub trait FileOps: Send + Sync {
 
     /// Set the file's access/modification times, in wall-clock
     /// nanoseconds since the epoch (`None` = leave unchanged — the
-    /// utimensat UTIME_OMIT slot). Backing for utime/utimes/utimensat.
+    /// utimensat UTIME_OMIT slot), and ctime to now. A time the filesystem
+    /// cannot store becomes the nearest it can (`timestamp_truncate`).
+    /// Backing for utime/utimes/utimensat.
     /// The default `Unsupported` keeps synthetic filesystems
     /// (procfs/devfs/sysfs) on their pre-mtime behavior; the syscall
     /// layer treats that as a lenient no-op success, like the old
     /// validate-only stubs, so `touch` on /dev nodes keeps working.
-    fn set_times(&self, _atime_ns: Option<u64>, _mtime_ns: Option<u64>) -> Result<(), FsError> {
+    fn set_times(
+        &self,
+        _atime_ns: Option<WallNs>,
+        _mtime_ns: Option<WallNs>,
+    ) -> Result<(), FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -2073,8 +2129,8 @@ pub trait FileOps: Send + Sync {
     /// the default runs the synchronous hook.
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move { self.set_times(atime_ns, mtime_ns) })
     }
@@ -3654,7 +3710,9 @@ pub trait DirOps: Send + Sync {
     ///   position is therefore NOT an ordinal: it must survive the removal
     ///   of the entries before it (POSIX `readdir`, Linux btrfs
     ///   `DIR_INDEX` offsets, tmpfs `simple_offset`, ext2/FAT byte offsets).
-    /// - Fewer than `max` entries means the listing is exhausted.
+    /// - Fewer than `max` entries means the listing is exhausted, or that
+    ///   the directory is damaged after them: the call at the last `next`
+    ///   returns the error.
     /// - Any position a `next` named stays valid after the entry it followed
     ///   is removed (`telldir`/`seekdir` round-trip).
     ///
@@ -3720,6 +3778,15 @@ pub trait DirOps: Send + Sync {
     fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
         self.set_dir_owners(uid, gid);
         Box::pin(async { Ok(()) })
+    }
+
+    /// [`FileOps::set_times_async`] for the directory inode.
+    fn set_dir_times_async<'a>(
+        &'a self,
+        _atime_ns: Option<WallNs>,
+        _mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
     }
 
     /// Commit directory entries and metadata (`data_only` models
@@ -4038,7 +4105,7 @@ pub trait DirOps: Send + Sync {
     /// `FileOps::stat` — path resolution hands back `DirOps` — so the stat
     /// path synthesised a zero. Every directory therefore looked like the
     /// epoch to `ls -l`, `make` and `rsync`.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> WallNs {
         0
     }
 
@@ -5351,10 +5418,11 @@ pub enum PinnedTarget {
         name: alloc::string::String,
         symlink: bool,
     },
-    /// A proc-style magic link (`/proc/self/fd/N`, `/dev/fd/N`) whose
-    /// readlink text is not a pathname (`pipe:[12345]`): the walk stops
-    /// at the link so the caller can jump to the fd's own file instead
-    /// of spelling a path that does not exist. [`PinnedWalk::dir`] is
+    /// A proc-style magic link: to an open file (`/proc/self/fd/N`,
+    /// `/dev/fd/N`), whose readlink text need not be a pathname
+    /// (`pipe:[12345]`), or to the file a program runs from
+    /// (`/proc/<pid>/exe`). The walk stops at the link so the caller can jump
+    /// to that file instead of to whatever the text names. [`PinnedWalk::dir`] is
     /// the link's parent, `name` the link's spelling.
     MagicLink { name: alloc::string::String },
     /// A final `/proc/[pid]/exe` link the walk stopped at (see
@@ -6992,13 +7060,18 @@ pub fn resolve_pinned_async<'a>(
                 // spliced): the readlink text describes the fd's file
                 // and for a pathless descriptor names nothing, so the
                 // walk stops here and the caller jumps to the fd's own
-                // file (`nd_jump_link`). Under a scope that forbids it the
-                // link is a refusal, not a jump, as are the
-                // `/proc/<pid>/{root,cwd,exe}` links, whose text is walked.
+                // file (`nd_jump_link`). So does it at `/proc/<pid>/exe`,
+                // which leads to the file that runs, whatever has its name.
+                // Under a scope that forbids it the link is a refusal, not a
+                // jump, as are the `/proc/<pid>/{root,cwd}` links, whose text
+                // is walked.
                 let is_fd_link =
                     (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::ProcFdFile>());
-                let is_magic = is_fd_link
-                    || (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::PidExtFile>());
+                let is_exe = (f.as_any())
+                    .and_then(|node| node.downcast_ref::<procfs::pid_ext::PidExtFile>())
+                    .map(procfs::pid_ext::PidExtFile::is_exe);
+                let is_magic = is_fd_link || is_exe.is_some();
+                let is_exe = is_exe == Some(true);
                 if let Some(refused) = scope.refused_jump().filter(|_| is_magic) {
                     // `proc_pid_get_link` asks whether the caller may follow it
                     // before it jumps, and reading it asks the same.
@@ -7006,7 +7079,23 @@ pub fn resolve_pinned_async<'a>(
                     remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
                     return outcome(current, current_mount, remaining, Some(error), None);
                 }
-                if is_fd_link {
+                // A final `/proc/[pid]/exe` link, when the caller asked to
+                // stop at it: the link node itself owes the
+                // `ptrace_may_access` check, which following it would
+                // silently skip. Only final links stop here; an exe link
+                // mid-path is not a thing the stat retry ever meets.
+                if is_exe && scope.stop_at_exe && is_final {
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        None,
+                        Some(PinnedTarget::ExeLink {
+                            name: seg.clone().into_owned(),
+                        }),
+                    );
+                }
+                if is_fd_link || is_exe {
                     return outcome(
                         current,
                         current_mount,
@@ -7026,30 +7115,6 @@ pub fn resolve_pinned_async<'a>(
                         Some(FsError::SymlinkLoop),
                         None,
                     );
-                }
-                // A final `/proc/[pid]/exe` link, when the caller asked to
-                // stop at it: the link node itself owes the
-                // `ptrace_may_access` check, which following it would
-                // silently skip. Only final links stop here; an exe link
-                // mid-path is not a thing the stat retry ever meets.
-                if scope.stop_at_exe && is_final {
-                    let is_exe = f
-                        .as_any()
-                        .and_then(|node| node.downcast_ref::<procfs::pid_ext::PidExtFile>())
-                        .is_some_and(|link| {
-                            matches!(link.field, procfs::pid_ext::PidExtField::Exe)
-                        });
-                    if is_exe {
-                        return outcome(
-                            current,
-                            current_mount,
-                            remaining,
-                            None,
-                            Some(PinnedTarget::ExeLink {
-                                name: seg.clone().into_owned(),
-                            }),
-                        );
-                    }
                 }
                 symlinks_followed += 1;
                 // Read the target. POSIX symlink targets are bounded
@@ -7126,7 +7191,7 @@ pub fn resolve_pinned_async<'a>(
                 // Push in reverse so the first target component pops
                 // off the queue next.
                 let target_component_count = target.split('/').filter(|s| !s.is_empty()).count();
-                // `/proc/<pid>/{root,cwd,exe}` jump to what they name
+                // `/proc/<pid>/{root,cwd}` jump to what they name
                 // (`nd_jump_link`). It is walked to by name here, which
                 // Linux does not do, so the way there is not checked.
                 if let Some(search) = search.as_deref_mut() {
@@ -7434,8 +7499,9 @@ pub struct Mount {
     id: u64,
     /// Per-mount VFS flags — Linux's `mnt_flags`, the `MNT_*` set that
     /// `path_mount` derives from the caller's `MS_*`. An atomic because
-    /// `mount -o remount` changes them in place on a live mount.
-    flags: core::sync::atomic::AtomicU64,
+    /// `mount -o remount` changes them in place on a live mount. Shared with the
+    /// [`MountView`]s, which still have them when the mount is gone.
+    flags: Arc<core::sync::atomic::AtomicU64>,
     /// Peer group, master and `MNT_UNBINDABLE` — Linux's `mnt_group_id`,
     /// `mnt_share`, `mnt_master` and `mnt_slave` (see [`propagation`]).
     /// Changed under the table's lock, through `&mut`.
@@ -7788,7 +7854,7 @@ impl Mount {
             parent: self.parent,
             handle: Cap::<MountPoint, Write>::bootstrap(),
             id: alloc_mount_id(),
-            flags: core::sync::atomic::AtomicU64::new(self.flags()),
+            flags: Arc::new(core::sync::atomic::AtomicU64::new(self.flags())),
             propagation: self.propagation.clone(),
             devname: self.devname.clone(),
             // A reattachment shares the source mount's hold on its
@@ -8199,6 +8265,8 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
 pub struct MountView {
     root: Arc<Dentry>,
     superblock: Weak<super_active::SuperActive>,
+    /// The `MNT_*` flags of the mount, which a remount changes here as well.
+    flags: Arc<core::sync::atomic::AtomicU64>,
     /// The length of the mountpoint's path.
     at: usize,
 }
@@ -8217,8 +8285,21 @@ impl MountView {
         Some(Self {
             root: mount.root.upgrade()?,
             superblock: Weak::clone(&mount.active),
+            flags: Arc::clone(&mount.flags),
             at: mount.path.len(),
         })
+    }
+
+    /// The flags of the mount ([`Mount::effective_flags`]), also once it is
+    /// mounted nowhere: then they are what they were last.
+    pub fn flags(&self) -> u64 {
+        let flags = self.flags.load(core::sync::atomic::Ordering::Acquire);
+        let superblock = self.superblock.upgrade();
+        if superblock.is_some_and(|active| active.sb_flags() & sb_flags::RDONLY != 0) {
+            flags | mnt_flags::READONLY
+        } else {
+            flags
+        }
     }
 
     /// Whether a path that is on both mounts is one place because the mounts
@@ -8246,9 +8327,9 @@ impl MountView {
 
 /// Immutable mount-routing state published to pathname readers with QSBR.
 ///
-/// The authoritative [`Mount`] keeps mutable flags, propagation state and the
-/// unmount capability. Path walking needs only these three fields. Keeping the
-/// read copy this small also makes it impossible for a reader to mutate mount
+/// The authoritative [`Mount`] keeps the propagation state and the unmount
+/// capability, and shares its flags for a [`MountView`]. Keeping the read copy
+/// this small also makes it impossible for a reader to mutate mount
 /// topology without taking [`VfsRegistry::inner`].
 #[derive(Clone)]
 struct MountLookup {
@@ -8258,6 +8339,7 @@ struct MountLookup {
     id: u64,
     devname: Option<Arc<str>>,
     active: Weak<super_active::SuperActive>,
+    flags: Arc<core::sync::atomic::AtomicU64>,
 }
 
 struct MountLookupTable {
@@ -8285,6 +8367,7 @@ impl MountLookupTable {
                     id: mount.id,
                     devname: mount.devname.clone(),
                     active: Arc::downgrade(&mount.active),
+                    flags: Arc::clone(&mount.flags),
                 })
                 .collect(),
         }
@@ -8997,11 +9080,11 @@ impl MountNamespace {
                 // mount to the one it is on (`lock_mnt_tree`).
                 // LINUX-GAP: the first one is on nothing. On Linux it is on the
                 // rootfs, and locked to that.
-                flags: core::sync::atomic::AtomicU64::new(if same_user_ns {
+                flags: Arc::new(core::sync::atomic::AtomicU64::new(if same_user_ns {
                     m.flags()
                 } else {
                     mnt_flags::locked(m.flags(), on.is_some())
-                }),
+                })),
                 // Propagation: a copy in the same user namespace is a peer of
                 // a shared mount, and a slave of the same master as a slave
                 // (`clone_mnt`). This is what makes a service sandbox's /run
@@ -10770,7 +10853,7 @@ impl VfsRegistry {
             })
         };
         let mut originals = Vec::new();
-        let mut root_copy = match bind_root {
+        let root_copy = match bind_root {
             Some((fs, devname, active)) => Mount {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
@@ -10779,9 +10862,9 @@ impl VfsRegistry {
                 parent: put_old_parent,
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
-                flags: core::sync::atomic::AtomicU64::new(
+                flags: Arc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root).map_or(0, Mount::flags),
-                ),
+                )),
                 propagation: propagation::MountPropagation::default(),
                 devname,
                 // The reattached old root shares the covering mount's
@@ -10811,7 +10894,9 @@ impl VfsRegistry {
             }
         };
         if root_copy.is_locked() {
-            *root_copy.flags.get_mut() &= !mnt_flags::LOCKED;
+            root_copy
+                .flags
+                .fetch_and(!mnt_flags::LOCKED, core::sync::atomic::Ordering::AcqRel);
             if let Some(top) = new_top {
                 let flags = &q[top].flags;
                 flags.fetch_or(mnt_flags::LOCKED, core::sync::atomic::Ordering::AcqRel);

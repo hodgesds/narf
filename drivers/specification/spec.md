@@ -556,7 +556,14 @@ registration, and the register cache across suspend.
   takes the companion's `acpi:` modalias, is bound to it (`firmware_node` /
   `physical_node`) until unregistered, and keeps the `_CRS` interrupt
   (`AcpiIrq`: first Interrupt / IRQ descriptor, else first GpioInt).
-  `_CRS` is evaluated once per boot. `client::find_client(bus, addr)`,
+  The initial enumeration evaluates `_CRS` once per boot. A selected owner
+  that runs `_INI` later can retry with `acpi::register_device(handle, items)`
+  using its fresh `_CRS`: a zero address cached before initialization does
+  not permanently suppress the client. The retry checks current status,
+  reuses the scanned object's stable name and all normal enumeration
+  checks, matches a registered adapter's companion, and leaves existing
+  clients unchanged. It does not evaluate unrelated devices.
+  `client::find_client(bus, addr)`,
   `client::find_acpi_client(handle)` and `i2c_dev::client_sysfs_path(client)`
   look clients up. The device filter, the interrupt and the enumerated mark
   (`acpi_device_set_enumerated`) are `narf_aml::serial_bus`, shared with the

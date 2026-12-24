@@ -1394,15 +1394,30 @@ fn exempt_below(search: Option<&mut narf_filesystem::PinnedSearch>, path: &str, 
     }
 }
 
-/// The descriptor that the link `name` in the directory `dir` stands for, if
-/// that is the `fd` directory of a task: `(owning task, N)`. By the directory
+/// A `/proc/<pid>` link that leads to a file which is open (`nd_jump_link`),
+/// and not to what has the name that the link reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenLink {
+    /// `fd/N`: a descriptor of the task.
+    Fd(u32),
+    /// `exe`: the program it runs (`mm->exe_file`).
+    Exe,
+}
+
+/// What the link `name` in the directory `dir` stands for, if that is the `fd`
+/// directory of a task, or its own one: `(owning task, link)`. By the directory
 /// and not by its path, as a procfs may be mounted anywhere.
-fn proc_fd_link_in(dir: &narf_filesystem::Dentry, name: &str) -> Option<(u64, u32)> {
+fn proc_open_link_in(dir: &narf_filesystem::Dentry, name: &str) -> Option<(u64, OpenLink)> {
+    use narf_filesystem::procfs::pid_ext;
     let dir = dir.directory()?;
     let fds = dir
-        .as_any()?
-        .downcast_ref::<narf_filesystem::procfs::pid_ext::ProcFdDir>()?;
-    Some((proc_pid_to_tid(fds.thread()), name.parse().ok()?))
+        .as_any()
+        .and_then(|dir| dir.downcast_ref::<pid_ext::ProcFdDir>());
+    let (tid, link) = match fds {
+        Some(fds) => (fds.thread(), OpenLink::Fd(name.parse().ok()?)),
+        None => (pid_ext::exe_link_thread(&*dir, name)?, OpenLink::Exe),
+    };
+    Some((proc_pid_to_tid(tid), link))
 }
 
 /// The jump half of a proc-fd magic link the pinned walk stopped at:
@@ -1459,7 +1474,7 @@ fn magic_link_jump(
     let Some(narf_filesystem::PinnedTarget::MagicLink { name }) = &resolved.target else {
         return None;
     };
-    let (owner, n) = proc_fd_link_in(&resolved.dir, name)?;
+    let (owner, link) = proc_open_link_in(&resolved.dir, name)?;
     // `proc_pid_get_link`: `proc_fd_access_allowed`.
     if !may_follow_proc_fd(task, owner, creds) {
         if let Some(search) = search {
@@ -1467,12 +1482,12 @@ fn magic_link_jump(
         }
         return None;
     }
-    let Some(ProcFdLanding::Path(mut path)) = open_file_landing(owner, n) else {
+    let Some(ProcFdLanding::Path(mut path)) = open_file_landing(owner, link) else {
         return None;
     };
     // Linux lands on the file; only what follows the link is walked.
     if let Some(search) = search {
-        if let Some(held) = fd_inode(owner, n) {
+        if let Some(held) = linked_inode(owner, link) {
             search.start_at(path_components(&path), held);
         }
     }
@@ -1648,6 +1663,31 @@ fn fd_inode(owner: u64, n: u32) -> Option<narf_filesystem::HeldInode> {
     Some(narf_filesystem::HeldInode::of_file(ops))
 }
 
+/// The inode of the file that `link` of `owner` leads to.
+fn linked_inode(owner: u64, link: OpenLink) -> Option<narf_filesystem::HeldInode> {
+    match link {
+        OpenLink::Fd(n) => fd_inode(owner, n),
+        OpenLink::Exe => Some(narf_filesystem::HeldInode::of_file(executable_of(owner)?.ops)),
+    }
+}
+
+/// The open file that `link` of `owner` leads to.
+fn linked_file(
+    owner: u64,
+    link: OpenLink,
+) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, crate::fd::Description)> {
+    match link {
+        OpenLink::Fd(n) => fd::with_table(owner, |table| {
+            Some((table.get(n)?.ops.clone(), table.description(n)?))
+        })
+        .flatten(),
+        OpenLink::Exe => {
+            let exe = executable_of(owner)?;
+            Some((exe.ops, exe.opened?))
+        }
+    }
+}
+
 /// The directory `/proc/<tid>/{root,cwd}` jumps to, by outer tid, or the file
 /// `exe` does.
 fn proc_link_inode(
@@ -1660,7 +1700,7 @@ fn proc_link_inode(
         PidExtField::Root => root_pin(task).or_else(|| initial_fs_path(task))?,
         PidExtField::Cwd => pwd_pin(task)?,
         PidExtField::Exe => {
-            let exe = proc_exe_file(tid)?;
+            let exe = executable_of(task)?;
             return Some(narf_filesystem::HeldInode::of_file(exe.ops));
         }
         _ => return None,
@@ -2281,9 +2321,9 @@ pub(crate) fn resolve_vfs_symlink_path(
 /// that a `/proc/<pid>/fd/N` link on the way is followed by.
 ///
 /// `stat_exe` stops at a final `/proc/<pid>/exe`: a stat walk can land directly
-/// on the executable object. Keep that mode local to stat: pathname-only
-/// open/chmod/xattr callers retain their existing full expansion instead of
-/// being handed an unconsumed proc magic inode.
+/// on the executable object. The others follow the link by the name of the file
+/// that runs. Where that does not lead to it they get the path of the link back,
+/// as they do for a descriptor without a name.
 fn resolve_vfs_symlink_path_impl(
     path: &str,
     follow_final: bool,
@@ -2798,6 +2838,9 @@ pub(crate) fn inherit_acls_from_parent(
 
 fn resolve_dir_absolute(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
     if let Some(place) = checked_path::place_of(path) {
+        if let Some((file, _)) = place.open_file() {
+            return file.as_dir();
+        }
         if let Some(dir) = place.end_directory() {
             return dir.directory();
         }
@@ -2858,6 +2901,9 @@ pub(crate) fn resolve_file_absolute_ext(
     path: &str,
     follow_final: bool,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+    if let Some((file, _)) = checked_path::open_file_at(path) {
+        return Some(file);
+    }
     // Only the walk follows links: it has the mount table, and checks the way.
     let follow_final = follow_final && !checked_path::is_walked(path);
     current_resolve_absolute(path, |fs, root, rel| {
@@ -2949,16 +2995,15 @@ pub(crate) fn resolve_at_path_from(
     Ok((joined, start))
 }
 
-/// For a path [`resolve_at_path`] anchored outside the caller's root: its
-/// spelling as a `/proc/...` path when it lies in a procfs mount (`self/fd/5`
-/// in a procfs mounted at `/mnt/proc` reads as `/proc/self/fd/5`), so the proc
-/// magic-link parsers apply to it. `None` for any other path.
-pub(crate) fn anchored_procfs_view(path: &str) -> Option<alloc::string::String> {
-    let host = path.strip_prefix(HOST_ANCHORED)?;
-    current_resolve_absolute(host, |fs, _root, rel| {
-        (fs.name() == "proc").then(|| alloc::format!("/proc/{}", rel.trim_start_matches('/')))
-    })
-    .flatten()
+/// Whether what is mounted at the host path `path` is a procfs. A path below
+/// `/proc` has the form of a magic link in any root, but it is one in a procfs
+/// alone.
+fn is_on_procfs(path: &str) -> bool {
+    let fs = match current_mount_namespace() {
+        Some(ns) => ns.fs_arc_at(path),
+        None => narf_filesystem::registry().fs_arc_at(path),
+    };
+    fs.is_some_and(|fs| fs.name() == "proc")
 }
 
 /// Whether fd `n`'s file is reachable by path from `task`'s current root.
@@ -3091,35 +3136,67 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
     ENOENT
 }
 
-/// The caller-view path a followed `/proc/self/fd/N`, `/proc/thread-self/fd/N`
-/// or `/proc/<pid>/fd/N` jumps to: fd N's own file, when it has a filesystem
-/// path. `None` for anything else (the ordinary walk then applies), including
-/// a closed fd or a pathless one (memfd, socket, anon inode).
+/// Whether the calling task gets to the open file `ops` by its name `name`.
+/// Something may be mounted over it since it was opened, or only the mount
+/// namespace that it was opened in has it there.
 ///
-/// `Err(EACCES)` when `task` may not follow the link: see
-/// [`may_follow_proc_fd`].
-pub(crate) fn proc_fd_magic_target(
-    task: u64,
-    user_path: &str,
-) -> Result<Option<alloc::string::String>, i64> {
-    let Some((owner, fd)) = proc_fd_link_owner(task, user_path) else {
-        return Ok(None);
-    };
-    if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
-        return Err(EACCES);
+/// LINUX-GAP: with `goes_on` a directory that is covered counts as the one that
+/// covers it, as a walk that goes on from there goes by the path of it.
+#[inline(never)]
+fn leads_to(
+    name: &crate::fd::names::FileName,
+    ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    goes_on: bool,
+) -> bool {
+    use narf_filesystem::HeldInode;
+    if !name.leads_there() {
+        return false;
     }
-    Ok(linked_fd_path(task, owner, fd))
+    let Some(opened_on) = name.mount_id else {
+        return true;
+    };
+    let ns = current_mount_namespace();
+    let table = match ns.as_ref() {
+        Some(ns) => ns.store(),
+        None => narf_filesystem::registry(),
+    };
+    // `pivot_root` gives the mounts new ids.
+    let is_same = |id| id == opened_on || table.mount_aliases(id).contains(&opened_on);
+    let there = table.mount_identity_at(&name.path);
+    if there.is_some_and(|(id, _)| is_same(id)) {
+        return true;
+    }
+    if table.mount_by_id(opened_on).is_some() {
+        return goes_on && name.is_dir;
+    }
+    let opened = HeldInode::of_file(ops.clone());
+    if !name.is_dir {
+        return resolve_file_absolute_ext(&name.path, false)
+            .is_some_and(|file| HeldInode::of_file(file).is(&opened));
+    }
+    resolve_dir_absolute(&name.path).is_some_and(|dir| {
+        let one_filesystem = dir.inode_attrs().dev == ops.inode_attrs().dev;
+        let there = HeldInode::Dir(dir);
+        there.is(&opened) || (one_filesystem && !there.is_another(&opened))
+    })
 }
 
-/// The path, in the view of `task`, of the file that descriptor `fd` of `owner`
-/// names: `owner` may have another root, and the file may be outside that of
-/// `task`, where it is [`HOST_ANCHORED`]. `None` for a file without a path.
-fn linked_fd_path(task: u64, owner: u64, fd: u32) -> Option<alloc::string::String> {
-    let name = crate::mqueue::fd_name(owner, fd).filter(|name| !name.deleted)?;
-    Some(match visible_path_of(task, &name.path) {
+/// The host path `path` as `task` can walk it, though it be outside its root.
+fn name_for(task: u64, path: &str) -> alloc::string::String {
+    match visible_path_of(task, path) {
         Some(path) => alloc::string::String::from(path),
-        None => alloc::format!("{HOST_ANCHORED}{}", name.path),
-    })
+        None => alloc::format!("{HOST_ANCHORED}{path}"),
+    }
+}
+
+/// The path, in the view of `task`, of the file that `link` of `owner` leads to:
+/// `owner` may have another root, and the file may be outside that of `task`,
+/// where it is [`HOST_ANCHORED`]. `None` for a file that no path leads to.
+fn linked_path(task: u64, owner: u64, link: OpenLink) -> Option<alloc::string::String> {
+    match open_file_landing(owner, link)? {
+        ProcFdLanding::Path(path) => Some(name_for(task, &path)),
+        _ => None,
+    }
 }
 
 /// `proc_pid_get_link`'s `proc_fd_access_allowed`: whether `task` may follow
@@ -3135,6 +3212,11 @@ fn may_follow_proc_fd(task: u64, owner: u64, creds: PtraceCreds) -> bool {
 fn proc_fd_link_owner(task: u64, user_path: &str) -> Option<(u64, u32)> {
     let n = parse_proc_self_fd(user_path)?;
     let (who, _) = user_path.strip_prefix("/proc/")?.split_once("/fd/")?;
+    // By the directory: something may be mounted on the link itself.
+    let (dir, _) = user_path.rsplit_once('/')?;
+    if !is_on_procfs(&apply_chroot(dir)) {
+        return None;
+    }
     Some((proc_dir_task(task, who)?, n))
 }
 
@@ -3204,20 +3286,63 @@ pub(crate) fn proc_fd_landing_as(
     creds: PtraceCreds,
 ) -> Option<ProcFdLanding> {
     let (owner, n) = proc_fd_link_owner(task, user_path)?;
-    fd_link_landing(task, owner, n, creds)
+    open_link_landing(task, owner, OpenLink::Fd(n), creds)
 }
 
-/// [`proc_fd_landing_as`] of the link of descriptor `n` of `owner`.
-fn fd_link_landing(task: u64, owner: u64, n: u32, creds: PtraceCreds) -> Option<ProcFdLanding> {
+/// Where `link` of `owner` leads `task`.
+fn open_link_landing(
+    task: u64,
+    owner: u64,
+    link: OpenLink,
+    creds: PtraceCreds,
+) -> Option<ProcFdLanding> {
     if !may_follow_proc_fd(task, owner, creds) {
         return Some(ProcFdLanding::Refused);
     }
-    open_file_landing(owner, n)
+    open_file_landing(owner, link)
 }
 
-/// Where the open file of descriptor `n` of `owner` is. The caller may follow
+/// Where the program that `owner` runs is, for the calling task. Its name may
+/// be gone, or lead the caller to something else: what is mounted over it, or
+/// what another mount namespace has there.
+#[inline(never)]
+fn executable_landing(owner: u64) -> Option<ProcFdLanding> {
+    let Some(exe) = executable_of(owner) else {
+        // Known by name alone: see `runs_by_name`.
+        let name = executable_name_of(owner)?;
+        let host = match (name.strip_prefix(HOST_ANCHORED), root_dir_prefix(owner)) {
+            (Some(host), _) => alloc::string::String::from(host),
+            (None, Some(root)) if root != "/" => alloc::format!("{root}{name}"),
+            _ => alloc::string::String::from(name.as_str()),
+        };
+        return Some(ProcFdLanding::Path(host));
+    };
+    let is_there = |name: &crate::fd::names::FileName| {
+        // On its own mount, whose flags count, and not on another namespace's
+        // copy of it (`check_mnt`).
+        let is_other_mount = |id| current_mount_id_at(&name.path) != Some(id);
+        if name.deleted || name.mount_id.is_some_and(is_other_mount) {
+            return false;
+        }
+        let running = narf_filesystem::HeldInode::of_file(exe.ops.clone());
+        resolve_file_absolute_ext(&name.path, false)
+            .is_some_and(|file| narf_filesystem::HeldInode::of_file(file).is(&running))
+    };
+    let name = exe.opened.as_ref().and_then(|opened| opened.name());
+    Some(match name {
+        Some(name) if is_there(&name) => {
+            ProcFdLanding::Path(alloc::string::String::from(&*name.path))
+        }
+        _ => ProcFdLanding::Object(exe.ops),
+    })
+}
+
+/// Where the open file that `link` of `owner` leads to is. The caller may follow
 /// the link ([`may_follow_proc_fd`]).
-fn open_file_landing(owner: u64, n: u32) -> Option<ProcFdLanding> {
+fn open_file_landing(owner: u64, link: OpenLink) -> Option<ProcFdLanding> {
+    let OpenLink::Fd(n) = link else {
+        return executable_landing(owner);
+    };
     let (ops, name) = crate::fd::with_table(owner, |table| {
         Some((
             table.get(n)?.ops.clone(),
@@ -3229,7 +3354,7 @@ fn open_file_landing(owner: u64, n: u32) -> Option<ProcFdLanding> {
         return Some(ProcFdLanding::Object(ops));
     }
     Some(match name {
-        Some(name) if !name.deleted => {
+        Some(name) if leads_to(&name, &ops, true) => {
             ProcFdLanding::Path(alloc::string::String::from(&*name.path))
         }
         _ => ProcFdLanding::Object(ops),
@@ -3242,46 +3367,6 @@ fn path_stat_of(ops: &dyn narf_filesystem::FileOps) -> PathStat {
     (ops.stat(), ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs())
 }
 
-/// The object a pathname-based chmod or chown acts on.
-enum SetattrTarget {
-    /// One of the caller's own descriptors: act on it as `AT_EMPTY_PATH`
-    /// would.
-    Own(u32),
-    /// Resolved path in the caller's mount namespace, in host coordinates.
-    Path(CheckedPath),
-}
-
-/// Classify `path` (host coordinates) as a proc-fd magic link being followed.
-/// `None` for anything else, and for a descriptor the table does not hold —
-/// that is no entry of the directory, and the ordinary walk reports ENOENT for
-/// it as Linux's lookup does. `Err(-EACCES)` when the caller may not follow the
-/// link.
-fn proc_fd_jump(task: u64, path: &CheckedPath) -> Result<Option<SetattrTarget>, i64> {
-    let user_path = visible_path_of(task, path);
-    if let Some(user_path) = user_path {
-        if let Some(target) = walk_fd_link(task, user_path)? {
-            return Ok(Some(SetattrTarget::Path(target)));
-        }
-    }
-    // A file of the caller's own that has no path. `/proc/self` is the leader
-    // of its threads, which mostly have one table.
-    let open_file =
-        |task, n| fd::with_table(task, |table| Some(table.get(n)?.ops.clone())).flatten();
-    // A link in another procfs than `/proc` is one all the same.
-    let nameless = |&(owner, n): &(u64, u32)| {
-        matches!(open_file_landing(owner, n), Some(ProcFdLanding::Object(_)))
-    };
-    Ok(path
-        .fd_link()
-        .filter(nameless)
-        .or_else(|| proc_fd_link_owner(task, user_path?))
-        .filter(|&(owner, n)| {
-            let files = open_file(owner, n).zip(open_file(task, n));
-            files.is_some_and(|(a, b)| alloc::sync::Arc::ptr_eq(&a, &b))
-        })
-        .map(|(_, n)| SetattrTarget::Own(n)))
-}
-
 /// The object that a chmod or chown by name is about. Errors are negative
 /// errnos.
 fn resolve_setattr_at(
@@ -3289,21 +3374,14 @@ fn resolve_setattr_at(
     dirfd: i64,
     raw: &str,
     follow_final: bool,
-) -> Result<SetattrTarget, i64> {
+) -> Result<CheckedPath, i64> {
     let path = walk_path_at(task, dirfd, raw)?;
     if !follow_final {
-        return Ok(SetattrTarget::Path(path));
-    }
-    if let Some(jump) = proc_fd_jump(task, &path)? {
-        return Ok(jump);
+        return Ok(path);
     }
     // A link such as /var/run -> ../run can select a different mount.
     // Expand it before inode lookup and the target mount's write check.
-    let path = path.follow_to_open_file(false)?;
-    if let Some(jump) = proc_fd_jump(task, &path)? {
-        return Ok(jump);
-    }
-    path.with_a_name().map(SetattrTarget::Path)
+    path.follow_to_open_file(false)
 }
 
 /// A node found by [`user_path_lookup`].
@@ -3347,7 +3425,7 @@ pub(crate) fn user_path_lookup(
     // A trailing slash forces the final component to be followed and to be
     // a directory (`LOOKUP_FOLLOW | LOOKUP_DIRECTORY` in `path_lookupat`).
     let trailing_slash = raw.len() > 1 && raw.ends_with('/');
-    let mut follow_final = follow || trailing_slash;
+    let follow_final = follow || trailing_slash;
     // `/proc/<pid>/fd/N` is a magic link: following it does not re-walk the
     // link text, it jumps to the fd's own file (`proc_fd_link` ->
     // `nd_jump_link`) and the walk ends there. An O_PATH|O_NOFOLLOW fd on a
@@ -3356,14 +3434,8 @@ pub(crate) fn user_path_lookup(
     // /proc/self/fd/N). Re-walking the text followed /etc/localtime to its
     // target, or failed with ENOENT, which systemd reports as EBADF.
     if follow_final {
-        if let Some(target) = walk_fd_link(task, &user_path).map_err(|errno| -errno)? {
-            user_path = user_view_of_host(task, alloc::string::String::from(&*target));
-            path = target;
-            follow_final = false;
-        } else {
-            path = path.follow_for_stat().map_err(|errno| -errno)?;
-            user_path = user_view_of_host(task, alloc::string::String::from(&*path));
-        }
+        path = path.follow_to_open_file(false).map_err(|errno| -errno)?;
+        user_path = user_view_of_host(task, alloc::string::String::from(&*path));
     }
     let follow_final = path.follows(follow_final);
     let (stat, _ino, _rdev, uid, gid, _attrs) =
@@ -3433,6 +3505,9 @@ pub(crate) fn looked_up_object(
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     alloc::sync::Arc<narf_filesystem::SuperActive>,
 )> {
+    if let Some((file, opened)) = checked_path::open_file_at(&found.path) {
+        return Some((file, opened.mount_reference()?));
+    }
     let path = resolve_vfs_symlink_path(&found.path, follow)?;
     let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
@@ -3673,7 +3748,7 @@ fn stat_walked(
     walked: &CheckedPath,
     follow_final: bool,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
-    let landing = walked.fd_landing(PtraceCreds::Fs).filter(|_| follow_final);
+    let landing = walked.link_landing(PtraceCreds::Fs).filter(|_| follow_final);
     match landing {
         Some(ProcFdLanding::Object(ops)) => {
             let mut landing = StatLanding {
@@ -3713,6 +3788,9 @@ fn stat_ino_path_dir_aware_depth(
     found: &mut StatLanding,
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
+    if let Some((ops, _)) = checked_path::open_file_at(path) {
+        return stat_open_file(&*ops, found);
+    }
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
     // stops there (`proc_fd_link` -> `nd_jump_link`): describe that file, by
     // its name when it has one (without following it further — an
@@ -3722,7 +3800,9 @@ fn stat_ino_path_dir_aware_depth(
     // of `/proc/self/fd/0`, of `/dev/fd/0` and of `/dev/stdin` with standard
     // input a pipe was ENOENT, which is what `install -Dm644 /dev/stdin
     // /boot/vmlinuz-linux` (mkinitcpio's install hook) died on.
-    if follow_final && depth < MAX_STAT_RETRY {
+    //
+    // A checked path is where the walk ended, whatever it looks like.
+    if follow_final && depth < MAX_STAT_RETRY && !checked_path::is_walked(path) {
         let task = current_task_id();
         let landing =
             visible_path_of(task, path).and_then(|visible| proc_fd_landing(task, visible));
@@ -3888,7 +3968,7 @@ fn stat_ino_path_dir_aware_depth(
                     file_type: narf_filesystem::FileType::Dir,
                     perms: dir.dir_mode(),
                 },
-                mtime_cycles: narf_time::ns_to_cycles(dir_mtime),
+                mtime_cycles: narf_filesystem::wall_ns_to_cycles(dir_mtime),
             },
             dir.ino(),
             0,
@@ -4025,7 +4105,7 @@ impl narf_filesystem::FileOps for DirFdFile {
                 perms: self.dir.dir_mode(),
             },
             // The same mtime a path stat reports (`stat_ino_path_dir_aware_ext`).
-            mtime_cycles: narf_time::ns_to_cycles(self.dir.dir_mtime_ns()),
+            mtime_cycles: narf_filesystem::wall_ns_to_cycles(self.dir.dir_mtime_ns()),
         }
     }
     fn owners(&self) -> (u32, u32) {
@@ -4036,6 +4116,13 @@ impl narf_filesystem::FileOps for DirFdFile {
     }
     fn set_perms<'a>(&'a self, perms: u16) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_mode_async(perms)
+    }
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.set_dir_times_async(atime_ns, mtime_ns)
     }
     fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
@@ -4404,13 +4491,15 @@ const EXEC_PREFIX_BYTES: usize = 256;
 
 /// What opening an exec image yields: the sniffing prefix, the resolved file,
 /// the file's size at open time, its resolved host path for mount policy,
-/// and the mount identity selected together with that opened file.
+/// the mount identity selected together with that opened file, and what keeps
+/// the file from being written to.
 type ExecOpen = (
     alloc::vec::Vec<u8>,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     u64,
     alloc::string::String,
     (u64, bool),
+    Option<Arc<narf_filesystem::write_count::WriteCount>>,
 );
 
 /// The image an `execve` is loading, as something the ELF loader can READ from
@@ -4424,13 +4513,13 @@ type ExecOpen = (
 /// exactly those. Linux never reads the image whole either; `load_elf_phdrs`
 /// reads the phdr table and `elf_map` mmaps the rest.
 pub(crate) struct ExecOverride {
-    pub bytes: alloc::vec::Vec<u8>,
+    pub source: ExecSource,
     pub file: crate::proc_identity::ExecutableFile,
 }
 
 pub enum ExecSource {
-    /// An image already copied from a pinned fd (fexecve/memfd). The proc
-    /// executable identity independently retains that source object.
+    /// An image already copied from an fd that is on no mount (a memfd). The
+    /// proc executable identity independently retains that source object.
     Mem(alloc::vec::Vec<u8>),
     /// A filesystem binary, read on demand through its `FileOps`.
     File {
@@ -4511,10 +4600,10 @@ impl crate::elf::ExecBytes for ExecSource {
 
 /// Shared execve body: `path_owned` is the already-resolved (kernel-side)
 /// pathname of the image; `argv_uptr`/`envp_uptr` are the user vectors.
-/// `image_override`, when `Some`, supplies the ELF bytes directly (skipping
+/// `image_override`, when `Some`, supplies the ELF image directly (skipping
 /// path resolution + shebang) — used by `execveat(fd,"",AT_EMPTY_PATH)` on a
 /// pathless fd (a memfd; systemd fexecve's its sd-executor from a sealed
-/// memfd copy). `path_owned` is then just the /proc/self/exe label.
+/// memfd copy). `path_owned` is then just a label.
 /// `start` is where the walk of `path_owned` starts.
 /// `sys_execve` (path from user) and `sys_execveat` (dirfd/AT_EMPTY_PATH)
 /// funnel through here.
@@ -4597,52 +4686,30 @@ fn do_execve_resolved(
         // link text. Chromium launches every child (network service,
         // renderers, GPU) with `execvp("/proc/self/exe", ...)`, so exec'ing
         // the procfs node itself failed every launch.
-        let mut jumped = None;
-        if let Some(exe) = proc_exe_magic_target(task, &path_owned) {
-            jumped = Some(WalkStart::at(
-                &exe,
-                proc_exe_magic_inode(task, &path_owned),
-            ));
-            path_owned = exe;
-        }
-
-        // fexecve via the /proc/self/fd/N (or /proc/<pid>/fd/N) magic symlink:
+        //
+        // So is /proc/self/fd/N (or /proc/<pid>/fd/N), which fexecve goes by:
         // glibc's fexecve and systemd 257's sd-executor spawn open the binary
-        // O_PATH then execve("/proc/self/fd/<N>"). Resolve N to the fd's real
-        // filesystem path (on-disk binary) or, failing that, its bytes (memfd).
-        if let Some((owner, n)) = proc_fd_link_owner(task, &path_owned) {
-            if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
-                ctx.set_return(errno_ret(EACCES));
+        // O_PATH then execve("/proc/self/fd/<N>").
+        //
+        // Either leads to the open file's real filesystem path (on-disk binary)
+        // or, failing that, to the file itself: a memfd — systemd seals its
+        // sd-executor into one — or a program whose name is gone. Whether the
+        // caller may follow it (`proc_fd_access_allowed`) is asked on the way.
+        walked = match walked.follow_to_open_file(false) {
+            Ok(walked) => walked,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
-            // Only an ABSOLUTE filesystem path is exec'able by re-reading the FS.
-            // A pathless/anonymous fd (a memfd — systemd seals its sd-executor
-            // into a memfd and fexecve's /proc/self/fd/N — whose recorded "path"
-            // is an `anon_inode:` link, never a `/` path) must be exec'd from the
-            // fd's own bytes instead.
-            let fs_path = linked_fd_path(task, owner, n);
-            if let Some(real) = fs_path {
-                jumped = Some(WalkStart::at(&real, fd_inode(owner, n)));
-                path_owned = real;
-            } else {
-                match read_fd_image(task, owner, n) {
-                    Ok(image) => image_override = image,
-                    Err(errno) => {
-                        ctx.set_return(errno_ret(errno));
-                        return;
-                    }
-                }
-            }
-        }
-        // The jump lands on the file: nothing on the way to it is searched.
-        if let Some(start) = jumped {
-            walked = match walk_path(task, &path_owned, start) {
-                Ok(walked) => walked,
+        };
+        if let Some((owner, link)) = walked.open_link() {
+            match read_linked_image(task, owner, link) {
+                Ok(image) => image_override = image,
                 Err(errno) => {
-                    ctx.set_return(SyscallReturn::ok(errno as u64));
+                    ctx.set_return(errno_ret(errno));
                     return;
                 }
-            };
+            }
         }
         if image_override.is_none() {
             opened = Some(walked);
@@ -4821,6 +4888,9 @@ fn do_execve_resolved(
                 None => return Err(-EIO),
             }
         }
+        // `do_open_execat` -> `exe_file_deny_write_access`.
+        let active = mount_active_at(current_task_id(), ep);
+        let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
         let file_size = stat.size as usize;
         if file_size == 0 {
             return Err(-ENOEXEC); // ENOEXEC — empty file is not an executable
@@ -4884,7 +4954,7 @@ fn do_execve_resolved(
         }
         buf.truncate(off);
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-        Ok((buf, ops, file_size as u64, walked.into_path(), mount))
+        Ok((buf, ops, file_size as u64, walked.into_path(), mount, run))
     };
 
     // Step 3: read the image. A leading `#!` is an interpreter directive
@@ -4896,8 +4966,8 @@ fn do_execve_resolved(
     let mut cur_path = alloc::string::String::from(path);
     // `bprm->interp`: the name of the image being loaded as the caller (or
     // the `#!` line) spelled it. It is what a script interpreter receives as
-    // its script argument and what AT_EXECFN carries; `cur_path` is its
-    // resolved form, used for the lookups and `/proc/<pid>/exe`.
+    // its script argument and what AT_EXECFN carries; `cur_path` becomes the
+    // path of the image that was loaded in the end.
     let mut cur_name = exec_name;
     let mut cur_argv: alloc::vec::Vec<alloc::string::String> = argv_strs.clone();
     let exec_src;
@@ -4909,24 +4979,27 @@ fn do_execve_resolved(
     let mut exec_file = image_override.as_ref().map(|image| image.file.ops.clone());
     let mut exe_identity = image_override.as_ref().map(|image| image.file.clone());
     let mut exec_mount_path = None;
-    // fexecve fast path: the bytes are already in hand (a memfd fd with no
+    // fexecve fast path: the file is already in hand (a memfd fd with no
     // filesystem path). Skip path resolution + shebang — a fexecve'd image is
     // a real binary, and argv[0] is whatever the caller passed.
     if let Some(image) = image_override {
-        if image.bytes.len() < 64 {
+        if crate::elf::ExecBytes::size(&image.source) < 64 {
             // Too small to be a valid ELF → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));
             return;
         }
-        exec_src = ExecSource::Mem(image.bytes);
+        exec_src = image.source;
     } else {
         let Some(mut walked) = opened else {
             ctx.set_return(errno_ret(ENOENT));
             return;
         };
         let mut depth = 0u32;
+        // Nobody writes to a script before its interpreter was opened.
+        let mut _script = None;
         loop {
-            let (prefix, resolved_ops, file_size, mount_path, mount) = match read_exec(walked) {
+            let (prefix, resolved_ops, file_size, mount_path, mount, run) = match read_exec(walked)
+            {
                 Ok(b) => b,
                 Err(code) => {
                     ctx.set_return(SyscallReturn::ok(code as u64));
@@ -4975,8 +5048,8 @@ fn do_execve_resolved(
                     }
                 };
                 cur_name = interp.into();
-                cur_path = resolve_from_pin_user(current_task_id(), interp);
                 cur_argv = new_argv;
+                _script = run;
                 continue;
             }
             if file_size < 64 {
@@ -4988,16 +5061,21 @@ fn do_execve_resolved(
                 ops: alloc::sync::Arc::clone(&resolved_ops),
                 size: file_size,
             };
-            exe_identity = Some(crate::proc_identity::ExecutableFile {
-                ops: resolved_ops.clone(),
-                mount_id: Some(mount.0),
-                mount_root: mount.1,
-                // `open_exec`'s `f_path.mnt`: the mount the image was found
-                // on, if it is still the one covering its path.
-                _mount: crate::mqueue::mount_reference(current_task_id(), &mount_path, Some(mount.0))
-                    .map(|(_, active)| active),
-            });
+            // `open_exec`'s `f_path.mnt`: the mount the image was found on, if
+            // it is still the one covering its path.
+            let active =
+                crate::mqueue::mount_reference(current_task_id(), &mount_path, Some(mount.0))
+                    .map(|(_, active)| active);
+            exe_identity = Some(opened_executable(
+                resolved_ops.clone(),
+                &mount_path,
+                Some(mount),
+                active,
+                run,
+            ));
             exec_file = Some(resolved_ops);
+            // Where the links that were followed led to.
+            cur_path = name_for(current_task_id(), &mount_path);
             exec_mount_path = Some(mount_path);
             break;
         }
@@ -5341,13 +5419,18 @@ pub(crate) fn exec_commit(
     }
     // Commit perf enable_on_exec and PERF_RECORD_COMM only after both the new
     // image and its Linux comm name have been published.
-    let shown = cur_path.trim_start_matches(HOST_ANCHORED);
+    let linked = exe.as_ref().and_then(executable_path);
+    let shown = match &linked {
+        Some(path) => path.as_str(),
+        None => cur_path.trim_start_matches(HOST_ANCHORED),
+    };
     crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
     drop(inodes);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
     set_proc_image_mappings(task, &new_proc.loaded_mappings, shown);
+    drop(linked);
 
     // `exec_task_namespaces`: the program goes into the time namespace that
     // the old one had for its children, and nothing has run in its memory yet.
@@ -5652,41 +5735,33 @@ pub(crate) fn exec_commit(
 /// recorded. `None` for any other path, or a task that has not exec'd.
 pub(crate) fn proc_exe_magic_target(task: u64, path: &str) -> Option<alloc::string::String> {
     let owner = proc_exe_link_owner(task, path)?;
-    crate::proc_identity::read(owner, |state| state.exe.clone())
-        .flatten()
-        .or_else(|| {
-            crate::proc_identity::read(proc_pid_to_tid(task_to_pid_raw(owner)?), |state| {
-                state.exe.clone()
-            })
-            .flatten()
-        })
-        .map(|exe| exe.as_ref().clone())
+    executable_name_of(owner).map(|exe| exe.as_ref().clone())
 }
 
-/// The task a `/proc/self/exe`, `/proc/thread-self/exe` or `/proc/<pid>/exe`
-/// link (caller view) refers to.
-fn proc_exe_link_owner(task: u64, path: &str) -> Option<u64> {
-    let rest = path.strip_prefix("/proc/")?;
-    let (who, tail) = rest.rsplit_once('/')?;
-    if tail != "exe" {
-        return None;
-    }
-    if who.contains("/task/") {
-        return proc_dir_task(task, who);
-    }
-    Some(match who {
-        "self" | "thread-self" => task,
-        pid => proc_pid_to_tid(accept_pid_from(task, pid.parse::<u64>().ok()?)?),
-    })
+/// The name that the program which `owner` runs was started by, in the view that
+/// its process had.
+fn executable_name_of(owner: u64) -> Option<Arc<alloc::string::String>> {
+    let name = |task| crate::proc_identity::read(task, |state| state.exe.clone()).flatten();
+    name(owner).or_else(|| name(proc_pid_to_tid(task_to_pid_raw(owner)?)))
 }
 
-/// The file whose name [`proc_exe_magic_target`] returns.
-fn proc_exe_magic_inode(task: u64, path: &str) -> Option<narf_filesystem::HeldInode> {
-    let owner = proc_exe_link_owner(task, path)?;
+/// The file that `owner` runs (`get_task_exe_file`).
+fn executable_of(owner: u64) -> Option<crate::proc_identity::ExecutableFile> {
     let file = |task| crate::proc_identity::read(task, |state| state.exe_file.clone()).flatten();
-    file(owner)
-        .or_else(|| file(proc_pid_to_tid(task_to_pid_raw(owner)?)))
-        .map(|exe| narf_filesystem::HeldInode::of_file(exe.ops))
+    file(owner).or_else(|| file(proc_pid_to_tid(task_to_pid_raw(owner)?)))
+}
+
+/// The task a `/proc/self/exe`, `/proc/thread-self/exe`, `/proc/<pid>/exe` or
+/// `/proc/<pid>/task/<tid>/exe` link (caller view) refers to.
+fn proc_exe_link_owner(task: u64, path: &str) -> Option<u64> {
+    proc_dir_task(task, path.strip_prefix("/proc/")?.strip_suffix("/exe")?)
+}
+
+/// Whether all that is known of the program that `owner` runs is a name, which
+/// is walked then. An exec always knows the file, and so does the kernel when it
+/// starts a program from one; only tests give a name alone.
+fn runs_by_name(owner: u64) -> bool {
+    executable_of(owner).is_none() && executable_name_of(owner).is_some()
 }
 
 /// Parse `/proc/self/fd/<N>`, `/proc/thread-self/fd/<N>`,
@@ -5756,7 +5831,11 @@ fn proc_task_link_path(task: u64, host_path: &str) -> bool {
     let Some((who, leaf)) = rest.rsplit_once('/') else {
         return false;
     };
-    matches!(leaf, "root" | "cwd" | "exe") && is_proc_task_dir(who)
+    matches!(leaf, "root" | "cwd" | "exe")
+        && is_proc_task_dir(who)
+        && host_path
+            .rsplit_once('/')
+            .is_some_and(|(dir, _)| is_on_procfs(dir))
 }
 
 /// The pathname a `/proc/<pid>/{root,cwd,exe}` magic link points at, for a
@@ -5871,47 +5950,62 @@ pub(crate) fn may_exec_inode(
     node_permission(task, Some(file), mode.perms, uid, gid, false, request)
 }
 
-/// Read an entire open fd's contents into a Vec (for `execveat(fd,"",
-/// AT_EMPTY_PATH)` on a pathless fd such as a memfd). Returns None if the fd
-/// isn't open, isn't readable, or is empty.
+/// The image in the open file that `link` of `owner` leads to (for
+/// `execveat(fd,"", AT_EMPTY_PATH)` on a pathless fd such as a memfd, and for a
+/// program whose name is gone). Returns None if the fd isn't open, or a file
+/// that is on no mount isn't readable or is empty.
 ///
 /// `Err` is the positive errno of a file that the calling `task` may not
 /// execute.
-pub(crate) fn read_fd_image(
+pub(crate) fn read_linked_image(
     task: u64,
     owner: u64,
-    fd: u32,
+    link: OpenLink,
 ) -> Result<Option<ExecOverride>, i64> {
-    let opened = fd::with_table(owner, |table| {
-        Some((table.get(fd)?.ops.clone(), table.description(fd)?))
-    })
-    .flatten();
-    let Some((ops, description)) = opened else {
+    let Some((ops, description)) = linked_file(owner, link) else {
         return Ok(None);
     };
+    // Asked again with the file in hand: `owner` may have started another
+    // program since, and the file may be one of that.
+    if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
+        return Err(EACCES);
+    }
     if path_noexec(&*ops, Some(&description)) {
         return Err(EACCES);
     }
     may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
-    Ok(read_file_image(ops, &description))
+    let run = crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
+    Ok(read_file_image(ops, &description, run))
 }
 
 fn read_file_image(
     ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     description: &crate::fd::OpenFileDescription,
+    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 ) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
     let name = description.name();
+    // `execveat(fd, "", AT_EMPTY_PATH)` runs the descriptor's own file, on the
+    // mount it was opened through.
+    let opened = crate::fd::open_without_descriptor(&ops, run);
+    crate::fd::names::bind_again(&opened, description);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
         mount_id: name.as_ref().and_then(|name| name.mount_id),
         mount_root: name.is_some_and(|name| name.mount_root),
-        // `execveat(fd, "", AT_EMPTY_PATH)` runs the descriptor's own file,
-        // on the mount it was opened through.
-        _mount: description.mount_reference(),
+        opened: Some(opened),
     };
+    // A file of a mounted filesystem is read as it is needed, like one that a
+    // path leads to.
+    if !crate::landlock::is_internal(&*ops) {
+        let size = ops.stat().size;
+        return Some(ExecOverride {
+            source: ExecSource::File { ops, size },
+            file,
+        });
+    }
     let size = ops.stat().size as usize;
     if size == 0 || size > 64 * 1024 * 1024 {
         return None;
@@ -5941,7 +6035,10 @@ fn read_file_image(
     if buf.len() < 64 {
         None
     } else {
-        Some(ExecOverride { bytes: buf, file })
+        Some(ExecOverride {
+            source: ExecSource::Mem(buf),
+            file,
+        })
     }
 }
 
@@ -7418,19 +7515,11 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
     if !narf_filesystem::any_restricted_mounts() {
         return Ok(());
     }
-    let Some(name) = file.name() else {
-        return Ok(());
-    };
-    let Some(id) = name.mount_id else {
-        return mnt_want_write(&name.path);
-    };
-    match narf_filesystem::mount_flags_of(id) {
-        Some(flags) if flags & narf_filesystem::mnt_flags::READONLY == 0 => Ok(()),
-        // LINUX-GAP: a mount that was detached (`umount -l`) took its flags with
-        // it. Linux still knows them, and lets a file on a writable one change
-        // the filesystem.
-        _ => Err(-EROFS),
+    let flags = file.name().map_or(0, |name| name.mount_flags());
+    if flags & narf_filesystem::mnt_flags::READONLY != 0 {
+        return Err(-EROFS);
     }
+    Ok(())
 }
 
 /// `IS_DIRSYNC(dir)`: after a namespace change under `path` (create,
@@ -7640,13 +7729,24 @@ pub fn mount_namespace_of(task: u64) -> Option<alloc::sync::Arc<narf_filesystem:
 
 /// Mint the real namespace fd named by `/proc/<pid>/ns/<flavour>` or the
 /// equivalent pidfd ioctl. Mount and cgroup namespaces are bridged here
-/// because their backing objects live outside `userspace::namespaces`.
+/// because their backing objects live outside `userspace::namespaces`. `None`
+/// for a task that has exited: only its PID and user namespaces are left
+/// (`exit_task_namespaces`).
 #[cfg(feature = "container")]
 pub fn namespace_fd_for_task(
     task: u64,
     flavour: crate::namespaces::NsFlavour,
 ) -> Option<alloc::sync::Arc<crate::namespaces::NsFd>> {
     use crate::namespaces::{HeldNs, NsFd, NsFlavour};
+    // Exit marks the task before it gives up its namespaces, so the test
+    // comes after the reference is taken.
+    let subject = crate::task::task_get(task);
+    let gone = || {
+        !matches!(flavour, NsFlavour::Pid | NsFlavour::User)
+            && subject.as_ref().is_some_and(|t| {
+                t.state.load(core::sync::atomic::Ordering::Acquire) == crate::task::TASK_ZOMBIE
+            })
+    };
     let held = match flavour {
         NsFlavour::Mnt => HeldNs::Mnt(
             mount_namespace_of(task).unwrap_or_else(narf_filesystem::initial_mount_ns),
@@ -7671,9 +7771,9 @@ pub fn namespace_fd_for_task(
                 return None;
             }
         }
-        other => return crate::namespaces::ns_fd_for(task, other),
+        other => return crate::namespaces::ns_fd_for(task, other).filter(|_| !gone()),
     };
-    Some(NsFd::new(held))
+    Some(NsFd::new(held)).filter(|_| !gone())
 }
 
 /// `kernel/nscommon.c::may_see_all_namespaces`.
@@ -11367,26 +11467,63 @@ pub(crate) fn set_proc_exe_with_file(
     path: &str,
     file: Option<Arc<dyn narf_filesystem::FileOps>>,
 ) {
-    let mount = file.as_ref().and_then(|_| {
-        let host = apply_chroot(path);
-        match current_mount_namespace() {
-            Some(ns) => ns.mount_reference_at(&host),
-            None => narf_filesystem::registry().mount_reference_at(&host),
-        }
-    });
-    let file = file.map(|ops| {
-        let (mount_id, mount_root, mount) = match mount {
-            Some((id, root, active)) => (Some(id), root, Some(active)),
-            None => (None, false, None),
-        };
-        crate::proc_identity::ExecutableFile {
-            ops,
-            mount_id,
-            mount_root,
-            _mount: mount,
-        }
-    });
+    let file = file.map(|ops| executable_at(ops, &apply_chroot(path)));
     set_proc_exe_image(pid, path, file);
+}
+
+/// Record the program that the kernel starts `task` with, from the file at the
+/// host path `path`.
+pub fn set_proc_exe_at(task: u64, path: &str) {
+    let path = resolve_vfs_symlink_path(path, true)
+        .unwrap_or_else(|| alloc::string::String::from(path));
+    let file = crate::process::resolve_exec_file(&path);
+    let file = file.map(|(ops, _)| executable_at(ops, &path));
+    set_proc_exe_image(task, &alloc::format!("{HOST_ANCHORED}{path}"), file);
+}
+
+/// [`opened_executable`] on the mount that the host path `path` is on.
+fn executable_at(
+    ops: Arc<dyn narf_filesystem::FileOps>,
+    path: &str,
+) -> crate::proc_identity::ExecutableFile {
+    let mount = match current_mount_namespace() {
+        Some(ns) => ns.mount_reference_at(path),
+        None => narf_filesystem::registry().mount_reference_at(path),
+    };
+    let (mount, active) = match mount {
+        Some((id, root, active)) => (Some((id, root)), Some(active)),
+        None => (None, None),
+    };
+    // This one runs already. Who starts it (`umh`) asked before, and nobody writes to
+    // the program that the system boots with.
+    let run = crate::fd::deny_write_access(&ops, active.as_deref());
+    opened_executable(ops, path, mount, active, run.ok().flatten())
+}
+
+/// `do_open_execat`: the program `ops` was found at the host path `path`, on the
+/// mount `mount` (its id, and whether it is the root of it) of the calling
+/// task's namespace, whose superblock is `active`. `run` keeps it from being
+/// written to, for as long as the program runs.
+fn opened_executable(
+    ops: Arc<dyn narf_filesystem::FileOps>,
+    path: &str,
+    mount: Option<(u64, bool)>,
+    active: Option<Arc<narf_filesystem::SuperActive>>,
+    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+) -> crate::proc_identity::ExecutableFile {
+    use crate::fd::names;
+    let (mount_id, mount_root) = mount.map_or((None, false), |(id, root)| (Some(id), root));
+    let opened = crate::fd::open_without_descriptor(&ops, run);
+    opened.hold_mount(active);
+    let on = names::OpenedOn::of(current_task_id(), mount_id);
+    let path = alloc::string::String::from(path);
+    names::bind(&opened, path, on, mount_root, false);
+    crate::proc_identity::ExecutableFile {
+        ops,
+        mount_id,
+        mount_root,
+        opened: Some(opened),
+    }
 }
 
 fn set_proc_exe_image(pid: u64, path: &str, file: Option<crate::proc_identity::ExecutableFile>) {
@@ -11399,9 +11536,11 @@ fn set_proc_exe_image(pid: u64, path: &str, file: Option<crate::proc_identity::E
     }));
 }
 
-fn proc_exe_file(pid: u64) -> Option<crate::proc_identity::ExecutableFile> {
-    let task = proc_pid_to_tid(pid);
-    crate::proc_identity::read(task, |state| state.exe_file.clone()).flatten()
+/// Test-only: `task` runs no program, like a kernel thread.
+pub(crate) fn __test_forget_program(task: u64) {
+    drop(crate::proc_identity::update(task, |state| {
+        (state.exe.take(), state.exe_file.take())
+    }));
 }
 
 /// Following an actual procfs executable inode lands on the retained file.
@@ -11410,29 +11549,36 @@ fn proc_exe_node_landing(
     caller: u64,
     node: &dyn narf_filesystem::FileOps,
 ) -> Result<Option<crate::proc_identity::ExecutableFile>, narf_filesystem::FsError> {
-    use narf_filesystem::procfs::pid_ext::{PidExtField, PidExtFile};
+    use narf_filesystem::procfs::pid_ext::PidExtFile;
     let Some(link) = node
         .as_any()
         .and_then(|node| node.downcast_ref::<PidExtFile>())
+        .filter(|link| link.is_exe())
     else {
         return Ok(None);
     };
-    if !matches!(link.field, PidExtField::Exe) {
-        return Ok(None);
-    }
-    let owner = proc_pid_to_tid(link.pid);
+    let owner = proc_pid_to_tid(link.thread());
     if !ptrace_may_access_mode(caller, owner, PtraceCreds::Fs) {
         return Err(narf_filesystem::FsError::PermissionDenied);
     }
-    Ok(proc_exe_file(link.pid))
+    Ok(executable_of(owner))
 }
 
-/// `/proc/[pid]/exe` hook — None until the task has exec'd.
+/// `/proc/[pid]/exe` hook, by a pid or a tid — None until the task has exec'd.
 pub fn proc_exe_path(pid: u64) -> Option<alloc::string::String> {
-    crate::proc_identity::read(proc_pid_to_tid(pid), |state| state.exe.clone())
-        .flatten()
+    let task = proc_pid_to_tid(pid);
+    executable_of(task)
+        .and_then(|exe| executable_path(&exe))
         // Of a file outside the root it was started in.
-        .map(|exe| alloc::string::String::from(exe.trim_start_matches(HOST_ANCHORED)))
+        .or_else(|| {
+            let name = executable_name_of(task)?;
+            Some(name.trim_start_matches(HOST_ANCHORED).into())
+        })
+}
+
+/// `d_path` of the program `exe`, for the calling task.
+fn executable_path(exe: &crate::proc_identity::ExecutableFile) -> Option<alloc::string::String> {
+    internal_file_path(&*exe.ops).or_else(|| Some(shown_path(&exe.opened.as_ref()?.name()?)))
 }
 
 /// `/proc/[pid]/cwd` hook — rendered from the target's pwd pin
@@ -13148,6 +13294,16 @@ pub(crate) fn internal_file_path(ops: &dyn narf_filesystem::FileOps) -> Option<a
         .then(|| alloc::string::String::from("/dmabuf:"))
 }
 
+/// `d_path` of a file that was opened by path, for the calling task.
+fn shown_path(name: &crate::fd::names::FileName) -> alloc::string::String {
+    let shown = strip_chroot_prefix(current_task_id(), &name.path);
+    if name.deleted {
+        alloc::format!("{shown} (deleted)")
+    } else {
+        shown
+    }
+}
+
 pub fn fd_path_of(pid: u64, n: u32) -> Option<narf_filesystem::procfs::ProcFdSnapshot> {
     let tid = proc_pid_to_tid(pid);
     let (pos, flags, ops, name) = crate::fd::with_table(tid, |table| {
@@ -13174,14 +13330,7 @@ pub fn fd_path_of(pid: u64, n: u32) -> Option<narf_filesystem::procfs::ProcFdSna
     // still runs the fd's own bytes rather than looking the text up.
     let path = match (internal_file_path(&*ops), &name) {
         (Some(path), _) => path,
-        (None, Some(name)) => {
-            let shown = strip_chroot_prefix(current_task_id(), &name.path);
-            if name.deleted {
-                alloc::format!("{shown} (deleted)")
-            } else {
-                shown
-            }
-        }
+        (None, Some(name)) => shown_path(name),
         (None, None) => pathless_fd_link(&*ops),
     };
     Some(narf_filesystem::procfs::ProcFdSnapshot {
@@ -13203,9 +13352,9 @@ pub fn fd_path_of(pid: u64, n: u32) -> Option<narf_filesystem::procfs::ProcFdSna
 /// PID (as systemd's forked mount helpers routinely do).
 ///
 /// The answer is a path (it starts with `/`) only while that path leads to
-/// the file. A file whose name was removed is reached as an object, like one
-/// that never had a name: its old path leads nowhere, or to a different file
-/// made there since.
+/// the file. A file whose name was removed or is covered is reached as an
+/// object, like one that never had a name: its path leads nowhere, or to a
+/// different file.
 pub(crate) fn fd_path_for_task(task: u64, n: u32) -> Option<alloc::string::String> {
     let (ops, name) = crate::fd::with_table(task, |t| {
         Some((
@@ -13215,7 +13364,7 @@ pub(crate) fn fd_path_for_task(task: u64, n: u32) -> Option<alloc::string::Strin
     })
     .flatten()?;
     Some(match name {
-        Some(name) if !name.deleted => strip_chroot_prefix(task, &name.path),
+        Some(name) if name.leads_there() => strip_chroot_prefix(task, &name.path),
         _ => pathless_fd_link(&*ops),
     })
 }
@@ -22634,6 +22783,7 @@ mod handler_sys_mmap;
 pub(crate) use handler_sys_mmap::{load_file_demand_page, path_noexec, user_fixed_floor};
 #[path = "sys_mount.rs"]
 mod handler_sys_mount;
+pub(crate) use handler_sys_mount::mount_point_of;
 #[path = "sys_mount_for_test.rs"]
 mod handler_sys_mount_for_test;
 #[path = "sys_move_pages.rs"]

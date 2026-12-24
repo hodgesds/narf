@@ -2191,11 +2191,21 @@ contract.
   hook relies on poll-boundary release; holding a non-sleepable guard
   across await is a UAF waiting to happen. Enforced by `!Send` + type
   discipline in `rcu/`; the scheduler treats the invariant as given.
+- **A timer tick from user mode is an RCU quiescent state.** `frame/` calls
+  `rcu_user_tick()` on the tick's exit path when it interrupted user mode
+  (Linux `rcu_sched_clock_irq(user = 1)`), since a task computing there
+  reaches no poll boundary and a preempted return reports nothing. The call
+  comes before the preemption hooks. It does nothing inside a nested round
+  (`poll_one_round_nested`), whose outer frame may hold raw RCU pointers.
 - **A stackful continuation gives up its CPU holding no CPU-local state.**
   The type discipline above covers `async fn` state machines only: a
   stackful continuation is switched as a stack, so a `ReadGuard` or a
   `PreemptGuard` live in one of its frames crosses the switch unseen. Both are
-  counted on the CPU that took them and released on the CPU that drops them.
+  counted on the CPU that took them until they are dropped. Taking one masks
+  interrupts for the CPU lookup and the count, so that the timer cannot move
+  the caller in between. The switch-out itself holds a `PreemptGuard` from the
+  lookup of the current task until that task is no longer current; the timer
+  leaves a CPU without a current task alone.
   A sleeping task may be resumed by any allowed CPU (wake-time placement, a
   ready-queue steal, an idle pull of a staged wake), so the scheduler checks
   at the switch itself:
@@ -2245,7 +2255,8 @@ contract.
   frequency-register access from scheduling policy).
 - **Provides to:** every other subsystem (anything async); `power/`
   (CPU lifecycle and read-only demand/state observations for DVFS decisions);
-  `rcu/` (`report_quiescent` hook at each poll boundary).
+  `rcu/` (`report_quiescent` hook at each poll boundary, `rcu_user_tick` at
+  each timer tick from user mode).
 
 ## 7. Stage assignment
 
