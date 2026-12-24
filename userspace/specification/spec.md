@@ -3060,6 +3060,10 @@ and `file_setattr` on a descriptor are `EROFS` when the mount it was opened on i
 read-only by now (`mnt_want_write_file`), as they are by path. A policy that is
 wrong or an inode of somebody else comes first, and an id without a mapping
 (`EINVAL`) last, for `fchownat` too.
+With `fs.protected_hardlinks` (0 at boot, as in Linux) `link(2)` gives another
+user's file a name only when it is an ordinary file without set-user-ID or
+executable set-group-ID that the caller may read and write (`may_linkat`,
+`EPERM`).
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's

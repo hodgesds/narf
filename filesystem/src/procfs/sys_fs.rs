@@ -23,6 +23,8 @@
 //!     `nr_events` (`io_setup`).
 //!   - `mount-max`      — the mounts one mount namespace may hold
 //!     (`propagation::VfsRegistry::survey`).
+//!   - `protected_hardlinks` — whose files `link` may give another name
+//!     (`may_linkat`).
 //!   - `inotify/max_queued_events` — bounds each inotify instance's event
 //!     queue, queueing one `IN_Q_OVERFLOW` record when it is reached.
 //!   - `inotify/max_user_instances`, `inotify/max_user_watches` — what one
@@ -114,6 +116,9 @@ static MOUNT_MAX: AtomicU64 = AtomicU64::new(100_000);
 pub static AIO_MAX_NR: AtomicU64 = AtomicU64::new(65536);
 static EPOLL_MAX_USER_WATCHES: AtomicU64 = AtomicU64::new(1 << 20); // 1 M, Linux default
 static LEASE_BREAK_TIME: AtomicU64 = AtomicU64::new(45);
+/// `fs.protected_hardlinks` (`sysctl_protected_hardlinks`). Off until a boot
+/// script turns it on, as systemd's `50-default.conf` does.
+static PROTECTED_HARDLINKS: AtomicU64 = AtomicU64::new(0);
 
 // ── Parse helpers ────────────────────────────────────────────────
 
@@ -223,6 +228,11 @@ fn write_int(cell: &AtomicU64, value: &str) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Whether a hard link to another user's file is restricted (`may_linkat`).
+pub fn protected_hardlinks() -> bool {
+    PROTECTED_HARDLINKS.load(Ordering::Relaxed) != 0
+}
+
 /// System-wide ceiling on the sum of every AIO context's `nr_events`.
 ///
 /// Linux keeps a global `aio_nr` against it and answers EAGAIN from
@@ -328,6 +338,19 @@ pub fn register_all() {
         write: Some(|s| {
             let v = parse_u64_range(s, 1, 0x7fff_ffff)?;
             MOUNT_MAX.store(v, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+
+    // `namei_sysctls`. LINUX-GAP: `protected_symlinks`, `protected_fifos` and
+    // `protected_regular` are not there.
+    register_sysctl(SysctlEntry {
+        path: "fs/protected_hardlinks",
+        read: || read_u64(&PROTECTED_HARDLINKS),
+        write: Some(|s| {
+            let v = parse_u64_range(s, 0, 1)?;
+            PROTECTED_HARDLINKS.store(v, Ordering::Relaxed);
             Ok(())
         }),
         perms: 0o644,
@@ -758,6 +781,28 @@ fn smoke_fs_aio_max_nr_default() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/sys_fs", smoke_fs_aio_max_nr_default);
+
+fn smoke_fs_protected_hardlinks_is_a_switch() -> TestResult {
+    ensure_registered();
+    const PATH: &[&str] = &["sys", "fs", "protected_hardlinks"];
+    let found = PROTECTED_HARDLINKS.load(Ordering::Relaxed);
+    let on = sysctl_write(PATH, b"1\n");
+    let read = sysctl_read(PATH);
+    let past = sysctl_write(PATH, b"2\n");
+    let kept = protected_hardlinks();
+    PROTECTED_HARDLINKS.store(found, Ordering::Relaxed);
+    if !matches!(on, Some(Ok(_))) || read.as_deref() != Some("1\n") {
+        return TestResult::Fail("fs/protected_hardlinks did not take a 1");
+    }
+    if matches!(past, Some(Ok(_))) || !kept {
+        return TestResult::Fail("fs/protected_hardlinks took a 2");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_fs",
+    smoke_fs_protected_hardlinks_is_a_switch
+);
 
 fn smoke_fs_epoll_max_user_watches_default() -> TestResult {
     ensure_registered();
