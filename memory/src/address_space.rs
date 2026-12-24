@@ -335,6 +335,10 @@ fn past_shared_object(perms: RegionPerms) -> bool {
     perms.contains(RegionPerms::SHARED) && !perms.contains(RegionPerms::FILE_DEMAND)
 }
 
+/// The most pages one batch of [`AddressSpace::demand_alloc_range`] claims: a page
+/// table's worth. The claims are made with interrupts off.
+const DEMAND_BATCH_PAGES: u64 = 512;
+
 /// How much of a range [`AddressSpace::madvise_dontneed`] releases at a time; a
 /// power of two.
 const DONTNEED_WINDOW: u64 = 256 << 20;
@@ -10741,14 +10745,16 @@ impl AddressSpace {
     /// page whose own fault may have triggered this batch, whose ticket
     /// its fault still holds.
     ///
-    /// No closure runs under the lock and nothing allocates outside the
-    /// region table's own fallible growth (a reservation failure skips
-    /// that page), so taking the whole set atomically cannot deadlock
+    /// The caller asks for at most [`DEMAND_BATCH_PAGES`]. No closure runs under
+    /// the lock, and nothing is allocated under it but what those pages need in
+    /// the region table (a reservation failure skips the page) and the claim
+    /// table, so taking the whole set atomically cannot deadlock
     /// against the per-page paths: a ticket means the same thing to
     /// every observer however many were issued beside it.
     fn claim_demand_range(&self, first: u64, pages: u64) -> Vec<DemandRangeClaim> {
+        debug_assert!(pages <= DEMAND_BATCH_PAGES);
         let mut claimed = Vec::new();
-        if pages == 0 {
+        if pages == 0 || claimed.try_reserve_exact(pages as usize).is_err() {
             return claimed;
         }
         let mut regions = self.regions.lock();
@@ -11637,8 +11643,9 @@ impl AddressSpace {
     /// The batch contract, against [`Self::demand_alloc_page`]'s
     /// all-or-nothing single page:
     ///
-    /// - The claim set is taken atomically ([`Self::claim_demand_range`]):
-    ///   one region-lock acquisition reserves a ticket for every page a
+    /// - The range is worked off [`DEMAND_BATCH_PAGES`] at a time, whatever its
+    ///   length. The claim set of each part is taken atomically
+    ///   ([`Self::claim_demand_range`]): one region-lock acquisition reserves a ticket for every page a
     ///   single fault would own, and skips the rest. The range is an
     ///   arbitrary contiguous VA span — it may cross regions, run past
     ///   the end of every region, or cover the page whose fault triggered
@@ -11690,10 +11697,8 @@ impl AddressSpace {
         }
     }
 
-    /// The shared body of [`Self::demand_alloc_range`]: everything but
-    /// the per-arch leaf installer, which arrives as `install` and is
-    /// invoked by `finish_demand_page` under the region lock exactly as
-    /// in the single-fault twins.
+    /// [`Self::demand_alloc_range`] in parts of [`DEMAND_BATCH_PAGES`], with the
+    /// per-arch leaf installer as `install`.
     ///
     /// # Safety
     /// As [`Self::demand_alloc_range`].
@@ -11702,6 +11707,33 @@ impl AddressSpace {
         first: u64,
         pages: u64,
         install: impl Fn(PhysAddr, RegionPerms, u64) -> Result<(), AddressSpaceError>,
+    ) -> usize {
+        let mut installed = 0;
+        let mut done = 0;
+        while done < pages {
+            let part = (pages - done).min(DEMAND_BATCH_PAGES);
+            let Some(at) = first.checked_add(done * 4096) else {
+                break;
+            };
+            // SAFETY: forwarded caller contract.
+            installed += unsafe { self.demand_batch_in(at, part, &install) };
+            done += part;
+        }
+        installed
+    }
+
+    /// One part of [`Self::demand_alloc_range`]: everything but
+    /// the per-arch leaf installer, which arrives as `install` and is
+    /// invoked by `finish_demand_page` under the region lock exactly as
+    /// in the single-fault twins.
+    ///
+    /// # Safety
+    /// As [`Self::demand_alloc_range`].
+    unsafe fn demand_batch_in(
+        &self,
+        first: u64,
+        pages: u64,
+        install: &impl Fn(PhysAddr, RegionPerms, u64) -> Result<(), AddressSpaceError>,
     ) -> usize {
         let release = |claim: &DemandRangeClaim, phys: PhysAddr| {
             // The single fault's release rule: a shared file hook frame
@@ -16830,7 +16862,7 @@ impl AddressSpace {
     /// frame allocator + COW refcount table initialised.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub unsafe fn user_page_writable_or_resolve(&self, vaddr: VirtAddr) -> bool {
-        let Some(region) = self.lookup(vaddr) else {
+        let Some(region) = self.mapping_at(vaddr) else {
             // Unmapped: nothing to write to.
             return false;
         };
@@ -16861,8 +16893,25 @@ impl AddressSpace {
         true
     }
 
-    /// Find the region covering `vaddr`, if any. Returns a copy
-    /// since the region table lives behind an interior lock.
+    /// Where the mapping of base pages that covers `vaddr` lies, and its
+    /// permissions; `None` for a hole and for a hugetlb mapping. Allocates
+    /// nothing. [`Self::page_backing`] has the page itself.
+    pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata> {
+        self.regions
+            .lock()
+            .containing(vaddr.as_u64())
+            .map(|region| RegionMetadata {
+                base: region.base,
+                len: region.len,
+                perms: region.perms,
+                kernel_page_kb: 4,
+            })
+    }
+
+    /// Find the region covering `vaddr`, if any. Returns a copy, since the
+    /// region table lives behind an interior lock. The copy has the list of all
+    /// the region's pages: it is not for a caller that asks page by page, or for
+    /// a region of any size; see [`Self::mapping_at`].
     pub fn lookup(&self, vaddr: VirtAddr) -> Option<Region> {
         let a = vaddr.as_u64();
         self.regions.lock().containing(a).cloned()

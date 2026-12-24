@@ -1299,6 +1299,8 @@ impl AddressSpace {
     /// finish transaction, so a batch-installed page is
     /// indistinguishable from a faulted one.
     ///
+    /// The range is worked off 512 pages at a time, whatever its length.
+    ///
     /// The batch is advisory: it reports a count, never an error, and
     /// a skipped page faults later through `demand_alloc_page`, which
     /// keeps its all-or-nothing (fatal) semantics — the batch must
@@ -1333,6 +1335,9 @@ impl AddressSpace {
         -> Result<(), AddressSpaceError>;
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
+    /// Place and permissions of the base-page mapping at `vaddr`. Allocates
+    /// nothing; `lookup` copies the list of all the region's pages.
+    pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata>;
     /// Whether the page containing `va` carries a guard marker.
     pub fn is_guard_page(&self, va: VirtAddr) -> bool;
     /// Materialize only current regions intersecting a page-aligned user range.
