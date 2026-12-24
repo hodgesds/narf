@@ -142,6 +142,21 @@ pub unsafe fn write_xcr0(v: u64) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Whether a guest may load `value` into its XCR0 (Linux `__kvm_set_xcr`):
+/// x87 is mandatory, AVX needs SSE, the AVX-512 group is all or none and
+/// needs AVX, and nothing lies outside `host_mask`. Any other value makes
+/// [`write_xcr0`] fault.
+pub const fn xcr0_valid(value: u64, host_mask: u64) -> bool {
+    if value & XSAVE_X87 == 0 || value & !host_mask != 0 {
+        return false;
+    }
+    if value & XSAVE_AVX != 0 && value & XSAVE_SSE == 0 {
+        return false;
+    }
+    let group = value & XSAVE_AVX512_GROUP;
+    group == 0 || (group == XSAVE_AVX512_GROUP && value & XSAVE_AVX != 0)
+}
+
 /// Read `IA32_XSS`.
 ///
 /// # Safety

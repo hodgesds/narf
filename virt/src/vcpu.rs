@@ -9,9 +9,9 @@
 //! context — modelled here as a scheduler task mode bit
 //! ([`TaskMode`]) the scheduler can charge guest vs host time
 //! against, plus a forced-exit flag for preemption (the
-//! scheduler sets it and kicks the CPU; the run loop turns it
-//! into `KVM_EXIT_INTR` or an `-EINTR` return, matching Linux
-//! signal semantics) and a HLT wait queue (guest HLT blocks the
+//! scheduler sets it and kicks the CPU; the run loop ends as
+//! after a host interrupt, and the caller enters the guest
+//! again unless a signal waits) and a HLT wait queue (guest HLT blocks the
 //! VMM thread until an interrupt is injected).
 //!
 //! No guest execution happens in this module: the SVM/VMX
@@ -29,7 +29,8 @@ use crate::abi::{
     MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
 };
 use crate::clock::{StealTime, TscState, VmClock};
-use crate::irq::PendingIrq;
+use crate::host::{msr_value_canonical, msr_value_sign_extended};
+use crate::irq::{PendingIrq, PendingIrqs};
 use crate::memslot::MemslotRegistry;
 
 /// Page size for the vCPU mmap area.
@@ -684,6 +685,20 @@ pub fn msr_allowed(index: u32) -> bool {
     MSR_ALLOWLIST.contains(&index)
 }
 
+/// Bits in a linear address of the host CPU (Linux
+/// `max_host_virt_addr_bits`).
+pub fn linear_address_bits() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        narf_arch::x86_64::cpuid::linear_address_bits()
+    }
+    // No backend, so no CPU ever loads the values.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        48
+    }
+}
+
 /// Registered paravirt page addresses (guest-physical, from the
 /// MSR values the guest/VMM wrote; bit 0 = enabled).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -741,10 +756,35 @@ impl MsrState {
             return Err(Errno::Einval);
         }
         // TSC_AUX is 32-bit; high bits would #GP the guest's
-        // own WRMSR read-back in dispatch.
-        if index == 0xc000_0103 && data >> 32 != 0 {
+        // own WRMSR read-back in dispatch. So is FMASK, as
+        // RFLAGS is.
+        if matches!(index, 0xc000_0103 | 0xc000_0084) && data >> 32 != 0 {
             return Err(Errno::Einval);
         }
+        let data = match index {
+            // LSTAR, CSTAR and the segment bases hold canonical
+            // addresses (Linux `__kvm_set_msr`), of the width this
+            // CPU has whatever the guest was told. The CPU loads
+            // these around an entry with the stored value, and
+            // refuses any other.
+            0xc000_0082 | 0xc000_0083 | 0xc000_0100 | 0xc000_0101 | 0xc000_0102
+                if !msr_value_canonical(data, linear_address_bits()) =>
+            {
+                return Err(Errno::Einval);
+            }
+            // SYSENTER_ESP and SYSENTER_EIP are made canonical
+            // instead, since AMD CPUs take any value there.
+            0x0000_0175 | 0x0000_0176 => msr_value_sign_extended(data, linear_address_bits()),
+            _ => data,
+        };
+        self.record(index, data);
+        Ok(())
+    }
+
+    /// Store what the vCPU holds in an allowlisted MSR after a
+    /// run. The CPU or the vendor dispatch has accepted the
+    /// value, so [`Self::set`]'s checks do not apply.
+    pub(crate) fn record(&mut self, index: u32, data: u64) {
         match index {
             MSR_KVM_SYSTEM_TIME | MSR_KVM_SYSTEM_TIME_NEW => {
                 self.pv_pages.system_time_gpa = pv_page_gpa(data);
@@ -762,7 +802,6 @@ impl MsrState {
         } else {
             self.values.push((index, data));
         }
-        Ok(())
     }
 
     /// Iterate the MSRs the VMM has explicitly set. The
@@ -1070,6 +1109,14 @@ pub trait VcpuBackend {
     /// unknown; the backend falls back to its calibrated
     /// frequency). Default: ignore (no PV production).
     fn set_run_clock(&mut self, _clock: VmClock, _now_ns: u64, _host_tsc_khz: u32) {}
+
+    /// Whether the last exit left an instruction half done (a
+    /// port or MMIO access, a hypercall) that the next run
+    /// finishes with the VMM's answer (Linux
+    /// `vcpu->arch.complete_userspace_io`).
+    fn owes_completion(&self) -> bool {
+        false
+    }
 }
 
 /// No backend installed: entry fails honestly.
@@ -1101,7 +1148,11 @@ pub struct Vcpu {
     /// (forced exit); checked before entry and by the backend
     /// during execution.
     pub forced_exit: bool,
-    pub pending: Vec<PendingIrq>,
+    pub pending: PendingIrqs,
+    /// Whether the guest, as the last exit left it, takes no
+    /// interrupt whatever its RFLAGS.IF: it is right after an
+    /// STI or a load of SS, or an event is still on its way in.
+    pub interrupt_blocked: bool,
     pub steal: StealTime,
     pub tsc: TscState,
     /// The mmap area: run page + PIO page + coalesced page.
@@ -1132,7 +1183,8 @@ impl Vcpu {
             thread_state: VcpuThreadState::Runnable,
             task_mode: TaskMode::default(),
             forced_exit: false,
-            pending: Vec::new(),
+            pending: PendingIrqs::default(),
+            interrupt_blocked: false,
             steal: StealTime::default(),
             tsc: TscState::default(),
             run_area: alloc::vec![0; VCPU_MMAP_SIZE],
@@ -1163,6 +1215,7 @@ impl Vcpu {
         self.debugregs = DebugregsState::default();
         self.msrs = MsrState::default();
         self.pending.clear();
+        self.interrupt_blocked = false;
         self.forced_exit = false;
         self.thread_state = VcpuThreadState::Runnable;
     }
@@ -1180,9 +1233,10 @@ impl Vcpu {
         }
     }
 
-    /// Request a forced exit (preemption / signal). The next
-    /// run-loop iteration returns `KVM_EXIT_INTR` instead of
-    /// entering the guest.
+    /// Request a forced exit (preemption). The next run-loop
+    /// iteration ends as after a host interrupt instead of
+    /// entering the guest; an instruction that waits for its
+    /// answer is finished first.
     pub fn request_forced_exit(&mut self) {
         self.forced_exit = true;
         if self.thread_state == VcpuThreadState::BlockedHlt {
@@ -1190,8 +1244,25 @@ impl Vcpu {
         }
     }
 
-    fn immediate_exit_requested(&self) -> bool {
+    /// The VMM set `immediate_exit`: `KVM_RUN` ends with
+    /// `EINTR` before the guest is entered.
+    pub(crate) fn immediate_exit_requested(&self) -> bool {
         self.run_area[RUN_IMMEDIATE_EXIT] != 0
+    }
+
+    /// Whether this run ends before the guest is entered. A
+    /// backend asks after it has finished the instruction that
+    /// waited for an answer.
+    pub(crate) fn stop_before_entry(&self) -> bool {
+        self.forced_exit || self.immediate_exit_requested()
+    }
+
+    /// Whether a `KVM_INTERRUPT` now would be delivered at the
+    /// next entry (Linux `kvm_vcpu_ready_for_interrupt_injection`).
+    fn ready_for_interrupt(&self) -> bool {
+        self.regs.rflags() & (1 << 9) != 0
+            && !self.interrupt_blocked
+            && self.pending.vector().is_none()
     }
 
     /// Marshal an exit into the run page at Linux offsets.
@@ -1201,7 +1272,7 @@ impl Vcpu {
             *b = 0;
         }
         put_u32(&mut self.run_area, RUN_EXIT_REASON, exit.reason() as u32);
-        self.run_area[RUN_READY_FOR_INTERRUPT] = u8::from(!self.pending.is_empty());
+        self.run_area[RUN_READY_FOR_INTERRUPT] = u8::from(self.ready_for_interrupt());
         // if_flag: guest RFLAGS.IF (bit 9).
         self.run_area[RUN_IF_FLAG] = u8::from(self.regs.rflags() & (1 << 9) != 0);
         put_u64(&mut self.run_area, RUN_CR8, get_u64(&self.sregs.image, 256));
@@ -1266,9 +1337,7 @@ impl Vcpu {
                 for (i, arg) in args.iter().enumerate() {
                     put_u64(&mut self.run_area, u + 8 + i * 8, *arg);
                 }
-                // ret is written by the VMM; start from 0 so a
-                // VMM that ignores the exit returns 0, the
-                // Linux unknown-hypercall answer shape.
+                // ret is written by whoever answers the call.
                 put_u64(&mut self.run_area, u + 56, 0);
                 self.run_area[u + 64] = u8::from(*longmode);
             }
@@ -1304,22 +1373,29 @@ impl Vcpu {
     /// VMM sets `immediate_exit` from a signal handler and
     /// KVM_RUN returns -EINTR), `ENOSYS` with a FAIL_ENTRY
     /// image when no backend can enter the guest.
+    /// [`ExitReason::Intr`] is the host's business, not the
+    /// VMM's: the caller enters the guest again.
+    ///
+    /// With immediate_exit or a forced exit an instruction that
+    /// waits for an answer is still finished first, so that the
+    /// registers are whole for a VMM that saves them (Linux
+    /// `kvm_arch_vcpu_ioctl_run`). A vCPU that is halted or
+    /// stopped then stays so.
     pub fn run_once(
         &mut self,
         backend: &mut dyn VcpuBackend,
         memslots: &MemslotRegistry,
         now_ns: u64,
     ) -> KvmResult<ExitReason> {
-        if self.immediate_exit_requested() {
-            self.marshal_exit(&Exit::Intr);
-            self.thread_state = VcpuThreadState::ExitedToUserspace;
-            return Err(Errno::Eintr);
-        }
-        if self.forced_exit {
+        let immediate_exit = self.immediate_exit_requested();
+        if self.stop_before_entry() && !backend.owes_completion() {
             self.forced_exit = false;
             self.marshal_exit(&Exit::Intr);
-            self.thread_state = VcpuThreadState::ExitedToUserspace;
-            return Ok(ExitReason::Intr);
+            return if immediate_exit {
+                Err(Errno::Eintr)
+            } else {
+                Ok(ExitReason::Intr)
+            };
         }
         if self.thread_state == VcpuThreadState::Stopped {
             // Stopped by the VMM: never enter the guest, and
@@ -1341,6 +1417,7 @@ impl Vcpu {
         self.task_mode.enter_guest(now_ns);
         let result = backend.run(self, memslots);
         self.task_mode.leave_guest(now_ns);
+        self.forced_exit = false;
         match result {
             Ok(exit) => {
                 let reason = exit.reason();
@@ -1350,6 +1427,9 @@ impl Vcpu {
                     VcpuThreadState::ExitedToUserspace
                 };
                 self.marshal_exit(&exit);
+                if immediate_exit && reason == ExitReason::Intr {
+                    return Err(Errno::Eintr);
+                }
                 Ok(reason)
             }
             Err(e) => {
@@ -1767,6 +1847,90 @@ mod tests {
         assert_eq!(vcpu.thread_state, VcpuThreadState::Runnable);
         // CPUID policy survives guest reset.
         assert_eq!(vcpu.cpuid.len(), 1);
+    }
+
+    #[test]
+    fn syscall_msrs_are_checked_when_set() {
+        let mut msrs = MsrState::default();
+        let beyond = 1u64 << (linear_address_bits() - 1);
+        for index in [
+            0xc000_0082,
+            0xc000_0083,
+            0xc000_0100,
+            0xc000_0101,
+            0xc000_0102,
+        ] {
+            assert_eq!(msrs.set(index, 0xffff_8000_0000_0000), Ok(()));
+            assert_eq!(msrs.set(index, beyond - 1), Ok(()));
+            assert_eq!(msrs.set(index, beyond), Err(Errno::Einval));
+            assert_eq!(msrs.get(index), Ok(beyond - 1));
+        }
+        // SYSENTER_EIP is made canonical instead.
+        assert_eq!(msrs.set(0x176, beyond), Ok(()));
+        assert_eq!(msrs.get(0x176), Ok(beyond.wrapping_neg()));
+        assert_eq!(msrs.set(0xc000_0084, 0x4_7700), Ok(()));
+        assert_eq!(msrs.set(0xc000_0084, 1 << 32), Err(Errno::Einval));
+    }
+
+    /// Finishes one owed instruction and then stops before the
+    /// entry, as the backends do.
+    struct OwesOne {
+        owed: bool,
+    }
+
+    impl VcpuBackend for OwesOne {
+        fn run(&mut self, vcpu: &mut Vcpu, _memslots: &MemslotRegistry) -> KvmResult<Exit> {
+            assert!(self.owed && vcpu.stop_before_entry());
+            self.owed = false;
+            Ok(Exit::Intr)
+        }
+
+        fn owes_completion(&self) -> bool {
+            self.owed
+        }
+    }
+
+    #[test]
+    fn immediate_exit_finishes_the_owed_instruction() {
+        let mut vcpu = Vcpu::new(0);
+        vcpu.run_area[RUN_IMMEDIATE_EXIT] = 1;
+        let mut backend = OwesOne { owed: true };
+        for _ in 0..2 {
+            assert_eq!(
+                vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+                Err(Errno::Eintr)
+            );
+            assert!(!backend.owed);
+        }
+        // So does a forced exit, which only the host sees.
+        vcpu.run_area[RUN_IMMEDIATE_EXIT] = 0;
+        backend.owed = true;
+        vcpu.request_forced_exit();
+        assert_eq!(
+            vcpu.run_once(&mut backend, &MemslotRegistry::new(), 0),
+            Ok(ExitReason::Intr)
+        );
+        assert!(!backend.owed && !vcpu.forced_exit);
+    }
+
+    #[test]
+    fn ready_for_interrupt_injection_follows_the_guest() {
+        let mut vcpu = Vcpu::new(0);
+        let mut ready = |rflags: u64, blocked: bool, waiting: Option<PendingIrq>| {
+            vcpu.regs.words[17] = rflags;
+            vcpu.interrupt_blocked = blocked;
+            vcpu.pending.clear();
+            if let Some(irq) = waiting {
+                vcpu.pending.push(irq);
+            }
+            vcpu.marshal_exit(&Exit::Hlt);
+            vcpu.run_area[RUN_READY_FOR_INTERRUPT]
+        };
+        assert_eq!(ready(0x202, false, None), 1);
+        assert_eq!(ready(0x202, false, Some(PendingIrq::Nmi)), 1);
+        assert_eq!(ready(0x002, false, None), 0);
+        assert_eq!(ready(0x202, true, None), 0);
+        assert_eq!(ready(0x202, false, Some(PendingIrq::External(0x30))), 0);
     }
 
     #[test]

@@ -930,6 +930,58 @@ pub struct HostState {
     pub pat: u64,
 }
 
+/// A CPU's GDTR, limit included. A VM exit loads its base from
+/// the VMCS and sets the limit to 0xFFFF (SDM "Loading Host
+/// Segment and Descriptor-Table Registers"), far past the end
+/// of the table. The host loads its own GDTR again after every
+/// exit (Linux `vmx_prepare_switch_to_host`,
+/// `load_fixmap_gdt`).
+///
+/// The exit does the same to the IDTR, where it changes nothing:
+/// no vector reaches past a full table. The TR limit it leaves,
+/// 0x67, is the one every CPU's TSS has.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostGdtr([u8; 10]);
+
+impl HostGdtr {
+    /// The GDTR of the CPU executing this.
+    pub(crate) fn read() -> Self {
+        let mut image = [0u8; 10];
+        // SAFETY: SGDT stores ten bytes, which `image` has, and
+        // does nothing else.
+        unsafe {
+            asm!("sgdt [{p}]", p = in(reg) image.as_mut_ptr(), options(nostack, preserves_flags));
+        }
+        Self(image)
+    }
+
+    pub(crate) fn base(&self) -> u64 {
+        let b = &self.0;
+        u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]])
+    }
+
+    pub(crate) fn limit(&self) -> u16 {
+        u16::from_le_bytes([self.0[0], self.0[1]])
+    }
+
+    /// Load it again.
+    ///
+    /// # Safety
+    /// CPL 0, on the CPU [`Self::read`] ran on.
+    pub(crate) unsafe fn load(&self) {
+        // SAFETY: the image is the one this CPU's own GDTR had,
+        // so it names the live table and nothing cached from it
+        // goes stale.
+        unsafe {
+            asm!(
+                "lgdt [{p}]",
+                p = in(reg) self.0.as_ptr(),
+                options(readonly, nostack, preserves_flags)
+            );
+        }
+    }
+}
+
 /// Base address from a 16-byte system-segment descriptor (TSS):
 /// base[15:0] bytes 2-3, base[23:16] byte 4, base[31:24] byte 7,
 /// base[63:32] bytes 8-11 (SDM, segment descriptor format).
@@ -981,13 +1033,9 @@ pub unsafe fn capture_host_state() -> HostState {
         asm!("str {v:x}", v = out(reg) tr, options(nomem, nostack, preserves_flags));
         s.tr_selector = tr & !7u16;
 
-        let mut gdtr = [0u8; 10];
         let mut idtr = [0u8; 10];
-        asm!("sgdt [{p}]", p = in(reg) gdtr.as_mut_ptr(), options(nostack, preserves_flags));
         asm!("sidt [{p}]", p = in(reg) idtr.as_mut_ptr(), options(nostack, preserves_flags));
-        s.gdtr_base = u64::from_le_bytes([
-            gdtr[2], gdtr[3], gdtr[4], gdtr[5], gdtr[6], gdtr[7], gdtr[8], gdtr[9],
-        ]);
+        s.gdtr_base = HostGdtr::read().base();
         s.idtr_base = u64::from_le_bytes([
             idtr[2], idtr[3], idtr[4], idtr[5], idtr[6], idtr[7], idtr[8], idtr[9],
         ]);
@@ -1842,6 +1890,7 @@ impl Vcpu {
         };
         // SAFETY: CPL=0 on the pinned CPU; this path swaps no MSRs.
         let entry = unsafe { GuestEntry::begin(self.tag) };
+        let host_gdtr = HostGdtr::read();
         // SAFETY: on the CPU `begin` ran on.
         unsafe { entry.flush_l1d() };
         // SAFETY: VMCS current and programmed; regs valid; the
@@ -1851,6 +1900,8 @@ impl Vcpu {
         // SAFETY: on the CPU `begin` ran on; interrupts are masked
         // per this function's contract.
         unsafe { entry.finish() };
+        // SAFETY: CPL=0, on the CPU it was read on.
+        unsafe { host_gdtr.load() };
         if status != 0 {
             // Fail-valid (ZF) leaves an instruction-error number;
             // fail-invalid (CF) does not. VMREAD is still legal:
