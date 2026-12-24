@@ -25,6 +25,12 @@
 //!     (`propagation::VfsRegistry::survey`).
 //!   - `inotify/max_queued_events` — bounds each inotify instance's event
 //!     queue, queueing one `IN_Q_OVERFLOW` record when it is reached.
+//!   - `inotify/max_user_instances`, `inotify/max_user_watches` — what one
+//!     user may have of them (`userspace::ucounts::Held`).
+//!   - `fanotify/max_queued_events`, `fanotify/max_user_groups`,
+//!     `fanotify/max_user_marks` — the same for fanotify, but for a group
+//!     that a privileged caller made with `FAN_UNLIMITED_QUEUE` or
+//!     `FAN_UNLIMITED_MARKS`.
 //!
 //! Accept-and-store, and why — the subsystem exists in every case below
 //! except leases, so these are missing counters rather than missing
@@ -32,8 +38,7 @@
 //!   - `file-max` — needs a global count of open file descriptions.
 //!   - `dentry-state` — read-only computed and stubbed at 0: there is no
 //!     dcache to count.
-//!   - `inotify/max_user_watches`, `inotify/max_user_instances`,
-//!     `epoll/max_user_watches` — need per-user counters, and the hard part
+//!   - `epoll/max_user_watches` — needs a per-user counter, and the hard part
 //!     is decrementing on every teardown path (`aio-max-nr` needed three).
 //!   - `pipe-user-pages-hard` — needs per-user pipe page accounting. Linux's
 //!     default of 0 means unlimited, so the visible gap is small.
@@ -51,7 +56,8 @@
 //! Linux refs:
 //!   `fs/file.c`            (`file-max`, `file-nr`, `nr_open`)
 //!   `fs/namespace.c`       (`mount-max`)
-//!   `fs/inotify_user.c`    (inotify/* keys)
+//!   `fs/notify/inotify/inotify_user.c` (inotify/* keys)
+//!   `fs/notify/fanotify/fanotify_user.c` (fanotify/* keys)
 //!   `fs/pipe.c`            (`pipe-max-size`, `pipe-user-pages-hard`)
 //!   `fs/aio.c`             (`aio-max-nr`)
 //!   `fs/eventpoll.c`       (`epoll/max_user_watches`)
@@ -63,6 +69,8 @@ extern crate alloc;
 
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use narf_lib::sync::OnceLock;
 
 use super::sys::register_sysctl;
 use super::sys::SysctlEntry;
@@ -85,11 +93,21 @@ pub static NR_OPEN: AtomicU64 = AtomicU64::new(1_048_576);
 /// `net.*` knobs do — only a public accessor.
 pub static PIPE_MAX_SIZE: AtomicU64 = AtomicU64::new(1_048_576);
 static PIPE_USER_PAGES_HARD: AtomicU64 = AtomicU64::new(0);
-static INOTIFY_MAX_USER_WATCHES: AtomicU64 = AtomicU64::new(8192);
-static INOTIFY_MAX_USER_INSTANCES: AtomicU64 = AtomicU64::new(128);
+/// `fs.inotify.max_user_watches`, [`FROM_RAM`] until it is written.
+pub static INOTIFY_MAX_USER_WATCHES: AtomicU64 = AtomicU64::new(FROM_RAM);
+/// `fs.inotify.max_user_instances`.
+pub static INOTIFY_MAX_USER_INSTANCES: AtomicU64 = AtomicU64::new(128);
 /// `fs.inotify.max_queued_events`. Read by the inotify implementation in
 /// `narf-userspace`, which depends on this crate.
 pub static INOTIFY_MAX_QUEUED_EVENTS: AtomicU64 = AtomicU64::new(16384);
+/// `fs.fanotify.max_queued_events` (`FANOTIFY_DEFAULT_MAX_EVENTS`).
+pub static FANOTIFY_MAX_QUEUED_EVENTS: AtomicU64 = AtomicU64::new(16384);
+/// `fs.fanotify.max_user_groups` (`FANOTIFY_DEFAULT_MAX_GROUPS`).
+pub static FANOTIFY_MAX_USER_GROUPS: AtomicU64 = AtomicU64::new(128);
+/// `fs.fanotify.max_user_marks`, [`FROM_RAM`] until it is written.
+pub static FANOTIFY_MAX_USER_MARKS: AtomicU64 = AtomicU64::new(FROM_RAM);
+/// A limit that is still what [`marks_for_ram`] makes of the memory.
+const FROM_RAM: u64 = u64::MAX;
 /// `fs.mount-max` (`sysctl_mount_max`). Read when a mount tree is attached.
 static MOUNT_MAX: AtomicU64 = AtomicU64::new(100_000);
 /// `fs.aio-max-nr`. Read by `io_setup` in `narf-userspace`.
@@ -145,6 +163,64 @@ fn gen_dentry_state() -> String {
 /// learns it missed something rather than silently losing it.
 pub fn inotify_max_queued_events() -> usize {
     INOTIFY_MAX_QUEUED_EVENTS.load(Ordering::Relaxed) as usize
+}
+
+/// `inotify_user_setup` and `fanotify_user_setup`: one user's watches or marks
+/// may take a hundredth of the memory, but there are at least 8192 of them and
+/// at most 1048576. Each is taken to cost what it does in Linux, a mark and the
+/// two inodes that it keeps in memory.
+fn marks_for_ram(ram_pages: u64) -> u64 {
+    // `sizeof(struct inotify_inode_mark) + 2 * sizeof(struct inode)`.
+    const MARK_COST: u64 = 1280;
+    (ram_pages / 100 * narf_memory::PAGE_SIZE / MARK_COST).clamp(8192, 1_048_576)
+}
+
+fn marks_limit(cell: &AtomicU64) -> u64 {
+    match cell.load(Ordering::Relaxed) {
+        FROM_RAM => {
+            // Worked out once, as at boot there.
+            static MARKS: OnceLock<u64> = OnceLock::new();
+            *MARKS.get_or_init(|| {
+                let ram = narf_memory::frame::stats();
+                marks_for_ram(ram.total.saturating_sub(ram.reserved) as u64)
+            })
+        }
+        written => written,
+    }
+}
+
+/// How many inotify instances one user may have; one more is EMFILE.
+pub fn inotify_max_user_instances() -> u64 {
+    INOTIFY_MAX_USER_INSTANCES.load(Ordering::Relaxed)
+}
+
+/// How many inotify watches one user may have in all; one more is ENOSPC.
+pub fn inotify_max_user_watches() -> u64 {
+    marks_limit(&INOTIFY_MAX_USER_WATCHES)
+}
+
+/// The event-queue ceiling of a fanotify group. As for inotify, one overflow
+/// event stands for all that come after.
+pub fn fanotify_max_queued_events() -> usize {
+    FANOTIFY_MAX_QUEUED_EVENTS.load(Ordering::Relaxed) as usize
+}
+
+/// How many fanotify groups one user may have; one more is EMFILE.
+pub fn fanotify_max_user_groups() -> u64 {
+    FANOTIFY_MAX_USER_GROUPS.load(Ordering::Relaxed)
+}
+
+/// How many fanotify marks one user may have in all; one more is ENOSPC.
+pub fn fanotify_max_user_marks() -> u64 {
+    marks_limit(&FANOTIFY_MAX_USER_MARKS)
+}
+
+/// Write one of the limits above, which are ints in Linux
+/// (`proc_doulongvec_minmax` over `[0, INT_MAX]`).
+fn write_int(cell: &AtomicU64, value: &str) -> Result<(), FsError> {
+    let value = parse_u64_range(value, 0, i32::MAX as u64)?;
+    cell.store(value, Ordering::Relaxed);
+    Ok(())
 }
 
 /// System-wide ceiling on the sum of every AIO context's `nr_events`.
@@ -286,31 +362,44 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // inotify/max_user_watches: per-uid inotify watch ceiling; default 8192. Stub.
+    // inotify/max_user_watches: per-uid inotify watch ceiling; default from RAM.
     register_sysctl(SysctlEntry {
         path: "fs/inotify/max_user_watches",
-        read: || read_u64(&INOTIFY_MAX_USER_WATCHES),
-        write: Some(|s| {
-            let v = parse_u64(s)?;
-            INOTIFY_MAX_USER_WATCHES.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        read: || alloc::format!("{}\n", inotify_max_user_watches()),
+        write: Some(|s| write_int(&INOTIFY_MAX_USER_WATCHES, s)),
         perms: 0o644,
     });
 
-    // inotify/max_user_instances: per-uid inotify-fd ceiling; default 128. Stub.
+    // inotify/max_user_instances: per-uid inotify-fd ceiling; default 128.
     register_sysctl(SysctlEntry {
         path: "fs/inotify/max_user_instances",
         read: || read_u64(&INOTIFY_MAX_USER_INSTANCES),
-        write: Some(|s| {
-            let v = parse_u64(s)?;
-            INOTIFY_MAX_USER_INSTANCES.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        write: Some(|s| write_int(&INOTIFY_MAX_USER_INSTANCES, s)),
         perms: 0o644,
     });
 
-    // inotify/max_queued_events: per-inotify-fd event queue depth; default 16384. Stub.
+    // `fanotify_table`: per-group event queue depth, per-uid group and mark
+    // ceilings.
+    register_sysctl(SysctlEntry {
+        path: "fs/fanotify/max_queued_events",
+        read: || read_u64(&FANOTIFY_MAX_QUEUED_EVENTS),
+        write: Some(|s| write_int(&FANOTIFY_MAX_QUEUED_EVENTS, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "fs/fanotify/max_user_groups",
+        read: || read_u64(&FANOTIFY_MAX_USER_GROUPS),
+        write: Some(|s| write_int(&FANOTIFY_MAX_USER_GROUPS, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "fs/fanotify/max_user_marks",
+        read: || alloc::format!("{}\n", fanotify_max_user_marks()),
+        write: Some(|s| write_int(&FANOTIFY_MAX_USER_MARKS, s)),
+        perms: 0o644,
+    });
+
+    // inotify/max_queued_events: per-inotify-fd event queue depth; default 16384.
     register_sysctl(SysctlEntry {
         path: "fs/inotify/max_queued_events",
         read: || read_u64(&INOTIFY_MAX_QUEUED_EVENTS),
@@ -519,11 +608,32 @@ kernel_test_in!("filesystem/procfs/sys_fs", smoke_fs_pipe_max_size_default);
 
 fn smoke_fs_inotify_max_user_watches_default() -> TestResult {
     ensure_registered();
-    INOTIFY_MAX_USER_WATCHES.store(8192, Ordering::Relaxed);
-    match sysctl_read(&["sys", "fs", "inotify", "max_user_watches"]) {
-        Some(s) if s == "8192\n" => TestResult::Pass,
-        _ => TestResult::Fail("fs/inotify/max_user_watches default should be '8192\\n'"),
+    let watches = ["sys", "fs", "inotify", "max_user_watches"];
+    let marks = ["sys", "fs", "fanotify", "max_user_marks"];
+    // 1% of the memory, within `[8192, 1048576]`.
+    let pages = |bytes: u64| bytes / narf_memory::PAGE_SIZE;
+    if marks_for_ram(pages(64 << 20)) != 8192
+        || marks_for_ram(pages(4 << 30)) != 33_552
+        || marks_for_ram(pages(1 << 40)) != 1_048_576
+    {
+        return TestResult::Fail("the limit does not follow the memory as in Linux");
     }
+    INOTIFY_MAX_USER_WATCHES.store(FROM_RAM, Ordering::Relaxed);
+    let limit = sysctl_read(&watches).and_then(|s| s.trim().parse::<u64>().ok());
+    if !limit.is_some_and(|limit| (8192..=1_048_576).contains(&limit)) {
+        return TestResult::Fail("fs/inotify/max_user_watches has no default from the memory");
+    }
+    if sysctl_read(&marks) != sysctl_read(&watches) {
+        return TestResult::Fail("fs/fanotify/max_user_marks has another default");
+    }
+    let written = sysctl_write(&watches, b"9000");
+    let refused = sysctl_write(&watches, b"2147483648");
+    let now = inotify_max_user_watches();
+    INOTIFY_MAX_USER_WATCHES.store(FROM_RAM, Ordering::Relaxed);
+    if !matches!(written, Some(Ok(_))) || !matches!(refused, Some(Err(_))) || now != 9000 {
+        return TestResult::Fail("fs/inotify/max_user_watches does not take an int");
+    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/procfs/sys_fs",

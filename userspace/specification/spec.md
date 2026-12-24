@@ -298,6 +298,14 @@ checkpoint/restore: its scalar ioctl argument sets the positive cursor for the
 next new watch descriptor, with occupied values skipped cyclically. Zero or a
 value above `INT_MAX` is `EINVAL`; other inotify-specific ioctl numbers are
 `ENOTTY`. Generic `FIONBIO` remains the VFS-wide nonblocking flag operation.
+A user has at most `fs.inotify.max_user_instances` instances
+(`inotify_init1` is `EMFILE`) and, in all of them, `max_user_watches` watches
+(`inotify_add_watch` of another file is `ENOSPC`). A watch ends when the last
+name of its file or directory is removed, with `IN_DELETE_SELF` if it asked for
+that, or after the first event with `IN_ONESHOT`; `IN_IGNORED` is its last event.
+LINUX-GAP: a watch or a fanotify mark is on a path. It ends also if the file is
+still open, and stays with the path when the file is renamed, replaced by a
+rename or unmounted.
 
 `SocketFile::delegate_netlink_admin` accepts route and generic netlink
 sockets in the delegated interface's namespace. Generic-family requests
@@ -940,7 +948,9 @@ first, serializing them with a writer that has already resolved its task.
 `ESRCH` for a nonexistent target, and requires the caller's real uid+gid to
 match all representable target real/effective/saved IDs unless the target is
 the exact caller. It retains the target task through the operation and
-atomically snapshots the old value with any successful update. Automatic
+atomically snapshots the old value with any successful update. Raising a hard
+limit, by `setrlimit` or `prlimit64`, takes `CAP_SYS_RESOURCE` in the initial
+user namespace (`capable`) and is `EPERM` without. Automatic
 stack expansion uses the faulting task's process-shared `RLIMIT_STACK`,
 `RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves its guard and PTEs
 unchanged and reaches userspace through the Linux stack-fault `ENOMEM`/SIGSEGV
@@ -1452,6 +1462,13 @@ no descriptor. Only regular files and directories get one. A group made with
 `FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged caller can
 make, always reads `FAN_NOFD`; the information records Linux appends are not
 implemented.
+A user has at most `fs.fanotify.max_user_groups` groups (`fanotify_init` is
+`EMFILE`) and, in all of them, `max_user_marks` marks (`fanotify_mark` is
+`ENOSPC`), not counting the marks of a group made with `FAN_UNLIMITED_MARKS`.
+A queue holds the `max_queued_events` of the time the group was made and one
+`FAN_Q_OVERFLOW` event, without a descriptor and with pid 0, for all that come
+after them; `FAN_UNLIMITED_QUEUE` has no limit. A mark goes with the last name
+of what it is on, after a `FAN_DELETE_SELF` event if it asked for that.
 
 Each fd slot references a separate shared open-file-description object for
 file position and mutable status flags. `dup*`, `F_DUPFD`, fork inheritance,
@@ -2900,6 +2917,11 @@ that retains the named namespace and is accepted by `setns(2)`. An
 `O_PATH|O_NOFOLLOW` open retains symlink-node semantics. Initial UTS, network,
 IPC, PID, mount, user, and enabled cgroup namespaces have stable nonzero
 identities even before a task unshares them.
+A user namespace whose level is above 32 has no children: creating one is
+`ENOSPC`. So is one more than `user.max_user_namespaces` for the user who
+creates it, or for the owner of a namespace around, whose count it is in too; a
+namespace counts until its last reference goes. A creator whose effective uid or
+gid has no mapping in its own namespace gets `EPERM`.
 User namespace creation grants capabilities only in the new namespace. Every
 other namespace created by the same `clone(2)`, `clone3(2)`, or `unshare(2)`
 call — mount, UTS, IPC, PID, network, and cgroup — is owned by that new user
@@ -5052,7 +5074,11 @@ Tasks and queued signals are counted per real user id and user namespace
 A charge in a namespace also counts for the user that made the namespace, in
 the namespace above, and so on up; there it is held against the limits that
 user had at the time (`user_namespace::rlimit_max`). A new namespace is
-therefore no way around `RLIMIT_NPROC` or `RLIMIT_SIGPENDING`.
+therefore no way around `RLIMIT_NPROC` or `RLIMIT_SIGPENDING`. User namespaces,
+inotify instances and watches, and fanotify groups and marks are counted there
+too, for the effective user who made them, and at every level against the
+sysctl. LINUX-GAP: that is one for all user namespaces, where Linux has one in
+each.
 
 The umask is part of the filesystem context: a child starts with a copy of
 its parent's, and tasks cloned with `CLONE_FS` share one.

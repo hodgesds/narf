@@ -1824,7 +1824,10 @@ fn smoke_ns_inherit_shares_parent_arc() -> TestResult {
     let child: u64 = 0x5678;
     crate::namespaces::unshare_uts(parent);
     crate::namespaces::unshare_ipc(parent);
-    let user = crate::namespaces::new_child_user_ns(parent, 0, 0);
+    let Ok(user) = crate::namespaces::new_child_user_ns(parent) else {
+        crate::namespaces::__test_reset_all();
+        return TestResult::Fail("the initial user namespace refused a child");
+    };
     crate::namespaces::__test_setns_user(parent, user);
 
     crate::namespaces::inherit_into_child(parent, child);

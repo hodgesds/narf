@@ -36,6 +36,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::fd::{self, names};
 use crate::handlers::{copy_user_cstr, copy_user_cstr_checked, current_task_id};
 use crate::syscall::{SyscallReturn, TrapContext};
+use crate::ucounts::{Held, Holding};
 
 use crate::errno::{to_ret as err, *};
 
@@ -625,6 +626,7 @@ pub(crate) const IN_MOVED_FROM: u32 = 0x0000_0040;
 pub(crate) const IN_MOVED_TO: u32 = 0x0000_0080;
 pub(crate) const IN_CREATE: u32 = 0x0000_0100;
 pub(crate) const IN_DELETE: u32 = 0x0000_0200;
+const IN_DELETE_SELF: u32 = 0x0000_0400;
 const IN_ISDIR: u32 = 0x4000_0000;
 
 /// One registered watch: the absolute path it covers and the mask of
@@ -632,6 +634,30 @@ const IN_ISDIR: u32 = 0x4000_0000;
 struct Watch {
     path: String,
     mask: u32,
+    /// Where `path` led when the caller named it.
+    place: Option<Place>,
+    /// The instance's user has it (`inc_inotify_watches`).
+    _held: Holding,
+}
+
+/// The directory that a name is in: its filesystem, and its inode there. One
+/// path leads to another place in another mount namespace, so what is told of a
+/// name that is gone is told by both.
+type Place = (usize, narf_filesystem::InodeKey);
+
+/// `None` if the filesystem cannot tell its directories apart.
+fn place_in(
+    fs: &dyn narf_filesystem::FsInstance,
+    parent: &dyn narf_filesystem::DirOps,
+) -> Option<Place> {
+    let dir = parent.inode_key();
+    (dir.ino != 0).then(|| (fs.backing_identity(), dir))
+}
+
+/// The place of `path` for the calling task.
+fn place_of(path: &str) -> Option<Place> {
+    crate::handlers::current_resolve_parent_absolute(path, |fs, parent, _| place_in(fs, &*parent))
+        .flatten()
 }
 
 /// One instance's watches, by descriptor and by path.
@@ -711,6 +737,8 @@ impl WatchSet {
 }
 
 struct InotifyState {
+    /// The user who made the instance (`inotify_data.ucounts`).
+    held: Holding,
     next_wd: i32,
     watches: WatchSet,
     /// Pre-serialized `struct inotify_event` records awaiting read(2).
@@ -793,6 +821,23 @@ impl InotifyState {
             return;
         }
         self.events.push_back(event);
+    }
+
+    /// `inotify_ignored_and_remove_idr`: the watch `wd` is no more, and its last
+    /// event says so.
+    fn forget(&mut self, wd: i32) {
+        if let Some(watch) = self.watches.remove(wd) {
+            watched_path_remove(&watch.path);
+            self.enqueue(serialize_event(wd, IN_IGNORED, 0, ""));
+        }
+    }
+
+    /// `IN_ONESHOT`: the watch `wd` has had an event, and takes no other.
+    fn spend(&mut self, wd: i32) {
+        let watch = self.watches.by_wd.get(&wd);
+        if watch.is_some_and(|watch| watch.mask & IN_ONESHOT != 0) {
+            self.forget(wd);
+        }
     }
 
     /// True iff `record` is the overflow marker, by its watch descriptor.
@@ -997,6 +1042,7 @@ fn inotify_dispatch(abs_path: &str, mask: u32, is_dir: bool) {
             {
                 let name = if named { base } else { "" };
                 st.enqueue(serialize_event(wd, full_mask, 0, name));
+                st.spend(wd);
                 produced = true;
             }
             if produced {
@@ -1022,9 +1068,92 @@ pub(crate) fn notify_create(abs_path: &str, is_dir: bool) {
     fs_notify(abs_path, IN_CREATE, is_dir);
 }
 
-/// IN_DELETE on `abs_path`.
-pub(crate) fn notify_delete(abs_path: &str, is_dir: bool) {
+/// IN_DELETE on `abs_path`. `last_name` is what [`last_name`] said of it.
+pub(crate) fn notify_delete(abs_path: &str, is_dir: bool, last_name: Option<Place>) {
+    if let Some(place) = last_name {
+        notify_inode_gone(abs_path, place);
+    }
     fs_notify(abs_path, IN_DELETE, is_dir);
+}
+
+/// For the name `leaf` of `parent`, at `abs_path`, before it is removed: its
+/// place, if something may watch it and its inode has no other name.
+///
+/// LINUX-GAP: the inode is not asked whether it is still open. Linux drops its
+/// watches at the last close.
+#[inline(never)]
+pub(crate) fn last_name(
+    abs_path: &str,
+    fs: &dyn narf_filesystem::FsInstance,
+    parent: &dyn narf_filesystem::DirOps,
+    leaf: &str,
+) -> Option<Place> {
+    if !fs_notify_active() || !path_maybe_watched(abs_path) {
+        return None;
+    }
+    if let Some(Ok(file)) = crate::handlers::poll_blocking(parent.lookup_async(leaf)) {
+        let attrs = file.inode_attrs();
+        let is_dir = file.stat().mode.file_type == narf_filesystem::FileType::Dir;
+        if attrs.tracked && attrs.nlink > 1 && !is_dir {
+            return None;
+        }
+    }
+    place_in(fs, parent)
+}
+
+/// `fsnotify_inoderemove`: the inode that was at `abs_path` in `place` is gone.
+/// Its watches and marks go with it, and count no more.
+#[inline(never)]
+fn notify_inode_gone(abs_path: &str, place: Place) {
+    let mut woken = with_inotify(|m| {
+        let mut woken = Vec::new();
+        for st in m.values_mut() {
+            let Some((wd, watch)) = st.watches.by_path_mut(abs_path) else {
+                continue;
+            };
+            if watch.place != Some(place) {
+                continue;
+            }
+            if watch.mask & IN_DELETE_SELF != 0 {
+                st.enqueue(serialize_event(wd, IN_DELETE_SELF, 0, ""));
+            }
+            st.forget(wd);
+            woken.push(st.readiness.clone());
+        }
+        woken
+    });
+    let pid = current_task_id() as i32;
+    let marks = with_fanotify(|m| {
+        let mut marks = Vec::new();
+        for group in m.values_mut() {
+            let mark = group.marks.get(abs_path);
+            if mark.is_none_or(|mark| mark.place != Some(place)) {
+                continue;
+            }
+            let Some((path, mark)) = group.marks.remove_entry(abs_path) else {
+                continue;
+            };
+            watched_path_remove(&path);
+            let mask = mark.mask & u64::from(IN_DELETE_SELF);
+            // There is nothing left to open.
+            let event = FanEvent {
+                path,
+                mask,
+                pid,
+                object: None,
+            };
+            if mask != 0 && group.enqueue(event) {
+                woken.push(group.readiness.clone());
+            }
+            marks.push(mark);
+        }
+        marks
+    });
+    // Off the lock: the marks hold inodes.
+    drop(marks);
+    for cell in woken {
+        cell.wake(narf_filesystem::POLL_IN);
+    }
 }
 
 /// IN_OPEN on `abs_path`.
@@ -1118,6 +1247,7 @@ pub(crate) fn notify_moved(from: &str, to: &str) {
             {
                 let name = if named { fb } else { "" };
                 st.enqueue(serialize_event(wd, IN_MOVED_FROM, cookie, name));
+                st.spend(wd);
                 produced = true;
             }
             for (wd, named) in st
@@ -1128,6 +1258,7 @@ pub(crate) fn notify_moved(from: &str, to: &str) {
             {
                 let name = if named { tb } else { "" };
                 st.enqueue(serialize_event(wd, IN_MOVED_TO, cookie, name));
+                st.spend(wd);
                 produced = true;
             }
             if produced {
@@ -1418,6 +1549,11 @@ pub fn sys_inotify_init_no_flags(ctx: &mut dyn TrapContext) {
 }
 
 fn inotify_init_common(ctx: &mut dyn TrapContext, flags: u64) {
+    // `inotify_new_group`: a user with too many instances gets -EMFILE too.
+    let Some(held) = crate::cred::hold(current_task_id(), Held::InotifyInstances) else {
+        ctx.set_return(err(EMFILE));
+        return;
+    };
     let id = INOTIFY_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     // Insert and publish the slow-path gate under one lock hold: a release
     // of another instance clears the gate under this same lock, so a store
@@ -1427,6 +1563,7 @@ fn inotify_init_common(ctx: &mut dyn TrapContext, flags: u64) {
         m.insert(
             id,
             InotifyState {
+                held,
                 next_wd: 1,
                 watches: WatchSet::default(),
                 events: VecDeque::new(),
@@ -1558,6 +1695,7 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
     // watching `/run` inside a chroot receives changes published as
     // `<root>/run/...`. Relative and absolute spellings still collapse to the
     // same key through `user_path_lookup`.
+    let place = place_of(&found.path);
     let mut path = found.path.into_path();
     while path.len() > 1 && path.ends_with('/') {
         path.pop();
@@ -1576,13 +1714,24 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
             } else {
                 w.mask = mask;
             }
+            w.place = place;
             return Some(Ok(wd));
         }
+        // `inotify_new_watch`: the user may have no more, in any instance.
+        let Some(held) = st.held.another(Held::InotifyWatches) else {
+            return Some(Err(ENOSPC));
+        };
         let Some(wd) = st.allocate_watch_descriptor() else {
             return Some(Err(ENOSPC));
         };
         watched_path_add(&path);
-        st.watches.insert(wd, Watch { path, mask });
+        let watch = Watch {
+            path,
+            mask,
+            place,
+            _held: held,
+        };
+        st.watches.insert(wd, watch);
         Some(Ok(wd))
     });
     match wd {
@@ -1655,6 +1804,8 @@ const FAN_NONBLOCK: u64 = 0x0000_0002;
 const FAN_CLASS_CONTENT: u64 = 0x0000_0004;
 const FAN_CLASS_PRE_CONTENT: u64 = 0x0000_0008;
 const FAN_CLASS_BITS: u64 = FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT;
+const FAN_UNLIMITED_QUEUE: u64 = 0x0000_0010;
+const FAN_UNLIMITED_MARKS: u64 = 0x0000_0020;
 const FAN_REPORT_PIDFD: u64 = 0x0000_0080;
 const FAN_REPORT_TID: u64 = 0x0000_0100;
 const FAN_REPORT_FID: u64 = 0x0000_0200;
@@ -1730,12 +1881,17 @@ impl FanObject {
 /// refer to, in a group that hands out descriptors.
 struct FanMark {
     mask: u64,
+    /// Where the path of the mark led when the caller named it.
+    place: Option<Place>,
     object: Option<Arc<FanObject>>,
+    /// The group's user has it, but in a group with `FAN_UNLIMITED_MARKS`.
+    _held: Option<Holding>,
 }
 
 /// One queued event.
 pub(crate) struct FanEvent {
-    pub(crate) path: String,
+    /// The mark's own, so that an event takes little memory however long it is.
+    pub(crate) path: Arc<str>,
     pub(crate) mask: u64,
     /// The task that caused it.
     pub(crate) pid: i32,
@@ -1747,15 +1903,58 @@ struct FanGroup {
     /// group that reports file ids or mount ids, and an unprivileged caller
     /// can make no other kind (`FANOTIFY_UNPRIV`).
     reports_fd: bool,
+    /// The user who made the group (`fanotify_data.ucounts`).
+    held: Holding,
+    /// `FAN_UNLIMITED_MARKS`: its marks are not counted.
+    unlimited_marks: bool,
     /// Absolute path → mark (inode marks only).
-    marks: BTreeMap<String, FanMark>,
+    marks: BTreeMap<Arc<str>, FanMark>,
     events: VecDeque<FanEvent>,
+    /// How many events may wait (`group->max_events`).
+    max_events: usize,
+    /// The overflow event is among those that wait.
+    overflow_queued: bool,
     /// The group's notification wait queue (`fanotify_poll`): waiters register
     /// and then compute readiness from `events`; `fanotify_dispatch` wakes it
     /// after queueing. No cached level (see `InotifyState::readiness`). Behind
     /// the global `FANOTIFY` lock: `FanotifyFile` clones the `Arc` out under
     /// it and arms or wakes OFF it.
     readiness: Arc<narf_lib::readiness::WaitQueue>,
+}
+
+/// `FAN_Q_OVERFLOW`: events were lost.
+const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
+
+impl FanGroup {
+    /// `fsnotify_insert_event`: a full queue takes no more events, but for one
+    /// that says so. False if nothing was queued.
+    fn enqueue(&mut self, event: FanEvent) -> bool {
+        if self.events.len() < self.max_events {
+            self.events.push_back(event);
+            return true;
+        }
+        if self.overflow_queued {
+            return false;
+        }
+        self.overflow_queued = true;
+        // `fanotify_alloc_overflow_event`: of no object, and by nobody.
+        self.events.push_back(FanEvent {
+            path: Arc::default(),
+            mask: FAN_Q_OVERFLOW,
+            pid: 0,
+            object: None,
+        });
+        true
+    }
+
+    /// The event that waits longest.
+    fn dequeue(&mut self) -> Option<FanEvent> {
+        let event = self.events.pop_front()?;
+        if event.mask == FAN_Q_OVERFLOW {
+            self.overflow_queued = false;
+        }
+        Some(event)
+    }
 }
 
 static FANOTIFY: IrqSafeSpinLock<Option<BTreeMap<u64, FanGroup>>> = IrqSafeSpinLock::new(None);
@@ -1849,16 +2048,18 @@ fn fanotify_dispatch(abs_path: &str, mask: u64) {
     let woken = with_fanotify(|m| {
         let mut woken: Vec<Arc<narf_lib::readiness::WaitQueue>> = Vec::new();
         for group in m.values_mut() {
-            if let Some(mark) = group.marks.get(abs_path) {
+            if let Some((path, mark)) = group.marks.get_key_value(abs_path) {
                 let hit = mark.mask & mask;
                 if hit != 0 {
-                    group.events.push_back(FanEvent {
-                        path: String::from(abs_path),
+                    let event = FanEvent {
+                        path: Arc::clone(path),
                         mask: hit,
                         pid,
                         object: mark.object.clone(),
-                    });
-                    woken.push(group.readiness.clone());
+                    };
+                    if group.enqueue(event) {
+                        woken.push(group.readiness.clone());
+                    }
                 }
             }
         }
@@ -2032,7 +2233,7 @@ pub(crate) fn fanotify_drain(group_id: u64, max: usize) -> Vec<FanEvent> {
     with_fanotify(|m| {
         if let Some(g) = m.get_mut(&group_id) {
             for _ in 0..max {
-                match g.events.pop_front() {
+                match g.dequeue() {
                     Some(e) => out.push(e),
                     None => break,
                 }
@@ -2121,6 +2322,16 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
         ctx.set_return(err(EINVAL));
         return;
     }
+    // A user with too many groups gets -EMFILE too.
+    let Some(held) = crate::cred::hold(current_task_id(), Held::FanotifyGroups) else {
+        ctx.set_return(err(EMFILE));
+        return;
+    };
+    let max_events = if flags & FAN_UNLIMITED_QUEUE != 0 {
+        usize::MAX
+    } else {
+        narf_filesystem::procfs::sys_fs::fanotify_max_queued_events()
+    };
     let id = FANOTIFY_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     // Insert + gate publish under one lock hold, mirroring inotify_init:
     // a concurrent last-close recomputes the gate under this lock.
@@ -2129,8 +2340,12 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
             id,
             FanGroup {
                 reports_fd: flags & (FANOTIFY_FID_BITS | FAN_REPORT_MNT) == 0,
+                held,
+                unlimited_marks: flags & FAN_UNLIMITED_MARKS != 0,
                 marks: BTreeMap::new(),
                 events: VecDeque::new(),
+                max_events,
+                overflow_queued: false,
                 // Fresh group: no events queued, never writable → mask 0.
                 readiness: Arc::new(narf_lib::readiness::WaitQueue::new()),
             },
@@ -2240,7 +2455,7 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
     let wants_object =
         cmd == FAN_MARK_ADD && with_fanotify(|m| m.get(&id).is_some_and(|group| group.reports_fd));
     let mut object = None;
-    let path = if a.arg4 == 0 {
+    let (path, place) = if a.arg4 == 0 {
         // A NULL pathname marks the object `dfd` itself refers to. `fdget`
         // does not see an `O_PATH` descriptor.
         let target = u32::try_from(dirfd)
@@ -2270,7 +2485,8 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
                     .and_then(|superblock| FanObject::new(&target.ops, &superblock));
             }
         }
-        name.map(|name| String::from(&*name.path))
+        let place = name.as_ref().and_then(|name| place_of(&name.path));
+        (name.map(|name| String::from(&*name.path)), place)
     } else {
         let raw = match copy_user_cstr_checked(a.arg4, 4096) {
             Ok(p) => p,
@@ -2298,7 +2514,8 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
                 })
                 .and_then(|(file, superblock)| FanObject::new(&file, &superblock));
         }
-        Some(found.user_path)
+        let place = place_of(&found.path);
+        (Some(found.user_path), place)
     };
     // An anonymous object (no path to key an inode mark on) is accepted, as
     // Linux accepts it; NARF simply has no path event that could match it.
@@ -2306,19 +2523,34 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     };
+    let path: Arc<str> = Arc::from(path);
     // `Ok` carries what the mark no longer holds, to be dropped off the lock.
     let r = with_fanotify(|m| {
         let g = m.get_mut(&id)?;
         if cmd == FAN_MARK_ADD {
-            let mark = g.marks.entry(path).or_insert_with_key(|path| {
-                watched_path_add(path);
-                FanMark {
-                    mask: 0,
-                    object: None,
-                }
-            });
-            mark.mask |= mask;
-            Some(Ok(core::mem::replace(&mut mark.object, object.take())))
+            if let Some(mark) = g.marks.get_mut(&path) {
+                mark.mask |= mask;
+                mark.place = place;
+                return Some(Ok(core::mem::replace(&mut mark.object, object.take())));
+            }
+            // `fanotify_add_new_mark`: the user may have no more, in any group.
+            let held = if g.unlimited_marks {
+                None
+            } else {
+                let Some(held) = g.held.another(Held::FanotifyMarks) else {
+                    return Some(Err(ENOSPC));
+                };
+                Some(held)
+            };
+            watched_path_add(&path);
+            let mark = FanMark {
+                mask,
+                place,
+                object: object.take(),
+                _held: held,
+            };
+            g.marks.insert(Arc::clone(&path), mark);
+            Some(Ok(None))
         } else if let Some(mark) = g.marks.get_mut(&path) {
             mark.mask &= !mask;
             if mark.mask != 0 {

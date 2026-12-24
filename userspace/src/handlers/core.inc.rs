@@ -15092,6 +15092,21 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
+    // `copy_creds`: the user namespace of the child, which is gone again if the
+    // clone fails.
+    #[cfg(feature = "container")]
+    let prepared_user_ns = if flags & crate::namespaces::CLONE_NEWUSER != 0 {
+        match crate::namespaces::new_child_user_ns(parent_pid) {
+            Ok(ns) => Some(ns),
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // Per-uid RLIMIT_NPROC. kernel.threads-max below bounds the whole
     // MACHINE; this bounds ONE user, so a single unprivileged account cannot
     // consume every task that bound allows.
@@ -15314,25 +15329,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
-    #[cfg(feature = "container")]
-    let prepared_user_ns = if flags & crate::namespaces::CLONE_NEWUSER != 0 {
-        let parent_user_ns = crate::namespaces::current_user_ns(parent_pid);
-        let owner_ids = read_uidgid(parent_pid);
-        let owner_host_uid = owner_ids.euid;
-        let owner_host_gid = owner_ids.egid;
-        let parent_could_setfcap = task_ns_capable(parent_pid, &parent_user_ns, CAP_SETFCAP);
-        Some(
-            crate::namespaces::UserNamespace::new_child_with_credentials(
-                parent_user_ns,
-                owner_host_uid,
-                owner_host_gid,
-                parent_could_setfcap,
-                user_ns_limits(parent_pid),
-            ),
-        )
-    } else {
-        None
-    };
     // `copy_namespaces` owns every namespace this clone creates by ONE user
     // namespace, the child credential's:
     //
@@ -23015,10 +23011,23 @@ fn prlimit_target_task(caller: u64, pid: u64) -> Option<PrlimitTarget> {
     })
 }
 
-/// Whether `caller` holds CAP_SYS_RESOURCE over `target`'s user namespace.
-/// This is the authority Linux uses both for cross-task `prlimit64` and for
-/// raising a hard limit. Resolve it before the per-process transaction so
-/// that lock never nests credential or namespace locks.
+/// Whether `caller` may raise a hard limit, its own or another task's
+/// (`do_prlimit`):
+///
+/// ```text
+/// if (new_rlim->rlim_max > rlim->rlim_max && !capable(CAP_SYS_RESOURCE))
+///         retval = -EPERM;
+/// ```
+///
+/// `capable`, so in the initial user namespace: a hard limit holds for all that
+/// a user has, in whichever namespace. Resolve it before the per-process
+/// transaction so that lock never nests credential or namespace locks.
+fn may_raise_hard_limit(caller: u64) -> bool {
+    task_capable(caller, CAP_SYS_RESOURCE)
+}
+
+/// Whether `caller` holds CAP_SYS_RESOURCE over `target`'s user namespace: the
+/// authority Linux uses for `prlimit64` on another task (`check_prlimit_permission`).
 fn prlimit_resource_capable(caller: u64, target: u64) -> bool {
     #[cfg(feature = "container")]
     {
