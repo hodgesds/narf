@@ -1681,11 +1681,9 @@ stack sends from the delivery fails while the owner is locked. The wait ends
 after one fallback period at the latest, so that Block Ack answers and WMM
 updates still go out while a socket wait keeps taking the turn.
 
-Limit: a software fragment needs an idle ring. The station and the native
-doorbell refuse it while input is unread, because that input can end the
-connection or replace the key. While every step uses its whole budget, a frame
-above the fragmentation threshold therefore waits, and all uplink data waits
-behind it. Without a threshold (the default) nothing waits.
+Unread input holds no uplink frame back, whole or in fragments: mac80211 sends
+regardless of what waits to be received. A lost peer or a new key is acted on
+when its frame is read.
 Smokes: `drivers/wireless/rtw89/receive`,
 `smoke_rtw8852b_receive_reorder_release_fits_the_queue`,
 `smoke_rtw8852b_receive_session_start_and_end`,
@@ -2787,19 +2785,16 @@ base/native PHY/source admission.
 
 The station captures an opaque binding to the SAME actual device capability,
 qualification object, controller peer and source admission before any crypto,
-PN or SN. A management input that encounters a late prefix/credit refusal
-retains its original unprotected logical bytes until that same owner is quiet,
+PN or SN. A management input that encounters a credit refusal
+retains its original unprotected logical bytes until that same owner has room,
 without assigning SN/PN. The complete immutable train and original key-color denial proof are
-retained once before first issue. Native queue pressure or a final completed
-RX-prefix refusal reuses these exact bytes. Every part is one-shot: prepared
+retained once before first issue. Native queue pressure reuses these exact bytes. Every part is one-shot: prepared
 and issued checks differ, descriptor/ring publication records issued ownership
 before any descriptor write, and the final native doorbell rechecks the
-original issued part AND actual pending RX/backlog inside its actual fixed
-capability scopes. After all other queries/callbacks, the last pre-issue native
-RX/backlog check immediately precedes issue; a strictly unpublished Busy aborts the reservation without
-ring/doorbell/part advancement. New pending input at the final doorbell after
-issue is terminal/retained, never converted to unpublished Busy; failures after
-issue retain uncertain DMA and close admission. Neither TXBD consumption nor firmware RPQ alone advances the
+original issued part inside its actual fixed capability scopes. A strictly
+unpublished Busy aborts the reservation without ring/doorbell/part advancement;
+failures after issue retain uncertain DMA and close admission. Input that is
+pending or arrives at any point of this neither refuses nor ends anything. Neither TXBD consumption nor firmware RPQ alone advances the
 train. Only the exact same body/identity with BOTH actual DMA consumption and
 successful RPQ release advances to the next original MPDU. Key/peer/source or
 physical owner loss denies future parts; cleanup can retire terminal ownership
@@ -2839,8 +2834,9 @@ actually qualified generation uses it; old role/source shells cannot retarget
 its replacement. The station samples one preference for each new logical input;
 changes never rewrite an owned train or consume another PN/SN on retry.
 
-Eight cases cover N52F identity/revocation, actual Native/
-NativeIo/Core descriptor/DMA/RPQ and final-producer fences, public Open/WPA2
+Ten cases cover N52F identity/revocation, actual Native/
+NativeIo/Core descriptor/DMA/RPQ and current-grant fences, fragments beside
+unread input and on a ring that never runs empty, public Open/WPA2
 threshold/immutable terminal trains, original RX MIC/PN/timeout with no TX
 companion, actual PMF2346→2358 management/software-SN, operational BA DONTFRAG,
 source retirement, and genuine fragmented initial M1/M3 plus dropped held-M4

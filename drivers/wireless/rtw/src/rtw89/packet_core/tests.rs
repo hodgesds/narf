@@ -583,11 +583,7 @@ unsafe impl Port for Model {
         part: &crate::rtw89::command_native::FragmentPart,
     ) -> Result<(), Error> {
         self.guard()?;
-        part.current().map_err(|_| Error::Access)?;
-        if self.pending_receive() {
-            return Err(Error::Busy);
-        }
-        Ok(())
+        part.current().map_err(|_| Error::Access)
     }
     fn fragment_publish<T>(
         &mut self,

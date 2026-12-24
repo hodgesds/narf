@@ -6,7 +6,7 @@
 //! The independent AP reassembles only after authenticating each on-air MPDU;
 //! no post-MIC header rewrite or protocol/key/port shortcut is used.
 use super::*;
-use crate::rtw89::{fragment_wire, packet_core::Error as PacketError};
+use crate::rtw89::{fragment_wire, packet_core::Error as PacketError, station::RX_POLL_BUDGET};
 use narf_capabilities::{Cap, Read};
 use narf_firmware::FirmwareBlob;
 struct Piece {
@@ -269,6 +269,55 @@ fn smoke_rtw8852b_fragment_public_threshold_one_sn_per_part_pn_and_terminal_retr
 kernel_test_in!(
     "drivers/wireless/rtw89/fragmentation",
     smoke_rtw8852b_fragment_public_threshold_one_sn_per_part_pn_and_terminal_retry
+);
+/// Traffic that never lets the ring run empty holds no fragment back.
+fn busy_ring() -> Result<(), &'static str> {
+    for protected in [false, true] {
+        let h = Harness::new(protected);
+        h.join().map_err(|_| "association before a busy ring")?;
+        let (_base, _companion) = enabled(&h)?;
+        h.device
+            .set_fragmentation_threshold(256)
+            .map_err(|_| "threshold before a busy ring")?;
+        h.pump();
+        let _ = h.received();
+        let traffic = |count: usize| -> Result<(), &'static str> {
+            for _ in 0..count {
+                let mut frame = OWN.to_vec();
+                frame.extend_from_slice(&AP);
+                frame.extend_from_slice(&[0x88, 0xb5]);
+                frame.resize(60, 0);
+                let wire = h.peer.lock().downlink(&frame)?;
+                h.model(|io| io.packets.inject(&wire))
+                    .map_err(|_| "receive descriptor of a busy ring")?;
+            }
+            Ok(())
+        };
+        // More than a step reads.
+        traffic(8)?;
+        let original = packet(&h, 7108, 600);
+        narf_net::iface::send_on(h.device.name(), &original)
+            .map_err(|_| "frame above the threshold on a busy ring")?;
+        traffic(8)?;
+        for _ in 0..12 {
+            traffic(RX_POLL_BUDGET)?;
+            h.device.drain();
+            if !h.model(|io| io.packets.pending_receive()) {
+                return Err("the ring ran empty");
+            }
+        }
+        if data(&h).len() != 3 || uplinks(&h) != [original] || h.received().is_empty() {
+            return Err("a busy ring held a fragmented frame back");
+        }
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_fragment_goes_out_on_a_busy_ring() -> TestResult {
+    busy_ring().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/fragmentation",
+    smoke_rtw8852b_fragment_goes_out_on_a_busy_ring
 );
 fn downlink(
     h: &Harness,

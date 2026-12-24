@@ -939,7 +939,7 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
         admission: &crate::rtw89::station_control::Admission,
     ) -> Result<crate::rtw89::command_native::FragmentBinding, crate::rtw89::power::Error> {
         self.station_allowed()?;
-        if !self.packet_ready() || self.packets.pending_receive() {
+        if !self.packet_ready() {
             return Err(crate::rtw89::power::Error::Busy);
         }
         crate::rtw89::command_native::FragmentBinding::model(

@@ -80,14 +80,14 @@ pub(super) unsafe trait Port: power::Io {
     fn amsdu_allowed(&mut self) -> Result<Option<usize>, Error> {
         Ok(None)
     }
-    /// Enclose the final quiet-prefix proof, one-shot issue, descriptor writes
-    /// and doorbell in the SAME original device and full joint-program grants.
-    /// A refusal before issue is Busy; failures after issue retain ownership.
-    /// Last exact prefix/current part check AFTER every preceding callback/
-    /// virtual/current query and immediately before the one-shot part issue.
+    /// Last exact current part check AFTER every preceding callback/virtual/
+    /// current query and immediately before the one-shot part issue.
     fn fragment_ready(&mut self, _part: &super::command_native::FragmentPart) -> Result<(), Error> {
         Err(Error::Access)
     }
+    /// Enclose the one-shot issue, descriptor writes and doorbell in the SAME
+    /// original device and full joint-program grants. Failures after issue
+    /// retain ownership.
     fn fragment_publish<T>(
         &mut self,
         _part: &super::command_native::FragmentPart,
