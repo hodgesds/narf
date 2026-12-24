@@ -494,8 +494,8 @@ mod kernel_smoke {
     use super::super::{
         add_port, br_handle_frame, bridge_dellink, fdb_dump, forward, BRIDGE_LINK_OPS,
         BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING, BR_STATE_LISTENING, EBUSY,
-        IFLA_BR_FORWARD_DELAY, IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_ROOT_ID,
-        IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
+        IFLA_BR_FORWARD_DELAY, IFLA_BR_GROUP_FWD_MASK, IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE,
+        IFLA_BR_ROOT_ID, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
     };
     use super::*;
     use crate::netlink_route as rt;
@@ -687,6 +687,56 @@ mod kernel_smoke {
         let port = iface::lookup(port).ok_or("the port is gone")?;
         let _ = br_handle_frame(&port, frame, &crate::RxMeta::default(), None);
         Ok(())
+    }
+
+    /// The reserved group addresses of 802.1D stay on the link, and the port's
+    /// own stack has them, but for BPDUs without STP and the ones that
+    /// `group_fwd_mask` names.
+    fn smoke_bridge_link_local_frames() -> TestResult {
+        use iface::RxHandlerResult::{Consumed, Pass};
+        result((|| {
+            setup()?;
+            // What became of a frame to the address, and whether the other port
+            // sent it.
+            let get = |address: u8| -> Result<_, &'static str> {
+                let port = iface::lookup(P0).ok_or("the port is gone")?;
+                let mut frame = [0u8; 60];
+                frame[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0, 0, address]);
+                frame[6..12].copy_from_slice(&STATION);
+                frame[12..14].copy_from_slice(&[0x88, 0xb5]);
+                *TX1.lock() = 0;
+                let result = br_handle_frame(&port, &mut frame, &crate::RxMeta::default(), None);
+                Ok((result, *TX1.lock()))
+            };
+            for (address, want) in [
+                (0x00, (Consumed, 1)),
+                (0x01, (Consumed, 0)),
+                (0x02, (Pass(None), 0)),
+                (0x0e, (Pass(None), 0)),
+                (0x10, (Consumed, 1)),
+            ] {
+                if get(address)? != want {
+                    return Err("a reserved address is not treated as in Linux");
+                }
+            }
+            if set_group_fwd_mask(0x4) != EINVAL || set_group_fwd_mask(0x4000) != 0 {
+                return Err("wrong limits of group_fwd_mask");
+            }
+            set_stp(1)?;
+            if get(0x0e)? != (Consumed, 1) || get(0x00)? != (Pass(None), 0) {
+                return Err("group_fwd_mask or STP does nothing");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_link_local_frames);
+
+    fn set_group_fwd_mask(mask: u16) -> i32 {
+        let mut data = Vec::new();
+        put_attr(&mut data, IFLA_BR_GROUP_FWD_MASK, &mask.to_ne_bytes());
+        let changelink = BRIDGE_LINK_OPS.changelink;
+        let result = changelink.map_or(Err(-1), |change| change(BRIDGE, Some(&data)));
+        result.err().unwrap_or(0)
     }
 
     /// Whether the bridge learns a station the first port hears.

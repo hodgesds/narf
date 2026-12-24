@@ -488,6 +488,10 @@ fn change(stp: &mut stp::Stp<'_>, data: &BridgeData) -> Result<(), i32> {
         bridge.vlan_default_pvid = v;
     }
     if let Some(v) = data.group_fwd_mask {
+        // `BR_GROUPFWD_RESTRICTED`: BPDUs, pause frames and LACPDUs.
+        if v & 0x7 != 0 {
+            return Err(EINVAL);
+        }
         bridge.group_fwd_mask = v;
     }
     if let Some(v) = data.mcast_snooping {
@@ -911,6 +915,14 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
     }
 }
 
+/// `is_link_local_ether_addr`: the last byte of a destination among the
+/// reserved addresses of IEEE 802.1D (table 7-10), 01-80-C2-00-00-0X.
+fn link_local(frame: &[u8]) -> Option<u8> {
+    const PREFIX: [u8; 5] = [0x01, 0x80, 0xc2, 0, 0];
+    let last = frame.strip_prefix(&PREFIX)?.first()?;
+    (last & 0xf0 == 0).then_some(*last)
+}
+
 /// `br_handle_frame`: a frame a port received.
 fn br_handle_frame(
     port: &NetIfaceSnapshot,
@@ -943,13 +955,33 @@ fn br_handle_frame(
         None => frame,
     };
     if frame.len() >= crate::pkt::ETH_HDR_LEN {
-        let dst: [u8; 6] = frame[..6].try_into().unwrap();
-        // STP BPDU to the bridge group address.
-        if dst == [0x01, 0x80, 0xc2, 0x00, 0x00, 0x00] {
-            if bridge.stp {
-                port::receive_bpdu(&bridge_name, port.ifindex, frame);
-            }
+        if !valid_ether_addr(&frame[6..12]) {
             return Consumed;
+        }
+        if let Some(address) = link_local(frame) {
+            let forwards = match address {
+                // "If STP is turned off, then must forward to keep loop
+                // detection."
+                0x00 => !bridge.stp,
+                // IEEE MAC (Pause).
+                0x01 => return Consumed,
+                _ => bridge.group_fwd_mask & (1 << address) != 0,
+            };
+            if !forwards {
+                // `br_handle_local_finish`: the port's own stack gets it.
+                let own = bridge.ports.iter().find(|p| p.ifindex == port.ifindex);
+                if own.is_some_and(|p| {
+                    p.has(port::BR_LEARNING)
+                        && matches!(p.state, BR_STATE_LEARNING | BR_STATE_FORWARDING)
+                }) {
+                    let src: [u8; 6] = frame[6..12].try_into().unwrap();
+                    learn(&bridge, src, port.ifindex);
+                }
+                if address == 0x00 {
+                    port::receive_bpdu(&bridge_name, port.ifindex, frame);
+                }
+                return Pass(None);
+            }
         }
         // VLAN filtering: tagged frame VID must match the port
         // PVID or the bridge default PVID.

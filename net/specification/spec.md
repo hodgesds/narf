@@ -3467,6 +3467,11 @@ cost follows its link's speed (`port_cost`). Ports are numbered from 1; a port
 identifier is the priority in the upper 6 bits and the number in the lower 10.
 A bridge that was given no address has the lowest one of its ports.
 
+Frames to the reserved group addresses 01-80-C2-00-00-0X are not forwarded; the
+port's own stack gets them (802.1X, LLDP). BPDUs are forwarded while STP is off,
+`group_fwd_mask` names others to forward (-EINVAL for BPDUs, pause frames and
+LACPDUs), and pause frames are dropped.
+
 ### Spanning tree (`bridge::stp`, Linux `br_stp.c`, `br_stp_if.c`, `br_stp_timer.c`)
 
 One state machine (`Stp`) decides the states of the ports, with and without
