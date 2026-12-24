@@ -1547,9 +1547,22 @@ pub struct TaskSpec {
   Placement at spawn is that of a fork (below), except in a hard interrupt,
   where the task starts on the interrupted CPU, as unbound work queued there
   does (`wq_select_unbound_cpu`); so a spawner may hold locks and may have
-  interrupts masked. A task spawned before the other CPUs run starts on the boot
-  CPU and is free to leave it. A CPU that goes offline hands its unbound tasks
+  interrupts masked. A CPU that goes offline hands its unbound tasks
   on; one that is bound there keeps the CPU online.
+
+  **During the initcalls they stay on the boot CPU.** That CPU serves its queue
+  only after the last initcall, or while one waits for a task, so what an
+  initcall spawns this way finds what later ones set up: firmware of the root
+  filesystem, hooks, bridges between drivers. Every boot path ends this with
+  `release_boot_tasks` (`frame/`, before its executor or its tests run), also
+  where an initcall failed. The held tasks get the CPUs of any other default
+  task, through the path that `sched_setaffinity` uses, and those that are
+  queued are placed like new ones, which wakes idle CPUs. A task that another
+  CPU spawns meanwhile is either found or free from its start: both sides look
+  under the lock of the affinity registry. A task is not held if its spawner
+  names CPUs or uses `TaskSpec::kernel_any`, if `kthreads=boot` binds it for
+  good, or once something set its affinity. Modules that are loaded during boot
+  spawn through the same functions.
 
   These hold for every such task:
   - Everything it shares with another task or with an interrupt handler is
@@ -1564,8 +1577,8 @@ pub struct TaskSpec {
   - One side that clears a flag and then looks for work, and another that adds
     work and then looks at the flag, use `SeqCst` on both sides. A release
     store and a later acquire load may change places, on x86_64 too.
-  - Its spawner needs nothing done before the task starts: it can start before
-    the spawning function returns.
+  - Its spawner needs nothing done before the task starts: after the initcalls
+    it can start before the spawning function returns.
   - It may run while the devices sleep. A suspend runs on CPU 0 without a turn
     for its other tasks, but not for those elsewhere, so a task that uses a
     device stops for the suspend itself (Linux: a freezable kthread or a PM

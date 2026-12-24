@@ -322,3 +322,164 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/kthreads", smoke_offline_moves_default_tasks_on);
+
+/// While the initcalls run, a default task stays on the boot CPU, which serves
+/// its queue only after the last of them. Then it is free.
+fn smoke_default_task_is_held_during_the_initcalls() -> TestResult {
+    crate::__reset_queues_for_test();
+    let pending = core::future::pending::<()>;
+    let class = |id| (crate::task_affinity(id), crate::task_affinity_is_bound(id));
+    crate::__hold_boot_tasks_for_test();
+    let spec = with_default(false, TaskSpec::unthrottled);
+    let default = with_default(false, || {
+        [
+            crate::spawn(pending()),
+            crate::spawn_stackful(pending()),
+            crate::spawn_with_spec(pending(), TaskSpec::default()),
+        ]
+    });
+    let explicit = crate::spawn_with_spec(pending(), TaskSpec::kernel_any());
+    // The affinity of a spec outweighs what the rest of it comes from.
+    let named = TaskSpec {
+        affinity: Affinity::pinned(CpuId(narf_lib::percpu::current_cpu() as u32)),
+        ..spec
+    };
+    let named = crate::spawn_with_spec(pending(), named);
+    let bound = with_default(true, || crate::spawn(pending()));
+    let moved = with_default(false, || crate::spawn(pending()));
+    let online = crate::online_cpu_set();
+    let set = crate::set_task_affinity(moved, online);
+    let held = default.map(class);
+    let others = [explicit, named, bound].map(class);
+
+    crate::release_boot_tasks();
+    let released = default.map(class);
+    let others_after = [explicit, named, bound].map(class);
+    let moved_after = crate::task_affinity(moved);
+    // Its spec was made before the release.
+    let late = class(crate::spawn_with_spec(pending(), spec));
+    crate::__reset_queues_for_test();
+
+    let any = (Some(CpuSet::ALL), false);
+    if held != [(Some(BOOT), false); 3] {
+        return TestResult::Fail("a default task could leave the boot CPU during the initcalls");
+    }
+    if others[0] != any {
+        return TestResult::Fail("a task that asked for any CPU was held");
+    }
+    if released != [any; 3] || late != any {
+        return TestResult::Fail("a default task was still held after the initcalls");
+    }
+    if others_after != others || others[2] != (Some(BOOT), true) {
+        return TestResult::Fail("the release moved a task that was not held");
+    }
+    if set.is_err() || moved_after != Some(online) {
+        return TestResult::Fail("the release replaced an affinity that was set meanwhile");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/kthreads",
+    smoke_default_task_is_held_during_the_initcalls
+);
+
+/// The release hands the queue of the boot CPU to idle CPUs.
+fn smoke_released_tasks_go_to_an_idle_cpu() -> TestResult {
+    if narf_lib::smp::any_ap_ever_online() || narf_lib::percpu::current_cpu() != 0 {
+        return TestResult::Skip("needs CPU 1 to itself; the next test runs on real CPUs");
+    }
+    crate::__reset_queues_for_test();
+    let stealing = crate::STEAL_ENABLED.swap(true, Ordering::AcqRel);
+    let state = cpu_state(CpuId(1));
+    narf_lib::smp::__test_fake_online(1);
+    __test_set_cpu_state(CpuId(1), CpuState::Idle);
+
+    crate::__hold_boot_tasks_for_test();
+    let task = with_default(false, || crate::spawn(core::future::pending()));
+    let held = queued_on(0, task);
+    crate::release_boot_tasks();
+    let left = queued_on(0, task);
+
+    __test_set_cpu_state(CpuId(1), state);
+    narf_lib::smp::mark_offline(1);
+    crate::STEAL_ENABLED.store(stealing, Ordering::Release);
+    crate::__reset_queues_for_test();
+    if !held {
+        return TestResult::Fail("a held task was not queued on the boot CPU");
+    }
+    if left {
+        return TestResult::Fail("a released task stayed queued beside an idle CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/kthreads", smoke_released_tasks_go_to_an_idle_cpu);
+
+const BURST: usize = 48;
+static SPAWNED: AtomicUsize = AtomicUsize::new(0);
+static FINISHED: AtomicUsize = AtomicUsize::new(0);
+static STILL_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Notes whether it runs with the CPUs of a held task.
+async fn note_hold() {
+    if crate::task_affinity(crate::current_task_id()) == Some(BOOT) {
+        STILL_HELD.fetch_add(1, Ordering::AcqRel);
+    }
+    FINISHED.fetch_add(1, Ordering::AcqRel);
+}
+
+async fn spawn_burst() {
+    for _ in 0..BURST {
+        // `default`: the caller's hook decides, for as long as this runs.
+        crate::spawn(note_hold());
+        SPAWNED.fetch_add(1, Ordering::AcqRel);
+        crate::yield_now().await;
+    }
+}
+
+/// Tasks that another CPU spawns while this one releases are either free from
+/// the start or found by the release: none stays held, none is lost.
+fn smoke_spawn_during_the_release_is_not_lost() -> TestResult {
+    const LONG: u64 = 2_000_000_000;
+    let me = narf_lib::percpu::current_cpu();
+    if me != 0 {
+        return TestResult::Skip("runs on the boot CPU");
+    }
+    crate::__reset_queues_for_test();
+    for count in [&SPAWNED, &FINISHED, &STILL_HELD] {
+        count.store(0, Ordering::Release);
+    }
+    // This CPU polls nothing before the release, so a task that is held then
+    // has not run yet.
+    let _ = crate::__wait_off_this_cpu_for_test(
+        || {
+            crate::__hold_boot_tasks_for_test();
+            crate::spawn(note_hold());
+            crate::spawn_with_spec(spawn_burst(), TaskSpec::kernel_any());
+            let end = narf_time::Deadline::after_ns(20_000_000);
+            while SPAWNED.load(Ordering::Acquire) < BURST / 4 && !end.expired() {
+                core::hint::spin_loop();
+            }
+            crate::release_boot_tasks();
+        },
+        || SPAWNED.load(Ordering::Acquire) == BURST,
+        LONG,
+    );
+    let end = narf_time::Deadline::after_ns(LONG);
+    while FINISHED.load(Ordering::Acquire) < BURST + 1 && !end.expired() {
+        let _ = crate::poll_one_round();
+        let _ = narf_time::hrtimer::hrtimer_run_softirq();
+    }
+    let finished = FINISHED.load(Ordering::Acquire);
+    crate::__reset_queues_for_test();
+    if finished != BURST + 1 {
+        return TestResult::Fail("a task spawned around the release did not run");
+    }
+    if STILL_HELD.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("a task was still held after the release");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/kthreads",
+    smoke_spawn_during_the_release_is_not_lost
+);

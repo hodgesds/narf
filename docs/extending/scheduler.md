@@ -20,7 +20,8 @@ Rust trait objects across the module boundary.
 `TaskSpec` carries affinity, a resource budget and optional budget capability,
 `WorkKind`, scheduling class/priority, and SMT sharing policy. Ordinary
 `TaskSpec::unthrottled()` work runs on any CPU, as a Linux kthread does, and can
-start before the spawning function returns; `scheduler/specification/spec.md`
+start before the spawning function returns. What an initcall spawns waits on the
+boot CPU until the last initcall is done; `scheduler/specification/spec.md`
 §3.3 lists what has to hold for it. A task that needs the boot CPU says so with
 `TaskSpec::boot_cpu()` and the reason. The boot argument `kthreads=boot` puts
 the tasks that name no CPU on the boot CPU, to tell a freeze apart.

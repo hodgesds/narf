@@ -5146,6 +5146,42 @@ pub struct TaskSpec {
     pub cgroup: priority::CgroupCpuConfig,
     /// SMT-sibling co-scheduling preference.
     pub smt: SmtSharePolicy,
+    /// The spawner names no CPU ([`TaskSpec::unthrottled`]), so the task stays
+    /// on the boot CPU until [`release_boot_tasks`]. Without effect on a spec
+    /// whose `affinity` was changed.
+    pub held_at_boot: bool,
+}
+
+/// Until [`release_boot_tasks`], a kernel task whose spawner names no CPU stays
+/// on the boot CPU.
+static BOOT_TASKS_HELD: AtomicBool = AtomicBool::new(true);
+
+/// The initcalls are done: the kernel tasks they spawned without naming a CPU
+/// may now run on any, and those that are queued go to idle CPUs. From here on
+/// such a task is free from its start. Called once by every boot path.
+///
+/// The boot CPU serves its queue only after the last initcall, or while one
+/// waits for a task. A task held there therefore finds what later initcalls set
+/// up: the firmware of the root filesystem, hooks, bridges between drivers.
+/// Linux gives a task no such promise, so a Linux driver that needs one of them
+/// waits for it; here a task may count on it.
+///
+/// Tasks that name their CPUs, or [`TaskSpec::kernel_any`], are never held, and
+/// with `kthreads=boot` the others are bound to the boot CPU for good.
+///
+/// Takes one lock at a time and visits each held task once.
+pub fn release_boot_tasks() {
+    // A task that is registered after its shard was swept sees this under the
+    // shard's lock; one registered before is found by the sweep.
+    BOOT_TASKS_HELD.store(false, Ordering::Release);
+    move_to_housekeeping(true, |entry, _| entry.placement.held);
+}
+
+/// Test-only hook: hold default tasks as during the initcalls, until the next
+/// [`release_boot_tasks`].
+#[doc(hidden)]
+pub fn __hold_boot_tasks_for_test() {
+    BOOT_TASKS_HELD.store(true, Ordering::Release);
 }
 
 /// Boot argument `kthreads=boot`: a kernel task whose spawner names no CPU
@@ -5202,6 +5238,8 @@ impl TaskSpec {
     /// either unless its creator asks (`kthread_run`, `kthread_bind`), so what
     /// a task shares with others has to hold when both run at once: see
     /// `scheduler/specification/spec.md` §3.3 ("Kernel tasks run on any CPU").
+    /// One spawned by an initcall stays on the boot CPU until the last initcall
+    /// is done ([`release_boot_tasks`]).
     /// A task that needs the boot CPU says so with [`boot_cpu`](Self::boot_cpu).
     ///
     /// Not `const`: the boot argument `kthreads=boot`
@@ -5215,6 +5253,7 @@ impl TaskSpec {
         Self {
             affinity,
             work_kind: WorkKind::AsyncTask,
+            held_at_boot: true,
             ..Self::kernel_any()
         }
     }
@@ -5230,7 +5269,8 @@ impl TaskSpec {
         }
     }
 
-    /// Any CPU, whatever `kthreads=` says: [`unthrottled`](Self::unthrottled)
+    /// Any CPU, whatever `kthreads=` says and also while the initcalls run:
+    /// [`unthrottled`](Self::unthrottled)
     /// for a task that has to get off a stuck boot CPU, or that says itself
     /// which CPUs it takes, and for tests that run tasks on several.
     pub const fn kernel_any() -> Self {
@@ -5243,6 +5283,7 @@ impl TaskSpec {
             priority: Priority::NORMAL,
             cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
+            held_at_boot: false,
         }
     }
 
@@ -5276,6 +5317,7 @@ impl TaskSpec {
             priority: Priority::NORMAL,
             cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
+            held_at_boot: false,
         }
     }
 
@@ -5307,6 +5349,7 @@ impl TaskSpec {
             priority: Priority::HIGH,
             cgroup: priority::CgroupCpuConfig::DEFAULT,
             smt: SmtSharePolicy::Avoid,
+            held_at_boot: false,
         }
     }
 
@@ -5611,12 +5654,15 @@ struct Placement {
     /// Its CPUs are the kernel's decision, not user space's
     /// (`PF_NO_SETAFFINITY`).
     fixed: bool,
+    /// It waits on the boot CPU for [`release_boot_tasks`].
+    held: bool,
 }
 
 impl Placement {
     const USER: Self = Self {
         housekeeping: false,
         fixed: false,
+        held: false,
     };
 
     /// Of a kernel task spawned with `affinity`. One that is not to run
@@ -5626,6 +5672,7 @@ impl Placement {
         Self {
             housekeeping: anywhere,
             fixed: !anywhere,
+            held: false,
         }
     }
 }
@@ -5705,16 +5752,20 @@ fn register_task_affinity_with_inheritance(
 
 fn register_placed_task(
     id: TaskId,
-    placement: Placement,
+    mut placement: Placement,
     mut affinity: Affinity,
     realtime_pinned: bool,
     inherit_request: bool,
 ) -> (u64, Affinity) {
     let shard = task_affinity_shard(id);
     let mut entries = TASK_AFFINITY[shard].lock();
-    // Under the shard's lock: a change of the isolated CPUs either is seen
-    // here, or finds this entry (`update_unbound_kernel_tasks`).
-    if placement.housekeeping {
+    // Under the shard's lock: a change of the isolated CPUs and the end of the
+    // initcalls either are seen here, or find this entry
+    // (`update_unbound_kernel_tasks`, `release_boot_tasks`).
+    placement.held = placement.held && BOOT_TASKS_HELD.load(Ordering::Acquire);
+    if placement.held {
+        affinity = Affinity::pinned(CpuId::BOOT);
+    } else if placement.housekeeping {
         affinity.allowed = isolation::housekeeping_cpus();
     }
     // A pending entry (cpuset attach and/or an explicit setaffinity
@@ -6017,6 +6068,15 @@ pub fn task_affinity_is_bound(id: TaskId) -> bool {
 ///
 /// Takes one lock at a time and visits each task that has to change once.
 pub(crate) fn update_unbound_kernel_tasks() {
+    move_to_housekeeping(false, |entry, allowed| {
+        entry.placement.housekeeping && !entry.placement.held && entry.user_mask != allowed
+    });
+}
+
+/// Let every task that is `due` run on all housekeeping CPUs, which `due` gets
+/// as well and which has to end its being due. `spread` places those that are
+/// queued like new ones; else they stay where they are allowed to.
+fn move_to_housekeeping(spread: bool, due: impl Fn(&TaskAffinityEntry, CpuSet) -> bool) {
     for (shard, tasks) in TASK_AFFINITY.iter().enumerate() {
         loop {
             let changed = {
@@ -6024,14 +6084,13 @@ pub(crate) fn update_unbound_kernel_tasks() {
                 let allowed = isolation::housekeeping_cpus();
                 entries
                     .iter_mut()
-                    .find(|entry| entry.placement.housekeeping && entry.user_mask != allowed)
+                    .find(|entry| due(entry, allowed))
                     .map(|entry| {
+                        // Nobody asked for the CPU of a held task.
+                        let held = core::mem::replace(&mut entry.placement.held, false);
+                        let preferred = entry.affinity.preferred.filter(|_| !held);
                         entry.user_mask = allowed;
-                        entry.affinity = effective_affinity(
-                            allowed,
-                            entry.cpuset_mask,
-                            entry.affinity.preferred,
-                        );
+                        entry.affinity = effective_affinity(allowed, entry.cpuset_mask, preferred);
                         let generation = TASK_AFFINITY_GENERATION[shard]
                             .fetch_add(1, Ordering::Release)
                             .wrapping_add(1);
@@ -6041,7 +6100,7 @@ pub(crate) fn update_unbound_kernel_tasks() {
             let Some((id, affinity, generation)) = changed else {
                 break;
             };
-            publish_task_affinity(id, affinity, generation);
+            publish_task_affinity(id, affinity, generation, spread);
         }
     }
 }
@@ -6099,6 +6158,8 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
             return Err(SetAffinityError::NoOnlineCpu);
         }
         entry.user_mask = user_mask;
+        // Somebody named its CPUs, so `release_boot_tasks` leaves it alone.
+        entry.placement.held = false;
         entry.inherit_request = true;
         entry.affinity = effective_affinity(user_mask, entry.cpuset_mask, None);
         let generation = TASK_AFFINITY_GENERATION[shard]
@@ -6106,7 +6167,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
             .wrapping_add(1);
         (entry.affinity, generation)
     };
-    publish_task_affinity(id, affinity, affinity_generation);
+    publish_task_affinity(id, affinity, affinity_generation, false);
     Ok(())
 }
 
@@ -6157,7 +6218,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
             .wrapping_add(1);
         (affinity, generation)
     };
-    publish_task_affinity(id, affinity, affinity_generation);
+    publish_task_affinity(id, affinity, affinity_generation, false);
     true
 }
 
@@ -6193,15 +6254,16 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
             .wrapping_add(1);
         (affinity, generation)
     };
-    publish_task_affinity(id, affinity, affinity_generation);
+    publish_task_affinity(id, affinity, affinity_generation, false);
     true
 }
 
 /// Push a recomposed effective affinity into the task's queued or
 /// parked slot, migrating it when its current CPU is no longer
 /// allowed. A mid-poll task has no slot in either queue; its requeue
-/// path reads the registry.
-fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u64) {
+/// path reads the registry. With `spread` a queued slot goes where a new task
+/// would, also from a CPU that is allowed.
+fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u64, spread: bool) {
     // If the task is queued, update and (when its old CPU is no longer
     // allowed) move it before it can dispatch again. At most one READY lock is
     // held at a time; enqueue_on acquires the destination only after removal.
@@ -6211,7 +6273,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             let mut queue = ready.lock();
             let queue = queue.as_mut()?;
             let pos = queue.iter().position(|slot| slot.id == id)?;
-            if affinity.allowed.contains(CpuId(cpu as u32)) {
+            if !spread && affinity.allowed.contains(cpu_id) {
                 queue[pos].spec.affinity = affinity;
                 queue[pos].affinity_generation = affinity_generation;
                 return Some(None);
@@ -6236,7 +6298,11 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             let Some(moved) = moved else {
                 return;
             };
-            let target = requeue_cpu_for_affinity(affinity, cpu);
+            let target = if spread {
+                target_cpu(&moved.spec)
+            } else {
+                requeue_cpu_for_affinity(affinity, cpu)
+            };
             enqueue_on(target, moved, policy::TaskEnqueueReason::Migrated);
             return;
         }
@@ -7552,8 +7618,9 @@ fn notify_cpu_active(cpu: usize) {
     policy::notify_cpu_executor_state(CpuId(cpu as u32), CpuState::Active, None);
 }
 
-/// Queue a new task, which may run on any CPU ([`TaskSpec::unthrottled`]) and
-/// can start before this returns. Requires `init()` to have run.
+/// Queue a new task, which may run on any CPU ([`TaskSpec::unthrottled`]) and,
+/// after the initcalls ([`release_boot_tasks`]), can start before this returns.
+/// Requires `init()` to have run.
 ///
 /// Returns the `TaskId` stamped on the newly-created task — `donate_to`
 /// and future `cancel`/`join` primitives name the task by this id.
@@ -7627,6 +7694,7 @@ where
     // the cpuset.
     let mut placement = Placement::of_kernel_task(&spec.affinity);
     placement.fixed |= fixed;
+    placement.held = spec.held_at_boot && spec.affinity == Affinity::any();
     let (affinity_generation, effective) =
         register_placed_task(id, placement, spec.affinity, false, false);
     spec.affinity = effective;
