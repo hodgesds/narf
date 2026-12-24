@@ -256,8 +256,8 @@ fn xdomain_protocol_vectors() -> TestResult {
         0x0000_0001,
         0x1000_000e,
         // XDP protocol UUID b638d70e-42ff-40bb-97c2-90e2c0b2ff07
-        0xb638_d70e,
-        0x40bb_42ff,
+        0x0ed7_38b6,
+        0xbb40_ff42,
         0xe290_c297,
         0x07ff_b2c0,
         3, // PROPERTIES_REQUEST
@@ -284,6 +284,43 @@ fn xdomain_protocol_vectors() -> TestResult {
         _ => return TestResult::Fail("properties request vector did not decode to its fields"),
     }
 
+    // UUID_RESPONSE: route 1, sequence 1, src = uuid_a, then the route once
+    // more (`struct tb_xdp_uuid_response`): 11 dwords after the header.
+    let uuid_response = encode_xdp(1, 1, &XdpMessage::UuidResponse { src: uuid_a() });
+    let expected_uuid: Vec<u32> = alloc::vec![
+        0x0000_0000,
+        0x0000_0001,
+        0x0800_000b,
+        0x0ed7_38b6,
+        0xbb40_ff42,
+        0xe290_c297,
+        0x07ff_b2c0,
+        2, // UUID_RESPONSE
+        0x1111_1111,
+        0x3333_2222,
+        0x4444_4444,
+        0x4444_4444,
+        0x0000_0000,
+        0x0000_0001,
+    ];
+    if uuid_response != expected_uuid {
+        return TestResult::Fail("UUID response encoding differs from the spec vector");
+    }
+    // The route at the end is not needed.
+    let mut short = expected_uuid[..12].to_vec();
+    short[2] = 0x0800_0009;
+    let mut odd = expected_uuid[..13].to_vec();
+    odd[2] = 0x0800_000a;
+    for (words, taken) in [(&expected_uuid, true), (&short, true), (&odd, false)] {
+        let src = match decode_xdp(words) {
+            Some((_, XdpMessage::UuidResponse { src })) => Some(src),
+            _ => None,
+        };
+        if src != taken.then(uuid_a) {
+            return TestResult::Fail("UUID response vector did not decode to its fields");
+        }
+    }
+
     // ThunderboltIP LOGIN: route 1, sequence 1, command_id 7,
     // initiator uuid_a, target uuid_b, proto_version 1,
     // transmit_path 0xf. Total 23 dwords; payload 20, so
@@ -306,8 +343,8 @@ fn xdomain_protocol_vectors() -> TestResult {
         0x0000_0001,
         0x0800_0014,
         // ThunderboltIP UUID 798f589e-3616-8a47-97c6-5664a920c8dd
-        0x798f_589e,
-        0x8a47_3616,
+        0x9e58_8f79,
+        0x478a_1636,
         0x6456_c697,
         0xddc8_20a9,
         0x1111_1111,
@@ -361,32 +398,32 @@ fn xdomain_property_block_byte_for_byte() -> TestResult {
         // vendorid VALUE 0x8086
         0x7665_6e64,
         0x6f72_6964,
-        0x0400_0001,
+        0x7600_0001,
         0x0000_8086,
         // vendorid TEXT, 3 dwords at offset 26
         0x7665_6e64,
         0x6f72_6964,
-        0x0300_0003,
+        0x7400_0003,
         26,
         // deviceid VALUE 0x1111
         0x6465_7669,
         0x6365_6964,
-        0x0400_0001,
+        0x7600_0001,
         0x0000_1111,
         // deviceid TEXT, 2 dwords at offset 29
         0x6465_7669,
         0x6365_6964,
-        0x0300_0002,
+        0x7400_0002,
         29,
         // devicerv VALUE 0x80000100
         0x6465_7669,
         0x6365_7276,
-        0x0400_0001,
+        0x7600_0001,
         0x8000_0100,
         // network DIRECTORY: length 20 (uuid + entries), at 32
         0x6e65_7477,
         0x6f72_6b00,
-        0x0100_0014,
+        0x4400_0014,
         32,
         // leaf data region
         0x496e_7465,
@@ -396,29 +433,29 @@ fn xdomain_property_block_byte_for_byte() -> TestResult {
         0x2d61_0000, // "host-a"
         0x0000_0000, // padding dword before the child directory
         // network directory: UUID c66189ca-1cce-4195-bdb8-49592e5f5a4f
-        0xc661_89ca,
-        0x4195_1cce,
+        0xca89_61c6,
+        0x9541_ce1c,
         0x5949_b8bd,
         0x4f5a_5f2e,
         // prtcid VALUE 1
         0x7072_7463,
         0x6964_0000,
-        0x0400_0001,
+        0x7600_0001,
         1,
         // prtcvers VALUE 1
         0x7072_7463,
         0x7665_7273,
-        0x0400_0001,
+        0x7600_0001,
         1,
         // prtcrevs VALUE 1
         0x7072_7463,
         0x7265_7673,
-        0x0400_0001,
+        0x7600_0001,
         1,
         // prtcstns VALUE 2 (MATCH_FRAGS_ID)
         0x7072_7463,
         0x7374_6e73,
-        0x0400_0001,
+        0x7600_0001,
         2,
     ];
     let root = local_root(0x8086, "Intel Corp.", 0x1111, "host-a");
@@ -464,7 +501,7 @@ fn xdomain_property_block_byte_for_byte() -> TestResult {
         return TestResult::Fail("bad-magic block parsed");
     }
     let mut bad = expected.clone();
-    bad[4] = 0x0400_0002; // vendorid VALUE with length 2
+    bad[4] = 0x7600_0002; // vendorid VALUE with length 2
     if parse_block(&bad) != Err(PropError::BadValueLength) {
         return TestResult::Fail("VALUE entry with length 2 parsed");
     }
@@ -478,6 +515,101 @@ fn xdomain_property_block_byte_for_byte() -> TestResult {
 kernel_test_in!(
     "drivers/thunderbolt/xdomain",
     xdomain_property_block_byte_for_byte
+);
+
+/// Data and text have a length (`tb_property_entry_valid`), and what is left
+/// of a directory behind its last whole entry is not looked at.
+fn xdomain_property_lengths_follow_the_reference() -> TestResult {
+    for kind in [0x6400_0000, 0x7400_0000] {
+        let block = [0x5558_4401, 4, 0x6b65_7900, 0, kind, 0];
+        if parse_block(&block) != Err(PropError::OutOfBounds) {
+            return TestResult::Fail("an entry without data parsed");
+        }
+    }
+    let block = [0x5558_4401, 6, 0x6b65_7900, 0, 0x7600_0001, 7, 1, 2];
+    match parse_block(&block) {
+        Ok(root) if root.entries.len() == 1 => TestResult::Pass,
+        _ => TestResult::Fail("a root with a part of an entry behind the last was refused"),
+    }
+}
+kernel_test_in!(
+    "drivers/thunderbolt/xdomain",
+    xdomain_property_lengths_follow_the_reference
+);
+
+/// Directories nest up to the depth Linux takes. Entries may share a
+/// directory, but not so that a block takes long to read.
+fn xdomain_property_directories_are_bounded() -> TestResult {
+    const DIRECTORY: u32 = 0x4400_0000;
+
+    /// `levels` directories below the root, each the only entry of the last.
+    fn nested(levels: usize) -> Vec<u32> {
+        let mut dir = PropDir {
+            uuid: Some(NETWORK_DIR_UUID),
+            entries: Vec::new(),
+        };
+        for level in (0..levels).rev() {
+            dir = PropDir {
+                uuid: (level != 0).then_some(NETWORK_DIR_UUID),
+                entries: alloc::vec![PropEntry {
+                    key: prop_key("nested"),
+                    kind: PropKind::Dir(Box::new(dir)),
+                }],
+            };
+        }
+        format_block(&dir)
+    }
+    for levels in [1, 2, MAX_PROPERTY_DEPTH] {
+        if parse_block(&nested(levels)).is_err() {
+            return TestResult::Fail("nested directories refused");
+        }
+    }
+    if parse_block(&nested(MAX_PROPERTY_DEPTH + 1)) != Err(PropError::TooDeep) {
+        return TestResult::Fail("directories nested too deep parsed");
+    }
+
+    // `levels` directories of `entries` entries, one after the other behind the
+    // root. All entries of the root and of each directory are the next
+    // directory; those of the last one are values.
+    let shared = |levels: u32, entries: u32| {
+        let length = 4 + 4 * entries;
+        let mut block = alloc::vec![0x5558_4401, 4 * entries];
+        for level in 0..=levels {
+            if level != 0 {
+                block.extend_from_slice(&NETWORK_DIR_UUID.dwords());
+            }
+            let (kind, value) = if level == levels {
+                (0x7600_0001, 7)
+            } else {
+                (DIRECTORY | length, 2 + 4 * entries + level * length)
+            };
+            for _ in 0..entries {
+                block.extend_from_slice(&[0x6469_7200, 0, kind, value]);
+            }
+        }
+        block
+    };
+    match parse_block(&shared(1, 2)) {
+        Ok(root) if root.entries.len() == 2 && root.entries[0] == root.entries[1] => {}
+        _ => return TestResult::Fail("a directory that two entries share was refused"),
+    }
+    let many = shared(MAX_PROPERTY_DEPTH as u32, 12);
+    if many.len() > MAX_PROPERTY_BLOCK_DWORDS || parse_block(&many) != Err(PropError::TooLong) {
+        return TestResult::Fail("a block that repeats itself without end parsed");
+    }
+    // The only entry of the root and of the directory behind it is that
+    // directory.
+    let mut own = shared(1, 1);
+    let at = own.len() - 2;
+    own[at..].copy_from_slice(&[DIRECTORY | 8, 6]);
+    if parse_block(&own) != Err(PropError::TooDeep) {
+        return TestResult::Fail("a directory inside itself parsed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/thunderbolt/xdomain",
+    xdomain_property_directories_are_bounded
 );
 
 // -----------------------------------------------------------------
@@ -861,9 +993,9 @@ fn xdomain_bad_property_block_rejected() -> TestResult {
     let uuid_response: Vec<u32> = alloc::vec![
         0x8000_0000,
         1,
-        9, // route (reply bit set), payload 9
-        0xb638_d70e,
-        0x40bb_42ff,
+        11, // route (reply bit set), payload 11
+        0x0ed7_38b6,
+        0xbb40_ff42,
         0xe290_c297,
         0x07ff_b2c0, // XDP UUID
         2,           // UUID_RESPONSE
@@ -871,6 +1003,8 @@ fn xdomain_bad_property_block_rejected() -> TestResult {
         0x7777_8888,
         0x6666_6666,
         0x6666_6666,
+        0,
+        3, // the route the peer has for us
     ];
     // Properties response carrying a 6-dword block whose root
     // magic is wrong (0xdeadbeef instead of 0x55584401).
@@ -878,8 +1012,8 @@ fn xdomain_bad_property_block_rejected() -> TestResult {
         0x8000_0000,
         1,
         21, // payload 15 + 6 data
-        0xb638_d70e,
-        0x40bb_42ff,
+        0x0ed7_38b6,
+        0xbb40_ff42,
         0xe290_c297,
         0x07ff_b2c0,
         4, // PROPERTIES_RESPONSE
