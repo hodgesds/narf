@@ -3031,9 +3031,8 @@ impl Transport {
             .session
             .associate_group(link, bss, ssid, security, permission, extra_ies, network)
             .await?;
-        self.session.service_group_keys(link).await?;
-        self.session.negotiate_group_transmit_ba(link).await?;
-        self.session.service_group_keys(link).await?;
+        let session = &mut *self.session;
+        super::group_link::apart(move || session.settle_group(link)).await?;
         Ok(aid)
     }
     pub(crate) async fn disassociate_group(
