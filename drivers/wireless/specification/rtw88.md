@@ -1333,8 +1333,8 @@ the receive ring holds, wait in the station
 (`smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end`). After
 a switch that stops TX until the first beacon only that beacon ends a poll, as
 Linux drops frames of the stopped queues. No LPS window opens during a poll. A
-missing report ends the link only when the receive ring has been read
-(`status_may_be_unread`).
+missing report ends the link only when the receive ring has been read, or
+after 16 steps with frames left in it (`status_may_be_unread`).
 
 This is what mac80211 does for rtw88 firmware without the beacon filter. For
 firmware with `FW_FEATURE_BCN_FILTER` Linux sets

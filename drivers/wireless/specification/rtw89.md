@@ -2123,9 +2123,9 @@ the monitor with the time of its end. After a quiet switch (`block_tx`) only
 a beacon ends a poll, as Linux drops frames of the stopped queues. LPS is
 not entered, and is left, while the monitor has work (`sleep_idle`). Resume
 from WoWLAN restarts the monitor. A missing report ends the link only when
-the receive ring has been read (`status_may_be_unread`). The deadline for
-the association and for a WPA2 rekey stays 5 s and does not depend on
-beacons.
+the receive ring has been read, or after 16 steps with frames left in it
+(`status_may_be_unread`). The deadline for the association and for a WPA2
+rekey stays 5 s and does not depend on beacons.
 
 This is what mac80211 does for rtw89 firmware without the beacon filter. For
 firmware with `RTW89_FW_FEATURE_BEACON_FILTER` Linux also sets
