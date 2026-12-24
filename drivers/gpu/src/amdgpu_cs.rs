@@ -90,6 +90,7 @@ use core::pin::Pin;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_filesystem::dma_buf::{DmaResvFence, DmaResvSnapshot, DmaResvUsage};
+use narf_filesystem::killable::killable;
 use narf_filesystem::FsError;
 
 use crate::amdgpu_uapi as uapi;
@@ -659,7 +660,8 @@ pub(crate) fn resetting(card: u32) -> bool {
 
 /// `card`'s placement admission, once no reset is replacing its engine. The
 /// reset itself holds the gate from before it withdraws the old engine until
-/// the new one serves, or until it gave up.
+/// the new one serves, or until it gave up. `Interrupted` if the calling task
+/// is killed meanwhile.
 pub(crate) async fn lock_serving(card: u32) -> Result<crate::amdgpu_gem::PlacementGuard, FsError> {
     loop {
         let gate = crate::amdgpu_gem::lock_placement_live(card).await?;
@@ -667,7 +669,7 @@ pub(crate) async fn lock_serving(card: u32) -> Result<crate::amdgpu_gem::Placeme
             return Ok(gate);
         }
         drop(gate);
-        nap().await;
+        killable(nap()).await.ok_or(FsError::Interrupted)?;
     }
 }
 

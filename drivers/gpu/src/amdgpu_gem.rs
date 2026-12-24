@@ -83,6 +83,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use narf_filesystem::killable::killable;
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1611,6 +1612,8 @@ pub(crate) async fn lock_placement(card: u32) -> PlacementGuard {
 }
 /// Client admission races the placement mutex against terminal device loss.
 /// Both waiter registrations are removed on success, refusal or cancellation.
+/// `Interrupted` if the calling task is killed: the gate is taken for as long
+/// as a reset of the GPU lasts.
 pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsError> {
     let state = placement_state(card)?;
     // Only a caller that sleeps on the mutex needs a device-loss wakeup.
@@ -1623,7 +1626,7 @@ pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsE
         id: NEXT_PLACEMENT_WAITER.fetch_add(1, Ordering::Relaxed),
     };
     let mut acquire = core::pin::pin!(state.gate.lock());
-    core::future::poll_fn(|cx| {
+    killable(core::future::poll_fn(|cx| {
         if waiter.ready.arm(waiter.id, 1, cx.waker()).is_ready() {
             return core::task::Poll::Ready(Err(FsError::NoDevice));
         }
@@ -1639,8 +1642,9 @@ pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsE
             }
             core::task::Poll::Pending => core::task::Poll::Pending,
         }
-    })
+    }))
     .await
+    .unwrap_or(Err(FsError::Interrupted))
 }
 pub(crate) fn try_placement(card: u32) -> Option<PlacementGuard> {
     Some(PlacementGuard {
