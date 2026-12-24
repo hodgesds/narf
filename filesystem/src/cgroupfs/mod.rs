@@ -2669,18 +2669,23 @@ enum FileKind {
 /// well-formed zero shape is reported.
 fn render_cpu_stat_base(cg: &Arc<Cgroup>) -> String {
     let usage: u64;
+    let forced_idle: u64;
     #[cfg(feature = "cgroup-cpu")]
     {
         let mut pids = Vec::new();
         subtree_pids(cg, &mut pids);
         usage = cpu::members_usage_usec(&pids);
+        forced_idle = cpu::members_forced_idle_usec(&pids);
     }
     #[cfg(not(feature = "cgroup-cpu"))]
     {
         let _ = cg;
         usage = 0;
+        forced_idle = 0;
     }
-    format!("usage_usec {usage}\nuser_usec 0\nsystem_usec 0\n")
+    format!(
+        "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\ncore_sched.force_idle_usec {forced_idle}\n"
+    )
 }
 
 struct CgroupAttrFile {
