@@ -14140,6 +14140,90 @@ kernel_test_in!(
     smoke_abi_tcp_listen_on_two_devices
 );
 
+/// `SO_BINDTODEVICE` on an IPv6 listener, set before or after `listen`: a
+/// connection to `::1` arrives on loopback, one to another address of this
+/// host on that address's device. A listener bound to a device gets only
+/// what arrives there, an unbound one gets both.
+fn smoke_abi_tcp6_listener_device() -> TestResult {
+    with_setup(|| {
+        const NIC_ADDR: [u8; 16] = [0xfd, 0, 0, 0x31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6];
+        let name = narf_net::iface::register("abi-l6%d", [2, 0, 0, 0, 49, 6], |_, _| Ok(()));
+        let listener = sockopt_socket(so::AF_INET6, SOCK_STREAM | SOCK_NONBLOCK)?;
+        narf_net::ipv6::addrs::add_in(
+            0,
+            narf_net::ipv6::addrs::Ipv6IfAddr {
+                iface: name.clone(),
+                addr: NIC_ADDR,
+                prefix_len: 64,
+                state: narf_net::ipv6::addrs::AddrState::Preferred,
+                scope: narf_net::ipv6::addrs::scope_of(&NIC_ADDR),
+                preferred_deadline_ns: u64::MAX,
+                valid_deadline_ns: u64::MAX,
+                temporary: false,
+            },
+        );
+        let endpoint = sockaddr_in6([0; 16], 34128, 0);
+        // Whether a new connection to `addr` reaches the listener.
+        let reached = |addr: [u8; 16]| -> Result<bool, &'static str> {
+            let local = sockaddr_in6(addr, 34128, 0);
+            let client = sockopt_socket(so::AF_INET6, SOCK_STREAM | SOCK_NONBLOCK)?;
+            let _ = call(
+                Syscall::SocketConnect.raw(),
+                a2(client, local.as_ptr() as u64, local.len() as u64),
+            );
+            let accepted = call(Syscall::SocketAccept.raw(), a0(listener));
+            sockopt_close(&[client]);
+            match accepted {
+                Some(EAGAIN) => Ok(false),
+                Some(fd) if fd >= 0 => {
+                    sockopt_close(&[fd as u64]);
+                    Ok(true)
+                }
+                _ => Err("accept failed"),
+            }
+        };
+        let result = (|| {
+            sockopt_bind(listener, &endpoint)?;
+            if sockopt_set(listener, SOL_SOCKET, SO_BINDTODEVICE, name.as_bytes())? != 0 {
+                return Err("failed to bind the listener to the NIC");
+            }
+            if call(Syscall::SocketListen.raw(), a1(listener, 4)) != Some(0) {
+                return Err("listen failed");
+            }
+            if reached(IN6ADDR_LOOPBACK)? {
+                return Err("a listener on the NIC got a loopback connection");
+            }
+            if !reached(NIC_ADDR)? {
+                return Err("a listener on the NIC missed a connection to the NIC's address");
+            }
+            if sockopt_set(listener, SOL_SOCKET, SO_BINDTODEVICE, b"lo")? != 0 {
+                return Err("failed to bind the listener to lo");
+            }
+            if !reached(IN6ADDR_LOOPBACK)? {
+                return Err("a listener on lo missed a loopback connection");
+            }
+            if reached(NIC_ADDR)? {
+                return Err("a listener on lo got a connection to the NIC's address");
+            }
+            if sockopt_set(listener, SOL_SOCKET, SO_BINDTODEVICE, b"")? != 0 {
+                return Err("failed to unbind the listener");
+            }
+            if !reached(IN6ADDR_LOOPBACK)? || !reached(NIC_ADDR)? {
+                return Err("an unbound listener missed a local connection");
+            }
+            Ok(())
+        })();
+        sockopt_close(&[listener]);
+        narf_net::ipv6::addrs::remove_in(0, &name, &NIC_ADDR);
+        narf_net::iface::unregister(&name);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-bind-listen",
+    smoke_abi_tcp6_listener_device
+);
+
 /// systemd-resolved's `link_address_update_rtnl` reads IFA_FLAGS from every
 /// RTM_NEWADDR and fails the whole manager with ENODATA when it is absent
 /// ("Could not create manager: No data available"). Linux always emits it

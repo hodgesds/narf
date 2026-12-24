@@ -2028,7 +2028,8 @@ fn handle_tcp6(
     let net_ns_id = crate::iface::lookup(iface)
         .map(|entry| entry.net_ns_id)
         .unwrap_or(0);
-    crate::tcp::core::handle_segment6_in(net_ns_id, src_ip, dst_ip, segment);
+    let dif = crate::iface::ifindex_of(iface).unwrap_or(0);
+    crate::tcp::core::handle_segment6_on(net_ns_id, src_ip, dst_ip, segment, dif);
     true
 }
 

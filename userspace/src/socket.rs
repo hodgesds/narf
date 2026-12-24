@@ -2213,11 +2213,11 @@ struct NetlinkUserPacket {
 impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
-    fn update_ipv4_listener_device(&self) {
-        if self.domain != AF_INET || self.kind != SOCK_STREAM {
+    fn update_listener_device(&self) {
+        if !matches!(self.domain, AF_INET | AF_INET6) || self.kind != SOCK_STREAM {
             return;
         }
-        {
+        if self.domain == AF_INET {
             let mut binds = INET_TCP_BINDS.lock();
             if let Some(bind) = binds
                 .iter_mut()
@@ -2227,6 +2227,10 @@ impl SocketFile {
             }
         }
         if let SocketState::InetListener {
+            listen_id: Some(id),
+            ..
+        }
+        | SocketState::Inet6Listener {
             listen_id: Some(id),
             ..
         } = &*self.state.lock()
@@ -9686,7 +9690,7 @@ impl SocketFile {
                     opts.bindtodevice_index = idx;
                 }
                 drop(opts);
-                self.update_ipv4_listener_device();
+                self.update_listener_device();
                 SocketOpResult::Ok(0)
             }
             (SOL_SOCKET, SO_TYPE)
@@ -13410,11 +13414,13 @@ impl SocketFile {
                         narf_filesystem::POLL_IN
                     });
                     if listen_id.is_none() && self.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0 {
-                        if let Ok(id) = narf_net::tcp_stack::listen6_in(
+                        let oif = self.options.lock().bindtodevice_index;
+                        if let Ok(id) = narf_net::tcp::core::listen6_on_in(
                             self.net_ns_id(),
                             *addr,
                             *port,
                             backlog.max(1) as usize,
+                            oif,
                         ) {
                             self.apply_tcp_options_to_tcb(id);
                             *listen_id = Some(id);
@@ -13549,12 +13555,25 @@ impl SocketFile {
                         || is_v4_mapped_local
                         || narf_net::ipv6::addrs::is_local_in(net_ns_id, &ip);
                     if is_local {
+                        // A connection to `::1` arrives on loopback, one to
+                        // another address of this host on that address's
+                        // device, and one from a bound socket on its device.
+                        let bound = self.options.lock().bindtodevice_index;
+                        let local_dev = if bound != 0 {
+                            bound
+                        } else {
+                            inet6_dgram::local_arrival_ifindex(net_ns_id, &ip, 0)
+                        };
                         let listeners = INET6_LISTENERS.lock();
-                        let m = listeners.as_ref();
-                        m.and_then(|m| {
-                            m.get(&(net_ns_id, ip, port))
-                                .or_else(|| m.get(&(net_ns_id, unspecified, port)))
-                                .cloned()
+                        listeners.as_ref().and_then(|m| {
+                            [ip, unspecified].into_iter().find_map(|addr| {
+                                m.get(&(net_ns_id, addr, port))
+                                    .filter(|listener| {
+                                        let bound = listener.options.lock().bindtodevice_index;
+                                        bound == 0 || bound == local_dev
+                                    })
+                                    .cloned()
+                            })
                         })
                     } else {
                         None

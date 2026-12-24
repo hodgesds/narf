@@ -1892,9 +1892,12 @@ binding in `ConnectOptions { local_addr, local_port, oif }`, as
 (SO_BINDTODEVICE) the route and next hop are that device's and every
 segment of the connection (`Tcb::oif`) leaves through it, resolving on its
 neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
-`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` publishes an IPv4
-listener with a device binding. Passive opens inherit that binding, and
-accept-queue selection stays within listeners with the same binding.
+`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` and
+`listen6_on_in(ns, addr, port, backlog, oif)` publish an IPv4 or IPv6 listener
+with a device binding: only segments that arrive on that device
+(`handle_segment_on`, `handle_segment6_on`: `dif`) match it. Passive opens
+inherit that binding, and accept-queue selection stays within listeners with
+the same binding.
 Passive-open children are bounded and owned until accepted: a listener
 holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
 (further SYNs are dropped for the peer to retransmit; no SYN cookies),
@@ -2545,6 +2548,7 @@ socket layer parks the task.
 pub fn connect_errno_in(ns: u64, addr: [u8; 4], port: u16) -> Result<u32, i32>;
 pub fn connect6_errno_in(ns: u64, addr: [u8; 16], port: u16) -> Result<u32, i32>;
 pub fn listen6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize) -> Result<u32, ()>;
+pub fn listen6_on_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize, oif: u32) -> Result<u32, ()>;
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
 // `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
 pub fn send_errno_sockc(id: u32, buf: &[u8],

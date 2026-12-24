@@ -3036,6 +3036,96 @@ kernel_test_in!(
     smoke_v6_half_open_child_takes_only_the_exact_ack
 );
 
+/// `inet6_lookup_listener` / `inet6_match`: a listener bound to a device
+/// (`SO_BINDTODEVICE`), and the connections it opens, match only segments
+/// that arrive on that device. Unbound, it takes them from any.
+fn smoke_v6_bound_listener_takes_only_its_own_arrivals() -> TestResult {
+    use crate::pkt_tcp::{FLAG_ACK, FLAG_RST, FLAG_SYN};
+    const BOUND: &str = "v6e2e-bdev-a";
+    const OTHER: &str = "v6e2e-bdev-b";
+    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
+    const OTHER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x43];
+    const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
+    const PREFIX: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const TCP_OFF: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+    let mut local = PREFIX;
+    local[15] = 1;
+    let mut peer = PREFIX;
+    peer[15] = 2;
+
+    reset_v6(BOUND, MAC);
+    iface::register(OTHER, OTHER_MAC, v6_capture);
+    crate::tcp::core::__reset_for_test();
+    add_onlink_route(BOUND, PREFIX);
+    seed_peer(BOUND, peer, PEER_MAC);
+    let index = iface::ifindex_of(BOUND).unwrap_or(0);
+    let Ok(listener) = crate::tcp::core::listen6_on_in(0, local, TCP6_PORT, 4, index) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    // Inject one segment on `dev`; the `(flags, sequence)` of the answer.
+    let exchange = |dev: &str, port, seq, ack, flags| -> Option<(u8, u32)> {
+        ipv6_stack::rx_frame(dev, &tcp6_packet(peer, local, port, seq, ack, flags));
+        drain_v6()
+            .iter()
+            .find(|f| f.len() >= TCP_OFF + 20 && f[ETH_HDR_LEN + 6] == NEXT_HEADER_TCP)
+            .map(|f| {
+                let seq = [
+                    f[TCP_OFF + 4],
+                    f[TCP_OFF + 5],
+                    f[TCP_OFF + 6],
+                    f[TCP_OFF + 7],
+                ];
+                (f[TCP_OFF + 13], u32::from_be_bytes(seq))
+            })
+    };
+    let half_open = || crate::tcp::core::__with_tcb(listener, |t| t.syn_queue_len);
+
+    let result = (|| {
+        match exchange(OTHER, 51_400, 100, 0, FLAG_SYN) {
+            Some((flags, _)) if flags & FLAG_RST != 0 => {}
+            _ => return TestResult::Fail("a SYN on another device was not reset"),
+        }
+        if half_open() != Some(0) {
+            return TestResult::Fail("a SYN on another device opened a connection");
+        }
+        let Some((flags, iss)) = exchange(BOUND, 51_400, 100, 0, FLAG_SYN) else {
+            return TestResult::Fail("a SYN on the listener's device was not answered");
+        };
+        if flags != FLAG_SYN | FLAG_ACK || half_open() != Some(1) {
+            return TestResult::Fail("a SYN on the listener's device did not open");
+        }
+        let ack = iss.wrapping_add(1);
+        let _ = exchange(OTHER, 51_400, 101, ack, FLAG_ACK);
+        if crate::tcp::core::listen_has_pending(listener) {
+            return TestResult::Fail("an ACK on another device completed the handshake");
+        }
+        let _ = exchange(BOUND, 51_400, 101, ack, FLAG_ACK);
+        if !crate::tcp::core::listen_has_pending(listener) {
+            return TestResult::Fail("the ACK on the listener's device did not complete");
+        }
+        if let Some(tcb) = crate::tcp::core::lookup_tcb(listener) {
+            tcb.lock().oif = 0;
+        }
+        match exchange(OTHER, 51_401, 100, 0, FLAG_SYN) {
+            Some((flags, _)) if flags == FLAG_SYN | FLAG_ACK => TestResult::Pass,
+            _ => TestResult::Fail("an unbound listener refused a SYN on some device"),
+        }
+    })();
+    crate::tcp::core::remove_tcb(listener);
+    crate::ipv6::route::remove(&PREFIX, 64, BOUND);
+    ndp::neigh_remove(BOUND, &peer);
+    iface::unregister(OTHER);
+    iface::unregister(BOUND);
+    let _ = drain_v6();
+    result
+}
+kernel_test_in!(
+    "net/ipv6_e2e",
+    smoke_v6_bound_listener_takes_only_its_own_arrivals
+);
+
 // ── Smoke 30: dispatch_l3 delivers multicast NS to the stack ──────────
 //
 // Same shape as smoke 21, but the NS arrives as a full Ethernet frame

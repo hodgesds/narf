@@ -306,7 +306,7 @@ impl SocketFile {
                     ifindex_name(self.net_ns_id(), val as u32)
                 };
                 drop(o);
-                self.update_ipv4_listener_device();
+                self.update_listener_device();
                 OK
             }
             SO_BUF_LOCK => {
