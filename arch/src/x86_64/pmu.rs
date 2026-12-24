@@ -682,7 +682,7 @@ static PERF_CAPS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; narf_lib::percpu::MAX_CPUS];
 
 /// IA32_PERF_CAPABILITIES of the current CPU `cpu` (0 without PDCM).
-fn perf_capabilities(cpu: usize) -> u64 {
+pub(super) fn perf_capabilities(cpu: usize) -> u64 {
     let cached = PERF_CAPS[cpu].load(Ordering::Acquire);
     if cached != u64::MAX {
         return cached;
@@ -2461,6 +2461,7 @@ pub mod tests {
         model: 0x9a,
         version: 5,
         events_maskl: 0,
+        perf_metrics: false,
     };
 
     fn adl(pmu: CorePmu, caps: u64) -> Option<CounterInventory> {

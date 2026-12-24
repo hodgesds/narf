@@ -5609,6 +5609,28 @@ pub(crate) mod perf_x86 {
         nehalem_quirk: bool,
     }
 
+    impl IntelModel {
+        /// `icl_td_events_attrs`, `glc_td_events_attrs`.
+        fn metric_events(&self) -> &'static [(&'static str, &'static str)] {
+            static EVENTS: [(&str, &str); 9] = [
+                ("slots", "event=0x00,umask=0x4"),
+                ("topdown-retiring", "event=0x00,umask=0x80"),
+                ("topdown-bad-spec", "event=0x00,umask=0x81"),
+                ("topdown-fe-bound", "event=0x00,umask=0x82"),
+                ("topdown-be-bound", "event=0x00,umask=0x83"),
+                ("topdown-heavy-ops", "event=0x00,umask=0x84"),
+                ("topdown-br-mispredict", "event=0x00,umask=0x85"),
+                ("topdown-fetch-lat", "event=0x00,umask=0x86"),
+                ("topdown-mem-bound", "event=0x00,umask=0x87"),
+            ];
+            match self.name {
+                "icelake" => &EVENTS[..5],
+                "sapphire_rapids" | "granite_rapids" => &EVENTS,
+                _ => &[],
+            }
+        }
+    }
+
     /// The `intel_pmu_init` model switch (`boot_cpu_data.x86_vfm`).
     fn intel_model(family: u16, model: u16, version: u32) -> IntelModel {
         /// X86_CONFIG(.event=0x0e, .umask=0x01, .inv=1, .cmask=1).
@@ -6178,6 +6200,12 @@ pub(crate) mod perf_x86 {
                 );
             }
         }
+        // group_events_td, for the models with PERF_METRICS (td_is_visible).
+        if !topo.hybrid && caps.intel_cap & PERF_CAP_PERF_METRICS != 0 {
+            for &(name, text) in model.metric_events() {
+                add_text(&events_dir, name, format!("{text}\n"));
+            }
+        }
         let Some(attrs) = model.hybrid.filter(|_| topo.hybrid) else {
             return;
         };
@@ -6224,6 +6252,7 @@ pub(crate) mod perf_x86 {
             model: ident.model as u8,
             version: 0,
             events_maskl: 0,
+            perf_metrics: false,
         };
         for (id, name) in (0u64..).zip(GENERIC_EVENTS) {
             if let Ok(event) = resolve_hardware_on(model, CorePmu::Cpu, id) {

@@ -4408,7 +4408,9 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
   NUL-padded as Linux's `snprintf` return value leaves it).
 - `caps/`: `pmu_name` from the `intel_pmu_init` model switch (or its
   `generic_arch_v*` fallback) and `max_precise` (0: NARF has no PEBS).
-  Non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
+  A non-hybrid Ice Lake, Sapphire Rapids or Granite Rapids with
+  `PERF_CAP_METRICS` has `slots` and its `topdown-*` events (`group_events_td`).
+  Other non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
   and the PMU-root `freeze_on_smi` control are not published.
 - Non-Intel: `cpu` (`type` 4) as `amd_pmu_init` has it: `amd_format_attr`
   (`event` in `config:0-7,32-35`), the aliases of the family's

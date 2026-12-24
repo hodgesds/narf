@@ -2757,6 +2757,20 @@ mod perf_x86_layout {
         {
             return TestResult::Fail("AnyThread-deprecated PMU must use intel_arch_formats_attr");
         }
+        // Its topdown events are there with PERF_METRICS only.
+        let metrics = X86PmuIdent {
+            perf_capabilities: 1 << 15,
+            ..tigerlake
+        };
+        let with = layout(metrics, plain);
+        if read(&devices, &["cpu", "events"], "slots").is_some()
+            || read(&with, &["cpu", "events"], "slots").as_deref() != Some("event=0x00,umask=0x4\n")
+            || read(&with, &["cpu", "events"], "topdown-be-bound").as_deref()
+                != Some("event=0x00,umask=0x83\n")
+            || read(&with, &["cpu", "events"], "topdown-heavy-ops").is_some()
+        {
+            return TestResult::Fail("Ice Lake's topdown events");
+        }
         // Unknown v5 model with bus cycles marked unavailable (EBX bit 2):
         // generic_arch_v5+, and intel_arch_events_quirk hides bus-cycles.
         let unknown = X86PmuIdent {

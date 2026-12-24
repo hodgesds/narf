@@ -1299,6 +1299,7 @@ mod tests {
             model,
             version: 4,
             events_maskl: 0,
+            perf_metrics: false,
         };
         let amd = PmuModel {
             amd: true,
@@ -1306,6 +1307,7 @@ mod tests {
             model: 0x74,
             version: 0,
             events_maskl: 0,
+            perf_metrics: false,
         };
         let ok = PeriodLimit::of(model(0x1e), 0x00c0) == PeriodLimit::Min32
             && PeriodLimit::of(model(0x3c), 0x00c0) == PeriodLimit::Min32

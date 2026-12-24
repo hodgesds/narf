@@ -3809,7 +3809,9 @@ type is `EINVAL` (`validate_event`, checked on a CPU of that PMU; a busy PMU
 is not an error). `precise_ip` of a core event is `EOPNOTSUPP` without IBS (NARF
 has no PEBS); with it, cycles and micro-ops at the levels 1 and 2 become events of
 `ibs_op`, others `ENOENT` (`forward_event_to_ibs`). Software events and the arm64
-PMU take any level and sample as ever. A topdown metric
+PMU take any level and sample as ever. The slots and metric events are those of
+`cpu_core`, and of `cpu` on an Ice Lake, Sapphire Rapids or Granite Rapids whose
+IA32_PERF_CAPABILITIES has PERF_METRICS. A topdown metric
 event must not sample and needs a non-sampling `slots` group leader
 (`EINVAL`, `intel_pmu_hw_config`). A topdown group reads TOPDOWN.SLOTS and
 PERF_METRICS once per fold and adds each event's value relative to the saved
