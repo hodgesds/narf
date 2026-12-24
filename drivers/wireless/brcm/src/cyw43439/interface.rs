@@ -640,9 +640,10 @@ impl<R: Fullmac + 'static> Device<R> {
         }
     }
 
-    /// Frames drained from the runtime per `step`, both on the live path
-    /// and while closing (Linux `NAPI_POLL_WEIGHT`; Linux errors on any
-    /// weight above 64 since commit `82dc3c63`, so never raise this).
+    /// Frames delivered from the runtime per `step` (Linux
+    /// `NAPI_POLL_WEIGHT`; Linux errors on any weight above 64 since commit
+    /// `82dc3c63`, so never raise this). A closing step delivers nothing and
+    /// discards the whole bounded queue instead.
     const RX_STEP_BUDGET: usize = 64;
 
     fn step(&self) -> Vec<Received> {
@@ -657,11 +658,7 @@ impl<R: Fullmac + 'static> Device<R> {
                 self.power_save.store(2, Ordering::Release);
             }
             state.clear_transmit();
-            for _ in 0..Self::RX_STEP_BUDGET {
-                if state.station.runtime.pop_data().is_none() {
-                    break;
-                }
-            }
+            while state.station.runtime.pop_data().is_some() {}
             self.link(None);
             return Vec::new();
         }
