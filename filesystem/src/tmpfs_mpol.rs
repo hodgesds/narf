@@ -148,7 +148,6 @@ pub(crate) fn show(policy: RangePolicy) -> String {
 mod tests {
     use super::*;
     use crate::{FsInstance, TmpFs};
-    use core::future::Future;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_tmpfs_mpol_parses_as_linux() -> TestResult {

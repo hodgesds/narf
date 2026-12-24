@@ -12362,7 +12362,6 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     }
     let task = current_task_id();
     let policy = resolve_policy(task, va);
-    let allowed = narf_scheduler::task_mems_allowed(task);
     let targets = mpol_effective_nodemask(policy, online_mems_allowed(task));
     let cpu = narf_lib::percpu::current_cpu() as u32;
     let local = numa_node_for_cpu(cpu) as usize;
