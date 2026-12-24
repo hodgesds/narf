@@ -132,16 +132,74 @@ fn target_is_non_dir(path: &str) -> bool {
 ///
 /// The path is all that is returned. The mount table is keyed by it, and is to be
 /// asked what is there now, not where the walk ended.
-fn walk_mount_path(name: &str) -> Result<alloc::string::String, i64> {
+fn walk_mount_path(name: &str, end: MountEnd) -> Result<alloc::string::String, i64> {
     let task = current_task_id();
-    if let Some(landed) = walk_fd_link(task, name)? {
-        return Ok(landed.into_path());
-    }
     let walked = walk_path(task, name, WalkStart::default())?;
-    if walked.starts_with("/proc/") {
+    let is_fd_link = matches!(walked.link_at_end(), Some((_, OpenLink::Fd(_))));
+    if walked.starts_with("/proc/") && walked.is_in_procfs() && !is_fd_link {
         return Ok(walked.into_path());
     }
-    Ok(walked.follow()?.into_path())
+    match end {
+        MountEnd::Source => Ok(walked.follow()?.into_path()),
+        MountEnd::Point => mount_point_of(walked),
+        MountEnd::Mounted => {
+            let followed = walked.follow_to_open_file(false)?;
+            if open_file_at(&followed).is_none() {
+                return Ok(followed.into_path());
+            }
+            // `may_mount`, then `path_mounted`: no name leads to the file, so it is
+            // the root of no mount that the table has.
+            Err(if mount_admin(task) { -EINVAL } else { -EPERM })
+        }
+    }
+}
+
+/// The flags of `mount(2)` without the legacy magic number, which has bits of others.
+fn without_magic(flags: u64) -> u64 {
+    if flags & MS_MGC_MSK == MS_MGC_VAL {
+        flags & !MS_MGC_MSK
+    } else {
+        flags
+    }
+}
+
+/// Whether `mount(2)` with `flags` changes the mount that is at the target.
+fn changes_mount(flags: u64) -> bool {
+    flags & MS_REMOUNT != 0 || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0)
+}
+
+/// What a path given to `mount(2)` is to be.
+#[derive(Clone, Copy)]
+enum MountEnd {
+    Source,
+    /// What the new mount goes on.
+    Point,
+    /// The mount that is changed.
+    Mounted,
+}
+
+/// Where a mount on what `walked` leads to goes, in host coordinates. A mount on a
+/// file that has one already goes on top of that (`lock_mount`), so the name of an
+/// open file will do while only that covers it. Errors are negative errnos.
+///
+/// LINUX-GAP: `ENOENT` if a mount on a directory above covers the file.
+pub(crate) fn mount_point_of(walked: CheckedPath) -> Result<alloc::string::String, i64> {
+    let followed = walked.follow_to_open_file(false)?;
+    let is_here = |id| {
+        match current_mount_namespace() {
+            Some(ns) => ns.mount_by_id(id),
+            None => narf_filesystem::registry().mount_by_id(id),
+        }
+        .is_some()
+    };
+    let covered = open_file_at(&followed)
+        .and_then(|(_, opened)| opened.name())
+        .filter(|name| name.leads_there() && name.mount_id.is_some_and(is_here))
+        .filter(|name| table_mount_identity_at(&name.path).is_some_and(|(_, is_root)| is_root));
+    match covered {
+        Some(name) => Ok(alloc::string::String::from(&*name.path)),
+        None => Ok(followed.with_a_name()?.into_path()),
+    }
 }
 
 /// `graft_tree`'s `d_is_dir(mountpoint) != d_is_dir(mnt_root)` for a bind,
@@ -353,7 +411,12 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // `chdir("/tmp"); mkdir("newroot"); mount("newroot", "newroot", NULL,
     // MS_BIND | MS_REC, NULL)` — and treating "newroot" as "/newroot" made
     // that -ENOENT.
-    let target = match walk_mount_path(&target_raw) {
+    let end = if changes_mount(without_magic(args.arg3)) {
+        MountEnd::Mounted
+    } else {
+        MountEnd::Point
+    };
+    let target = match walk_mount_path(&target_raw, end) {
         Ok(target) => target,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -379,12 +442,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // `path_mount` then discards the legacy mount magic before any flag is
     // read, and rejects MS_NOUSER — the in-kernel-only bit that marks a
     // mount userspace may not request.
-    let flags = args.arg3;
-    let flags = if flags & MS_MGC_MSK == MS_MGC_VAL {
-        flags & !MS_MGC_MSK
-    } else {
-        flags
-    };
+    let flags = without_magic(args.arg3);
     if flags & MS_NOUSER != 0 {
         ctx.set_return(einval);
         return;
@@ -437,12 +495,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // or a label and is left as given. A remount and a change of propagation
     // look at none.
     const SOURCE_IS_PATH: u64 = (1 << 12) | (1 << 13); // MS_BIND | MS_MOVE
-    let source_unused = flags & MS_REMOUNT != 0
-        || (flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_REMOUNT) == 0);
+    let source_unused = changes_mount(flags);
     let source_resolved = if !source_unused
         && (source.starts_with('/') || (!source.is_empty() && flags & SOURCE_IS_PATH != 0))
     {
-        match walk_mount_path(&source) {
+        match walk_mount_path(&source, MountEnd::Source) {
             Ok(source) => source,
             // A label may look like a path that leads nowhere.
             Err(_)

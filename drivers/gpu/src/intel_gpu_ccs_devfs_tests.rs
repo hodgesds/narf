@@ -5,7 +5,7 @@
 //! Real primary/render node lifetime coverage for client-free reconfiguration.
 
 use super::*;
-use crate::drm_devfs_bridge::{BochsCard, DriCardFile, DriDir, IntelGpuCard};
+use crate::drm_devfs_bridge::{open_node, BochsCard, DriCardFile, DriDir, IntelGpuCard};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DirOps, FileOps};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -21,11 +21,21 @@ fn register(device: u16) -> u32 {
 }
 
 fn primary(index: u32) -> Option<Arc<dyn FileOps>> {
-    DriDir.lookup(&format!("card{index}"))
+    DriDir.lookup(&format!("card{index}")).and_then(open_node)
 }
 
 fn render(index: u32) -> Option<Arc<dyn FileOps>> {
-    DriDir.lookup(&format!("renderD{}", index + 128))
+    DriDir
+        .lookup(&format!("renderD{}", index + 128))
+        .and_then(open_node)
+}
+
+/// What `open(2)` of both nodes of `index` answers when it is refused.
+fn refused(index: u32) -> Option<FsError> {
+    let open = |name: String| DriDir.lookup(&name)?.open_instance_checked(true).err();
+    let card = open(format!("card{index}"));
+    assert_eq!(card, open(format!("renderD{}", index + 128)));
+    card
 }
 
 fn smoke_ccs_devfs_pre_backend_opens_and_final_file_reference_exclude_reset() -> TestResult {
@@ -52,20 +62,29 @@ fn smoke_ccs_devfs_pre_backend_opens_and_final_file_reference_exclude_reset() ->
     drop(retained_file);
     assert_eq!(control.gate.0.lock().count, 0);
     control.enqueue(2).unwrap();
-    assert!(primary(index).is_none());
-    assert!(render(index).is_none());
+    // The change will end: an open waits for it.
+    assert_eq!(refused(index), Some(FsError::WouldBlock));
     assert_eq!(control.gate.0.lock().count, 0);
     // Cancellation alone does not reopen admission. Only the owner's next
     // verified publication may clear it; no reset is simulated by fd drop.
+    // The owner recovers, so an open waits for that too, until it gives up.
     control.close();
-    assert!(primary(index).is_none());
-    assert!(render(index).is_none());
+    assert_eq!(refused(index), Some(FsError::WouldBlock));
+    owner_failed(index, true);
+    assert_eq!(refused(index), Some(FsError::Busy));
+    owner_failed(index, false);
+    assert_eq!(refused(index), Some(FsError::WouldBlock));
     control.publish(12, (0xf, 1)).unwrap();
     let reopened_card = primary(index).unwrap();
     let reopened_render = render(index).unwrap();
     assert_eq!(control.gate.0.lock().count, 2);
     drop((reopened_card, reopened_render));
     assert_eq!(control.gate.0.lock().count, 0);
+    // The reset at the start of a card closes the same gate and ends too.
+    let takeover = takeover_clients(index).unwrap();
+    assert_eq!(refused(index), Some(FsError::WouldBlock));
+    takeover.release();
+    assert!(primary(index).is_some());
     TestResult::Pass
 }
 kernel_test_in!(

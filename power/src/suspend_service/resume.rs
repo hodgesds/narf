@@ -162,6 +162,12 @@ impl VerifiedResume {
         self.trusted.claims().policy
     }
 
+    /// The SMS epoch the image was sealed in, authenticated: its keys are
+    /// derived from it.
+    pub fn sms_epoch(&self) -> u64 {
+        self.trusted.claims().sms_epoch
+    }
+
     /// Authenticated plaintext length of the frozen image.
     pub fn image_len(&self) -> u64 {
         self.trusted.image_len()

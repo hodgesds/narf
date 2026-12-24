@@ -1143,10 +1143,18 @@ also consult upstream Linux GPL sources.
   accumulation reaches the negotiated `dwMaxVideoFrameSize` —
   buffer-fullness completion, the fallback §2.4.3.7 names
   explicitly. That same negotiated size caps accumulation in every
-  mode (a push past it is clamped, the frame completes at the bound,
-  excess bytes are dropped and counted), so no stream can grow the
-  buffer unbounded. The pump derives the config from the negotiated
-  control retained on the device record at activation
+  mode: a segment ends there, and any other frame that has more is
+  dropped as a whole, with all that the camera still sends of it (up to
+  an EOF or the next FID). An EOF with nothing before it ends no frame.
+  So no stream can grow the buffer unbounded. The camera chooses that
+  size, so `uvc::negotiate::negotiated_frame_limit` holds it to
+  `MAX_FRAME_BYTES` (64 MiB) and an uncompressed format to the length
+  of its picture, as `uvc_fixup_video_ctrl` does. Where a compressed
+  format has 0 there, the frame descriptor's `dwMaxVideoFrameBufferSize`
+  stands in. V4L2's `sizeimage` for a compressed format is that value,
+  or two bytes a pixel if that is more. A frame there is no memory for
+  is dropped. The pump derives the config from the negotiated control
+  retained on the device record at activation
   (`UvcDevice::negotiated`); a stream-based format is recognised
   from the retained format table (`VS_FORMAT_STREAM_BASED`
   descriptors are parsed into `PixelFmt::StreamBased` with no frame
@@ -1726,6 +1734,11 @@ the USB download itself remains a target-silicon gate.
   whose READ CAPACITY(10) saturates at 0xFFFFFFFF escalates to READ
   CAPACITY(16); LUNs past 2 TiB use the 16-byte READ(16) / WRITE(16)
   command forms with 64-bit LBAs throughout the driver and adapter.
+  A LUN's blocks are 512, 1024, 2048 or 4096 bytes, over BOT and UAS
+  alike; zero stands for 512, and a LUN that reports any other size is
+  a disk of no size that only `/dev/sg*` reaches (`sd_read_capacity`).
+  A LUN that saturates READ CAPACITY(10) and refuses READ CAPACITY(16)
+  has 0xFFFFFFFF for its last block.
   The driver's read/write entry points chunk arbitrary-size requests
   internally into sequential BOT commands of at most 4 KiB (also at
   most eight logical blocks), so no caller has to split; the
@@ -1823,12 +1836,21 @@ the USB download itself remains a target-silicon gate.
   a pure, ordered control-transfer plan executed against the xHCI:
   SET_CONFIGURATION, per-stream SET_INTERFACE alt selection,
   sampling-frequency SET_CUR (v1 endpoint control; v2 clock entity,
-  RANGE-resolved), and FeatureUnit GET_MIN/MAX/RES + SET_CUR
-  volume/mute. For UAC2, when the resolved clock source is reached
+  RANGE-resolved), and FeatureUnit GET_MIN/MAX/RES (v2: one RANGE) +
+  SET_CUR volume/mute. The volume set is 0 dB, or what the range has
+  nearest to it. A device that refuses its rate, volume or mute binds
+  all the same; a refused rate is sent again by the first prepare, which
+  reports the error. For UAC2, when the resolved clock source is reached
   through a clock selector, bind first reads the selector's current
   pin (GET_CUR on the selector control, §5.2.5.2.1) and switches it
   to the resolved source's pin (SET_CUR, issued only when the pin
   differs; skipped for single-pin selectors and absent controls).
+  A UAC1 endpoint is programmed a rate only if a whole CS_ENDPOINT
+  descriptor (7 bytes) says that it has the control, or the device is
+  one of those that Linux knows to say it wrongly. A UAC2 Feature Unit
+  control is used only if both its bits say that it can be programmed. A
+  Feature Unit volume whose maximum is not above its minimum is no control: it is
+  neither programmed nor surfaced (`__build_feature_ctl`).
   MIXER_UNIT descriptors decode in both revisions (per-input-channel
   × output-channel programmable-gain matrix, MCN-addressed) and
   SELECTOR_UNIT descriptors decode alongside them; the topology walk
