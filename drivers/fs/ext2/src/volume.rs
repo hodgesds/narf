@@ -385,7 +385,11 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// into memory only, an error under a read-only error policy, or a
     /// remount read-only. Cleared only by a remount read-write that passes
     /// the gate again.
-    read_only: core::sync::atomic::AtomicBool,
+    pub(crate) read_only: core::sync::atomic::AtomicBool,
+    /// `EXT4_FLAGS_SHUTDOWN`: an error stopped a mount that was writing,
+    /// and what it had not written is lost. Never cleared. Set before
+    /// `read_only`.
+    pub(crate) shut_down: core::sync::atomic::AtomicBool,
     /// The freeze/quiesce state of a remount read-only in progress (and,
     /// once it lands, of the read-only mount it leaves): new writers are
     /// refused at [`Self::lock_inode_updates`] while writeback, sync, the
@@ -423,7 +427,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     mount_state: u16,
     /// An error was recorded during this mount (`EXT4_ERROR_FS` then
     /// survives the clean unmount).
-    errors_seen: core::sync::atomic::AtomicBool,
+    pub(crate) errors_seen: core::sync::atomic::AtomicBool,
     /// The superblock says "not clean" because this mount wrote it so.
     dirty_marked: core::sync::atomic::AtomicBool,
     /// The journal, when the filesystem has one and it was loaded
@@ -1053,6 +1057,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             allocation_lock: Mutex::new(()),
             root_inode: IrqSafeSpinLock::new(None),
             read_only: core::sync::atomic::AtomicBool::new(read_only),
+            shut_down: core::sync::atomic::AtomicBool::new(false),
             frozen: core::sync::atomic::AtomicBool::new(false),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
@@ -1519,6 +1524,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.journaling() {
             return self.journal_write(byte_off, src).await;
         }
+        // Not journaling since the journal aborted: nothing goes in place.
+        self.check_not_aborted()?;
         self.write_direct(byte_off, src, false).await
     }
 
@@ -2149,8 +2156,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Directory metadata is write-through. Complete deferred inode teardown
     /// before flushing the device, and preserve a failed flush as an error.
     pub(crate) async fn sync_metadata(&self) -> Result<(), FsError> {
+        self.check_not_aborted()?;
         if self.is_read_only() {
-            return Ok(());
+            return self.check_not_aborted();
         }
         self.prewrite_ordered().await;
         let update = self.inode_update_lock.lock().await;
@@ -2168,8 +2176,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// (`sync_inodes_sb`), then `ext4_sync_fs`. A data write that failed is
     /// reported here once, as Linux's `syncfs` reports `s_wb_err`.
     pub(crate) async fn sync_filesystem(&self) -> Result<(), FsError> {
+        self.check_not_aborted()?;
         if self.is_read_only() {
-            return Ok(());
+            return self.check_not_aborted();
         }
         writeback::writeback_inodes_sb(&self.bdi, WbReason::Sync).await;
         writeback::sync_inodes_sb(&self.bdi).await;

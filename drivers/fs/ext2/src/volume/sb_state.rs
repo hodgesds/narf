@@ -497,8 +497,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Remount read-write: the gate again, over the superblock as it is on
     /// the device now, then [`Self::setup_super`].
     pub(crate) async fn remount_read_write(&self) -> Result<(), FsError> {
+        // `__ext4_remount` after `ext4_forced_shutdown`: EROFS.
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(FsError::ReadOnly);
+        }
         if !self.is_read_only() {
             return Ok(());
+        }
+        // An error found while the mount wrote nothing is not on disk for
+        // the gate below to see, and `root-rw` asks for e2fsck after any.
+        if self.errors_seen.load(Ordering::Acquire) && self.profile == GateProfile::RootRw {
+            return Err(FsError::ReadOnly);
         }
         if self.device.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -586,7 +595,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // failed operation's partial changes are never committed.
         let policy = self.errors_policy();
         let stops = self.profile == GateProfile::RootRw || policy != ErrorsPolicy::Continue;
-        if stops {
+        // Not on a mount that writes nothing already (`!sb_rdonly`): it has
+        // nothing to lose, and keeps syncing.
+        if stops && !self.is_read_only() {
+            self.shut_down.store(true, Ordering::Release);
             self.journal_abort();
         }
         if !self.is_read_only() {

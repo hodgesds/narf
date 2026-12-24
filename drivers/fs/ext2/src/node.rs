@@ -1575,6 +1575,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     fn fsync_range<'a>(&'a self, start: u64, end: u64, data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
             use core::sync::atomic::Ordering;
+            self.volume.check_not_aborted()?;
             writeback::filemap_write_and_wait_range(&self.wb, start, end).await?;
             let regular = self.cached_inode().is_some_and(|inode| inode.is_regular());
             if !self.volume.journaling() || !regular {

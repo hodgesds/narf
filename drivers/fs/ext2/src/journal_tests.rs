@@ -1435,6 +1435,135 @@ kernel_test_in!(
     smoke_ext4_errors_remount_ro_option_stops_writes
 );
 
+/// Once an error has aborted the journal, what the lost transaction held is
+/// not on disk and never will be: `fsync` and `syncfs` answer EIO, for a file
+/// and for a directory, although the mount is read-only by then. A mount
+/// that was read-only all along still syncs.
+fn smoke_ext4_sync_after_journal_abort_is_eio() -> TestResult {
+    let Some((device, volume)) = journaled_rw_volume() else {
+        return TestResult::Fail("mount failed");
+    };
+    if run(volume.reconfigure_sb_async(0, 0, "errors=remount-ro")).is_err() {
+        return TestResult::Fail("remount failed");
+    }
+    let root = volume.root();
+    let Ok(file) = run(root.create("lost")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(file.write(0, b"never committed")).is_err() {
+        return TestResult::Fail("write failed");
+    }
+    run(volume.fs_error(crate::volume::sb_state::ErrorSite {
+        func: "smoke_test",
+        ino: 0,
+        block: 0,
+        errno: narf_lib::errno::EIO,
+    }));
+    if !volume.is_read_only() {
+        return TestResult::Fail("errors=remount-ro must stop writes");
+    }
+    // An operation still under way when the journal aborted must not go on
+    // in place, past the log.
+    volume
+        .read_only
+        .store(false, core::sync::atomic::Ordering::Release);
+    let in_place = run(volume.write_block(120, &[0xA5; FS_BS]));
+    volume
+        .read_only
+        .store(true, core::sync::atomic::Ordering::Release);
+    if in_place.is_ok() || device.snapshot()[120 * FS_BS] == 0xA5 {
+        return TestResult::Fail("metadata was written in place after the abort");
+    }
+    let results = [
+        run(file.fsync(false)),
+        run(file.fsync(true)),
+        run(file.syncfs()),
+        run(root.fsync(false)),
+        run(root.syncfs()),
+    ];
+    if results != [Err(FsError::Io(BlockError::IOError)); 5] {
+        return TestResult::Fail("a sync after the journal aborted reported success");
+    }
+    if run(volume.reconfigure_sb_async(0, 1, "")) != Err(FsError::ReadOnly) {
+        return TestResult::Fail("a mount that lost writes must not be writable again");
+    }
+    // Without a journal the lost writes are pages never written. An error
+    // after `remount,ro`, or on a mount that was read-only from the start,
+    // finds nothing unwritten.
+    let error = crate::volume::sb_state::ErrorSite {
+        func: "smoke_test",
+        ino: 0,
+        block: 0,
+        errno: narf_lib::errno::EIO,
+    };
+    for (remounted_ro, want) in [
+        (false, Err(FsError::Io(BlockError::IOError))),
+        (true, Ok(())),
+    ] {
+        let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+        put_le32(&mut image, 1024 + 92, 0); // no HAS_JOURNAL
+        let device = RamBlockDevice::from_image(512, image);
+        let Ok(volume) = run(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+            return TestResult::Fail("mount without a journal failed");
+        };
+        if run(volume.reconfigure_sb_async(0, 0, "errors=remount-ro")).is_err()
+            || (remounted_ro && run(volume.remount_read_only()).is_err())
+        {
+            return TestResult::Fail("remount failed");
+        }
+        run(volume.fs_error(error));
+        if run(volume.root().syncfs()) != want {
+            return TestResult::Fail("syncfs after an error got a journal-less mount wrong");
+        }
+        let writable = run(volume.reconfigure_sb_async(0, 1, ""));
+        if writable.is_ok() != remounted_ro {
+            return TestResult::Fail("remount,rw after an error got a journal-less mount wrong");
+        }
+    }
+    let device = RamBlockDevice::from_image(512, ext3_image(false, 1, 0x8000 | 0o600));
+    match run(Ext2Volume::mount_read_only(device, DomainId::DRIVER_0)) {
+        Ok(volume) if run(volume.root().syncfs()) == Ok(()) => TestResult::Pass,
+        _ => TestResult::Fail("syncfs on a healthy read-only mount must succeed"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_sync_after_journal_abort_is_eio
+);
+
+/// `narf.disks=root-rw` wants e2fsck after any error before it writes: also
+/// one found while the mount was read-only, which is not on disk. A mount
+/// that is still writable is not refused a remount for one.
+fn smoke_ext4_root_rw_remount_after_an_error() -> TestResult {
+    use core::sync::atomic::Ordering;
+    use narf_block::disk_policy::{self, DiskPolicy};
+    let mut image = ext3_image(false, 1, 0x8000 | 0o600);
+    empty_log(&mut image);
+    disk_policy::__set_policy_for_test(Some(DiskPolicy::RootRw));
+    let device = RamBlockDevice::from_image(512, image);
+    let result = (|| {
+        let volume = run(Ext2Volume::mount(device, DomainId::DRIVER_0)).ok()?;
+        let read_only = |ro: u64| run(volume.reconfigure_sb_async(ro, 1, ""));
+        let clean = read_only(1).and_then(|()| read_only(0));
+        volume.errors_seen.store(true, Ordering::Release);
+        let writable = read_only(0);
+        volume.errors_seen.store(false, Ordering::Release);
+        read_only(1).ok()?;
+        volume.errors_seen.store(true, Ordering::Release);
+        Some((clean, writable, read_only(0)))
+    })();
+    disk_policy::__set_policy_for_test(None);
+    match result {
+        Some((Ok(()), Ok(()), Err(FsError::ReadOnly))) => TestResult::Pass,
+        Some(_) => TestResult::Fail("root-rw answered a remount after an error wrongly"),
+        None => TestResult::Fail("mount or remount read-only failed"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_root_rw_remount_after_an_error
+);
+
 // ── The orphan list at mount (`ext4_orphan_cleanup`) ────────────────
 
 /// [`ext3_image`] with its log empty plus inode 11: a regular file whose last
