@@ -2148,6 +2148,10 @@ process is the process's: its parent, or the tracer of any of its threads under
 that thread's id, takes it once with `WCONTINUED`; SIGCHLD tells only the parent
 and the leader's tracer, as on Linux. `PTRACE_DETACH` resumes it
 with the signal in `data`, which must be 0 to 64 (`EIO`).
+Lock order: `TASKLIST`, then the reports of stops and continues that wait for a
+parent (`PENDING_STOPCONT`), the ptrace registry (`PTRACE_STATE`), the stop lock
+of the process (`siglock`), and the sets of pending signals. A report is made,
+or taken back, and a thread is woken, only after the registry is unlocked.
 `PTRACE_GETSIGMASK` and `PTRACE_SETSIGMASK` take the size of a sigset, 8, in
 `addr` (`EINVAL`). A thread in sigsuspend, ppoll and the like shows the mask that
 it goes back to, and a new mask, without SIGKILL and SIGSTOP, replaces that one.
