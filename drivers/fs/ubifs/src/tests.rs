@@ -773,3 +773,24 @@ fn smoke_ubifs_auto_resize_and_sources() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_auto_resize_and_sources);
+
+/// A zstd frame says how much history its decoder must keep. UBIFS decodes
+/// what RFC 8878 asks every decoder to support, 8 MiB, and refuses more.
+fn smoke_ubifs_zstd_window_is_limited() -> TestResult {
+    // Magic, a frame descriptor without content size, the window descriptor
+    // (exponent - 10, then 3 bits of mantissa), and one last RLE block of
+    // eight bytes.
+    let decode = |window: u8| {
+        crate::compr::decompress(
+            UBIFS_COMPR_ZSTD,
+            &[0x28, 0xB5, 0x2F, 0xFD, 0, window, 0x43, 0, 0, b'n'],
+            4096,
+        )
+    };
+    kt_assert_eq!(decode(2 << 3), Ok(b"nnnnnnnn".to_vec()));
+    for window in [(13 << 3) | 1, 16 << 3, 0xFF] {
+        kt_assert_eq!(decode(window), Err(FsError::InvalidData));
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_zstd_window_is_limited);

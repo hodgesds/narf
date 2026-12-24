@@ -1379,6 +1379,124 @@ kernel_test_in!(
     smoke_btrfs_rw_gate_refuses_a_log_with_an_extref
 );
 
+/// Whether the read-write gate would replay the log `device` names, asked
+/// of the device as a crash now would leave it.
+fn gate_admits(device: &Arc<WritableSparseDevice>) -> Result<bool, &'static str> {
+    let image = crash_image(device);
+    let probe = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
+    poll_once(crate::write::log_replay::replayable(&probe)).ok_or("the gate did not finish")
+}
+
+/// The read-write gate refuses a log naming a data extent that cannot be
+/// one: not whole sectors, or longer than its chunk. The size of the extent
+/// does not decide how long that takes.
+fn gate_refuses_a_log_with_an_impossible_extent() -> Result<(), &'static str> {
+    // `disk_bytenr` and `disk_num_bytes` of a `btrfs_file_extent_item`.
+    const DISK_BYTENR: usize = 21;
+    const DISK_NUM_BYTES: usize = 29;
+
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "extents.bin")?;
+    put(&file, 0, &pattern(8192, 3))?;
+    sync(&vol)?;
+    let (fs_root, _) = vol.fs_tree_root();
+    let key = BtrfsKey::new(file.ino(), format::INODE_ITEM_KEY, 0);
+    let inode = poll_once(btree::find_item(&*vol, fs_root, &key))
+        .and_then(|r| r.ok())
+        .flatten()
+        .ok_or("inode item missing")?;
+    let (extent_key, extent) = poll_once(btree::collect_for(
+        &*vol,
+        fs_root,
+        file.ino(),
+        format::EXTENT_DATA_KEY,
+    ))
+    .and_then(|r| r.ok())
+    .and_then(|items| items.into_iter().next())
+    .ok_or("the file has no extent item")?;
+    let bytenr = format::le64(&extent, DISK_BYTENR).map_err(|_| "extent item short")?;
+    let len = format::le64(&extent, DISK_NUM_BYTES).map_err(|_| "extent item short")?;
+
+    for (bytenr, len, admitted) in [
+        (bytenr, len, true),
+        (bytenr, 1 << 62, false),
+        (bytenr, u64::MAX, false),
+        (bytenr + 1, len, false),
+        (u64::MAX - 4095, 4096, false),
+    ] {
+        let mut body = extent.clone();
+        body[DISK_BYTENR..DISK_BYTENR + 8].copy_from_slice(&bytenr.to_le_bytes());
+        body[DISK_NUM_BYTES..DISK_NUM_BYTES + 8].copy_from_slice(&len.to_le_bytes());
+        if !matches!(
+            poll_once(crate::write::write_log(
+                &vol,
+                &[(key, inode.clone()), (extent_key, body)]
+            )),
+            Some(Ok(()))
+        ) {
+            return Err("write_log failed");
+        }
+        if gate_admits(&device)? != admitted {
+            return Err("the gate misjudged a logged data extent");
+        }
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_rw_gate_refuses_a_log_with_an_impossible_extent() -> TestResult {
+    test(gate_refuses_a_log_with_an_impossible_extent())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_rw_gate_refuses_a_log_with_an_impossible_extent
+);
+
+/// The read-write gate refuses a log tree with a block that is its own
+/// child, and finishes.
+fn gate_refuses_a_log_tree_with_a_loop() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "looped.bin")?;
+    put(&file, 0, b"committed")?;
+    sync(&vol)?;
+    put(&file, 0, b"fsynced!!")?;
+    fsync(&file)?;
+    if !gate_admits(&device)? {
+        return Err("a log written by fsync is not judged replayable");
+    }
+
+    // The log-root tree's leaf becomes a node at level 1 whose one pointer,
+    // under the leaf's first key, names the node itself.
+    let addr = log_root(&device);
+    let mut node = poll_once(vol.read_node(addr))
+        .and_then(|r| r.ok())
+        .ok_or("the log root did not read")?;
+    let gen = format::le64(&node, 80).map_err(|_| "node header short")?;
+    node[96..100].copy_from_slice(&1u32.to_le_bytes()); // nritems
+    node[100] = 1; // level
+    let pointer = btree::HEADER_SIZE + 17; // past the key
+    node[pointer..pointer + 8].copy_from_slice(&addr.to_le_bytes());
+    node[pointer + 8..pointer + 16].copy_from_slice(&gen.to_le_bytes());
+    crate::write::stamp_node(&mut node, addr, gen, vol.csum_type())
+        .map_err(|_| "the node was not stamped")?;
+    if !matches!(poll_once(vol.write_node(addr, &node)), Some(Ok(()))) {
+        return Err("the node was not written");
+    }
+    if gate_admits(&device)? {
+        return Err("a log tree with a loop is judged replayable");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_rw_gate_refuses_a_log_tree_with_a_loop() -> TestResult {
+    test(gate_refuses_a_log_tree_with_a_loop())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_rw_gate_refuses_a_log_tree_with_a_loop
+);
+
 /// `commit=N` sets the interval the commit timer reads each tick, from
 /// the 30-second default.
 fn commit_option_sets_the_interval() -> Result<(), &'static str> {
