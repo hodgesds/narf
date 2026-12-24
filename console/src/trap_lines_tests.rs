@@ -58,11 +58,11 @@ fn smoke_console_panic_and_trap_text_print_without_the_lock() -> TestResult {
     let panicking = timed(|| {
         let _held = lock_console();
         CONSOLE_OWNER.store(usize::MAX, Ordering::Release);
-        panicking::__test_set_panic_cpu(Some(narf_lib::percpu::current_cpu()));
+        narf_lib::panic_cpu::__test_set_panic_cpu(Some(narf_lib::percpu::current_cpu()));
         trap_sink("console-test: trap text while panicking\n");
         // What the panic path calls may print with the ordinary writer.
         write_console_level(0, "console-test: ordinary text while panicking\n");
-        panicking::__test_set_panic_cpu(None);
+        narf_lib::panic_cpu::__test_set_panic_cpu(None);
     });
     let (stalled, after_stall, expired) = {
         let _held = lock_console();

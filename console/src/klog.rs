@@ -535,6 +535,18 @@ impl Store {
         Some(len)
     }
 
+    /// The first record at or after `seq` as a console prints it, cut at the
+    /// end of `buf`: the number of the record after it, and its length.
+    fn replay_record(&self, seq: u64, buf: &mut [u8]) -> Option<(u64, usize)> {
+        let (seq, d) = self.read_valid(seq)?;
+        let mut pfx = [0u8; 48];
+        let len = syslog_prefix(&d, &mut pfx);
+        // The priority in front, `<6>`, is for syslog only.
+        let from = pfx[..len].iter().position(|&b| b == b'[').unwrap_or(0);
+        let len = print_lines_into(&pfx[from..len], self.rec_text(&d), buf);
+        Some((seq + 1, len))
+    }
+
     /// `SYSLOG_ACTION_SIZE_UNREAD` (from a reader, not `/proc/kmsg`).
     fn syslog_size_unread(&mut self) -> usize {
         let Some((seq, _)) = self.read_valid(self.syslog_seq) else {
@@ -817,9 +829,14 @@ fn record_print_text(d: &Desc, text: &[u8], w: &mut Bounded) {
 fn print_text_into(d: &Desc, text: &[u8], out: &mut [u8]) -> usize {
     let mut pfx = [0u8; 48];
     let prefix_len = syslog_prefix(d, &mut pfx);
+    print_lines_into(&pfx[..prefix_len], text, out)
+}
+
+/// Every line of `text` after `prefix`, into `out`, cut at its end.
+fn print_lines_into(prefix: &[u8], text: &[u8], out: &mut [u8]) -> usize {
     let mut at = 0;
     for line in text.split(|&b| b == b'\n') {
-        for part in [&pfx[..prefix_len], line, &b"\n"[..]] {
+        for part in [prefix, line, &b"\n"[..]] {
             let n = part.len().min(out.len() - at);
             out[at..at + n].copy_from_slice(&part[..n]);
             at += n;
@@ -1119,6 +1136,12 @@ pub fn kmsg_dump_rewind() -> KmsgDumpIter {
 /// length, or `None` when no record is left. Does not allocate.
 pub fn kmsg_dump_get_buffer(iter: &mut KmsgDumpIter, buf: &mut [u8]) -> Option<usize> {
     with_store(|s| s.dump_get_buffer(iter, buf)).flatten()
+}
+
+/// The first record at or after `seq` for a console replay, cut at the end of
+/// `buf`: where to go on, and its length. `None` past the newest record.
+pub(crate) fn replay_record(seq: u64, buf: &mut [u8]) -> Option<(u64, usize)> {
+    with_store(|s| s.replay_record(seq, buf)).flatten()
 }
 
 /// Store one complete message from userspace (`/dev/kmsg` write) with an
@@ -1513,6 +1536,38 @@ pub fn console_loglevel() -> u32 {
 
 pub fn set_console_loglevel(level: u32) {
     CONSOLE_LOGLEVEL.store(level, Ordering::Relaxed);
+}
+
+/// `CONSOLE_LOGLEVEL_MOTORMOUTH`: every message reaches the console.
+const CONSOLE_LOGLEVEL_MOTORMOUTH: u32 = 15;
+
+/// `printk.console_no_auto_verbose`
+static NO_AUTO_VERBOSE: AtomicBool = AtomicBool::new(false);
+
+pub fn console_no_auto_verbose() -> bool {
+    NO_AUTO_VERBOSE.load(Ordering::Relaxed)
+}
+
+pub fn set_console_no_auto_verbose(on: bool) {
+    NO_AUTO_VERBOSE.store(on, Ordering::Relaxed);
+}
+
+/// `console_verbose`: the kernel is dying, so `quiet` and `loglevel=` no longer
+/// hide anything from the console.
+pub(crate) fn console_verbose() {
+    set_console_loglevel(verbose_loglevel(
+        console_loglevel(),
+        console_no_auto_verbose(),
+    ));
+}
+
+/// The loglevel [`console_verbose`] sets. 0 is a console switched off.
+fn verbose_loglevel(now: u32, no_auto_verbose: bool) -> u32 {
+    if now == 0 || no_auto_verbose {
+        now
+    } else {
+        CONSOLE_LOGLEVEL_MOTORMOUTH
+    }
 }
 
 /// Linux printk rule: a message reaches the physical console when its

@@ -105,12 +105,21 @@ pub enum PersistFlush<'a> { Panic(&'a str), Transition }
 pub type PersistHook = fn(PersistFlush<'_>);
 pub fn set_persist_hook(hook: PersistHook);
 pub fn run_persist_hook(why: PersistFlush<'_>);
-// panic=, oops=panic, sysctl.kernel.panic[_on_oops]=
-pub struct PanicParams { pub timeout: Option<i32>, pub on_oops: Option<i32> }
+// panic=, oops=panic, panic_print=, panic_sys_info=, panic_console_replay and
+// their sysctls
+pub struct PanicParams { pub timeout: Option<i32>, pub on_oops: Option<i32>,
+    pub print: Option<u64>, pub print_deprecated: bool,
+    pub console_replay: Option<bool>, pub sys_info: Option<u64> }
 pub fn PanicParams::parse<'a>(words: impl Iterator<Item = &'a str>) -> PanicParams;
 pub fn panic_setup<'a>(words: impl Iterator<Item = &'a str>);
 pub fn panic_timeout() -> i32; pub fn set_panic_timeout(seconds: i32);
 pub fn panic_on_oops() -> i32; pub fn set_panic_on_oops(on: i32);
+pub fn panic_print() -> u64; pub fn set_panic_print(mask: u64);
+pub fn note_panic_print_deprecated();
+pub fn panic_console_replay() -> bool; pub fn set_panic_console_replay(on: bool);
+pub fn default_sys_info() -> u64; pub fn set_default_sys_info(mask: u64);
+pub fn parse_sys_info(names: &str) -> u64;        // sys_info_parse_param
+pub struct SysInfoNames(pub u64);                 // Display: "tasks,mem"
 pub enum PanicRestart { Never, Now, After(u32) }
 pub fn panic_restart(timeout: i32) -> PanicRestart;
 pub type PanicRestartHook = fn(delay_secs: u32);
@@ -133,6 +142,8 @@ pub fn klog::log_buf_len_value(arg: &str, current: usize) -> Option<usize>;
 pub fn klog::log_buf_len_setup(arg: &str);        // `log_buf_len=`
 pub fn klog::setup_log_buf();                     // once the heap is live
 pub fn klog::set_console_loglevel(level: u32);
+pub fn klog::console_no_auto_verbose() -> bool;   // printk.console_no_auto_verbose
+pub fn klog::set_console_no_auto_verbose(on: bool);
 // Framebuffer console text grid (cols, rows) → the console tty's winsize.
 pub fn set_text_grid(cols: u32, rows: u32);          // 0 clears
 pub fn text_grid() -> Option<(u16, u16)>;
@@ -171,7 +182,8 @@ stopping the other CPUs, which may hold it), or when the holder finished no
 chunk for 20 ms; after such an expiry later trap text only tries the lock
 until a writer takes it again, so a stuck holder costs one wait. The panic
 report itself is written directly, never waiting. The framebuffer hook gets
-trap text only between `begin_fatal_report` and the end. This path never
+trap text only between `begin_fatal_report` and the end, each message after the
+UART had it. This path never
 allocates, and keeps the ordinary record/continuation
 format; trap-context text has its own continuation caller id per CPU (Linux
 `printk_caller_id`), so it never extends a task's half-written line.
@@ -272,10 +284,13 @@ goes silent at the worst possible moment.
 
 A Rust panic (`panic_sink`) and a fatal CPU exception (`fatal_exception`) end
 the same way, in the order of Linux's `vpanic`. The first CPU to come in owns
-the panic. Another CPU that panics meanwhile halts (`panic_smp_self_stop`).
-The owner masks its interrupts, stops the other CPUs through the stop hook
-(bounded at 1 s; x86_64 by NMI, aarch64 by SGI), writes the report into a
-static buffer of 4 KiB, and takes these steps:
+the panic (`narf_lib::panic_cpu`, `lib/` §3.16). Another CPU that panics
+meanwhile halts (`panic_smp_self_stop`). The owner masks its interrupts, raises
+the console's loglevel to 15 (`console_verbose`, unless it is 0 or
+`printk.console_no_auto_verbose` is set; a fatal exception does so before its
+own report), stops the other CPUs through the stop hook (bounded at 1 s; x86_64
+by NMI, aarch64 by SGI), writes the report into a static buffer of 4 KiB, and
+takes these steps:
 
 1. the report to the UART;
 2. the report to the framebuffer;
@@ -283,15 +298,27 @@ static buffer of 4 KiB, and takes these steps:
 4. the report into the log store, at level 0;
 5. the panic notifiers, for devices that tell a hypervisor (pvpanic), each
    once: the hypervisor may stop the machine here;
-6. `kmsg_dump(Panic)`;
-7. the persist hook, which drives a disk by polling and may stall;
-8. after an exception, the hypervisor's exit device with the handler's code;
-9. the restart that `panic=` asks for;
-10. `---[ end Kernel panic - not syncing: <message> ]---`, and a halt.
+6. what `panic_print` asks for (`sys_info`);
+7. `kmsg_dump(Panic)`;
+8. with `panic_console_replay`, the whole log once more on the UART and the
+   framebuffer;
+9. the persist hook, which drives a disk by polling and may stall;
+10. after an exception, the hypervisor's exit device with the handler's code;
+11. the restart that `panic=` asks for;
+12. `---[ end Kernel panic - not syncing: <message> ]---`, and a halt.
 
 Each step is counted before it runs. A fault or a panic inside a step comes
 back in on the same CPU, prints one line that names the step, and goes on with
-the next step. So a broken saver costs its own output and no other.
+the next step. So a broken saver costs its own output and no other. A step that
+spins on a lock of a stopped CPU is given up in the same way.
+
+`panic_print` (`panic_print=`, `kernel.panic_print`, or by name
+`panic_sys_info=`, `kernel.panic_sys_info`) has Linux's bits. When it is 0,
+`kernel.kernel_sys_info` counts. `mem` prints the free memory of each node, and
+bit 5 is `panic_console_replay`. LINUX-GAP: the other bits are kept and shown,
+and the panic says that it has no report for them. The lists of tasks, timers
+and locks take locks that a stopped CPU may hold, and there is no backtrace of
+all CPUs outside the stall watchdog.
 
 After `kernel.panic` (`panic=N`) seconds the machine restarts: N < 0 is at
 once, 0 is never and the default. `Rebooting in N seconds..` is printed first.
@@ -300,7 +327,16 @@ The restart itself is `narf_power::reboot`'s. `kernel.panic_on_oops` and
 
 LINUX-GAP: a fatal exception in the kernel is always a panic. Linux ends the
 task and goes on unless `panic_on_oops` is set. NARF cannot undo what the
-stopped code did, and it may hold any lock.
+stopped code did, and it may hold any lock. So there is no `pause_on_oops`,
+which keeps a second oops from scrolling the first one off the screen.
+
+LINUX-GAP: NARF has no `WARN()` and no taint flags, so there is no
+`panic_on_warn`, `kernel.warn_limit` or `panic_on_taint`. There is no crash
+kernel, so `panic_force_cpu` and `crash_kexec_post_notifiers` do not exist.
+
+LINUX-GAP: after the last line Linux enables interrupts, and a restart by SysRq
+still works. Here the CPU halts with interrupts masked. NARF's SysRq has the
+task list only, and a task runs it.
 
 The log store has a lock, where Linux's ring is lockless. The panicking CPU
 only tries it. When it is taken and every other CPU has stopped, the holder
@@ -319,8 +355,10 @@ path, `narf_power` dumps `Shutdown` after the devices are shut down, and
 ## 4. Invariants & safety properties
 
 - The panic path (`panic_sink`, `fatal_exception`) allocates nothing, waits for
-  no lock, and never returns. The persist hook alone allocates, and so runs
-  after every other saver. No lock is held from one step to the next.
+  no lock, and never returns. The persist hook alone goes through code that
+  allocates and locks. It runs after every other saver, allocates from memory
+  that its installer set aside (`memory/` panic reserve), and is given up when a
+  lock stays held. No lock is held from one step to the next.
 - Only the CPU that owns the panic, and only once every other online CPU has
   stopped, uses the log store without its lock.
 - Physical console output is serialised per `write_str` call (coarse lock).

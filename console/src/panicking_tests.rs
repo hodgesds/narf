@@ -31,13 +31,60 @@ fn smoke_panic_command_line() -> TestResult {
         ("panic=5 -- panic=9", Some(5), None),
     ] {
         let read = PanicParams::parse(line.split_ascii_whitespace());
-        if read != (PanicParams { timeout, on_oops }) {
+        let expected = PanicParams {
+            timeout,
+            on_oops,
+            ..PanicParams::default()
+        };
+        if read != expected {
             return TestResult::Fail("a panic parameter was read differently from Linux");
         }
     }
     TestResult::Pass
 }
 kernel_test_in!("console/panic", smoke_panic_command_line);
+
+/// What a panic prints besides its report: `panic_print=`, `panic_sys_info=`,
+/// `panic_console_replay` and their sysctls.
+fn smoke_panic_print_command_line() -> TestResult {
+    let read = |line: &str| PanicParams::parse(line.split_ascii_whitespace());
+    for (line, print, by_number) in [
+        ("panic_print=0x22", Some(0x22), true),
+        ("panic-print=2", Some(2), true),
+        ("panic_print=-1", None, true),
+        ("panic_sys_info=mem,tasks", Some(3), false),
+        ("panic_print=2 panic_sys_info=tasks", Some(1), true),
+        ("panic_sys_info=tasks panic_print=2", Some(2), true),
+        ("panic_sys_info", None, false),
+        (
+            "sysctl.kernel.panic_sys_info=mem panic_print=1",
+            Some(2),
+            true,
+        ),
+        ("sysctl.kernel.panic_print=32", Some(32), true),
+    ] {
+        let params = read(line);
+        if params.print != print || params.print_deprecated != by_number {
+            return TestResult::Fail("panic_print was read differently from Linux");
+        }
+    }
+    for (line, replay) in [
+        ("", None),
+        ("panic_console_replay", Some(true)),
+        ("panic_console_replay=on", Some(true)),
+        ("panic_console_replay=N", Some(false)),
+        ("panic_console_replay panic_console_replay=?", Some(true)),
+    ] {
+        if read(line).console_replay != replay {
+            return TestResult::Fail("panic_console_replay was read differently from Linux");
+        }
+    }
+    if read("sysctl.kernel.kernel_sys_info=mem").sys_info != Some(2) {
+        return TestResult::Fail("kernel.kernel_sys_info was not read");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/panic", smoke_panic_print_command_line);
 
 /// `panic_timeout`: 0 stays, negative restarts at once, positive waits.
 fn smoke_panic_restart_decision() -> TestResult {
@@ -55,6 +102,131 @@ fn smoke_panic_restart_decision() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("console/panic", smoke_panic_restart_decision);
+
+/// The delays that the restart hook of the test below was given, plus one.
+static DELAYS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static DELAY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// The restart step calls the hook with the seconds to wait, or not at all.
+fn smoke_panic_restart_hook() -> TestResult {
+    let probe: PanicRestartHook = |delay| {
+        let at = DELAY_COUNT.fetch_add(1, Ordering::AcqRel);
+        if let Some(slot) = DELAYS.get(at) {
+            slot.store(delay + 1, Ordering::Release);
+        }
+    };
+    let installed = PANIC_RESTART_HOOK.swap(probe as usize, Ordering::AcqRel);
+    for timeout in [0, -1, 7] {
+        restart_for(timeout);
+    }
+    PANIC_RESTART_HOOK.store(0, Ordering::Release);
+    // Without a hook the step ends too.
+    restart_for(-1);
+    PANIC_RESTART_HOOK.store(installed, Ordering::Release);
+    let calls = DELAY_COUNT.swap(0, Ordering::AcqRel);
+    let delays = DELAYS.each_ref().map(|d| d.swap(0, Ordering::AcqRel));
+    if calls != 2 || delays != [1, 8, 0] {
+        return TestResult::Fail("the restart does not follow panic_timeout");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/panic", smoke_panic_restart_hook);
+
+/// The steps come in `vpanic`'s order. The report is out before anything that
+/// can stall, and in the log before the log is saved.
+fn smoke_panic_step_order() -> TestResult {
+    let at = |name: &str| STEPS.iter().position(|step| step.0 == name);
+    for (first, then) in [
+        ("serial port", "screen"),
+        ("screen", "oops dump"),
+        // The oops is dumped without the panic's own lines.
+        ("oops dump", "kernel log"),
+        ("kernel log", "notifiers"),
+        ("notifiers", "sys_info"),
+        ("sys_info", "panic dump"),
+        ("panic dump", "console replay"),
+        ("panic dump", "boot log"),
+        ("console replay", "boot log"),
+        ("boot log", "hypervisor"),
+        ("boot log", "restart"),
+        ("restart", "end line"),
+    ] {
+        match (at(first), at(then)) {
+            (Some(first), Some(then)) if first < then => {}
+            _ => return TestResult::Fail("the steps of a panic are in the wrong order"),
+        }
+    }
+    if at("end line") != Some(STEPS.len() - 1) {
+        return TestResult::Fail("the end line is not the last step");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/panic", smoke_panic_step_order);
+
+static NEXT_TEST_STEP: AtomicUsize = AtomicUsize::new(0);
+/// The steps taken, one decimal digit each.
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+fn take(step: u32) {
+    let _ = TAKEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |t| Some(t * 10 + step));
+}
+
+static TEST_STEPS: [(&str, fn()); 4] = [
+    ("one", || take(1)),
+    ("fails", || {
+        take(2);
+        // What a fault or a panic in this step does: it comes back in, and the
+        // rest runs on top of the failed step.
+        take_steps(&TEST_STEPS, &NEXT_TEST_STEP);
+        take(5);
+    }),
+    ("three", || take(3)),
+    ("four", || take(4)),
+];
+
+/// A step that fails is not taken again and makes way for the ones after it,
+/// and each step is taken once.
+fn smoke_panic_failed_step_makes_way() -> TestResult {
+    take_steps(&TEST_STEPS, &NEXT_TEST_STEP);
+    let taken = TAKEN.swap(0, Ordering::AcqRel);
+    // Coming in once more finds nothing left.
+    take_steps(&TEST_STEPS, &NEXT_TEST_STEP);
+    let again = TAKEN.swap(0, Ordering::AcqRel);
+    NEXT_TEST_STEP.store(0, Ordering::Release);
+    if taken != 12345 {
+        return TestResult::Fail("the steps after a failed one were not each taken once");
+    }
+    if again != 0 {
+        return TestResult::Fail("a step was taken twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/panic", smoke_panic_failed_step_makes_way);
+
+/// Two CPUs that take a fatal exception at once both know that their trap text
+/// is a report: the second does not make the first wait for a lock again.
+fn smoke_panic_fatal_report_per_cpu() -> TestResult {
+    narf_lib::sync::without_interrupts(|| {
+        let me = narf_lib::percpu::current_cpu();
+        if in_fatal_report() {
+            return TestResult::Fail("no fatal report is being printed");
+        }
+        FATAL_REPORT.set(me, Ordering::AcqRel);
+        FATAL_REPORT.set(me + 1, Ordering::AcqRel);
+        let mine = in_fatal_report() && may_not_wait();
+        FATAL_REPORT.clear(me, Ordering::AcqRel);
+        let others = in_fatal_report();
+        FATAL_REPORT.clear(me + 1, Ordering::AcqRel);
+        if !mine {
+            return TestResult::Fail("another CPU's fatal report replaced this one's");
+        }
+        if others {
+            return TestResult::Fail("another CPU's fatal report counts as this one's");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("console/panic", smoke_panic_fatal_report_per_cpu);
 
 /// The report buffer keeps the message for the last line, cuts what does not
 /// fit at a character, and takes nothing after the cut.

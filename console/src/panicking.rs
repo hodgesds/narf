@@ -15,42 +15,34 @@
 //! the screen, into the kernel log store and out to the log savers, and the
 //! machine restarts if `panic=` asks for it.
 //!
-//! Nothing here allocates or waits for a lock, except the persist hook, which
-//! allocates and so comes after every other saver. A step may still fault or
-//! panic, since the kernel is broken by now. That comes back in through the
-//! same two functions, on the same CPU, and goes on with the step after the
-//! one that failed. Each step runs at most once, so this ends.
+//! Nothing here allocates or waits for a lock, except the persist hook. That
+//! one goes through a filesystem and a disk driver, allocates from memory set
+//! aside for it (`narf_memory::panic_reserve`), and comes after every other
+//! saver. A step may still fault or panic, since the kernel is broken by now.
+//! That comes back in through the same two functions, on the same CPU, and goes
+//! on with the step after the one that failed. A step that wants a lock of a
+//! stopped CPU is given up the same way ([`give_up_step`]). Each step runs at
+//! most once, so this ends.
 
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
+use narf_lib::panic_cpu;
 
 use crate::kmsg_dump::{kmsg_dump, KmsgDumpReason};
-use crate::{klog, panic_fb_emit, panic_uart_emit, PriorityWriter, TrapWriter};
-
-/// `panic_cpu`, plus one; 0 while the kernel is not panicking.
-static PANIC_CPU: AtomicUsize = AtomicUsize::new(0);
-
-/// CPUs that panicked while another one already was, and halted
-/// (`panic_smp_self_stop`).
-static SELF_STOPPED: AtomicCpuMask = AtomicCpuMask::new();
+use crate::{klog, panic_fb_emit, panic_uart_emit, sys_info, PriorityWriter, TrapWriter};
 
 /// Whether some CPU is panicking.
 pub fn panicking() -> bool {
-    PANIC_CPU.load(Ordering::Acquire) != 0
+    panic_cpu::in_progress()
 }
 
 /// Whether the calling CPU is the one that panics.
 pub fn panicking_here() -> bool {
-    PANIC_CPU.load(Ordering::Acquire) == narf_lib::percpu::current_cpu() + 1
-}
-
-/// Test-only: pretend that `cpu` panics, or that nobody does any more.
-pub(crate) fn __test_set_panic_cpu(cpu: Option<usize>) {
-    PANIC_CPU.store(cpu.map_or(0, |c| c + 1), Ordering::Release);
+    panic_cpu::on_this_cpu()
 }
 
 // ── The report ──────────────────────────────────────────────────────
@@ -244,21 +236,25 @@ fn enter() -> bool {
     // SAFETY: the panic path never returns to code that wants interrupts, and
     // it waits for none.
     unsafe { narf_arch::disable_interrupts() };
-    let cpu = narf_lib::percpu::current_cpu();
-    match PANIC_CPU.compare_exchange(0, cpu + 1, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {
-            klog::enter_panic(false);
-            true
-        }
-        Err(owner) if owner == cpu + 1 => {
-            klog::enter_panic(ALONE.load(Ordering::Acquire));
-            false
-        }
-        Err(_) => {
-            SELF_STOPPED.set(cpu, Ordering::AcqRel);
-            narf_arch::halt_forever();
-        }
+    if panic_cpu::try_start() {
+        panic_cpu::set_lost_lock_hook(give_up_step);
+        klog::enter_panic(false);
+        klog::console_verbose();
+        true
+    } else if panic_cpu::on_this_cpu() {
+        klog::enter_panic(ALONE.load(Ordering::Acquire));
+        false
+    } else {
+        panic_cpu::self_stop()
     }
+}
+
+/// The step under way spins on a lock whose holder has stopped. Go on with the
+/// next step instead: nobody returns to this one.
+fn give_up_step() {
+    klog::enter_panic(ALONE.load(Ordering::Acquire));
+    note_failed_step(format_args!("a stopped CPU holds the lock it wants"));
+    run_steps()
 }
 
 /// The panic handler's body. `info` is formatted into the static report, so
@@ -294,18 +290,20 @@ pub fn fatal_exception(message: fmt::Arguments<'_>, exit_code: u32) -> ! {
     run_steps()
 }
 
-/// The CPU printing a fatal exception's report, plus one.
-static FATAL_REPORT_CPU: AtomicUsize = AtomicUsize::new(0);
+/// The CPUs that print a fatal exception's report.
+static FATAL_REPORT: AtomicCpuMask = AtomicCpuMask::new();
 
 /// A fatal exception's handler starts to print its report on this CPU, which
-/// [`fatal_exception`] ends. Trap text goes to the screen too from here on.
+/// [`fatal_exception`] ends (`oops_begin`). Trap text goes to the screen too
+/// from here on, whatever the console's loglevel.
 pub fn begin_fatal_report() {
-    FATAL_REPORT_CPU.store(narf_lib::percpu::current_cpu() + 1, Ordering::Release);
+    FATAL_REPORT.set(narf_lib::percpu::current_cpu(), Ordering::AcqRel);
+    klog::console_verbose();
 }
 
 /// Whether trap text on this CPU is a fatal exception's report.
 pub(crate) fn in_fatal_report() -> bool {
-    FATAL_REPORT_CPU.load(Ordering::Acquire) == narf_lib::percpu::current_cpu() + 1
+    FATAL_REPORT.contains(narf_lib::percpu::current_cpu(), Ordering::Acquire)
 }
 
 /// Whether the calling CPU is dying, and may only try a lock, not wait for it:
@@ -320,10 +318,13 @@ fn note_failed_step(what: fmt::Arguments<'_>) {
     if NOTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let step = NEXT_STEP.load(Ordering::Acquire);
+    let step = match NEXT_STEP.load(Ordering::Acquire).checked_sub(1) {
+        Some(at) => STEPS.get(at).map_or("end", |step| step.0),
+        None => "report",
+    };
     let _ = writeln!(
         PriorityWriter::<0>,
-        "\npanic: step {step} failed, going on with the next: {what}"
+        "\npanic: step \"{step}\" failed, going on with the next: {what}"
     );
     NOTING.store(false, Ordering::Release);
 }
@@ -375,6 +376,7 @@ fn stop_other_cpus() {
     let online = || narf_lib::smp::online_bitmap().without(narf_lib::percpu::current_cpu());
     let h = PANIC_STOP_HOOK.swap(0, Ordering::AcqRel);
     if h == 0 {
+        panic_cpu::begin_stop();
         ALONE.store(online().is_empty(), Ordering::Release);
         klog::enter_panic(ALONE.load(Ordering::Acquire));
         return;
@@ -384,7 +386,7 @@ fn stop_other_cpus() {
     let (targeted, stopped) = f();
     let running = online()
         .and_not(&stopped)
-        .and_not(&SELF_STOPPED.load(Ordering::Acquire));
+        .and_not(&panic_cpu::self_stopped());
     ALONE.store(running.is_empty(), Ordering::Release);
     klog::enter_panic(running.is_empty());
     if !running.is_empty() {
@@ -399,29 +401,40 @@ fn stop_other_cpus() {
 
 // ── The steps ───────────────────────────────────────────────────────
 
-/// What a panic does once the report is written, in `vpanic`'s order. Every
-/// output comes before the first step that may stall in firmware, and the
-/// saver that drives a disk by itself is the last one.
-const STEPS: [fn(); 10] = [
-    || panic_uart_emit(report().as_bytes()),
-    || panic_fb_emit(report().as_bytes()),
-    dump_oops,
-    log_report,
-    run_panic_notifiers,
-    || kmsg_dump(KmsgDumpReason::Panic),
-    || run_persist_hook(PersistFlush::Panic(unlogged_report())),
-    leave_hypervisor,
-    restart,
-    print_end_line,
+/// What a panic does once the report is written, in `vpanic`'s order, each step
+/// with the name it has when it fails. The report comes before the first step
+/// that may stall in firmware, and the saver that drives a disk by itself is
+/// the last one.
+static STEPS: [(&str, fn()); 12] = [
+    ("serial port", || panic_uart_emit(report().as_bytes())),
+    ("screen", || panic_fb_emit(report().as_bytes())),
+    ("oops dump", dump_oops),
+    ("kernel log", log_report),
+    ("notifiers", run_panic_notifiers),
+    ("sys_info", || sys_info::sys_info(panic_print())),
+    ("panic dump", || kmsg_dump(KmsgDumpReason::Panic)),
+    ("console replay", replay_console),
+    ("boot log", || {
+        run_persist_hook(PersistFlush::Panic(unlogged_report()));
+    }),
+    ("hypervisor", leave_hypervisor),
+    ("restart", restart),
+    ("end line", print_end_line),
 ];
 
 /// Index into [`STEPS`] of the step to take next, advanced before it runs.
 static NEXT_STEP: AtomicUsize = AtomicUsize::new(0);
 
-fn run_steps() -> ! {
-    while let Some(step) = STEPS.get(NEXT_STEP.fetch_add(1, Ordering::AcqRel)) {
+/// Take the steps that `next` has not passed yet. A step that fails comes back
+/// in here and takes the rest.
+fn take_steps(steps: &[(&str, fn())], next: &AtomicUsize) {
+    while let Some((_, step)) = steps.get(next.fetch_add(1, Ordering::AcqRel)) {
         step();
     }
+}
+
+fn run_steps() -> ! {
+    take_steps(&STEPS, &NEXT_STEP);
     narf_arch::halt_forever();
 }
 
@@ -455,6 +468,23 @@ fn unlogged_report() -> &'static str {
         ""
     } else {
         report()
+    }
+}
+
+/// `console_flush_on_panic(CONSOLE_REPLAY_ALL)`: the whole kernel log once
+/// more, on the serial port and the screen, for `panic_console_replay` or its
+/// bit in `panic_print`.
+fn replay_console() {
+    if !panic_console_replay() && panic_print() & sys_info::CONSOLE_REPLAY == 0 {
+        return;
+    }
+    // One record with its time. Longer ones, of many lines, are cut.
+    let mut text = [0u8; 1152];
+    let mut seq = 0;
+    while let Some((next, len)) = klog::replay_record(seq, &mut text) {
+        panic_uart_emit(&text[..len]);
+        panic_fb_emit(&text[..len]);
+        seq = next;
     }
 }
 
@@ -568,16 +598,57 @@ pub fn set_panic_on_oops(on: i32) {
     PANIC_ON_OOPS.store(on, Ordering::Release);
 }
 
+/// `panic_print` (`panic_print=`, `panic_sys_info=` and their sysctls): what
+/// [`sys_info`] prints in a panic.
+static PANIC_PRINT: AtomicU64 = AtomicU64::new(0);
+
+/// `panic_console_replay`
+static PANIC_CONSOLE_REPLAY: AtomicBool = AtomicBool::new(false);
+
+/// `kernel.panic_print`, and as names `kernel.panic_sys_info`.
+pub fn panic_print() -> u64 {
+    PANIC_PRINT.load(Ordering::Acquire)
+}
+
+pub fn set_panic_print(mask: u64) {
+    PANIC_PRINT.store(mask, Ordering::Release);
+}
+
+/// `panic_print_deprecated`. Linux warns whoever sets `panic_print` by number.
+pub fn note_panic_print_deprecated() {
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if !NOTED.swap(true, Ordering::Relaxed) {
+        let _ = PriorityWriter::<6>.write_str(
+            "Kernel: The 'panic_print' parameter is now deprecated. \
+             Please use 'panic_sys_info' and 'panic_console_replay' instead.\n",
+        );
+    }
+}
+
+pub fn panic_console_replay() -> bool {
+    PANIC_CONSOLE_REPLAY.load(Ordering::Acquire)
+}
+
+pub fn set_panic_console_replay(on: bool) {
+    PANIC_CONSOLE_REPLAY.store(on, Ordering::Release);
+}
+
 /// What the kernel command line says about panics.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanicParams {
     pub timeout: Option<i32>,
     pub on_oops: Option<i32>,
+    pub print: Option<u64>,
+    /// `print` came by number, from `panic_print`.
+    pub print_deprecated: bool,
+    pub console_replay: Option<bool>,
+    /// `kernel.kernel_sys_info`
+    pub sys_info: Option<u64>,
 }
 
 impl PanicParams {
-    /// Read `panic=`, `oops=panic` and their sysctls from the command line's
-    /// words. The last of several wins, a value that is no int is ignored,
+    /// Read the panic parameters and their sysctls from the command line's
+    /// words. The last of several wins, a value that is no number is ignored,
     /// and a `sysctl.` parameter beats the others: Linux applies those last
     /// (`do_sysctl_args`).
     pub fn parse<'a>(words: impl Iterator<Item = &'a str>) -> Self {
@@ -585,17 +656,41 @@ impl PanicParams {
         let mut sysctl = Self::default();
         // The words after `--` are init's.
         for word in words.take_while(|w| *w != "--") {
-            let Some((key, value)) = word.split_once('=') else {
-                continue;
+            let (key, value) = match word.split_once('=') {
+                Some((key, value)) => (key, value),
+                // A bare switch is on.
+                None => (word, "1"),
             };
+            let bare = !word.contains('=');
             match key {
-                "panic" => early.timeout = parse_int(value).or(early.timeout),
+                "panic" if !bare => early.timeout = parse_int(value).or(early.timeout),
                 "oops" if value == "panic" => early.on_oops = Some(1),
+                _ if is_param(key, "panic_print") && !bare => {
+                    early.print = parse_ulong(value).or(early.print);
+                    early.print_deprecated = true;
+                }
+                _ if is_param(key, "panic_sys_info") && !bare => {
+                    early.print = Some(sys_info::parse_sys_info(value));
+                }
+                _ if is_param(key, "panic_console_replay") => {
+                    early.console_replay = parse_bool(value).or(early.console_replay);
+                }
+                _ if bare => {}
                 _ if is_sysctl(key, "kernel.panic") => {
                     sysctl.timeout = parse_int(value).or(sysctl.timeout);
                 }
                 _ if is_sysctl(key, "kernel.panic_on_oops") => {
                     sysctl.on_oops = parse_int(value).or(sysctl.on_oops);
+                }
+                _ if is_sysctl(key, "kernel.panic_print") => {
+                    sysctl.print = parse_ulong(value).or(sysctl.print);
+                    sysctl.print_deprecated = true;
+                }
+                _ if is_sysctl(key, "kernel.panic_sys_info") => {
+                    sysctl.print = Some(sys_info::parse_sys_info(value));
+                }
+                _ if is_sysctl(key, "kernel.kernel_sys_info") => {
+                    sysctl.sys_info = Some(sys_info::parse_sys_info(value));
                 }
                 _ => {}
             }
@@ -603,8 +698,18 @@ impl PanicParams {
         Self {
             timeout: sysctl.timeout.or(early.timeout),
             on_oops: sysctl.on_oops.or(early.on_oops),
+            print: sysctl.print.or(early.print),
+            print_deprecated: sysctl.print_deprecated || early.print_deprecated,
+            console_replay: early.console_replay,
+            sys_info: sysctl.sys_info,
         }
     }
+}
+
+/// `parameq`: `-` and `_` are the same in a parameter's name.
+fn is_param(key: &str, name: &str) -> bool {
+    let plain = |b: u8| if b == b'-' { b'_' } else { b };
+    key.bytes().map(plain).eq(name.bytes())
 }
 
 /// Whether `key` is `sysctl.<name>`; Linux takes `/` for `.` too.
@@ -615,8 +720,9 @@ fn is_sysctl(key: &str, name: &str) -> bool {
         .is_some_and(|k| k.bytes().map(dotted).eq(name.bytes()))
 }
 
-/// `kstrtoint(s, 0, ..)`: decimal, `0x` hex or leading-`0` octal, with a sign.
-fn parse_int(s: &str) -> Option<i32> {
+/// The number in `s` as `kstrto*(s, 0, ..)` reads it: decimal, `0x` hex or
+/// leading-`0` octal, with a sign.
+fn parse_number(s: &str) -> Option<i128> {
     let (negative, digits) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
@@ -635,8 +741,34 @@ fn parse_int(s: &str) -> Option<i32> {
     if !digits.starts_with(|c: char| c.is_digit(radix)) {
         return None;
     }
-    let v = i64::from_str_radix(digits, radix).ok()?;
-    i32::try_from(if negative { -v } else { v }).ok()
+    let v = i128::from(u64::from_str_radix(digits, radix).ok()?);
+    Some(if negative { -v } else { v })
+}
+
+/// `kstrtoint`
+fn parse_int(s: &str) -> Option<i32> {
+    i32::try_from(parse_number(s)?).ok()
+}
+
+/// `kstrtoul`, which takes no minus sign.
+fn parse_ulong(s: &str) -> Option<u64> {
+    if s.starts_with('-') {
+        return None;
+    }
+    u64::try_from(parse_number(s)?).ok()
+}
+
+/// `kstrtobool`
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.as_bytes() {
+        [b'e' | b'E' | b'y' | b'Y' | b't' | b'T' | b'1', ..] | [b'o' | b'O', b'n' | b'N', ..] => {
+            Some(true)
+        }
+        [b'd' | b'D' | b'n' | b'N' | b'f' | b'F' | b'0', ..] | [b'o' | b'O', b'f' | b'F', ..] => {
+            Some(false)
+        }
+        _ => None,
+    }
 }
 
 /// Apply the panic parameters of the kernel command line. Called once, as
@@ -648,6 +780,18 @@ pub fn panic_setup<'a>(words: impl Iterator<Item = &'a str>) {
     }
     if let Some(on) = params.on_oops {
         set_panic_on_oops(on);
+    }
+    if let Some(mask) = params.print {
+        set_panic_print(mask);
+    }
+    if params.print_deprecated {
+        note_panic_print_deprecated();
+    }
+    if let Some(on) = params.console_replay {
+        set_panic_console_replay(on);
+    }
+    if let Some(mask) = params.sys_info {
+        sys_info::set_default_sys_info(mask);
     }
 }
 
@@ -685,7 +829,11 @@ pub fn set_panic_restart_hook(hook: PanicRestartHook) {
 }
 
 fn restart() {
-    let delay = match panic_restart(panic_timeout()) {
+    restart_for(panic_timeout());
+}
+
+fn restart_for(timeout: i32) {
+    let delay = match panic_restart(timeout) {
         PanicRestart::Never => return,
         PanicRestart::Now => 0,
         PanicRestart::After(seconds) => {

@@ -25,14 +25,17 @@ pub mod dynamic_debug;
 pub mod klog;
 pub mod kmsg_dump;
 mod panicking;
+mod sys_info;
 
 pub use panicking::{
-    begin_fatal_report, fatal_exception, may_not_wait, panic_on_oops, panic_restart, panic_setup,
-    panic_sink, panic_timeout, panicking, panicking_here, register_panic_notifier,
-    run_persist_hook, set_panic_on_oops, set_panic_restart_hook, set_panic_stop_hook,
-    set_panic_timeout, set_persist_hook, PanicNotifier, PanicParams, PanicRestart,
-    PanicRestartHook, PanicStopHook, PersistFlush, PersistHook,
+    begin_fatal_report, fatal_exception, may_not_wait, note_panic_print_deprecated,
+    panic_console_replay, panic_on_oops, panic_print, panic_restart, panic_setup, panic_sink,
+    panic_timeout, panicking, panicking_here, register_panic_notifier, run_persist_hook,
+    set_panic_console_replay, set_panic_on_oops, set_panic_print, set_panic_restart_hook,
+    set_panic_stop_hook, set_panic_timeout, set_persist_hook, PanicNotifier, PanicParams,
+    PanicRestart, PanicRestartHook, PanicStopHook, PersistFlush, PersistHook,
 };
+pub use sys_info::{default_sys_info, parse_sys_info, set_default_sys_info, SysInfoNames};
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
@@ -916,9 +919,16 @@ pub fn trap_sink(s: &str) {
     // is busy, while an available store lets dmesg and persistent capture see
     // watchdogs, CPU samples and fatal reports without a serial connection.
     klog::try_record_trap(s);
+    trap_uart_emit(s.as_bytes());
+    // After the serial port: drawing is slower, and touches more that a broken
+    // kernel may have damaged.
     if panicking::in_fatal_report() {
         panic_fb_emit(s.as_bytes());
     }
+}
+
+/// [`trap_sink`]'s UART write.
+fn trap_uart_emit(mut rest: &[u8]) {
     let Some(kind) = CONSOLE.kind.get() else {
         return;
     };
@@ -927,7 +937,6 @@ pub fn trap_sink(s: &str) {
         return;
     }
     let held = lock_console_for_trap();
-    let mut rest = s.as_bytes();
     while !rest.is_empty() {
         let (chunk, tail) = rest.split_at(rest.len().min(MASKED_CHUNK));
         uart_tap(chunk);

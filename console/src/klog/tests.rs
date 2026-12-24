@@ -603,6 +603,51 @@ fn smoke_klog_dump_blocks_newest_first() -> TestResult {
 }
 kernel_test_in!("console/klog", smoke_klog_dump_blocks_newest_first);
 
+/// A console replay goes through the log once from the oldest record, past the
+/// cleared mark, with the time of each line and without its priority.
+fn smoke_klog_replay_from_the_oldest() -> TestResult {
+    let mut st = Store::boxed();
+    st.append(6, 1_500_000_000, 0, b"one\n");
+    st.emit(1, 4, 2_000_000_000, b"two\nlines\n");
+    st.clear_seq = 1;
+    let mut buf = [0u8; 64];
+    let Some((next, len)) = st.replay_record(0, &mut buf) else {
+        return TestResult::Fail("the oldest record was not replayed");
+    };
+    if next != 1 || buf[..len] != b"[    1.500000] one\n"[..] {
+        return TestResult::Fail("the oldest record was replayed wrongly");
+    }
+    let Some((next, len)) = st.replay_record(next, &mut buf) else {
+        return TestResult::Fail("the newest record was not replayed");
+    };
+    if next != 2 || buf[..len] != b"[    2.000000] two\n[    2.000000] lines\n"[..] {
+        return TestResult::Fail("a record of two lines was replayed wrongly");
+    }
+    if st.replay_record(next, &mut buf).is_some() {
+        return TestResult::Fail("the replay went past the newest record");
+    }
+    // Cut, but it still goes on.
+    if st.replay_record(1, &mut buf[..5]) != Some((2, 5)) {
+        return TestResult::Fail("a record longer than the buffer stopped the replay");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/klog", smoke_klog_replay_from_the_oldest);
+
+/// `console_verbose`: a dying kernel shows every level, unless the console is
+/// off or `printk.console_no_auto_verbose` is set.
+fn smoke_klog_console_verbose() -> TestResult {
+    for (now, no_auto_verbose, expected) in
+        [(4, false, 15), (7, false, 15), (0, false, 0), (4, true, 4)]
+    {
+        if verbose_loglevel(now, no_auto_verbose) != expected {
+            return TestResult::Fail("console_verbose set a different loglevel from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/klog", smoke_klog_console_verbose);
+
 /// A descriptor a stopped CPU was writing may name a block outside the ring;
 /// reading it gives no text instead of a second panic.
 fn smoke_klog_torn_descriptor_reads_empty() -> TestResult {
