@@ -119,6 +119,22 @@ pub struct DeviceConfig {
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
+    /// Whether [`Self::configure`] changes other devices, which needs
+    /// `rtnl_lock`. The MTU and address setters then take it before the
+    /// transaction starts. A receive mode is configured without it, from the
+    /// receive path or with a lock held, so `configure` must not wait for it
+    /// (see [`crate::rx_mode`]). One that changes while the device is being
+    /// configured is kept and passed on later.
+    fn configures_under_rtnl(&self) -> bool {
+        false
+    }
+    /// The address the device has after a successful [`Self::configure`]:
+    /// the requested one, except where `ndo_set_mac_address` reports success
+    /// and leaves `dev_addr` alone (`bond_set_mac_address` with
+    /// `fail_over_mac`).
+    fn committed_mac(&self, requested: [u8; 6]) -> [u8; 6] {
+        requested
+    }
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         None
     }
@@ -605,7 +621,7 @@ pub const ETH_P_8021AD: u16 = 0x88a8;
 
 /// Linux `vlan_hw_filter_capable`: the device filters `proto` in hardware
 /// now (`NETIF_F_HW_VLAN_CTAG_FILTER` bit 9 / `STAG_FILTER` bit 47 active).
-fn vlan_filter_active(active: u64, proto: u16) -> bool {
+pub(crate) fn vlan_filter_active(active: u64, proto: u16) -> bool {
     match proto {
         ETH_P_8021Q => active & (1 << 9) != 0,
         ETH_P_8021AD => active & (1 << 47) != 0,
@@ -2196,7 +2212,7 @@ fn record_rx_frame(name: &str, frame: &[u8]) {
     });
 }
 
-fn record_rx_nohandler(name: &str) {
+pub(crate) fn record_rx_nohandler(name: &str) {
     with_stats_mut(name, |stats| {
         stats.rx_nohandler = stats.rx_nohandler.saturating_add(1);
     });
@@ -2473,6 +2489,10 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if dev.net_ns_id == net_ns_id {
         return Ok(());
     }
+    // "The interface netns is immutable".
+    if crate::bonding::netns_immutable(name) {
+        return Err(EINVAL);
+    }
     // "If device is running close it first."
     if dev.link_up {
         let _ = admin::apply_name(name, admin::Change::Link(false));
@@ -2481,7 +2501,7 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if let Some(closed) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
     }
-    let _ = configure_device(
+    let _ = configure_rx_mode(
         |e| e.name == name,
         |e| {
             e.hw_addrs.clear();
@@ -2662,6 +2682,8 @@ pub enum LoopbackChange {
     Link(bool),
     /// `__inet_insert_ifa` of `(address, prefix length)`.
     AddIpv4([u8; 4], u8),
+    /// `devinet_ioctl`: set the primary without promoting a secondary.
+    SetPrimaryIpv4([u8; 4], u8),
     /// `inet_del_ifa` of `(address, prefix length)`.
     DelIpv4([u8; 4], u8),
     /// `dev_set_mtu`.
@@ -2688,6 +2710,19 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
                 changed
             }
             LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len),
+            LoopbackChange::SetPrimaryIpv4(addr, prefix_len) => {
+                let new = (addr, prefix_len);
+                if lo.ipv4.first() == Some(&new) {
+                    return Some(false);
+                }
+                if !lo.ipv4.is_empty() {
+                    lo.ipv4.remove(0);
+                }
+                lo.ipv4.retain(|a| *a != new);
+                lo.ipv4.insert(0, new);
+                lo.entry.ipv4 = addr;
+                true
+            }
             LoopbackChange::DelIpv4(addr, prefix_len) => {
                 let at = lo.ipv4.iter().position(|a| *a == (addr, prefix_len));
                 if let Some(at) = at {
@@ -3028,6 +3063,22 @@ impl NetIfaceSnapshot {
         (txq.is_active() && txq.qdisc_kind() == crate::txq::QdiscKind::Fq).then_some(txq)
     }
 
+    /// `qdisc_bstats_update` on queue `q`'s qdisc for a segment TCP offered
+    /// to the driver itself: Linux sends it through `__dev_xmit_skb`, whose
+    /// bypass counts it. `noqueue` and `noop` count nothing.
+    fn qdisc_count_direct(
+        driver: &dyn crate::txq::TxBackpressure,
+        q: u16,
+        (pkt_len, pkt_segs): (u32, u32),
+    ) {
+        use crate::txq::QdiscKind::{Noop, Noqueue};
+        if let Some(txq) = driver.tx_queue(q) {
+            if txq.is_active() && !matches!(txq.qdisc_kind(), Noop | Noqueue) {
+                txq.bstats_update(pkt_len, pkt_segs);
+            }
+        }
+    }
+
     /// Offer an owned frame to queue `q` of a backpressure-aware driver.
     /// Taps see it first, as in `dev_hard_start_xmit`; a frame refused as
     /// busy is offered again later and is tapped again, as Linux's requeue
@@ -3052,10 +3103,13 @@ impl NetIfaceSnapshot {
         if let Some(txq) = self.fq_pacing_queue(driver, q) {
             crate::sock_tstamp::tstamp_sched(&frame);
             let len = frame.len() as usize;
+            let (pkt_len, pkt_segs) = crate::txq::qdisc_pkt_len_segs(frame.payload(), &meta);
             let skb = crate::txq::QdiscSkb {
                 protocol: crate::raw_sock::tx_protocol(frame.payload()),
                 frame,
                 meta,
+                pkt_len,
+                pkt_segs,
                 priority: info.priority,
                 edt_ns: info.edt_ns,
                 origin: None,
@@ -3081,8 +3135,10 @@ impl NetIfaceSnapshot {
         );
         crate::sock_tstamp::tstamp_sched(&frame);
         let tstamp = frame.tx_tstamp().cloned();
+        let counts = crate::txq::qdisc_pkt_len_segs(frame.payload(), &meta);
         let result = driver.try_xmit(q, frame, meta);
         if result != Err(crate::txq::TxRefusal::Busy) {
+            Self::qdisc_count_direct(driver, q, counts);
             record_tx_result_dev(self, len, result.is_ok());
         }
         if let (Ok(()), Some(tstamp)) = (result, tstamp) {
@@ -3116,10 +3172,13 @@ impl NetIfaceSnapshot {
                 owned.set_tx_charge(charge);
             }
             crate::sock_tstamp::tstamp_sched(&owned);
+            let (pkt_len, pkt_segs) = crate::txq::qdisc_pkt_len_segs(frame, &meta);
             let skb = crate::txq::QdiscSkb {
                 protocol: crate::raw_sock::tx_protocol(owned.payload()),
                 frame: owned,
                 meta,
+                pkt_len,
+                pkt_segs,
                 priority: info.priority,
                 edt_ns: info.edt_ns,
                 origin: None,
@@ -3139,6 +3198,8 @@ impl NetIfaceSnapshot {
         crate::raw_sock::dev_queue_xmit_nit(self, frame, crate::raw_sock::tx_protocol(frame), None);
         let result = driver.try_xmit_copy(q, frame, meta, charge);
         if result != Err(crate::txq::TxRefusal::Busy) {
+            let counts = crate::txq::qdisc_pkt_len_segs(frame, &meta);
+            Self::qdisc_count_direct(driver, q, counts);
             record_tx_result_dev(self, frame.len(), result.is_ok());
         }
         result
@@ -3667,9 +3728,13 @@ impl NetIfaceSnapshot {
         if kind == crate::txq::QdiscKind::Noqueue {
             return self.noqueue_xmit(driver, &txq, q, skb, meta, protocol, origin);
         }
+        // `qdisc_pkt_len_segs_init`.
+        let (pkt_len, pkt_segs) = crate::txq::qdisc_pkt_len_segs(skb.bytes(), &meta);
         let qdisc_skb = |frame: crate::Frame| crate::txq::QdiscSkb {
             frame,
             meta,
+            pkt_len,
+            pkt_segs,
             priority: info.priority,
             edt_ns: info.edt_ns,
             protocol,
@@ -3678,16 +3743,13 @@ impl NetIfaceSnapshot {
         // `__dev_xmit_skb`: an empty qdisc this sender can run takes the
         // frame straight to the driver (`TCQ_F_CAN_BYPASS` →
         // `sch_direct_xmit`), inside the run. `pfifo_fast` is
-        // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); `pfifo` bypasses on an
-        // empty queue when its limit is at least one (`__fifo_init`).
+        // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); the `sch_fifo` kinds
+        // bypass on an empty queue when their limit admits one frame
+        // (`__fifo_init`).
         let can_bypass = match kind {
-            crate::txq::QdiscKind::Pfifo | crate::txq::QdiscKind::PfifoHeadDrop => {
-                txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0
-            }
-            // `bfifo` gets no `TCQ_F_CAN_BYPASS` (`__fifo_init` sets it
-            // only for the packet-limited kinds): a bypassed frame would
-            // escape the byte limit.
-            crate::txq::QdiscKind::Bfifo => false,
+            crate::txq::QdiscKind::Pfifo
+            | crate::txq::QdiscKind::PfifoHeadDrop
+            | crate::txq::QdiscKind::Bfifo => txq.fifo_can_bypass() && txq.qdisc_len() == 0,
             // `fq_codel` has no `TCQ_F_CAN_BYPASS`: every frame is
             // classified into a flow and timestamped at enqueue.
             // `fq` likewise: a bypassed frame would escape its EDT.
@@ -3706,7 +3768,7 @@ impl NetIfaceSnapshot {
             // `qdisc_bstats_cpu_update`, then `sch_direct_xmit`: a stopped
             // queue takes nothing and the frame is requeued
             // (`qdisc_maybe_clear_missed`, `dev_requeue_skb`).
-            txq.bstats_update(len as u32);
+            txq.bstats_update(pkt_len, pkt_segs);
             if txq.xmit_stopped() {
                 txq.qdisc_maybe_clear_missed();
                 let rc = match self.qdisc_frame(skb, q) {
@@ -3931,6 +3993,8 @@ impl NetIfaceSnapshot {
         let crate::txq::QdiscSkb {
             frame,
             meta,
+            pkt_len,
+            pkt_segs,
             priority,
             edt_ns,
             protocol,
@@ -3952,6 +4016,8 @@ impl NetIfaceSnapshot {
                 crate::txq::QdiscXmit::Busy(Some(crate::txq::QdiscSkb {
                     frame,
                     meta,
+                    pkt_len,
+                    pkt_segs,
                     priority,
                     edt_ns,
                     protocol,
@@ -4246,9 +4312,49 @@ pub fn device_control(name: &str) -> Option<Arc<dyn DeviceControl>> {
         .map(|c| c.ops.clone())
 }
 
+/// The lock an MTU or address change of `name` is made under
+/// ([`DeviceControl::configures_under_rtnl`]).
+fn setter_rtnl(name: &str) -> Option<crate::rtnl::RtnlGuard> {
+    device_control(name)
+        .filter(|ops| ops.configures_under_rtnl())
+        .map(|_| crate::rtnl::rtnl_lock())
+}
+
+/// `__dev_set_rx_mode` of device `ifindex` with the mode it has:
+/// [`DeviceControl::configure`] passes on what it could not before.
+pub(crate) fn netif_rx_mode_sync(ifindex: u32) -> Result<(), i32> {
+    configure_device(|e| e.ifindex == ifindex, |_| Ok(()))
+}
+
+/// Change a device's MTU, address or queue length through its
+/// [`DeviceControl`], if it has one: `change` works on a copy of the entry,
+/// the driver is given the result, and what `change` changed is committed.
+/// The rest of the entry may have changed meanwhile and stays.
 fn configure_device(
     select: impl Fn(&NetIfaceEntry) -> bool,
-    change: impl FnOnce(&mut NetIfaceEntry) -> Result<(), i32>,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+) -> Result<(), i32> {
+    configure(select, change, false)
+}
+
+/// Change a device's receive mode (promiscuity, allmulti, address lists) as
+/// [`configure_device`] does. `change` is applied to the entry again at the
+/// commit, on top of what others did to the mode meanwhile. A device that is
+/// configured under rtnl does not refuse the change while it is busy, which
+/// may be for long (it waits for rtnl or its lower devices): the entry takes
+/// it, and [`crate::rx_mode`] tells the device.
+fn configure_rx_mode(
+    select: impl Fn(&NetIfaceEntry) -> bool,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+) -> Result<(), i32> {
+    configure(select, change, true)
+}
+
+/// [`configure_device`], or with `rx_mode` [`configure_rx_mode`].
+fn configure(
+    select: impl Fn(&NetIfaceEntry) -> bool,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+    rx_mode: bool,
 ) -> Result<(), i32> {
     const ENODEV: i32 = 19;
     const EBUSY: i32 = 16;
@@ -4277,7 +4383,20 @@ fn configure_device(
     // callback. A reentrant or concurrent mutation returns EBUSY.
     let _busy = if let Some(c) = &control {
         if c.busy.swap(true, core::sync::atomic::Ordering::Acquire) {
-            return Err(EBUSY);
+            if !rx_mode || !c.ops.configures_under_rtnl() {
+                return Err(EBUSY);
+            }
+            let ifindex = {
+                let mut g = IFACES.lock();
+                let e = g
+                    .as_mut()
+                    .and_then(|v| v.iter_mut().find(|e| select(e)))
+                    .ok_or(ENODEV)?;
+                change(e)?;
+                e.ifindex
+            };
+            crate::rx_mode::defer(ifindex, 1);
+            return Ok(());
         }
         Some(ControlGuard(c.clone()))
     } else {
@@ -4298,7 +4417,10 @@ fn configure_device(
     {
         return Err(ENODEV);
     }
+    let (mac, mtu, tx_queue_len) = (proposed.mac, proposed.mtu, proposed.tx_queue_len);
+    let addr_assign_type = proposed.addr_assign_type;
     change(&mut proposed)?;
+    let new_mac = proposed.mac != mac;
     if let Some(c) = &control {
         c.ops.configure(&DeviceConfig {
             mac: proposed.mac,
@@ -4307,6 +4429,7 @@ fn configure_device(
             all_multicast: proposed.allmulti != 0,
             addresses: proposed.hw_addrs.clone(),
         })?;
+        proposed.mac = c.ops.committed_mac(proposed.mac);
     }
     let mut g = IFACES.lock();
     let entry = g
@@ -4321,12 +4444,23 @@ fn configure_device(
     if !same_owner || entry.ifindex != proposed.ifindex {
         return Err(ENODEV);
     }
-    entry.mac = proposed.mac;
-    entry.mtu = proposed.mtu;
-    entry.addr_assign_type = proposed.addr_assign_type;
-    entry.promiscuity = proposed.promiscuity;
-    entry.allmulti = proposed.allmulti;
-    entry.hw_addrs = proposed.hw_addrs;
+    if rx_mode {
+        return change(entry);
+    }
+    if new_mac && entry.mac != proposed.mac {
+        entry.mac = proposed.mac;
+        // What was admitted for the old address is over (`native_identity`).
+        entry.ownership_epoch = proposed.ownership_epoch;
+    }
+    if proposed.mtu != mtu {
+        entry.mtu = proposed.mtu;
+    }
+    if proposed.addr_assign_type != addr_assign_type {
+        entry.addr_assign_type = proposed.addr_assign_type;
+    }
+    if proposed.tx_queue_len != tx_queue_len {
+        entry.tx_queue_len = proposed.tx_queue_len;
+    }
     Ok(())
 }
 
@@ -4335,7 +4469,7 @@ fn configure_device(
 /// Drivers with a DeviceControl hook apply hardware filters before the
 /// reference count and IFF_PROMISC metadata change.
 pub fn dev_set_promiscuity(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let next = e.promiscuity.wrapping_add_signed(inc);
@@ -4352,7 +4486,7 @@ pub fn dev_set_promiscuity(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(),
 /// `dev_set_allmulti(dev, inc)`; see [`dev_set_promiscuity`] for the
 /// receive-mode hardware transaction.
 pub fn dev_set_allmulti(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let next = e.allmulti.wrapping_add_signed(inc);
@@ -4372,7 +4506,7 @@ pub fn dev_hw_addr_add(
     addr: [u8; 6],
     unicast: bool,
 ) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             match e
@@ -4399,7 +4533,7 @@ pub fn dev_hw_addr_del(
     addr: [u8; 6],
     unicast: bool,
 ) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let Some(pos) = e
@@ -4794,6 +4928,7 @@ pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
 /// notifies again (with the refused MTU as the old one) and is returned.
 pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
     use crate::netdev_notifier as nn;
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if dev.mtu == mtu {
         return Ok(());
@@ -4867,6 +5002,7 @@ pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Resu
 /// `DeviceControl`, else the registry) only for a different address;
 /// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
 pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if !checked {
         netif_pre_changeaddr(&dev, mac)?;
@@ -4981,6 +5117,28 @@ pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_rou
         if entry.ipv4 == [0; 4] {
             entry.ipv4 = addr;
         }
+    }
+}
+
+/// Keep the source used by transmit in sync with the address table. The
+/// gateway belongs to route configuration and is independent of this change.
+pub(crate) fn set_primary_ipv4(dev: &NetIfaceSnapshot, addr: [u8; 4], prefix_len: u8) {
+    use crate::ipv4::Ipv4Addr;
+    crate::ifaddr::replace_primary(
+        dev.net_ns_id,
+        &dev.name,
+        Ipv4Addr(dev.ipv4),
+        crate::ifaddr::IfaceAddr {
+            addr: Ipv4Addr(addr),
+            prefix_len,
+        },
+    );
+    if let Some(entry) = IFACES.lock().as_mut().and_then(|ifaces| {
+        ifaces
+            .iter_mut()
+            .find(|e| e.name == dev.name && e.net_ns_id == dev.net_ns_id)
+    }) {
+        entry.ipv4 = addr;
     }
 }
 
@@ -5107,6 +5265,9 @@ pub enum RxHandlerResult {
     /// `RX_HANDLER_PASS`: the device's own stack goes on with the frame,
     /// or with the `start..end` window of it the handler left there.
     Pass(Option<(usize, usize)>),
+    /// `RX_HANDLER_EXACT`: only packet sockets bound to the device get the
+    /// frame, not its stack nor the sockets of every device.
+    Exact,
 }
 
 /// `rx_handler_func_t`: sees every frame the device receives, after the
@@ -6014,8 +6175,14 @@ mod device_control_tests {
             return TestResult::Fail("reentrant control transaction was not rejected");
         }
         let mac = [2, 0, 0, 0, 0, 2];
+        let epoch = || lookup(&name).unwrap().ownership_epoch;
+        let before = epoch();
         if !set_mac(&name, mac) || model.observed.lock().as_ref().unwrap().mac != mac {
             return TestResult::Fail("MAC change bypassed driver");
+        }
+        let after = epoch();
+        if after == before || !set_mtu(&name, 1500) || epoch() != after {
+            return TestResult::Fail("the ownership epoch does not follow the address");
         }
         let index = lookup(&name).unwrap().ifindex;
         if dev_set_promiscuity(0, index, 1).is_err()
@@ -6049,4 +6216,114 @@ mod device_control_tests {
         "net/iface",
         smoke_iface_device_control_commit_reject_and_reentrancy
     );
+
+    /// A device whose address changes while it is being configured.
+    #[derive(Debug)]
+    struct MovingAddress(String);
+    impl DeviceControl for MovingAddress {
+        fn configure(&self, _: &DeviceConfig) -> Result<(), i32> {
+            with_features(&self.0, |e| e.mac = [2, 0, 0, 0, 0, 0x33])
+        }
+    }
+
+    /// A transaction commits what it changed: an address that something else
+    /// set meanwhile stays, and so does a queue length it set itself.
+    fn smoke_iface_device_control_commits_its_own_change() -> TestResult {
+        let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
+        set_device_control(&name, Arc::new(MovingAddress(name.clone())));
+        let index = ifindex_of(&name).unwrap_or(0);
+        let set = dev_set_promiscuity(0, index, 1);
+        let len = change_tx_queue_len(&name, 77);
+        let dev = lookup(&name);
+        unregister(&name);
+        if set.is_err() || len.is_err() {
+            return TestResult::Fail("the device refused a change");
+        }
+        let Some(dev) = dev else {
+            return TestResult::Fail("the device is gone");
+        };
+        if !dev.promisc || dev.tx_queue_len != 77 {
+            return TestResult::Fail("a change was not committed");
+        }
+        if dev.mac != [2, 0, 0, 0, 0, 0x33] {
+            return TestResult::Fail("a transaction put an old address back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/iface",
+        smoke_iface_device_control_commits_its_own_change
+    );
+
+    const FIRST: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x51];
+    const SECOND: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x52];
+
+    /// A device configured under rtnl whose receive mode changes while it is
+    /// being configured: the first call adds [`SECOND`].
+    #[derive(Debug)]
+    struct JoinsMeanwhile {
+        ifindex: u32,
+        joined: IrqSafeSpinLock<Option<Result<(), i32>>>,
+        /// The addresses of the last call.
+        seen: IrqSafeSpinLock<Vec<[u8; 6]>>,
+    }
+    impl DeviceControl for JoinsMeanwhile {
+        fn configures_under_rtnl(&self) -> bool {
+            true
+        }
+        fn configure(&self, config: &DeviceConfig) -> Result<(), i32> {
+            *self.seen.lock() = config.addresses.iter().map(|a| a.addr).collect();
+            let first = self.joined.lock().is_none();
+            if first {
+                let joined = dev_hw_addr_add(0, self.ifindex, SECOND, false);
+                *self.joined.lock() = Some(joined);
+            }
+            Ok(())
+        }
+    }
+
+    /// A receive mode that changes while the device is being configured is
+    /// not refused and not lost, neither to a change of the mode that commits
+    /// after it nor to one of the MTU, and the device is told.
+    fn smoke_iface_rx_mode_changes_while_configured() -> TestResult {
+        let run = |mtu: bool| {
+            let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
+            let ifindex = ifindex_of(&name).unwrap_or(0);
+            let model = Arc::new(JoinsMeanwhile {
+                ifindex,
+                joined: IrqSafeSpinLock::new(None),
+                seen: IrqSafeSpinLock::new(Vec::new()),
+            });
+            set_device_control(&name, model.clone());
+            let set = if mtu {
+                try_set_mtu(&name, 1400)
+            } else {
+                dev_hw_addr_add(0, ifindex, FIRST, false)
+            };
+            let told = crate::rx_mode::__run_for_test();
+            let list = dev_hw_addrs(0, ifindex);
+            let now_mtu = lookup(&name).map(|d| d.mtu);
+            unregister(&name);
+            if set.is_err() || *model.joined.lock() != Some(Ok(())) {
+                return Err("a change was refused");
+            }
+            if mtu && now_mtu != Some(1400) {
+                return Err("the MTU was not committed");
+            }
+            let has = |addr: [u8; 6]| list.iter().any(|a| a.addr == addr && a.refcount == 1);
+            if !has(SECOND) || has(FIRST) == mtu {
+                return Err("an address was lost");
+            }
+            let seen = model.seen.lock();
+            if !told || !seen.contains(&SECOND) || seen.contains(&FIRST) == mtu {
+                return Err("the device was not told of an address");
+            }
+            Ok(())
+        };
+        match run(false).and_then(|()| run(true)) {
+            Ok(()) => TestResult::Pass,
+            Err(what) => TestResult::Fail(what),
+        }
+    }
+    kernel_test_in!("net/iface", smoke_iface_rx_mode_changes_while_configured);
 }

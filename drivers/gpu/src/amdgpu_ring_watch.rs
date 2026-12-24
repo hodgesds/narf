@@ -318,6 +318,12 @@ impl RingWatch {
             && !self.live.contains_key(&ticket)
             && !self.failed.get(&ticket).is_some_and(|f| f.never_emitted)
     }
+
+    /// Whether `ticket` never ran and no ticket up to it is left.
+    pub(crate) fn past(&self, ticket: u32) -> bool {
+        self.failed.get(&ticket).is_some_and(|f| f.never_emitted)
+            && !self.live.keys().any(|&other| reached(ticket, other))
+    }
 }
 
 #[cfg(feature = "kernel-test")]
@@ -701,5 +707,28 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
         ring_watch_holes_survive_later_completions_and_reset
+    );
+    /// A ticket that never ran is past once no ticket up to it is left on the
+    /// ring, and after a full reset; a job that ran or can still run never is.
+    fn ring_watch_a_ticket_that_never_ran_is_past_after_those_before_it() -> TestResult {
+        let mut w = RingWatch::new();
+        let before = w.reserve().unwrap();
+        let failed = w.reserve().unwrap();
+        let after = w.reserve().unwrap();
+        w.submitted(before, 5, job(1), Arc::default(), 0);
+        w.fail_ticket(failed, FsError::TimedOut);
+        assert!(!w.past(failed));
+        w.unreserve(failed);
+        assert!(!w.past(before) && !w.past(failed) && !w.past(after));
+        let done = w.progress(5, 1);
+        assert!(w.past(failed) && !w.retired(done, failed));
+        assert!(w.retired(done, before) && !w.past(before) && !w.past(after));
+        let next = w.successor();
+        assert!(next.past(failed) && next.past(after) && !next.past(before));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        ring_watch_a_ticket_that_never_ran_is_past_after_those_before_it
     );
 }

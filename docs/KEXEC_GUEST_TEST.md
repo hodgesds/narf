@@ -79,7 +79,6 @@ nvme = "m"
 blk = "m"
 EOF
 cargo narf build bzimage --arch=x86_64 --config target/kexec-drivers.toml \
-    --features narf-drivers-net/qemu-static-ipv4 \
     --append 'console=ttyS0 init=/bin/busybox -- sh /uname.sh' \
     --output target/narf-bzImage
 cargo narf build bzimage --verify target/narf-bzImage
@@ -88,9 +87,16 @@ cargo narf build bzimage --verify target/narf-bzImage
 Set `MODULES` to the directory containing the three `.ko` files printed
 by this build under `target/narf-compositions/<id>/modules/x86_64-unknown-none`.
 The harness stages them in the NARF initramfs and sets `modules_load=`
-and `init=` itself. The QEMU-only IPv4 feature configures the first NIC
-as `10.0.2.15/24` on NARF. Use a static BusyBox with `sh`, `insmod`, `ifconfig`,
+and `init=` itself. Leave `qemu-static-ipv4` disabled. Use a static BusyBox
+with `sh`, `insmod`, `ifconfig` (including status), `ip` (address and route),
 `sleep`, `sync`, `head`, `tftp`, `uname` and `poweroff`.
+
+On NARF the probe checks that `eth0` starts without IPv4. BusyBox
+`ifconfig` assigns `10.0.2.15/25` and brings the link up. Both `ifconfig`
+and `ip addr` must report that prefix. BusyBox `ip route` adds a default
+route via `10.0.2.2` and checks that a lookup for `10.0.2.170` uses it.
+The probe then prints `NARF-KEXEC-IPV4-OK eth0 10.0.2.15/25` before testing
+the disks and fetching the on-link TFTP file.
 
 Linux needs e1000, NVMe and virtio-blk too. For any drivers built as
 Linux modules, place uncompressed `.ko` files matching the **guest**

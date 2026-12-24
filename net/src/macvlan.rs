@@ -77,6 +77,12 @@ pub fn lower_ifindex(name: &str) -> Option<u32> {
         .map(|m| m.lower_ifindex)
 }
 
+/// `netif_is_macvlan_port`: whether a macvlan is on the device `ifindex`.
+/// Its `rx_handler` is taken on Linux; here the macvlan registers none.
+pub(crate) fn is_macvlan_port(ifindex: u32) -> bool {
+    active() && MACVLANS.lock().iter().any(|m| m.lower_ifindex == ifindex)
+}
+
 fn valid_mode(mode: u32) -> bool {
     matches!(
         mode,

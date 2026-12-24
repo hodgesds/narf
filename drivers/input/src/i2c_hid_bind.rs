@@ -1706,7 +1706,12 @@ async fn pump_task_inner(
     let mut recovery_pending = false;
 
     loop {
-        if let Some(line) = gpio_line.filter(|_| !recovery_pending) {
+        // A report that came in while a register was read goes first; its
+        // interrupt has been served already.
+        let aside = rmi_session
+            .as_mut()
+            .and_then(|session| session.take_aside());
+        if let Some(line) = gpio_line.filter(|_| !recovery_pending && aside.is_none()) {
             if let Err(error) = line.controller.rearm_irq(line.pin) {
                 let _ = writeln!(
                     narf_console::Writer,
@@ -1743,14 +1748,18 @@ async fn pump_task_inner(
             } else {
                 wake.wait().await;
             }
-        } else if recovery_pending {
+        } else if recovery_pending || aside.is_some() {
             // Keep recovery's existing immediate retry after its backoff.
             narf_scheduler::yield_now().await;
         } else {
             // A missing IRQ must not turn empty report reads into a spin.
             narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
         }
-        recovery_pending = false;
+        if aside.is_none() {
+            // The read that recovery asked for comes now. A report put aside
+            // earlier is not it.
+            recovery_pending = false;
+        }
 
         // Sticky-finger expiry (issue #2803, Linux
         // `mt_expired_timeout`): a device that stops reporting a
@@ -1826,7 +1835,14 @@ async fn pump_task_inner(
             continue;
         };
 
-        let read_result = driver.read_input_report(&mut buf).await;
+        let read_result = match &aside {
+            Some(report) => {
+                let n = report.len().min(buf.len());
+                buf[..n].copy_from_slice(&report[..n]);
+                Ok(n)
+            }
+            None => driver.read_input_report(&mut buf).await,
+        };
         crate::i2c_hid_pm::pump_read_end();
         if crate::i2c_hid_pm::pump_admit(pump_stamp)
             != crate::i2c_hid_pump_fence::CompletionAdmission::Deliver
@@ -2246,8 +2262,8 @@ async fn pump_task_inner(
         // disabled — instead of re-arming ATTN mode. Linux
         // schedules the ATTN-mode reset only when the report
         // carries something other than buttons and a zero X / Y
-        // (`needs_reset`); that reset re-sets the mode and keeps
-        // the tracked contacts, as Linux's `rmi_reset_attn_mode`
+        // (`needs_reset`); that reset re-sets the mode, configures
+        // every function again and keeps the tracked contacts, as Linux's `rmi_reset_attn_mode`
         // does, so a click never drops a finger that is still
         // down. Same precedence as the re-arm below: a report a
         // generic profile claimed already routed there.
@@ -2265,9 +2281,13 @@ async fn pump_task_inner(
                 }
                 if rep.needs_reset {
                     session.invalidate_page_cache();
-                    let _ = session
+                    if session
                         .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        let _ = session.configure_functions(probe).await;
+                    }
                 }
                 continue;
             }
@@ -2283,16 +2303,21 @@ async fn pump_task_inner(
         // and `rmi_node` are `Some` here too). The mode switch
         // invalidates the host's picture of touch state — the
         // device stopped sending ATTN — so live contacts are
-        // released, mirroring the F$01-reset recovery above
-        // minus the control-byte rewrite (no reset was
-        // detected; the F$01 control byte is still programmed).
+        // released, mirroring the F$01-reset recovery above. The
+        // functions are configured again too (Linux
+        // `rmi_reset_attn_mode` runs the reset handler after the
+        // mode set).
         if let (Some(session), Some(probe), Some(node)) = (&mut rmi_session, &rmi_probe, &rmi_node)
         {
             if payload.first() == Some(&crate::hid_rmi::RMI_MOUSE_REPORT_ID) {
                 session.invalidate_page_cache();
-                let _ = session
+                if session
                     .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    let _ = session.configure_functions(probe).await;
+                }
                 // Delivery gate (issue #2824, G39): the release
                 // still forgets the slots; only the evdev
                 // dispatch is skipped while the node is closed.

@@ -33,7 +33,8 @@ poll and epoll registrations (`sync_file_poll`'s one fence callback), and
 publishes no re-poll deadline. It becomes readable after every leaf has
 terminated. The watch waits for a time-based leaf with a timer at its signal
 time, and for a device leaf with its completion hint, rechecking every 1 ms
-(the only wake for a fence without a hint).
+(the only wake for a fence without a hint). It runs on any CPU, as Linux runs
+the callback wherever the fence signals.
 
 #### Shared L3 cache allocation
 
@@ -303,6 +304,27 @@ such a task can make therefore has the one number that Linux gives it on that
 architecture. A filter that names a private number to allow it does not get it
 back.
 
+An inotify watch and a fanotify mark tell of what is used at the path they were
+made on, in any mount namespace, if it is on the mount that the caller had there,
+on a namespace copy of that mount, or on another mount of the superblock and the
+very inode that the path led to for the caller. That another filesystem or
+another part of the same one has the path elsewhere does not concern them. An
+open file is used on the mount that it was opened on. What a mount shows at its
+mountpoint alone, such as a file that is bound to itself, is in the directory above
+the mount if the same object is there without it, and a watch on that directory is
+told. What the kernel changes in `cgroup.events` is told by superblock and inode.
+A rename tells the two directories (`IN_MOVED_FROM`, `IN_MOVED_TO`, with one
+cookie) and what was moved (`IN_MOVE_SELF`).
+LINUX-GAP: a use of the object by another path does not reach them, and a use of
+another object that took the path on the same mount does. The last close of a
+file on another mount reaches a watch on its directory only if the dentry cache
+leads to that directory. Two mounts that `mount(2)` made of devtmpfs, sysfs,
+securityfs or cgroup2 are two superblocks, so a watch on one is not told of a use
+by the other.
+A fanotify event has the pid of the process that caused it, or with
+`FAN_REPORT_TID` the tid of the thread, in the reader's PID namespace. In a group
+made without CAP_SYS_ADMIN it is 0 for a process other than the reader.
+
 An inotify descriptor implements `FIONREAD` / `TIOCINQ` (`0x541b`), returning
 the bounded `int` byte count of its unread serialized event records. This is
 the size a caller must be able to read without splitting an event; it remains
@@ -437,7 +459,19 @@ old root's procfs is at `/oldroot/proc`, and `/proc/self/fd/N` read through it
 names files relative to the caller's new root. The mount table is path-keyed,
 so the attachment copies each entry (filesystem, root, flags, peer group,
 source); the originals stay at their old paths outside the new root, where
-only a descriptor opened before the pivot still reaches them.
+only a descriptor opened before the pivot still reaches them. If the old root
+was the root of the mount namespace, the new one is from then on
+(`VfsRegistry::namespace_root`): no `..` leads out of it, neither from a
+working directory nor from a descriptor outside the root of the task, and a
+host path below it is walked from there. Nor does one lead out of a root that a
+further pivot left, for whoever is still in it. Both names are followed through
+links. The refusals are Linux's: `EBUSY` for
+a `new_root` or `put_old` on the mount of the old root, then `EINVAL` for an old
+or a new root that is no mount point, a `put_old` that is not below `new_root`
+and a `new_root` that is not below the old one.
+`setns` into a mount namespace makes that root the root and the working
+directory of the caller, as `mntns_install` does, also when it is the
+namespace the caller is in.
 Mount listings — `/proc/<pid>/mountinfo`, `/proc/<pid>/mounts`, `listmount`
 and `statmount` — show the mounts the reader's root reaches, each once, with
 mount points relative to that root and unique ids in attachment order. After
@@ -460,6 +494,7 @@ A directory descriptor opened inside that old root follows it to `put_old`:
 `fchdir` to it lands at its `put_old` location while the attachment is
 mounted, as bubblewrap's `fchdir` back to the old root after its second
 `pivot_root(".", ".")`, before `umount2(".", MNT_DETACH)`, requires.
+`fchdir` to any other directory outside the root of the task goes there too.
 
 `narf_user_runtime::execve` does not return on success and returns the kernel's
 positive Linux errno on failure. `narf-libc::execve` publishes that exact value
@@ -1167,6 +1202,11 @@ control the architecture does not have returns `ENODEV`.
   branch line reads `always disabled` where STIBP is on, `always enabled`
   where it is not. On aarch64 it reads `unknown`, as on Linux, whose arm64
   `arch_prctl_spec_ctrl_get` returns `-ENODEV` for that control.
+`PR_SCHED_CORE` is Linux's `sched_core_share_pid` with all four commands and the
+scopes thread, thread group and process group: `ENODEV` where no core has more
+than one thread, then `EINVAL`, `ESRCH` and `EPERM`
+(`PTRACE_MODE_READ_REALCREDS`, asked of every task of a group before any
+changes) in Linux's order. `scheduler/` §3.3.1 says what a cookie does.
 `rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
 and performs critical-section aborts across preemption and CPU migration;
 returning success without those semantics is forbidden on preemptive SMP.
@@ -1476,9 +1516,10 @@ the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 exclusive. The peer's publication selects one such waiter per event, wakes
 it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
+preempt the waker), for every transfer size and after the cell's lock is
+released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
-a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
+a woken waiter hands the wake on in the same way (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
 next sleeper is woken only if data or room is still there. Poll and epoll
 keep their keyed, non-exclusive registrations and are woken by every event.
@@ -2160,6 +2201,10 @@ process is the process's: its parent, or the tracer of any of its threads under
 that thread's id, takes it once with `WCONTINUED`; SIGCHLD tells only the parent
 and the leader's tracer, as on Linux. `PTRACE_DETACH` resumes it
 with the signal in `data`, which must be 0 to 64 (`EIO`).
+Lock order: `TASKLIST`, then the reports of stops and continues that wait for a
+parent (`PENDING_STOPCONT`), the ptrace registry (`PTRACE_STATE`), the stop lock
+of the process (`siglock`), and the sets of pending signals. A report is made,
+or taken back, and a thread is woken, only after the registry is unlocked.
 `PTRACE_GETSIGMASK` and `PTRACE_SETSIGMASK` take the size of a sigset, 8, in
 `addr` (`EINVAL`). A thread in sigsuspend, ppoll and the like shows the mask that
 it goes back to, and a new mask, without SIGKILL and SIGSTOP, replaces that one.
@@ -3155,7 +3200,9 @@ A user namespace whose level is above 32 has no children: creating one is
 `ENOSPC`. So is one more than `user.max_user_namespaces` for the user who
 creates it, or for the owner of a namespace around, whose count it is in too; a
 namespace counts until its last reference goes. A creator whose effective uid or
-gid has no mapping in its own namespace gets `EPERM`.
+gid has no mapping in its own namespace gets `EPERM`, and so does one whose root
+is not the root of its mount namespace (`current_chrooted`): the topmost mount
+where the first process, a `pivot_root` or a mount moved over `/` put it.
 User namespace creation grants capabilities only in the new namespace. Every
 other namespace created by the same `clone(2)`, `clone3(2)`, or `unshare(2)`
 call — mount, UTS, IPC, PID, network, and cgroup — is owned by that new user
@@ -4359,7 +4406,12 @@ not arise from truncating an IPv6 address into the IPv4 table. The
 reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
-guard. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
+guard; connected stream sockets and raw sockets have one too. A datagram bind
+reads the option, and looks whether the socket is bound, with
+`INET6_DGRAM_BOUND` locked, and stores the port before it unlocks. The option is
+checked and stored with that lock and `state` held, so neither comes in the
+middle of the other. A connect autobinds first, and then checks the option
+against a mapped peer. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
 UDP route/ARP/checksum path and IPv4 receive fallback reports the peer as
 `::ffff:a.b.c.d`; V6ONLY rejects a mapped bind with `EINVAL` and mapped
 connect/send with `ENETUNREACH`.
@@ -4370,6 +4422,22 @@ reservation space. This mirrors Linux's `udp_v4_get_port` and
 while a V6ONLY reservation remains independent. NARF's family demux lock may
 nest the reservation lock, but the reservation layer never enters either
 family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
+
+**Lock order of a socket.** `lock_sock` of Linux is two spinlocks here. A
+socket's `state` (what it is bound and connected to, its queues) is taken
+before its `options` (what `setsockopt` stored), never with `options` held.
+The bound UDP sockets of a family (`INET_DGRAM_BOUND`, `INET6_DGRAM_BOUND`)
+come before both; TCP's listeners, and then its bind records, come after
+`state` and before `options`. A path that needs one lock after the other lets
+go of the first. An option that goes by the connection, such as `TCP_INFO`,
+`IP_MTU`, `IPV6_V6ONLY` or `TCP_WINDOW_CLAMP` with 0, looks at `state` first and
+keeps it until the value is read or stored, so that no `connect` or `listen`
+comes in between. An option that a TCB has a copy of is stored in `options`
+first; then `state` is locked and the TCB that it names, if any, gets what
+`options` says (`SocketFile::update_tcb`). A connect keeps `state` locked from
+the copy of the options until the TCB is in it, so an option set meanwhile is in
+that copy or finds the TCB. A listener's TCB gets its options the same way. A
+kTLS context's transmit side is taken before its receive side.
 
 `AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
 caller’s transport header and payload on the selected IPv4 route. A raw UDP
@@ -4402,20 +4470,31 @@ requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc
 
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
-`SIOCGIFHWADDR`, and `SIOCGIFINDEX`. `SIOCGIFNAME` consumes `ifr_ifindex` and
+`SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
+device transmit queue length in `ifr_qlen`. `SIOCGIFNAME` consumes `ifr_ifindex` and
 writes the matching NUL-terminated interface name; an absent or nonpositive
 index is `ENODEV`. The other getters consume the interface name. Each consumes
 and returns the native
 64-bit 40-byte `struct ifreq`, resolves the interface in the socket's network
 namespace, returns `ENODEV` for an unknown name and `EFAULT` for an invalid
 ifreq pointer, and reports the same registry fields used by rtnetlink.
-`SIOCSIFFLAGS`, `SIOCSIFMTU`, and `SIOCSIFHWADDR` invoke the same typed
+`SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, and
+`SIOCSIFHWADDR` invoke the same typed
 interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
 return `EINVAL`.
+
+The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
+netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
+prefix to a new address, preserves the prefix on a repeated address, and
+removes the primary on `0.0.0.0`. `SIOCSIFNETMASK` changes its prefix and
+connected route. Both getters report the configured binding. Reading either
+field or setting the mask without an address returns `EADDRNOTAVAIL`.
+A wrong sockaddr family, multicast address, or noncontiguous mask returns
+`EINVAL` without changing the binding.
 
 Device-backed MTU/MAC changes invoke the driver's `iface::DeviceControl`
 callback before publishing new metadata. A busy hardware transaction returns
@@ -4485,6 +4564,12 @@ value is `< 1` or `>= pid_max`, `EEXIST` when it is in use; it does not move
 the cyclic cursor. In a child pid namespace whose init has exited, allocation
 is `ENOMEM` after the per-level `EINVAL`/`EEXIST`/`EAGAIN` checks, as Linux's
 `PIDNS_ADDING` test is.
+
+Two tables map a task to its pid namespace and to the one of its future
+children (`task_active_pid_ns`, `nsproxy->pid_ns_for_children`). Each has a
+spinlock, and neither is taken with the other one held. A task that has no
+entry in the second table is looked up in the first after the second is
+unlocked. A namespace that an entry held is let go of with both unlocked.
 
 `/proc/sys/kernel/ns_last_pid` (mode 0666) reads `cursor - 1` of the caller's
 active pid namespace; a write requires `CAP_SYS_ADMIN` or
@@ -4632,9 +4717,12 @@ SO_SNDBUF and SO_RCVBUF count for a connected one at once.
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the
 socket's channels: LOW (the default) to FIPS on L2CAP, SDP to HIGH on RFCOMM,
 anything else EINVAL. Listeners, connects and accepted sockets carry it. A
-connected L2CAP socket reads its link's level and key length; asking it for
-more than it opened with is EOPNOTSUPP unless the link gives that level
-already, as the link is not authenticated again under an open channel.
+connected L2CAP socket reads its channel's level, which is what it asked for
+last or what the link got since, and the link's key length. Asking it for
+more with `BT_SECURITY` has the link secured again, and what the socket sends
+waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
+`L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
+is EINVAL, though the level is kept.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time
@@ -5168,12 +5256,19 @@ connection, the bytes a peer writes for a socket whose psock runs a
 receive verdict go to that psock instead of its ring, and what the
 verdict passes is written into the ring, so `recv`, `poll` and splice see
 it as received data; a receive drains the socket's own backlog and the
-backlog of the socket writing its ring. Closing a socket takes it out of
-every map. LINUX-GAP: receive programs run only on loopback connections
-(a kernel-TCP connection has no data-ready hook), a redirect to a
-kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
-sockets cannot be added, and a socket leaves its maps on close rather
-than when its connection ends.
+backlog of the socket writing its ring. A peer's end of stream is seen by
+`recv` and `poll` only when the psock has nothing left for the reader
+(`RingPsock::eof_held`), and the peer can write while that psock has room
+for more of its stream (`RingPsock::has_space`), whatever room the ring has.
+A redirect out of the socket that fails for good is reported once, by
+`recv`, a failing send or `SO_ERROR`, and as POLLERR (`sk_err`). On a
+kernel-TCP connection
+`narf_net::tcp_bpf` (net §3.9) judges the received stream and holds what
+the verdict passes or another socket redirects here; `do_recv` asks it
+first. A socket leaves every map when it is closed and when it reaches
+TCP_CLOSE or TIME-WAIT while open (`sock_map_unhash`): a reset, both
+ends' FINs, `connect(AF_UNSPEC)`, or `shutdown(SHUT_RD)` of a listener.
+LINUX-GAP: UDP / AF_UNIX / vsock sockets cannot be added.
 
 ### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
 

@@ -92,7 +92,7 @@ impl PsockSocket for Sink {
         SkMeta::default()
     }
 
-    fn psock_set_rx(&self, _psock: Option<&Arc<Psock>>) -> bool {
+    fn psock_set_rx(&self, _psock: &Arc<Psock>, _on: bool) -> bool {
         false
     }
 

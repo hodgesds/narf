@@ -69,11 +69,10 @@ pub(crate) fn sys_fchdir(ctx: &mut dyn TrapContext) {
     // MNT_DETACH)`s the old root stacked on the new one. Re-rooting the
     // descriptor's pre-pivot path under the new root named a different
     // directory, and that unmount then missed the old root.
-    let path = match crate::mqueue::fd_path(task, fd)
-        .filter(|_| !fd_file_within_root(task, fd))
-        .and_then(|host| current_pivoted_location(&host))
-    {
-        Some(moved) => strip_chroot_prefix(task, &moved),
+    let outside = crate::mqueue::fd_path(task, fd).filter(|_| !fd_file_within_root(task, fd));
+    let moved = outside.as_deref().and_then(current_pivoted_location);
+    let path = match &moved {
+        Some(moved) => strip_chroot_prefix(task, moved),
         None => path,
     };
     // Store the USER view (chroot applies exactly once at resolution —
@@ -99,7 +98,13 @@ pub(crate) fn sys_fchdir(ctx: &mut dyn TrapContext) {
     // rename since the open leaves the pin untouched instead of naming
     // the wrong directory. L5 records the fd's own dentry at open and
     // makes this exact.
-    let pin = resolve_dir_dentry_absolute(&resolve_cwd_path(task, &path));
+    // A directory outside the root has no name in the view of the task, and
+    // `path` is the host's for it.
+    let host = match outside.filter(|_| moved.is_none()) {
+        Some(host) => host,
+        None => resolve_cwd_path(task, &path),
+    };
+    let pin = resolve_dir_dentry_absolute(&host);
     set_fs_pwd(task, user_abs, active, pin);
     ctx.set_return(SyscallReturn::ok(0));
 }

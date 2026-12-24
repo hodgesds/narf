@@ -48,6 +48,8 @@ fn send(_: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()> {
 /// Register an up interface with checksum offload and the TLS feature
 /// bits, with `ops` as its `tlsdev_ops` when given.
 fn tls_dev(pattern: &str, ops: Option<Arc<ModelNic>>) -> (String, iface::NetIfaceSnapshot) {
+    // Boot does this in `tcp_stack::init`, which the test harness skips.
+    device::tls_device_init();
     let name = iface::register(pattern, [2, 0x4b, 0x54, 0x4c, 0x53, 1], send);
     iface::set_offloads(
         &name,
@@ -537,3 +539,62 @@ fn ktls_device_down_and_unregister() -> TestResult {
     }
 }
 kernel_test_in!("net/ktls/device", ktls_device_down_and_unregister);
+
+/// What `device_offload_lock` guarantees: a device that goes down between
+/// the check that it is up and the attach (while the driver installs the
+/// keys), even one that is up again before the attach, does not keep the
+/// context. The offload succeeds and is in software, each driver context
+/// is deleted once, and the socket cannot offload its other direction any
+/// more (`tls_device_can_attach`).
+fn ktls_device_down_during_offload() -> TestResult {
+    let model = ModelNic::new();
+    let (name, dev) = tls_dev("ktlsrc%d", Some(model.clone()));
+    let info = gcm_info(0x0303, TLS_CIPHER_AES_GCM_128, 1);
+    let dels = |ctx: &TlsDevCtx, dir: OffloadDir| {
+        model
+            .calls
+            .lock()
+            .iter()
+            .filter(|c| **c == Call::Del(ctx.id(), dir))
+            .count()
+    };
+    let r = (|| {
+        for up_again in [false, true] {
+            let _ = iface::try_set_link_state(&name, true);
+            let ctx = TlsDevCtx::new(dev.net_ns_id, flow());
+            *model.down_in_add.lock() = Some((name.clone(), up_again));
+            kt_assert_eq!(ctx.set_tx_offload(&dev, &info, 0), Ok(()));
+            kt_assert!(ctx.netdev().is_none(), "the context stayed on the device");
+            kt_assert!(ctx.tx_offloaded() && ctx.rx_degraded());
+            kt_assert_eq!(model.keyed(), (0, 0));
+            let _ = iface::try_set_link_state(&name, true);
+            kt_assert_eq!(ctx.set_rx_offload(&dev, &info, 0), EOPNOTSUPP);
+            ctx.cleanup_tx();
+            kt_assert_eq!(dels(&ctx, OffloadDir::Tx), 1);
+        }
+        // The second direction: the first one's context goes too.
+        let ctx = TlsDevCtx::new(dev.net_ns_id, flow());
+        kt_assert_eq!(ctx.set_tx_offload(&dev, &info, 0), Ok(()));
+        *model.down_in_add.lock() = Some((name.clone(), true));
+        kt_assert_eq!(ctx.set_rx_offload(&dev, &info, 0), Ok(()));
+        kt_assert!(ctx.netdev().is_none() && ctx.rx_offloaded());
+        kt_assert_eq!(model.keyed(), (0, 0));
+        ctx.cleanup_tx();
+        ctx.cleanup_rx();
+        kt_assert_eq!(dels(&ctx, OffloadDir::Tx), 1);
+        kt_assert_eq!(dels(&ctx, OffloadDir::Rx), 1);
+        // The feature of each direction is checked, also for the second.
+        let ctx = TlsDevCtx::new(dev.net_ns_id, flow());
+        kt_assert_eq!(ctx.set_tx_offload(&dev, &info, 0), Ok(()));
+        let both = NETIF_F_HW_TLS_TX | NETIF_F_HW_TLS_RX;
+        iface::set_hw_features(&name, both, NETIF_F_HW_TLS_TX);
+        kt_assert_eq!(ctx.set_rx_offload(&dev, &info, 0), EOPNOTSUPP);
+        kt_assert!(ctx.netdev().is_some());
+        ctx.cleanup_tx();
+        kt_assert_eq!(model.keyed(), (0, 0));
+        TestResult::Pass
+    })();
+    iface::unregister(&name);
+    r
+}
+kernel_test_in!("net/ktls/device", ktls_device_down_during_offload);
