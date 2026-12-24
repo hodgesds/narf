@@ -678,6 +678,7 @@ kernel_test_in!(
 /// so that upcall can poll for it, and a device that goes meanwhile gets no
 /// callback any more.
 fn smoke_module_datapath_completion_takes_its_turn() -> TestResult {
+    use core::future::Future;
     use core::task::{Context, Poll, Waker};
     extern "C" fn completion(_cookie: u64) -> i32 {
         0
