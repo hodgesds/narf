@@ -1742,6 +1742,22 @@ fn park_while_stopped(waker: &core::task::Waker) -> bool {
     stopped()
 }
 
+/// Linux `ret_from_fork` leaves through `exit_to_user_mode_loop`, so a new task
+/// takes the signals, stops and traps that are pending before its first
+/// instruction. Here the first entry goes straight to user mode, and that work is
+/// done on the way out of an interrupt: have one pending for the moment the task
+/// is there. Without it a child that a tracer follows ran until something else
+/// interrupted it, and one that only calls `_exit`, as after vfork, was gone
+/// before it took the SIGSTOP it is born with.
+///
+/// Call it with interrupts masked, before the switch to user mode.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn interrupt_first_entry(uctx: &UserTaskCtx) {
+    if crate::handlers::has_work_before_user_mode(crate::handlers::current_task_id(), uctx) {
+        let _ = narf_interrupts::interrupt_self();
+    }
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn park_should_block(
     uc: &UserTaskCtx,
@@ -3993,6 +4009,7 @@ impl core::future::Future for UserTaskFuture {
             narf_scheduler::stackful::set_current_user_fpu(&*this.fpu as *const FpuArea as *mut u8);
             narf_scheduler::stackful::set_current_user_pkru(this.pkru);
             narf_scheduler::stackful::arm_current_user_fpu();
+            interrupt_first_entry(&this.task.uctx);
             let top = narf_scheduler::stackful::current_stackful_stack_top();
             match this.state {
                 TaskState::Initial => {
@@ -4596,6 +4613,7 @@ impl core::future::Future for UserTaskFuture {
                 );
             }
             narf_scheduler::stackful::set_current_user_fpu(this.fp.as_mut_ptr());
+            interrupt_first_entry(&this.task.uctx);
             let top = narf_scheduler::stackful::current_stackful_stack_top();
             // The user FP/SIMD state goes in last, right before each `eret`:
             // kernel code is hard-float, so any call after the restore could
