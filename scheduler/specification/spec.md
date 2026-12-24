@@ -1672,6 +1672,7 @@ pub fn core_sched_exec(thread: TaskId, leader: TaskId);
 /// kvm_vcpu_exit_request(), the scheduler's part.
 pub fn stackful::guest_entry_must_wait() -> bool;
 pub fn stackful::resched_requests_served();
+pub fn stackful::settle_wakes_before_guest();
 ```
 
 A user task may carry a cookie (`UserControl`, mirrored in its wake cell). A
@@ -1724,7 +1725,10 @@ them, as Linux's kernel threads are.
 - **Guests.** `KVM_RUN` asks `stackful::guest_entry_must_wait` with interrupts
   masked right before each entry and keeps them masked into the guest, whose turn
   the next interrupt ends. An evicted task's guest is so not entered, and one that
-  runs leaves (`virt/`).
+  runs leaves (`virt/`). A reschedule request, a wake that this CPU has not taken
+  in and a timer softirq that has not run keep the guest out as well, for their
+  interrupt is over. The task then goes through the executor, and takes in what
+  has come since (`settle_wakes_before_guest`) before it asks again.
 
 SMT siblings are known on x86_64, so elsewhere no core has two threads and the
 prctl answers `ENODEV`. The checks are the same on aarch64: every exception from

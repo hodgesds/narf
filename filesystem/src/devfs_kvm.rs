@@ -935,6 +935,7 @@ pub(crate) async fn run_until_exit(
         }
         narf_scheduler::stackful::resched_requests_served();
         narf_scheduler::yield_now().await;
+        narf_scheduler::stackful::settle_wakes_before_guest();
     }
 }
 
