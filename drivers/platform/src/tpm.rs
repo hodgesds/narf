@@ -914,15 +914,20 @@ pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<
         return Err(TpmError::BusyTimeout);
     }
     // 3. Write command into the FIFO.
-    for b in cmd {
-        // Wait for STS.EXPECT before each byte. 750 ms
-        // TIMEOUT_A — typical sub-microsecond on real TPMs.
-        let _ = poll_sleeping_until(
-            || regs.rd8(REG_TIS_STS) & TIS_STS_EXPECT != 0,
-            narf_time::Deadline::after_ms(750),
-            TIS_POLL_US,
-        )
-        .await;
+    for (i, b) in cmd.iter().enumerate() {
+        // Wait for STS.EXPECT before each byte but the first: a TPM
+        // that is ready sets EXPECT when the command's first byte
+        // arrives, and Linux's tpm_tis_send_data looks at it only
+        // after a write. 750 ms TIMEOUT_A — typical
+        // sub-microsecond on real TPMs.
+        if i != 0 {
+            let _ = poll_sleeping_until(
+                || regs.rd8(REG_TIS_STS) & TIS_STS_EXPECT != 0,
+                narf_time::Deadline::after_ms(750),
+                TIS_POLL_US,
+            )
+            .await;
+        }
         regs.wr8(REG_TIS_DATA_FIFO, *b);
     }
     // 4. Issue STS.GO.

@@ -1646,7 +1646,9 @@ impl FakeTpmDevice {
         let mut s = TIS_STS_VALID;
         if st.tis_cmd_ready {
             s |= TIS_STS_CMD_READY;
-            if st.tis_locality && st.tis_tx.is_empty() {
+            // EXPECT follows the command's first byte; a TPM that is
+            // merely ready does not set it (TIS §5.6).
+            if st.tis_locality && st.tis_tx.is_empty() && !st.tis_rx.is_empty() {
                 s |= TIS_STS_EXPECT;
             }
         }
@@ -4480,3 +4482,25 @@ fn smoke_tpm_hwrng_amd_rule() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/tpm-hwrng", smoke_tpm_hwrng_amd_rule);
+
+/// A TIS chip that answers at once is never waited for: the first byte
+/// of a command goes out without EXPECT, which only that byte brings.
+fn smoke_tpm_tis_first_byte_does_not_wait() -> TestResult {
+    let dev = Arc::new(FakeTpmDevice::tis());
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    let mut submit = core::pin::pin!(tpm::submit_tis_over(dev.as_ref(), &startup));
+    let mut cx = Context::from_waker(Waker::noop());
+    match submit.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(resp)) if resp.len() == 10 && dev.is_started() => {}
+        Poll::Ready(_) => return TestResult::Fail("Startup over TIS failed"),
+        Poll::Pending => return TestResult::Fail("a ready TIS chip was waited for"),
+    }
+    if dev.dropped_fifo_bytes() != 0 {
+        return TestResult::Fail("the chip dropped bytes of the command");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_tis_first_byte_does_not_wait
+);
