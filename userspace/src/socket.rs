@@ -10618,6 +10618,9 @@ impl SocketFile {
                     Err(narf_net::icmp_sock::IcmpError2::InvalidHeader) => {
                         SocketOpResult::Err(SockError::InvalidArg)
                     }
+                    Err(narf_net::icmp_sock::IcmpError2::NotPermitted) => {
+                        SocketOpResult::Err(SockError::PermDenied)
+                    }
                     Err(narf_net::icmp_sock::IcmpError2::MsgTooLong)
                     | Err(narf_net::icmp_sock::IcmpError2::BufferTooSmall) => {
                         SocketOpResult::Err(SockError::MsgSize)

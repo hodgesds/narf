@@ -1806,9 +1806,10 @@ An IPv6 packet meets the same five hooks as an IPv4 one: PRE_ROUTING before the
 routing decision and LOCAL_IN before its protocol, FORWARD and POST_ROUTING with
 the hop limit it leaves with, LOCAL_OUT and POST_ROUTING before IPsec and before
 it is cut into fragments. That holds for TCP, UDP, ICMPv6 and neighbour
-discovery, for a packet that IPsec made or unwrapped, and for a UDP datagram that
-the socket layer hands to a socket of the same host. A send that a rule drops is
-`EPERM` for UDP and ICMPv6. Fragments meet the hooks one by one, and where IPv6
+discovery and for a packet that IPsec made or unwrapped. A UDP datagram that the
+socket layer hands to a socket of the same host meets the hooks of `lo`, out and
+in, in both versions of IP. A UDP, ICMP or raw send that a rule drops on its way
+out is `EPERM` (`nf_hook_slow`). Fragments meet the hooks one by one, and where IPv6
 connections are tracked as the datagram they make up (`ipv6_defrag`), unless they
 are forwarded.
 

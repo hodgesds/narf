@@ -292,3 +292,34 @@ kernel_test_in!(
     "net/netfilter/conntrack",
     ct_state_firewall_admits_answers_only
 );
+
+/// `udp_send_skb` over `lo`: a datagram from the host to itself meets the
+/// hooks on its way out, where a drop is the sender's error, and on its way
+/// in, where it is not.
+fn local_udp_meets_the_hooks() -> TestResult {
+    use crate::netlink_nft_tests::drop_all;
+    use crate::udp_sock::{udp_passes_loopback, UdpError};
+
+    const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+    let expected = [
+        (None, Ok(true)),
+        (Some(0), Ok(false)),
+        (Some(1), Ok(false)),
+        (Some(2), Ok(true)),
+        (Some(3), Err(UdpError::NotPermitted)),
+        (Some(4), Err(UdpError::NotPermitted)),
+    ];
+    for (hook, seen) in expected {
+        let ns = Ns::new(0x7566_7806);
+        if let Some(hook) = hook {
+            // NFPROTO_IPV4.
+            kt_assert!(drop_all(ns.0, 2, hook));
+        }
+        kt_assert_eq!(
+            udp_passes_loopback(ns.0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, b"x"),
+            seen
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter", local_udp_meets_the_hooks);

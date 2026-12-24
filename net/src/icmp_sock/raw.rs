@@ -134,8 +134,11 @@ pub fn send(
         set_ipv4_checksum(ip);
         ip[IPV4_HDR_LEN..].copy_from_slice(data);
     }
-    if nf_tx_filter_in(ns, &route.dev.name, ip) != crate::netfilter::Verdict::Accept {
-        return Ok(());
+    match nf_tx_filter_in(ns, &route.dev.name, ip) {
+        crate::netfilter::Verdict::Accept => {}
+        // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
+        crate::netfilter::Verdict::Drop => return Err(IcmpError2::NotPermitted),
+        _ => return Ok(()),
     }
     if route.dev.name == "lo" {
         // Re-enter the RX path from process context on this namespace's lo,

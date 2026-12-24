@@ -413,6 +413,53 @@ pub enum UdpError {
     /// `udp_send_skb`'s -EINVAL for a GSO send: more than
     /// `UDP_MAX_SEGMENTS` segments, or `SO_NO_CHECK` set.
     GsoInvalid,
+    /// A netfilter rule dropped the datagram on its way out (-EPERM).
+    NotPermitted,
+}
+
+/// Whether the netfilter hooks let a UDP datagram from this host to itself
+/// through, which the socket layer hands over without sending a packet on
+/// `lo`: out of `lo`, and back in. `Err` when it does not get out.
+#[allow(clippy::too_many_arguments)]
+pub fn udp_passes_loopback(
+    net_ns_id: u64,
+    source: [u8; 4],
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    ttl: u8,
+    tos: u8,
+    payload: &[u8],
+) -> Result<bool, UdpError> {
+    use crate::netfilter::{nf_dispatch, HookPoint, PktCtx, Verdict};
+
+    if !crate::netfilter::filter::meets_ipv4(net_ns_id) {
+        return Ok(true);
+    }
+    let udp_len = UDP_HDR_LEN + payload.len();
+    let Ok(total) = u16::try_from(IPV4_HDR_LEN + udp_len) else {
+        return Err(UdpError::MsgTooLong);
+    };
+    let mut packet = alloc::vec![0u8; IPV4_HDR_LEN];
+    write_ipv4_header(&mut packet, total, IP_PROTO_UDP, source, destination);
+    packet[1] = tos;
+    packet[8] = ttl;
+    set_ipv4_checksum(&mut packet);
+    packet.extend_from_slice(&source_port.to_be_bytes());
+    packet.extend_from_slice(&destination_port.to_be_bytes());
+    packet.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    // As lo leaves it: no checksum yet (CHECKSUM_PARTIAL).
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(payload);
+    let passes = |hook: HookPoint, iface_in: &str, iface_out: &str| {
+        let mut ctx =
+            PktCtx::new_ipv4_ref(hook, iface_in, iface_out, &packet).with_net_ns(net_ns_id);
+        nf_dispatch(&mut ctx) == Verdict::Accept
+    };
+    if !passes(HookPoint::LocalOut, "", "lo") || !passes(HookPoint::PostRouting, "", "lo") {
+        return Err(UdpError::NotPermitted);
+    }
+    Ok(passes(HookPoint::PreRouting, "lo", "") && passes(HookPoint::LocalIn, "lo", ""))
 }
 
 /// Hand one frame of a datagram — the whole of it, a fragment, or a GSO
@@ -796,13 +843,18 @@ fn udp_send_inner(
 
     // LOCAL_OUT / POST_ROUTING see the whole datagram; `ip_finish_output`
     // fragments after them.
-    if crate::tcp_stack::nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
-        != crate::netfilter::Verdict::Accept
-    {
+    let verdict =
+        crate::tcp_stack::nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..]);
+    if verdict != crate::netfilter::Verdict::Accept {
         if let Some(f) = pooled {
             iface.tx_return(f);
         }
-        return Ok(payload.len());
+        // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
+        return if verdict == crate::netfilter::Verdict::Drop {
+            Err(UdpError::NotPermitted)
+        } else {
+            Ok(payload.len())
+        };
     }
     if let Some(mut f) = pooled {
         if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {

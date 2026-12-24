@@ -737,6 +737,9 @@ impl SocketFile {
                 Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                     SocketOpResult::Err(SockError::InvalidArg)
                 }
+                Err(narf_net::udp_sock::UdpError::NotPermitted) => {
+                    SocketOpResult::Err(SockError::PermDenied)
+                }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
         }
@@ -806,7 +809,11 @@ impl SocketFile {
             // A send refused before `__ip6_append_data` queued it gives its
             // key back.
             if let (Err(e), Some(req)) = (&sent, tstamp) {
-                if !matches!(e, narf_net::ipv6_stack::Udp6SendError::NeighborPending) {
+                if !matches!(
+                    e,
+                    narf_net::ipv6_stack::Udp6SendError::NeighborPending
+                        | narf_net::ipv6_stack::Udp6SendError::NotPermitted
+                ) {
                     req.abort(&sockc);
                 }
             }

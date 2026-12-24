@@ -53,8 +53,9 @@ fn slot(nfproto: u8, hook: HookPoint) -> usize {
 /// of IPv4 packets, or of IPv6 packets.
 const ACTIVE_CT: u16 = 1 << 15;
 const ACTIVE_CT6: u16 = 1 << 14;
-/// In it, the chains that IPv6 packets meet.
-const ACTIVE_IPV6: u16 = ((1 << HookPoint::NUM) - 1) << HookPoint::NUM;
+/// In it, the chains that IPv4 packets meet, and those that IPv6 packets meet.
+const ACTIVE_IPV4: u16 = (1 << HookPoint::NUM) - 1;
+const ACTIVE_IPV6: u16 = ACTIVE_IPV4 << HookPoint::NUM;
 
 /// Some namespace has had chains for IPv6 packets. Until then they need not
 /// ask for their namespace's ruleset.
@@ -619,6 +620,15 @@ pub(crate) fn has_ipv6_chains() -> bool {
 /// connections are tracked for the chains only.
 pub(crate) fn meets_ipv6(net_ns_id: u64) -> bool {
     ipv6_needs(net_ns_id).0
+}
+
+/// Whether IPv4 packets meet a chain in namespace `net_ns_id`.
+pub(crate) fn meets_ipv4(net_ns_id: u64) -> bool {
+    let meets = |filter: &Filter| filter.active.load(Ordering::Acquire) & ACTIVE_IPV4 != 0;
+    if net_ns_id == 0 {
+        return meets(filter());
+    }
+    super::namespace::lookup(net_ns_id).is_some_and(|ns| meets(&ns.filter))
 }
 
 /// Whether IPv6 connections are tracked in namespace `net_ns_id`, so that the

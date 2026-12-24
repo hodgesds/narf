@@ -1270,7 +1270,11 @@ impl SocketFile {
             if let (Err(e), Some(req)) = (&sent, tstamp) {
                 // Failed before `__ip_append_data` queued the datagram: the
                 // key goes back (`hold_tskey`).
-                if !matches!(e, narf_net::udp_sock::UdpError::NetworkUnreachable) {
+                if !matches!(
+                    e,
+                    narf_net::udp_sock::UdpError::NetworkUnreachable
+                        | narf_net::udp_sock::UdpError::NotPermitted
+                ) {
                     req.abort(&sockc);
                 }
             }
@@ -1301,10 +1305,33 @@ impl SocketFile {
                 Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                     SocketOpResult::Err(SockError::InvalidArg)
                 }
+                Err(narf_net::udp_sock::UdpError::NotPermitted) => {
+                    SocketOpResult::Err(SockError::PermDenied)
+                }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
         }
 
+        let received = match narf_net::udp_sock::udp_passes_loopback(
+            ns,
+            from.to_be_bytes(),
+            dest.0.to_be_bytes(),
+            local_port,
+            dest.1,
+            ip_ttl.min(255) as u8,
+            ip_tos.min(255) as u8,
+            buf,
+        ) {
+            Ok(received) => received,
+            Err(narf_net::udp_sock::UdpError::MsgTooLong) => {
+                return SocketOpResult::Err(SockError::MsgSize);
+            }
+            Err(_) => return SocketOpResult::Err(SockError::PermDenied),
+        };
+        // A rule that drops it on its way in does not tell the sender.
+        if !received {
+            return SocketOpResult::Ok(buf.len() as u64);
+        }
         let dest_sock = {
             let bound = INET_DGRAM_BOUND.lock();
             bound
