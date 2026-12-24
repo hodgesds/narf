@@ -1209,6 +1209,8 @@ static URGENT_WAKE: [UrgentWakeHint; narf_lib::percpu::MAX_CPUS] =
     [const { UrgentWakeHint::NEW }; narf_lib::percpu::MAX_CPUS];
 
 const NO_SYNC_REQUEUE_CPU: u32 = u32::MAX;
+/// [`WakeCell::exec_cpu`]: the task has not asked to move.
+const NO_EXEC_CPU: u32 = u32::MAX;
 /// [`WakeCell::wake_cpu`]: no [`wake_on`] destination pending.
 const NO_WAKE_CPU: u32 = u32::MAX;
 
@@ -1787,6 +1789,10 @@ pub(crate) struct WakeCell {
     /// executor, where ordinary affinity and CPU-lifecycle validation plus the
     /// normal migration enqueue path still own placement.
     sync_requeue_cpu: AtomicU32,
+    /// One-shot CPU on which the running task asked to go on
+    /// (`stackful::migrate_current`), or [`NO_EXEC_CPU`]. The executor serves
+    /// it when it requeues the task ([`take_exec_request`]).
+    exec_cpu: AtomicU32,
     /// One-shot CPU a [`wake_on`] asked the woken task to run on, or
     /// [`NO_WAKE_CPU`]. Consumed by the task's next runnable [`enqueue_on`].
     wake_cpu: AtomicU32,
@@ -2335,6 +2341,7 @@ fn new_wake_cell_with_cputime(
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: Some(cputime),
     })
@@ -5628,16 +5635,7 @@ fn select_balanced_cpu(
     if eligible.contains(cpu) {
         return Some(CpuId(cpu as u32));
     }
-    select_fallback_cpu(here, &eligible)
-}
-
-/// Linux `__select_fallback_rq`: of the CPUs that a task may use, the first on
-/// the node of `cpu`, where it cannot run, else the first.
-fn select_fallback_cpu(cpu: usize, usable: &CpuMask) -> Option<CpuId> {
-    (topology::current().node_span(cpu) & usable)
-        .first()
-        .or_else(|| usable.first())
-        .map(|cpu| CpuId(cpu as u32))
+    fork_balance::fallback_cpu(topology::current(), here, &eligible).map(|cpu| CpuId(cpu as u32))
 }
 
 /// Linux `sched_exec`: a task that is about to replace its program has the
@@ -5653,21 +5651,15 @@ pub fn sched_exec(node: Option<u32>) -> bool {
     if !user_task_smp_enabled() || narf_lib::smp::online_count() < 2 {
         return false;
     }
-    let here = narf_lib::percpu::current_cpu();
-    let id = current_task_id();
-    let current = current_sched_snapshot(here);
     // `select_task_rq_rt` and `select_task_rq_dl` leave the task of an exec
     // where it is.
-    if id == TaskId::NONE
-        || current.id != id
-        || matches!(current.class, SchedClass::Realtime | SchedClass::Deadline)
-    {
-        return false;
-    }
-    let Some(affinity) = registered_affinity(id) else {
+    let Some((load, util)) = stackful::current_fair_contribution() else {
         return false;
     };
-    let (load, util) = stackful::current_contribution();
+    let Some(affinity) = registered_affinity(current_task_id()) else {
+        return false;
+    };
+    let here = narf_lib::percpu::current_cpu();
     let first = CpuId(here as u32);
     let exec = Some(ExecLoad { load, util });
     match select_balanced_cpu(affinity.allowed, first, node, exec) {
@@ -6219,6 +6211,7 @@ fn normalize_spawn_affinity(affinity: Affinity) -> Affinity {
 fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
     refresh_slot_affinity(&mut slot);
     refresh_slot_cgroup(&mut slot);
+    let exec_target = take_exec_request(cpu, &slot);
     // Linux's WF_SYNC wake-affine path co-locates a waker that is about to
     // sleep with its exact wakee. NARF cannot migrate the currently-running
     // off-queue slot at wake time, so consume the one-shot request here, at
@@ -6247,9 +6240,11 @@ fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
     };
     // An active-balance push decided on this CPU's tick for this task is
     // carried out here as well; a sync hint, being the newer and more
-    // specific request, wins. The push is consumed either way.
+    // specific request, wins, and before both comes what the task itself
+    // asked for. The push is consumed either way.
     let push_target = active_push_target(cpu, &slot);
-    let target = sync_target
+    let target = exec_target
+        .or(sync_target)
         .or(push_target)
         .unwrap_or_else(|| requeue_cpu_for_affinity(slot.spec.affinity, cpu));
     // A hard-affinity update can move the live slot just as a sync hint can.
@@ -6264,16 +6259,29 @@ fn enqueue_after_poll(cpu: usize, mut slot: TaskSlot) {
     enqueue_on(target, slot, reason);
 }
 
+/// The CPU that `slot`, which just ran on `cpu`, asked to go on on, if it may
+/// run there: Linux `migration_cpu_stop`, where `__migrate_task` checks
+/// `is_cpu_allowed`. The request is used up either way. One load while there is
+/// none.
+fn take_exec_request(cpu: usize, slot: &TaskSlot) -> Option<usize> {
+    let request = &slot.awake.exec_cpu;
+    if request.load(Ordering::Acquire) == NO_EXEC_CPU {
+        return None;
+    }
+    let target = request.swap(NO_EXEC_CPU, Ordering::AcqRel) as usize;
+    (target != cpu
+        && cpu_schedulable(target)
+        && slot.spec.affinity.allowed.contains(CpuId(target as u32)))
+    .then_some(target)
+}
+
+/// Where a task of the CPU `source` goes when that one goes offline.
 fn offline_migration_target(slot: &TaskSlot, source: usize) -> Option<usize> {
     if slot.rt_reservation.is_some() {
         return None;
     }
-    let usable: CpuMask = (slot.spec.affinity.allowed.mask() & narf_lib::smp::online_bitmap())
-        .without(source)
-        .iter()
-        .filter(|&cpu| cpu_lifecycle::cpu_online(CpuId(cpu as u32)))
-        .collect();
-    select_fallback_cpu(source, &usable).map(|cpu| cpu.0 as usize)
+    let usable = schedulable_cpu_bits(slot.spec.affinity.allowed).without(source);
+    fork_balance::fallback_cpu(topology::current(), source, &usable)
 }
 
 /// Drain one quiesced CPU without holding its runnable/parked locks while
@@ -13120,6 +13128,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: None,
     });

@@ -466,11 +466,23 @@ pub(crate) fn find_dst_cpu(request: &Request<'_>) -> usize {
     }
 }
 
+/// Linux `__select_fallback_rq`: of the CPUs that a task may use, the first on
+/// the node of `cpu`, where it cannot run, else the first.
+pub(crate) fn fallback_cpu(
+    topology: &SchedTopology,
+    cpu: usize,
+    usable: &CpuMask,
+) -> Option<usize> {
+    (topology.node_peers(cpu) & usable)
+        .first()
+        .or_else(|| usable.first())
+}
+
 #[cfg(feature = "kernel-test")]
 mod tests {
     use core::cell::Cell;
 
-    use super::{find_dst_cpu, group_classify, GroupType, Request, RunQueue};
+    use super::{fallback_cpu, find_dst_cpu, group_classify, GroupType, Request, RunQueue};
     use crate::topology::SchedTopology;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::cpumask::CpuMask;
@@ -612,6 +624,28 @@ mod tests {
     kernel_test_in!(
         "scheduler/topology",
         smoke_sched_fork_balance_reads_each_queue_once
+    );
+
+    /// `__select_fallback_rq`: a CPU of the same node, else the first.
+    fn smoke_sched_fallback_cpu_stays_on_the_node() -> TestResult {
+        two_nodes(20);
+        let usable = CpuMask::from_u64(0b1_0000_0000_0010);
+        if fallback_cpu(&MODEL, 9, &usable) != Some(12)
+            || fallback_cpu(&MODEL, 3, &usable) != Some(1)
+        {
+            return TestResult::Fail("a task did not go to a CPU of the same node");
+        }
+        if fallback_cpu(&MODEL, 9, &CpuMask::from_u64(0b110)) != Some(1) {
+            return TestResult::Fail("without one on the node the first CPU was not taken");
+        }
+        if fallback_cpu(&MODEL, 9, &CpuMask::EMPTY).is_some() {
+            return TestResult::Fail("a CPU was found among none");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fallback_cpu_stays_on_the_node
     );
 
     /// `sched_balance_find_dst_group` across nodes and caches: a first few

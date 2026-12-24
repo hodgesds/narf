@@ -1806,27 +1806,42 @@ pub(crate) fn request_current_sync_requeue(target_cpu: u32) {
     }
 }
 
-/// The running task's [`crate::cputime::TaskCputime::contribution`], or
-/// nothing when it runs without an account.
+/// The running task's [`crate::cputime::TaskCputime::contribution`], which is
+/// nothing when it runs without an account. `None` for a realtime or deadline
+/// task, and when no task runs on a stack of its own here.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn current_contribution() -> (u64, u64) {
+pub(crate) fn current_fair_contribution() -> Option<(u64, u64)> {
     let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
     if task.is_null() {
-        return (0, 0);
+        return None;
     }
     // SAFETY: CURRENT names the synchronously running task, which its
     // in-flight poll pins until this function returns.
-    task_wake_cell(unsafe { &*task })
+    let task = unsafe { &*task };
+    if task
+        .user_scheduling
+        .as_ref()
+        .is_some_and(|control| control.is_rt_or_dl())
+    {
+        return None;
+    }
+    let contribution = task_wake_cell(task)
         .and_then(|cell| cell.cputime.as_deref())
-        .map_or((0, 0), crate::cputime::TaskCputime::contribution)
+        .map_or((0, 0), crate::cputime::TaskCputime::contribution);
+    Some(contribution)
 }
 
 /// Continue the running task on `target`: Linux `stop_one_cpu` with
 /// `migration_cpu_stop`, which `sched_exec` uses. The task asks to be requeued
-/// there and gives up this CPU; it comes back from this call on `target`,
-/// unless the executor found its affinity or the CPU's state changed. The
-/// caller must be where the task could sleep, and must not be preemptible
-/// otherwise. Returns whether the CPU changed.
+/// there ([`crate::take_exec_request`]) and gives up this CPU; it comes back
+/// from this call on `target`, unless the executor found its affinity or the
+/// CPU's state changed. The caller must be where the task could sleep, and must
+/// not be preemptible otherwise. Returns whether the CPU changed.
+///
+/// What a task carries between CPUs is saved by the switch-out
+/// ([`yield_current_stackful_from`]) and loaded by the switch-in
+/// ([`KernelTask::poll_to_yield`]), as for every task that an idle CPU takes
+/// from another one.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[track_caller]
 pub(crate) fn migrate_current(target: u32) -> bool {
@@ -1848,20 +1863,13 @@ pub(crate) fn migrate_current(target: u32) -> bool {
         let Some(cell) = task_wake_cell(unsafe { &*task }) else {
             return false;
         };
-        cell.sync_requeue_cpu.store(target, Ordering::Release);
+        cell.exec_cpu.store(target, Ordering::Release);
         cooperative_yield();
-        // Still there: nobody requeued the task. Do not leave the request for
-        // a later, unrelated yield.
-        let unserved = cell
-            .sync_requeue_cpu
-            .compare_exchange(
-                target,
-                crate::NO_SYNC_REQUEUE_CPU,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok();
-        if !unserved {
+        // Still there: no executor requeued the task. Do not leave the request
+        // for a later, unrelated yield.
+        let served = cell.exec_cpu.swap(crate::NO_EXEC_CPU, Ordering::AcqRel) != target;
+        // An idle CPU may have been faster and taken the task itself.
+        if served || this_cpu() != source {
             break;
         }
     }

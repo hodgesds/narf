@@ -771,11 +771,8 @@ fn smoke_scheduler_running_task_moves_itself() -> TestResult {
     CAME_BACK_ON.store(NO_CPU, Ordering::Release);
     let me = narf_lib::percpu::current_cpu();
     let ever = narf_lib::smp::ever_online_bitmap();
-    let target = (crate::schedulable_cpu_bits(CpuSet::ALL) & ever)
-        .without(me)
-        .iter()
-        .find(|&cpu| crate::cpu_lifecycle::cpu_online(CpuId(cpu as u32)));
-    let Some(target) = target else {
+    let live = (crate::schedulable_cpu_bits(CpuSet::ALL) & ever).without(me);
+    let Some(target) = live.first() else {
         return TestResult::Skip("needs a second live CPU");
     };
     let id = crate::spawn_stackful_with_spec(
@@ -811,6 +808,71 @@ fn smoke_scheduler_running_task_moves_itself() -> TestResult {
 kernel_test_in!(
     "scheduler/strand",
     smoke_scheduler_running_task_moves_itself
+);
+
+/// What a running task asked for ([`crate::take_exec_request`]) and a CPU that
+/// goes offline both move a task to any CPU that takes part in scheduling
+/// (Linux `is_cpu_allowed`), and to no other. A request is used up either way.
+fn smoke_scheduler_moves_reach_every_running_cpu() -> TestResult {
+    reset_probes();
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let ever = narf_lib::smp::ever_online_bitmap();
+    let live = (crate::schedulable_cpu_bits(CpuSet::ALL) & ever)
+        .without(me)
+        .first();
+    // Other CPUs may wait for one that is only pretended, so do that only
+    // where there are none.
+    let fake = !narf_lib::smp::any_ap_ever_online();
+    let Some(other) = live.or(fake.then_some(1)) else {
+        stuck.release();
+        return TestResult::Skip("needs a second live CPU");
+    };
+    let allowed = CpuSet::from_mask(CpuMask::single(me).with(other).with(stuck.0));
+    let affinity = Affinity {
+        allowed,
+        preferred: None,
+    };
+    let Some(task) = take_probe_here(0, 0, Some(affinity)) else {
+        stuck.release();
+        return TestResult::Fail("could not prepare the off-queue probe");
+    };
+    let ask = |cpu: usize| {
+        task.awake.exec_cpu.store(cpu as u32, Ordering::Release);
+        let target = crate::take_exec_request(me, &task);
+        let used = task.awake.exec_cpu.load(Ordering::Acquire) == crate::NO_EXEC_CPU;
+        (target, used)
+    };
+    if fake {
+        narf_lib::smp::__test_fake_online(other as u32);
+        crate::policy::__test_set_cpu_state(CpuId(other as u32), CpuState::Active);
+    }
+    let moves = ask(other);
+    let offline = crate::offline_migration_target(&task, me);
+    if fake {
+        narf_lib::smp::mark_offline(other as u32);
+        crate::policy::__test_set_cpu_state(CpuId(other as u32), CpuState::Offline);
+    }
+    let gone = ask(stuck.0);
+    let here = ask(me);
+    drop(task);
+    stuck.release();
+    if moves != (Some(other), true) {
+        return TestResult::Fail("a request for a running CPU was not served");
+    }
+    if offline != Some(other) {
+        return TestResult::Fail("an offlined CPU's task did not find the other CPU");
+    }
+    if gone != (None, true) || here != (None, true) {
+        return TestResult::Fail("a request for an offline CPU, or for this one, was served");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_moves_reach_every_running_cpu
 );
 
 /// Mesa's CPU discovery changes the running worker's hard affinity. At poll

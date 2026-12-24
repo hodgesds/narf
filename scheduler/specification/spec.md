@@ -1514,7 +1514,12 @@ pub struct TaskSpec {
   the checks that depend on the old program, before the image is loaded. The
   task's own load does not count against its CPU. When another CPU is better
   the running task is requeued there and goes on from the same point; Linux
-  uses the CPU stopper for that. Realtime tasks stay.
+  uses the CPU stopper for that. The task leaves the request in its wake cell
+  and gives up the CPU; the executor serves it once, if the CPU takes part in
+  scheduling and the affinity still allows it (`is_cpu_allowed`). The task's
+  state moves as it does when an idle CPU steals a task that stopped inside a
+  system call. Realtime tasks stay, and so does everything while user tasks are
+  kept on one CPU (`enable_user_task_smp`).
 - **Queued work goes to a fully idle core first.** The idle CPU an enqueuer
   or a stalled CPU's tick kicks to pull queued work (`kick_idle_puller`,
   `kick_idle_balance_from_tick`), and the peer `ClassScheduler`'s tick pass
@@ -2174,8 +2179,8 @@ contract.
   boundary if the task is already executing.
 - `cpu_take_offline` is atomic from a running-task's perspective:
   it sees either the old CPU or a new CPU; never a torn migration. The new
-  CPU is the first allowed online one on the same NUMA node, else the first
-  anywhere (Linux `__select_fallback_rq`).
+  CPU is the first allowed one that takes part in scheduling on the same NUMA
+  node, else the first anywhere (Linux `__select_fallback_rq`).
 - Resource-budget accounting is never racy: a task that exceeds its
   budget cannot cause a refund to another task.
 - CPU-time accounting (§3.4.1) is observational: no scheduling, budget,
