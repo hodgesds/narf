@@ -57,6 +57,7 @@ mod ext4_host;
 mod ext4_interop;
 mod frame_budget;
 mod guest_cpus;
+mod ctap_e2e;
 mod hibernate_e2e;
 mod http3_smoke;
 mod kallsyms;
@@ -217,6 +218,8 @@ pub(crate) enum SmokeCmd {
     BtrfsCycles(btrfs_cycles::Args),
     /// Hibernate on one boot and resume on the next (S4).
     HibernateE2e(hibernate_e2e::Args),
+    /// Fixture CTAP2 token + fixture-TPM acceptance in QEMU (#1007).
+    CtapE2e(ctap_e2e::Args),
     /// Host-side (no QEMU) root-rw btrfs harness.
     BtrfsHostRw(btrfs_host::Args),
     /// Host-side (no QEMU) ext4 write harness.
@@ -350,6 +353,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             SmokeCmd::BtrfsCrashSmoke(a) => Cmd::BtrfsCrashSmoke(a),
             SmokeCmd::BtrfsCycles(a) => Cmd::BtrfsCycles(a),
             SmokeCmd::HibernateE2e(a) => Cmd::HibernateE2e(a),
+            SmokeCmd::CtapE2e(a) => Cmd::CtapE2e(a),
             SmokeCmd::BtrfsHostRw(a) => Cmd::BtrfsHostRw(a),
             SmokeCmd::Ext4HostRw(a) => Cmd::Ext4HostRw(a),
             SmokeCmd::Ext4RootrwInterop(a) => Cmd::Ext4RootrwInterop(a),
@@ -545,6 +549,7 @@ enum Cmd {
     /// report the same token and digest. x86_64, one CPU; OFF policy
     /// unless `--tpm-socket` names a swtpm.
     HibernateE2e(hibernate_e2e::Args),
+    CtapE2e(ctap_e2e::Args),
     /// Host-side (no QEMU) root-rw btrfs harness: CachyOS-shaped fixtures
     /// and the Linux snapshot fixture mounted through NARF's btrfs driver in
     /// a host process, a seeded random workload checked against a model,
@@ -20034,6 +20039,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
         Cmd::BtrfsCrashSmoke(args) => btrfs_crash::run(&args),
         Cmd::BtrfsCycles(args) => btrfs_cycles::run(&args),
         Cmd::HibernateE2e(args) => hibernate_e2e::run(&args),
+        Cmd::CtapE2e(args) => ctap_e2e::run(&args),
         Cmd::BtrfsHostRw(args) => btrfs_host::run(&args),
         Cmd::Ext4HostRw(args) => ext4_host::run(&args),
         Cmd::Ext4RootrwInterop(args) => ext4_interop::run_cmd(&args),

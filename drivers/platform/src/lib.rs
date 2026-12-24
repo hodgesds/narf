@@ -182,7 +182,6 @@ pub mod tpm;
 /// Attestation composition (#945): AK provisioning + guarded
 /// quote production over the registered TPM device.
 pub mod tpm_attestation;
-pub mod tpm_slot_conversation;
 pub mod vendor_hwmon;
 pub mod watchdog_dt;
 /// Vendor WMI hotkey dispatch — Dell, HP, and Lenovo laptop Fn-key

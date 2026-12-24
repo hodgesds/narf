@@ -395,6 +395,10 @@ module-allow-unsigned = [
     "narf-modules/module-allow-unsigned",
     "narf-verification?/module-allow-unsigned",
 ]
+# Guest half of `cargo narf smoke ctap-e2e` (#1007). Developer/CI
+# only: pulls the fixture CTAP2 token and fixture TPM into the
+# kernel; production builds omit it.
+ctap-e2e = ["narf-power/ctap-e2e"]
 # Run the narf-verification kernel-test harness instead of the async demo.
 # Used by `cargo narf test test` — exits 0 if all tests pass, non-zero otherwise.
 kernel-test  = [
