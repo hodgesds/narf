@@ -555,6 +555,15 @@ impl SchedTopology {
         }
     }
 
+    /// The firmware's tables tell the last-level cache of a CPU that registered
+    /// without one: see [`crate::steal::publish_firmware_llc`].
+    pub(crate) fn learn_llc(&self, cpu: usize, id: u64, bytes: u64) {
+        self.register(cpu, None, Some(id));
+        self.register_cache(cpu, None, bytes);
+        // Which CPUs a search by capacity covers depends on the caches.
+        self.rebuild_capacity_domains();
+    }
+
     /// Rebuild every CPU's NUMA node span from `node_of`.
     ///
     /// Bring-up and test entry point, as [`Self::register`]: the core

@@ -211,6 +211,72 @@ fn smoke_sched_capacity_domains() -> TestResult {
 }
 kernel_test_in!("scheduler/capacity", smoke_sched_capacity_domains);
 
+/// On arm64 the CPUs start without a known cache and learn it from the firmware
+/// one by one. After each of them every search has CPUs of both sizes, and in the
+/// end it is held to one cache where that has both.
+fn smoke_sched_capacity_domains_follow_the_caches() -> TestResult {
+    const CACHE: u64 = 4 * 1024 * 1024;
+    // How many CPUs know their cache, and what CPUs 0 and 9 search then. The
+    // CPUs that do not know theirs yet count as one cache.
+    type Step = (usize, u64, u64);
+    let cases: [(fn(usize) -> u64, &[Step]); 2] = [
+        // Two caches with four LITTLE cores and four big ones each.
+        (
+            |cpu| cpu as u64 / 8,
+            &[
+                (0, 0xffff, 0xffff),
+                (4, 0xffff, 0xfff0),
+                (5, 0x1f, 0xffe0),
+                (8, 0xff, 0xff00),
+                (12, 0xff, 0xffff),
+                (16, 0xff, 0xff00),
+            ],
+        ),
+        // A cache for each four cores of one size.
+        (
+            |cpu| cpu as u64 / 4,
+            &[
+                (0, 0xffff, 0xffff),
+                (4, 0xffff, 0xfff0),
+                (16, 0xffff, 0xffff),
+            ],
+        ),
+    ];
+    for (cache_of, steps) in cases {
+        MODEL.__reset_for_test();
+        for cpu in 0..16usize {
+            MODEL.register(cpu, None, None);
+            MODEL.set_cpu_capacity(cpu, if cpu % 8 < 4 { LITTLE } else { BIG });
+        }
+        MODEL.set_nodes(|cpu| (cpu < 16).then_some(0));
+        MODEL.rebuild_capacity_domains();
+        for known in 0..=16usize {
+            if let Some(cpu) = known.checked_sub(1) {
+                MODEL.learn_llc(cpu, cache_of(cpu), CACHE);
+            }
+            for cpu in 0..16usize {
+                let span = MODEL.capacity_span(cpu);
+                if !span.contains(cpu) || !MODEL.capacities_differ(&span) {
+                    return TestResult::Fail("a search does not reach CPUs of both sizes");
+                }
+            }
+            let Some((_, first, ninth)) = steps.iter().find(|(at, ..)| *at == known) else {
+                continue;
+            };
+            if MODEL.capacity_span(0) != CpuMask::from_u64(*first)
+                || MODEL.capacity_span(9) != CpuMask::from_u64(*ninth)
+            {
+                return TestResult::Fail("the domain is not the smallest with every capacity");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_sched_capacity_domains_follow_the_caches
+);
+
 /// `cpufreq_update_pressure` and `dl_bw_capacity`.
 fn smoke_sched_capacity_limits_and_sums() -> TestResult {
     big_little(false);
