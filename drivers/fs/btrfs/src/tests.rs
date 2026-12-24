@@ -3949,8 +3949,8 @@ kernel_test_in!(
 /// #680; the minix/FAT smokes of the same name are the shape): the
 /// generation lives in the shared core, keyed by (fs tree, inode),
 /// so every open of one file reports the same value and a mutation
-/// through any open — or the inode's destruction, or a create that
-/// recycles its number — moves it for all of them.
+/// through any open — or the inode's destruction — moves it for all of
+/// them. A deleted file's number and generation go to no other file.
 fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     use narf_filesystem::FsInstance;
     let vol = match mount_fixture() {
@@ -4033,9 +4033,9 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     if doomed.mmap_cache_generation() != dg || read_all(&doomed, 8).as_deref() != Some(b"bye") {
         return TestResult::Fail("unlink invalidated a still-open inode's contents");
     }
-    // Inode numbers are issued max+1: the next create reuses the
-    // highest freed number, and the recycled file must not inherit
-    // its predecessor's generation.
+    // An inode number is given once while the filesystem is mounted
+    // (`btrfs_get_free_objectid`): neither while the deleted file is open nor
+    // after its eviction does another file get it.
     let victim = match poll_once(root.create("gen-last.dat")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create gen-last.dat failed"),
@@ -4053,27 +4053,28 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
         _ => return TestResult::Fail("create while victim open failed"),
     };
     if still_open.ino() == victim_ino {
-        return TestResult::Fail("still-open inode number was recycled");
+        return TestResult::Fail("the number of an open deleted file was given again");
     }
+    let highest = still_open.ino();
     drop(victim);
     drop(still_open);
     if !matches!(poll_once(root.unlink("gen-while-open.dat")), Some(Ok(()))) {
         return TestResult::Fail("unlink higher-numbered test inode failed");
     }
-    // The victim's last handle went after its unlink, so its number is free
-    // once the delayed iputs have evicted it.
+    // The victim's last handle went after its unlink: the delayed iputs evict
+    // it.
     if poll_once(vol.run_delayed_iputs()).is_none() {
         return TestResult::Fail("the delayed iputs did not finish");
     }
-    let recycled = match poll_once(root.create("gen-recycled.dat")) {
+    let next = match poll_once(root.create("gen-next.dat")) {
         Some(Ok(f)) => f,
-        _ => return TestResult::Fail("create gen-recycled.dat failed"),
+        _ => return TestResult::Fail("create gen-next.dat failed"),
     };
-    if recycled.ino() != victim_ino {
-        return TestResult::Fail("inode number was not recycled; test premise broken");
+    if next.ino() <= highest {
+        return TestResult::Fail("the number of a deleted file was given again");
     }
-    if recycled.mmap_cache_generation() == Some(vg) {
-        return TestResult::Fail("recycled inode inherited its predecessor's generation");
+    if next.mmap_cache_generation() == Some(vg) {
+        return TestResult::Fail("a new file has the generation of a deleted one");
     }
     // A directory is not a cacheable file.
     let dir = match poll_once(root.lookup_async("subdir")) {
