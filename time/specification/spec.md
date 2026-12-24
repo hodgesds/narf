@@ -170,7 +170,8 @@ at most `MAX_RETRIES` (5) times before the measurement is unavailable.
 `hpet::init` takes exclusive boot ownership: it disables inherited comparator
 interrupts and legacy replacement routing, acknowledges all channel latches,
 and enables the main counter without resetting its value. Calibration alone
-does not perform this takeover. `arm_oneshot_msi_checked(n, address, data,
+does not perform this takeover. `hpet::resume` repeats it after a sleep that
+reset the HPET and starts the counter from zero (`hpet_resume_counter`). `arm_oneshot_msi_checked(n, address, data,
 deadline_ticks)` programs an FSB-capable comparator for edge MSI delivery to an
 already-installed LAPIC handler. It shares the IOAPIC one-shot minimum-distance
 and wrap checks (`Expired` requires a later retry), and rejects unsupported
@@ -514,6 +515,14 @@ often it is re-anchored — and runs the vsyscall notifier. `now_wall()`
 move. Before the first rate the steered clock is the counter clock, and a
 change of the counter's scale (`set_clock_hz`) or `ntp::__test_reset`
 returns it there.
+
+A reader that meets an update waits for it to end. Two cannot: an NMI inside an
+update on its own CPU, and the panicking CPU, which may have stopped the
+writer. Both read a second copy that holds the timekeeper from before the
+update (Linux `tk_fast_mono`). When the kernel panics while CLOCK_MONOTONIC
+stands still for a suspend, the panicking CPU lets it run on from where it
+stopped, so the waits of the panic path end; Linux waits there with `mdelay`,
+which reads the counter itself.
 
 The kernel has the two timelines that Linux has:
 

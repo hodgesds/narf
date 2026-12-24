@@ -1901,10 +1901,14 @@ impl AddressSpace {
 /// row retired like a punch).
 pub enum ZapOutcome { Retained, RangeRemoved }
 
-/// Largest run of 4 KiB pages a CPU invalidates one INVLPG at a time; a
-/// longer run gets one local flush of every non-global entry (Linux
-/// `tlb_single_page_flush_ceiling`, arch/x86/mm/tlb.c).
+/// Largest run of 4 KiB pages a CPU invalidates one page at a time; a longer
+/// run gets one wider flush (Linux `tlb_single_page_flush_ceiling`,
+/// arch/x86/mm/tlb.c, and `MAX_DVM_OPS` on arm64). `tlb_shootdown` requests
+/// become tag-wide, x86_64 kernel ranges drop everything, the x86_64
+/// user-range helpers flush this CPU's non-global entries, and the aarch64
+/// range helpers use one `TLBI VMALLE1IS`.
 pub const x86_64::paging::TLB_SINGLE_PAGE_FLUSH_CEILING: u64 = 33;
+pub const aarch64::paging::TLB_SINGLE_PAGE_FLUSH_CEILING: u64 = 511;
 
 /// Clear a contiguous x86_64 leaf range under one per-root mutation-lock hold.
 /// A run of at most `TLB_SINGLE_PAGE_FLUSH_CEILING` pages receives a local
@@ -1955,7 +1959,8 @@ pub unsafe fn aarch64::paging::rewrite_4kb_scatter_range(
 ) -> Result<(), MapError>;
 
 /// Clear a contiguous aarch64 leaf run under one root lock, issuing one
-/// last-level all-ASID TLBI per VA bracketed by one shared barrier sequence.
+/// last-level all-ASID TLBI per VA bracketed by one shared barrier sequence
+/// (one TLBI of everything past the ceiling).
 pub unsafe fn aarch64::paging::unmap_4kb_range(
     root: PhysAddr,
     base: VirtAddr,
@@ -1963,8 +1968,11 @@ pub unsafe fn aarch64::paging::unmap_4kb_range(
 ) -> Result<u64, MapError>;
 
 /// Tagged invalidation applies locally and targets only conservatively
-/// resident busy peers. Remote-only variants are used after batched paging
-/// helpers have already completed their local invalidation phase.
+/// resident busy peers. The local flush, the choice of targets and the wait
+/// are one section with interrupts masked, so the CPU left out of the targets
+/// is the one that was flushed (`asid-pcid-isolation.md` §4.1). So are
+/// `x86_64::paging::{invlpg_global, invlpg_global_range,
+/// flush_user_tlb_all_cpus}`.
 pub fn tlb_shootdown::shootdown(req: ShootdownRequest);
 /// `shootdown` for the address space rooted at `owner_root`. A tag-0 request
 /// targets only CPUs whose live or announced CR3 root is the owner (while the
@@ -1987,8 +1995,12 @@ pub fn tlb_shootdown::shootdown_owned_freeing_tables(owner_root: u64, req: Shoot
 /// senders use `shootdown*`.
 pub fn tlb_shootdown::root_holder_mask(root: u64) -> u64;
 /// Kernel-range unmap (Linux `vunmap_range` + one `flush_tlb_kernel_range`):
-/// clear up to 32 leaves per `pt_lock` hold, invalidate once on every online
-/// CPU, then release each frame. aarch64 loops `unmap_4kb` (TLBI ...IS).
+/// make every leaf not present, invalidate the whole range once on every
+/// online CPU, the calling one included, then release each frame. Until then
+/// the frame stays parked in its not-present entry, with the address inverted
+/// as in Linux `pgtable-invert.h`. `free_empty_pt` keeps a table that has a
+/// parked entry. `pt_lock` is held for up to 32 leaves at a time. aarch64
+/// loops `unmap_4kb` (TLBI ...IS).
 pub unsafe fn x86_64::paging::unmap_kernel_pages(root: PhysAddr, base: VirtAddr, pages: u64,
                                                  release: &mut dyn FnMut(PhysAddr)) -> u64;
 pub unsafe fn aarch64::paging::unmap_kernel_pages(/* same */) -> u64;
@@ -2000,8 +2012,11 @@ pub unsafe fn aarch64::paging::unmap_kernel_pages(/* same */) -> u64;
 /// `unmap_kernel_pages`, `free_empty_pt`, and the untagged remote handler)
 /// runs this after its INVLPGs.
 pub unsafe fn x86_64::paging::flush_nonglobal_all_pcids_local();
-pub fn tlb_shootdown::shootdown_remote(req: ShootdownRequest);
-pub fn tlb_shootdown::shootdown_remote_full_for_tag(tag: u16);
+/// The local half of a kernel-range invalidation, run by the sender and by
+/// each receiver: the INVLPGs and the flush above, or for a range past the
+/// ceiling everything this CPU caches, GLOBAL entries included (INVPCID type
+/// 2, else a CR4.PGE toggle; Linux `__flush_tlb_all`).
+pub unsafe fn x86_64::paging::flush_kernel_range_local(va_base: VirtAddr, pages: u64);
 /// Residency is published before a context load and cleared only after a
 /// local invalidation. Publication and remote mask sampling use a StoreLoad
 /// barrier pair. Idle debt is discharged before the next task dispatch.
@@ -2931,6 +2946,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   key across a concurrent resize), and single-owner migration reads its owner
   with the allocation-free `rmap::sole_owner`. Compaction migrates only
   single-owner frames; a COW-shared frame leaves its block uncompacted.
+- **Panic reserve** (`panic_reserve::reserve(bytes) -> bool`). A panic hook
+  that has to allocate sets memory aside when it is installed. While the kernel
+  panics, `GlobalAlloc` on the panicking CPU serves requests from that memory
+  without a lock and frees nothing to the backend, since a stopped CPU may hold
+  the backend's locks. The reserve is a stack: freeing its newest block makes
+  room again. A request that does not fit goes to the backend.
 - `GlobalAlloc` invokes its selected backend exactly once. On failure it
   publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
   it never invokes a shrinker, sleeps, or retries while its caller may hold an
@@ -2979,8 +3000,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   admits passive strong owners (active-mm handoff, process metadata, `/proc`
   snapshots) without mistaking them for executable threads. A live victim is
   kept on the bounded queue without consuming retries and its one-to-zero
-  transition wakes the boot-preallocated reaper. Only a post-quiescence
-  `try_lock` collision consumes the bounded retry budget. The queue is a
+  transition wakes the boot-preallocated reaper, which runs on any CPU. Only a
+  post-quiescence `try_lock` collision consumes the bounded retry budget. The queue is a
   pre-reserved `VecDeque`: front pop and back requeue are O(1), a serialized
   pass holds at most one victim outside it, and the reserved extra slot makes
   requeue allocation-free even if selection fills the logical backlog.

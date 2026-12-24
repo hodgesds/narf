@@ -278,6 +278,11 @@ whose disks hold data you want to keep). With it:
   and data-partition mounts are all skipped for unidentified disks.
 - A misspelled `narf.disks=` value fails closed to `boot-only`.
   Removing the argument removes the guarantee.
+- The guarantee is about disks. A panic still saves the end of the log in the
+  machine's EFI variables, as Linux does. Boot with
+  `efi_pstore.pstore_disable=1`, or with `narf.disks=root-ro`, to write none.
+  [Reading a saved panic](REPORTING_BUGS.md#reading-a-saved-panic) says how to
+  read and delete what was saved.
 
 The guarantee covers what NARF does after the kernel starts; the UEFI
 firmware and Limine run first and are outside it. It is validated in

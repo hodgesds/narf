@@ -139,10 +139,11 @@ pub unsafe fn eoi_vector(vector: u8) {
 pub unsafe fn eoi() {}
 
 /// Wire `narf-memory`'s `tlb_shootdown::shootdown` IPI fan-out hook
-/// to the per-arch IPI primitive. Called once by the boot path
+/// to the shootdown IPI. Called once by the boot path
 /// after SMP comes up; on a single-CPU boot it's still safe but
 /// reduces to a no-op (the hook itself short-circuits when only
-/// one CPU is online).
+/// one CPU is online). aarch64 needs no hook: its TLBI is broadcast.
+#[cfg(target_arch = "x86_64")]
 pub fn install_tlb_shootdown_bridge() {
     narf_memory::tlb_shootdown::set_ipi_fanout(ipi_fanout_bridge);
 }
@@ -314,29 +315,6 @@ fn ipi_fanout_bridge(
             }
         }
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn ipi_fanout_bridge(
-    _req: narf_memory::tlb_shootdown::ShootdownRequest,
-    _targets: &narf_lib::cpumask::CpuMask,
-) {
-    if narf_lib::smp::cpu_count() <= 1 {
-        return;
-    }
-    // SAFETY: GIC is up post-boot; SGI_TLB_SHOOTDOWN is the
-    // reserved vector for this purpose.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        aarch64::sgi::broadcast_others(aarch64::sgi::SGI_TLB_SHOOTDOWN);
-    }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn ipi_fanout_bridge(
-    _req: narf_memory::tlb_shootdown::ShootdownRequest,
-    _targets: &narf_lib::cpumask::CpuMask,
-) {
 }
 
 /// Per-arch CPU "target id" used in MSI / MSI-X routing fields.

@@ -672,6 +672,31 @@ Scans over per-CPU state stop at `cpu_id_bound()`, not `MAX_CPUS`.
 Per-CPU state that is large per CPU is allocated at boot or on first use
 for `cpu_id_bound()` CPUs rather than declared as a `[T; MAX_CPUS]` static.
 
+### 3.16 The panicking CPU (`panic_cpu`)
+
+Linux's `panic_cpu` (`kernel/panic.c`). `console/` runs the panic path; the
+crates below it ask here.
+
+```rust
+pub fn try_start() -> bool;        // panic_try_start
+pub fn in_progress() -> bool;      // panic_in_progress
+pub fn on_this_cpu() -> bool;      // panic_on_this_cpu
+pub fn on_other_cpu() -> bool;     // panic_on_other_cpu
+pub fn begin_stop();               // masked lock spins on other CPUs stop
+pub fn self_stop() -> !;           // panic_smp_self_stop
+pub fn self_stopped() -> CpuMask;
+pub fn set_lost_lock_hook(hook: fn());
+```
+
+- After `begin_stop`, a CPU that spins on an `IrqSafeSpinLock` or an
+  `IrqSafeTicketSpinLock`, or in another wait that runs the lock spin hook,
+  parks there. With interrupts masked it cannot take the interrupt that stops
+  the others. The check is one load in every 256 spins.
+- A lock the panicking CPU finds held for 2^22 spins belongs to a stopped CPU
+  or to the code that the panic interrupted. Then the lost-lock hook runs, and
+  `console/` gives up the step that wants the lock. Linux has no such bound:
+  its panic path deadlocks there.
+
 ## 4. Invariants & safety properties
 
 - All `no_std`-clean. No hidden `alloc` dependency without a

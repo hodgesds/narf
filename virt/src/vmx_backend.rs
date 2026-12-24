@@ -94,13 +94,13 @@ use crate::abi::{
 use crate::backend::{
     backend_error_errno, decode_mmio_insn_mode, emulation_error, internal_error,
     mmio_read_writeback, select_vendor, sync_in_xsave, sync_out_xsave, xsave_area_pages,
-    BridgePageSource, BridgePages, BridgeSlatPool, HostPhysAccess, PendingCompletion, PvState,
-    VmxSlat, BRIDGE_SLAT_PAGES, KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, MAX_INTERNAL_EXITS,
-    MSR_CSTAR, MSR_FS_BASE, MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_PAT, MSR_SFMASK,
-    MSR_STAR, MSR_SYSENTER_CS, MSR_SYSENTER_EIP, MSR_SYSENTER_ESP, MSR_TSC_AUX, NO_PHYS_ACCESS,
-    R_RAX, R_RBP, R_RBX, R_RCX, R_RDI, R_RDX, R_RSI, R_RSP, SREG_CR0, SREG_CR2, SREG_CR3, SREG_CR4,
-    SREG_CR8, SREG_CS, SREG_DS, SREG_EFER, SREG_ES, SREG_FS, SREG_GDT, SREG_GS, SREG_IDT, SREG_LDT,
-    SREG_SS, SREG_TR,
+    BridgePageSource, BridgePages, BridgeSlatPool, HostInterruptsOff, HostPhysAccess,
+    PendingCompletion, PvState, VmxSlat, BRIDGE_SLAT_PAGES,
+    KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, MAX_INTERNAL_EXITS, MSR_CSTAR, MSR_FS_BASE,
+    MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_PAT, MSR_SFMASK, MSR_STAR, MSR_SYSENTER_CS,
+    MSR_SYSENTER_EIP, MSR_SYSENTER_ESP, MSR_TSC_AUX, NO_PHYS_ACCESS, R_RAX, R_RBP, R_RBX, R_RCX,
+    R_RDI, R_RDX, R_RSI, R_RSP, SREG_CR0, SREG_CR2, SREG_CR3, SREG_CR4, SREG_CR8, SREG_CS, SREG_DS,
+    SREG_EFER, SREG_ES, SREG_FS, SREG_GDT, SREG_GS, SREG_IDT, SREG_LDT, SREG_SS, SREG_TR,
 };
 use crate::clock::VmClock;
 use crate::irq::PendingIrq;
@@ -1076,12 +1076,22 @@ impl<P: PagePool> VmxRunBackend<P> {
             if guest.state != VcpuState::Ready {
                 break;
             }
+            // Linux `kvm_vcpu_exit_request`. Interrupts stay
+            // masked into the guest, where the next one ends its
+            // turn: nothing that the host asks for is missed. An
+            // event that is queued already waits in `guest`.
+            let quiet = HostInterruptsOff::new();
+            if (vcpu.host_wants_cpu)() {
+                break;
+            }
             // PV production before every entry (#4155).
             pv_from_guest(guest, vcpu);
             if pv.on_entry(vcpu, memslots, *phys) {
                 guest.request_tlb_flush();
             }
-            if let Err(e) = enter(guest, vmcs) {
+            let entered = enter(guest, vmcs);
+            drop(quiet);
+            if let Err(e) = entered {
                 guest.state = VcpuState::Faulted;
                 let reason = match e {
                     VmxError::EntryFailed { instruction_error } => u64::from(instruction_error),

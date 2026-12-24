@@ -32,6 +32,35 @@ fn segment_flags(base: u8, is_last: bool) -> u8 {
     }
 }
 
+/// `hdr_len` of `qdisc_pkt_len_segs_init` (`skb_transport_offset` +
+/// `__tcp_hdrlen`): the Ethernet (VLAN tags included), IP and TCP header
+/// bytes in front of a TCP frame's payload. `None` for any other frame.
+pub(crate) fn tcp_header_len(frame: &[u8]) -> Option<usize> {
+    let mut ip = ETH_HDR_LEN;
+    let mut ethertype = frame.get(12..14)?;
+    for _ in 0..2 {
+        if !matches!(ethertype, [0x81, 0x00] | [0x88, 0xa8]) {
+            break;
+        }
+        ethertype = frame.get(ip + 2..ip + 4)?;
+        ip += 4;
+    }
+    let tcp = match ethertype {
+        [0x08, 0x00] => {
+            let ihl = usize::from(*frame.get(ip)? & 0x0f) * 4;
+            if ihl < 20 || *frame.get(ip + 9)? != IP_PROTO_TCP {
+                return None;
+            }
+            ip + ihl
+        }
+        [0x86, 0xdd] if *frame.get(ip + 6)? == crate::pkt_ipv6::NEXT_HEADER_TCP => ip + 40,
+        _ => return None,
+    };
+    let doff = usize::from(*frame.get(tcp + 12)? >> 4) * 4;
+    let end = tcp + doff;
+    (doff >= 20 && end <= frame.len()).then_some(end)
+}
+
 /// Split an IPv4 TCP super-frame into MSS-sized wire segments. Returns `None`
 /// if the frame is not a well-formed Ethernet/IPv4/TCP frame or `mss == 0`.
 /// A frame whose payload already fits in one `mss` is returned unchanged as a

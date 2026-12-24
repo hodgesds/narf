@@ -66,7 +66,7 @@ fn install_proc_mountinfo_hook() {
     // ONLY via inotify_add_watch(..., "cgroup.events", IN_MODIFY)
     // (systemd src/core/cgroup.c). Without this, every Type=forking start
     // job hangs forever waiting for a notification that never comes.
-    narf_filesystem::set_modify_notifier(narf_userspace::mqueue::notify_modify_path);
+    narf_filesystem::set_modify_notifier(narf_userspace::mqueue::notify_modify_inode);
 }
 
 /// Wake poll/epoll waiters after a mount-table mutation. `/proc/*/mountinfo`
@@ -494,16 +494,52 @@ fn install_net_stack() {
 // per crate) and the FS surface (a single SnapshotXxx wire-format
 // type per file). Tiny adapter fns convert one to the other.
 
+/// The network namespace of the task reading or writing a file
+/// (`current->nsproxy->net_ns`).
+fn caller_net_ns_id() -> u64 {
+    #[cfg(feature = "container")]
+    if let Some(ns) =
+        narf_userspace::namespaces::current_net_ns(narf_userspace::handlers::current_task_id())
+    {
+        return ns.id();
+    }
+    0
+}
+
+/// The errno a bonding sysfs store returns, as the write reports it.
+fn bond_store_errno(errno: i32) -> narf_filesystem::FsError {
+    use narf_filesystem::FsError;
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        2 => FsError::NotFound,
+        13 => FsError::PermissionDenied,
+        // No variant for -ENOTEMPTY (39), a bond with slaves.
+        16 | 39 => FsError::Busy,
+        17 => FsError::AlreadyExists,
+        19 => FsError::NoDevice,
+        31 => FsError::TooManyLinks,
+        95 => FsError::OperationNotSupported,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// `capable(CAP_NET_ADMIN)` of the task reading a file.
+fn caller_net_admin() -> bool {
+    const CAP_NET_ADMIN: u32 = 12;
+    narf_filesystem::caller_capable(CAP_NET_ADMIN)
+}
+
 fn install_procfs_net_hooks() {
     use narf_filesystem::procfs::net as pn;
 
     // /proc/net/bonding/<dev> (#4074): net owns the bond state,
     // filesystem owns the proc registry.
-    fn bond_proc_add(name: &str) {
+    fn bond_proc_add(name: &str, net_ns_id: u64) {
         let path = alloc::format!("net/bonding/{name}");
         narf_filesystem::procfs::net::register_named_table(
             &path,
             name,
+            net_ns_id,
             narf_net::bonding::proc_dev_show,
         );
     }
@@ -512,18 +548,19 @@ fn install_procfs_net_hooks() {
         narf_filesystem::procfs::net::unregister_named_table(&path);
     }
     narf_net::bonding::install_proc_hooks(bond_proc_add, bond_proc_remove);
-    // /sys/class/net/bonding_masters (#4074): same ownership split.
-    narf_filesystem::sysfs::install_bonding_masters(narf_net::bonding::masters_show, |buf| {
-        narf_net::bonding::masters_store(buf).map_err(|errno| match errno {
-            17 => narf_filesystem::FsError::AlreadyExists,
-            19 => narf_filesystem::FsError::NoDevice,
-            _ => narf_filesystem::FsError::InvalidData,
-        })
-    });
+    // /sys/class/net/bonding_masters (#4074): same ownership split. Linux
+    // has one per network namespace (`bond_create_sysfs`): the caller's.
+    narf_filesystem::sysfs::install_bonding_masters(
+        || narf_net::bonding::masters_show(caller_net_ns_id()),
+        |buf| narf_net::bonding::masters_store(caller_net_ns_id(), buf).map_err(bond_store_errno),
+    );
     narf_filesystem::sysfs::install_bonding_attrs(narf_filesystem::sysfs::BondingAttrHooks {
-        is_bond: narf_net::bonding::is_bond_master,
-        show: narf_net::bonding::bonding_sysfs_show,
-        store: narf_net::bonding::bonding_sysfs_store,
+        is_bond: narf_net::bonding::is_bond_netdev,
+        attrs: narf_net::bonding::BOND_SYSFS_ATTRS,
+        show: |bond, attr| narf_net::bonding::bonding_sysfs_show(bond, attr, caller_net_admin()),
+        store: |bond, attr, buf| {
+            narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
+        },
     });
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {

@@ -30,6 +30,7 @@
 //! and goes again. It can wait, page in hand: a marked change waits for no
 //! page of a file.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
@@ -92,19 +93,23 @@ struct Bucket {
 }
 
 /// The block map changes of a volume, by inode number (hashed: a change to
-/// another inode in the bucket can send a read round again).
+/// another inode in the bucket can send a read round again). On the heap, as a
+/// volume is put together on the kernel stack.
 pub(crate) struct MapChanges {
-    buckets: [Bucket; BUCKETS],
+    /// [`BUCKETS`] of them.
+    buckets: Box<[Bucket]>,
 }
 
 impl Default for MapChanges {
     fn default() -> Self {
         Self {
-            buckets: core::array::from_fn(|_| Bucket {
-                all: Changes::default(),
-                moves: Changes::default(),
-                waiters: IrqSafeSpinLock::new(Vec::new()),
-            }),
+            buckets: (0..BUCKETS)
+                .map(|_| Bucket {
+                    all: Changes::default(),
+                    moves: Changes::default(),
+                    waiters: IrqSafeSpinLock::new(Vec::new()),
+                })
+                .collect(),
         }
     }
 }

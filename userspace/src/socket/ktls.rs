@@ -362,13 +362,15 @@ impl Ktls {
 
     /// `tls_get_info`'s view of this context.
     fn info(&self) -> TlsInfo {
-        let (version, cipher) = {
+        let ((version, cipher), rx_no_pad, tx_max_payload_len) = {
             let tx = self.tx.lock();
             let rx = self.rx.lock();
-            tx.cipher
+            let id = tx
+                .cipher
                 .as_ref()
                 .or(rx.cipher.as_ref())
-                .map_or((0, 0), |c| c.id())
+                .map_or((0, 0), |c| c.id());
+            (id, rx.no_pad, tx.max_payload as u16)
         };
         TlsInfo {
             version,
@@ -376,8 +378,8 @@ impl Ktls {
             tx_conf: self.tx_conf.load(Ordering::Acquire),
             rx_conf: self.rx_conf.load(Ordering::Acquire),
             zerocopy_sendfile: self.zc_ro.load(Ordering::Acquire),
-            rx_no_pad: self.rx.lock().no_pad,
-            tx_max_payload_len: self.tx.lock().max_payload as u16,
+            rx_no_pad,
+            tx_max_payload_len,
         }
     }
 }

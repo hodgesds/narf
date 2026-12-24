@@ -488,11 +488,25 @@ fn table() -> Option<*const EfiRuntimeServicesTable> {
 // mapped; every wrapper below funnels its firmware call through it.
 
 /// Runs `thunk(data)`, the actual `efiapi` call, inside the
-/// architecture's runtime-call environment. Returns `false` when a
-/// firmware fault aborted the call: `thunk` did not finish, so
-/// nothing it was writing may be trusted, and the runtime must be
-/// treated as dead.
-pub type CallEnv = unsafe fn(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool;
+/// architecture's runtime-call environment. With `wait` false it does
+/// not wait for another CPU's call to end, as Linux's `_nonblocking`
+/// calls do not: that CPU may be stopped inside firmware.
+pub type CallEnv =
+    unsafe fn(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8, wait: bool) -> CallEnd;
+
+/// How a [`CallEnv`] call ended.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CallEnd {
+    /// `thunk` ran to its end.
+    Completed,
+    /// A firmware fault aborted the call: `thunk` did not finish, so
+    /// nothing it was writing may be trusted, and the runtime must be
+    /// treated as dead.
+    Faulted,
+    /// Another call was in progress and the caller would not wait;
+    /// `thunk` did not start.
+    Busy,
+}
 
 /// Registered [`CallEnv`] (0 = none: call firmware directly, as the
 /// fake-table tests do).
@@ -518,6 +532,26 @@ pub fn disabled_after_fault() -> bool {
     DISABLED.load(Ordering::Acquire)
 }
 
+/// Run one firmware call through the registered environment, after any
+/// other that is in progress.
+///
+/// # Safety
+/// As [`rt_call_env`].
+unsafe fn rt_call<F: FnOnce() -> EfiStatus>(call: F) -> EfiStatus {
+    // SAFETY: forwarded caller contract.
+    unsafe { rt_call_env(call, true) }
+}
+
+/// [`rt_call`], but `EFI_NOT_READY` at once when another call is in
+/// progress (Linux `down_trylock(&efi_runtime_lock)`).
+///
+/// # Safety
+/// As [`rt_call_env`].
+unsafe fn rt_try_call<F: FnOnce() -> EfiStatus>(call: F) -> EfiStatus {
+    // SAFETY: forwarded caller contract.
+    unsafe { rt_call_env(call, false) }
+}
+
 /// Run one firmware call through the registered environment.
 ///
 /// `call` must perform exactly one firmware call and must not own
@@ -527,13 +561,13 @@ pub fn disabled_after_fault() -> bool {
 ///
 /// # Safety
 /// `call` invokes firmware; the caller upholds that call's contract.
-unsafe fn rt_call<F: FnOnce() -> EfiStatus>(call: F) -> EfiStatus {
+unsafe fn rt_call_env<F: FnOnce() -> EfiStatus>(call: F, wait: bool) -> EfiStatus {
     struct Slot<F> {
         call: Option<F>,
         status: EfiStatus,
     }
     unsafe extern "C" fn thunk<F: FnOnce() -> EfiStatus>(data: *mut u8) {
-        // SAFETY: `data` is the `Slot<F>` owned by `rt_call` below,
+        // SAFETY: `data` is the `Slot<F>` owned by `rt_call_env` below,
         // alive and unaliased for the whole environment call.
         let slot = unsafe { &mut *data.cast::<Slot<F>>() };
         if let Some(call) = slot.call.take() {
@@ -556,14 +590,17 @@ unsafe fn rt_call<F: FnOnce() -> EfiStatus>(call: F) -> EfiStatus {
     };
     // SAFETY: `thunk::<F>` matches `slot`'s type; `slot` outlives
     // the call.
-    let completed = unsafe { env(thunk::<F>, core::ptr::addr_of_mut!(slot).cast::<u8>()) };
-    if !completed {
-        // `thunk` had already moved the closure into its abandoned
-        // frame, so `slot` drops empty.
-        disable_after_fault();
-        return EFI_ABORTED;
+    let end = unsafe { env(thunk::<F>, core::ptr::addr_of_mut!(slot).cast::<u8>(), wait) };
+    match end {
+        CallEnd::Completed => slot.status,
+        CallEnd::Faulted => {
+            // `thunk` had already moved the closure into its abandoned
+            // frame, so `slot` drops empty.
+            disable_after_fault();
+            EFI_ABORTED
+        }
+        CallEnd::Busy => EFI_NOT_READY,
     }
-    slot.status
 }
 
 // ── get_time ───────────────────────────────────────────────────────
@@ -805,6 +842,40 @@ pub unsafe fn set_variable(
     attrs: u32,
     data: &[u8],
 ) -> Result<(), EfiStatus> {
+    let name_ucs2 = encode_name_ucs2(name);
+    // SAFETY: forwarded caller contract; the name is NUL-terminated.
+    unsafe { set_variable_ucs2(&name_ucs2, guid, attrs, data, true) }
+}
+
+/// [`set_variable`] for the panic path: no allocation, and
+/// `EFI_NOT_READY` instead of a wait when another CPU is inside firmware
+/// (Linux `efi.set_variable_nonblocking`). `name` is the NUL-terminated
+/// UCS-2 name; one without a NUL is refused.
+///
+/// # Safety
+/// Same as [`set_variable`].
+pub unsafe fn set_variable_nonblocking(
+    name: &[u16],
+    guid: &EfiGuid,
+    attrs: u32,
+    data: &[u8],
+) -> Result<(), EfiStatus> {
+    if !name.contains(&0) {
+        return Err(EFI_INVALID_PARAMETER);
+    }
+    // SAFETY: forwarded caller contract; the name is NUL-terminated.
+    unsafe { set_variable_ucs2(name, guid, attrs, data, false) }
+}
+
+/// # Safety
+/// Same as [`set_variable`]; `name` holds a NUL.
+unsafe fn set_variable_ucs2(
+    name: &[u16],
+    guid: &EfiGuid,
+    attrs: u32,
+    data: &[u8],
+    wait: bool,
+) -> Result<(), EfiStatus> {
     let rt = table().ok_or(EFI_NOT_FOUND)?;
     // SAFETY: validated in `install`.
     let fn_ptr_addr = unsafe { (*rt).set_variable };
@@ -813,13 +884,16 @@ pub unsafe fn set_variable(
     }
     // SAFETY: transmute from validated EFI table entry.
     let sv: EfiSetVariableFn = unsafe { core::mem::transmute(fn_ptr_addr) };
-
-    let name_ucs2 = encode_name_ucs2(name);
-    let name_ptr = name_ucs2.as_ptr();
+    let name_ptr = name.as_ptr();
 
     // SAFETY: `data` slice is caller-supplied; `sv` reads at most
-    // `data.len()` bytes from `data.as_ptr()`.
-    let status = unsafe { rt_call(|| sv(name_ptr, &guid.0, attrs, data.len(), data.as_ptr())) };
+    // `data.len()` bytes from `data.as_ptr()`, and the name up to its NUL.
+    let status = unsafe {
+        rt_call_env(
+            || sv(name_ptr, &guid.0, attrs, data.len(), data.as_ptr()),
+            wait,
+        )
+    };
     if efi_error(status) {
         Err(status)
     } else {
@@ -832,6 +906,29 @@ pub unsafe fn set_variable(
 /// # Safety
 /// Same as [`get_variable`].
 pub unsafe fn query_variable_info(attributes: u32) -> Result<EfiVariableInfo, EfiStatus> {
+    // SAFETY: forwarded caller contract.
+    unsafe { query_variable_info_env(attributes, true) }
+}
+
+/// [`query_variable_info`] for the panic path: `EFI_NOT_READY` instead of a
+/// wait when another CPU is inside firmware (Linux
+/// `efi.query_variable_info_nonblocking`).
+///
+/// # Safety
+/// Same as [`get_variable`].
+pub unsafe fn query_variable_info_nonblocking(
+    attributes: u32,
+) -> Result<EfiVariableInfo, EfiStatus> {
+    // SAFETY: forwarded caller contract.
+    unsafe { query_variable_info_env(attributes, false) }
+}
+
+/// # Safety
+/// Same as [`get_variable`].
+unsafe fn query_variable_info_env(
+    attributes: u32,
+    wait: bool,
+) -> Result<EfiVariableInfo, EfiStatus> {
     let rt = table().ok_or(EFI_NOT_FOUND)?;
     // SAFETY: validated in `install`.
     let fn_ptr_addr = unsafe { (*rt).query_variable_info };
@@ -845,14 +942,17 @@ pub unsafe fn query_variable_info(attributes: u32) -> Result<EfiVariableInfo, Ef
     let mut max_variable_bytes = 0;
     // SAFETY: all output pointers refer to initialized writable u64 values.
     let status = unsafe {
-        rt_call(|| {
-            query(
-                attributes,
-                &mut storage_bytes,
-                &mut remaining_bytes,
-                &mut max_variable_bytes,
-            )
-        })
+        rt_call_env(
+            || {
+                query(
+                    attributes,
+                    &mut storage_bytes,
+                    &mut remaining_bytes,
+                    &mut max_variable_bytes,
+                )
+            },
+            wait,
+        )
     };
     if efi_error(status) {
         return Err(status);
@@ -889,7 +989,9 @@ pub unsafe fn reset_system(reset_type: EfiResetType) -> ! {
 
 /// Call EFI `ResetSystem()` and return if it does — Linux `efi_reboot`,
 /// whose caller goes on to the next restart method when the runtime is
-/// absent or the firmware call fails.
+/// absent or the firmware call fails. It does not wait for a call another
+/// CPU has in progress (`virt_efi_reset_system`): after a panic that CPU
+/// is stopped.
 ///
 /// # Safety
 /// As [`reset_system`].
@@ -904,7 +1006,7 @@ pub unsafe fn try_reset_system(reset_type: EfiResetType) {
             // a valid enum value; no data payload. A firmware fault
             // aborts the call and falls through to the spin below.
             unsafe {
-                rt_call(|| {
+                rt_try_call(|| {
                     rs(
                         reset_type as u32,
                         crate::reset::status::SUCCESS,
@@ -1495,19 +1597,102 @@ mod tests {
 
     static FAKE_ENV_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    unsafe fn fake_env_completes(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+    unsafe fn fake_env_completes(
+        thunk: unsafe extern "C" fn(*mut u8),
+        data: *mut u8,
+        _wait: bool,
+    ) -> CallEnd {
         FAKE_ENV_CALLS.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: forwarded from `rt_call`.
+        // SAFETY: forwarded from `rt_call_env`.
         unsafe { thunk(data) };
-        true
+        CallEnd::Completed
     }
 
-    unsafe fn fake_env_faults(_thunk: unsafe extern "C" fn(*mut u8), _data: *mut u8) -> bool {
+    unsafe fn fake_env_faults(
+        _thunk: unsafe extern "C" fn(*mut u8),
+        _data: *mut u8,
+        _wait: bool,
+    ) -> CallEnd {
         // Model a fault that fired inside firmware before it
         // returned: the thunk never completes.
         FAKE_ENV_CALLS.fetch_add(1, Ordering::AcqRel);
-        false
+        CallEnd::Faulted
     }
+
+    /// Another CPU is inside firmware: a caller that waits gets its turn,
+    /// one that does not is told so.
+    unsafe fn fake_env_busy(
+        thunk: unsafe extern "C" fn(*mut u8),
+        data: *mut u8,
+        wait: bool,
+    ) -> CallEnd {
+        if !wait {
+            return CallEnd::Busy;
+        }
+        // SAFETY: forwarded from `rt_call_env`.
+        unsafe { thunk(data) };
+        CallEnd::Completed
+    }
+
+    static FAKE_SET_NAME: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "efiapi" fn fake_set_variable_notes_name(
+        name: *const u16,
+        _guid: *const [u8; 16],
+        _attributes: u32,
+        data_size: usize,
+        _data: *const u8,
+    ) -> EfiStatus {
+        // SAFETY: test context; the name is at least one unit long.
+        let first = unsafe { name.read() };
+        FAKE_SET_NAME.store((usize::from(first) << 16) | data_size, Ordering::Release);
+        EFI_SUCCESS
+    }
+
+    /// The panic path's calls do not wait for another CPU's: they report
+    /// `EFI_NOT_READY`, reach no firmware and leave the runtime usable. A
+    /// name without a NUL never reaches firmware.
+    fn smoke_efi_rt_nonblocking_calls() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
+        let mut fake = FakeRtTable::new_valid();
+        fake.inner.set_variable = fake_set_variable_notes_name as usize;
+        // SAFETY: `fake` is valid memory for the duration of this test.
+        if unsafe { install(&fake.inner as *const _) }.is_err() {
+            reset_runtime_state();
+            return TestResult::Fail("install rejected the fake table");
+        }
+        let guid = Guid([0; 16]);
+        let name = [u16::from(b'n'), 0];
+        FAKE_SET_NAME.store(0, Ordering::Release);
+        set_call_env(fake_env_busy);
+        // SAFETY: the fake table outlives the calls.
+        let busy = unsafe { set_variable_nonblocking(&name, &guid, 7, b"abc") };
+        let untouched = FAKE_SET_NAME.load(Ordering::Acquire) == 0;
+        // SAFETY: as above.
+        let waited = unsafe { set_variable("w", &guid, 7, b"abcd") };
+        let waited_ran = FAKE_SET_NAME.load(Ordering::Acquire) == (usize::from(b'w') << 16) | 4;
+        set_call_env(fake_env_completes);
+        // SAFETY: as above.
+        let free = unsafe { set_variable_nonblocking(&name, &guid, 7, b"abc") };
+        let free_ran = FAKE_SET_NAME.load(Ordering::Acquire) == (usize::from(b'n') << 16) | 3;
+        // SAFETY: as above.
+        let no_nul = unsafe { set_variable_nonblocking(&name[..1], &guid, 7, b"abc") };
+        let usable = is_available();
+        reset_runtime_state();
+        if busy != Err(EFI_NOT_READY) || !untouched || !usable {
+            return TestResult::Fail("a busy runtime must answer EFI_NOT_READY and stay usable");
+        }
+        if waited != Ok(()) || !waited_ran || free != Ok(()) || !free_ran {
+            return TestResult::Fail("SetVariable did not reach firmware with its name and data");
+        }
+        if no_nul != Err(EFI_INVALID_PARAMETER) {
+            return TestResult::Fail("a name without a NUL was passed on");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_rt_nonblocking_calls);
 
     unsafe extern "efiapi" fn fake_get_variable_size_7(
         _name: *const u16,

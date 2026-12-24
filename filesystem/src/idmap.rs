@@ -1197,6 +1197,10 @@ impl FileOps for IdmappedFile {
         self.inner.prepare_shared_mmap(offset, len)
     }
 
+    fn dma_buf_vmap<'a>(&'a self) -> Option<FsFuture<'a, Arc<dyn crate::dma_buf::DmaBufVmap>>> {
+        self.inner.dma_buf_vmap()
+    }
+
     fn mmap_backing_identity(&self) -> usize {
         self.inner.mmap_backing_identity()
     }
