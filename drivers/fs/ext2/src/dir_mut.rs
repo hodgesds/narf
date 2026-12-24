@@ -1203,6 +1203,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         &self,
         parent_inode_no: u32,
         name: &[u8],
+        new_inode: Inode,
+        uid: u32,
+        gid: u32,
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+        self.retry_alloc(|| {
+            self.try_dir_create_leaf(parent_inode_no, name, new_inode, uid, gid, crypt_ctx)
+        })
+        .await
+    }
+
+    async fn try_dir_create_leaf(
+        &self,
+        parent_inode_no: u32,
+        name: &[u8],
         mut new_inode: Inode,
         uid: u32,
         gid: u32,
@@ -1278,6 +1293,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// is the on-disk (encrypted) name and `crypt_ctx` the new
     /// directory's fscrypt context.
     pub(crate) async fn dir_create_directory_crypt(
+        &self,
+        parent_inode_no: u32,
+        name: &[u8],
+        mode: u16,
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+        self.retry_alloc(|| {
+            self.try_dir_create_directory_crypt(parent_inode_no, name, mode, crypt_ctx)
+        })
+        .await
+    }
+
+    async fn try_dir_create_directory_crypt(
         &self,
         parent_inode_no: u32,
         name: &[u8],
@@ -1498,6 +1526,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         target_ino: u32,
     ) -> Result<(), FsError> {
+        self.retry_alloc(|| self.try_dir_hardlink(parent_inode_no, name, target_ino))
+            .await
+    }
+
+    async fn try_dir_hardlink(
+        &self,
+        parent_inode_no: u32,
+        name: &[u8],
+        target_ino: u32,
+    ) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = Ext2Volume::<B>::now_secs();
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
@@ -1565,6 +1603,26 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Cross-directory moves of directories adjust link counts on both
     /// parents and rewrite the target's `..` entry.
     pub async fn dir_rename(
+        &self,
+        old_parent_inode_no: u32,
+        old_name: &[u8],
+        new_parent_inode_no: u32,
+        new_name: &[u8],
+        noreplace: bool,
+    ) -> Result<(), FsError> {
+        self.retry_alloc(|| {
+            self.try_dir_rename(
+                old_parent_inode_no,
+                old_name,
+                new_parent_inode_no,
+                new_name,
+                noreplace,
+            )
+        })
+        .await
+    }
+
+    async fn try_dir_rename(
         &self,
         old_parent_inode_no: u32,
         old_name: &[u8],
@@ -1810,6 +1868,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `target` the plaintext, encrypted once the inode number its IVs may
     /// need exists (`fscrypt_encrypt_symlink`).
     pub(crate) async fn dir_create_symlink_crypt(
+        &self,
+        parent_inode_no: u32,
+        name: &[u8],
+        target: &[u8],
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+        self.retry_alloc(|| {
+            self.try_dir_create_symlink_crypt(parent_inode_no, name, target, crypt_ctx)
+        })
+        .await
+    }
+
+    async fn try_dir_create_symlink_crypt(
         &self,
         parent_inode_no: u32,
         name: &[u8],

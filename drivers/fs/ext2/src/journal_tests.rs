@@ -1012,7 +1012,7 @@ use narf_block::{
     BlockCompletion, BlockDevice, BlockError, BlockFeature, BlockOp, BlockRequest, CancelResult,
     LbaRange,
 };
-use narf_filesystem::{FsError, FsInstance};
+use narf_filesystem::{FileOps, FsError, FsInstance};
 use narf_lib::id::DomainId;
 
 use crate::volume::Ext2Volume;
@@ -2513,9 +2513,17 @@ kernel_test_in!(
 /// A journaled read-write mount of the ext3 fixture with room to
 /// allocate (the bitmap/free-count setup the orphan tests use).
 fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+    journaled_volume(0)
+}
+
+/// A clean journaled volume with 100 free blocks, mounted read-write, with
+/// `incompat` features on top of the fixture's.
+fn journaled_volume(
+    incompat: u32,
+) -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
     let mut image = ext3_image(false, 1, 0x8000 | 0o600);
     empty_log(&mut image);
-    for bit in 0..28usize {
+    for bit in (0..28usize).chain(128..2048) {
         image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
     }
     for bit in 0..12usize {
@@ -2525,9 +2533,29 @@ fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlock
     put_le32(&mut image, 1024 + 16, 20);
     put_le16(&mut image, 2 * FS_BS + 12, 100);
     put_le16(&mut image, 2 * FS_BS + 14, 20);
+    let features = le32_at(&image, 1024 + 96) | incompat;
+    put_le32(&mut image, 1024 + 96, features);
     let device = RamBlockDevice::from_image(512, image);
     let volume = run(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)).ok()?;
     Some((device, volume))
+}
+
+fn le32_at(img: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(img[at..at + 4].try_into().unwrap())
+}
+
+/// Write one block at a time to a new file until the volume is full.
+fn fill_volume(volume: &Arc<Ext2Volume<RamBlockDevice>>) -> Option<()> {
+    let filler = run(volume.root().create("filler")).ok()?;
+    let block = [0xEE; FS_BS];
+    for i in 0..1000u64 {
+        match run(filler.write(i * FS_BS as u64, &block)) {
+            Ok(FS_BS) => {}
+            Err(FsError::NoSpace) => return Some(()),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn sb_feature(device: &RamBlockDevice, at: usize) -> u32 {
@@ -2720,6 +2748,263 @@ fn smoke_ext4_mark_clean_drains_queued_orphans() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_mark_clean_drains_queued_orphans
+);
+
+/// Space freed a moment ago is there for the next operation: the blocks
+/// wait for the transaction that freed them, so an operation that finds no
+/// other space commits it and tries again (`ext4_should_retry_alloc`).
+fn smoke_ext4_freed_space_is_usable_at_once() -> TestResult {
+    use crate::superblock::incompat;
+    use narf_filesystem::page_cache;
+    const BIG: usize = 60 * FS_BS;
+    // Each on a full volume from which "big" was just deleted.
+    type Op = fn(&Arc<Ext2Volume<RamBlockDevice>>, &Arc<dyn FileOps>) -> bool;
+    let cases: [(&str, Op); 6] = [
+        ("one large write", |_, file| {
+            run(file.write(0, &[7; BIG])) == Ok(BIG)
+        }),
+        ("fallocate", |_, file| {
+            run(file.fallocate(0, 0, BIG as u64)) == Ok(())
+        }),
+        ("mkdir", |volume, _| run(volume.root().mkdir("dir")).is_ok()),
+        ("a symlink with a block", |volume, _| {
+            let target = core::str::from_utf8(&[b'x'; 100]).unwrap_or("");
+            run(volume.root().symlink("link", target)).is_ok()
+        }),
+        ("setxattr", |_, file| {
+            run(file.set_xattr("user.a", &[1; 200], 0)) == Ok(())
+        }),
+        ("a store to a mapped hole", |volume, file| {
+            if run(file.truncate(4096)).is_err() {
+                return false;
+            }
+            let Ok(phys) = run(file.mmap_fault_async(0)) else {
+                return false;
+            };
+            let stored = page_cache::mapped_folio_write_fault(phys);
+            page_cache::release_mapped_folio(phys);
+            stored
+                && run(file.fsync(false)) == Ok(())
+                && matches!(
+                    run(volume.read_inode(file.ino() as u32)),
+                    Ok(inode) if inode.blocks == 4 * 2
+                )
+        }),
+    ];
+    for (what, op) in cases {
+        let Some((_, volume)) = journaled_volume(incompat::EXTENTS) else {
+            return TestResult::Fail("mount failed");
+        };
+        let root = volume.root();
+        let (Ok(big), Ok(file)) = (run(root.create("big")), run(root.create("file"))) else {
+            return TestResult::Fail("create failed");
+        };
+        if run(big.write(0, &[1; BIG])) != Ok(BIG)
+            || fill_volume(&volume).is_none()
+            || run(root.syncfs()).is_err()
+        {
+            return TestResult::Fail("filling the volume failed");
+        }
+        drop(big);
+        if run(root.unlink("big")).is_err() {
+            return TestResult::Fail("unlink failed");
+        }
+        if !op(&volume, &file) {
+            return TestResult::Fail(what);
+        }
+        // A volume that is really full still says so.
+        if volume.frees_held() && run(root.syncfs()).is_err() {
+            return TestResult::Fail("sync failed");
+        }
+        if run(root.unlink("filler")).is_err()
+            || fill_volume(&volume).is_none()
+            || run(file.write(1 << 20, &[1])) != Err(FsError::NoSpace)
+        {
+            return TestResult::Fail("a full volume must answer ENOSPC");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_freed_space_is_usable_at_once
+);
+
+/// A commit that has to write ordered data of a file with a hole stored to
+/// through a mapping, on a volume whose only space is what this commit
+/// frees, writes the data that has blocks and keeps the rest for later.
+fn smoke_ext4_commit_keeps_a_mapped_hole_it_has_no_room_for() -> TestResult {
+    use crate::superblock::incompat;
+    use narf_filesystem::page_cache;
+    const PAGE: u64 = 4096;
+    let Some((device, volume)) = journaled_volume(incompat::EXTENTS) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let (Ok(big), Ok(file)) = (run(root.create("big")), run(root.create("file"))) else {
+        return TestResult::Fail("create failed");
+    };
+    // Blocks in the running transaction on both sides of the hole.
+    if run(big.write(0, &[1; 8 * FS_BS])) != Ok(8 * FS_BS)
+        || run(file.write(0, &[2; PAGE as usize])) != Ok(PAGE as usize)
+        || run(file.write(2 * PAGE, &[3; PAGE as usize])) != Ok(PAGE as usize)
+        || fill_volume(&volume).is_none()
+    {
+        return TestResult::Fail("filling the volume failed");
+    }
+    drop(big);
+    if run(root.unlink("big")).is_err() {
+        return TestResult::Fail("unlink failed");
+    }
+    let Ok(phys) = run(file.mmap_fault_async(PAGE)) else {
+        return TestResult::Fail("mmap fault failed");
+    };
+    let stored = page_cache::mapped_folio_write_fault(phys);
+    page_cache::release_mapped_folio(phys);
+    let commits = volume.journal_committed_tid();
+    let mut retry = volume.alloc_retry();
+    run(volume.next_alloc_try(&mut retry));
+    if !stored || volume.journal_committed_tid() == commits {
+        return TestResult::Fail("nothing was committed");
+    }
+    if file.stat().blocks != 8 * 2 {
+        return TestResult::Fail("the commit was to find no room for the hole");
+    }
+    let on_disk = |byte: u8| {
+        let image = device.snapshot();
+        image
+            .chunks(FS_BS)
+            .filter(|b| b.iter().all(|&x| x == byte))
+            .count()
+    };
+    if on_disk(2) != 4 || on_disk(3) != 4 {
+        return TestResult::Fail("the commit left out data that has blocks");
+    }
+    if run(file.fsync(false)) != Ok(()) || file.stat().blocks != 12 * 2 {
+        return TestResult::Fail("the store to the hole was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_commit_keeps_a_mapped_hole_it_has_no_room_for
+);
+
+/// A block-mapped file or directory whose next block needs an indirect
+/// block, on a volume with one block left: the indirect block is in place
+/// and counted when the operation fails, and the next one uses it.
+fn smoke_ext3_indirect_block_before_enospc_is_counted() -> TestResult {
+    for directory in [false, true] {
+        let Some((_, volume)) = journaled_volume(0) else {
+            return TestResult::Fail("mount failed");
+        };
+        let root = volume.root();
+        let made = if directory {
+            run(root.mkdir("grows")).map(|_| ())
+        } else {
+            run(root.create("grows")).map(|_| ())
+        };
+        let (Ok(()), Ok(target)) = (made, run(root.create("target"))) else {
+            return TestResult::Fail("create failed");
+        };
+        // The new inode is the one before the target's.
+        let ino = target.ino() as u32 - 1;
+        let Ok(grows) = run(volume.iget(ino)) else {
+            return TestResult::Fail("iget failed");
+        };
+        let names = core::cell::Cell::new(0);
+        // Block `at` of the file, or names until the directory has it.
+        let grow = |at: usize| -> Result<(), FsError> {
+            if !directory {
+                return run(grows.write((at * FS_BS) as u64, &[1; FS_BS])).map(|_| ());
+            }
+            while grows.stat().size <= (at * FS_BS) as u64 {
+                let name = alloc::format!("{:0>250}", names.get());
+                run(volume.dir_hardlink(ino, name.as_bytes(), target.ino() as u32))?;
+                names.set(names.get() + 1);
+            }
+            Ok(())
+        };
+        if (0..12).any(|at| grow(at).is_err()) || fill_volume(&volume).is_none() {
+            return TestResult::Fail("filling the volume failed");
+        }
+        let Ok(filler) = run(root.lookup_async("filler")) else {
+            return TestResult::Fail("lookup failed");
+        };
+        let one_less = || {
+            run(filler.truncate(filler.stat().size - FS_BS as u64))?;
+            run(root.syncfs())
+        };
+        if one_less().is_err() || run(volume.statfs()).map_or(0, |fs| fs.blocks_free) != 1 {
+            return TestResult::Fail("there was to be one free block");
+        }
+        let blocks = || {
+            run(root.syncfs())?;
+            run(volume.read_inode(ino)).map(|inode| (inode.blocks / 2, inode.block[12] != 0))
+        };
+        if grow(12) != Err(FsError::NoSpace) || blocks() != Ok((13, true)) {
+            return TestResult::Fail("the indirect block is not in the inode");
+        }
+        if one_less().is_err() || grow(12) != Ok(()) || blocks() != Ok((14, true)) {
+            return TestResult::Fail("the next try did not go on from the indirect block");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext3_indirect_block_before_enospc_is_counted
+);
+
+/// A block at each depth of the block map (`ext4_block_to_path`): each
+/// indirect block is counted once, and the blocks are found again after a
+/// remount.
+fn smoke_ext3_block_map_reaches_every_depth() -> TestResult {
+    let Some((device, volume)) = journaled_volume(0) else {
+        return TestResult::Fail("mount failed");
+    };
+    let Ok(file) = run(volume.root().create("deep")) else {
+        return TestResult::Fail("create failed");
+    };
+    // 256 pointers a block: direct to 12, single to 268, double to 65804.
+    // Each depth, and the blocks it takes with the indirect ones.
+    let writes: [(u64, u64); 5] = [
+        (11, 1),
+        (12 + 200, 2),
+        (268 + 3 * 256 + 7, 3),
+        (268 + 3 * 256 + 8, 1),
+        (65804 + 65536 + 5 * 256 + 9, 4),
+    ];
+    let mut blocks = 0;
+    for (n, (at, takes)) in writes.into_iter().enumerate() {
+        blocks += takes;
+        if run(file.write(at * FS_BS as u64, &[n as u8 + 1; FS_BS])) != Ok(FS_BS)
+            || file.stat().blocks != blocks * 2
+        {
+            return TestResult::Fail("a write did not take the blocks it should");
+        }
+    }
+    if run(volume.root().syncfs()).is_err() {
+        return TestResult::Fail("sync failed");
+    }
+    drop((file, volume));
+    let Ok(volume) = run(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("remount failed");
+    };
+    let Ok(file) = run(volume.root().lookup_async("deep")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    let mut got = [0u8; FS_BS];
+    for (n, (at, _)) in writes.into_iter().enumerate() {
+        if run(file.read(at * FS_BS as u64, &mut got)) != Ok(FS_BS) || got != [n as u8 + 1; FS_BS] {
+            return TestResult::Fail("a block was not found again");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext3_block_map_reaches_every_depth
 );
 
 /// Two orphans dropped newest first and released oldest first: releasing the

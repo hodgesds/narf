@@ -547,6 +547,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         in_ranges(&held.running, block) || in_ranges(&held.committing, block)
     }
 
+    /// The last transaction committed; 0 without a journal.
+    pub(crate) fn journal_committed_tid(&self) -> u32 {
+        self.jbd
+            .as_ref()
+            .map_or(0, |jbd| jbd.committed_tid.load(Ordering::SeqCst))
+    }
+
+    /// Whether a commit would make freed blocks usable again.
+    pub(crate) fn frees_held(&self) -> bool {
+        self.journaling()
+            && self.jbd.as_ref().is_some_and(|jbd| {
+                let held = jbd.held.lock();
+                !held.running.is_empty() || !held.committing.is_empty()
+            })
+    }
+
     /// The running transaction has reached its limit.
     pub(crate) fn journal_due(&self) -> bool {
         self.jbd
@@ -743,12 +759,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         ticket.finished = true;
         match result {
             Ok(()) => {
-                jbd.committed_tid.store(tid, Ordering::SeqCst);
                 // Checkpointed: the device has these now. The frees are
-                // committed, and the log is empty again.
+                // committed, and the log is empty again. Whoever sees the
+                // new tid finds the frees given back too
+                // (`Ext2Volume::should_retry_alloc`).
                 let mut blocks = jbd.blocks.lock();
+                let mut held = jbd.held.lock();
+                jbd.committed_tid.store(tid, Ordering::SeqCst);
                 blocks.committing.clear();
-                jbd.held.lock().committing.clear();
+                held.committing.clear();
                 Ok(())
             }
             Err(error) => {
