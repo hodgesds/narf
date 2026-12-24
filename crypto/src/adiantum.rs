@@ -113,7 +113,7 @@ pub fn nh_portable(key: &[u32], msg: &[u8]) -> [u64; 4] {
 
 /// [`nh_portable`], on NEON (aarch64) or SSE2 / AVX2 (x86_64) where
 /// the CPU has them.
-fn nh_dispatch(key: &[u32], msg: &[u8]) -> [u64; 4] {
+pub(crate) fn nh_dispatch(key: &[u32], msg: &[u8]) -> [u64; 4] {
     #[cfg(target_arch = "aarch64")]
     if let Some(h) = crate::arch::aarch64::nh(key, msg) {
         return h;
@@ -213,23 +213,25 @@ fn message_hash(k: &Keys, bulk: &[u8], ops: &Ops) -> u128 {
     u128::from_le_bytes(nh_poly(&k.kl, &k.nh[..], bulk, ops))
 }
 
+/// Poly1305 takes the four pass sums of a chunk.
+pub(crate) fn absorb_nh(poly: &mut Poly1305, sums: [u64; 4]) {
+    let mut b = [0u8; 32];
+    for (o, v) in b.chunks_exact_mut(8).zip(sums.iter()) {
+        o.copy_from_slice(&v.to_le_bytes());
+    }
+    poly.update(&b);
+    b.zeroize();
+}
+
 /// Poly1305 under `poly_key` (`r ‖ 0`) over the NH hash of each
 /// 1024-byte chunk of `bulk`, its last unit zero-padded: Adiantum's
 /// message hash and Linux's `nhpoly1305`.
 fn nh_poly(poly_key: &[u8; 32], nh_key: &[u32], bulk: &[u8], ops: &Ops) -> [u8; 16] {
     let mut p = (ops.poly)(poly_key);
     let whole = bulk.len() & !(NH_UNIT - 1);
-    let mut emit = |h: [u64; 4]| {
-        let mut b = [0u8; 32];
-        for (o, v) in b.chunks_exact_mut(8).zip(h.iter()) {
-            o.copy_from_slice(&v.to_le_bytes());
-        }
-        p.update(&b);
-        b.zeroize();
-    };
     let mut chunks = bulk[..whole].chunks_exact(NH_CHUNK);
     for c in &mut chunks {
-        emit((ops.nh)(nh_key, c));
+        absorb_nh(&mut p, (ops.nh)(nh_key, c));
     }
     let rest = chunks.remainder();
     let tail = &bulk[whole..];
@@ -239,7 +241,7 @@ fn nh_poly(poly_key: &[u8; 32], nh_key: &[u32], bulk: &[u8], ops: &Ops) -> [u8; 
         last[..rest.len()].copy_from_slice(rest);
         last[rest.len()..rest.len() + tail.len()].copy_from_slice(tail);
         let n = rest.len() + if tail.is_empty() { 0 } else { NH_UNIT };
-        emit((ops.nh)(nh_key, &last[..n]));
+        absorb_nh(&mut p, (ops.nh)(nh_key, &last[..n]));
     }
     p.finalize()
 }

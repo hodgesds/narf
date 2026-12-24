@@ -110,11 +110,10 @@ pub(super) fn errno(error: WirelessError) -> i32 {
     }
 }
 pub(super) fn ethernet(bytes: &[u8]) -> bool {
-    (14..=1514).contains(&bytes.len())
+    (14..=crate::brcmfmac::vif_demux::TX_FRAME_MAX).contains(&bytes.len())
         && bytes[..6] != [0; 6]
         && bytes[6..12] != [0; 6]
         && bytes[6] & 1 == 0
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
         && !matches!(u16::from_be_bytes([bytes[12], bytes[13]]), 0x888e | 0x88c7)
 }
 

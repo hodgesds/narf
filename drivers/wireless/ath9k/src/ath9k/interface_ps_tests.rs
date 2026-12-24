@@ -465,7 +465,7 @@ kernel_test_in!(
 fn smoke_ar9285_station_ps_revoked_source_ignored_wake_shutdown_and_bad_notice_quarantine(
 ) -> TestResult {
     let _policy = crate::ath9k::ht::tests::Policy::install();
-    for fault in 0..9 {
+    for fault in [0, 1, 2, 4, 5, 6, 7, 8] {
         let (h, cap) = prepared(true, false);
         enable(&h);
         let before = h.model.transmitted.borrow().len();
@@ -478,14 +478,6 @@ fn smoke_ar9285_station_ps_revoked_source_ignored_wake_shutdown_and_bad_notice_q
             }
             2 => {
                 h.model.registers.borrow_mut().insert(0x7044, 1);
-            }
-            3 => {
-                h.model.fire_tim();
-                h.pump();
-                h.peer.lock().hold_ps = true;
-                setting(&h, false).unwrap();
-                h.pump();
-                h.model.complete(false).unwrap();
             }
             4 | 5 => {
                 h.model.fire_tim();
@@ -533,13 +525,13 @@ fn smoke_ar9285_station_ps_revoked_source_ignored_wake_shutdown_and_bad_notice_q
             7,
             b"must not escape failed power",
         );
-        if fault != 3 && fault != 8 {
+        if fault != 8 {
             let _ = h.device.enqueue(&frame, narf_net::TxMeta::plain());
         }
         h.pump();
         if h.device.link_up()
             || h.model.master.get()
-            || fault != 3 && fault != 8 && h.model.transmitted.borrow().len() != before
+            || fault != 8 && h.model.transmitted.borrow().len() != before
         {
             return TestResult::Fail(
                 "failed current source/wake/control receipt retained live DATA authority",
@@ -554,6 +546,64 @@ fn smoke_ar9285_station_ps_revoked_source_ignored_wake_shutdown_and_bad_notice_q
 kernel_test_in!(
     "drivers/wireless/ath9k/station-ps",
     smoke_ar9285_station_ps_revoked_source_ignored_wake_shutdown_and_bad_notice_quarantine
+);
+/// `ieee80211_tx_status_ext`: a sleep notice without an ACK is repeated 10 ms
+/// later. One that the station is awake is not, and holds no data back.
+fn smoke_ar9285_station_ps_unacknowledged_notices_keep_the_link() -> TestResult {
+    let _policy = crate::ath9k::ht::tests::Policy::install();
+    let (h, _) = prepared(true, false);
+    h.peer.lock().hold_ps = true;
+    setting(&h, true).unwrap();
+    h.pump();
+    beacon(&h, 102400, false, false);
+    h.pump();
+    if h.peer.lock().ps_notices.len() != 1 {
+        return TestResult::Fail("no sleep notice in flight");
+    }
+    h.model.complete(false).unwrap();
+    h.pump();
+    if !h.device.link_up() || h.model.ps_sleeping.get() || h.peer.lock().ps_notices.len() != 1 {
+        return TestResult::Fail("a notice without an ACK ended the link or let it sleep");
+    }
+    h.peer.lock().hold_ps = false;
+    h.env.now.fetch_add(10, Ordering::AcqRel);
+    h.pump();
+    if h.peer.lock().ps_notices.len() != 2 || !h.model.ps_sleeping.get() {
+        return TestResult::Fail("the sleep notice was not repeated");
+    }
+    h.model.fire_tim();
+    h.pump();
+    h.peer.lock().hold_ps = true;
+    setting(&h, false).unwrap();
+    h.pump();
+    h.model.complete(false).unwrap();
+    h.peer.lock().hold_ps = false;
+    h.pump();
+    if !h.device.link_up() || h.peer.lock().ps_notices.len() != 3 {
+        return TestResult::Fail("a wake notice without an ACK ended the link or was repeated");
+    }
+    let before = h.model.transmitted.borrow().len();
+    let frame = udp_ipv4(
+        AP,
+        h.plan.station,
+        h.plan.lease_ip,
+        h.plan.server_ip,
+        4991,
+        7,
+        b"awake after all",
+    );
+    h.device.enqueue(&frame, narf_net::TxMeta::plain()).unwrap();
+    h.pump();
+    if h.model.transmitted.borrow().len() != before + 1 {
+        return TestResult::Fail("data waits for a wake notice that Linux does not repeat");
+    }
+    h.device.retire_host();
+    h.pump();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/station-ps",
+    smoke_ar9285_station_ps_unacknowledged_notices_keep_the_link
 );
 fn smoke_ar9285_station_ps_source_timer_words_and_owned_policy_reversal() -> TestResult {
     let _policy = crate::ath9k::ht::tests::Policy::install();

@@ -7,12 +7,15 @@
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/user.c
 // - include/linux/mm_types.h (`mm_struct::pinned_vm`)
 //   https://github.com/torvalds/linux/blob/v7.1-rc5/include/linux/mm_types.h
+// - net/xdp/xdp_umem.c (`xdp_umem_account_pages`, `xdp_umem_unaccount_pages`)
+//   https://github.com/torvalds/linux/blob/v7.1-rc5/net/xdp/xdp_umem.c
 // Linux kernel credits: see LICENSES.md.
 
 //! Memory held in place for a user, and for an address space: Linux
 //! `user_struct::locked_vm` and `mm_struct::pinned_vm`, both in pages.
 //!
-//! Perf ring buffers are what charges them (`perf_event::mmap`). A user may
+//! Perf ring buffers charge both (`perf_event::mmap`), and the UMEM of an
+//! AF_XDP socket the first ([`LockedPages`]). For perf rings a user may
 //! have `kernel.perf_event_mlock_kb` of ring for each online CPU in
 //! [`UserStruct::locked_vm`]; what a ring takes past that goes to the
 //! [`pinned_vm`] of the address space that mapped it, and `/proc/<pid>/status`
@@ -99,6 +102,45 @@ impl UserStruct {
     pub(crate) fn sub_locked_vm(&self, pages: u64) {
         let before = self.locked_vm.fetch_sub(pages, Ordering::Relaxed);
         debug_assert!(before >= pages, "a user's locked_vm went below zero");
+    }
+}
+
+/// Pages held in place for the user who asked for them, as many as
+/// `RLIMIT_MEMLOCK` lets them have. They are given back when this goes.
+#[derive(Debug)]
+pub(crate) struct LockedPages {
+    /// `None` for a caller with `CAP_IPC_LOCK`, whom nothing is charged.
+    user: Option<Arc<UserStruct>>,
+    pages: u64,
+}
+
+impl LockedPages {
+    /// `xdp_umem_account_pages`: charge the calling task's user `pages`, or
+    /// `None` if that is more than its `RLIMIT_MEMLOCK`.
+    pub(crate) fn charge(pages: u64) -> Option<Self> {
+        if crate::handlers::capable(crate::handlers::CAP_IPC_LOCK) {
+            return Some(Self { user: None, pages });
+        }
+        let limit = crate::handlers::current_memlock_limit_bytes() / narf_memory::PAGE_SIZE;
+        let user = UserStruct::current();
+        user.locked_vm
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |locked| {
+                locked.checked_add(pages).filter(|locked| *locked <= limit)
+            })
+            .ok()?;
+        Some(Self {
+            user: Some(user),
+            pages,
+        })
+    }
+}
+
+impl Drop for LockedPages {
+    /// `xdp_umem_unaccount_pages`.
+    fn drop(&mut self) {
+        if let Some(user) = &self.user {
+            user.sub_locked_vm(self.pages);
+        }
     }
 }
 

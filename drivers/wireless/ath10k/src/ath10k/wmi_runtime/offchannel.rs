@@ -210,11 +210,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             return Err(Error::Failed);
         }
         self.check_scan_binding(plan.station.as_ref())?;
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .filter(|n| *n <= 4095)
-            .ok_or(Error::Exhausted)?;
+        let sequence = self.next_scan();
         let command = self
             .wire
             .roc(vdev, sequence, receipt.frequency, receipt.duration)?;
@@ -516,7 +512,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             self.scan_pending = None;
             self.roc = None;
             if self.station.peer.is_some() {
-                self.disconnect_after_failed_scan().await?;
+                self.disconnect_lost().await?;
             }
             return Ok(None);
         }

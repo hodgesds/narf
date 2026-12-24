@@ -31,6 +31,8 @@ pub(in crate::ath9k) struct Owner {
     pending: Option<Pending>,
     beacon_wait: bool,
     poll_wait: Option<u64>,
+    /// When to repeat a notice that got no ACK.
+    retry: Option<u64>,
     poll_data: Option<bool>,
     need_poll: bool,
     cab: bool,
@@ -48,6 +50,7 @@ impl Owner {
             pending: None,
             beacon_wait: false,
             poll_wait: None,
+            retry: None,
             poll_data: None,
             need_poll: false,
             cab: false,
@@ -66,7 +69,7 @@ impl Owner {
         self.announced != Some(false)
     }
     pub fn data_ready(&self) -> bool {
-        self.pending.is_none() && self.announced == Some(self.desired)
+        self.pending.is_none() && (self.announced == Some(self.desired) || self.retry.is_some())
     }
     pub fn active(&self) -> bool {
         self.desired || self.announced != Some(false) || self.pending.is_some()
@@ -144,7 +147,6 @@ impl Owner {
             .pending
             .as_ref()
             .is_some_and(|pending| now >= pending.deadline)
-            || self.poll_wait.is_some_and(|deadline| now >= deadline)
         {
             return Err(Error::Timeout);
         }
@@ -156,8 +158,17 @@ impl Owner {
         if self.pending.is_some() {
             return Ok(None);
         }
+        if self.retry.is_some_and(|at| now >= at) {
+            self.retry = None;
+        }
+        if self.poll_wait.is_some_and(|deadline| now >= deadline) {
+            // The access point sent nothing for the poll. The TIM of the next
+            // beacon tells whether it still holds frames.
+            self.poll_wait = None;
+            self.need_poll = false;
+        }
         let enabled = if self.announced != Some(self.desired) {
-            if self.desired && self.tim.is_none() {
+            if self.desired && (self.tim.is_none() || self.retry.is_some()) {
                 return Ok(None);
             }
             Some(Some(self.desired))
@@ -184,6 +195,28 @@ impl Owner {
             Some(on) => Action::Null(self.serial, on),
             None => Action::Poll(self.serial),
         }))
+    }
+    /// The notice or poll got no ACK. Returns whether it counts as sent.
+    ///
+    /// `ieee80211_tx_status_ext` arms `dynamic_ps_timer` for another sleep
+    /// notice 10 ms later; until then the station stays awake and sends data.
+    /// It does not repeat a notice that the station is awake, since all later
+    /// frames say so. A poll is repeated while the beacon allows for it.
+    pub fn unacknowledged(&mut self, ticket: u64, now: u64) -> Result<bool, Error> {
+        let pending = self.pending.as_ref().ok_or(Error::State)?;
+        if pending.ticket != ticket {
+            return Err(Error::State);
+        }
+        match pending.enabled {
+            Some(false) => return Ok(true),
+            Some(true) => {
+                self.announced = Some(false);
+                self.retry = Some(now.checked_add(10_000_000).ok_or(Error::Timeout)?);
+            }
+            None => self.poll_data = None,
+        }
+        self.pending = None;
+        Ok(false)
     }
     /// Caller proves exact successful original native TX receipt and QCU idle,
     /// and has since worked off all frames the ring held then, with every

@@ -4355,6 +4355,10 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.set_tty_fg_pgrp(pgrp)
     }
 
+    fn tty_write_lock(&self) -> Option<&narf_filesystem::devfs_pty::WriteLock> {
+        self.inner.tty_write_lock()
+    }
+
     fn tty_acquire_controlling(
         &self,
         arg: usize,
@@ -5095,6 +5099,8 @@ fn do_execve_resolved(
     };
     // `check_unsafe_exec`, and so does who shares the root and the directory.
     let fs_exec = FsExec::begin(task);
+    // `bprm_execve`: the old program is about to go, the new one not loaded.
+    sched_exec();
 
     // `bprm_creds_from_file`: the credential this exec will install, from
     // the file actually being mapped — after a `#!` line that is the
@@ -6382,7 +6388,7 @@ fn copy_user_path_raw(ptr: u64, len: usize) -> Option<alloc::string::String> {
 // multi-gigabyte kernel allocation.
 
 /// 16 MiB per-call cap.
-const MAX_USER_COPY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_USER_COPY: usize = 16 * 1024 * 1024;
 
 /// First address above the user half of the canonical VA space.
 ///
@@ -12492,7 +12498,7 @@ fn proc_stat_tty(tid: u64) -> (u64, i64) {
     // process group (tpgid). `task_ctty` resolves the boot-console default and
     // the setsid-detached state; the fg pgrp is TASK-space, rendered in the
     // reader's namespace like pgrp/session. No ctty → tty_nr 0, tpgid -1
-    // (Linux). Linux dev_t = (major << 8) | minor: tty1 (4,1); ttyS0 (4,64); pts/N
+    // (Linux). Linux dev_t = (major << 8) | minor: tty<N> (4,N); ttyS0 (4,64); pts/N
     // (136,N).
     match task_ctty(tid) {
         None => (0, -1),
@@ -14020,35 +14026,43 @@ pub(crate) fn raise_sigio_pending(
     let _ = send(SIGIO, GroupSigInfo::Kernel);
 }
 
-/// Job-control check for a read/write on a controlling terminal by a
-/// process in a *background* process group (POSIX):
-///   - a background READ of the controlling tty → SIGTTIN
-///   - a background WRITE, only when TOSTOP is set → SIGTTOU
-///
-/// If the generating signal is blocked or ignored by the caller the I/O
-/// fails with EIO instead (an un-stoppable process can't be made to wait);
-/// otherwise the signal goes to the caller's whole pgrp (default action:
-/// stop) and the syscall is interrupted with EINTR. Returns `Some(neg
-/// errno)` when the caller should abort the syscall with that value, or
-/// `None` to proceed with the I/O. The fd's tty identity / fg pgrp / TOSTOP
-/// are read from the same open-file snapshot the caller already resolved;
-/// signal delivery therefore happens without fd-table reentrancy or a
-/// close-and-reuse race against a second numeric-fd lookup.
-fn tty_background_access(
-    task: u64,
-    ops: &dyn narf_filesystem::FileOps,
-    is_write: bool,
-) -> Option<i64> {
-    let tty_id = ops.tty_id()?;
-    let fg = ops.tty_fg_pgrp().unwrap_or(0);
-    let tostop = ops.tty_tostop();
+/// Why a process may not go on with its controlling terminal while another
+/// process group has the foreground ([`tty_check_change`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TtyDenied {
+    /// The call fails with this errno.
+    Errno(i64),
+    /// `-ERESTARTSYS`: its group was sent the signal, whose default is to stop.
+    /// The call is made again when the group continues.
+    Stopped,
+}
 
-    if fg == 0 {
-        return None; // no job control configured on this tty
+impl TtyDenied {
+    /// End the syscall with it.
+    fn finish(self, ctx: &mut dyn TrapContext) {
+        match self {
+            TtyDenied::Errno(errno) => ctx.set_return(errno_ret(errno)),
+            TtyDenied::Stopped => {
+                restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
+            }
+        }
     }
+}
+
+/// `__tty_check_change`: `task` is about to use the tty `tty_id` in a way that
+/// is the foreground process group's, which is `fg`. If the tty is its
+/// controlling terminal and its own group is another, the group gets `signum`:
+/// SIGTTIN for a read, SIGTTOU for a change.
+///
+/// A caller that blocks or ignores SIGTTOU goes on. A read that SIGTTIN cannot
+/// stop is `-EIO`, and so is either for an orphaned group, which nobody could
+/// continue.
+#[inline(never)]
+fn tty_check_change(task: u64, tty_id: u32, fg: u64, signum: u32) -> Result<(), TtyDenied> {
     let caller_pgrp = read_pgid(task);
-    if caller_pgrp == 0 || caller_pgrp == fg {
-        return None; // foreground process group — proceed
+    // 0 for `fg`: no job control on this tty.
+    if fg == 0 || caller_pgrp == 0 || caller_pgrp == fg {
+        return Ok(());
     }
     let is_ctty = if narf_filesystem::is_console_tty_id(tty_id) {
         console_is_ctty(task, tty_id)
@@ -14056,20 +14070,59 @@ fn tty_background_access(
         task_ctty(task) == Some(tty_id)
     };
     if !is_ctty {
-        return None; // not this process's controlling terminal — proceed
+        return Ok(());
     }
-    if is_write && !tostop {
-        return None; // background writes are allowed unless TOSTOP
+    // The console that a process was born with is no session's, so it has no
+    // group that a shell would continue: only its readers take turns.
+    let acquired = ctty_for(process_state_key(task)).is_some();
+    if signum == SIGTTOU && !acquired {
+        return Ok(());
     }
-
-    let signum: u32 = if is_write { 22 } else { 21 }; // SIGTTOU / SIGTTIN
-    let blocked = (signal_mask_of(task) & (sig_bit(signum))) != 0;
+    let blocked = signal_mask_of(task) & sig_bit(signum) != 0;
     let ignored = sigaction_lookup_full(task, signum as usize).is_some_and(|sa| sa.handler == 1);
     if blocked || ignored {
-        return Some(-5); // -EIO: signal can't stop the process
+        return if signum == SIGTTIN {
+            Err(TtyDenied::Errno(EIO))
+        } else {
+            Ok(())
+        };
+    }
+    let orphaned = is_current_pgrp_orphaned();
+    if orphaned && acquired {
+        return Err(TtyDenied::Errno(EIO));
     }
     deliver_signal_to_pgrp(caller_pgrp, signum);
-    Some(-4) // -EINTR: the stopped pgrp restarts the read/write on continue
+    // The signal does not stop an orphaned group, so the call would be made
+    // again at once.
+    Err(if orphaned {
+        TtyDenied::Errno(EINTR)
+    } else {
+        TtyDenied::Stopped
+    })
+}
+
+const SIGTTIN: u32 = 21;
+const SIGTTOU: u32 = 22;
+
+/// `job_control`: what [`tty_check_change`] says to a read of `ops`, for a file
+/// that is a tty. Its identity and foreground group are read from the open file
+/// that the caller has resolved, not from the descriptor again.
+fn tty_job_control(task: u64, ops: &dyn narf_filesystem::FileOps) -> Result<(), TtyDenied> {
+    match ops.tty_id() {
+        Some(tty_id) => tty_check_change(task, tty_id, ops.tty_fg_pgrp().unwrap_or(0), SIGTTIN),
+        None => Ok(()),
+    }
+}
+
+/// `n_tty_write`'s `if (L_TOSTOP(tty)) tty_check_change(tty)`: what
+/// [`tty_check_change`] says to a write to `ops`, for a tty with `TOSTOP` set.
+fn tty_tostop_control(task: u64, ops: &dyn narf_filesystem::FileOps) -> Result<(), TtyDenied> {
+    match ops.tty_id() {
+        Some(tty_id) if ops.tty_tostop() => {
+            tty_check_change(task, tty_id, ops.tty_fg_pgrp().unwrap_or(0), SIGTTOU)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Pre-create `task`'s `SIGNAL_PENDING` entry (bits = 0) so a later
@@ -20279,6 +20332,7 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
 
     for row in crate::fd::locks::snapshot() {
         let lock = row.lock;
+        let (dev, ino) = row.file.numbers();
         let pid = if lock.kind == LockKind::Ofd {
             -1
         } else {
@@ -20303,8 +20357,8 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
             },
             exclusive: lock.ty == F_WRLCK,
             pid,
-            dev: row.file.dev,
-            ino: row.file.ino,
+            dev,
+            ino,
             start: lock.start as u64,
             // Linux's `fl_end == OFFSET_MAX`, which renders as EOF.
             end: (lock.end != OFFSET_MAX).then_some(lock.end as u64),
@@ -23599,3 +23653,17 @@ pub(crate) use {
 
 #[cfg(feature = "native-ring")]
 pub(crate) use {handler_sys_bootstrap::sys_bootstrap, handler_sys_ring_kick::sys_ring_kick};
+
+/// Test hook: a kernel TLS receive (`tls_recv`) whose bytes go to `put`.
+#[doc(hidden)]
+pub(crate) fn __test_tls_recv(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    len: usize,
+    flags: u32,
+    nonblock: bool,
+    control: (u64, u64),
+    put: impl FnMut(usize, &[u8]) -> bool,
+) -> Option<Result<usize, crate::socket::SockError>> {
+    handler_sys_socket_recv::tls_recv(ctx, sock, len, flags, nonblock, None, control, put)
+}

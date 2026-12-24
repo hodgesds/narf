@@ -295,7 +295,7 @@ kernel_test_in!(
 fn smoke_ar9285_tx_ba_exhausted_retry_uses_real_bar_tx_ba_fields_before_hole_advance() -> TestResult
 {
     let _policy = ht::tests::Policy::install();
-    for failure in 0..4 {
+    for failure in 0..5 {
         let mut f = fixture(true, 7);
         f.model.pair_received.set(2);
         f.model.data_ack.set(false);
@@ -329,13 +329,25 @@ fn smoke_ar9285_tx_ba_exhausted_retry_uses_real_bar_tx_ba_fields_before_hole_adv
             3 => f.model.ba_ssn.set(Some(4090)),
             _ => {}
         }
-        f.model.complete(true).unwrap();
-        if failure == 0 {
+        f.model.complete(failure != 4).unwrap();
+        if matches!(failure, 0 | 4) {
             settle(&mut f);
             if !f.radio.ready() {
                 return TestResult::Fail(
                     "actual BAR TX BAflag/TID/SSN receipt did not advance hole",
                 );
+            }
+            if failure == 4 {
+                // `ieee80211_check_pending_bar`: the BAR that got no ACK is sent
+                // again after the next frame that gets one.
+                f.model.data_ack.set(true);
+                f.peer.lock().hold_bar = false;
+                let next = ethernet(&f, 9, 256);
+                f.radio.send(&next).unwrap();
+                settle(&mut f);
+                if f.peer.lock().bars.len() != 2 || !f.radio.ready() {
+                    return TestResult::Fail("a BAR without an ACK was not repeated");
+                }
             }
         } else if f.radio.poll().is_ok() || f.radio.peer().is_some() || f.model.master.get() {
             return TestResult::Fail("missing/wrong native BAR BA proof reopened sender window");
@@ -459,18 +471,21 @@ kernel_test_in!(
 fn smoke_ar9285_tx_ba_actual_decline_small_window_and_tu_teardown_have_native_receipts(
 ) -> TestResult {
     let _policy = ht::tests::Policy::install();
-    for case in 0..3 {
+    for case in 0..4 {
         let mut f = station::fixture_ht(false, 255).unwrap();
         qualify(&f.model, 64);
         match case {
             0 => f.peer.lock().tx_ba_status = 37,
             1 => f.peer.lock().tx_ba_window = 2,
-            _ => f.peer.lock().tx_ba_timeout = 1,
+            2 => f.peer.lock().tx_ba_timeout = 1,
+            // An access point that never answers.
+            _ => f.peer.lock().tx_ba_respond = false,
         }
         associate(&mut f, false);
         settle(&mut f);
-        if case == 2 {
-            f.env.now.fetch_add(2, Ordering::AcqRel);
+        if case >= 2 {
+            let wait = if case == 2 { 2 } else { 100 };
+            f.env.now.fetch_add(wait, Ordering::AcqRel);
             settle(&mut f);
         }
         let a = ethernet(&f, 13, 256);
@@ -519,7 +534,7 @@ fn smoke_ar9285_tx_ba_native_wrap_and_complete_current_response_are_required() -
             2 => bad[16] ^= 2,
             3 => bad[26] ^= 1,
             4 => bad[29] |= 4,
-            5 => bad[29] |= 1,
+            5 => bad[29] |= 8,
             6 => bad[29] &= !2,
             7 => {
                 bad.pop();
@@ -539,7 +554,10 @@ fn smoke_ar9285_tx_ba_native_wrap_and_complete_current_response_are_required() -
     // Configure the fixture AP's actual explicit-SSN recipient by replaying
     // the genuine already-captured request, then deliver only its real response.
     f.peer.lock().tx_ba_respond = true;
-    let response = f.peer.lock().react(&request).unwrap().0.remove(0);
+    // It may permit A-MSDUs, as most access points do, and end with elements.
+    let mut response = f.peer.lock().react(&request).unwrap().0.remove(0);
+    response[29] |= 1;
+    response.extend_from_slice(&[159, 1, 1]);
     f.model.inject(&response, 0).unwrap();
     settle(&mut f);
     let a = ethernet(&f, 14, 256);

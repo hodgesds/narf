@@ -905,11 +905,21 @@ items are inserted with their `DIR_ITEM` twin). Under the `RootRw` profile
 the read-write gate admits
 a filesystem with a pending log only when `log_replay::replayable` finds
 nothing in it beyond what this replay covers in full (regular files; names
-only for files the committed tree lacks): a log Linux wrote for a directory
-keeps the mount read-only, with the log in place for Linux to replay.
+only for files the committed tree lacks); a log Linux wrote for a directory
+is beyond that.
 A log tree names each of its blocks once, every child is verified against its
 parent, and a data extent it names is whole sectors inside one chunk: any
 other log is not replayable.
+A read-write mount fails under every profile if its log cannot be replayed, as
+in Linux (`btrfs_replay_log`), and leaves the log in place: with what the
+replay or the reading of the log failed with, or `Unsupported` (EOPNOTSUPP) for
+a log the gate does not admit and for one of a filesystem with a member
+missing, which is never written
+(`smoke_btrfs_degraded_mount_fails_for_a_pending_log`). The error is not
+`ReadOnly`, for which `mount(8)` would mount the filesystem read-only without
+its last fsyncs (`smoke_btrfs_mount_fails_for_a_log_it_cannot_replay`). A
+filesystem the gate refuses before it comes to the log, for a feature say, is
+read-only like any other it refuses.
 Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 
 Operations of different inodes run side by side (`txn_gate`, Linux
@@ -970,10 +980,17 @@ runs before its first read-write request (`ensure_sharing_checked`); a
 refusal makes the core
 read-only for its lifetime, is logged, and makes later read-write mounts of
 it fail. A read-write `mount -t btrfs` that cannot be honoured returns
-`FsError::ReadOnly` (EROFS). A read-only core with an unreplayed fsync log
-mounts the committed trees without replaying it (Linux `nologreplay`),
-logs a warning, and leaves the log for the next writable mount: files
-fsynced after the last commit show their committed state there. Data extents are allocated only from DATA block
+`FsError::ReadOnly` (EROFS), except for a log that cannot be replayed (above).
+A mount requested read-only, or on a read-only device, with an unreplayed
+fsync log shows the committed trees without replaying it (Linux
+`rescue=nologreplay`; without that option Linux replays the log on a writable
+device and fails on a read-only one), logs a warning, and leaves the log for
+the next writable mount: files fsynced after the last commit show their
+committed state there. Such a core never becomes writable: a read-write
+remount, or a second mount that asks for one, is `InvalidData` (EINVAL, Linux
+`btrfs_remount_rw`), or `ReadOnly` if a device takes no writes
+(`smoke_btrfs_pending_log_keeps_a_read_only_filesystem_read_only`).
+Data extents are allocated only from DATA block
 groups and tree blocks only from METADATA ones. A write through an open file
 uses the inode item from the tree, never the node's cached copy.
 

@@ -1026,7 +1026,19 @@ pub(crate) fn authority_live(slot: &crate::TaskSlot) -> bool {
             .is_none_or(|cap| cap.check_live().is_ok())
 }
 
-pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
+/// Whether `slot` has no CPU time left at `now`, as a look at another CPU's
+/// queue may ask: unlike [`budget_view`] it does not wait for the lock that all
+/// `cpu.max` groups share.
+pub(crate) fn throttled_hint(slot: &crate::TaskSlot, now: u64) -> bool {
+    #[cfg(feature = "cgroup")]
+    if crate::cgroup::cgroup_quota_exhausted_hint(slot, now) {
+        return true;
+    }
+    own_budget_view(slot, now).eligibility == BudgetEligibility::Throttled
+}
+
+/// [`budget_view`] without the `cpu.max` groups.
+fn own_budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
     let native = slot.account.view(now, &slot.spec.budget);
     let mut view = native;
     if let Some(user) = slot.user_scheduling.as_ref() {
@@ -1048,6 +1060,11 @@ pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
             }
         }
     }
+    view
+}
+
+pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
+    let view = own_budget_view(slot, now);
     // cpu.max quota groups: the shared cgroup cap binds on top of the
     // per-task budget and the RT bandwidth, whichever is tightest.
     #[cfg(feature = "cgroup")]
@@ -1055,7 +1072,7 @@ pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
         if quota.eligibility == BudgetEligibility::Throttled
             || quota.remaining_cycles < view.remaining_cycles
         {
-            view = quota;
+            return quota;
         }
     }
     view

@@ -94,7 +94,11 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     if endpoint.ops.sync_io() {
         if let Some(io) = endpoint.ops.user_io() {
             // `sg_check_file_access`.
-            if !endpoint.description.opener().is_some_and(|c| c.is_current(task)) {
+            if !endpoint
+                .description
+                .opener()
+                .is_some_and(|c| c.is_current(task))
+            {
                 ctx.set_return(errno_ret(EPERM));
                 return;
             }
@@ -144,7 +148,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         let payload = match unsafe { copy_from_user_vec(user_ptr, count.min(MAX_USER_COPY)) } {
             Ok(payload) => payload,
             Err(e) => {
-                ctx.set_return(errno_ret(e as i64));
+                ctx.set_return(errno_ret(packet.packet_copy_errno(count, None, e as i64)));
                 return;
             }
         };
@@ -179,9 +183,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 return;
             }
         } else if unix_stream {
-            handler_sys_socket_send::unix_blocking_send(
-                ctx, 0, &sock, user_ptr, count, None, true,
-            );
+            handler_sys_socket_send::unix_blocking_send(ctx, 0, &sock, user_ptr, count, None, true);
             return;
         }
     }
@@ -201,7 +203,9 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 }
             };
             match sock.dispatch_op(crate::socket::SocketOp::Send {
-                buf: &payload, flags: 0, addr: None,
+                buf: &payload,
+                flags: 0,
+                addr: None,
             }) {
                 crate::socket::SocketOpResult::Ok(n) => ctx.set_return(SyscallReturn::ok(n)),
                 crate::socket::SocketOpResult::Err(error) => {
@@ -214,6 +218,20 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             }
             return;
         }
+    }
+
+    if let Some(lock) = endpoint.ops.tty_write_lock() {
+        write_pty_user(ctx, &endpoint, lock, count, |offset, len| {
+            // SAFETY: the complete source range was validated above; the
+            // guarded copy still catches a racing unmap.
+            unsafe { copy_from_user_vec(user_ptr + offset as u64, len) }
+        });
+        return;
+    }
+
+    if let Err(denied) = tty_tostop_control(task, endpoint.ops.as_ref()) {
+        denied.finish(ctx);
+        return;
     }
 
     // Linux `fdget_pos`: only FMODE_ATOMIC_POS files lock their position.
@@ -244,7 +262,11 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // It tests f_pos even for O_APPEND (i_size is only substituted later, in
     // generic_write_checks); streams pass ppos == NULL.
     if !endpoint.ops.is_stream() {
-        if let Err(errno) = rw_verify_area_file(endpoint.ops.as_ref(), endpoint.description.offset(), requested) {
+        if let Err(errno) = rw_verify_area_file(
+            endpoint.ops.as_ref(),
+            endpoint.description.offset(),
+            requested,
+        ) {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -280,7 +302,9 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    let count = match fsize_check_write(task, offset, count, || endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File) {
+    let count = match fsize_check_write(task, offset, count, || {
+        endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
+    }) {
         Ok(c) => c,
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
@@ -320,7 +344,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 unsafe { copy_from_user(dst, user_ptr + total as u64 + copied_bytes as u64) }?;
                 copied_bytes += dst.len();
                 Ok(())
-            })).unwrap_or(Err(narf_filesystem::fifo::FifoWriteError::WouldBlock));
+            }))
+            .unwrap_or(Err(narf_filesystem::fifo::FifoWriteError::WouldBlock));
             match copied {
                 Ok(written) => Ok(written),
                 Err(narf_filesystem::fifo::FifoWriteError::WouldBlock) => {

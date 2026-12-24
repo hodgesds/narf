@@ -13,8 +13,11 @@ use super::*;
 ///   - a faulting timeout → -EFAULT, an invalid one → -EINVAL;
 ///   - `sockfd_lookup_light` next → -EBADF / -ENOTSOCK (even for vlen 0);
 ///   - `vlen` is clamped to UIO_MAXIOV;
+///   - an error that the socket keeps is returned (`sock_error`), before any
+///     message is looked at, unless `MSG_ERRQUEUE` is set;
 ///   - an error on the FIRST message is returned as-is; once any datagram
-///     was received the count is returned instead.
+///     was received the count is returned instead, and the socket keeps the
+///     error for the next receive or `SO_ERROR`, unless it is -EAGAIN.
 ///
 /// A blocking socket waits for the first message (the timeout, as in Linux,
 /// does not bound that wait); later messages are taken only while ready.
@@ -52,6 +55,12 @@ pub(crate) fn sys_socket_recvmmsg(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    if flags as u32 & crate::socket::MSG_ERRQUEUE == 0 {
+        if let Some(error) = sock.take_pending_error() {
+            ctx.set_return(errno_ret(i64::from(error.errno())));
+            return;
+        }
+    }
     const UIO_MAXIOV: usize = 1024;
     let vlen = core::cmp::min(a.arg2 as u32 as usize, UIO_MAXIOV);
     let mut recvd = 0usize;
@@ -97,6 +106,9 @@ pub(crate) fn sys_socket_recvmmsg(ctx: &mut dyn TrapContext) {
         recvd += 1;
     }
     if recvd > 0 {
+        if let Some(error) = first_err {
+            sock.keep_recvmmsg_error(-(error as i64));
+        }
         ctx.set_return(SyscallReturn::ok(recvd as u64));
         return;
     }

@@ -828,13 +828,16 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         let ipv6 = narf_net::ipv6::addrs::list_iface(self.name)
             .into_iter()
             .filter(|entry| {
-                entry.state != narf_net::ipv6::addrs::AddrState::Invalid
-                    && matches!(
-                        entry.scope,
-                        narf_net::ipv6::addrs::AddrScope::LinkLocal
-                            | narf_net::ipv6::addrs::AddrScope::UniqueLocal
-                            | narf_net::ipv6::addrs::AddrScope::Global
-                    )
+                !matches!(
+                    entry.state,
+                    narf_net::ipv6::addrs::AddrState::Duplicate
+                        | narf_net::ipv6::addrs::AddrState::Invalid
+                ) && matches!(
+                    entry.scope,
+                    narf_net::ipv6::addrs::AddrScope::LinkLocal
+                        | narf_net::ipv6::addrs::AddrScope::UniqueLocal
+                        | narf_net::ipv6::addrs::AddrScope::Global
+                )
             })
             .take(super::wmi::WMI_MAX_IPV6_OFFLOADS)
             .map(|entry| entry.addr)

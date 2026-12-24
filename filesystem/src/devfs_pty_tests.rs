@@ -1383,7 +1383,9 @@ fn smoke_vt_activate_pos() -> TestResult {
         return TestResult::Fail("active VT should follow VT_ACTIVATE");
     }
     // /sys/class/tty/tty0/active must agree with VT_GETSTATE's view.
-    if crate::vt::active_sysfs() != "tty3\n" {
+    let active = crate::vt::active_sysfs();
+    crate::vt::__reset_for_test();
+    if active != "tty3\n" {
         return TestResult::Fail("sysfs active attr must be 'tty3\\n'");
     }
     TestResult::Pass
@@ -1406,22 +1408,41 @@ fn smoke_vt_activate_neg() -> TestResult {
 }
 kernel_test_in!("filesystem/vt", smoke_vt_activate_neg);
 
-fn smoke_vt_openqry_allocates_increasing() -> TestResult {
+/// `VT_OPENQRY` answers with the lowest VT that nobody has open
+/// (`vt_in_use`): the same one until somebody opens it, the next one while it is
+/// open, and it again after the close. `VT_GETSTATE` counts the same way.
+fn smoke_vt_openqry_finds_a_vt_nobody_has_open() -> TestResult {
+    use crate::console_tty::{vt_port, OpenTty};
+    use crate::vt::{in_use_mask, is_allocated, openqry};
     crate::vt::__reset_for_test();
-    // VT_OPENQRY hands out the lowest free VT and marks it allocated, so a
-    // display manager that queries repeatedly gets distinct VTs.
-    if crate::vt::openqry() != Some(1) {
-        return TestResult::Fail("first VT_OPENQRY should be VT 1");
+    let Some(first) = openqry() else {
+        return TestResult::Fail("every VT is in use");
+    };
+    if openqry() != Some(first) {
+        return TestResult::Fail("asking for a free VT used it up");
     }
-    if crate::vt::openqry() != Some(2) {
-        return TestResult::Fail("second VT_OPENQRY should be VT 2");
+    let bit = 1u16.checked_shl(first).unwrap_or(0);
+    let before = in_use_mask();
+    let files = [first; 2].map(|n| OpenTty::new(vt_port(n)));
+    let (open, during, exists) = (openqry(), in_use_mask(), is_allocated(first));
+    let [one, two] = files;
+    drop(one);
+    let still = openqry();
+    drop(two);
+    let after = openqry();
+    crate::vt::__reset_for_test();
+    if open.is_some_and(|n| n <= first) || still != open || !exists {
+        return TestResult::Fail("a VT that is open was handed out");
     }
-    if crate::vt::openqry() != Some(3) {
-        return TestResult::Fail("third VT_OPENQRY should be VT 3");
+    if after != Some(first) {
+        return TestResult::Fail("a VT stayed in use after its last close");
+    }
+    if before & bit != 0 || during != before | bit || before & 1 == 0 {
+        return TestResult::Fail("VT_GETSTATE does not count the open VTs");
     }
     TestResult::Pass
 }
-kernel_test_in!("filesystem/vt", smoke_vt_openqry_allocates_increasing);
+kernel_test_in!("filesystem/vt", smoke_vt_openqry_finds_a_vt_nobody_has_open);
 
 fn smoke_vt_owner_default_and_chown() -> TestResult {
     crate::vt::__reset_for_test();
@@ -2857,16 +2878,83 @@ fn smoke_pty_input_queue_is_bounded() -> TestResult {
         return TestResult::Fail("the room a read made was not usable");
     }
 
-    // With the slave gone nothing will ever read: an error, not a wait.
+    // With the slave closed the queue is as full as before: the next slave to
+    // be opened makes the room.
     drop(slave);
-    if !matches!(poll_once(master.write(0, b"x")), Some(Err(FsError::Io(_))))
-        || master.poll_readiness() & crate::POLL_OUT == 0
+    if !matches!(
+        poll_once(master.write(0, b"x")),
+        Some(Err(FsError::WouldBlock))
+    ) || master.poll_readiness() & crate::POLL_OUT != 0
     {
-        return TestResult::Fail("a full queue with no slave open is not an I/O error");
+        return TestResult::Fail("a full queue with no slave open does not wait");
+    }
+    let slave = PtySlave::new(Arc::clone(&pty));
+    let mut all = alloc::vec![0u8; PTY_INPUT_MAX];
+    if !matches!(poll_once(slave.read(0, &mut all)), Some(Ok(n)) if n == PTY_INPUT_MAX)
+        || !matches!(poll_once(master.write(0, b"x")), Some(Ok(1)))
+    {
+        return TestResult::Fail("a slave opened later did not make room");
     }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_input_queue_is_bounded);
+
+/// `ptmx_open` sets up the slave's line discipline with the pair: what the
+/// master writes before anybody opens the slave is echoed and waits for it.
+fn smoke_pty_input_before_the_slave_is_opened_is_kept() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    if !matches!(poll_once(master.write(0, b"early\n")), Some(Ok(6))) {
+        return TestResult::Fail("a write before the slave was opened was refused");
+    }
+    let mut buf = [0u8; 16];
+    if !matches!(poll_once(master.read(0, &mut buf)), Some(Ok(7))) || buf[..7] != *b"early\r\n" {
+        return TestResult::Fail("input was not echoed before the slave was opened");
+    }
+    let slave = PtySlave::new(pty);
+    match poll_once(slave.read(0, &mut buf)) {
+        Some(Ok(6)) if buf[..6] == *b"early\n" => TestResult::Pass,
+        _ => TestResult::Fail("the slave did not get the input written before it was opened"),
+    }
+}
+kernel_test_in!(
+    "filesystem/pty",
+    smoke_pty_input_before_the_slave_is_opened_is_kept
+);
+
+/// `tty->atomic_write_lock`: one writer at a time on an end, the two ends
+/// apart, and a waiter is woken when the lock is free.
+fn smoke_pty_write_lock_is_per_end_and_wakes() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(pty);
+    let (Some(to_slave), Some(to_master)) = (master.tty_write_lock(), slave.tty_write_lock())
+    else {
+        return TestResult::Fail("a pty end has no write lock");
+    };
+    if !to_slave.try_lock() || to_slave.try_lock() || !to_master.try_lock() {
+        return TestResult::Fail("the write lock of an end is not its own");
+    }
+    let waker = counting_waker();
+    PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    to_slave.arm(0x7708, &waker);
+    to_slave.unlock();
+    to_master.unlock();
+    let woke = PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0;
+    to_slave.disarm(0x7708);
+    if !woke || !to_slave.is_free() || !to_slave.try_lock() {
+        return TestResult::Fail("releasing the write lock did not wake its waiter");
+    }
+    to_slave.unlock();
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_write_lock_is_per_end_and_wakes);
 
 /// Redrawing the line (`^R`) repeats it as often as it is asked to, but one
 /// write echoes no more than the master can hold.
@@ -2917,3 +3005,114 @@ fn smoke_pty_long_line_is_delivered_whole() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_long_line_is_delivered_whole);
+
+/// A file that is hung up, as `hung_up_tty_fops` answers for it.
+fn is_hung_up(file: &dyn FileOps) -> bool {
+    use crate::devfs_pty::{TCFLSH, TIOCSPGRP};
+    use crate::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
+    const ALL: u32 = POLL_IN | POLL_OUT | POLL_ERR | POLL_HUP;
+    let mut byte = [0u8; 1];
+    matches!(poll_once(file.read(0, &mut byte)), Some(Ok(0)))
+        && matches!(poll_once(file.write(0, b"x")), Some(Err(FsError::Io(_))))
+        && file.poll_readiness() & ALL == ALL
+        && matches!(file.ioctl(TCFLSH, 0), Err(FsError::Io(_)))
+        && matches!(file.ioctl(TIOCSPGRP, 0), Err(FsError::Unsupported))
+        && file.tty_id().is_none()
+}
+
+/// `TIOCVHANGUP` on the slave (`__tty_hangup`): the files open on it are hung
+/// up, waiters are woken, input and termios start over, and the slave can be
+/// opened again. The master hears of it when the hung-up files are closed,
+/// and counts the open ones right afterwards.
+fn smoke_pty_vhangup_ends_open_files_and_leaves_the_slave_usable() -> TestResult {
+    use crate::devfs_pty::{Termios, TIOCVHANGUP};
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let old = PtySlave::new(Arc::clone(&pty));
+    let mut t = Termios::default();
+    t.raw[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    pty.set_termios_locked(t.raw);
+    let _ = poll_once(master.write(0, b"queued"));
+    let _ = poll_once(old.write(0, b"out"));
+
+    let waker = counting_waker();
+    PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    let _ = old.arm_readiness(0x7707, crate::POLL_ERR, &waker);
+    let hung = old.ioctl(TIOCVHANGUP, 0);
+    let woke = PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0;
+    old.disarm_readiness(0x7707);
+    if hung != Ok(0) || !woke {
+        return TestResult::Fail("TIOCVHANGUP failed or left a waiter asleep");
+    }
+    if !is_hung_up(&old) || master.poll_readiness() & crate::POLL_HUP != 0 {
+        return TestResult::Fail("TIOCVHANGUP did not hang up the slave's file alone");
+    }
+    let raw = pty.termios.lock().raw;
+    if raw != Termios::default().raw || pty.input.lock().held() != 0 {
+        return TestResult::Fail("a hangup kept the termios or the queued input");
+    }
+    let mut buf = [0u8; 8];
+    if !matches!(poll_once(master.read(0, &mut buf)), Some(Ok(3))) || buf[..3] != *b"out" {
+        return TestResult::Fail("a hangup dropped output that the master had not read");
+    }
+
+    let new = PtySlave::new(Arc::clone(&pty));
+    if !matches!(poll_once(master.write(0, b"hi\n")), Some(Ok(3)))
+        || !matches!(poll_once(new.read(0, &mut buf)), Some(Ok(3)))
+        || new.tty_id().is_none()
+    {
+        return TestResult::Fail("a slave opened after the hangup does not work");
+    }
+    drop(new);
+    if pty.hung_up() {
+        return TestResult::Fail("the master lost a slave file that is still open");
+    }
+    drop(old);
+    if !pty.hung_up() {
+        return TestResult::Fail("closing the last hung-up file did not reach the master");
+    }
+    let again = PtySlave::new(Arc::clone(&pty));
+    let open = !pty.hung_up();
+    drop(again);
+    if !open || !pty.hung_up() {
+        return TestResult::Fail("the slave's opens are miscounted after a hangup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pty",
+    smoke_pty_vhangup_ends_open_files_and_leaves_the_slave_usable
+);
+
+/// `TIOCVHANGUP` on the master hangs up the master's file; the slave goes on
+/// until the master is closed.
+fn smoke_pty_master_vhangup_spares_the_slave() -> TestResult {
+    use crate::devfs_pty::TIOCVHANGUP;
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(pty);
+    if master.ioctl(TIOCVHANGUP, 0) != Ok(0) || !is_hung_up(&*master) {
+        return TestResult::Fail("TIOCVHANGUP did not hang up the master");
+    }
+    let mut buf = [0u8; 1];
+    if !matches!(poll_once(slave.write(0, b"x")), Some(Ok(1)))
+        || !matches!(
+            poll_once(slave.read(0, &mut buf)),
+            Some(Err(FsError::WouldBlock))
+        )
+    {
+        return TestResult::Fail("the master's hangup reached the slave");
+    }
+    drop(master);
+    if !is_hung_up(&slave) {
+        return TestResult::Fail("closing the master did not hang up the slave");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_master_vhangup_spares_the_slave);

@@ -55,6 +55,11 @@
 //! `device_suspend_late`'s `pm_wakeup_pending()`, `-EBUSY`), with no device at
 //! fault ([`FanoutReport::wakeup_pending`]).
 //!
+//! A callback that fails is named on the console (`pm_dev_err`:
+//! `nvme0: PM: failed to resume async: error -5`), as well as in the report
+//! and in `suspend_stats`. The coordinators go on after a failed resume, so
+//! that line is what tells which device did not come back.
+//!
 //! Each handler is a `fn() -> Result<(), DeviceSuspendError>`.
 //! Handlers must not schedule or sleep on the scheduler.
 //!
@@ -280,6 +285,96 @@ impl Phase {
             Phase::RestoreEarly => "restore_early",
         }
     }
+
+    /// `pm_verb(state.event)` and the phase, as `pm_dev_err` names them.
+    fn verb(self) -> (&'static str, &'static str) {
+        match self {
+            Phase::Suspend => ("suspend", ""),
+            Phase::SuspendLate => ("suspend", " late"),
+            Phase::SuspendNoirq => ("suspend", " noirq"),
+            Phase::Resume => ("resume", ""),
+            Phase::ResumeEarly => ("resume", " early"),
+            Phase::ResumeNoirq => ("resume", " noirq"),
+            Phase::Freeze => ("freeze", ""),
+            Phase::FreezeLate => ("freeze", " late"),
+            Phase::FreezeNoirq => ("freeze", " noirq"),
+            Phase::Thaw => ("thaw", ""),
+            Phase::ThawEarly => ("thaw", " early"),
+            Phase::ThawNoirq => ("thaw", " noirq"),
+            Phase::Poweroff => ("hibernate", ""),
+            Phase::PoweroffLate => ("hibernate", " late"),
+            Phase::PoweroffNoirq => ("hibernate", " noirq"),
+            Phase::Restore => ("restore", ""),
+            Phase::RestoreEarly => ("restore", " early"),
+            Phase::RestoreNoirq => ("restore", " noirq"),
+        }
+    }
+}
+
+/// `pm_dev_err`: name a device whose callback failed, and the errno. `name`
+/// takes the place of `dev_err`'s device prefix. `KERN_ERR`.
+pub(crate) fn pm_dev_err(name: &str, verb: &str, info: &str, error: DeviceSuspendError) {
+    narf_console::write_str_level(
+        3,
+        &alloc::format!(
+            "{name}: PM: failed to {verb}{info}: error {}\n",
+            error.errno()
+        ),
+    );
+}
+
+/// [`pm_dev_err`] for `phase`'s callback of `entry`.
+fn callback_failed(entry: &DevicePmEntry, phase: Phase, is_async: bool, error: DeviceSuspendError) {
+    let (verb, info) = phase.verb();
+    let info = alloc::format!("{}{info}", if is_async { " async" } else { "" });
+    pm_dev_err(&entry.name, verb, &info, error);
+}
+
+/// The tasks that run a device transition now. A list, since the helpers of
+/// an async phase run callbacks beside the coordinator.
+static TRANSITION_TASKS: IrqSafeSpinLock<Vec<narf_scheduler::TaskId>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Marks the current task as one that runs a device transition, until it is
+/// dropped: the coordinator from the first suspend callback to the last
+/// resume one, and whoever runs a callback while it runs. The devices resume
+/// only when these tasks go on, so none of them may wait for a request to a
+/// suspended device ([`in_transition`]).
+#[derive(Debug)]
+#[must_use = "the task counts only while this lives"]
+pub struct TransitionTask(narf_scheduler::TaskId);
+
+/// The task that asks. A stackful task can be moved between the lookup of its
+/// CPU and the read of that CPU's current task, and would take another task's
+/// id for its own.
+fn this_task() -> narf_scheduler::TaskId {
+    let _stay = narf_scheduler::stackful::preempt_disable();
+    narf_scheduler::current_task_id()
+}
+
+impl TransitionTask {
+    pub fn enter() -> Self {
+        let task = this_task();
+        TRANSITION_TASKS.lock().push(task);
+        Self(task)
+    }
+}
+
+impl Drop for TransitionTask {
+    fn drop(&mut self) {
+        let mut tasks = TRANSITION_TASKS.lock();
+        if let Some(at) = tasks.iter().rposition(|task| *task == self.0) {
+            tasks.remove(at);
+        }
+    }
+}
+
+/// Whether the current task runs a device transition ([`TransitionTask`]). A
+/// driver that holds requests back while its device is suspended fails such
+/// a task's request instead.
+pub fn in_transition() -> bool {
+    let task = this_task();
+    TRANSITION_TASKS.lock().contains(&task)
 }
 
 /// The three phases of one transition (`pm_message_t`): the suspend side
@@ -364,6 +459,7 @@ impl DevicePmEntry {
             narf_console::write_str(&alloc::format!("PM: {} {} ...\n", phase.label(), self.name));
         }
         crate::pm_debug::trace_device(&self.name, phase.label());
+        let _transition = TransitionTask::enter();
         let start = narf_time::wall::monotonic_ns();
         let result = self.run_inner(phase);
         crate::pm_debug::show_device_time(
@@ -469,6 +565,20 @@ pub enum DeviceSuspendError {
     /// Driver cannot quiesce for system suspend. The orchestrator must abort
     /// rather than powering down an active device.
     NotImplemented,
+}
+
+impl DeviceSuspendError {
+    /// The (negative) errno a driver's callback returns for it in Linux.
+    pub fn errno(self) -> i32 {
+        match self {
+            // -EIO
+            DeviceSuspendError::DriverError => -5,
+            // -EBUSY
+            DeviceSuspendError::Busy => -16,
+            // -EOPNOTSUPP
+            DeviceSuspendError::NotImplemented => -95,
+        }
+    }
 }
 
 static REGISTRY: IrqSafeSpinLock<Vec<DevicePmEntry>> = IrqSafeSpinLock::new(Vec::new());
@@ -731,8 +841,9 @@ fn resume_flagged(snap: &[DevicePmEntry], phase: Phase, bit: u8, report: &mut Fa
         entry.set(bit, false);
         let result = entry.run(phase);
         note(report, entry, result);
-        if result.is_err() {
+        if let Err(error) = result {
             crate::suspend_stats::dpm_save_failed_dev(&entry.name);
+            callback_failed(entry, phase, false, error);
             failed = true;
         }
     }
@@ -772,10 +883,11 @@ fn suspend_phase(
             return false;
         }
         let result = entry.run(phase);
-        if result.is_err() {
+        if let Err(error) = result {
             note(report, entry, result);
             crate::suspend_stats::dpm_save_failed_dev(&entry.name);
             crate::suspend_stats::dpm_save_failed_step(stat_step(bit, true));
+            callback_failed(entry, phase, false, error);
             return false;
         }
         entry.set(bit, true);
@@ -821,6 +933,11 @@ fn prepare_transition(snap: &[DevicePmEntry], t: Transition, report: &mut Fanout
             Err(result) => {
                 note(report, entry, Err(result));
                 crate::suspend_stats::dpm_save_failed_dev(&entry.name);
+                narf_console::write_str(&alloc::format!(
+                    "{}: PM: not prepared for power transition: code {}\n",
+                    entry.name,
+                    result.errno()
+                ));
                 return false;
             }
         }
@@ -877,9 +994,10 @@ fn suspend_transition(t: Transition) -> FanoutReport {
         }
         let result = entry.run(t.suspend[0]);
         note(&mut report, entry, result);
-        if result.is_err() {
+        if let Err(error) = result {
             crate::suspend_stats::dpm_save_failed_dev(&entry.name);
             crate::suspend_stats::dpm_save_failed_step(stat_step(SUSPENDED, true));
+            callback_failed(entry, t.suspend[0], false, error);
             return report;
         }
         entry.set(SUSPENDED, true);
@@ -1536,3 +1654,52 @@ fn smoke_device_pm_prepare_direct_complete() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("power", smoke_device_pm_prepare_direct_complete);
+
+/// `pm_dev_err`: a device whose resume fails is named with its errno, in the
+/// in-order pass and in the async one, and the devices after it resume.
+fn smoke_device_pm_logs_a_failed_resume() -> narf_kernel_test::TestResult {
+    use narf_console::klog;
+    use narf_kernel_test::TestResult;
+    fn ok() -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn fails() -> Result<(), DevicePmError> {
+        Err(DevicePmError::DriverError)
+    }
+    fn contains(text: &[u8], line: &str) -> bool {
+        text.windows(line.len()).any(|w| w == line.as_bytes())
+    }
+    let _isolated = __test_isolate_registry();
+    let was = crate::pm_sync::__pm_async_raw();
+    crate::pm_sync::set_pm_async(1);
+    register_device_pm("pm-log-parent", ok, fails);
+    register_device_pm("pm-log-child", ok, fails);
+    let since = klog::next_seq();
+    let suspended = suspend_all_devices().ok();
+    let quiet = !contains(&klog::text_since(since), "PM: failed to");
+    let report = resume_all_devices();
+    let text = klog::text_since(since);
+    set_device_pm_parent("pm-log-child", "pm-log-parent");
+    set_device_pm_async("pm-log-child", true);
+    let since = klog::next_seq();
+    let _ = suspend_all_devices();
+    let _ = resume_all_devices();
+    let async_text = klog::text_since(since);
+    crate::pm_sync::__set_pm_async_raw(was);
+    if !suspended || !quiet || report.failure_count != 2 {
+        return TestResult::Fail("two failing resumes were not reported");
+    }
+    if !contains(&text, "pm-log-parent: PM: failed to resume: error -5\n")
+        || !contains(&text, "pm-log-child: PM: failed to resume: error -5\n")
+    {
+        return TestResult::Fail("a failed resume was not logged as pm_dev_err does");
+    }
+    if !contains(
+        &async_text,
+        "pm-log-child: PM: failed to resume async: error -5\n",
+    ) {
+        return TestResult::Fail("a failed async resume was not logged");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("power", smoke_device_pm_logs_a_failed_resume);
