@@ -4143,6 +4143,18 @@ uninterruptibly for their file side, and `munmap`/exit write a shared
 mapping's dirty fallback pages back synchronously and uninterruptibly, where
 Linux leaves them to writeback.
 
+AF_BLUETOOTH sockets exist only in the initial network namespace
+(`EAFNOSUPPORT` elsewhere). On an HCI socket the capabilities are those of
+`hci_sock.c`, asked for against the initial user namespace: `CAP_NET_ADMIN` to
+bind `HCI_CHANNEL_USER` and `HCI_CHANNEL_LOGGING` and for `HCIDEVUP` /
+`HCIDEVDOWN`, `CAP_NET_RAW` to bind `HCI_CHANNEL_MONITOR`. `HCI_CHANNEL_RAW` is
+open to any user, but without `CAP_NET_RAW` the socket sends only the commands
+and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
+no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
+bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
+commands and the adapter events. Every raw and user socket has its own queue of
+at most 256 unread packets.
+
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
 bind stores the local sockaddr (L2CAP psm + bdaddr + cid + address type;
 RFCOMM bdaddr + server channel), listen registers the PSM with the pump's

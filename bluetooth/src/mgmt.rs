@@ -160,6 +160,8 @@ const STATUS_INVALID_INDEX: u8 = 0x11;
 /// The controller is soft-blocked by rfkill (Linux `MGMT_STATUS_RFKILLED`).
 const STATUS_RFKILLED: u8 = 0x12;
 const STATUS_ALREADY_PAIRED: u8 = 0x13;
+/// The command needs a trusted socket (`MGMT_STATUS_PERMISSION_DENIED`).
+const STATUS_PERMISSION_DENIED: u8 = 0x14;
 
 // Address types (mgmt.h `struct mgmt_addr_info`, mgmt(7)).
 pub(crate) const ADDR_BREDR: u8 = 0x00;
@@ -4034,12 +4036,126 @@ pub(crate) fn publish_coex_activity(index: u16) {
     crate::coex::publish_bt_activity(index as usize, activity);
 }
 
+/// Every command [`handle_from`] answers, as READ_COMMANDS lists them.
+const COMMANDS: &[u16] = &[
+    OP_READ_VERSION,
+    OP_READ_COMMANDS,
+    OP_READ_INDEX_LIST,
+    OP_READ_INFO,
+    OP_SET_POWERED,
+    OP_SET_DISCOVERABLE,
+    OP_SET_CONNECTABLE,
+    OP_SET_FAST_CONNECTABLE,
+    OP_SET_BONDABLE,
+    OP_SET_LINK_SECURITY,
+    OP_SET_SSP,
+    OP_SET_LE,
+    OP_SET_DEV_CLASS,
+    OP_SET_LOCAL_NAME,
+    OP_LOAD_LINK_KEYS,
+    OP_LOAD_LONG_TERM_KEYS,
+    OP_DISCONNECT,
+    OP_GET_CONNECTIONS,
+    OP_PIN_CODE_REPLY,
+    OP_PIN_CODE_NEG_REPLY,
+    OP_SET_IO_CAPABILITY,
+    OP_PAIR_DEVICE,
+    OP_CANCEL_PAIR_DEVICE,
+    OP_UNPAIR_DEVICE,
+    OP_USER_CONFIRM_REPLY,
+    OP_USER_CONFIRM_NEG_REPLY,
+    OP_USER_PASSKEY_REPLY,
+    OP_USER_PASSKEY_NEG_REPLY,
+    OP_READ_LOCAL_OOB_DATA,
+    OP_ADD_REMOTE_OOB_DATA,
+    OP_REMOVE_REMOTE_OOB_DATA,
+    OP_START_DISCOVERY,
+    OP_START_LIMITED_DISCOVERY,
+    OP_READ_EXT_INFO,
+    OP_STOP_DISCOVERY,
+    OP_BLOCK_DEVICE,
+    OP_UNBLOCK_DEVICE,
+    OP_SET_DEVICE_ID,
+    OP_SET_ADVERTISING,
+    OP_SET_BREDR,
+    OP_SET_STATIC_ADDRESS,
+    OP_SET_SCAN_PARAMS,
+    OP_SET_SECURE_CONN,
+    OP_SET_PRIVACY,
+    OP_LOAD_IRKS,
+    OP_ADD_DEVICE,
+    OP_REMOVE_DEVICE,
+    OP_GET_CONN_INFO,
+    OP_LOAD_CONN_PARAM,
+    OP_READ_ADV_FEATURES,
+    OP_ADD_ADVERTISING,
+    OP_REMOVE_ADVERTISING,
+    OP_GET_ADV_SIZE_INFO,
+    OP_SET_APPEARANCE,
+    OP_GET_PHY_CONFIGURATION,
+    OP_SET_PHY_CONFIGURATION,
+    OP_SET_WIDEBAND_SPEECH,
+    OP_GET_CLOCK_INFO,
+    OP_READ_UNCONF_INDEX_LIST,
+    OP_READ_CONFIG_INFO,
+    OP_SET_EXTERNAL_CONFIG,
+    OP_SET_PUBLIC_ADDRESS,
+    OP_START_SERVICE_DISCOVERY,
+    OP_READ_LOCAL_OOB_EXT_DATA,
+    OP_READ_EXT_INDEX_LIST,
+];
+/// The commands an untrusted socket may send: those whose handler Linux marks
+/// `HCI_MGMT_UNTRUSTED`. They only read adapter information.
+const UNTRUSTED_COMMANDS: &[u16] = &[
+    OP_READ_VERSION,
+    OP_READ_COMMANDS,
+    OP_READ_INDEX_LIST,
+    OP_READ_INFO,
+    OP_READ_UNCONF_INDEX_LIST,
+    OP_READ_CONFIG_INFO,
+    OP_READ_EXT_INDEX_LIST,
+    OP_READ_EXT_INFO,
+];
+/// Every event READ_COMMANDS lists.
+const EVENTS: &[u16] = &[
+    EV_CMD_COMPLETE,
+    EV_CMD_STATUS,
+    EV_INDEX_ADDED,
+    EV_INDEX_REMOVED,
+    EV_NEW_SETTINGS,
+    EV_CLASS_OF_DEV_CHANGED,
+    EV_LOCAL_NAME_CHANGED,
+    EV_NEW_LINK_KEY,
+    EV_PIN_CODE_REQUEST,
+    EV_USER_CONFIRM_REQUEST,
+    EV_USER_PASSKEY_REQUEST,
+    EV_AUTH_FAILED,
+    EV_DEVICE_FOUND,
+    EV_DISCOVERING,
+    EV_DEVICE_UNPAIRED,
+    EV_PASSKEY_NOTIFY,
+    EV_DEVICE_ADDED,
+    EV_DEVICE_REMOVED,
+    EV_ADVERTISING_ADDED,
+    EV_ADVERTISING_REMOVED,
+];
+
+/// [`handle_from`] for a trusted socket.
+pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
+    handle_from(command, true)
+}
+
 /// Handle one mgmt command frame (as received on an `HCI_CHANNEL_CONTROL`
 /// socket) and return the reply frame(s) to queue back to userspace. A
 /// malformed (too-short) frame yields no reply — the socket layer rejects
 /// that with -EINVAL before calling here.
-pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
-    let reply = handle_inner(command);
+///
+/// `trusted` is `HCI_SOCK_TRUSTED`, set on a socket bound with
+/// `CAP_NET_ADMIN`. As in `hci_mgmt_cmd`, any other socket gets
+/// PERMISSION_DENIED for a command outside [`UNTRUSTED_COMMANDS`], before its
+/// index or parameters are looked at.
+pub fn handle_from(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
+    let reply = handle_inner(command, trusted);
     // Every command can move the coex inputs (power, advertising,
     // discovery, connections); republish from live state so wifi
     // never arbitrates against a stale snapshot (#4065).
@@ -4052,7 +4168,7 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
     reply
 }
 
-fn handle_inner(command: &[u8]) -> Vec<Vec<u8>> {
+fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
     if command.len() < MGMT_HDR_SIZE {
         return Vec::new();
     }
@@ -4063,6 +4179,15 @@ fn handle_inner(command: &[u8]) -> Vec<Vec<u8>> {
         return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
     }
     let params = &command[MGMT_HDR_SIZE..MGMT_HDR_SIZE + len];
+
+    if !trusted && !UNTRUSTED_COMMANDS.contains(&opcode) {
+        let status = if COMMANDS.contains(&opcode) {
+            STATUS_PERMISSION_DENIED
+        } else {
+            STATUS_UNKNOWN_COMMAND
+        };
+        return alloc::vec![cmd_status(index, opcode, status)];
+    }
 
     match opcode {
         OP_READ_VERSION => {
@@ -4078,95 +4203,16 @@ fn handle_inner(command: &[u8]) -> Vec<Vec<u8>> {
             if index != MGMT_INDEX_NONE {
                 return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)];
             }
-            let ops = [
-                OP_READ_VERSION,
-                OP_READ_COMMANDS,
-                OP_READ_INDEX_LIST,
-                OP_READ_INFO,
-                OP_SET_POWERED,
-                OP_SET_DISCOVERABLE,
-                OP_SET_CONNECTABLE,
-                OP_SET_FAST_CONNECTABLE,
-                OP_SET_BONDABLE,
-                OP_SET_LINK_SECURITY,
-                OP_SET_SSP,
-                OP_SET_LE,
-                OP_SET_DEV_CLASS,
-                OP_SET_LOCAL_NAME,
-                OP_LOAD_LINK_KEYS,
-                OP_LOAD_LONG_TERM_KEYS,
-                OP_DISCONNECT,
-                OP_GET_CONNECTIONS,
-                OP_PIN_CODE_REPLY,
-                OP_PIN_CODE_NEG_REPLY,
-                OP_SET_IO_CAPABILITY,
-                OP_PAIR_DEVICE,
-                OP_CANCEL_PAIR_DEVICE,
-                OP_UNPAIR_DEVICE,
-                OP_USER_CONFIRM_REPLY,
-                OP_USER_CONFIRM_NEG_REPLY,
-                OP_USER_PASSKEY_REPLY,
-                OP_USER_PASSKEY_NEG_REPLY,
-                OP_READ_LOCAL_OOB_DATA,
-                OP_ADD_REMOTE_OOB_DATA,
-                OP_REMOVE_REMOTE_OOB_DATA,
-                OP_START_DISCOVERY,
-                OP_START_LIMITED_DISCOVERY,
-                OP_READ_EXT_INFO,
-                OP_STOP_DISCOVERY,
-                OP_BLOCK_DEVICE,
-                OP_UNBLOCK_DEVICE,
-                OP_SET_DEVICE_ID,
-                OP_SET_ADVERTISING,
-                OP_SET_BREDR,
-                OP_SET_STATIC_ADDRESS,
-                OP_SET_SCAN_PARAMS,
-                OP_SET_SECURE_CONN,
-                OP_SET_PRIVACY,
-                OP_LOAD_IRKS,
-                OP_ADD_DEVICE,
-                OP_REMOVE_DEVICE,
-                OP_GET_CONN_INFO,
-                OP_LOAD_CONN_PARAM,
-                OP_READ_ADV_FEATURES,
-                OP_ADD_ADVERTISING,
-                OP_REMOVE_ADVERTISING,
-                OP_GET_ADV_SIZE_INFO,
-                OP_SET_APPEARANCE,
-                OP_GET_PHY_CONFIGURATION,
-                OP_SET_PHY_CONFIGURATION,
-                OP_SET_WIDEBAND_SPEECH,
-                OP_GET_CLOCK_INFO,
-                OP_READ_UNCONF_INDEX_LIST,
-                OP_READ_CONFIG_INFO,
-                OP_SET_EXTERNAL_CONFIG,
-                OP_SET_PUBLIC_ADDRESS,
-                OP_START_SERVICE_DISCOVERY,
-                OP_READ_LOCAL_OOB_EXT_DATA,
-                OP_READ_EXT_INDEX_LIST,
-            ];
-            let events = [
-                EV_CMD_COMPLETE,
-                EV_CMD_STATUS,
-                EV_INDEX_ADDED,
-                EV_INDEX_REMOVED,
-                EV_NEW_SETTINGS,
-                EV_CLASS_OF_DEV_CHANGED,
-                EV_LOCAL_NAME_CHANGED,
-                EV_NEW_LINK_KEY,
-                EV_PIN_CODE_REQUEST,
-                EV_USER_CONFIRM_REQUEST,
-                EV_USER_PASSKEY_REQUEST,
-                EV_AUTH_FAILED,
-                EV_DEVICE_FOUND,
-                EV_DISCOVERING,
-                EV_DEVICE_UNPAIRED,
-                EV_PASSKEY_NOTIFY,
-                EV_DEVICE_ADDED,
-                EV_DEVICE_REMOVED,
-                EV_ADVERTISING_ADDED,
-                EV_ADVERTISING_REMOVED,
-            ];
+            let ops: Vec<u16> = COMMANDS
+                .iter()
+                .copied()
+                .filter(|op| trusted || UNTRUSTED_COMMANDS.contains(op))
+                .collect();
+            let events: Vec<u16> = EVENTS
+                .iter()
+                .copied()
+                .filter(|ev| trusted || narf_filesystem::bluetooth::mgmt_event_untrusted(*ev))
+                .collect();
             let mut data = Vec::new();
             data.extend_from_slice(&(ops.len() as u16).to_le_bytes());
             data.extend_from_slice(&(events.len() as u16).to_le_bytes());
@@ -8169,6 +8215,63 @@ mod tests {
         "bluetooth/mgmt",
         smoke_mgmt_bredr_connection_request_refusals
     );
+
+    /// `hci_mgmt_cmd` for a socket without `HCI_SOCK_TRUSTED`: the read-only
+    /// commands are answered, every other known one is PERMISSION_DENIED and
+    /// an unknown one UNKNOWN_COMMAND, before parameters and index are looked
+    /// at. READ_COMMANDS lists what the socket may use.
+    fn smoke_mgmt_untrusted_socket_only_reads() -> TestResult {
+        // Index of no controller: nothing here reaches one.
+        const NO_CONTROLLER: u16 = 0xfffe;
+        let status_of = |opcode: u16, index: u16| {
+            let replies = handle_from(&mgmt_cmd(opcode, index, &[]), false);
+            match replies.as_slice() {
+                [reply] if reply.len() >= 9 && reply[6..8] == opcode.to_le_bytes() => {
+                    Some(reply[8])
+                }
+                _ => None,
+            }
+        };
+        for &opcode in COMMANDS {
+            let denied = status_of(opcode, NO_CONTROLLER) == Some(STATUS_PERMISSION_DENIED);
+            if denied == UNTRUSTED_COMMANDS.contains(&opcode) {
+                return TestResult::Fail("an untrusted socket must be denied all but the reads");
+            }
+        }
+        // 0x0010 (ADD_UUID) is not implemented.
+        if status_of(0x0010, NO_CONTROLLER) != Some(STATUS_UNKNOWN_COMMAND) {
+            return TestResult::Fail("an unknown command must stay UNKNOWN_COMMAND");
+        }
+        for opcode in [OP_READ_VERSION, OP_READ_COMMANDS, OP_READ_INDEX_LIST] {
+            if status_of(opcode, MGMT_INDEX_NONE) != Some(STATUS_SUCCESS) {
+                return TestResult::Fail("an untrusted socket must be able to read");
+            }
+        }
+        // A trusted socket gets as far as the parameters.
+        let trusted = handle_from(&mgmt_cmd(OP_SET_POWERED, NO_CONTROLLER, &[]), true);
+        if trusted
+            != [cmd_status(
+                NO_CONTROLLER,
+                OP_SET_POWERED,
+                STATUS_INVALID_PARAMS,
+            )]
+        {
+            return TestResult::Fail("a trusted socket must reach the command");
+        }
+        let list = handle_from(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]), false);
+        let body = &list[0][9..];
+        let word = |i: usize| u16::from_le_bytes([body[2 * i], body[2 * i + 1]]);
+        let (commands, events) = (usize::from(word(0)), usize::from(word(1)));
+        let events = 2 + commands..2 + commands + events;
+        if commands != UNTRUSTED_COMMANDS.len()
+            || events.clone().any(|i| word(i) == EV_NEW_LINK_KEY)
+            || !events.clone().any(|i| word(i) == EV_INDEX_ADDED)
+        {
+            return TestResult::Fail("READ_COMMANDS must list what the socket may use");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_untrusted_socket_only_reads);
 }
 
 /// mgmt SET_PHY selection validation (#4064 remainder; the
