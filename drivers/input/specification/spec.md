@@ -36,6 +36,12 @@ Without an IRQ, the pump waits 16 ms between report attempts. Existing bounded
 bus-error backoff/reset behavior and its immediate recovery retry remain intact.
 The no-IRQ fallback is a NARF extension: Linux rejects a missing client IRQ.
 
+The SMBus RMI4 attention pump waits the same way: it sleeps until the
+attention GPIO signals, and an attention that arrived during a pass ends the
+next wait at once. The AMD SFH and Intel ISH report pumps sleep 5 ms between
+two passes, as `amd_sfh_work_buffer` queues itself again with a delay. These
+pumps run on any CPU.
+
 that the bits are finger count — and the keys are advertised under the same
 gate; the middle button (`BTN_MIDDLE`, packet byte 0 bit 2 via
 `psmouse_report_standard_buttons` on v2/v3/v4 non-buttonpad packets) is
