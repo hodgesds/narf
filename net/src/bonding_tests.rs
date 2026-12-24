@@ -2268,6 +2268,27 @@ kernel_test_in!(
     smoke_bond_tlb_release_restores_hardware_address
 );
 
+/// The bond takes the backup's own address: the slaves exchange what they
+/// show, and the backup keeps the first slave's address in hardware. Released,
+/// it has its own again there too.
+fn smoke_bond_tlb_release_of_the_bonds_address() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_TLB)?;
+        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        enslave_and_up()?;
+        iface::try_set_mac(BOND, MAC1).map_err(|_| "set the bond's address")?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC1, MAC1, MAC0] {
+            return Err("the slaves did not exchange their addresses");
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC1 {
+            return Err("the hardware of the released slave kept another address");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_tlb_release_of_the_bonds_address);
+
 const CLIENT1: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 1], [192, 0, 2, 11]);
 const CLIENT2: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 2], [192, 0, 2, 12]);
 const CLIENT3: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 3], [192, 0, 2, 13]);

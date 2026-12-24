@@ -1149,7 +1149,10 @@ pub(super) fn bond_release_one(
         iface::set_link_state(&slave.name, false);
     }
     if !keep_mac {
-        if let Some(mac) = bond_mac.filter(|_| tlb) {
+        // A device that shows another address than its own is given that one
+        // by its driver in any case.
+        let shown = iface::lookup_ifindex(ifindex).map(|dev| dev.mac);
+        if let Some(mac) = bond_mac.filter(|_| tlb && shown == Some(slave.perm_hwaddr)) {
             alb::hardware_has(&slave.name, mac);
         }
         let _ = set_dev_mac(&slave.name, slave.perm_hwaddr);
