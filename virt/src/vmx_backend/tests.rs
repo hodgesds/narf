@@ -259,6 +259,11 @@ fn backend(phys: &'static (dyn HostPhysAccess + Sync)) -> FixtureBackend {
             0x30_0000,
             1,
             None,
+            // Written only by a hardware entry.
+            PinnedPage {
+                virt: core::ptr::null_mut(),
+                phys: 0x31_0000,
+            },
             phys,
         )
     }
@@ -276,6 +281,7 @@ fn vcpu_with(s: &GuestState) -> Vcpu {
         FIXED,
         HostFeatures::default(),
         1,
+        None,
         None,
     )
     .unwrap();
@@ -309,6 +315,7 @@ const IO: u32 = 30;
 const VMCALL: u32 = 18;
 const EPT_VIOLATION: u32 = 48;
 const INTERRUPT_WINDOW: u32 = 7;
+const NMI_WINDOW: u32 = 8;
 
 /// Run once with `script` as the exits the CPU takes,
 /// in order. Entries past the script fail the test.
@@ -650,6 +657,106 @@ fn interrupt_injected_when_the_window_opens() {
     assert_eq!(entries, 2);
     assert_eq!(exit, Exit::Hlt);
     assert!(vcpu.pending.is_empty());
+}
+
+/// The vector of `KVM_INTERRUPT` goes in before an NMI, and any
+/// other after it.
+#[test]
+fn an_nmi_goes_in_between_the_vectors() {
+    let reg = registry();
+    let mut b = backend(&NO_PHYS_ACCESS);
+    let mut vmcs = SoftVmcs::new();
+    let mut vcpu = vcpu_with(&flat32());
+    vcpu.regs.words[17] = 0x202;
+    for irq in [
+        PendingIrq::Vector(0x41),
+        PendingIrq::Nmi,
+        PendingIrq::External(0x30),
+    ] {
+        vcpu.pending.push(irq);
+    }
+    let mut delivered = Vec::new();
+    let exit = b
+        .run_fixture(&mut vmcs, &mut vcpu, &reg, &mut |guest, vmcs| {
+            delivered.push(guest.pending_event().map(|e| e.vector()));
+            // The entry delivers the event.
+            guest.reset();
+            let reason = [NMI_WINDOW, INTERRUPT_WINDOW, HLT][delivered.len() - 1];
+            vmcs.write(field::VM_EXIT_REASON, u64::from(reason));
+            vmcs.write(field::VM_EXIT_INSTRUCTION_LENGTH, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(delivered, [Some(0x30), Some(2), Some(0x41)]);
+    assert_eq!(exit, Exit::Hlt);
+    assert!(vcpu.pending.is_empty());
+}
+
+/// An alignment check that interrupts the delivery of an
+/// interrupt goes to the guest first, and the interrupt after it.
+#[test]
+fn interrupted_interrupt_follows_the_exception() {
+    let reg = registry();
+    let mut b = backend(&NO_PHYS_ACCESS);
+    let mut vmcs = SoftVmcs::new();
+    let mut vcpu = vcpu_with(&flat32());
+    vcpu.regs.words[17] = 0x202;
+    vcpu.pending.push(PendingIrq::Vector(0x30));
+    let mut entries = 0;
+    let exit = b
+        .run_fixture(&mut vmcs, &mut vcpu, &reg, &mut |guest, vmcs| {
+            entries += 1;
+            let event = guest.pending_event().map(|e| e.vector());
+            match entries {
+                1 => {
+                    assert_eq!(event, Some(0x30));
+                    vmcs.write(field::VM_EXIT_REASON, 0);
+                    vmcs.write(
+                        field::VM_EXIT_INTERRUPTION_INFORMATION,
+                        (1 << 31) | (1 << 11) | (3 << 8) | 17,
+                    );
+                    vmcs.write(field::IDT_VECTORING_INFORMATION, (1 << 31) | 0x30);
+                }
+                2 => {
+                    assert_eq!(event, Some(17));
+                    assert!(guest.interrupt_window_armed());
+                    // The entry delivers the event.
+                    guest.reset();
+                    vmcs.write(field::VM_EXIT_REASON, u64::from(INTERRUPT_WINDOW));
+                    vmcs.write(field::IDT_VECTORING_INFORMATION, 0);
+                }
+                _ => {
+                    assert_eq!(event, Some(0x30));
+                    vmcs.write(field::VM_EXIT_REASON, u64::from(HLT));
+                    vmcs.write(field::VM_EXIT_INSTRUCTION_LENGTH, 1);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((entries, exit), (3, Exit::Hlt));
+    assert!(vcpu.pending.is_empty());
+}
+
+/// With `immediate_exit` the port read that waits for the VMM's
+/// data is finished and the guest is not entered.
+#[test]
+fn immediate_exit_completes_an_owed_in() {
+    let reg = registry();
+    let mut b = backend(&NO_PHYS_ACCESS);
+    let mut vmcs = SoftVmcs::new();
+    let mut vcpu = vcpu_with(&flat32());
+    // in al, dx.
+    let input = exit_of(IO, (0x60 << 16) | (1 << 3), 1);
+    run(&mut b, &mut vmcs, &mut vcpu, &reg, &[input]).unwrap();
+    assert!(b.owes_completion());
+    let before = rip(&vcpu);
+    vcpu.run_area[PIO_DATA_OFFSET] = 0x5a;
+    vcpu.run_area[1] = 1; // immediate_exit
+    assert_eq!(run(&mut b, &mut vmcs, &mut vcpu, &reg, &[]), Ok(Exit::Intr));
+    assert!(!b.owes_completion());
+    assert_eq!(rip(&vcpu), before + 1);
+    assert_eq!(vcpu.regs.words[R_RAX] & 0xff, 0x5a);
 }
 
 #[test]

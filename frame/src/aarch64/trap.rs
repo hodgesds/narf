@@ -66,7 +66,13 @@ extern "C" fn narf_cputime_sync_el0_return(frame: &TrapFrame) {
 }
 
 fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState {
-    let sp = frame.sp_el0;
+    let user = frame.spsr & 0xF == 0;
+    // The kernel's own SP is not in the frame: it was where the frame ends.
+    let sp = if user {
+        frame.sp_el0
+    } else {
+        core::ptr::from_ref(frame) as u64 + core::mem::size_of::<TrapFrame>() as u64
+    };
     let regs = [
         frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5, frame.x6, frame.x7, frame.x8,
         frame.x9, frame.x10, frame.x11, frame.x12, frame.x13, frame.x14, frame.x15, frame.x16,
@@ -75,7 +81,7 @@ fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState
         frame.spsr,
     ];
     narf_interrupts::InterruptedUserState {
-        user: frame.spsr & 0xF == 0,
+        user,
         abi: 1, // PERF_SAMPLE_REGS_ABI_64
         ip: frame.elr,
         sp,
@@ -1009,6 +1015,12 @@ pub fn init_percpu_stacks() {
     match narf_memory::kstack::KernelStack::alloc(OVERFLOW_STACK_BYTES) {
         Ok(stack) => {
             stacks.overflow_top = stack.top() & !0xF;
+            narf_memory::kstack::set_cpu_stack(
+                narf_memory::kstack::CpuStack::Exception,
+                0,
+                stack.base(),
+                stacks.overflow_top,
+            );
             core::mem::forget(stack); // per-CPU, never freed
         }
         Err(e) => {
@@ -1035,6 +1047,7 @@ pub fn init_percpu_stacks() {
             }
             stacks.irq_base = base;
             stacks.irq_top = top;
+            narf_memory::kstack::set_cpu_stack(narf_memory::kstack::CpuStack::Irq, 0, base, top);
             core::mem::forget(stack); // per-CPU, never freed
         }
         Err(e) => {

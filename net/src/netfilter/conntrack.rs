@@ -291,6 +291,10 @@ impl Conntrack {
         flows.by_id.get(id).cloned()
     }
 
+    fn by_id(&self, id: u64) -> Option<Arc<IrqSafeSpinLock<ConntrackEntry>>> {
+        self.flows.lock().by_id.get(&id).cloned()
+    }
+
     /// [`Self::lookup`] of a flow that has not expired
     /// (`nf_conntrack_find_get`).
     fn find(&self, t: &Tuple, now_ns: u64) -> Option<Arc<IrqSafeSpinLock<ConntrackEntry>>> {
@@ -687,8 +691,17 @@ fn quoted_tuple(packet: &[u8], tuple: &Tuple) -> Option<Tuple> {
 }
 
 /// What `ct state` is for `packet` (`nft_ct_get_eval`): any packet of a flow
-/// whose responder answered, and any answer, is established.
-pub(super) fn packet_state(table: &Conntrack, packet: &[u8]) -> CtState {
+/// whose responder answered, and any answer, is established. `flow` is the
+/// flow an earlier hook found the packet to be of, whatever its addresses are
+/// by now.
+pub(super) fn packet_state(table: &Conntrack, packet: &[u8], flow: Option<u64>) -> CtState {
+    if let Some(entry) = flow.and_then(|id| table.by_id(id)) {
+        return if entry.lock().seen_reply {
+            CtState::Established
+        } else {
+            CtState::New
+        };
+    }
     if super::ipv4_is_later_fragment(packet) {
         return CtState::Invalid;
     }

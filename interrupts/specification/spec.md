@@ -206,6 +206,10 @@ pub fn with_interrupted_state<R>(
     state: Option<&InterruptedUserState>,
     body: impl FnOnce() -> R,
 ) -> R;
+/// The registers the handler interrupted, of user mode or of the kernel
+/// (`user` says which; `sp` is the interrupted mode's own).
+pub fn interrupted_state() -> Option<InterruptedUserState>;
+/// The same, `None` when it interrupted the kernel.
 pub fn interrupted_user_state() -> Option<InterruptedUserState>;
 
 #[cfg(target_arch = "x86_64")]
@@ -871,10 +875,11 @@ pattern.
 
 The in-kernel trap entry (`frame/`) calls
 `narf_interrupts::on_irq_with_user_state(vector, state)` followed by `eoi()`.
-The state contains the architecture's native register image when the IRQ
-interrupted userspace. Synthetic/test callers may use `on_irq(vector)`, which
-supplies no user state. A synchronous handler can read the contextual value
-through `interrupted_user_state()` (or its IP through `interrupted_ip()`) only
+The state contains the architecture's native register image, of userspace or of
+the kernel, whichever the IRQ interrupted. Synthetic/test callers may use
+`on_irq(vector)`, which supplies no state. A synchronous handler can read the
+contextual value through `interrupted_state()` or, when only userspace matters,
+`interrupted_user_state()` (or its IP through `interrupted_ip()`) only
 during its handler walk. Dispatch otherwise preserves the `on_irq` contract:
 
 ```rust

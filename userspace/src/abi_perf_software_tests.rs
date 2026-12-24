@@ -27,7 +27,7 @@ fn smoke_perf_software_clock_lapic_trap_context() -> TestResult {
             size: core::mem::size_of::<PerfEventAttr>() as u32,
             config: PERF_COUNT_SW_CPU_CLOCK,
             sample_period_or_freq: 1_000_000_000,
-            sample_type: PERF_SAMPLE_IP,
+            sample_type: PERF_SAMPLE_IP | narf_linux_perf_uapi::PERF_SAMPLE_CALLCHAIN,
             flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_USER,
             ..PerfEventAttr::default()
         };
@@ -63,11 +63,23 @@ fn smoke_perf_software_clock_lapic_trap_context() -> TestResult {
         });
         crate::perf_event::drain_irq_samples();
         let header = read_word(frames[1], 0);
-        let valid = read_word(frames[0], 1024) == 16
+        let ip = read_word(frames[1], 8);
+        // PERF_CONTEXT_KERNEL, the interrupted instruction and its callers,
+        // found through the real trap frame. A kernel thread has no user part.
+        let chain = read_word(frames[1], 16);
+        let size = 24 + 8 * chain;
+        let valid = (4..=128).contains(&chain)
+            && read_word(frames[1], 24) == narf_linux_perf_uapi::PERF_CONTEXT_KERNEL
+            && read_word(frames[1], 32) == ip
+            && (2..chain).all(|at| {
+                let address = read_word(frames[1], 24 + 8 * at);
+                (0xffff_8000_0000_0000..u64::MAX - 4095).contains(&address)
+            })
+            && read_word(frames[0], 1024) == size
             && header as u32 == PERF_RECORD_SAMPLE
             && (header >> 32) as u16 == narf_linux_perf_uapi::PERF_RECORD_MISC_KERNEL
-            && header >> 48 == 16
-            && read_word(frames[1], 8) >= 0xffff_8000_0000_0000
+            && header >> 48 == size
+            && ip >= 0xffff_8000_0000_0000
             && narf_interrupts::interrupted_ip() == 0
             && narf_interrupts::interrupted_user_state().is_none();
         let _ = call(
@@ -950,8 +962,8 @@ fn smoke_perf_x86_dwarf_register_record() -> TestResult {
             0,
             0x1234_5678,
             0x202,
-            0x23,
-            0x1b,
+            0x33, // __USER_CS: 64-bit
+            0x2b,
             0x8888,
             0x9999,
             0xaaaa,
@@ -1050,16 +1062,18 @@ fn smoke_perf_x86_dwarf_register_record() -> TestResult {
         irq.fire(fd, false);
         crate::perf_event::drain_irq_samples();
         // ID/PERIOD must precede both the counter READ and CALLCHAIN blocks.
-        if read_word(frames[0], 1024) != 104
-            || read_word(frames[1], 0) >> 48 != 56
+        // The user's part has its mark, as the kernel's has.
+        if read_word(frames[0], 1024) != 112
+            || read_word(frames[1], 0) >> 48 != 64
             || read_word(frames[1], 16) != event_id
             || read_word(frames[1], 24) != 1_000_000_000 / 99
-            || read_word(frames[1], 40) != 1
-            || read_word(frames[1], 48) != 0x1234_5678
-            || read_word(frames[1], 56) >> 48 != 48
-            || read_word(frames[1], 72) != event_id
-            || read_word(frames[1], 80) != 1_000_000_000 / 99
-            || read_word(frames[1], 96) != 0
+            || read_word(frames[1], 40) != 2
+            || read_word(frames[1], 48) != -512i64 as u64 // PERF_CONTEXT_USER
+            || read_word(frames[1], 56) != 0x1234_5678
+            || read_word(frames[1], 64) >> 48 != 48
+            || read_word(frames[1], 80) != event_id
+            || read_word(frames[1], 88) != 1_000_000_000 / 99
+            || read_word(frames[1], 104) != 0
         {
             return Err("kernel callchain exclusion suppressed user samples or kept kernel frames");
         }

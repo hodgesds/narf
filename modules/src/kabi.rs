@@ -262,15 +262,15 @@ kernel_abi! {
     }
 
     /// Allocate `size` bytes with `align` from the calling domain's
-    /// protected heap. Returns null on failure or on an invalid layout.
+    /// heap. Returns null on failure or on an invalid layout.
     ///
     /// There is no shared-heap fallback (#4165 slice 1): a module
     /// allocation either lands in its own domain's window — which grows
     /// on demand up to its capacity — or it is refused by name
     /// (`narf_memory::domain_heap::AllocRefusal`, counted there, first
-    /// occurrence logged here) and null is returned. FRAME context and
-    /// machines with no protection backend (no MTE / PKS inactive)
-    /// refuse rather than serve unprotected memory.
+    /// occurrence logged here) and null is returned, as in FRAME context.
+    /// On a CPU with neither PKS nor MTE the window is not protected from
+    /// other modules; the first allocation there logs that.
     ///
     /// Paired strictly with [`narf_kfree`], which must be given the same size
     /// and alignment — the domain heap is not `malloc` and does not record
@@ -287,7 +287,18 @@ kernel_abi! {
         };
         let domain = narf_lib::assert::current_domain();
         match narf_memory::domain_heap::alloc_result(layout, domain) {
-            Ok(p) => p,
+            Ok(p) => {
+                static LOGGED: core::sync::atomic::AtomicBool =
+                    core::sync::atomic::AtomicBool::new(false);
+                if !narf_memory::domain_heap::is_protected()
+                    && !LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed)
+                {
+                    narf_console::write_str(
+                        "modules: no PKS or MTE; module memory is not isolated between modules\n",
+                    );
+                }
+                p
+            }
             Err(reason) => {
                 // First occurrence only: a module retrying in a loop
                 // must not turn the refusal log into a console flood.
@@ -3681,6 +3692,8 @@ kernel_abi! {
 
     /// Deliver one whole reassembled frame of `len` bytes (at most 32 MiB)
     /// to readers of video node `node`; it is copied before this returns.
+    /// `-ENOMEM` when there is no memory for the copy: the frame is lost and the
+    /// stream may go on.
     ///
     /// # Safety
     /// `data` names `len` readable bytes.
@@ -6754,8 +6767,6 @@ fn smoke_kabi_kmalloc_round_trip() -> TestResult {
 }
 
 fn kmalloc_round_trip_in_scope() -> TestResult {
-    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
-
     // Zero size and a non-power-of-two alignment are both invalid layouts.
     // SAFETY: no allocation is performed for either.
     let zero = unsafe { narf_kmalloc(0, 8) };
@@ -6767,13 +6778,9 @@ fn kmalloc_round_trip_in_scope() -> TestResult {
         return TestResult::Fail("narf_kmalloc accepted an invalid layout");
     }
 
-    let unprotected = refusal_count(AllocRefusal::NoProtectionBackend);
     // SAFETY: valid layout.
     let p = unsafe { narf_kmalloc(64, 8) };
     if p.is_null() {
-        if refusal_count(AllocRefusal::NoProtectionBackend) != unprotected {
-            return TestResult::Skip("no domain protection backend on this CPU");
-        }
         return TestResult::Fail("narf_kmalloc(64, 8) returned null");
     }
     // SAFETY: `p` names 64 writable bytes just allocated.

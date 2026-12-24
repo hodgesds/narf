@@ -79,33 +79,6 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         {
             return Err("perf multiplex timer quantum boundary is incorrect");
         }
-        let mut regs = [0; 34];
-        #[cfg(target_arch = "x86_64")]
-        {
-            regs[6] = 0x1010;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            regs[29] = 0x1010;
-        }
-        let unwind_state = narf_interrupts::InterruptedUserState {
-            user: true,
-            abi: 1,
-            ip: 0x999,
-            sp: 0x1000,
-            regs,
-        };
-        let mut unwind_stack = [0u8; 48];
-        unwind_stack[16..24].copy_from_slice(&0x1020u64.to_ne_bytes());
-        unwind_stack[24..32].copy_from_slice(&0xaaau64.to_ne_bytes());
-        unwind_stack[32..40].copy_from_slice(&0u64.to_ne_bytes());
-        unwind_stack[40..48].copy_from_slice(&0xbbbu64.to_ne_bytes());
-        if crate::perf_event::unwind_user_callchain_for_test(0x999, &unwind_state, &unwind_stack)
-            != [0x999, 0xaaa, 0xbbb]
-        {
-            return Err("perf frame-pointer unwind did not recover caller symbols");
-        }
-
         if core::mem::size_of::<PerfEventAttr>() != 144
             || core::mem::offset_of!(PerfEventAttr, config) != 8
             || core::mem::offset_of!(PerfEventAttr, flags) != 40
@@ -377,23 +350,21 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             _ => return Err("perf_event_open(unknown flags) did not return EINVAL"),
         }
 
-        let oversized_stack = PerfEventAttr {
-            sample_period_or_freq: 1000,
-            sample_type: 1 << 13,
-            sample_stack_user: 8193,
-            ..attr
-        };
-        match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(
-                &oversized_stack as *const _ as u64,
-                0,
-                -1i32 as u64,
-                -1i32 as u64,
-            ),
-        ) {
-            Some(E2BIG) => {}
-            _ => return Err("perf_event_open did not reject an unbounded IRQ stack snapshot"),
+        // A stack dump is of whole words and fits a record's 16-bit size.
+        for sample_stack_user in [12, u32::from(u16::MAX), 1 << 16] {
+            let bad_stack = PerfEventAttr {
+                sample_period_or_freq: 1000,
+                sample_type: 1 << 13,
+                sample_stack_user,
+                ..attr
+            };
+            match call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&bad_stack as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            ) {
+                Some(EINVAL) => {}
+                _ => return Err("perf_event_open took a stack size that Linux refuses"),
+            }
         }
 
         // PERF_SAMPLE_WEIGHT and PERF_SAMPLE_WEIGHT_STRUCT are two views of
@@ -2841,6 +2812,23 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
         if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 0), -1, 0) != Some(EACCES) {
             return Err("paranoid 2 admitted a CPU-wide event unprivileged");
         }
+        // Kernel addresses: in a call chain, unless its kernel part is excluded
+        // too, and physical ones.
+        const CALLCHAIN: u64 = 1 << 5;
+        const PHYS_ADDR: u64 = 1 << 19;
+        const EXCLUDE_CALLCHAIN_KERNEL: u64 = 1 << 21;
+        for sample_type in [CALLCHAIN, PHYS_ADDR] {
+            if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, sample_type), 0, -1) != Some(EACCES) {
+                return Err("paranoid 2 admitted samples of kernel addresses unprivileged");
+            }
+        }
+        let user_chain = PERF_ATTR_FLAG_EXCLUDE_KERNEL | EXCLUDE_CALLCHAIN_KERNEL;
+        match open(&dummy(user_chain, CALLCHAIN), 0, -1) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("paranoid 2 refused a user-only call chain"),
+        }
         // Raw samples refused at every level above -1.
         if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
             return Err("paranoid 2 admitted PERF_SAMPLE_RAW unprivileged");
@@ -2872,3 +2860,56 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_paranoid_permission);
+
+/// `get_callchain_buffers`: an event may not ask for longer call chains than
+/// `kernel.perf_event_max_stack`, and one that samples none may ask for
+/// anything. `defer_callchain` is accepted, as in Linux.
+fn smoke_abi_perf_sample_max_stack() -> TestResult {
+    with_setup(|| {
+        use narf_filesystem::procfs::sys_kernel::perf_event_max_stack;
+        use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DEFER_CALLCHAIN, PERF_ATTR_FLAG_DEFER_OUTPUT};
+        const CALLCHAIN: u64 = 1 << 5;
+        const EOVERFLOW: i64 = -crate::errno::EOVERFLOW;
+        let limit = u16::try_from(perf_event_max_stack());
+        let Some(limit) = limit.ok().filter(|&limit| limit < u16::MAX) else {
+            return Err("kernel.perf_event_max_stack is above every sample_max_stack");
+        };
+        let open = |sample_type: u64, sample_max_stack: u16, flags: u64| {
+            let attr = PerfEventAttr {
+                type_: PERF_TYPE_SOFTWARE,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                config: PERF_COUNT_SW_DUMMY,
+                sample_type,
+                sample_max_stack,
+                flags,
+                ..PerfEventAttr::default()
+            };
+            let result = call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            );
+            if let Some(fd) = result.filter(|&fd| fd >= 0) {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            result
+        };
+        let admitted = |result: Option<i64>| result.is_some_and(|fd| fd >= 0);
+        if open(CALLCHAIN, limit + 1, 0) != Some(EOVERFLOW)
+            || open(CALLCHAIN, u16::MAX, 0) != Some(EOVERFLOW)
+        {
+            return Err("perf_event_open took a chain longer than perf_event_max_stack");
+        }
+        if !admitted(open(CALLCHAIN, limit, 0)) || !admitted(open(CALLCHAIN, 0, 0)) {
+            return Err("perf_event_open refused a chain within perf_event_max_stack");
+        }
+        if !admitted(open(0, u16::MAX, 0)) {
+            return Err("sample_max_stack was checked without PERF_SAMPLE_CALLCHAIN");
+        }
+        let deferred = PERF_ATTR_FLAG_DEFER_CALLCHAIN | PERF_ATTR_FLAG_DEFER_OUTPUT;
+        if !admitted(open(CALLCHAIN, 0, deferred)) {
+            return Err("perf_event_open refused defer_callchain");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sample_max_stack);

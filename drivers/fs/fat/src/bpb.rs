@@ -116,7 +116,7 @@ impl Bpb {
     /// volume.
     fn data_start(&self, fat32_ext: Option<&Fat32ExtBpb>) -> Option<u32> {
         let sector = u64::from(self.bytes_per_sec).max(1);
-        let root_dir_sectors = (u64::from(self.root_ent_cnt) * 32).div_ceil(sector);
+        let root_dir_sectors = u64::from(self.root_ent_cnt) * 32 / sector;
         let start = u64::from(self.rsvd_sec_cnt)
             + u64::from(self.num_fats) * u64::from(self.fat_size(fat32_ext))
             + root_dir_sectors;
@@ -153,15 +153,19 @@ impl Bpb {
     /// `fat_read_bpb` and `fat_fill_super` (`fs/fat/inode.c`), which refuse
     /// anything else with `-EINVAL`. All later sector and cluster arithmetic
     /// relies on them: no divisor is 0, and every sector number the BPB
-    /// implies fits in 32 bits. Two differ: metadata longer than the volume is
-    /// refused here, and a root directory that ends inside a sector is not.
+    /// implies fits in 32 bits, and the root directory fills whole sectors.
+    /// One differs: metadata longer than the volume is refused here, where
+    /// Linux's cluster count wraps around.
     pub fn is_valid(&self, fat32_ext: Option<&Fat32ExtBpb>) -> bool {
         let bytes_per_sec = self.bytes_per_sec;
         if self.rsvd_sec_cnt == 0
             || self.num_fats == 0
+            // `fat_valid_media`
+            || !matches!(self.media, 0xF0 | 0xF8..=0xFF)
             || !matches!(bytes_per_sec, 512 | 1024 | 2048 | 4096)
             || !self.sec_per_clus.is_power_of_two()
             || self.fat_size(fat32_ext) == 0
+            || u32::from(self.root_ent_cnt) * 32 % u32::from(bytes_per_sec) != 0
             || self.data_start(fat32_ext).is_none()
         {
             return false;

@@ -4812,7 +4812,19 @@ pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else I
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
 pub fn set_perf_event_mlock_kb(kb: i32);
+pub fn perf_event_max_stack() -> i32;    // live kernel.perf_event_max_stack; boots 127
+pub fn perf_event_max_contexts_per_stack() -> i32; // boots 8
+pub struct PerfCallchainUser;            // an event that samples call chains
+impl PerfCallchainUser {
+    pub fn new(max_stack: i32) -> Option<Self>; // None (EOVERFLOW) above the limit
+    pub fn max_contexts(&self) -> i32;
+}
 ```
+
+`kernel.perf_event_max_stack` (0 to 655360) and
+`kernel.perf_event_max_contexts_per_stack` (0 to 1000) are Linux's
+`callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
+is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
 
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata

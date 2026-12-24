@@ -1065,6 +1065,43 @@ pub mod kernel_fpu {
   assembly clears the CPU's buffers after its last access to host data, and
   the exit assembly fills the return stack before its first `RET`. See
   `cpu-security.md`.
+- **No host code runs on guest state around a guest entry.**
+  `svm::Vcpu::run_once(vmcb)` clears GIF before it loads the guest's XCR0
+  and vector registers and sets it only when all host state is back, so an
+  interrupt or NMI waits until then; `vmcb` is the mapping it reads the exit
+  code from, to raise an intercepted #MC on the host first. RFLAGS.IF is set
+  across `VMRUN` itself and `V_INTR_MASKING` is set in every VMCB
+  `build_vmcb` makes, so a physical interrupt ends the guest's turn whatever
+  the guest's own IF is. The VMX run paths keep interrupts masked and load
+  the CPU's GDTR again after every exit, which leaves its limit at 0xFFFF.
+  Both dispatchers intercept #AC, #DB and #MC and give the first two back to
+  the guest. The caller of either must have `CR0.TS` clear when it supplies
+  XSAVE areas.
+- **The guest's vector state is moved under the host's XCR0.** Both guest run
+  paths save and restore both XSAVE areas with the whole `host_mask` while the
+  host's XCR0 is loaded, and load the guest's XCR0 after that (before that on
+  the way out). A guest may choose any XCR0 that `xsave::xcr0_valid` takes,
+  fewer components than its image has in use included; the ones it turns off
+  keep their contents. A new guest has the reset value, x87 alone.
+- **The host's TSC_AUX names the CPU whenever host code runs.** On AMD the
+  guest's RDTSCP exits, so TSC_AUX never changes, and CPUID offers no RDPID.
+  On Intel the guest executes
+  RDTSCP and RDPID itself, and the VM-entry and VM-exit MSR-load lists change
+  TSC_AUX with the transition (`vmx_guest::write_tsc_aux_lists`).
+  `vmx_guest::GuestVcpu::new` takes the page of the two lists; without one, or
+  on a CPU without RDTSCP, the guest has neither instruction.
+- **An exception does not lose the interrupt it interrupted.** When an
+  intercepted exception ends an exit in which an external interrupt or NMI was
+  being delivered, the exception goes to the guest first and `take_displaced`
+  (of `svm::Vcpu` and `vmx_guest::GuestVcpu`) hands the interrupt back to the
+  caller, which queues it again.
+- **An NMI waits for the end of the guest's NMI handler.** Without virtual
+  NMIs on AMD, `svm::inject_nmi` intercepts IRET and refuses another NMI until
+  that IRET has executed. On Intel the CPU keeps that state.
+- **Linear addresses a guest or VMM puts in an MSR are judged by the CPU's
+  width** (`cpuid::linear_address_bits`: 57 bits with five-level paging, else
+  48), as WRMSR does. `SYSENTER_ESP` and `SYSENTER_EIP` are made canonical
+  instead of refused.
 - **The boot CPU's speculation MSRs survive a system sleep.**
   `s3_resume::save_resume_context` saves Linux's `pm_save_spec_msr` list
   (`x86_64::pm_msr`) and `s3_wake_continuation` writes it back before the

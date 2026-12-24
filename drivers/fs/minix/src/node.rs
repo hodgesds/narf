@@ -779,6 +779,16 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
             if inode.is_dir() {
                 return Err(FsError::InvalidPath);
             }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            // `generic_write_checks_count`: at or past `s_maxbytes` is EFBIG,
+            // and a write crossing it is cut short there.
+            let max = u64::from(self.volume.sb.max_size);
+            if offset >= max {
+                return Err(FsError::FileTooLarge);
+            }
+            let buf = &buf[..(buf.len() as u64).min(max - offset) as usize];
             // Bump before the bytes move: a partial write that ends in
             // an error must still invalidate retained cache pages.
             self.volume.bump_cache_generation(self.ino);
@@ -815,6 +825,10 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
             let mut inode = self.ensure_inode().await?;
             if inode.is_dir() {
                 return Err(FsError::InvalidPath);
+            }
+            // `inode_newsize_ok`: growing past `s_maxbytes` is EFBIG.
+            if len > u64::from(inode.size) && len > u64::from(self.volume.sb.max_size) {
+                return Err(FsError::FileTooLarge);
             }
             self.volume.bump_cache_generation(self.ino);
             if len < u64::from(inode.size) {
