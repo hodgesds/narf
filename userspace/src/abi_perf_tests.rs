@@ -1540,8 +1540,14 @@ fn smoke_abi_perf_event_open_error_order() -> TestResult {
             sample_type: PERF_SAMPLE_CGROUP,
             ..attr
         };
-        if open(&cgroup_sample, 0, -1, -1, 0) != Some(EINVAL) {
-            return Err("PERF_SAMPLE_CGROUP without a perf cgroup was not EINVAL");
+        // "#ifndef CONFIG_CGROUP_PERF": with perf cgroups it is a sample field
+        // like any other.
+        match open(&cgroup_sample, 0, -1, -1, 0) {
+            Some(fd) if cfg!(feature = "cgroup") && fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            Some(EINVAL) if !cfg!(feature = "cgroup") => {}
+            _ => return Err("PERF_SAMPLE_CGROUP did not follow whether there are perf cgroups"),
         }
         let thread_only = PerfEventAttr {
             flags: PERF_ATTR_FLAG_INHERIT_THREAD,

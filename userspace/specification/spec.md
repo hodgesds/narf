@@ -2984,10 +2984,11 @@ new event's records to the ring of the event `group_fd` names, as
 `PERF_EVENT_IOC_SET_OUTPUT` would before the fd exists (its refusals are
 `EINVAL`), and `PERF_FLAG_FD_NO_GROUP` keeps the new event out of that
 event's group; `group_fd` must still be a perf event (`EBADF`).
-NARF has no perf cgroup, so it answers as Linux built without
-`CONFIG_CGROUP_PERF`: `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is
-`EINVAL` among the attr checks, and otherwise `EINVAL` where
-`perf_cgroup_connect` runs; `PERF_SAMPLE_CGROUP` is `EINVAL`. A member must
+`PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is `EINVAL` among the attr
+checks. Otherwise `perf_cgroup_connect` takes `pid` as the descriptor of a
+cgroup directory (`EBADF` if it is none), and `PERF_SAMPLE_CGROUP` samples the
+id of the task's cgroup. A kernel built without the `cgroup` feature answers
+as Linux without `CONFIG_CGROUP_PERF`: both are `EINVAL`. A member must
 inherit as its leader does (`EINVAL`).
 
 Errors come in Linux's order. First what `perf_copy_attr` and the syscall
