@@ -5429,20 +5429,19 @@ fn compose_effective(user_mask: CpuSet, cpuset_mask: CpuSet) -> CpuSet {
     }
 }
 
-/// Effective [`Affinity`] for a mask pair, keeping `preferred` when it
-/// survives the composition and otherwise naming the lowest online
-/// CPU in the effective set.
+/// Effective [`Affinity`] for a mask pair. `preferred` is what the spawner
+/// asked for: it is kept while the composition allows it and is never made
+/// up, so `None` always means that nobody named a CPU.
 fn effective_affinity(
     user_mask: CpuSet,
     cpuset_mask: CpuSet,
     preferred: Option<CpuId>,
 ) -> Affinity {
     let allowed = compose_effective(user_mask, cpuset_mask);
-    let preferred = preferred
-        .filter(|cpu| allowed.contains(*cpu))
-        .or_else(|| lowest_allowed_cpu(allowed))
-        .or_else(|| allowed.first());
-    Affinity { allowed, preferred }
+    Affinity {
+        allowed,
+        preferred: preferred.filter(|cpu| allowed.contains(*cpu)),
+    }
 }
 
 const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<alloc::vec::Vec<TaskAffinityEntry>> =
@@ -5889,7 +5888,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             let Some(moved) = moved else {
                 return;
             };
-            let target = target_cpu_for_affinity(affinity, cpu);
+            let target = requeue_cpu_for_affinity(affinity, cpu);
             enqueue_on(target, moved, policy::TaskEnqueueReason::Migrated);
             return;
         }
@@ -5914,7 +5913,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             // A wake may already have staged this task's activation node on
             // the CPU it is leaving; take the node along.
             unlink_parked_wake(cpu, &entry.slot.awake);
-            let target = target_cpu_for_affinity(affinity, cpu);
+            let target = requeue_cpu_for_affinity(affinity, cpu);
             enqueue_on(target, entry.slot, policy::TaskEnqueueReason::Migrated);
             return;
         }
@@ -5959,41 +5958,58 @@ fn refresh_slot_affinity(slot: &mut TaskSlot) {
     slot.affinity_generation = generation;
 }
 
-fn lowest_allowed_cpu(set: CpuSet) -> Option<CpuId> {
-    (0..narf_lib::percpu::MAX_CPUS as u32)
-        .find(|cpu| narf_lib::smp::is_online(*cpu) && set.contains(CpuId(*cpu)))
-        .map(CpuId)
+/// Where each CPU's last [`distribute_allowed_cpu`] ended: Linux
+/// `distribute_cpu_mask_prev`.
+static DISTRIBUTE_CPU_PREV: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+/// The CPU for a task that may not stay where it is: the next allowed active
+/// CPU after the one this CPU handed out last, so a group of tasks whose mask
+/// changes (a cpuset) is spread over the new mask. Linux
+/// `__set_cpus_allowed_ptr_locked`, `cpumask_any_and_distribute`.
+fn distribute_allowed_cpu(allowed: CpuSet) -> Option<CpuId> {
+    let active = schedulable_cpu_bits(allowed);
+    let candidates = if active.is_empty() {
+        allowed.intersection(online_cpu_set()).mask()
+    } else {
+        active
+    };
+    let here = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
+    let prev = &DISTRIBUTE_CPU_PREV[here];
+    let next = candidates.next_wrap(prev.load(Ordering::Relaxed) as usize)?;
+    prev.store(next as u32, Ordering::Relaxed);
+    Some(CpuId(next as u32))
 }
 
+fn cpu_allowed_online(allowed: CpuSet, cpu: usize) -> bool {
+    cpu < narf_lib::percpu::MAX_CPUS
+        && narf_lib::smp::is_online(cpu as u32)
+        && allowed.contains(CpuId(cpu as u32))
+}
+
+/// Where a new task starts when its placement is not balanced: the CPU its
+/// spawner asked for, else the spawning CPU, else any allowed one.
 fn target_cpu_for_affinity(affinity: Affinity, fallback: usize) -> usize {
     if let Some(preferred) = affinity.preferred {
         let cpu = preferred.0 as usize;
-        if cpu < narf_lib::percpu::MAX_CPUS
-            && narf_lib::smp::is_online(preferred.0)
-            && affinity.allowed.contains(preferred)
-        {
+        if cpu_allowed_online(affinity.allowed, cpu) {
             return cpu;
         }
     }
-    if fallback < narf_lib::percpu::MAX_CPUS
-        && narf_lib::smp::is_online(fallback as u32)
-        && affinity.allowed.contains(CpuId(fallback as u32))
-    {
-        return fallback;
-    }
-    lowest_allowed_cpu(affinity.allowed)
-        .map(|cpu| cpu.0 as usize)
-        .unwrap_or(0)
+    requeue_cpu_for_affinity(affinity, fallback)
 }
 
+/// Where a live task goes when its affinity may have changed: it stays while
+/// its CPU is allowed (Linux `affine_move_task`), else it moves to the next
+/// allowed CPU in rotation. `affinity.preferred` is the spawner's wish for
+/// the first placement and has no say here.
 fn requeue_cpu_for_affinity(affinity: Affinity, current: usize) -> usize {
-    if current < narf_lib::percpu::MAX_CPUS
-        && narf_lib::smp::is_online(current as u32)
-        && affinity.allowed.contains(CpuId(current as u32))
-    {
+    if cpu_allowed_online(affinity.allowed, current) {
         return current;
     }
-    target_cpu_for_affinity(affinity, current)
+    distribute_allowed_cpu(affinity.allowed)
+        .map(|cpu| cpu.0 as usize)
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -6219,16 +6235,12 @@ fn nth_set_cpu(mask: &CpuMask, ordinal: usize) -> Option<CpuId> {
 ///
 /// Out of line: every generic `spawn*` instance calls this, and inlining the
 /// load scan into each would grow every spawning caller's stack frame.
-///
-/// `requested` is the preference of the spawner. Registering a task's affinity
-/// fills in a preferred CPU when there was none, so by then `spec.affinity`
-/// does not tell the two apart.
 #[inline(never)]
-fn target_cpu(spec: &TaskSpec, requested: Option<CpuId>) -> usize {
+fn target_cpu(spec: &TaskSpec) -> usize {
     let here = narf_lib::percpu::current_cpu();
     // A user task may leave the spawning CPU only once user SMP is enabled
     // (the same gate `enqueue_on` applies to pulling one).
-    if requested.is_none()
+    if spec.affinity.preferred.is_none()
         && (spec.work_kind != WorkKind::UserThread || user_task_smp_enabled())
         && STEAL_ENABLED.load(Ordering::Acquire)
         && narf_lib::smp::online_count() > 1
@@ -7264,12 +7276,9 @@ where
     // Registration merges any pending cpuset mask; the slot carries
     // the effective affinity so its first dispatch is already inside
     // the cpuset.
-    let requested = spec.affinity.preferred;
     let (affinity_generation, effective) = register_task_affinity(id, spec.affinity, false);
     spec.affinity = effective;
-    // A wish outside the cpuset is none: the choice is among its CPUs.
-    let requested = requested.filter(|cpu| spec.affinity.allowed.contains(*cpu));
-    let cpu = target_cpu(&spec, requested);
+    let cpu = target_cpu(&spec);
     let awake = new_wake_cell(id, 0, false);
     #[cfg(feature = "native-ring")]
     let authority = authority::prepare(id, domain);
@@ -7337,7 +7346,7 @@ where
         return Err(AdmissionError::InvalidContract);
     }
     spec.affinity = normalize_spawn_affinity(spec.affinity);
-    let cpu = target_cpu(&spec, spec.affinity.preferred);
+    let cpu = target_cpu(&spec);
     let reservation = admission::reserve(authority, CpuId(cpu as u32), &spec.budget)?;
     spec.affinity = Affinity::pinned(reservation.cpu());
     spec.budget_cap = Some(*authority);
@@ -7613,7 +7622,6 @@ where
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.
-    let requested = spec.affinity.preferred;
     let (affinity_generation, effective) = register_task_affinity_with_inheritance(
         id,
         spec.affinity,
@@ -7624,9 +7632,7 @@ where
             .load(Ordering::Acquire),
     );
     spec.affinity = effective;
-    // A wish outside the cpuset is none: the choice is among its CPUs.
-    let requested = requested.filter(|cpu| spec.affinity.allowed.contains(*cpu));
-    let cpu = target_cpu(&spec, requested);
+    let cpu = target_cpu(&spec);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let direct_eligible = spec.class == SchedClass::Default
         && spec.priority == Priority::NORMAL

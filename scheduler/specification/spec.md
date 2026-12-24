@@ -1453,6 +1453,14 @@ pub struct TaskSpec {
   empty-queued donors, and a CPU stuck in executor maintenance reports `Idle`
   with an empty ready queue, so without this they would not visit it. The
   hints stay advisory; the pull applies every rule above.
+- **A changed affinity moves a task only when it has to.** `preferred` is the
+  spawner's wish for the first placement; it is never filled in when nobody
+  asked, and later changes do not read it. When a new mask
+  (`sched_setaffinity`, a cpuset change) still contains the task's CPU, the
+  task stays; otherwise it goes to the next allowed active CPU after the one
+  this CPU handed out last (Linux `__set_cpus_allowed_ptr_locked`,
+  `cpumask_any_and_distribute`), so a group moved into a cpuset is spread over
+  its CPUs.
 - Process-fork placement may take a non-blocking snapshot of every allowed,
   online run queue. Its load includes dispatchable queued slots, staged wake
   inbox entries, and the currently executing task. A contended queue is

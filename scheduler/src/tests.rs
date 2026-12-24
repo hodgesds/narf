@@ -3444,6 +3444,56 @@ kernel_test_in!(
     smoke_scheduler_requeue_keeps_allowed_current_cpu
 );
 
+/// Linux `__set_cpus_allowed_ptr_locked`: a task that must leave its CPU goes
+/// to the next allowed CPU in rotation (`cpumask_any_and_distribute`), so a
+/// group of tasks confined to a new mask does not pile up on its lowest CPU.
+fn smoke_scheduler_affinity_change_rotates_over_the_mask() -> TestResult {
+    use crate::{Affinity, CpuId, CpuSet};
+
+    // Nobody asked for a CPU: composing the masks must not make a wish up,
+    // and a wish outside the cpuset is none.
+    let two = CpuSet::from_mask(crate::CpuMask::single(1).with(2));
+    if crate::effective_affinity(CpuSet::ALL, two, None)
+        .preferred
+        .is_some()
+        || crate::effective_affinity(CpuSet::ALL, two, Some(CpuId(0)))
+            .preferred
+            .is_some()
+    {
+        return TestResult::Fail("affinity composition named a CPU nobody asked for");
+    }
+    if crate::effective_affinity(CpuSet::ALL, two, Some(CpuId(2))).preferred != Some(CpuId(2)) {
+        return TestResult::Fail("affinity composition dropped an allowed wish");
+    }
+
+    let me = narf_lib::percpu::current_cpu();
+    let targets = crate::schedulable_cpu_bits(CpuSet::ALL).without(me);
+    let Some(wish) = targets.first() else {
+        return TestResult::Skip("rotation needs a second schedulable CPU");
+    };
+    // The spawner's wish decides the first placement only.
+    let affinity = Affinity {
+        allowed: CpuSet::from_mask(targets),
+        preferred: Some(CpuId(wish as u32)),
+    };
+    let mut seen = crate::CpuMask::EMPTY;
+    for _ in 0..targets.count() {
+        let cpu = crate::requeue_cpu_for_affinity(affinity, me);
+        if !targets.contains(cpu) {
+            return TestResult::Fail("affinity change chose a CPU outside the mask");
+        }
+        seen.set(cpu);
+    }
+    if seen != targets {
+        return TestResult::Fail("affinity changes did not rotate over the allowed CPUs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_affinity_change_rotates_over_the_mask
+);
+
 fn smoke_scheduler_affinity_any_and_pinned() -> TestResult {
     use crate::affinity::{Affinity, CpuId, CpuSet};
     let any = Affinity::any();
@@ -9106,16 +9156,16 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         crate::policy::__test_set_cpu_state(crate::CpuId(1), crate::policy::CpuState::Idle);
         crate::__test_set_cpu_halted(1, true);
 
-        let c0 = crate::target_cpu(&crate::TaskSpec::kernel_any(), None);
-        let c1 = crate::target_cpu(&crate::TaskSpec::kernel_any(), None);
+        let c0 = crate::target_cpu(&crate::TaskSpec::kernel_any());
+        let c1 = crate::target_cpu(&crate::TaskSpec::kernel_any());
 
         // A user task spawned while user SMP is off stays on the spawning CPU.
         let user_spec = crate::TaskSpec {
             work_kind: crate::WorkKind::UserThread,
             ..crate::TaskSpec::kernel_any()
         };
-        let user_stays = crate::user_task_smp_enabled()
-            || (0..4).all(|_| crate::target_cpu(&user_spec, None) == me);
+        let user_stays =
+            crate::user_task_smp_enabled() || (0..4).all(|_| crate::target_cpu(&user_spec) == me);
 
         // Two migratable runnable tasks queued locally on `me` must kick
         // halted AP 1 (the first alone leaves nothing behind the running one).
