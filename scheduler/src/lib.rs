@@ -117,6 +117,7 @@ mod sync_wakes;
 mod task_mm;
 mod topology;
 pub mod tunables;
+pub mod unwind;
 mod user_policy;
 mod wake_affine;
 pub mod workqueue;

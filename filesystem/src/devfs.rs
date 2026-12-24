@@ -1308,17 +1308,29 @@ enum ConsoleNodeKind {
 
 struct DevConsole {
     kind: ConsoleNodeKind,
+    /// The tty an open file is on; `None` for the node in `/dev`. See
+    /// [`FileOps::open_instance`] below.
+    opened: Option<crate::console_tty::OpenTty>,
 }
 
 impl DevConsole {
+    const fn node(kind: ConsoleNodeKind) -> Self {
+        Self { kind, opened: None }
+    }
+
     /// The tty this node opens: `/dev/console` (and `/dev/tty` reached
     /// without a controlling-terminal lookup) is the preferred `console=`;
-    /// `/dev/tty0` and `/dev/ttyN` are the VT tty; `/dev/ttyS0` the UART's;
-    /// `/dev/ttyS<n>` (n >= 1) the probed-UART tty of the same name.
+    /// `/dev/tty0` is the foreground VT's; `/dev/ttyN` VT N's; `/dev/ttyS0`
+    /// the UART's; `/dev/ttyS<n>` (n >= 1) the probed-UART tty of the same
+    /// name.
     fn port(&self) -> &'static crate::console_tty::TtyPort {
+        if let Some(opened) = &self.opened {
+            return opened.port();
+        }
         match self.kind {
             ConsoleNodeKind::Console | ConsoleNodeKind::CurrentTty => crate::console_tty::console(),
-            ConsoleNodeKind::Virtual(_) => &crate::console_tty::VT,
+            ConsoleNodeKind::Virtual(0) => crate::console_tty::vt_port(crate::vt::active_vt()),
+            ConsoleNodeKind::Virtual(n) => crate::console_tty::vt_port(n),
             ConsoleNodeKind::Serial(0) => &crate::console_tty::SERIAL,
             // Lookup and `console_tty_node` only build a `Serial(n)`
             // node when the port exists, and the port table never
@@ -1329,13 +1341,15 @@ impl DevConsole {
     }
 }
 
-/// The devfs node of a console tty id (`/dev/tty1` for the VT tty,
+/// The devfs node of a console tty id (`/dev/tty<n>` for a VT's,
 /// `/dev/ttyS0` for the UART's, `/dev/ttyS<n>` for a probed UART's):
 /// what `/dev/tty` opens for a process whose controlling terminal is
 /// that tty.
 pub fn console_tty_node(id: u32) -> Option<Arc<dyn FileOps>> {
+    if let Some(n) = crate::vt_of_tty_id(id) {
+        return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(n))));
+    }
     let kind = match id {
-        crate::TTY_ID_CONSOLE => ConsoleNodeKind::Virtual(1),
         crate::TTY_ID_SERIAL0 => ConsoleNodeKind::Serial(0),
         id if crate::is_console_tty_id(id) => {
             let n = crate::TTY_ID_SERIAL0 - id;
@@ -1344,7 +1358,7 @@ pub fn console_tty_node(id: u32) -> Option<Arc<dyn FileOps>> {
         }
         _ => return None,
     };
-    Some(Arc::new(DevConsole { kind }))
+    Some(Arc::new(DevConsole::node(kind)))
 }
 
 /// Install the console's signal-character hook. Compatibility shim —
@@ -1357,12 +1371,21 @@ pub fn install_console_signal_hook(hook: fn(u8) -> bool) {
 }
 
 impl FileOps for DevConsole {
+    /// `tty_lookup_driver`: `/dev/tty0`, and `/dev/console` when that is a VT,
+    /// name the VT in the foreground at the time of the open, and the open
+    /// file keeps it when another VT comes to the foreground. Every open file
+    /// counts on its tty.
+    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+        Some(Arc::new(Self {
+            kind: self.kind,
+            opened: Some(crate::console_tty::OpenTty::new(self.port())),
+        }))
+    }
+
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // Route through the single shared console line discipline
-        // (`console_tty`), which owns the termios + cooked/raw mode +
-        // the ^C/^\/^Z signal hook and drains both input rings (serial
-        // bytes + translated keys). fd 0/1/2's `ConsoleFile` reads the
-        // exact same stream, so there is one console, one termios.
+        // The line discipline of the file's own tty, with its termios and its
+        // input. Every other open file of that tty, fd 0/1/2's `ConsoleFile`
+        // among them, reads the same stream.
         let got = self.port().read(buf);
         Box::pin(async move { got.ok_or(FsError::WouldBlock) })
     }
@@ -1427,8 +1450,8 @@ impl FileOps for DevConsole {
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(self.port().fg_pgrp())
     }
-    fn tty_acquire_controlling(&self, _arg: usize, readable: bool) -> Result<bool, crate::FsError> {
-        crate::console_tty::tiocsctty(self.port(), readable)?;
+    fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, crate::FsError> {
+        crate::console_tty::tiocsctty(self.port(), arg, readable)?;
         Ok(true)
     }
     fn tty_tostop(&self) -> bool {
@@ -1588,14 +1611,10 @@ impl FileOps for DevConsole {
         // visible to fd 0 (and to /dev/ttyS0 or /dev/tty1, whichever the
         // console is) and vice versa.
         //
-        // The VT a per-fd VT ioctl (VT_GETMODE / VT_SETMODE) applies to: this
-        // node's own VT for `/dev/ttyN` (N >= 1), else the currently active VT
-        // (the `/dev/tty0` master and the `/dev/tty` / `/dev/console` aliases
-        // all address "the current console").
-        let this_vt = match self.kind {
-            ConsoleNodeKind::Virtual(n) if n >= 1 => n,
-            _ => crate::vt::active_vt(),
-        };
+        // The VT a per-fd VT ioctl (VT_GETMODE / VT_SETMODE) applies to: the
+        // one whose tty this is, else (`/dev/console` on the UART) the
+        // currently active VT.
+        let this_vt = self.port().ioctl_vt();
         // The KD ioctls are `vt_ioctl`'s, installed on VT ttys only; a UART
         // answers them -ENOTTY (`tty_ioctl` -> `-ENOIOCTLCMD`), also through
         // `/dev/console` when the console is `ttyS0`, and on a probed-UART
@@ -1638,6 +1657,9 @@ impl FileOps for DevConsole {
             TCSETS | TCSETSW | TCSETSF => {
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
                 let raw = unsafe { read_user_termios(arg)? };
+                if cmd == TCSETSF {
+                    self.port().flush_input();
+                }
                 self.port().set_termios(raw);
                 Ok(0)
             }
@@ -1650,6 +1672,9 @@ impl FileOps for DevConsole {
             TCSETS2 | TCSETSW2 | TCSETSF2 => {
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios2 *`) itself.
                 let raw = unsafe { read_user_termios2(arg)? };
+                if cmd == TCSETSF2 {
+                    self.port().flush_input();
+                }
                 self.port().set_termios(raw);
                 Ok(0)
             }
@@ -1699,8 +1724,7 @@ impl FileOps for DevConsole {
                 // Make /dev/console the caller's controlling terminal. The
                 // per-task ctty table lives in userspace; reach it via the
                 // hook installed at boot (see `install_ctty_hooks`).
-                let _ = arg;
-                crate::console_tty::tiocsctty(self.port(), true)?;
+                crate::console_tty::tiocsctty(self.port(), arg, true)?;
                 Ok(0)
             }
             TIOCNOTTY => {
@@ -1731,9 +1755,13 @@ impl FileOps for DevConsole {
             TCFLSH => {
                 // `drivers/tty/tty_ioctl.c::__tty_perform_flush`:
                 // TCIFLUSH(0)/TCOFLUSH(1)/TCIOFLUSH(2); anything else is
-                // -EINVAL, as the pty path already reports.
+                // -EINVAL, as the pty path already reports. Output is not
+                // queued.
                 if arg > 2 {
                     return Err(FsError::InvalidData);
+                }
+                if arg != 1 {
+                    self.port().flush_input();
                 }
                 Ok(0)
             }
@@ -1746,10 +1774,9 @@ impl FileOps for DevConsole {
                 Ok(0)
             }
             KDGETMODE => {
-                // `vc->vc_mode`: NARF's console is always in text mode
-                // (`KD_TEXT` = 0) — see KDSETMODE below.
+                // `vc->vc_mode`.
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
-                unsafe { write_user_i32(arg, 0)? };
+                unsafe { write_user_i32(arg, crate::vt::kd_mode(this_vt) as i32)? };
                 Ok(0)
             }
             KDGKBMODE => {
@@ -1779,20 +1806,20 @@ impl FileOps for DevConsole {
                 if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
-                // KD_TEXT / KD_GRAPHICS. NARF has one framebuffer console and a
-                // Wayland compositor drives the GPU directly, so the mode is
-                // advisory — accept it so the compositor's "take over the VT"
-                // step succeeds. Linux ref: drivers/tty/vt/vt_ioctl.c.
-                let _ = arg;
-                Ok(0)
+                // KD_TEXT / KD_GRAPHICS, a compositor's "take over the VT"
+                // step. Linux ref: drivers/tty/vt/vt_ioctl.c `vt_kdsetmode`.
+                let mode = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
+                crate::vt::set_kd_mode(this_vt, mode)
+                    .map(|()| 0)
+                    .map_err(|()| crate::FsError::InvalidData)
             }
-            // ── VT layer (logical, single-console) ───────────────────
+            // ── VT layer ─────────────────────────────────────────────
             // seat0 is VT-owning in logind, so the DM/compositor drive session
             // activation through these. See `crate::vt`. The VT a per-fd op
-            // applies to is this node's VT (`/dev/ttyN` → N), or the active VT
-            // for the `/dev/tty0` master and `/dev/tty`/`/dev/console` aliases.
+            // applies to is `this_vt` above.
             VT_OPENQRY => {
-                // Lowest free VT the DM will run its session on (or -1 / none).
+                // The lowest VT that nobody has open, for the DM to run its
+                // session on, or -1.
                 let n = crate::vt::openqry().map(|n| n as i32).unwrap_or(-1);
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
                 unsafe { write_user_i32(arg, n)? };
@@ -1800,9 +1827,7 @@ impl FileOps for DevConsole {
             }
             VT_GETSTATE => {
                 let active = crate::vt::active_vt() as u16;
-                // v_state is a bitmask of in-use VTs; logind only reads
-                // v_active, so a minimal mask (active VT + VT1) is enough.
-                let state = (1u16 << active.min(15)) | 0x0002;
+                let state = crate::vt::in_use_mask();
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_stat *`) itself.
                 unsafe { write_user_vt_stat(arg, active, 0, state)? };
                 Ok(0)
@@ -2359,9 +2384,7 @@ impl DirOps for DevDir {
             return (entry.file)();
         }
         if let Some(vt) = vt_number(name) {
-            return Some(Arc::new(DevConsole {
-                kind: ConsoleNodeKind::Virtual(vt),
-            }));
+            return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(vt))));
         }
         // Probed-UART ttys: only when the port exists, so opening a
         // `ttyS<n>` with no such UART is ENOENT, never an alias of
@@ -2369,9 +2392,7 @@ impl DirOps for DevDir {
         // resolve on open but are not enumerated in readdir.)
         if let Some(n) = serial_number(name) {
             if crate::console_tty::serial_port_by_index(n).is_some() {
-                return Some(Arc::new(DevConsole {
-                    kind: ConsoleNodeKind::Serial(n),
-                }));
+                return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Serial(n))));
             }
         }
         if let Some(id) = crate::devfs_rtc::secondary_rtc_id(name) {
@@ -2976,9 +2997,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_mknod_char_node);
 /// "Failed to restore VT, ignoring: Operation not supported" on the seat0
 /// greeter teardown. Owner changes (the earlier VT-chown fix) still round-trip.
 fn smoke_dev_console_vt_fchmod_accepted() -> TestResult {
-    let vt = DevConsole {
-        kind: ConsoleNodeKind::Virtual(1),
-    };
+    let vt = DevConsole::node(ConsoleNodeKind::Virtual(1));
     if !matches!(poll_once_devfs(vt.set_perms(0o620)), Some(Ok(()))) {
         return TestResult::Fail("fchmod(/dev/tty1) must be accepted, not -EOPNOTSUPP");
     }
@@ -3028,7 +3047,7 @@ fn smoke_dev_ttys0_is_the_uart_tty() -> TestResult {
         return TestResult::Fail("/dev/ttyS0 must be the UART's tty");
     }
     if dir.lookup("tty1").and_then(|n| n.tty_id()) != Some(crate::TTY_ID_CONSOLE) {
-        return TestResult::Fail("/dev/tty1 must be the VT tty");
+        return TestResult::Fail("/dev/tty1 must be VT 1's tty");
     }
     let mut termios = [0u8; 60];
     if node.ioctl(crate::devfs_pty::TCGETS, termios.as_mut_ptr() as usize) != Ok(0) {
@@ -3050,6 +3069,63 @@ fn smoke_dev_ttys0_is_the_uart_tty() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/devfs", smoke_dev_ttys0_is_the_uart_tty);
+
+/// `/dev/tty0`, and `/dev/console` under `console=tty0`, open the VT in the
+/// foreground, and the open file stays on that VT when another comes to the
+/// foreground (`tty_lookup_driver`). `/dev/tty<n>` is VT n's throughout.
+fn smoke_dev_tty0_opens_the_foreground_vt() -> TestResult {
+    use crate::console_tty::{__test_swap_config, parse_console_config};
+    use crate::devfs_pty::{KDGETMODE, KDSETMODE};
+    let dir = DevDir;
+    let (Some(tty0), Some(console)) = (dir.lookup("tty0"), dir.lookup("console")) else {
+        return TestResult::Fail("/dev/tty0 or /dev/console missing");
+    };
+    let Some(tty3) = dir.lookup("tty3") else {
+        return TestResult::Fail("/dev/tty3 missing");
+    };
+    crate::vt::__reset_for_test();
+    let saved = __test_swap_config(Some(parse_console_config("console=ttyS0 console=tty0")));
+    let on_one = [tty0.open_instance(), console.open_instance()];
+    let switched = crate::vt::activate(3).is_ok();
+    let on_three = [tty0.open_instance(), console.open_instance()];
+    let ids = |files: &[Option<Arc<dyn FileOps>>; 2]| {
+        [0, 1].map(|i| files[i].as_ref().and_then(|file| file.tty_id()))
+    };
+    let (old, new) = (ids(&on_one), ids(&on_three));
+    let boot = crate::console_tty::boot_console().tty_id();
+    // A per-terminal ioctl acts on the VT of the open file, in the background too.
+    let mut modes = [-1i32; 2];
+    let ioctls = on_one[0].as_ref().map(|file| {
+        (
+            file.ioctl(KDSETMODE, 1),
+            file.ioctl(KDGETMODE, &mut modes[0] as *mut i32 as usize),
+            tty3.ioctl(KDGETMODE, &mut modes[1] as *mut i32 as usize),
+            file.ioctl(KDSETMODE, 9),
+        )
+    });
+    let rdevs = on_one.map(|file| file.map(|file| file.rdev()));
+    let _ = __test_swap_config(saved);
+    crate::vt::__reset_for_test();
+
+    let (one, three) = (Some(crate::tty_id_vt(1)), Some(crate::tty_id_vt(3)));
+    if !switched || old != [one; 2] {
+        return TestResult::Fail("an open file left the VT it was opened on");
+    }
+    if new != [three; 2] || tty3.tty_id() != three {
+        return TestResult::Fail("tty0 or console did not open the foreground VT");
+    }
+    if Some(boot) != one {
+        return TestResult::Fail("init's own console moved with the foreground VT");
+    }
+    if rdevs != [Some(linux_makedev(4, 0)), Some(linux_makedev(5, 1))] {
+        return TestResult::Fail("the open file lost its node's device number");
+    }
+    if ioctls != Some((Ok(0), Ok(0), Ok(0), Err(FsError::InvalidData))) || modes != [1, 0] {
+        return TestResult::Fail("KDSETMODE did not set the mode of its own VT alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/devfs", smoke_dev_tty0_opens_the_foreground_vt);
 
 /// The console and random nodes refuse a pointer outside the user half with
 /// `EFAULT` and leave the memory behind it alone, whichever way the ioctl

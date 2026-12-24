@@ -187,9 +187,12 @@ pub unsafe fn write_icc_eoir1_el1(iar: u64) {
 #[inline]
 pub unsafe fn write_icc_sgi1r_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);
+    // Linux `gic_ipi_send_mask`: `dsb(ishst)` so that the target sees what was
+    // stored for it before the interrupt, `isb` so that the write takes effect
+    // now.
     // SAFETY: caller-asserted SGI dispatch.
     unsafe {
-        asm!("msr icc_sgi1r_el1, {v}", v = in(reg) value,
+        asm!("dsb ishst", "msr icc_sgi1r_el1, {v}", "isb", v = in(reg) value,
              options(nostack, preserves_flags));
     }
     compiler_fence(Ordering::SeqCst);
