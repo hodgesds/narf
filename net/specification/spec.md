@@ -1506,7 +1506,10 @@ RTM_NEWROUTE keeps its `rtm_protocol` (`RTPROT_BOOT` when unspecified), its
 RTA_PREF (low/high, else medium) and, without RTA_PRIORITY, metric 1024
 (`ip6_route_info_create`). Dumps report the protocol, RTA_PREF on every
 route and an expiring route's remaining lifetime in RTA_CACHEINFO
-(`rt6_fill_node`).
+(`rt6_fill_node`). Destinations that were redirected or have a learned path
+MTU follow as /128 routes with `RTM_F_CLONED`, the target as RTA_GATEWAY and
+the MTU in RTA_METRICS (`rt6_nh_dump_exceptions`); a strict request gets them
+only, and nothing else, when it sets `RTM_F_CLONED`.
 Address dumps honor `ifa_family`, and `ifa_index` only under strict checking;
 route dumps honor `rtm_family`, and under strict checking `rtm_table` /
 `RTA_TABLE`, `RTA_OIF`, `rtm_protocol`, and `rtm_type`; neighbor dumps filter
@@ -4046,18 +4049,27 @@ References (public-only, all IETF documents):
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and
-  `net.ipv6.conf.<dev>.accept_redirects` is not 0. It is kept beside the FIB,
-  for at most 5120 destinations per namespace, until the destination's route
-  has another gateway or no packet has used it for 60 s.
+  `net.ipv6.conf.<dev>.accept_redirects` is not 0. A first hop is the gateway
+  of any route to the destination, or where that gateway redirected it before
+  (`__ip6_route_redirect`). It is kept beside the FIB,
+  for at most 5120 destinations per namespace, and holds for the packets of
+  that gateway's route until the route is removed or no packet has used it for
+  60 s.
 - Routes from Router Advertisements stand beside configured ones; a
   configured route to the same prefix and interface replaces them until the
-  next advertisement. An interface keeps `route::MAX_LEARNED` = 16 default
-  routers and as many on-link prefixes, each until its lifetime ends; lifetime
-  0 removes it. Among routes that are as good, the one learned first is used
-  until its router does not answer three solicitations
-  (`route::neighbours_failed`); then it goes behind the others. The router
-  preference (RFC 4191) is reported and does not influence the choice. SLAAC
-  stops at `net.ipv6.conf.<dev>.max_addresses` addresses
+  next advertisement. An interface keeps `net.ipv6.conf.<dev>.max_addresses`
+  default routers and as many on-link prefixes (never less than
+  `route::MAX_LEARNED` = 16; 0 is no limit), each until its lifetime ends;
+  lifetime 0 removes it, and so does a Neighbor Advertisement of the router
+  without the Router flag (`route::clean_tohost_in`).
+- Among routes of the same prefix length `route::lookup_in` takes the lowest
+  metric, then the highest router preference (RFC 4191), then the one entered
+  first (`find_rr_leaf`); an expired route does not count. On a host, a route
+  whose router did not answer three solicitations (`route::neighbours_failed`)
+  is used only while no other route covers the destination, not even a less
+  specific one; the router is asked again at most once a minute
+  (`rt6_probe`).
+- SLAAC stops at `net.ipv6.conf.<dev>.max_addresses` addresses
   (16), refreshes the lifetimes of those it has without changing their state
   (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
   prefix is still preferred. A new address is tentative until its duplicate
