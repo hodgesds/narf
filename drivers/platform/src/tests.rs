@@ -307,6 +307,7 @@ fn fx_name_byte(seg: &[u8; 4], value: u8) -> alloc::vec::Vec<u8> {
 }
 
 /// Name(seg, 0) via ZeroOp.
+#[cfg(feature = "kernel-test")]
 fn fx_name_zero(seg: &[u8; 4]) -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut v = Vec::new();
