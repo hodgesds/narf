@@ -1470,10 +1470,21 @@ async fn media_boot(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot, loader:
     }
 }
 /// Completed mode 2 recoveries since boot (`amdgpu_ctx::recoveries` adds
-/// them, so contexts from before a reset see their jobs cancelled).
+/// them, so contexts from before a reset are told of it).
 static RECOVERIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub(crate) fn recoveries() -> u64 {
     RECOVERIES.load(core::sync::atomic::Ordering::Acquire)
+}
+/// Those after which clients start again as if VRAM were lost
+/// (`amdgpu_ctx::vram_losses` adds them): Raphael's. The carve-out survives a
+/// mode 2 reset, and Phoenix's clients go on.
+static VRAM_LOSSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) fn vram_losses() -> u64 {
+    VRAM_LOSSES.load(core::sync::atomic::Ordering::Acquire)
+}
+/// Count a completed Phoenix reset.
+pub(crate) fn count_phoenix_recovery() {
+    RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
 }
 /// Linux's `amdgpu_gpu_recovery`: -1 (the default) recovers an APU like
 /// Raphael; `amdgpu.gpu_recovery=0` turns it off.
@@ -1519,6 +1530,17 @@ pub(crate) enum RecoveryError {
 /// left as far as it got.
 pub(crate) async fn recover() -> Result<(), RecoveryError> {
     use core::fmt::Write as _;
+    // Phoenix's clients live through the reset. Their jobs, address space
+    // edits and commits wait for its end. Placement before the display owner,
+    // in the clients' order.
+    let _placement = match crate::amdgpu_phoenix_client::drm_card() {
+        Some(card) => Some(
+            crate::amdgpu_gem::lock_placement_live(card)
+                .await
+                .map_err(|_| RecoveryError::Busy)?,
+        ),
+        None => None,
+    };
     let mut guard = DISPLAY.lock().await;
     let display = guard.as_mut().ok_or(RecoveryError::Busy)?;
     let device = crate::amdgpu::pci_device().ok_or(RecoveryError::Busy)?;
@@ -1666,6 +1688,7 @@ async fn rebuild_graphics(
     alloc::boxed::Box::pin(media_boot(new, loader)).await;
     if reset {
         RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        VRAM_LOSSES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
     serve_clients(new);
     gate_graphics(new).await;
@@ -1813,7 +1836,7 @@ async fn rebuild_graphics_phoenix(
         new.adopt_client_heap(heap);
     }
     alloc::boxed::Box::pin(media_boot_phoenix(new)).await;
-    RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    count_phoenix_recovery();
     serve_clients_phoenix(new, loader.phoenix_versions()).await;
     gate_graphics_phoenix(new).await;
     let _ = writeln!(

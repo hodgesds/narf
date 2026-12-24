@@ -1082,7 +1082,7 @@ fn dispatch_query(
             } else if rdna4(&snap).is_some() {
                 crate::amdgpu_navi48_platform::recoveries()
             } else if crate::amdgpu_info_phoenix::is_phoenix(&snap) {
-                crate::amdgpu_platform::recoveries()
+                crate::amdgpu_platform::vram_losses()
             } else {
                 return Err(FsError::InvalidData);
             };

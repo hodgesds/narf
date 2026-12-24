@@ -16724,10 +16724,20 @@ context gets `TimedOut`, every other unfinished job `Canceled`
 (`unregister_for_reset`). The rebuilt owner adopts the client VRAM heap of the
 one it replaces: the carve-out survives a mode 2 reset, and client buffers and
 page tables stay in it.
+
 Only observed writebacks retire client jobs, and a mode 2 reset: the ledger of
 the queues built after it (`Jobs::after_reset`) answers that every job of an
 older epoch is retired, so address spaces that outlive a reset can be edited
-and give their memory back. Late init gates GFX with or
+and give their memory back. A context that had no unfinished job outlives the
+reset too: `amdgpu_ctx::vram_losses()` (`vram_lost_counter`) does not move, so
+`QUERY_STATE2` reports RESET without VRAMLOST and later jobs run. `recover()`
+holds the card's placement admission throughout. A CS, a GEM_VA or a commit
+made during the reset waits for its end (`Submitter::resetting`,
+`amdgpu_cs::lock_serving`) and goes to the new queues.
+LINUX-GAP: jobs still queued in software when the ring hangs are canceled with
+those on the ring. Linux runs them after the reset.
+
+Late init gates GFX with or
 without clients (`gate_graphics_phoenix`, `gfx_v11_0_set_powergating_state`
 GATE: RLC power gating on, `AllowGfxOff` 100 ms later through the
 `amdgpu_gfx_off_ctrl` count). As in Linux a job takes no GFXOFF reference:
@@ -16807,17 +16817,17 @@ blank (`hubp2_set_blank_regs`). While the display is off a commit's event is
 sent at once, and its surface is shown when the display is turned on. Only a
 device that stopped answering or lost its authority stops the display.
 
-A reset first pauses the display (`quiesce`) and restores the excluded
-original GOP surface; only a confirmed restoration releases scanout pins.
-Commits are accepted meanwhile. After the reset the owner that `publish`
+A reset first pauses the display (`quiesce`) and restores the excluded original
+GOP surface; only a confirmed restoration releases scanout pins. A commit
+already accepted waits in the mailbox. After the reset the owner that `publish`
 installs, or the paused one (`resume`) if none was published, applies the last
 committed surface and power state. Commits are numbered: of the programmed
 surface, the one the worker still waited for and those committed meanwhile,
 only the newest is shown, and its event covers the others. A frame that the
 worker holds when the display is stopped ends there, with its event. The
-replaced owner stays quarantined with the pins it could not release. The card keeps its KMS state, with its clients'
-framebuffers. Vblank time is the polling observation time, not a hardware
-interrupt timestamp.
+replaced owner stays quarantined with the pins it could not release. The card
+keeps its KMS state, with its clients' framebuffers. Vblank time is the polling
+observation time, not a hardware interrupt timestamp.
 
 These are native Rust implementation and register-model contracts. Phoenix
 silicon firmware startup, Mesa rendering/fences, visible compositor output

@@ -2008,7 +2008,7 @@ impl Submitter {
                 return;
             };
             let job = guard.job();
-            if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
                 self.fail_queued(ring, ticket, narf_filesystem::FsError::Canceled);
@@ -2091,7 +2091,7 @@ impl Submitter {
             narf_time::monotonic_ns().saturating_add(crate::amdgpu_ring_watch::JOB_TIMEOUT_NS);
         let entity = (request.owner, submission.ctx_id);
         loop {
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }

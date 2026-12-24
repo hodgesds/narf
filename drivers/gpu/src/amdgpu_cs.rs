@@ -612,6 +612,12 @@ pub trait Submitter: Send + Sync {
         seq: u64,
         deadline_ns: u64,
     ) -> Pin<Box<dyn Future<Output = Result<bool, FsError>> + Send + '_>>;
+    /// Whether a reset that keeps VRAM is about to replace this engine. New
+    /// work waits for the next one, as it does in Linux while the schedulers
+    /// are stopped (`lock_serving`).
+    fn resetting(&self) -> bool {
+        false
+    }
     /// Hardware writeback eligibility for an accepted submission. The ioctl
     /// can choose its fallback before the worker writes a single packet.
     fn writes_user_fence(&self, _submission: &Submission) -> bool {
@@ -643,6 +649,20 @@ pub(crate) fn submitter(card: u32) -> Option<Arc<dyn Submitter>> {
         .iter()
         .find(|(c, _)| *c == card)
         .map(|(_, s)| s.clone())
+}
+
+/// `card`'s placement admission, once no reset is replacing its engine. The
+/// reset itself holds the gate from before it withdraws the old engine until
+/// the new one serves, or until it gave up.
+pub(crate) async fn lock_serving(card: u32) -> Result<crate::amdgpu_gem::PlacementGuard, FsError> {
+    loop {
+        let gate = crate::amdgpu_gem::lock_placement_live(card).await?;
+        if !submitter(card).is_some_and(|engine| engine.resetting()) {
+            return Ok(gate);
+        }
+        drop(gate);
+        nap().await;
+    }
 }
 
 /// One job waiting for its ring: the validated submission, the address
@@ -1187,8 +1207,34 @@ async fn admit_submission<'a>(
 /// CS and WAIT_IDLE need a registered submitter (`Unsupported` without one
 /// sends them to the synchronous paths). Fence queries also resolve retained
 /// context jobs while a reset has unregistered or replaced the submitter.
+///
+/// A CS that meets a reset which keeps VRAM waits for its end and goes to the
+/// new submitter, so only a context that lost a job sees an error.
 pub async fn dispatch_async(
     card: u32,
+    cmd: u32,
+    arg: usize,
+    open: &CsOpen<'_>,
+) -> Result<u64, FsError> {
+    let cs = drm_uapi::ioc_nr(cmd) == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_CS;
+    loop {
+        let engine = submitter(card);
+        let result = dispatch_on(card, engine.as_ref(), cmd, arg, open).await;
+        let reset = engine.is_none_or(|engine| engine.resetting());
+        if !cs || !reset || result.is_ok() {
+            return result;
+        }
+        drop(lock_serving(card).await?);
+        if submitter(card).is_none() {
+            return result;
+        }
+    }
+}
+
+/// [`dispatch_async`] on `engine`, the submitter registered when it began.
+async fn dispatch_on(
+    card: u32,
+    engine: Option<&Arc<dyn Submitter>>,
     cmd: u32,
     arg: usize,
     open: &CsOpen<'_>,
@@ -1197,15 +1243,14 @@ pub async fn dispatch_async(
     if nr == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_CS {
         crate::amdgpu_gem::ensure_placement_live(card)?;
     }
-    let engine = submitter(card);
     if nr == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_WAIT_FENCES {
-        return wait_fences(card, engine.as_ref(), arg, open).await;
+        return wait_fences(card, engine, arg, open).await;
     }
     if nr == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_FENCE_TO_HANDLE {
-        return fence_to_handle(card, engine.as_ref(), arg, open);
+        return fence_to_handle(card, engine, arg, open);
     }
     if nr == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_WAIT_CS {
-        return wait_cs(card, engine.as_ref(), arg, open).await;
+        return wait_cs(card, engine, arg, open).await;
     }
     let Some(engine) = engine else {
         return Err(FsError::Unsupported);
@@ -1328,7 +1373,7 @@ pub async fn dispatch_async(
     for d in &submission.dependencies {
         let job = resolve_job(
             card,
-            Some(&engine),
+            Some(engine),
             ctx,
             d.ctx_id,
             (d.ip_type, d.ip_instance, d.ring),
@@ -1431,12 +1476,12 @@ pub async fn dispatch_async(
             && engine.ring_for(ib.ip_type, ib.ip_instance, ib.ring) != Some(leader)
     });
     let timeline = health.timeline(leader, gang);
-    let receipt = vm.entity_receipt(timeline, &health, &engine)?;
+    let receipt = vm.entity_receipt(timeline, &health, engine)?;
     let seq = engine.submit(vm, &submission, &health, &deps).await?;
     note_issued(card, seq);
     // What this space drops from now on waits for this job.
     receipt.record(seq);
-    let job = JobFence::on_timeline(&engine, card, seq, own, Some(timeline));
+    let job = JobFence::on_timeline(engine, card, seq, own, Some(timeline));
     ctx.jobs.record(
         submission.ctx_id,
         (last.ip_type, last.ip_instance, last.ring),

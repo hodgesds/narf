@@ -1561,38 +1561,52 @@ pub async fn dispatch_async(
     if let Err(error) = wait_input_fences(&fences, vm.card()).await {
         return Some(Err(error));
     }
-    let _placement = match vm.card() {
-        Some(card) => match crate::amdgpu_gem::lock_placement_live(card).await {
-            Ok(guard) => Some(guard),
-            Err(error) => return Some(Err(error)),
-        },
-        None => None,
-    };
-    Some(
-        async {
-            // Producers could publish jobs during the input-fence wait.
-            // Sample only after admission, retained through the actual edit.
-            if let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, &bytes)? {
-                let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
-                for ticket in jobs {
-                    if engine.retired(ticket) {
-                        continue;
-                    }
-                    let result = engine.wait(ticket, deadline).await;
-                    // A failed fence can wake its clients before hardware has
-                    // stopped using the mapping. Only retirement permits edits.
-                    // Conversely, a completed queue reset may retire an errored
-                    // job: allow cleanup in that case.
-                    if !engine.retired(ticket) {
-                        result?;
-                        return Err(engine.error(ticket).unwrap_or(FsError::Busy));
-                    }
-                }
+    loop {
+        let _placement = match vm.card() {
+            Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
+                Ok(guard) => Some(guard),
+                Err(error) => return Some(Err(error)),
+            },
+            None => None,
+        };
+        // Producers could publish jobs during the input-fence wait.
+        // Sample only after admission, retained through the actual edit.
+        if let Err(error) = wait_mapping_jobs(vm, &bytes).await {
+            // A reset stops the jobs that the edit waits for.
+            let reset = vm
+                .card()
+                .and_then(crate::amdgpu_cs::submitter)
+                .is_some_and(|engine| engine.resetting());
+            if reset {
+                continue;
             }
-            dispatch_inner(&bytes, vm, gem, syncobjs, &fences)
+            return Some(Err(error));
         }
-        .await,
-    )
+        return Some(dispatch_inner(&bytes, vm, gem, syncobjs, &fences));
+    }
+}
+
+/// Wait up to five seconds for the jobs that [`mapping_dependencies`] names.
+async fn wait_mapping_jobs(vm: &VmState, bytes: &[u8]) -> Result<(), FsError> {
+    let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, bytes)? else {
+        return Ok(());
+    };
+    let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
+    for ticket in jobs {
+        if engine.retired(ticket) {
+            continue;
+        }
+        let result = engine.wait(ticket, deadline).await;
+        // A failed fence can wake its clients before hardware has
+        // stopped using the mapping. Only retirement permits edits.
+        // Conversely, a completed queue reset may retire an errored
+        // job: allow cleanup in that case.
+        if !engine.retired(ticket) {
+            result?;
+            return Err(engine.error(ticket).unwrap_or(FsError::Busy));
+        }
+    }
+    Ok(())
 }
 
 /// Linux `amdgpu_vm_clear_freed` collects same-VM submissions, and

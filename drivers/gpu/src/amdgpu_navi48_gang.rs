@@ -185,7 +185,7 @@ impl Submitter {
             };
             let job = guard.job();
             let tickets = job.tickets;
-            let failed = if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            let failed = if job.health.lost_vram() {
                 job.health.mark_canceled();
                 Some(FsError::Canceled)
             } else if let Some(error) = job.health.error() {
@@ -274,7 +274,7 @@ impl Submitter {
             {
                 return Err(FsError::NoDevice);
             }
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }

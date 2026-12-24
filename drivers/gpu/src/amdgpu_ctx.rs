@@ -17,9 +17,12 @@
 //! entity. Context priority is currently recorded and reported.
 //!
 //! `QUERY_STATE` / `QUERY_STATE2` report a GPU recovery completed since the
-//! context was created (`amdgpu_navi22_recovery::recoveries`): QUERY_STATE
-//! answers `UNKNOWN_RESET` once per reset, QUERY_STATE2 sets `RESET` and
-//! `VRAMLOST` (the recovery is a mode1 reset).
+//! context was created ([`recoveries`]): QUERY_STATE answers `UNKNOWN_RESET`
+//! once per reset, QUERY_STATE2 sets `RESET`. A mode 1 reset loses VRAM
+//! ([`vram_losses`]): QUERY_STATE2 adds `VRAMLOST` and the context runs no
+//! more jobs. Phoenix's mode 2 reset keeps VRAM, and a context that had no
+//! unfinished job goes on, as in Linux.
+//! LINUX-GAP: Raphael's mode 2 reset counts as a loss.
 //!
 //! A context's [`Health`] records whether one of its jobs hung on a ring (it
 //! is guilty) or was abandoned behind another's hang. Linux reads that from
@@ -64,7 +67,7 @@ pub struct Context {
     /// `AMDGPU_CTX_STABLE_PSTATE_*` as last set.
     pub stable_pstate: u32,
     /// GPU recoveries completed when the context was created
-    /// (`ctx->reset_counter` / `vram_lost_counter`).
+    /// (`ctx->reset_counter`).
     pub reset_epoch: u64,
     /// Recoveries already reported by `QUERY_STATE` (`reset_counter_query`).
     pub reset_queried: u64,
@@ -82,12 +85,21 @@ pub fn recoveries() -> u64 {
         .wrapping_add(crate::amdgpu_platform::recoveries())
 }
 
+/// The recoveries among [`recoveries`] after which clients start again
+/// (`vram_lost_counter`).
+pub fn vram_losses() -> u64 {
+    crate::amdgpu_navi22_recovery::recoveries()
+        .wrapping_add(crate::amdgpu_navi48_platform::recoveries())
+        .wrapping_add(crate::amdgpu_platform::vram_losses())
+}
+
 /// What became of a context's jobs: the engine records a hang here, and
 /// the context's later submissions and queries read it.
 #[derive(Debug)]
 pub struct Health {
     status: AtomicU8,
-    epoch: u64,
+    /// [`vram_losses`] when the context was created.
+    vram_losses: u64,
     timeline_base: u64,
     lanes: crate::amdgpu_cs::LaneTails,
 }
@@ -105,7 +117,7 @@ impl Default for Health {
             .expect("exhausted AMD fence contexts");
         Self {
             status: AtomicU8::new(HEALTHY),
-            epoch: recoveries(),
+            vram_losses: vram_losses(),
             timeline_base: ((base & !0x7fff_ffff) << 1) | (1 << 31) | (base & 0x7fff_ffff),
             lanes: Default::default(),
         }
@@ -123,10 +135,11 @@ impl Health {
     pub(crate) fn lanes(&self) -> &crate::amdgpu_cs::LaneTails {
         &self.lanes
     }
-    /// Reset generation at context creation, checked again under the GPU
-    /// owner lock so a submission waiting through reset cannot use lost VRAM.
-    pub(crate) fn reset_epoch(&self) -> u64 {
-        self.epoch
+    /// Whether a reset lost VRAM since the context was created
+    /// (`amdgpu_vm_generation`). Checked again under the GPU owner lock so a
+    /// submission waiting through reset cannot use lost VRAM.
+    pub(crate) fn lost_vram(&self) -> bool {
+        self.vram_losses != vram_losses()
     }
     /// A job of this context hung (`-ETIME`): it is guilty.
     pub fn mark_guilty(&self) {
@@ -373,15 +386,17 @@ pub fn dispatch(cmd: u32, arg: usize, state: &CtxState, is_master: bool) -> Resu
             // The context must exist: amdgpu_ctx_query2 returns -EINVAL for
             // an unknown id rather than a zeroed answer that reads healthy.
             let ctx = state.get(ctx_id).ok_or(FsError::InvalidData)?;
-            let error = state.health(ctx_id).and_then(|h| h.error());
-            // amdgpu_ctx_query2: a recovery since creation reset the GPU and,
-            // being a mode1 reset, lost VRAM; a hang of the context's own
-            // job on a ring reset that ring, and made it guilty.
+            let health = state.health(ctx_id);
+            let error = health.as_ref().and_then(|h| h.error());
+            // amdgpu_ctx_query2: a recovery since creation reset the GPU, and
+            // may have lost VRAM; a hang of the context's own job on a ring
+            // reset that ring, and made it guilty.
             let mut f = 0u64;
             if ctx.reset_epoch != recoveries() {
-                f |= u64::from(
-                    uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET | uapi::AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST,
-                );
+                f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET);
+            }
+            if health.is_some_and(|h| h.lost_vram()) {
+                f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST);
             }
             if error.is_some() {
                 f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET);

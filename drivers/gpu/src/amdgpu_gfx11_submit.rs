@@ -1465,7 +1465,7 @@ impl Navi31Submitter {
                 return;
             };
             let job = guard.job();
-            if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, FsError::Canceled);
@@ -1518,7 +1518,7 @@ impl Navi31Submitter {
         let vm = &job.vm;
         let submission = &job.submission;
         let health = &job.health;
-        if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+        if health.lost_vram() {
             health.mark_canceled();
             return Err(FsError::Canceled);
         }
@@ -1550,7 +1550,7 @@ impl Navi31Submitter {
             // The admission permit is held only around one emit
             // attempt: a throttle or VMID wait must not park it.
             let _permit = self.admit(id).await?;
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }
@@ -1788,6 +1788,11 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
     fn signal_time(&self, ticket: u64) -> Option<u64> {
         self.jobs.lock().signal_time(ticket)
     }
+    fn resetting(&self) -> bool {
+        // Only Phoenix's hang watcher ends the ledger this way, and it either
+        // replaces the queues or withdraws them for good.
+        self.die == Gfx11Die::Phoenix && self.jobs.lock().terminal == Some(FsError::Canceled)
+    }
     fn writes_user_fence(&self, submission: &crate::amdgpu_cs::Submission) -> bool {
         submission.aligned_user_fence().is_some()
     }
@@ -1799,7 +1804,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }
