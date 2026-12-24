@@ -7,6 +7,7 @@
 //! (`net/bridge/br_netlink.c`).
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -256,12 +257,7 @@ fn parse(raw: &[u8]) -> Result<BTreeMap<u16, u32>, i32> {
 
 /// `br_set_port_state`: -EINVAL for no state, -EBUSY while the bridge runs
 /// STP, -ENETDOWN for a port that is down.
-fn set_port_state(
-    port: &mut Port,
-    dev: &NetIfaceSnapshot,
-    stp: bool,
-    state: u32,
-) -> Result<(), i32> {
+fn change_state(port: &mut Port, dev: &NetIfaceSnapshot, stp: bool, state: u32) -> Result<(), i32> {
     if state > u32::from(BR_STATE_BLOCKING) {
         return Err(EINVAL);
     }
@@ -317,7 +313,7 @@ fn set_port(
         port.priority = priority as u16;
     }
     if let Some(state) = tb.get(&IFLA_BRPORT_STATE).copied() {
-        set_port_state(port, dev, stp, state)?;
+        change_state(port, dev, stp, state)?;
     }
     Ok(())
 }
@@ -483,6 +479,55 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// What messages of the bridge family tell of a port.
+#[derive(Debug)]
+pub(crate) struct PortInfo {
+    /// The interface index of its bridge.
+    pub(crate) bridge: u32,
+    pub(crate) pvid: u16,
+    /// `br_port_fill_attrs`.
+    pub(crate) attrs: Vec<u8>,
+}
+
+/// The bridge and the port that device `ifindex` is.
+fn port_names(ifindex: u32) -> Option<(String, String, u16)> {
+    if !active() {
+        return None;
+    }
+    BRIDGES.lock().iter().find_map(|b| {
+        let port = b.ports.iter().find(|p| p.ifindex == ifindex)?;
+        Some((b.name.clone(), port.name.clone(), port.pvid))
+    })
+}
+
+/// `br_port_get_rtnl(dev)`, for messages about the port.
+pub(crate) fn port_info(ifindex: u32) -> Option<PortInfo> {
+    let (bridge, port, pvid) = port_names(ifindex)?;
+    Some(PortInfo {
+        bridge: iface::ifindex_of(&bridge)?,
+        pvid,
+        attrs: fill_slave_info(&bridge, &port)?,
+    })
+}
+
+/// `br->default_pvid` of a bridge.
+pub(crate) fn default_pvid(name: &str) -> Option<u16> {
+    bridge_by_name(name).map(|b| b.vlan_default_pvid)
+}
+
+/// `br_setport` with the `IFLA_BRPORT_*` attributes `raw`.
+pub(crate) fn set_port_attrs(ifindex: u32, raw: &[u8]) -> Result<(), i32> {
+    let (bridge, port, _) = port_names(ifindex).ok_or(EINVAL)?;
+    slave_changelink(&bridge, &port, raw)
+}
+
+/// `br_set_port_state` for a request that has nothing but a state.
+pub(crate) fn set_port_state(ifindex: u32, state: u8) -> Result<(), i32> {
+    let mut attrs = Vec::new();
+    put_attr(&mut attrs, IFLA_BRPORT_STATE, &[state]);
+    set_port_attrs(ifindex, &attrs)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod kernel_smoke {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -493,6 +538,7 @@ mod kernel_smoke {
         BR_STATE_LEARNING, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
     };
     use super::*;
+    use crate::netlink_route as rt;
 
     const BRIDGE: &str = "brportt0";
     const P0: &str = "brportt1";
@@ -503,6 +549,15 @@ mod kernel_smoke {
 
     static TX0: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
     static TX1: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
+
+    /// The bridge-family link messages that were multicast.
+    static NOTES: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+
+    fn note(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        if group_mask == 1 && message.get(16) == Some(&7) {
+            NOTES.lock().push(message.to_vec());
+        }
+    }
 
     fn send0(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
         *TX0.lock() += 1;
@@ -579,6 +634,41 @@ mod kernel_smoke {
         put_attr(&mut data, IFLA_BR_STP_STATE, &on.to_ne_bytes());
         let changelink = BRIDGE_LINK_OPS.changelink.ok_or("no changelink")?;
         changelink(BRIDGE, Some(&data)).map_err(|_| "stp_state")
+    }
+
+    /// A bridge-family request for a device, answered with its errno, and the
+    /// notifications of the bridge family it caused.
+    fn request(msg_type: u16, ifindex: u32, attrs: &[u8]) -> Result<i32, &'static str> {
+        NOTES.lock().clear();
+        let old = rt::install_event_sink(note);
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&((32 + attrs.len()) as u32).to_ne_bytes());
+        msg.extend_from_slice(&msg_type.to_ne_bytes());
+        // NLM_F_REQUEST | NLM_F_ACK.
+        msg.extend_from_slice(&5u16.to_ne_bytes());
+        msg.extend_from_slice(&[0; 8]);
+        msg.extend_from_slice(&[7, 0, 0, 0]);
+        msg.extend_from_slice(&ifindex.to_ne_bytes());
+        msg.extend_from_slice(&[0; 8]);
+        msg.extend_from_slice(attrs);
+        let options = rt::ReplyOptions {
+            net_admin: true,
+            ..rt::ReplyOptions::default()
+        };
+        let replies = rt::build_replies_with_options(&msg, None, options);
+        match old {
+            Some(old) => {
+                let _ = rt::install_event_sink(old);
+            }
+            None => rt::clear_event_sink(),
+        }
+        let replies = replies.map_err(|_| "no reply")?;
+        let errno = replies
+            .first()
+            .and_then(|r| r.get(16..20))
+            .ok_or("no ack")?;
+        let errno: [u8; 4] = errno.try_into().map_err(|_| "no ack")?;
+        Ok(-i32::from_ne_bytes(errno))
     }
 
     /// How often each port sent a frame to `dst` that came in on the first.
@@ -757,8 +847,85 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/bridge", smoke_bridge_port_option_errnos);
 
+    /// `bridge link set`, `bridge link show` and `bridge vlan`.
+    fn smoke_bridge_link_requests() -> TestResult {
+        const IFLA_AF_SPEC: u16 = 26;
+        const PROTINFO: u16 = rt::IFLA_PROTINFO | (1 << 15);
+        fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            put_attr(&mut out, kind, payload);
+            out
+        }
+        result((|| {
+            setup()?;
+            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            let bridge = iface::ifindex_of(BRIDGE).ok_or("no bridge")?;
+            let set = |attrs: &[u8]| request(rt::RTM_SETLINK, port, attrs);
+            // `bridge link set dev <port> hairpin on cost 7`.
+            let mut options = attr(IFLA_BRPORT_MODE, &[1]);
+            options.extend(attr(IFLA_BRPORT_COST, &7u32.to_ne_bytes()));
+            if set(&attr(PROTINFO, &options))? != 0 {
+                return Err("bridge link set failed");
+            }
+            let shows = |message: &[u8]| {
+                let attrs = message.get(32..).unwrap_or_default();
+                let info = find(attrs, rt::IFLA_PROTINFO).unwrap_or_default();
+                find(attrs, rt::IFLA_MASTER).as_deref() == Some(&bridge.to_ne_bytes()[..])
+                    && find(&info, IFLA_BRPORT_MODE).as_deref() == Some(&[1][..])
+                    && find(&info, IFLA_BRPORT_COST).as_deref() == Some(&7u32.to_ne_bytes()[..])
+            };
+            if !NOTES.lock().last().is_some_and(|message| shows(message)) {
+                return Err("the change was not told");
+            }
+            // `bridge link show`: a dump of the bridge family.
+            let mut dump = alloc::vec![0u8; 32];
+            dump[0] = 32;
+            dump[4..6].copy_from_slice(&rt::RTM_GETLINK.to_ne_bytes());
+            dump[6..8].copy_from_slice(&0x301u16.to_ne_bytes());
+            dump[16] = 7;
+            let links = rt::build_replies(&dump).map_err(|()| "no dump")?;
+            let of = |link: &&Vec<u8>| link.get(20..24) == Some(&port.to_ne_bytes()[..]);
+            let shown: Vec<_> = links.iter().filter(of).collect();
+            if shown.len() != 1 || !shows(shown[0]) {
+                return Err("bridge link show does not show the port");
+            }
+            // The refusals of `br_setport` come through, without a change told.
+            if set(&attr(PROTINFO, &attr(IFLA_BRPORT_COST, &[0; 4])))? != ERANGE
+                || !NOTES.lock().is_empty()
+            {
+                return Err("a wrong cost was taken");
+            }
+            // The state alone, as an old RSTP daemon sends it.
+            if set(&attr(rt::IFLA_PROTINFO, &[BR_STATE_LEARNING]))? != 0
+                || get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_LEARNING]
+            {
+                return Err("the state alone was not set");
+            }
+            // `bridge link set ... self`: the port has no switch of its own.
+            let own = attr(0, &2u16.to_ne_bytes());
+            if set(&attr(IFLA_AF_SPEC, &own))? != EOPNOTSUPP {
+                return Err("a NIC without a switch took a switch's options");
+            }
+            // `bridge vlan add` and `bridge vlan del`.
+            let vlan = attr(IFLA_AF_SPEC, &attr(2, &[0, 0, 5, 0]));
+            for msg_type in [rt::RTM_SETLINK, rt::RTM_DELLINK] {
+                if request(msg_type, port, &vlan)? != EOPNOTSUPP {
+                    return Err("a VLAN of a port was changed");
+                }
+            }
+            if request(rt::RTM_DELLINK, bridge, &[])? != EOPNOTSUPP {
+                return Err("a request for a port deleted a bridge");
+            }
+            if set(&[])? != 0 || request(rt::RTM_SETLINK, 0x7fff_fff0, &[])? != ENODEV {
+                return Err("wrong result without attributes or for no device");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_link_requests);
+
     /// The root port names the bridge its BPDU came from, and
-    /// `bridge link set guard on` disables a port that hears one.
+    /// `guard on` disables a port that hears one.
     fn smoke_bridge_port_stp() -> TestResult {
         const ROOT: [u8; 8] = [0x10, 0, 0x02, 0, 0, 0xfe, 3, 1];
         result((|| {

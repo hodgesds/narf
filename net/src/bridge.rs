@@ -48,6 +48,7 @@ use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
 
 mod port;
+pub(crate) use port::{default_pvid, port_info, set_port_attrs, set_port_state};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;

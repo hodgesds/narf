@@ -2836,6 +2836,14 @@ fn apply_mutation(
     let _rtnl = matches!(hdr.msg_type, RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR)
         .then(crate::rtnl::rtnl_lock);
     match hdr.msg_type {
+        // `rtnetlink_init` registers both for PF_BRIDGE too: `bridge link set`
+        // and `bridge vlan del` name a port, and the latter deletes no device.
+        RTM_SETLINK | RTM_DELLINK if request[NLMSG_HDRLEN] == dump::AF_BRIDGE => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            bridge::change(request, hdr.msg_type, authority.net_ns_id, msg)
+        }
         RTM_NEWLINK | RTM_SETLINK => {
             if request.len() < NLMSG_HDRLEN + 16 {
                 return Err(EINVAL);
@@ -4020,6 +4028,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     Some((group, message))
 }
 
+#[path = "netlink_route/bridge.rs"]
+pub(crate) mod bridge;
 #[path = "netlink_route/dump.rs"]
 mod dump;
 #[path = "netlink_route/link_ops.rs"]

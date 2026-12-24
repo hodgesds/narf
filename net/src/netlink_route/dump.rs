@@ -962,8 +962,7 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     Ok(())
 }
 
-/// `rtnl_bridge_getlink` / `valid_bridge_getlink_req`. No NARF device is a
-/// bridge port or implements ndo_bridge_getlink, so a valid request is empty.
+/// `rtnl_bridge_getlink` / `valid_bridge_getlink_req`.
 fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
     let parsed = if d.strict {
         if !has_payload(d.req, IFINFOMSG_LEN) {
@@ -991,10 +990,14 @@ fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
             &mut d.extack,
         )
     };
+    let mut filter = 0;
     match parsed {
         Err(err) if d.strict => return Err(err),
         Err(_) => {}
         Ok(tb) => {
+            if let Some(attr) = tb[IFLA_EXT_MASK] {
+                filter = attr_u32(d.req, attr);
+            }
             let unsupported = tb
                 .iter()
                 .enumerate()
@@ -1005,6 +1008,9 @@ fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
                 return Err(EINVAL);
             }
         }
+    }
+    for message in super::bridge::getlink(&d.links, d.seq, filter) {
+        d.push(message, 0);
     }
     Ok(())
 }

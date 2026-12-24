@@ -3469,6 +3469,15 @@ A port without a link, or of a bridge that is down, reports the state disabled;
 it forgets what it learned, and forwards again when the link comes back
 (`br_device_event`). A bridge has carrier while a port with a link forwards.
 
+`bridge link` works too (`netlink_route::bridge`): `RTM_GETLINK` of the bridge
+family dumps the ports (`br_fill_ifinfo`: `IFLA_PROTINFO`, and with
+`RTEXT_FILTER_BRVLAN` the VLAN a port joined with), `RTM_SETLINK` sets the same
+options from `IFLA_PROTINFO`, or a state from one that is not nested
+(`br_setlink`), and each change is told to `RTNLGRP_LINK`
+(`br_ifinfo_notify`). `self`, the switch inside a NIC, is -EOPNOTSUPP, whatever
+its `IFLA_BRIDGE_MODE`, as no driver has one. So are changes of a port's VLANs,
+`RTM_DELLINK` of this family included: NARF keeps one VLAN per port.
+
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
 `tun_set_iff(name, flags, &TunCaller) -> (id, name)` runs under `rtnl_lock` in
