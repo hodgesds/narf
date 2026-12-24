@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 
-use super::main::{bond_sync_rx_mode, bond_update_slave_arr, slave_dev_is_up};
+use super::main::{bond_sync_rx_mode, bond_update_slave_arr, set_dev_mac, slave_dev_is_up};
 use super::{
     ad, arp, hash, valid_ether_addr, BondDev, BondParams, BondState, Slave, BOND_LINK_UP,
     BOND_MODE_ALB, BOND_MODE_TLB, EADDRNOTAVAIL, EOPNOTSUPP, NET_ADDR_STOLEN,
@@ -824,7 +824,7 @@ fn set_slave_mac(mode: u8, name: &str, mac: [u8; 6]) -> Result<(), i32> {
         dev_addr_set(name, mac);
         return Ok(());
     }
-    iface::try_set_mac(name, mac).map_err(|_| EOPNOTSUPP)
+    set_dev_mac(name, mac).map_err(|_| EOPNOTSUPP)
 }
 
 /// `alb_swap_mac_addr` and `alb_fasten_mac_swap`: two devices exchange their
@@ -988,7 +988,7 @@ pub(super) fn handle_active_change(bond: &BondDev, new_active: u32, old_active: 
     if mode == BOND_MODE_TLB {
         // "in TLB mode, the slave might flip down/up with the old dev_addr,
         // and thus filter bond->dev_addr's packets, so force bond's mac"
-        let _ = iface::try_set_mac(&dev.name, bond_mac);
+        let _ = set_dev_mac(&dev.name, bond_mac);
         dev_addr_set(&dev.name, dev.mac);
     }
     match swap {
@@ -1017,7 +1017,7 @@ pub(super) fn set_mac_address(bond: &BondDev, new: [u8; 6], old: [u8; 6]) -> Res
             let Some(name) = iface::lookup_ifindex(dev.ifindex).map(|d| d.name) else {
                 return Ok(());
             };
-            let result = iface::try_set_mac(&name, mac);
+            let result = set_dev_mac(&name, mac);
             dev_addr_set(&name, dev.mac);
             result
         };
