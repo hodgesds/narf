@@ -1044,7 +1044,9 @@ acceptance remain separate.
   the line masked and re-raises the signal, which is the `napi_schedule`
   path. The data worker waits on that signal, a host TX/power-save kick or
   a 10 ms missed-edge backstop. It re-runs at once while a drain made
-  progress. Protocol waits in `hif_poll` use the same wait, clamped to
+  progress. It and the workers of the P2P netdevs follow the vector to the CPU
+  that takes it, as NAPI does (`irq::spawn_service`); without a vector they
+  run on any CPU. Protocol waits in `hif_poll` use the same wait, clamped to
   their budget. Without MSI (no capability, no vector, a non-PCI function,
   or an aarch64 host whose MSI programming fails) chip interrupts stay
   masked and service keeps the previous 1 ms period. The INTx program is

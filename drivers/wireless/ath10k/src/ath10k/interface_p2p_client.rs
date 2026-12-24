@@ -150,7 +150,7 @@ impl Native {
         if slot.is_some() {
             return Err(WirelessError::Busy);
         }
-        let (features, delivered) = {
+        let (features, (wake, delivered)) = {
             let radio = self.radio.try_lock().ok_or(WirelessError::Busy)?;
             // A GO runs beside the station slots; the managed netdev's AP
             // replaces the managed vdev and is not sibling-aware.
@@ -159,7 +159,7 @@ impl Native {
             }
             (
                 RadioFeatures::observed(&radio),
-                radio.htt.wmi.htc.transport.interrupt().1,
+                radio.htt.wmi.htc.transport.interrupt(),
             )
         };
         // Station only: no AP, ROC/offchannel FRAME, WoW or P2P_DEVICE
@@ -194,7 +194,7 @@ impl Native {
         narf_net::iface::set_link_state(name, false);
         narf_net::iface::set_link_metadata(name, false, None, None);
         narf_wireless::registry::register(device.clone());
-        let signal = super::super::irq::Signal::new();
+        let signal = wake.sibling();
         *device.wake.lock() = Some(signal.clone());
         *slot = Some(device.clone());
         drop(slot);
@@ -301,7 +301,8 @@ impl Native {
 /// 8 KiB stack-frame budget when constructed by value there.
 #[inline(never)]
 fn spawn_serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
-    narf_scheduler::spawn(Box::pin(serve(device, signal, delivered)));
+    let vector = signal.clone();
+    super::super::irq::spawn_service(&vector, Box::pin(serve(device, signal, delivered)));
 }
 
 /// The client netdev's NAPI-equivalent service worker: vdev creation, then

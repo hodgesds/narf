@@ -1735,7 +1735,7 @@ fn publish_with_mac(
         // NAPI-equivalent service: wait for a CE/firmware vector, a host TX
         // or power-save kick, or the bounded backstop; re-run at once while
         // a drain made progress (Linux `napi_schedule` when work remains).
-        narf_scheduler::spawn(async move {
+        super::irq::spawn_service(&signal.clone(), async move {
             loop {
                 if worker.service_offchannel().await.is_err() {
                     super::pci::scan_cleanup_failed(worker.radio.clone());
