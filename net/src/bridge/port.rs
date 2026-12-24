@@ -499,10 +499,10 @@ mod kernel_smoke {
     use narf_lib::sync::IrqSafeSpinLock;
 
     use super::super::{
-        add_port, br_handle_frame, bridge_dellink, fdb_dump, forward, BRIDGE_LINK_OPS,
-        BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING, BR_STATE_LISTENING, EBUSY,
-        IFLA_BR_FORWARD_DELAY, IFLA_BR_GROUP_FWD_MASK, IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE,
-        IFLA_BR_ROOT_ID, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
+        add_port, adopt_address, br_handle_frame, bridge_dellink, fdb_dump, forward,
+        BRIDGE_LINK_OPS, BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING,
+        BR_STATE_LISTENING, EBUSY, IFLA_BR_FORWARD_DELAY, IFLA_BR_GROUP_FWD_MASK,
+        IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_ROOT_ID, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
     };
     use super::*;
     use crate::netlink_route as rt;
@@ -1275,6 +1275,14 @@ mod kernel_smoke {
             crate::bridge::remove_port(BRIDGE, P1).map_err(|_| "remove a port")?;
             if mac(BRIDGE) != Some(STATION) || id()?[2..] != STATION {
                 return Err("an address that was set does not stay");
+            }
+            // It is set while a port joins, whose address the identifier has
+            // already.
+            let other = [0x02, 0, 0, 0xfe, 0, 7];
+            stp::with(|b| b.name == BRIDGE, |stp| stp.change_bridge_id(other));
+            adopt_address(BRIDGE, other);
+            if mac(BRIDGE) != Some(STATION) || id()?[2..] != STATION {
+                return Err("a port that joins takes the place of an address that was set");
             }
             Ok(())
         })())

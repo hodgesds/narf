@@ -743,7 +743,35 @@ fn recalculate_address(name: &str) {
     let Some(mac) = changed.flatten() else {
         return;
     };
-    let _ = iface::with_features(name, |e| e.mac = mac);
+    adopt_address(name, mac);
+}
+
+/// Give bridge `name` the address `mac` its identifier has by now. An address
+/// that was set meanwhile stays, and goes back into the identifier: `ip link
+/// set <bridge> address` does not hold rtnl.
+fn adopt_address(name: &str, mac: [u8; 6]) {
+    let set = iface::with_features(name, |e| {
+        if e.addr_assign_type == NET_ADDR_SET {
+            return Some(e.mac);
+        }
+        e.mac = mac;
+        None
+    });
+    match set {
+        Ok(None) => {}
+        Ok(Some(own)) => {
+            stp::with(
+                |b| b.name == name,
+                |stp| {
+                    if stp.br.bridge_id[2..] != own {
+                        stp.change_bridge_id(own);
+                    }
+                },
+            );
+            return;
+        }
+        Err(_) => return,
+    }
     let Some(dev) = iface::lookup(name) else {
         return;
     };
