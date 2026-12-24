@@ -235,24 +235,18 @@ fn pack(bssid: Option<[u8; 6]>) -> u64 {
 }
 
 /// Linux `brcmf_netdev_start_xmit` admission, as built in
-/// (`interface.rs::transmit_admitted`): Ethernet II from this station,
-/// never EAPOL (the firmware supplicant owns the port).
+/// (`interface.rs::transmit_admitted`): any type from this station, never
+/// EAPOL (the firmware supplicant owns the port).
 fn transmit_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
-    (14..=1514).contains(&bytes.len())
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
+    (14..=crate::brcmfmac::vif_demux::TX_FRAME_MAX).contains(&bytes.len())
         && bytes[6..12] == local
         && bytes[12..14] != [0x88, 0x8e]
 }
 
-/// `interface.rs::receive_admitted`: Ethernet II to this station or a
-/// group, from a unicast source, never EAPOL.
-fn receive_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
-    (14..=1514).contains(&bytes.len())
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
-        && bytes[12..14] != [0x88, 0x8e]
-        && (bytes[0] & 1 != 0 || bytes[..6] == local)
-        && bytes[6] & 1 == 0
-        && bytes[6..12] != [0; 6]
+/// `interface.rs::receive_admitted`: any type, length and address, never
+/// EAPOL.
+fn receive_admitted(bytes: &[u8]) -> bool {
+    bytes.len() >= 14 && bytes[12..14] != [0x88, 0x8e]
 }
 
 fn freq_to_channel(mhz: u32) -> u32 {
@@ -575,14 +569,13 @@ impl ModuleNetdev {
                 }
             }
         }
-        let mac = station.mac;
         let mut received = Vec::new();
         for _ in 0..STEP_BUDGET {
             let Some(bytes) = station.runtime.pop_data() else {
                 break;
             };
             busy = true;
-            if receive_admitted(&bytes, mac) {
+            if receive_admitted(&bytes) {
                 received.push(bytes);
             }
         }

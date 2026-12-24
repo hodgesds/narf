@@ -114,6 +114,7 @@ pub mod psi;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
+mod sync_wakes;
 mod task_mm;
 mod topology;
 pub mod tunables;
@@ -192,6 +193,7 @@ pub use steal::{
     set_default_steal_policy, LlcAwareSteal, NumaAwareSteal, Pick2Steal, RandomSteal, Steal,
     StealError, StealStrategy,
 };
+pub use sync_wakes::SyncWakes;
 pub use topology::{
     current, sched_clear_itmt_support, sched_set_itmt_core_prio, sched_set_itmt_support,
     ActivePush, CpuView, SchedTopology, ACTIVE_BALANCE_TRIES, MAX_CPUS,
@@ -1793,7 +1795,8 @@ pub(crate) struct WakeCell {
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
     /// zero means the task has never run and remains freely placeable.
     last_run_cycles: AtomicU64,
-    /// Whom the task wakes synchronously, and how often it changes partners.
+    /// Whom the task wakes synchronously, how often it changes partners, and
+    /// whether it sleeps right after.
     wakee_flips: wake_affine::WakeeFlips,
     /// One-shot CPU on which the running task asked to go on
     /// (`stackful::migrate_current`), or [`NO_EXEC_CPU`]. The executor serves
@@ -1887,6 +1890,8 @@ impl WakeCell {
         let now = narf_time::now_cycles();
         if runnable {
             self.wake_cyc.store(now, Ordering::Relaxed);
+        } else {
+            self.wakee_flips.note_sleep(now);
         }
         self.boost.depart(now);
         if let Some(cputime) = self.cputime.as_ref() {
@@ -1953,27 +1958,62 @@ fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> b
         && sync_wake_affine_has_local_capacity(
             RUNNABLE_STATE[current].peer.load(Ordering::Acquire),
         )
-        // An isolated CPU is in no scheduling domain with the other one.
+        // An isolated CPU is in no scheduling domain with the other one, and
+        // the domains that hold far nodes together take no affine wakes.
         && !isolation::is_isolated(current)
         && !isolation::is_isolated(source)
+        && topology::current().wake_affine_spans(source, current)
         && !wake_affine::current_wakes_wide(current, wakee)
 }
 
+/// Linux `select_idle_sibling` for a synchronous wake that is affine: the
+/// wakee's own CPU `source` if it is idle and shares a cache with the waker's
+/// CPU `current`, else an idle CPU that does. `None` if there is none, and the
+/// wakee then queues behind its waker.
+// Out of line: several CPU masks, which no other wake should reserve.
+#[inline(never)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option<u32> {
+    let topology = topology::current();
+    // Linux `__select_idle_cpu` asks `sched_cpu_cookie_match` as well.
+    let cookie = wakee.core_cookie.load(Ordering::Relaxed);
+    let fits = |cpu: usize| core_sched::accepts(cpu).admits(cookie);
+    if (cpu_available_idle(source) || waker_cpu_idle(source))
+        && topology.llc_peers(current).contains(source)
+        && fits(source)
+    {
+        return Some(source as u32);
+    }
+    let allowed_set = task_affinity(TaskId(wakee.task));
+    let allowed = |cpu: CpuId| {
+        allowed_set.is_none_or(|set| set.contains(cpu)) && !isolation::is_isolated(cpu.0 as usize)
+    };
+    let is_online = |cpu: CpuId| cpu_schedulable(cpu.0 as usize);
+    let is_idle = |cpu: CpuId| cpu_available_idle(cpu.0 as usize) && fits(cpu.0 as usize);
+    topology
+        .select_idle_in_cache(
+            CpuId(source as u32),
+            CpuId(current as u32),
+            &is_online,
+            &is_idle,
+            &allowed,
+        )
+        .map(|cpu| cpu.0)
+}
+
 /// Linux `WF_SYNC` wake affinity for an exact sleeping partner: it moves to
-/// the waker's CPU, which is about to be free. Returns that CPU, or `None` when
-/// the wake is an ordinary one.
+/// the waker's side, either to an idle CPU of the waker's cache or to the
+/// waker's CPU, which is about to be free. Returns the CPU it moved to, or
+/// `None` when the wake is an ordinary one.
 ///
-/// Cross-CPU locks are non-blocking: if the source policy or run queue is busy,
-/// ownership stays unchanged. A successful move uses the ordinary migration
-/// enqueue path, including policy events and affinity/lifecycle validation, and
-/// an idle CPU that this enqueue kicks may take the wakee over from a waker
-/// that goes on running.
+/// Linux takes the waker's CPU only when no CPU of its cache is idle
+/// (`wake_affine` chooses the target, `select_idle_sibling` the CPU). Here it
+/// also takes it when the waker is about to block and switches to the wakee
+/// directly ([`wake_affine::current_hands_over`]), with no IPI and no idle
+/// exit.
 ///
-/// Linux would leave a wakee whose own CPU is idle there if both CPUs share a
-/// cache (`select_idle_sibling`). Here it moves, because a waker that blocks
-/// switches to it directly, with no IPI and no idle exit.
-// Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
-// inlined into the raw-waker path it made every wake reserve that frame.
+/// The two moves take cross-CPU locks without blocking: if the source policy or
+/// run queue is busy, ownership stays unchanged.
 #[inline(never)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
@@ -1989,7 +2029,38 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
     {
         return None;
     }
+    if STEAL_ENABLED.load(Ordering::Acquire)
+        && !wake_affine::current_hands_over(class_fifo_uniform(current))
+    {
+        // SAFETY: the wake path's live Waker pins cell through this call.
+        if let Some(idle) = sync_wake_idle_cpu(source, current, unsafe { &*cell }) {
+            // An idle CPU of its own keeps the wakee: an ordinary wake.
+            if idle == home || !try_migrate_wakee_to(home, idle, cell) {
+                return None;
+            }
+            note_wake_placement(WakePlacement::Moved);
+            schedstat::note_ttwu_move(home, idle, false);
+            return Some(idle);
+        }
+    }
+    if !try_bring_wakee(home, current, cell) {
+        return None;
+    }
+    schedstat::note_ttwu_move(home, current as u32, true);
+    Some(current as u32)
+}
 
+/// Move the sleeping wakee `cell` from `home` to `current`, the waker's CPU, if
+/// it may be switched to directly there. A successful move uses the ordinary
+/// migration enqueue path, including policy events and affinity/lifecycle
+/// validation, and an idle CPU that this enqueue kicks may take the wakee over
+/// from a waker that goes on running.
+// Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
+// inlined into the raw-waker path it made every wake reserve that frame.
+#[inline(never)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn try_bring_wakee(home: u32, current: usize, cell: *const WakeCell) -> bool {
+    let source = home as usize;
     let slot = policy::try_with_scheduler(CpuId(home), |scheduler| {
         if !policy::policy_allows_direct_handoff(scheduler) {
             return None;
@@ -2035,11 +2106,12 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
         let slot = slots.take(index, id)?.slot;
         unlink_parked_wake(source, &slot.awake);
         Some(slot)
-    })??;
-
+    });
+    let Some(Some(slot)) = slot else {
+        return false;
+    };
     enqueue_on(current, slot, policy::TaskEnqueueReason::Migrated);
-    schedstat::note_ttwu_move(home, current as u32, true);
-    Some(current as u32)
+    true
 }
 
 #[inline]
@@ -2302,9 +2374,8 @@ pub(crate) fn release_direct_handoff_target(cell: &WakeCell, completed: bool) {
 pub(crate) fn fallback_urgent_wake(cell: &Arc<WakeCell>) {
     let home = cell.cpu.load(Ordering::Acquire);
     hint_urgent_next_on(home, cell.task, Arc::as_ptr(cell));
-    // Urgent (exact) wake: co-locate on `home`, never migrate to an idle sibling
-    // (that would split the producer/consumer pair). Matches the urgent branch
-    // of `wake_by_ref_impl` — kick `home` only.
+    // The wake placed the task on `home` when it was issued, and the source
+    // that blocks now leaves that CPU to it: kick `home`, look for no other.
     notify_wake_cpu(home);
 }
 
@@ -8843,54 +8914,57 @@ unsafe fn wake_raw(data: *const ()) {
 
 unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
     let ptr = data as *const WakeCell;
-    let mut notified = None;
     // SAFETY: caller still holds a live Waker (hence a live Arc), so
     // the WakeCell behind `data` is valid for the duration of this call.
-    let prev_awake = unsafe {
-        let prev = (*ptr).publish_wake(Ordering::SeqCst);
-        if !prev {
-            let cell = &*ptr;
-            if urgent_task != Some(cell.task) || !try_activate_parked_local(cell) {
-                notified = parked_wake_push(cell);
+    let cell = unsafe { &*ptr };
+    let task = cell.task;
+    // A provider dequeued this exact exclusive waiter, and the waker is
+    // expected to sleep soon (Linux `WF_SYNC`).
+    let urgent = urgent_task == Some(task);
+    let prev_awake = cell.publish_wake(Ordering::SeqCst);
+    let mut notified = None;
+    if !prev_awake {
+        if urgent {
+            wake_affine::record_wakee(task);
+            // Place the wakee before anything tells its CPU of the wake (Linux
+            // `select_task_rq`, then `ttwu_queue`): one that comes here costs
+            // that CPU no interrupt.
+            let from = cell.cpu.load(Ordering::Acquire);
+            if let Some(to) = try_sync_wake_affine(from, ptr) {
+                schedstat::note_ttwu(from);
+                if to as usize == narf_lib::percpu::current_cpu() {
+                    hint_urgent_next_on(to, task, ptr);
+                    notify_wake_cpu(to);
+                }
+                return true;
             }
         }
-        prev
-    };
+        if !urgent || !try_activate_parked_local(cell) {
+            notified = parked_wake_push(cell);
+        }
+    }
     // Load the home AFTER the parked token. Observing token publication must
     // also observe the preceding home store, so the kick cannot target an old
     // CPU while activation is staged on the new one.
-    // SAFETY: the caller's live Waker pins ptr.
-    let (home, task) = unsafe { ((*ptr).cpu.load(Ordering::Acquire), (*ptr).task) };
+    let home = cell.cpu.load(Ordering::Acquire);
     if !prev_awake {
-        // SAFETY: the caller holds a live Waker, so `ptr`'s WakeCell is valid.
-        note_fresh_wake(unsafe { &*ptr }, home);
+        note_fresh_wake(cell, home);
     }
-    if urgent_task == Some(task) {
-        if !prev_awake {
-            wake_affine::record_wakee(task);
-        }
-        // A provider dequeued this exact exclusive waiter, and the waker is
-        // expected to sleep soon (Linux `WF_SYNC`). A wakee of this CPU stays,
-        // and one of another CPU comes here if the wake is affine.
-        let local = if home as usize == narf_lib::percpu::current_cpu() {
-            Some(home)
-        } else if prev_awake {
-            None
-        } else {
-            try_sync_wake_affine(home, ptr)
-        };
-        if let Some(local) = local {
-            // Unlike the generic opt-in wake-next policy, publish the one-shot
-            // hint unconditionally: direct handoff is deliberately local.
-            hint_urgent_next_on(local, task, ptr);
-            // No idle-sibling search here: that would split the
-            // producer/consumer pair this path is establishing.
-            notify_wake_cpu_once(local, notified);
-            return !prev_awake;
-        }
-        // Not affine: Linux goes on with the wakee's own CPU, as for any other
-        // wake. The running waker never moves.
+    if urgent
+        && home as usize == narf_lib::percpu::current_cpu()
+        && rt_wakee_blocked(cell, home as usize).is_none()
+    {
+        // A wakee of this CPU stays. Unlike the generic opt-in wake-next
+        // policy, publish the one-shot hint unconditionally: direct handoff is
+        // deliberately local. No idle-sibling search here: that would split
+        // the producer/consumer pair.
+        hint_urgent_next_on(home, task, ptr);
+        notify_wake_cpu_once(home, notified);
+        return !prev_awake;
     }
+    // Not affine: Linux goes on with the wakee's own CPU, as for any other
+    // wake. The running waker never moves. Nor does `WF_SYNC` keep a realtime
+    // wakee behind a waker it cannot preempt (`select_task_rq_rt`).
     // Name this task its home CPU's next-buddy (Linux `set_next_buddy`).
     record_wake_next(home, task);
     // ttwu placement: the POLICY picks an idle sibling when `home` is busy
@@ -8914,6 +8988,10 @@ unsafe fn wake_by_ref_raw(data: *const ()) {
 /// pipe wake. A waiter that does not come is woken like any other
 /// ([`try_sync_wake_affine`]). Foreign/test wakers retain ordinary
 /// `wake_by_ref` behavior.
+///
+/// With interrupts masked a waiter that does not come stays on its CPU
+/// ([`wake_place_and_kick`]). A provider that selects the waiter under its lock
+/// collects it in [`SyncWakes`] and wakes it after the lock.
 pub fn wake_urgent_task(waker: &Waker, expected_task: u64) {
     if expected_task != 0 && core::ptr::eq(waker.vtable(), &TASK_VTABLE) {
         // SAFETY: vtable identity proves `data` is the live WakeCell pointer
@@ -8989,7 +9067,7 @@ fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
 /// an RT task placed by priority. Non-blocking (`try_lock`): any contention
 /// returns `false` so the caller falls back to kicking `home` (and, for RT,
 /// asking `target` to pull), so a wake is never lost.
-/// This is the same non-blocking move as [`try_sync_wake_affine`], generalized
+/// This is the same non-blocking move as [`try_bring_wakee`], generalized
 /// to a policy-selected `target` instead of the waker's CPU.
 // Out of line: moves a 688-byte `TaskSlot` through `Option` layers, and
 // inlined into the raw-waker path it made every wake reserve that frame.
@@ -9047,6 +9125,19 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
         }
         _ => false,
     }
+}
+
+/// The priority of a realtime wakee that would wait on `cpu` for the equal or
+/// stronger realtime task running there; `None` for every other wakee. Reads
+/// only what the cell publishes, so it takes no queue lock.
+#[inline]
+fn rt_wakee_blocked(cell: &WakeCell, cpu: usize) -> Option<Priority> {
+    if !cell.user_rt.load(Ordering::Acquire) {
+        return None;
+    }
+    let raw = cell.rt_priority.load(Ordering::Acquire);
+    let priority = (1..=99).contains(&raw).then_some(Priority(-raw))?;
+    priority_blocked_by(SchedClass::Realtime, priority, current_priority(cpu)).then_some(priority)
 }
 
 /// Deduplicate only within this wake publication. The first notification follows
@@ -9127,25 +9218,14 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // task) is placed by priority, not by idle-sibling search: it may
     // preempt a busy fair CPU, so neither the backlog gate nor wake
     // affinity below may keep it queued behind the stronger RT task.
-    let (rt_priority, core_cookie) = {
-        // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
-        // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
-        // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
-        // its Arc until it returns — the same pin `try_migrate_wakee_to`
-        // already relies on. Only the atomic `user_rt`/`rt_priority` and
-        // `core_cookie` publications are read through the shared reference.
-        let cell = unsafe { &*cell };
-        let rt_priority = if cell.user_rt.load(Ordering::Acquire) {
-            let raw = cell.rt_priority.load(Ordering::Acquire);
-            (1..=99).contains(&raw).then_some(Priority(-raw))
-        } else {
-            None
-        };
-        (rt_priority, cell.core_cookie.load(Ordering::Relaxed))
-    };
-    let rt_blocked = rt_priority.is_some_and(|priority| {
-        priority_blocked_by(SchedClass::Realtime, priority, current_priority(h))
-    });
+    // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
+    // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
+    // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
+    // its Arc until it returns — the same pin `try_migrate_wakee_to`
+    // already relies on.
+    let wakee = unsafe { &*cell };
+    let rt_blocked = rt_wakee_blocked(wakee, h);
+    let core_cookie = wakee.core_cookie.load(Ordering::Relaxed);
     let me = narf_lib::percpu::current_cpu();
     let remote = h != me;
     let not_rescheduling = remote && cpu_not_rescheduling(h, narf_time::now_cycles());
@@ -9162,7 +9242,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // wake too, so `< 2` means "only this wake". Without that gate the
     // futexbench5 cold-wake chain regressed 3.7 -> 9.5 µs/wake.
     let backlog = WAKE_PRESSURE[h].load(Ordering::Acquire) >= 2;
-    if !not_rescheduling && !running_other && !backlog && !rt_blocked {
+    if !not_rescheduling && !running_other && !backlog && rt_blocked.is_none() {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -9175,7 +9255,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // producer. Only scan for an idle CPU when the wakee's home is elsewhere.
     // A blocked RT wakee is the exception: the producer keeping the CPU is
     // exactly what blocks it.
-    if h == me && !rt_blocked {
+    if h == me && rt_blocked.is_none() {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -9215,8 +9295,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // queue, a slot staged where the move does not reach), ask that CPU
     // to pull it at its next executor round instead (Linux
     // `pull_rt_task`), and kick it so a fair task there yields promptly.
-    if rt_blocked {
-        let priority = rt_priority.expect("rt_blocked implies an RT wakee");
+    if let Some(priority) = rt_blocked {
         let allowed_mask = allowed_set.map_or(CpuMask::FULL, |set| set.mask());
         if let Some(t) = lowest_priority_allowed(h, allowed_mask, SchedClass::Realtime, priority) {
             if try_migrate_wakee_to(home, t as u32, cell) {
@@ -9297,11 +9376,11 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     }
 }
 
-/// Whether the waking CPU `cpu` is idle in Linux's `available_idle_cpu` sense:
-/// its executor runs no task (the wake comes from executor-context timer,
-/// deferred-IRQ or maintenance work), no other runnable task or staged wake is
-/// waiting for it, and it schedules normally. A stale `peer` reads busy, which
-/// only forgoes the wake-affine move.
+/// Whether `cpu`, awake in its executor, is idle in Linux's
+/// `available_idle_cpu` sense: it runs no task (a wake from there comes from
+/// executor-context timer, deferred-IRQ or maintenance work), no other runnable
+/// task or staged wake is waiting for it, and it schedules normally. A stale
+/// `peer` reads busy, which only forgoes the wake-affine move.
 #[inline]
 fn waker_cpu_idle(cpu: usize) -> bool {
     cpu < CURRENT_TASK.len()

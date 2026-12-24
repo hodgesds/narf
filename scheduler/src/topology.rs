@@ -532,14 +532,22 @@ impl SchedTopology {
         }
     }
 
-    /// Linux `node_reclaim_distance`: fork and exec balancing does not reach
-    /// nodes that are further away (`sd_init`).
+    /// Linux `node_reclaim_distance`: fork and exec balancing and affine wakes
+    /// do not reach nodes that are further away (`sd_init`).
     #[inline]
     pub fn node_reclaim_distance(&self) -> u32 {
         match self.reclaim_distance.load(Ordering::Relaxed) {
             0 => RECLAIM_DISTANCE,
             distance => distance,
         }
+    }
+
+    /// Whether a wake may be affine between two CPUs: Linux leaves
+    /// `SD_WAKE_AFFINE` off a domain that spans nodes further apart than
+    /// `node_reclaim_distance` (`sd_init`).
+    #[inline]
+    pub(crate) fn wake_affine_spans(&self, from: usize, to: usize) -> bool {
+        self.node_distance(from, to) <= self.node_reclaim_distance()
     }
 
     /// Linux `cpu_smt_mask(cpu)`; always contains `cpu` (when `cpu` is in
@@ -834,6 +842,62 @@ impl SchedTopology {
         found
     }
 
+    /// The part of Linux `select_idle_sibling` that searches one last-level
+    /// cache, whose CPUs are `span`, for a task that would wait on `target`.
+    /// `prev` is the task's own CPU if it is one of them.
+    fn select_idle_llc(
+        &self,
+        target: usize,
+        prev: Option<usize>,
+        span: &CpuMask,
+        scan: &Scan<'_>,
+    ) -> Option<usize> {
+        let mut has_idle_core = false;
+        if self.smt_active() {
+            has_idle_core = self.test_idle_cores(target);
+            if !has_idle_core {
+                let sibling = prev.and_then(|prev| self.select_idle_smt(prev, span, scan));
+                if sibling.is_some() {
+                    return sibling;
+                }
+            }
+        }
+        let limit = self.nr_idle_scan(target);
+        let found = self.select_idle_cpu(span, has_idle_core, target, limit, scan);
+        if has_idle_core && limit != 0 && found.core.is_none() {
+            self.set_idle_cores(target, false);
+        }
+        found.pick()
+    }
+
+    /// Linux `select_idle_sibling` for a wake that is affine to `target`, the
+    /// busy CPU of the waker: an idle CPU of its last-level cache
+    /// ([`Self::llc_peers`]). `prev` is the wakee's own CPU, which is busy, in
+    /// that cache or not. `None` when there is none, and the wakee then queues
+    /// on `target`.
+    pub(crate) fn select_idle_in_cache(
+        &self,
+        prev: CpuId,
+        target: CpuId,
+        is_online: &dyn Fn(CpuId) -> bool,
+        is_idle: &dyn Fn(CpuId) -> bool,
+        allowed: &dyn Fn(CpuId) -> bool,
+    ) -> Option<CpuId> {
+        let target = target.0 as usize;
+        let span = self.llc_peers(target) & self.present_ids();
+        let prev = Some(prev.0 as usize).filter(|&prev| span.contains(prev));
+        let usable = |cpu: usize| is_online(CpuId(cpu as u32)) && allowed(CpuId(cpu as u32));
+        let idle = |cpu: usize| is_idle(CpuId(cpu as u32));
+        let sibling_idle = |cpu: usize| !is_online(CpuId(cpu as u32)) || idle(cpu);
+        let scan = Scan {
+            usable: &usable,
+            idle: &idle,
+            sibling_idle: &sibling_idle,
+        };
+        self.select_idle_llc(target, prev, &span, &scan)
+            .map(|cpu| CpuId(cpu as u32))
+    }
+
     /// Wake-time idle-CPU selection for a task leaving the busy `prev_cpu`:
     /// Linux `select_idle_sibling`, intersected with the wakee's affinity.
     ///
@@ -896,21 +960,7 @@ impl SchedTopology {
         };
         let smt = self.smt_active();
         if !llc.is_empty() {
-            let mut has_idle_core = false;
-            if smt {
-                has_idle_core = self.test_idle_cores(prev);
-                if !has_idle_core {
-                    if let Some(cpu) = self.select_idle_smt(prev, &llc, &scan) {
-                        return Some(CpuId(cpu as u32));
-                    }
-                }
-            }
-            let limit = self.nr_idle_scan(prev);
-            let found = self.select_idle_cpu(&llc, has_idle_core, prev, limit, &scan);
-            if has_idle_core && limit != 0 && found.core.is_none() {
-                self.set_idle_cores(prev, false);
-            }
-            if let Some(cpu) = found.pick() {
+            if let Some(cpu) = self.select_idle_llc(prev, Some(prev), &llc, &scan) {
                 return Some(CpuId(cpu as u32));
             }
         }
@@ -1383,6 +1433,64 @@ mod tests {
     kernel_test_in!(
         "scheduler/topology",
         smoke_sched_wake_scan_bounded_by_llc_utilisation
+    );
+
+    /// An affine wake finds an idle CPU in the cache of its waker and nowhere
+    /// else, and does not reach a node beyond `node_reclaim_distance`. CPUs
+    /// that report no cache share their node's.
+    fn smoke_sched_affine_wake_stays_in_the_wakers_cache() -> TestResult {
+        let topology = SchedTopology::new_boxed();
+        // Node 0: CPUs 0-3 with a cache, 4-7 that report none. Node 1: 8-11.
+        for cpu in 0..12usize {
+            let llc = match cpu {
+                0..=3 => Some(1),
+                4..=7 => None,
+                _ => Some(2),
+            };
+            topology.register(cpu, None, llc);
+        }
+        topology.set_nodes(|cpu| (cpu < 12).then_some(u32::from(cpu >= 8)));
+        let pick = |target: u32, busy: u64, allowed: u64| {
+            let online = |cpu: CpuId| cpu.0 < 12;
+            let idle = |cpu: CpuId| busy & (1 << cpu.0) == 0;
+            let allowed = |cpu: CpuId| allowed & (1 << cpu.0) != 0;
+            topology
+                .select_idle_in_cache(CpuId(9), CpuId(target), &online, &idle, &allowed)
+                .map(|cpu| cpu.0)
+        };
+        if pick(0, 0b0011, ONLINE) != Some(2) || pick(0, 0b0011, 0b1000) != Some(3) {
+            return TestResult::Fail("an idle CPU of the waker's cache was not found");
+        }
+        if pick(0, 0b1111, ONLINE).is_some() {
+            return TestResult::Fail("an affine wake left the waker's cache");
+        }
+        if pick(4, 0b0011_0000, ONLINE) != Some(6) || pick(4, 0b1111_0000, ONLINE).is_some() {
+            return TestResult::Fail("CPUs without a known cache do not count as sharing one");
+        }
+        topology.set_node_distances(|from, to| if from == to { 10 } else { 30 });
+        if !topology.wake_affine_spans(0, 4) || !topology.wake_affine_spans(0, 8) {
+            return TestResult::Fail("a near node was out of reach of an affine wake");
+        }
+        topology.set_node_distances(|from, to| if from == to { 10 } else { 31 });
+        if !topology.wake_affine_spans(0, 4) || topology.wake_affine_spans(0, 8) {
+            return TestResult::Fail("an affine wake crossed node_reclaim_distance");
+        }
+        // Threads (0,1), (2,3), … of one cache, no core known to be idle: the
+        // idle thread of the wakee's core comes before the scan from the waker.
+        let threads = SchedTopology::new_boxed();
+        zen4(&threads);
+        let online = |cpu: CpuId| cpu.0 < 12;
+        let idle = |cpu: CpuId| cpu.0 == 3 || cpu.0 == 9;
+        let anywhere = |_: CpuId| true;
+        let picked = threads.select_idle_in_cache(CpuId(8), CpuId(0), &online, &idle, &anywhere);
+        if picked != Some(CpuId(9)) {
+            return TestResult::Fail("the idle thread of the wakee's own core was passed over");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_affine_wake_stays_in_the_wakers_cache
     );
 
     /// The tick refreshes the running system's scan bound: in an LLC with no

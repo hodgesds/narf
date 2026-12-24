@@ -357,7 +357,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             Some(sb) => sb,
             None => {
                 // Drop io explicitly — its Drop will unregister.
-                return Err(FsError::Unsupported);
+                return Err(FsError::InvalidData);
             }
         };
         if !sb.is_valid() {
