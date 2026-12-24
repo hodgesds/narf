@@ -1321,10 +1321,7 @@ impl State {
     }
     fn delivery(&mut self, delivery: Receipt) -> Result<(), Error> {
         if let Some(data) = self.data_pending.front() {
-            if data.id != delivery.id
-                || data.bytes != delivery.bytes
-                || !delivery.radio_acknowledged
-            {
+            if data.id != delivery.id || data.bytes != delivery.bytes {
                 return Err(Error::State);
             }
             self.data_pending.pop_front();
@@ -1334,8 +1331,10 @@ impl State {
         if pending.id != delivery.id || pending.bytes != delivery.bytes {
             return Err(Error::State);
         }
+        // `rtw_tx_report_tx_status`: without an ACK the frame counts as sent. The
+        // peer may have it all the same, and asks again for what it still needs.
         if !delivery.radio_acknowledged
-            && !matches!(pending.kind, Kind::Data | Kind::Probe | Kind::Smps)
+            && matches!(pending.kind, Kind::Authentication | Kind::Association)
         {
             return Err(Error::State);
         }

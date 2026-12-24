@@ -1951,7 +1951,7 @@ Each TID has one bounded window and at most one pending proposal. Same-dialog
 identical retries preserve existing ordering; changed parameters cannot reset
 the active window using the same dialog. A different proposal retires old
 buffered ownership before success. The actual success response uses retained
-management DMA and an immutable-body/native-index/matching-positive-CCX receipt.
+management DMA and an immutable-body/native-index/matching-CCX receipt.
 Only an additional genuine RX-idle observation can activate its host window.
 After real native publication, a bounded opaque prefix (at most that window)
 may be staged against the exact pending request, peer/TID/SSN and still-open
@@ -1964,8 +1964,10 @@ an epoch change discards the entire pending prefix. A peer originator DELBA
 can cancel a held proposal before its receipt. Unsent success controls and
 same-batch captured requests are removed before publication; a submitted
 control instead retains native ownership/receipt drainage without activation.
-Selection alone never marks a control submitted. Uncertainty/cancel/negative or
-altered receipt closes admission and retains possibly published DMA.
+Selection alone never marks a control submitted. Uncertainty/cancel or an
+altered receipt closes admission and retains possibly published DMA. An ADDBA
+response, DELBA or key reply without an ACK counts as sent, as in mac80211: the
+peer repeats what it still needs an answer to.
 
 The host window is explicitly seeded with the on-air SSN using shared
 `Reorder::advance`; unknown-SSN offload auto-sequence is not used. Complete
@@ -2095,14 +2097,15 @@ mixed preamble and a conservative density allowance before consuming PN/SN.
 The actual current T count/byte/airtime limits and peer window bound each batch.
 
 Each original requires both the actual consumed PCI prefix and its own
-matching positive native CCX; out-of-order CCX cannot reorder software receipts.
+matching native CCX; out-of-order CCX cannot reorder software receipts. A CCX that
+reports no ACK ends that frame alone, as in `rtw_tx_report_tx_status`.
 Receipts read the exact retained DMA bodies, not saved host copies. A new
 burst, key publication or control transfer additionally waits for source
 `mac.c::__rtw_mac_flush_prio_queue`'s16-bit reserved/available equality on
 the actual BE and management priority FIFOs selected by `TXDMA_PQ_MAP`.
 The exact C21/C22 queue geometry is independently checked. PCI consumption,
 CCX or ring emptiness alone is insufficient. Invalid counters, changed
-mapping, negative/duplicate reports or a bounded1s drain timeout close and
+mapping, duplicate reports or a bounded1s drain timeout close and
 retain the native allocations. After an acknowledged burst and genuine MAC
 quiet, an actual20-byte compressed BAR at the producer's current next SSN
 uses retained native control DMA and CCX. No returned bitmap is treated as
@@ -2224,11 +2227,12 @@ rewritten. Management, BA controls and raw24 private M2/M4/group-key replies
 stay on their existing non-RTS source descriptors and legacy rate.
 
 Single RTS DATA requests genuine native CCX and requires its exact retained
-DMA bytes plus consumed PCI ownership and positive radio status. It then
+DMA bytes plus consumed PCI ownership. Without a CTS or an ACK the frame is lost
+and the link goes on. It then
 requires the actual source MAC FIFO drain before another DATA/control/key
 publication or threshold change. T's four-buffer path keeps each MPDU's
 same independent CCX/consumed-prefix/FIFO proofs and R's exact source BAR
-mode. A negative/duplicate/corrupt/missing receipt, invalid FIFO, bounded1s
+mode. A duplicate/corrupt/missing receipt, invalid FIFO, bounded1s
 drain timeout, cancellation or current-source loss closes admission while
 retaining every possibly published native allocation. There is no fabricated
 RTS firmware acknowledgement or inferred returned BA bitmap.
@@ -2237,7 +2241,7 @@ Twelve native smokes, six per chip, cover Open/WPA2 kernel DHCP/IP
 over X-on-H/R/T, literal descriptor flags and strict threshold boundaries,
 disable/old assets/unsigned and malformed input/retry, exact source identity
 and prior-peak intersections, absent24Mbps response support, held CCX and
-genuine group-key reply with RTS absent, native FIFO/corrupt/negative/cancel
+genuine group-key reply with RTS absent, a lost frame, native FIFO/corrupt/cancel
 failures, every preceding/X source and current policy loss, and revocation
 between actual batch BDs with retained DMA. Native RTS/CTS execution and physical
 RF/interoperability acceptance still require real firmware/silicon and the
@@ -3841,8 +3845,9 @@ Design points of the USB host interface:
      three queued packets.
    - Completion (`rtw_usb_write_port_tx_complete`): a frame that requested a
      report (SPE_RPT, six-bit `sn << 2` not held by any queued, in-flight or
-     awaiting frame) waits for its CCX C2H (1 s deadline, NACK terminal, as
-     on PCI; acknowledged frames are released in completion order); every other frame completes on the exact-length USB completion
+     awaiting frame) waits for its CCX C2H (1 s deadline; a report
+     without an ACK ends that frame alone, as on PCI; frames are released in
+     completion order); every other frame completes on the exact-length USB completion
      with `radio_acknowledged = false`. Linux's `IEEE80211_TX_STAT_ACK` for
      those is mac80211 bookkeeping, not radio evidence.
    - RX: one persistent 32 KiB bulk-IN receipt; a completed URB is copied,

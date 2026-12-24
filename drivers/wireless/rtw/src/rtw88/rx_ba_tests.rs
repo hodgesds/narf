@@ -893,6 +893,44 @@ pub(super) fn key_epoch<F: Fixture>() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// `rtw_tx_report_tx_status` tells mac80211 that a frame got no ACK, and
+/// mac80211 does nothing about an ADDBA response, a DELBA or a key reply.
+pub(super) fn unacknowledged<F: Fixture>() -> Result<(), &'static str> {
+    let (f, _) = fixture::<F>(true)?;
+    f.controls().nack.store(true, Ordering::Release);
+    agreement(&f, 0, 5, 0, 64, 1)?;
+    f.peer().lock().data_sequence = 1;
+    let (_, wire) = raw(&f, 61)?;
+    f.inject(&wire, 19, 0);
+    f.pump();
+    if !f.received().is_empty() || !f.device().link_up() {
+        return Err("an ADDBA response without an ACK ended its session or the link");
+    }
+    f.controls().nack.store(true, Ordering::Release);
+    f.advance_ms(2);
+    f.pump();
+    if f.controls().nack.load(Ordering::Acquire) || !f.device().link_up() {
+        return Err("a DELBA without an ACK was not sent or ended the link");
+    }
+    f.peer().lock().qos = false;
+    let group = ht::group_rekey(&f)?;
+    f.peer().lock().qos = true;
+    f.controls().nack.store(true, Ordering::Release);
+    f.inject(&group, 19, 0);
+    f.pump();
+    if f.controls().nack.load(Ordering::Acquire) || !f.device().link_up() {
+        return Err("a key reply without an ACK was not sent or ended the link");
+    }
+    agreement(&f, 0, 6, 9, 64, 0)?;
+    f.peer().lock().data_sequence = 9;
+    let (expected, wire) = raw(&f, 62)?;
+    f.inject(&wire, 19, 0);
+    f.pump();
+    if f.received() != vec![expected] {
+        return Err("no new session after control frames without an ACK");
+    }
+    Ok(())
+}
 pub(super) fn pre_m4_denial<F: Fixture>() -> Result<(), &'static str> {
     let f = F::make(true, 255, true, true)?;
     let cap = Cap::bootstrap();
