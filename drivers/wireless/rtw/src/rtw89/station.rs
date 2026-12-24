@@ -578,6 +578,14 @@ enum Kind {
     /// The Null frame of a connection poll (`ieee80211_mgd_probe_ap_send`).
     ConnectionNull,
 }
+/// An LPS sleep as the beacon time sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doze {
+    Awake,
+    Asleep,
+    /// Awake again. The ring may hold the beacon that ended the sleep.
+    Woken,
+}
 /// Association credential, mapped from `SecurityConfig` by the interface.
 pub(super) enum Credential {
     Open,
@@ -779,6 +787,10 @@ pub(super) struct State {
     deadline: u64,
     /// Beacon and connection monitor of the open link.
     monitor: Option<ConnectionMonitor>,
+    /// Where the station is in an LPS sleep, for the beacon time.
+    doze: Doze,
+    /// A beacon ended an LPS sleep of this link: the firmware hands them on.
+    doze_beacons: bool,
     last_now: u64,
     /// `rtw89_track_work` RSSI statistics and dynamic EDCCA.
     track: super::track::Tracker,
@@ -1001,6 +1013,8 @@ impl State {
             mgmt_out: VecDeque::new(),
             deadline: 0,
             monitor: None,
+            doze: Doze::Awake,
+            doze_beacons: false,
             last_now: 0,
             track: super::track::Tracker::default(),
             scanning: false,
@@ -1058,11 +1072,16 @@ impl State {
             && (0..8).all(|tid| !self.originator.holding(tid))
             && !self.sleep_timer_due()
             // Beacons are due, or the AP is being polled
-            // (`ieee80211_powersave_allowed`).
-            && self
-                .monitor
-                .as_ref()
-                .is_none_or(|monitor| !monitor.due(self.environment.now_ms()))
+            // (`ieee80211_powersave_allowed`). A sleeper that never heard a
+            // beacon does not wake up to miss one.
+            && self.monitor.as_ref().is_none_or(|monitor| {
+                let now = self.environment.now_ms();
+                if self.doze == Doze::Asleep && !self.doze_beacons {
+                    !monitor.due_unheard(now)
+                } else {
+                    !monitor.due(now)
+                }
+            })
             && self.security.as_ref().is_none_or(|s| !s.handshake_active())
             && !self.track.due(self.environment.now_ms())
     }
@@ -1113,8 +1132,31 @@ impl State {
         }
         Ok(())
     }
+    /// LPS was entered, or goes on.
+    pub(super) fn sleep_entered(&mut self) {
+        self.doze = Doze::Asleep;
+    }
     pub(super) fn sleep_restored(&mut self) {
         self.track.restored();
+        self.doze = Doze::Woken;
+    }
+    /// The first look into the ring after an LPS sleep. Linux leaves missed
+    /// beacons to the firmware here (`CONNECTION_MONITOR`, set for RTL8852B
+    /// firmware from 0.29.29.7 on). The host cannot see whether a sleeping
+    /// firmware kept beacons to itself, so a sleep counts for the beacon time
+    /// only once a beacon has ended an earlier one. If beacons then stay away
+    /// the access point is asked, and the next sleep has to prove itself anew.
+    fn sleep_seen(&mut self, beacon: bool, now: u64) {
+        self.doze = Doze::Awake;
+        if beacon {
+            self.doze_beacons = true;
+        } else if let Some(monitor) = &mut self.monitor {
+            if !self.doze_beacons {
+                monitor.beacons_unheard(now);
+            } else if monitor.due(now) {
+                self.doze_beacons = false;
+            }
+        }
     }
     pub(super) fn ready(&self) -> bool {
         self.peer().is_some()
@@ -1191,6 +1233,8 @@ impl State {
         self.incoming.clear();
         self.received.clear();
         self.monitor = None;
+        self.doze = Doze::Awake;
+        self.doze_beacons = false;
         self.peer_commit = None;
         // Controller initialization can already own live CH12/RX DMA before
         // the ordinary packet core exists. The adapter closes that same
@@ -2341,6 +2385,7 @@ impl State {
         let now = self.now()?;
         let mut idle = false;
         let six_ghz = self.channel.band() == super::operating_channel_c::Band::Ghz6;
+        let mut beacon = false;
         self.rx_idle = false;
         for _ in 0..RX_POLL_BUDGET {
             // Leave later frames in the ring until this step works off a
@@ -2384,7 +2429,7 @@ impl State {
                     continue;
                 }
                 if let (Some(monitor), Some(ap)) = (&mut self.monitor, ap) {
-                    monitor.frame(frame.bytes(), self.own, ap, six_ghz, now);
+                    beacon |= monitor.frame(frame.bytes(), self.own, ap, six_ghz, now);
                 }
                 let Some(frame) = self.admit_management(frame)? else {
                     continue;
@@ -2431,6 +2476,9 @@ impl State {
             }
         }
         self.rx_idle = idle;
+        if self.doze == Doze::Woken {
+            self.sleep_seen(beacon, now);
+        }
         // A CRC/report descriptor is consumed input, never an RX-idle fence.
         // Inspect all peer loss that was queued at an exact M4 receipt before
         // committing it. Steady traffic may never leave the ring idle.

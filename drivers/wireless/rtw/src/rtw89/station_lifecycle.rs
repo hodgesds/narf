@@ -135,9 +135,12 @@ impl<I: Io> Owner<I> {
             .station_sleep_service(identity, enabled, idle, force, admission)
             .await
             .map_err(station::Error::Native)?;
-        if restored {
-            if let Some(station) = self.station.as_mut() {
+        if let Some(station) = self.station.as_mut() {
+            if restored {
                 station.sleep_restored();
+            }
+            if sleeping {
+                station.sleep_entered();
             }
         }
         Ok(sleeping)

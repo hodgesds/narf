@@ -2121,7 +2121,12 @@ Null frame.
 No poll starts while an announced channel switch waits; the switch restarts
 the monitor. After a quiet switch (`block_tx`) only a beacon ends a poll, as
 Linux drops frames of the stopped queues. LPS is not entered, and is left,
-while the monitor has work (`sleep_idle`). Resume from WoWLAN restarts the
+while the monitor has work (`sleep_idle`). The time in an LPS sleep counts for
+the seven beacons only once a beacon has ended an earlier sleep of the link:
+otherwise the firmware may have kept them to itself, and the beacon time starts
+anew with the wake (`sleep_seen`,
+`smoke_rtw8852b_lps_counts_only_beacons_that_the_firmware_hands_on`). A sleeping
+station whose access point is gone then finds out after 30 s without traffic. Resume from WoWLAN restarts the
 monitor. The firmware beacon filter (`RTW89_FW_FEATURE_BEACON_FILTER`) is
 not used, so the host monitors the beacons. The deadline for the
 association and for a WPA2 rekey stays 5 s and does not depend on beacons.
