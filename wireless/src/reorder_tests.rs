@@ -299,6 +299,18 @@ fn smoke_reorder_repeats_follow_the_retry_bit_and_sequence_control_per_tid() -> 
             return TestResult::Fail("repeat detection differs from ieee80211_rx_h_check_dup");
         }
     }
+    // Three pieces of an A-MSDU that was sent again, then all of them once more.
+    for (last, repeated) in [
+        (false, false),
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+    ] {
+        if repeats.repeated_part(&frame(0x88, 0x0a, 0x20, 5), last) != repeated {
+            return TestResult::Fail("the pieces of one A-MSDU counted as repeats of each other");
+        }
+    }
     let mut group = frame(0x08, 0x0a, 0x11, 0);
     group[4] = 0xff;
     if repeats.repeated(&group) || repeats.repeated(&group[..20]) {

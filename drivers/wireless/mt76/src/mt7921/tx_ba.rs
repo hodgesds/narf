@@ -23,7 +23,8 @@ enum Phase {
 #[derive(Debug)]
 pub(super) struct Agreement {
     phase: Phase,
-    next_dialog: u16,
+    /// The last token used (`ampdu_mlme.dialog_token_allocator`).
+    last_dialog: u8,
     dialog: u8,
     own: [u8; 6],
     peer: [u8; 6],
@@ -50,7 +51,7 @@ impl Default for Agreement {
     fn default() -> Self {
         Self {
             phase: Phase::Fresh,
-            next_dialog: 1,
+            last_dialog: 0,
             dialog: 0,
             own: [0; 6],
             peer: [0; 6],
@@ -81,7 +82,6 @@ impl Agreement {
         matches!(self.phase, Phase::Fresh | Phase::Fallback)
             && !self.published
             && !self.remote
-            && self.next_dialog <= 255
             && self.requests <= MAX_RETRIES
             && (self.requests <= BURST_RETRIES
                 || now.saturating_sub(self.requested_at) >= RETRIES_PERIOD_NS)
@@ -107,24 +107,20 @@ impl Agreement {
         self.amsdu = false;
         true
     }
-    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<bool, Error> {
+    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<(), Error> {
         if self.phase != Phase::Fresh || self.published {
             return Err(Error::Busy);
         }
-        // Do not reuse a dialog while an old native RX can still name it.
-        // Optional BA exhaustion preserves this fresh peer's non-BA path.
-        if self.next_dialog > 255 {
-            self.fallback();
-            return Ok(false);
-        }
-        self.dialog = self.next_dialog as u8;
-        self.next_dialog += 1;
+        // `ieee80211_tx_ba_session_handle_start`: the token is a `u8` that
+        // wraps, so a long connection never runs out of requests.
+        self.last_dialog = self.last_dialog.wrapping_add(1);
+        self.dialog = self.last_dialog;
         self.own = own;
         self.peer = peer;
         self.channel = channel;
         self.phase = Phase::Requested;
         self.remote = true;
-        Ok(true)
+        Ok(())
     }
     pub fn restart(
         &mut self,
@@ -132,16 +128,20 @@ impl Agreement {
         peer: [u8; 6],
         channel: u8,
         ssn: u16,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         if ssn >= 4096 {
             return Err(Error::Bounds);
         }
         if !self.begin_connection() {
             return Err(Error::Busy);
         }
-        let started = self.start(own, peer, channel)?;
+        self.start(own, peer, channel)?;
         self.ssn = ssn;
-        Ok(started)
+        Ok(())
+    }
+    /// The request is out and its answer is still to come.
+    pub fn requested(&self) -> bool {
+        self.phase == Phase::Requested
     }
     pub fn offered(&self) -> bool {
         self.phase == Phase::Offered
@@ -402,8 +402,8 @@ impl Agreement {
     }
 }
 
-/// Per-TID protocol/native-record lifetime. Dialogs are never reused within
-/// a TID even across peer generations; every response also binds its TID.
+/// Per-TID protocol/native-record lifetime. Every response binds its TID, and
+/// each request of a TID has the next dialog token, across peers too.
 #[derive(Debug)]
 pub(super) struct Owner {
     agreements: [Agreement; 8],
@@ -493,7 +493,7 @@ impl Owner {
             .for_each(Agreement::reset_after_quiescence);
     }
     // TID0 adapters retain the original diagnostic/test API.
-    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<bool, Error> {
+    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<(), Error> {
         self.agreements[0].start(own, peer, channel)
     }
     pub fn fallback(&mut self) {

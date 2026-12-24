@@ -245,6 +245,12 @@ impl Repeats {
     /// True if this frame of the peer is a repeat, to be dropped before it is
     /// put in order or looked at. The driver has checked the transmitter.
     pub fn repeated(&mut self, frame: &[u8]) -> bool {
+        self.repeated_part(frame, true)
+    }
+    /// [`Self::repeated`] for one of the pieces into which the device split an
+    /// A-MSDU. Each has the header of the whole, so only the `last` one counts as
+    /// received (`RX_FLAG_AMSDU_MORE`).
+    pub fn repeated_part(&mut self, frame: &[u8], last: bool) -> bool {
         let Some(header) = frame.get(..24) else {
             return false;
         };
@@ -267,7 +273,9 @@ impl Repeats {
         if header[1] & 8 != 0 && self.last[index] == sequence {
             return true;
         }
-        self.last[index] = sequence;
+        if last {
+            self.last[index] = sequence;
+        }
         false
     }
 }

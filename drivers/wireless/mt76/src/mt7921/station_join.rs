@@ -1147,6 +1147,7 @@ impl<B: Backend> Session<B> {
             || !station.control_pending.is_empty()
             || !station.received_msdu.is_empty()
             || !station.tx_fragments.is_empty()
+            || station.transmit_waits()
             || station.wmm_pending.is_some()
             || station.bw_change.is_some()
             || station.ps_wanted != station.ps_applied
@@ -1156,6 +1157,7 @@ impl<B: Backend> Session<B> {
         [
             station.rx_ba.next_deadline(),
             station.tx_ba.next_deadline(),
+            station.transmit_ba_deadline(),
             station.csa.map(|(_, at)| at),
             self.data_pending
                 .oldest_for(station.link)
@@ -1183,6 +1185,7 @@ impl<B: Backend> Session<B> {
                 || !station.control_pending.is_empty()
                 || station.rx_ba.pending(self.backend.now_ns())
                 || station.tx_ba.pending(self.backend.now_ns())
+                || station.transmit_ba_answered(self.backend.now_ns())
                 || station.tx_ba_wanted.is_some()
                 || station
                     .tx_restart
@@ -1295,10 +1298,8 @@ impl<B: Backend> Session<B> {
             .await
     }
     async fn service_keys_in(&mut self, associated: State, restore: State) -> Result<(), Error> {
-        self.service_transmit_ba_restart(associated, restore)
-            .await?;
-        if self.station.tx_ba_wanted.is_some() {
-            alloc::boxed::Box::pin(self.service_transmit_ba_start(associated, restore)).await?;
+        if self.station.transmit_ba_work() {
+            self.service_transmit_ba_work(associated, restore).await?;
         }
         self.service_control_in(associated, restore).await?;
         let State::Associated { info, peer, .. } = associated else {
@@ -1379,7 +1380,7 @@ impl<B: Backend> Session<B> {
                 if security.ptk_installed {
                     frame[1] |= 0x40;
                 }
-                self.send_management(&frame, u16::from(self.station.link.peer()))
+                self.send_action(&frame, u16::from(self.station.link.peer()))
                     .await?;
                 if let Some(tk) = tk {
                     let record = if crate::mt7921::mlo::is_connac3(info) {
@@ -1562,6 +1563,16 @@ impl<B: Backend> Session<B> {
                         }
                     }
                 }
+            }
+            // ieee80211_rx_h_check_dup: the AP missed our ACK and sent the frame
+            // again. RXD4 bits 1:0 are 1 for the last piece of an A-MSDU.
+            if native.frame.get(10..16) == Some(&peer[..])
+                && self
+                    .station
+                    .repeats
+                    .repeated_part(native.frame, native.amsdu <= 1)
+            {
+                continue;
             }
             // Only a Beacon of this associated AP can change its timing.
             if native.ccmp.is_none()
@@ -2080,6 +2091,16 @@ impl<B: Backend> Session<B> {
         self.transmit_management(frame, wcid).await
     }
 
+    /// [`Self::send_management`] for a frame whose status mac80211 ignores, as it
+    /// does for Block Ack actions and key replies: the peer repeats what it
+    /// still needs an answer to.
+    pub(super) async fn send_action(&mut self, frame: &[u8], wcid: u16) -> Result<(), Error> {
+        match self.send_management(frame, wcid).await {
+            Ok(_) | Err(Error::Rejected(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Only callers that just checked their station or one-shot closing
     /// permission may publish. The closing caller never restores a host grant.
     async fn transmit_management(
@@ -2161,7 +2182,7 @@ impl<B: Backend> Session<B> {
         self.cancel_transmit_ba_restart();
         self.scan_packets.clear();
         self.scanning = false;
-        self.station.tx_fragments.clear();
+        self.station.clear_transmit();
         self.station.tx_credit.clear();
         self.close_own_receive_capture();
         self.station.security = None;
@@ -2197,6 +2218,7 @@ impl<B: Backend> Session<B> {
             || !self.station.control_pending.is_empty()
             || self.station.rx_ba.pending(self.backend.now_ns())
             || self.station.tx_ba.pending(self.backend.now_ns())
+            || self.station.transmit_ba_answered(self.backend.now_ns())
             || self
                 .station
                 .security
@@ -2231,12 +2253,8 @@ impl<B: Backend> Session<B> {
             return Err(Error::Busy);
         }
         self.check_station_tx()?;
-        // cfg80211_classify8021d + ieee80211_downgrade_queue: QoS stations
-        // transmit on the frame's user priority/AC; non-QoS uses TID 0.
-        let tid = self.station.wmm.map_or(0, |wmm| {
-            narf_wireless::wmm::station_tx_priority(frame, wmm.acm())
-        });
-        if self.restart_blocks(tid) {
+        let tid = self.station.data_tid(frame);
+        if self.restart_blocks(tid) || self.station.transmit_ba_asks(tid) {
             return Err(Error::Busy);
         }
         if self.wants_transmit_ba(tid) {
@@ -2464,11 +2482,18 @@ impl<B: Backend> Session<B> {
         self.adopt_identical_policy();
         let epoch = self.receive_epoch;
         let ready = !self.p2p_rf_busy() && !self.station.csa_block_tx && self.poll_data_tx()?;
-        let transmitted = if let Some(frame) = tx.filter(|_| ready) {
-            self.start_ethernet(frame)?;
-            true
-        } else {
-            false
+        let mut again = ready && !self.send_waiting()?;
+        let transmitted = match tx.filter(|_| ready) {
+            None => false,
+            Some(frame) => {
+                let sent = match self.station.hold_transmit(frame) {
+                    Some(true) => true,
+                    Some(false) => self.offer_ethernet(frame)?,
+                    None => false,
+                };
+                again |= !sent;
+                sent
+            }
         };
         let mut received = Vec::new();
         for _ in 0..RX_POLL_BUDGET {
@@ -2492,10 +2517,34 @@ impl<B: Backend> Session<B> {
         }
         Ok(super::PacketStep {
             transmitted,
+            again: again || self.keys_pending(),
             received,
             link: Some(self.station.link_stats),
             receive_epoch: epoch,
         })
+    }
+    /// [`Self::start_ethernet`]. False: the frame has to wait, but what is
+    /// received does not.
+    fn offer_ethernet(&mut self, frame: &[u8]) -> Result<bool, Error> {
+        match self.start_ethernet(frame) {
+            Ok(()) => Ok(true),
+            Err(Error::Busy) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    /// Send the frames that waited for an ADDBA answer, ahead of the later ones
+    /// of their TID. False: some of them still wait.
+    fn send_waiting(&mut self) -> Result<bool, Error> {
+        while self.station.transmit_waits() {
+            let Some(frame) = self.station.tx_ba_waiting.pop_front() else {
+                break;
+            };
+            if !self.offer_ethernet(&frame)? {
+                self.station.tx_ba_waiting.push_front(frame);
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// One mac80211 MLME frame exchange (`ieee80211_auth` /
@@ -2885,8 +2934,8 @@ impl<B: Backend> Session<B> {
         }
         self.renew_receive_epoch()?;
         self.station.used_tids = 0;
-        self.station.tx_ba_wanted = None;
         self.station.tx_ba_failed = None;
+        self.station.repeats = narf_wireless::reorder::Repeats::default();
 
         self.station.management_rate = plan.management_rate();
         // Discard idle receive preparation. Any HT activation below must be
@@ -2898,7 +2947,7 @@ impl<B: Backend> Session<B> {
         self.station.eht_profile = None;
         self.station.ap_phy = None;
         self.station.control_pending.clear();
-        self.station.tx_fragments.clear();
+        self.station.clear_transmit();
         self.station.received_msdu.clear();
         self.station.demuxed.clear();
         self.station.tx_credit.clear();
@@ -3861,7 +3910,7 @@ impl<B: Backend> Session<B> {
         self.station.eht_profile.take();
         self.station.ap_phy = None;
         self.station.control_pending.clear();
-        self.station.tx_fragments.clear();
+        self.station.clear_transmit();
         self.station.received_msdu.clear();
         self.station.demuxed.clear();
         self.station.tx_credit.clear();
@@ -3992,7 +4041,7 @@ impl<B: Backend> Session<B> {
             self.station.rx_ba.fence();
             self.station.tx_ba.fence();
             self.station.control_pending.clear();
-            self.station.tx_fragments.clear();
+            self.station.clear_transmit();
             self.clear_aggregate_receive();
             let stage = match self.state {
                 State::Running(stage) | State::Failed { stage, .. } => stage,
@@ -4154,7 +4203,7 @@ impl<B: Backend> Session<B> {
                 let Some(frame) = self.station.control_pending.pop_front() else {
                     break;
                 };
-                self.send_management(&frame, u16::from(self.station.link.peer()))
+                self.send_action(&frame, u16::from(self.station.link.peer()))
                     .await?;
             }
             self.check_station_tx()
@@ -4183,7 +4232,7 @@ impl<B: Backend> Session<B> {
             self.station.rx_ba.fence();
             self.station.tx_ba.fence();
             self.station.control_pending.clear();
-            self.station.tx_fragments.clear();
+            self.station.clear_transmit();
             self.station.received_msdu.clear();
             self.state = State::Failed {
                 stage: Stage::StaRecord,

@@ -3,8 +3,9 @@
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
 
 //! Completed originator protocol/control before native aggregate eligibility.
-use super::{station::Command, Backend, Error, Session, Stage, State};
-use alloc::{collections::VecDeque, vec::Vec};
+use super::{station::Command, Backend, Error, Session, Stage, State, StationLink};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use core::{future::Future, pin::Pin};
 
 /// Ethernet frames received while an originator setup polls the RX path,
 /// with the receive epoch each was decoded under.
@@ -13,24 +14,98 @@ pub(super) type Held = VecDeque<(u64, Vec<u8>)>;
 /// frame beyond it is dropped, as an overflowing socket queue would.
 const HELD: usize = 512;
 
+/// `ADDBA_RESP_INTERVAL` (HZ).
+const ANSWER_NS: u64 = 1_000_000_000;
+/// Frames of a TID kept while its answer is awaited. With more, the next one
+/// stays with its sender, and the other TIDs behind it.
+const WAITING: usize = 256;
+
+/// An ADDBA request that waits for its answer. mac80211 stops the queue of its
+/// TID meanwhile (`ieee80211_agg_stop_txq`), but no other TID, and it goes on
+/// with all that is received.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Asked {
+    tid: u8,
+    since: u64,
+}
+impl StationLink {
+    /// The wait for the answer is over: it is there, it did not come in time
+    /// (`sta_addba_resp_timer_expired`), or a key exchange ends it.
+    pub(super) fn transmit_ba_answered(&self, now: u64) -> bool {
+        self.tx_ba_asked.is_some_and(|asked| {
+            now.saturating_sub(asked.since) >= ANSWER_NS
+                || self
+                    .tx_ba
+                    .get(asked.tid)
+                    .is_ok_and(|agreement| !agreement.requested())
+                || self
+                    .security
+                    .as_ref()
+                    .is_some_and(|security| security.has_pending())
+        })
+    }
+    pub(super) fn transmit_ba_deadline(&self) -> Option<u64> {
+        self.tx_ba_asked
+            .map(|asked| asked.since.saturating_add(ANSWER_NS))
+    }
+    /// Frames that waited for an answer can go out now.
+    pub(super) fn transmit_waits(&self) -> bool {
+        self.tx_ba_asked.is_none() && !self.tx_ba_waiting.is_empty()
+    }
+    /// An uplink session has control work, or may have soon.
+    pub(super) fn transmit_ba_work(&self) -> bool {
+        self.tx_ba_asked.is_some() || self.tx_ba_wanted.is_some() || self.tx_restart.is_some()
+    }
+    /// `tid` waits for the answer to its request.
+    pub(super) fn transmit_ba_asks(&self, tid: u8) -> bool {
+        self.tx_ba_asked.is_some_and(|asked| asked.tid == tid)
+    }
+    /// Drop what is still to be sent to the peer.
+    pub(super) fn clear_transmit(&mut self) {
+        self.tx_fragments.clear();
+        self.tx_ba_waiting.clear();
+        self.tx_ba_wanted = None;
+        self.tx_ba_asked = None;
+    }
+    /// cfg80211_classify8021d + ieee80211_downgrade_queue: QoS stations
+    /// transmit on the frame's user priority/AC; non-QoS uses TID 0.
+    pub(super) fn data_tid(&self, frame: &[u8]) -> u8 {
+        self.wmm.map_or(0, |wmm| {
+            narf_wireless::wmm::station_tx_priority(frame, wmm.acm())
+        })
+    }
+    /// Keep `frame` if its TID waits for an answer, or still has frames that
+    /// waited for one. False: it does not. `None`: there is no room.
+    pub(super) fn hold_transmit(&mut self, frame: &[u8]) -> Option<bool> {
+        if !(14..=1514).contains(&frame.len()) {
+            return Some(false);
+        }
+        let tid = self.data_tid(frame);
+        let waits = match (self.tx_ba_asked, self.tx_ba_waiting.front()) {
+            (Some(asked), _) => asked.tid == tid,
+            (None, Some(first)) => self.data_tid(first) == tid,
+            (None, None) => false,
+        };
+        if !waits {
+            return Some(false);
+        }
+        (self.tx_ba_waiting.len() < WAITING).then(|| {
+            self.tx_ba_waiting.push_back(frame.to_vec());
+            true
+        })
+    }
+}
 impl<B: Backend> Session<B> {
     /// First fresh-peer TID0 agreement only. Existing QoS sequence state is
     /// never guessed or reset by a midstream retry of this entry point.
     pub(super) async fn negotiate_transmit_ba(&mut self) -> Result<bool, Error> {
         self.negotiate_transmit_ba_tid(0).await
     }
-    /// A separate immediate agreement for each admitted QoS TID. A TID
-    /// whose hardware sequence has already advanced is still refused.
-    pub(super) async fn negotiate_transmit_ba_tid(&mut self, tid: u8) -> Result<bool, Error> {
-        let associated = self.state;
-        self.negotiate_transmit_ba_tid_at(associated, associated, tid, None)
-            .await
-    }
-    /// `ssn` exists only after the retained native sample owner completed.
-    pub(super) async fn negotiate_transmit_ba_tid_at(
+    /// The checks of `ieee80211_start_tx_ba_session`, and the request's state.
+    /// False: this association has no sessions.
+    fn prepare_transmit_ba(
         &mut self,
         associated: State,
-        restore: State,
         tid: u8,
         ssn: Option<u16>,
     ) -> Result<bool, Error> {
@@ -56,103 +131,183 @@ impl<B: Backend> Session<B> {
             return Err(Error::Busy);
         }
         self.check_station_tx()?;
-        let started = match ssn {
-            Some(ssn) => self.station.tx_ba.get_mut(tid)?.restart(
-                info.capabilities.mac,
-                peer,
-                channel,
-                ssn,
-            )?,
-            None => self
-                .station
-                .tx_ba
-                .get_mut(tid)?
-                .start(info.capabilities.mac, peer, channel)?,
-        };
-        if !started {
+        let now = self.backend.now_ns();
+        let own = info.capabilities.mac;
+        let agreement = self.station.tx_ba.get_mut(tid)?;
+        match ssn {
+            Some(ssn) => agreement.restart(own, peer, channel, ssn)?,
+            None => agreement.start(own, peer, channel)?,
+        }
+        agreement.count_request(now);
+        agreement.set_uni(crate::mt7921::mlo::is_connac3(info));
+        Ok(true)
+    }
+    async fn send_transmit_ba_request(&mut self, tid: u8) -> Result<(), Error> {
+        let request = self.station.tx_ba.get(tid)?.request();
+        let peer = u16::from(self.station.link.peer());
+        self.send_action(&request, peer).await
+    }
+    /// `ieee80211_agg_tx_operational` for an accepted request: the native
+    /// records, then the session. Otherwise end the request. True: started.
+    async fn confirm_transmit_ba(
+        &mut self,
+        associated: State,
+        tid: u8,
+        held: &mut Held,
+    ) -> Result<bool, Error> {
+        if !self.station.tx_ba.get(tid)?.offered() {
+            self.retire_transmit_ba_tid(tid, true).await?;
             return Ok(false);
         }
-        let now = self.backend.now_ns();
-        self.station.tx_ba.get_mut(tid)?.count_request(now);
+        self.station.tx_ba.get_mut(tid)?.configuring(); // retain uncertainty before first native wait.
+        for record in self
+            .station
+            .tx_ba
+            .get(tid)?
+            .records(self.station.link, true)?
+        {
+            self.exchange_station(Command::Unified { id: 3 }, &record)
+                .await?;
+        }
         self.station
             .tx_ba
             .get_mut(tid)?
-            .set_uni(crate::mt7921::mlo::is_connac3(info));
+            .activate(self.backend.now_ns())?;
+        // Control waits may have collected a later peer close, DELBA or
+        // key challenge. Process those before handing packets to firmware.
+        self.poll_originator_frames(associated, held)?;
+        if self.station.tx_ba.get(tid)?.pending(self.backend.now_ns())
+            || self
+                .station
+                .security
+                .as_ref()
+                .is_some_and(|s| s.has_pending())
+        {
+            self.retire_transmit_ba_tid(tid, true).await?;
+            return Ok(false);
+        }
+        self.check_station_tx()?;
+        Ok(true)
+    }
+    /// A separate immediate agreement for each admitted QoS TID. A TID
+    /// whose hardware sequence has already advanced is still refused. This
+    /// explicit call waits for the answer; traffic starts sessions without
+    /// (`service_transmit_ba_start`).
+    pub(super) async fn negotiate_transmit_ba_tid(&mut self, tid: u8) -> Result<bool, Error> {
+        let associated = self.state;
+        if !self.prepare_transmit_ba(associated, tid, None)? {
+            return Ok(false);
+        }
         self.stage(Stage::StaRecord);
         let mut held = Held::new();
         let result = async {
-            self.send_management(
-                &self.station.tx_ba.get(tid)?.request(),
-                u16::from(self.station.link.peer()),
-            )
-            .await?;
+            self.send_transmit_ba_request(tid).await?;
             let started = self.backend.now_ns();
             for _ in 0..2500 {
                 self.check_station_tx()?;
                 self.poll_originator_frames(associated, &mut held)?;
-                if self
+                let rekey = self
                     .station
                     .security
                     .as_ref()
-                    .is_some_and(|s| s.has_pending())
-                {
-                    self.station.tx_ba.get_mut(tid)?.abandon();
+                    .is_some_and(|s| s.has_pending());
+                let agreement = self.station.tx_ba.get_mut(tid)?;
+                if rekey {
+                    agreement.abandon();
+                }
+                if agreement.offered() || agreement.abandoned() {
                     break;
                 }
-                if self.station.tx_ba.get(tid)?.offered()
-                    || self.station.tx_ba.get(tid)?.abandoned()
-                {
-                    break;
-                }
-                if self.backend.now_ns().saturating_sub(started) >= 1_000_000_000 {
-                    self.station.tx_ba.get_mut(tid)?.abandon();
+                if self.backend.now_ns().saturating_sub(started) >= ANSWER_NS {
                     break;
                 }
                 crate::platform::yield_now().await;
             }
-            if !self.station.tx_ba.get(tid)?.offered() {
-                self.retire_transmit_ba_tid(tid, true).await?;
-                return Ok(false);
-            }
-            self.station.tx_ba.get_mut(tid)?.configuring(); // retain uncertainty before first native wait.
-            for record in self
-                .station
-                .tx_ba
-                .get(tid)?
-                .records(self.station.link, true)?
-            {
-                self.exchange_station(Command::Unified { id: 3 }, &record)
-                    .await?;
-            }
-            self.station
-                .tx_ba
-                .get_mut(tid)?
-                .activate(self.backend.now_ns())?;
-            // Control waits may have collected a later peer close, DELBA or
-            // key challenge. Process those before handing packets to firmware.
-            self.poll_originator_frames(associated, &mut held)?;
-            if self.station.tx_ba.get(tid)?.pending(self.backend.now_ns())
-                || self
-                    .station
-                    .security
-                    .as_ref()
-                    .is_some_and(|s| s.has_pending())
-            {
-                self.retire_transmit_ba_tid(tid, true).await?;
-                return Ok(false);
-            }
-            self.check_station_tx()?;
-            Ok(true)
+            self.confirm_transmit_ba(associated, tid, &mut held).await
         }
         .await;
         match result {
             Ok(active) => {
-                self.state = restore;
+                self.state = associated;
                 self.deliver_originator_frames(associated, held)?;
                 Ok(active)
             }
             Err(error) => Err(self.fail_data(error)),
         }
+    }
+    /// Send a request and leave: as in mac80211, the answer, or its absence, is
+    /// work of its own (`service_transmit_ba_answer`).
+    pub(super) async fn ask_transmit_ba(
+        &mut self,
+        associated: State,
+        restore: State,
+        tid: u8,
+        ssn: u16,
+    ) -> Result<(), Error> {
+        if !self.prepare_transmit_ba(associated, tid, Some(ssn))? {
+            return Ok(());
+        }
+        self.stage(Stage::StaRecord);
+        if let Err(error) = self.send_transmit_ba_request(tid).await {
+            return Err(self.fail_data(error));
+        }
+        self.station.tx_ba_asked = Some(Asked {
+            tid,
+            since: self.backend.now_ns(),
+        });
+        self.state = restore;
+        Ok(())
+    }
+    /// Start the session whose answer came, or end the request that got none.
+    async fn service_transmit_ba_answer(
+        &mut self,
+        associated: State,
+        restore: State,
+    ) -> Result<(), Error> {
+        if self.station.peer_lost
+            || !self.data_pending.is_empty()
+            || !self.station.transmit_ba_answered(self.backend.now_ns())
+        {
+            return Ok(());
+        }
+        let Some(Asked { tid, .. }) = self.station.tx_ba_asked.take() else {
+            return Ok(());
+        };
+        if self
+            .station
+            .security
+            .as_ref()
+            .is_some_and(|security| security.has_pending())
+        {
+            self.station.tx_ba.get_mut(tid)?.abandon();
+        }
+        self.stage(Stage::StaRecord);
+        let mut held = Held::new();
+        match self.confirm_transmit_ba(associated, tid, &mut held).await {
+            Ok(active) => {
+                if !active {
+                    self.station.tx_ba_failed = Some(tid);
+                }
+                self.state = restore;
+                self.deliver_originator_frames(associated, held)
+            }
+            Err(error) => Err(self.fail_data(error)),
+        }
+    }
+    /// The control work of uplink sessions that traffic starts. It is boxed
+    /// here, so that the pass that runs it holds only a pointer.
+    #[inline(never)]
+    pub(super) fn service_transmit_ba_work(
+        &mut self,
+        associated: State,
+        restore: State,
+    ) -> Pin<Box<impl Future<Output = Result<(), Error>> + '_>> {
+        Box::pin(async move {
+            self.service_transmit_ba_answer(associated, restore).await?;
+            self.service_transmit_ba_restart(associated, restore)
+                .await?;
+            self.service_transmit_ba_start(associated, restore).await
+        })
     }
     /// Run the station RX path while an originator setup waits. Its
     /// Ethernet frames are held in `held`, not dropped: their sequence/PN
@@ -215,12 +370,19 @@ impl<B: Backend> Session<B> {
         result
     }
     /// Whether `tid` should ask for a session before its next frame goes out
-    /// (`mt76_connac2_tx_check_aggr`).
+    /// (`mt76_connac2_tx_check_aggr`). One TID asks at a time; the others go on
+    /// without a session until then.
     pub(super) fn wants_transmit_ba(&self, tid: u8) -> bool {
         self.station.tx_ba_on_traffic
             && self.station.ht20_profile.is_some()
             && self.station.wmm.is_some()
             && self.station.tx_restart.is_none()
+            && self.station.tx_ba_asked.is_none()
+            && self
+                .station
+                .tx_ba_waiting
+                .front()
+                .is_none_or(|frame| self.station.data_tid(frame) == tid)
             && self.station.tx_ba_failed != Some(tid)
             && self
                 .station
@@ -228,10 +390,8 @@ impl<B: Backend> Session<B> {
                 .get(tid)
                 .is_ok_and(|agreement| agreement.may_request(self.backend.now_ns()))
     }
-    /// Ask for the session that a waiting frame wants. mac80211 keeps the
-    /// frames of the TID in `tid_tx->pending` until the answer or
-    /// `ADDBA_RESP_INTERVAL` (1 s); here the frame stays with its sender.
-    pub(super) async fn service_transmit_ba_start(
+    /// Ask for the session that a waiting frame wants.
+    async fn service_transmit_ba_start(
         &mut self,
         associated: State,
         restore: State,
@@ -240,18 +400,16 @@ impl<B: Backend> Session<B> {
         let Some(tid) = self.station.tx_ba_wanted.take() else {
             return Ok(());
         };
-        if associated != restore || !self.data_pending.is_empty() || self.data_controls_pending() {
+        if associated != restore
+            || self.station.tx_ba_asked.is_some()
+            || !self.data_pending.is_empty()
+            || self.data_controls_pending()
+        {
             return Ok(());
         }
         if self.station.used_tids & (1 << tid) == 0 {
             // The hardware sequence of an unused TID starts at 0.
-            let active = self
-                .negotiate_transmit_ba_tid_at(associated, restore, tid, Some(0))
-                .await?;
-            if !active {
-                self.station.tx_ba_failed = Some(tid);
-            }
-            return Ok(());
+            return self.ask_transmit_ba(associated, restore, tid, 0).await;
         }
         match self.request_transmit_ba_restart_tid(tid).await {
             Err(Error::Busy) => Ok(()),
@@ -305,11 +463,9 @@ impl<B: Backend> Session<B> {
             }
         }
         if self.station.tx_ba.get(tid)?.notify() && self.station.tx_ba.get(tid)?.remote() {
-            self.send_management(
-                &self.station.tx_ba.get(tid)?.delba(),
-                u16::from(self.station.link.peer()),
-            )
-            .await?;
+            let delba = self.station.tx_ba.get(tid)?.delba();
+            let peer = u16::from(self.station.link.peer());
+            self.send_action(&delba, peer).await?;
         }
         self.station.tx_ba.get_mut(tid)?.fallback();
         Ok(())

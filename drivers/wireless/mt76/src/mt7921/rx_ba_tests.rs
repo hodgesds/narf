@@ -372,6 +372,75 @@ kernel_test_in!(
     mt76_rx_ba_compressed_bar_hole_timeout_and_far_window_advance
 );
 
+/// `ieee80211_rx_h_check_dup`: what the AP sends again because it missed our ACK
+/// counts once, data and actions alike.
+fn repeats() -> Result<(), &'static str> {
+    let mut session = joined(6, false, false)?;
+    // The Retry bit of the frame behind a receive descriptor of 24 bytes.
+    let again = |packet: &[u8]| {
+        let mut packet = packet.to_vec();
+        packet[25] |= 8;
+        packet
+    };
+    let first = data(0, 7, None, 8);
+    for (packet, delivered) in [(first.clone(), true), (again(&first), false)] {
+        session.backend.packets.push_back(packet);
+        let frame = session
+            .receive_ethernet()
+            .map_err(|_| "receive of repeated data")?;
+        if frame.is_some() != delivered {
+            return Err("a repeated data frame was delivered twice or lost");
+        }
+    }
+    establish(&mut session, 0, 8, 0)?;
+    // The request of `establish`. Looked at once more, it would be declined.
+    let request = request_packet(0, 8, 32, 0, 6);
+    session.backend.packets.push_back(again(&request));
+    if session.receive_ethernet() != Ok(None) || !session.station.control_pending.is_empty() {
+        return Err("a repeated ADDBA request was answered twice");
+    }
+    session.backend.packets.push_back(data(0, 8, None, 9));
+    if !matches!(session.receive_ethernet(), Ok(Some(_))) {
+        return Err("the frame after a repeat was lost");
+    }
+    Ok(())
+}
+/// mac80211 never looks at the TX status of an ADDBA response or a DELBA: the AP
+/// asks again for what it still needs.
+fn unacknowledged() -> Result<(), &'static str> {
+    let mut session = joined(6, false, false)?;
+    session.backend.completion_status = 1;
+    establish(&mut session, 0, 8, 0)?;
+    let before = session.backend.frames.len();
+    session.backend.packets.push_back(bar(3, 5));
+    if session.receive_ethernet() != Ok(None) {
+        return Err("a BAR was delivered as data");
+    }
+    run(session.service_keys()).map_err(|_| "DELBA without an ACK")?;
+    let frames = &session.backend.frames[before..];
+    if frames.len() != 1
+        || frames[0].1.get(24..30) != Some(&[3, 2, 0, 0x30, 38, 0][..])
+        || !session.station.rx_ba.active(0)
+        || !matches!(session.state, State::Associated { .. })
+    {
+        return Err("a control frame without an ACK ended its session or the link");
+    }
+    Ok(())
+}
+fn mt76_rx_ba_unacknowledged_control_frames_keep_the_link() -> TestResult {
+    unacknowledged().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/rx_ba",
+    mt76_rx_ba_unacknowledged_control_frames_keep_the_link
+);
+fn mt76_rx_repeated_frames_count_once() -> TestResult {
+    repeats().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/rx_ba",
+    mt76_rx_repeated_frames_count_once
+);
 /// mac80211 agg-rx.c:355-375: the same dialog token on a TID with a valid
 /// session is an "updated AddBA Req". With SUPPORTS_REORDERING_BUFFER (mt76)
 /// there is no `tid_rx`, so it is answered REQUEST_DECLINED (37) and the

@@ -459,26 +459,23 @@ fn close() -> Result<(), &'static str> {
     {
         return Err("midstream hardware sequence was guessed or reset");
     }
-    let mut exhausted = joined(6, false, false)?;
-    for _ in 0..255 {
-        if !exhausted.station.tx_ba.begin_connection()
-            || exhausted.station.tx_ba.start(OWN, AP, 6) != Ok(true)
-        {
-            return Err("bounded native dialog inventory fixture");
+    // The dialog token is a `u8` that wraps (`dialog_token_allocator`), so a long
+    // connection goes on starting sessions.
+    let mut old = joined(6, false, false)?;
+    for _ in 0..256 {
+        if !old.station.tx_ba.begin_connection() || old.station.tx_ba.start(OWN, AP, 6) != Ok(()) {
+            return Err("a used token kept a request back");
         }
-        exhausted.station.tx_ba.fallback();
+        old.station.tx_ba.fallback();
     }
-    if !exhausted.station.tx_ba.begin_connection() {
-        return Err("clean exhausted-dialog peer fixture");
+    if !old.station.tx_ba.begin_connection() {
+        return Err("peer after 256 requests");
     }
-    let before = exhausted.backend.frames.len();
-    if run(exhausted.negotiate_transmit_ba()) != Ok(false)
-        || exhausted.backend.frames.len() != before
-        || !matches!(exhausted.state, State::Associated { .. })
-    {
-        return Err("dialog exhaustion reused an old token or broke fresh non-BA association");
+    let before = old.backend.frames.len();
+    establish(&mut old)?;
+    if old.backend.frames[before].1.get(24..27) != Some(&[3, 0, 1][..]) {
+        return Err("the token after 255 and 0 is not 1");
     }
-    run(exhausted.send_ethernet(&frame(0))).map_err(|_| "exhausted-dialog non-BA data")?;
     Ok(())
 }
 fn mt76_tx_ba_native_close_precedes_keys_and_midstream_sequence_is_not_guessed() -> TestResult {

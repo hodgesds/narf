@@ -162,7 +162,7 @@ impl<B: Backend> Session<B> {
                         self.exchange_station(Command::Unified { id: 3 }, &record)
                             .await?;
                     }
-                    self.send_management(&request.response(own, peer), peer_wcid)
+                    self.send_action(&request.response(own, peer), peer_wcid)
                         .await?;
                     self.check_station_tx()?;
                     if !self.station.rx_ba.activate(tid, epoch) {
@@ -206,7 +206,7 @@ impl<B: Backend> Session<B> {
             }
             self.station.rx_ba.finish_stop(tid, epoch);
             let delba = request.delba_reason(own, peer, WLAN_REASON_QSTA_LEAVE_QBSS);
-            self.send_management(&delba, u16::from(link.peer())).await?;
+            self.send_action(&delba, u16::from(link.peer())).await?;
         }
         Ok(())
     }

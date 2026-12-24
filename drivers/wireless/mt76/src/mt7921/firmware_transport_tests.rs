@@ -1251,8 +1251,7 @@ impl Backend for Model {
                 } else if frame[24..26] == [3, 0] {
                     let parameters = u16::from_le_bytes([frame[27], frame[28]]);
                     let tid = (parameters >> 2) & 15;
-                    if frame[26] == 0
-                        || tid >= 8
+                    if tid >= 8
                         || parameters & !0x3c != 0x1003
                         || frame[29..31] != [0; 2]
                         || frame[31] & 15 != 0
