@@ -12209,18 +12209,24 @@ fn try_steal_counted_mode(
             dispatchable += 1;
             // RT tasks are exempt from the cache-hot window
             // ([`migration_hot_for`]); a stalled victim lifts it for all.
-            if !mode.admits(slot)
-                || (!stalled && migration_hot_for(slot, now, migration_cost))
-                || pull.is_some_and(|pull| pull.refuses(slot))
-            {
+            if !mode.admits(slot) || (!stalled && migration_hot_for(slot, now, migration_cost)) {
+                continue;
+            }
+            let allowed = || {
+                let meta = crate::policy::TaskMeta::from_slot_at(slot, now);
+                strategy.allow_steal(thief, &meta)
+            };
+            // Only what this CPU may take can be kept from it: a refusal uses up
+            // the time that the task may be held, and has an idle CPU woken.
+            let left = pull.map(|pull| allowed() && !pull.refuses(slot));
+            if left == Some(false) {
                 continue;
             }
             let key = steal_key(slot, eligibility, victim);
             if pos.is_some_and(|(_, best)| !steal_better(key, best)) {
                 continue;
             }
-            let meta = crate::policy::TaskMeta::from_slot_at(slot, now);
-            if strategy.allow_steal(thief, &meta) {
+            if left.unwrap_or_else(allowed) {
                 pos = Some((index, key));
             }
         }
@@ -12228,6 +12234,9 @@ fn try_steal_counted_mode(
         ready_dispatchable = Some(dispatchable);
         ready_runnable = dispatchable + usize::from(victim_running || stalled);
         if !victim_has_stealable_surplus(victim_running || stalled, dispatchable) {
+            if let Some(pull) = pull {
+                pull.forget_refused();
+            }
             return None;
         }
         match pos {
@@ -12477,8 +12486,8 @@ fn try_steal_staged(
         let eligibility = user_policy::budget_view(slot, now).eligibility;
         if eligibility == BudgetEligibility::Throttled
             || (!stalled && migration_hot_for(slot, now, migration_cost))
-            || pull.is_some_and(|pull| pull.refuses(slot))
             || !strategy.allow_steal(thief, &crate::policy::TaskMeta::from_slot_at(slot, now))
+            || pull.is_some_and(|pull| pull.refuses(slot))
         {
             return None;
         }
@@ -12562,6 +12571,9 @@ fn try_steal_staged(
                 .saturating_add(real)
                 .saturating_add(woken.saturating_sub(count));
             if !floor_allows(runnable) {
+                if let Some(pull) = pull {
+                    pull.forget_refused();
+                }
                 return (false, None);
             }
             let taken = candidate

@@ -312,6 +312,10 @@ fn smoke_cache_aware_never_queues_beside_idle_cpus() -> TestResult {
     if !one_idle.holds(CpuMask::FULL, &held) || one_idle.left_to.get() != CpuMask::single(3) {
         return TestResult::Fail("the thread was not left to the idle CPU of its cache");
     }
+    one_idle.forget_refused();
+    if !one_idle.left_to.get().is_empty() {
+        return TestResult::Fail("a CPU is woken for a task that its CPU keeps");
+    }
     if !pull(9, 0b1000).holds(CpuMask::FULL, &held) {
         return TestResult::Fail("the thread was given up too early");
     }

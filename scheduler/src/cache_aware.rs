@@ -660,8 +660,9 @@ impl Pull {
         })
     }
 
-    /// `migrate_degrades_llc`: whether the queued task `slot` stays with its
-    /// cache. The caller holds the lock of the queue that `slot` is in.
+    /// `migrate_degrades_llc`: whether the queued task `slot`, which the CPU that
+    /// looks for work may otherwise take, stays with its cache. The caller holds
+    /// the lock of the queue that `slot` is in.
     ///
     /// Only while another CPU of that cache is idle and may run the task, and
     /// not for long ([`may_hold`]): no task waits on one cache while only CPUs
@@ -723,6 +724,11 @@ impl Pull {
         });
         self.idle.set(Some(idle));
         idle
+    }
+
+    /// `src` keeps its last runnable task, so no CPU is to be woken for it.
+    pub(crate) fn forget_refused(&self) {
+        self.left_to.set(CpuMask::EMPTY);
     }
 
     /// After the attempt, without a lock of `src`: wake an idle CPU for the task
