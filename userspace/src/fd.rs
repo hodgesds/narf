@@ -259,7 +259,7 @@ impl Drop for OpenFileDescription {
             if flags & O_PATH == 0 {
                 let accmode = flags & O_ACCMODE;
                 let writable = accmode == O_WRONLY || accmode == O_RDWR;
-                crate::mqueue::notify_close(&name.path, writable, name.is_dir);
+                crate::mqueue::notify_close(&name, writable);
             }
         }
     }
@@ -1365,6 +1365,7 @@ fn fresh_table() -> FdTable {
                 names::OpenedOn::default(),
                 false,
                 false,
+                console.inode_key(),
             );
         }
     }
@@ -2495,6 +2496,9 @@ pub(crate) fn filp_close(task: u64, file: ClosedFile) -> Result<(), FsError> {
 /// [`close_files`] for a task that ended without a stack to sleep on, dropped
 /// by the executor. A file whose filesystem has to be told is closed by a
 /// kernel task, as `fput` hands one to `delayed_fput` there.
+///
+/// It may run on any CPU: it does what [`close_files`] does in a system call or
+/// an exit, on whichever CPU that is, and nobody else has the list.
 fn close_files_deferred(task: u64, closed: Vec<ClosedFile>) {
     let (flush, plain): (Vec<_>, Vec<_>) = closed
         .into_iter()
@@ -2506,13 +2510,16 @@ fn close_files_deferred(task: u64, closed: Vec<ClosedFile>) {
     if flush.is_empty() {
         return;
     }
-    let _ = narf_scheduler::spawn(async move {
-        for file in flush {
-            let _ = file.ops.flush(file.owner).await;
-            release_closed(task, file);
-        }
-        crate::socket::collect_if_needed();
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            for file in flush {
+                let _ = file.ops.flush(file.owner).await;
+                release_closed(task, file);
+            }
+            crate::socket::collect_if_needed();
+        },
+        narf_scheduler::TaskSpec::kernel_any(),
+    );
 }
 
 /// `filp_flush` after `->flush`, and `fput`.
@@ -2713,8 +2720,10 @@ pub fn close_cloexec(task_id: u64) -> usize {
 
 /// `exit_files`: drop `task_id`'s use of its table, and with the last one close
 /// every file in it. This can block in a filesystem, so the exiting task calls
-/// it on its own stack, before its parent can see it as a zombie.
+/// it on its own stack, before its parent can see it as a zombie. A wait that
+/// the task's death cut short lets go of its files first.
 pub fn detach(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files);
     }
@@ -2723,6 +2732,7 @@ pub fn detach(task_id: u64) {
 /// [`detach`] for a task that has no stack of its own any more. Nothing is left
 /// to do for one that went through its own exit.
 pub(crate) fn detach_dropped(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files_deferred);
     }

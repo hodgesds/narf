@@ -132,6 +132,7 @@ pub mod pipe_queue;
 pub mod posix_acl;
 pub mod procfs;
 pub mod propagation;
+mod pstore;
 pub mod root_bootlog;
 pub mod root_mount;
 pub mod root_selector;
@@ -464,21 +465,38 @@ pub struct FsMappingRange {
 /// when a task enters or leaves a cgroup, and systemd watches it with
 /// `inotify_add_watch(..., IN_MODIFY)` to learn a service's cgroup has
 /// settled. With no event, `Type=forking` start jobs never complete.
-static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
+static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<ModifyNotifier>> = IrqSafeSpinLock::new(None);
+
+/// A file that the kernel changed the contents of.
+#[derive(Debug)]
+pub struct ModifiedFile<'a> {
+    /// Where it is in some mount namespace. The same path leads elsewhere in
+    /// another one, so it goes with what is there.
+    pub path: &'a str,
+    /// The filesystem it is on ([`FsInstance::backing_identity`]).
+    pub superblock: usize,
+    /// The inode number of the directory it is in.
+    pub dir: u64,
+    /// Its own inode number.
+    pub ino: u64,
+}
+
+/// What [`set_modify_notifier`] takes.
+pub type ModifyNotifier = fn(&ModifiedFile<'_>);
 
 /// Register the inotify-modify emitter. Called once from `userspace` init.
-pub fn set_modify_notifier(f: fn(&str)) {
+pub fn set_modify_notifier(f: ModifyNotifier) {
     *MODIFY_NOTIFIER.lock() = Some(f);
 }
 
-/// Emit `IN_MODIFY` for `abs_path` if a notifier is registered.
+/// Emit `IN_MODIFY` for `file` if a notifier is registered.
 ///
 /// The guard is dropped before the call: the notifier reaches into the
 /// inotify tables and must not run under this lock.
-pub fn notify_modify(abs_path: &str) {
+pub fn notify_modify(file: &ModifiedFile<'_>) {
     let f = *MODIFY_NOTIFIER.lock();
     if let Some(f) = f {
-        f(abs_path);
+        f(file);
     }
 }
 
@@ -4765,6 +4783,24 @@ fn resolve_directory_cached(root: Arc<Dentry>, path: &str) -> Option<Arc<dyn Dir
     resolve_directory_dentry(root, path).ok()?.directory()
 }
 
+/// Which inode the directory at `path` below `root` is, if the dentry cache
+/// has all of the way there. Never waits for the filesystem, for a caller that
+/// may not.
+pub fn cached_directory_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey> {
+    match pathwalk::resolve_directory(root, path) {
+        pathwalk::FastDirectory::Hit(found) => Some(found.directory()?.inode_key()),
+        pathwalk::FastDirectory::Negative | pathwalk::FastDirectory::Retry => None,
+    }
+}
+
+/// [`cached_directory_inode`] for what is not a directory.
+pub fn cached_file_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey> {
+    match pathwalk::resolve_file(root, path) {
+        pathwalk::FastFile::Hit(found) => Some(found.inode_key()),
+        pathwalk::FastFile::Negative | pathwalk::FastFile::Retry => None,
+    }
+}
+
 /// Resolve a directory path through the dentry/reference-walk state machine.
 ///
 /// This is the directory-only counterpart of [`resolve_async_dentry`]. It is
@@ -5562,6 +5598,9 @@ pub trait PinnedMountLookup: Sync {
     /// attached before its covering mount existed (boot assembly),
     /// whose recorded parent is therefore absent.
     fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink>;
+    /// Whether `path` is that of the root of the mount namespace
+    /// ([`VfsRegistry::namespace_root`]), above which no `..` leads.
+    fn is_namespace_root(&self, path: &str) -> bool;
 }
 
 impl PinnedMountLookup for MountNamespace {
@@ -5585,6 +5624,9 @@ impl PinnedMountLookup for MountNamespace {
     fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink> {
         self.store().covering_mount_of(path, exclude_id)
     }
+    fn is_namespace_root(&self, path: &str) -> bool {
+        self.store().is_namespace_root(path)
+    }
 }
 
 impl PinnedMountLookup for VfsRegistry {
@@ -5607,6 +5649,9 @@ impl PinnedMountLookup for VfsRegistry {
     }
     fn covering_mount_of(&self, path: &str, exclude_id: u64) -> Option<MountLink> {
         VfsRegistry::covering_mount_of(self, path, exclude_id)
+    }
+    fn is_namespace_root(&self, path: &str) -> bool {
+        VfsRegistry::is_namespace_root(self, path)
     }
 }
 
@@ -5927,7 +5972,16 @@ async fn mountpoint_component(parent: &Arc<Dentry>, name: &str) -> Option<Arc<De
 /// longer in this table (a namespace copy whose parent id named the source
 /// table): then the covering mount is derived from the path, as the string
 /// routing does.
+///
+/// The root of the namespace is the top (`choose_mountpoint`), and so is one that
+/// was it ([`mnt_flags::PIVOTED`]).
+/// LINUX-GAP: what is mounted at the root of the namespace is on nothing here,
+/// also when it is stacked on another mount there. On Linux it is on that one,
+/// where a `..` goes on to what is on top all the same.
 fn mount_above(mounts: &dyn PinnedMountLookup, mount: &MountLink) -> Option<MountLink> {
+    if mount.flags & mnt_flags::PIVOTED != 0 || mounts.is_namespace_root(&mount.path) {
+        return None;
+    }
     mount
         .parent
         .and_then(|id| mounts.mount_by_id(id))
@@ -6217,6 +6271,10 @@ pub fn resolve_pinned_async<'a>(
                 // root, bounded by a chrooted task's root) carries the
                 // dentries above the root on its chain, and popping one
                 // would climb out of the root.
+                //
+                // The root of the namespace is a bound of the same kind, for
+                // whoever stands outside the pinned root, and so is one that a
+                // pivot has left since.
                 let mut follow_ups = 0;
                 loop {
                     if is_pinned_root(&current, &current_mount, &pinned_root) {
@@ -6232,7 +6290,26 @@ pub fn resolve_pinned_async<'a>(
                                 None,
                             );
                         }
+                        parent_chain.clear();
+                    } else if Arc::ptr_eq(&current, &current_mount.root)
+                        && (current_mount.flags & mnt_flags::PIVOTED != 0
+                            || mounts.is_namespace_root(&current_mount.path))
+                    {
+                        parent_chain.clear();
                     } else if let Some((parent, mount)) = parent_chain.pop() {
+                        // Out of a mount (`follow_dotdot` under `LOOKUP_NO_XDEV`).
+                        if mount.id != current_mount.id {
+                            if let Err(error) = xdev.cross(current_mount.id, mount.id) {
+                                remaining.push_front(alloc::borrow::Cow::Borrowed(".."));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                        }
                         current = parent;
                         current_mount = mount;
                     } else if follow_ups < MAX_STACKED_MOUNTS
@@ -6268,6 +6345,16 @@ pub fn resolve_pinned_async<'a>(
                     // Else: at a tree root that is neither the pinned root
                     // nor a mount root (unseedable chain) — no-op.
                     break;
+                }
+                // `handle_dots` ends in `step_into`: the walk goes on to what is
+                // mounted on the directory. Its `..` then leads to where the one
+                // of that directory does, so the chain stays.
+                match follow_down_mount(mounts, current.clone(), &current_mount, &xdev) {
+                    Ok(on_top) => (current, current_mount) = on_top,
+                    Err(error) => {
+                        remaining.push_front(alloc::borrow::Cow::Borrowed(".."));
+                        return outcome(current, current_mount, remaining, Some(error), None);
+                    }
                 }
                 continue;
             }
@@ -7687,6 +7774,13 @@ pub mod mnt_flags {
     /// ([`super::VfsRegistry::attach_old_root`]). A copy of the namespace keeps
     /// it; a bind or clone, which is a mount of its own, does not.
     pub const LEFT_BEHIND: u64 = 1 << 24;
+    /// Not a flag of Linux's either, and shown to nobody: the mount is, or was,
+    /// the root of the namespace. `pivot_root` put it where the old root was, or
+    /// it is the root of the first process ([`super::VfsRegistry::leave_outside`]),
+    /// but its entry has the path that it was made at, so what that path leads
+    /// through is not what the mount is on. No walk goes up from it. Nor has a
+    /// mount that is made from it the mark.
+    pub const PIVOTED: u64 = 1 << 25;
 
     /// Each restriction, and the bit that locks it.
     const LOCKS: [(u64, u64); 4] = [
@@ -7915,7 +8009,8 @@ impl Mount {
 impl Mount {
     /// This mount attached again at `path`, as `pivot_root` reattaches the
     /// old root's tree: same filesystem, root dentry, `MNT_*` flags, peer
-    /// group and source, under a new mount id.
+    /// group and source, under a new mount id. It is on what is at `path`, so
+    /// not [`mnt_flags::PIVOTED`].
     fn attached_copy(&self, path: String) -> Mount {
         Mount {
             path,
@@ -7930,7 +8025,9 @@ impl Mount {
             parent: self.parent,
             handle: Cap::<MountPoint, Write>::bootstrap(),
             id: alloc_mount_id(),
-            flags: Arc::new(core::sync::atomic::AtomicU64::new(self.flags())),
+            flags: Arc::new(core::sync::atomic::AtomicU64::new(
+                self.flags() & !mnt_flags::PIVOTED,
+            )),
             propagation: self.propagation.clone(),
             devname: self.devname.clone(),
             // A reattachment shares the source mount's hold on its
@@ -8215,7 +8312,8 @@ fn mount_covers_path(mount_path: &str, abs: &str) -> bool {
 /// one path the topmost (latest attachment) wins and the name is
 /// listed once. The type is the mounted root's own: `Dir`, except a
 /// file-rooted mount (`mount --bind` of a file), which reports the
-/// bound file's type. `dir` may carry a trailing slash; `/` names
+/// bound file's type. A mount that was there before the one that `dir`
+/// is on is covered by that. `dir` may carry a trailing slash; `/` names
 /// the root.
 fn child_mount_entries(mounts: &[Mount], dir: &str) -> Vec<(String, FileType)> {
     let base = dir.trim_end_matches('/');
@@ -8223,7 +8321,8 @@ fn child_mount_entries(mounts: &[Mount], dir: &str) -> Vec<(String, FileType)> {
     // earlier one at the same path.
     let mut by_name: alloc::collections::BTreeMap<String, FileType> =
         alloc::collections::BTreeMap::new();
-    for mount in mounts {
+    let on = covering_index(mounts, if base.is_empty() { "/" } else { base }).unwrap_or(0);
+    for mount in &mounts[on..] {
         let Some(rest) = mount.path.strip_prefix(base) else {
             continue;
         };
@@ -8399,6 +8498,50 @@ impl MountView {
         let below = dir.get(self.at..)?;
         Some((Arc::clone(&self.root), below.trim_start_matches('/')))
     }
+
+    /// [`FsInstance::backing_identity`] of the filesystem it is a mount of.
+    /// `None` once that is shut down.
+    pub fn superblock_id(&self) -> Option<usize> {
+        let active = self.superblock.upgrade()?;
+        active.filesystem().map(|fs| fs.backing_identity())
+    }
+
+    /// The same view, to compare others with.
+    pub fn downgrade(&self) -> WeakMountView {
+        WeakMountView {
+            root: Arc::downgrade(&self.root),
+            superblock: Weak::clone(&self.superblock),
+            at: self.at,
+        }
+    }
+}
+
+/// A [`MountView`] that holds nothing, so it may be dropped under any lock.
+#[derive(Clone)]
+pub struct WeakMountView {
+    root: Weak<Dentry>,
+    superblock: Weak<super_active::SuperActive>,
+    at: usize,
+}
+
+impl core::fmt::Debug for WeakMountView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WeakMountView")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WeakMountView {
+    /// [`MountView::is_same_mount`].
+    pub fn is_same_mount(&self, other: &MountView) -> bool {
+        self.at == other.at && core::ptr::eq(self.root.as_ptr(), Arc::as_ptr(&other.root))
+    }
+
+    /// [`MountView::is_same_superblock`].
+    pub fn is_same_superblock(&self, other: &MountView) -> bool {
+        Weak::ptr_eq(&self.superblock, &other.superblock)
+    }
 }
 
 /// Immutable mount-routing state published to pathname readers with QSBR.
@@ -8504,6 +8647,9 @@ pub struct VfsRegistry {
     /// Old roots [`VfsRegistry::attach_old_root`] reattached, while their
     /// attachment is still mounted. Always taken after `inner`.
     pivots: IrqSafeSpinLock<Vec<PivotedRoot>>,
+    /// Where the root of the namespace is ([`VfsRegistry::namespace_root`]),
+    /// empty for `/`. Always taken after `inner`.
+    root: IrqSafeSpinLock<String>,
     /// Whether a task has been in the namespace ([`VfsRegistry::entered`]).
     entered: core::sync::atomic::AtomicBool,
     /// The id of the user namespace that the mount namespace belongs to
@@ -8537,6 +8683,7 @@ static REGISTRY: VfsRegistry = VfsRegistry {
     lookup: RcuAtomic::null(),
     mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
     pivots: IrqSafeSpinLock::new(Vec::new()),
+    root: IrqSafeSpinLock::new(String::new()),
     entered: core::sync::atomic::AtomicBool::new(true),
     user_ns: 0,
 };
@@ -9117,7 +9264,8 @@ impl MountNamespace {
     }
 
     /// `copy_mnt_ns`: a namespace owned by `owner` holding a copy of each of
-    /// `mounts`, the table of one owned by `source_owner`.
+    /// `mounts`, the table of one owned by `source_owner`. Its root is at `/`,
+    /// until [`Self::copy_table`] says otherwise.
     fn from_mounts(
         mounts: &[Mount],
         source_owner: Option<&Arc<dyn NsOwner>>,
@@ -9134,11 +9282,9 @@ impl MountNamespace {
             .iter()
             .map(|mount| (mount.id, alloc_mount_id()))
             .collect();
-        let on = propagation::parents(mounts.iter().map(|mount| mount.path.as_str()));
         let copied: Vec<Mount> = mounts
             .iter()
-            .zip(on)
-            .map(|(m, on)| Mount {
+            .map(|m| Mount {
                 path: m.path.clone(),
                 fs: m.fs.clone(),
                 root: m.root.clone(),
@@ -9153,13 +9299,12 @@ impl MountNamespace {
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
                 // In another user namespace they are locked, and so is each
-                // mount to the one it is on (`lock_mnt_tree`).
-                // LINUX-GAP: the first one is on nothing. On Linux it is on the
-                // rootfs, and locked to that.
+                // mount to the one it is on (`lock_mnt_tree`). The first one
+                // too: on Linux it is on the rootfs, which this table has not.
                 flags: Arc::new(core::sync::atomic::AtomicU64::new(if same_user_ns {
                     m.flags()
                 } else {
-                    mnt_flags::locked(m.flags(), on.is_some())
+                    mnt_flags::locked(m.flags(), true)
                 })),
                 // Propagation: a copy in the same user namespace is a peer of
                 // a shared mount, and a slave of the same master as a slave
@@ -9197,6 +9342,7 @@ impl MountNamespace {
                 // The copies have new mount ids, so no earlier pivot's
                 // attachment exists in this table.
                 pivots: IrqSafeSpinLock::new(Vec::new()),
+                root: IrqSafeSpinLock::new(String::new()),
                 entered: core::sync::atomic::AtomicBool::new(false),
                 user_ns: owner_id,
             }),
@@ -9211,6 +9357,23 @@ impl MountNamespace {
         ns
     }
 
+    /// `copy_mnt_ns` of the namespace that has the table `store` and belongs to
+    /// `source_owner`: the root of the copy is the copy of its root.
+    fn copy_table(
+        store: &VfsRegistry,
+        source_owner: Option<&Arc<dyn NsOwner>>,
+        owner: Option<Arc<dyn NsOwner>>,
+    ) -> Arc<Self> {
+        // `copy_mnt_ns` copies under namespace_sem: a mount being attached
+        // reaches the copy, one way or the other.
+        let _topology = propagation::TOPOLOGY.lock();
+        let mounts = store.inner.lock();
+        let ns = Self::from_mounts(&mounts, source_owner, owner);
+        let root = store.root.lock().clone();
+        *ns.store().root.lock() = root;
+        ns
+    }
+
     /// Build a private namespace seeded with the current global
     /// registry's mounts. The mounts share the underlying
     /// `Arc<dyn FsInstance>` — a bind-mount-style relationship,
@@ -9222,11 +9385,7 @@ impl MountNamespace {
     /// [`Self::snapshot_global`] recording the creating task's user
     /// namespace, per `copy_mnt_ns`'s `new_ns->user_ns = get_user_ns(user_ns)`.
     pub fn snapshot_global_owned_by(owner: Option<Arc<dyn NsOwner>>) -> Arc<Self> {
-        // `copy_mnt_ns` copies under namespace_sem: a mount being attached
-        // reaches the copy, one way or the other.
-        let _topology = propagation::TOPOLOGY.lock();
-        let g = REGISTRY.inner.lock();
-        Self::from_mounts(&g, None, owner)
+        Self::copy_table(&REGISTRY, None, owner)
     }
 
     /// The user namespace this mount namespace belongs to, if it is not the
@@ -9248,9 +9407,7 @@ impl MountNamespace {
     /// that unshares a user namespace and then a mount namespace owns the
     /// result even though it copied a table it did not own.
     pub fn snapshot_owned_by(&self, owner: Option<Arc<dyn NsOwner>>) -> Arc<Self> {
-        let _topology = propagation::TOPOLOGY.lock();
-        let g = self.store().inner.lock();
-        Self::from_mounts(&g, self.owner.as_ref(), owner)
+        Self::copy_table(self.store(), self.owner.as_ref(), owner)
     }
 
     /// The copy that this namespace was made with of the mount `id`, of the
@@ -10333,6 +10490,15 @@ fn attach_placeholder(
     )
 }
 
+/// The path that [`VfsRegistry::root`] stands for.
+fn namespace_root_path(root: &str) -> &str {
+    if root.is_empty() {
+        "/"
+    } else {
+        root
+    }
+}
+
 impl VfsRegistry {
     /// Publish a pathname-routing snapshot while the authoritative table is
     /// locked. This is the role of Linux's namespace writer lock plus
@@ -10877,6 +11043,12 @@ impl VfsRegistry {
     /// A lock on the old root ([`mnt_flags::LOCKED`]) goes over to the new one,
     /// which is where the old one was; the old one can then be unmounted.
     ///
+    /// The new root is where the old one was: if that was the root of the
+    /// namespace, the new one is now ([`Self::namespace_root`]), and no `..`
+    /// leads out of it ([`mnt_flags::PIVOTED`]).
+    /// LINUX-GAP: one that a task had as its root further down is on what the
+    /// old one was on there, and a task whose root is below it can go up to that.
+    ///
     /// Every entry that is not in the new root is [`mnt_flags::LEFT_BEHIND`]
     /// from then on: the originals, and whatever is outside the old root, as
     /// the kernel's own mounts are for a root below them.
@@ -10951,7 +11123,8 @@ impl VfsRegistry {
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
                 flags: Arc::new(core::sync::atomic::AtomicU64::new(
-                    covering_mount(&q[..], old_root).map_or(0, Mount::flags),
+                    covering_mount(&q[..], old_root)
+                        .map_or(0, |mount| mount.flags() & !mnt_flags::PIVOTED),
                 )),
                 propagation: propagation::MountPropagation::default(),
                 devname,
@@ -10990,6 +11163,10 @@ impl VfsRegistry {
                 flags.fetch_or(mnt_flags::LOCKED, core::sync::atomic::Ordering::AcqRel);
             }
         }
+        if let Some(top) = new_top {
+            let flags = &q[top].flags;
+            flags.fetch_or(mnt_flags::PIVOTED, core::sync::atomic::Ordering::AcqRel);
+        }
         let root_id = root_copy.id;
         // Below-root copies keep their internal mountpoint dentries,
         // but their parent ids must name the COPIES, not the
@@ -11000,9 +11177,16 @@ impl VfsRegistry {
         if let Some(original_root) = originals.first() {
             id_map.insert(*original_root, root_id);
         }
+        let old_top = q.iter().rposition(|mount| mount.path == old_root);
         let mut below: Vec<Mount> = Vec::new();
         for (index, mount) in q.iter().enumerate() {
             if !path_is_proper_descendant(&mount.path, old_root) || in_new_root(index, mount) {
+                continue;
+            }
+            // What the old root covers is on the mounts below it, and stays there.
+            // In front, as no copy goes with it ([`Self::mount_aliases`]).
+            if old_top.is_some_and(|top| index < top) {
+                originals.insert(0, mount.id);
                 continue;
             }
             originals.push(mount.id);
@@ -11031,6 +11215,12 @@ impl VfsRegistry {
         }
         q.push(root_copy);
         q.extend(below);
+        {
+            let mut root = self.root.lock();
+            if namespace_root_path(&root) == old_root {
+                *root = String::from(new_root);
+            }
+        }
         {
             let mut pivots = self.pivots.lock();
             // A record matters while either view of its mounts exists.
@@ -11383,6 +11573,52 @@ impl VfsRegistry {
             }
             false
         })
+    }
+
+    /// The path of the root of the mount namespace with this table, where
+    /// Linux gets to from `mnt_ns->root` by following down (`current_chrooted`,
+    /// `mntns_install`): `/`, unless the first process was given another root
+    /// ([`Self::leave_outside`]) or a pivot moved it ([`Self::attach_old_root`]).
+    /// The mount there is the topmost one with exactly that path.
+    pub fn namespace_root(&self) -> String {
+        String::from(namespace_root_path(&self.root.lock()))
+    }
+
+    /// Whether [`Self::namespace_root`] is `path`.
+    fn is_namespace_root(&self, path: &str) -> bool {
+        namespace_root_path(&self.root.lock()) == path
+    }
+
+    /// The root of the mount namespace with this table: the topmost mount at
+    /// [`Self::namespace_root`]. `None` if nothing is mounted there.
+    pub fn namespace_root_mount(&self) -> Option<MountLink> {
+        let mounts = self.inner.lock();
+        let root = self.root.lock();
+        let path = namespace_root_path(&root);
+        let top = mounts.iter().rfind(|mount| mount.path == path)?;
+        Some(MountLink::from_mount(top))
+    }
+
+    /// The root that no `..` in the path `path` leads out of: the deepest at or
+    /// above where it begins of the root of the namespace and those that were it
+    /// ([`mnt_flags::PIVOTED`]). `/` if it begins in none of them.
+    pub fn root_above(&self, path: &str) -> String {
+        let mounts = self.inner.lock();
+        let root = self.root.lock();
+        let deepest = (mounts.iter())
+            .filter(|mount| mount.flags() & mnt_flags::PIVOTED != 0)
+            .map(|mount| mount.path.as_str())
+            .chain([namespace_root_path(&root)])
+            .filter(|at| mount_covers_path(at, path))
+            .max_by_key(|at| at.len());
+        String::from(deepest.unwrap_or("/"))
+    }
+
+    /// Put the root of the namespace back at `/` after a kernel test that
+    /// pivoted in the initial one.
+    #[doc(hidden)]
+    pub fn __test_reset_namespace_root(&self) {
+        self.root.lock().clear();
     }
 
     /// The visible mount covering host path `path`, other than
@@ -12353,6 +12589,13 @@ pub fn register_initcalls() {
         procfs::kallsyms::register_all();
         procfs::stubs::register_all();
         procfs::bus::register_bus_proc();
+        InitResult::Ok
+    });
+
+    // Save the log over a panic in EFI variables, once the runtime services
+    // and /sys/module are there.
+    narf_init::register(Stage::Device, "pstore", || {
+        pstore::register();
         InitResult::Ok
     });
 

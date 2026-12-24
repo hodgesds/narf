@@ -629,8 +629,9 @@ pub struct PtraceRegistry {
     pub released: BTreeMap<u64, Tracee>,
 }
 
-/// The registry. Lock order: after `TASKLIST`, before the stop lock of a
-/// process ([`crate::jobctl`]). Nothing is woken with it held.
+/// The registry. Lock order: after `TASKLIST` and the reports of stops and
+/// continues that wait for a parent (`PENDING_STOPCONT`), before the stop lock
+/// of a process ([`crate::jobctl`]). Nothing is woken or told with it held.
 pub static PTRACE_STATE: IrqSafeSpinLock<Option<PtraceRegistry>> = IrqSafeSpinLock::new(None);
 /// Exact number of entries in `PtraceRegistry::tracees`. The syscall entry/
 /// exit hooks consult this before task-id translation or taking the registry

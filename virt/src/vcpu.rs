@@ -1148,6 +1148,11 @@ pub struct Vcpu {
     /// (forced exit); checked before entry and by the backend
     /// during execution.
     pub forced_exit: bool,
+    /// Whether the host needs this CPU before the guest gets it
+    /// (Linux `kvm_vcpu_exit_request`). A backend asks with host
+    /// interrupts masked right before each entry, so that what is
+    /// asked for later ends the guest's turn by its interrupt.
+    pub host_wants_cpu: fn() -> bool,
     pub pending: PendingIrqs,
     /// Whether the guest, as the last exit left it, takes no
     /// interrupt whatever its RFLAGS.IF: it is right after an
@@ -1183,6 +1188,7 @@ impl Vcpu {
             thread_state: VcpuThreadState::Runnable,
             task_mode: TaskMode::default(),
             forced_exit: false,
+            host_wants_cpu: || false,
             pending: PendingIrqs::default(),
             interrupt_blocked: false,
             steal: StealTime::default(),

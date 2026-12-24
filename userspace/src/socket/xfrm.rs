@@ -14,7 +14,15 @@ use super::*;
 use narf_net::xfrm::sock::{SockBinding, XfrmSock};
 
 impl XfrmSock for SocketFile {
+    fn xfrm_proto(&self) -> Option<u8> {
+        let ping = matches!(self.protocol, IPPROTO_ICMP | IPPROTO_ICMPV6);
+        (self.kind == SOCK_DGRAM && !ping).then_some(narf_net::xfrm::uapi::IPPROTO_UDP)
+    }
+
     fn xfrm_binding(&self) -> Option<SockBinding> {
+        // Only UDP sockets have one here. A TCP listener that closes
+        // resets its connections with `state` held, and would wait for itself.
+        self.xfrm_proto()?;
         let net_ns_id = self.net_ns_id();
         let state = self.state.lock();
         let (family, proto, addr, port) = match &*state {

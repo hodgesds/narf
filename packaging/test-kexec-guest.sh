@@ -213,7 +213,7 @@ classify_log() {
         for marker in 'modules: autoloaded e1000 from' 'modules: autoloaded nvme from' \
             'modules: autoloaded virtio_blk from' 'e1000(.ko): DMA rings' \
             'nvme(.ko): polled controller live' 'virtio_blk(.ko): polled virtqueue live' \
-            'NARF-KEXEC-IO-OK narf'; do
+            'NARF-KEXEC-IPV4-OK eth0 10.0.2.15/25' 'NARF-KEXEC-IO-OK narf'; do
             if ! awk -v start="$exec_line" -v pat="$marker" \
                 'NR > start && index($0, pat) {found=1; exit} END {exit !found}' "$log"; then
                 echo "FAIL drivers: missing after $MARKER_EXEC: $marker"
@@ -253,8 +253,35 @@ if [ "$1" = linux ]; then
     $bb ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
     $bb sleep 2
 else
-    # NARF uses the qemu-static-ipv4 late initcall.
     tag=dst
+    # Start with an unnumbered NIC. A boot-time address would hide a
+    # missing SIOCSIFADDR. Use /25 to catch a fixed /24 netmask getter.
+    before=$($bb ip addr show dev eth0)
+    case "$before" in
+        *"inet "*) echo "kexec: eth0 already has IPv4 before ifconfig"; exit 1 ;;
+    esac
+    $bb ifconfig eth0 10.0.2.15 netmask 255.255.255.128 up
+    status=$($bb ifconfig eth0)
+    echo "$status"
+    case "$status" in
+        *10.0.2.15*255.255.255.128*) ;;
+        *) echo "kexec: ifconfig address or mask mismatch"; exit 1 ;;
+    esac
+    # Read back through rtnetlink and require an off-link route lookup.
+    addrs=$($bb ip addr show dev eth0)
+    echo "$addrs"
+    case "$addrs" in
+        *"inet 10.0.2.15/25 "*) ;;
+        *) echo "kexec: ip addr disagrees with ifconfig"; exit 1 ;;
+    esac
+    $bb ip route add default via 10.0.2.2 dev eth0
+    route=$($bb ip route get 10.0.2.170)
+    echo "$route"
+    case "$route" in
+        *"via 10.0.2.2 dev eth0"*) ;;
+        *) echo "kexec: off-link lookup missed the default route"; exit 1 ;;
+    esac
+    echo "NARF-KEXEC-IPV4-OK eth0 10.0.2.15/25"
 fi
 for disk in nvme0n1 vda; do
     dev=/dev/$disk
@@ -523,6 +550,10 @@ self_test() {
             'virtio_blk(.ko): polled virtqueue live, registered vda'
     } >"$tmp/devices.log"
     expect_classify loaded-without-io 17 "$tmp/devices.log" drivers
+    cp "$tmp/devices.log" "$tmp/no-ifconfig.log"
+    echo 'NARF-KEXEC-IO-OK narf' >>"$tmp/no-ifconfig.log"
+    expect_classify io-without-ifconfig 17 "$tmp/no-ifconfig.log" drivers
+    echo 'NARF-KEXEC-IPV4-OK eth0 10.0.2.15/25' >>"$tmp/devices.log"
     echo 'NARF-KEXEC-IO-OK narf' >>"$tmp/devices.log"
     expect_classify devices 0 "$tmp/devices.log" drivers
     cp "$tmp/devices.log" "$tmp/competing.log"

@@ -628,9 +628,8 @@ pub unsafe fn pmu::handle_overflow_interrupt(client: &mut impl pmu::PmiClient) -
 #[cfg(target_arch = "x86_64")]
 pub fn pmu::take_loop_stuck() -> bool;   // "perfevents: irq loop stuck!"
 // By slot of the current CPU, with interrupts masked or in the overflow
-// interrupt; the same functions are in aarch64::pmu::sampling (slot 0 = cycle
-// counter, slot N + 1 = PMEVCNTRn), which also has note_overflow for the
-// handler to report what a counter counted.
+// interrupt; the same functions are in aarch64::pmu::sampling, where a slot is
+// the counter's number (31 = the cycle counter).
 pub fn disable_all() -> u64;             // perf_pmu_disable; the value for:
 pub fn enable_all(control: u64);         // perf_pmu_enable
 pub fn in_interrupt<T>(f: impl FnOnce() -> T) -> T;
@@ -721,97 +720,59 @@ pub fn pmu::topdown_delta(counter: &pmu::PmuCounter, slots: u64, metrics: u64,
 // mode selection and mapping ownership live in narf_interrupts::x86_64::apic.
 pub unsafe fn pmi::program_lvt_pc(lapic_base: usize, vector: u8, nmi: bool, masked: bool);
 
+// Arm PMUv3 (drivers/perf/arm_pmu.c, arm_pmuv3.c), described below.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::alloc_cycle_counter() -> Result<pmu::CycleCounter, pmu::PmuError>;
+pub mod pmu {
+    pub enum PmuError { NoPmu, NoFreeCounter, Stale, Unreachable }
+    pub struct ArmPmu { pub name: String, pub type_: u32, pub cpus: CpuMask,
+                        pub has_irq: bool, pub caps: pmu_events::PmuCaps }
+    pub struct PmuDesc { pub name: String, pub cpus: CpuMask, pub has_irq: bool,
+                         pub cache_map: pmu_events::CacheMap }
+    pub fn register(desc: PmuDesc) -> Option<&'static ArmPmu>;
+    pub fn pmus() -> impl DoubleEndedIterator<Item = &'static ArmPmu>;
+    pub fn pmu_by_type(type_: u32) -> Option<&'static ArmPmu>;
+    pub fn available() -> bool;                  // this CPU has a PMUv3
+    pub fn reset_current_cpu();                  // armv8pmu_reset
+    pub fn cpu_pm_enter(); pub fn cpu_pm_exit(); // cpu_pm_pmu_notify
+
+    pub struct Counter { pub cpu: u16, pub idx: u8, /* serial */ }
+    impl Counter { pub const fn sample_slot(&self) -> usize; }
+    pub struct SamplePeriod { pub period: u64, pub left: i64, pub last: u64 }
+    impl SamplePeriod { pub const COUNTING: Self; pub const fn new(period: u64) -> Self; }
+    pub fn alloc(config: &pmu_events::EventConfig) -> Result<Counter, PmuError>;
+    pub fn start(c: &Counter, period: SamplePeriod) -> Result<(), PmuError>;
+    pub fn update(c: &Counter) -> Result<(), PmuError>;
+    pub fn count(c: &Counter) -> u64;
+    pub fn user_base(c: &Counter) -> u64;
+    pub fn sampling_state(c: &Counter) -> Option<SamplePeriod>;
+    pub fn stop(c: &Counter) -> Result<(), PmuError>;
+    pub fn release(c: Counter);                  // armpmu_del, on its CPU
+    pub trait OverflowClient { fn overflow(&mut self, slot: usize, last_period: u64);
+                               fn deliver(&mut self); }
+    pub fn handle_irq(client: &mut impl OverflowClient) -> bool; // IRQ_HANDLED
+    // A counter that EL0 reads was programmed anew, not by `start`.
+    pub fn user_pages_stale(cpu: usize) -> bool;
+    pub fn take_user_pages(cpu: usize) -> bool;
+    pub fn used_counters(cpu: usize) -> u64;
+    pub fn user_access() -> bool;                // kernel.perf_user_access
+    pub fn set_user_access(enabled: bool);
+}
+// Pure: the event tables and `perf_event_attr` -> PMEVTYPER.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::alloc_cycle_counter_filtered(
-    kernel: bool,
-    user: bool,
-) -> Result<pmu::CycleCounter, pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::alloc_programmable_filtered(
-    event: u16,
-    kernel: bool,
-    user: bool,
-) -> Result<pmu::ProgrammableCounter, pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::start(
-    counter: &pmu::CycleCounter,
-) -> Result<(), pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::arm_sampling(
-    counter: &pmu::CycleCounter,
-    period: u64,
-) -> Result<(), pmu::PmuError>;
-pub unsafe fn pmu::arm_sampling_with_reload(
-    counter: &pmu::CycleCounter,
-    initial_period: u64,
-    reload_period: u64,
-) -> Result<(), pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::sampling_period_left(
-    counter: &pmu::CycleCounter,
-) -> Result<u64, pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::handle_sampling_overflow() -> bool;
-#[cfg(target_arch = "aarch64")]
-pub fn pmu::update_sampling_period(counter: &pmu::CycleCounter, period: u64);
-#[cfg(target_arch = "aarch64")]
-pub fn pmu::last_overflow_period(cpu: usize) -> u64;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::pause_sampling(
-    counter: &pmu::CycleCounter,
-) -> Result<(), pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub const fn pmu::minimum_sample_period() -> u64;
-#[cfg(target_arch = "aarch64")]
-pub fn pmu::programmable_counter_count() -> u8;
-#[cfg(target_arch = "aarch64")]
-pub fn pmu::event_supported(event: u16) -> bool;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::alloc_programmable(
-    event: u16,
-) -> Result<pmu::ProgrammableCounter, pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::read_programmable(
-    counter: &pmu::ProgrammableCounter,
-) -> Result<u64, pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::start_programmable(
-    counter: &pmu::ProgrammableCounter,
-) -> Result<(), pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::arm_programmable(
-    counter: &pmu::ProgrammableCounter,
-    period: u64,
-) -> Result<(), pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::arm_programmable_with_reload(
-    counter: &pmu::ProgrammableCounter,
-    initial_period: u64,
-    reload_period: u64,
-) -> Result<(), pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::programmable_period_left(
-    counter: &pmu::ProgrammableCounter,
-) -> Result<u64, pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::handle_programmable_overflows() -> u32;
-#[cfg(target_arch = "aarch64")]
-pub fn pmu::update_programmable_period(
-    counter: &pmu::ProgrammableCounter,
-    period: u64,
-);
-#[cfg(target_arch = "aarch64")]
-pub fn pmu::programmable_period(cpu: usize, counter: usize) -> u64;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::pause_programmable(
-    counter: &pmu::ProgrammableCounter,
-) -> Result<(), pmu::PmuError>;
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pmu::release_programmable(
-    counter: pmu::ProgrammableCounter,
-) -> Result<(), pmu::PmuError>;
+pub mod pmu_events {
+    pub struct PmuCaps { pub pmuver: u8, pub counters: u8, pub pmceid: u64,
+                         pub pmceid_ext: u64, pub pmmir: u32, pub avoid_pmccntr: bool }
+    impl PmuCaps { pub fn get_event_idx(&self, used: &mut u64, config: &EventConfig)
+                       -> Option<u8>; /* counts, event_visible, threshold_max, .. */ }
+    pub struct EventConfig { pub config_base: u64, pub long: bool, pub user_read: bool,
+                             pub deferred: bool }
+    pub enum MapError { NoEntry, Invalid, Unsupported } // ENOENT, EINVAL, EOPNOTSUPP
+    pub fn event_config(caps: &PmuCaps, extra: CacheMap, attr: &EventAttr)
+        -> Result<EventConfig, MapError>;
+    pub static OF_DEVICE_IDS: [(&str, &str, CacheMap); 45];
+    pub static EVENT_ATTRS: [(&str, u16); 88];
+    pub static FORMAT_ATTRS: [(&str, &str); 6];
+}
 
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pstate {
@@ -854,7 +815,24 @@ pub mod debugreg {
                           // set_virtual_dr6, note_triggered, blockstep,
                           // set_blockstep, unsafe switch_in(cpu)
     pub unsafe fn switch_out(cpu: usize);
-    pub fn armed() -> u64;
+    /// A breakpoint of the perf core: address, R/W and LEN as in DR7, and an
+    /// address mask where `bpext()` (AMD `BPEXT`) says there can be one.
+    pub struct PerfBreakpoint { addr: u64, control: u8, mask: u64 }
+    pub fn bpext() -> bool;
+    /// The perf core's breakpoints of this CPU, at most four. They take the
+    /// registers that the running task's own leave free (`compose`: DR0..DR3,
+    /// DR7 and which breakpoint each register has).
+    pub unsafe fn set_perf_breakpoints(cpu: usize, perf: &[PerfBreakpoint]);
+    pub fn compose(task_addr: [u64; 4], task_dr7: u64, perf: &[PerfBreakpoint])
+        -> ([u64; 4], u64, [u8; 4]);
+    /// Which of them DR6 says were hit, as a set, and the DR6 bits for them.
+    pub fn perf_hits(dr6: u64) -> (u8, u64);
+    pub fn task_dr7() -> u64;   // the running task's own
+    pub fn armed() -> u64;      // everything
+    /// Arm them again after a guest ran here: #VMEXIT leaves none enabled.
+    pub unsafe fn rearm();
+    /// Load all of them again on a CPU that comes back from a reset.
+    pub unsafe fn restore(cpu: usize);
     pub unsafe fn user_trap_cleared_btf();
     pub unsafe fn read_reset_dr6() -> u64;
     /// A kernel-mode #DB's reasons (DR6 read and reset), with the trap bits
@@ -1213,6 +1191,42 @@ pub mod kernel_fpu {
   (sync / async / off) and relies on the pointer-tagging discipline in
   `memory/` §5 and `ipc/` §4 for the actual per-access check. A caller
   expecting PKS-style O(1) rights flip will be surprised on aarch64.
+
+**PMUv3** (`pmu`, `pmu_events`; Linux `drivers/perf/arm_pmu.c` and
+`arm_pmuv3.c`). There is one `ArmPmu` for each type of CPU, registered with the
+CPUs, the interrupt and the name that firmware gives it, probed on one of them
+(`__armv8pmu_probe_pmu`), with a type from 32 up. A `Counter` names a CPU, a
+counter there (0..31, 31 the cycle counter) and its owner by a serial number;
+all functions on one but `alloc` and `start` may be called on any CPU and run
+on the counter's own through `narf_lib::smp_call`.
+
+- `reset_current_cpu` (`armv8pmu_reset`) runs on every CPU that comes up,
+  before its PMU interrupt is enabled, and in `cpu_pm_exit`: counters,
+  interrupts and overflow bits are cleared, `PMCR_EL0` gets LC and, from
+  PMUv3p5, LP.
+- `alloc` places an event as `armv8pmu_get_event_idx` does: CPU cycles in the
+  cycle counter while it is free, a 64-bit event in one PMUv3p5 counter or a
+  chained pair, one that EL0 reads never in a pair. The dedicated instruction
+  counter of Armv9.4 is not used, nor `PMUACR_EL1`; NARF's EL2 setup leaves
+  both trapped.
+- Every counter runs from below its overflow with its interrupt on, sampling
+  or not. `update` and the interrupt add what it counted to a 64-bit count, so
+  a wrap loses nothing (`armpmu_event_update`, `armpmu_event_set_period`). An
+  event has a `SamplePeriod` that it takes from counter to counter: any period
+  from 1 to 2^63 - 1, a long one loaded in parts, and what an overflow was late
+  comes off the next period.
+- `handle_irq` stops the PMU while it works (`armv8pmu_handle_irq`), updates
+  and programs only the counters that overflowed, passes the sampling periods
+  that ended to its client, and acknowledges and ignores the overflow of a
+  counter that has no owner. It takes no lock and allocates nothing.
+- `sampling` is the same state by slot, for the perf core on the counter's own
+  CPU: the client throttles and adjusts there while the counters stand still,
+  and the tick inside `disable_all` and `enable_all`, which change nothing in
+  the periods. A counter that `stop` or `release` stopped for its event to leave
+  it is started again by `start` alone.
+- EL0 may read the counters (`PMUSERENR_EL0.{ER,CR}`) on a CPU while an event
+  with `config1:rdpmc` has a counter there and `kernel.perf_user_access` is 1;
+  the counters no event has are zeroed first.
 
 ## 6. Dependencies
 

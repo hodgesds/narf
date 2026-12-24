@@ -94,7 +94,10 @@ unsafe fn signal_copy_bytes_to_user(dst: u64, src: &[u8]) -> bool {
 /// hard-IRQ share.
 ///
 /// Boot parameters keep Linux's names: `watchdog_thresh=N` (0 or
-/// `nowatchdog` disables both lockup detectors), `softlockup_panic=1`,
+/// `nowatchdog` disables both lockup detectors), `nosoftlockup`,
+/// `softlockup_panic=N` (panic after N thresholds),
+/// `nmi_watchdog=[panic,][0|1]`, their files under `/proc/sys/kernel`
+/// (`narf_observability::watchdog::LockupKnob`) and the `sysctl.` form of those,
 /// `hung_task_panic=1`, `sysctl.kernel.hung_task_timeout_secs=N` (0
 /// disables), `sysctl.kernel.hung_task_warnings=N` (-1 unlimited),
 /// `workqueue.watchdog_thresh=N` (0 disables) and `rcu_stall_panic`.
@@ -115,8 +118,8 @@ mod stall_wd {
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
     use narf_console::TrapWriter;
     use narf_observability::watchdog::{
-        per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup, LockupWatch, RunnableSample,
-        RunnableWatch, IRQ_TOP_N, RUNNABLE_THRESH_SECS, WATCHDOG_THRESH_SECS,
+        per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup, LockupSettings, LockupWatch,
+        RunnableSample, RunnableWatch, IRQ_TOP_N, LOCKUP_CONFIG, RUNNABLE_THRESH_SECS,
     };
 
     const NVEC: usize = narf_interrupts::NUM_VECTORS;
@@ -225,6 +228,7 @@ mod stall_wd {
             runnable: RunnableWatch::new(n),
             storm: IrqStormWatch::new(n),
         });
+        LOCKUP_CONFIG.start(narf_boot::args().tokens());
         let _ = writeln!(TrapWriter, "STALL-WD: watching {n} CPU(s)");
         STATE.store(Box::into_raw(st), Ordering::Release);
     }
@@ -256,12 +260,14 @@ mod stall_wd {
     }
 
     /// Arm this CPU's watchdog hrtimer if it is not queued (`watchdog_enable`).
-    fn arm_wd_timer(c: &'static CpuWd, p: &Params) {
+    fn arm_wd_timer(c: &'static CpuWd, p: &LockupSettings) {
         let period = p.thresh_ns.saturating_mul(2) / 5;
+        if SAMPLE_PERIOD_NS.load(Ordering::Relaxed) != period {
+            SAMPLE_PERIOD_NS.store(period, Ordering::Relaxed);
+        }
         if period == 0 || c.timer.is_queued() {
             return;
         }
-        SAMPLE_PERIOD_NS.store(period, Ordering::Relaxed);
         let first = narf_scheduler::narf_time::monotonic_ns().saturating_add(period);
         // SAFETY: the timer lives in the leaked `State`: it never moves and
         // is never freed.
@@ -307,17 +313,15 @@ mod stall_wd {
     const CENSUS_MAX: usize = 32;
 
     /// Command-line policy, parsed once (the command line does not change
-    /// after boot, and this is read from a timer tick).
+    /// after boot, and this is read from a timer tick). The lockup detectors'
+    /// settings can change and live in [`LOCKUP_CONFIG`].
     #[derive(Clone, Copy)]
     struct Params {
-        /// `watchdog_thresh` in ns; 0 disables the lockup detectors.
-        thresh_ns: u64,
         /// `hung_task_timeout_secs` in ns; 0 disables the hung-task check.
         hung_timeout_ns: u64,
         /// `workqueue.watchdog_thresh` in ns; 0 disables the
         /// runnable-but-not-dispatched report.
         runnable_thresh_ns: u64,
-        softlockup_panic: bool,
         hung_task_panic: bool,
         /// Linux's `rcu_cpu_stall_panic` (warn-and-continue by default).
         rcu_stall_panic: bool,
@@ -330,11 +334,6 @@ mod stall_wd {
             let args = narf_boot::args();
             let num = |name: &str| args.value(name).and_then(|v| v.trim().parse::<i64>().ok());
             let on = |name: &str| num(name).is_some_and(|v| v != 0);
-            let thresh_secs = if args.has_flag("nowatchdog") {
-                0
-            } else {
-                num("watchdog_thresh").map_or(WATCHDOG_THRESH_SECS, |v| v.max(0) as u64)
-            };
             let hung_secs = num("sysctl.kernel.hung_task_timeout_secs")
                 .map_or(narf_userspace::task::HUNG_TASK_TIMEOUT_SECS, |v| {
                     v.max(0) as u64
@@ -348,10 +347,8 @@ mod stall_wd {
             let runnable_secs =
                 num("workqueue.watchdog_thresh").map_or(RUNNABLE_THRESH_SECS, |v| v.max(0) as u64);
             Params {
-                thresh_ns: thresh_secs.saturating_mul(1_000_000_000),
                 hung_timeout_ns: hung_secs.saturating_mul(1_000_000_000),
                 runnable_thresh_ns: runnable_secs.saturating_mul(1_000_000_000),
-                softlockup_panic: on("softlockup_panic"),
                 hung_task_panic: on("hung_task_panic"),
                 rcu_stall_panic: args.has_flag("rcu_stall_panic")
                     || args.value("rcu_stall_panic") == Some("1"),
@@ -373,7 +370,7 @@ mod stall_wd {
             c.last_cpl.store((cs & 3) as u8, Ordering::Relaxed);
             c.last_task
                 .store(narf_scheduler::current_task_id().raw(), Ordering::Relaxed);
-            arm_wd_timer(c, &params());
+            arm_wd_timer(c, &LOCKUP_CONFIG.settings());
         }
         // User-mode sampling profile. The census can say a task is
         // COMPUTING rather than stalled; only this says what it is
@@ -507,7 +504,7 @@ mod stall_wd {
             }
         }
         irq_sample(st);
-        lockup_check(st, now_ns, &p);
+        lockup_check(st, now_ns, &LOCKUP_CONFIG.settings());
         runnable_check(st, &p);
         long_run_delay_check(st);
         hung_task_check(now_ns, &p);
@@ -731,13 +728,14 @@ mod stall_wd {
 
     /// Linux's soft/hard-lockup detectors over every CPU (see the module
     /// note). The checking CPU samples the others, like the buddy detector.
-    fn lockup_check(st: &State, now_ns: u64, p: &Params) {
+    fn lockup_check(st: &State, now_ns: u64, p: &LockupSettings) {
         if !st.lockup.begin_round(now_ns, p.thresh_ns) {
             return;
         }
         let reporter = narf_lib::percpu::current_cpu();
         let mut dump_due = false;
         let mut soft = false;
+        let mut hard = false;
         for (cpu, c) in st.cpus.iter().enumerate() {
             let online = cpu == 0 || narf_lib::smp::is_online(cpu as u32);
             let (passes, halted) = narf_scheduler::dbg_cpu_sched_passes(cpu);
@@ -754,6 +752,7 @@ mod stall_wd {
             let task = TaskName(c.last_task.load(Ordering::Relaxed));
             match st.lockup.observe(cpu, &sample, now_ns, p.thresh_ns) {
                 None => {}
+                Some(Lockup::Soft { .. } | Lockup::Stalled { .. }) if !p.soft => {}
                 Some(Lockup::Soft { stuck_ns, first }) => {
                     let _ = writeln!(
                         TrapWriter,
@@ -761,7 +760,7 @@ mod stall_wd {
                         stuck_ns / 1_000_000_000
                     );
                     irq_line(cpu);
-                    soft = true;
+                    soft |= p.soft_lockup_panics(stuck_ns);
                     dump_due |= first;
                 }
                 Some(Lockup::Stalled { stuck_ns, first }) => {
@@ -775,6 +774,7 @@ mod stall_wd {
                     irq_line(cpu);
                     dump_due |= first;
                 }
+                Some(Lockup::Hard { .. }) if !p.hard => {}
                 Some(Lockup::Hard { stuck_ns }) => {
                     let _ = writeln!(
                         TrapWriter,
@@ -782,6 +782,7 @@ mod stall_wd {
                         stuck_ns / 1_000_000_000
                     );
                     irq_line(cpu);
+                    hard = true;
                     dump_due = true;
                 }
             }
@@ -789,7 +790,12 @@ mod stall_wd {
         if dump_due {
             dump();
         }
-        if soft && p.softlockup_panic {
+        // `watchdog_hardlockup_check`, whose buddy detector panics on the
+        // CPU that found the lockup.
+        if hard && p.hardlockup_panic {
+            panic!("Hard LOCKUP");
+        }
+        if soft {
             panic!("softlockup: hung tasks");
         }
     }
@@ -1473,11 +1479,27 @@ mod kcore {
         unsafe { put_bytes(&v.to_le_bytes()) };
     }
 
-    /// Stream the ELF core for `frame` out COM2.
-    pub unsafe fn dump(frame: &TrapFrame) {
+    /// Whether a UART answers at COM2: its scratch register keeps a byte
+    /// (Linux `autoconfig`). A port that never reports room in its FIFO would
+    /// hold up the panic for hours.
+    unsafe fn present() -> bool {
+        const SCRATCH: u16 = COM2 + 7;
+        // SAFETY: the scratch register has no effect on the UART.
+        unsafe {
+            outb(SCRATCH, 0x5A);
+            inb(SCRATCH) == 0x5A
+        }
+    }
+
+    /// Stream the ELF core for `frame` out COM2. `stack_end` is one past the
+    /// last mapped byte of the stack the exception was taken on.
+    pub unsafe fn dump(frame: &TrapFrame, stack_end: u64) {
         // SAFETY: fatal-path COM2 port I/O plus read_volatile of the live
         // kernel stack window (guarded canonical range below).
         unsafe {
+            if !present() {
+                return;
+            }
             init();
             // 4 pages from rsp's page upward (the kernel stack grows down,
             // so the live caller frames sit at/above rsp — capture enough to
@@ -1571,7 +1593,11 @@ mod kcore {
             let mut a = stack_lo;
             let end = stack_lo + stack_len;
             while a < end {
-                let b = core::ptr::read_volatile(a as *const u8);
+                let b = if a < stack_end {
+                    core::ptr::read_volatile(a as *const u8)
+                } else {
+                    0
+                };
                 put(b);
                 a += 1;
             }
@@ -1680,6 +1706,33 @@ fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState
         sp: frame.rsp,
         regs,
     }
+}
+
+/// `perf_sw_event` with the registers of `frame` and the address `addr`: run
+/// `note`, which notes a software event, so that a sample of it has both.
+fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
+    if !narf_lib::perf::enabled() {
+        return note();
+    }
+    let state = interrupted_state(frame);
+    narf_interrupts::with_interrupted_state(frame.rip, Some(&state), || {
+        narf_lib::perf::with_event_address(addr, note);
+    });
+}
+
+/// Count a page fault of the running task that was healed without I/O.
+fn account_minor_fault() {
+    narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
+}
+
+/// The address of the last page fault.
+fn read_cr2() -> u64 {
+    let cr2: u64;
+    // SAFETY: reading CR2 at CPL 0 is always defined.
+    unsafe {
+        core::arch::asm!("mov {v}, cr2", v = out(reg) cr2, options(nomem, nostack, preserves_flags));
+    }
+    cr2
 }
 
 /// Rewrite `frame` so `iretq` resumes kernel code at `pc` on `sp` with
@@ -1846,8 +1899,8 @@ fn observe_trap_entry_ac() {
 ///     it: record the vector, rewrite `frame.rip` to the probe's
 ///     recovery RIP, and return. The asm tail restores GPRs and
 ///     `iretq`s to the rewritten RIP.
-///   - Otherwise print the frame and call `exit_kernel(42)`, which
-///     does not return.
+///   - Otherwise print the frame and end in the panic sequence
+///     (`narf_console::fatal_exception`), which does not return.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_trap_handler(frame: &mut TrapFrame) {
     #[cfg(feature = "kernel-test")]
@@ -1878,8 +1931,9 @@ const fn scheduler_user_return_allowed(cs: u64, vector: u64) -> bool {
 /// It is a user task's data breakpoint, hit by the kernel's own access to the
 /// watched user address (copy to or from user memory), or by user code just
 /// before it entered the kernel. The breakpoint traps after the access
-/// completes: note it in the task's virtual DR6 for its tracer and carry on at
-/// the interrupted instruction, which may be the first of a kernel entry. The
+/// completes: note it in the task's virtual DR6 for its tracer, or count it for
+/// the perf event that made it, and carry on at the interrupted instruction,
+/// which may be the first of a kernel entry. The
 /// kernel uses no #DB of its own, so one with another reason, or none, has
 /// nothing to do.
 fn debug_kernel(frame: &mut TrapFrame) {
@@ -1892,6 +1946,14 @@ fn debug_kernel(frame: &mut TrapFrame) {
     super::debug_trap_tests::observe(frame);
     // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
     let dr6 = unsafe { debugreg::kernel_trap() };
+    let (perf, bits) = debugreg::perf_hits(dr6);
+    let dr6 = dr6 & !bits;
+    if perf != 0 {
+        let state = interrupted_state(frame);
+        narf_interrupts::with_interrupted_state(frame.rip, Some(&state), || {
+            narf_userspace::perf_event::on_kernel_breakpoints(perf);
+        });
+    }
     if dr6 & DR_TRAP_BITS != 0 {
         narf_scheduler::stackful::note_current_user_breakpoints(dr6 & DR_TRAP_BITS);
     }
@@ -2261,10 +2323,14 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // task-bound page-faults event tracking the task is attributed
         // through the hook. MIN/MAJ are counted at the resolution site,
         // once the fault is known to have healed.
-        narf_lib::perf::note_sw_event(
-            narf_userspace::handlers::current_task_id(),
-            narf_lib::perf::SW_PAGE_FAULTS,
-        );
+        // `do_user_addr_fault`: "perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1,
+        // regs, address)".
+        note_fault_event(frame, read_cr2(), || {
+            narf_lib::perf::note_sw_event(
+                narf_userspace::handlers::current_task_id(),
+                narf_lib::perf::SW_PAGE_FAULTS,
+            );
+        });
         // PF error code (Intel SDM Vol. 3 §4.7):
         //   bit 0 (P): set if fault was a present-page violation
         //   bit 1 (W): set if write
@@ -2385,7 +2451,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         if refusing_key.is_none() && p_clear && (from_user || cr2_in_user_half) {
             if from_user && narf_userspace::handlers::handle_numa_hint_fault(cr2) {
                 // A NUMA hinting fault heals without I/O: a minor fault.
-                narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
+                note_fault_event(frame, cr2, account_minor_fault);
                 return;
             }
             if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -2475,10 +2541,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     }
                     if grown.is_ok() {
                         // Stack growth heals without I/O: a minor fault.
-                        narf_lib::kstat::account_fault(
-                            narf_userspace::handlers::current_task_id(),
-                            false,
-                        );
+                        note_fault_event(frame, cr2, account_minor_fault);
                         return;
                     }
                 }
@@ -2520,10 +2583,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     }
                     if remapped.is_ok() {
                         // A COW split heals without I/O: a minor fault.
-                        narf_lib::kstat::account_fault(
-                            narf_userspace::handlers::current_task_id(),
-                            false,
-                        );
+                        note_fault_event(frame, cr2, account_minor_fault);
                         if from_user {
                             drop(as_arc);
                             crate::bare::reclaim_wait::throttle_over_high();
@@ -2553,10 +2613,12 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // task whether or not a signal handler is installed: count it here,
         // before delivery is decided below.
         if frame.vector == 17 {
-            narf_lib::perf::note_sw_event(
-                narf_userspace::handlers::current_task_id(),
-                narf_lib::perf::SW_ALIGNMENT_FAULTS,
-            );
+            note_fault_event(frame, 0, || {
+                narf_lib::perf::note_sw_event(
+                    narf_userspace::handlers::current_task_id(),
+                    narf_lib::perf::SW_ALIGNMENT_FAULTS,
+                );
+            });
         }
         if let Some(hook) = narf_userspace::sync_signal_hook() {
             let vector = frame.vector;
@@ -2744,6 +2806,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // blocking re-acquire from inside the trap handler would
     // deadlock against itself, which is why every line past the
     // first one used to vanish.
+    narf_console::begin_fatal_report();
     let _ = writeln!(TrapWriter, "\n*** CPU EXCEPTION ***");
     let _ = writeln!(
         TrapWriter,
@@ -2853,10 +2916,16 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // fault.
     let sp = frame.rsp & !0x7u64;
     let canonical = sp >= 0x1000 && !(0x0000_8000_0000_0000..0xFFFF_8000_0000_0000).contains(&sp);
+    // Nothing is mapped above a kernel stack: reading on from a shallow one
+    // would fault right here.
+    let stack_end = narf_memory::kstack::stack_containing(sp).map_or(u64::MAX, |(_, top)| top);
     if canonical {
         let _ = writeln!(TrapWriter, "  stack @ rsp {:#018x}:", sp);
         for row in 0..10u64 {
             let base = sp + row * 32;
+            if base > stack_end - 32 {
+                break;
+            }
             let mut w = [0u64; 4];
             for (i, slot) in w.iter_mut().enumerate() {
                 // SAFETY: `base` is canonical + 8-aligned; the kernel stack
@@ -2894,7 +2963,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             );
             let mut printed = 0u32;
             for i in 0..128u64 {
-                if printed >= 16 {
+                if printed >= 16 || sp + i * 8 > stack_end - 8 {
                     break;
                 }
                 // SAFETY: same canonical/aligned RSP guard as the dump above.
@@ -2920,24 +2989,31 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     }
 
     // Kernel core dump out COM2 (captured by QEMU `-serial file:<path>`), so a
-    // kernel crash can be analyzed offline in gdb. Harmless if COM2 isn't routed.
-    let _ = writeln!(
-        TrapWriter,
-        "*** writing kernel core to COM2 (capture with QEMU -serial file:) ***"
-    );
-    // SAFETY: fatal path, single-threaded-enough; COM2 is the standard 2nd ISA
-    // serial and `frame` is the live trap frame.
-    unsafe {
-        kcore::dump(frame);
+    // kernel crash can be analyzed offline in gdb. Not for a second exception,
+    // taken by the panic path itself.
+    if !narf_console::panicking_here() {
+        let _ = writeln!(
+            TrapWriter,
+            "*** writing kernel core to COM2 (capture with QEMU -serial file:) ***"
+        );
+        // SAFETY: fatal path, single-threaded-enough; COM2 is the standard 2nd
+        // ISA serial and `frame` is the live trap frame.
+        unsafe {
+            kcore::dump(frame, stack_end);
+        }
+        let _ = writeln!(TrapWriter, "*** kernel core written ***");
     }
-    let _ = writeln!(TrapWriter, "*** kernel core written ***");
-    // The report is out: tell whoever wants to know that the kernel died.
-    narf_console::run_panic_notifiers();
 
-    // SAFETY: after a fatal exception we have no policy to resume; exit with
-    // a non-zero code so cargo narf / verification can see the failure.
-    // SAFETY: Valid memory or trusted environment
-    unsafe { narf_arch::exit_kernel(42) }
+    // The report is out. After a fatal exception there is nothing to resume:
+    // stop the machine, save the log, and end a virtual machine with a
+    // non-zero code so cargo narf / verification can see the failure. NMI, #DF
+    // and #MC interrupt whatever ran, as an interrupt does (`in_interrupt`).
+    let interrupt = if narf_lib::context::in_irq() || matches!(frame.vector, 2 | 8 | 18) {
+        " in interrupt"
+    } else {
+        ""
+    };
+    narf_console::fatal_exception(format_args!("Fatal exception{interrupt}"), 42)
 }
 
 // ── TrapContext impl for the int-0x80 path ─────────────────────────

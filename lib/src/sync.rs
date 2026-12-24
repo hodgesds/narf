@@ -111,6 +111,8 @@ fn run_lock_spin_hook() {
     // because the protocol is arch-neutral and must be drained on aarch64
     // too, which installs no hook. One relaxed load when nothing is pending.
     crate::smp::service_pending_barriers();
+    // Nor can it take the interrupt that stops it when another CPU panics.
+    crate::panic_cpu::poll_stop();
     let h = LOCK_SPIN_HOOK.load(Ordering::Acquire);
     if h != 0 {
         // SAFETY: only `set_lock_spin_hook` ever writes this cell, always with
@@ -399,6 +401,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
                         marked = true;
                     }
                     run_lock_spin_hook();
+                    crate::panic_cpu::check_lost_lock(spins);
                 }
             }
         }
@@ -902,6 +905,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
                     marked = true;
                 }
                 run_lock_spin_hook();
+                crate::panic_cpu::check_lost_lock(spins);
             }
         }
         // Only clear the per-CPU contended marker — and pay the `current_cpu()`

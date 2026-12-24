@@ -37,6 +37,7 @@ pub enum EventCode {
     ReadClockOffsetComplete = 0x1D,
     QosSetupComplete = 0x1F,
     InquiryResultWithRssi = 0x22,
+    ReadRemoteExtendedFeaturesComplete = 0x23,
     SyncConnectionComplete = 0x2C,
     ExtendedInquiryResult = 0x2F,
     EncryptionKeyRefreshComplete = 0x30,
@@ -78,6 +79,7 @@ impl EventCode {
             0x1D => Some(Self::ReadClockOffsetComplete),
             0x1F => Some(Self::QosSetupComplete),
             0x22 => Some(Self::InquiryResultWithRssi),
+            0x23 => Some(Self::ReadRemoteExtendedFeaturesComplete),
             0x2C => Some(Self::SyncConnectionComplete),
             0x2F => Some(Self::ExtendedInquiryResult),
             0x30 => Some(Self::EncryptionKeyRefreshComplete),
@@ -1395,6 +1397,47 @@ impl ClassicConnectionComplete {
             bd_addr: addr,
             link_type: p[9],
             encryption_enabled: p[10],
+        })
+    }
+}
+
+/// One page of a BR/EDR peer's LMP features: Read Remote Supported
+/// Features Complete (§7.7.11, page 0) or Read Remote Extended Features
+/// Complete (§7.7.34).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFeatures {
+    pub status: u8,
+    pub handle: u16,
+    pub page: u8,
+    pub features: [u8; 8],
+}
+impl RemoteFeatures {
+    /// `None` for any other event, or a truncated one. A failed one may
+    /// leave its features out.
+    pub fn parse(event: &Event) -> Option<Self> {
+        let p = &event.params;
+        let (page, at) = if event.code == EventCode::ReadRemoteSupportedFeaturesComplete as u8 {
+            (0, 3)
+        } else if event.code == EventCode::ReadRemoteExtendedFeaturesComplete as u8 {
+            // Page_Number, then Maximum_Page_Number.
+            (p.get(3).copied().unwrap_or(0), 5)
+        } else {
+            return None;
+        };
+        let &[status, lo, hi, ..] = p.as_slice() else {
+            return None;
+        };
+        let mut features = [0u8; 8];
+        match p.get(at..at + 8) {
+            Some(page) => features.copy_from_slice(page),
+            None if status == 0 => return None,
+            None => {}
+        }
+        Some(Self {
+            status,
+            handle: u16::from_le_bytes([lo, hi]) & 0x0FFF,
+            page,
+            features,
         })
     }
 }

@@ -260,6 +260,17 @@ struct McEntry {
     count: u32,
 }
 
+impl McEntry {
+    /// Whether this is the membership `mreq` names.
+    fn is(&self, mreq: &PacketMreq) -> bool {
+        let alen = usize::from(mreq.alen).min(MAX_ADDR_LEN);
+        self.ifindex == mreq.ifindex
+            && self.mr_type == mreq.mr_type
+            && self.alen == mreq.alen
+            && self.addr[..alen] == mreq.addr[..alen]
+    }
+}
+
 /// `packet_mreq_max`.
 #[derive(Clone, Copy, Debug)]
 pub struct PacketMreq {
@@ -660,28 +671,36 @@ impl PacketSock {
         (packets.wrapping_add(drops), drops)
     }
 
-    /// `packet_mc_add`.
+    /// `packet_mc_add`, under `rtnl_lock` like Linux's. The socket's own lock
+    /// is not held while the device is told: its operations may take locks
+    /// whose holder is on its way to this socket ([`netdev_event`]).
     pub fn mc_add(&self, mreq: &PacketMreq) -> Result<(), i32> {
+        let _rtnl = crate::rtnl::rtnl_lock();
         let Some(dev) = (mreq.ifindex > 0)
             .then(|| dev_by_index(self.net_ns_id, mreq.ifindex as u32))
             .flatten()
         else {
             return Err(errno::ENODEV);
         };
+        self.mc_add_on(&dev, mreq)
+    }
+
+    /// [`Self::mc_add`] on the device that `mreq` was found to name.
+    ///
+    /// `iface::unregister` does not take rtnl. A device that leaves the
+    /// registry before the membership is on the list finds none to flush
+    /// ([`netdev_event`]), so it is looked up again after that.
+    pub(crate) fn mc_add_on(&self, dev: &NetDev, mreq: &PacketMreq) -> Result<(), i32> {
         if usize::from(mreq.alen) > dev.addr_len() {
             return Err(errno::EINVAL);
         }
-        let mut g = self.inner.lock();
         let alen = usize::from(mreq.alen);
-        if let Some(ml) = g.mclist.iter_mut().find(|ml| {
-            ml.ifindex == mreq.ifindex
-                && ml.mr_type == mreq.mr_type
-                && ml.alen == mreq.alen
-                && ml.addr[..alen] == mreq.addr[..alen]
-        }) {
+        let mut g = self.inner.lock();
+        if let Some(ml) = g.mclist.iter_mut().find(|ml| ml.is(mreq)) {
             ml.count += 1;
             return Ok(());
         }
+        drop(g);
         let mut addr = [0u8; MAX_ADDR_LEN];
         addr[..alen].copy_from_slice(&mreq.addr[..alen]);
         let entry = McEntry {
@@ -691,21 +710,35 @@ impl PacketSock {
             addr,
             count: 1,
         };
-        packet_dev_mc(&dev, &entry, true)?;
-        g.mclist.push(entry);
-        Ok(())
+        packet_dev_mc(dev, &entry, true)?;
+        self.inner.lock().mclist.push(entry);
+        if dev_by_index(self.net_ns_id, dev.ifindex).is_some() {
+            return Ok(());
+        }
+        let left = {
+            let mut g = self.inner.lock();
+            let at = g.mclist.iter().position(|ml| ml.is(mreq));
+            at.map(|at| g.mclist.remove(at))
+        };
+        // One that only went to another namespace gives the reference back.
+        if let (Some(ml), Some(moved)) = (left, crate::iface::lookup_ifindex(dev.ifindex)) {
+            let _ = packet_dev_mc(&NetDev::from_snapshot(&moved), &ml, false);
+        }
+        Err(errno::ENODEV)
+    }
+
+    /// The number of memberships (tests).
+    #[cfg(any(test, feature = "kernel-test"))]
+    #[doc(hidden)]
+    pub fn __memberships_for_test(&self) -> usize {
+        self.inner.lock().mclist.len()
     }
 
     /// `packet_mc_drop`: always succeeds; an unknown membership is ignored.
     pub fn mc_drop(&self, mreq: &PacketMreq) {
+        let _rtnl = crate::rtnl::rtnl_lock();
         let mut g = self.inner.lock();
-        let alen = usize::from(mreq.alen).min(MAX_ADDR_LEN);
-        let Some(pos) = g.mclist.iter().position(|ml| {
-            ml.ifindex == mreq.ifindex
-                && ml.mr_type == mreq.mr_type
-                && ml.alen == mreq.alen
-                && ml.addr[..alen] == mreq.addr[..alen]
-        }) else {
+        let Some(pos) = g.mclist.iter().position(|ml| ml.is(mreq)) else {
             return;
         };
         g.mclist[pos].count -= 1;
@@ -1508,24 +1541,33 @@ pub(crate) fn deliver_ptype_all(dev: &NetIfaceSnapshot, skb: &crate::rx_core::Rx
 /// `orig_dev->ptype_specific` and, for a frame another device took over (a
 /// VLAN device), `skb->dev->ptype_specific`, each newest first. `dev` is
 /// `skb->dev`, `orig` the device the frame arrived on.
+///
+/// `exact` (`RX_HANDLER_EXACT`'s `deliver_exact`) leaves out `ptype_base`.
+/// Returns whether a hook got the frame.
 pub(crate) fn deliver_ptype_base(
     dev: &NetIfaceSnapshot,
     orig: &NetIfaceSnapshot,
     skb: &crate::rx_core::RxSkb<'_>,
-) {
+    exact: bool,
+) -> bool {
     if !hooks_live(dev) || skb.frame.len() < ETH_HDR_LEN {
-        return;
+        return false;
     }
     let net_dev = NetDev::from_snapshot(dev);
     let view = hook_skb(skb);
     let protocol = skb.protocol;
     let matches = |num: u16| num == protocol && num != ETH_P_ALL;
     let ns = net_dev.net_ns_id;
-    let mut hooks = ptype_list(ns, None, matches);
+    let mut hooks = if exact {
+        Vec::new()
+    } else {
+        ptype_list(ns, None, matches)
+    };
     hooks.extend(ptype_list(ns, Some(orig.ifindex), matches));
     if dev.ifindex != orig.ifindex {
         hooks.extend(ptype_list(ns, Some(dev.ifindex), matches));
     }
+    let taken = !hooks.is_empty();
     for hook in hooks {
         match hook {
             Hook::Sock(sock) => {
@@ -1538,6 +1580,7 @@ pub(crate) fn deliver_ptype_base(
             }
         }
     }
+    taken
 }
 
 /// `dev_queue_xmit_nit`: show a transmitted frame to every `ETH_P_ALL`

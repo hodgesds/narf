@@ -306,6 +306,27 @@ fn smoke_perf_trace_does_not_recurse() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", smoke_perf_trace_does_not_recurse);
 
+/// What a task counted stays when it leaves the event, and nothing that it does
+/// later is added.
+fn smoke_perf_trace_ends_with_the_context_of_the_task() -> TestResult {
+    with_setup(|| {
+        let fd = open_enabled(Tp::SysEnter.id(), false)?;
+        enter(1);
+        super::leave(FAKE_TASK);
+        enter(1);
+        let counted = count(fd);
+        close(fd);
+        if counted != Some(1) {
+            return Err("a task counted for an event that it had left");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_trace_ends_with_the_context_of_the_task
+);
+
 /// `sched_switch` is an event of the task that leaves the CPU.
 fn smoke_perf_trace_sched_switch_is_of_who_leaves() -> TestResult {
     with_setup(|| {

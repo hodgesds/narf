@@ -105,12 +105,12 @@ impl SocketFile {
             Ok(()) => {
                 let rcvtstamp = self.options.lock().timestamp_enabled;
                 self.note_rx_tstamp_interest(rcvtstamp);
-                if let Some(id) = self.kernel_tcb_id() {
+                self.update_tcb(|id, _| {
                     narf_net::tcp_stack::set_rx_tstamp(
                         id,
                         self.rx_tstamp_wanted.load(Ordering::Acquire),
                     );
-                }
+                });
                 SocketOpResult::Ok(0)
             }
             Err(e) => SocketOpResult::Err(SockError::from_stack(e)),

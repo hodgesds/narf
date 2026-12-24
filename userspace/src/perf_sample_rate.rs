@@ -31,6 +31,8 @@ use narf_linux_perf_uapi::{PERF_RECORD_THROTTLE, PERF_RECORD_UNTHROTTLE};
 use narf_arch::aarch64::pmu::sampling as counter;
 #[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::pmu as counter;
+#[cfg(target_arch = "aarch64")]
+use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 // `max_samples_per_tick` and the frequency control count in the timer's ticks.
 const _: () = assert!(narf_lib::perf_limits::HZ == narf_time::timer::HZ);
@@ -139,7 +141,7 @@ struct CpuRate {
     counters: [CounterEvent; SAMPLE_COUNTER_SLOTS],
     /// `perf_throttled_seq`: moves with each tick.
     seq: AtomicU64,
-    /// When `seq` last moved.
+    /// When the tick with which `seq` last moved was due ([`tick_due`]).
     tick_ns: AtomicU64,
     /// `perf_throttled_count`.
     throttles: AtomicU32,
@@ -147,6 +149,9 @@ struct CpuRate {
     frequencies: AtomicU32,
     /// The leaders of the throttled groups, 0 for a free entry.
     throttled: [AtomicU64; THROTTLED_GROUPS],
+    /// [`Self::keep_ticking`] since the last [`tick_timer`].
+    #[cfg(target_arch = "aarch64")]
+    wants_tick: AtomicBool,
 }
 
 /// Each CPU's state, allocated zeroed when the first event that can need it is
@@ -164,6 +169,11 @@ fn cpu_rate(cpu: usize) -> Option<&'static CpuRate> {
 /// Allocate the state of every CPU id that can run. For `perf_event_open`;
 /// returns false when memory ran out.
 pub(super) fn ensure() -> bool {
+    // [`CpuRate::keep_ticking`] starts a timer.
+    #[cfg(target_arch = "aarch64")]
+    for cpu in 0..narf_lib::smp::cpu_id_bound() {
+        narf_time::hrtimer::hrtimers_prepare_cpu(cpu);
+    }
     let layout = core::alloc::Layout::new::<CpuRate>();
     for slot in RATES.iter().take(narf_lib::smp::cpu_id_bound()) {
         if !slot.load(Ordering::Acquire).is_null() {
@@ -191,12 +201,78 @@ pub(super) fn ensure() -> bool {
     true
 }
 
+/// A timer interrupt for each [`TICK_NSEC`] on an arm64 CPU that has something
+/// for [`tick`]: an event that overflowed or is throttled, or one with a
+/// frequency. Linux has its tick on every busy CPU; the periodic timer there
+/// comes a few times a second.
+#[cfg(target_arch = "aarch64")]
+static TICK_TIMERS: [HrTimer; narf_lib::percpu::MAX_CPUS] = [const {
+    HrTimer::new(
+        tick_timer,
+        ClockId::Monotonic,
+        HrtimerMode::ABS_PINNED.union(HrtimerMode::HARD),
+    )
+}; narf_lib::percpu::MAX_CPUS];
+
+#[cfg(target_arch = "aarch64")]
+fn tick_timer(timer: &HrTimer) -> HrtimerRestart {
+    let cpu = narf_lib::percpu::current_cpu();
+    tick(cpu, narf_time::local_clock());
+    refresh_user_pages(cpu);
+    // One that moved here from a CPU that went offline ends.
+    let own = (TICK_TIMERS.get(cpu)).is_some_and(|own| core::ptr::eq(own, timer));
+    if own && cpu_rate(cpu).is_some_and(CpuRate::needs_tick) {
+        timer.forward(narf_time::monotonic_ns(), TICK_NSEC);
+        HrtimerRestart::Restart
+    } else {
+        HrtimerRestart::NoRestart
+    }
+}
+
 impl CpuRate {
+    /// Whether the tick after this one matters: an event has a frequency or is
+    /// throttled, or one overflowed since the last call.
+    #[cfg(target_arch = "aarch64")]
+    fn needs_tick(&self) -> bool {
+        self.wants_tick.swap(false, Ordering::Relaxed)
+            || self.frequencies.load(Ordering::Relaxed) != 0
+            || self.throttles.load(Ordering::Relaxed) != 0
+    }
+
+    /// This CPU, `cpu`, gets its next [`tick`] on time, seen from `now`. With
+    /// interrupts masked.
+    #[cfg(target_arch = "aarch64")]
+    fn keep_ticking(&self, cpu: usize, now: u64) {
+        self.wants_tick.store(true, Ordering::Relaxed);
+        let Some(timer) = TICK_TIMERS.get(cpu) else {
+            return;
+        };
+        if timer.is_queued() {
+            return;
+        }
+        let since = now.saturating_sub(self.tick_ns.load(Ordering::Relaxed));
+        // SAFETY: the timer is a static, never freed or moved.
+        unsafe {
+            narf_time::hrtimer::hrtimer_start_on(
+                timer,
+                cpu,
+                TICK_NSEC - since % TICK_NSEC,
+                0,
+                HrtimerMode::REL_PINNED.union(HrtimerMode::HARD),
+            );
+        }
+    }
+
+    /// The timer of an x86_64 CPU comes at each tick.
+    #[cfg(target_arch = "x86_64")]
+    fn keep_ticking(&self, _cpu: usize, _now: u64) {}
+
     /// `perf_throttled_seq` for an overflow at `now`. An idle CPU stops its
     /// tick; one that is late by a whole tick is made up for here.
     fn seq(&self, now: u64) -> u64 {
         if self.tick_overdue(now) {
-            self.tick_ns.store(now, Ordering::Relaxed);
+            let last = self.tick_ns.load(Ordering::Relaxed);
+            self.tick_ns.store(tick_due(last, now), Ordering::Relaxed);
             return self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         }
         self.seq.load(Ordering::Relaxed)
@@ -318,7 +394,9 @@ pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
         counter::stop_slot(slot);
         return None;
     }
-    if event.meter.count(rate.seq(now)) >= LIMITS.max_samples_per_tick() {
+    let seq = rate.seq(now);
+    rate.keep_ticking(cpu, now);
+    if event.meter.count(seq) >= LIMITS.max_samples_per_tick() {
         rate.throttle(cpu, event.group.load(Ordering::Relaxed));
     }
     let frequency = event.frequency.load(Ordering::Relaxed);
@@ -337,6 +415,14 @@ pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
     Some(spent)
 }
 
+/// When the tick that comes at `now` was due, after one due at `last`: a whole
+/// number of ticks later. So one that comes late, because the CPU had
+/// interrupts masked, does not put off the next, which its timer has on time.
+fn tick_due(last: u64, now: u64) -> u64 {
+    let ticks = (now.saturating_sub(last) / TICK_NSEC).max(1);
+    last.saturating_add(ticks.saturating_mul(TICK_NSEC))
+}
+
 /// `perf_event_task_tick` on this CPU, `cpu`, at `now`, with interrupts masked:
 /// what was throttled goes on, and each event with a frequency gets the period
 /// that its count of the last tick asks for. The timer's interrupt comes for
@@ -345,11 +431,11 @@ pub(super) fn tick(cpu: usize, now: u64) {
     let Some(rate) = cpu_rate(cpu) else {
         return;
     };
-    let due = (rate.tick_ns.load(Ordering::Relaxed)).saturating_add(TICK_NSEC - TICK_NSEC / 8);
-    if now < due {
+    let last = rate.tick_ns.load(Ordering::Relaxed);
+    if now < last.saturating_add(TICK_NSEC - TICK_NSEC / 8) {
         return;
     }
-    rate.tick_ns.store(now, Ordering::Relaxed);
+    rate.tick_ns.store(tick_due(last, now), Ordering::Relaxed);
     rate.seq.fetch_add(1, Ordering::Relaxed);
     let throttled = rate.throttles.swap(0, Ordering::Relaxed) != 0;
     if !throttled && rate.frequencies.load(Ordering::Relaxed) == 0 {
@@ -439,6 +525,7 @@ pub(super) fn attach(cpu: usize, slot: usize, event: &PerfEventFile) {
     let had_frequency = on.frequency.swap(frequency, Ordering::Relaxed) != 0;
     if frequency != 0 && !had_frequency {
         rate.frequencies.fetch_add(1, Ordering::Relaxed);
+        rate.keep_ticking(cpu, narf_time::local_clock());
     }
     on.id.store(event.id, Ordering::Release);
     if throttled && group == event.id {
@@ -641,8 +728,10 @@ impl ClockMeter {
                 held_ns: None,
             };
         }
+        let seq = rate.seq(now);
+        rate.keep_ticking(cpu, now);
         let max = LIMITS.max_samples_per_tick();
-        let interrupts = self.meter.count(rate.seq(now));
+        let interrupts = self.meter.count(seq);
         let mut held_ns = None;
         if interrupts >= max {
             let noted = counter::in_interrupt(|| rate.throttle(cpu, self.group));
@@ -866,6 +955,18 @@ fn smoke_perf_interrupts_count_by_the_tick() -> narf_kernel_test::TestResult {
     meter.interrupts.store(MAX_INTERRUPTS, Ordering::Relaxed);
     if meter.count(8) != MAX_INTERRUPTS || meter.count(9) != 1 {
         return TestResult::Fail("a throttled event counted wrongly");
+    }
+    // A little early, on time, late, and later than the ticks that followed.
+    let last = 10 * TICK_NSEC;
+    for (after, due) in [
+        (TICK_NSEC - TICK_NSEC / 8, TICK_NSEC),
+        (TICK_NSEC, TICK_NSEC),
+        (2 * TICK_NSEC - 1, TICK_NSEC),
+        (5 * TICK_NSEC + 1, 5 * TICK_NSEC),
+    ] {
+        if tick_due(last, last + after) != last + due {
+            return TestResult::Fail("a late tick puts off the ticks after it");
+        }
     }
     let limit = AtomicU32::new(2);
     if take_from_budget(&limit) || !take_from_budget(&limit) || take_from_budget(&limit) {

@@ -190,18 +190,6 @@ pub(crate) fn mount_reference_at(
     }
 }
 
-/// Whether the host-absolute `path` is itself a mountpoint in `task`'s
-/// mount namespace — Linux `path_mounted()`: the covering mount is
-/// grafted exactly there, not at an ancestor. `pivot_root`'s
-/// `path_pivot_root` refuses a new root that is not one (`-EINVAL`).
-pub(crate) fn path_is_mountpoint(task: u64, path: &str) -> bool {
-    match mount_namespace_of(task) {
-        Some(ns) => ns.mount_reference_at(path),
-        None => narf_filesystem::registry().mount_reference_at(path),
-    }
-    .is_some_and(|(_, exact, _)| exact)
-}
-
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
 /// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
 ///
@@ -809,6 +797,58 @@ fn initial_fs_path(task: u64) -> Option<FsPath> {
     Some(FsPath { dentry, mount_id, active })
 }
 
+/// Run `f` on the table of `task`'s mount namespace.
+fn with_mount_table<R>(task: u64, f: impl FnOnce(&narf_filesystem::VfsRegistry) -> R) -> R {
+    match mount_namespace_of(task) {
+        Some(ns) => f(ns.store()),
+        None => f(narf_filesystem::registry()),
+    }
+}
+
+/// Where the root of `task`'s mount namespace is, as a host path: `/`, unless a
+/// `pivot_root` moved it ([`narf_filesystem::VfsRegistry::namespace_root`]).
+fn namespace_root_of(task: u64) -> alloc::string::String {
+    with_mount_table(task, narf_filesystem::VfsRegistry::namespace_root)
+}
+
+/// The root of `task`'s mount namespace: the mount there and its root
+/// directory.
+fn namespace_root_path(task: u64) -> Option<FsPath> {
+    let mount = with_mount_table(task, narf_filesystem::VfsRegistry::namespace_root_mount)?;
+    Some(FsPath {
+        dentry: mount.root,
+        mount_id: mount.id,
+        active: Some(mount.active),
+    })
+}
+
+/// `current_chrooted`: the root of `task` is not the root of its mount
+/// namespace, which is what is on top there.
+#[cfg(feature = "container")]
+pub(crate) fn task_chrooted(task: u64) -> bool {
+    let Some(root) = root_pin(task) else {
+        // A root that is known by its name alone, `/` for who never had another.
+        let root = root_dir_prefix(task);
+        return root.as_deref().unwrap_or("/") != namespace_root_of(task);
+    };
+    // Where nothing is mounted at the root of the namespace, nobody has it.
+    namespace_root_path(task).is_none_or(|top| {
+        root.mount_id != top.mount_id || !Arc::ptr_eq(&root.dentry, &top.dentry)
+    })
+}
+
+/// [`normalize_abs`] of the host path `host`. No `..` leads out of the root of
+/// `task`'s mount namespace, or out of one that was it (`follow_dotdot`).
+fn normalize_host_path(task: u64, host: &str) -> alloc::string::String {
+    if path_has_dotdot(host) {
+        let root = with_mount_table(task, |table| table.root_above(host));
+        if let Some(rel) = host_path_below(host, &root) {
+            return compose_host_path(&root, &normalize_abs(rel));
+        }
+    }
+    normalize_abs(host)
+}
+
 /// `copy_mnt_ns`: the root and the working directory of `task`, which has an
 /// fs_struct of its own, are on the copies in `ns` of the mounts they were on.
 pub(crate) fn move_fs_paths_into_copy(task: u64, ns: &narf_filesystem::MountNamespace) {
@@ -1077,7 +1117,7 @@ fn proc_path_crosses_magic_link(task: u64, path: &str, follow_final: bool) -> bo
 /// task's current working directory; `.`/`..` are collapsed.
 pub(crate) fn resolve_cwd_path(task: u64, path: &str) -> alloc::string::String {
     if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
-        return normalize_abs(host);
+        return normalize_host_path(task, host);
     }
     match normalize_user_walk(task, &cwd_joined(task, path)) {
         // Re-root under the task's chroot (if any) so a chrooted process —
@@ -1345,8 +1385,11 @@ fn walked_to(
 /// A path under the task's root STARTS at that root, spelled as the task
 /// sees it: Linux walks an absolute name from `nd->root` (`path_init`),
 /// never down from the global root through the chroot's own mountpoint.
-/// Only a path outside the root — a descriptor opened before the chroot —
-/// starts at the global root.
+///
+/// A path outside the root — a descriptor opened before the chroot — starts at
+/// the root of the mount namespace, above which its `..` does not lead. Only
+/// one that is not below that either, in a root that a `pivot_root` left
+/// behind, starts at the global root.
 ///
 /// `search` collects the directories searched; where it starts at something
 /// held, the way there was counted along `host_path`.
@@ -1376,9 +1419,15 @@ fn resolve_host_pinned(
             }
         }
     }
-    let start = initial_fs_path(task)?;
-    let bound = root.unwrap_or_else(|| start.clone());
-    let rel = host_path.trim_start_matches('/');
+    let initial = initial_fs_path(task)?;
+    let bound = root.unwrap_or_else(|| initial.clone());
+    let top = namespace_root_of(task);
+    // At `/` it is where the walk starts anyway, and no walk names its start.
+    let below = host_path_below(host_path, &top)
+        .filter(|rel| top != "/" && !rel.is_empty())
+        .and_then(|rel| Some((namespace_root_path(task)?, rel)));
+    let (start, rel) = below.unwrap_or_else(|| (initial, host_path.trim_start_matches('/')));
+    exempt_below(search.as_deref_mut(), host_path, rel);
     run_pinned_walk(start, bound, rel, follow_final, scope, search)
 }
 
@@ -1620,7 +1669,7 @@ fn resolve_from_pin_through_links(
 /// act on it instead of on the link.
 pub(crate) fn resolve_from_pin(task: u64, path: &str) -> alloc::string::String {
     if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
-        return normalize_abs(host);
+        return normalize_host_path(task, host);
     }
     match resolve_from_pin_dentry(task, path, false) {
         Some(resolved) => resolved.host_path,
@@ -2625,12 +2674,16 @@ fn normalize_user_walk(task: u64, joined: &str) -> WalkedPath {
     let components: alloc::vec::Vec<&str> = joined.split('/').collect();
     let mut out: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     let mut host = false;
+    // How much of `out` no `..` takes off: a root of the mount namespace.
+    let mut fixed = 0usize;
     let mut jumps = 0usize;
     for (index, component) in components.iter().enumerate() {
         match *component {
             "" | "." => continue,
             ".." => {
-                out.pop();
+                if out.len() > fixed {
+                    out.pop();
+                }
                 continue;
             }
             name => out.push(alloc::string::String::from(name)),
@@ -2662,6 +2715,11 @@ fn normalize_user_walk(task: u64, joined: &str) -> WalkedPath {
             None => (target, true),
         };
         host = in_host;
+        fixed = if in_host {
+            path_components(&with_mount_table(task, |table| table.root_above(&view)))
+        } else {
+            0
+        };
         out = view
             .split('/')
             .filter(|part| !part.is_empty())
@@ -2836,7 +2894,9 @@ pub(crate) fn inherit_acls_from_parent(
     }
 }
 
-fn resolve_dir_absolute(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+pub(crate) fn resolve_dir_absolute(
+    path: &str,
+) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
     if let Some(place) = checked_path::place_of(path) {
         if let Some((file, _)) = place.open_file() {
             return file.as_dir();
@@ -3389,9 +3449,6 @@ pub(crate) struct LookedUpPath {
     /// Host-view absolute path (chroot applied), for resolver calls. A final
     /// symlink was followed, if it was to be.
     pub(crate) path: CheckedPath,
-    /// Caller-view absolute path (no chroot prefix), for keys the caller's
-    /// later syscalls will name again.
-    pub(crate) user_path: alloc::string::String,
     pub(crate) stat: narf_filesystem::Stat,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
@@ -3421,7 +3478,6 @@ pub(crate) fn user_path_lookup(
         return Err(ENOENT);
     }
     let mut path = walk_path_at(task, dirfd, raw).map_err(|errno| -errno)?;
-    let mut user_path = user_view_of_host(task, alloc::string::String::from(&*path));
     // A trailing slash forces the final component to be followed and to be
     // a directory (`LOOKUP_FOLLOW | LOOKUP_DIRECTORY` in `path_lookupat`).
     let trailing_slash = raw.len() > 1 && raw.ends_with('/');
@@ -3435,7 +3491,6 @@ pub(crate) fn user_path_lookup(
     // target, or failed with ENOENT, which systemd reports as EBADF.
     if follow_final {
         path = path.follow_to_open_file(false).map_err(|errno| -errno)?;
-        user_path = user_view_of_host(task, alloc::string::String::from(&*path));
     }
     let follow_final = path.follows(follow_final);
     let (stat, _ino, _rdev, uid, gid, _attrs) =
@@ -3448,7 +3503,6 @@ pub(crate) fn user_path_lookup(
     }
     Ok(LookedUpPath {
         path,
-        user_path,
         stat,
         uid,
         gid,
@@ -3508,7 +3562,7 @@ pub(crate) fn looked_up_object(
     if let Some((file, opened)) = checked_path::open_file_at(&found.path) {
         return Some((file, opened.mount_reference()?));
     }
-    let path = resolve_vfs_symlink_path(&found.path, follow)?;
+    let path = resolve_vfs_symlink_path(&found.path, found.path.follows(follow))?;
     let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
             alloc::sync::Arc::new(DirFdFile {
@@ -5402,14 +5456,14 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
-    let inodes =
-        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    let image_files =
+        crate::perf_event::exec_image_files(task, &new_proc.loaded_mappings, &cur_path);
     // `exec_mmap` takes `exec_update_lock`: from the credential to the address
     // space, nobody finds one of them new and another one old.
     let Ok(update) = cred_guard.start_update() else {
         // Killed, with the old program half gone. This need not return, so
         // nothing may be left to drop.
-        drop(inodes);
+        drop(image_files);
         drop(filename);
         drop(argv_refs);
         drop(new_proc);
@@ -5439,12 +5493,12 @@ pub(crate) fn exec_commit(
         Some(path) => path.as_str(),
         None => cur_path.trim_start_matches(HOST_ANCHORED),
     };
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &image_files, shown);
     // After `perf_event_exec`, so that events which begin with the program see
     // these.
     crate::task_events::renamed(task, renamed);
     crate::task_events::executed(task, filename, old_tid);
-    drop(inodes);
+    drop(image_files);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
@@ -5616,8 +5670,14 @@ pub(crate) fn exec_commit(
         // registers the new image starts with.
         #[cfg(target_arch = "aarch64")]
         let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-        // This jump skips the syscall return path: its CPU-time hook, and the
-        // end of the mark that a call restarted after a wait leaves.
+        // This jump skips the syscall return path: its last look at who may
+        // share the core, its CPU-time hook, and the end of the mark that a
+        // call restarted after a wait leaves.
+        // SAFETY: this task's stack at the end of its exec, with no lock held;
+        // the jump below restores the user's interrupt state.
+        unsafe {
+            narf_scheduler::stackful::settle_core_before_user_entry();
+        }
         narf_scheduler::cputime::user_enter();
         if let Some(uctx) = crate::user_task::current_user_task() {
             // SAFETY: the task's own pinned context; atomic store only.
@@ -8582,6 +8642,8 @@ pub fn install_root_dir(task: u64, root: &str) -> bool {
 /// Test hook — drop every per-task entry.
 #[doc(hidden)]
 pub fn __test_root_dir_reset() {
+    // A pivot in the initial mount namespace moved the root of that as well.
+    narf_filesystem::registry().__test_reset_namespace_root();
     task_map_init(&ROOT_DIR_TABLE);
     ROOT_DIR_COUNT.store(0, core::sync::atomic::Ordering::Release);
     // The roots' mount references go too, after the shard locks.
@@ -11557,7 +11619,7 @@ fn opened_executable(
     opened.hold_mount(active);
     let on = names::OpenedOn::of(current_task_id(), mount_id);
     let path = alloc::string::String::from(path);
-    names::bind(&opened, path, on, mount_root, false);
+    names::bind(&opened, path, on, mount_root, false, ops.inode_key());
     crate::proc_identity::ExecutableFile {
         ops,
         mount_id,
@@ -18313,7 +18375,12 @@ fn deliver_sync_signal(
     let own_code = match vector {
         1 => match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
-            None => return SyncDelivery::Answered(true),
+            None => {
+                // A perf event's breakpoint can have raised a signal for the
+                // return to user mode (`perf_sigtrap`).
+                let _ = default_signal_delivery(ctx, SYSCALL_NUM_NONE);
+                return SyncDelivery::Answered(true);
+            }
         },
         16 | 19 => match current_fp_exception(vector == 19) {
             Some(code) => Some(code),

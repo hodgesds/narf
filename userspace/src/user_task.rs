@@ -3126,6 +3126,8 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_bpf::prog::set_unload_hook(crate::perf_event::on_bpf_unload);
+    crate::perf_event::hotplug::install_hooks();
     narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     // Lets the scheduler's park-with-CPU-local-state report name the system
     // call the offending task is in.
@@ -4153,6 +4155,13 @@ impl core::future::Future for UserTaskFuture {
             core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
         }
 
+        // Core scheduling: the way in is closed to a task that was evicted from
+        // its core since it was dispatched (Linux enters through
+        // `ret_from_fork` and its `exit_to_user_mode_loop`).
+        // SAFETY: the task's own stack with no lock held, and what the task has
+        // published above is what a switch restores. Interrupts stay masked.
+        unsafe { narf_scheduler::stackful::settle_core_before_user_entry() };
+
         // CPU time: every branch below enters user mode without passing the
         // trap/syscall return hooks, so start the user span here (Linux
         // `vtime_user_enter`). The trap that ends it closes it on entry. Runs
@@ -4759,6 +4768,12 @@ impl core::future::Future for UserTaskFuture {
             narf_scheduler::stackful::set_current_user_tls_base(tls_base);
         }
 
+        // Core scheduling: see the x86_64 poll.
+        // SAFETY: the task's own stack with no lock held, and what the task has
+        // published above is what a switch restores. Interrupts stay masked
+        // until the `eret`, which takes EL0's DAIF from SPSR.
+        unsafe { narf_scheduler::stackful::settle_core_before_user_entry() };
+
         // CPU time: start the user span (see the x86_64 poll). Before
         // setjmp, so the legacy longjmp return lands in kernel context.
         narf_scheduler::cputime::user_enter();
@@ -4937,6 +4952,8 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_bpf::prog::set_unload_hook(crate::perf_event::on_bpf_unload);
+    crate::perf_event::hotplug::install_hooks();
     narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
     narf_scheduler::stackful::enable_user_own_stack();

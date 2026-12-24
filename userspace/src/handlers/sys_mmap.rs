@@ -279,6 +279,8 @@ fn publish_in_transaction<T>(
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
+    // What the mapping replaces is closed with none of these locks held.
+    let _closing = crate::mapped_file::CloseRetired(id);
     let _quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
     let held = check.fixed_shm.map(|shm| shm.transaction.lock());
     let transaction = || {

@@ -159,16 +159,16 @@ fn read_word(phys: u64, offset: u64) -> u64 {
 
 fn smoke_perf_software_clock_irq_records_and_lifecycle() -> TestResult {
     with_setup(|| {
-        #[cfg(target_arch = "aarch64")]
-        use narf_arch::aarch64::pmu::PmuError;
         #[cfg(target_arch = "x86_64")]
-        use narf_arch::x86_64::pmu::PmuError;
-        if crate::perf_event::pmu_open_errno(PmuError::NoPmu) != crate::errno::ENODEV
-            || crate::perf_event::pmu_open_errno(PmuError::UnsupportedEvent)
-                != crate::errno::EOPNOTSUPP
-            || crate::perf_event::pmu_open_errno(PmuError::NoFreeCounter) != crate::errno::EBUSY
         {
-            return Err("PMU absence no longer permits upstream perf's software fallback");
+            use crate::perf_event::pmu_open_errno;
+            use narf_arch::x86_64::pmu::PmuError;
+            if pmu_open_errno(PmuError::NoPmu) != crate::errno::ENOENT
+                || pmu_open_errno(PmuError::UnsupportedEvent) != crate::errno::EOPNOTSUPP
+                || pmu_open_errno(PmuError::NoFreeCounter) != crate::errno::EBUSY
+            {
+                return Err("PMU absence no longer permits upstream perf's software fallback");
+            }
         }
         let irq = TestIrq::new()?;
         for config in [PERF_COUNT_SW_CPU_CLOCK, PERF_COUNT_SW_TASK_CLOCK] {
@@ -925,10 +925,19 @@ fn smoke_perf_x86_dwarf_register_record() -> TestResult {
                 a3(attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
             )
         };
-        for unsupported in [12, 13, 14, 15, 24, 32] {
-            attr.sample_regs_user = 1u64 << unsupported;
-            if open(&attr) != Some(-crate::errno::EOPNOTSUPP) {
-                return Err("perf accepted an uncaptured segment/reserved/XMM register");
+        // `perf_reg_validate` has neither the segment registers nor what lies
+        // between R15 and XMM0; XMM0 takes a PMU with PERF_PMU_CAP_EXTENDED_REGS.
+        for (register, errno) in [
+            (12, crate::errno::EINVAL),
+            (13, crate::errno::EINVAL),
+            (14, crate::errno::EINVAL),
+            (15, crate::errno::EINVAL),
+            (24, crate::errno::EINVAL),
+            (32, crate::errno::EOPNOTSUPP),
+        ] {
+            attr.sample_regs_user = 1u64 << register;
+            if open(&attr) != Some(-errno) {
+                return Err("perf refused a register that is never sampled with another errno");
             }
         }
         attr.sample_regs_user = 0xff0fff;
@@ -1089,8 +1098,7 @@ kernel_test_in!(
 
 /// #4100: exclude_idle on a CPU-wide software clock drops samples
 /// captured with no current task (the idle executor), admits on-task
-/// samples, and is refused for hardware events whose counter would
-/// keep counting through the halt.
+/// samples. The x86 PMU takes no notice of it, and Arm's refuses it.
 fn smoke_perf_exclude_idle_software_clock() -> TestResult {
     with_setup(|| {
         use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUDE_IDLE, PERF_TYPE_HARDWARE};
@@ -1149,7 +1157,7 @@ fn smoke_perf_exclude_idle_software_clock() -> TestResult {
             a2(fd as u64, PERF_EVENT_IOC_DISABLE, 0),
         );
         let _ = call(Syscall::Close.raw(), a0(fd as u64));
-        // Hardware PMU refuses exclude_idle rather than counting idle.
+        // armv8pmu_set_event_filter refuses it, and x86_pmu_hw_config takes it.
         let hw = PerfEventAttr {
             type_: PERF_TYPE_HARDWARE,
             size: core::mem::size_of::<PerfEventAttr>() as u32,
@@ -1157,7 +1165,7 @@ fn smoke_perf_exclude_idle_software_clock() -> TestResult {
             flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_IDLE,
             ..PerfEventAttr::default()
         };
-        if call(
+        match call(
             Syscall::PerfEventOpen.raw(),
             a3(
                 &hw as *const _ as u64,
@@ -1165,9 +1173,14 @@ fn smoke_perf_exclude_idle_software_clock() -> TestResult {
                 narf_lib::percpu::current_cpu() as u64,
                 -1i32 as u64,
             ),
-        ) != Some(-crate::errno::EOPNOTSUPP)
-        {
-            return Err("hardware exclude_idle was not refused EOPNOTSUPP");
+        ) {
+            Some(fd) if cfg!(target_arch = "x86_64") && fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            // No PMU.
+            Some(error) if error == -crate::errno::ENOENT => {}
+            Some(error) if cfg!(target_arch = "aarch64") && error == -crate::errno::EOPNOTSUPP => {}
+            _ => return Err("exclude_idle of a hardware event is not as in Linux"),
         }
         Ok(())
     })

@@ -7,7 +7,10 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/perf_event.h
 //   Original authors: Linutronix GmbH, Thomas Gleixner, Red Hat, Inc., Ingo Molnar, Red Hat, Inc., Peter Zijlstra
 // Modified for NARF, 2026-12-24: PERF_CONTEXT_* and the defer_callchain and
-// defer_output attribute flags added. 2026-12-11: PERF_SAMPLE_MAX and
+// defer_output attribute flags, the exclude_host, context_switch, namespaces
+// and text_poke flags, PERF_SAMPLE_BRANCH_*, PERF_MEM_NA, the remaining record
+// types and misc bits and PERF_BR_* limits added; the breakpoint checks follow
+// hw_breakpoint_parse. 2026-12-11: PERF_SAMPLE_MAX and
 // PERF_ATTR_FLAG_INHERIT_THREAD added. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 
@@ -38,55 +41,59 @@ pub const HW_BREAKPOINT_LEN_2: u64 = 2;
 pub const HW_BREAKPOINT_LEN_4: u64 = 4;
 pub const HW_BREAKPOINT_LEN_8: u64 = 8;
 
-/// Why a PERF_TYPE_BREAKPOINT attr is refused before any PMU
-/// is consulted, in Linux's errno terms: malformed
-/// bp_type/bp_len/alignment is EINVAL, a kernel breakpoint
-/// without CAP_SYS_ADMIN is EACCES. A well-formed, permitted
-/// breakpoint is `Ok` here and still EOPNOTSUPP at open until
-/// the DR/DBGBVR data path lands (#4101) — validation is not
-/// a claim the hardware path works.
+/// How a hardware breakpoint can be refused before a debug register is looked
+/// for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BreakpointRefusal {
-    /// EINVAL: unknown bp_type, bad bp_len, or bp_addr not
-    /// aligned to bp_len (x86 DR7 LEN encoding requires it).
+    /// EINVAL: a type, length or address that no debug register can watch, or
+    /// a kernel address of an event that excludes the kernel.
     Invalid,
-    /// EACCES: kernel-address breakpoint without CAP_SYS_ADMIN.
+    /// EPERM: a kernel address without CAP_SYS_ADMIN.
     Permission,
+    /// EOPNOTSUPP: a range longer than eight bytes, which takes a processor
+    /// with `X86_FEATURE_BPEXT`.
+    Unsupported,
 }
 
-/// Validate `bp_type`/`bp_addr`/`bp_len` (Linux
-/// `arch_validate_hwbkpt_settings` + the perf breakpoint
-/// CAP_SYS_ADMIN rule). `kernel_addr` is the caller's
-/// arch judgement that `bp_addr` names kernel space;
-/// `cap_sys_admin` is the caller's capability check. Pure.
+/// `hw_breakpoint_parse` of x86_64: `arch_build_bp_info`,
+/// `hw_breakpoint_arch_parse` and the rule for kernel addresses, for a
+/// breakpoint of `bp_type` on the `bp_len` bytes at `bp_addr`. An address from
+/// `task_size` up is the kernel's. `bpext` is `X86_FEATURE_BPEXT`.
 pub fn validate_breakpoint(
     bp_type: u32,
     bp_addr: u64,
     bp_len: u64,
-    kernel_addr: bool,
+    task_size: u64,
+    exclude_kernel: bool,
     cap_sys_admin: bool,
+    bpext: bool,
 ) -> Result<(), BreakpointRefusal> {
-    if !matches!(
-        bp_type,
-        HW_BREAKPOINT_R | HW_BREAKPOINT_W | HW_BREAKPOINT_RW | HW_BREAKPOINT_X
-    ) {
+    // "bp_end = attr->bp_addr + attr->bp_len - 1; if (bp_end < attr->bp_addr)"
+    if bp_addr.wrapping_add(bp_len).wrapping_sub(1) < bp_addr {
         return Err(BreakpointRefusal::Invalid);
     }
-    if !matches!(
-        bp_len,
-        HW_BREAKPOINT_LEN_1 | HW_BREAKPOINT_LEN_2 | HW_BREAKPOINT_LEN_4 | HW_BREAKPOINT_LEN_8
-    ) {
+    // The bytes that the debug register watches.
+    let watched = match bp_type {
+        // "x86 inst breakpoints need to have a specific undefined len": that
+        // is sizeof(long) here and one byte to the processor.
+        HW_BREAKPOINT_X if bp_len == HW_BREAKPOINT_LEN_8 => 1,
+        HW_BREAKPOINT_W | HW_BREAKPOINT_RW => bp_len,
+        _ => return Err(BreakpointRefusal::Invalid),
+    };
+    if !watched.is_power_of_two() || bp_addr & (watched - 1) != 0 {
         return Err(BreakpointRefusal::Invalid);
     }
-    // An execute breakpoint is instruction-length only.
-    if bp_type == HW_BREAKPOINT_X && bp_len != HW_BREAKPOINT_LEN_1 {
-        return Err(BreakpointRefusal::Invalid);
+    if watched > HW_BREAKPOINT_LEN_8 && !bpext {
+        return Err(BreakpointRefusal::Unsupported);
     }
-    if bp_addr % bp_len != 0 {
-        return Err(BreakpointRefusal::Invalid);
-    }
-    if kernel_addr && !cap_sys_admin {
-        return Err(BreakpointRefusal::Permission);
+    // arch_check_bp_in_kernelspace
+    if bp_addr >= task_size || bp_addr + (watched - 1) >= task_size {
+        if exclude_kernel {
+            return Err(BreakpointRefusal::Invalid);
+        }
+        if !cap_sys_admin {
+            return Err(BreakpointRefusal::Permission);
+        }
     }
     Ok(())
 }
@@ -157,6 +164,22 @@ pub const PERF_SAMPLE_WEIGHT_STRUCT: u64 = 1 << 24;
 /// refuses any bit from here up).
 pub const PERF_SAMPLE_MAX: u64 = 1 << 25;
 
+pub const PERF_SAMPLE_BRANCH_USER: u64 = 1 << 0;
+pub const PERF_SAMPLE_BRANCH_KERNEL: u64 = 1 << 1;
+pub const PERF_SAMPLE_BRANCH_HV: u64 = 1 << 2;
+pub const PERF_SAMPLE_BRANCH_ANY: u64 = 1 << 3;
+/// `PERF_SAMPLE_BRANCH_PLM_ALL`: the privilege levels of
+/// `branch_sample_type`.
+pub const PERF_SAMPLE_BRANCH_PLM_ALL: u64 =
+    PERF_SAMPLE_BRANCH_USER | PERF_SAMPLE_BRANCH_KERNEL | PERF_SAMPLE_BRANCH_HV;
+/// `PERF_SAMPLE_BRANCH_MAX`: one past the last bit of `branch_sample_type`.
+pub const PERF_SAMPLE_BRANCH_MAX: u64 = 1 << 20;
+
+/// `PERF_MEM_NA`: the data source of a sample without one: `NA` for the
+/// operation, level, snoop, lock, TLB and level number.
+pub const PERF_MEM_NA: u64 =
+    0x01 | (0x01 << 5) | (0x01 << 19) | (0x01 << 24) | (0x01 << 26) | (0x0f << 33);
+
 pub const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1 << 0;
 pub const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
 pub const PERF_FORMAT_ID: u64 = 1 << 2;
@@ -181,23 +204,29 @@ pub const PERF_ATTR_FLAG_WATERMARK: u64 = 1 << 14;
 pub const PERF_ATTR_FLAG_PRECISE_IP_MASK: u64 = 3 << 15;
 pub const PERF_ATTR_FLAG_MMAP_DATA: u64 = 1 << 17;
 pub const PERF_ATTR_FLAG_SAMPLE_ID_ALL: u64 = 1 << 18;
+pub const PERF_ATTR_FLAG_EXCLUDE_HOST: u64 = 1 << 19;
 pub const PERF_ATTR_FLAG_EXCLUDE_GUEST: u64 = 1 << 20;
 pub const PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL: u64 = 1 << 21;
 pub const PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER: u64 = 1 << 22;
 pub const PERF_ATTR_FLAG_MMAP2: u64 = 1 << 23;
 pub const PERF_ATTR_FLAG_COMM_EXEC: u64 = 1 << 24;
 pub const PERF_ATTR_FLAG_USE_CLOCKID: u64 = 1 << 25;
+pub const PERF_ATTR_FLAG_CONTEXT_SWITCH: u64 = 1 << 26;
 pub const PERF_ATTR_FLAG_WRITE_BACKWARD: u64 = 1 << 27;
+pub const PERF_ATTR_FLAG_NAMESPACES: u64 = 1 << 28;
 pub const PERF_ATTR_FLAG_KSYMBOL: u64 = 1 << 29;
 pub const PERF_ATTR_FLAG_BPF_EVENT: u64 = 1 << 30;
 pub const PERF_ATTR_FLAG_AUX_OUTPUT: u64 = 1 << 31;
 pub const PERF_ATTR_FLAG_CGROUP: u64 = 1 << 32;
+pub const PERF_ATTR_FLAG_TEXT_POKE: u64 = 1 << 33;
 pub const PERF_ATTR_FLAG_BUILD_ID: u64 = 1 << 34;
 pub const PERF_ATTR_FLAG_INHERIT_THREAD: u64 = 1 << 35;
 pub const PERF_ATTR_FLAG_REMOVE_ON_EXEC: u64 = 1 << 36;
 pub const PERF_ATTR_FLAG_SIGTRAP: u64 = 1 << 37;
 pub const PERF_ATTR_FLAG_DEFER_CALLCHAIN: u64 = 1 << 38;
 pub const PERF_ATTR_FLAG_DEFER_OUTPUT: u64 = 1 << 39;
+/// `__reserved_1`: the attribute bits that have no meaning yet.
+pub const PERF_ATTR_RESERVED_1: u64 = !((1 << 40) - 1);
 
 /// `perf_event_attr::aux_action` (the word Linux unions with
 /// `aux_start_paused`, `aux_pause`, `aux_resume` and `__reserved_3`).
@@ -233,14 +262,31 @@ pub const PERF_RECORD_READ: u32 = 8;
 pub const PERF_RECORD_SAMPLE: u32 = 9;
 pub const PERF_RECORD_MMAP2: u32 = 10;
 pub const PERF_RECORD_LOST_SAMPLES: u32 = 13;
+pub const PERF_RECORD_SWITCH: u32 = 14;
+pub const PERF_RECORD_SWITCH_CPU_WIDE: u32 = 15;
+pub const PERF_RECORD_NAMESPACES: u32 = 16;
+pub const PERF_RECORD_KSYMBOL: u32 = 17;
+pub const PERF_RECORD_BPF_EVENT: u32 = 18;
 pub const PERF_RECORD_CGROUP: u32 = 19;
+pub const PERF_RECORD_TEXT_POKE: u32 = 20;
+
+/// `PERF_RECORD_KSYMBOL_TYPE_BPF` and `PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER`.
+pub const PERF_RECORD_KSYMBOL_TYPE_BPF: u16 = 1;
+pub const PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER: u16 = 1 << 0;
+
+/// `enum perf_bpf_event_type`.
+pub const PERF_BPF_EVENT_PROG_LOAD: u16 = 1;
+pub const PERF_BPF_EVENT_PROG_UNLOAD: u16 = 2;
 
 pub const PERF_RECORD_MISC_CPUMODE_MASK: u16 = 7;
 pub const PERF_RECORD_MISC_KERNEL: u16 = 1;
 pub const PERF_RECORD_MISC_USER: u16 = 2;
 pub const PERF_RECORD_MISC_MMAP_DATA: u16 = 1 << 13;
 pub const PERF_RECORD_MISC_COMM_EXEC: u16 = 1 << 13;
+pub const PERF_RECORD_MISC_SWITCH_OUT: u16 = 1 << 13;
 pub const PERF_RECORD_MISC_EXACT_IP: u16 = 1 << 14;
+pub const PERF_RECORD_MISC_SWITCH_OUT_PREEMPT: u16 = 1 << 14;
+pub const PERF_RECORD_MISC_MMAP_BUILD_ID: u16 = 1 << 14;
 
 pub const PERF_SAMPLE_REGS_ABI_NONE: u64 = 0;
 pub const PERF_SAMPLE_REGS_ABI_32: u64 = 1;
@@ -260,7 +306,7 @@ pub struct PerfEventHeader {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PerfEventAttr {
     pub type_: u32,
     pub size: u32,
@@ -315,29 +361,44 @@ mod tests {
         assert_eq!(PERF_RECORD_SAMPLE, 9);
         assert_eq!(PERF_RECORD_MMAP2, 10);
         assert_eq!(HW_BREAKPOINT_RW, 3);
-        assert!(validate_breakpoint(HW_BREAKPOINT_W, 0x1000, 8, false, false).is_ok());
-        assert!(validate_breakpoint(HW_BREAKPOINT_X, 0x1000, 1, false, false).is_ok());
+        assert_eq!(PERF_MEM_NA, 0x1e_0508_0021);
+        let kernel = 1 << 47;
+        let user = |ty, addr, len| validate_breakpoint(ty, addr, len, kernel, false, false, false);
+        assert_eq!(user(HW_BREAKPOINT_W, 0x1000, 8), Ok(()));
+        assert_eq!(user(HW_BREAKPOINT_RW, 0x1001, 1), Ok(()));
+        assert_eq!(user(HW_BREAKPOINT_X, 0x1003, 8), Ok(()));
+        for (ty, addr, len) in [
+            (HW_BREAKPOINT_EMPTY, 0x1000, 8),
+            (HW_BREAKPOINT_R, 0x1000, 8),
+            (HW_BREAKPOINT_W, 0x1000, 3),
+            (HW_BREAKPOINT_W, 0x1000, 0),
+            (HW_BREAKPOINT_W, 0, 0),
+            (HW_BREAKPOINT_W, 0x1004, 8),
+            (HW_BREAKPOINT_W, 0x1008, 16),
+            (HW_BREAKPOINT_X, 0x1000, 1),
+            (HW_BREAKPOINT_X, 0x1000, 4),
+            (HW_BREAKPOINT_W, u64::MAX, 8),
+        ] {
+            assert_eq!(user(ty, addr, len), Err(BreakpointRefusal::Invalid));
+        }
         assert_eq!(
-            validate_breakpoint(HW_BREAKPOINT_EMPTY, 0x1000, 8, false, false),
-            Err(BreakpointRefusal::Invalid)
+            user(HW_BREAKPOINT_W, 0x1000, 16),
+            Err(BreakpointRefusal::Unsupported)
         );
-        assert_eq!(
-            validate_breakpoint(HW_BREAKPOINT_R, 0x1000, 3, false, false),
-            Err(BreakpointRefusal::Invalid)
-        );
-        assert_eq!(
-            validate_breakpoint(HW_BREAKPOINT_X, 0x1000, 4, false, false),
-            Err(BreakpointRefusal::Invalid)
-        );
-        assert_eq!(
-            validate_breakpoint(HW_BREAKPOINT_W, 0x1004, 8, false, false),
-            Err(BreakpointRefusal::Invalid)
-        );
-        assert_eq!(
-            validate_breakpoint(HW_BREAKPOINT_W, 0xffff_8000_0000_1000, 8, true, false),
-            Err(BreakpointRefusal::Permission)
-        );
-        assert!(validate_breakpoint(HW_BREAKPOINT_W, 0xffff_8000_0000_1000, 8, true, true).is_ok());
+        let at_kernel = |exclude_kernel, capable| {
+            validate_breakpoint(
+                HW_BREAKPOINT_W,
+                0xffff_8000_0000_1000,
+                8,
+                kernel,
+                exclude_kernel,
+                capable,
+                false,
+            )
+        };
+        assert_eq!(at_kernel(true, true), Err(BreakpointRefusal::Invalid));
+        assert_eq!(at_kernel(false, false), Err(BreakpointRefusal::Permission));
+        assert_eq!(at_kernel(false, true), Ok(()));
     }
 }
 
@@ -365,6 +426,7 @@ pub const PERF_SAMPLE_FIXED_FIELDS: &[(u64, usize)] = &[
     (PERF_SAMPLE_CPU, 8),
     (PERF_SAMPLE_PERIOD, 8),
     (PERF_SAMPLE_WEIGHT, 8),
+    (PERF_SAMPLE_WEIGHT_STRUCT, 8),
     (PERF_SAMPLE_DATA_SRC, 8),
     (PERF_SAMPLE_TRANSACTION, 8),
     (PERF_SAMPLE_PHYS_ADDR, 8),
@@ -431,9 +493,10 @@ pub fn perf_branch_stack_bytes(nr: u64, hw_index: bool) -> Option<usize> {
     Some(8 + entries + if hw_index { 8 } else { 0 })
 }
 
-/// Raw field bytes: size (u32) + payload padded to 8-byte alignment.
+/// Raw field bytes: the size word (u32) and the payload, padded together to 8
+/// bytes (`perf_sample_save_raw_data`: `round_up(sum + sizeof(u32), 8)`).
 pub fn perf_raw_bytes(payload: usize) -> usize {
-    4 + payload.div_ceil(8) * 8
+    (4 + payload).next_multiple_of(8)
 }
 
 #[cfg(test)]
@@ -477,8 +540,8 @@ mod wave3_perf_record_sizing_tests {
         assert_eq!(perf_callchain_bytes(10), Some(88));
         assert_eq!(perf_branch_stack_bytes(32, false), Some(8 + 32 * 24));
         assert_eq!(perf_branch_stack_bytes(32, true), Some(16 + 32 * 24));
-        assert_eq!(perf_raw_bytes(5), 12);
-        assert_eq!(perf_raw_bytes(8), 12);
-        assert_eq!(perf_raw_bytes(9), 20);
+        assert_eq!(perf_raw_bytes(4), 8);
+        assert_eq!(perf_raw_bytes(5), 16);
+        assert_eq!(perf_raw_bytes(12), 16);
     }
 }

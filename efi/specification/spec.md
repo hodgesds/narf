@@ -40,13 +40,18 @@ UEFI Runtime Services + variable + time codecs.
   `0x56524553544E5552`.
 - `runtime::{install, is_available, get_time, get_variable,
   get_variable_with_attributes, get_next_variable, list_variables,
-  set_variable, query_variable_info, reset_system, try_reset_system,
+  set_variable, set_variable_nonblocking, query_variable_info,
+  query_variable_info_nonblocking, reset_system, try_reset_system,
   set_virtual_address_map, validate_table, EfiMemoryDescriptor,
   EFI_ABORTED}`
   provides the validated and allocation-bounded dispatch surface.
   `try_reset_system` returns when the runtime is absent or the firmware
   call comes back (Linux `efi_reboot`), so a restart chain can go on;
-  `reset_system` spins instead.
+  `reset_system` spins instead. The `_nonblocking` calls and
+  `try_reset_system` are for the panic path (Linux's
+  `efi.set_variable_nonblocking`): they return `EFI_NOT_READY`, or come back,
+  when another call is in progress, and allocate nothing. Their variable name
+  is UCS-2 with a NUL.
   The runtime is live on EFI boots: the boot path preserves the
   final EFI memory map (Multiboot2 tag 17 on x86_64, the
   `linux,uefi-*` `/chosen` properties on aarch64), the frame
@@ -61,7 +66,7 @@ UEFI Runtime Services + variable + time codecs.
     descriptor's 40-byte prefix; the firmware's own stride (48 on
     EDK2-derived firmware) describes the original map, not the copy,
     so it is not a parameter.
-- `runtime::{CallEnv, set_call_env, disable_after_fault,
+- `runtime::{CallEnv, CallEnd, set_call_env, disable_after_fault,
   disabled_after_fault}`: every firmware call goes through the
   registered `CallEnv` (Linux `arch_efi_call_virt_setup` /
   `_teardown` around `efi_call_virt_pointer`). The frame registers
@@ -72,6 +77,8 @@ UEFI Runtime Services + variable + time codecs.
   (`efi_crash_gracefully_on_page_fault`): the call returns
   `EFI_ABORTED` and the runtime is disabled for the rest of the
   boot (`is_available()` turns false; every later call is refused).
+  A `CallEnv` is told whether to `wait` and answers `CallEnd::{Completed,
+  Faulted, Busy}`; with `Busy` nothing ran.
   Closures handed to the environment own no `Drop` values: an
   aborted call abandons its frame without unwinding.
 - `memattr::{MemAttrTable, PagePerms, base_perms, page_perms,

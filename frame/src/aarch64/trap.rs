@@ -7,12 +7,12 @@
 //! The EL1 vector table (`vec.S`) saves 31 GPRs on the current stack,
 //! then calls one of these with `x0 = &TrapFrame`. IRQ path dispatches
 //! to registered handlers + EOIs the GIC; everything else prints the
-//! trap state and exits.
+//! trap state and ends in the panic sequence.
 
 use core::fmt::Write;
 
 use narf_arch::aarch64::sysreg;
-use narf_console::Writer;
+use narf_console::{TrapWriter, Writer};
 
 /// The architecture-owned layout saved by `vec.S`'s `SAVE_ALL_GPRS` macro.
 pub use narf_arch::aarch64::trap_frame::TrapFrame;
@@ -63,6 +63,23 @@ extern "C" fn narf_cputime_sync_el0_return(frame: &TrapFrame) {
     unsafe { core::arch::asm!("msr daifset, #2", options(nomem, nostack, preserves_flags)) };
     // SAFETY: IRQs are masked until the eret below this call's return.
     unsafe { narf_scheduler::cputime::user_enter_irqs_off() }
+}
+
+/// `perf_sw_event` with the registers of `frame` and the address `addr`: run
+/// `note`, which notes a software event, so that a sample of it has both.
+fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
+    if !narf_lib::perf::enabled() {
+        return note();
+    }
+    let state = interrupted_state(frame);
+    narf_interrupts::with_interrupted_state(frame.elr, Some(&state), || {
+        narf_lib::perf::with_event_address(addr, note);
+    });
+}
+
+/// Count a page fault of the running task that was healed without I/O.
+fn account_minor_fault() {
+    narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
 }
 
 fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState {
@@ -274,15 +291,26 @@ pub extern "C" fn rust_aarch64_sync(frame: &TrapFrame) -> ! {
             sysreg::read_elr_el1(),
         )
     };
-    let _ = writeln!(Writer, "\n*** AARCH64 SYNCHRONOUS EXCEPTION ***");
-    let _ = writeln!(Writer, "  ESR_EL1: {:#018x}", esr);
-    let _ = writeln!(Writer, "  FAR_EL1: {:#018x}", far);
-    let _ = writeln!(Writer, "  ELR_EL1: {:#018x}", elr);
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 SYNCHRONOUS EXCEPTION ***");
+    let _ = writeln!(TrapWriter, "  ESR_EL1: {:#018x}", esr);
+    let _ = writeln!(TrapWriter, "  FAR_EL1: {:#018x}", far);
+    let _ = writeln!(TrapWriter, "  ELR_EL1: {:#018x}", elr);
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit is our fail path.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `die("Oops", ..)`.
+    let interrupt = if narf_lib::context::in_irq() {
+        " in interrupt"
+    } else {
+        ""
+    };
+    narf_console::fatal_exception(
+        format_args!("Oops: Fatal exception{interrupt}"),
+        FATAL_EXIT_CODE,
+    )
 }
+
+/// What a hypervisor's exit device is told after a fatal exception.
+const FATAL_EXIT_CODE: u32 = 42;
 
 /// Synchronous-exception dispatcher entered via `__narf_vec_sync_spx`
 /// or `__narf_vec_sync_el0`.
@@ -298,12 +326,12 @@ pub extern "C" fn rust_aarch64_sync(frame: &TrapFrame) -> ! {
 ///   the x86_64 #PF handler. Returns normally on successful split;
 ///   falls through to fatal otherwise.
 /// - Anything else: fatal — delegates to `rust_aarch64_sync` which
-///   prints diagnostics and calls `exit_kernel`.
+///   prints diagnostics and panics.
 const EC_SVC_AARCH64: u64 = 0b01_0101;
 const EC_DATA_ABORT_LOWER_EL: u64 = 0b10_0100;
 /// Data Abort taken from the *current* EL — i.e. a kernel fault. Until the
 /// BPF extable landed, this EC had no handler at all: it fell straight
-/// through to `rust_aarch64_sync` and `exit_kernel(42)`. There is no
+/// through to `rust_aarch64_sync` and the end of the kernel. There is no
 /// `arch/src/aarch64/probe.rs` either, so this is aarch64's first kernel
 /// fault-recovery surface, not a re-wiring of an existing one.
 const EC_DATA_ABORT_CURRENT_EL: u64 = 0b10_0101;
@@ -526,16 +554,18 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // x86's #PF-entry bump), and any task-bound page-faults event
         // tracking the task is attributed through the hook. MIN/MAJ are
         // counted at the resolution site, once the fault is known healed.
-        narf_lib::perf::note_sw_event(
-            narf_userspace::handlers::current_task_id(),
-            narf_lib::perf::SW_PAGE_FAULTS,
-        );
         // SAFETY: FAR_EL1 read at EL1 is always defined.
         let far = unsafe { sysreg::read_far_el1() };
+        note_fault_event(frame, far, || {
+            narf_lib::perf::note_sw_event(
+                narf_userspace::handlers::current_task_id(),
+                narf_lib::perf::SW_PAGE_FAULTS,
+            );
+        });
         // Demand paging / stack grow / COW split for the EL0 fault. On
         // success we `eret` back to the faulting user instruction — or, for an
         // instruction abort, to the instruction that could not be fetched.
-        match try_heal_user_abort(esr, far, true) {
+        match try_heal_user_abort(frame, esr, far, true) {
             HealOutcome::Healed => return,
             HealOutcome::Refused => {
                 let mut ctx = Aarch64TrapContext::from_svc(frame);
@@ -577,10 +607,12 @@ fn dispatch_sync(frame: &mut TrapFrame) {
             // or SP misalignment) is a real fault for the task whether or
             // not a signal handler is installed: count it before delivery.
             if vector == 17 {
-                narf_lib::perf::note_sw_event(
-                    narf_userspace::handlers::current_task_id(),
-                    narf_lib::perf::SW_ALIGNMENT_FAULTS,
-                );
+                note_fault_event(frame, addr, || {
+                    narf_lib::perf::note_sw_event(
+                        narf_userspace::handlers::current_task_id(),
+                        narf_lib::perf::SW_ALIGNMENT_FAULTS,
+                    );
+                });
             }
             if let Some(hook) = narf_userspace::sync_signal_hook() {
                 let info = narf_userspace::SyncFaultInfo {
@@ -610,10 +642,12 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // not-yet-backed page): count it like the EL0 case. A kernel-half
         // abort is a kernel bug, not a task's fault.
         if in_user_half(far) {
-            narf_lib::perf::note_sw_event(
-                narf_userspace::handlers::current_task_id(),
-                narf_lib::perf::SW_PAGE_FAULTS,
-            );
+            note_fault_event(frame, far, || {
+                narf_lib::perf::note_sw_event(
+                    narf_userspace::handlers::current_task_id(),
+                    narf_lib::perf::SW_PAGE_FAULTS,
+                );
+            });
         }
 
         // HEAL FIRST. A guarded kernel↔user copy (`uaccess::copy_user_guarded`)
@@ -632,7 +666,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // A Bus outcome is not healed: the guarded copy's fixup below turns
         // it into -EFAULT, as Linux's copy_*_user does over a SIGBUS page.
         let healed =
-            in_user_half(far) && try_heal_user_abort(esr, far, false) == HealOutcome::Healed;
+            in_user_half(far) && try_heal_user_abort(frame, esr, far, false) == HealOutcome::Healed;
         if let Some(s) = suspended {
             narf_arch::aarch64::uaccess::resume_guarded_copy(s);
         }
@@ -670,6 +704,18 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // a JIT bug, and resuming anyway would turn it into a corrupt register.
     }
 
+    // The exit call at the end of a panic or of the kernel tests, with no
+    // hypervisor to take it: step over it (`signal_exit` then returns).
+    if ec == EC_UNKNOWN && !from_el0 {
+        // SAFETY: the CPU has just fetched and refused this very instruction,
+        // so its address is mapped, aligned and readable at EL1.
+        let insn = unsafe { (frame.elr as *const u32).read_volatile() };
+        if insn == narf_arch::aarch64::SEMIHOSTING_HLT {
+            frame.elr += 4;
+            return;
+        }
+    }
+
     // Non-recoverable synchronous exception — fatal.
     rust_aarch64_sync(frame);
 }
@@ -699,8 +745,9 @@ fn in_user_half(a: u64) -> bool {
 /// take the COW arm — matching Linux, which sets `vm_flags = VM_EXEC` without
 /// `FAULT_FLAG_WRITE` for `ESR_ELx_EC_IABT_LOW`.
 ///
-/// `from_el0`: the abort was taken from user mode.
-fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
+/// `from_el0`: the abort was taken from user mode. `frame`: what it interrupted,
+/// for the software events of a fault.
+fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) -> HealOutcome {
     // ISS field for a Data Abort (Arm ARM DDI0487 D5.4):
     //   bit  6  (WnR)  : 0 = read, 1 = write
     //   bits [5:0] DFSC: fault status code. Top 4 bits 0b0011 indicate a
@@ -723,7 +770,7 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
     if is_translation_fault {
         if narf_userspace::handlers::handle_numa_hint_fault(far) {
             // A NUMA hinting fault heals without I/O: a minor fault.
-            narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
+            note_fault_event(frame, far, account_minor_fault);
             return HealOutcome::Healed;
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -757,10 +804,7 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
                 }
                 if grown.is_ok() {
                     // Stack growth heals without I/O: a minor fault.
-                    narf_lib::kstat::account_fault(
-                        narf_userspace::handlers::current_task_id(),
-                        false,
-                    );
+                    note_fault_event(frame, far, account_minor_fault);
                     return HealOutcome::Healed;
                 }
             }
@@ -780,10 +824,7 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
                 let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
                 if remap_ok {
                     // A COW split heals without I/O: a minor fault.
-                    narf_lib::kstat::account_fault(
-                        narf_userspace::handlers::current_task_id(),
-                        false,
-                    );
+                    note_fault_event(frame, far, account_minor_fault);
                     if from_el0 {
                         drop(as_arc);
                         crate::bare::reclaim_wait::throttle_over_high();
@@ -849,22 +890,25 @@ fn zero_trap_frame_gpr(frame: &mut TrapFrame, reg: u8) {
 pub extern "C" fn rust_aarch64_sync_sp0(frame: &TrapFrame) -> ! {
     // SAFETY: ESR_EL1 always legal.
     let esr = unsafe { sysreg::read_esr_el1() };
-    let _ = writeln!(Writer, "\n*** AARCH64 SYNC (SP0) ***  ESR={:#x}", esr);
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 SYNC (SP0) ***  ESR={:#x}", esr);
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `__panic_unhandled`.
+    narf_console::fatal_exception(format_args!("Unhandled exception"), FATAL_EXIT_CODE)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_aarch64_serror(frame: &TrapFrame) -> ! {
     // SAFETY: ESR_EL1 always legal.
     let esr = unsafe { sysreg::read_esr_el1() };
-    let _ = writeln!(Writer, "\n*** AARCH64 SError ***  ESR={:#x}", esr);
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 SError ***  ESR={:#x}", esr);
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `arm64_serror_panic`.
+    narf_console::fatal_exception(
+        format_args!("Asynchronous SError Interrupt"),
+        FATAL_EXIT_CODE,
+    )
 }
 
 // `vec.S`'s KSTACK_CHECK hard-codes the slot and the tested bit.
@@ -1119,11 +1163,11 @@ pub extern "C" fn rust_aarch64_bad_stack(frame: &mut TrapFrame, old_sp: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_aarch64_unimpl(frame: &TrapFrame) -> ! {
-    let _ = writeln!(Writer, "\n*** AARCH64 vector: unimplemented slot ***");
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 vector: unimplemented slot ***");
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `__panic_unhandled`.
+    narf_console::fatal_exception(format_args!("Unhandled exception"), FATAL_EXIT_CODE)
 }
 
 // ── TrapContext impl for the SVC path ──────────────────────────────
@@ -2350,10 +2394,14 @@ kernel_test_in!("aarch64", smoke_aarch64_sa_siginfo_sets_three_args);
 fn dump_frame(f: &TrapFrame) {
     // Fatal-path only (every caller is `-> !`): the KASLR offset the boot log
     // no longer carries, so the slid registers below can be symbolised.
-    let _ = writeln!(Writer, "  {}", narf_memory::kaslr::KernelOffset::current());
-    let _ = writeln!(Writer, "  x0:  {:#018x}   x1:  {:#018x}", f.x0, f.x1);
-    let _ = writeln!(Writer, "  x2:  {:#018x}   x3:  {:#018x}", f.x2, f.x3);
-    let _ = writeln!(Writer, "  x30: {:#018x}", f.x30);
+    let _ = writeln!(
+        TrapWriter,
+        "  {}",
+        narf_memory::kaslr::KernelOffset::current()
+    );
+    let _ = writeln!(TrapWriter, "  x0:  {:#018x}   x1:  {:#018x}", f.x0, f.x1);
+    let _ = writeln!(TrapWriter, "  x2:  {:#018x}   x3:  {:#018x}", f.x2, f.x3);
+    let _ = writeln!(TrapWriter, "  x30: {:#018x}", f.x30);
 }
 
 /// An EL0 *fetch* from a page with no translation must reach the same healer

@@ -91,6 +91,7 @@ mod pci_bus;
 pub mod pci_dev;
 mod pci_hooks;
 mod pci_resource_lines;
+mod rcutree;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
@@ -100,9 +101,9 @@ mod vulnerabilities_arm64;
 mod zram;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
-    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
-    is_builtin_module, module_kobject, param_bool_text, param_set_bool, param_set_int,
-    remove_module_kobject,
+    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, add_core_param_rw,
+    cmdline_param_values, find_module_kobject, is_builtin_module, module_kobject, param_bool_text,
+    param_set_bool, param_set_int, param_set_ulong, remove_module_kobject,
 };
 pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 
@@ -2804,11 +2805,14 @@ where
 
 /// Per-bond `/sys/class/net/<bond>/bonding/*` hooks (frame wires
 /// these to `narf-net` bonding show/store).
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct BondingAttrHooks {
+    /// Whether the device is a bond, from its registration on.
     pub is_bond: fn(&str) -> bool,
+    /// The files (`per_bond_attrs`), each with whether it can be written.
+    pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
-    pub store: fn(&str, &str, &[u8]) -> Result<(), i32>,
+    pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
 }
 
 static BONDING_ATTR_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BondingAttrHooks>> =
@@ -2819,68 +2823,34 @@ pub fn install_bonding_attrs(hooks: BondingAttrHooks) {
     *BONDING_ATTR_HOOKS.lock() = Some(hooks);
 }
 
-/// `bonding/*` attribute names published for bond devices.
-const BONDING_ATTRS: &[&str] = &[
-    "mode",
-    "miimon",
-    "updelay",
-    "downdelay",
-    "arp_interval",
-    "arp_ip_target",
-    "arp_validate",
-    "arp_all_targets",
-    "fail_over_mac",
-    "primary_reselect",
-    "num_peer_notif",
-    "all_slaves_active",
-    "packets_per_slave",
-    "ad_lacp_rate",
-    "ad_select",
-    "tlb_dynamic_lb",
-    "xmit_hash_policy",
-    "min_links",
-    "resend_igmp",
-    "active_slave",
-    "primary",
-    "slaves",
-];
+/// The hooks, copied out: a store may create and delete interfaces, and that
+/// comes back here to publish them.
+fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
+    *BONDING_ATTR_HOOKS.lock()
+}
 
+/// `bond_prepare_sysfs_group`: the `bonding` group of a bond device.
 fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
-    let is_bond = BONDING_ATTR_HOOKS
-        .lock()
-        .as_ref()
-        .is_some_and(|hooks| (hooks.is_bond)(name));
-    if !is_bond {
+    let Some(hooks) = bonding_attr_hooks().filter(|hooks| (hooks.is_bond)(name)) else {
         return;
-    }
+    };
     let bonding = get_or_create_child(kobj, "bonding");
-    for attr in BONDING_ATTRS {
+    for &(attr, writable) in hooks.attrs {
         let bond_name = String::from(name);
-        let attr_name = *attr;
-        kobject_add_writable_attr(
-            &bonding,
-            attr_name,
-            move || {
-                BONDING_ATTR_HOOKS
-                    .lock()
-                    .as_ref()
-                    .and_then(|hooks| (hooks.show)(&bond_name, attr_name))
-                    .unwrap_or_default()
-            },
-            {
-                let bond_name = String::from(name);
-                move |buf: &[u8]| {
-                    let hooks = BONDING_ATTR_HOOKS.lock();
-                    let hooks = hooks.as_ref().ok_or(crate::FsError::NoDevice)?;
-                    (hooks.store)(&bond_name, attr_name, buf).map_err(|errno| match errno {
-                        19 => crate::FsError::NoDevice,
-                        16 => crate::FsError::Busy,
-                        95 => crate::FsError::Unsupported,
-                        _ => crate::FsError::InvalidData,
-                    })
-                }
-            },
-        );
+        let show = move || {
+            bonding_attr_hooks()
+                .and_then(|hooks| (hooks.show)(&bond_name, attr))
+                .unwrap_or_default()
+        };
+        if !writable {
+            kobject_add_attr(&bonding, attr, show);
+            continue;
+        }
+        let bond_name = String::from(name);
+        kobject_add_writable_attr(&bonding, attr, show, move |buf: &[u8]| {
+            let hooks = bonding_attr_hooks().ok_or(crate::FsError::NoDevice)?;
+            (hooks.store)(&bond_name, attr, buf)
+        });
     }
 }
 
@@ -4927,14 +4897,51 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_lscpu_siblings);
 
+/// The directory of an Arm PMUv3 (`armpmu_common_attr_group` in
+/// drivers/perf/arm_pmu.c, `armv8_pmuv3_{format,events,caps}_attr_group` in
+/// drivers/perf/arm_pmuv3.c). `caps/branches` shows only with a branch record
+/// buffer in use, which NARF has not.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn populate_arm_pmu(
+    devices: &Arc<Kobject>,
+    pmu: &'static narf_arch::aarch64::pmu::ArmPmu,
+) {
+    use narf_arch::aarch64::pmu_events::{EVENT_ATTRS, FORMAT_ATTRS};
+    let dir = get_or_create_child(devices, &pmu.name);
+    kobject_add_attr(&dir, "type", move || alloc::format!("{}\n", pmu.type_));
+    kobject_add_attr(&dir, "cpus", move || {
+        cpu_list(&pmu.cpus, narf_lib::smp::cpu_id_bound())
+    });
+    let format = get_or_create_child(&dir, "format");
+    for &(name, field) in &FORMAT_ATTRS {
+        kobject_add_attr(&format, name, move || String::from(field));
+    }
+    let events = get_or_create_child(&dir, "events");
+    for &(name, id) in &EVENT_ATTRS {
+        if pmu.caps.event_visible(id) {
+            kobject_add_attr(&events, name, move || alloc::format!("event=0x{id:04x}\n"));
+        }
+    }
+    let caps = get_or_create_child(&dir, "caps");
+    for (name, value) in [
+        ("slots", pmu.caps.slots()),
+        ("bus_slots", pmu.caps.bus_slots()),
+        ("bus_width", pmu.caps.bus_width()),
+        ("threshold_max", pmu.caps.threshold_max()),
+    ] {
+        kobject_add_attr(&caps, name, move || alloc::format!("0x{value:08x}\n"));
+    }
+}
+
 /// Populate the Linux perf event-source discovery tree.
 ///
 /// The core PMUs follow Linux's registration: on x86_64 `perf_x86` builds
 /// `cpu`, or `cpu_core` + `cpu_atom` on a hybrid Intel part, from the
 /// boot CPU's PMU identification and the core-PMU topology
-/// (`narf_arch::x86_64::pmu_hybrid`). No core PMU has a `cpumask` file:
-/// perf (`pmu_is_uncore`, tools/perf/util/pmu.c) takes any PMU that has
-/// one for an uncore PMU and forces system-wide counting on it.
+/// (`narf_arch::x86_64::pmu_hybrid`), and on aarch64 there is one directory
+/// for each PMU firmware describes (`populate_arm_pmu`). No core PMU has a
+/// `cpumask` file: perf (`pmu_is_uncore`, tools/perf/util/pmu.c) takes any PMU
+/// that has one for an uncore PMU and forces system-wide counting on it.
 ///
 /// The directory set is decided here, not at read time: the per-CPU core
 /// types it depends on are recorded during SMP bring-up (`start_aps` runs
@@ -4953,24 +4960,8 @@ pub fn populate_perf_event_sources() {
         narf_arch::x86_64::pmu_hybrid::topology,
     );
     #[cfg(target_arch = "aarch64")]
-    {
-        let cpu = get_or_create_child(&devices, "cpu");
-        kobject_add_attr(&cpu, "type", || "4\n".to_string());
-        let format = get_or_create_child(&cpu, "format");
-        kobject_add_attr(&format, "event", || "config:0-15\n".to_string());
-        let events = get_or_create_child(&cpu, "events");
-        for (name, event) in [
-            ("cycles", 0x11u16),
-            ("instructions", 0x08),
-            ("cache-misses", 0x03),
-            ("branch-instructions", 0x0c),
-            ("branch-misses", 0x10),
-        ] {
-            if narf_arch::aarch64::pmu::event_supported(event) {
-                let encoding = alloc::format!("event=0x{event:x}\n");
-                kobject_add_attr(&events, name, move || encoding.clone());
-            }
-        }
+    for pmu in narf_arch::aarch64::pmu::pmus() {
+        populate_arm_pmu(&devices, pmu);
     }
 
     let software = get_or_create_child(&devices, "software");
