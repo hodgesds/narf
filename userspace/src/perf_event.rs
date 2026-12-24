@@ -43,6 +43,8 @@ pub(crate) mod deferred;
 pub(crate) mod hotplug;
 #[path = "perf_inherit.rs"]
 mod inherit;
+#[path = "perf_pages.rs"]
+mod pages;
 #[path = "perf_mmap.rs"]
 mod perf_mmap;
 #[path = "perf_pmu_sample.rs"]
@@ -105,6 +107,7 @@ use narf_linux_perf_uapi::{
     PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE,
     PERF_TYPE_TRACEPOINT,
 };
+use pages::SampledPages;
 use pmu_sample::PmuSample;
 pub use pmus::register_perf_pmus;
 #[cfg(feature = "kernel-test")]
@@ -1468,6 +1471,8 @@ struct PendingSample {
     ip: AtomicU64,
     /// `perf_sample_data::addr`
     addr: AtomicU64,
+    /// [`SampledPages::words`]
+    pages: [AtomicU64; 3],
     time: AtomicU64,
     /// The sample's time on the clock of an event that does not use the
     /// counter's ([`PerfClock::is_counter_clock`]): the software clock's own,
@@ -3834,18 +3839,6 @@ impl PerfEventFile {
         (self.ns.number(pid), self.ns.number(tid))
     }
 
-    /// The size of the page that `address` lies in for `task`
-    /// (`perf_get_page_size`), 0 if none is there and for no address.
-    fn page_size_at(task: u64, address: u64) -> u64 {
-        if address == 0 {
-            return 0;
-        }
-        narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
-            .or_else(|| (task == current_task_id()).then(narf_scheduler::current_address_space)?)
-            .and_then(|space| space.mapped_page_size(narf_memory::VirtAddr::new(address)))
-            .unwrap_or(0)
-    }
-
     /// `perf_prepare_sample` and `perf_output_sample` for a sample of `task`
     /// taken in `context` on `source_cpu`, whose numbers and time are given.
     /// `raw` is the record of a tracepoint.
@@ -4016,7 +4009,7 @@ impl PerfEventFile {
             }
         }
         if sample_type & PERF_SAMPLE_PHYS_ADDR != 0 {
-            push_u64(&mut record, pmu.phys_addr());
+            push_u64(&mut record, context.phys_addr());
         }
         // Linux record order: CGROUP after PHYS_ADDR, before the page
         // sizes (`perf_output_sample`).
@@ -4024,11 +4017,10 @@ impl PerfEventFile {
             push_u64(&mut record, cgroup_id);
         }
         if sample_type & PERF_SAMPLE_DATA_PAGE_SIZE != 0 {
-            push_u64(&mut record, Self::page_size_at(task, context.addr()));
+            push_u64(&mut record, context.data_page_size());
         }
         if sample_type & PERF_SAMPLE_CODE_PAGE_SIZE != 0 {
-            let ip = context.reported_ip(&self.attr);
-            push_u64(&mut record, Self::page_size_at(task, ip));
+            push_u64(&mut record, context.code_page_size(&self.attr));
         }
         if sample_type & PERF_SAMPLE_AUX != 0 {
             // perf_prepare_sample_aux: "if (!sampler) goto out;" and the size
@@ -5496,6 +5488,13 @@ fn capture_sample(
         .unwrap_or_else(narf_interrupts::interrupted_ip);
     pending.ip.store(ip, Ordering::Relaxed);
     pending.addr.store(overflows.addr, Ordering::Relaxed);
+    let about = match overflows.addr {
+        0 => pmu.map_or(0, PmuSample::addr),
+        addr => addr,
+    };
+    for (slot, word) in (pending.pages.iter()).zip(needs.pages(ip, about).words()) {
+        slot.store(word, Ordering::Relaxed);
+    }
     pending
         .time
         .store(narf_time::local_clock(), Ordering::Relaxed);
@@ -6050,7 +6049,13 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             let spent = pending.spent.load(Ordering::Relaxed);
             // SAFETY: this consumer owns the acquired state-1 slot.
             let mut context = unsafe { pending.context.view(source_cpu, ip) }
-                .with_addr(pending.addr.load(Ordering::Relaxed));
+                .with_addr(pending.addr.load(Ordering::Relaxed))
+                .with_pages(SampledPages::of_words(
+                    pending
+                        .pages
+                        .each_ref()
+                        .map(|word| word.load(Ordering::Relaxed)),
+                ));
             // An event that was disabled since, or whose task has exited, still
             // gets the samples it took before.
             for slot in 0..SAMPLE_COUNTER_SLOTS {

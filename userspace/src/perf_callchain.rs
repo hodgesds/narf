@@ -191,6 +191,8 @@ pub(super) struct Needs {
     user_stack: u16,
     /// The registers that the task entered the kernel with.
     user_regs: bool,
+    /// Something of [`SampledPages`].
+    pages: bool,
 }
 
 impl Needs {
@@ -227,6 +229,7 @@ impl Needs {
                     | PERF_SAMPLE_REGS_INTR
                     | PERF_SAMPLE_STACK_USER,
             ),
+            pages: sampled(pages::SAMPLED),
         }
     }
 
@@ -238,6 +241,17 @@ impl Needs {
             deferred_frames: self.deferred_frames.max(other.deferred_frames),
             user_stack: self.user_stack.max(other.user_stack),
             user_regs: self.user_regs || other.user_regs,
+            pages: self.pages || other.pages,
+        }
+    }
+
+    /// What the page tables say of a sample of the running task at `ip` that is
+    /// about `addr`, if it is wanted.
+    pub(super) fn pages(self, ip: u64, addr: u64) -> SampledPages {
+        if self.pages {
+            SampledPages::of(ip, addr)
+        } else {
+            SampledPages::default()
         }
     }
 
@@ -286,6 +300,7 @@ impl Needs {
             | (u64::from(self.user_stack) << 32)
             | (u64::from(self.user_regs) << 48)
             | (u64::from(self.deferred_frames) << 49)
+            | (u64::from(self.pages) << 62)
     }
 
     /// The inverse of [`Self::pack`].
@@ -295,7 +310,9 @@ impl Needs {
             user_frames: (word >> 16) as u16,
             user_stack: (word >> 32) as u16,
             user_regs: (word >> 48) & 1 != 0,
-            deferred_frames: (word >> 49) as u16,
+            // No more than RECORD_FRAMES, which take 13 bits.
+            deferred_frames: (word >> 49) as u16 & 0x1fff,
+            pages: (word >> 62) & 1 != 0,
         }
     }
 
@@ -402,6 +419,7 @@ impl PendingContext {
             chain_user: staged.chain_user,
             exact: staged.exact,
             pmu: Some(&staged.pmu),
+            pages: SampledPages::default(),
             period: 0,
         }
     }
@@ -955,6 +973,8 @@ pub(super) struct SampledContext<'a> {
     exact: bool,
     /// What the PMU told, if one took the sample.
     pmu: Option<&'a PmuSample>,
+    /// What the page tables said when it was taken.
+    pages: SampledPages,
     /// `perf_sample_data::period`, of the one event that the sample is for next.
     pub(super) period: u64,
 }
@@ -977,6 +997,7 @@ impl<'a> SampledContext<'a> {
             chain_user: false,
             exact: false,
             pmu: None,
+            pages: SampledPages::default(),
             period: 0,
         }
     }
@@ -996,6 +1017,7 @@ impl<'a> SampledContext<'a> {
             chain_user: share.interrupted.is_some_and(|state| state.user),
             exact: false,
             pmu: None,
+            pages: SampledPages::default(),
             period: 0,
         }
     }
@@ -1009,6 +1031,33 @@ impl<'a> SampledContext<'a> {
     /// The same for an event about `addr`.
     pub(super) fn with_addr(self, addr: u64) -> Self {
         Self { addr, ..self }
+    }
+
+    /// The same with what [`Needs::pages`] told.
+    pub(super) fn with_pages(self, pages: SampledPages) -> Self {
+        Self { pages, ..self }
+    }
+
+    /// `perf_sample_data::phys_addr`: the PMU's own, or that of the address.
+    pub(super) fn phys_addr(&self) -> u64 {
+        match self.pmu().phys_addr() {
+            0 => self.pages.phys_addr,
+            known => known,
+        }
+    }
+
+    /// `perf_sample_data::data_page_size`
+    pub(super) fn data_page_size(&self) -> u64 {
+        self.pages.data_page_size
+    }
+
+    /// `perf_sample_data::code_page_size`, of the address that the event gets.
+    pub(super) fn code_page_size(&self, attr: &PerfEventAttr) -> u64 {
+        if self.hides_kernel(attr) {
+            0
+        } else {
+            self.pages.code_page_size
+        }
     }
 
     /// `perf_sample_data::addr`: of the breakpoint that was hit, or of the memory
@@ -1319,6 +1368,7 @@ mod tests {
             chain_user: false,
             exact: false,
             pmu: None,
+            pages: SampledPages::default(),
             period: 0,
         };
         let in_user = SampledContext {

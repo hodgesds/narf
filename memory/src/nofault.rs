@@ -128,6 +128,22 @@ impl<'a> NofaultReader<'a> {
         (self.read(address, &mut word) == word.len()).then(|| u32::from_ne_bytes(word))
     }
 
+    /// The size of the page that maps the user address, 0 if none does
+    /// (`perf_get_page_size`).
+    pub fn page_size(&mut self, address: u64) -> u64 {
+        self.backing(address & !(PAGE - 1))
+            .map_or(0, |(_, _, size)| size)
+    }
+
+    /// The physical address of the user address, if RAM that the program can
+    /// read is there now (`get_user_page_fast_only`).
+    pub fn phys_addr(&mut self, address: u64) -> Option<PhysAddr> {
+        let page = address & !(PAGE - 1);
+        let (phys, perms, _) = self.backing(page)?;
+        (self.admits(perms) && direct(phys).is_some())
+            .then(|| PhysAddr::new(phys.raw() + (address - page)))
+    }
+
     /// Whether the kernel's own read of the user address would be allowed.
     fn admits(&self, perms: RegionPerms) -> bool {
         if perms.contains(RegionPerms::STACK_GUARD) || super::remote_access::is_pfn_mapping(perms) {
@@ -151,10 +167,20 @@ impl<'a> NofaultReader<'a> {
 
     /// Where the direct map has the user page at `page`.
     fn resolve(&mut self, page: u64) -> Option<*const u8> {
+        let (phys, perms, _) = self.backing(page)?;
+        if !self.admits(perms) {
+            return None;
+        }
+        direct(phys)
+    }
+
+    /// The frame of the resident user page at `page`, its protection, and the
+    /// size of the page that maps it.
+    fn backing(&mut self, page: u64) -> Option<(PhysAddr, RegionPerms, u64)> {
         if let Some(region) = self.regions.containing(page) {
             // A guard page reads as a fault (a guarded SHARED page still owns
             // its frame, so the backing alone cannot say).
-            if !self.admits(region.perms) || self.regions.guard_pages.contains(&page) {
+            if self.regions.guard_pages.contains(&page) {
                 return None;
             }
             let phys = region.backing_at(((page - region.base.as_u64()) / PAGE) as usize);
@@ -165,7 +191,7 @@ impl<'a> NofaultReader<'a> {
             {
                 return None;
             }
-            return direct(phys);
+            return (phys.raw() != 0).then_some((phys, region.perms, PAGE));
         }
         if self.huge.is_none() {
             self.huge = Some(self.space.huge_regions.try_lock()?);
@@ -175,14 +201,55 @@ impl<'a> NofaultReader<'a> {
             .as_ref()?
             .iter()
             .find(|region| page.wrapping_sub(region.base.as_u64()) < region.len)?;
-        if !self.admits(region.perms) {
-            return None;
-        }
         let offset = page - region.base.as_u64();
         let size = region.size.bytes();
         let frame = region.frames.get((offset / size) as usize)?;
-        direct(PhysAddr::new(frame.phys() + offset % size))
+        Some((
+            PhysAddr::new(frame.phys() + offset % size),
+            region.perms,
+            size,
+        ))
     }
+}
+
+/// `virt_to_phys` of an address in the direct map or in the kernel's image,
+/// `None` for any other, such as one of vmalloc. For any context.
+pub fn kernel_phys_addr(address: u64) -> Option<PhysAddr> {
+    let base = crate::addr::direct_map_base();
+    let in_map = address
+        .checked_sub(base)
+        .filter(|&phys| base != 0 && phys < crate::addr::direct_map_phys_end());
+    #[cfg(target_arch = "x86_64")]
+    let in_map = in_map.or_else(|| crate::x86_64::mmu::kernel_window_phys(address));
+    in_map.map(PhysAddr::new)
+}
+
+/// The size of the page that maps a kernel address, 0 if none does
+/// (`perf_get_page_size`).
+///
+/// # Safety
+/// Interrupts are masked, or this is an NMI. On x86 whoever frees a page table
+/// of the kernel first waits for an interrupt on every CPU
+/// (`free_empty_pt`), so none that is walked here goes meanwhile.
+pub unsafe fn kernel_page_size(address: u64) -> u64 {
+    // arm64 has the hardware tell the other CPUs and waits for none of them, so
+    // only what is mapped for good is looked at there.
+    if address >> 63 == 0 || (cfg!(target_arch = "aarch64") && kernel_phys_addr(address).is_none())
+    {
+        return 0;
+    }
+    let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+        return 0;
+    };
+    let address = VirtAddr::new(address);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the kernel's own root, which stays; the tables below it do as the
+    // caller's contract has it.
+    let leaf = unsafe { crate::x86_64::paging::leaf_flags_at(root, address) };
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above.
+    let leaf = unsafe { crate::aarch64::paging::leaf_flags_at(root, address) };
+    leaf.map_or(0, |(_, size)| size)
 }
 
 /// The direct-map address of the frame at `phys`, unless there is no frame or

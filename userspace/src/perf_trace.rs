@@ -1011,6 +1011,8 @@ impl Hit<'_> {
             samples: u32::try_from(samples).unwrap_or(u32::MAX),
             flags: flags | if self.user_mode { USER_MODE } else { 0 },
             ip,
+            // No tracepoint is about an address.
+            code_page_size: event.needs.pages(ip, 0).code_page_size,
             share,
             raw: if about_event { &[] } else { self.record },
         };
@@ -1116,7 +1118,7 @@ const HAS_INTERRUPTED: u32 = 1 << 4;
 const HAS_USER: u32 = 1 << 5;
 
 /// The words of a staged sample before its registers.
-const HEAD_WORDS: usize = 14;
+const HEAD_WORDS: usize = 15;
 /// In place of a sample: go on at the start of the ring.
 const WRAP: u64 = 0;
 
@@ -1133,6 +1135,8 @@ struct Staged<'a> {
     samples: u32,
     flags: u32,
     ip: u64,
+    /// `perf_sample_data::code_page_size`
+    code_page_size: u64,
     share: Share<'a>,
     raw: &'a [u8],
 }
@@ -1266,6 +1270,7 @@ impl Staged<'_> {
                 user_stack.len() as u64,
                 self.raw.len() as u64,
                 deferred.first().copied().unwrap_or(0),
+                self.code_page_size,
             ]);
             for state in [interrupted, user].into_iter().flatten() {
                 to.words(&state_words(state));
@@ -1501,7 +1506,7 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
     let Some(head) = take(&mut rest, HEAD_WORDS).first_chunk::<HEAD_WORDS>() else {
         return false;
     };
-    let &[_, id, task, ids, time, clock_time, cgroup, period, what, ip, frames, dump, raw, cookie] =
+    let &[_, id, task, ids, time, clock_time, cgroup, period, what, ip, frames, dump, raw, cookie, code_page_size] =
         head;
     let Some(event) = files.find(id) else {
         return false;
@@ -1546,7 +1551,11 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
             deferred: cookie_part(&cookie),
             user_stack,
         },
-    );
+    )
+    .with_pages(SampledPages {
+        code_page_size,
+        ..SampledPages::default()
+    });
     let cgroup = drained_cgroup_id(cgroup, task);
     let identity = RecordIdentity { pid, tid, now };
     let mut notify = false;

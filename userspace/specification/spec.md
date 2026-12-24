@@ -3828,10 +3828,15 @@ Sample headers identify user versus kernel context through `misc`, and their
 CPU field identifies the captured source CPU even when another CPU drains it.
 Records export Linux process/thread IDs;
 private scheduler TaskIds remain internal to event matching and memory lookup.
-`CODE_PAGE_SIZE` is resolved against the sampled
-task's registered address-space mapping and reports its real 4 KiB, 2 MiB, or
-1 GiB hardware leaf size (or `0` when the IP is unmapped). The two weight
-union views are mutually exclusive.
+`PHYS_ADDR`, `DATA_PAGE_SIZE` and `CODE_PAGE_SIZE` are looked up when the sample
+is taken, in the interrupt or NMI (`perf_pages.rs`, `perf_virt_to_phys`,
+`perf_get_page_size`): for a user address in the running program's region tables,
+if their lock is free, for a kernel address in the kernel's page tables. A size is
+that of the page that maps the address, 4 KiB, 2 MiB or 1 GiB. A physical address
+is that of readable RAM of the program, of the direct map or of the kernel's
+image. All are 0 for an address that is not mapped, for none, and for what cannot
+be looked up at once; aarch64 looks up no kernel address outside the direct map.
+The two weight union views are mutually exclusive.
 `PERF_EVENT_IOC_PERIOD` (`_perf_event_period`) works on any sampling event,
 disabled or running on whatever CPU, where a call on that CPU
 (`smp_call::call_on_cpu`) starts a whole period at once and ends a throttle; a
@@ -4016,7 +4021,8 @@ memory access for `ADDR`, `PHYS_ADDR`, `DATA_SRC`, `WEIGHT` and `WEIGHT_STRUCT`;
 the registers of `struct perf_ibs_data` for `RAW`, the physical address blanked for
 an opener that may not see the kernel. Of a sample by another PMU these say what
 `perf_prepare_sample` gives them, `PERF_MEM_NA` for the data source. An op unit
-that knows the linear but not the physical address leaves `PHYS_ADDR` 0.
+that knows the linear but not the physical address leaves `PHYS_ADDR` to the
+lookup of any other sample.
 A sample that `swfilt`, `ldlat` or `fetchlat` leaves out counts towards the throttle
 and not as a sample.
 
