@@ -2541,13 +2541,19 @@ the access point (`status`), and calls `run(now)` in each service step. Seven
 missed beacons (`beacon_loss_count`), or 30 s without a frame to this station
 or an ACK, start a poll: `run` returns `Action::Probe` until the driver has
 handed a `null_frame` to the hardware (`sent`). An ACK for any frame, a beacon
-or a probe response ends the poll. Two Null frames without an ACK, or one
+or a probe response ends the poll; on 6 GHz (`frame`'s `six_ghz`) also a probe
+response to the broadcast address. Two Null frames without an ACK, or one
 without a TX status for 500 ms, are `Action::Lost`: the driver disconnects
 with reason 4 (`REASON_INACTIVITY`) and sends nothing. Both timers round up to
 a whole second, as `round_jiffies_up` does. While `polling()` the station must
 stay awake; `take_beacon_loss()` says when to call
 `nl80211::notify_cqm_beacon_loss`; `restart(now)` belongs after a channel
-switch or a resume. `null_frame_qos` is the check of a transmit path: it admits
+switch or a resume. `beacons_unheard(now)` restarts the beacon time alone, for a
+radio that slept while its firmware kept the beacons; `due_unheard` leaves the
+beacon time out. A driver that stopped with frames left in its receive ring asks
+`status_may_be_unread(now)` before `run`: it holds back the end of the link for
+at most 16 steps, since the TX status may lie behind those frames.
+`null_frame_qos` is the check of a transmit path: it admits
 only the Null form of a poll, not one with the PM bit. ath9k, rtw88 and rtw89
 use it. Test: `wireless/conn_monitor`.
 

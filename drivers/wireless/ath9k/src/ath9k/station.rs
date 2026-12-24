@@ -1395,7 +1395,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     continue;
                 }
                 if let (Some(monitor), Some(ap)) = (&mut self.monitor, ap) {
-                    monitor.frame(frame.bytes(), self.own, ap, now);
+                    monitor.frame(frame.bytes(), self.own, ap, false, now);
                 }
                 if self.lost(&frame) {
                     return Err(Error::PeerLost);

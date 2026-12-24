@@ -2338,6 +2338,7 @@ impl State {
         io.station_allowed()?;
         let now = self.now()?;
         let mut idle = false;
+        let six_ghz = self.channel.band() == super::operating_channel_c::Band::Ghz6;
         self.rx_idle = false;
         for _ in 0..RX_POLL_BUDGET {
             // Leave later frames in the ring until this step works off a
@@ -2381,7 +2382,7 @@ impl State {
                     continue;
                 }
                 if let (Some(monitor), Some(ap)) = (&mut self.monitor, ap) {
-                    monitor.frame(frame.bytes(), self.own, ap, now);
+                    monitor.frame(frame.bytes(), self.own, ap, six_ghz, now);
                 }
                 let Some(frame) = self.admit_management(frame)? else {
                     continue;

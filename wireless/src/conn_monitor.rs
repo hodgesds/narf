@@ -24,6 +24,8 @@ const MAX_NULLFUNC_TRIES: u8 = 2;
 const PROBE_WAIT_MS: u64 = 500;
 /// `IEEE80211_CONNECTION_IDLE_TIME`.
 const CONNECTION_IDLE_MS: u64 = 30_000;
+/// Service steps that empty a full receive ring, with some to spare.
+const STATUS_STEPS: u8 = 16;
 /// `WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY`: what `ieee80211_sta_work`
 /// reports for [`Action::Lost`].
 pub const REASON_INACTIVITY: u16 = 4;
@@ -46,8 +48,9 @@ pub enum Action {
 enum Poll {
     /// A Null frame has to go out after this many earlier ones.
     Due(u8),
-    /// The latest Null frame has no TX status yet.
-    Waiting { tries: u8, until: u64 },
+    /// The latest Null frame has no TX status yet. `steps` more steps may
+    /// find that it is late.
+    Waiting { tries: u8, until: u64, steps: u8 },
     /// The latest Null frame got no ACK.
     Unanswered(u8),
     /// The access point acknowledged a frame.
@@ -94,20 +97,34 @@ impl ConnectionMonitor {
     }
 
     /// A frame off the air, after the duplicate check and before anything in
-    /// it is trusted, as mac80211 sees it.
-    pub fn frame(&mut self, frame: &[u8], own: [u8; 6], ap: [u8; 6], now: u64) {
+    /// it is trusted, as mac80211 sees it. `six_ghz` tells the band of the
+    /// link. Returns whether it was a beacon of the access point.
+    pub fn frame(
+        &mut self,
+        frame: &[u8],
+        own: [u8; 6],
+        ap: [u8; 6],
+        six_ghz: bool,
+        now: u64,
+    ) -> bool {
         if frame.len() < 24 || frame[10..16] != ap {
-            return;
+            return false;
         }
         let bss = frame[16..22] == ap;
         if frame[0] == 0x80 && bss {
             self.beacon(now);
-        } else if frame[4..10] == own {
-            self.received(now);
-            if frame[0] == 0x50 && bss {
-                self.probe_response(now);
-            }
+            return true;
         }
+        let mine = frame[4..10] == own;
+        if mine {
+            self.received(now);
+        }
+        // An access point on 6 GHz answers a probe request to the broadcast
+        // address, and `ieee80211_rx_mgmt_probe_resp` takes that there.
+        if frame[0] == 0x50 && bss && (mine || six_ghz && frame[4..10] == [0xff; 6]) {
+            self.probe_response(now);
+        }
+        false
     }
 
     /// `ieee80211_sta_reset_beacon_monitor` and
@@ -117,6 +134,16 @@ impl ConnectionMonitor {
         self.poll = None;
         self.beacon_at = Some(round_up(now.saturating_add(self.beacon_timeout_ms)));
         self.idle_at = Some(round_up(now.saturating_add(CONNECTION_IDLE_MS)));
+    }
+
+    /// The radio slept and the firmware may have kept beacons to itself, so
+    /// none of them counts as missed: they are watched from now on. The idle
+    /// time goes on. With `CONNECTION_MONITOR` mac80211 leaves the beacons to
+    /// the firmware altogether.
+    pub fn beacons_unheard(&mut self, now: u64) {
+        if self.poll.is_none() {
+            self.beacon_at = Some(round_up(now.saturating_add(self.beacon_timeout_ms)));
+        }
     }
 
     /// A beacon of the access point (`ieee80211_rx_mgmt_beacon`).
@@ -166,7 +193,22 @@ impl ConnectionMonitor {
             self.poll = Some(Poll::Waiting {
                 tries: tries.saturating_add(1),
                 until: now.saturating_add(PROBE_WAIT_MS),
+                steps: STATUS_STEPS,
             });
+        }
+    }
+
+    /// For a driver that stopped with frames left in its receive ring, where
+    /// the TX status may lie behind them. True while [`Self::run`] would give
+    /// the connection up for a status that is only late: skip it in this step.
+    /// Other traffic cannot hold it off for longer than a full ring lasts.
+    pub fn status_may_be_unread(&mut self, now: u64) -> bool {
+        match &mut self.poll {
+            Some(Poll::Waiting { until, steps, .. }) if now >= *until && *steps > 0 => {
+                *steps -= 1;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -219,9 +261,13 @@ impl ConnectionMonitor {
 
     /// [`Self::run`] has work now.
     pub fn due(&self, now: u64) -> bool {
-        self.poll.is_some()
-            || self.beacon_at.is_some_and(|at| now >= at)
-            || self.idle_at.is_some_and(|at| now >= at)
+        self.beacon_at.is_some_and(|at| now >= at) || self.due_unheard(now)
+    }
+
+    /// [`Self::due`] while missed beacons do not count
+    /// ([`Self::beacons_unheard`]).
+    pub fn due_unheard(&self, now: u64) -> bool {
+        self.poll.is_some() || self.idle_at.is_some_and(|at| now >= at)
     }
 
     /// Whether `ieee80211_cqm_beacon_loss_notify` is owed since the last call.

@@ -1068,7 +1068,7 @@ impl State {
                 }
                 let now = self.now()?;
                 if let (Some(monitor), Some(ap)) = (&mut self.monitor, peer) {
-                    monitor.frame(frame.bytes(), self.own, ap, now);
+                    monitor.frame(frame.bytes(), self.own, ap, false, now);
                 }
                 self.cache(&frame, now);
                 self.incoming
@@ -1501,7 +1501,7 @@ impl State {
                     continue;
                 }
                 if let (Some(monitor), Some(ap)) = (&mut self.monitor, ap) {
-                    monitor.frame(frame.bytes(), self.own, ap, now);
+                    monitor.frame(frame.bytes(), self.own, ap, false, now);
                 }
                 let aggregate = frame.bytes().first() == Some(&0x88)
                     && frame.bytes().get(24).is_some_and(|q| q & 0x80 != 0);

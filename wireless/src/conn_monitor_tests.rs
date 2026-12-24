@@ -86,6 +86,34 @@ fn smoke_conn_monitor_loses_the_link_after_two_unanswered_null_frames() -> TestR
     if silent.run(1499) != Action::Idle || silent.run(1500) != Action::Lost {
         return TestResult::Fail("a Null frame without a TX status has 500 ms");
     }
+
+    // Held up for a second, the driver left frames in the ring and the TX
+    // status behind them. It reads on, but only for as long as a ring lasts.
+    for answered in [false, true] {
+        let mut late = ConnectionMonitor::new(INTERVAL, 0);
+        if late.run(1000) != Action::Probe {
+            return TestResult::Fail("Null frame of the late case");
+        }
+        late.sent(1000);
+        if late.status_may_be_unread(1499) {
+            return TestResult::Fail("a status was late before its time");
+        }
+        let steps = (0..100)
+            .take_while(|_| late.status_may_be_unread(2000))
+            .count();
+        if steps != usize::from(STATUS_STEPS) {
+            return TestResult::Fail("a late status was waited for too short or without end");
+        }
+        late.status(true, answered, 2000);
+        let expected = if answered {
+            Action::Idle
+        } else {
+            Action::Probe
+        };
+        if late.run(2000) != expected {
+            return TestResult::Fail("a late status did not count");
+        }
+    }
     TestResult::Pass
 }
 kernel_test_in!(
@@ -159,6 +187,42 @@ kernel_test_in!(
     smoke_conn_monitor_polls_an_idle_link_after_thirty_seconds
 );
 
+/// Beacons that a sleeping radio did not pass on do not count as missed. The
+/// idle time does not care: the access point is asked after 30 s all the same.
+fn smoke_conn_monitor_unheard_beacons_are_not_missed_beacons() -> TestResult {
+    let mut monitor = ConnectionMonitor::new(INTERVAL, 0);
+    if !monitor.due(5000) || monitor.due_unheard(5000) {
+        return TestResult::Fail("the beacon time counted for a sleeping radio");
+    }
+    monitor.beacons_unheard(5000);
+    if monitor.run(5000) != Action::Idle || monitor.take_beacon_loss() {
+        return TestResult::Fail("unheard beacons started a poll");
+    }
+    // Awake again, seven missed beacons are a loss as before.
+    if next(&mut monitor, 5001, 9000) != Some((6000, Action::Probe)) || !monitor.take_beacon_loss()
+    {
+        return TestResult::Fail("beacons were not watched after the sleep");
+    }
+    // Sleep does not end a poll.
+    monitor.beacons_unheard(6000);
+    if monitor.run(6000) != Action::Probe {
+        return TestResult::Fail("a sleep ended a poll");
+    }
+    let mut idle = ConnectionMonitor::new(INTERVAL, 0);
+    idle.beacons_unheard(30_900);
+    if idle.due_unheard(30_900) || !idle.due_unheard(31_000) {
+        return TestResult::Fail("idle time of a sleeping radio");
+    }
+    if idle.run(31_000) != Action::Probe || idle.take_beacon_loss() {
+        return TestResult::Fail("no idle poll after a long sleep");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/conn_monitor",
+    smoke_conn_monitor_unheard_beacons_are_not_missed_beacons
+);
+
 /// Which received frames count: the access point's own beacons, and its frames
 /// to this station. Other stations' traffic, group frames and foreign beacons
 /// say nothing about this link.
@@ -184,15 +248,30 @@ fn smoke_conn_monitor_counts_only_frames_of_its_access_point() -> TestResult {
     ];
     for (bytes, beacon, active) in cases {
         let mut monitor = ConnectionMonitor::new(INTERVAL, 0);
-        monitor.frame(&bytes, own, ap, 900);
+        if monitor.frame(&bytes, own, ap, false, 900) != beacon {
+            return TestResult::Fail("a frame was taken for a beacon, or a beacon was not");
+        }
         // A beacon at 900 ms moves the timer from 1000 to 2000 ms.
         let moved = monitor.run(1500) == Action::Idle;
         if moved != beacon || monitor.active_ms != active {
             return TestResult::Fail("a frame was counted wrongly");
         }
-        monitor.frame(&bytes[..23], own, ap, 1600);
-        if monitor.active_ms != active {
+        if monitor.frame(&bytes[..23], own, ap, false, 1600) || monitor.active_ms != active {
             return TestResult::Fail("a short frame was counted");
+        }
+    }
+    // `ieee80211_rx_mgmt_probe_resp`: only on 6 GHz does a probe response to
+    // the broadcast address answer a poll. It is no frame to this station.
+    for (six_ghz, from) in [(false, ap), (true, other), (true, ap)] {
+        let mut monitor = ConnectionMonitor::new(INTERVAL, 0);
+        if monitor.run(1000) != Action::Probe {
+            return TestResult::Fail("poll before a broadcast probe response");
+        }
+        monitor.sent(1000);
+        let answer = frame(0x50, [255; 6], from, from);
+        monitor.frame(&answer, own, ap, six_ghz, 1100);
+        if monitor.polling() == (six_ghz && from == ap) || monitor.active_ms != 0 {
+            return TestResult::Fail("broadcast probe response counted wrongly");
         }
     }
     TestResult::Pass
