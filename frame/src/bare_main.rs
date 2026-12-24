@@ -7978,6 +7978,12 @@ fn boot_userspace_init() {
                     "pts_chown_glibc",
                     narf_verification::NARF_PTS_CHOWN_SMOKE_GLIBC_ELF,
                 ),
+                // A pty between sessions: who has it as controlling terminal,
+                // and who hears of a hangup.
+                (
+                    "pty_session_smoke",
+                    narf_verification::NARF_PTY_SESSION_SMOKE_ELF,
+                ),
                 // devpts mounts are independent instances with their own
                 // uid/gid/mode/ptmxmode/max options (Linux 4.7+).
                 (

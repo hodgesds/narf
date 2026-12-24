@@ -2917,3 +2917,114 @@ fn smoke_pty_long_line_is_delivered_whole() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_long_line_is_delivered_whole);
+
+/// A file that is hung up, as `hung_up_tty_fops` answers for it.
+fn is_hung_up(file: &dyn FileOps) -> bool {
+    use crate::devfs_pty::{TCFLSH, TIOCSPGRP};
+    use crate::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
+    const ALL: u32 = POLL_IN | POLL_OUT | POLL_ERR | POLL_HUP;
+    let mut byte = [0u8; 1];
+    matches!(poll_once(file.read(0, &mut byte)), Some(Ok(0)))
+        && matches!(poll_once(file.write(0, b"x")), Some(Err(FsError::Io(_))))
+        && file.poll_readiness() & ALL == ALL
+        && matches!(file.ioctl(TCFLSH, 0), Err(FsError::Io(_)))
+        && matches!(file.ioctl(TIOCSPGRP, 0), Err(FsError::Unsupported))
+        && file.tty_id().is_none()
+}
+
+/// `TIOCVHANGUP` on the slave (`__tty_hangup`): the files open on it are hung
+/// up, waiters are woken, input and termios start over, and the slave can be
+/// opened again. The master hears of it when the hung-up files are closed,
+/// and counts the open ones right afterwards.
+fn smoke_pty_vhangup_ends_open_files_and_leaves_the_slave_usable() -> TestResult {
+    use crate::devfs_pty::{Termios, TIOCVHANGUP};
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let old = PtySlave::new(Arc::clone(&pty));
+    let mut t = Termios::default();
+    t.raw[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    pty.set_termios_locked(t.raw);
+    let _ = poll_once(master.write(0, b"queued"));
+    let _ = poll_once(old.write(0, b"out"));
+
+    let waker = counting_waker();
+    PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    let _ = old.arm_readiness(0x7707, crate::POLL_ERR, &waker);
+    let hung = old.ioctl(TIOCVHANGUP, 0);
+    let woke = PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0;
+    old.disarm_readiness(0x7707);
+    if hung != Ok(0) || !woke {
+        return TestResult::Fail("TIOCVHANGUP failed or left a waiter asleep");
+    }
+    if !is_hung_up(&old) || master.poll_readiness() & crate::POLL_HUP != 0 {
+        return TestResult::Fail("TIOCVHANGUP did not hang up the slave's file alone");
+    }
+    let raw = pty.termios.lock().raw;
+    if raw != Termios::default().raw || pty.input.lock().held() != 0 {
+        return TestResult::Fail("a hangup kept the termios or the queued input");
+    }
+    let mut buf = [0u8; 8];
+    if !matches!(poll_once(master.read(0, &mut buf)), Some(Ok(3))) || buf[..3] != *b"out" {
+        return TestResult::Fail("a hangup dropped output that the master had not read");
+    }
+
+    let new = PtySlave::new(Arc::clone(&pty));
+    if !matches!(poll_once(master.write(0, b"hi\n")), Some(Ok(3)))
+        || !matches!(poll_once(new.read(0, &mut buf)), Some(Ok(3)))
+        || new.tty_id().is_none()
+    {
+        return TestResult::Fail("a slave opened after the hangup does not work");
+    }
+    drop(new);
+    if pty.hung_up() {
+        return TestResult::Fail("the master lost a slave file that is still open");
+    }
+    drop(old);
+    if !pty.hung_up() {
+        return TestResult::Fail("closing the last hung-up file did not reach the master");
+    }
+    let again = PtySlave::new(Arc::clone(&pty));
+    let open = !pty.hung_up();
+    drop(again);
+    if !open || !pty.hung_up() {
+        return TestResult::Fail("the slave's opens are miscounted after a hangup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pty",
+    smoke_pty_vhangup_ends_open_files_and_leaves_the_slave_usable
+);
+
+/// `TIOCVHANGUP` on the master hangs up the master's file; the slave goes on
+/// until the master is closed.
+fn smoke_pty_master_vhangup_spares_the_slave() -> TestResult {
+    use crate::devfs_pty::TIOCVHANGUP;
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(pty);
+    if master.ioctl(TIOCVHANGUP, 0) != Ok(0) || !is_hung_up(&*master) {
+        return TestResult::Fail("TIOCVHANGUP did not hang up the master");
+    }
+    let mut buf = [0u8; 1];
+    if !matches!(poll_once(slave.write(0, b"x")), Some(Ok(1)))
+        || !matches!(
+            poll_once(slave.read(0, &mut buf)),
+            Some(Err(FsError::WouldBlock))
+        )
+    {
+        return TestResult::Fail("the master's hangup reached the slave");
+    }
+    drop(master);
+    if !is_hung_up(&slave) {
+        return TestResult::Fail("closing the master did not hang up the slave");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_master_vhangup_spares_the_slave);

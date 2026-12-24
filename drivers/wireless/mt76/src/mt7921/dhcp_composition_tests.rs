@@ -161,6 +161,10 @@ fn harness_drain() -> bool {
         harness.session = Some(session);
         match step {
             Ok(step) => {
+                if !step.transmitted && harness.pending_tx.is_none() {
+                    // It had to wait, but the step went on with RX.
+                    harness.pending_tx = tx;
+                }
                 harness.received.extend(step.received.iter().cloned());
                 (harness.name.clone(), step.received, step.transmitted)
             }

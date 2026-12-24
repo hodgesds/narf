@@ -672,57 +672,77 @@ fn smoke_af_alg_hash_accept_clones_state() -> TestResult {
 }
 kernel_test_in!("userspace/af_alg", smoke_af_alg_hash_accept_clones_state);
 
-/// An open digest holds no input where the hash can take it in pieces. One
-/// that cannot keeps at most what the socket may queue.
+/// A message may be longer than the send buffer, whatever the hash: an open
+/// digest holds none of its input.
 fn smoke_af_alg_hash_open_digest_memory() -> TestResult {
     with_setup(|| {
         let _unrestricted = Unrestricted::new();
         let piece = alloc::vec![0x5au8; 64 * 1024];
+        for name in ["sha256", "sha3-256", "blake2b-512", "crc32c"] {
+            let digest = |message: &[u8]| {
+                capi::alloc_hash(name)
+                    .and_then(|t| t.digest_sync(message))
+                    .map_err(|_| "reference digest failed")
+            };
+            let fd = bound("hash", name)?;
+            let op = accept(fd)?;
+            // More than the default send buffer in all.
+            for _ in 0..6 {
+                if send(op, &piece, MSG_MORE) != piece.len() as i64 {
+                    return Err("a piece of a long message was refused");
+                }
+            }
+            let long = digest(&alloc::vec![0x5au8; 6 * 64 * 1024])?;
+            if recv_vec(op, 64).map_err(|_| "recv failed")? != long {
+                return Err("the digest of a long message mismatch");
+            }
+            if send(op, b"ab", MSG_MORE) != 2 {
+                return Err("partial send failed");
+            }
+            let clone = accept(op)?;
+            if digest_once(clone, b"c")? != digest(b"abc")? {
+                return Err("a digest over MSG_MORE pieces mismatch");
+            }
+            if recv_vec(op, 64).map_err(|_| "recv failed")? != digest(b"ab")? {
+                return Err("a clone changed the digest it came from");
+            }
+            close(clone);
+            close(op);
+            close(fd);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/af_alg", smoke_af_alg_hash_open_digest_memory);
+
+/// Of two calls on one operation socket the second waits for the lock of the
+/// first. A system call here has no stack to sleep on, and gets EBUSY.
+fn smoke_af_alg_calls_take_turns() -> TestResult {
+    with_setup(|| {
+        let _unrestricted = Unrestricted::new();
         let fd = bound("hash", "sha256")?;
         let op = accept(fd)?;
-        // More than the default send buffer in all.
-        for _ in 0..6 {
-            if send(op, &piece, MSG_MORE) != piece.len() as i64 {
-                return Err("a piece of a long message was refused");
-            }
+        let ops = crate::fd::with_table(FAKE_TASK, |table| {
+            table.get(op as u32).map(|entry| entry.ops.clone())
+        })
+        .flatten()
+        .ok_or("the operation socket is not in the fd table")?;
+        let socket = ops
+            .as_any()
+            .and_then(|any| any.downcast_ref::<crate::socket::SocketFile>())
+            .ok_or("the operation socket is no socket")?;
+        if socket.__test_while_busy(|| send(op, b"x", MSG_MORE)) != Some(EBUSY) {
+            return Err("two calls had the operation socket at once");
         }
-        let reference = capi::alloc_hash("sha256")
-            .and_then(|t| t.digest_sync(&alloc::vec![0x5au8; 6 * 64 * 1024]))
-            .map_err(|_| "reference digest failed")?;
-        if recv_vec(op, 32).map_err(|_| "recv failed")? != reference {
-            return Err("the digest of a long message mismatch");
+        if digest_once(op, b"abc")? != hex(SHA256_ABC) {
+            return Err("the operation socket was not free after the first call");
         }
-        close(op);
-        close(fd);
-
-        let fd = bound("hash", "sha3-256")?;
-        let op = accept(fd)?;
-        if send(op, b"ab", MSG_MORE) != 2 {
-            return Err("sha3-256 partial send failed");
-        }
-        let clone = accept(op)?;
-        let reference = capi::alloc_hash("sha3-256")
-            .and_then(|t| t.digest_sync(b"abc"))
-            .map_err(|_| "reference digest failed")?;
-        if digest_once(clone, b"c")? != reference {
-            return Err("sha3-256 over MSG_MORE pieces mismatch");
-        }
-        // 4 MiB in all.
-        let refused = (0..64).any(|_| send(op, &piece, MSG_MORE) == ENOMEM);
-        if !refused {
-            return Err("a socket kept more input than it may queue");
-        }
-        // The digest went with the refused send.
-        if digest_once(op, b"abc")? != reference {
-            return Err("a refused send left its digest open");
-        }
-        close(clone);
         close(op);
         close(fd);
         Ok(())
     })
 }
-kernel_test_in!("userspace/af_alg", smoke_af_alg_hash_open_digest_memory);
+kernel_test_in!("userspace/af_alg", smoke_af_alg_calls_take_turns);
 
 fn smoke_af_alg_hmac_keys() -> TestResult {
     with_setup(|| {

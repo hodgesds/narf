@@ -19,7 +19,8 @@ fn header(own: [u8; 6], ap: [u8; 6]) -> Vec<u8> {
 }
 fn action(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
     b.len() >= 26
-        && b[..2] == [0xd0, 0]
+        && b[0] == 0xd0
+        && b[1] & !super::rx_ba::RESENT == 0
         && b[4..10] == own
         && b[10..16] == ap
         && b[16..22] == ap
@@ -27,7 +28,7 @@ fn action(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
         && b[24] == 3
 }
 pub(super) fn peer_delba(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<u8> {
-    if b.len() != 30 || !action(b, own, ap) || b[25] != 2 {
+    if b.len() < 30 || !action(b, own, ap) || b[25] != 2 {
         return None;
     }
     let parameter = u16::from_le_bytes([b[26], b[27]]);
@@ -171,7 +172,7 @@ impl Originator {
         Ok(())
     }
     pub(super) fn response(&mut self, b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
-        if b.len() != 33 || !action(b, own, ap) || b[25] != 1 {
+        if b.len() < 33 || !action(b, own, ap) || b[25] != 1 {
             return false;
         }
         let Some(c) = self
@@ -460,7 +461,7 @@ impl Originators {
         self.control(b, true)
     }
     pub(super) fn response(&mut self, b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
-        if b.len() != 33 || !action(b, own, ap) || b[25] != 1 {
+        if b.len() < 33 || !action(b, own, ap) || b[25] != 1 {
             return false;
         }
         if let Some(t) = self

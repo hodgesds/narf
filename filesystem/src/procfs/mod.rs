@@ -3650,6 +3650,9 @@ impl FsInstance for ProcFs {
         // /proc/mounts, and statfs-facing tooling.
         "proc"
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::PROC
+    }
 }
 
 // ── Generators (system-wide) ────────────────────────────────────

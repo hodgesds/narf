@@ -274,7 +274,7 @@ impl Security {
             }
             return self.receive_normalized(frame.into_bytes(), true, fresh_snonce);
         }
-        if bytes[0] == 0x88 && (bytes.len() < 26 || bytes[24] & 0xf0 != 0 || bytes[25] != 0) {
+        if bytes[0] == 0x88 && (bytes.len() < 26 || bytes[24] & 0x80 != 0) {
             return Ok(Rx::Ignored);
         }
         let key = self

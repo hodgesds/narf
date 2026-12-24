@@ -2604,6 +2604,12 @@ header bounds, key role/ID, native station addresses, nonce uniqueness and
 PN exhaustion, and retain independent replay trackers per key/TID (including
 a separate non-QoS tracker). These helpers do not grant controlled-port access.
 
+Of QoS Control the receive path uses the TID and the A-MSDU bit, as mac80211
+does. The second octet (TXOP limit, queue size, AP PS buffer state) and EOSP
+never refuse a frame, whole or fragmented. `AmsduAdmission::any()` takes every
+Ack Policy of a unicast A-MSDU; ath9k, rtw88 and rtw89 use it, and look at the
+policy only to keep No Ack frames out of the reorder window.
+
 CCMP-256 (selector 00-0F-AC:10) uses the same header, nonce and AAD with a
 32-octet TK and a 16-octet MIC (`CCMP_256_MIC_LEN`). `ccmp::Suite::{Ccmp128,
 Ccmp256}` maps a cfg80211 selector (`from_cipher_suite`) or RSN suite type

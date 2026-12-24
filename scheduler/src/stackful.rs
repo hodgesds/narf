@@ -246,7 +246,9 @@ static STACK_DEPOT: narf_lib::sync::IrqSafeSpinLock<StackSlots<STACK_DEPOT_CAP>>
 /// always allocate fresh. A cached stack keeps its mapping and its guards:
 /// the cache holds `KernelStack` handles, not memory (Linux keeps
 /// `NR_CACHED_STACKS` vmapped stacks per CPU the same way).
-fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
+fn try_acquire_kernel_stack(
+    stack_bytes: usize,
+) -> Result<KernelStack, narf_memory::kstack::KstackError> {
     if stack_bytes == DEFAULT_KERNEL_STACK_BYTES {
         // Tier 1: this CPU's magazine — no shared lock on the hot path.
         let local = narf_lib::sync::without_interrupts(|| {
@@ -257,18 +259,22 @@ fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
         });
         if let Some(stack) = local {
             KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
-            return stack;
+            return Ok(stack);
         }
         // Tier 2: global depot.
         if let Some(stack) = STACK_DEPOT.lock().pop() {
             KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
-            return stack;
+            return Ok(stack);
         }
     }
-    // Tier 3: fresh (also the only path for non-default sizes). Infallible
-    // like the heap allocation it replaces: a task without a stack cannot be
-    // built, and the error names why.
+    // Tier 3: fresh (also the only path for non-default sizes).
     KernelStack::alloc(stack_bytes)
+}
+
+/// [`try_acquire_kernel_stack`] for a task that has to exist: infallible like
+/// the heap allocation it replaces, and the panic names why.
+fn acquire_kernel_stack(stack_bytes: usize) -> KernelStack {
+    try_acquire_kernel_stack(stack_bytes)
         .unwrap_or_else(|e| panic!("kernel stack allocation ({stack_bytes} bytes) failed: {e:?}"))
 }
 
@@ -3348,14 +3354,9 @@ impl KernelTask {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        assert!(stack_bytes >= 4096, "kernel stack must be ≥ 4 KiB");
         assert!(
             stack_bytes <= narf_memory::kstack::KSTACK_MAX_BYTES,
             "kernel stack must be ≤ 128 KiB"
-        );
-        assert!(
-            stack_bytes & 0xF == 0,
-            "kernel stack must be 16-byte aligned"
         );
 
         // Allocate the stack on the heap so it's stable across
@@ -3363,7 +3364,22 @@ impl KernelTask {
         // rsp at this stack — both pointers must stay valid). Reuses a
         // recycled default-size stack when available (see STACK_CACHE) so a
         // fork storm does not churn an order-3 buddy block per task.
-        let mut stack: KernelStack = acquire_kernel_stack(stack_bytes);
+        Self::on_stack(future, acquire_kernel_stack(stack_bytes))
+    }
+
+    /// The task for `future` on `stack`, which is zeroed as
+    /// [`try_acquire_kernel_stack`] hands it out. Inlined, so that a large
+    /// `future` is not copied once more on the way.
+    #[inline(always)]
+    fn on_stack<F>(future: F, mut stack: KernelStack) -> Box<Self>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        assert!(stack.len() >= 4096, "kernel stack must be ≥ 4 KiB");
+        assert!(
+            stack.len() & 0xF == 0,
+            "kernel stack must be 16-byte aligned"
+        );
 
         // Arm the overflow tripwire at the LOW end of the stack. See
         // STACK_CANARY: a stack overrunning its bottom pushes through
@@ -6277,8 +6293,23 @@ impl StackfulAdapter {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let inner =
-            core::mem::ManuallyDrop::new(KernelTask::with_stack_size(future, opts.stack_bytes));
+        Self::configured(KernelTask::with_stack_size(future, opts.stack_bytes), opts)
+    }
+
+    /// [`Self::with_options`] that gives `future` back when there is no memory
+    /// for a stack.
+    pub(crate) fn try_with_options<F>(future: F, opts: crate::StackfulOptions) -> Result<Self, F>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match try_acquire_kernel_stack(opts.stack_bytes) {
+            Ok(stack) => Ok(Self::configured(KernelTask::on_stack(future, stack), opts)),
+            Err(_) => Err(future),
+        }
+    }
+
+    fn configured(task: Box<KernelTask>, opts: crate::StackfulOptions) -> Self {
+        let inner = core::mem::ManuallyDrop::new(task);
         let me = Self { inner };
         // Cache opts on the adapter for `apply_options` — keep
         // a simple atomic-set pattern; opts are tiny.

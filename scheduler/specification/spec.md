@@ -135,6 +135,12 @@ pub fn spawn_stackful_with_spec(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> TaskId;
+/// Gives `f` back, unpolled, when there is no memory for a kernel stack.
+pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
+    f: F,
+    spec: TaskSpec,
+    options: StackfulOptions,
+) -> Result<TaskId, F>;
 pub fn spawn_user(
     id: TaskId,
     f: impl Future<Output=()> + Send + 'static,
@@ -2578,7 +2584,8 @@ coherent domain-rights state from the first instruction.
 ## 9. ABI versioning
 
 `scheduler/` exports through SDK at `@v0`:
-- `spawn`, `spawn_with_spec`, `spawn_stackful_with_spec`, `spawn_user`.
+- `spawn`, `spawn_with_spec`, `spawn_stackful_with_spec`,
+  `try_spawn_stackful_with_spec`, `spawn_user`.
 - `run_until_empty`, `yield_now`.
 - `Scheduler`, `RunQueue`, `TaskHandle`, `TaskMeta`, `WorkKind`, `SchedClass`,
   `TaskQueueEvent`, `TaskEnqueueReason`, `TaskDequeueReason`, `CpuState`,
