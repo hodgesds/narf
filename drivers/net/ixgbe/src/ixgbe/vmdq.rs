@@ -1299,7 +1299,11 @@ pub fn dispatch_vf_message_ipsec(
                 .tables
                 .vf_add_sa(bank, c.env, st.trusted, vf as u8, &mut reply)
                 .map_err(VmdqError::Ipsec),
-            None => Err(VmdqError::BadApi),
+            None => {
+                // The key stays out of the reply here too (`vf_add_sa`).
+                reply[7..12].fill(0);
+                Err(VmdqError::BadApi)
+            }
         },
         VF_IPSEC_DEL => match ipsec {
             Some(c) => c

@@ -798,16 +798,31 @@ fn best(name: &str, kind: Kind) -> Option<Arc<Entry>> {
         .cloned()
 }
 
+fn registered_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
+    ALGS.lock()
+        .iter()
+        .find(|e| e.info.driver == driver && e.info.kind == kind && e.state == TestState::Passed)
+        .cloned()
+}
+
+/// The algorithm with this driver name. A template instance
+/// (`hmac(md5-generic)`, `cbc(des-generic)`) that isn't registered is built
+/// on this lookup.
 fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
+    by_driver_but_hmac(driver, kind).or_else(|| {
+        if kind != Kind::Hash {
+            return None;
+        }
+        user::hmac_over_driver(driver);
+        registered_driver(driver, kind)
+    })
+}
+
+/// [`by_driver`] without building an `hmac()`. The hash inside one is looked
+/// up here, so a name that nests them (`hmac(hmac(...))`) does not recurse.
+fn by_driver_but_hmac(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
     ensure_generic();
-    let find = || {
-        ALGS.lock()
-            .iter()
-            .find(|e| {
-                e.info.driver == driver && e.info.kind == kind && e.state == TestState::Passed
-            })
-            .cloned()
-    };
+    let find = || registered_driver(driver, kind);
     find()
         .or_else(|| {
             let (info, imp) = generic::on_demand(driver, kind)?;
@@ -818,8 +833,6 @@ fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
             find()
         })
         .or_else(|| {
-            // A template instance named by its driver name
-            // (`cbc(des-generic)`), built on this lookup.
             templates_sym::instantiate(driver, kind)?.ok()?;
             find()
         })
