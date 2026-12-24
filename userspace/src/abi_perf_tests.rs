@@ -2929,3 +2929,35 @@ fn smoke_abi_perf_sample_max_stack() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sample_max_stack);
+
+/// What another CPU does to an event it does while nothing there holds the
+/// event's locks, and otherwise asks to be called again.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_locked_event_is_left_alone() -> TestResult {
+    with_setup(|| {
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_DUMMY,
+            ..PerfEventAttr::default()
+        };
+        let Some(fd) = call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+        )
+        .filter(|&fd| fd >= 0) else {
+            return Err("could not open a dummy event");
+        };
+        let left_alone = crate::perf_event::locked_event_is_left_alone_for_test(fd as u32);
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        if left_alone != Some(true) {
+            return Err("a call for a locked event did not leave it alone");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_locked_event_is_left_alone
+);

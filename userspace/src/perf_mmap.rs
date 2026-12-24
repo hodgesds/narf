@@ -153,6 +153,13 @@ impl MmapState {
         self.slot.lock()
     }
 
+    /// [`Self::lock`], if nothing has it.
+    pub(super) fn try_lock(
+        &self,
+    ) -> Option<narf_lib::sync::IrqSafeSpinLockGuard<'_, Option<PerfMmap>>> {
+        self.slot.try_lock()
+    }
+
     /// `perf_mmap_close` after `refcount_dec_and_mutex_lock`, with the mutex
     /// held: `ring_buffer_attach(event, NULL)` for a ring whose last mapping
     /// is gone, then the wakeup of every event that was attached to it.
