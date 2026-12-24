@@ -2099,38 +2099,42 @@ impl GemState {
             None
         };
 
-        let seq = notifier.as_ref().map(|n| n.read_begin()).unwrap_or(0);
-        let pins = match user.pin_user_pages(user_ptr, pages, !read_only) {
-            Ok(pins) => pins,
-            Err(FsError::Unsupported) => {
-                if let Some(space) = narf_scheduler::current_address_space() {
-                    let mut pins = Vec::new();
-                    pins.try_reserve_exact(pages as usize)
-                        .map_err(|_| FsError::OutOfMemory)?;
-                    for i in 0..pages {
-                        let va = user_ptr + i * PAGE;
-                        let at = narf_memory::VirtAddr::new(va);
-                        let pin = if read_only {
-                            space.pin_user_page(at)
-                        } else {
-                            // SAFETY: caller address space is active; resolving page table entry writability.
-                            unsafe { space.pin_user_page_for_write(at) }
-                        };
-                        pins.push(pin.ok_or(FsError::BadAddress)?);
+        // Pinning a page that a fork still shares copies it, and that moves
+        // the notifier's sequence itself. The next round finds the copy.
+        let mut settled = None;
+        for _ in 0..crate::intel_gpu_xe_vm::USERPTR_PIN_ROUNDS {
+            let seq = notifier.as_ref().map(|n| n.read_begin()).unwrap_or(0);
+            let pins = match user.pin_user_pages(user_ptr, pages, !read_only) {
+                Ok(pins) => pins,
+                Err(FsError::Unsupported) => {
+                    if let Some(space) = narf_scheduler::current_address_space() {
+                        let mut pins = Vec::new();
+                        pins.try_reserve_exact(pages as usize)
+                            .map_err(|_| FsError::OutOfMemory)?;
+                        for i in 0..pages {
+                            let va = user_ptr + i * PAGE;
+                            let at = narf_memory::VirtAddr::new(va);
+                            let pin = if read_only {
+                                space.pin_user_page(at)
+                            } else {
+                                // SAFETY: caller address space is active; resolving page table entry writability.
+                                unsafe { space.pin_user_page_for_write(at) }
+                            };
+                            pins.push(pin.ok_or(FsError::BadAddress)?);
+                        }
+                        pins
+                    } else {
+                        return Err(FsError::Unsupported);
                     }
-                    pins
-                } else {
-                    return Err(FsError::Unsupported);
                 }
-            }
-            Err(e) => return Err(e),
-        };
-
-        if let Some(n) = &notifier {
-            if n.read_retry(seq) {
-                return Err(FsError::Busy);
+                Err(e) => return Err(e),
+            };
+            if notifier.as_ref().is_none_or(|n| !n.read_retry(seq)) {
+                settled = Some(pins);
+                break;
             }
         }
+        let pins = settled.ok_or(FsError::Busy)?;
 
         let object = GemObject::from_userptr_pins(pins, read_only)?;
         let mut handles = self.handles.lock();

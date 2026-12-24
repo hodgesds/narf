@@ -375,7 +375,8 @@ mod write_pins {
     use narf_lib::sync::IrqSafeSpinLock;
 
     use crate::address_space::{
-        AddressSpace, Region, RegionPerms, __test_on_next_write_pin_after_resolve,
+        AddressSpace, Region, RegionPerms, RemoteAccess, RemoteBuf, UserPagePin,
+        __test_on_next_write_pin_after_resolve,
     };
     use crate::{PhysAddr, PhysFrame, VirtAddr};
 
@@ -439,6 +440,142 @@ mod write_pins {
         let phys = PhysAddr::new(REPLACEMENT.load(Ordering::Acquire));
         let _ = map(space, RegionPerms::READ | RegionPerms::SHARED, phys);
     }
+
+    /// A fork whose child is gone at once: the mapping stays marked
+    /// copy-on-write, but nobody shares its page.
+    fn fork_and_exit_meanwhile(space: &AddressSpace) {
+        // SAFETY: the test's live inactive root.
+        drop(unsafe { space.clone_for_fork() });
+    }
+
+    /// What the write fault does: a copy if the page is shared, then the leaf.
+    fn write_fault(space: &AddressSpace) -> bool {
+        let at = VirtAddr::new(BASE);
+        // SAFETY: the test's live inactive root.
+        unsafe { space.cow_split_on_write(at) }.is_ok()
+            // SAFETY: as above.
+            && unsafe { space.remap_page(at) }.is_ok()
+    }
+
+    /// Whether the process and the holder of `pin` still have the same page:
+    /// a write from either side is seen by the other.
+    fn share_memory(space: &AddressSpace, pin: &UserPagePin) -> bool {
+        // SAFETY: the pin retains the frame, and this test is its only writer.
+        unsafe { pin.phys().kernel_mut_ptr::<u8>().write_volatile(0x77) };
+        let mut seen = [0u8];
+        if space.copy_user_bytes_nofault(VirtAddr::new(BASE), &mut seen) != 1 || seen != [0x77] {
+            return false;
+        }
+        let access = RemoteAccess {
+            write: true,
+            force: false,
+            expand_stack: None,
+        };
+        // SAFETY: the test's live inactive root.
+        if unsafe { space.access_remote(BASE, RemoteBuf::Write(&[0x88]), access) } != 1 {
+            return false;
+        }
+        pin.copy_into(0, &mut seen);
+        seen == [0x88] && mapped(space) == Some(pin.phys())
+    }
+
+    /// Once a fork has marked the mapping copy-on-write, the pin's own
+    /// reference must not pass for another process: the page stays where the
+    /// device writes through a change of protection, a write fault, a debugger's
+    /// write and a second pin.
+    fn smoke_pinned_page_is_never_copied_away_from_its_pin() -> TestResult {
+        let (space, page) = match space_with_page() {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        let at = VirtAddr::new(BASE);
+        // SAFETY: the test's live inactive root.
+        let Some(pin) = (unsafe { space.pin_user_page_for_write(at) }) else {
+            return TestResult::Fail("a private page could not be pinned");
+        };
+        fork_and_exit_meanwhile(&space);
+        if pin.phys() != page || mapped(&space) != Some(page) {
+            return TestResult::Fail("the fork moved the pinned page");
+        }
+        if !share_memory(&space, &pin) {
+            return TestResult::Fail("a debugger's write went to a copy");
+        }
+        for perms in [RegionPerms::READ, RegionPerms::READ | RegionPerms::WRITE] {
+            if space.mprotect_range(at, PAGE, perms).is_err() {
+                return TestResult::Fail("mprotect of the pinned page");
+            }
+        }
+        if !write_fault(&space) || !share_memory(&space, &pin) {
+            return TestResult::Fail("a write after mprotect went to a copy");
+        }
+        // SAFETY: as above.
+        let second = unsafe { space.pin_user_page_for_write(at) };
+        if second.is_none_or(|second| second.phys() != page) || !share_memory(&space, &pin) {
+            return TestResult::Fail("a second pin took the page away from the first");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory",
+        smoke_pinned_page_is_never_copied_away_from_its_pin
+    );
+
+    /// A fork whose child is gone again before the pin leaves the page
+    /// unshared but its leaf read-only. The write fault that follows must not
+    /// copy the page that is pinned by then.
+    fn smoke_write_pin_survives_a_fork_that_ended() -> TestResult {
+        let (space, page) = match space_with_page() {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        __test_on_next_write_pin_after_resolve(fork_and_exit_meanwhile);
+        // SAFETY: the test's live inactive root.
+        let Some(pin) = (unsafe { space.pin_user_page_for_write(VirtAddr::new(BASE)) }) else {
+            return TestResult::Fail("a page that is no longer shared was refused");
+        };
+        if pin.phys() != page {
+            return TestResult::Fail("a page that is no longer shared was copied");
+        }
+        if !write_fault(&space) || !share_memory(&space, &pin) {
+            return TestResult::Fail("the next write went to a copy");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory", smoke_write_pin_survives_a_fork_that_ended);
+
+    /// A pin for a device that only reads gets a page of the process's own
+    /// too. On one that a child still shares, the process's next write would
+    /// go to a copy, and the device would keep reading the old bytes.
+    fn smoke_read_pin_unshares_a_page_shared_by_fork() -> TestResult {
+        let (space, page) = match space_with_page() {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        fork_meanwhile(&space);
+        let Some(child) = CHILD.lock().take() else {
+            return TestResult::Fail("clone_for_fork");
+        };
+        let Some(pin) = space.pin_user_page(VirtAddr::new(BASE)) else {
+            return TestResult::Fail("a page shared by fork could not be pinned");
+        };
+        if pin.phys() == page || mapped(&child) != Some(page) {
+            return TestResult::Fail("a read pin names the fork child's page");
+        }
+        let mut byte = [0u8];
+        pin.copy_into(0, &mut byte);
+        if byte != [0x11] {
+            return TestResult::Fail("the parent's copy lost its contents");
+        }
+        if !write_fault(&space) || !share_memory(&space, &pin) {
+            return TestResult::Fail("the device doesn't see what the process writes");
+        }
+        // SAFETY: the child keeps this frame, which nobody writes.
+        if unsafe { page.kernel_ptr::<u8>().read_volatile() } != 0x11 {
+            return TestResult::Fail("a write reached the fork child's page");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory", smoke_read_pin_unshares_a_page_shared_by_fork);
 
     /// The page of a process that nobody forked is pinned as it is. One that a
     /// fork shares again before the pin is copied first: the device writes to

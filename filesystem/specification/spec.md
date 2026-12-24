@@ -3865,8 +3865,8 @@ boundary checks each page's range and region permissions (unreadable or
 unmapped `BadAddress`, a write pin of a read-only mapping
 `OperationNotPermitted`). It faults lazy pages through a guarded read and pins
 through `AddressSpace::pin_user_page`, or `pin_user_page_for_write`, which
-resolves a private COW copy and pins the page only while the caller may write
-it. Both refuse device/PFN mappings. Failure releases every pin. Pins never move
+pins the page only while the caller may write it. Both give the caller a copy
+of its own of a page that fork or KSM shares, and refuse device/PFN mappings. Failure releases every pin. Pins never move
 on a later remap or COW split.
 
 `dma_buf` is the generic dma-buf core, mirroring Linux `drivers/dma-buf/`.

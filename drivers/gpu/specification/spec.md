@@ -1744,7 +1744,7 @@ every op before any page is faulted. `IoctlContext::mmu_interval_notifier`
 then registers a memory/ interval notifier over the CPU range
 (`xe_userptr_setup`), and `IoctlContext::pin_user_pages` faults and pins the
 range inside the interval's `read_begin`/`read_retry`, resolving private COW
-copies unless READONLY (unmapped EFAULT, write over a read-only mapping EPERM),
+copies (unmapped EFAULT, write over a read-only mapping EPERM),
 into a VM-private handle-less `GemObject` charged like owned storage. A
 collection raced by an invalidation is repeated; eight raced rounds are
 `drm_gpusvm_get_pages`' -EBUSY, which bind reports as ENOMEM (`new_vma`) and
@@ -15148,8 +15148,8 @@ paths; only the tables differ.
   CPU mapping either (EPERM, `amdgpu_gem_object_mmap`), and a CS FENCE chunk
   naming it is EINVAL (`amdgpu_cs_p1_user_fence`), READONLY or not:
   `GemPlacement::frames` gives no frames of a userptr. LINUX-GAP: no MMU interval
-  notifier, so the pins are a snapshot: later CPU remaps, fork-COW splits or
-  munmap leave the GPU on the pinned frames (never freed memory).
+  notifier, so the pins are a snapshot: later CPU remaps or munmap leave the
+  GPU on the pinned frames (never freed memory). A fork does not.
 - PRT (`GEM_VA` with `AMDGPU_VM_PAGE_PRT`): MAP/REPLACE record a range
   with no buffer (the handle is not looked up, as amdgpu_gem_va_ioctl maps
   it through `prt_va`) whose entries carry PRT without VALID; REPLACE with

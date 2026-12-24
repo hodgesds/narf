@@ -1330,10 +1330,10 @@ pub trait IoctlContext: Sync {
         false
     }
     /// GUP-style lifetime holds on `pages` resident pages from `address` in
-    /// the calling process: every page is faulted in and, when `writable`,
-    /// its private COW copy is resolved first, so the pins name the frames
-    /// the caller writes now. Pins are snapshots. Later munmap, remap or COW
-    /// splits do not move them, and nothing is freed under them. Unmapped or
+    /// the calling process: every page is faulted in and its private COW copy
+    /// is resolved first, so the pins name the frames the caller writes now.
+    /// Pins are snapshots. A later munmap or remap does not move them, and
+    /// nothing is freed under them. Unmapped or
     /// unreadable pages are `BadAddress`; a write pin over a read-only mapping
     /// is `OperationNotPermitted` (hmm_range_fault's -EPERM). Device/PFN
     /// mappings are refused. All-or-nothing: an error releases every pin.
