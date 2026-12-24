@@ -7,9 +7,8 @@ runs:
     # Several jobs that compile the whole kernel lost their runner while its
     # largest crates (narf-userspace, narf-drivers-gpu,
     # narf-drivers-wireless-rtw) were compiling: "lost communication" or
-    # "received a shutdown signal", and no other error. Running out of memory
-    # is the suspected cause; `kernel-test build` logs its memory use, which
-    # should confirm or refute it.
+    # "received a shutdown signal", and no other error. They need nearly all
+    # of the 16 GB, and up to 4.4 GiB of swap: `kernel-test build` logs it.
     - name: Add swap
       shell: bash
       # Never a reason to fail a build.
@@ -20,16 +19,33 @@ runs:
           free -m
           swapon --show || true
           df -h / /mnt || true
+          # How full the snapshot is, on runners that have one.
+          sudo dmsetup status || true
         }
         show
         # The roomier disk. The swap leaves 15 GiB of it to the build.
         read -r free dir < <({ df --output=avail,target -BG / /mnt 2>/dev/null || true; } \
           | tail -n +2 | tr -d G | sort -rn | head -1)
         file="${dir%/}/narf-swap"
+        # The disk of an AWS-hosted runner is a device-mapper snapshot. The
+        # first write to a block there needs memory, and when that write is
+        # swap-out, everything waits for it: the machine freezes, and the job
+        # ends 45 minutes later with "lost communication" and no log
+        # (actions/runner-images issue 15576). `fallocate` only reserves the
+        # blocks, so write each of them once now. It takes about a minute.
+        # Other new writes to the disk can still stall this way, so a freeze
+        # is much less likely, not impossible.
+        make_file() {
+          case "$(findmnt -n -o SOURCE -T "$dir")" in
+            /dev/mapper/* | "")
+              sudo timeout 180 dd if=/dev/zero of="$file" bs=1M count=$(($1 * 1024)) oflag=direct ;;
+            *) sudo fallocate -l "${1}G" "$file" ;;
+          esac
+        }
         added=
         for size in 12 8 4; do
           [ "$free" -ge $((size + 15)) ] || continue
-          if sudo fallocate -l "${size}G" "$file" && sudo chmod 600 "$file" \
+          if make_file "$size" && sudo chmod 600 "$file" \
             && sudo mkswap "$file" > /dev/null && sudo swapon "$file"; then
             added=$size
             break
