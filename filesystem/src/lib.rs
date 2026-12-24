@@ -1379,6 +1379,12 @@ pub trait IoctlContext: Sync {
     fn file(&self, _fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
         Err(FsError::BadFd)
     }
+    /// [`Self::file`], with whether that description is open for writing
+    /// (Linux `file->f_mode & FMODE_WRITE`). Both come from one look at the
+    /// table. Fail-closed default: not for writing.
+    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+        Ok((self.file(fd)?, false))
+    }
     fn process_id(&self) -> u32 {
         0
     }

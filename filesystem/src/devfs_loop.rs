@@ -48,11 +48,10 @@
 //! - `lo_device` in `loop_info64` reports 0: `FileOps` does not
 //!   expose the backing file's `st_dev`. `lo_inode`, `lo_rdevice`
 //!   and `lo_file_name` are reported truthfully.
-//! - A backing descriptor opened read-only cannot be detected
-//!   through `IoctlContext::file` (it yields the file, not its open
-//!   mode), so read-only binding is by `LO_FLAGS_READ_ONLY` only;
-//!   a write to a loop bound over a read-only file fails at the
-//!   backing write instead of at bind time.
+//! - At most [`MAX_LOOP_NESTING`] loop devices may be stacked on one
+//!   another. Linux has no limit: each of its devices serves requests
+//!   in a worker of its own, while here one request goes down through
+//!   all of them on one kernel stack.
 //! - Under a restrictive `narf.disks=` policy the registry's policy
 //!   guard refuses loop writes like any other untrusted disk's;
 //!   the default `all` policy passes them.
@@ -110,6 +109,10 @@ const LO_FLAGS_PARTSCAN: u32 = 8;
 const LO_FLAGS_DIRECT_IO: u32 = 16;
 const LO_FLAGS_KNOWN: u32 =
     LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN | LO_FLAGS_DIRECT_IO;
+/// `LOOP_SET_STATUS_SETTABLE_FLAGS`.
+const SET_STATUS_SETTABLE: u32 = LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN;
+/// `LOOP_SET_STATUS_CLEARABLE_FLAGS`.
+const SET_STATUS_CLEARABLE: u32 = LO_FLAGS_AUTOCLEAR;
 
 /// `sizeof(struct loop_info64)`.
 const LOOP_INFO64_SIZE: usize = 232;
@@ -136,6 +139,8 @@ const PREALLOCATED: u32 = 8;
 const MAX_LOOP_DEVICES: u32 = 256;
 /// Default logical block size of a loop device.
 const DEFAULT_BLOCK_SIZE: u32 = 512;
+/// Loop devices that may be stacked on one another, the lowest included.
+const MAX_LOOP_NESTING: usize = 8;
 
 // ── device table ────────────────────────────────────────────────────
 
@@ -149,6 +154,21 @@ struct Backing {
     /// `lo_rdevice`: the backing file's `st_rdev` (0 for a regular
     /// file, the device number for a block-device backing).
     rdevice: u64,
+    /// The loop device that `file` is, or is a partition of.
+    lower: Option<u32>,
+}
+
+impl Backing {
+    /// Asks `file` what it is. Called with no loop lock held.
+    fn new(file: Arc<dyn FileOps>, file_name: [u8; 64]) -> Self {
+        Self {
+            inode: file.ino(),
+            rdevice: file.rdev(),
+            lower: lower_loop(&*file),
+            file,
+            file_name,
+        }
+    }
 }
 
 impl core::fmt::Debug for Backing {
@@ -231,6 +251,10 @@ impl core::fmt::Debug for LoopDevice {
 }
 
 static DEVICES: IrqSafeSpinLock<Vec<Arc<LoopDevice>>> = IrqSafeSpinLock::new(Vec::new());
+/// Linux's `loop_validate_mutex`: held from the walk over a stack of loop
+/// devices until the device that the walk was for has joined it. Taken before
+/// `DEVICES` and any device's state.
+static STACKING: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 static PREALLOCATED_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Create `loop0`..`loop7` on first use. Lazy rather than at boot:
@@ -372,16 +396,83 @@ fn validate_block_size(block_size: u32) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Check a candidate backing file: a regular file or a block
-/// device, never this loop device itself (a self-binding would
-/// recurse through `wait_sync` on its own I/O).
-fn validate_backing(device: &LoopDevice, file: &Arc<dyn FileOps>) -> Result<(), FsError> {
+/// Check the type of a candidate backing file: a regular file or a
+/// block device.
+fn validate_backing(file: &dyn FileOps) -> Result<(), FsError> {
     match file.stat().mode.file_type {
-        FileType::File | FileType::Block => {}
-        FileType::Dir => return Err(FsError::IsADirectory),
-        _ => return Err(FsError::InvalidData),
+        FileType::File | FileType::Block => Ok(()),
+        FileType::Dir => Err(FsError::IsADirectory),
+        _ => Err(FsError::InvalidData),
     }
-    if file.rdev() == crate::devfs::linux_makedev(LOOP_MAJOR, device.number) && file.rdev() != 0 {
+}
+
+/// The loop device whose node, or partition's node, `file` is.
+fn lower_loop(file: &dyn FileOps) -> Option<u32> {
+    if file.stat().mode.file_type != FileType::Block {
+        return None;
+    }
+    let rdev = file.rdev();
+    (0..MAX_LOOP_DEVICES)
+        .find(|&number| crate::devfs::linux_makedev(LOOP_MAJOR, number) == rdev)
+        .or_else(|| {
+            narf_block::block_devices()
+                .into_iter()
+                .filter(|entry| entry.parent.is_some_and(is_loop_name))
+                .find(|entry| {
+                    let (major, minor) = crate::devfs_block::device_number(entry.name, entry.minor);
+                    crate::devfs::linux_makedev(major, minor) == rdev
+                })
+                .and_then(|entry| entry.parent)
+                .and_then(parse_loop_name)
+        })
+}
+
+/// The loop device right below `number`, which is bound to something.
+fn below(number: u32) -> Result<Option<u32>, FsError> {
+    let device = find_device(number).ok_or(FsError::InvalidData)?;
+    let state = device.state.lock();
+    match &state.backing {
+        Some(backing) => Ok(backing.lower),
+        None => Err(FsError::InvalidData),
+    }
+}
+
+/// How many loop devices are stacked on `number`.
+fn stacked_on(number: u32) -> usize {
+    let uppers: Vec<u32> = DEVICES.lock().iter().map(|d| d.number).collect();
+    let height = |upper: u32| {
+        let mut at = upper;
+        for steps in 0..MAX_LOOP_NESTING {
+            if at == number {
+                return steps;
+            }
+            match below(at) {
+                Ok(Some(next)) => at = next,
+                _ => break,
+            }
+        }
+        0
+    };
+    uppers.into_iter().map(height).max().unwrap_or(0)
+}
+
+/// The walk of `loop_validate_file`: `device` may stand on the loop device
+/// `lower` only if that is bound and does not itself stand on `device`, or
+/// their I/O would go round without end. The caller holds [`STACKING`].
+fn validate_stack(device: &LoopDevice, lower: Option<u32>) -> Result<(), FsError> {
+    if lower.is_none() {
+        return Ok(());
+    }
+    let mut depth = 1 + stacked_on(device.number);
+    let mut next = lower;
+    while let Some(number) = next {
+        if number == device.number {
+            return Err(FsError::BadFd);
+        }
+        depth += 1;
+        next = below(number)?;
+    }
+    if depth > MAX_LOOP_NESTING {
         return Err(FsError::InvalidData);
     }
     Ok(())
@@ -433,31 +524,37 @@ fn unpublish(device: &LoopDevice) {
     crate::sysfs::refresh_block_devices();
 }
 
-/// Bind `file` to `device` (`LOOP_SET_FD` / `LOOP_CONFIGURE`).
+/// Bind `file` to `device` (`LOOP_SET_FD` / `LOOP_CONFIGURE`). Without
+/// `writable` the device is read-only whatever `info` asks for.
 fn bind(
     device: &Arc<LoopDevice>,
     file: Arc<dyn FileOps>,
+    writable: bool,
     info: LoopInfo,
     block_size: Option<u32>,
 ) -> Result<(), FsError> {
-    validate_backing(device, &file)?;
+    if device.is_bound() {
+        return Err(FsError::Busy);
+    }
+    validate_backing(&*file)?;
     if let Some(block_size) = block_size {
         validate_block_size(block_size)?;
     }
+    let backing = Backing::new(file, info.file_name);
     {
+        let _stacking = STACKING.lock();
+        validate_stack(device, backing.lower)?;
         let mut state = device.state.lock();
         if state.backing.is_some() {
             return Err(FsError::Busy);
         }
-        state.backing = Some(Backing {
-            inode: file.ino(),
-            rdevice: file.rdev(),
-            file,
-            file_name: info.file_name,
-        });
+        state.backing = Some(backing);
         state.offset = info.offset;
         state.size_limit = info.size_limit;
         state.flags = info.flags;
+        if !writable {
+            state.flags |= LO_FLAGS_READ_ONLY;
+        }
         if let Some(block_size) = block_size {
             state.block_size = block_size;
         }
@@ -490,24 +587,36 @@ fn clear(device: &Arc<LoopDevice>) -> Result<(), FsError> {
 
 /// `LOOP_CHANGE_FD`: swap the backing file of a bound device for
 /// another of at least the same usable size (Linux requires the
-/// new file to cover the old capacity).
+/// new file to cover the old capacity). Only a read-only device
+/// takes another file.
 fn change_backing(device: &Arc<LoopDevice>, file: Arc<dyn FileOps>) -> Result<(), FsError> {
-    validate_backing(device, &file)?;
+    {
+        let state = device.state.lock();
+        if state.backing.is_none() {
+            return Err(FsError::NoDeviceAddress);
+        }
+        if !state.read_only() {
+            return Err(FsError::InvalidData);
+        }
+    }
+    validate_backing(&*file)?;
+    let backing = Backing::new(file, [0; 64]);
     let old = {
+        let _stacking = STACKING.lock();
+        validate_stack(device, backing.lower)?;
         let mut state = device.state.lock();
         if state.backing.is_none() {
             return Err(FsError::NoDeviceAddress);
         }
-        let needed = state.offset.saturating_add(state.capacity_bytes);
-        if file.stat().size < needed {
+        // It may have been unbound and bound again since.
+        if !state.read_only() {
             return Err(FsError::InvalidData);
         }
-        let old = state.backing.replace(Backing {
-            inode: file.ino(),
-            rdevice: file.rdev(),
-            file,
-            file_name: [0; 64],
-        });
+        let needed = state.offset.saturating_add(state.capacity_bytes);
+        if backing.file.stat().size < needed {
+            return Err(FsError::InvalidData);
+        }
+        let old = state.backing.replace(backing);
         state.refresh_capacity();
         old
     };
@@ -721,8 +830,9 @@ fn encode_info(device: &LoopDevice) -> Result<[u8; LOOP_INFO64_SIZE], FsError> {
     Ok(b)
 }
 
-/// `LOOP_SET_STATUS64` on a bound device: offset, size limit,
-/// flags and the reported file name may change; the capacity is
+/// `LOOP_SET_STATUS64` on a bound device: offset, size limit and the
+/// reported file name may change, autoclear may be set or cleared and
+/// partscan set. Any other flag stays as it is. The capacity is
 /// recomputed and a newly requested partscan runs.
 fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
     let rescan = {
@@ -734,7 +844,8 @@ fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
         let was_partscan = state.flags & LO_FLAGS_PARTSCAN != 0;
         state.offset = info.offset;
         state.size_limit = info.size_limit;
-        state.flags = info.flags;
+        state.flags = (info.flags & SET_STATUS_SETTABLE)
+            | (state.flags & !(SET_STATUS_SETTABLE & SET_STATUS_CLEARABLE));
         state.refresh_capacity();
         info.flags & LO_FLAGS_PARTSCAN != 0 && !was_partscan
     };
@@ -745,9 +856,15 @@ fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
     Ok(())
 }
 
-fn backing_from_fd(context: &dyn IoctlContext, fd: u64) -> Result<Arc<dyn FileOps>, FsError> {
+/// The backing file at `fd`, and whether the device may write to it: both
+/// the file and the device's own node have to be open for writing.
+fn backing_from_fd(
+    context: &dyn IoctlContext,
+    fd: u64,
+) -> Result<(Arc<dyn FileOps>, bool), FsError> {
     let fd = i32::try_from(fd).map_err(|_| FsError::BadFd)?;
-    context.file(fd)
+    let (file, writable) = context.file_opened(fd)?;
+    Ok((file, writable && context.writable()))
 }
 
 /// The `LOOP_*` ioctl table of one loop device. `arg` is the raw
@@ -760,10 +877,19 @@ fn loop_ioctl(
     arg: u64,
     context: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
+    // `lo_ioctl`.
+    if matches!(
+        cmd,
+        LOOP_SET_STATUS64 | LOOP_SET_CAPACITY | LOOP_SET_DIRECT_IO | LOOP_SET_BLOCK_SIZE
+    ) && !context.writable()
+        && !context.capable(CAP_SYS_ADMIN)
+    {
+        return Err(FsError::OperationNotPermitted);
+    }
     match cmd {
         LOOP_SET_FD => {
-            let file = backing_from_fd(context, arg)?;
-            bind(device, file, LoopInfo::default(), None)?;
+            let (file, writable) = backing_from_fd(context, arg)?;
+            bind(device, file, writable, LoopInfo::default(), None)?;
             Ok(0)
         }
         LOOP_CONFIGURE => {
@@ -775,8 +901,9 @@ fn loop_ioctl(
             let fd = u32_at(&raw, 0);
             let block_size = u32_at(&raw, 4);
             let info = decode_info(&raw[LOOP_CONFIG_INFO..LOOP_CONFIG_RESERVED])?;
-            let file = backing_from_fd(context, u64::from(fd))?;
-            bind(device, file, info, (block_size != 0).then_some(block_size))?;
+            let (file, writable) = backing_from_fd(context, u64::from(fd))?;
+            let block_size = (block_size != 0).then_some(block_size);
+            bind(device, file, writable, info, block_size)?;
             Ok(0)
         }
         LOOP_CLR_FD => {
@@ -790,7 +917,7 @@ fn loop_ioctl(
             Ok(0)
         }
         LOOP_CHANGE_FD => {
-            let file = backing_from_fd(context, arg)?;
+            let (file, _) = backing_from_fd(context, arg)?;
             change_backing(device, file)?;
             Ok(0)
         }
