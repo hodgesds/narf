@@ -1373,7 +1373,7 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     Navi31Submitter::unregister_for_reset(CARD);
     crate::amdgpu_fence_navi22::notify_all();
     assert!(submission.as_mut().poll(&mut cx).is_pending());
-    crate::amdgpu_platform::count_phoenix_recovery();
+    crate::amdgpu_platform::count_phoenix_recovery(false);
     let (second, backend) = start(41);
     drop(gate);
     assert_eq!(run(submission), Ok(0));
@@ -1841,6 +1841,41 @@ fn phoenix_answers_are_stored_without_the_placement_gate() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/phoenix-client",
     phoenix_answers_are_stored_without_the_placement_gate
+);
+
+/// A reset that lost VRAM after all (`vram_lost_counter`) ends every context
+/// from before it: QUERY_STATE2 adds VRAMLOST and no more jobs run.
+fn phoenix_reset_that_lost_vram_ends_all_contexts() -> TestResult {
+    const CARD: u32 = 0x9d31_083b;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (_engine, _backend) = phoenix_engine(CARD, 55);
+    let client = Client::new(CARD, VA);
+    crate::amdgpu_platform::count_phoenix_recovery(true);
+    let mut query = [uapi::AMDGPU_CTX_OP_QUERY_STATE2, 0, client.id, 0];
+    let arg = query.as_mut_ptr() as usize;
+    crate::amdgpu_ctx::dispatch(amd(uapi::DRM_AMDGPU_CTX), arg, &client.ctx, false).unwrap();
+    assert_eq!(
+        query[0],
+        uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET | uapi::AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST
+    );
+    let submit = |id| {
+        let mut request = CsRequest::new(id, VA);
+        let (cs, arg) = (amd(uapi::DRM_AMDGPU_CS), request.arg());
+        run(crate::amdgpu_cs::dispatch_async(
+            CARD,
+            cs,
+            arg,
+            &client.open(),
+        ))
+    };
+    assert_eq!(submit(client.id), Err(FsError::Canceled));
+    assert_eq!(submit(client.ctx.alloc(0).unwrap()), Ok(0));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_that_lost_vram_ends_all_contexts
 );
 
 /// A submission is made again only if no job of it was queued. One whose

@@ -86,7 +86,7 @@ fn query_against(
             return Ok(u32::from(p.is_some() && ready).to_le_bytes().to_vec());
         }
         if which == u::AMDGPU_INFO_VRAM_LOST_COUNTER {
-            return Ok((crate::amdgpu_platform::vram_losses() as u32)
+            return Ok((crate::amdgpu_ctx::vram_losses() as u32)
                 .to_le_bytes()
                 .to_vec());
         }

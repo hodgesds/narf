@@ -1476,15 +1476,18 @@ pub(crate) fn recoveries() -> u64 {
     RECOVERIES.load(core::sync::atomic::Ordering::Acquire)
 }
 /// Those after which clients start again as if VRAM were lost
-/// (`amdgpu_ctx::vram_losses` adds them): Raphael's. The carve-out survives a
-/// mode 2 reset, and Phoenix's clients go on.
+/// (`amdgpu_ctx::vram_losses` adds them): Raphael's, and Phoenix's if the
+/// carve-out changed. It survives a mode 2 reset, and Phoenix's clients go on.
 static VRAM_LOSSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub(crate) fn vram_losses() -> u64 {
     VRAM_LOSSES.load(core::sync::atomic::Ordering::Acquire)
 }
 /// Count a completed Phoenix reset, of the GPU or of one queue
-/// (`gpu_reset_counter`).
-pub(crate) fn count_phoenix_recovery() {
+/// (`gpu_reset_counter`), and whether it lost VRAM (`amdgpu_inc_vram_lost`).
+pub(crate) fn count_phoenix_recovery(vram_lost: bool) {
+    if vram_lost {
+        VRAM_LOSSES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
     RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
 }
 /// Linux's `amdgpu_gpu_recovery`: -1 (the default) recovers an APU like
@@ -1839,7 +1842,16 @@ async fn rebuild_graphics_phoenix(
         new.adopt_client_heap(heap);
     }
     alloc::boxed::Box::pin(media_boot_phoenix(new)).await;
-    count_phoenix_recovery();
+    let vram_lost = retired
+        .last()
+        .is_some_and(crate::amdgpu_phoenix_boot::PhoenixColdBoot::vram_lost);
+    if vram_lost {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: VRAM is lost due to GPU reset!"
+        );
+    }
+    count_phoenix_recovery(vram_lost);
     serve_clients_phoenix(new, loader.phoenix_versions()).await;
     gate_graphics_phoenix(new).await;
     let _ = writeln!(

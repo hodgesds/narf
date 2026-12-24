@@ -1310,7 +1310,7 @@ impl Navi31Submitter {
         let done = reset.await && {
             // Contexts are told of the reset (`gpu_reset_counter`), and each
             // VMID is flushed and mapped again (`amdgpu_vmid_had_gpu_reset`).
-            crate::amdgpu_platform::count_phoenix_recovery();
+            crate::amdgpu_platform::count_phoenix_recovery(false);
             self.vmids.lock().gpu_reset();
             self.reports.fetch_and(!(1 << id), Ordering::AcqRel);
             self.reissue(id, ticket, guilty, again).await

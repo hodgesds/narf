@@ -4961,9 +4961,8 @@ storage is retained by each GEM object before publication; frozen commits
 perform only atomic counter updates, with no new locks, allocation or callbacks.
 NUM_VRAM_CPU_PAGE_FAULTS is zero: this backend maps resident
 BAR/GTT pages and refuses CPU access to invisible VRAM, without a TTM fault
-migration callback. VRAM_LOST_COUNTER is a u32 reporting the native family's
-completed full GPU recoveries, the same events reported as VRAM loss to
-contexts. Existing heap-usage and per-open GPUVM_FAULT queries remain available.
+migration callback. VRAM_LOST_COUNTER is a u32 of `amdgpu_ctx::vram_losses()`
+for every family, the same events reported as VRAM loss to contexts. Existing heap-usage and per-open GPUVM_FAULT queries remain available.
 
 `amdgpu_rdna2::metadata::vram(table, module)` bounds atomfirmware
 VRAM_INFO 2.3/2.4/2.5/2.6 variable-length modules. Platform preparation reads
@@ -16780,7 +16779,11 @@ the queues built after it (`Jobs::after_reset`) answers that every job of an
 older epoch is retired, so address spaces that outlive a reset can be edited
 and give their memory back. A context that had no unfinished job outlives the
 reset too: `amdgpu_ctx::vram_losses()` (`vram_lost_counter`) does not move, so
-`QUERY_STATE2` reports RESET without VRAMLOST and later jobs run. `recover()`
+`QUERY_STATE2` reports RESET without VRAMLOST and later jobs run. That VRAM
+survived is checked, as in `amdgpu_device_check_vram_lost`: 64 bytes that
+nothing writes (the start of the replaced owner's clear-state buffer) are read
+before the reset and compared after it. If they changed, `vram_losses()` moves
+and every context starts again. `recover()`
 holds the card's placement admission throughout. A CS, a GEM_VA or a commit
 made during the reset waits for its end (`Submitter::resetting`,
 `amdgpu_cs::lock_serving`) and goes to the new queues. A CS whose job was

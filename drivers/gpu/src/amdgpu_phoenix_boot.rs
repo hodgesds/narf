@@ -546,6 +546,16 @@ fn post_write(io: &mut impl RegisterIo, at: u64, value: u32) -> Result<(), Error
     Ok(())
 }
 
+/// `AMDGPU_RESET_MAGIC_NUM` bytes of VRAM contents.
+type ResetMagic = [u32; 16];
+/// `amdgpu_device_fill_reset_magic`: the first bytes of `memory`.
+fn reset_magic(memory: &Memory) -> ResetMagic {
+    core::array::from_fn(|i| {
+        // SAFETY: bounded read of the coordinator's own mapped memory.
+        unsafe { core::ptr::read_volatile(memory.cpu_ptr_at::<u32>(i as u64 * 4)) }
+    })
+}
+
 /// Non-awaiting selection scope under the caller's live capability.
 /// Restore neutral selection even after failed selection/operand reads.
 fn with_grbm_selection<I: RegisterIo, T>(
@@ -768,6 +778,10 @@ pub struct PhoenixColdBoot {
     /// (sequential use).
     ib_buf: Memory,
     csib: Memory,
+    /// What `csib` began with when the GPU was last reset. Nothing writes that
+    /// buffer after its construction, as nothing changes the start of the GART
+    /// table where Linux keeps `reset_magic`.
+    reset_magic: Option<ResetMagic>,
     csib_dwords: u32,
     versions: Option<smu::Versions>,
     aperture: Option<gmc31::Aperture>,
@@ -1212,6 +1226,7 @@ impl PhoenixColdBoot {
                 banks,
                 ib_buf,
                 csib,
+                reset_magic: None,
                 csib_dwords,
                 versions,
                 aperture: None,
@@ -2535,8 +2550,17 @@ impl PhoenixColdBoot {
     /// GfxDeviceDriverReset(MODE2) exchange. Linux's Phoenix path does not
     /// use the Navi/Raphael PCI-config/scratch3 reset wrapper.
     pub(crate) async fn mode2_reset(&mut self) -> Result<(), Error> {
+        self.reset_magic = Some(reset_magic(&self.csib));
         // SAFETY: exclusive ownership; the GPU is quiesced.
         unsafe { self.smu.mode2_reset().await }.map_err(Error::Smu)
+    }
+}
+
+impl PhoenixColdBoot {
+    /// `amdgpu_device_check_vram_lost` after [`Self::mode2_reset`]: whether
+    /// VRAM has other contents than before. Mode 2 itself keeps them.
+    pub(crate) fn vram_lost(&self) -> bool {
+        self.reset_magic != Some(reset_magic(&self.csib))
     }
 }
 
