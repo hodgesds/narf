@@ -11,6 +11,7 @@
 //! that one hands the frames to the stack. So the frames of one flow stay in
 //! order, and the per-CPU receive backlog of one CPU gets them.
 
+use alloc::boxed::Box;
 use core::future::Future;
 
 use narf_scheduler::TaskId;
@@ -23,6 +24,9 @@ pub(crate) fn spawn_giveback<F>(controller: u8, task: F) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // On the heap, so that the two ways below do not each keep a copy of a
+    // large pump in this stack frame.
+    let task = Box::pin(task);
     match crate::xhci::controller_by_id(controller).and_then(|c| c.irq_vector) {
         Some(vector) => narf_interrupts::irq_thread::spawn_irq_thread(vector, task),
         // Without an interrupt to follow (a polled or a legacy controller)

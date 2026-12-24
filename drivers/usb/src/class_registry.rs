@@ -536,6 +536,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let probing = Probing::begin(controller, slot_id);
+    // On the heap: the task below would hold a large bind twice, and pass it
+    // through several stack frames.
+    let bind = Box::pin(bind);
     narf_scheduler::spawn_stackful(async move {
         let _probing = probing;
         bind.await;
