@@ -603,8 +603,8 @@ of its request slice over its weight from its dispatch, inside which no fair
 peer preempts it; past that slice, include the running task's elapsed service
 in the weight-weighted runnable average, yield at once when current is
 ineligible, and otherwise compare eligible deadlines. Protection comes first
-because a parked task keeps its frozen runtime, where Linux places a waking
-task by its preserved lag; see `scheduling-policies.md` §5. The
+because a waking task is placed by its frozen runtime, bounded to one base slice
+behind the CPU's floor, where Linux places it by its preserved lag; see `scheduling-policies.md` §5. The
 same bounded sleeper-credit view applies to the runner and queued peers. Exact
 wide sums avoid rounding eligibility across a boundary. The decision uses
 allocation-free scans of the existing queue; group scheduling and Linux's
