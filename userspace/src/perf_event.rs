@@ -405,6 +405,8 @@ fn prepare_mux_timers() {
 fn perf_mux_start(cpu: usize, delay: u64) {
     let _starting = PERF_MUX_LOCK[cpu].lock();
     if hotplug::is_down(cpu) {
+        // Nothing is queued, and whoever needs the timer next has to start it.
+        PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
         return;
     }
     // SAFETY: the timer is a static, never freed or moved.
@@ -541,13 +543,17 @@ fn perf_cgroup_switch(_cpu: usize, _task: u64, _contexts: &context::Contexts, _n
 /// follows gives it counters. Runs in the mux timer's interrupt with the
 /// contexts of `cpu` and of `task`, its current task, locked.
 ///
-/// Between two tasks it does nothing, as [`perf_cgroup_switch`].
-fn perf_task_install(cpu: usize, task: u64, contexts: &context::Contexts, now: u64) {
-    if task == 0
-        || (CPU_CTX_TASK[cpu].load(Ordering::Acquire) != task
-            && crate::task::current_cached_identity(task).is_none())
+/// Between two tasks it does nothing, as [`perf_cgroup_switch`]. Returns whether
+/// it has to run again then: the switch in may have looked at the context before
+/// it had an event.
+fn perf_task_install(cpu: usize, task: u64, contexts: &context::Contexts, now: u64) -> bool {
+    if task == 0 {
+        return false;
+    }
+    if CPU_CTX_TASK[cpu].load(Ordering::Acquire) != task
+        && crate::task::current_cached_identity(task).is_none()
     {
-        return;
+        return contexts.of_task().next().is_some();
     }
     for event in contexts.of_task() {
         if event.in_task_ctx(task, cpu, true) {
@@ -565,6 +571,7 @@ fn perf_task_install(cpu: usize, task: u64, contexts: &context::Contexts, now: u
             }
         }
     }
+    false
 }
 
 /// Leave a counter that `cpu` could not be made to give back to that CPU's mux
@@ -604,9 +611,12 @@ fn perf_mux_hrtimer_handler(
     // What is asked for from here on is served by another run.
     let asked = PERF_MUX_ASKED[cpu].load(Ordering::Acquire);
     let orphans = core::mem::replace(&mut *ORPHANED_COUNTERS[cpu].lock(), [None; ORPHAN_SLOTS]);
-    for counter in orphans.into_iter().flatten() {
-        release_local_counter(counter);
-    }
+    // Here and below, the registers are written on top of what this interrupted.
+    cross_cpu::in_interrupt(|| {
+        for counter in orphans.into_iter().flatten() {
+            release_local_counter(counter);
+        }
+    });
     // Before the look at the live events: a kick is for one that is live, and
     // one that comes after this swap starts the timer again.
     let cgroup_resched = PERF_CGROUP_RESCHED[cpu].swap(false, Ordering::AcqRel);
@@ -617,15 +627,19 @@ fn perf_mux_hrtimer_handler(
         PERF_MUX_SERVED[cpu].store(asked, Ordering::Release);
         return HrtimerRestart::NoRestart;
     }
+    let mut install_again = false;
     if cgroup_resched || install {
         let task = current_task_id();
         let contexts = context::lock(cpu, task);
         if cgroup_resched {
-            perf_cgroup_switch(cpu, task, &contexts, now);
+            cross_cpu::in_interrupt(|| perf_cgroup_switch(cpu, task, &contexts, now));
         }
         if install {
-            perf_task_install(cpu, task, &contexts, now);
+            install_again = perf_task_install(cpu, task, &contexts, now);
         }
+    }
+    if install_again {
+        PERF_TASK_INSTALL[cpu].store(true, Ordering::Release);
     }
     // perf_rotate_context rotates only a context marked rotate_necessary, at
     // most once per interval (an early kick schedules but does not rotate).
@@ -635,7 +649,7 @@ fn perf_mux_hrtimer_handler(
     if rotate {
         PERF_LAST_MULTIPLEX_NS[cpu].store(now, Ordering::Relaxed);
     }
-    let rotations = perf_mux_pass(cpu, rotate);
+    let rotations = cross_cpu::in_interrupt(|| perf_mux_pass(cpu, rotate));
     PERF_MUX_SERVED[cpu].store(asked, Ordering::Release);
     // Clear ACTIVE before re-checking ROTATE: a restart that landed
     // during the pass set ROTATE and, seeing ACTIVE still true, did not
@@ -643,7 +657,7 @@ fn perf_mux_hrtimer_handler(
     // timer queued (see `sched::mux_handler_rearms`).
     PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
     let rotate_pending = PERF_MUX_ROTATE[cpu].swap(false, Ordering::AcqRel);
-    if sched::mux_handler_rearms(rotations, rotate_pending) {
+    if sched::mux_handler_rearms(rotations || install_again, rotate_pending) {
         PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
         PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
         perf_mux_forward(timer, cpu, PERF_MULTIPLEX_QUANTUM_NS);
@@ -2423,6 +2437,11 @@ impl PerfEventFile {
     /// in. A member that cannot join its scheduled leader takes the whole
     /// group out and leaves it to the mux timer (`group_error`).
     fn sched_in_now(&self, cpu: usize, now: u64) {
+        // With the list of siblings locked, no call from another CPU takes the
+        // group out before all of it is on.
+        let group = self
+            .leader_event()
+            .map(|leader| leader.group_members.lock());
         let leader_slot = self
             .leader_event()
             .and_then(|leader| leader.sched.lock().slots[cpu]);
@@ -2431,18 +2450,21 @@ impl PerfEventFile {
         if !self.is_group_leader() && leader_slot.is_none() {
             return;
         }
-        if self.event_sched_in(cpu, leader_slot, now) {
+        let on = self.event_sched_in(cpu, leader_slot, now);
+        drop(group);
+        if on {
             // A leader going ACTIVE takes its already-enabled members with
             // it (`group_sched_in`); scheduling the leader alone leaves a
             // member enabled before it waiting for a pass that only visits
             // inactive leaders.
             if self.is_group_leader() {
+                let members = self.group_members.lock();
                 let slot = self.sched.lock().slots[cpu];
-                let failed = self
-                    .group_members
-                    .lock()
-                    .iter()
-                    .any(|member| !member.event().event_sched_in(cpu, slot, now));
+                let failed = slot.is_some()
+                    && members
+                        .iter()
+                        .any(|member| !member.event().event_sched_in(cpu, slot, now));
+                drop(members);
                 if !failed {
                     return;
                 }
@@ -2915,6 +2937,11 @@ impl PerfEventFile {
         if !self.enabled.load(Ordering::Acquire) || hotplug::is_down(cpu) {
             return true;
         }
+        // "if (!ctx->is_active) return;": `CPU_CTX_TASK` still names a task that
+        // left when it had no event, and which has got this one since.
+        if self.target_task() != u64::MAX && !state.ctx_in(cpu) {
+            return true;
+        }
         if state.slots[cpu].is_some()
             || !state.covers(cpu)
             || cpu != narf_lib::percpu::current_cpu()
@@ -3195,6 +3222,11 @@ impl PerfEventFile {
         // turned the event off, and which no call from the CPU that takes this
         // one down comes between.
         if !self.enabled.load(Ordering::Acquire) || hotplug::is_down(cpu) {
+            return true;
+        }
+        // "if (!ctx->is_active) return;": `CPU_CTX_TASK` still names a task that
+        // left when it had no event, and which has got this one since.
+        if self.target_task() != u64::MAX && !state.ctx_in(cpu) {
             return true;
         }
         if state.slots[cpu].is_some()
@@ -6130,6 +6162,17 @@ pub(crate) fn with_registry_locked_for_test(f: impl FnOnce()) {
     drop(registry);
 }
 
+/// Whether an install for `task` on this CPU has to wait until the CPU is done
+/// with a switch ([`perf_task_install`]).
+#[cfg(feature = "kernel-test")]
+pub(crate) fn install_waits_for_test(task: u64) -> bool {
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let contexts = context::lock(cpu, task);
+        perf_task_install(cpu, task, &contexts, narf_time::local_clock())
+    })
+}
+
 /// How many siblings the group leader `fd_num` keeps an entry for.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn group_entries_for_test(fd_num: u32) -> Option<usize> {
@@ -6361,12 +6404,19 @@ fn group_sched_in(leader: &PerfEventFile, cpu: usize, contexts: &context::Contex
     if !leader.event_sched_in(cpu, None, now) {
         return false;
     }
+    // With the list locked, no call from another CPU takes the group out before
+    // all of it is on.
+    let members = leader.group_members.lock();
     let leader_slot = leader.sched.lock().slots[cpu];
-    let failed = leader
-        .group_members
-        .lock()
+    if leader_slot.is_none() {
+        // "if (group_event->state == PERF_EVENT_STATE_OFF) return 0;": it was
+        // turned off meanwhile, and its siblings are not to count without it.
+        return true;
+    }
+    let failed = members
         .iter()
         .any(|member| !member.event().event_sched_in(cpu, leader_slot, now));
+    drop(members);
     if failed {
         // A member that could not get a counter must not kick an
         // already-ACTIVE leader off the PMU (Linux group_error only

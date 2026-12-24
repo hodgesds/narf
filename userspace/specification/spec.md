@@ -3747,7 +3747,8 @@ one of its tasks, and waits up to a millisecond until the pass is over
 (`perf_install_in_context`, `perf_event_enable`). A task that runs gets an event
 opened on it there and then (`perf_task_install`): the open makes every CPU pass
 a barrier and then looks at what each runs, so a task that is not found running
-sees the event at its next switch in.
+sees the event at its next switch in. A CPU that is asked between two tasks looks
+again a millisecond later.
 The scheduler's hooks, the software events and the timer find events by context
 (`perf_context.rs`), as Linux does in the CPU's `cpuctx` and in
 `task->perf_event_ctxp`. Each CPU has a list of its own events and those of its

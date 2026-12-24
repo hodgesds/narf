@@ -2071,6 +2071,46 @@ fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
 #[cfg(feature = "kernel-test")]
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_hooks_need_no_registry);
 
+/// An event for a task whose CPU is between two tasks is not taken in there and
+/// then, and not forgotten either; one for a task that is switched in is.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_install_waits_for_a_switch() -> TestResult {
+    with_setup(|| {
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            config: PERF_COUNT_SW_PAGE_FAULTS,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            ..PerfEventAttr::default()
+        };
+        let Some(fd) = call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+        )
+        .filter(|&fd| fd >= 0) else {
+            return Err("could not open a software event");
+        };
+        crate::perf_event::on_task_switch(FAKE_TASK, false);
+        let between = crate::perf_event::install_waits_for_test(FAKE_TASK);
+        let none = crate::perf_event::install_waits_for_test(FAKE_TASK + 1000);
+        crate::perf_event::on_task_switch(FAKE_TASK, true);
+        let running = crate::perf_event::install_waits_for_test(FAKE_TASK);
+        crate::perf_event::on_task_switch(FAKE_TASK, false);
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        if !between {
+            return Err("an event that came between two tasks was forgotten");
+        }
+        if none || running {
+            return Err("an install waits for a switch with nothing to wait for");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_install_waits_for_a_switch
+);
+
 /// A hook about a task looks at the events of that task and of the CPU it runs
 /// on, as Linux reaches them from the task and the CPU: an event opened for
 /// one task is no work for another, an inherited one is there for as long as

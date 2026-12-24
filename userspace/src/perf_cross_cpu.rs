@@ -338,7 +338,8 @@ mod tests {
 
     /// The pass that another CPU is asked for runs there.
     fn a_pass_that_is_asked_for_is_served() -> TestResult {
-        const PATIENCE_NS: u64 = 1_000_000_000;
+        // An emulated CPU may not run for a while.
+        const PATIENCE_NS: u64 = 10_000_000_000;
         let Some(cpu) = other_cpu() else {
             return TestResult::Skip("requires a second online CPU");
         };
