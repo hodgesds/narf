@@ -22,10 +22,11 @@
 //! suspended (reverse order) and reports the failure, so the
 //! caller unwinds devices with syscore back up.
 //!
-//! Registrants today: the IRQ wake window
-//! (`narf_interrupts::wake::set_suspend_window`, Linux
-//! `suspend_device_irqs` shape), registered from
-//! [`register_builtin_ops`]. Timekeeping and the IRQ mask
+//! Registrants today: the device interrupts
+//! (`narf_interrupts::wake::suspend_device_irqs`), registered from
+//! [`register_builtin_ops`]. LINUX-GAP: Linux turns them off earlier, before
+//! the devices' noirq suspend, as suspend-to-idle does here. Timekeeping and
+//! the IRQ mask
 //! snapshot stay hand-sequenced inside the platform steps for
 //! the reasons recorded there (AML may sleep and needs the
 //! clock) — migrating them is the remainder, not a silent
@@ -115,22 +116,35 @@ pub fn syscore_resume() {
     }
 }
 
-fn irq_wake_window_suspend() -> Result<(), i32> {
-    narf_interrupts::wake::set_suspend_window(true);
+/// The ACPI interrupt stays an ordinary one up to the sleep: an event that it
+/// brings before that must still end the suspend.
+fn keep_sci(on: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(sci) = narf_acpi::sci_vector() {
+        narf_interrupts::wake::set_no_suspend(sci, on);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = on;
+}
+
+fn device_irqs_suspend() -> Result<(), i32> {
+    keep_sci(true);
+    narf_interrupts::wake::suspend_device_irqs();
     Ok(())
 }
 
-fn irq_wake_window_resume() {
-    narf_interrupts::wake::set_suspend_window(false);
+fn device_irqs_resume() {
+    narf_interrupts::wake::resume_device_irqs();
+    keep_sci(false);
 }
 
 /// Register the built-in syscore ops. Called from the power
 /// initcalls; idempotent by name.
 pub fn register_builtin_ops() {
     let _ = register_syscore_ops(SyscoreOps {
-        name: "irq-wake-window",
-        suspend: irq_wake_window_suspend,
-        resume: irq_wake_window_resume,
+        name: "device-irqs",
+        suspend: device_irqs_suspend,
+        resume: device_irqs_resume,
     });
 }
 

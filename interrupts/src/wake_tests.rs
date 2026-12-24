@@ -49,9 +49,9 @@ kernel_test_in!("interrupts/wake", smoke_irq_wake_depth_is_balanced);
 static HANDLED: AtomicU32 = AtomicU32::new(0);
 static WOKEN: AtomicU32 = AtomicU32::new(0);
 
-/// An armed line inside the suspend window wakes the system once and keeps its
-/// handlers for the resume; rearming makes it wake again, and an unarmed line
-/// or one outside the window is an ordinary interrupt.
+/// While the devices are suspended an armed line wakes the system once and keeps
+/// its handlers for the resume; rearming makes it wake again. Otherwise it is an
+/// ordinary interrupt.
 fn smoke_irq_wake_ends_the_sleep_before_the_handlers() -> TestResult {
     fn count_wake() {
         WOKEN.fetch_add(1, Ordering::SeqCst);
@@ -71,7 +71,7 @@ fn smoke_irq_wake_ends_the_sleep_before_the_handlers() -> TestResult {
 
     crate::on_irq(VECTOR);
     let outside = counts();
-    set_suspend_window(true);
+    suspend_device_irqs();
     let ready = is_wakeup_armed(VECTOR);
     crate::on_irq(VECTOR);
     let woken = (counts(), last_wakeup(), is_wakeup_armed(VECTOR));
@@ -86,14 +86,14 @@ fn smoke_irq_wake_ends_the_sleep_before_the_handlers() -> TestResult {
     let rearmed = last_wakeup().is_none() && is_wakeup_armed(VECTOR);
     crate::on_irq(VECTOR);
     let second = (counts(), last_wakeup());
-    set_suspend_window(false);
+    resume_device_irqs();
     let kept = last_wakeup() == Some(VECTOR) && !is_wakeup_armed(VECTOR);
 
     let _ = disable_irq_wake(VECTOR);
     pm_wakeup_clear(None);
     WAKEUP_HOOK.store(hook, Ordering::Release);
     if !armed || !ready || outside != (0, 1) {
-        return TestResult::Fail("an interrupt outside the window is an ordinary one");
+        return TestResult::Fail("an interrupt of an awake system is an ordinary one");
     }
     if woken != ((1, 1), Some(VECTOR), false) || again != (1, 1) {
         return TestResult::Fail("an armed line must wake once and leave its handlers alone");
@@ -131,3 +131,129 @@ fn smoke_irq_wake_remembers_two_interrupts() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("interrupts/wake", smoke_irq_wake_remembers_two_interrupts);
+
+static MASKED: AtomicU32 = AtomicU32::new(0);
+static UNMASKED: AtomicU32 = AtomicU32::new(0);
+
+/// A line whose device is suspended keeps its handlers back and is masked at
+/// the source on each delivery, also when something else turned it on again.
+/// The resume unmasks it once and delivers what came. A soft mask of its driver
+/// does not keep an armed line from waking the system.
+fn smoke_irq_suspended_line_is_replayed() -> TestResult {
+    fn handler(_: u64) -> crate::IrqStatus {
+        HANDLED.fetch_add(1, Ordering::SeqCst);
+        crate::IrqStatus::Handled
+    }
+    fn mask(_: u64, masked: bool) {
+        let count = if masked { &MASKED } else { &UNMASKED };
+        count.fetch_add(1, Ordering::SeqCst);
+    }
+    let masks = || {
+        (
+            MASKED.load(Ordering::SeqCst),
+            UNMASKED.load(Ordering::SeqCst),
+        )
+    };
+    for count in [&HANDLED, &MASKED, &UNMASKED] {
+        count.store(0, Ordering::SeqCst);
+    }
+    let hook = WAKEUP_HOOK.swap(0, Ordering::AcqRel);
+    pm_wakeup_clear(None);
+    crate::install_handler_named(VECTOR, "wake-test", 0, handler);
+    crate::dispatch::set_hw_mask(
+        VECTOR,
+        crate::dispatch::HwMask {
+            kind: "wake-test",
+            mask,
+            cookie: 0,
+        },
+    );
+
+    // Nothing came: the line was never masked.
+    suspend_device_irqs();
+    resume_device_irqs();
+    let quiet = masks();
+    suspend_device_irqs();
+    crate::on_irq(VECTOR);
+    crate::on_irq(VECTOR);
+    let held = (masks(), HANDLED.load(Ordering::SeqCst), last_wakeup());
+    let (at_resume, sent) = narf_lib::sync::without_interrupts(|| {
+        resume_device_irqs();
+        (HANDLED.load(Ordering::SeqCst), pending_here(VECTOR))
+    });
+    let resumed = masks();
+    // The interrupt sent above comes as soon as this CPU takes interrupts.
+    let enabled = narf_arch::interrupts_enabled();
+    // SAFETY: task context that holds no lock; the state is put back below.
+    unsafe { narf_arch::enable_interrupts() };
+    for _ in 0..100_000 {
+        if !sent || HANDLED.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !enabled {
+        // SAFETY: the caller's state.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    let replayed = HANDLED.load(Ordering::SeqCst);
+
+    // A driver that has its line disabled still wakes the system by it.
+    let armed = enable_irq_wake(VECTOR).is_ok();
+    crate::remove_handler(VECTOR, "wake-test", 0);
+    crate::disable_irq(VECTOR);
+    suspend_device_irqs();
+    crate::on_irq(VECTOR);
+    let woke = last_wakeup();
+    resume_device_irqs();
+    crate::enable_irq(VECTOR);
+    let _ = disable_irq_wake(VECTOR);
+
+    // A timer's line runs on.
+    crate::install_handler_named(VECTOR, "wake-test", 0, handler);
+    HANDLED.store(0, Ordering::SeqCst);
+    set_no_suspend(VECTOR, true);
+    suspend_device_irqs();
+    crate::on_irq(VECTOR);
+    resume_device_irqs();
+    set_no_suspend(VECTOR, false);
+    let timer = HANDLED.load(Ordering::SeqCst);
+
+    crate::remove_handler(VECTOR, "wake-test", 0);
+    crate::dispatch::clear_hw_mask(VECTOR);
+    pm_wakeup_clear(None);
+    WAKEUP_HOOK.store(hook, Ordering::Release);
+    if quiet != (0, 0) {
+        return TestResult::Fail("a line without an interrupt was masked or unmasked");
+    }
+    if held != ((2, 0), 0, None) {
+        return TestResult::Fail("a suspended line must be masked on each delivery and stay quiet");
+    }
+    if resumed != (2, 1) || at_resume != 0 {
+        return TestResult::Fail("the resume must unmask the line once");
+    }
+    if cfg!(target_arch = "x86_64") && (!sent || replayed != 1) {
+        return TestResult::Fail("an edge that came while its device was suspended was lost");
+    }
+    if !armed || woke != Some(VECTOR) {
+        return TestResult::Fail("a disabled wake line did not wake the system");
+    }
+    if timer != 1 {
+        return TestResult::Fail("a line that never suspends lost an interrupt");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("interrupts/wake", smoke_irq_suspended_line_is_replayed);
+
+/// Whether `vector` is pending at this CPU, with interrupts disabled.
+fn pending_here(vector: u8) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::x86_64::apic::pending_on_self(vector)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = vector;
+        false
+    }
+}

@@ -73,7 +73,11 @@ so a CPU never replaces an earlier event with one it chose before.
 `timer_pump::resume()` brings the HPET back after S3 or a restored hibernation
 image: `hpet::resume()` (`hpet_resume_counter`: comparators off, the counter
 from zero), the periodic tick when the HPET is the primary clock event, then
-the broadcast (`tick_resume_broadcast`). With a one-shot ARAT LAPIC,
+the broadcast (`tick_resume_broadcast`). `timer_pump::tick_suspend()` and
+`tick_resume()` (Linux names) stop and restart the calling CPU's LAPIC timer, the
+HPET's periodic tick and the broadcast around a suspend-to-idle halt, while
+CLOCK_MONOTONIC stands still: an event that is due then could never expire and
+would raise its interrupt for ever. With a one-shot ARAT LAPIC,
 `uses_hpet_fallback()` is false and HPET takes no interrupts. The aarch64 generic timer runs
 `hrtimer_interrupt` each tick and re-arms for `min(period, next event)`. Local
 timer transitions serialize against their ISR with IRQ masking and restore the
@@ -662,20 +666,29 @@ wake depth (`Err(InvalidVector)` for an x86_64 exception vector below 32;
 every aarch64 slot, LPI or SPI, is an interrupt; `Err(Unbalanced)` for a disable
 without an enable, `Err(Unsupported)` on an architecture without a backend).
 Both in-tree controllers are `IRQCHIP_SKIP_SET_WAKE` in Linux (IO-APIC,
-GICv3), so arming programs no controller state. `armed_vectors()` is the
-allowlist the system-PM owner keeps unmasked across a suspend; it holds
-`set_suspend_window(true)` from the devices' noirq suspend to their noirq
-resume. The first delivery of an armed vector in the window runs no handler and
-no waker (Linux `irq_pm_handle_wakeup`): `on_irq` masks the line at its source
-(the vector's `HwMask`, else its IO-APIC entries or GIC SPI), records it and
-calls the `set_wakeup_hook` function (`pm_system_irq_wakeup`; `narf-bus`
-installs `pm_system_wakeup`). `is_wakeup_armed(vector)` is then false until
-`rearm_wake_irq(vector)`, for an owner that goes back to sleep, or until the
-window closes. Both unmask the line and send an edge once more
-(`check_irq_resend`), so the handlers run after the resume; a level line still
-asserted is delivered by itself. `last_wakeup()` is Linux `pm_wakeup_irq`, and
-`pm_wakeup_clear(irq)` forgets it. Outside the window a delivery is an ordinary
-interrupt. `oneshot::Line::set_wake(on)` is the per-owner,
+GICv3), so arming programs no controller state.
+
+The system-PM owner calls `suspend_device_irqs()` before the devices' noirq
+suspend and `resume_device_irqs()` after their noirq resume. In between no
+device line (a vector `vector::allocatable` admits) runs a handler or a waker;
+the CPUs' own interrupts, the local timer and the IPIs, always do, and so does a
+line marked with `set_no_suspend(vector, true)` (`IRQF_NO_SUSPEND`: the HPET
+broadcast; a new owner of the vector starts without it). The first call returns
+once every handler that ran already is done: `on_irq` counts a delivery in
+`in_flight` before it looks at the line's state. A delivery in that time is
+remembered (`IRQS_PENDING`) and the line masked at its source (the vector's
+`HwMask`, else its IO-APIC entries or GIC SPI), again on each delivery. On an
+armed line the first one also records the vector and calls the
+`set_wakeup_hook` function (`irq_pm_handle_wakeup`, `pm_system_irq_wakeup`;
+`narf-bus` installs `pm_system_wakeup`), whether or not the driver soft-masked
+it. `is_wakeup_armed(vector)` is then false until `rearm_wake_irq(vector)`, for an
+owner that goes back to sleep. That and `resume_device_irqs` unmask a line that
+was delivered and send its edge once more (`check_irq_resend`), so the handlers
+run after the resume; a level line still asserted is delivered by itself. One
+lock per line, Linux's `desc->lock`, covers its state and its mask at the source.
+LINUX-GAP: aarch64 sends no edge again. `last_wakeup()` is Linux `pm_wakeup_irq`,
+and `pm_wakeup_clear(irq)` forgets it. `oneshot::Line::set_wake(on)` is the
+per-owner,
 idempotent wrapper (one wake user per line); `Drop` disarms it. Whether a
 given sleep state then resumes on that vector is the platform's: the
 `narf-power` s2idle loop does (x86_64), ACPI S3 wake is

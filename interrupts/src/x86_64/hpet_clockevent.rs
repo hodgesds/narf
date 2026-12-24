@@ -58,9 +58,10 @@ enum Armed {
 static ARMED: IrqSafeSpinLock<Option<Armed>> = IrqSafeSpinLock::new(None);
 
 /// `hpet_clkevt_set_state_periodic` from the clock event's resume: the
-/// sleep lost the comparator's programming; the handler and the route are
-/// still there. Called by [`super::timer_pump::resume`] once the counter
-/// runs again.
+/// sleep lost the comparator's programming, or [`suspend`] turned it off; the
+/// handler and the route are still there. Called by
+/// [`super::timer_pump::resume`] once the counter runs again, and by
+/// [`super::timer_pump::tick_resume`].
 pub(super) fn resume() {
     let armed = *ARMED.lock();
     // SAFETY: `arm_periodic` succeeded with these arguments, and the
@@ -77,6 +78,16 @@ pub(super) fn resume() {
             None => return,
         }
     };
+}
+
+/// `clockevents_shutdown` for a sleep: no periodic tick until [`resume`].
+pub(super) fn suspend() {
+    let n = match *ARMED.lock() {
+        Some(Armed::Msi { n, .. } | Armed::Gsi { n, .. }) => n,
+        None => return,
+    };
+    // SAFETY: `arm_periodic` armed this comparator, so the HPET is live.
+    let _ = unsafe { narf_time::hpet::disarm(n) };
 }
 
 /// ISR for HPET periodic ticks. Increments tick counter, clears

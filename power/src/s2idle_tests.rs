@@ -169,3 +169,79 @@ fn smoke_s2idle_pm_test_levels() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/s2idle", smoke_s2idle_pm_test_levels);
+
+/// A dispatch vector no owner uses during kernel tests.
+const VECTOR: u8 = 0xe5;
+static SERVED: AtomicU32 = AtomicU32::new(0);
+/// Interrupts served at once, in the noirq resume and in the early resume.
+static AT_NOIRQ: AtomicU32 = AtomicU32::new(0);
+static AT_EARLY: AtomicU32 = AtomicU32::new(0);
+
+/// A device whose interrupt comes in each phase of its resume.
+struct InterruptedDevice;
+impl InterruptedDevice {
+    fn interrupt() -> u32 {
+        let before = SERVED.load(SeqCst);
+        narf_interrupts::on_irq(VECTOR);
+        SERVED.load(SeqCst) - before
+    }
+}
+impl DevicePmOps for InterruptedDevice {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn resume_noirq(&self) -> Result<(), DevicePmError> {
+        AT_NOIRQ.store(Self::interrupt(), SeqCst);
+        Ok(())
+    }
+    fn resume_early(&self) -> Result<(), DevicePmError> {
+        AT_EARLY.store(Self::interrupt(), SeqCst);
+        Ok(())
+    }
+}
+
+/// `dpm_resume_noirq` ends with `resume_device_irqs`: an interrupt that came
+/// before is held back, and a driver's early resume has its interrupts again.
+fn smoke_s2idle_resume_has_its_interrupts() -> TestResult {
+    let _registry = device_pm::__test_isolate_registry();
+    suspend::__test_reset();
+    __test_reset();
+    __test_arm_s2idle();
+    pm_debug::__reset_for_test();
+    device_pm::register_device_pm_ops("s2idle-irq", Arc::new(InterruptedDevice));
+    narf_interrupts::install_handler_named(VECTOR, "s2idle-test", 0, |_| {
+        SERVED.fetch_add(1, SeqCst);
+        narf_interrupts::IrqStatus::Handled
+    });
+    // The vector is no line of any controller.
+    narf_interrupts::dispatch::set_hw_mask(
+        VECTOR,
+        narf_interrupts::dispatch::HwMask {
+            kind: "s2idle-test",
+            mask: |_, _| {},
+            cookie: 0,
+        },
+    );
+    AT_NOIRQ.store(u32::MAX, SeqCst);
+    AT_EARLY.store(u32::MAX, SeqCst);
+    pm_wakeup_clear();
+    let cap: Cap<Power, narf_capabilities::Invoke> = Cap::bootstrap();
+    let (result, exit) = __test_suspend_to_idle_bounded(&cap, 1);
+    narf_interrupts::remove_handler(VECTOR, "s2idle-test", 0);
+    narf_interrupts::dispatch::clear_hw_mask(VECTOR);
+    __test_reset();
+    if result.is_err() || exit != ParkExit::BoundExhausted {
+        return TestResult::Fail("the sleep did not run");
+    }
+    if AT_NOIRQ.load(SeqCst) != 0 {
+        return TestResult::Fail("a handler ran before its device's noirq resume was done");
+    }
+    if AT_EARLY.load(SeqCst) != 1 {
+        return TestResult::Fail("the early resume did not have its interrupt");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/s2idle", smoke_s2idle_resume_has_its_interrupts);

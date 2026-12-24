@@ -48,9 +48,10 @@
 //!   no firmware sleep transition to prepare or trigger — that
 //!   absence is the point of the state.
 //! - **Wake is an interrupt, not a vector return.** From the devices'
-//!   noirq suspend on, every line armed with `enable_irq_wake` ends the
-//!   sleep and runs no handler (`narf_interrupts::wake`); the other lines
-//!   are masked. The ACPI SCI is one of the armed lines, so the power
+//!   noirq suspend to their noirq resume no device interrupt runs a
+//!   handler, and every line armed with `enable_irq_wake` ends the sleep
+//!   (`narf_interrupts::wake`). What arrived meanwhile is delivered then.
+//!   The ACPI SCI is one of the armed lines, so the power
 //!   button, the lid, the embedded controller and the RTC's alarm all
 //!   come through it.
 //! - **The platform decides whether to wake.** An SCI is often no reason
@@ -231,20 +232,19 @@ fn active_ops() -> Option<S2idleOps> {
     *ACTIVE_OPS.lock()
 }
 
-/// `platform_suspend_prepare_late` and `suspend_device_irqs` for the armed
-/// lines; the park masks the others.
+/// `platform_suspend_prepare_late` and `suspend_device_irqs`.
 fn platform_prepare() {
     crate::pm_trace::s2idle("s2idle platform prepare");
     if let Some(ops) = active_ops() {
         (ops.prepare)();
     }
-    narf_interrupts::wake::set_suspend_window(true);
+    narf_interrupts::wake::suspend_device_irqs();
 }
 
 /// `resume_device_irqs` and `platform_resume_early`.
 fn platform_restore() {
     crate::pm_trace::s2idle("s2idle platform restore");
-    narf_interrupts::wake::set_suspend_window(false);
+    narf_interrupts::wake::resume_device_irqs();
     if let Some(ops) = active_ops() {
         (ops.restore)();
     }
@@ -270,17 +270,19 @@ fn s2idle_wake() {
     core::sync::atomic::fence(Ordering::SeqCst);
     if STATE
         .compare_exchange(STATE_ENTER, STATE_WAKE, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
+        .is_ok()
     {
-        return;
+        kick_parked_cpu();
     }
-    // There is no production park elsewhere (#868), and the model of one does
-    // not halt.
+}
+
+/// `swake_up_one(&s2idle_wait_head)`. There is no production park on other
+/// platforms (#868), and the model of one does not halt.
+fn kick_parked_cpu() {
     #[cfg(target_arch = "x86_64")]
     if let Some(cpu) = PARKED_CPU.load(Ordering::SeqCst).checked_sub(1) {
         let cpu = cpu as usize;
         if cpu != narf_lib::percpu::current_cpu() {
-            // The park masks the vector's handler, not the interrupt.
             narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, narf_interrupts::VECTOR_RESCHED);
         }
     }
@@ -292,8 +294,8 @@ pub fn wake_event_pending() -> bool {
     narf_bus::wakeup_count::pm_wakeup_pending() || crate::pci_wake::wake_event_pending()
 }
 
-/// IRQ vectors that must stay unmasked across the park, and up to the
-/// sleep for S3, so a wake event can actually fire: the driver lines
+/// IRQ vectors that must stay unmasked up to the sleep for S3, so a wake
+/// event can actually fire: the driver lines
 /// armed for wake, and the vector the platform installed the ACPI SCI
 /// handler on — the fixed power/sleep buttons, the RTC's alarm and the
 /// EC/lid GPEs all funnel through the SCI on the Stage-5 laptops.
@@ -307,7 +309,7 @@ pub fn wake_event_pending() -> bool {
 /// vector live while the real SCI stays masked and no wake source
 /// can ever fire. With no install recorded there is no SCI handler
 /// to exempt, so the list is empty rather than a FADT-derived
-/// guess, and only a wakeup event from elsewhere ends the park.
+/// guess, and only a wakeup event from elsewhere ends the suspend.
 pub fn wake_irq_allowlist() -> Vec<u8> {
     // Driver lines armed with `enable_irq_wake` (Linux keeps
     // `IRQD_WAKEUP_ARMED` lines enabled across `suspend_device_irqs`).
@@ -594,7 +596,6 @@ fn s2idle_devices(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();
         suspend::invoke_fb_resume();
-        suspend::restore_irq_masks();
         suspend::set_phase(SuspendPhase::ThawingUserspace);
         return result;
     };
@@ -652,10 +653,6 @@ fn s2idle_park(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
     suspend::set_phase(SuspendPhase::SyncingCache);
     suspend::set_phase(SuspendPhase::SavingCpuState);
     suspend::set_phase(SuspendPhase::PlatformOff);
-    // `suspend_device_irqs`: the lines that are not armed must not fire into
-    // suspended drivers. [`suspend::restore_irq_masks`] is their
-    // `resume_device_irqs`, once the devices are back.
-    let _ = suspend::snapshot_and_mask_irqs(&wake_irq_allowlist());
     STAT_PARKS.fetch_add(1, Ordering::Relaxed);
     let exit = s2idle_loop(max_halts);
     STAT_LAST_EXIT.store(exit as u8, Ordering::Release);
@@ -707,7 +704,8 @@ fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
 /// halt but not this wait.
 ///
 /// The clocks stand still for the wait (`tick_freeze`): CLOCK_MONOTONIC stops,
-/// and the time asleep goes into CLOCK_BOOTTIME and CLOCK_REALTIME.
+/// and the time asleep goes into CLOCK_BOOTTIME and CLOCK_REALTIME. The timers
+/// that count in it are off, so none wakes the CPU for nothing.
 ///
 /// A bounded test does not `halt`: nothing in the kernel-test boot promises an
 /// interrupt that would end it, so a short spin stands in.
@@ -723,6 +721,9 @@ fn s2idle_enter(halt: bool) {
     core::sync::atomic::fence(Ordering::SeqCst);
     if !wake_event_pending() {
         narf_time::timekeeping_suspend();
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the APIC runs, and interrupts are off up to `tick_resume`.
+        let tick = unsafe { narf_interrupts::x86_64::timer_pump::tick_suspend() };
         if halt {
             while STATE.load(Ordering::SeqCst) != STATE_WAKE {
                 // SAFETY: interrupts are disabled, as the primitive requires,
@@ -735,6 +736,11 @@ fn s2idle_enter(halt: bool) {
             }
         }
         let _slept_ns = narf_time::timekeeping_resume();
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the same CPU, and interrupts are still off.
+        unsafe {
+            narf_interrupts::x86_64::timer_pump::tick_resume(tick);
+        }
     }
     STATE.store(STATE_NONE, Ordering::SeqCst);
     PARKED_CPU.store(0, Ordering::SeqCst);

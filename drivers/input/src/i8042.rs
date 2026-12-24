@@ -473,7 +473,8 @@ pub unsafe fn init() -> Result<(), InitError> {
 // channel re-enable (enable + config + reset + scanning) and the
 // mouse channel re-enable. IRQ routing is NOT
 // redone here: the platform resume path restores IRQ masks /
-// IOAPIC routing (`power/src/suspend.rs::restore_irq_masks`).
+// IOAPIC routing. In suspend-to-idle the interrupts are back before
+// the resume runs (`narf_interrupts::wake::resume_device_irqs`).
 // The evdev nodes are NOT re-registered: they survive suspend.
 //
 // The handlers run under the device-PM contract (boot CPU, other
@@ -527,8 +528,9 @@ pub(crate) fn pm_resume() -> Result<(), DevicePmError> {
     i8042_pm::set_resuming();
     let result = resume_channels();
     i8042_pm::set_active();
-    if STATE.initialized.load(Ordering::Acquire) {
-        // A byte that came since then raised its interrupt in vain.
+    // A byte that came while the resume had the port raised its interrupt in
+    // vain, and none follows while it is still there, for either port.
+    if STATE.initialized.load(Ordering::Acquire) || crate::i8042_mouse::is_initialized() {
         poll();
     }
     result

@@ -1068,16 +1068,22 @@ pub fn send_fixed_ipi_cpu(cpu: usize, vector: u8) {
 /// false if it did not show up as pending.
 pub fn raise_on_self(vector: u8) -> bool {
     send_fixed_ipi_icr(narf_lib::percpu::current_cpu(), vector);
-    let register = LAPIC_IRR + u64::from(vector / 32) * 0x10;
     for _ in 0..SELF_IPI_SPINS {
-        // SAFETY: this CPU's LAPIC is enabled, as for the send above, and the
-        // IRR is one of its readable registers in both modes.
-        if unsafe { timer_read(register) } & (1 << (vector % 32)) != 0 {
+        if pending_on_self(vector) {
             return true;
         }
         core::hint::spin_loop();
     }
     false
+}
+
+/// Whether `vector` waits at this CPU for interrupts to be enabled.
+pub(crate) fn pending_on_self(vector: u8) -> bool {
+    let register = LAPIC_IRR + u64::from(vector / 32) * 0x10;
+    // SAFETY: this CPU's LAPIC is enabled once interrupts are used, and the IRR
+    // is one of its readable registers in both modes.
+    let requests = unsafe { timer_read(register) };
+    requests & (1 << (vector % 32)) != 0
 }
 
 /// How often [`raise_on_self`] looks. The IPI is local and takes well under a
@@ -1096,25 +1102,115 @@ pub static LAPIC_CLOCKEVENT: LapicClockEvent = LapicClockEvent;
 /// `init_bsp` must have run.
 pub unsafe fn stop_timer() {
     narf_lib::sync::without_interrupts(|| {
-        let cpu = tsc_cpu();
-        let was = LocalTimerMode::from_raw(
-            LOCAL_MODE[cpu].swap(LocalTimerMode::Stopped as u8, Ordering::Relaxed),
-        );
-        TICK_PERIOD_CYCLES[cpu].store(0, Ordering::Relaxed);
-        TSC_ARMED[cpu].store(u64::MAX, Ordering::Relaxed);
-        // SAFETY: the LAPIC is enabled (caller contract); masking the LVT
-        // keeps its mode bits, so the matching counter is cleared below.
-        unsafe {
-            let lvt = timer_read(LAPIC_LVTT) | LVT_MASKED as u32;
-            timer_write(LAPIC_LVTT, lvt);
-            if was == LocalTimerMode::TscDeadline {
-                wrmsr(IA32_TSC_DEADLINE, 0);
-            } else {
-                timer_write(LAPIC_TMICT, 0);
-            }
-        }
+        TICK_PERIOD_CYCLES[tsc_cpu()].store(0, Ordering::Relaxed);
+        // SAFETY: the caller's contract.
+        let _ = unsafe { tick_suspend_local() };
     });
 }
+
+/// What [`tick_suspend_local`] stopped.
+#[derive(Debug)]
+pub struct SuspendedTick {
+    mode: LocalTimerMode,
+    lvt: u32,
+    initial_count: u32,
+}
+
+/// `tick_suspend_local`: [`stop_timer`], with what [`tick_resume_local`] needs
+/// to start the timer again. Until then nothing programs it, not even an
+/// interrupt that it has raised already.
+///
+/// # Safety
+/// `init_bsp` must have run. Interrupts are off on this CPU.
+pub(super) unsafe fn tick_suspend_local() -> SuspendedTick {
+    let cpu = tsc_cpu();
+    // `program_next_event` does nothing for a stopped timer.
+    let mode = LocalTimerMode::from_raw(
+        LOCAL_MODE[cpu].swap(LocalTimerMode::Stopped as u8, Ordering::Relaxed),
+    );
+    TSC_ARMED[cpu].store(u64::MAX, Ordering::Relaxed);
+    // SAFETY: the LAPIC is enabled (caller contract); masking the LVT
+    // keeps its mode bits, so the matching counter is cleared below.
+    unsafe {
+        let lvt = timer_read(LAPIC_LVTT);
+        let initial_count = timer_read(LAPIC_TMICT);
+        timer_write(LAPIC_LVTT, lvt | LVT_MASKED as u32);
+        if mode == LocalTimerMode::TscDeadline {
+            wrmsr(IA32_TSC_DEADLINE, 0);
+        } else {
+            timer_write(LAPIC_TMICT, 0);
+        }
+        SuspendedTick {
+            mode,
+            lvt,
+            initial_count,
+        }
+    }
+}
+
+/// `tick_resume_local`: the timer runs again as before `tick`. A one-shot timer
+/// fires at once, and [`on_timer_tick`] programs its next event.
+///
+/// # Safety
+/// The CPU that `tick` is from, with interrupts off since then.
+pub(super) unsafe fn tick_resume_local(tick: SuspendedTick) {
+    if tick.mode == LocalTimerMode::Stopped {
+        return;
+    }
+    let cpu = tsc_cpu();
+    LOCAL_MODE[cpu].store(tick.mode as u8, Ordering::Relaxed);
+    // SAFETY: this CPU's LAPIC is enabled (caller contract), and these are the
+    // values it had.
+    unsafe {
+        timer_write(LAPIC_LVTT, tick.lvt);
+        if tick.mode == LocalTimerMode::Periodic {
+            timer_write(LAPIC_TMICT, tick.initial_count);
+        }
+    }
+    // Nothing to program for a periodic timer.
+    program_next_event(cpu, narf_time::raw_cycles().wrapping_add(MIN_DELTA_CYCLES));
+}
+
+/// While the tick is suspended nothing starts the timer, and the resume does.
+/// The timer interrupt is masked throughout.
+fn smoke_lapic_suspended_tick_stays_off() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    if local_timer_mode(tsc_cpu()) != LocalTimerMode::Stopped || lapic_timer_scale().is_none() {
+        return TestResult::Skip("this CPU's LAPIC timer is in use or not calibrated");
+    }
+    let (running, off, back) = narf_lib::sync::without_interrupts(|| {
+        let cpu = tsc_cpu();
+        let in_a_second = || narf_time::raw_cycles() + narf_time::ns_to_cycles(1_000_000_000);
+        // SAFETY: this CPU's LAPIC is enabled and its timer stopped; the LVT
+        // stays masked, and `stop_timer` leaves the timer as it was.
+        unsafe {
+            timer_write(LAPIC_LVTT, (LVT_MASKED | LVT_TIMER_ONESHOT) as u32);
+            timer_write(LAPIC_TDCR, DIV_16 as u32);
+            LOCAL_MODE[cpu].store(LocalTimerMode::Oneshot as u8, Ordering::Relaxed);
+            program_next_event(cpu, in_a_second());
+            let running = timer_read(LAPIC_TMCCT) != 0;
+            let tick = tick_suspend_local();
+            program_next_event(cpu, in_a_second());
+            let off = timer_read(LAPIC_TMCCT) == 0;
+            tick_resume_local(tick);
+            let back = local_timer_mode(cpu) == LocalTimerMode::Oneshot
+                && TSC_ARMED[cpu].load(Ordering::Relaxed) != u64::MAX;
+            stop_timer();
+            (running, off, back)
+        }
+    });
+    if !running {
+        return TestResult::Fail("the one-shot timer does not count");
+    }
+    if !off {
+        return TestResult::Fail("a suspended tick was programmed");
+    }
+    if !back {
+        return TestResult::Fail("the resume did not start the timer again");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("interrupts/oneshot", smoke_lapic_suspended_tick_stays_off);
 
 /// Signal end-of-interrupt to the LAPIC.
 ///

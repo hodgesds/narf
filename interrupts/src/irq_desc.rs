@@ -67,6 +67,12 @@ pub fn set_msi_chip(vector: u8, domain: &str, dev_name: &str, index: u64) {
     msi_changed(dev_name);
 }
 
+/// Whether `vector` is a PCI MSI, and so no wired line.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn is_msi(vector: u8) -> bool {
+    MSI_CHIPS.lock().contains_key(&vector)
+}
+
 /// The vector's descriptor is freed (`free_desc`).
 pub(crate) fn forget(vector: u8) {
     let removed = MSI_CHIPS.lock().remove(&vector);

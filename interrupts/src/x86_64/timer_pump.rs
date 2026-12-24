@@ -112,13 +112,20 @@ static USE_HPET_FALLBACK: AtomicBool = AtomicBool::new(true);
 /// comparator's own register lock nests inside.
 static BROADCAST_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
+/// The broadcast is shut down by [`tick_suspend`]. Written under
+/// [`BROADCAST_LOCK`].
+static BROADCAST_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
 /// `tick_broadcast_set_event`: program comparator 0 for the earliest event
 /// queued on any CPU, or for `deadline_cycles` if that is earlier
 /// (`u64::MAX`: none of the caller's). Does nothing while no CPU needs the
 /// broadcast.
 fn broadcast_program(deadline_cycles: u64) {
     let _g = BROADCAST_LOCK.lock();
-    if !STATE.initialised.load(Ordering::Acquire) || !USE_HPET_FALLBACK.load(Ordering::Acquire) {
+    if !STATE.initialised.load(Ordering::Acquire)
+        || !USE_HPET_FALLBACK.load(Ordering::Acquire)
+        || BROADCAST_SUSPENDED.load(Ordering::Acquire)
+    {
         return;
     }
     // An event is published before its CPU comes here, so whoever holds the
@@ -327,6 +334,42 @@ pub fn resume() {
     broadcast_program(u64::MAX);
 }
 
+/// `tick_suspend`: stop every clock event of the one CPU that still runs, while
+/// CLOCK_MONOTONIC stands still. An event that is due by then would never
+/// expire, as its time does not come, and so raise its interrupt for ever.
+/// Give the result to [`tick_resume`].
+///
+/// # Safety
+/// `init_bsp` ran, and interrupts are off on this CPU up to [`tick_resume`]
+/// but for the handlers that end a halt.
+pub unsafe fn tick_suspend() -> super::apic::SuspendedTick {
+    // SAFETY: the caller's contract.
+    let local = unsafe { super::apic::tick_suspend_local() };
+    super::hpet_clockevent::suspend();
+    let _g = BROADCAST_LOCK.lock();
+    BROADCAST_SUSPENDED.store(true, Ordering::Release);
+    if STATE.initialised.load(Ordering::Acquire) && USE_HPET_FALLBACK.load(Ordering::Acquire) {
+        broadcast_shutdown();
+    }
+    local
+}
+
+/// `tick_resume`: the clock runs again. Each clock event is programmed for its
+/// next event.
+///
+/// # Safety
+/// The CPU that [`tick_suspend`] ran on, interrupts still off.
+pub unsafe fn tick_resume(local: super::apic::SuspendedTick) {
+    {
+        let _g = BROADCAST_LOCK.lock();
+        BROADCAST_SUSPENDED.store(false, Ordering::Release);
+    }
+    broadcast_program(u64::MAX);
+    super::hpet_clockevent::resume();
+    // SAFETY: the caller's contract.
+    unsafe { super::apic::tick_resume_local(local) };
+}
+
 /// Initialise the timer pump. Must be called once at boot after:
 ///   - `narf_time::hpet::init` succeeded.
 ///   - `narf_interrupts::x86_64::init_bsp` ran (x2APIC + IDT live).
@@ -400,6 +443,9 @@ pub fn init() -> Result<(), TimerPumpInitError> {
         pump_irq();
         crate::IrqStatus::Handled
     });
+    // IRQF_TIMER: the timers of a CPU without a working one of its own, which
+    // the suspend waits on too.
+    crate::wake::set_no_suspend(vector, true);
 
     if fsb {
         match super::remap::compose_msi(super::remap::IrSource::Hpet(0), 0, 1, dest_apic, vector) {
