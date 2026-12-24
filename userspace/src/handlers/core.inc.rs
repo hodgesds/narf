@@ -17322,6 +17322,7 @@ pub fn wait_init() {
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
         narf_filesystem::cgroupfs::install_current_cred_hook(cgroup_current_cred);
+        crate::perf_event::install_cgroup_hooks();
     }
     // Let the layers below the syscall boundary ask Linux's `capable()`
     // question. `narf_filesystem::caller_capable` has existed, and failed
@@ -19750,7 +19751,7 @@ pub fn pid_task_map_reset() {
 /// boot spawn_one for every user task that gets a user-visible ProcessId.
 /// Records both directions simultaneously so all translations are O(1).
 pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
-    let _mutation = PID_TASK_MUTATION.lock();
+    let mutation = PID_TASK_MUTATION.lock();
     // Capture the incoming leader's owner before changing its group. A real
     // exec/de-thread preserves its shared process limits; a replacement leader
     // from another process retains that process's existing keyed object.
@@ -19770,6 +19771,9 @@ pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
         rlimit_bind_task_locked(member, limits.clone());
         true
     });
+    drop(mutation);
+    #[cfg(feature = "cgroup")]
+    crate::task::refresh_cgroup_id(task_raw);
 }
 
 pub fn register_task_to_pid(task_raw: u64, pid_raw: u64) {
@@ -19780,7 +19784,7 @@ pub fn register_task_to_pid(task_raw: u64, pid_raw: u64) {
 /// Register all Linux identity views for a non-leader thread. Linux TIDs and
 /// process IDs share one allocator; TaskId remains scheduler-private.
 fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
-    let _mutation = PID_TASK_MUTATION.lock();
+    let mutation = PID_TASK_MUTATION.lock();
     set_task_pid_locked(task_raw, tgid_raw);
     TASK_TO_LINUX_TID[pid_task_shard(task_raw)]
         .map
@@ -19792,6 +19796,9 @@ fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
         .lock()
         .get_or_insert_with(BTreeMap::new)
         .insert(tid_raw, task_raw);
+    drop(mutation);
+    #[cfg(feature = "cgroup")]
+    crate::task::refresh_cgroup_id(task_raw);
 }
 
 #[doc(hidden)]

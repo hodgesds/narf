@@ -1912,8 +1912,9 @@ fn smoke_perf_software_switch_migration() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", smoke_perf_software_switch_migration);
 
-/// An explicit cgroup move counts one cgroup switch for the moved task;
-/// a same-cgroup write counts nothing.
+/// A context switch to a task of another cgroup counts one cgroup switch, for
+/// the task that leaves the CPU (`perf_event_task_sched_out`). A switch within
+/// a cgroup counts none, nor does moving a task to another one.
 #[cfg(feature = "cgroup")]
 fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
     with_setup(|| {
@@ -1960,14 +1961,29 @@ fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
             }
             narf_filesystem::cgroupfs::attach_by_path("/t_perf_cg", FAKE_TASK)
                 .map_err(|_| "attaching the test task to the perf test cgroup failed")?;
-            if read_count()? != base + 1 {
-                return Err("explicit cgroup move did not count exactly one switch");
+            if read_count()? != base {
+                return Err("moving a task to another cgroup counted a cgroup switch");
             }
-            // A same-cgroup write is not a move: no count.
-            narf_filesystem::cgroupfs::attach_by_path("/t_perf_cg", FAKE_TASK)
-                .map_err(|_| "re-attaching to the same cgroup failed")?;
+            // `next` runs on this CPU after `prev`. With interrupts off, no
+            // switch of the scheduler's own comes in between.
+            let switch = |prev: u64, next: u64| {
+                narf_lib::sync::without_interrupts(|| {
+                    crate::perf_event::on_task_switch(prev, false);
+                    crate::perf_event::on_task_switch(next, true);
+                });
+            };
+            switch(FAKE_TASK, FAKE_TASK);
+            if read_count()? != base {
+                return Err("a switch within a cgroup counted a cgroup switch");
+            }
+            // The other task is in the root.
+            switch(FAKE_TASK, FAKE_TASK + 1);
             if read_count()? != base + 1 {
-                return Err("same-cgroup write counted a switch");
+                return Err("a switch to another cgroup did not count for the outgoing task");
+            }
+            switch(FAKE_TASK + 1, FAKE_TASK);
+            if read_count()? != base + 1 {
+                return Err("a switch from another cgroup counted for the incoming task");
             }
             Ok(())
         })();

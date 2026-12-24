@@ -40,7 +40,7 @@ over that authority; it is not a second PMU subsystem.
 | `perf trace` | tracepoint PMU, tracefs event metadata | unsupported | NARF tracing rings are not yet projected as Linux tracepoints. |
 | `perf top` | sampling plus periodic display | partial (x86_64 and aarch64 PMUv3) | Uses the same genuine overflow and mmap-ring path as `perf record`, including CPU-scoped attribution for system-wide events. A bounded 64-snapshot per-CPU IRQ ring absorbs bursts and preserves each overflow's event identity and period; full rings report event-attributed loss. Symbolized kernel display remains unavailable while the Linux adapter intentionally restricts `/proc/kallsyms` pending capability authorization. |
 | probes (`kprobe`, `uprobe`) | probe PMUs, tracefs dynamic events | unsupported | Must be capability-gated when added. |
-| cgroup mode | `PERF_FLAG_PID_CGROUP`, cgroup scheduler hooks | supported slice | Counting events for a cgroup subtree on a CPU (#3896); `PERF_SAMPLE_CGROUP` sample field still refused (EINVAL). |
+| cgroup mode | `PERF_FLAG_PID_CGROUP`, cgroup scheduler hooks | supported slice | Counting events for a cgroup subtree on a CPU (#3896); `PERF_SAMPLE_CGROUP` in samples and `PERF_RECORD_CGROUP` for new cgroups (`perf record --all-cgroups`). |
 | BPF attachment | SET_BPF ioctl, BPF runtime | **SET_BPF supported** | Returns `ENOTTY`; no BPF program loading, execution, attachment, query, or synthesized BPF records are implemented. Perf's `bpf_event` metadata selector is accepted only on its dummy sideband event; because no BPF objects can exist, that event domain is empty and perf may print its normal synthesis warning. |
 
 ## `perf_event_open` audit
@@ -79,7 +79,7 @@ Gaps:
   task needs ptrace access; refusals are `EACCES`.
 - Remaining gaps include `PERF_TYPE_BREAKPOINT`, branch-stack
   (`PERF_SAMPLE_BRANCH_STACK`), `PERF_SAMPLE_REGS_INTR`,
-  `PERF_SAMPLE_CGROUP`, `context_switch`/`namespaces`/`inherit_stat`/
+  `context_switch`/`namespaces`/`inherit_stat`/
   `exclude_idle` attr flags, kprobe/uprobe PMUs and tracefs event
   projection for `perf trace`, uncore/IBS/PEBS precise sampling, and
   kernel callchains (user FP callchains and DWARF via
