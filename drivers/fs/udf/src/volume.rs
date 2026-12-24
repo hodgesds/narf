@@ -505,20 +505,25 @@ impl<B: BlockDevice + 'static> FsInstance for UdfVolume<B> {
 
 // ── Helpers reachable to siblings (`node.rs`, tests) ───────────────
 
-/// Read a contiguous run of `n_sectors` starting at `lba` into a
-/// freshly-allocated `Vec<u8>`. Sized exactly `n_sectors *
-/// SECTOR_SIZE`.
-pub(crate) async fn read_extent<B: BlockDevice + 'static>(
+/// Append the first `len` bytes of the extent starting at sector `lba` to
+/// `out`. The length comes from the disk: the buffer grows with the sectors
+/// that are there, and an extent that runs past the end of the device is
+/// `EIO`.
+pub(crate) async fn read_extent_into<B: BlockDevice + 'static>(
     volume: &UdfVolume<B>,
     lba: u64,
-    n_sectors: u32,
-) -> Result<Vec<u8>, FsError> {
-    let mut out = vec![0u8; n_sectors as usize * SECTOR_SIZE];
-    for i in 0..n_sectors {
-        let off = i as usize * SECTOR_SIZE;
-        volume
-            .read_sector(lba + i as u64, &mut out[off..off + SECTOR_SIZE])
-            .await?;
+    len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FsError> {
+    if lba + len.div_ceil(SECTOR_SIZE) as u64 > volume.device.capacity_blocks() {
+        return Err(FsError::Io(BlockError::IOError));
     }
-    Ok(out)
+    let mut sector = vec![0u8; SECTOR_SIZE];
+    for i in 0..len.div_ceil(SECTOR_SIZE) {
+        volume.read_sector(lba + i as u64, &mut sector).await?;
+        let take = (len - i * SECTOR_SIZE).min(SECTOR_SIZE);
+        out.try_reserve(take).map_err(|_| FsError::OutOfMemory)?;
+        out.extend_from_slice(&sector[..take]);
+    }
+    Ok(())
 }

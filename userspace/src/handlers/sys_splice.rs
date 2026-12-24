@@ -263,7 +263,9 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(0));
         }
         Err(CopyFdError::Fs(narf_filesystem::FsError::BrokenPipe)) => {
-            raise_signal_pending(task, 13); // SIGPIPE
+            if output.epipe_raises_sigpipe() {
+                raise_signal_pending(task, 13); // SIGPIPE
+            }
             ctx.set_return(errno_ret(EPIPE));
         }
         Err(CopyFdError::Fs(error)) => {

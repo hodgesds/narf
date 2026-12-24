@@ -76,6 +76,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6::route::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace(net_ns_id);
+    ipv6_stack::remove_namespace_reassemblies(net_ns_id);
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     tun_pi::remove_namespace(net_ns_id);
@@ -116,6 +117,8 @@ pub mod ip_local;
 pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_limits_tests;
 pub mod ipv6_stack;
 pub mod key;
 pub mod ktls;
@@ -178,6 +181,7 @@ pub mod dql;
 mod scale_bench;
 pub mod skmsg;
 pub mod sntp;
+pub(crate) mod softnet;
 pub mod stack;
 pub mod strparser;
 pub mod stun;

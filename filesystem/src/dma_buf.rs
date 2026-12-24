@@ -36,10 +36,26 @@
 //! `dma_buf_dynamic_attach`, `dma_buf_invalidate_mappings`),
 //! `drivers/dma-buf/dma-resv.c`, `include/uapi/linux/dma-buf.h`.
 
-use crate::{DrmFence, FsError, FsFuture, InstallFdError, IoctlContext};
+use crate::{DrmFence, FileOps, FsError, FsFuture, InstallFdError, IoctlContext};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+
+/// A new dma-buf inode: `dma_buf_getfile` makes one
+/// `alloc_anon_inode(dma_buf_mnt->mnt_sb)` per buffer and renumbers it from a
+/// dmabuf-private 64-bit counter (`atomic64_inc_return`, from 1).
+pub fn dma_buf_inode() -> crate::inode_id::InodeId {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    crate::inode_id::InodeId {
+        dev: crate::inode_id::PseudoFs::DmaBuf.dev(),
+        ino: NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// `is_dma_buf_file`: every exporter's file has a [`dma_buf_inode`].
+pub fn is_dma_buf_file(file: &dyn FileOps) -> bool {
+    file.inode_attrs().dev == crate::inode_id::PseudoFs::DmaBuf.dev()
+}
 
 /// `DMA_BUF_SYNC_READ` = `(1 << 0)` (`include/uapi/linux/dma-buf.h`).
 pub const DMA_BUF_SYNC_READ: u64 = 1;

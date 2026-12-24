@@ -1482,6 +1482,10 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.file(fd)
     }
 
+    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+        self.inner.file_opened(fd)
+    }
+
     fn process_id(&self) -> u32 {
         self.inner.process_id()
     }

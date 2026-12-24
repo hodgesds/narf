@@ -222,6 +222,14 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
     }
 
     async fn ensure_sector_loaded(&mut self, lba: u64) -> Result<(), FsError> {
+        // A directory's first cluster and every link of its chain come from
+        // the disk: one that numbers no data cluster is `-EIO`, as from
+        // `fat_get_cluster`.
+        if let Some(cluster) = self.current_cluster.filter(|cluster| *cluster != 0) {
+            if !self.volume.valid_entry(cluster) {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+        }
         let lbs = self.volume.bpb.bytes_per_sec as usize;
         let need_load = !matches!(self.sector, Some((cached, _)) if cached == lba);
         if need_load {
@@ -795,9 +803,6 @@ impl<B: BlockDevice + 'static> FatNode<B> {
             }
             cluster = new_clus;
         }
-        if cluster < 2 && remaining > 0 {
-            return Err(FsError::Io(narf_block::BlockError::IOError));
-        }
 
         let cluster_index = offset / bytes_per_cluster as u64;
         let mut cluster_offset = (offset % bytes_per_cluster as u64) as usize;
@@ -806,6 +811,10 @@ impl<B: BlockDevice + 'static> FatNode<B> {
 
         let mut sector = vec![0u8; lbs];
         while remaining > 0 {
+            // The head and the links of the chain come from the disk.
+            if !self.volume.valid_entry(pos.cluster) {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
             let lba = self.volume.first_sector_of_cluster(pos.cluster) as u64
                 + (cluster_offset / lbs) as u64;
             let sector_offset = cluster_offset % lbs;
@@ -823,7 +832,7 @@ impl<B: BlockDevice + 'static> FatNode<B> {
                         super::fat::FatEntry::EndOfChain => self.append_cluster(tail).await?,
                         _ => break,
                     };
-                    if next != tail + 1 {
+                    if next != tail + 1 || !self.volume.valid_entry(next) {
                         break;
                     }
                     tail = next;
@@ -893,9 +902,6 @@ impl<B: BlockDevice + 'static> FatNode<B> {
             }
             cluster = new_clus;
         }
-        if cluster < 2 {
-            return Err(io_err());
-        }
 
         // Walk to the cluster holding the first grown byte. A chain
         // left shorter than `old_size` by an earlier desync (or by
@@ -929,6 +935,10 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         let mut pos = old_size;
         let mut cluster_offset = old_size % bytes_per_cluster;
         while pos < len {
+            // The head and the links of the chain come from the disk.
+            if !self.volume.valid_entry(cluster) {
+                return Err(io_err());
+            }
             let lba_start = self.volume.first_sector_of_cluster(cluster) as u64;
             let mut sector_in_cluster = (cluster_offset / lbs) as u32;
             let mut sector_offset = (cluster_offset % lbs) as usize;
@@ -1420,13 +1430,13 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
             let cluster_index = offset / bytes_per_cluster as u64;
             let mut cluster_offset = (offset % bytes_per_cluster as u64) as usize;
 
-            if cluster < 2 {
-                return Err(FsError::Io(narf_block::BlockError::IOError));
-            }
-
             let mut pos = self.seek_cluster(cluster, cluster_index, false).await?;
             let max_io = self.volume.max_io_bytes().await;
             while remaining > 0 {
+                // The head and the links of the chain come from the disk.
+                if !self.volume.valid_entry(pos.cluster) {
+                    return Err(FsError::Io(narf_block::BlockError::IOError));
+                }
                 // The physically contiguous clusters from here, as far as
                 // this read and one request reach (`fat_get_mapped_cluster`
                 // mapping a run the block layer moves in one bio).
@@ -1434,7 +1444,9 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                 let mut tail = pos.cluster;
                 while span < remaining.min(max_io) {
                     match self.volume.next_cluster(tail).await? {
-                        super::fat::FatEntry::Next(next) if next == tail + 1 => {
+                        super::fat::FatEntry::Next(next)
+                            if next == tail + 1 && self.volume.valid_entry(next) =>
+                        {
                             tail = next;
                             span += bytes_per_cluster;
                         }
@@ -1652,7 +1664,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     let stat = self.stat_from_entry(&entry);
                     return Ok(Arc::new(FatNode::new(
                         self.volume.clone(),
-                        entry.first_cluster(),
+                        entry.first_cluster(self.volume.version),
                         stat,
                         self.times_from_entry(&entry),
                         Some((lba, offset)),
@@ -1678,7 +1690,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     let stat = self.stat_from_entry(&entry);
                     return Ok(Arc::new(FatNode::new(
                         self.volume.clone(),
-                        entry.first_cluster(),
+                        entry.first_cluster(self.volume.version),
                         stat,
                         self.times_from_entry(&entry),
                         Some((lba, offset)),
@@ -1944,7 +1956,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     // still-open node never stamps metadata into
                     // this slot's next tenant (#697).
                     self.volume.detach_entry_locator((lba, offset));
-                    let first = entry.first_cluster();
+                    let first = entry.first_cluster(self.volume.version);
                     if first >= 2 {
                         self.free_chain(first).await?;
                     }
@@ -1967,7 +1979,10 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     if !entry.is_directory() {
                         return Err(FsError::InvalidPath);
                     }
-                    let mut sub = DirectoryScanner::new(self.volume.clone(), entry.first_cluster());
+                    let mut sub = DirectoryScanner::new(
+                        self.volume.clone(),
+                        entry.first_cluster(self.volume.version),
+                    );
                     while let Some((n, _, _, _)) = sub.next().await? {
                         if n != "." && n != ".." {
                             return Err(FsError::Busy);
@@ -1978,7 +1993,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     // The directory's entry is gone: detach its
                     // locator like unlink does (#697).
                     self.volume.detach_entry_locator((lba, offset));
-                    let first = entry.first_cluster();
+                    let first = entry.first_cluster(self.volume.version);
                     if first >= 2 {
                         self.free_chain(first).await?;
                     }
@@ -2040,8 +2055,10 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     (false, true) => return Err(FsError::IsADirectory),
                     (true, false) => return Err(FsError::InvalidPath),
                     (true, true) => {
-                        let mut sub =
-                            DirectoryScanner::new(self.volume.clone(), dst_entry.first_cluster());
+                        let mut sub = DirectoryScanner::new(
+                            self.volume.clone(),
+                            dst_entry.first_cluster(self.volume.version),
+                        );
                         while let Some((n, _, _, _)) = sub.next().await? {
                             if n != "." && n != ".." {
                                 return Err(FsError::Busy);
@@ -2084,7 +2101,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     .await?;
                 self.volume.bump_cache_generation(dst_lba, dst_offset);
                 self.volume.detach_entry_locator((dst_lba, dst_offset));
-                let first = dst_entry.first_cluster();
+                let first = dst_entry.first_cluster(self.volume.version);
                 if first >= 2 {
                     self.free_chain(first).await?;
                 }

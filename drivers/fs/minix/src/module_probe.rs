@@ -333,12 +333,7 @@ extern "C" fn mount(
     let Some(sb) = Superblock::decode(&buf, within) else {
         return fail(EINVAL);
     };
-    if sb.ninodes == 0
-        || sb.nzones <= sb.first_data_zone
-        || !sb.block_size.is_power_of_two()
-        || !(1024..=4096).contains(&sb.block_size)
-        || sb.log_zone_size > 4
-    {
+    if !sb.is_valid() {
         return fail(EINVAL);
     }
     for (idx, slot) in SLOTS.iter().enumerate() {

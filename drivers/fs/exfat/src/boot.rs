@@ -86,6 +86,13 @@ pub const EXFAT_SIGNATURE: &[u8; 8] = b"EXFAT   ";
 /// Trailing 16-bit signature at sector offset 510 (§3.1.19).
 pub const BOOT_SIGNATURE: u16 = 0xAA55;
 
+/// Number of the first cluster of the heap (§3.1.10).
+pub const FIRST_CLUSTER: u32 = 2;
+
+/// Most clusters a volume can have (§3.1.9): the FAT values above it are
+/// reserved.
+const MAX_CLUSTER_COUNT: u64 = 0xFFFF_FFF5;
+
 impl ExfatBootSector {
     /// Bytes per sector — §3.1.13 says the on-disk field is the
     /// `log2(BytesPerSector)`, with the spec-required range [5,12].
@@ -118,6 +125,50 @@ impl ExfatBootSector {
     pub fn shifts_in_range(&self) -> bool {
         let bps = self.bytes_per_sector_shift;
         let spc = self.sectors_per_cluster_shift;
-        (5..=12).contains(&bps) && (bps + spc) <= 25
+        (5..=12).contains(&bps) && spc <= 25 - bps
+    }
+
+    /// Whether `cluster` numbers a cluster of the heap (§3.1.9): any other
+    /// value has no sector and no FAT entry of its own.
+    pub fn is_heap_cluster(&self, cluster: u32) -> bool {
+        cluster
+            .checked_sub(FIRST_CLUSTER)
+            .is_some_and(|index| index < self.cluster_count)
+    }
+
+    /// First sector of a heap cluster (§3.1.8), or `None` for a number that
+    /// is not one ([`Self::is_heap_cluster`]).
+    pub fn heap_sector(&self, cluster: u32) -> Option<u64> {
+        self.is_heap_cluster(cluster).then(|| {
+            u64::from(self.cluster_heap_offset)
+                + u64::from(cluster - FIRST_CLUSTER) * u64::from(self.sectors_per_cluster())
+        })
+    }
+
+    /// Whether the regions fit together, given in-range shifts: the FAT has
+    /// an entry for every cluster and the heap starts after the FATs (Linux
+    /// `exfat_read_boot_sector`, "bogus fat length" / "bogus data start
+    /// sector"), and the root directory starts in the heap. The heap can still
+    /// run past the end of the device ([`Self::clusters_on_device`]).
+    pub fn regions_in_range(&self) -> bool {
+        let clusters = u64::from(self.cluster_count);
+        let fat_length = u64::from(self.fat_length);
+        let heap_start = u64::from(self.cluster_heap_offset);
+        clusters <= MAX_CLUSTER_COUNT
+            && fat_length << self.bytes_per_sector_shift
+                >= (clusters + u64::from(FIRST_CLUSTER)) * 4
+            && heap_start
+                >= u64::from(self.fat_offset) + fat_length * u64::from(self.number_of_fats)
+            && self.is_heap_cluster(self.first_cluster_of_root_directory)
+    }
+
+    /// Clusters of the heap that lie whole on a device of `device_sectors`
+    /// sectors, given in-range shifts: all of them, unless the device is
+    /// shorter than the volume, as a copy that was cut short is.
+    pub fn clusters_on_device(&self, device_sectors: u64) -> u32 {
+        let heap = device_sectors.saturating_sub(u64::from(self.cluster_heap_offset));
+        let clusters = u64::from(self.cluster_count);
+        // The lower of the two is at most the `u32` field.
+        clusters.min(heap >> self.sectors_per_cluster_shift) as u32
     }
 }

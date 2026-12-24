@@ -8054,6 +8054,37 @@ fn smoke_btrfs_zstd_read() -> TestResult {
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_read);
 
+/// A zstd frame that asks for a window larger than an extent's data is
+/// refused, whatever it holds, as by a decoder limited to
+/// `ZSTD_BTRFS_MAX_WINDOWLOG`; one that asks for exactly that is decoded.
+fn smoke_btrfs_zstd_window_is_limited() -> TestResult {
+    // Magic, a frame descriptor without content size, the window descriptor
+    // (exponent - 10, then 3 bits of mantissa), and one last RLE block of
+    // eight bytes.
+    let frame = |window: u8| [0x28, 0xB5, 0x2F, 0xFD, 0, window, 0x43, 0, 0, b'n'];
+    let decode = |frame: &[u8]| crate::extent::decompress(format::COMPRESS_ZSTD, frame, 4096).ok();
+    if decode(&frame(7 << 3)).as_deref() != Some(b"nnnnnnnn") {
+        return TestResult::Fail("a frame with a 128 KiB window did not decode");
+    }
+    for window in [(7 << 3) | 1, 8 << 3, 16 << 3, 0xFF] {
+        if decode(&frame(window)).is_some() {
+            return TestResult::Fail("a frame with a window past 128 KiB was decoded");
+        }
+    }
+    // Single segment: the window is the content size, here in eight bytes.
+    let mut single = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+    single.extend_from_slice(&(1u64 << 26).to_le_bytes());
+    single.extend_from_slice(&[0x43, 0, 0, b'n']);
+    if decode(&single).is_some() {
+        return TestResult::Fail("a frame with 64 MiB of content was decoded");
+    }
+    if decode(&[0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0]).is_some() {
+        return TestResult::Fail("a cut frame header was decoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_window_is_limited);
+
 fn smoke_btrfs_lzo_read() -> TestResult {
     use narf_filesystem::FsInstance;
     let vol = match mount_sparse(FIXTURE_LZO_SPARSE) {

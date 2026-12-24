@@ -24,6 +24,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Longest up-case table stream (§7.2.5): one uncompressed u16 for each of
+/// the 0x10000 code units.
+pub const MAX_STREAM_BYTES: u64 = 0x10000 * 2;
+
 /// In-memory up-case table — `table[c as usize]` is the upper-case
 /// form of code unit `c`. Constructed by decompressing the on-disk
 /// stream (§7.2.5.2).

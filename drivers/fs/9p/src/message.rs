@@ -279,7 +279,7 @@ impl<'a> WireRead<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        if self.pos + n > self.data.len() {
+        if n > self.remaining() {
             return Err(DecodeError::ShortBuffer);
         }
         let out = &self.data[self.pos..self.pos + n];
@@ -529,11 +529,7 @@ pub fn encode_tstat(w: &mut WireWrite, fid: u32) -> Result<(), DecodeError> {
 /// it crosses a buffer-lifetime boundary in most callers.
 pub fn decode_rread(r: &mut WireRead) -> Result<Vec<u8>, DecodeError> {
     let count = r.read_u32()? as usize;
-    let mut v = Vec::with_capacity(count);
-    for _ in 0..count {
-        v.push(r.read_u8()?);
-    }
-    Ok(v)
+    Ok(r.take(count)?.to_vec())
 }
 
 /// Rwalk body decode. Returns the qid list (one per successfully-

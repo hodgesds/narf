@@ -2803,3 +2803,117 @@ kernel_test_in!(
     "filesystem/pty/readdir",
     smoke_devpts_readdir_survives_close_of_listed_ptys
 );
+
+// ── A bounded input queue ─────────────────────────────────────────────────────
+
+/// `pty_write`: a slave that does not read lets its queue fill and no
+/// further. The write that fills it is short, the next one would wait, and
+/// the slave's reads wake the waiter once they have made 256 bytes of room.
+fn smoke_pty_input_queue_is_bounded() -> TestResult {
+    use crate::devfs_pty::{Termios, PTY_INPUT_MAX};
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(Arc::clone(&pty));
+    // Raw, no echo, no signals: every byte is readable input.
+    let mut t = Termios::default();
+    t.raw[0..4].copy_from_slice(&0u32.to_ne_bytes());
+    t.raw[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    pty.set_termios_locked(t.raw);
+
+    let input = alloc::vec![b'x'; 2 * PTY_INPUT_MAX];
+    if !matches!(poll_once(master.write(0, &input)), Some(Ok(n)) if n == PTY_INPUT_MAX) {
+        return TestResult::Fail("a write past the queue's room was not cut to the room");
+    }
+    if !matches!(
+        poll_once(master.write(0, b"x")),
+        Some(Err(FsError::WouldBlock))
+    ) || master.poll_readiness() & crate::POLL_OUT != 0
+    {
+        return TestResult::Fail("a full queue still took input");
+    }
+    let _ = pty.insert_input_byte(b'x');
+    if pty.input.lock().held() != PTY_INPUT_MAX {
+        return TestResult::Fail("TIOCSTI grew a full queue");
+    }
+
+    let waker = counting_waker();
+    PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    let _ = master.arm_readiness(0x7706, crate::POLL_OUT, &waker);
+    let wakes = || PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst);
+    let mut buf = [0u8; 255];
+    if !matches!(poll_once(slave.read(0, &mut buf)), Some(Ok(255))) || wakes() != 0 {
+        return TestResult::Fail("a small read woke the waiting writer");
+    }
+    let read = poll_once(slave.read(0, &mut buf[..1]));
+    let woke = wakes() != 0;
+    master.disarm_readiness(0x7706);
+    if !matches!(read, Some(Ok(1))) || !woke {
+        return TestResult::Fail("the slave's reads did not wake the waiting writer");
+    }
+    if !matches!(poll_once(master.write(0, &input)), Some(Ok(256))) {
+        return TestResult::Fail("the room a read made was not usable");
+    }
+
+    // With the slave gone nothing will ever read: an error, not a wait.
+    drop(slave);
+    if !matches!(poll_once(master.write(0, b"x")), Some(Err(FsError::Io(_))))
+        || master.poll_readiness() & crate::POLL_OUT == 0
+    {
+        return TestResult::Fail("a full queue with no slave open is not an I/O error");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_input_queue_is_bounded);
+
+/// Redrawing the line (`^R`) repeats it as often as it is asked to, but one
+/// write echoes no more than the master can hold.
+fn smoke_pty_reprint_echo_is_bounded() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let _slave = PtySlave::new(Arc::clone(&pty));
+    let line = alloc::vec![b'a'; 4000];
+    if !matches!(poll_once(master.write(0, &line)), Some(Ok(4000))) {
+        return TestResult::Fail("typing a long line failed");
+    }
+    let reprints = alloc::vec![0x12u8; 1000];
+    match poll_once(master.write(0, &reprints)) {
+        Some(Ok(n)) if n > 0 && n < 100 => TestResult::Pass,
+        _ => TestResult::Fail("one write echoed more than the master can hold"),
+    }
+}
+kernel_test_in!("filesystem/pty", smoke_pty_reprint_echo_is_bounded);
+
+/// A line longer than one processing step arrives whole, in order, and is
+/// echoed whole.
+fn smoke_pty_long_line_is_delivered_whole() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(Arc::clone(&pty));
+    let mut line: alloc::vec::Vec<u8> = (0..3000).map(|i| b'a' + (i % 26) as u8).collect();
+    line.push(b'\n');
+    if !matches!(poll_once(master.write(0, &line)), Some(Ok(3001))) {
+        return TestResult::Fail("a long line was not taken whole");
+    }
+    let mut got = alloc::vec![0u8; 4096];
+    if !matches!(poll_once(slave.read(0, &mut got)), Some(Ok(3001))) || got[..3001] != line[..] {
+        return TestResult::Fail("the slave did not read the line that was typed");
+    }
+    // The echo ends in CR-NL (OPOST | ONLCR).
+    if !matches!(poll_once(master.read(0, &mut got)), Some(Ok(3002)))
+        || got[..3000] != line[..3000]
+        || got[3000..3002] != *b"\r\n"
+    {
+        return TestResult::Fail("the line was not echoed whole");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_long_line_is_delivered_whole);

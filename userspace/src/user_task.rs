@@ -613,6 +613,10 @@ pub struct UserTaskCtx {
     /// in-kernel wait loop does. Keyed like `sock_timeo_key`; taken on entry.
     pub sock_progress_done: AtomicU64,
     pub sock_progress_key: AtomicU64,
+    /// The last wake of senders before this task's datagram or netlink send
+    /// that found no room (`SendRoom::note_failed_send`), taken when it goes to
+    /// sleep for that. 0 = none.
+    pub send_failed_after_wake: AtomicU64,
 
     /// Fd (+1) of a FIFO `open()` that has installed its per-open
     /// [`crate::fifo` handle] and is now BLOCKED waiting for the peer
@@ -1045,6 +1049,7 @@ impl UserTaskCtx {
             &self.sock_timeo_key,
             &self.sock_progress_done,
             &self.sock_progress_key,
+            &self.send_failed_after_wake,
             &self.fifo_open_pending_fd,
             &self.futex_restart_uaddr,
             &self.futex_restart_expires_ns,
@@ -1206,6 +1211,7 @@ impl UserTaskCtx {
             sock_timeo_key: AtomicU64::new(0),
             sock_progress_done: AtomicU64::new(0),
             sock_progress_key: AtomicU64::new(0),
+            send_failed_after_wake: AtomicU64::new(0),
             fifo_open_pending_fd: AtomicU64::new(0),
             syscall_parked_restarting: AtomicBool::new(false),
             syscall_restart_kind: AtomicU32::new(SYSCALL_RESTART_SYS),

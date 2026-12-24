@@ -895,38 +895,75 @@ fn signal_hook_consumes(b: u8) -> bool {
 /// reach them through these fn-pointer hooks installed at boot. Stored as raw
 /// `usize` (0 = uninstalled) like `SIGNAL_HOOK`.
 static CTTY_SET_HOOK: AtomicUsize = AtomicUsize::new(0);
+static CTTY_OWNS_HOOK: AtomicUsize = AtomicUsize::new(0);
 static CTTY_DETACH_HOOK: AtomicUsize = AtomicUsize::new(0);
 static SID_QUERY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the console controlling-tty hooks (`TIOCSCTTY` acquire of a tty
-/// id, `TIOCNOTTY` detach, `TIOCGSID` session-id query). Called once at boot.
-pub fn install_ctty_hooks(set: fn(u32), detach: fn(), sid: fn() -> u64) {
+/// id through a descriptor that is readable or not, whether a tty id is the
+/// caller's controlling terminal, `TIOCNOTTY` detach, `TIOCGSID` session-id
+/// query). Called once at boot.
+pub fn install_ctty_hooks(
+    set: fn(u32, bool) -> Result<(), crate::FsError>,
+    owns: fn(u32) -> bool,
+    detach: fn(),
+    sid: fn() -> u64,
+) {
     CTTY_SET_HOOK.store(set as usize, Ordering::Release);
+    CTTY_OWNS_HOOK.store(owns as usize, Ordering::Release);
     CTTY_DETACH_HOOK.store(detach as usize, Ordering::Release);
     SID_QUERY_HOOK.store(sid as usize, Ordering::Release);
 }
 
-/// `TIOCSCTTY` on a console tty: record `port` as the caller's controlling
-/// terminal via the installed hook (no-op if uninstalled).
-pub fn tiocsctty(port: &TtyPort) {
+/// `TIOCSCTTY` on a console tty: make `port` the caller's controlling
+/// terminal, if the installed hook lets it (no-op if uninstalled). `readable`
+/// is the descriptor's `FMODE_READ`.
+pub fn tiocsctty(port: &TtyPort, readable: bool) -> Result<(), crate::FsError> {
     let raw = CTTY_SET_HOOK.load(Ordering::Acquire);
-    if raw != 0 {
-        // SAFETY: `raw` was stored from a `fn(u32)` by `install_ctty_hooks`;
-        // fn pointers and usize share size/alignment.
-        let hook: fn(u32) = unsafe { core::mem::transmute(raw) };
-        hook(port.tty_id());
+    if raw == 0 {
+        return Ok(());
     }
+    // SAFETY: `raw` was stored from a function of this type by
+    // `install_ctty_hooks`; fn pointers and usize share size/alignment.
+    let hook: fn(u32, bool) -> Result<(), crate::FsError> = unsafe { core::mem::transmute(raw) };
+    hook(port.tty_id(), readable)
 }
 
-/// `TIOCNOTTY` on a console tty: detach the caller from its controlling
-/// terminal via the installed hook (no-op if uninstalled).
-pub fn tiocnotty() {
+/// `current->signal->tty == tty`. Without session tables (early boot) the
+/// terminal is the caller's own.
+fn is_callers_ctty(port: &TtyPort) -> bool {
+    let raw = CTTY_OWNS_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return true;
+    }
+    // SAFETY: `raw` was stored from a `fn(u32) -> bool` by
+    // `install_ctty_hooks`; fn pointers and usize share size/alignment.
+    let owns: fn(u32) -> bool = unsafe { core::mem::transmute(raw) };
+    owns(port.tty_id())
+}
+
+/// `vt_ioctl`'s `perm`, for the ioctls that switch VTs, decide over a switch
+/// or set the display mode: "either have to be the owner of the tty, or have
+/// CAP_SYS_TTY_CONFIG".
+pub fn may_switch_vt(port: &TtyPort) -> bool {
+    const CAP_SYS_TTY_CONFIG: u32 = 26;
+    is_callers_ctty(port) || crate::caller_capable(CAP_SYS_TTY_CONFIG)
+}
+
+/// `TIOCNOTTY` on a console tty: detach the caller from it via the installed
+/// hook (no-op if uninstalled). ENOTTY when it is not the caller's
+/// controlling terminal.
+pub fn tiocnotty(port: &TtyPort) -> Result<(), crate::FsError> {
+    if !is_callers_ctty(port) {
+        return Err(crate::FsError::Unsupported);
+    }
     let raw = CTTY_DETACH_HOOK.load(Ordering::Acquire);
     if raw != 0 {
         // SAFETY: see `tiocsctty`.
         let hook: fn() = unsafe { core::mem::transmute(raw) };
         hook();
     }
+    Ok(())
 }
 
 /// `TIOCGSID` on a console tty: the caller's session id in visible-pid

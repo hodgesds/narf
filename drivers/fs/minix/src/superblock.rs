@@ -124,6 +124,28 @@ impl Superblock {
         })
     }
 
+    /// Whether a mount can use this superblock: Linux `minix_fill_super`'s
+    /// `sb_set_blocksize` and `minix_check_superblock` (`fs/minix/inode.c`),
+    /// which refuse any other with `-EINVAL`. All block and zone arithmetic
+    /// relies on it: an inode and a zone pointer always fit in a block, a
+    /// zone is one block, and both bitmaps cover what they map.
+    pub fn is_valid(&self) -> bool {
+        // Bits one bitmap needs, against the blocks it has.
+        let covers = |blocks: u32, bits: u32| {
+            u64::from(blocks) * u64::from(self.block_size) * 8 >= u64::from(bits)
+        };
+        matches!(self.block_size, 1024 | 2048 | 4096)
+            && self.log_zone_size == 0
+            && self.imap_blocks != 0
+            && self.zmap_blocks != 0
+            && self.ninodes != 0
+            // Boot block, superblock, two bitmaps and the inode table.
+            && self.first_data_zone > 4
+            && self.first_data_zone < self.nzones
+            && covers(self.imap_blocks, self.ninodes)
+            && covers(self.zmap_blocks, self.nzones - self.first_data_zone + 1)
+    }
+
     /// Zone size in bytes (= block_size << log_zone_size).
     pub fn zone_size(&self) -> u32 {
         self.block_size << self.log_zone_size as u32

@@ -34,7 +34,7 @@ use super::icb::{
     ad_type, decode_entry_layout, decode_entry_times, file_type, read_long_ad, EntryLayout,
     EntryTimes, LongAd,
 };
-use super::volume::{read_extent, UdfVolume};
+use super::volume::{read_extent_into, UdfVolume};
 use super::SECTOR_SIZE;
 
 /// Per-node state.
@@ -598,8 +598,17 @@ async fn scan_directory<B: BlockDevice + 'static>(
         return Err(FsError::Unsupported);
     }
 
+    // The FID stream is recorded on the medium, so it is no longer than it.
+    let on_device = volume
+        .device
+        .capacity_blocks()
+        .saturating_mul(SECTOR_SIZE as u64);
+    if icb.layout.information_length > on_device {
+        return Err(FsError::Corrupted);
+    }
+
     // Concatenate the body of every recorded extent.
-    let mut body: Vec<u8> = Vec::with_capacity(icb.layout.information_length as usize);
+    let mut body: Vec<u8> = Vec::new();
     let mut remaining = icb.layout.information_length as usize;
     for ad in &icb.long_ads {
         if remaining == 0 {
@@ -609,15 +618,13 @@ async fn scan_directory<B: BlockDevice + 'static>(
         if ext_len == 0 {
             continue;
         }
-        let take = core::cmp::min(remaining, ext_len);
-        if ad.extent_type() == ad_type::RECORDED {
-            let lsn = volume.translate_long_ad(ad)?;
-            let n_sectors = take.div_ceil(SECTOR_SIZE) as u32;
-            let chunk = read_extent(volume, lsn, n_sectors).await?;
-            body.extend_from_slice(&chunk[..take]);
-        } else {
-            body.resize(body.len() + take, 0);
+        if ad.extent_type() != ad_type::RECORDED {
+            // Reads as zeros, which hold no FID: the stream ends here.
+            break;
         }
+        let take = core::cmp::min(remaining, ext_len);
+        let lsn = volume.translate_long_ad(ad)?;
+        read_extent_into(volume, lsn, take, &mut body).await?;
         remaining -= take;
     }
 
@@ -630,6 +637,7 @@ async fn scan_directory<B: BlockDevice + 'static>(
                 if step == 0 || off + step > body.len() {
                     break;
                 }
+                fids.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
                 fids.push(fid);
                 off += step;
             }

@@ -27,14 +27,88 @@ use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 pub const VIRTIO_RNG_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_RNG_PCI_DEVICE: u16 = 0x1044;
 
+/// The largest request, and the size of the buffer it is written into.
+const REQUEST_MAX: usize = 4096;
+
+/// The request queue and the one buffer the device writes entropy into. The
+/// buffer lives as long as the controller (Linux `virtrng_info::data`): a
+/// request stays with the device when its reader gives up, and one that is
+/// answered later serves the next reader.
+pub(crate) struct EntropyQueue {
+    queue: Virtqueue,
+    buf: DmaBuffer,
+    /// The request the device has: its descriptor and its length.
+    posted: Option<(u16, usize)>,
+}
+
+impl EntropyQueue {
+    /// `buf` is at least [`REQUEST_MAX`] bytes.
+    pub(crate) fn new(queue: Virtqueue, buf: DmaBuffer) -> Self {
+        Self {
+            queue,
+            buf,
+            posted: None,
+        }
+    }
+
+    /// `request_entropy`: hand the buffer to the device for `len` bytes. The
+    /// device must not have it already.
+    fn post(&mut self, len: usize) -> Result<(), VirtioPciError> {
+        for i in 0..len {
+            // SAFETY: `len` is at most REQUEST_MAX, the size of `buf`, and the
+            // device has no request that names it.
+            unsafe { core::ptr::write_volatile(self.buf.cpu_mut_ptr_at::<u8>(i as u64), 0) };
+        }
+        let head = self
+            .queue
+            .add_buffer(&[VirtqDesc {
+                addr: self.buf.dma_addr().raw(),
+                len: len as u32,
+                flags: VIRTQ_DESC_F_WRITE,
+                next: 0,
+            }])
+            .ok_or(VirtioPciError::AddBufferFailed)?;
+        self.posted = Some((head, len));
+        Ok(())
+    }
+
+    /// Move what the device has written into `out` and return its length.
+    /// `None` while the device still has the request; if it has none, one
+    /// for `out` is made first and `notify` tells it.
+    pub(crate) fn poll(
+        &mut self,
+        out: &mut [u8],
+        notify: impl FnOnce(),
+    ) -> Result<Option<usize>, VirtioPciError> {
+        let Some((head, len)) = self.posted else {
+            self.post(out.len().min(REQUEST_MAX))?;
+            notify();
+            return Ok(None);
+        };
+        let written = match self.queue.poll_used() {
+            Some((id, written)) if id == u32::from(head) => written as usize,
+            _ => return Ok(None),
+        };
+        self.queue.free_chain(u32::from(head));
+        self.posted = None;
+        let n = written.min(len).min(out.len());
+        for (i, slot) in out[..n].iter_mut().enumerate() {
+            // SAFETY: `n` is at most the length of the request, which fits
+            // `buf`.
+            *slot = unsafe { core::ptr::read_volatile(self.buf.cpu_ptr_at::<u8>(i as u64)) };
+        }
+        Ok(Some(n))
+    }
+}
+
 pub struct VirtioRngPci {
     common: VirtioRegion,
     pub irq_vector: Option<u8>,
     msix: Option<narf_bus::MsixTable>,
-    dma: DmaDevice,
+    _dma: DmaDevice,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
-    queue: IrqSafeSpinLock<Option<Virtqueue>>,
+    queue: IrqSafeSpinLock<EntropyQueue>,
     _q_buf: DmaBuffer,
     queue_notify_off: u16,
     pub ready: bool,
@@ -97,6 +171,8 @@ impl VirtioRngPci {
 
         let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let entropy = narf_io::dma_alloc_coherent(&dma, REQUEST_MAX, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
         // VIRTIO_MSI_NO_VECTOR — explicitly tell the device we don't
@@ -116,10 +192,10 @@ impl VirtioRngPci {
             common,
             irq_vector: None,
             msix: None,
-            dma,
+            _dma: dma,
             notify,
             notify_off_multiplier,
-            queue: IrqSafeSpinLock::new(Some(queue)),
+            queue: IrqSafeSpinLock::new(EntropyQueue::new(queue, entropy)),
             _q_buf: q_buf,
             queue_notify_off,
             ready: true,
@@ -146,92 +222,38 @@ impl VirtioRngPci {
     /// completion-timeout is suspected, to see whether the device
     /// has bumped used at all.
     pub fn diag_used_idx(&self) -> u16 {
-        let g = self.queue.lock();
-        let q = match g.as_ref() {
-            Some(q) => q,
-            None => return 0xFFFF,
-        };
-        q.used_idx_snapshot()
+        self.queue.lock().queue.used_idx_snapshot()
     }
 
-    /// Read up to `out.len()` bytes of entropy. Polled. The device
-    /// may write fewer bytes than requested; returns the actual
-    /// count.
+    /// Read up to `out.len()` bytes of entropy. Polled, for at most a
+    /// second. The device may write fewer bytes than requested, and a
+    /// request left over from an earlier reader may have been shorter;
+    /// returns the actual count.
     pub fn read_bytes(&self, out: &mut [u8]) -> Result<usize, VirtioPciError> {
         if out.is_empty() {
             return Ok(0);
         }
-        let len = out.len().min(4096);
-        let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let phys = buf.dma_addr().raw();
-        // SAFETY: page-sized.
-        unsafe {
-            for i in 0..len {
-                core::ptr::write_volatile(buf.cpu_mut_ptr_at::<u8>(i as u64), 0);
-            }
-        }
-        let descs = [VirtqDesc {
-            addr: phys,
-            len: len as u32,
-            flags: VIRTQ_DESC_F_WRITE,
-            next: 0,
-        }];
-        let head = {
-            let mut g = self.queue.lock();
-            let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
-            q.add_buffer(&descs)
-                .ok_or(VirtioPciError::AddBufferFailed)?
-        };
         let off = (self.queue_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
-        // SAFETY: identity-mapped notify region.
-        unsafe {
-            self.notify.write16(off, 0);
-        }
+        let mut read = Err(VirtioPciError::CompletionTimeout);
         // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
         // while waiting for the device to complete the descriptor.
-        let mut used_len: usize = 0;
-        let mut q_err = false;
-        let done = narf_scheduler::responsive_spin_until(
+        narf_scheduler::responsive_spin_until(
             || {
-                let elem = {
-                    let mut g = self.queue.lock();
-                    match g.as_mut() {
-                        Some(q) => q.poll_used(),
-                        None => {
-                            q_err = true;
-                            return true;
-                        }
-                    }
-                };
-                if let Some((id, l)) = elem {
-                    if id == head as u32 {
-                        used_len = l as usize;
-                        return true;
-                    }
+                let polled = self.queue.lock().poll(out, || {
+                    compiler_fence(Ordering::SeqCst);
+                    // SAFETY: identity-mapped notify region.
+                    unsafe { self.notify.write16(off, 0) };
+                });
+                match polled {
+                    Ok(None) => return false,
+                    Ok(Some(n)) => read = Ok(n),
+                    Err(e) => read = Err(e),
                 }
-                false
+                true
             },
             narf_time::Deadline::after_ms(1_000),
         );
-        if q_err {
-            return Err(VirtioPciError::NoQueues);
-        }
-        if !done {
-            return Err(VirtioPciError::CompletionTimeout);
-        }
-        let n = used_len.min(len);
-        for (i, slot) in out.iter_mut().enumerate().take(n) {
-            // SAFETY: identity-mapped DMA; phys is the allocated coherent buffer base.
-            *slot = unsafe { core::ptr::read_volatile(buf.cpu_ptr_at::<u8>(i as u64)) };
-        }
-        let mut g = self.queue.lock();
-        if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
-        }
-        let _ = buf;
-        Ok(n)
+        read
     }
 }
 
