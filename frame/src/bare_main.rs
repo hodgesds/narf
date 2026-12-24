@@ -4765,10 +4765,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             });
 
             // Stage::Late initcalls: FB console + virtio-gpu splash.
-            // Measured boot is registered as the last of them, below: its task
-            // starts at once on another CPU, and its snapshot of the firmware
-            // blobs has to hold what the initcalls load (the rootfs scan).
-            let measured_boot: narf_init::InitFn = || {
+            narf_init::register(narf_init::Stage::Late, "measured-boot", || {
                 narf_scheduler::spawn(async move {
                     // Firmware TCG event-log ingest (#1071): replay
                     // the firmware's measurements into the shadow
@@ -5008,7 +5005,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 });
                 narf_init::InitResult::Ok
-            };
+            });
 
             #[cfg(target_arch = "x86_64")]
             narf_init::register(narf_init::Stage::Late, "fb-console-install", || {
@@ -6115,8 +6112,6 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
             });
 
-            narf_init::register(narf_init::Stage::Late, "measured-boot", measured_boot);
-
             // Run every stage in order, then print the per-stage
             // summary (call counts + cycles) to console + (after
             // Stage::Late, since fb-console-install lives there)
@@ -6472,6 +6467,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
     #[cfg(feature = "kernel-test")]
     {
+        narf_scheduler::release_boot_tasks();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.
@@ -6521,7 +6517,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     }
 
     // Boot-smoke: real init flow + a real platform power-off.
-    // Drains queued async tasks (including measured-boot) for ~2 s so
+    // Lets the tasks of the initcalls (measured-boot) run for ~2 s so
     // the boot log surfaces, then enters ACPI S5 on x86_64 or invokes
     // PSCI SYSTEM_OFF on aarch64. The cargo narf `boot-smoke` subcommand
     // waits for QEMU to power off naturally + checks stdout for panic
@@ -6529,6 +6525,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     #[cfg(feature = "boot-smoke")]
     {
         let _ = writeln!(console::Writer, "  boot-smoke: draining tasks...");
+        narf_scheduler::release_boot_tasks();
         // Same async-runtime spin pattern as run_async_demo, capped
         // at ~2 seconds so the boot log is fully emitted.
         let deadline = narf_time::Deadline::after_ms(2_000);
@@ -6981,6 +6978,10 @@ fn run_async_demo() -> ! {
         console::Writer,
         "  scheduler: spawning 1 task, running to completion"
     );
+    // The initcalls and all that a task may count on after them are done, also
+    // where one failed: from here on this CPU serves its queue, and the others
+    // take a share of it.
+    narf_scheduler::release_boot_tasks();
     narf_scheduler::run_until_empty();
 
     let _ = writeln!(

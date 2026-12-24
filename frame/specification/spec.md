@@ -66,6 +66,13 @@ the cause. Tasks that name their CPUs stay there either way. A kernel-test boot
 takes `boot` unless the argument is given, because its tests run their own CPU's
 queue by hand.
 
+The tasks that initcalls spawn without naming a CPU stay on the boot CPU until
+all initcalls are done. Then the frame calls `narf_scheduler::release_boot_tasks`,
+once on every boot path: before the executor of the boot CPU starts, before the
+kernel tests, and before `boot-smoke` waits for the tasks. So measured boot,
+which an initcall spawns early in the last stage, sees every firmware blob that
+later initcalls load.
+
 ```rust
 pub struct CpuLocal {
     id: CpuId,
