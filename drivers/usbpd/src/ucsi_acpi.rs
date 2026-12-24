@@ -296,7 +296,8 @@ pub(crate) fn probe() -> narf_init::InitResult {
         // is asleep.
         let kick = register_notify_kick(&path);
         narf_aml::sync::register_notify_handler(&path, ucsi_notify_handler);
-        narf_scheduler::spawn(async move {
+        // On its own stack: each command is a `_DSM` evaluation, which sleeps.
+        narf_scheduler::spawn_stackful(async move {
             let ppm = match Ppm::new(transport) {
                 Ok(ppm) => ppm,
                 Err(e) => {
