@@ -203,7 +203,7 @@ fn smoke_abi_misc_fb_connect_needs_the_device() -> TestResult {
             )));
         };
         let lowest_free_fd = || {
-            let fd = call_open(b"/dev/null\0".as_ptr() as u64, 0);
+            let fd = call_open(c"/dev/null".as_ptr() as u64, 0);
             if let Some(fd) = fd {
                 let _ = call(Syscall::Close.raw(), a0(fd as u64));
             }
