@@ -320,14 +320,17 @@ extern "C" fn probe_c(dev_token: u64) -> i32 {
     dev.ticks.store(0, Ordering::Relaxed);
     dev.poll_tries.store(0, Ordering::Relaxed);
     // 1 ms poller: reset poll pacing + 1 s link sampling.
+    // Under the lock: the poller may run on another CPU before the first
+    // request is out, and a tick that finds stage 0 retires it.
+    dev.lock();
     // SAFETY: on_event mapped until unload retires context.
     let rc =
         unsafe { narf_usb_spawn_poller(dev_token, on_event as usize, cookie(dev, slot, EV_TICK)) };
     if rc != 0 {
+        dev.unlock();
         release_claim(dev);
         return rc;
     }
-    dev.lock();
     let rc = submit_setup(dev, slot, ST_CONFIGURE);
     dev.unlock();
     if rc != 0 {
