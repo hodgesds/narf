@@ -172,6 +172,15 @@ fn dispatch_irq(frame: &mut TrapFrame) {
     }
 }
 
+/// `handle_percpu_devid_irq`: run `handler`, the one of the per-CPU interrupt
+/// `intid`, between the events that name it. `on_irq` makes them for the rest.
+#[inline(always)]
+fn traced_percpu_irq(intid: u32, name: &str, handler: impl FnOnce()) {
+    narf_lib::tracepoint::irq_handler_entry(intid, name);
+    handler();
+    narf_lib::tracepoint::irq_handler_exit(intid, true);
+}
+
 /// The IRQ handler body, run on this CPU's per-CPU IRQ stack by
 /// [`run_aarch64_irq_dispatch_on_stack`] (or on the interrupted
 /// stack before that stack is installed / when nested on it).
@@ -198,12 +207,16 @@ extern "C" fn aarch64_irq_dispatch_body(frame: *mut TrapFrame) -> u64 {
     match intid {
         n if n < 16 => {
             // Software-Generated Interrupt (cross-CPU IPI).
-            narf_interrupts::aarch64::sgi::on_sgi(n as u8);
+            traced_percpu_irq(n, "IPI", || {
+                narf_interrupts::aarch64::sgi::on_sgi(n as u8);
+            });
         }
         n if n == narf_interrupts::aarch64::timer_ppi() => {
             let state = interrupted_state(frame);
             narf_interrupts::with_interrupted_state(frame.elr, Some(&state), || {
-                narf_interrupts::aarch64::timer::on_timer_tick();
+                traced_percpu_irq(n, "arch_timer", || {
+                    narf_interrupts::aarch64::timer::on_timer_tick();
+                });
             });
             // Re-arm the timer for another round. Same value as the
             // initial programming — the Stage-2 period is controlled

@@ -12628,6 +12628,13 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if matches!(state, CpuState::Active | CpuState::Idle) {
         return false;
     }
+    // `smpcfd_dying_cpu`: "irq_work_run()". No other CPU does what was left to
+    // this one, and it does not get to its executor's own drain again. Once it
+    // has acknowledged it may be stopped where it is, so it takes no lock then.
+    let acknowledged = state == CpuState::Draining && cpu_lifecycle::drain_acknowledged(cpu);
+    if !acknowledged && narf_lib::deferred_wake::has_pending_local() {
+        let _ = narf_lib::deferred_wake::drain_and_wake();
+    }
     if state == CpuState::Draining {
         cpu_lifecycle::acknowledge_drain(cpu);
     }
@@ -12642,6 +12649,9 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     }
     CPU_HALTED[cpu].store(true, Ordering::SeqCst);
     core::sync::atomic::fence(Ordering::SeqCst);
+    // As every halt commit: `resched_remote` sends no IPI for a request that is
+    // still set, so the next one has to find this one taken.
+    let _ = NEED_RESCHED[cpu].swap(false, Ordering::SeqCst);
 
     let state_after_publish = policy::cpu_state(cpu_id);
     if state_after_publish == CpuState::Draining {
@@ -12665,10 +12675,17 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
         // charged to busy. The spin fallback below is active
         // polling, not a halt, so it stays uncredited.
         let idle = cputime::idle_enter();
-        // SAFETY: IRQs were disabled above. This is the architecture's atomic
-        // enable/halt/disable sequence, so a bring-up IPI cannot be lost in
-        // the final state-check-to-halt window.
-        unsafe { narf_arch::idle_halt_then_disable() };
+        // As in `enter_idle_state`: the switch to idle may have left work, which
+        // the next round does. A draining CPU does it when it is offline, or
+        // runs again.
+        if state_after_publish == CpuState::Draining
+            || !narf_lib::deferred_wake::has_pending_local()
+        {
+            // SAFETY: IRQs were disabled above. This is the architecture's
+            // atomic enable/halt/disable sequence, so a bring-up IPI cannot be
+            // lost in the final state-check-to-halt window.
+            unsafe { narf_arch::idle_halt_then_disable() };
+        }
         cputime::idle_exit(idle);
     } else {
         core::hint::spin_loop();

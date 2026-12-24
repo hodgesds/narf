@@ -725,6 +725,22 @@ unsafe fn enqueue_hrtimer(
     leftmost && sub_offset(timer.expires(), base_offset(idx)) < inner.expires_next
 }
 
+/// `trace_hrtimer_start` of `enqueue_hrtimer`: `timer`, whose expiry is set, is
+/// about to be queued.
+#[inline]
+fn trace_start(timer: &HrTimer, mode: HrtimerMode, was_armed: bool) {
+    if tracepoint::enabled(Tp::HrtimerStart) {
+        tracepoint::hrtimer_start(
+            timer.address(),
+            timer.function as usize,
+            timer.expires(),
+            timer.softexpires(),
+            u32::from(mode.0),
+            was_armed,
+        );
+    }
+}
+
 /// Unlink a queued `timer` (`__remove_hrtimer`).
 fn remove_hrtimer(base: &HrTimerCpuBase, inner: &mut CpuBaseInner, timer: &HrTimer) -> bool {
     if timer.state.load(Ordering::Relaxed) != STATE_ENQUEUED {
@@ -861,16 +877,7 @@ unsafe fn start_on(
         timer.set_expires_range(soft, delta_ns);
         // enqueue_hrtimer. With a base locked, if the timer had one: the tracer
         // starts no timer.
-        if tracepoint::enabled(Tp::HrtimerStart) {
-            tracepoint::hrtimer_start(
-                timer.address(),
-                timer.function as usize,
-                timer.expires(),
-                timer.softexpires(),
-                u32::from(mode.0),
-                was_armed,
-            );
-        }
+        trace_start(timer, mode, was_armed);
 
         // switch_hrtimer_base: a running callback keeps the timer where it is.
         let keep = old.is_some_and(|b| timer.callback_running() || ptr::eq(b, want));
@@ -1003,6 +1010,7 @@ fn run_hrtimer(base: &'static HrTimerCpuBase, mut g: Guard, timer: &HrTimer, now
     tracepoint::hrtimer_expire_exit(address);
     let mut g = base.inner.lock();
     if restart == HrtimerRestart::Restart && timer.state.load(Ordering::Relaxed) == STATE_INACTIVE {
+        trace_start(timer, HrtimerMode::ABS, false);
         // SAFETY: the restarting callback's owner keeps the timer alive.
         unsafe { enqueue_hrtimer(base, &mut g, timer) };
     }
@@ -1526,6 +1534,7 @@ pub fn hrtimers_cpu_dying(dying: usize) -> usize {
             drop(og);
             let mut ng = new.inner.lock();
             timer.cpu.store(new.cpu, Ordering::Release);
+            trace_start(timer, HrtimerMode::ABS, true);
             // SAFETY: still owned by its starter, which keeps it in place.
             let first = unsafe { enqueue_hrtimer(new, &mut ng, timer) };
             let k = if first {

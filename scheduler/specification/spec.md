@@ -2000,12 +2000,14 @@ does not drain the queue. The CPU's tasks, pinned per-CPU work included,
 stay where they are, so no subsystem needs an offline callback. The online
 mask is untouched.
 
-A parked CPU holds no lock and runs no task. `stop_parked` INITs it there,
-and `restart_parked` starts it from the top. `run_forever` clears the
-park's idle marks (`CPU_HALTED`, the TLB-shootdown idle bit) on entry, and
-the restarted executor picks up its queue. A restart works in a restored
-hibernation image too: the trampoline is reinstalled first, because low
-memory may hold the boot kernel's copy.
+A CPU does the `deferred_wake` work that is left to it before it acknowledges
+(`smpcfd_dying_cpu`), and again when it is offline, but not in between, where
+it may be stopped. So a parked CPU holds no lock and runs no task.
+`stop_parked` INITs it there, and `restart_parked` starts it from the top.
+`run_forever` clears the park's idle marks (`CPU_HALTED`, the TLB-shootdown
+idle bit) on entry, and the restarted executor picks up its queue. A restart
+works in a restored hibernation image too: the trampoline is reinstalled
+first, because low memory may hold the boot kernel's copy.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 
@@ -2063,7 +2065,8 @@ its `TaskCputime`, so an event takes no lock:
 - `sched_wakeup_new` when a task is first queued, and `sched_migrate_task` when
   it is queued on another CPU than before.
 - `sched_stat_wait` when a task gets its CPU, and `sched_stat_runtime` at the
-  tick and when it leaves, each since the last one.
+  tick and when it leaves, each since the last one, and each with the call chain
+  of that moment.
 - `sched_switch` when a CPU goes from one task, or the idle task, to another.
   The executor runs in between; what the event says of the task that left, and
   the call chain it left with (`tracepoint::keep_context`), are kept for the CPU
@@ -2074,11 +2077,12 @@ its `TaskCputime`, so an event takes no lock:
 user space calls a task. A kernel task is `ktask/<id>`, the idle task
 `swapper/<cpu>`. `current_info` names the running task in any context, and
 `context_flags(irqs_off)` gives the `common_flags` and `common_preempt_count` of
-a record made here (`tracing_gen_ctx_irq_test`).
+a record made here (`tracing_gen_ctx_irq_test`). A pending reschedule is both
+`TRACE_FLAG_NEED_RESCHED` and `TRACE_FLAG_PREEMPT_RESCHED`.
 
-The idle path reports `power:cpu_idle` around the wait, with the state's index.
-An event of that path can raise work for the CPU after its last check for work;
-the CPU then does not halt.
+The idle path reports `power:cpu_idle` around the wait, with the number that the
+state has in sysfs. An event of that path can raise work for the CPU after its
+last check for work; the CPU then does not halt.
 
 ### Live Linux user-thread policies
 

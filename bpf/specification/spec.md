@@ -439,7 +439,8 @@ record as tracefs' `format` describes it, up to `TRACEPOINT_CTX` bytes. The
 first 8 bytes, the common fields, are not readable (`tp_prog_is_valid_access`),
 and `VerifiedProgram::ctx_reads` tells the attach how far the program reads:
 beyond the record's fixed fields is `EACCES`. `BpfProg::run_tracepoint(record)`
-runs it; `run_atomic` refuses it.
+runs it; `run_atomic` refuses it. The kfuncs that act on an XDP frame
+(`kfuncs::is_xdp_only`) are refused as `bpf_tracing_func_proto` has it.
 
 A ring buffer record that is committed with interrupts masked, as a tracepoint's
 program may do, wakes the readers from `deferred_wake::Work::BpfRecords`

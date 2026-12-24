@@ -49,6 +49,13 @@ pub(crate) fn acknowledge_drain(cpu: usize) {
     }
 }
 
+/// Whether `cpu` has acknowledged the drain it was last asked for.
+pub(crate) fn drain_acknowledged(cpu: usize) -> bool {
+    DRAIN_QUIESCED
+        .get(cpu)
+        .is_some_and(|ack| ack.load(Ordering::Acquire))
+}
+
 /// Errors returned by the CPU lifecycle surface.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HotPlugError {
@@ -172,6 +179,8 @@ pub fn cpu_take_offline(
     narf_time::timer_migration::tmigr_cpu_offline(id as usize);
     narf_time::timer::timers_dead_cpu(id as usize);
     policy::notify_cpu_state(cpu, CpuState::Offline, None);
+    // It halted while it drained; now it does the work that was left to it.
+    crate::resched_remote(id);
     Ok(())
 }
 

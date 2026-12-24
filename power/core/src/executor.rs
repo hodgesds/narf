@@ -110,9 +110,9 @@ impl IdlePlan {
     pub fn state(&self) -> IdleState {
         self.state
     }
-    /// The state's number in the CPU's table, as user space sees it.
+    /// The state's number as user space sees it: `stateN` in sysfs.
     pub fn state_index(&self) -> u32 {
-        u32::from(self.index)
+        usize::from(self.index).saturating_sub(FIRST_DRIVER_STATE) as u32
     }
     pub fn stop_tick(&self) -> bool {
         self.stop_tick

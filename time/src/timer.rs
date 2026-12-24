@@ -509,11 +509,13 @@ fn trace_flags(flags: u32, cpu: u32, idx: usize) -> u32 {
     (cpu & 0x0003_FFFF) | deferrable | pinned | ((idx as u32) << 22)
 }
 
-/// `detach_timer`. Returns false if `t` was not pending.
+/// `detach_timer`, whoever wants it: a cancel, another expiry or the expiry
+/// itself, which all make `timer_cancel`. Returns false if `t` was not pending.
 fn detach_timer(w: &mut WheelInner, t: &TimerList) -> bool {
     if !t.pending.load(Ordering::Relaxed) {
         return false;
     }
+    tracepoint::timer_cancel(ptr::from_ref(t) as usize);
     // SAFETY: pending under this lock ⇒ linked into `vectors[idx]`, or into
     // the expiry list when `idx == EXPIRING`.
     unsafe {
@@ -769,13 +771,7 @@ pub fn del_timer(t: &TimerList) -> bool {
             t.cpu.store(NO_CPU, Ordering::Release);
             false
         }
-        Locked::Base(_, mut g) => {
-            let pending = detach_timer(&mut g, t);
-            if pending {
-                tracepoint::timer_cancel(ptr::from_ref(t) as usize);
-            }
-            pending
-        }
+        Locked::Base(_, mut g) => detach_timer(&mut g, t),
     })
 }
 
@@ -791,11 +787,7 @@ pub fn try_to_del_timer_sync(t: &TimerList) -> i32 {
             if ptr::eq(g.running_timer, t as *const TimerList) {
                 -1
             } else {
-                let pending = detach_timer(&mut g, t);
-                if pending {
-                    tracepoint::timer_cancel(ptr::from_ref(t) as usize);
-                }
-                i32::from(pending)
+                i32::from(detach_timer(&mut g, t))
             }
         }
     })
@@ -900,6 +892,8 @@ fn run_base(base: &'static TimerBase) -> u64 {
             g.clk = g.next_expiry;
         }
         collect_expired(&mut g);
+        // `expire_timers`: "expiry is related to the old base->clk value".
+        let baseclk = g.clk;
         // While timers run the clock is one ahead, so a callback re-arming
         // for "now" lands in the next round.
         g.clk += 1;
@@ -914,11 +908,8 @@ fn run_base(base: &'static TimerBase) -> u64 {
             detach_timer(&mut g, t);
             g.running_timer = t;
             let f = t.function;
-            let clk = g.clk;
             drop(g);
             if tracepoint::enabled(Tp::TimerExpireEntry) {
-                // `baseclk` is the bucket's: the clock runs one ahead here.
-                let baseclk = clk.wrapping_sub(1);
                 tracepoint::timer_expire_entry(head as usize, jiffies(), f as usize, baseclk);
             }
             f(TimerRef(head));

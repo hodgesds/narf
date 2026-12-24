@@ -924,6 +924,17 @@ impl BpfProg {
                     return Err(LoadError::SockmapContext);
                 }
                 sk_changes_pkt_data = calls(crate::sockmap::changes_pkt_data);
+                // bpf_tracing_func_proto has no helper for a packet: "program
+                // of this type cannot use helper".
+                if tracepoint {
+                    let mut calls = v.kfunc_calls.iter();
+                    if let Some(call) = calls.find(|c| crate::kfuncs::is_xdp_only(c.id)) {
+                        return Err(LoadError::Rejected(VerifyError::UnknownKfunc {
+                            at: call.insn_index,
+                            id: call.id,
+                        }));
+                    }
+                }
                 // tp_prog_is_valid_access: "if (off < sizeof(void *) ...)
                 // return false;".
                 if tracepoint && !v.ctx_reads.is_empty() && v.ctx_reads.start < 8 {

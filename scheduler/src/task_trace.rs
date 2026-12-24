@@ -455,17 +455,21 @@ pub fn current_info() -> TaskInfo {
 pub fn context_flags(irqs_off: bool) -> (u8, u8) {
     /// `TRACE_FLAG_*` (`include/linux/trace_events.h`).
     const IRQS_OFF: u8 = 0x01;
-    const NEED_RESCHED: u8 = 0x04;
+    /// `TRACE_FLAG_NEED_RESCHED | TRACE_FLAG_PREEMPT_RESCHED`: `resched_curr`
+    /// sets the flag of the task and that of the CPU.
+    const NEED_RESCHED: u8 = 0x04 | 0x20;
     const HARDIRQ: u8 = 0x08;
     const SOFTIRQ: u8 = 0x10;
+    let cpu = narf_lib::percpu::current_cpu();
     let mut flags = 0;
     for (on, flag) in [
         (irqs_off, IRQS_OFF),
+        (crate::need_resched_pending(cpu), NEED_RESCHED),
+        // The timer's interrupt does not go through `on_irq`.
         (
-            crate::need_resched_pending(narf_lib::percpu::current_cpu()),
-            NEED_RESCHED,
+            narf_lib::context::in_irq() || crate::accounting::in_hard_irq(cpu),
+            HARDIRQ,
         ),
-        (narf_lib::context::in_irq(), HARDIRQ),
         (crate::cputime::in_softirq(), SOFTIRQ),
     ] {
         if on {

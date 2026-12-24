@@ -792,10 +792,12 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         };
         let last = cell.last_switched.load(Ordering::Relaxed);
         if identity != 0 && identity != last {
-            from = Some(match last {
-                IDLE_IDENTITY => Last::Idle,
-                _ => Last::Task(last),
-            });
+            from = match last {
+                // Nobody had the CPU before.
+                0 => None,
+                IDLE_IDENTITY => Some(Last::Idle),
+                _ => Some(Last::Task(last)),
+            };
             cell.last_switched.store(identity, Ordering::Relaxed);
             cell.nr_switches.store(
                 cell.nr_switches.load(Ordering::Relaxed).wrapping_add(1),
