@@ -2520,25 +2520,52 @@ where nothing is mounted. `share_group(from, to)` is `do_set_group`.
   them; `CloneFor` says what the copy is for. `mount_tree_on_top` attaches the
   result as one tree.
 - `move_mount` is `InvalidData` for a mount whose parent is shared, and for a
-  tree holding an unbindable mount onto a shared one. `pivot_would_propagate`
-  says whether `pivot_root` must refuse for the same reason.
+  tree holding an unbindable mount onto a shared one. `pivot_is_refused`
+  says whether `pivot_root` must refuse for the same reason, or for a new root
+  that is locked.
 - A namespace snapshot for another user namespace holds slaves of the shared
   mounts it copies (`CL_SHARED_TO_SLAVE`); one for the same user namespace
   holds peers.
+- What a namespace of another user namespace gets, by a snapshot or by
+  propagation, is locked (`lock_mnt_tree`). `mnt_flags::LOCK_*` keep the
+  restrictions and the access time policy a mount has, and `mnt_flags::LOCKED`
+  every mount but the root of what it got on the mount it is on. Binds, clones
+  and further snapshots keep both, except that the root of a bind or clone is
+  not `LOCKED`. A root that `pivot_root` installed is on what the old one was
+  on, so as on Linux it is `LOCKED` in a nested user namespace. LINUX-GAP: the
+  first mount of a table is on nothing and is not `LOCKED`; on Linux it is on
+  the rootfs, and is.
+  - `change_flags_at(path, recursive, change)` gives mounts new `MNT_*` flags.
+    It is `OperationNotPermitted`, with nothing changed, where that would
+    change a locked one (`mnt_flags::may_change`).
+  - A `LOCKED` mount cannot be unmounted or moved (`InvalidData`), and goes by
+    propagation only with the one it is on.
+  - `clone_mount_tree` that is not recursive is `InvalidData` where a mount at
+    or below the source is `LOCKED` to it (`has_locked_children`), and a
+    recursive one `OperationNotPermitted` where one is unbindable besides.
+  - `attach_old_root` moves the lock of the old root to the new one, and marks
+    every entry that is not in the new root `mnt_flags::LEFT_BEHIND`: it is no
+    mount of the namespace any more, nor of a snapshot of it. The mark is not
+    shown to user space, and a bind or clone does not have it. LINUX-GAP: there,
+    mounts outside the old root stay in the namespace. `leave_outside(root)`
+    marks what is outside the root of the first process, as it is on no mount
+    table on Linux.
+  - `already_visible(fs_type, flags)` is `mnt_already_visible`, for a new mount
+    of proc or sysfs. It skips what is `LEFT_BEHIND`. LINUX-GAP: the always
+    empty directories, which may be covered, are known by their path.
 
 A `MountInfoRow` ends with the mount's `PropagationInfo`, whose `Display` is
 mountinfo's `shared:N master:N propagate_from:N unbindable` fields.
-LINUX-GAP: `MNT_LOCKED` is not modelled, so a mount propagated into a less
-privileged user namespace can be unmounted there. A copy that would go on a
-mount whose root is the root of its namespace or of a task there
-(`install_task_root_hook`) is not made: on Linux it hides nothing from that
-task, here it would hide every path. A task whose root is a directory below the
-mountpoint does lose sight of it. Nor is a copy made on a mount's root in a
-namespace that no task has entered yet, as the one it is made for may have its
-root there. Whatever is mounted where a copy was made is unmounted with the
-original, but what is mounted where a copy was left out stays. A mountpoint is matched by its path inside the
-filesystem when it is attached, so renaming the root directory of a bind mount
-leaves that bind receiving under the old name.
+LINUX-GAP: a copy that would go on a mount whose root is the root of its
+namespace or of a task there (`install_task_root_hook`) is not made: on Linux it
+hides nothing from that task, here it would hide every path. A task whose root
+is a directory below the mountpoint does lose sight of it. Nor is a copy made on
+a mount's root in a namespace that no task has entered yet, as the one it is
+made for may have its root there. Whatever is mounted where a copy was made is
+unmounted with the original, but what is mounted where a copy was left out
+stays. A mountpoint is matched by its path inside the filesystem when it is
+attached, so renaming the root directory of a bind mount leaves that bind
+receiving under the old name.
 
 `idmap` is ID-mapped mounts (`fs/mnt_idmapping.c`). `IdMap` pairs runs of a
 filesystem's ids with a mount's, and `IdmappedFs::mapped(fs, map)` is the

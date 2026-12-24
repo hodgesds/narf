@@ -410,6 +410,12 @@ fn rename_impl(
     if current_path_is_mount_root(old_path) || current_path_is_mount_root(new_path) {
         return -EBUSY;
     }
+    // LINUX-GAP: there, what is mounted below a directory goes along with it.
+    // Here a mount keeps its path, so a directory with something locked in
+    // place below it keeps its name.
+    if current_locks_below(old_path) || current_locks_below(new_path) {
+        return -EBUSY;
+    }
 
     if exchange {
         // The parents are already in hand (same-mount was established by

@@ -6957,16 +6957,6 @@ where
     }
 }
 
-pub(crate) fn current_clone_tree_at(
-    path: &str,
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>> {
-    if let Some(ns) = current_mount_namespace() {
-        ns.clone_tree_at(path)
-    } else {
-        narf_filesystem::registry().clone_tree_at(path)
-    }
-}
-
 pub(crate) fn current_fs_arc_at(
     path: &str,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>> {
@@ -7127,7 +7117,7 @@ fn table_mount_identity_at(path: &str) -> Option<(u64, bool)> {
     }
 }
 
-fn current_mount_id_at(path: &str) -> Option<u64> {
+pub(crate) fn current_mount_id_at(path: &str) -> Option<u64> {
     current_mount_identity_at(path).map(|(id, _)| id)
 }
 
@@ -7339,14 +7329,54 @@ pub(crate) fn dirsync_parent(
     }
 }
 
-/// Replace the `MNT_*` flags of the mount at exactly `path` — the
-/// `MS_REMOUNT` path's `do_reconfigure_mnt`.
-pub(crate) fn current_set_mount_flags(path: &str, flags: u64) -> bool {
+/// Change the `MNT_*` flags of the mount at exactly `path`, and of those below
+/// it when `recursive`, in the caller's mount namespace. See
+/// [`narf_filesystem::VfsRegistry::change_flags_at`].
+pub(crate) fn current_change_mount_flags(
+    path: &str,
+    recursive: bool,
+    change: &dyn Fn(u64) -> u64,
+) -> Result<(), narf_filesystem::FsError> {
     if let Some(ns) = current_mount_namespace() {
-        ns.set_flags_at(path, flags)
+        ns.change_flags_at(path, recursive, change)
     } else {
-        narf_filesystem::registry().set_flags_at(path, flags)
+        narf_filesystem::registry().change_flags_at(path, recursive, change)
     }
+}
+
+/// `has_locked_children`: whether something is locked in place at or below
+/// `path` on the mount `id` of the caller's mount namespace. See
+/// [`narf_filesystem::VfsRegistry::has_locked_children`].
+pub(crate) fn current_has_locked_children(id: u64, path: &str) -> bool {
+    // Nothing is in the initial namespace.
+    current_mount_namespace().is_some_and(|ns| ns.store().has_locked_children(id, path))
+}
+
+/// [`current_has_locked_children`] of the mount that `path` is on.
+fn current_locks_below(path: &str) -> bool {
+    current_mount_namespace().is_some()
+        && current_mount_id_at(path).is_some_and(|id| current_has_locked_children(id, path))
+}
+
+/// `mount_too_revealing`: the flags for a new mount of `fs`, which the caller
+/// asks to have `flags`. `None` where the caller's mount namespace is one of a
+/// user namespace that `fs` would show more than a mount in it already does,
+/// and Linux answers `EPERM`. Only proc and sysfs can (`SB_I_USERNS_VISIBLE`).
+///
+/// LINUX-GAP: `subset=pid` makes no smaller procfs, and does not exempt one.
+pub(crate) fn unrevealing_mount_flags(
+    fs: &dyn narf_filesystem::FsInstance,
+    flags: u64,
+) -> Option<u64> {
+    let fs_type = fs.fs_type();
+    let Some(ns) = current_mount_namespace() else {
+        return Some(flags);
+    };
+    if ns.owner().is_none() || !matches!(fs_type, "proc" | "sysfs") {
+        return Some(flags);
+    }
+    let locks = ns.store().already_visible(fs_type, flags)?;
+    Some(flags | locks)
 }
 
 /// `do_change_type` in the caller's mount namespace (its private table when it
@@ -7388,33 +7418,30 @@ fn current_child_mounts(
 }
 
 /// `do_loopback`: bind the tree at `source` at `target`, on top, with the
-/// mounts below it when `recursive`. Those get the flags `child_flags`.
+/// mounts below it when `recursive`. Each keeps the flags it has at `source`
+/// (`clone_mnt`), whatever flags the bind was asked for with.
 fn current_bind_mount(
     authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
     source: &str,
     target: &str,
     recursive: bool,
-    child_flags: u64,
 ) -> Result<(), narf_filesystem::FsError> {
     let purpose = narf_filesystem::propagation::CloneFor::Bind;
-    let mut tree = current_clone_mount_tree(source, recursive, purpose)?;
-    for (index, mount) in tree.iter_mut().enumerate() {
-        mount.flags = if index == 0 { 0 } else { child_flags };
-    }
+    let tree = current_clone_mount_tree(source, recursive, purpose)?;
     current_mount_tree_on_top(authority, target, tree)
 }
 
 /// Whether `path_pivot_root` refuses this pivot because one of the mounts it
-/// would detach from or attach to is shared.
-pub(crate) fn current_pivot_would_propagate(
+/// would detach from or attach to is shared, or the new root is locked.
+pub(crate) fn current_pivot_is_refused(
     old_root: &str,
     new_root: &str,
     put_old: &str,
 ) -> bool {
     if let Some(ns) = current_mount_namespace() {
-        ns.pivot_would_propagate(old_root, new_root, put_old)
+        ns.pivot_is_refused(old_root, new_root, put_old)
     } else {
-        narf_filesystem::registry().pivot_would_propagate(old_root, new_root, put_old)
+        narf_filesystem::registry().pivot_is_refused(old_root, new_root, put_old)
     }
 }
 

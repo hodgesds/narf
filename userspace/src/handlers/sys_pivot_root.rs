@@ -141,8 +141,9 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
     let prior_root = root_dir_of(task).unwrap_or_else(|| alloc::string::String::from("/"));
     // `path_pivot_root` moves mounts, which a shared parent would have to
     // propagate: `if (IS_MNT_SHARED(old_mnt) || IS_MNT_SHARED(ex_parent) ||
-    // IS_MNT_SHARED(root_parent)) return -EINVAL;`, ahead of the -EBUSY below.
-    if current_pivot_would_propagate(
+    // IS_MNT_SHARED(root_parent)) return -EINVAL;`, ahead of the -EBUSY below,
+    // as is `if (new_mnt->mnt.mnt_flags & MNT_LOCKED) return -EINVAL;`.
+    if current_pivot_is_refused(
         host_path(&prior_root),
         host_path(&new_root_resolved),
         host_path(&put_old_resolved),

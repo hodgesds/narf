@@ -5544,6 +5544,8 @@ fn bind_errno(e: narf_filesystem::FsError) -> u64 {
         // `kern_path(old_name, ...)` could not resolve the source.
         FsError::NotFound => -ENOENT,
         FsError::PermissionDenied => -EPERM,
+        // `copy_tree`: a mount below the source is both unbindable and locked.
+        FsError::OperationNotPermitted => -EPERM,
         FsError::ReadOnly => -EROFS,
         FsError::Busy => -EBUSY,
         FsError::ArgumentListTooLong => -E2BIG,

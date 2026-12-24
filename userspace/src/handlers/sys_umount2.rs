@@ -149,6 +149,15 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         ctx.set_return(fail(EPERM));
         return;
     }
+    // `can_umount`: `if (mnt->mnt.mnt_flags & MNT_LOCKED) return -EINVAL;`.
+    // `unmount` asks again.
+    if mounted
+        && current_mount_flags_exact(&target)
+            .is_some_and(|flags| flags & narf_filesystem::mnt_flags::LOCKED != 0)
+    {
+        ctx.set_return(fail(EINVAL));
+        return;
+    }
     // `do_umount` -> `security_sb_umount`, for what is a mount.
     if mounted {
         if let Err(errno) = crate::landlock::change_mounts(task) {
