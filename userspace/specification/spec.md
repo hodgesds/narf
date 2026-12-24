@@ -291,7 +291,12 @@ original syscall. Forked tasks share the filter's listener and therefore feed
 one notification stream. A tracer which opted into `PTRACE_O_TRACESECCOMP`
 receives the filter data through `PTRACE_EVENT_SECCOMP`; before resume it may
 replace `orig_rax`, which is rechecked once and then dispatched as the
-replacement syscall.
+replacement syscall. For a task with a filter the NARF-private numbers
+(`0x4000..0x4100`) are not system calls: a call that the filter lets through,
+by `ALLOW`, by a tracer or by `CONTINUE`, returns `ENOSYS`. Every call that
+such a task can make therefore has the one number that Linux gives it on that
+architecture. A filter that names a private number to allow it does not get it
+back.
 
 An inotify descriptor implements `FIONREAD` / `TIOCINQ` (`0x541b`), returning
 the bounded `int` byte count of its unread serialized event records. This is
@@ -518,9 +523,11 @@ architecture's uapi `struct stat`: the 144-byte x86_64 layout
 Architecture syscall reverse tables are unambiguous: every published wire
 number resolves through `Syscall::from_raw` to a single canonical variant. On
 aarch64, generic-ABI numbers such as `openat`, `newfstatat`, and `pipe2` are
-not also assigned to legacy variants that the generic ABI omitted. Legacy
-operations with NARF-private numbers remain available through that extension
-ABI. The sole forward-only alias is `Syscall::raw(EpollWait)` on aarch64:
+not also assigned to legacy variants that the generic ABI omitted. Calls that
+the architecture's Linux ABI does not have (NARF's own, and on aarch64 the
+legacy operations) are numbered in the private range `0x4000..0x4100`; a call
+with a Linux number there has no private one (`NARF_EXTENSION_TABLE`), and its
+row in that range is `ENOSYS`. The sole forward-only alias is `Syscall::raw(EpollWait)` on aarch64:
 internal four-argument callers emit generic `epoll_pwait` number 22, whose
 zero-sigmask behavior shares the same handler; reverse lookup canonically
 returns `EpollPwait`.
