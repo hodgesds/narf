@@ -1112,11 +1112,16 @@ pub(crate) fn cookies_changed(tasks: &[u64]) {
 #[cfg(feature = "kernel-test")]
 static ASSUME_SMT: AtomicBool = AtomicBool::new(false);
 
-/// Make the prctl work on a machine without SMT. Each CPU is then a core.
+/// Make the prctl work on a machine without SMT. Each CPU is then a core. Undone,
+/// it turns core scheduling off at once if the test has dropped its cookies: the
+/// next test does not expect it.
 #[cfg(feature = "kernel-test")]
 #[doc(hidden)]
 pub fn __test_assume_smt(on: bool) {
     ASSUME_SMT.store(on, Ordering::Relaxed);
+    if !on {
+        retire(u64::MAX);
+    }
 }
 
 #[cfg(feature = "kernel-test")]
@@ -1567,5 +1572,323 @@ mod tests {
     kernel_test_in!(
         "scheduler/core_sched",
         smoke_core_sched_changed_cookie_leaves
+    );
+
+    /// The last cookie does not turn core scheduling off at once, and the next one
+    /// does not interrupt the CPUs then: a loop of the two costs one restart a
+    /// second.
+    fn smoke_core_sched_lingers_after_the_last_cookie() -> TestResult {
+        crate::__reset_queues_for_test();
+        let Some(mut pair) = Pair::new() else {
+            return TestResult::Skip("no CPU id is free to stand in for a sibling");
+        };
+        let slot = crate::user_policy::tests::slot();
+        if start(pair.here, &slot, true).is_err() || must_leave(pair.here) {
+            return TestResult::Fail("a task did not start on a free core");
+        }
+        for _ in 0..3 {
+            pair.cookie = None;
+            retire(narf_time::now_cycles());
+            if !enabled() {
+                return TestResult::Fail("core scheduling went off with the last cookie");
+            }
+            pair.cookie = Some(CoreCookie::alloc());
+            if must_leave(pair.here) || must_leave(pair.other) {
+                return TestResult::Fail("a new cookie restarted the CPUs");
+            }
+        }
+        retire(u64::MAX);
+        if !enabled() {
+            return TestResult::Fail("core scheduling went off under a cookie");
+        }
+        pair.cookie = None;
+        retire(OFF_AT.load(Ordering::Relaxed));
+        if enabled() || must_leave(pair.here) {
+            return TestResult::Fail("core scheduling stayed on without a cookie");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_lingers_after_the_last_cookie
+    );
+
+    /// The cookie of a task changes on another CPU again and again while this one
+    /// dispatches it. Whatever change is complete, the task holds its seat by the
+    /// new cookie or has to leave.
+    fn smoke_core_sched_cookie_changes_during_a_dispatch() -> TestResult {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        static CHANGED: AtomicU64 = AtomicU64::new(0);
+        static ENDED: AtomicBool = AtomicBool::new(false);
+
+        crate::__reset_queues_for_test();
+        let here = narf_lib::percpu::current_cpu();
+        let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
+        let Some(ap) = live.without(here).first() else {
+            return TestResult::Skip("needs a second CPU that really came up");
+        };
+        let Some(pair) = Pair::new() else {
+            return TestResult::Skip("no CPU id is free to stand in for a sibling");
+        };
+        STOP.store(false, Ordering::SeqCst);
+        CHANGED.store(0, Ordering::SeqCst);
+        ENDED.store(false, Ordering::SeqCst);
+        let slot = crate::user_policy::tests::slot();
+        let (cell, task) = (slot.awake.clone(), slot.id.raw());
+        crate::spawn_with_spec(
+            async move {
+                let mut cookie = 0;
+                while !STOP.load(Ordering::SeqCst) {
+                    cookie += 1;
+                    cell.core_cookie.store(cookie, Ordering::SeqCst);
+                    cookies_changed(&[task]);
+                    CHANGED.store(cookie, Ordering::SeqCst);
+                    core::hint::spin_loop();
+                }
+                ENDED.store(true, Ordering::SeqCst);
+            },
+            TaskSpec {
+                affinity: Affinity::pinned(CpuId(ap as u32)),
+                ..TaskSpec::kernel_any()
+            },
+        );
+        let started = wait_for(|| CHANGED.load(Ordering::SeqCst) != 0);
+        let mut missed = false;
+        for _ in 0..2_000 {
+            let _ = start(pair.here, &slot, true);
+            let complete = CHANGED.load(Ordering::SeqCst);
+            let held = table()
+                .and_then(|table| table.with_core(here, |core, at| core.seats[at].entity.cookie));
+            missed |= held.is_none_or(|held| held < complete) && !must_leave(here);
+        }
+        STOP.store(true, Ordering::SeqCst);
+        let ended = wait_for(|| ENDED.load(Ordering::SeqCst));
+        if !started || !ended {
+            return TestResult::Fail("the other CPU did not change the cookie");
+        }
+        if missed {
+            return TestResult::Fail("a task kept its seat by an old cookie");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_cookie_changes_during_a_dispatch
+    );
+
+    /// Spin until `done` holds, for at most ten seconds.
+    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+        let limit = narf_time::ns_to_cycles(10_000_000_000);
+        let deadline = narf_time::now_cycles().saturating_add(limit);
+        while !done() {
+            if narf_time::now_cycles() >= deadline {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        true
+    }
+
+    /// User tasks have a kernel stack of their own while this lives, as in every
+    /// production boot.
+    struct OwnStacks(bool);
+
+    impl OwnStacks {
+        fn on() -> Self {
+            let before = crate::stackful::user_own_stack_enabled();
+            crate::stackful::enable_user_own_stack();
+            Self(before)
+        }
+    }
+
+    impl Drop for OwnStacks {
+        fn drop(&mut self) {
+            if !self.0 {
+                crate::stackful::__reset_user_own_stack_for_test();
+            }
+        }
+    }
+
+    /// A task that is evicted between its dispatch and user mode does not get
+    /// there, on its first entry or an exec's and on a return from the kernel
+    /// alike: it goes back to the executor from its own stack, and enters once the
+    /// core is its again.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_core_sched_evicted_task_stays_out_of_user_mode() -> TestResult {
+        #[cfg(target_arch = "aarch64")]
+        use narf_arch::aarch64::kernel_ctx::KernelContext;
+        #[cfg(target_arch = "x86_64")]
+        use narf_arch::x86_64::kernel_ctx::KernelContext;
+
+        const NOT_YET: u32 = 0;
+        const ENTERED: u32 = 1;
+        const ENTERED_EVICTED: u32 = 2;
+        static USER_MODE: AtomicU32 = AtomicU32::new(NOT_YET);
+
+        for returns in [false, true] {
+            crate::__reset_queues_for_test();
+            let Some(pair) = Pair::new() else {
+                return TestResult::Skip("no CPU id is free to stand in for a sibling");
+            };
+            let _own_stacks = OwnStacks::on();
+            USER_MODE.store(NOT_YET, Ordering::SeqCst);
+            let slot = crate::user_policy::tests::slot();
+            slot.awake.core_cookie.store(8, Ordering::SeqCst);
+            let mut urgent = crate::user_policy::tests::slot();
+            urgent.spec.class = SchedClass::Realtime;
+            urgent.awake.core_cookie.store(9, Ordering::SeqCst);
+
+            let mut task = crate::stackful::KernelTask::new(async move {
+                let unmask = narf_arch::interrupts_enabled();
+                // SAFETY: on the task's own stack, which holds no lock.
+                unsafe {
+                    if returns {
+                        crate::stackful::finish_user_return();
+                    } else {
+                        crate::stackful::settle_core_before_user_entry();
+                    }
+                }
+                let evicted = must_leave(narf_lib::percpu::current_cpu());
+                let seen = if evicted { ENTERED_EVICTED } else { ENTERED };
+                USER_MODE.store(seen, Ordering::SeqCst);
+                if unmask {
+                    // SAFETY: they were on when the task began.
+                    unsafe { narf_arch::enable_interrupts() };
+                }
+            });
+            task.set_user_preempt(true);
+            let mut executor = KernelContext::default();
+            let mut poll = || {
+                // SAFETY: this frame is the task's executor, and the task, the
+                // context and the waker outlive the switch.
+                unsafe { task.poll_to_yield(&mut executor, core::task::Waker::noop()) }
+            };
+
+            if start(pair.here, &slot, true).is_err() || start(pair.other, &urgent, true).is_err() {
+                return TestResult::Fail("the sibling did not take the core");
+            }
+            let kept_out = poll().is_pending() && USER_MODE.load(Ordering::SeqCst) == NOT_YET;
+            // The executor picks again.
+            let refused = must_leave(pair.here) && start(pair.here, &slot, true) == Err(9);
+            release(pair.other);
+            let fits = start(pair.here, &slot, true).is_ok();
+            // A tick may ask for another switch on the way.
+            let ends = kept_out
+                && fits
+                && (0..16).any(|_| {
+                    crate::clear_need_resched(pair.here);
+                    poll().is_ready()
+                });
+            if !kept_out {
+                return TestResult::Fail("an evicted task entered user mode");
+            }
+            if !refused || !fits {
+                return TestResult::Fail("the evicted task was not picked in its turn");
+            }
+            if !ends || USER_MODE.load(Ordering::SeqCst) != ENTERED {
+                return TestResult::Fail("the task did not enter user mode in its turn");
+            }
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_evicted_task_stays_out_of_user_mode
+    );
+
+    /// What the two threads of [`smoke_core_sched_smt_siblings_hold_one_cookie`]
+    /// do in place of user mode: the number of the entry, zero outside of it.
+    static INSIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static BESIDE: AtomicU64 = AtomicU64::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+
+    /// Stands for a user task of `cookie` on the thread `at` of the core `cpus`:
+    /// it goes to "user mode" again and again, by the way of a first entry.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn enter_repeatedly(at: usize, cpus: [usize; 2], cookie: u64) {
+        let waker = crate::stackful::current_stackful_waker();
+        if let Some(cell) = waker.as_ref().and_then(crate::scheduler_wake_cell) {
+            cell.core_cookie.store(cookie, Ordering::SeqCst);
+            cookies_changed(&[cell.task]);
+        }
+        let mut entry = 0;
+        while !STOP.load(Ordering::SeqCst) {
+            // SAFETY: on the task's own stack, which holds no lock.
+            unsafe { crate::stackful::settle_core_before_user_entry() };
+            entry += 1;
+            INSIDE[at].store(entry, Ordering::SeqCst);
+            // The sibling may be inside only while the interrupt that evicts one
+            // of the two is on its way.
+            let beside = INSIDE[1 - at].load(Ordering::SeqCst);
+            let evicted = cpus.iter().any(|&cpu| must_leave(cpu));
+            if beside != 0 && !evicted && INSIDE[1 - at].load(Ordering::SeqCst) == beside {
+                BESIDE.fetch_add(1, Ordering::SeqCst);
+            }
+            INSIDE[at].store(0, Ordering::SeqCst);
+            // SAFETY: as a trap from user mode does.
+            unsafe { narf_arch::enable_interrupts() };
+            ENTRIES[at].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// On the two threads of a real core: tasks of two cookies are never in user
+    /// mode together, and both get their turn.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_core_sched_smt_siblings_hold_one_cookie() -> TestResult {
+        crate::__reset_queues_for_test();
+        retire(u64::MAX);
+        let me = narf_lib::percpu::current_cpu();
+        let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
+        let topology = crate::topology::current();
+        let core = live.iter().find_map(|cpu| {
+            let threads = topology.smt_mask(cpu) & live;
+            let sibling = threads.without(cpu).first()?;
+            (!threads.contains(me)).then_some([cpu, sibling])
+        });
+        let Some(cpus) = core else {
+            return TestResult::Skip("needs a second core with two threads");
+        };
+        let _own_stacks = OwnStacks::on();
+        let cookies = [CoreCookie::alloc(), CoreCookie::alloc()];
+        STOP.store(false, Ordering::SeqCst);
+        BESIDE.store(0, Ordering::SeqCst);
+        LEFT.store(2, Ordering::SeqCst);
+        for (at, cookie) in cookies.iter().enumerate() {
+            INSIDE[at].store(0, Ordering::SeqCst);
+            ENTRIES[at].store(0, Ordering::SeqCst);
+            let cookie = cookie.id();
+            crate::spawn_stackful_pinned(
+                async move {
+                    enter_repeatedly(at, cpus, cookie);
+                    LEFT.fetch_sub(1, Ordering::SeqCst);
+                },
+                cpus[at] as u32,
+            );
+        }
+        let entries = |at: usize| ENTRIES[at].load(Ordering::SeqCst);
+        // Each of the two goes on after the other did.
+        let taken = (0..8).all(|turn| {
+            let seen = entries(turn % 2);
+            wait_for(|| entries(turn % 2) != seen)
+        });
+        STOP.store(true, Ordering::SeqCst);
+        let ended = wait_for(|| LEFT.load(Ordering::SeqCst) == 0);
+        drop(cookies);
+        retire(u64::MAX);
+        if BESIDE.load(Ordering::SeqCst) != 0 {
+            return TestResult::Fail("two cookies were in user mode on one core");
+        }
+        if !taken || !ended {
+            return TestResult::Fail("one of two cookies did not get its turn");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_smt_siblings_hold_one_cookie
     );
 }
