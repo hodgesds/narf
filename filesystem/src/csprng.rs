@@ -113,6 +113,11 @@
 //! semantics: both deliver CSPRNG bytes; neither blocks once the pool
 //! is seeded.
 //!
+//! `/proc/sys/kernel/random/uuid` and `boot_id` always answer, as in Linux:
+//! `random_id_bytes` draws from the pool and, only while that refuses,
+//! from an uncredited hash chain beside it. It serves identifiers, never
+//! keys, and leaves the pool unseeded.
+//!
 //! The legacy infallible [`fill`] remains for in-kernel,
 //! non-cryptographic consumers whose contract cannot fail (the net
 //! stack's IP-ID hook is installed as a bare `fn(&mut [u8])`). On
@@ -911,6 +916,57 @@ pub fn try_fill(buf: &mut [u8]) -> Result<(), CsprngError> {
 /// must use [`try_fill`] and handle its refusal.
 pub fn fill(buf: &mut [u8]) {
     let _ = try_fill(buf);
+}
+
+/// Fill `buf` whatever the state of the pool: from the pool when it is
+/// seeded or can be, else with the best this machine has. For identifiers
+/// that Linux hands out from an unseeded pool too (`proc_do_uuid`), never
+/// for a key, a token or a nonce: those take [`try_fill`] and its refusal.
+/// Linux draws these with `get_random_bytes`, which serves keys too; the name
+/// here says that this does not.
+pub(crate) fn random_id_bytes(buf: &mut [u8]) {
+    if try_fill(buf).is_err() {
+        fill_unseeded(buf);
+    }
+}
+
+/// The hash chain [`fill_unseeded`] answers from.
+static UNSEEDED_CHAIN: IrqSafeSpinLock<[u8; 32]> = IrqSafeSpinLock::new([0; 32]);
+
+/// Bytes for [`random_id_bytes`] without a seed: a SHA-256 chain that takes
+/// in, for every 32 bytes, the clocks, the device timings and what the CPU's
+/// random instruction gives. No two answers are the same and none leads back
+/// to an earlier one, but nothing here is credited or reaches the pool. The
+/// hardware RNG input is left alone: it is kept for the seed it is credited
+/// to.
+#[cold]
+#[inline(never)]
+fn fill_unseeded(buf: &mut [u8]) {
+    use narf_crypto::sha256::Sha256;
+    for out in buf.chunks_mut(32) {
+        // Zeros where there is no such instruction or it refuses.
+        let mut cpu = [0u8; 32];
+        let _ = narf_crypto::try_fill_random_bytes(&mut cpu);
+        let mut chain = UNSEEDED_CHAIN.lock();
+        let mut h = Sha256::new();
+        h.update(b"narf unseeded mix");
+        h.update(&*chain);
+        h.update(&cpu);
+        h.update(&device_input::digest());
+        h.update(&narf_time::monotonic_ns().to_le_bytes());
+        h.update(&narf_time::now_cycles().to_le_bytes());
+        // `random_init`'s `ktime_get_real`: two boots alike differ in it.
+        h.update(&narf_time::wall::wall_offset_ns().to_le_bytes());
+        let mixed = h.finalize();
+        let step = |label: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(label);
+            h.update(&mixed);
+            h.finalize()
+        };
+        *chain = step(b"narf unseeded next");
+        out.copy_from_slice(&step(b"narf unseeded out")[..out.len()]);
+    }
 }
 
 /// Reset the pool to the un-seeded state — test support only, used by

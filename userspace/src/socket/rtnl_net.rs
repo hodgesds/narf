@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source: net/core/rtnetlink.c (rtnl_link_get_net_capable),
+// net/core/net_namespace.c (get_net_ns_by_pid, get_net_ns_by_fd).
+// Linux kernel credits: see LICENSES.md.
+
+//! The network namespaces that an rtnetlink request names for a device, by a
+//! process or by an open namespace file of the sending task.
+
+use super::SocketFile;
+use crate::handlers::{current_task_id, find_task_by_vpid};
+use alloc::sync::Arc;
+use narf_net::netlink_route::link_ops::{LinkNet, LinkNets, NetNsRef};
+
+const ESRCH: i32 = 3;
+const EBADF: i32 = 9;
+const EINVAL: i32 = 22;
+
+impl LinkNets for SocketFile {
+    fn link_net(&self, which: NetNsRef) -> Result<LinkNet, i32> {
+        let sender = current_task_id();
+        match which {
+            NetNsRef::Pid(pid) => {
+                let task = find_task_by_vpid(sender, pid as i32).ok_or(ESRCH)?;
+                self.net_of_task(sender, task)
+            }
+            NetNsRef::Fd(fd) => {
+                let file =
+                    crate::fd::with_table(sender, |t| t.get(fd).map(|entry| entry.ops.clone()))
+                        .flatten()
+                        .ok_or(EBADF)?;
+                self.net_of_file(sender, &*file).ok_or(EINVAL)
+            }
+        }
+    }
+}
+
+fn has_exited(sender: u64, task: u64) -> bool {
+    task != sender && crate::task::task_has_exited(task)
+}
+
+#[cfg(feature = "container")]
+impl SocketFile {
+    fn net_of_task(&self, sender: u64, task: u64) -> Result<LinkNet, i32> {
+        let ns = match crate::namespaces::current_net_ns(task) {
+            Some(ns) => ns,
+            // Exit marks the task before it gives up its namespace, so this
+            // sees every task that no longer has one (`nsproxy` is NULL).
+            None if has_exited(sender, task) => return Err(ESRCH),
+            None => crate::namespaces::initial_net_ns().clone(),
+        };
+        Ok(self.resolved_net(sender, ns))
+    }
+
+    fn net_of_file(&self, sender: u64, file: &dyn narf_filesystem::FileOps) -> Option<LinkNet> {
+        let held = file
+            .as_any()?
+            .downcast_ref::<crate::namespaces::NsFd>()?
+            .held();
+        match held {
+            crate::namespaces::HeldNs::Net(ns) => Some(self.resolved_net(sender, ns.clone())),
+            _ => None,
+        }
+    }
+
+    fn resolved_net(&self, sender: u64, ns: Arc<crate::namespaces::NetNamespace>) -> LinkNet {
+        let owner = ns.owner_user_ns();
+        let opener = *self.opener_cred.lock();
+        LinkNet {
+            // The network stack calls the initial namespace 0.
+            net_ns_id: if ns.id() == crate::namespaces::initial_net_ns_id() {
+                0
+            } else {
+                ns.id()
+            },
+            net_admin: opener.has_net_admin_over(&owner)
+                && crate::handlers::task_ns_capable(sender, &owner, crate::handlers::CAP_NET_ADMIN),
+            hold: ns,
+        }
+    }
+}
+
+/// A build without namespaces has the initial one only.
+#[cfg(not(feature = "container"))]
+impl SocketFile {
+    fn net_of_task(&self, sender: u64, task: u64) -> Result<LinkNet, i32> {
+        if has_exited(sender, task) {
+            return Err(ESRCH);
+        }
+        Ok(LinkNet {
+            net_ns_id: 0,
+            net_admin: self.netlink_net_admin(),
+            hold: Arc::new(()),
+        })
+    }
+
+    fn net_of_file(&self, _sender: u64, _file: &dyn narf_filesystem::FileOps) -> Option<LinkNet> {
+        None
+    }
+}

@@ -192,6 +192,7 @@ fn devfs_hwrng_read_ends_on_signals() -> narf_kernel_test::TestResult {
         current: || TASK,
         pending: |task| task == TASK && SIGNAL.load(SeqCst) == 2,
         interrupted: |task| task == TASK && SIGNAL.load(SeqCst) != 0,
+        freezing: || false,
         interruptible: |_| {},
         arm: |_, _| {},
         disarm: |_| {},

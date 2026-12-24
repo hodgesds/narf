@@ -1401,6 +1401,35 @@ filter). A created device gets the request's `ifi_index` when it is
 non-zero (`rtnl_newlink_create`: `dev->ifindex = ifm->ifi_index`; the kinds
 register with `try_register_with_context`).
 
+`IFLA_LINK` names a device of the request's network namespace (`ENODEV`
+otherwise). A created device is in that namespace, or in the one that
+`IFLA_NET_NS_PID` or `IFLA_NET_NS_FD` names, over which opener and sender need
+CAP_NET_ADMIN (`EPERM`; `rtnl_link_get_net_capable`). The socket layer resolves
+them through `LinkNets`. More than one of these attributes is `EINVAL`, and so is
+an id (`IFLA_TARGET_NETNSID`, `IFLA_LINK_NETNSID`), because NARF assigns none.
+`RTM_SETLINK` with one of them moves the device: it leaves its master and loses
+its addresses and routes, the old namespace gets `RTM_DELLINK` and the new one
+`RTM_NEWLINK`. `lo`, bridges, bonds and the devices of a wiphy
+(`install_wireless_dev_hook`) do not move (`EINVAL`). The move, `RTM_DELLINK` and
+the address requests hold `rtnl_lock`. A process that has exited has no
+namespaces but its PID and user ones: `IFLA_NET_NS_PID` is `ESRCH`, its
+`/proc/<pid>/ns` files cannot be opened, and its pidfd's namespace ioctls are
+`ESRCH`.
+
+The peer of a `veth` device takes its name, address, MTU, namespace, index and
+`IFF_UP` from `VETH_INFO_PEER`. The lower device of a `macvlan` is an Ethernet
+device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
+names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
+`dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
+which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device.
+
+Every device of a link kind goes with its network namespace, through its kind's
+`dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
+of either end, and a `vxlan` device goes with the one that it sends in. The other
+devices return to the initial namespace, down and without addresses, routes or
+master (`default_device_exit_net`). Devices leave before the namespace's protocol
+state does.
+
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
 (`dev_new_index`) and keeps it for its lifetime, including across a
@@ -1477,7 +1506,10 @@ RTM_NEWROUTE keeps its `rtm_protocol` (`RTPROT_BOOT` when unspecified), its
 RTA_PREF (low/high, else medium) and, without RTA_PRIORITY, metric 1024
 (`ip6_route_info_create`). Dumps report the protocol, RTA_PREF on every
 route and an expiring route's remaining lifetime in RTA_CACHEINFO
-(`rt6_fill_node`).
+(`rt6_fill_node`). Destinations that were redirected or have a learned path
+MTU follow as /128 routes with `RTM_F_CLONED`, the target as RTA_GATEWAY and
+the MTU in RTA_METRICS (`rt6_nh_dump_exceptions`); a strict request gets them
+only, and nothing else, when it sets `RTM_F_CLONED`.
 Address dumps honor `ifa_family`, and `ifa_index` only under strict checking;
 route dumps honor `rtm_family`, and under strict checking `rtm_table` /
 `RTA_TABLE`, `RTA_OIF`, `rtm_protocol`, and `rtm_type`; neighbor dumps filter
@@ -1758,37 +1790,58 @@ non-multipart record, and report `ENOENT` when the canonical table has no
 match. Creating or deleting nftables tables, chains, rules, sets and set
 elements requires a delegated namespace-matched `NetfilterAdminHandle` with
 ruleset rights; missing, revoked, cross-namespace, or rights-attenuated
-authority returns `EPERM`, and nothing gives a program such a handle yet. A
-table or chain is deleted with what it contains, or under `NLM_F_NONREC` only
-when empty (`EBUSY`); a chain or set that a rule refers to is `EBUSY`.
+authority returns `EPERM`, and nothing gives a program such a handle yet. It is
+done only in a batch (below); by itself such a message is `EINVAL`
+(`NFNL_CB_BATCH`). A table, chain or set is deleted with what it contains, or
+under `NLM_F_NONREC` only when empty (`EBUSY`); a chain or set that a rule
+refers to, also one in the chain itself, is `EBUSY`. Tables have handles of the namespace, chains, rules and
+sets share those of their table, and each can be deleted by handle; a chain
+named by handle in `NFT_MSG_NEWCHAIN` takes the name beside it.
+`NFT_MSG_DESTROY*` deletes the same way and succeeds when there is no such
+object. Names are at most 255 bytes long and user data 256 (`ERANGE`); the user
+data of tables, chains, sets and rules is listed with them.
 `NFT_MSG_DELTABLE` of family `NFPROTO_UNSPEC` or without a name deletes every
 table it matches (`nft_flush`), and `NFT_MSG_DELRULE` without a handle every
 rule of the chain, or without a chain every rule of the table. Creating a
 table, chain or set that already exists returns `EEXIST` under `NLM_F_EXCL`,
 `EOPNOTSUPP` under `NLM_F_REPLACE`, and otherwise is an update
-(`nf_tables_newtable` / `nf_tables_newchain`). nf_tables requests for a family
+(`nf_tables_newtable` / `nf_tables_newchain`), which gives a set the size it
+names. nf_tables requests for a family
 other than IPv4 return `EOPNOTSUPP` (`nft_supported_family`), except that
 `NFPROTO_UNSPEC` in a dump or `NFT_MSG_DELTABLE` is the IPv4 ruleset.
 
 A chain with `NFTA_CHAIN_HOOK` is a base chain: it runs at the hook number,
 in the priority order and with the `NFTA_CHAIN_POLICY` it was created with
 (`nft_chain_parse_hook`; a missing number or priority or a type other than
-`filter` is `ENOENT`, an unknown hook or a device `EOPNOTSUPP`). A chain
+`filter` is `ENOENT`, an unknown hook, a device or chain counters `EOPNOTSUPP`).
+A chain
 without a hook never runs by itself, whatever its name, and a policy on it is
-`EOPNOTSUPP`. An update changes the policy only. Of the base chains of a hook
-all must accept a packet; NARF runs them between connection tracking (-200)
-and address translation (+100) whatever their priority. `NFT_MSG_NEWRULE`
-needs `NLM_F_CREATE`, or `NLM_F_REPLACE` with a rule handle, and puts the rule
-last with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION`. A
-jump goes to an existing (`ENOENT`) regular (`EOPNOTSUPP`) chain that does not
-lead back (`EMLINK`).
+`EOPNOTSUPP`. An update changes the policy or the name. Of the base chains of a
+hook all must accept a packet; they run in ascending priority, and before or
+after connection tracking (-200) and address translation (-100 at PRE_ROUTING,
+100 at POST_ROUTING) as their priority says; before tracking `ct state` is
+`invalid`. `NFT_MSG_NEWRULE` needs `NLM_F_CREATE`, or `NLM_F_REPLACE` with a
+rule handle, and puts the rule last with `NLM_F_APPEND` and first without, or
+next to `NFTA_RULE_POSITION`; a rule it names has to be in the chain (`ENOENT`).
+A jump goes to an existing (`ENOENT`) regular (`EOPNOTSUPP`) chain. When the
+batch is done, jumps must lead from no base chain through more than 16 chains, itself
+included, which in a circle they would: `EMLINK` for the last message that made
+a way too long (`nft_table_validate`). A rule has at most 128 expressions
+(`EINVAL`).
 
-Rules are made of `payload` (IPv4 addresses and protocol, transport ports),
-`meta` (`len`, `iif`, `oif`, `l4proto`), `ct state`, `bitwise` masks, `cmp`,
-`range`, `lookup`, `counter` and verdicts. An expression, set kind (intervals,
-maps, timeouts, concatenations, anonymous sets, sets with expressions of their
-own) or operand size that would not be evaluated exactly as written is refused
-with `EOPNOTSUPP`. A rule that reads a port does not match a packet without a
+Adding an element that a set has is `EEXIST` with `NLM_F_EXCL` and otherwise
+nothing, one more than `NFTA_SET_DESC_SIZE` is `ENFILE`, and deleting one that is
+not there `ENOENT`. `NFT_MSG_DELSETELEM` without elements empties the set. A
+constant set that a rule looks into does not change (`EBUSY`).
+
+Rules are made of `payload` (IPv4 addresses, whole or their first bytes, and
+protocol, transport ports), `meta` (`len`, `iif`, `oif`, `iifname`, `oifname`,
+`l4proto`), `ct state`, `bitwise` masks, `cmp`, `range`, `lookup`, `counter` and
+verdicts. An expression, set kind (intervals, maps, timeouts, concatenations,
+anonymous sets, sets with expressions of their own) or operand size that would
+not be evaluated exactly as written is refused with `EOPNOTSUPP`; an interface's name may be compared with a shorter operand,
+which is the beginning of a name. A counter counts the packets that reach it. A
+rule that reads a port does not match a packet without a
 transport header; a packet too short for one still meets the other rules and
 the policy.
 `NFT_MSG_GETGEN` returns the namespace's nonzero ruleset generation as
@@ -1797,8 +1850,14 @@ carry the low 16 bits of their snapshot's generation in `nfgenmsg.res_id`.
 The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a
 private copy of the ruleset, which replaces the ruleset at the end as one new
 generation. After an error in any of them, or without the end, nothing is
-changed. A batch is answered with errors and acknowledgements only
-(`nfnetlink_rcv_batch`). Conntrack mutations plus unsupported
+changed. One batch is read at a time in a namespace, and one made for another
+generation (`NFNL_BATCH_GENID`) is `ERESTART`. The copy shares the chains, rules
+and sets that no message touches, packets take a lock only to read a pointer,
+and a replaced ruleset is freed by a later writer. Reading a long datagram gives
+way to other tasks every millisecond. A batch is answered with errors and
+acknowledgements only, that of its end once it was applied
+(`nfnetlink_rcv_batch`). Listing the ruleset creates no state for its
+namespace. Conntrack mutations plus unsupported
 nfnetlink subsystems return `EOPNOTSUPP`; Linux netlink does not grant ambient
 filter/NAT authority.
 
@@ -2121,21 +2180,34 @@ the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
 CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
 families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
 route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
-(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol.
+(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol
+and network namespace (`EADDRINUSE`). A socket that asks for none gets the
+process ID, or when that is taken one below -4096 as a signed number
+(`netlink_autobind`).
 When `NETLINK_PKTINFO` is enabled, `recvmsg` emits a `SOL_NETLINK` /
 `NETLINK_PKTINFO` control message whose `nl_pktinfo.group` identifies the
 multicast group of the datagram actually dequeued (zero for unicast replies).
 `sendto` or connected send to a live userspace port delivers one datagram and
 reports the sender's port ID through `recvfrom`; a missing destination returns
-`ECONNREFUSED`. Userspace multicast is rejected because NARF does not infer
-Linux ambient broadcast authority; kernel protocol notifications still fan out
-to subscribed sockets. A protocol with no registered kernel responder retains
+`ECONNREFUSED`, and so does one that is connected to another port ID
+(`netlink_getsockbyportid`). A send to a group reaches its members, if any, and
+then goes to the port ID of its address as well, whose result is that of the call;
+port ID 0 is the kernel.
+Both stay in the sender's network namespace, and a destination other than the
+kernel, in `sendto` or `connect`, needs CAP_NET_ADMIN over it (`EPERM`) except
+for `NETLINK_USERSOCK` (`NL_CFG_F_NONROOT_SEND`). The notifications of a route
+request reach the subscribed sockets of the request's namespace.
+A protocol with no registered kernel responder retains
 user-to-user port-ID delivery, but a send to kernel port ID zero returns
 `ECONNREFUSED` instead of silently discarding the request. Kernel-originated
 messages use port ID zero. A send may contain
 multiple `NLMSG_ALIGN`-framed requests; replies preserve request order and
 sequence numbers. `NLM_F_ACK` requests receive `NLMSG_ERROR` with error zero
-after successful handling, while malformed framing fails with `EINVAL`.
+after successful handling. As in `netlink_rcv_skb`, a message with an invalid
+`nlmsg_len` ends the datagram without an answer, and the send still succeeds;
+a message that is no request, or a control message, is acknowledged if it asks
+for that and ignored otherwise. A generic-netlink message without a whole
+`genlmsghdr` is answered with `EINVAL` if its family exists.
 `SIOCINQ`/`FIONREAD` reports the complete size of the next queued route or
 generic-netlink datagram without consuming it.
 `MSG_PEEK` copies the next queued route or generic-netlink datagram without
@@ -2153,6 +2225,7 @@ protocol_be)` is `packet_do_bind` (`ENODEV`; a down device leaves the hook
 off with `sk_err = ENETDOWN`); `recv(peek)` reports a pending `sk_err` first,
 then the head `PacketRecord` (`EAGAIN` when empty); `sendmsg(data, sockaddr)`
 is `packet_snd` / `packet_sendmsg_spkt` with Linux's errno order;
+`check_send(len, name)` is what they judge before they copy the data;
 `mc_add`/`mc_drop` are `packet_mc_add`/`packet_mc_drop`;
 `take_statistics`, `take_error`, `inq`, `poll_mask`, `readiness` (a durable
 cell set on every enqueue, error and device event), `set_filter`,
@@ -3981,18 +4054,27 @@ References (public-only, all IETF documents):
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and
-  `net.ipv6.conf.<dev>.accept_redirects` is not 0. It is kept beside the FIB,
-  for at most 5120 destinations per namespace, until the destination's route
-  has another gateway or no packet has used it for 60 s.
+  `net.ipv6.conf.<dev>.accept_redirects` is not 0. A first hop is the gateway
+  of any route to the destination, or where that gateway redirected it before
+  (`__ip6_route_redirect`). It is kept beside the FIB,
+  for at most 5120 destinations per namespace, and holds for the packets of
+  that gateway's route until the route is removed or no packet has used it for
+  60 s.
 - Routes from Router Advertisements stand beside configured ones; a
   configured route to the same prefix and interface replaces them until the
-  next advertisement. An interface keeps `route::MAX_LEARNED` = 16 default
-  routers and as many on-link prefixes, each until its lifetime ends; lifetime
-  0 removes it. Among routes that are as good, the one learned first is used
-  until its router does not answer three solicitations
-  (`route::neighbours_failed`); then it goes behind the others. The router
-  preference (RFC 4191) is reported and does not influence the choice. SLAAC
-  stops at `net.ipv6.conf.<dev>.max_addresses` addresses
+  next advertisement. An interface keeps `net.ipv6.conf.<dev>.max_addresses`
+  default routers and as many on-link prefixes (never less than
+  `route::MAX_LEARNED` = 16; 0 is no limit), each until its lifetime ends;
+  lifetime 0 removes it, and so does a Neighbor Advertisement of the router
+  without the Router flag (`route::clean_tohost_in`).
+- Among routes of the same prefix length `route::lookup_in` takes the lowest
+  metric, then the highest router preference (RFC 4191), then the one entered
+  first (`find_rr_leaf`); an expired route does not count. On a host, a route
+  whose router did not answer three solicitations (`route::neighbours_failed`)
+  is used only while no other route covers the destination, not even a less
+  specific one; the router is asked again at most once a minute
+  (`rt6_probe`).
+- SLAAC stops at `net.ipv6.conf.<dev>.max_addresses` addresses
   (16), refreshes the lifetimes of those it has without changing their state
   (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
   prefix is still preferred. A new address is tentative until its duplicate

@@ -43,6 +43,10 @@ pub fn extract(field: &Field, body: &[u8]) -> Result<Vec<i32>, ReportError> {
         return Err(ReportError::UnsupportedSize);
     }
     let count = field.report_count as usize;
+    let end = u64::from(field.bit_offset) + u64::from(field.report_count) * u64::from(size);
+    if count != 0 && end > body.len() as u64 * 8 {
+        return Err(ReportError::Short);
+    }
     let mut out = Vec::with_capacity(count);
     let signed = field.logical_min < 0;
     for i in 0..count {

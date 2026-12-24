@@ -174,8 +174,7 @@ when an address is requested); accepted before the key, it answers `ENOKEY`
 until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
 short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
 digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
-none of its input; a hash without one keeps its input, up to the queue limit
-of a cipher socket (`ENOMEM` past it). Cipher
+none of its input, so its message may be of any length. Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
@@ -186,8 +185,8 @@ instantiated on `bind` as on any crypto API lookup. AEAD
 input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
 sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
 `af_alg_poll` for cipher sockets and reports nothing for hash and rng
-sockets. Two concurrent requests on one operation socket: the second is
-`EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
+sockets. Of two concurrent calls on one operation socket the second sleeps
+until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
 
@@ -383,8 +382,13 @@ unicast from another socket to a full queue waits, or returns `EAGAIN`
 A group message or a reply of the kernel that does not fit is lost, and the
 socket's next receive reports `ENOBUFS`, once until everything queued before
 was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
-handled one after the other, and a dump that starts with room is queued to its
-end. A datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
+handled one after the other, up to the first with an invalid `nlmsg_len`. A dump
+is made at once, charged to the memory cgroup of the task that asks for it, and
+queued as the socket is read: it goes on while half of `SO_RCVBUF` is free, to
+its end, and until then another request for a dump is `EBUSY`. A dump whose
+first message finds no room is answered with `ENOBUFS` and goes on later in the
+same way. A dump ends with `NLMSG_DONE` and is not acknowledged as well. A
+datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
 Other tasks, including UID 0, acquire none. The caller remains responsible
 for selecting/loading the service executable and presenting stack authority;
 these APIs never infer a grant from a process name or UID.
@@ -1015,19 +1019,39 @@ translated only by the querying `TIOCGPGRP`/`TIOCGSID` syscall. A slave query
 requires that slave to be the caller's controlling tty; a master query bypasses
 that ownership check. `TIOCSPGRP` on either endpoint requires the caller to
 control the slave and distinguishes `ENOTTY`, `EFAULT`, `EINVAL`, `ESRCH`, and
-`EPERM` in Linux order. NARF has no authenticated ambient `CAP_SYS_ADMIN`
-bridge, so for a pty, tty stealing and the unreadable-fd privileged bypass fail
-closed with `EPERM`; emulated capset masks and uid zero never authorize them.
+`EPERM` in Linux order. `CAP_SYS_ADMIN` takes a pty that another session has
+when the `TIOCSCTTY` argument is 1, which leaves that session without a
+terminal, and acquires one through an unreadable fd. `TIOCNOTTY` is `ENOTTY`
+unless the fd is a slave that is the caller's controlling tty. A member of the
+session gives it up for itself; the leader gives it up for the session, with
+`SIGHUP` and `SIGCONT` to the foreground process group. A leader that exits
+does the same with `SIGHUP` alone. When the slave is hung up (the master
+closes, `TIOCVHANGUP`, or `vhangup(2)` by a process whose controlling tty it
+is) the session loses it, its leader gets `SIGHUP` and `SIGCONT`, and the
+foreground process group gets both when that leader exits, or at once if it is
+gone. Every one of these leaves the terminal free for another session.
+A process whose group is not in the foreground of its controlling tty stops
+with `SIGTTIN` when it reads it and with `SIGTTOU` when it changes it
+(`TCSETS*`, `TIOCSPGRP`, `TCSBRK`, `TCXONC`, `TCFLSH`, `TIOCSETD`), before the
+argument is looked at, and makes the call again when it continues
+(`tty_check_change`). With `SIGTTOU` blocked or ignored the change goes ahead;
+with `SIGTTIN` blocked or ignored the read is `EIO`. An orphaned group gets no
+signal but `EIO` (`TIOCSPGRP` `ENOTTY`). A group that an exit orphans while one
+of its processes is stopped gets `SIGHUP` and `SIGCONT`
+(`kill_orphaned_pgrp`).
 A console tty follows the same rules for the same ioctls. A session has it
 through its leader, and loses it when the leader gives it up or exits; a
 process that never had a terminal recorded keeps the boot console until a
 session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
 acquires a console tty that another session holds (or through an unreadable
-fd) whatever the argument, and leaves it to both. Opening a console tty other
-than `/dev/console` and `/dev/tty0` for reading without `O_NOCTTY` acquires it
-for a session leader that has no terminal, if no session holds it. A read from
-the background is checked with the same test of ownership, and `TIOCNOTTY` on a
-console tty that is not the caller's terminal is `ENOTTY`.
+fd) whatever the argument, and leaves it to both. Opening a tty other than
+`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`,
+by path or with `TIOCGPTPEER`, acquires it for a session leader that has no
+terminal, if no session holds it. A read from the background is checked with
+the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
+caller's terminal is `ENOTTY`. When a session leader exits, the foreground
+process group of its console gets `SIGHUP`, but the files that are still open
+on it are not hung up.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
@@ -1624,11 +1648,23 @@ at a time. Socket sends and receives (at most 16 MiB per buffer), `move_pages`,
 `bpf` map lookups, the `execve` argument arrays and the imported `pollfd` array
 use a buffer whose allocation can fail with `ENOMEM`.
 
+The `mq_*` calls take a descriptor of a queue from `mq_open(2)` or from a mounted
+mqueue filesystem and go by the access it was opened for: sending needs one open
+for writing and receiving one open for reading, and an `O_PATH` descriptor is no
+queue (`EBADF`). `O_NONBLOCK` is the open file's as well.
+
 The NARF-only `sock_register_buf` and `sock_send_zc` follow io_uring's rules for
 registered buffers. A buffer has a non-null base in the user half and 1 byte to
 1 GiB, else `EFAULT`. A task has at most 16384 (`IORING_MAX_REG_BUFFERS`), else
 `EINVAL`, and they are dropped when it exits. A send copies at most 16 MiB of a
 registered buffer, as `send(2)` does.
+
+`quotactl(2)` and `quotactl_fd(2)` ask for CAP_SYS_ADMIN in the initial user
+namespace, whoever owns the mount namespace. Without it a caller may ask for the
+usage of its own effective uid or of a group it is in, numbered as in its user
+namespace, and for what concerns no user. `quotactl_fd` acts on the filesystem
+that the descriptor was opened on, and one that is on no mount has no quotas
+(`ENOSYS`).
 
 The native send-family preserves Linux validation and errno ordering.
 Fallible socket queue growth reports `ENOMEM` without publishing a partial
@@ -1638,15 +1674,27 @@ stream write, ancillary record, or datagram.
 before distinguishing `EBADF` from `ENOTSOCK`, then import the complete native
 message header, address, iovec array, ancillary data, and payload without
 discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE`. An
-ancillary length above `INT_MAX`, or one above 36 bytes that is not below
-`net.core.optmem_max`, returns `ENOBUFS`. `sendmmsg` resolves its
+ancillary length above `INT_MAX`, or one above 36 bytes for which the socket
+has no option memory left, returns `ENOBUFS`. The option memory of a socket
+(`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
+messages and `AF_ALG` keys of the calls being served; all of it stays below
+`net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
+`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
+`recvmmsg` returns the number of messages that it received before an error, and
+the socket keeps the error: the next `recvmmsg` returns it before it looks at a
+message, as do `SO_ERROR` and the next receive on a UDP, AF_UNIX datagram or
+seqpacket, or netlink socket.
 `sendto(2)` retains a non-null address with length zero so the protocol returns
 `EINVAL`; `sendmsg(2)` instead treats a zero `msg_namelen` as no address. A
 nonzero short sockaddr is copied before its protocol length check, so an
-unreadable byte returns `EFAULT` rather than `EINVAL`. `recvfrom(2)` imports a
+unreadable byte returns `EFAULT` rather than `EINVAL`. An `AF_PACKET` socket
+judges the device and the length of a frame before its data (`packet_snd`): a
+write or send past the MTU is `EMSGSIZE` also if its buffer cannot be read, and a
+datagram without a destination `EINVAL`.
+`recvfrom(2)` imports a
 non-empty destination buffer before descriptor lookup, making `EFAULT` precede
 `EBADF` when both arguments are invalid.
 `sendfile(2)` imports and later writes back its optional 64-bit offset even
@@ -3056,8 +3104,8 @@ description. An exit gives it back before the parent is told
 (`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
 program may be replaced as soon as it was waited for. A usermode helper of the kernel
 is held to the same. A memfd counts from when it is opened again, not from
-`memfd_create`, and an active swap file does not run. LINUX-GAP: a file of an overlay
-that is copied up counts as another one for who looks it up from then on.
+`memfd_create`, and an active swap file does not run. A file of an overlay stays the
+same one when it is copied up while it is in use.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;
@@ -4158,6 +4206,20 @@ connections arriving on the interface it is bound to, whether bound before or
 after `listen`. A connection to `::1` arrives on `lo`, and one to another
 address of this host on the interface that has the address.
 
+Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
+bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
+(`sk_uid`), or when both have `SO_REUSEADDR` and the other one does not listen
+(`inet_bind_conflict`, `socket/inet_listen.rs`). The options count as they are
+at the time of the test, for both sockets. A port that the kernel picks is shared
+with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
+when another socket began to listen on the port since the bind
+(`inet_csk_listen_start`); the socket stays bound. The listeners of an
+`SO_REUSEPORT` group share the connections that arrive over loopback. A listener
+holds one of those more than its backlog (`sk_acceptq_is_full`). A blocking
+`connect` then waits for room as long as Linux would send the SYN again
+(`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
+socket, it is `ETIMEDOUT`.
+
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
 `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_THIN_DUPACK`, `TCP_FASTOPEN_NO_COOKIE`,
@@ -4831,8 +4893,13 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
 `compat_cmsghdr` control messages (`compat32::socket`):
 
 - Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`: the
-  record lengths are read first, and native records that would reach
-  `net.core.optmem_max` are `ENOMEM`. `msg_controllen` alone allocates nothing.
+  record lengths are read first, and native records for which the socket has no
+  option memory left (`net.core.optmem_max`) are `ENOMEM`. `msg_controllen`
+  alone allocates nothing.
+- sendmmsg converts a message when the ones before it have been sent. For it and
+  recvmmsg a message that cannot be converted ends the call, which returns how
+  many came before, or the error if it is the first and the descriptor is a
+  socket. After a recvmmsg that received something the socket keeps the error.
 - Coming out, it follows `put_cmsg_compat`, narrowing the old SCM_TIMESTAMP*
   payloads, and `scm_detach_fds_compat`. A cut SCM_RIGHTS record sets
   MSG_CTRUNC, and the fds that did not fit are closed again.
@@ -4951,16 +5018,22 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   → `EMSGSIZE` / `EBADMSG` / `EINVAL` once, then the parser stays stopped;
   after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
   Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
-  record. A blocking receive that must wait consumes nothing and parks
-  until another whole record arrives. Decrypted records nobody read hold at
-  most `SO_RCVBUF` bytes of kernel memory, or twice the size of the receive
-  at hand; the rest stays encrypted, first in 64 KiB beside the socket and
-  then in TCP's queue, whose window closes. A `MSG_WAITALL` receive of records
-  so small that they reach that bound first returns what it has. Consecutive
-  empty data records are kept as one.
-- `read(2)` / `write(2)` on a TLS socket report protocol errors through
-  the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
-  that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
+  record. `recv`, `recvmsg`, `read` and `readv` run in passes
+  (`handlers::sys_socket_recv::tls_recv` over `SocketFile::ktls_recv_pass`):
+  each hands the records that are there to the user, and the receive goes on
+  while another is ready, and sleeps for the next while short of its target
+  (`MSG_WAITALL`, `SO_RCVLOWAT`). A signal or `SO_RCVTIMEO`, which starts anew
+  with each record, ends it with what it got. A receive that cannot go on
+  after a pass (`MSG_PEEK`, a message of a `recvmmsg`) consumes nothing when it
+  must wait and parks until another whole record arrives. Decrypted records
+  nobody read hold at most `SO_RCVBUF` bytes of kernel memory, or twice the size
+  of such a receive; the rest stays encrypted, first in 64 KiB beside the
+  socket and then in TCP's queue, whose window closes. A `MSG_WAITALL` receive
+  that keeps records so small that they reach that bound first returns what it
+  has. Consecutive empty data records are kept as one.
+- `write(2)` on a TLS socket reports protocol errors through the generic file
+  path, so `EBADMSG` surfaces as that path's errno; `read`, `readv`, `recv`,
+  `recvmsg`, `send` and `sendmsg` carry them exactly.
 - `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
   network namespace.
 - Device offload (`do_tls_setsockopt_conf`): on a kernel-TCP socket, the
@@ -5323,7 +5396,10 @@ lock and with the flush of each close. `F_GETLK` reports the process that took
 the lock, as the caller's pid namespace sees it.
 
 `flock`, record and `F_OFD_*` locks share one table (`fd::locks`, Linux
-`fs/locks.c`). A waiter queues on the lock that blocks it, or behind the waiter
+`fs/locks.c`). A lock is on the inode (`locks::FileKey`: `FileOps::inode_key` and what it is
+unique in, `SuperActive::inode_identity` of the open file description's superblock), so a file of one overlay has nothing to do
+with that of another on the same lower layer, and a copy-up changes nothing. Locking
+a file of an overlay does not copy it up. A waiter queues on the lock that blocks it, or behind the waiter
 that does, and sleeps until that one is gone: released, downgraded, closed or
 exited. There is no retry timer. Before a record lock waits, the kernel follows
 what its blockers wait for; if that leads back to the caller the request fails

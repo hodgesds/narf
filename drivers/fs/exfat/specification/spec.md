@@ -17,10 +17,8 @@ validates options and returns an unattached `Arc<dyn FsInstance>`.
 Both legacy mount and fsconfig use this constructor. The mounted instance
 serves lookup/enumerate/read plus write, truncate, fallocate,
 create/mkdir/unlink/rmdir, rename/rename_to, set-times, and set-perms
-through the VFS `FileOps`/`DirOps` surface, subject to the mount-time
-writable verdict (dirty, TexFAT, boot/up-case checksum failure, missing
-allocation bitmap, a volume longer than its device, or a read-only device
-mounts read-only). Existing volume/node APIs are described in the
+through the VFS `FileOps`/`DirOps` surface, unless the device is read-only.
+Existing volume/node APIs are described in the
 [driver README](../README.md) and their Rust documentation.
 
 ## 4. Invariants
@@ -33,18 +31,32 @@ ordering in `volume::write_barrier`: zeroed clusters flushed before
 bitmap/FAT publication, data flushed before the publishing entry group,
 tombstone flushed before cluster freeing. The first mutation stamps
 `VolumeDirty` in both boot sectors before touching anything else; `sync`
-clears it after a flush. Every content mutation bumps the entry's
+clears it after a flush, unless the volume was dirty when it was mounted: it
+mounts read-write and stays dirty (Linux `vol_flags_persistent`). Every content mutation bumps the entry's
 page-cache generation before the bytes move.
 
-A mount uses only a boot sector whose regions fit together
-(`ExfatBootSector::shifts_in_range`, `regions_in_range`); any other is
-`InvalidData` (`EINVAL`). A volume longer than its device mounts read-only,
-and a cluster past the end of the device is `EIO`. A cluster number from the
+A mount uses only a boot sector with both signatures, no FAT geometry
+(`ExfatBootSector::is_zeroed_bpb`) and regions that fit together
+(`shifts_in_range`, `regions_in_range`); any other is `InvalidData`
+(`EINVAL`). So is one whose boot-region checksum does not verify or that has
+no allocation bitmap; a bitmap too short for the clusters is `EIO`. The
+volume's sector may be larger than the device's block (up to
+4096 bytes), and all sector numbers are the volume's; a smaller one is `EIO`.
+A volume longer than its device mounts read-write. A cluster past the end of
+the device is `EIO` (`BlockError::InvalidRange`), which does not count as an
+error of the volume for `errors=`, and is never allocated: when no other is
+free, `NoSpace`. A cluster number from the
 disk, in a directory entry or a FAT link, is `EIO` unless it is in the heap,
 and so is a directory longer than the heap. A list of clusters is never longer
-than the clusters on the device (`clusters_on_device`). An up-case table
-longer than 0x10000 entries is not read: the volume mounts read-only with the
-ASCII mapping.
+than the clusters on the device (`clusters_on_device`), or, for a contiguous
+file, than 2^20 if that is more: the part of a file that is on the device is
+read and written, and the file can be removed.
+
+The volume's up-case table is used when it describes every code unit and its
+checksum matches (`UpcaseTable::load`). Without one that does, the mount uses
+the specification's recommended table (`upcase_table`), as Linux
+`exfat_create_upcase_table` does. A table that runs past the end of the device
+is `EIO`.
 
 ## 5. Architecture notes
 
@@ -61,7 +73,8 @@ Stage 4: persistent filesystem compatibility.
 
 ## 8. Open questions
 
-TexFAT (two FATs) is refused at mount rather than modelled. Symlinks,
+Of two FATs the first is read and both are written, as on Linux; a volume
+whose active FAT is the second is refused at mount. Symlinks,
 hard links, device nodes, xattrs, and tmpfiles have no exFAT on-disk
 form. `iocharset=` and the deprecated name-case options are accepted
 and not acted on (names decode as UTF-8).

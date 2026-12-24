@@ -939,7 +939,7 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
         admission: &crate::rtw89::station_control::Admission,
     ) -> Result<crate::rtw89::command_native::FragmentBinding, crate::rtw89::power::Error> {
         self.station_allowed()?;
-        if !self.packet_ready() || self.packets.pending_receive() {
+        if !self.packet_ready() {
             return Err(crate::rtw89::power::Error::Busy);
         }
         crate::rtw89::command_native::FragmentBinding::model(
@@ -2374,6 +2374,15 @@ fn smoke_rtw8852b_recipient_block_ack_reorders_and_tears_down() -> TestResult {
     if response.get(24..) != Some(&[3, 1, 5, 0, 0, 0x03, 0x10, 0, 0][..]) {
         return TestResult::Fail("ADDBA response differs");
     }
+    // A frame from before the session is not in its order.
+    let Ok((w99, e99)) = downlink_seq(&h, 99, 9) else {
+        return TestResult::Fail("fixture downlink failed");
+    };
+    let _ = h.model(|io| io.packets.inject_rate(&w99, 0x87));
+    h.pump();
+    if h.received() != vec![e99] {
+        return TestResult::Fail("MPDU older than the SSN was dropped at the start");
+    }
     // 101 is held until the hole at 100 fills, then both release in order.
     let (Ok((w101, e101)), Ok((w100, e100))) = (downlink_seq(&h, 101, 1), downlink_seq(&h, 100, 0))
     else {
@@ -2434,6 +2443,14 @@ fn smoke_rtw8852b_recipient_block_ack_reorders_and_tears_down() -> TestResult {
     h.pump();
     if h.received() != vec![e200] {
         return TestResult::Fail("post-DELBA data not delivered");
+    }
+    // The access point missed the ACK and sends the frame again.
+    let mut again = w200.clone();
+    again[1] |= 8;
+    let _ = h.model(|io| io.packets.inject_rate(&again, 0x87));
+    h.pump();
+    if !h.received().is_empty() {
+        return TestResult::Fail("a retransmitted MPDU was delivered twice");
     }
     drop(h);
     // A non-HT link declines (status 37) without touching the BA CAM.

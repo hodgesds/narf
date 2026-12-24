@@ -781,6 +781,9 @@ async fn finish_received_data(
 #[derive(Debug)]
 pub struct PacketStep {
     pub transmitted: bool,
+    /// Control work is due, or a frame had to wait: step again soon, since no
+    /// interrupt may tell when it can go.
+    pub(crate) again: bool,
     pub received: Vec<Vec<u8>>,
     /// The station link's statistics after this step (station steps only).
     pub(crate) link: Option<crate::mt7921::link_stats::LinkStats>,
@@ -2209,6 +2212,17 @@ struct StationLink {
     security: Option<join::StationSecurity>,
     management_rate: crate::mt7921::association::LegacyRate,
     used_tids: u8,
+    /// Start originator sessions on traffic, as
+    /// `mt76_connac2_tx_check_aggr` does.
+    tx_ba_on_traffic: bool,
+    /// The TID whose waiting frame wants a session first.
+    tx_ba_wanted: Option<u8>,
+    /// The TID whose last request failed: one frame goes out before the next.
+    tx_ba_failed: Option<u8>,
+    /// The request whose answer is awaited.
+    tx_ba_asked: Option<tx_ba_station::Asked>,
+    /// Frames of one TID that wait for that answer, or did.
+    tx_ba_waiting: VecDeque<Vec<u8>>,
     tx_ba: tx_ba::Owner,
     tx_restart: Option<tx_ba_restart::Request>,
     peer_lost: bool,
@@ -2267,6 +2281,8 @@ struct StationLink {
     tx_fragments: VecDeque<Vec<u8>>,
     rx_ba: ba::Owner,
     received_msdu: VecDeque<Vec<u8>>,
+    /// `last_seq_ctrl` of the AP.
+    repeats: narf_wireless::reorder::Repeats,
     rx_fragments: fragment::Cache,
     /// Captured native packets whose RXD WCID is this link's peer, drained
     /// from the shared RX ring by the other station owner (Linux
@@ -2300,6 +2316,11 @@ impl StationLink {
             security: None,
             management_rate: crate::mt7921::association::LegacyRate::ONE_MBPS,
             used_tids: 0,
+            tx_ba_on_traffic: false,
+            tx_ba_wanted: None,
+            tx_ba_failed: None,
+            tx_ba_asked: None,
+            tx_ba_waiting: VecDeque::new(),
             tx_ba: tx_ba::Owner::default(),
             tx_restart: None,
             peer_lost: false,
@@ -2331,6 +2352,7 @@ impl StationLink {
             tx_fragments: VecDeque::new(),
             rx_ba: ba::Owner::default(),
             received_msdu: VecDeque::new(),
+            repeats: narf_wireless::reorder::Repeats::default(),
             rx_fragments: fragment::Cache::default(),
             demuxed: VecDeque::new(),
             epoch: 0,

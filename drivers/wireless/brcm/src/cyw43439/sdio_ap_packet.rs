@@ -6,6 +6,10 @@
 //! All readiness/response/FIFO waits remain outside that fixed scope.
 use super::*;
 use crate::brcmfmac::ap_scope::Capture;
+/// Whole 512-byte F2 blocks of one AP COMMAND: room for the longest data frame
+/// and for the longest control message.
+const MAX_EXTENT: usize = 2048;
+const _: () = assert!(16 + crate::brcmfmac::vif_demux::TX_FRAME_MAX <= MAX_EXTENT);
 struct Scope<'a>(&'a Capture);
 impl narf_drivers_sdio::pio::Publication for Scope<'_> {
     fn publish(&mut self, command: &mut dyn FnMut()) -> Result<(), narf_drivers_sdio::pio::Error> {
@@ -38,7 +42,7 @@ impl<F: SdioFunction> SdioTransport<F> {
         use super::super::sdpcm::{bcdc_flag, BcdcHeader, HwHeader, SwHeader};
         self.check_qualification()?;
         original.current().map_err(|_| TransportError::Denied)?;
-        if !(28..=1532).contains(&packet.len()) || packet.len() % 4 != 0 {
+        if !(28..=MAX_EXTENT).contains(&packet.len()) || packet.len() % 4 != 0 {
             return Err(TransportError::LengthOverflow);
         }
         let header = HwHeader::decode(packet).map_err(|_| TransportError::BadFraming)?;
@@ -102,7 +106,7 @@ impl<F: SdioFunction> SdioTransport<F> {
         // Linux-identical ordinary DATA batching (brcmf_sdio_txpkt_prep) nor
         // a physical-board measurement.
         let extent = logical.next_multiple_of(512);
-        if extent > 1536 {
+        if extent > MAX_EXTENT {
             return Err(TransportError::LengthOverflow);
         }
         let mut physical = zeroize::Zeroizing::new(alloc::vec![0; extent]);

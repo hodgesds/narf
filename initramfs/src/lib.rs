@@ -205,6 +205,9 @@ impl narf_filesystem::FsInstance for MountProxy {
     fn fs_type(&self) -> &str {
         self.fs.fs_type()
     }
+    fn inode_identity(&self) -> usize {
+        self.fs.inode_identity()
+    }
 }
 
 /// Stage::Early `initramfs-stage` initcall reports whether

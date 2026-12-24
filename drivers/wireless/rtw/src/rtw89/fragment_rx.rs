@@ -75,8 +75,7 @@ impl Plain {
             8 if bytes[1] & 3 == 2 && bytes[16] & 1 == 0 && bytes[16..22] != [0; 6] => 24,
             0x88 if bytes[1] & 3 == 2
                 && bytes.len() >= 26
-                && bytes[24] & 0xf8 == 0
-                && bytes[25] == 0
+                && bytes[24] & 0x88 == 0
                 && bytes[16] & 1 == 0
                 && bytes[16..22] != [0; 6] =>
             {

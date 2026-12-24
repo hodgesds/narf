@@ -333,14 +333,6 @@ impl Native {
             if !peer.admission_same(admission) {
                 return Err(power::Error::Terminal);
             }
-            if !native.station_runtime.backlog.is_empty()
-                || native
-                    .receive
-                    .pending(&mut native.io)
-                    .map_err(|_| power::Error::Access)?
-            {
-                return Err(power::Error::Busy);
-            }
             Ok(Binding {
                 device: native.authority,
                 qualification,
@@ -353,10 +345,9 @@ impl Native {
         &mut self,
         part: &Part,
         bytes: &[u8],
-        quiet: bool,
         issued: bool,
     ) -> Result<(), crate::rtw89::packet_core::Error> {
-        // Preserve the inner unpublished Busy separately from current-cap errors.
+        // Keep a refusal of this part apart from current-cap errors.
         self.with_ordinary_current(|native| {
             Ok((|| {
                 if issued {
@@ -379,15 +370,6 @@ impl Native {
                     || native.sleep_reset.is_some()
                 {
                     return Err(crate::rtw89::packet_core::Error::Access);
-                }
-                if quiet
-                    && (!native.station_runtime.backlog.is_empty()
-                        || native
-                            .receive
-                            .pending(&mut native.io)
-                            .map_err(|_| crate::rtw89::packet_core::Error::Access)?)
-                {
-                    return Err(crate::rtw89::packet_core::Error::Busy);
                 }
                 Ok(())
             })())

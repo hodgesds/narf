@@ -56,10 +56,13 @@ use crate::{FsError, FsInstance, HeldInode, ModuleMountPins};
 /// `Arc`'s strong count.
 pub struct SuperActive {
     identity: usize,
+    /// [`FsInstance::inode_identity`].
+    inodes: usize,
     /// The registration of the block device it is on (`s_bdev`), when it was
     /// mounted from one.
     device: IrqSafeSpinLock<Option<DevId>>,
-    /// The files on it that are written to or run.
+    /// The files on it that are written to or run, shared with whoever shows the
+    /// same inodes.
     write_counts: Arc<WriteCounts>,
     /// `None` only once the shutdown has taken it.
     inner: Option<Shutdown>,
@@ -111,6 +114,22 @@ impl fmt::Debug for SuperActive {
 static ACTIVE: IrqSafeSpinLock<BTreeMap<usize, Weak<SuperActive>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
+/// The counts of each set of inodes that a live [`SuperActive`] shows, by
+/// [`FsInstance::inode_identity`].
+static WRITE_COUNTS: IrqSafeSpinLock<BTreeMap<usize, Weak<WriteCounts>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+fn write_counts_of(inodes: usize) -> Arc<WriteCounts> {
+    let mut counts = WRITE_COUNTS.lock();
+    if let Some(known) = counts.get(&inodes).and_then(Weak::upgrade) {
+        return known;
+    }
+    counts.retain(|_, counts| counts.strong_count() != 0);
+    let new = Arc::new(WriteCounts::new());
+    counts.insert(inodes, Arc::downgrade(&new));
+    new
+}
+
 /// Take an active reference on `fs`'s superblock: the existing one's, or a
 /// new one holding `module_pins` (`sget` + `grab_super`, or a fresh
 /// superblock).
@@ -119,14 +138,16 @@ pub(crate) fn activate(
     module_pins: Option<Arc<ModuleMountPins>>,
 ) -> Arc<SuperActive> {
     let identity = fs.backing_identity();
+    let inodes = fs.inode_identity();
     let mut live = ACTIVE.lock();
     if let Some(active) = live.get(&identity).and_then(Weak::upgrade) {
         return active;
     }
     let active = Arc::new(SuperActive {
         identity,
+        inodes,
         device: IrqSafeSpinLock::new(None),
-        write_counts: Arc::new(WriteCounts::new()),
+        write_counts: write_counts_of(inodes),
         inner: Some(Shutdown {
             fs: Arc::clone(fs),
             _module_pins: module_pins,
@@ -192,6 +213,12 @@ impl SuperActive {
         if id.is_some() {
             *self.device.lock() = id;
         }
+    }
+
+    /// What the [`InodeKey`](crate::InodeKey)s of its inodes are unique in
+    /// ([`FsInstance::inode_identity`]), for as long as this is held.
+    pub fn inode_identity(&self) -> usize {
+        self.inodes
     }
 
     pub(crate) fn write_counts(&self) -> &Arc<WriteCounts> {

@@ -259,11 +259,21 @@ impl<E: KeyEntropy> SuspendService<E> {
     /// current (use [`Self::rotate_epoch`]) and refuses — leaving no
     /// epoch behind — without seed-grade entropy.
     pub fn create_epoch(&mut self) -> Result<u64, ServiceError> {
+        self.create_epoch_at(self.next_epoch())
+    }
+
+    /// [`Self::create_epoch`] with the number an anchor's monotonic counter
+    /// gave ([`KeyCustodyAnchor::advance_epoch`]), so that a resume can tell
+    /// the newest image from an older one. `EpochInUse` for a number at or
+    /// below a retained epoch's.
+    pub fn create_epoch_at(&mut self, epoch: u64) -> Result<u64, ServiceError> {
         if self.store.current_epoch().is_some() {
             return Err(ServiceError::EpochIsCurrent);
         }
+        if epoch < self.next_epoch() {
+            return Err(ServiceError::EpochInUse);
+        }
         let sms = self.mint_sms()?;
-        let epoch = self.next_epoch();
         self.store.insert(EpochCustody {
             epoch,
             sms,

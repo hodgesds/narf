@@ -383,10 +383,15 @@ Host-to-host XDomain runs inside the CM task under the XDomain `_OSC`
 grant: the engine probes each depth-1 router (a peer host) by UUID
 exchange, fetches and validates its property block (fail-closed: strict
 per-message lengths, bounded block size, root/directory structure and
-payload bounds all checked before any state is taken from it), and
+payload bounds all checked before any state is taken from it; directories
+nest at most 8 deep, as in `tb_property_parse_dir`, and entries that share
+directories or data have the block read for 65536 dwords at most), and
 answers inbound requests from the same rules — an unknown destination
 UUID draws an error response, an out-of-range properties offset draws
-silence, and malformed frames are dropped. A peer whose generation
+silence, and malformed frames are dropped. UUIDs are on the wire in the
+byte order of `UUID_INIT` (the first three fields big-endian), and a UUID
+answer ends with the route it was asked by, which a peer may leave out.
+A peer whose generation
 advances restarts its ThunderboltIP session; a properties-changed
 notification at the same generation revalidates the view without
 dropping the session. Peer errors are absorbed into per-peer state and

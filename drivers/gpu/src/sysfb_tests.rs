@@ -288,7 +288,9 @@ mod live {
     }
 
     fn open(index: u32) -> Option<Arc<dyn FileOps>> {
-        crate::drm_devfs_bridge::DriDir.lookup(&format!("card{index}"))
+        crate::drm_devfs_bridge::DriDir
+            .lookup(&format!("card{index}"))
+            .and_then(crate::drm_devfs_bridge::open_node)
     }
 
     fn ioctl<T>(file: &Arc<dyn FileOps>, cmd: u32, arg: &mut T) -> Result<u64, FsError> {

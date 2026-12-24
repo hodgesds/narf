@@ -363,8 +363,7 @@ of one fed in pieces (`crypto_ahash_init`, `_update`, `_final`; a clone is
 
 ```rust
 impl HashTfm {
-    // None: no HashStream for this hash, digest() only
-    pub fn stream(&self) -> Option<Result<HashStream, CryptoError>>;
+    pub fn stream(&self) -> Result<HashStream, CryptoError>;   // NoKey as digest()
 }
 impl HashStream {                              // Clone; wiped on drop
     pub fn update(&mut self, data: &[u8]);
@@ -372,8 +371,10 @@ impl HashStream {                              // Clone; wiped on drop
 }
 ```
 
-MD5, SHA-1, SHA-2, the HMACs over them and `cmac(aes)` have a stream. It runs
-the library code of the hash, whichever driver the handle selected.
+Every hash and MAC that can be registered has a stream. It runs the library
+code of the hash, and for `cmac`, `xcbc` and `cbcmac` the best cipher of the
+name inside, whichever driver the handle selected. A new hash name gets its
+vectors in `testmgr` and its stream in `stream.rs` together.
 
 Each `alloc_*` has an `alloc_*_driver(driver)` twin that names one
 implementation. The kinds follow Linux's types (`ahash`, `skcipher`,

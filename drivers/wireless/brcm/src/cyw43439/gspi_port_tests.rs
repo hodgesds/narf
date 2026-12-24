@@ -271,6 +271,36 @@ kernel_test_in!(
     smoke_f2_irq_ack_and_drain_multiple
 );
 
+/// A full MTU behind two VLAN tags, and the longest packet the status word can
+/// name, are read whole and the session goes on.
+fn smoke_f2_receives_every_length_the_status_names() -> TestResult {
+    for len in [12 + 6 + 14 + 8 + 1500, 0x7ff_usize] {
+        let mut packet = alloc::vec![0x5a_u8; (len + 3) & !3];
+        packet[..2].copy_from_slice(&(len as u16).to_le_bytes());
+        packet[2..4].copy_from_slice(&(!(len as u16)).to_le_bytes());
+        let status = (0x100 | ((len as u32) << 9)).to_le_bytes().to_vec();
+        let (mut port, _) = packets(&[
+            Ok(alloc::vec![0x20, 0, 0, 0]),
+            Ok(Vec::new()),
+            Ok(status),
+            Ok(packet.clone()),
+            Ok(alloc::vec![0; 4]),
+        ]);
+        let mut buffer = alloc::vec![0; 2048];
+        if port.receive_packet_inner(&mut buffer) != Ok(len)
+            || buffer[..len] != packet[..len]
+            || port.receive_packet_inner(&mut buffer) != Ok(0)
+        {
+            return TestResult::Fail("a long packet was refused or ended the session");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/host_ports",
+    smoke_f2_receives_every_length_the_status_names
+);
+
 fn smoke_f2_bad_length_abort_and_no_replay() -> TestResult {
     let (mut port, model) = packets(&[
         Ok(alloc::vec![0x20, 0, 0, 0]),

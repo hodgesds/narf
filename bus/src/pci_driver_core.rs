@@ -62,7 +62,9 @@ impl From<ProbeError> for PciOpError {
     fn from(e: ProbeError) -> Self {
         match e {
             ProbeError::NoMemory => PciOpError::NoMemory,
-            ProbeError::BadDevice | ProbeError::NotForThisDriver => PciOpError::NoDevice,
+            ProbeError::BadDevice | ProbeError::NotForThisDriver | ProbeError::NotDriven(_) => {
+                PciOpError::NoDevice
+            }
             ProbeError::Other(_) => PciOpError::Io,
         }
     }
@@ -396,6 +398,7 @@ pub(crate) fn attach_with(
     candidates.sort_by_key(|m| core::cmp::Reverse(m.kind.specificity()));
     let mut tried: Vec<(&'static str, usize)> = Vec::new();
     crate::device_link::pci_fixup_final(d);
+    crate::driver_match::clear_probe_failure(d.addr);
     let mut last = ProbeError::NotForThisDriver;
     for m in candidates {
         let key = (m.name, m.probe as usize);
@@ -417,6 +420,7 @@ pub(crate) fn attach_with(
             }
             Err(ProbeError::NotForThisDriver) => continue,
             Err(e) => {
+                crate::driver_match::record_probe_failure(d, e);
                 last = e;
                 break;
             }

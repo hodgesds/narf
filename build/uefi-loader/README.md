@@ -30,6 +30,8 @@ runs, so the relocation preserves the handoff contract.
 
 The linked loader is intentionally unbootable until
 `packaging/bind-aarch64-uefi.py` replaces its retained digest placeholder with
-the BLAKE2b-512 digest of the exact kernel ELF. The loader verifies that digest
-before parsing or loading any segment. Signing the bound PE/COFF image therefore
-extends UEFI Secure Boot authentication through the non-PE kernel payload.
+the BLAKE2b-512 digest of the exact kernel ELF. The loader hashes the file as it
+copies it into place, checks that the headers it planned the load with are the
+hashed ones, and refuses any other digest before ExitBootServices. A refusal, for
+this or any other reason, gives every page back to the firmware. Signing the bound PE/COFF image therefore extends
+UEFI Secure Boot authentication through the non-PE kernel payload.
