@@ -349,15 +349,21 @@ measured busy frequency; `cpuinfo_transition_latency` is `-1` (unknown).
 policy reads empty and refuses stores with EINVAL.
 
 **What Intel's HWP tells the scheduler** (`power/src/hybrid_capacity.rs`, Linux
-`drivers/cpufreq/intel_pstate.c`). Once every online CPU has its HWP policy, one
-task ranks them by their highest performance, from `_CPC` or, without one or
-when it says 255, from `IA32_HWP_CAPABILITIES`. If the values differ, asym
-packing is turned on (`sched_set_itmt_support`). On a hybrid part whose cores
-have one thread each, the same HWP values become the CPUs' capacities instead
-(`hybrid_init_cpu_capacity_scaling`), with `no_turbo` the guaranteed ones, and
-each CPU's frequency is measured against its own highest one
-(`arch_set_cpu_capacity`). `intel_pstate=no_cas` on the command line keeps the
-ranking. Not here: the energy model (`hybrid_register_perf_domain`) and the HWP
+`drivers/cpufreq/intel_pstate.c`). Once every online CPU has its HWP policy or
+has failed to set one up, one task ranks those that have one by their highest
+performance, from `_CPC` or, without one or when it says 255, from
+`IA32_HWP_CAPABILITIES`. A line in the log counts the others. If the values
+differ, asym packing is turned on (`sched_set_itmt_support`). On a hybrid part
+whose cores have one thread each, the same HWP values become the CPUs'
+capacities instead (`hybrid_init_cpu_capacity_scaling`), with `no_turbo` the
+guaranteed ones, and each CPU's frequency is measured against its own highest
+one (`arch_set_cpu_capacity`). `intel_pstate=no_cas` on the command line keeps
+the ranking. When a CPU comes online or the machine wakes up from sleep, the
+CPU's governor worker turns HWP on again, reads what the CPU reaches now, moves
+the policy's limits to that and writes the request
+(`intel_pstate_hwp_reenable`). Then, and when a CPU goes offline or `no_turbo`
+changes, the capacities of all CPUs are told anew (`hybrid_update_capacity`).
+Not here: the energy model (`hybrid_register_perf_domain`) and the HWP
 notification interrupt, after which Linux reads the capabilities again.
 
 On `amd-pstate-epp` the files are those of Linux's `setpolicy` driver

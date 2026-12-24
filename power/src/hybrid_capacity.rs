@@ -10,8 +10,8 @@
 // Modified for NARF, 2026-12-24. intel_pstate_set_itmt_prio,
 // hwp_get_cpu_scaling, hybrid_init_cpu_capacity_scaling,
 // hybrid_update_cpu_capacity_scaling and hybrid_get_capacity_perf are adapted
-// from that file. They run once when every CPU has its policy, instead of CPU
-// by CPU.
+// from that file. The ranking runs once when every CPU has its policy, instead
+// of CPU by CPU.
 
 //! What Intel's HWP tells the scheduler about the cores of a machine: which
 //! ones are the better ones (ITMT), or, on a hybrid part without SMT, how much
@@ -27,9 +27,13 @@
 //! does not do that with SMT, "because the capacity of SMT threads is not
 //! deterministic even approximately". `intel_pstate=no_cas` keeps the ranking.
 //!
+//! A CPU that comes online or back from a system sleep reads its capabilities
+//! again, and one that goes offline is left out: then the capacities are told
+//! anew (`hybrid_update_capacity`, `intel_pstate_hwp_offline`).
+//!
 //! LINUX-GAP: the energy model that `hybrid_register_perf_domain` adds is not
 //! here (NARF has none), and neither is the HWP interrupt, after which Linux
-//! reads the capabilities again (`hybrid_update_capacity`).
+//! reads the capabilities again (`intel_pstate_notify_work`).
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -37,6 +41,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_arch::x86_64::msr::rdmsr_safe_on_cpu;
 use narf_lib::percpu::{cpu_type, CpuType, MAX_CPUS};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cpufreq_extra::PerfCaps;
 
@@ -60,11 +65,41 @@ pub(crate) struct HwpPerf {
     pub(crate) guaranteed: u8,
 }
 
+/// What is known of the online CPUs.
+#[derive(Debug, Default)]
+pub(crate) struct HwpCpus {
+    /// By CPU, those with an HWP policy.
+    pub(crate) perfs: Vec<HwpPerf>,
+    /// CPUs that do not have one yet.
+    pub(crate) awaited: u32,
+    /// CPUs that will not get one: its setup failed, or nobody tried. In Linux
+    /// they have no `all_cpu_data`.
+    pub(crate) left_out: u32,
+}
+
+impl HwpCpus {
+    /// `awaited`: the CPU is yet to set up its policy.
+    pub(crate) fn add(&mut self, hwp: HwpPerf, awaited: bool) {
+        if awaited {
+            self.awaited += 1;
+        } else if hwp.highest == 0 {
+            self.left_out += 1;
+        } else {
+            self.perfs.push(hwp);
+        }
+    }
+}
+
 /// `cpu->pstate.max_pstate_physical`: the performance at which MPERF counts.
 static BASE_PERF: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// `hybrid_max_perf_cpu` is set: the scheduler knows the CPUs' capacities.
 static CAPACITIES: AtomicBool = AtomicBool::new(false);
+/// `hybrid_capacity_lock`: who tells the scheduler reads what the CPUs reach
+/// under it, so that the last one to tell has read the last state.
+static LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+/// A CPU has gone offline since the scheduler was told.
+static STALE: AtomicBool = AtomicBool::new(false);
 
 /// `intel_hybrid_scaling_factor`, by model of family 6.
 fn hybrid_scaling_factor(family: u32, model: u32) -> Option<u32> {
@@ -129,20 +164,27 @@ fn capacities_forbidden(cmdline: &str) -> bool {
         .any(|word| word == "intel_pstate=no_cas")
 }
 
-/// A CPU has its HWP policy. Once all have one, rank them, in a task of its own
-/// (`sched_itmt_work`): that asks the firmware and every CPU.
+/// A CPU has its HWP policy, or will not get one. Once that is known of all, rank
+/// them, in a task of its own (`sched_itmt_work`): that asks the firmware and
+/// every CPU.
 pub(crate) fn cpu_online() {
-    let Some(cpus) = crate::cpufreq::hwp_perfs() else {
-        return;
-    };
-    if !STARTED.swap(true, Ordering::AcqRel) {
+    let cpus = crate::cpufreq::hwp_cpus();
+    if cpus.awaited == 0 && !cpus.perfs.is_empty() && !STARTED.swap(true, Ordering::AcqRel) {
         narf_scheduler::spawn(async move { rank(&cpus) });
     }
 }
 
 /// `intel_pstate_set_itmt_prio` for each CPU, and
 /// `hybrid_init_cpu_capacity_scaling`.
-fn rank(cpus: &[HwpPerf]) {
+fn rank(cpus: &HwpCpus) {
+    if cpus.left_out != 0 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  cpufreq: {} CPUs without an HWP policy are not ranked",
+            cpus.left_out
+        );
+    }
+    let cpus = &cpus.perfs;
     let caps = crate::cpufreq_extra::cpc_perf_caps_by_msr();
     let caps_of = |cpu: u32| {
         caps.iter()
@@ -180,7 +222,7 @@ fn rank(cpus: &[HwpPerf]) {
     let by_capacity = hwp_is_hybrid && !smt && !capacities_forbidden(narf_boot::cmdline());
     let how = if by_capacity {
         CAPACITIES.store(true, Ordering::Release);
-        tell_capacities(cpus);
+        refresh();
         "by capacity"
     } else if highest > lowest {
         narf_scheduler::sched_set_itmt_support();
@@ -194,46 +236,54 @@ fn rank(cpus: &[HwpPerf]) {
     );
 }
 
-/// `no_turbo` has changed, and with it what the CPUs reach
-/// (`intel_pstate_update_limits_for_all`).
-pub(crate) fn turbo_changed() {
+/// What a CPU reaches has changed, or which CPUs there are
+/// (`__hybrid_refresh_cpu_capacity_scaling`). Nothing to do where capacities are
+/// not used. Not under the lock of the CPUs' policies.
+pub(crate) fn refresh() {
     if !CAPACITIES.load(Ordering::Acquire) {
         return;
     }
-    if let Some(cpus) = crate::cpufreq::hwp_perfs() {
-        tell_capacities(&cpus);
+    let _lock = LOCK.lock();
+    STALE.store(false, Ordering::Release);
+    let cpus = crate::cpufreq::hwp_cpus();
+    tell_capacities(&cpus.perfs, crate::cpufreq_boost::no_turbo());
+}
+
+/// A CPU goes offline. Callable from anywhere: the next governor tick of another
+/// CPU does the work.
+pub(crate) fn note_offline() {
+    STALE.store(true, Ordering::Release);
+}
+
+/// [`refresh`] if a CPU went offline.
+pub(crate) fn refresh_if_stale() {
+    if STALE.load(Ordering::Relaxed) {
+        refresh();
     }
 }
 
 /// `hybrid_update_cpu_capacity_scaling`.
-fn tell_capacities(cpus: &[HwpPerf]) {
+fn tell_capacities(cpus: &[HwpPerf], no_turbo: bool) {
     use narf_scheduler::cpu_capacity::{rebuild_sched_domains, set_cpu_capacity};
-    let no_turbo = crate::cpufreq_boost::no_turbo();
     let most = cpus.iter().map(|hwp| capacity_perf(hwp, no_turbo)).max();
     let most = most.unwrap_or(0);
-    for hwp in cpus {
-        let base = BASE_PERF.get(hwp.cpu as usize);
-        let base = base.map_or(0, |base| base.load(Ordering::Relaxed));
-        // `hybrid_clear_cpu_capacity`, when no CPU reports any performance.
-        let (perf, most, base) = match most {
-            0 => (1, 1, 1),
-            _ => (capacity_perf(hwp, no_turbo), most, base),
+    let mut known = cpus.iter().peekable();
+    for cpu in 0..narf_lib::smp::cpu_count().min(MAX_CPUS as u32) {
+        let (perf, of, ratio) = match known.next_if(|hwp| hwp.cpu == cpu) {
+            Some(hwp) if most != 0 => {
+                let perf = capacity_perf(hwp, no_turbo);
+                let base = BASE_PERF[cpu as usize].load(Ordering::Relaxed);
+                (perf, most, (perf << 10).checked_div(base))
+            }
+            // `hybrid_clear_cpu_capacity`: no CPU reports any performance.
+            Some(_) => (1, 1, Some(1 << 10)),
+            // It went offline, or has no policy.
+            None => (1, 1, None),
         };
-        set_cpu_capacity(hwp.cpu, u64::from(perf), u64::from(most));
-        crate::freq_invariance::set_cpu_ratio(hwp.cpu as usize, (perf << 10).checked_div(base));
+        set_cpu_capacity(cpu, u64::from(perf), u64::from(of));
+        crate::freq_invariance::set_cpu_ratio(cpu as usize, ratio);
     }
     rebuild_sched_domains();
-}
-
-/// The HWP capabilities of `slots`, by CPU, if every CPU has some.
-pub(crate) fn all_perfs(slots: impl Iterator<Item = HwpPerf>, into: &mut Vec<HwpPerf>) -> bool {
-    for hwp in slots {
-        if hwp.highest == 0 {
-            return false;
-        }
-        into.push(hwp);
-    }
-    !into.is_empty()
 }
 
 #[cfg(feature = "kernel-test")]
@@ -287,12 +337,14 @@ mod tests {
         if capacity_perf(&hwp, false) != 62 || capacity_perf(&hwp, true) != 40 {
             return TestResult::Fail("without turbo a CPU reaches its guaranteed performance");
         }
-        let mut cpus = Vec::new();
-        let unknown = HwpPerf { highest: 0, ..hwp };
-        if all_perfs([hwp, unknown].into_iter(), &mut cpus)
-            || all_perfs([].into_iter(), &mut Vec::new())
-        {
-            return TestResult::Fail("the CPUs were ranked before all of them have a policy");
+        // One is not ready yet, and one will never be.
+        let mut cpus = HwpCpus::default();
+        let without = HwpPerf { highest: 0, ..hwp };
+        cpus.add(hwp, false);
+        cpus.add(without, true);
+        cpus.add(without, false);
+        if (cpus.awaited, cpus.left_out) != (1, 1) || cpus.perfs != [hwp] {
+            return TestResult::Fail("a CPU whose HWP setup failed holds up the others");
         }
         if !capacities_forbidden("quiet intel_pstate=no_cas")
             || capacities_forbidden("intel_pstate=active")

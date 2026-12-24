@@ -433,7 +433,8 @@ pub fn store_no_turbo(data: &[u8]) -> Result<(), FsError> {
         }
     }
     drop(guard);
-    crate::hybrid_capacity::turbo_changed();
+    // Its second half: what the CPUs reach has changed.
+    crate::hybrid_capacity::refresh();
     Ok(())
 }
 
