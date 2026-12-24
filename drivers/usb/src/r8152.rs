@@ -7494,7 +7494,7 @@ pub fn suspended_hub_ports(controller: u8) -> Vec<(u8, u8)> {
 /// edge stay suspended.
 pub async fn wake_suspended_ports(xhci_dev: &crate::xhci::Xhci) {
     for (hub_slot, port) in suspended_hub_ports(xhci_dev.id()) {
-        if crate::attach::hub_port_suspend_change(xhci_dev, hub_slot, port).await == Some(true) {
+        if crate::attach::parked_port_woke(xhci_dev, hub_slot, port).await {
             let _ = resume_r8152_port(xhci_dev, hub_slot, port).await;
         }
     }

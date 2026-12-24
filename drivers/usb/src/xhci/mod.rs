@@ -125,6 +125,7 @@ pub mod op;
 pub mod probe;
 pub mod scratchpad;
 mod sleep;
+pub(crate) use sleep::User;
 pub mod slot;
 pub mod streams;
 pub mod transfer_ring;
@@ -1111,6 +1112,19 @@ pub(crate) fn endpoint_context_params_ss(
     Some(params)
 }
 
+/// Zero every entry of a stopped event ring. An entry that stays has the
+/// cycle bit of an earlier lap, and would pass for a new event.
+fn clear_event_ring(ring: &DmaBuffer) {
+    let base = ring.cpu_mut_ptr::<u32>();
+    for word in 0..ER_SEG_TRBS * 4 {
+        // SAFETY: `word` is inside the ring page, which the controller does
+        // not write while it is halted.
+        unsafe { core::ptr::write_volatile(base.add(word), 0) };
+    }
+    ring.sync(0, ER_SEG_TRBS * 16);
+    device_dma_barrier();
+}
+
 impl core::fmt::Debug for Xhci {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Xhci")
@@ -1243,6 +1257,8 @@ impl Xhci {
             mmio.write32(op_off + OP_CRCR + 4, (cmd_phys >> 32) as u32);
         }
 
+        self.reset_event_ring();
+
         // Re-program IR0.
         let er_phys = self.event_ring.dma_addr().raw();
         let erst_phys = self._erst.dma_addr().raw();
@@ -1260,13 +1276,9 @@ impl Xhci {
             mmio.write32(ir0 + IR_IMAN, IMAN_IP | IMAN_IE);
         }
 
-        // Reset producer/consumer cursors. Post-HCRST the controller's
-        // internal dequeue + cycle state for both rings is reset to the
-        // values we just programmed (CRCR.RCS=1, ERDP=ring_base with
-        // CCS=1), so we mirror that here.
+        // Post-HCRST the controller starts the command ring over at the
+        // values we just programmed (CRCR.RCS=1), so we mirror that here.
         self.reset_command_ring();
-        *self.er_ccs.lock() = 1;
-        *self.er_dequeue.lock() = 0;
 
         // Drain any queued events — they're stale (controller-reset
         // wiped its internal state).
@@ -1324,6 +1336,18 @@ impl Xhci {
         }
         self.cmd_ring.sync(0, words * 4);
         device_dma_barrier();
+    }
+
+    /// Empty the event ring of a halted controller and start over at its
+    /// first entry with cycle 1 (Linux `xhci_resume`, after its reset). The
+    /// caller points ERDP there.
+    fn reset_event_ring(&self) {
+        let mut dequeue = self.er_dequeue.lock();
+        let mut cycle = self.er_ccs.lock();
+        clear_event_ring(&self.event_ring);
+        *dequeue = 0;
+        *cycle = 1;
+        self.er_unpublished.store(0, Ordering::Release);
     }
 
     /// Whether the controller has signalled an internal error
@@ -2751,15 +2775,18 @@ impl Xhci {
     }
 
     /// Resume a suspended root port: USB2 ports take resume
-    /// signalling (PLS=Resume for 20 ms, USB 2.0 §7.1.7.6)
+    /// signalling (PLS=Resume for 40 ms, USB 2.0 §7.1.7.6)
     /// then U0; USB3 links go straight to U0. Polls for
-    /// PED+U0 within 50 ms. Idempotent: a port not in U3
+    /// PED+U0 within 50 ms. A port that its device wakes is
+    /// finished the same way. Idempotent: any other port
     /// reports success without a write.
     pub async fn root_port_resume(&self, port: u8) -> bool {
         let Some(v) = self.portsc(port) else {
             return false;
         };
-        if !op::port_is_suspended(v) {
+        if !op::port_is_suspended(v)
+            && op::PortLinkState::from_portsc(v) != Some(op::PortLinkState::Resume)
+        {
             return true;
         }
         let usb3 = self.port_protocols[port as usize] == 3;
@@ -2769,15 +2796,15 @@ impl Xhci {
                 // SAFETY: identity-mapped MMIO; range checked.
                 unsafe { self.mmio.write32(off, write) };
             }
-            Self::settle(20).await;
+            // USB_RESUME_TIMEOUT.
+            Self::settle(40).await;
         }
-        // Re-read: PLS may have moved to Resume/U0 already.
+        // The host ends the signalling: a USB 2 port stays in Resume until
+        // software moves it to U0.
         if let Some(cur) = self.portsc(port) {
-            if op::port_is_suspended(cur) {
-                if let Some(write) = op::port_resume_write_value(cur, usb3, false) {
-                    // SAFETY: identity-mapped MMIO; range checked.
-                    unsafe { self.mmio.write32(off, write) };
-                }
+            if let Some(write) = op::port_resume_write_value(cur, usb3, false) {
+                // SAFETY: identity-mapped MMIO; range checked.
+                unsafe { self.mmio.write32(off, write) };
             }
         }
         let deadline = narf_time::Deadline::after_ms(50);
@@ -8430,20 +8457,21 @@ fn register_pm(
     device: &BusDevice,
     cap: &Cap<BusDeviceCap, Write>,
 ) {
-    let pm = Arc::new(sleep::ControllerPm {
-        xhci: controller.clone(),
-        device: *device,
-    });
+    let pm = |pci| {
+        Arc::new(sleep::ControllerPm {
+            xhci: controller.clone(),
+            device: *device,
+            pci,
+        })
+    };
     if matches!(device.kind, BusKind::Pcie { .. }) {
         let pci = narf_power::pci_pm::PciDevPm::new(*cap, *device);
-        if sleep::Quirks::of(device.id.vendor, device.id.device).no_d3cold {
-            pci.set_d3cold_allowed(false);
-        }
         // A function without PME cannot wake; that is no error.
         let _ = narf_bus::wakeup::device_set_wakeup_enable(cap, device, true);
+        let pm = pm(Some(pci.clone()));
         narf_power::pci_pm::register_pci_driver_pm(name, pci, pm);
     } else {
-        narf_power::device_pm::register_device_pm_ops(name, pm);
+        narf_power::device_pm::register_device_pm_ops(name, pm(None));
     }
 }
 

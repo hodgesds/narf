@@ -15,7 +15,8 @@
 //! 5. Thaw the devices to write the image, sealed under a TPM-enrolled
 //!    slot.
 //! 6. Run the devices' poweroff callbacks and power down; or, by
-//!    `/sys/power/disk`, suspend to RAM with the image on disk (`suspend`),
+//!    `/sys/power/disk`, suspend with the image on disk (`suspend`, with the
+//!    async bracket prepared again for that state),
 //!    or read the image back and restore it at once (`test_resume`).
 //!
 //! The restored image comes back through step 4. It runs the restore
@@ -196,16 +197,36 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
         freezer::thaw_processes();
         return Err(HibernateError::Freeze(e));
     }
-    let transition = system_pm::prepare_async_system_pm_for(SystemSleepState::S4).await;
-    let result = if transition.succeeded() {
+    let mut hooks = Some(system_pm::prepare_async_system_pm_for(SystemSleepState::S4).await);
+    let result = if hooks.as_ref().is_some_and(|hooks| hooks.succeeded()) {
         match freezer::wait_for_aml().await {
-            Ok(()) => snapshot_and_write(cap, &file, tpm.as_ref()),
+            Ok(()) => {
+                let ended = snapshot_and_write(&file, tpm.as_ref());
+                match ended {
+                    Ok(Snapshotted::Restored) => Ok(()),
+                    Ok(Snapshotted::Written(secondary)) => {
+                        // `create_image` brought the other CPUs back after
+                        // the snapshot. NARF keeps them stopped for the
+                        // write, so they come back here.
+                        secondary.restart();
+                        let enter = || suspend_devices(cap);
+                        match suspend_after_image(&mut hooks, mem_sleep_target(), enter).await {
+                            // `goto exit`: `swsusp_unmark`, below.
+                            Ok(()) => Ok(()),
+                            Err(e) => power_down_instead(e, &file, tpm.as_ref()),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(HibernateError::Freeze(e)),
         }
     } else {
         Err(HibernateError::Devices)
     };
-    let _ = transition.resume().await;
+    if let Some(hooks) = hooks {
+        let _ = hooks.resume().await;
+    }
     freezer::thaw_kernel_threads();
     freezer::thaw_processes();
     if result.is_ok() {
@@ -231,14 +252,23 @@ pub(crate) fn unmark(store: &dyn ImageStore, tpm: Option<&TpmAnchor>) -> Result<
     }
 }
 
-/// `hibernation_snapshot` + `swsusp_write` + `power_down`. Returns only in
-/// the restored image (`Ok`) or when the hibernation failed (`Err`), with
-/// the devices running again either way.
+/// Where [`snapshot_and_write`] ended.
+#[derive(Debug)]
+enum Snapshotted {
+    /// In the restored image, with every CPU back.
+    Restored,
+    /// In `HIBERNATION_SUSPEND` mode, with the image on disk and these CPUs
+    /// stopped. The caller suspends the machine.
+    Written(Secondary),
+}
+
+/// `hibernation_snapshot` + `swsusp_write` + `power_down`. Returns with the
+/// devices running again: in the restored image, for the suspend of
+/// `HIBERNATION_SUSPEND`, or when the hibernation failed (`Err`).
 fn snapshot_and_write(
-    cap: &Cap<Power, Invoke>,
     file: &image_file::ImageFile,
     tpm: Option<&TpmAnchor>,
-) -> Result<(), HibernateError> {
+) -> Result<Snapshotted, HibernateError> {
     let mut prealloc = snapshot::preallocate().map_err(HibernateError::Snapshot)?;
     let _transition = device_pm::TransitionTask::enter();
     // `platform_begin` (`acpi_hibernation_begin`): with the ACPI platform
@@ -315,7 +345,7 @@ fn snapshot_and_write(
             drop(prealloc);
             secondary.restart();
             let _ = device_pm::restore_all_devices();
-            return Ok(());
+            return Ok(Snapshotted::Restored);
         }
         Ok(Captured::Snapshot(snapshot)) => snapshot,
         Err(e) => {
@@ -348,51 +378,48 @@ fn snapshot_and_write(
         return Err(e);
     }
     drop(prealloc);
-    let mut mode = mode;
-    let mut secondary = Some(secondary);
     match mode {
         // hibernate(): `snapshot_test` instead of `power_down()`.
-        crate::system::HibernationMode::TestResume => {
-            if let Some(secondary) = secondary.take() {
-                return test_resume(file, tpm, secondary);
-            }
-        }
-        // power_down(): `suspend_devices_and_enter(mem_sleep_current)` with
-        // the image on disk. Linux's `create_image` brought the secondary
-        // CPUs back after the snapshot; NARF keeps them stopped for the
-        // write, so they come back here, as an ordinary suspend has them.
-        crate::system::HibernationMode::Suspend => {
-            if let Some(secondary) = secondary.take() {
-                secondary.restart();
-            }
-            match suspend_after_image(cap) {
-                // `goto exit`: `swsusp_unmark`, which `hibernate` does for
-                // an `Ok` that is not the restored image.
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    // `hibernation_mode = hibernation_ops ? PLATFORM :
-                    // SHUTDOWN`, which stays the mode, and on to the
-                    // power-down with the valid image on disk.
-                    mode = if crate::system::hibernation_platform_available() {
-                        crate::system::HibernationMode::Platform
-                    } else {
-                        crate::system::HibernationMode::Shutdown
-                    };
-                    let _ = crate::system::set_hibernation_mode(mode);
-                    narf_console::write_str(&alloc::format!(
-                        "  hibernate: suspend after the image failed ({e:?}); powering down ({})\n",
-                        mode.label()
-                    ));
-                    // The power-down expects the boot CPU alone, as above.
-                    // Without a way to stop the others it still powers
-                    // down (`kernel_power_off` takes them down itself).
-                    secondary = Secondary::stop().ok();
-                }
-            }
-        }
-        _ => {}
+        crate::system::HibernationMode::TestResume => test_resume(file, tpm, secondary),
+        crate::system::HibernationMode::Suspend => Ok(Snapshotted::Written(secondary)),
+        _ => power_down(mode, Some(secondary), file, tpm),
     }
-    // `power_down()`. HIBERNATION_SHUTDOWN is `kernel_power_off`: the thawed
+}
+
+/// `power_down()` for a suspend after the image that failed:
+/// `hibernation_mode = hibernation_ops ? PLATFORM : SHUTDOWN`, which stays the
+/// mode, and on to the power-down with the valid image on disk.
+fn power_down_instead(
+    error: suspend::SuspendError,
+    file: &image_file::ImageFile,
+    tpm: Option<&TpmAnchor>,
+) -> Result<(), HibernateError> {
+    let mode = if crate::system::hibernation_platform_available() {
+        crate::system::HibernationMode::Platform
+    } else {
+        crate::system::HibernationMode::Shutdown
+    };
+    let _ = crate::system::set_hibernation_mode(mode);
+    narf_console::write_str(&alloc::format!(
+        "  hibernate: suspend after the image failed ({error:?}); powering down ({})\n",
+        mode.label()
+    ));
+    // The power-down expects the boot CPU alone. Without a way to stop the
+    // others it still powers down (`kernel_power_off` takes them down itself).
+    power_down(mode, Secondary::stop().ok(), file, tpm)
+}
+
+/// `power_down()` with the image on disk. Returns only when a device rolls the
+/// hibernation back, with `secondary` running again. The caller names what it
+/// would have returned otherwise.
+fn power_down<T>(
+    mode: crate::system::HibernationMode,
+    secondary: Option<Secondary>,
+    file: &image_file::ImageFile,
+    tpm: Option<&TpmAnchor>,
+) -> Result<T, HibernateError> {
+    let _transition = device_pm::TransitionTask::enter();
+    // HIBERNATION_SHUTDOWN is `kernel_power_off`: the thawed
     // devices get their shutdown callbacks (`device_shutdown`), never
     // their poweroff ones. HIBERNATION_PLATFORM's `hibernation_platform_enter`
     // runs `dpm_suspend_start(PMSG_HIBERNATE)` + `dpm_suspend_end` first; on
@@ -423,24 +450,53 @@ fn snapshot_and_write(
     crate::system::hibernation_power_down(mode)
 }
 
+/// The state that `HIBERNATION_SUSPEND` enters (`mem_sleep_current`), or
+/// `None` when the platform does not offer it (`sleep_state_supported`).
+fn mem_sleep_target() -> Option<SystemSleepState> {
+    let state = crate::mem_sleep::current();
+    state.supported().then_some(match state {
+        crate::mem_sleep::MemSleep::S2idle => SystemSleepState::S0Idle,
+        crate::mem_sleep::MemSleep::Deep => SystemSleepState::S3,
+    })
+}
+
 /// `power_down()`'s `HIBERNATION_SUSPEND` arm:
 /// `suspend_devices_and_enter(mem_sleep_current)`, `-ENOSYS`
-/// (`NotImplemented`) when the platform does not offer that state
-/// (`sleep_state_supported`). Runs inside the hibernation's claim on the
-/// sleep transition with the tasks still frozen, as Linux's does.
-fn suspend_after_image(cap: &Cap<Power, Invoke>) -> Result<(), suspend::SuspendError> {
-    let state = crate::mem_sleep::current();
-    let result = if !state.supported() {
-        Err(suspend::SuspendError::NotImplemented)
+/// (`NotImplemented`) without a `target`. Runs inside the hibernation's claim
+/// on the sleep transition with the tasks still frozen, as Linux's does.
+///
+/// The devices run again after the thaw, but `hooks`, the asynchronous half of
+/// the drivers, are prepared for S4. They resume, and prepare for `target`
+/// around `enter`. After a success none is left prepared. After a failure they
+/// are prepared for S4 again, for the power-down.
+async fn suspend_after_image(
+    hooks: &mut Option<system_pm::AsyncSystemPmTransition>,
+    target: Option<SystemSleepState>,
+    enter: impl FnOnce() -> Result<(), suspend::SuspendError>,
+) -> Result<(), suspend::SuspendError> {
+    let target = target.ok_or(suspend::SuspendError::NotImplemented)?;
+    if let Some(s4) = hooks.take() {
+        let _ = s4.resume().await;
+    }
+    let sleep = system_pm::prepare_async_system_pm_for(target).await;
+    let result = if sleep.succeeded() {
+        enter()
     } else {
-        match state {
-            crate::mem_sleep::MemSleep::S2idle => {
-                crate::s2idle::s2idle_devices_and_enter_claimed(cap)
-            }
-            crate::mem_sleep::MemSleep::Deep => {
-                crate::suspend::suspend_devices_and_enter_claimed(cap)
-            }
-        }
+        crate::suspend_stats::prepare_failed(&sleep);
+        Err(suspend::SuspendError::Aborted)
+    };
+    let _ = sleep.resume().await;
+    if result.is_err() {
+        *hooks = Some(system_pm::prepare_async_system_pm_for(SystemSleepState::S4).await);
+    }
+    result
+}
+
+/// The synchronous part of [`suspend_after_image`].
+fn suspend_devices(cap: &Cap<Power, Invoke>) -> Result<(), suspend::SuspendError> {
+    let result = match crate::mem_sleep::current() {
+        crate::mem_sleep::MemSleep::S2idle => crate::s2idle::s2idle_devices_and_enter_claimed(cap),
+        crate::mem_sleep::MemSleep::Deep => crate::suspend::suspend_devices_and_enter_claimed(cap),
     };
     // The suspend cores end at Idle; the hibernation still holds the
     // transition until its claim drops.
@@ -459,7 +515,7 @@ fn test_resume(
     file: &image_file::ImageFile,
     tpm: Option<&TpmAnchor>,
     secondary: Secondary,
-) -> Result<(), HibernateError> {
+) -> Result<Snapshotted, HibernateError> {
     let skip = resume_from(&file.device, file.resume_offset(), true);
     narf_console::write_str(&alloc::format!(
         "  hibernate: test_resume did not restore the image: {skip:?}\n"
@@ -822,3 +878,6 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
     loader.abandon();
     ResumeSkip::Arch(e)
 }
+
+#[cfg(feature = "kernel-test")]
+mod hybrid_tests;

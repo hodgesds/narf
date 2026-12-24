@@ -304,9 +304,15 @@ pub struct PortWalk {
     pub powered: u64,
     /// Ports reporting `C_PORT_OVER_CURRENT`.
     pub over_current: u64,
+    /// Connected ports that are on.
+    pub enabled: u64,
     /// Connected ports that went off since the last walk. The device there
-    /// was replaced, or lost its power in a system sleep.
+    /// was replaced, or lost its power.
     pub dropped: u64,
+    /// Connected ports that are on after a new connection. A USB 3 port turns
+    /// itself on, so the device there may be another one, or need a new
+    /// address.
+    pub reconnected: u64,
 }
 
 /// Port change bits (status word bits 16..) the walk acknowledges, with
@@ -1124,9 +1130,13 @@ impl UsbHub {
             }
             if (s as u16) & PSTAT_CONNECTION != 0 {
                 walk.connected.push(p);
-                // hub_port_connect_change, port_event: C_PORT_CONNECTION or
-                // C_PORT_ENABLE matters only on a port that is not enabled.
-                if (s as u16) & PSTAT_ENABLE == 0 && s & (3 << 16) != 0 {
+                // hub_port_connect_change, port_event.
+                if (s as u16) & PSTAT_ENABLE != 0 {
+                    walk.enabled |= bit;
+                    if s & (1 << 16) != 0 {
+                        walk.reconnected |= bit;
+                    }
+                } else if s & (3 << 16) != 0 {
                     walk.dropped |= bit;
                 }
             }

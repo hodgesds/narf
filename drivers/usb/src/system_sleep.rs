@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux sources for this file:
-// - drivers/usb/core/driver.c (GPL-2.0): usb_suspend, usb_resume.
+// - drivers/usb/core/driver.c (GPL-2.0): usb_suspend, choose_wakeup,
+//   usb_resume.
 // - drivers/usb/core/hub.c (GPL-2.0): usb_port_suspend, usb_port_resume,
 //   finish_port_resume.
-// - drivers/hid/usbhid/hid-core.c (GPL-2.0): keyboards wake by default.
 // Linux kernel credits: see LICENSES.md.
 
 //! System sleep of the USB buses: suspend-to-idle and S3.
 //!
 //! This runs once every class driver has prepared, and undoes itself before
 //! the first one resumes. Each xHCI controller is held first, so that its
-//! supervisor and the drivers start nothing new. Then the keyboards may
-//! wake the system, and the bus goes down (`xhci::sleep`). The controllers
-//! themselves follow in the device phase.
+//! supervisor, its disks and the drivers start nothing new. Then the devices
+//! whose `power/wakeup` allows it may wake the system, and the bus goes down
+//! (`xhci::sleep`). The controllers themselves follow in the device phase.
 //!
 //! Hibernation leaves the buses up, because the image may go to a USB disk.
 
@@ -26,10 +26,10 @@ use narf_power::device_pm::DevicePmError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
 
 use crate::attach::HUBS;
-use crate::control;
 use crate::hub::UsbHub;
-use crate::xhci::{self, Xhci};
-use crate::{hid, usb_power};
+use crate::usb_power::Sleeper;
+use crate::xhci::{self, PortSpeed, Xhci};
+use crate::{attach, control, msc, usb_power};
 
 /// `USB_RESUME_TIMEOUT` and TRSMRCY: a hub port signals the resume, then
 /// the device has time to recover (`usb_port_resume`).
@@ -40,8 +40,8 @@ const PORT_SUSPEND_MS: u64 = 10;
 /// What wakes the system on one controller.
 #[derive(Debug, Default)]
 struct Armed {
-    /// Slots with DEVICE_REMOTE_WAKEUP set.
-    devices: Vec<u8>,
+    /// The devices with remote wakeup set.
+    devices: Vec<Sleeper>,
     /// Hub ports with PORT_SUSPEND set, in the order they went down.
     ports: Vec<(u8, u8)>,
 }
@@ -68,31 +68,61 @@ fn hub(xhci: &Xhci, slot: u8) -> Option<UsbHub> {
     hubs.iter().find(|h| h.hub.slot_id == slot).map(|h| h.hub)
 }
 
-/// `usb_enable_remote_wakeup` for every device that wakes by default: the
-/// boot keyboards (`usbhid_start`). Many hubs pass a wakeup on only from a
-/// suspended port, so the ports above such a device suspend too.
-async fn arm(xhci: &Xhci) -> Armed {
-    let mut armed = Armed::default();
-    for slot in hid::boot_keyboard_slots(xhci.id()) {
-        if !usb_power::can_wakeup(xhci.id(), slot) {
-            continue;
+/// `usb_enable_remote_wakeup` and `usb_disable_remote_wakeup`. Whether the
+/// device took it.
+async fn set_remote_wakeup(xhci: &Xhci, device: &Sleeper, on: bool) -> bool {
+    let setup = control::remote_wakeup(device.super_speed, on);
+    xhci.control_out(
+        device.slot,
+        setup.bm_request_type,
+        setup.b_request,
+        setup.w_value,
+        setup.w_index,
+        &[],
+    )
+    .await
+    .is_ok()
+}
+
+/// `choose_wakeup`: a device that runtime PM has suspended sleeps with the
+/// remote wakeup that its driver wanted then. It resumes, so that [`arm`] can
+/// follow its `power/wakeup`. A driver that parked such a device takes it up
+/// again after the sleep (`attach::parked_port_woke`).
+async fn resume_idle_devices(xhci: &Xhci) {
+    for device in usb_power::suspended_devices(xhci.id()) {
+        match device.hub_port {
+            Some((hub, port)) => attach::resume_port(xhci, hub, port).await,
+            None => {
+                if xhci.root_port_resume(device.root_port).await {
+                    usb_power::note_root_port_suspend(xhci.id(), device.root_port, false);
+                }
+            }
         }
-        let setup = control::set_feature_device_remote_wakeup();
-        let sent = xhci.control_out(
-            slot,
-            setup.bm_request_type,
-            setup.b_request,
-            setup.w_value,
-            setup.w_index,
-            &[],
-        );
-        // A device that refuses does not prevent the suspend.
-        if sent.await.is_ok() {
-            armed.devices.push(slot);
+        narf_time::sleep_ms(PORT_RESUME_MS).await;
+        if device.remote_wakeup {
+            // One that is gone is found after the sleep.
+            set_remote_wakeup(xhci, &device, false).await;
         }
     }
-    for (slot, port) in ports_above(&armed.devices, |s| usb_power::hub_port_of(xhci.id(), s)) {
-        let Some(hub) = hub(xhci, slot) else {
+}
+
+/// `usb_port_suspend` for every device whose `power/wakeup` allows it to wake
+/// the system. Many hubs pass a wakeup on only from a suspended port, so the
+/// ports above such a device suspend too.
+async fn arm(xhci: &Xhci) -> Armed {
+    let mut armed = Armed::default();
+    for device in usb_power::wakeup_devices(xhci.id()) {
+        // A device that refuses does not prevent the suspend.
+        if set_remote_wakeup(xhci, &device, true).await {
+            armed.devices.push(device);
+        }
+    }
+    let slots: Vec<u8> = armed.devices.iter().map(|d| d.slot).collect();
+    for (slot, port) in ports_above(&slots, |s| usb_power::hub_port_of(xhci.id(), s)) {
+        // LINUX-GAP: a SuperSpeed hub's port would go to U3 on its own.
+        let Some(hub) = hub(xhci, slot)
+            .filter(|hub| !matches!(hub.speed, PortSpeed::Super | PortSpeed::SuperPlus))
+        else {
             continue;
         };
         if hub.port_suspend(xhci, port).await.is_ok() {
@@ -107,24 +137,17 @@ async fn arm(xhci: &Xhci) -> Armed {
 async fn disarm(xhci: &Xhci, armed: &Armed) {
     for &(slot, port) in armed.ports.iter().rev() {
         if let Some(hub) = hub(xhci, slot) {
+            if attach::hub_port_suspend_change(xhci, slot, port).await == Some(true) {
+                usb_power::hub_port_woke(xhci.id(), slot, port);
+            }
             if hub.port_resume(xhci, port).await.is_ok() {
                 narf_time::sleep_ms(PORT_RESUME_MS).await;
             }
         }
     }
-    for &slot in &armed.devices {
-        let setup = control::clear_feature_device_remote_wakeup();
+    for device in &armed.devices {
         // The supervisor finds out if the device is gone.
-        let _ = xhci
-            .control_out(
-                slot,
-                setup.bm_request_type,
-                setup.b_request,
-                setup.w_value,
-                setup.w_index,
-                &[],
-            )
-            .await;
+        set_remote_wakeup(xhci, device, false).await;
     }
 }
 
@@ -134,6 +157,8 @@ async fn suspend(xhci: &Xhci) -> Result<Armed, DevicePmError> {
         Armed::default()
     } else {
         let _user = xhci.sleep_user();
+        resume_idle_devices(xhci).await;
+        msc::flush_for_sleep(xhci.id());
         arm(xhci).await
     };
     if let Err(error) = xhci.suspend_bus().await {
@@ -150,7 +175,7 @@ async fn resume(xhci: &Xhci, armed: &Armed) {
     } else {
         // The slots are gone with the reset. The class drivers resume next
         // and must not use them.
-        crate::attach::detach_all_bindings(xhci.id());
+        attach::detach_all_bindings(xhci.id());
     }
     // hub_activate(HUB_RESUME) looks at every port of every hub.
     for hub in HUBS.of(xhci.id()).lock().iter_mut() {

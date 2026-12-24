@@ -52,3 +52,28 @@ kernel_test_in!(
     "drivers/usb/xhci",
     smoke_xhci_canonical_cursor_wraps_at_link
 );
+
+/// A controller starts its event ring over after a reset. Entries of an
+/// earlier lap have the cycle bit that the first lap expects, so none may
+/// stay.
+fn smoke_xhci_reset_empties_the_event_ring() -> TestResult {
+    let Ok(ring) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+        return TestResult::Skip("no DMA memory");
+    };
+    let base = ring.cpu_mut_ptr::<u32>();
+    let words = ER_SEG_TRBS * 4;
+    for word in 0..words {
+        // SAFETY: inside the page this test allocated.
+        unsafe { base.add(word).write_volatile(u32::MAX) };
+    }
+    clear_event_ring(&ring);
+    let left = (0..words).any(|word| {
+        // SAFETY: as above.
+        unsafe { base.add(word).read_volatile() != 0 }
+    });
+    if left {
+        return TestResult::Fail("an old event survived the reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/xhci", smoke_xhci_reset_empties_the_event_ring);

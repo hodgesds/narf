@@ -42,7 +42,7 @@
 //!   - `WINDOWS_CONFIG_REQ_SIZE`: the first configuration request asks
 //!     for 255 bytes (`usb_get_configuration`).
 //!   - `IGNORE_REMOTE_WAKEUP`: the device is never asked to wake the host
-//!     (`usb_power::can_wakeup`).
+//!     (`usb_power::wakeup_devices`).
 //!   - `DEVICE_QUALIFIER` / `CONFIG_INTF_STRINGS`: they stop reads NARF
 //!     never makes (the qualifier in `check_highspeed`, configuration
 //!     and interface strings).

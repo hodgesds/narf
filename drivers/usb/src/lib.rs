@@ -542,6 +542,23 @@ async fn wake_suspended_nic_ports(controller: &xhci::Xhci) {
     cdc_ecm::wake_suspended_ports(controller).await;
 }
 
+/// [`usbdev::still_there`] for the device at `route` below `root_port`, with
+/// the reports of the others delivered meanwhile.
+async fn device_stays(
+    controller: &xhci::Xhci,
+    root_port: u8,
+    route: u32,
+    reconnected: bool,
+) -> bool {
+    let Some(slot) = controller.slot_for_route(root_port, route) else {
+        return false;
+    };
+    enumeration_wait::run(usbdev::still_there(controller, slot, reconnected), || {
+        pump_bound_devices(controller);
+    })
+    .await
+}
+
 /// Retry interval for a controller reset that could not run.
 const RECOVERY_RETRY_NS: u64 = 100_000_000;
 
@@ -626,7 +643,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             let hubs = HUBS.of(c.id());
             // Waits here through a system suspend, which waits for this
             // cycle to end first.
-            let working = c.begin_hub_work().await;
+            let working = c.begin_work().await;
             let slept = c.take_port_check();
             // Kicks and port events this cycle's wait looks past: any that
             // land while the cycle runs end that wait at once.
@@ -674,9 +691,13 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // Acknowledge every root port's change bits (Linux: the hub
             // driver's ClearPortFeature(C_*) → `xhci_clear_port_change_bit`)
             // so the next change raises a new Port Status Change Event.
+            let mut reconnected_root: u128 = 0;
             for p in 1..=c.max_ports() {
                 let acked = c.ack_root_port_changes(p);
                 usb_port::note_root_changes(c, p, acked);
+                if acked & xhci::op::PORTSC_CSC != 0 {
+                    reconnected_root |= 1u128 << (p as u32 & 127);
+                }
             }
             let mut connected_root: alloc::vec::Vec<u8> =
                 c.connected_ports().iter().map(|(p, _)| *p).collect();
@@ -697,9 +718,14 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 while mask != 0 {
                     let p = mask.trailing_zeros() as u8;
                     mask &= mask - 1;
-                    // hub_activate(HUB_RESUME): a device that is not
-                    // enabled after a sleep has to be found again.
-                    if !connected_root.contains(&p) || (slept && c.root_port_dropped(p)) {
+                    // hub_port_connect_change, and hub_activate(HUB_RESUME)
+                    // after a sleep: a device that is off, or no longer the
+                    // one that was enumerated, has to be found again.
+                    let reconnected = reconnected_root & (1u128 << (p as u32 & 127)) != 0;
+                    let stays = connected_root.contains(&p)
+                        && (!(slept || reconnected)
+                            || c.root_port_enabled(p) && device_stays(c, p, 0, reconnected).await);
+                    if !stays {
                         gone.push(p);
                     }
                 }
@@ -932,9 +958,17 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     while scan != 0 {
                         let dp = scan.trailing_zeros() as u8;
                         scan &= scan - 1;
-                        if !connected.contains(&dp) || walk.dropped & (1u64 << dp) != 0 {
-                            let child_route =
-                                xhci::Topology::for_downstream(*route, *tier, dp).route_string;
+                        let dpb = 1u64 << (dp as u32 & 63);
+                        let child_route =
+                            xhci::Topology::for_downstream(*route, *tier, dp).route_string;
+                        let reconnected = walk.reconnected & dpb != 0;
+                        // As for a root port.
+                        let stays = connected.contains(&dp)
+                            && walk.dropped & dpb == 0
+                            && (!(slept || reconnected)
+                                || walk.enabled & dpb != 0
+                                    && device_stays(c, *root_port, child_route, reconnected).await);
+                        if !stays {
                             if let Some(slot) = c.slot_for_route(*root_port, child_route) {
                                 attach::detach_slot(c, slot).await;
                             }
@@ -1142,7 +1176,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             loop {
                 let deadline = supervisor_wait::next_deadline(narf_time::monotonic_ns(), &needs);
                 let woke = supervisor_wait::park(c, seen_kicks, deadline).await;
-                let _working = c.begin_hub_work().await;
+                let _working = c.begin_work().await;
                 seen_kicks = c.supervisor_kicks();
                 pump_bound_devices(c);
                 // A hub's status-change transfer completed: walk its

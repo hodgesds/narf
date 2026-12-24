@@ -18,7 +18,7 @@ use crate::{
     amdgpu_dcn_hubp::Hubp,
 };
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, Write};
 use narf_filesystem::FsError;
@@ -40,12 +40,15 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 const OFF: u8 = 0;
 /// Commits reach the hardware.
 const RUNNING: u8 = 1;
-/// A GPU reset or a system suspend has the hardware. Commits are accepted and
-/// wait for its end.
+/// A GPU reset has the hardware. Commits are accepted and wait for its end.
 const PAUSED: u8 = 2;
 static STATE: AtomicU8 = AtomicU8::new(OFF);
+/// A system suspend has the display. Kept apart from [`STATE`], since a reset
+/// may begin behind the suspend, and neither may end the other's pause.
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// Whether commits reach the hardware.
 fn running() -> bool {
-    STATE.load(Ordering::Acquire) == RUNNING
+    STATE.load(Ordering::Acquire) == RUNNING && !SUSPENDED.load(Ordering::Acquire)
 }
 #[derive(Clone, Copy, Debug)]
 struct Meta {
@@ -533,24 +536,25 @@ impl Drop for Suspended {
         if let Some(clock) = CLOCK.lock().as_mut() {
             clock.stale = true;
         }
-        resume();
+        SUSPENDED.store(false, Ordering::Release);
+        kick();
     }
 }
 /// `dm_suspend` for the inherited mode: the last flip has landed, no commit
 /// reaches the hardware, and the pipe is blank. The link and the panel stay as
 /// firmware set them. `None` without a running display. A pipe that does not go
-/// dark fails the suspend, and the display goes on.
+/// dark fails the suspend, and the display goes on. A GPU reset that begins
+/// meanwhile keeps the pipe, and the caller finds out by its rings.
 pub(crate) async fn suspend() -> Result<Option<Suspended>, Error> {
-    if STATE
-        .compare_exchange(RUNNING, PAUSED, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    if !running() {
         return Ok(None);
     }
+    SUSPENDED.store(true, Ordering::Release);
     let suspended = Suspended(());
     // The worker finishes the commit it has begun.
     let mut owner = OWNER.lock().await;
-    if let Some(display) = owner.current.as_mut() {
+    let ours = STATE.load(Ordering::Acquire) == RUNNING;
+    if let Some(display) = owner.current.as_mut().filter(|_| ours) {
         // The resume lights the pipe again, or leaves a dark display dark.
         let released = MAILBOX.lock().put_back(None);
         release(released);

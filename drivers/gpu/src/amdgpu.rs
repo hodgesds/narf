@@ -3193,7 +3193,7 @@ impl AmdGpu {
     /// headers); only the window differs.
     pub fn mp1_mailbox_base(&self) -> Option<u32> {
         // Discrete SMU11 has its own message map and owner. Never hand its
-        // register window to the APU PowerUp/PowerDownGfx helpers.
+        // register window to the APU message helpers.
         if self.chip.family == Family::Navi4 {
             return None;
         }
@@ -3985,9 +3985,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     }
     // Register against the device PM registry. AMDGPU suspend
     // saves the current Mode so set_mode can re-program it on
-    // resume; full S3 also needs PSP TMR teardown + SMU
-    // PowerDownGfx, which the current scaffold doesn't do —
-    // registered as best-effort.
+    // resume; full S3 also needs PSP TMR teardown, which the
+    // current scaffold doesn't do — registered as best-effort.
     narf_power::device_pm::register_device_pm_hibernation(
         "amdgpu",
         amdgpu_suspend_handler,
@@ -4135,44 +4134,31 @@ fn amdgpu_suspend_handler() -> Result<(), narf_power::device_pm::DeviceSuspendEr
         return Err(narf_power::device_pm::DeviceSuspendError::Busy);
     }
     PM_SUSPENDED.store(true, core::sync::atomic::Ordering::Release);
-    // 1. Snapshot the current Mode so resume re-programs it.
+    // Snapshot the current Mode so resume re-programs it.
     let mode = with_controller(|d| d.current_mode());
     if let Some(Some(m)) = mode {
         *SAVED_MODE.lock() = Some(m);
     }
-    // 2. Tell the SMU to power-gate GFX (PPSMC_MSG_PowerDownGfx, whose
-    //    return value is not used).
+    // The SMU gets no message, as from Linux on an APU: it powers GFX down
+    // by itself.
     //
-    //    The PSP TMR is intentionally NOT torn down here: it
-    //    survives S3, and tearing it down would force a full
-    //    PSP-firmware-reload on resume (which needs the cap we
-    //    haven't stashed). Modern AMI BIOSes preserve TMR across
-    //    S3 so this is the right shape for the bring-up targets.
-    let _ = with_controller(|d| {
-        // PMFW 13.0.4 has no such message: 0x15 is SetSoftMinVcn there.
-        if d.chip.family == Family::Phoenix {
-            return;
-        }
-        let mp1_base = match d.mp1_mailbox_base() {
-            Some(b) => b,
-            None => return,
-        };
-        let mut adapter = SmuRegsAdapter { regs: &d.regs };
-        let _ = crate::amdgpu_smu::send_message_void(
-            &mut adapter,
-            mp1_base,
-            crate::amdgpu_smu::PPSMC_MSG_POWER_DOWN_GFX,
-            0,
-        );
-    });
+    // The PSP TMR is intentionally NOT torn down here: it
+    // survives S3, and tearing it down would force a full
+    // PSP-firmware-reload on resume (which needs the cap we
+    // haven't stashed). Modern AMI BIOSes preserve TMR across
+    // S3 so this is the right shape for the bring-up targets.
     Ok(())
 }
 
 /// `amdgpu_pmops_thaw`: a normal hibernation leaves the device frozen while
 /// its image is written. Only a thaw after a failed snapshot or write
-/// (`pm_hibernate_is_recovering`) resumes it.
+/// (`pm_hibernate_is_recovering`) resumes it, and one that a suspend follows
+/// (`pm_hibernation_mode_is_suspend`).
 fn amdgpu_thaw_handler() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    if !narf_power::device_pm::hibernate_is_recovering() {
+    use narf_power::system::{current_hibernation_mode, HibernationMode};
+    if !narf_power::device_pm::hibernate_is_recovering()
+        && current_hibernation_mode() != HibernationMode::Suspend
+    {
         return Ok(());
     }
     amdgpu_resume_handler()
@@ -4205,23 +4191,7 @@ fn amdgpu_resume_handler() -> Result<(), narf_power::device_pm::DeviceSuspendErr
         )
         .ok()
     });
-    // 2. Tell SMU to power-up GFX before DCN re-init touches
-    //    display clocks. Inverse of the PowerDownGfx above.
-    let _ = with_controller(|d| {
-        if d.chip.family == Family::Phoenix {
-            return None;
-        }
-        let mp1_base = d.mp1_mailbox_base()?;
-        let mut adapter = SmuRegsAdapter { regs: &d.regs };
-        crate::amdgpu_smu::send_message_void(
-            &mut adapter,
-            mp1_base,
-            crate::amdgpu_smu::PPSMC_MSG_POWER_UP_GFX,
-            0,
-        )
-        .ok()
-    });
-    // 3. Re-program the saved Mode. fw_loaded survived S3 (TMR
+    // 2. Re-program the saved Mode. fw_loaded survived S3 (TMR
     //    intact). Failures fall through — the next user-driven
     //    modeset re-tries.
     let saved = *SAVED_MODE.lock();

@@ -16833,6 +16833,8 @@ no APU hardware ran it.
 Suspend-to-idle leaves a natively driven Phoenix powered, as a Raphael without
 s0ix. Nothing runs on it meanwhile (`prepare_phoenix_idle`, the async phase
 `amdgpu-phoenix-graphics`):
+- a bring-up or reset that still runs ends first (`graphics_owner`), so that its
+  queues and its display are there to be stopped;
 - sink discovery is held back (`amdgpu_usbc::hold_scans`), and runs afresh after
   the resume;
 - `amdgpu_gfx11_submit::hold_for_suspend` waits for the jobs on both rings, 10 s
@@ -16843,7 +16845,9 @@ s0ix. Nothing runs on it meanwhile (`prepare_phoenix_idle`, the async phase
 - `amdgpu_phoenix_kms::suspend` stops the commits, lets the flip in flight land
   and blanks the pipe. Timing, link, panel power and backlight level stay. New
   commits wait in the mailbox. The vblank count goes on after the resume where
-  it was;
+  it was. The pause for a suspend and the pause for a GPU reset are apart
+  (`SUSPENDED`, `STATE`): commits reach the hardware when neither holds, and the
+  end of one leaves the other alone;
 - a delayed GFXOFF allow is delivered (`amdgpu_device_prepare`), so GFX powers
   itself down.
 
@@ -16853,6 +16857,9 @@ PM callbacks (`left_on`) touch nothing: no stream, no firmware, no PMFW message.
 They refuse only if a GPU reset began behind the held rings. The resume drops
 the state, which lets the jobs run, brings the picture back and looks for sinks.
 It runs also if another device refused the suspend.
+
+No PMFW gets a message to power GFX down or up around a suspend, on this chip or
+an older APU. Linux sends none: ids 0x14 and 0x15 are other messages there.
 
 LINUX-GAP: Linux takes its s0ix path on this chip (`amdgpu_acpi_is_s0ix_active`,
 `amdgpu_device_suspend` with `in_s0ix`): `dm_suspend` turns the panel off and
