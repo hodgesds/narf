@@ -2525,7 +2525,12 @@ pointers from the start dentry up to that root. `..` pops the chain
 and is a no-op at the pinned root; at a mount root it follows up to
 the mountpoint dentry (`MountLink.mountpoint`) and re-seeds the chain
 from the covering mount (`mount_by_id(parent)`), and past a detached
-mount root it is a no-op. Reaching a mountpoint dentry switches to
+mount root it is a no-op. It is one too at the root of the mount
+namespace and at a root that was it (`mnt_flags::PIVOTED`: made by
+`pivot_root`, or of the first process), wherever the pinned root is and
+whichever way the walk came. After a `..` the walk goes on to what is
+mounted on the directory it led to, as `step_into` does, and under
+`RESOLVE_NO_XDEV` neither may leave the mount. Reaching a mountpoint dentry switches to
 that mount's root (`mount_to_follow_down`). The attachment is identified by
 both the covering mount and the mountpoint dentry. After a pivot, a copy
 of the covered tmpfs reached under `put_old` therefore still exposes its
@@ -2662,9 +2667,9 @@ where nothing is mounted. `share_group(from, to)` is `do_set_group`.
   every mount but the root of what it got on the mount it is on. Binds, clones
   and further snapshots keep both, except that the root of a bind or clone is
   not `LOCKED`. A root that `pivot_root` installed is on what the old one was
-  on, so as on Linux it is `LOCKED` in a nested user namespace. LINUX-GAP: the
-  first mount of a table is on nothing and is not `LOCKED`; on Linux it is on
-  the rootfs, and is.
+  on, so as on Linux it is `LOCKED` in a nested user namespace. The first mount
+  of a table is on nothing here, but `LOCKED` as on Linux, where it is on the
+  rootfs.
   - `change_flags_at(path, recursive, change)` gives mounts new `MNT_*` flags.
     It is `OperationNotPermitted`, with nothing changed, where that would
     change a locked one (`mnt_flags::may_change`).
@@ -2673,13 +2678,21 @@ where nothing is mounted. `share_group(from, to)` is `do_set_group`.
   - `clone_mount_tree` that is not recursive is `InvalidData` where a mount at
     or below the source is `LOCKED` to it (`has_locked_children`), and a
     recursive one `OperationNotPermitted` where one is unbindable besides.
-  - `attach_old_root` moves the lock of the old root to the new one, and marks
+  - `attach_old_root` copies what is on the old root, not what it covers. It
+    moves the lock of the old root to the new one, and marks
     every entry that is not in the new root `mnt_flags::LEFT_BEHIND`: it is no
     mount of the namespace any more, nor of a snapshot of it. The mark is not
     shown to user space, and a bind or clone does not have it. LINUX-GAP: there,
     mounts outside the old root stay in the namespace. `leave_outside(root)`
     marks what is outside the root of the first process, as it is on no mount
     table on Linux.
+  - `namespace_root()` is the path of the root of the mount namespace, and
+    `namespace_root_mount()` the topmost mount there, which is what Linux finds
+    from `mnt_ns->root` by following down. It is `/`; `leave_outside` puts it at
+    the root of the first process, `attach_old_root` at the new root if the old
+    one was there, and a copy of the namespace has it in the same place.
+    `root_above(path)` is the deepest root, of now or before, that `path` begins
+    in: no `..` in a path that is worked out by name leads out of it.
   - `already_visible(fs_type, flags)` is `mnt_already_visible`, for a new mount
     of proc or sysfs. It skips what is `LEFT_BEHIND`. LINUX-GAP: the always
     empty directories, which may be covered, are known by their path.
@@ -4386,6 +4399,8 @@ over what the panic path reads (`console/` §3.2).
 `rcu_expedited` and `rcu_normal` (0644, `"%d\n"`, `kstrtoint(.., 0)` or
 `EINVAL`) are rcu §3.3's grace-period mode; `/sys/module/rcupdate/parameters/`
 mirrors them and `rcu_normal_after_boot` read-only.
+`/sys/module/rcutree/parameters/` shows and sets the parameters of rcu §3.7
+with the types, limits and modes of `kernel/rcu/tree.c`.
 `/sys/kernel/irq/<n>/` (`kernel/irq/irqdesc.c` `irq_attrs`: `per_cpu_count`,
 `chip_name`, `hwirq`, `type`, `wakeup`, `name`, `actions`) exists for each
 vector that has `/proc/irq/<n>/` and is added and removed with it, from

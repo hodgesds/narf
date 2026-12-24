@@ -673,6 +673,9 @@ struct LiveSubvol {
     flags: u64,
     /// Mounts currently rooted at this subvolume.
     mounts: usize,
+    /// The subvolume was deleted. Its blocks are free or somebody else's, so
+    /// what is still open in it has no tree to read or write any more.
+    dead: bool,
 }
 
 /// A live tree root pinned against reallocation while a lock-free reader
@@ -1055,13 +1058,31 @@ impl<B: BlockDevice> VolCore<B> {
         }
     }
 
+    /// `btrfs_get_free_objectid` for the root tree: an id above every one that
+    /// is on disk (`highest_on_disk`) and every one given or deleted since the
+    /// mount. It is never given again, so whatever is still open in a deleted
+    /// subvolume never means another one. `None` when there are no more.
+    pub(crate) fn take_subvol_id(&self, highest_on_disk: u64) -> Option<u64> {
+        use core::sync::atomic::Ordering;
+        self.subvol_id_max
+            .fetch_max(highest_on_disk, Ordering::AcqRel);
+        self.subvol_id_max
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |max| {
+                (max < format::LAST_FREE_OBJECTID).then(|| max + 1)
+            })
+            .ok()
+            .map(|max| max + 1)
+    }
+
+    /// Subvolume `id` is about to be deleted: its id stays taken.
+    pub(crate) fn retire_subvol_id(&self, id: u64) {
+        self.subvol_id_max
+            .fetch_max(id, core::sync::atomic::Ordering::AcqRel);
+    }
+
     /// Forget every generation issued for fs tree `tree` (subvolume
-    /// destruction). Tree ids are issued max+1 (`next_subvol_id`), so
-    /// a destroyed tree's id can be reissued to a later subvolume;
-    /// without this, the new tree's files could read the destroyed
-    /// tree's leftover values. Forgotten keys are reissued lazily
-    /// from the same never-repeating tick source, so a recycled tree
-    /// id starts from values no page was ever retained under.
+    /// destruction), with its orphans and directory counts. Its id is not
+    /// given to another subvolume ([`Self::take_subvol_id`]).
     pub(crate) fn prune_cache_generations(&self, tree: u64) {
         self.inode_tables
             .lock()
@@ -1648,10 +1669,9 @@ pub(crate) struct InodeTables {
 /// read of an inode, a content mutation, a create — draws a fresh
 /// core-wide tick. A generation therefore names one file *instance*
 /// at one mutation epoch: two different inodes (or two successive
-/// tenants of one recycled inode number, or of one recycled tree id)
-/// can never hold the same value, so a retained page's recorded
-/// generation can only ever match the file instance that published
-/// it. That uniqueness is what makes the generation half of the
+/// tenants of one recycled inode number) can never hold the same
+/// value, so a retained page's recorded generation can only ever
+/// match the file instance that published it. That uniqueness is what makes the generation half of the
 /// page cache's (identity, generation) guard sound even when an
 /// identity anchor's address is recycled.
 ///
@@ -1714,6 +1734,10 @@ pub struct VolCore<B: BlockDevice> {
     /// handed to a later one while the filesystem is mounted: a reader
     /// paused at a directory position is not given a different entry there.
     dir_index_cnt: IrqSafeSpinLock<BTreeMap<(u64, u64), u64>>,
+    /// The highest subvolume id that is or was in use since the mount
+    /// (`btrfs_root::free_objectid` of the root tree, less one); 0 until one
+    /// is asked for or deleted.
+    subvol_id_max: core::sync::atomic::AtomicU64,
     /// Source device passed first at mount. Retained for compatibility with
     /// single-device callers and tests; logical I/O routes through `devices`.
     pub device: Arc<B>,
@@ -4363,6 +4387,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             orphans_evicted: core::sync::atomic::AtomicU64::new(0),
             orphan_evict_failures: core::sync::atomic::AtomicU64::new(0),
             dir_index_cnt: IrqSafeSpinLock::new(BTreeMap::new()),
+            subvol_id_max: core::sync::atomic::AtomicU64::new(0),
             device: source_device,
             magic: superblock.magic,
             nodesize: superblock.nodesize,
@@ -4500,6 +4525,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     pub(crate) fn track_subvol(&self, id: u64, root: u64, level: u8, flags: u64) {
         let mut g = self.state.lock();
         match g.subvols.get_mut(&id) {
+            // Deleted while the lookup was under way.
+            Some(live) if live.dead => {}
             Some(live) => live.flags = flags,
             None => {
                 g.subvols.insert(
@@ -4509,10 +4536,38 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                         level,
                         flags,
                         mounts: 0,
+                        dead: false,
                     },
                 );
             }
         }
+    }
+
+    /// Whether subvolume `id` was deleted since the filesystem was mounted.
+    pub(crate) fn subvol_is_dead(&self, id: u64) -> bool {
+        self.state
+            .lock()
+            .subvols
+            .get(&id)
+            .is_some_and(|live| live.dead)
+    }
+
+    /// Subvolume `id` was deleted. No other gets its id
+    /// ([`VolCore::take_subvol_id`]), so the mark stays. A write that is waiting
+    /// for the running operation to end finds the tree read-only.
+    pub(crate) fn note_subvol_deleted(&self, id: u64) {
+        let mut g = self.state.lock();
+        // Also where nobody tracks it yet: a lookup under way may have read its
+        // root item already.
+        let live = g.subvols.entry(id).or_insert(LiveSubvol {
+            root: 0,
+            level: 0,
+            flags: 0,
+            mounts: 0,
+            dead: true,
+        });
+        live.dead = true;
+        live.flags |= format::ROOT_SUBVOL_RDONLY;
     }
 
     /// On-disk root-item flags of tracked subvolume `id`.
@@ -6615,6 +6670,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             level,
             flags,
             mounts: 0,
+            dead: false,
         });
         live.mounts += 1;
         view.fs_tree_id = id;
@@ -6642,6 +6698,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             level: new_fs_level,
             flags: 0,
             mounts: 0,
+            dead: false,
         });
         live.root = new_fs_root;
         live.level = new_fs_level;

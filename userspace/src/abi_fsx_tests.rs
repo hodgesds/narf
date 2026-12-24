@@ -4883,10 +4883,10 @@ fn smoke_abi_fsx_pivot_root_same_root_busy_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_pivot_root_same_root_busy_neg);
 
-// `path_pivot_root`'s topology arms: a new_root that is not a mountpoint
-// and a put_old that is not at or underneath new_root are both -EINVAL.
-// Both used to succeed, installing a root the runtime had not assembled
-// (or parking the old root where the post-pivot detach cannot reach it).
+// `path_pivot_root`'s topology arms: a new_root or a put_old on the mount of
+// the caller's root is -EBUSY, a plain directory included; a new_root that is
+// not a mountpoint and a put_old that is not at or underneath new_root are
+// both -EINVAL.
 fn smoke_abi_fsx_pivot_root_topology_einval_neg() -> TestResult {
     with_setup(|| {
         const CLONE_NEWNS: u64 = 0x0002_0000;
@@ -4900,8 +4900,7 @@ fn smoke_abi_fsx_pivot_root_topology_einval_neg() -> TestResult {
                 a3(AT_FDCWD, path.as_ptr() as u64, 0o755, 0),
             ) == Some(0)
         };
-        // A plain directory as new_root (put_old inside it, so only the
-        // mountpoint arm can refuse).
+        // A plain directory of the root mount as new_root.
         if !mkdir(b"/abi-pvr-plain\0") || !mkdir(b"/abi-pvr-plain/old\0") {
             return Err("setup mkdir of the plain new root failed");
         }
@@ -4913,8 +4912,8 @@ fn smoke_abi_fsx_pivot_root_topology_einval_neg() -> TestResult {
                 0,
             ),
         );
-        if plain != Some(EINVAL) {
-            return Err("pivot_root into a non-mountpoint must return -EINVAL");
+        if plain != Some(EBUSY) {
+            return Err("pivot_root into a directory of the root mount must return -EBUSY");
         }
         // A real mount as new_root, but put_old outside it.
         let margs = SyscallArgs {
@@ -4934,10 +4933,36 @@ fn smoke_abi_fsx_pivot_root_topology_einval_neg() -> TestResult {
                 0,
             ),
         );
+        // One outside it on a mount of its own, and a directory that is not a
+        // mountpoint on another mount than the root.
+        let other = SyscallArgs {
+            arg0: c"none".as_ptr() as u64,
+            arg1: c"/abi-pvr-outside".as_ptr() as u64,
+            arg2: c"tmpfs".as_ptr() as u64,
+            ..Default::default()
+        };
+        if call(Syscall::Mount.raw(), other) != Some(0) || !mkdir(b"/abi-pvr-topo/dir\0") {
+            return Err("setup mount/mkdir for the other -EINVAL arms failed");
+        }
+        let refused = [
+            (c"/abi-pvr-topo", c"/abi-pvr-outside"),
+            (c"/abi-pvr-topo/dir", c"/abi-pvr-topo/dir"),
+        ]
+        .map(|(new_root, put_old)| {
+            call(
+                Syscall::PivotRoot.raw(),
+                a2(new_root.as_ptr() as u64, put_old.as_ptr() as u64, 0),
+            )
+        });
         let root_unchanged = crate::handlers::root_dir_of(FAKE_TASK).is_none_or(|root| root == "/");
         crate::handlers::__test_root_dir_reset();
-        if outside != Some(EINVAL) {
-            return Err("pivot_root with put_old outside new_root must return -EINVAL");
+        if outside != Some(EBUSY) {
+            return Err("pivot_root with put_old on the root mount must return -EBUSY");
+        }
+        if refused != [Some(EINVAL); 2] {
+            return Err(
+                "pivot_root into a non-mountpoint, or with put_old outside new_root, must return -EINVAL",
+            );
         }
         if !root_unchanged {
             return Err("a refused pivot_root installed the new root anyway");

@@ -403,9 +403,10 @@ async fn rcu_reclaim_kthread(worker: usize) {
         })
         .await;
 
-        // `run_offloaded_reclaim_for` clears this queue's coalescing bit before it
-        // takes the list. A concurrent publisher therefore invokes the hook
-        // again, leaving this worker's work bit set for the next loop.
+        // `run_offloaded_reclaim_for` runs for a few milliseconds at most. It
+        // invokes the hook again if callbacks are left, and so does a publisher
+        // that comes while it runs, which leaves this worker's work bit set for
+        // the next loop.
         let _ = narf_rcu::run_offloaded_reclaim_for(worker);
         // Under sustained publication the work bit can stay set indefinitely.
         // Finish this poll so the CPU can report a real QSBR boundary between
