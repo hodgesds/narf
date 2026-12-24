@@ -2985,7 +2985,10 @@ pub(crate) mod tests {
             SourceStepOutcome::Advanced(SourceState::EprEntryPending) => {}
             _ => return Err("Enter should advance to EprEntryPending"),
         }
+        // What cable discovery reports for an EPR cable: EPR capable
+        // (`report_epr`) and rated 5 A (`report_current`).
         port.set_cable_epr_capability(true, true);
+        port.set_cable_current_cap_ma(narf_usbpd::tcpm::CABLE_CURRENT_5A_MA);
         match port.step(cap).map_err(|_| "pending step failed")? {
             SourceStepOutcome::EprModeEntered => {}
             _ => return Err("pending step should yield EprModeEntered"),
