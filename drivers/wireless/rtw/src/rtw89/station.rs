@@ -710,9 +710,9 @@ pub(super) struct State {
     security: Option<Security>,
     /// SAE exchange in progress (password element, scalars), boxed.
     sae: Option<Box<narf_wireless::sae::SaeSession>>,
-    /// The flag marks a frame that a Block Ack session has put in order. It
-    /// stays valid when that session ends, as in mac80211.
-    incoming: VecDeque<(Mpdu, bool)>,
+    /// Admitted frames in the order in which they go up. What a Block Ack
+    /// session has put in order stays here when that session ends.
+    incoming: VecDeque<Mpdu>,
     received: VecDeque<Vec<u8>>,
     /// Frames in flight, oldest first. More than one only for aggregated
     /// QoS DATA on an operational originator session.
@@ -760,6 +760,8 @@ pub(super) struct State {
     density: u8,
     /// BA CAM programming awaiting the async owner.
     ba_ops: VecDeque<BaOp>,
+    /// TIDs whose peer was told that it has no session (`unexpected_agg`).
+    unexpected: u16,
     /// Queued ADDBA responses / DELBAs.
     mgmt_out: VecDeque<Vec<u8>>,
     deadline: u64,
@@ -980,6 +982,7 @@ impl State {
             ampdu: false,
             density: 0,
             ba_ops: VecDeque::new(),
+            unexpected: 0,
             mgmt_out: VecDeque::new(),
             deadline: 0,
             last_peer: 0,
@@ -1768,15 +1771,55 @@ impl State {
         self.ampdu = false;
         self.ba = core::array::from_fn(|_| None);
         self.ba_ops.clear();
+        self.unexpected = 0;
         self.mgmt_out.clear();
+    }
+    /// A BlockAckReq or a Block Ack policy frame for a TID without a session:
+    /// one DELBA until a session starts (`ieee80211_rx_h_ctrl`,
+    /// `ieee80211_rx_reorder_ampdu`). Without room the peer's next one asks.
+    fn without_session(&mut self, peer: [u8; 6], tid: u8) {
+        let bit = 1u16 << (tid & 15);
+        let starting = self
+            .ba_ops
+            .iter()
+            .any(|op| matches!(op, BaOp::Start(request, _) if request.tid == tid));
+        if starting || self.unexpected & bit != 0 || !self.answer_room() {
+            return;
+        }
+        self.unexpected |= bit;
+        self.mgmt_out.push_back(super::block_ack::delba(
+            self.own,
+            peer,
+            tid,
+            super::block_ack::REASON_REQUIRE_SETUP,
+        ));
+    }
+    /// A fragment that is not the first ends its TID's session, so that the
+    /// next fragmented frame passes (`ieee80211_rx_reorder_ampdu`,
+    /// `ieee80211_iface_process_skb`). It is lost itself. The first fragment
+    /// keeps its place in the session's order.
+    fn fragment_ends_session(&mut self, peer: [u8; 6], tid: u8) {
+        if self
+            .ba
+            .get_mut(usize::from(tid))
+            .and_then(Option::take)
+            .is_some()
+        {
+            self.ba_ops.push_back(BaOp::Stop(tid));
+            self.mgmt_out.push_back(super::block_ack::delba(
+                self.own,
+                peer,
+                tid,
+                super::block_ack::REASON_REQUIRE_SETUP,
+            ));
+        }
     }
     /// The queue is full only while `receive_blocked` holds it. Drop the rest
     /// then: the peer controls how much arrives, and it retries what it needs
     /// an answer to.
-    fn queue_incoming(&mut self, frames: impl IntoIterator<Item = Mpdu>, ordered: bool) {
+    fn queue_incoming(&mut self, frames: impl IntoIterator<Item = Mpdu>) {
         let room = INCOMING_MAX.saturating_sub(self.incoming.len());
-        let frames = frames.into_iter().take(room);
-        self.incoming.extend(frames.map(|frame| (frame, ordered)));
+        self.incoming.extend(frames.into_iter().take(room));
     }
     /// Room for one more answer to the peer, which controls how many it asks for.
     fn answer_room(&self) -> bool {
@@ -1809,10 +1852,7 @@ impl State {
                     }
                     let (status, buf) = ba::decide(&request, self.ht, self.he);
                     if status == ba::STATUS_SUCCESS {
-                        let tid = usize::from(request.tid);
-                        if self.ba[tid].take().is_some() {
-                            self.ba_ops.push_back(BaOp::Stop(request.tid));
-                        }
+                        // In turn after what is already queued for the TID.
                         self.ba_ops.push_back(BaOp::Start(request, buf));
                     } else {
                         self.mgmt_out.push_back(ba::addba_response(
@@ -1821,6 +1861,7 @@ impl State {
                             &request,
                             status,
                             request.buf_size,
+                            self.he,
                         ));
                     }
                 }
@@ -1866,6 +1907,9 @@ impl State {
                     initiator: true,
                     ..
                 } => {
+                    // Also a session that is accepted and not programmed yet.
+                    self.ba_ops
+                        .retain(|op| !matches!(op, BaOp::Start(request, _) if request.tid == tid));
                     if self
                         .ba
                         .get_mut(usize::from(tid))
@@ -1883,7 +1927,9 @@ impl State {
             if let Some(session) = self.ba.get_mut(usize::from(tid)).and_then(Option::as_mut) {
                 session.last_ms = now;
                 let released = session.reorder.advance(ssn, now_ns).unwrap_or_default();
-                self.queue_incoming(released, true);
+                self.queue_incoming(released);
+            } else {
+                self.without_session(peer, tid);
             }
             return Ok(None);
         }
@@ -1902,8 +1948,11 @@ impl State {
                         .reorder
                         .push(sequence, now_ns, frame)
                         .unwrap_or_default();
-                    self.queue_incoming(released, true);
+                    self.queue_incoming(released);
                     return Ok(None);
+                }
+                if frame.bytes()[24] & 0x60 == 0x60 {
+                    self.without_session(peer, tid);
                 }
             }
         }
@@ -1932,7 +1981,7 @@ impl State {
             let released = session.reorder.expire(now_ns).unwrap_or_default();
             let idle_ms = (u64::from(session.timeout_tu) * 1024).div_ceil(1000);
             let expired = session.timeout_tu != 0 && now.saturating_sub(session.last_ms) > idle_ms;
-            self.queue_incoming(released, true);
+            self.queue_incoming(released);
             if expired {
                 self.ba[usize::from(tid)] = None;
                 self.ba_ops.push_back(BaOp::Stop(tid));
@@ -1989,9 +2038,33 @@ impl State {
             }
             let result = match op {
                 BaOp::Start(request, buf) => {
-                    let result = io
-                        .station_configure_ba(true, request.tid, buf, request.ssn, &self.admission)
-                        .await;
+                    let tid = usize::from(request.tid);
+                    let peer = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+                    if let Some(status) = self.ba[tid].as_ref().and_then(|s| s.repeated(&request)) {
+                        self.mgmt_out.push_back(super::block_ack::addba_response(
+                            self.own, peer, &request, status, buf, self.he,
+                        ));
+                        continue;
+                    }
+                    // Another token replaces the session, without a DELBA. Its
+                    // BA CAM entry goes first, or the TID would hold two.
+                    let mut result = Ok(());
+                    if self.ba[tid].take().is_some() {
+                        result = io
+                            .station_configure_ba(false, request.tid, 0, 0, &self.admission)
+                            .await;
+                    }
+                    if result.is_ok() {
+                        result = io
+                            .station_configure_ba(
+                                true,
+                                request.tid,
+                                buf,
+                                request.ssn,
+                                &self.admission,
+                            )
+                            .await;
+                    }
                     if result.is_ok() {
                         let mut reorder = narf_wireless::reorder::Reorder::new(
                             buf,
@@ -2001,19 +2074,21 @@ impl State {
                         // mac80211 head_seq_num = start_seq_num.
                         let now = self.now()?;
                         let _ = reorder.advance(request.ssn, now.saturating_mul(1_000_000));
-                        self.ba[usize::from(request.tid)] = Some(super::block_ack::Session {
+                        self.ba[tid] = Some(super::block_ack::Session {
                             reorder,
                             timeout_tu: request.timeout,
                             last_ms: now,
                             ssn: request.ssn,
+                            token: request.token,
                         });
-                        let peer = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+                        self.unexpected &= !(1 << request.tid);
                         self.mgmt_out.push_back(super::block_ack::addba_response(
                             self.own,
                             peer,
                             &request,
                             super::block_ack::STATUS_SUCCESS,
                             buf,
+                            self.he,
                         ));
                     }
                     result
@@ -2222,16 +2297,21 @@ impl State {
                     return Err(Error::PeerLost);
                 }
                 // Every fragment retains its original header until Security
-                // authenticates it. Never collapse equal-SN fragments in BA
-                // reorder/duplicate machinery before defragmentation.
+                // authenticates it. Only the first one of a frame can be in a
+                // Block Ack session's order.
                 let fragment = super::fragment_rx::fragmented(frame.bytes());
-                if fragment
-                    && super::packet_format::qos_tid(frame.bytes())
-                        .is_some_and(|tid| self.ba[usize::from(tid & 7)].is_some())
-                {
+                let bssid = self.peer.as_ref().map(|peer| peer.bss.bssid);
+                let session = super::packet_format::qos_tid(frame.bytes()).filter(|tid| {
+                    fragment
+                        && frame.bytes().get(10..16) == bssid.as_ref().map(|b| &b[..])
+                        && self.ba.get(usize::from(*tid)).is_some_and(Option::is_some)
+                });
+                let later = frame.bytes().get(22).is_some_and(|b| b & 15 != 0);
+                if let (true, Some(tid), Some(peer)) = (later, session, bssid) {
+                    self.fragment_ends_session(peer, tid);
                     continue;
                 }
-                let frame = match if fragment {
+                let frame = match if fragment && session.is_none() {
                     Ok(Some(frame))
                 } else {
                     self.block_ack_rx(frame, now)
@@ -2241,7 +2321,7 @@ impl State {
                 };
                 self.cache(&frame, now);
                 if self.phase != Phase::Passive {
-                    self.queue_incoming([frame], false);
+                    self.queue_incoming([frame]);
                 }
             }
         }
@@ -2263,7 +2343,7 @@ impl State {
             if self.established && self.received.len() >= RX_POLL_BUDGET || self.receive_blocked() {
                 break;
             }
-            let Some((frame, ordered)) = self.incoming.pop_front() else {
+            let Some(frame) = self.incoming.pop_front() else {
                 break;
             };
             match self.phase {
@@ -2337,9 +2417,8 @@ impl State {
                     // A-MSDU-present bit is authenticated as one whole
                     // original (Security PN/replay, P1) or decoded
                     // plaintext on an open link, never delivered as a
-                    // single MSDU. BlockAck-policy aggregates are only
-                    // admitted after a live session for the TID released
-                    // them in SN order.
+                    // single MSDU. The Block Ack policy needs no session,
+                    // which only puts the MPDUs in order.
                     let aggregate = frame.bytes().first() == Some(&0x88)
                         && frame.bytes().get(24).is_some_and(|qos| qos & 0x80 != 0);
                     if aggregate {
@@ -2359,10 +2438,8 @@ impl State {
                             let decoded = if let Some(s) = &mut self.security {
                                 if !s.port_open() {
                                     None
-                                } else if ordered && b[24] & 0x60 == 0x60 {
-                                    s.receive_amsdu_block_ack(&frame)?
                                 } else {
-                                    s.receive_amsdu(&frame)?
+                                    s.receive_amsdu_block_ack(&frame)?
                                 }
                             } else if b[1] & 0x40 == 0 {
                                 narf_wireless::amsdu::decode(

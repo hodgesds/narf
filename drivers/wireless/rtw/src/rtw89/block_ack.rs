@@ -28,6 +28,11 @@ pub(super) const STATUS_REQUEST_DECLINED: u16 = 37;
 pub(super) const STATUS_INVALID_QOS_PARAM: u16 = 38;
 /// `WLAN_REASON_QSTA_TIMEOUT`.
 pub(super) const REASON_TIMEOUT: u16 = 39;
+/// `WLAN_REASON_QSTA_REQUIRE_SETUP`.
+pub(super) const REASON_REQUIRE_SETUP: u16 = 38;
+/// `WLAN_EID_ADDBA_EXT` and its `IEEE80211_ADDBA_EXT_NO_FRAG`.
+const EID_ADDBA_EXT: u8 = 159;
+const ADDBA_EXT_NO_FRAG: u8 = 1;
 
 /// Parsed ADDBA Request (IEEE 802.11 9.6.4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +44,8 @@ pub(super) struct Request {
     pub(super) buf_size: u16,
     pub(super) timeout: u16,
     pub(super) ssn: u16,
+    /// Data octet of the ADDBA Extension element, 0 without one.
+    pub(super) ext: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +73,20 @@ fn le16(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]))
 }
 
+/// `ieee80211_retrieve_addba_ext_data`: the element's data octet, else 0.
+fn extension(mut elements: &[u8]) -> u8 {
+    while let [id, length, rest @ ..] = elements {
+        let Some(body) = rest.get(..usize::from(*length)) else {
+            return 0;
+        };
+        if *id == EID_ADDBA_EXT {
+            return body.first().copied().unwrap_or(0);
+        }
+        elements = &rest[body.len()..];
+    }
+    0
+}
+
 /// Unprotected unicast Block Ack action (category 3) from `peer` to `own`.
 pub(super) fn parse_action(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Action> {
     if frame.len() < 26
@@ -91,6 +112,7 @@ pub(super) fn parse_action(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<
                 buf_size: capab >> 6,
                 timeout,
                 ssn: ssc >> 4,
+                ext: extension(frame.get(33..).unwrap_or(&[])),
             })
         }
         1 => {
@@ -153,13 +175,16 @@ fn header(own: [u8; 6], peer: [u8; 6]) -> Vec<u8> {
 
 /// `ieee80211_send_addba_resp`: policy immediate, A-MSDU supported
 /// (Linux rtw89 sets `SUPPORTS_AMSDU_IN_AMPDU`, core.c; the station
-/// de-aggregates RX A-MSDU, audit #2947 D4/D6), the request's timeout.
+/// de-aggregates RX A-MSDU, audit #2947 D4/D6), the request's timeout. An HE
+/// peer also gets the extension element of `ieee80211_add_addbaext`: no
+/// fragments in the A-MPDU, unless its own element asks for less.
 pub(super) fn addba_response(
     own: [u8; 6],
     peer: [u8; 6],
     request: &Request,
     status: u16,
     buf: u16,
+    he: bool,
 ) -> Vec<u8> {
     let mut bytes = header(own, peer);
     let capab = 1u16 | 1 << 1 | u16::from(request.tid & 0xf) << 2 | buf << 6;
@@ -167,6 +192,13 @@ pub(super) fn addba_response(
     bytes.extend_from_slice(&status.to_le_bytes());
     bytes.extend_from_slice(&capab.to_le_bytes());
     bytes.extend_from_slice(&request.timeout.to_le_bytes());
+    if he {
+        let data = match request.ext {
+            0 => ADDBA_EXT_NO_FRAG,
+            asked => ADDBA_EXT_NO_FRAG & asked,
+        };
+        bytes.extend_from_slice(&[EID_ADDBA_EXT, 1, data]);
+    }
     bytes
 }
 
@@ -225,7 +257,7 @@ pub(super) fn addba_request(
     bytes.extend_from_slice(&0u16.to_le_bytes());
     bytes.extend_from_slice(&((ssn & 0x0fff) << 4).to_le_bytes());
     if he {
-        bytes.extend_from_slice(&[159, 1, 1]);
+        bytes.extend_from_slice(&[EID_ADDBA_EXT, 1, ADDBA_EXT_NO_FRAG]);
     }
     bytes
 }
@@ -418,6 +450,20 @@ pub(super) struct Session<T> {
     pub(super) timeout_tu: u16,
     pub(super) last_ms: u64,
     pub(super) ssn: u16,
+    /// Dialog token of the request that started it (`tid_rx_token`).
+    pub(super) token: u8,
+}
+impl<T> Session<T> {
+    /// Status for a request that repeats the session's own token, which
+    /// starts nothing new: the timeout cannot change
+    /// (`__ieee80211_start_rx_ba_session`).
+    pub(super) fn repeated(&self, request: &Request) -> Option<u16> {
+        (self.token == request.token).then_some(if self.timeout_tu == request.timeout {
+            STATUS_SUCCESS
+        } else {
+            STATUS_REQUEST_DECLINED
+        })
+    }
 }
 
 #[cfg(feature = "kernel-test")]

@@ -33,9 +33,25 @@ fn smoke_rtw89_block_ack_addba_delba_bar_codecs() -> TestResult {
         buf_size: 32,
         timeout: 500,
         ssn: 4000,
+        ext: 0,
     };
     if parse_action(&action(&body), OWN, PEER) != Some(Action::AddbaRequest(request)) {
         return TestResult::Fail("ADDBA request decode differs");
+    }
+    // Elements after the fixed fields: only ADDBA Extension (159) counts.
+    for (elements, ext) in [
+        (&[221, 2, 1, 2, 159, 1, 0x20][..], 0x20),
+        (&[159, 1, 1][..], 1),
+        (&[159, 0][..], 0),
+        (&[159, 1][..], 0),
+        (&[221, 200, 159, 1, 1][..], 0),
+    ] {
+        let mut body = body.clone();
+        body.extend_from_slice(elements);
+        let request = Request { ext, ..request };
+        if parse_action(&action(&body), OWN, PEER) != Some(Action::AddbaRequest(request)) {
+            return TestResult::Fail("ADDBA extension decode differs");
+        }
     }
     // Wrong RA, wrong TA, protected bit or a non-BA category are not ours.
     let mut wrong = action(&body);
@@ -93,13 +109,22 @@ fn smoke_rtw89_block_ack_addba_delba_bar_codecs() -> TestResult {
     {
         return TestResult::Fail("ADDBA admission differs from mac80211");
     }
-    let response = addba_response(OWN, PEER, &request, STATUS_SUCCESS, 32);
+    let response = addba_response(OWN, PEER, &request, STATUS_SUCCESS, 32, false);
     if response[..4] != [0xd0, 0, 0, 0]
         || response[4..10] != PEER
         || response[10..16] != OWN
         || response[24..] != [3, 1, 9, 0, 0, 0x17, 0x08, 0xf4, 0x01]
     {
         return TestResult::Fail("ADDBA response encoding differs");
+    }
+    // ieee80211_add_addbaext for an HE peer: no fragments, unless its own
+    // element does not set that bit.
+    for (ext, data) in [(0, 1), (1, 1), (0x20, 0)] {
+        let request = Request { ext, ..request };
+        let extended = addba_response(OWN, PEER, &request, STATUS_SUCCESS, 32, true);
+        if extended[..33] != response[..] || extended[33..] != [159, 1, data] {
+            return TestResult::Fail("ADDBA response extension differs");
+        }
     }
     let teardown = delba(OWN, PEER, 6, REASON_TIMEOUT);
     if teardown[24..] != [3, 2, 0x00, 0x60, 39, 0] {

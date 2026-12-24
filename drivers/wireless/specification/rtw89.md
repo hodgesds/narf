@@ -1610,7 +1610,10 @@ Requests like `__ieee80211_start_rx_ba_session`: a link without HT and HE
 declines (37), and delayed policy or a buffer above what the peer may have (64
 for HT, 256 for HE) is invalid (38). On 6 GHz the peer has HE and no HT. A valid
 buffer above `max_rx_agg_num` 64 is accepted as 64, and a zero buffer means 64.
-A repeated request on a live TID replaces the session.
+A request that repeats the live session's dialog token changes nothing: it is
+answered with success, or with 37 if it asks for another timeout. Another token
+replaces the session, whose BA CAM entry is cleared first. An HE peer's answer
+ends with the ADDBA Extension element of `ieee80211_add_addbaext`.
 The async owner then issues `rtw89_fw_h2c_ba_cam` through
 `Controller::configure_ba` (BA CAM v0: VALID, INIT_REQ, ENTRY_IDX, TID,
 MACID0, BMAP_SIZE, SSN; DONE_ACK) with the Linux static-entry policy (two
@@ -1620,8 +1623,14 @@ and 100ms release timeout (`HT_RX_REORDER_BUF_TIMEOUT`), and queues the
 ADDBA Response (immediate policy, A-MSDU supported, request timeout). QoS DATA on a
 session TID is ordered before CCMP/replay; old or duplicate sequences are
 dropped; compressed single-TID BlockAckReq advances the window; DELBA from
-the originator drops the window and invalidates the CAM entry; a session
-timeout sends DELBA (reason 39) like `sta_rx_agg_session_timer_expired`.
+the originator drops the window and invalidates the CAM entry, or drops a
+request that still waits for its programming; a session timeout sends DELBA
+(reason 39) like `sta_rx_agg_session_timer_expired`. A BlockAckReq or a Block
+Ack policy frame for a TID without a session gets one DELBA, reason 38, until a
+session starts (`unexpected_agg`); the data itself goes up. The first fragment
+of a frame keeps its place in the window. A later one ends the session with a
+DELBA, reason 38, and is lost, so the next fragmented frame passes
+(`ieee80211_rx_reorder_ampdu`).
 The RX assembler surfaces `AX_RXD_AMPDU` subframes and ignores the
 `AX_RXD_AMSDU`/`AMSDU_CUT` bits, as Linux does; the packet owner admits them only under the HT
 program. Block Ack actions use a non-fatal ACK policy like data. Smokes:
@@ -1651,8 +1660,7 @@ reach one do not end the connection:
   ignored, and the peer repeats them.
 
 A DELBA ends its session when it is read. Frames that the session has already
-put in order still go up, also protected A-MSDUs with the Block Ack policy, which
-are accepted only from a session.
+put in order still go up.
 
 The worker runs the next step at once after one that delivered frames or left
 input it can work on, in the ring or in the queue: nothing raises a new
@@ -1672,7 +1680,8 @@ above the fragmentation threshold therefore waits, and all uplink data waits
 behind it. Without a threshold (the default) nothing waits.
 Smokes: `drivers/wireless/rtw89/receive`,
 `smoke_rtw8852b_receive_reorder_release_fits_the_queue`,
-`smoke_rtw8852b_receive_session_start_and_end` and
+`smoke_rtw8852b_receive_session_start_and_end`,
+`smoke_rtw8852b_receive_session_repeats_and_refusals` and
 `smoke_rtw89_b_command_wait_receive_backlog_keeps_the_owner`.
 
 ### Originator Block Ack and TX A-MPDU
