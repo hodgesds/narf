@@ -4330,8 +4330,10 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
 - `caps/`: `pmu_name` from the `intel_pmu_init` model switch (or its
   `generic_arch_v*` fallback) and `max_precise` (0: NARF has no PEBS).
   Non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
-  and the PMU-root `rdpmc` / `freeze_on_smi` controls are not published.
+  and the PMU-root `freeze_on_smi` control are not published.
 - Non-Intel: `cpu` (`type` 4) with the architectural raw-event fields.
+- Every core PMU above, hybrid or not, Intel or not, has the PMU-root
+  `rdpmc` control of `x86_pmu_attr_group`, mode 0600.
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
