@@ -511,8 +511,6 @@ static CONTROLLER: IrqSafeSpinLock<Option<IntelGpu>> = IrqSafeSpinLock::new(None
 // console's own allocation is retained throughout, never republished as GEM.
 static KMS_CONSOLE_PAUSED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-static KMS_SAVED_CONSOLE: IrqSafeSpinLock<Option<narf_graphics::FbConsole>> =
-    IrqSafeSpinLock::new(None);
 
 /// Also checked inside the framebuffer view epoch: an old cached writer
 /// cannot pass its admission check before pause and capture pixels after it.
@@ -545,11 +543,12 @@ fn gen_of_bar(bar: &narf_bus::MmioRegion) -> Option<Generation> {
 /// Caller holds the KMS display session, outside CONTROLLER. Pause new
 /// kernel framebuffer access, drain the synchronous log writer, then wait
 /// for every earlier cursor/status/draw view (including its WC fence).
+/// The console goes on keeping the text of every VT.
 /// Cancellation leaves the console paused until verified console restoration.
 pub(crate) async fn kms_pause_console() {
     crate::scanout_access::replace(|| {
         if !KMS_CONSOLE_PAUSED.swap(true, Ordering::AcqRel) {
-            *KMS_SAVED_CONSOLE.lock() = narf_graphics::console::GLOBAL_FB_CONSOLE.lock().take();
+            narf_graphics::console::set_painting(false);
         }
     });
     crate::scanout_access::wait_retired().await;
@@ -557,14 +556,20 @@ pub(crate) async fn kms_pause_console() {
 
 /// Caller holds the KMS display session and has proved the original owned
 /// console surface latched (or that GEM fetch never started). Failed stop
-/// paths deliberately retain the paused state and saved console.
+/// paths deliberately retain the paused state. The text written meanwhile is
+/// painted.
 pub(crate) fn kms_resume_console() {
+    let mut resumed = false;
     crate::scanout_access::replace(|| {
         if KMS_CONSOLE_PAUSED.load(Ordering::Acquire) {
-            *narf_graphics::console::GLOBAL_FB_CONSOLE.lock() = KMS_SAVED_CONSOLE.lock().take();
+            narf_graphics::console::set_painting(true);
             KMS_CONSOLE_PAUSED.store(false, Ordering::Release);
+            resumed = true;
         }
     });
+    if resumed {
+        narf_graphics::console::repaint_installed(narf_console::shown_vt().0);
+    }
 }
 
 fn log_probe(msg: &str, device: &BusDevice) {
@@ -4134,7 +4139,7 @@ pub mod tests {
         if kms_console_paused() {
             return TestResult::Skip("a production KMS session owns the console");
         }
-        let installed = narf_graphics::console::GLOBAL_FB_CONSOLE.lock().is_some();
+        let installed = narf_graphics::console::is_painting();
         // SAFETY: only a scalar is captured; no mapping access escapes.
         let old = unsafe { crate::scanout_access::snapshot(|| 7) };
         let mut cx = Context::from_waker(Waker::noop());
@@ -4142,7 +4147,7 @@ pub mod tests {
             let mut pause = core::pin::pin!(kms_pause_console());
             assert_eq!(pause.as_mut().poll(&mut cx), Poll::Pending);
             assert!(kms_console_paused());
-            assert!(narf_graphics::console::GLOBAL_FB_CONSOLE.lock().is_none());
+            assert!(!narf_graphics::console::is_painting());
         }
         // Cancellation does not reopen writers while a previous CPU view
         // can still write. A later waiter must observe that same old view.
@@ -4159,10 +4164,7 @@ pub mod tests {
         drop(current);
         kms_resume_console();
         assert!(!kms_console_paused());
-        assert_eq!(
-            narf_graphics::console::GLOBAL_FB_CONSOLE.lock().is_some(),
-            installed
-        );
+        assert_eq!(narf_graphics::console::is_painting(), installed);
         TestResult::Pass
     }
     kernel_test_in!(

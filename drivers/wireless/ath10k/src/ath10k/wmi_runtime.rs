@@ -129,6 +129,10 @@ pub struct ScanReady {
 pub(super) struct StationSlot {
     peer: Option<station::Peer>,
     data: Option<data::State>,
+    /// The peer was unmapped and deleted and its vdev stopped, all confirmed
+    /// by firmware; `true` if the radio had not failed before that. Taken by
+    /// `release_station`.
+    retired: Option<bool>,
     /// The current PEER_ASSOC carried `peer_flags->pmf`: firmware decrypts
     /// this peer's robust management (`hw_keys::management_offload`).
     peer_pmf_offload: bool,
@@ -158,6 +162,7 @@ impl StationSlot {
         Self {
             peer: None,
             data: None,
+            retired: None,
             peer_pmf_offload: false,
             power_save: None,
             protection: None,
@@ -309,7 +314,11 @@ pub(super) struct Radio<T> {
     ap_staging: Option<alloc::boxed::Box<ap::Staging>>,
     ap_history: Option<alloc::sync::Arc<crate::ath10k::platform::IrqSafeSpinLock<ap_key::History>>>,
     ap_sequence: u32,
+    /// The firmware's WMM parameters are an AP's or an earlier BSS's.
     ap_dirty_wmm: bool,
+    /// The firmware's channel list is an earlier association's or scan's,
+    /// not the full passive one.
+    channels_stale: bool,
     pub htt: htt::Runtime<T>,
     wire: wire::Wire,
     /// `ar->free_vdev_map` from the real INIT resource count; set by
@@ -379,6 +388,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             ap_history: None,
             ap_sequence: 0,
             ap_dirty_wmm: false,
+            channels_stale: false,
             htt,
             wire: wire::Wire::new(dialect),
             vdev_map: None,
@@ -533,8 +543,18 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         self.failed = false;
         Ok(ready)
     }
-    /// Scan IDs never wrap within this firmware owner's lifetime. A timeout,
-    /// failed scan or dropped future leaves the owner closed until reset.
+    /// The next of the 4095 scan ids. They are used again in turn: one scan
+    /// runs at a time, and the next one starts only after the terminal event
+    /// of the last (Linux uses one fixed `ATH10K_SCAN_ID`).
+    fn next_scan(&self) -> u16 {
+        if self.sequence >= 4095 {
+            1
+        } else {
+            self.sequence + 1
+        }
+    }
+    /// A timeout, failed scan or dropped future leaves the owner closed until
+    /// its cleanup.
     pub async fn passive_scan(&mut self, channels: &[u16]) -> Result<ScanReport, Error> {
         self.scan_run(channels, (&[], &[]), &[], &[], || Ok(()))
             .await
@@ -600,11 +620,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         if channels.iter().any(|f| !self.channels.contains(f)) {
             return Err(Error::Unsupported);
         }
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .filter(|n| *n <= 4095)
-            .ok_or(Error::Exhausted)?;
+        let sequence = self.next_scan();
         let (ssids, extra_ies) = probes;
         let command = if let Some(vdev) = p2p_device {
             self.wire

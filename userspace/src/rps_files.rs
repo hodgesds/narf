@@ -57,16 +57,6 @@ fn rx_queue_added(dev: &str, queue: u16) {
     }
 }
 
-/// The calling task's network namespace (`current->nsproxy->net_ns`), whose
-/// `net.core.rps_default_mask` a read or write addresses.
-fn current_net_ns_id() -> u64 {
-    #[cfg(feature = "container")]
-    if let Some(ns) = crate::namespaces::current_net_ns(crate::handlers::current_task_id()) {
-        return ns.id();
-    }
-    0
-}
-
 /// The errno a sysctl write reports: `bitmap_parse`'s `-EOVERFLOW`, else
 /// `-EINVAL`.
 fn sysctl_errno(e: i32) -> narf_filesystem::FsError {
@@ -74,14 +64,6 @@ fn sysctl_errno(e: i32) -> narf_filesystem::FsError {
         75 => narf_filesystem::FsError::Overflow,
         _ => narf_filesystem::FsError::InvalidData,
     }
-}
-
-fn default_mask_read() -> String {
-    narf_net::rps::show_rps_default_mask(current_net_ns_id())
-}
-
-fn default_mask_write(value: &str) -> Result<(), narf_filesystem::FsError> {
-    narf_net::rps::store_rps_default_mask(current_net_ns_id(), value).map_err(sysctl_errno)
 }
 
 fn flow_limit_cpu_read() -> String {
@@ -145,16 +127,17 @@ pub(crate) fn install() {
         write: Some(sock_flow_write),
         perms: 0o644,
     });
+    crate::net_sysctl::NetSysctl {
+        path: "net/core/rps_default_mask",
+        read: narf_net::rps::show_rps_default_mask,
+        write: |ns, value| narf_net::rps::store_rps_default_mask(ns, value).map_err(sysctl_errno),
+    }
+    .register();
     for (path, read, write) in [
         (
-            "net/core/rps_default_mask",
-            default_mask_read as fn() -> String,
-            default_mask_write as fn(&str) -> Result<(), narf_filesystem::FsError>,
-        ),
-        (
             "net/core/flow_limit_cpu_bitmap",
-            flow_limit_cpu_read,
-            flow_limit_cpu_write,
+            flow_limit_cpu_read as fn() -> String,
+            flow_limit_cpu_write as fn(&str) -> Result<(), narf_filesystem::FsError>,
         ),
         (
             "net/core/flow_limit_table_len",

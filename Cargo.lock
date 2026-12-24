@@ -1627,6 +1627,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-rcu",
  "narf-scheduler",
  "narf-time",
 ]
@@ -4611,7 +4612,8 @@ dependencies = [
  "narf-drivers-leds-pattern",
  "narf-drivers-leds-pwm",
  "narf-drivers-leds-transient",
- "narf-drivers-net",
+ "narf-drivers-net-core",
+ "narf-drivers-net-e1000",
  "narf-drivers-nvme",
  "narf-drivers-platform",
  "narf-drivers-sound",

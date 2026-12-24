@@ -4,7 +4,7 @@
 
 //! SMP smokes for the reschedule and TLB-shootdown IPIs on real CPUs.
 //!
-//! Two groups:
+//! Three groups:
 //!
 //! - `interrupts/ipi_rate`: per-CPU reschedule / shootdown IPI counts on an
 //!   idle system, for a burst of cross-CPU wakes, and for timer-driven wakes,
@@ -17,6 +17,8 @@
 //!   and switched away (deferred flush, then switch back), a peer that idled
 //!   in between, a peer reading concurrently with the change, and a kernel
 //!   mapping a peer cached under another address space's PCID.
+//! - `interrupts/masked_wait`: two CPUs that wait for each other with
+//!   interrupts masked, each for a different kind of request, both finish.
 //!
 //! Every peer-side step runs in a kernel task pinned to a real AP; the boot
 //! CPU drives the phases and waits with a bound, so a regression fails the
@@ -340,6 +342,150 @@ fn smoke_ipi_rate_kernel_unmap_is_one_shootdown() -> TestResult {
 kernel_test_in!(
     "interrupts/ipi_rate",
     smoke_ipi_rate_kernel_unmap_is_one_shootdown
+);
+
+// ── interrupts/masked_wait ──────────────────────────────────────────────
+
+const MASKED_ROUNDS: u64 = 500;
+static MASKED_READY: AtomicBool = AtomicBool::new(false);
+static MASKED_DONE: AtomicBool = AtomicBool::new(false);
+static MASKED_FAILED: AtomicU64 = AtomicU64::new(0);
+static MASKED_BOOT_CPU: AtomicUsize = AtomicUsize::new(0);
+
+fn call_nop(arg: u64) -> u64 {
+    arg
+}
+
+/// Serve other CPUs' requests until `done`, as any masked wait must. The
+/// test harness may run the boot CPU with interrupts masked.
+fn serve_until(ns: u64, done: impl Fn() -> bool) -> bool {
+    wait_for(ns, || {
+        narf_lib::sync::service_masked_spin();
+        done()
+    })
+}
+
+/// The boot CPU sends shootdowns to a peer while the peer runs `request`
+/// against the boot CPU, both with interrupts masked. `request` returns
+/// whether it was served; a count of the others is returned.
+fn shoot_against(cpu: usize, request: fn(usize) -> bool) -> Result<u64, &'static str> {
+    MASKED_READY.store(false, Ordering::SeqCst);
+    MASKED_DONE.store(false, Ordering::SeqCst);
+    MASKED_FAILED.store(0, Ordering::SeqCst);
+    MASKED_BOOT_CPU.store(narf_lib::percpu::current_cpu(), Ordering::SeqCst);
+    narf_scheduler::spawn_with_spec(
+        async move {
+            narf_lib::sync::without_interrupts(|| {
+                MASKED_READY.store(true, Ordering::SeqCst);
+                let boot = MASKED_BOOT_CPU.load(Ordering::SeqCst);
+                for _ in 0..MASKED_ROUNDS {
+                    if !request(boot) {
+                        MASKED_FAILED.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+            MASKED_DONE.store(true, Ordering::SeqCst);
+        },
+        pinned(cpu),
+    );
+    if !serve_until(1_000_000_000, || MASKED_READY.load(Ordering::SeqCst)) {
+        return Err("the peer never started");
+    }
+    let target = narf_lib::cpumask::CpuMask::single(cpu);
+    narf_lib::sync::without_interrupts(|| {
+        for _ in 0..MASKED_ROUNDS {
+            // SAFETY: CPL=0 with the shootdown vector installed; flushing a
+            // page nobody changed is harmless.
+            unsafe { crate::x86_64::ipi::shoot_range_mask(USER_VA, 1, 0, &target) };
+        }
+    });
+    if !serve_until(20_000_000_000, || MASKED_DONE.load(Ordering::SeqCst)) {
+        return Err("the peer never finished");
+    }
+    Ok(MASKED_FAILED.load(Ordering::SeqCst))
+}
+
+/// A shootdown sender and a CPU that calls it, or asks it for a barrier,
+/// each wait for the other with interrupts masked. The call can time out, so
+/// it goes first: if the sender does not serve it, this fails instead of
+/// hanging in the barrier, which cannot.
+fn smoke_shootdown_and_call_wait_for_each_other() -> TestResult {
+    if !narf_lib::smp::remote_barrier_available() {
+        return TestResult::Skip("no cross-CPU barrier interrupt");
+    }
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    match shoot_against(cpu, |boot| {
+        narf_lib::smp_call::call_on_cpu(boot as u32, call_nop, 7) == Ok(7)
+    }) {
+        Ok(0) => {}
+        Ok(_) => return TestResult::Fail("a waiting shootdown sender did not serve a call"),
+        Err(why) => return TestResult::Fail(why),
+    }
+    match shoot_against(cpu, |boot| {
+        narf_lib::smp::remote_barrier(&narf_lib::cpumask::CpuMask::single(boot))
+    }) {
+        Ok(0) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("a barrier against a shootdown sender failed"),
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "interrupts/masked_wait",
+    smoke_shootdown_and_call_wait_for_each_other
+);
+
+/// 0 until the callback runs, 1 while it waits for the canceller, 2 when it
+/// was served, 3 when it was not.
+static CANCEL_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+fn calls_the_canceller(_: &narf_time::hrtimer::HrTimer) -> narf_time::hrtimer::HrtimerRestart {
+    CANCEL_CALLBACK.store(1, Ordering::SeqCst);
+    // Long enough for the canceller to mask and start waiting.
+    let _ = wait_for(5_000_000, || false);
+    let boot = MASKED_BOOT_CPU.load(Ordering::SeqCst) as u32;
+    let served = narf_lib::smp_call::call_on_cpu(boot, call_nop, 9) == Ok(9);
+    CANCEL_CALLBACK.store(if served { 2 } else { 3 }, Ordering::SeqCst);
+    narf_time::hrtimer::HrtimerRestart::NoRestart
+}
+
+static CANCEL_TIMER: narf_time::hrtimer::HrTimer = narf_time::hrtimer::HrTimer::new(
+    calls_the_canceller,
+    narf_time::hrtimer::ClockId::Monotonic,
+    narf_time::hrtimer::HrtimerMode::ABS_HARD,
+);
+
+/// `hrtimer_cancel` with interrupts masked waits for a callback that itself
+/// waits for the cancelling CPU.
+fn smoke_hrtimer_cancel_serves_the_callback() -> TestResult {
+    use narf_time::hrtimer::{hrtimer_cancel, hrtimer_start_on, HrtimerMode};
+    if !narf_lib::smp::remote_barrier_available() {
+        return TestResult::Skip("no cross-CPU barrier interrupt");
+    }
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    narf_time::hrtimer::hrtimers_prepare_cpu(cpu);
+    CANCEL_CALLBACK.store(0, Ordering::SeqCst);
+    MASKED_BOOT_CPU.store(narf_lib::percpu::current_cpu(), Ordering::SeqCst);
+    let at = narf_time::monotonic_ns() + 1_000_000;
+    // SAFETY: the timer is a static.
+    unsafe { hrtimer_start_on(&CANCEL_TIMER, cpu, at, 0, HrtimerMode::ABS) };
+    let running = serve_until(1_000_000_000, || {
+        CANCEL_CALLBACK.load(Ordering::SeqCst) == 1
+    });
+    narf_lib::sync::without_interrupts(|| hrtimer_cancel(&CANCEL_TIMER));
+    match (running, CANCEL_CALLBACK.load(Ordering::SeqCst)) {
+        (true, 2) => TestResult::Pass,
+        (true, _) => TestResult::Fail("hrtimer_cancel left its CPU deaf to the callback"),
+        (false, _) => TestResult::Skip("the peer's timer did not fire in time"),
+    }
+}
+kernel_test_in!(
+    "interrupts/masked_wait",
+    smoke_hrtimer_cancel_serves_the_callback
 );
 
 // ── interrupts/tlb_smp ──────────────────────────────────────────────────

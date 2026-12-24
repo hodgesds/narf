@@ -279,6 +279,13 @@ common_trap:
     wrmsr
 .Ldomain_enter_done:
 
+    /* The frame record of what this calls links to the trap frame, marked by
+     * bit 0, so that a walk of the frame pointers goes on at the
+     * interrupted instruction, with the registers of the frame (Linux
+     * ENCODE_FRAME_POINTER). Before the first call: until here RBP may be the
+     * user's. POP_GPRS puts the interrupted one back. */
+    lea rbp, [rsp + 1]
+
     /* CPU time: a trap taken at CPL3 ends the user span. The frame's CS
      * sits above the domain prefix (16), the GPRs (120) and vector+error
      * (16) and the RIP (8): rsp + 160. IF=0 (interrupt gate). */

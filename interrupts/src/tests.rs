@@ -1010,7 +1010,11 @@ fn smoke_interrupted_state_nested_kernel_hides_and_restores_user() -> TestResult
     };
     let valid = crate::with_interrupted_state(user.ip, Some(&user), || {
         let nested = crate::with_interrupted_state(kernel.ip, Some(&kernel), || {
-            crate::interrupted_ip() == kernel.ip && crate::interrupted_user_state().is_none()
+            crate::interrupted_ip() == kernel.ip
+                && crate::interrupted_user_state().is_none()
+                && crate::interrupted_state().is_some_and(|state| {
+                    !state.user && state.sp == kernel.sp && state.regs == kernel.regs
+                })
         });
         let restored = crate::interrupted_user_state().is_some_and(|state| {
             state.ip == user.ip && state.sp == user.sp && state.regs == user.regs
@@ -1023,7 +1027,7 @@ fn smoke_interrupted_state_nested_kernel_hides_and_restores_user() -> TestResult
             && crate::interrupted_ip() == user.ip
             && crate::interrupted_user_state().is_some()
     });
-    if !valid || crate::interrupted_ip() != 0 || crate::interrupted_user_state().is_some() {
+    if !valid || crate::interrupted_ip() != 0 || crate::interrupted_state().is_some() {
         return TestResult::Fail("nested IRQ context leaked or failed to restore user registers");
     }
     TestResult::Pass
