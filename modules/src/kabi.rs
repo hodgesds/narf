@@ -7080,8 +7080,9 @@ fn smoke_kabi_bar_len_validates_arguments() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_bar_len_validates_arguments);
 
-/// Device-bound additions need their manifest cap to resolve; the
-/// device-independent services need none.
+/// Device-bound additions need their manifest cap to resolve, and so do
+/// entropy and the firmware's tables; the ambient services
+/// ([`AMBIENT_EXPORTS`]) need none.
 fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
     use narf_capabilities::CapKind;
     register_all();
@@ -7093,18 +7094,15 @@ fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
         ("narf_pcie_aspm", CapKind::BusDevice),
         ("narf_dma_alloc_mapped", CapKind::DmaBuffer),
         ("narf_firmware_signed", CapKind::Firmware),
+        ("narf_random_bytes", CapKind::Rng),
+        ("narf_smbios_read", CapKind::Firmware),
     ] {
         match crate::symbols::resolve(name, None, &denied) {
             Err(crate::symbols::ResolveError::CapMissing(k)) if k == kind => {}
-            _ => return TestResult::Fail("a device export resolved without its cap"),
+            _ => return TestResult::Fail("a gated export resolved without its cap"),
         }
     }
-    for name in [
-        "narf_udelay",
-        "narf_random_bytes",
-        "narf_smbios_read",
-        "narf_module_param",
-    ] {
+    for name in ["narf_udelay", "narf_module_param"] {
         if crate::symbols::resolve(name, None, &denied).is_err() {
             return TestResult::Fail("a runtime service export required a cap");
         }
