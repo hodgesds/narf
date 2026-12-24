@@ -4888,8 +4888,7 @@ fn do_execve_resolved(
                 None => return Err(-EIO),
             }
         }
-        // `do_open_execat` -> `exe_file_deny_write_access`. A `#!` script may be
-        // written to again once its interpreter was opened.
+        // `do_open_execat` -> `exe_file_deny_write_access`.
         let active = mount_active_at(current_task_id(), ep);
         let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
         let file_size = stat.size as usize;
@@ -4996,6 +4995,8 @@ fn do_execve_resolved(
             return;
         };
         let mut depth = 0u32;
+        // Nobody writes to a script before its interpreter was opened.
+        let mut _script = None;
         loop {
             let (prefix, resolved_ops, file_size, mount_path, mount, run) = match read_exec(walked)
             {
@@ -5048,6 +5049,7 @@ fn do_execve_resolved(
                 };
                 cur_name = interp.into();
                 cur_argv = new_argv;
+                _script = run;
                 continue;
             }
             if file_size < 64 {

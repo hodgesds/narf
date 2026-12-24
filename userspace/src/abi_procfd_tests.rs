@@ -26,6 +26,7 @@ const O_RDONLY: u64 = 0;
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
+const O_TRUNC: u64 = 0o1000;
 const O_DIRECTORY: u64 = 0o200_000;
 const O_NOFOLLOW: u64 = 0o400_000;
 const O_CLOEXEC: u64 = 0o2_000_000;
@@ -985,7 +986,6 @@ kernel_test_in!(
 /// `may_open` checks its mode: a descriptor for reading does not turn into one
 /// for writing.
 fn smoke_abi_procfd_reopen_of_unlinked_file_checks_its_mode() -> TestResult {
-    const O_TRUNC: u64 = 0o1000;
     with_fs(|| {
         let mode = b"/pf/f\0";
         if call(
@@ -1303,7 +1303,7 @@ fn smoke_abi_procfd_exe_link_does_not_go_by_the_name() -> TestResult {
             close(again);
             let flags = narf_filesystem::mnt_flags::READONLY;
             let set = registry().set_flags_at("/pf", flags);
-            let written = opens(&path, O_RDWR);
+            let written = opens(&path, O_RDONLY | O_TRUNC);
             let _ = registry().set_flags_at("/pf", 0);
             Ok((inode?, exec(&path), exec_fd(fd), set, written))
         });
@@ -1786,7 +1786,6 @@ kernel_test_in!(
 /// opening it by the link with `O_TRUNC` empties it.
 fn smoke_abi_procfd_removed_file_is_watched_and_truncated() -> TestResult {
     const IN_MODIFY: u32 = 2;
-    const O_TRUNC: u64 = 0o1000;
     const O_NONBLOCK: u64 = 0o4000;
     with_fs(|| {
         let fd = open("/pf/f", O_RDWR, "open failed")?;

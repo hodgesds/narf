@@ -3053,8 +3053,8 @@ opposite (`fd::deny_write_access`). `execve` takes it for the program, for a `#!
 script until its interpreter was opened, and for the ELF interpreter until that was
 loaded; `finit_module` takes it for the module. A `fork` shares it with the
 description. An exit gives it back before the parent is told
-(`proc_identity::stop_running`), so a program may be replaced as soon as it was
-waited for. A memfd counts from when it is opened again, not from `memfd_create`, and
+(`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
+program may be replaced as soon as it was waited for. A memfd counts from when it is opened again, not from `memfd_create`, and
 an active swap file does not run. LINUX-GAP: a file of an overlay that is copied up
 counts as another one from then on, and a program that the kernel starts runs though
 its file is open for writing.

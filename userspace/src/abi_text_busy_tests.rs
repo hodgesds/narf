@@ -143,6 +143,13 @@ fn smoke_abi_text_busy_program_is_not_written() -> TestResult {
         if opens("/tb/q", O_WRONLY | O_CREAT) != Some(ETXTBSY) {
             return Err("a creating open wrote to a program that runs");
         }
+        // The file is asked for before its mount, but after it for `O_TRUNC`.
+        let _ = registry().set_flags_at("/tb", narf_filesystem::mnt_flags::READONLY);
+        let read_only = [O_RDWR, O_RDWR | O_TRUNC].map(|flags| opens("/tb/q", flags));
+        let _ = registry().set_flags_at("/tb", 0);
+        if read_only != [Some(ETXTBSY), Some(EROFS)] {
+            return Err("a program on a read-only mount was not refused as on Linux");
+        }
         if size_of("/tb/p") != Some(NO_IMAGE.len() as u64) {
             return Err("a refused open cut the program off");
         }
@@ -181,7 +188,7 @@ fn smoke_abi_text_busy_child_runs_the_program_too() -> TestResult {
             let replaced = writable();
             crate::handlers::__test_forget_program(FAKE_TASK);
             let left = writable();
-            crate::proc_identity::stop_running(CHILD);
+            crate::proc_identity::clear(CHILD);
             if [both, child] != [[false, true], [false, false]] {
                 return Err("a program that a child runs was opened for writing");
             }
@@ -309,28 +316,43 @@ fn smoke_abi_text_busy_mapping_keeps_the_file_open() -> TestResult {
         // only the kernel half and is owned by this fixture.
         let aspace = unsafe { AddressSpace::new_for_user() }
             .map_err(|_| "fixture: no test address space")?;
-        *MAPPED_AS.lock() = Some(Arc::new(aspace));
+        let aspace = Arc::new(aspace);
+        *MAPPED_AS.lock() = Some(Arc::clone(&aspace));
         let before = crate::handlers::address_space_lookup();
         crate::handlers::install_address_space_lookup(mapped_as);
+        let map = |fd: u64| {
+            let args = SyscallArgs {
+                arg0: 0,
+                arg1: 4096,
+                arg2: PROT_READ,
+                arg3: MAP_SHARED,
+                arg4: fd,
+                arg5: 0,
+            };
+            let base = call(Syscall::Mmap.raw(), args)?;
+            u64::try_from(base).ok()
+        };
         let result = (|| {
             let mut found = [None; 4];
             for (at, flags) in [(0, O_RDWR), (2, O_RDONLY)] {
                 let fd = open_fd("/tb/p", flags)?;
-                let args = SyscallArgs {
-                    arg0: 0,
-                    arg1: 4096,
-                    arg2: PROT_READ,
-                    arg3: MAP_SHARED,
-                    arg4: fd,
-                    arg5: 0,
-                };
-                let mapped = call(Syscall::Mmap.raw(), args);
+                let mapped = map(fd);
                 close(fd);
-                let mapped = (mapped.and_then(|base| u64::try_from(base).ok()))
-                    .ok_or("fixture: mmap failed")?;
+                let mapped = mapped.ok_or("fixture: mmap failed")?;
                 found[at] = open_to_run("/tb/p");
                 let _ = call(Syscall::Munmap.raw(), a1(mapped, 4096));
                 found[at + 1] = open_to_run("/tb/p");
+            }
+            // The last user of the address space goes, and not yet the last who
+            // looks at it.
+            let fd = open_fd("/tb/p", O_RDWR)?;
+            let mapped = map(fd);
+            close(fd);
+            let busy = open_to_run("/tb/p");
+            aspace.release_unused();
+            let ended = open_to_run("/tb/p");
+            if mapped.is_none() || [busy, ended] != [Some(ETXTBSY), Some(0)] {
+                return Err("a mapping of a process that ended keeps the file open");
             }
             if found != [Some(ETXTBSY), Some(0), Some(0), Some(0)] {
                 return Err("a mapped file was not executed as it is open");

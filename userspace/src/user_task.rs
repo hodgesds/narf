@@ -2548,8 +2548,6 @@ pub fn register_process_exit_observer(o: ExitObserver) {
 /// `signal->live`). Must be called EXACTLY ONCE per task exit, or the
 /// count under/over-shoots.
 pub fn notify_task_exited(pid: u64, tid: u64) {
-    // Of every thread before the last one tells the parent.
-    crate::proc_identity::stop_running(tid);
     let thread = THREAD_EXIT_OBSERVERS.lock().clone();
     for o in thread.iter() {
         o(pid, tid);

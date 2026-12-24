@@ -311,6 +311,12 @@ pub use fd::{FdEntry, FdTable, FD_CLOEXEC};
 pub use handlers::StatBuf;
 pub use pipe::{pipe_pair, PipeRead, PipeWrite};
 
+/// The last user of an address space is gone, or is about to be: its mappings no
+/// longer keep a file open for writing.
+pub fn release_mapped_file_writers(address_space_id: u64) {
+    mapped_file::release_writers(address_space_id);
+}
+
 /// Retire file-backed VMA ownership after memory has invalidated the last
 /// translations belonging to an address space.
 pub fn drop_mapped_file_address_space(address_space_id: u64) {

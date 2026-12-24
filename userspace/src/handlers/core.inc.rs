@@ -2327,7 +2327,7 @@ fn open_impl_reserved(
         // `do_dentry_open`: `get_write_access` after `may_open`. Nobody writes to
         // a program that runs.
         if link == OpenLink::Exe && !opath && (opens_w || flags & 0o1000 != 0) {
-            let refused = may_reopen(task, &*ops, &source, flags).err();
+            let refused = may_reopen(task, &ops, &source, flags).err();
             ctx.set_return(errno_ret(refused.unwrap_or(ETXTBSY)));
             return;
         }
@@ -2378,7 +2378,7 @@ fn open_impl_reserved(
         // A file with no name, or whose name is gone, is still an inode with a
         // mode, on a mount.
         if !opath {
-            if let Err(errno) = may_reopen(task, &*ops, &source, flags) {
+            if let Err(errno) = may_reopen(task, &ops, &source, flags) {
                 ctx.set_return(errno_ret(errno));
                 return;
             }
@@ -3305,7 +3305,9 @@ fn open_impl_reserved(
                     | narf_filesystem::FileType::Fifo
             );
             if !special {
-                ctx.set_return(errno_ret(EROFS)); // -EROFS
+                let active = mount_active_at(task, path);
+                let truncates = flags & 0o1000 != 0;
+                ctx.set_return(errno_ret(read_only_mount_errno(&ops, active, truncates)));
                 return;
             }
         }
@@ -3711,6 +3713,22 @@ fn truncate_on_open(
     }
 }
 
+/// What an open for writing on a read-only mount says. `do_dentry_open` asks for the
+/// file (`get_write_access`) and then for the mount, but the superblock comes first
+/// (`sb_permission`), and for `O_TRUNC` the mount does too (`do_open`).
+#[inline(never)]
+fn read_only_mount_errno(
+    ops: &Arc<dyn narf_filesystem::FileOps>,
+    active: Option<Arc<narf_filesystem::SuperActive>>,
+    truncates: bool,
+) -> i64 {
+    let read_only = narf_filesystem::sb_flags::RDONLY;
+    if truncates || (active.as_ref()).is_some_and(|sb| sb.sb_flags() & read_only != 0) {
+        return EROFS;
+    }
+    crate::fd::get_write_access(ops, active.as_deref()).map_or_else(|errno| errno, |_| EROFS)
+}
+
 /// `may_open` and `mnt_want_write` for the open file `source` that is opened
 /// again through its descriptor when no path leads to it: its name is gone, or
 /// it never had one. Its inode, its mount and the device controller are asked
@@ -3719,11 +3737,12 @@ fn truncate_on_open(
 /// memory and inodes) have nothing to ask. Errors are POSITIVE errnos.
 fn may_reopen(
     task: u64,
-    ops: &dyn narf_filesystem::FileOps,
+    file: &Arc<dyn narf_filesystem::FileOps>,
     source: &crate::fd::OpenFileDescription,
     flags: u64,
 ) -> Result<(), i64> {
     use narf_filesystem::FileType;
+    let ops = &**file;
     const O_TRUNC: u64 = 0o1000;
     let name = source.name();
     let removed = name.as_ref().is_some_and(|name| name.deleted);
@@ -3748,7 +3767,8 @@ fn may_reopen(
     if stored && (truncates || crate::fd::opened_for_writing(access_mode as u32)) {
         // The mount that it was opened on, which the path need not lead to.
         if mnt & narf_filesystem::mnt_flags::READONLY != 0 {
-            return Err(EROFS);
+            let active = source.mount_reference();
+            return Err(read_only_mount_errno(file, active, truncates));
         }
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();

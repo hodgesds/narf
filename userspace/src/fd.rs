@@ -139,6 +139,10 @@ pub(crate) struct OpenFileDescription {
     /// `*at` syscall's directory, the inotify/fanotify close event `__fput`
     /// sends (`fsnotify_close`).
     name: IrqSafeSpinLock<Option<names::FileName>>,
+    /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
+    /// program runs from: until the last use of the description is gone. Before
+    /// the superblock, as it holds the inode.
+    write_count: Option<Arc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
@@ -157,9 +161,6 @@ pub(crate) struct OpenFileDescription {
     /// The file that an OFD lock or a `flock` was asked for on. Most
     /// descriptions never ask, and then their last close has no locks to drop.
     locked_file: IrqSafeSpinLock<Option<locks::FileKey>>,
-    /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
-    /// program runs from: until the last use of the description is gone.
-    write_count: Option<Arc<WriteCount>>,
     /// A directory's per-open readdir state — Linux's `file->private_data`
     /// for a directory (overlayfs's merged listing). `getdents64` passes it
     /// to `DirOps::readdir_stream_async` under `position_lock`.

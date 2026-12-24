@@ -756,6 +756,7 @@ fn take_live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
 fn mmput(space: &Arc<AddressSpace>) {
     if space.scheduler_detach_user_task() {
         let start = narf_time::monotonic_ns();
+        space.release_unused();
         space.exit_mmap();
         note_exit_mmap_ns(narf_time::monotonic_ns().saturating_sub(start));
     }
@@ -851,6 +852,8 @@ fn node_under_reclaim_pressure() -> bool {
 /// workqueue pool exists yet (pre-boot). `exit_mm` (process exit) keeps the
 /// inline path.
 fn mmput_deferred(space: &Arc<AddressSpace>) {
+    // `exec_mmap` is done with the old files before the new program starts.
+    space.release_unused();
     let previous = DEFERRED_AS_TEARDOWNS.fetch_add(1, Ordering::AcqRel);
     if previous >= MAX_DEFERRED_AS_TEARDOWNS || node_under_reclaim_pressure() {
         DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);

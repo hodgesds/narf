@@ -597,7 +597,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                         pathname: Some(alloc::string::String::from(name)),
                         writable: false,
                         _mount: interp_mount.take(),
-                        _writer: None,
+                        writer: None,
                     });
                     // SAFETY: Live AS, well-separated `interp_bias`
                     // (argument above): the interp segments cannot collide
