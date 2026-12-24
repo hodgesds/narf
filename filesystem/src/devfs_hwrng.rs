@@ -54,12 +54,14 @@ impl FileOps for DevHwRng {
         buf: &'a mut [u8],
         options: ReadOptions,
     ) -> FsFuture<'a, usize> {
-        let result = if buf.is_empty() {
-            Ok(0)
-        } else {
-            hwrng::read(buf, !options.nonblocking).map_err(fs_error)
-        };
-        Box::pin(async move { result })
+        // The reader sleeps while another read has the source
+        // (`reading_mutex`, which Linux waits for with `O_NONBLOCK`
+        // too) and while the source waits for its device.
+        Box::pin(async move {
+            hwrng::read_sleeping(buf, !options.nonblocking)
+                .await
+                .map_err(fs_error)
+        })
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {

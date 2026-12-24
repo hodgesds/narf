@@ -141,7 +141,10 @@ fn smoke_hwrng_user_selection() -> TestResult {
     kt_assert!(core.register("kt-d", 1000, Fake::new(4)).is_ok());
     kt_assert_eq!(core.current_name(), "none");
     let mut buf = [0u8; 8];
-    kt_assert_eq!(core.read(&mut buf, false), Err(HwRngError::NoDevice));
+    kt_assert_eq!(
+        drive(core.read_sleeping(&mut buf, false)),
+        Err(HwRngError::NoDevice)
+    );
     // Unregistering a non-current source leaves the choice alone.
     kt_assert!(core.unregister("kt-d"));
     kt_assert!(core.selected_by_user());
@@ -218,16 +221,22 @@ fn smoke_hwrng_read() -> TestResult {
     kt_assert!(core.register("kt-a", 1024, f.clone()).is_ok());
     // A read longer than one chunk is served in RNG_BUFFER_SIZE pieces.
     let mut buf = [0u8; RNG_BUFFER_SIZE * 2 + 5];
-    kt_assert_eq!(core.read(&mut buf, false), Ok(buf.len()));
+    kt_assert_eq!(drive(core.read_sleeping(&mut buf, false)), Ok(buf.len()));
     kt_assert_eq!(f.reads.load(Ordering::Relaxed), 3);
     kt_assert!(buf.iter().enumerate().all(|(i, &b)| b == i as u8));
     // An empty source: non-blocking is EAGAIN at once, blocking gives
     // up after a bounded number of empty reads instead of hanging.
     f.empty.store(true, Ordering::Relaxed);
     f.reads.store(0, Ordering::Relaxed);
-    kt_assert_eq!(core.read(&mut buf, false), Err(HwRngError::WouldBlock));
+    kt_assert_eq!(
+        drive(core.read_sleeping(&mut buf, false)),
+        Err(HwRngError::WouldBlock)
+    );
     kt_assert_eq!(f.reads.load(Ordering::Relaxed), 1);
-    kt_assert_eq!(core.read(&mut buf, true), Err(HwRngError::WouldBlock));
+    kt_assert_eq!(
+        drive(core.read_sleeping(&mut buf, true)),
+        Err(HwRngError::WouldBlock)
+    );
     kt_assert_eq!(f.reads.load(Ordering::Relaxed), 4);
     kt_assert!(core.unregister("kt-a"));
     kt_assert_eq!(f.cleanups.load(Ordering::Relaxed), 1);
@@ -260,13 +269,13 @@ fn smoke_hwrng_feeder_credit() -> TestResult {
     kt_assert_eq!(reseed_interval_ms(200_000_000_000), 60_000);
 
     let core = Core::new(false);
-    kt_assert_eq!(core.feed_once_into(test_sink), Feed::NoSource);
+    kt_assert_eq!(drive(core.feed_once_into(test_sink)), Feed::NoSource);
     let f = Fake::new(0x40);
     kt_assert!(core.register("kt-feed", 3, f.clone()).is_ok());
     SINK_BYTES.store(0, Ordering::Relaxed);
     SINK_BITS.store(0, Ordering::Relaxed);
     kt_assert_eq!(
-        core.feed_once_into(test_sink),
+        drive(core.feed_once_into(test_sink)),
         Feed::Fed {
             bytes: RNG_BUFFER_SIZE,
             bits: 1,
@@ -274,7 +283,7 @@ fn smoke_hwrng_feeder_credit() -> TestResult {
         }
     );
     kt_assert_eq!(
-        core.feed_once_into(test_sink),
+        drive(core.feed_once_into(test_sink)),
         Feed::Fed {
             bytes: RNG_BUFFER_SIZE,
             bits: 2,
@@ -287,7 +296,7 @@ fn smoke_hwrng_feeder_credit() -> TestResult {
     );
     kt_assert_eq!(SINK_BITS.load(Ordering::Relaxed), 3);
     f.empty.store(true, Ordering::Relaxed);
-    kt_assert_eq!(core.feed_once_into(test_sink), Feed::Empty);
+    kt_assert_eq!(drive(core.feed_once_into(test_sink)), Feed::Empty);
     kt_assert!(core.unregister("kt-feed"));
     TestResult::Pass
 }
@@ -303,7 +312,7 @@ fn smoke_hwrng_feeder_health_latch() -> TestResult {
     // 64 identical bytes trip the repetition count test (cutoff 33):
     // the bytes are still mixed, but nothing is credited, from then on.
     kt_assert_eq!(
-        core.feed_once_into(test_sink),
+        drive(core.feed_once_into(test_sink)),
         Feed::Fed {
             bytes: RNG_BUFFER_SIZE,
             bits: 0,
@@ -319,7 +328,7 @@ fn smoke_hwrng_feeder_health_latch() -> TestResult {
     kt_assert!(core.register("kt-good", 1024, Fake::new(0)).is_ok());
     kt_assert!(core.store_current("kt-good").is_ok());
     kt_assert_eq!(
-        core.feed_once_into(test_sink),
+        drive(core.feed_once_into(test_sink)),
         Feed::Fed {
             bytes: RNG_BUFFER_SIZE,
             bits: 512,
@@ -331,3 +340,129 @@ fn smoke_hwrng_feeder_health_latch() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/rng", smoke_hwrng_feeder_health_latch);
+
+/// A source whose read waits for its device: it sleeps through a few
+/// polls, and notes a read that starts while another is in progress.
+struct Slow {
+    active: AtomicU32,
+    overlapped: AtomicBool,
+    reads: AtomicU32,
+    cleanups: AtomicU32,
+}
+
+impl Slow {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicU32::new(0),
+            overlapped: AtomicBool::new(false),
+            reads: AtomicU32::new(0),
+            cleanups: AtomicU32::new(0),
+        })
+    }
+}
+
+impl HwRng for Slow {
+    fn read(&self, buf: &mut [u8], _wait: bool) -> Result<usize, HwRngError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        Ok(buf.len())
+    }
+
+    fn read_sleeping<'a>(&'a self, buf: &'a mut [u8], wait: bool) -> HwRngRead<'a> {
+        Box::pin(async move {
+            if self.active.fetch_add(1, Ordering::SeqCst) != 0 {
+                self.overlapped.store(true, Ordering::SeqCst);
+            }
+            for _ in 0..3 {
+                narf_scheduler::yield_now().await;
+            }
+            let r = self.read(buf, wait);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            r
+        })
+    }
+
+    fn cleanup(&self) {
+        self.cleanups.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
+    fut.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Linux `reading_mutex`: a `/dev/hwrng` read and the feeder's read of
+/// one source take turns.
+fn smoke_hwrng_reads_take_turns() -> TestResult {
+    let core = Core::new(false);
+    let slow = Slow::new();
+    kt_assert!(core.register("kt-slow", 1024, slow.clone()).is_ok());
+    let mut buf = [0u8; RNG_BUFFER_SIZE];
+    {
+        let mut reader = pin!(core.read_sleeping(&mut buf, true));
+        let mut feeder = pin!(core.feed_once_into(test_sink));
+        kt_assert!(poll_once(reader.as_mut()).is_pending());
+        kt_assert!(poll_once(feeder.as_mut()).is_pending());
+        // The feeder waits for the reader, not for the source.
+        kt_assert_eq!(slow.active.load(Ordering::SeqCst), 1);
+        kt_assert_eq!(drive(reader.as_mut()), Ok(RNG_BUFFER_SIZE));
+        kt_assert_eq!(
+            drive(feeder.as_mut()),
+            Feed::Fed {
+                bytes: RNG_BUFFER_SIZE,
+                bits: 512,
+                ready: false
+            }
+        );
+    }
+    kt_assert!(!slow.overlapped.load(Ordering::SeqCst));
+    kt_assert_eq!(slow.reads.load(Ordering::SeqCst), 2);
+    kt_assert!(core.unregister("kt-slow"));
+    kt_assert_eq!(slow.cleanups.load(Ordering::SeqCst), 1);
+    TestResult::Pass
+}
+kernel_test_in!("crypto/rng", smoke_hwrng_reads_take_turns);
+
+/// Linux `hwrng_unregister` waits for `cleanup_done`: it returns after
+/// the read in flight and the cleanup that follows it.
+fn smoke_hwrng_unregister_waits_for_the_read() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let core = Arc::new(Core::new(false));
+    let slow = Slow::new();
+    kt_assert!(core.register("kt-slow", 1024, slow.clone()).is_ok());
+    let read = Arc::new(AtomicU32::new(0));
+    let (task_core, task_read) = (core.clone(), read.clone());
+    narf_scheduler::spawn(async move {
+        let mut buf = [0u8; 16];
+        if let Ok(n) = task_core.read_sleeping(&mut buf, true).await {
+            task_read.store(n as u32, Ordering::SeqCst);
+        }
+    });
+    for _ in 0..64 {
+        if slow.active.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        let _ = narf_scheduler::poll_one_round_nested();
+    }
+    kt_assert_eq!(slow.active.load(Ordering::SeqCst), 1);
+    kt_assert_eq!(slow.cleanups.load(Ordering::SeqCst), 0);
+    kt_assert!(core.unregister("kt-slow"));
+    kt_assert_eq!(slow.active.load(Ordering::SeqCst), 0);
+    kt_assert_eq!(slow.reads.load(Ordering::SeqCst), 1);
+    kt_assert_eq!(slow.cleanups.load(Ordering::SeqCst), 1);
+    narf_scheduler::run_until_empty();
+    kt_assert_eq!(read.load(Ordering::SeqCst), 16);
+    // A read dropped half way gives its reference back.
+    kt_assert!(core.register("kt-slow", 1024, slow.clone()).is_ok());
+    {
+        let mut buf = [0u8; 16];
+        let mut reader = pin!(core.read_sleeping(&mut buf, true));
+        kt_assert!(poll_once(reader.as_mut()).is_pending());
+    }
+    kt_assert!(core.unregister("kt-slow"));
+    kt_assert_eq!(slow.cleanups.load(Ordering::SeqCst), 2);
+    TestResult::Pass
+}
+kernel_test_in!("crypto/rng", smoke_hwrng_unregister_waits_for_the_read);

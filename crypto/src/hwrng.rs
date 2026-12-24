@@ -12,7 +12,8 @@
 //   Taken: the selection rules (hwrng_register, enable_best_rng,
 //   set_current_rng, rng_current_store, rng_quality_store), the
 //   feeder's credit arithmetic and ten-second back-off
-//   (hwrng_fillfn) and RNG_BUFFER_SIZE.
+//   (hwrng_fillfn), reading_mutex, the wait in hwrng_unregister
+//   and RNG_BUFFER_SIZE.
 // - drivers/char/random.c (GPL-2.0 OR BSD-3-Clause)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/char/random.c
 //   Original authors: Jason A. Donenfeld; Matt Mackall; Theodore Ts'o
@@ -53,9 +54,19 @@
 //! A source's [`HwRng::init`] runs before it first becomes current
 //! and [`HwRng::cleanup`] once it is no longer current and the last
 //! in-flight read of it has returned (Linux's `kref` +
-//! `cleanup_work`). An `init` failure leaves the source registered
+//! `cleanup_work`); [`unregister`] waits for that (Linux
+//! `cleanup_done`), so a module's callbacks are not running once its
+//! source is gone. An `init` failure leaves the source registered
 //! but not current — at registration it fails the registration, as
 //! Linux's does.
+//!
+//! # Reads
+//!
+//! One read runs at a time, whichever source it is on and whoever
+//! asks (Linux `reading_mutex`), so a source needs no lock against
+//! itself. The mutex is a sleeping one, and the core reads through
+//! [`HwRng::read_sleeping`]: a source that waits for its device
+//! sleeps, and the CPU runs others meanwhile.
 //!
 //! # Feeder
 //!
@@ -88,11 +99,16 @@
 //! loadable module can register a source without sharing generics
 //! with the kernel.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::{poll_fn, Future};
+use core::pin::{pin, Pin};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
 
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Maximum (and default) quality: full entropy, 1024 bits per 1024
@@ -134,18 +150,29 @@ impl HwRngError {
     }
 }
 
+/// The future of [`HwRng::read_sleeping`].
+pub type HwRngRead<'a> = Pin<Box<dyn Future<Output = Result<usize, HwRngError>> + Send + 'a>>;
+
 /// A hardware entropy source (Linux `struct hwrng`).
 ///
-/// `read` may be called concurrently from the feeder and from
-/// `/dev/hwrng` readers on different CPUs (the core does not hold a
-/// lock across it; Linux serializes with `reading_mutex`, NARF sources
-/// lock their own device state). It must never wait unboundedly.
+/// The core runs one read at a time (Linux `reading_mutex`), from the
+/// feeder or a `/dev/hwrng` reader, on whichever CPU. A read must never
+/// wait unboundedly.
 pub trait HwRng: Send + Sync {
     /// Fill up to `buf.len()` bytes and return how many were written
     /// (Linux `hwrng::read`). With `wait == false` return what is
     /// available now, possibly 0; with `wait == true` the source may
     /// wait a bounded time for data. Errors mean the device failed.
     fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>;
+
+    /// [`Self::read`] as the core calls it. A source whose read waits
+    /// for its device implements it to sleep meanwhile, as Linux's
+    /// sources do (`usleep_range`, `wait_for_completion`), instead of
+    /// keeping the CPU. Default: [`Self::read`], for a source that
+    /// answers at once.
+    fn read_sleeping<'a>(&'a self, buf: &'a mut [u8], wait: bool) -> HwRngRead<'a> {
+        Box::pin(async move { self.read(buf, wait) })
+    }
 
     /// Prepare the device before it first becomes current (Linux
     /// `hwrng::init`). Default: nothing to do.
@@ -171,6 +198,43 @@ pub fn wait_until(ready: &mut dyn FnMut() -> bool, timeout_ms: u64) -> bool {
     )
 }
 
+/// Wait up to `timeout_ms` for `ready`, asleep between two looks: the
+/// bounded wait of a source's [`HwRng::read_sleeping`] on a status
+/// register (Linux sources sleep in `usleep_range`). Returns whether
+/// `ready` held.
+pub async fn sleep_until_ready(ready: &mut (dyn FnMut() -> bool + Send), timeout_ms: u64) -> bool {
+    use narf_scheduler::narf_time;
+    let deadline = narf_time::Deadline::after_ms(timeout_ms);
+    loop {
+        if ready() {
+            return true;
+        }
+        if deadline.expired() {
+            return ready();
+        }
+        narf_time::usleep_range(100, 500).await;
+    }
+}
+
+/// Drive `fut` for a synchronous caller in process context: between
+/// polls the calling task yields its CPU, or, where there is no task to
+/// yield (a kernel test, a plain task's poll), the CPU runs a round of
+/// its other tasks — so a task that `fut` waits for can finish on this
+/// CPU too. The caller holds no spinlock.
+fn drive<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+        if !narf_scheduler::cooperative_yield() {
+            let _ = narf_scheduler::poll_one_round_nested();
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// Where the feeder delivers bytes: mixes `buf` into the kernel pool
 /// with a credit of `entropy_bits` and returns whether the pool is
 /// ready (Linux `add_hwgenerator_randomness` + `crng_ready`). A ready
@@ -184,7 +248,8 @@ struct Source {
     /// References: one for being current plus one per in-flight read.
     /// Changed under the core's `reg` lock.
     refs: AtomicUsize,
-    /// `init` ran and `cleanup` has not. Changed under `config`.
+    /// `init` ran and `cleanup` has not finished. Changed under
+    /// `config`.
     live: AtomicBool,
     /// Feeder-side SP 800-90B continuous tests over this source.
     health: IrqSafeSpinLock<crate::entropy::HealthTests>,
@@ -210,6 +275,10 @@ struct Core {
     /// never race on one device. Not an IRQ-safe lock: `init` may
     /// take a while and runs under it, never under `reg`.
     config: AtomicBool,
+    /// Linux `reading_mutex`: held across every read of a source, by
+    /// the feeder and by [`Core::read_sleeping`]. Never taken under
+    /// `reg` or `config`.
+    reading: Mutex<()>,
     /// Fractional feeder credit carried between reads, 1/1024 bit.
     remainder: AtomicU64,
     /// This core drives the kernel's feeder task.
@@ -226,6 +295,19 @@ impl Drop for ConfigGuard<'_> {
     }
 }
 
+/// A read in flight: [`Core::get_current`]'s reference to the source,
+/// dropped with it even when the read's future is dropped half way.
+struct ReadRef<'a> {
+    core: &'a Core,
+    src: Arc<Source>,
+}
+
+impl Drop for ReadRef<'_> {
+    fn drop(&mut self) {
+        self.core.put(&self.src);
+    }
+}
+
 impl Core {
     const fn new(feeds: bool) -> Self {
         Self {
@@ -235,6 +317,7 @@ impl Core {
                 by_user: false,
             }),
             config: AtomicBool::new(false),
+            reading: Mutex::new(()),
             remainder: AtomicU64::new(0),
             feeds,
         }
@@ -252,35 +335,37 @@ impl Core {
     }
 
     /// The source currently selected, with a read reference taken.
-    fn get_current(&self) -> Option<Arc<Source>> {
+    fn get_current(&self) -> Option<ReadRef<'_>> {
         let reg = self.reg.lock();
-        let cur = reg.current.clone()?;
-        cur.refs.fetch_add(1, Ordering::AcqRel);
-        Some(cur)
+        let src = reg.current.clone()?;
+        src.refs.fetch_add(1, Ordering::AcqRel);
+        Some(ReadRef { core: self, src })
     }
 
     /// Drop a reference; the last one of a source that is no longer
     /// current runs its cleanup.
-    fn put(&self, src: Arc<Source>) {
+    fn put(&self, src: &Arc<Source>) {
         let last = {
             let _reg = self.reg.lock();
             src.refs.fetch_sub(1, Ordering::AcqRel) == 1
         };
         if last {
             let _cfg = self.config_lock();
-            self.cleanup_if_idle(&src);
+            self.cleanup_if_idle(src);
         }
     }
 
     /// Under `config`: run `cleanup` if `src` is live with no
-    /// references.
+    /// references. `live` goes last: [`Core::unregister`] waits for it
+    /// (Linux `complete(&rng->cleanup_done)` in `cleanup_rng_work`).
     fn cleanup_if_idle(&self, src: &Arc<Source>) {
         let run = {
             let _reg = self.reg.lock();
-            src.refs.load(Ordering::Acquire) == 0 && src.live.swap(false, Ordering::AcqRel)
+            src.refs.load(Ordering::Acquire) == 0 && src.live.load(Ordering::Acquire)
         };
         if run {
             src.rng.cleanup();
+            src.live.store(false, Ordering::Release);
         }
     }
 
@@ -397,13 +482,29 @@ impl Core {
         Ok(())
     }
 
+    /// Linux `hwrng_unregister`, with its `wait_for_completion` of the
+    /// source's `cleanup_done` at the end.
     fn unregister(&self, name: &str) -> bool {
+        let Some(removed) = self.remove(name) else {
+            return false;
+        };
+        drive(poll_fn(|_| {
+            if removed.live.load(Ordering::Acquire) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }));
+        true
+    }
+
+    /// Take the source named `name` off the list; its cleanup follows
+    /// the last read in flight.
+    fn remove(&self, name: &str) -> Option<Arc<Source>> {
         let _cfg = self.config_lock();
         let (removed, was_current) = {
             let mut reg = self.reg.lock();
-            let Some(pos) = reg.list.iter().position(|s| s.name == name) else {
-                return false;
-            };
+            let pos = reg.list.iter().position(|s| s.name == name)?;
             let removed = reg.list.remove(pos);
             let was_current = reg
                 .current
@@ -416,15 +517,15 @@ impl Core {
             self.reg.lock().by_user = false;
         }
         self.cleanup_if_idle(&removed);
-        true
+        Some(removed)
     }
 
-    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+    async fn read_sleeping(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
         const MAX_EMPTY: u32 = 3;
         let mut done = 0usize;
         let mut empty = 0u32;
         while done < buf.len() {
-            let Some(src) = self.get_current() else {
+            let Some(cur) = self.get_current() else {
                 return if done > 0 {
                     Ok(done)
                 } else {
@@ -432,8 +533,10 @@ impl Core {
                 };
             };
             let end = buf.len().min(done + RNG_BUFFER_SIZE);
-            let r = src.rng.read(&mut buf[done..end], wait);
-            self.put(src);
+            let reading = self.reading.lock().await;
+            let r = cur.src.rng.read_sleeping(&mut buf[done..end], wait).await;
+            drop(reading);
+            drop(cur);
             match r {
                 Ok(n) if n > 0 => {
                     done += n.min(end - done);
@@ -524,25 +627,25 @@ impl Core {
         self.enable_best()
     }
 
-    fn feed_once_into(&self, sink: EntropySink) -> Feed {
-        let Some(src) = self.get_current() else {
+    async fn feed_once_into(&self, sink: EntropySink) -> Feed {
+        let Some(cur) = self.get_current() else {
             return Feed::NoSource;
         };
+        let src = &cur.src;
         let mut buf = zeroize::Zeroizing::new([0u8; RNG_BUFFER_SIZE]);
-        let r = src.rng.read(&mut buf[..], true);
+        let reading = self.reading.lock().await;
+        let r = src.rng.read_sleeping(&mut buf[..], true).await;
+        drop(reading);
         let quality = src.quality.load(Ordering::Relaxed);
         let n = match r {
             Ok(n) if n > 0 => n.min(RNG_BUFFER_SIZE),
-            _ => {
-                self.put(src);
-                return Feed::Empty;
-            }
+            _ => return Feed::Empty,
         };
         if src.health.lock().feed_all(&buf[..n]).is_err() {
             src.unhealthy.store(true, Ordering::Release);
         }
         let unhealthy = src.unhealthy.load(Ordering::Acquire);
-        self.put(src);
+        drop(cur);
         let bits = if unhealthy {
             0
         } else {
@@ -573,9 +676,11 @@ pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwR
 }
 
 /// Unregister the source named `name` (Linux `hwrng_unregister`):
-/// when it was current, the best remaining source takes over. Its
-/// `cleanup` runs once no read of it is in flight. Returns whether a
-/// source was removed.
+/// when it was current, the best remaining source takes over. Returns
+/// once no read of it is in flight and its `cleanup` has run, so the
+/// caller may take the device or its module away. The wait lets other
+/// tasks run; call it from process context, not from the source's own
+/// read. Returns whether a source was removed.
 pub fn unregister(name: &str) -> bool {
     CORE.unregister(name)
 }
@@ -586,9 +691,16 @@ pub fn unregister(name: &str) -> bool {
 /// at once, or [`HwRngError::WouldBlock`] if that was nothing. With
 /// `wait`, a source that keeps returning nothing after its own
 /// bounded wait ends the read short (or `WouldBlock` when nothing at
-/// all was read) instead of hanging the caller.
+/// all was read) instead of hanging the caller. The caller sleeps
+/// while another read has the source and while the source waits for
+/// its device.
+pub async fn read_sleeping(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+    CORE.read_sleeping(buf, wait).await
+}
+
+/// [`read_sleeping`] for a synchronous caller in process context.
 pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
-    CORE.read(buf, wait)
+    drive(CORE.read_sleeping(buf, wait))
 }
 
 // ── sysfs (`/sys/class/misc/hw_random/`) ─────────────────────────────
@@ -731,15 +843,15 @@ pub fn credit_for(bytes: usize, quality: u16, remainder: &mut u64) -> u32 {
 /// One `hwrng_fillfn` iteration into `sink`: read up to
 /// [`RNG_BUFFER_SIZE`] bytes from the current source (waiting), run
 /// the continuous health tests, compute the credit and deliver.
-pub fn feed_once_into(sink: EntropySink) -> Feed {
-    CORE.feed_once_into(sink)
+pub async fn feed_once_into(sink: EntropySink) -> Feed {
+    CORE.feed_once_into(sink).await
 }
 
 /// [`feed_once_into`] the installed sink; [`Feed::NoSource`] when no
 /// sink is installed yet.
-pub fn feed_once() -> Feed {
+pub async fn feed_once() -> Feed {
     match sink() {
-        Some(s) => feed_once_into(s),
+        Some(s) => feed_once_into(s).await,
         None => Feed::NoSource,
     }
 }
@@ -762,7 +874,7 @@ async fn feeder_task(gen: u64) {
         if FEEDER_GEN.load(Ordering::Acquire) != gen {
             return;
         }
-        match feed_once() {
+        match feed_once().await {
             Feed::NoSource => break,
             Feed::Empty => narf_time::sleep_ms(10_000).await,
             Feed::Fed { bits, ready, .. } => {
