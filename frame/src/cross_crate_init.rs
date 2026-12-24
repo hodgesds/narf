@@ -529,11 +529,12 @@ fn install_procfs_net_hooks() {
 
     // /proc/net/bonding/<dev> (#4074): net owns the bond state,
     // filesystem owns the proc registry.
-    fn bond_proc_add(name: &str) {
+    fn bond_proc_add(name: &str, net_ns_id: u64) {
         let path = alloc::format!("net/bonding/{name}");
         narf_filesystem::procfs::net::register_named_table(
             &path,
             name,
+            net_ns_id,
             narf_net::bonding::proc_dev_show,
         );
     }

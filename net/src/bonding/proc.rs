@@ -20,24 +20,28 @@ use super::{
 };
 use crate::iface::LinkDuplex;
 
-type ProcHooks = (fn(&str), fn(&str));
+/// What adds the file of a bond, by name and network namespace, and what
+/// removes it.
+type ProcHooks = (fn(&str, u64), fn(&str));
 static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
 
 /// Install the `/proc/net/bonding/<bond>` add / remove hooks, and add files
 /// for bonds that already exist.
-pub fn install_proc_hooks(add: fn(&str), remove: fn(&str)) {
+pub fn install_proc_hooks(add: fn(&str, u64), remove: fn(&str)) {
     *PROC_HOOKS.lock() = Some((add, remove));
     let bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
     for bond in bonds {
-        add(&bond.name);
+        if let Some(dev) = bond.dev() {
+            add(&bond.name, dev.net_ns_id);
+        }
     }
 }
 
-/// `bond_create_proc_entry`.
-pub(super) fn proc_add_dev(name: &str) {
+/// `bond_create_proc_entry`, in the `proc_net` of the bond's namespace.
+pub(super) fn proc_add_dev(name: &str, net_ns_id: u64) {
     let hooks = *PROC_HOOKS.lock();
     if let Some((add, _)) = hooks {
-        add(name);
+        add(name, net_ns_id);
     }
 }
 

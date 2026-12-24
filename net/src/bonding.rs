@@ -547,7 +547,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     iface::set_ndo_open_stop(&name, main::bond_open_stop);
     // `netif_carrier_off(bond_dev)`.
     iface::set_link_metadata(&name, false, None, None);
-    proc::proc_add_dev(&name);
+    proc::proc_add_dev(&name, req.net_ns_id);
     if let Some(raw) = data {
         if let Err(e) = netlink::bond_changelink(&name, Some(raw)) {
             bond_destroy(&bond);
