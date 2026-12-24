@@ -4379,6 +4379,10 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.set_tty_fg_pgrp(pgrp)
     }
 
+    fn tty_write_lock(&self) -> Option<&narf_filesystem::devfs_pty::WriteLock> {
+        self.inner.tty_write_lock()
+    }
+
     fn tty_acquire_controlling(
         &self,
         arg: usize,
@@ -14026,6 +14030,17 @@ fn tty_job_control(task: u64, ops: &dyn narf_filesystem::FileOps) -> Result<(), 
     match ops.tty_id() {
         Some(tty_id) => tty_check_change(task, tty_id, ops.tty_fg_pgrp().unwrap_or(0), SIGTTIN),
         None => Ok(()),
+    }
+}
+
+/// `n_tty_write`'s `if (L_TOSTOP(tty)) tty_check_change(tty)`: what
+/// [`tty_check_change`] says to a write to `ops`, for a tty with `TOSTOP` set.
+fn tty_tostop_control(task: u64, ops: &dyn narf_filesystem::FileOps) -> Result<(), TtyDenied> {
+    match ops.tty_id() {
+        Some(tty_id) if ops.tty_tostop() => {
+            tty_check_change(task, tty_id, ops.tty_fg_pgrp().unwrap_or(0), SIGTTOU)
+        }
+        _ => Ok(()),
     }
 }
 

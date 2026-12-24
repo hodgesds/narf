@@ -489,6 +489,54 @@ kernel_test_in!(
     smoke_abi_pty_tcsetsf2_flushes_queued_input
 );
 
+/// `iterate_tty_write` on a master with `O_NONBLOCK`: what fits is taken, then
+/// EAGAIN, with no slave open as with one. `writev(2)` is one such write.
+fn smoke_abi_pty_nonblocking_master_write() -> TestResult {
+    with_setup(|| {
+        const TCSETS: u64 = 0x5402;
+        const F_SETFL: u64 = 4;
+        const O_NONBLOCK: u64 = 0o4000;
+        /// The flip-buffer limit and n_tty's buffer less one byte.
+        const QUEUE: i64 = 8192 + 4095;
+        let (master, index) = open_master()?;
+        let ioctl = |cmd: u64, arg: u64| call(Syscall::Ioctl.raw(), a2(master, cmd, arg));
+        // Raw: no line editing, no echo.
+        let mut termios = [0u8; 64];
+        if ioctl(TCGETS, termios.as_mut_ptr() as u64) != Some(0) {
+            return Err("TCGETS failed");
+        }
+        termios[0..4].fill(0);
+        termios[12..16].fill(0);
+        if ioctl(TCSETS, termios.as_mut_ptr() as u64) != Some(0)
+            || call(Syscall::Fcntl.raw(), a2(master, F_SETFL, O_NONBLOCK)) != Some(0)
+        {
+            return Err("could not make the pty raw and the master non-blocking");
+        }
+        let mut data = alloc::vec![b'x'; 40000];
+        let len = data.len() as u64;
+        let data = data.as_mut_ptr() as u64;
+        let write = || call(Syscall::Write.raw(), a2(master, data, len));
+        if write() != Some(QUEUE) || write() != Some(EAGAIN) {
+            return Err("a master write must take what fits and then be EAGAIN");
+        }
+        let path = alloc::format!("/dev/pts/{index}\0");
+        let slave = call_open(path.as_ptr() as u64, O_RDWR | O_NOCTTY)
+            .and_then(|fd| u64::try_from(fd).ok())
+            .ok_or("open(/dev/pts/N) failed")?;
+        if call(Syscall::Read.raw(), a2(slave, data, len)) != Some(QUEUE) {
+            return Err("the slave did not read all that the master wrote");
+        }
+        let vector = [data, 100u64, data, 3000u64];
+        if call(Syscall::Writev.raw(), a2(master, vector.as_ptr() as u64, 2)) != Some(3100)
+            || call(Syscall::Read.raw(), a2(slave, data, len)) != Some(3100)
+        {
+            return Err("writev to the master did not arrive whole");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_nonblocking_master_write);
+
 /// Console `TCFLSH`/`TCXONC` argument validation: Linux
 /// `drivers/tty/tty_ioctl.c` accepts TCIFLUSH(0)/TCOFLUSH(1)/
 /// TCIOFLUSH(2) for TCFLSH and TCOOFF(0)/TCOON(1)/TCIOFF(2)/TCION(3)
@@ -1079,6 +1127,62 @@ fn smoke_abi_pty_background_group_changes_nothing() -> TestResult {
 kernel_test_in!(
     "syscall_abi/pty",
     smoke_abi_pty_background_group_changes_nothing
+);
+
+/// `n_tty_write`: a background group writes to its terminal, unless TOSTOP is
+/// set: then it gets SIGTTOU and nothing is written.
+fn smoke_abi_pty_tostop_stops_a_background_write() -> TestResult {
+    const TCSETS: u64 = 0x5402;
+    const TOSTOP: u8 = 0x01; // 0x100, in the second byte
+    const SIGTTOU: u32 = 22;
+    with_sessions(|| {
+        set_task(LEADER);
+        let (_master, index) = open_master()?;
+        let mine = open_slave(index, O_RDWR)?;
+        crate::handlers::ctty_fork(LEADER, JOB);
+        crate::handlers::__test_parent_of_set(JOB, LEADER);
+        let text = b"job".as_ptr() as u64;
+        let write = |fd: u64| call(Syscall::Write.raw(), a2(fd, text, 3));
+
+        set_task(JOB);
+        let fd = open_slave(index, O_RDWR)?;
+        if write(fd) != Some(3) || has_signal(JOB, SIGTTOU) {
+            return Err("without TOSTOP a background group may write");
+        }
+        set_task(LEADER);
+        let mut termios = [0u8; 64];
+        if tty_ioctl(mine, TCGETS, termios.as_mut_ptr() as u64) != Some(0) {
+            return Err("TCGETS failed");
+        }
+        // `c_lflag`.
+        termios[13] |= TOSTOP;
+        if tty_ioctl(mine, TCSETS, termios.as_mut_ptr() as u64) != Some(0) {
+            return Err("TCSETS failed");
+        }
+        if write(mine) != Some(3) {
+            return Err("TOSTOP is not for the foreground group");
+        }
+        set_task(JOB);
+        if write(fd) == Some(3) || !has_signal(JOB, SIGTTOU) {
+            return Err("with TOSTOP a background write must be SIGTTOU");
+        }
+        crate::handlers::__test_signal_reset();
+        crate::handlers::set_signal_mask_for_task(JOB, crate::handlers::sig_bit(SIGTTOU));
+        let blocked = write(fd);
+        crate::handlers::set_signal_mask_for_task(JOB, 0);
+        if blocked != Some(3) {
+            return Err("with SIGTTOU blocked the write must go through");
+        }
+        crate::handlers::parent_of_remove(JOB);
+        if write(fd) != Some(EIO) {
+            return Err("an orphaned group's write with TOSTOP must be EIO");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_tostop_stops_a_background_write
 );
 
 /// `kill_orphaned_pgrp`: when the parent of a stopped job in its own session

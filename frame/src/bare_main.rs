@@ -7831,6 +7831,11 @@ fn boot_userspace_init() {
                     "pty_wake_glibc",
                     narf_verification::NARF_PTY_WAKE_SMOKE_GLIBC_ELF,
                 ),
+                // Writes to a pty that wait for room, until all is written.
+                (
+                    "pty_write_smoke",
+                    narf_verification::NARF_PTY_WRITE_SMOKE_ELF,
+                ),
                 // /proc/self/fd/N magic link to an O_PATH fd, incl. a symlink
                 // opened O_NOFOLLOW (systemd's /etc/localtime watch).
                 (

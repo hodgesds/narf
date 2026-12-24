@@ -3056,6 +3056,15 @@ pub trait FileOps: Send + Sync {
         Ok(false)
     }
 
+    /// The lock that a `write(2)` to this tty holds from its first byte to
+    /// its last. `Some` also says that [`Self::write`] may take a part of the
+    /// buffer and that a blocking `write(2)` waits for room for the rest
+    /// (`iterate_tty_write`, `n_tty_write`). Default: `None`, for a file that
+    /// is no pty.
+    fn tty_write_lock(&self) -> Option<&devfs_pty::WriteLock> {
+        None
+    }
+
     /// True when this tty has `TOSTOP` set (background writes raise
     /// SIGTTOU). Default off — background writes are allowed.
     fn tty_tostop(&self) -> bool {

@@ -2857,16 +2857,83 @@ fn smoke_pty_input_queue_is_bounded() -> TestResult {
         return TestResult::Fail("the room a read made was not usable");
     }
 
-    // With the slave gone nothing will ever read: an error, not a wait.
+    // With the slave closed the queue is as full as before: the next slave to
+    // be opened makes the room.
     drop(slave);
-    if !matches!(poll_once(master.write(0, b"x")), Some(Err(FsError::Io(_))))
-        || master.poll_readiness() & crate::POLL_OUT == 0
+    if !matches!(
+        poll_once(master.write(0, b"x")),
+        Some(Err(FsError::WouldBlock))
+    ) || master.poll_readiness() & crate::POLL_OUT != 0
     {
-        return TestResult::Fail("a full queue with no slave open is not an I/O error");
+        return TestResult::Fail("a full queue with no slave open does not wait");
+    }
+    let slave = PtySlave::new(Arc::clone(&pty));
+    let mut all = alloc::vec![0u8; PTY_INPUT_MAX];
+    if !matches!(poll_once(slave.read(0, &mut all)), Some(Ok(n)) if n == PTY_INPUT_MAX)
+        || !matches!(poll_once(master.write(0, b"x")), Some(Ok(1)))
+    {
+        return TestResult::Fail("a slave opened later did not make room");
     }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_input_queue_is_bounded);
+
+/// `ptmx_open` sets up the slave's line discipline with the pair: what the
+/// master writes before anybody opens the slave is echoed and waits for it.
+fn smoke_pty_input_before_the_slave_is_opened_is_kept() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    if !matches!(poll_once(master.write(0, b"early\n")), Some(Ok(6))) {
+        return TestResult::Fail("a write before the slave was opened was refused");
+    }
+    let mut buf = [0u8; 16];
+    if !matches!(poll_once(master.read(0, &mut buf)), Some(Ok(7))) || buf[..7] != *b"early\r\n" {
+        return TestResult::Fail("input was not echoed before the slave was opened");
+    }
+    let slave = PtySlave::new(pty);
+    match poll_once(slave.read(0, &mut buf)) {
+        Some(Ok(6)) if buf[..6] == *b"early\n" => TestResult::Pass,
+        _ => TestResult::Fail("the slave did not get the input written before it was opened"),
+    }
+}
+kernel_test_in!(
+    "filesystem/pty",
+    smoke_pty_input_before_the_slave_is_opened_is_kept
+);
+
+/// `tty->atomic_write_lock`: one writer at a time on an end, the two ends
+/// apart, and a waiter is woken when the lock is free.
+fn smoke_pty_write_lock_is_per_end_and_wakes() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(pty);
+    let (Some(to_slave), Some(to_master)) = (master.tty_write_lock(), slave.tty_write_lock())
+    else {
+        return TestResult::Fail("a pty end has no write lock");
+    };
+    if !to_slave.try_lock() || to_slave.try_lock() || !to_master.try_lock() {
+        return TestResult::Fail("the write lock of an end is not its own");
+    }
+    let waker = counting_waker();
+    PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    to_slave.arm(0x7708, &waker);
+    to_slave.unlock();
+    to_master.unlock();
+    let woke = PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0;
+    to_slave.disarm(0x7708);
+    if !woke || !to_slave.is_free() || !to_slave.try_lock() {
+        return TestResult::Fail("releasing the write lock did not wake its waiter");
+    }
+    to_slave.unlock();
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_write_lock_is_per_end_and_wakes);
 
 /// Redrawing the line (`^R`) repeats it as often as it is asked to, but one
 /// write echoes no more than the master can hold.
