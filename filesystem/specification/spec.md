@@ -3970,6 +3970,12 @@ FUSE bridge remains uncached; adding inode, dentry, or page caching must
 attach the corresponding invalidation before enabling that cache.
 `STORE` retains daemon-provided ranges per connection and `RETRIEVE`
 answers with a one-way `FUSE_NOTIFY_REPLY` carrying the matching bytes.
+Both are bounded by the data of one request by Linux's default (32 pages) per
+connection: older ranges go when a new one needs the room, and `RETRIEVE` is
+`ENOMEM` while that much waits to be read. A `STORE` too large to keep removes
+the older range at its offset. A connection that has ended keeps no range and
+answers `RETRIEVE` with `ENODEV`; a write to a `/dev/fuse` that was never mounted is
+`EPERM`.
 `RESEND`, `INC_EPOCH`, and `PRUNE` are wire-validated; epoch changes are
 tracked and prune drops the requested number of retained ranges.
 
