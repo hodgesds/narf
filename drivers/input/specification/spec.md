@@ -17,8 +17,13 @@ rearms it after servicing the device.
 `i2c_hid_bind::bind_all()` binds each device once and starts its report pump.
 Each device binds to the I2C client its adapter's registration created from
 ACPI (`client::find_acpi_client`), marked bound while the pump runs; the
-client's bus, address and ACPI device name drive the device. A device
-without such a client is not bound. The HID device's sysfs parent is that
+client's bus, address and ACPI device name drive the device. After running
+the selected device's `_INI`, binding retries ACPI client registration
+with its freshly evaluated `_CRS` if the early enumeration made no client
+(firmware may initialize a zero slave address in `_INI`). The I2C core
+retains adapter-companion matching, address checks and client uniqueness;
+existing clients are unchanged and unrelated devices are not initialized.
+A device without such a client is not bound. The HID device's sysfs parent is that
 client.
 With a GPIO IRQ, the pump rearms the line and waits on a per-device queue;
 it does not self-wake while the source flag is false. The IRQ publishes the

@@ -161,7 +161,7 @@ fn module_msi_programs_an_aligned_block_and_tears_it_down() -> TestResult {
     let msg_ctrl = |w: &[u32]| (w[MSI_CAP / 4] >> 16) as u16;
     if grant.count != 32
         || grant.base_vector % 32 != 0
-        || grant.data != u32::from(grant.base_vector)
+        || grant.data != words[MSI_CAP / 4 + 3] & 0xffff
         || grant.addr == 0
         || u64::from(words[MSI_CAP / 4 + 1]) != grant.addr & 0xffff_ffff
     {

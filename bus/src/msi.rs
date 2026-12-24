@@ -32,7 +32,7 @@
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use narf_capabilities::{Cap, CapError, Write};
+use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_memory::PhysAddr;
 
 use crate::device::{BusDevice, BusKind};
@@ -99,6 +99,24 @@ impl MsiConfig {
     }
     pub fn per_vector_mask(&self) -> bool {
         self.per_vec_mask
+    }
+
+    /// Read the programmed message data, as Linux `pci_read_msi_msg` does.
+    /// Interrupt remapping can make it different from the CPU vector.
+    /// Firmware and ring MSI producers must use this value, plus their
+    /// vector offset, while host handlers keep using the allocated vector.
+    pub fn message_data(&self, cap: &Cap<BusDeviceCap, Write>) -> Result<u32, MsiError> {
+        struct ReadData<'a>(&'a MsiConfig);
+        impl CapOp<BusDeviceCap, Write> for ReadData<'_> {
+            type Output = u32;
+            fn execute(self, _: &Cap<BusDeviceCap, Write>) -> Result<u32, CapError> {
+                let offset = self.0.cap_offset + if self.0.is_64bit { 12 } else { 8 };
+                // SAFETY: the discovered MSI capability contains this aligned
+                // u16; its config mapping is retained by the current owner.
+                Ok(u32::from(unsafe { cfg_read16(self.0.cfg_phys, offset) }))
+            }
+        }
+        cap.invoke(ReadData(self)).map_err(MsiError::from)
     }
 }
 

@@ -47,6 +47,8 @@ mod live_irq;
 mod pipe_abi;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
 mod port_user;
+#[cfg(feature = "user-mode-e2e")]
+mod rcu_user;
 pub mod stress_coverage;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
 mod threads_user;

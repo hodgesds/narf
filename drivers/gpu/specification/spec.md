@@ -5455,8 +5455,17 @@ failure is reported after power gating proceeds, as Linux ignores
 `set_cg_state`'s result at late init), `ungate_gfx` ungates power, then
 clocks, and Phoenix's `gate_clocks` gates clocks alone while clients keep GFX
 powered. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
-`GcPower`. No GC11 hardware has run it: it is model-tested only
-(`drivers/gpu/gc11-gating`).
+`GcPower`. Phoenix posts RLC safe-mode commands without requiring a command
+echo: CMD may already have cleared on the posting read. A bounded poll of CMD
+proves acknowledgement; stable configuration registers retain readback checks,
+and every access invokes current PCI authority. As in
+`amdgpu_gfx_rlc_enter_safe_mode`, Phoenix power gating enters safe mode only
+while RLC runs and `PHOENIX_CG` under `amdgpu.cg_mask` keeps GFX CGCG, MGCG
+or 3D CGCG; with `amdgpu.cg_mask=0` it programs `RLC_PG_CNTL` without
+touching `RLC_SAFE_MODE`. Native register models cover clock gating
+(`drivers/gpu/gc11-gating`) and Phoenix's immediate and delayed command
+acknowledgements and the `cg_mask` safe-mode decision
+(`drivers/gpu/phoenix-boot`). Both fixes still require a laptop rerun.
 
 ### RDNA4 family: Navi48 and Navi44 (RX 9000)
 
@@ -16740,6 +16749,11 @@ extent/pitch, native atomic commits and hardware frame-count vblank sampling.
 No overlays, hardware cursor, scaling, new modes, gamma, HDR, VRR or color
 controls are advertised. Userspace must preserve explicit modifier negotiation
 (`DRM_CAP_ADDFB2_MODIFIERS` and the primary's LINEAR-only `IN_FORMATS` blob).
+ADDFB2 validates the framebuffer's own format, layout and backing size, without
+requiring the inherited display's extent or pitch. Small cursor framebuffers
+may be created even though this card has no hardware cursor plane. Atomic and
+legacy primary-plane admission still require the exact inherited extent/pitch
+before acquiring a scanout pin or changing hardware.
 The CachyOS native wrapper enables KWin modifier support; disabling it makes
 KWin ignore the blob and request implicit layouts that this owner cannot scan.
 ADDFB2 failures log the command layout, BO size/tiling and validation error
