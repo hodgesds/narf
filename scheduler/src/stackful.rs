@@ -7201,7 +7201,13 @@ pub mod tests {
             let queued = narf_lib::deferred_wake::try_push_one(Waker::noop().clone()).is_ok();
             let deferred = queued && guest_entry_must_wait();
             settle_wakes_before_guest();
-            Some([listed, settled, deferred, guest_entry_must_wait()])
+            let last = guest_entry_must_wait();
+            // Another CPU's timer can come due with interrupts masked here
+            // (`timer_migration`); then the answers say nothing about wakes.
+            if narf_time::softirq_pending_local() {
+                return None;
+            }
+            Some([listed, settled, deferred, last])
         }
 
         crate::__reset_queues_for_test();
