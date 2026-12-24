@@ -63,6 +63,10 @@ pub fn release_network_namespace(net_ns_id: u64) {
     }
     // `wg_netns_pre_exit`: devices whose socket lived here.
     wireguard::device::netns_pre_exit(net_ns_id);
+    // `default_device_ops` exits before the protocols: once its devices are
+    // gone, no frame can make state for this namespace again.
+    tun_pi::remove_namespace(net_ns_id);
+    netlink_route::link_ops::remove_namespace(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
@@ -79,7 +83,6 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6_stack::remove_namespace_reassemblies(net_ns_id);
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
-    tun_pi::remove_namespace(net_ns_id);
     iface::release_namespace(net_ns_id);
 }
 
