@@ -3679,6 +3679,17 @@ impl FuseFs {
     /// accept the daemon's negotiated reply. Must be awaited (concurrently
     /// with the daemon) before the mount serves traffic.
     pub async fn init(&self) -> Result<FuseInitOut, FsError> {
+        let unique = self.send_init()?;
+        self.process_init_reply(unique).await
+    }
+
+    /// `fuse_send_init`: queue FUSE_INIT, ahead of every request a user of
+    /// the mount can make. Returns what [`Self::process_init_reply`] waits
+    /// for.
+    pub fn send_init(&self) -> Result<u64, FsError> {
+        if !self.conn.is_connected() {
+            return Err(FsError::NotConnected);
+        }
         let body = pod_as_bytes(&FuseInitIn {
             major: FUSE_KERNEL_VERSION,
             minor: FUSE_KERNEL_MINOR_VERSION,
@@ -3687,8 +3698,21 @@ impl FuseFs {
             flags2: (FUSE_SUPPORTED_INIT_FLAGS >> 32) as u32,
             unused: [0; 11],
         });
-        // FUSE_INIT is addressed to nodeid 0.
-        let reply = self.conn.request(FuseOpcode::Init, 0, body).await?;
+        // FUSE_INIT is addressed to nodeid 0 and names no caller
+        // (`args.nocreds`).
+        Ok(self
+            .conn
+            .submit_as(FuseRequestContext::default(), FuseOpcode::Init, 0, &body))
+    }
+
+    /// `process_init_reply`: wait for the daemon's answer to the FUSE_INIT
+    /// that [`Self::send_init`] queued, and take over what it negotiated.
+    pub async fn process_init_reply(&self, unique: u64) -> Result<FuseInitOut, FsError> {
+        let reply = self.conn.await_reply(FuseOpcode::Init, unique).await?;
+        if reply.error != 0 {
+            return Err(errno_to_fs_error(reply.error));
+        }
+        let reply = reply.body;
         if reply.len() < 8 || reply.len() > core::mem::size_of::<FuseInitOut>() {
             return Err(FsError::InvalidData);
         }

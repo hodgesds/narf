@@ -4052,6 +4052,10 @@ cache the daemon's `revents`. `FUSE_NOTIFY_POLL` invalidates that
 registration so the next readiness query re-polls the daemon. Poll
 requests never leave ordinary reply slots behind.
 
+`FUSE_INIT` is queued before mount(2) returns (`FuseFs::send_init`, Linux
+`fuse_send_init`), so it is the first request the daemon reads, and its header
+names no caller; a task on any CPU waits for the answer
+(`FuseFs::process_init_reply`).
 `FUSE_INIT` uses the Linux 7.45 64-byte extended request/reply layout. The
 client advertises only implemented protocol features, accepts compatible
 short legacy replies by zero-extending them, intersects daemon flags with

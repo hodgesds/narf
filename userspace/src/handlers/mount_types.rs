@@ -393,14 +393,17 @@ fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     // startup.
     //
     // `init()`'s own doc says it must be awaited CONCURRENTLY with the
-    // daemon; a spawned task is what makes that true. INIT is enqueued
-    // ahead of any later request, so the daemon still negotiates before
+    // daemon; a spawned task is what makes that true. INIT itself is queued
+    // before the mount returns (`fuse_send_init`), ahead of any later
+    // request, so the daemon still negotiates before
     // it serves traffic, and a failed negotiation leaves the connection
     // uninitialized exactly as an aborted Linux connection would.
-    let init_fs = alloc::sync::Arc::clone(&fs);
-    narf_scheduler::spawn(async move {
-        let _ = init_fs.init().await;
-    });
+    if let Ok(unique) = fs.send_init() {
+        let init_fs = alloc::sync::Arc::clone(&fs);
+        narf_scheduler::spawn(async move {
+            let _ = init_fs.process_init_reply(unique).await;
+        });
+    }
     let fs_dyn: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = fs;
     Ok(fs_dyn)
 }
