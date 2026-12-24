@@ -19,6 +19,7 @@ use crate::amdgpu_gfx::{ComputeContext, GfxContext};
 use crate::amdgpu_gfx11_submit::{
     self as submit, Error, Gfx11Die, Gfx11Layout, HdpFlush, Ring, RingBackend, SubmitterConfig,
 };
+use crate::amdgpu_mes::MesMapLegacyQueueArgs;
 use crate::amdgpu_psp_ring::bank;
 
 /// Local ring allocation order: GFX, compute. Firmware owns invalidators
@@ -135,6 +136,39 @@ impl Backend {
     pub(crate) fn stop(&self) {
         let _queues = self.queues.lock();
         self.stopped.store(true, Ordering::Release);
+    }
+    /// What names `ring`'s queue to MES.
+    pub(crate) fn legacy_queue(&self, ring: Ring) -> Option<MesMapLegacyQueueArgs> {
+        let queues = self.queues.lock();
+        match ring {
+            Ring::Gfx => Some(queues.gfx.map_legacy_args(0, 0)),
+            Ring::Compute => Some(queues.compute.map_legacy_args()),
+            Ring::GfxSecondary => None,
+        }
+    }
+    /// Make `ring` accept packets again after its queue was reset. MES keeps
+    /// the graphics ring where it is. The compute ring starts from its first
+    /// descriptor (`amdgpu_gfx_mqd_reset_restore`).
+    ///
+    /// # Safety
+    /// The queue was just reset, and the compute queue is unmapped too.
+    pub(crate) unsafe fn restore(&self, ring: Ring) -> Result<(), Error> {
+        self.authority
+            .invoke(Op(|| {
+                let mut queues = self.queues.lock();
+                match ring {
+                    Ring::Gfx => {
+                        queues.gfx.skip_unread();
+                        Ok(())
+                    }
+                    Ring::Compute => {
+                        // SAFETY: forwarded.
+                        unsafe { queues.compute.restore() }.map_err(|_| Error::NoDevice)
+                    }
+                    Ring::GfxSecondary => Err(Error::NoDevice),
+                }
+            }))
+            .map_err(|_| Error::NoDevice)?
     }
     fn sample(&self, at: u64) -> Option<u32> {
         self.authority
@@ -256,6 +290,24 @@ impl RingBackend for Backend {
                 })
             }))
             .map_err(|_| Error::NoDevice)?
+    }
+    fn force_completion(&self, ring: Ring, seq: u32) {
+        let _ = self.authority.invoke(Op(|| {
+            let _queues = self.queues.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            for at in [false, true].into_iter().filter_map(|vm| offset(ring, vm)) {
+                // SAFETY: fixed aligned slots in the owned coherent page. The
+                // caller reset the queue that wrote them.
+                unsafe {
+                    core::ptr::write_volatile(self.writeback.cpu_mut_ptr_at::<u32>(at), seq);
+                }
+            }
+            // Later jobs on the ring wait for the slot with the CP. A failed
+            // flush means a lost device, which the next sample reports.
+            let _ = self.writeback.flush();
+        }));
     }
     fn completed(&self, ring: Ring) -> Option<u32> {
         self.sample(offset(ring, false)?)

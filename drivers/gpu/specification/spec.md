@@ -16704,8 +16704,10 @@ and client emissions all use this same rule. This consumer index grants
 ring space only; observed job fences remain the only retirement receipts.
 A backend capacity refusal always yields before retrying, including before
 the first client job exists or when the throttle fence already signalled.
-The original ten-second admission deadline bounds every such retry; failure
-records the owned queue state and returns Busy without publishing a job.
+The original ten-second admission deadline bounds every such retry while no
+job runs on either ring; failure records the owned queue state and returns Busy
+without publishing a job. Behind a running job the hang watcher is the bound,
+as in Linux, so a queued job of another context outlives a queue reset.
 No secondary GFX, SDMA or media client queue is published by this owner.
 
 `RingBackend::withdraw()` closes physical admission; it does not supply a
@@ -16714,15 +16716,48 @@ Unregister, cancellation and the hang watcher wake API waiters with errors
 while unconfirmed hardware resources remain retained. The watcher acts on a
 ring whose oldest job is pending for 10 seconds. `ring_fault(ring)`
 (`drm_sched_fault`) makes it act on that job at once, and on nothing if the
-ring runs no job. The watcher first kills the waves of the job's VMID for 10 ms
-at most (`soft_recover`, `amdgpu_ring_soft_recovery`). If the job's fence then
-signals, that job alone ends with `TimedOut` and all others go on.
-LINUX-GAP: Linux resets the hung queue alone through MES
-(`gfx_v11_0_reset_kgq`, `gfx_v11_0_reset_kcq`) and runs the other contexts'
-jobs again. That replaced soft recovery on GC 11 in Linux 6.17. Until it exists
-here a halted command processor, as after a bad opcode, needs a reset of the
-whole GPU, which cancels every unfinished job. `request_reset()` asks for a
-reset with no job to blame. For both the watcher withdraws the queues and runs
+ring runs no job.
+
+The watcher first resets the hung job's queue alone (`reset_ring`,
+`amdgpu_ring_reset`), as Linux does on GC 11.0.1 and 11.0.4
+(`AMDGPU_RESET_TYPE_PER_QUEUE`). It holds the ring's admission permit, so no
+job is written meanwhile, and keeps GFX out of GFXOFF.
+`PhoenixColdBoot::reset_client_ring(ring, vmid)` runs the steps of
+`amdgpu_phoenix_ring_reset`:
+
+- graphics (`gfx_v11_0_reset_kgq`): one MES RESET with `reset_legacy_gfx`. MES
+  resets the queue and runs it again with its ring where it was.
+- compute (`gfx_v11_0_reset_kcq`): MES suspends all gangs (scheduler 0x63 and
+  later), and detects the hung queues if it refuses. In RLC safe mode the
+  driver dequeues the HQD by MMIO, for 100 ms at most, and resets the MEC pipe
+  if the queue stays active. MES then unmaps the queue, gets it back with its
+  first MQD and an empty ring, and resumes the gangs.
+
+Both end with the scratch-register ring test. A MES command waits 2100 ms at
+most. The submitter keeps the frames of unfinished jobs (`RingState::emitted`)
+and then does what `amdgpu_ring_set_fence_errors_and_reemit` does: the hung job
+gets `TimedOut`, the other jobs of its context on that ring `Canceled`, and all
+frames are emitted again in order with their fences, those of the hung context
+with NOPs from the HDP flush up to the fence. Jobs of other contexts so run
+again and end without an error. If the same job hangs once more, nothing is
+repeated: both writebacks get the last sequence (`force_completion`) and all
+jobs on the ring end with an error. The reset counts in `amdgpu_ctx::recoveries()`
+(`gpu_reset_counter`), so every context is told RESET without VRAMLOST, and each
+VMID is flushed and mapped again with its next job (`VmidManager::gpu_reset`).
+The console gets Linux's lines: `ring gfx_0.0.0 timeout`, `Starting gfx_0.0.0
+ring reset`, `Ring gfx_0.0.0 reset succeeded` or `failed`.
+
+What differs from Linux: MES gets no further command after one that it did not
+answer, since that answer could still arrive. The list of hung queues is not
+read, because the one compute queue is the only one there. The four logical
+compute rings share it, so a hang on one of them cancels its context's jobs on
+all four.
+LINUX-GAP: no `wedged` uevent, no device coredump and no process name in the
+timeout line.
+
+A queue reset that fails, or whose repeated frames find no room within 100 ms,
+is followed by a reset of the whole GPU. `request_reset()` asks for that with no
+job to blame. For both the watcher withdraws the queues and runs
 `amdgpu_platform::recover()`, at most three times per boot, the budget Navi22
 and Raphael have (`claim_automatic_recovery`). With `amdgpu.gpu_recovery=0`,
 after the budget or after a failed reset the queues stay withdrawn, one line

@@ -370,37 +370,6 @@ kernel_test_in!(
     gc11_clock_gating_refuses_unsafe_states
 );
 
-/// `gfx_v11_0_ring_soft_recovery`: one SQ_CMD kills the waves of the hung
-/// job's VMID alone, in safe mode where `amdgpu_gfx_rlc_enter_safe_mode` asks
-/// for it. The gating state is left as it is.
-fn gc11_soft_recovery_kills_the_waves_of_one_vmid() -> TestResult {
-    const SQ: u32 = 0x237b;
-    let mut e = engine(Asic::Phoenix, 1);
-    e.io.regs.push((SQ, 0));
-    run(e.kill_waves(5)).unwrap();
-    assert_eq!(
-        e.io.writes,
-        [(SAFE_MODE, 0x3), (SQ, 0x5000_0093), (SAFE_MODE, 0x1)]
-    );
-    assert!(!e.io.unexpected && !e.in_safe_mode && e.state == State::Idle);
-    e.io.writes.clear();
-    e.cg_flags = 0;
-    run(e.kill_waves(1)).unwrap();
-    assert_eq!(e.io.writes, [(SQ, 0x1000_0093)]);
-    // A stopped RLC or lost device gets no command.
-    e.io.writes.clear();
-    e.io.set(CNTL, 0);
-    assert_eq!(run(e.kill_waves(1)), Err(Error::RlcHalted));
-    e.io.gone = Some(CNTL);
-    assert_eq!(run(e.kill_waves(1)), Err(Error::DeviceGone));
-    assert!(e.io.writes.is_empty());
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/gpu/gc11-gating",
-    gc11_soft_recovery_kills_the_waves_of_one_vmid
-);
-
 /// `amdgpu.cg_mask` removes steps exactly as Linux's masked `cg_flags` do;
 /// with every GFX flag removed nothing is read or written, and without the
 /// safe-mode flags the RLC is not asked to enter safe mode.

@@ -59,6 +59,7 @@ use crate::amdgpu_gc11_gating as gc11;
 use crate::amdgpu_gfx::{
     self as gfx, ComputeContext, Gfx11Sequence, GfxContext, GfxStep, SubmitError,
 };
+use crate::amdgpu_gfx11_submit::Ring;
 use crate::amdgpu_gfx11_topology::{self as topo11, Topology};
 use crate::amdgpu_gmc_navi31::{self as gmc31, Gmc};
 use crate::amdgpu_ih_phoenix::{self as ih, Rings};
@@ -755,6 +756,9 @@ pub struct PhoenixColdBoot {
     /// MES11's secondary-resource cleaner-shader fence. Allocated before
     /// startup and quarantined before its address is handed to firmware.
     mes_resource1: Reservation,
+    /// Where MES writes the doorbells of hung queues
+    /// (`hung_queue_db_array_gpu_addr`): two dwords for each of its queues.
+    mes_hung: Memory,
     /// Per-pipe MES program-counter entry points (`uc_start_addr`), from the
     /// firmware-load lane; see [`parse_mes_start_addrs`].
     mes_start: [u64; 2],
@@ -1115,6 +1119,7 @@ impl PhoenixColdBoot {
             let mes_kiq = MesQueue::new_with_allocator(MES_FRAMES, MES_KIQ_DOORBELL_DW, &allocator)
                 .map_err(Error::Mes)?;
             let mes_resource1 = pool.reserve(4096).map_err(|_| Error::Allocation)?;
+            let mes_hung = allocator.allocate(4096).map_err(|_| Error::Allocation)?;
             let ib_buf = allocator.allocate(4096).map_err(|_| Error::Allocation)?;
             // The four byte bases this coordinator writes through directly.
             // GC idx 0 reaches user GDS/OA state at0x20df; GC idx1 reaches
@@ -1202,6 +1207,7 @@ impl PhoenixColdBoot {
                 mes_sched,
                 mes_kiq,
                 mes_resource1,
+                mes_hung,
                 mes_start,
                 banks,
                 ib_buf,
@@ -2479,37 +2485,39 @@ impl PhoenixColdBoot {
         );
         self.gfxoff.flush(&mut hw).await.map_err(Error::GfxOff)
     }
-    /// `amdgpu_ring_soft_recovery`: kill the waves of `vmid` until `done`, for
-    /// 10 ms at most, with GFX kept out of GFXOFF. True once `done`.
-    pub(crate) async fn soft_recovery(
-        &mut self,
-        vmid: u8,
-        done: impl Fn() -> bool,
-    ) -> Result<bool, Error> {
-        const DEADLINE_NS: u64 = 10_000_000; // linux: n/a (ktime_add_us(ktime_get(), 10000))
-        let gating = self.gating.as_mut().ok_or(Error::Unsupported)?;
-        let mut hw = Self::gc_power(
+    /// `amdgpu_ring_reset` for client ring `ring`, whose oldest job hung on
+    /// `vmid`: reset its queue alone and prove it with a ring test. GFX stays
+    /// out of GFXOFF meanwhile. The other rings go on.
+    ///
+    /// No job may be written to the ring until this returns. After an error the
+    /// GPU needs a reset.
+    pub(crate) async fn reset_client_ring(&mut self, ring: Ring, vmid: u8) -> Result<(), Error> {
+        let client = self.client.clone().ok_or(Error::Busy)?;
+        let queue = client.legacy_queue(ring).ok_or(Error::Invalid)?;
+        let sched_version = self.mes_proof.ok_or(Error::Busy)?.sched_version;
+        let mut power = Self::gc_power(
             &mut self.smu,
             self.banks,
             self.authority,
             self.gpu.regs,
             self.cg_flags,
         );
-        self.gfxoff.hold(&mut hw).await.map_err(Error::GfxOff)?;
-        let deadline = narf_time::monotonic_ns().saturating_add(DEADLINE_NS);
-        let result = loop {
-            if done() {
-                break Ok(true);
-            }
-            if narf_time::monotonic_ns() >= deadline {
-                break Ok(false);
-            }
-            // SAFETY: the coordinator owns GC, and the hold above keeps it
-            // powered.
-            if let Err(error) = unsafe { gating.kill_waves(vmid) }.await {
-                break Err(Error::ClockGating(error));
-            }
-            narf_scheduler::yield_now().await;
+        self.gfxoff.hold(&mut power).await.map_err(Error::GfxOff)?;
+        let mut hw = ring_reset::Hardware {
+            ring,
+            queue,
+            client: &client,
+            scheduler: &mut self.mes_sched,
+            hung: &self.mes_hung,
+            gating: self.gating.as_mut(),
+            bar2: self.doorbells.region(),
+            authority: self.authority,
+            regs: self.gpu.regs,
+            banks: self.banks,
+        };
+        let result = match ring {
+            Ring::Compute => ring_reset::reset_compute(&mut hw, &queue, sched_version).await,
+            _ => ring_reset::reset_graphics(&mut hw, &queue, vmid).await,
         };
         schedule(self.gfxoff.release().map_err(Error::GfxOff)?);
         result
@@ -2538,6 +2546,9 @@ fn schedule(allow: Option<gfxoff::Allow>) {
         crate::amdgpu_platform::schedule_gfx_off_phoenix(allow);
     }
 }
+
+#[path = "amdgpu_phoenix_ring_reset.rs"]
+mod ring_reset;
 
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_phoenix_boot_tests.rs"]

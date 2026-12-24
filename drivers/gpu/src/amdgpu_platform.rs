@@ -1482,7 +1482,8 @@ static VRAM_LOSSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 pub(crate) fn vram_losses() -> u64 {
     VRAM_LOSSES.load(core::sync::atomic::Ordering::Acquire)
 }
-/// Count a completed Phoenix reset.
+/// Count a completed Phoenix reset, of the GPU or of one queue
+/// (`gpu_reset_counter`).
 pub(crate) fn count_phoenix_recovery() {
     RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
 }

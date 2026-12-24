@@ -82,9 +82,11 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
+use core::ops::Range;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_filesystem::FsError;
@@ -303,6 +305,23 @@ pub fn ring_id(ip_type: u32, ip_instance: u32, ring: u32) -> Option<usize> {
     }
 }
 
+/// The hardware ring behind ring id `id`.
+const fn hw_ring(id: usize) -> Ring {
+    match id {
+        0 => Ring::Gfx,
+        _ => Ring::Compute,
+    }
+}
+/// `ring->name` of the queue behind `ring` (`gfx_v11_0_gfx_ring_init`,
+/// `gfx_v11_0_compute_ring_init`): its ME, pipe and queue.
+const fn ring_name(ring: Ring) -> &'static str {
+    match ring {
+        Ring::Gfx => "gfx_0.0.0",
+        Ring::Compute => "comp_1.0.0",
+        Ring::GfxSecondary => "gfx_0.1.0",
+    }
+}
+
 /// `amdgpu_sched_hw_submission` default: at most two submissions
 /// outstanding per ring.
 pub const HW_SUBMISSIONS: u32 = 2;
@@ -372,13 +391,31 @@ pub struct VmRef {
 
 /// Per-ring scheduling memory: which client context (scheduler entity) ran
 /// last (`amdgpu_ring::current_ctx`), the GDS wave-id limit the discovery
-/// geometry allows, and the last fence sequence emitted. 0 is no client
-/// context.
-#[derive(Clone, Copy, Debug, Default)]
+/// geometry allows, the last fence sequence emitted, and what a reset of the
+/// queue needs. 0 is no client context.
+#[derive(Debug, Default)]
 pub struct RingState {
     context: u64,
     gds_max_wave_id: Option<u32>,
     seq: u32,
+    /// The frames whose fence was not seen signaled at the last emission,
+    /// oldest first: [`HW_SUBMISSIONS`] at most.
+    emitted: VecDeque<Emitted>,
+    /// The fence sequence that the last reset of the queue blamed
+    /// (`ring->guilty_fence`).
+    guilty: Option<u32>,
+}
+/// One frame on a ring, kept so that a reset of the queue can repeat it
+/// (`amdgpu_ring_backup_unprocessed_commands`).
+#[derive(Debug)]
+struct Emitted {
+    seq: u32,
+    /// The scheduler entity ([`entity`]).
+    context: u64,
+    words: Vec<u32>,
+    /// What a job of a guilty context does without
+    /// (`skip_ib_dw_start_offset` to `skip_ib_dw_end_offset`).
+    ibs: Range<usize>,
 }
 impl RingState {
     pub const fn new() -> Self {
@@ -386,6 +423,8 @@ impl RingState {
             context: 0,
             gds_max_wave_id: None,
             seq: 0,
+            emitted: VecDeque::new(),
+            guilty: None,
         }
     }
     /// `gfx_v11_0_set_gds_init` from the discovery geometry.
@@ -555,6 +594,14 @@ pub struct Frame<'a> {
 /// discovered limit is refused (`Error::Invalid`) rather than programmed
 /// with a guessed value.
 pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Result<Vec<u32>, Error> {
+    encode_job(layout, hub, f).map(|(words, _)| words)
+}
+/// [`encode_cp`], with the range of [`Emitted::ibs`].
+fn encode_job(
+    layout: &Gfx11Layout,
+    hub: &GfxHubRegs,
+    f: &Frame<'_>,
+) -> Result<(Vec<u32>, Range<usize>), Error> {
     let (gfx, engine, vmid) = (f.gfx, f.engine, f.vmid);
     let base = layout.gc_base;
     let eng_sel = u32::from(gfx);
@@ -624,6 +671,7 @@ pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Resul
             CP_MEM_SYNC_GCR,
         ]);
     }
+    let ibs_start = w.len();
     // gfx_v11_0_ring_emit_hdp_flush: GFX pipe0 uses PFP (eng_sel 1), MEC
     // pipe0 uses ME (eng_sel 0). Both owned queues are pipe 0, so the
     // masks arrive unshifted in the layout.
@@ -681,6 +729,7 @@ pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Resul
     if let Some(reg) = layout.hdp_read_cache_invalidate {
         w.extend(cp_wreg(gfx, reg, 1));
     }
+    let ibs = ibs_start..w.len();
     w.extend(release_mem_fence(f.fence, f.seq));
     if let Some((address, ticket)) = f.user_fence {
         // The job's own fence first, then the user fence: a client polling
@@ -692,7 +741,7 @@ pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Resul
         // (gfx_v11_0_ring_emit_sb), gfx ring only.
         w.extend([pm4::packet3(pm4::PACKET3_SWITCH_BUFFER, 0), 0]);
     }
-    Ok(w)
+    Ok((w, ibs))
 }
 
 /// Validate a submission before any ring access: a gfx/compute ring, a
@@ -741,6 +790,10 @@ pub trait RingBackend: Send + Sync {
     /// when the ring has no room for the frame (the submitter waits for
     /// the oldest outstanding job and retries).
     fn emit(&self, ring: Ring, words: &[u32]) -> Result<(), Error>;
+    /// Write `seq` to both writeback slots of `ring`, whose queue was reset
+    /// and will not write them any more
+    /// (`amdgpu_fence_driver_force_completion`).
+    fn force_completion(&self, _ring: Ring, _seq: u32) {}
     /// Last fence sequence the ring's writeback reports, or `None` when
     /// the device stopped answering.
     fn completed(&self, ring: Ring) -> Option<u32>;
@@ -761,8 +814,12 @@ use crate::amdgpu_jobs::{record_progress, ring_id as jobs_ring_id, Jobs};
 pub const CLIENT_VMIDS: (u8, u8) = (1, 7);
 
 /// Bound on waiting out the per-ring throttle or for an idle VMID before
-/// giving up with EBUSY.
+/// giving up with EBUSY, where no hang watcher bounds the jobs waited for.
 const THROTTLE_NS: u64 = 10_000_000_000; // linux: n/a (NARF policy)
+/// Bound on waiting for ring space for one frame that a queue reset repeats.
+/// The queue holds two of them at most and the first is all NOPs and fences.
+const REISSUE_TIMEOUT_MS: u64 = 100; // linux: n/a (NARF policy)
+const REISSUE_POLL_US: u64 = 50; // linux: n/a (NARF policy)
 /// Cap on one fence-wait park. Waiters park on
 /// `amdgpu_fence_navi22::wait_change`, so an IH EOP notify (or the Phoenix
 /// service loop's sample) wakes them as soon as completion is observed;
@@ -1185,17 +1242,25 @@ impl Navi31Submitter {
                         // The diagnosis names the job's hardware fence, not
                         // its scheduler ticket.
                         let hw = engine.jobs.lock().hw(ticket).unwrap_or(ticket);
-                        engine.backend.diagnose_timeout(
-                            if ring == 0 { Ring::Gfx } else { Ring::Compute },
-                            hw as u32,
-                            vmid,
+                        let queue = hw_ring(ring);
+                        engine.backend.diagnose_timeout(queue, hw as u32, vmid);
+                        let signaled = engine.jobs.lock().completed()[ring];
+                        let emitted = engine.rings[ring].lock().seq;
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "amdgpu: ring {} timeout, signaled seq={signaled}, emitted seq={emitted}",
+                            ring_name(queue)
                         );
-                        if crate::out_of_line::boxed!(engine.soft_recover(ring, ticket, vmid)).await
+                        if engine.die == Gfx11Die::Phoenix
+                            && crate::amdgpu_platform::gpu_recovery_enabled()
+                            && crate::out_of_line::boxed!(engine.reset_ring(
+                                ring,
+                                ticket,
+                                Self::reset_queue(queue, vmid)
+                            ))
+                            .await
                         {
-                            let _ = writeln!(
-                                narf_console::Writer,
-                                "amdgpu: Phoenix client ring {ring} hung, but soft recovered"
-                            );
+                            watched[ring] = None;
                             continue;
                         }
                         engine.jobs.lock().hang(ring);
@@ -1215,38 +1280,113 @@ impl Navi31Submitter {
             }
         });
     }
-    /// `amdgpu_job_timedout`'s step before a reset: kill the waves of the hung
-    /// job, so it alone fails and every other one goes on. False if its fence
-    /// does not signal, as when the command processor itself stopped.
-    /// Linux did this for GC 11 until its per-queue reset replaced it.
-    /// LINUX-GAP: that reset (`gfx_v11_0_reset_kgq`, `gfx_v11_0_reset_kcq`) is
-    /// missing here, so this step stands in for it.
-    async fn soft_recover(&self, ring: usize, ticket: u64, vmid: u8) -> bool {
-        if self.die != Gfx11Die::Phoenix
-            || vmid == 0
-            || !crate::amdgpu_platform::gpu_recovery_enabled()
-        {
+    /// `amdgpu_ring_reset` for ring `id`, whose oldest job `ticket` hangs:
+    /// `reset` resets its queue alone. That job then ends with `TimedOut`,
+    /// the others of its context on the ring with `Canceled`, and those of
+    /// other contexts run again. A job that hangs a second time, so without
+    /// its IBs, takes every job on the ring with it.
+    ///
+    /// False if the whole GPU needs a reset. True if `ticket` finished before.
+    async fn reset_ring(&self, id: usize, ticket: u64, reset: impl Future<Output = bool>) -> bool {
+        use core::fmt::Write as _;
+        // drm_sched_wqueue_stop: jobs queued behind wait for the permit.
+        let _stopped = self.admission[id].enter().await;
+        if self.progress_ring(id).is_none() {
             return false;
         }
+        let guilty = {
+            let jobs = self.jobs.lock();
+            if jobs.oldest(id).is_none_or(|(oldest, _)| oldest != ticket) {
+                return true;
+            }
+            jobs.hw(ticket).unwrap_or(ticket) as u32
+        };
+        let again = self.rings[id].lock().guilty.replace(guilty) == Some(guilty);
+        let name = ring_name(hw_ring(id));
+        let _ = writeln!(narf_console::Writer, "amdgpu: Starting {name} ring reset");
+        let done = reset.await && {
+            // Contexts are told of the reset (`gpu_reset_counter`), and each
+            // VMID is flushed and mapped again (`amdgpu_vmid_had_gpu_reset`).
+            crate::amdgpu_platform::count_phoenix_recovery();
+            self.vmids.lock().gpu_reset();
+            self.reports.fetch_and(!(1 << id), Ordering::AcqRel);
+            self.reissue(id, ticket, guilty, again).await
+        };
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: Ring {name} reset {}",
+            if done { "succeeded" } else { "failed" }
+        );
+        let _ = self.progress_ring(id);
+        crate::amdgpu_fence_navi22::notify_all();
+        done
+    }
+    /// `amdgpu_ring_set_fence_errors_and_reemit`: end the jobs that the reset
+    /// of ring `id` stopped, or repeat their frames in order. The frames of
+    /// the guilty context keep all but their IBs, so that fences, user fences
+    /// and VM updates still happen. If `again`, nothing is repeated.
+    /// The caller holds the ring's admission permit.
+    async fn reissue(&self, id: usize, ticket: u64, guilty: u32, again: bool) -> bool {
+        // A job may have finished on its way into the reset.
+        let Some(done) = self.progress_ring(id) else {
+            return false;
+        };
+        let ring = hw_ring(id);
+        let (mut frames, last) = {
+            let mut state = self.rings[id].lock();
+            (core::mem::take(&mut state.emitted), state.seq)
+        };
+        if again {
+            self.jobs.lock().ring_reset(id, ticket, |_| true);
+            self.backend.force_completion(ring, last);
+            return true;
+        }
+        let context = frames.iter().find(|f| f.seq == guilty).map(|f| f.context);
+        frames.retain(|f| !signaled(done, f.seq));
+        self.jobs.lock().ring_reset(id, ticket, |seq| {
+            frames
+                .iter()
+                .any(|f| f.seq == seq && Some(f.context) == context)
+        });
+        let mut repeated = true;
+        for frame in &mut frames {
+            if Some(frame.context) == context {
+                frame.words[frame.ibs.clone()].fill(crate::amdgpu_ring::NOP_DW);
+            }
+            repeated = repeated && self.repeat(ring, &frame.words).await;
+        }
+        self.rings[id].lock().emitted = frames;
+        repeated
+    }
+    /// Emit a frame again once the ring has room for it.
+    async fn repeat(&self, ring: Ring, words: &[u32]) -> bool {
+        let deadline = narf_time::Deadline::after_ms(REISSUE_TIMEOUT_MS);
+        loop {
+            match self.backend.emit(ring, words) {
+                Ok(()) => return true,
+                Err(Error::Busy) if !deadline.expired() => {}
+                Err(_) => return false,
+            }
+            let next = narf_time::Deadline::after_us(REISSUE_POLL_US);
+            narf_time::SleepUntil::new(next.as_instant()).await;
+        }
+    }
+    /// Reset the hardware queue behind `ring`, whose job hung on `vmid`.
+    async fn reset_queue(ring: Ring, vmid: u8) -> bool {
+        use core::fmt::Write as _;
         let mut owner = crate::amdgpu_platform::graphics_owner().await;
         let Some(boot) = owner.get_phoenix() else {
             return false;
         };
-        {
-            let mut jobs = self.jobs.lock();
-            if jobs.oldest(ring).is_none_or(|(oldest, _)| oldest != ticket) {
-                return true;
-            }
-            // The job reports the timeout once its fence signals.
-            jobs.time_out(ring);
+        let result = boot.reset_client_ring(ring, vmid).await;
+        if let Err(error) = result {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: ring {} queue reset: {error:?}",
+                ring_name(ring)
+            );
         }
-        let done = || {
-            let _ = self.progress_ring(ring);
-            self.jobs.lock().retired(ticket)
-        };
-        let recovered = matches!(boot.soft_recovery(vmid, done).await, Ok(true));
-        crate::amdgpu_fence_navi22::notify_all();
-        recovered
+        result.is_ok()
     }
     /// Reset the GPU after these queues failed, under the per-boot budget that
     /// Navi22 and Raphael have: each reset keeps the memory of the owner it
@@ -1493,8 +1633,15 @@ impl Navi31Submitter {
             seq,
             user_fence: job.user_fence,
         };
-        let words = encode_cp(&self.layout, &self.hub, &frame)?;
+        let (words, ibs) = encode_job(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;
+        state.emitted.retain(|f| !signaled(completed[id], f.seq));
+        state.emitted.push_back(Emitted {
+            seq,
+            context: job.context,
+            words,
+            ibs,
+        });
         state.seq = seq;
         state.context = job.context;
         Ok(seq)
@@ -1533,25 +1680,11 @@ impl Navi31Submitter {
             guard.disarm();
         }
     }
-    /// One admission permit for ring `id`, with the same 10 s bound the
-    /// ioctl used to wait for one. The drainer is the ring's only
-    /// submitter, so this is uncontended in practice; the bound stands
-    /// for a future concurrent submitter.
-    async fn admit(&self, id: usize) -> Result<crate::amdgpu_admission::Permit<'_>, FsError> {
-        let mut admission = core::pin::pin!(self.admission[id].enter());
-        let mut timeout = core::pin::pin!(narf_time::SleepUntil::new(
-            narf_time::Deadline::after_ns(THROTTLE_NS).as_instant(),
-        ));
-        core::future::poll_fn(|cx| {
-            if let core::task::Poll::Ready(permit) = admission.as_mut().poll(cx) {
-                return core::task::Poll::Ready(Ok(permit));
-            }
-            if timeout.as_mut().poll(cx).is_ready() {
-                return core::task::Poll::Ready(Err(FsError::Busy));
-            }
-            core::task::Poll::Pending
-        })
-        .await
+    /// Whether the hang watcher ends a job that others wait for. It is the
+    /// only bound on their wait then, as in Linux.
+    fn watched(&self) -> bool {
+        let jobs = self.jobs.lock();
+        self.die == Gfx11Die::Phoenix && (0..RING_IDS).any(|id| jobs.oldest(id).is_some())
     }
     /// Emit one queued job on ring `id`: the old `submit` body, now run by
     /// the ring's drainer instead of the ioctl.
@@ -1579,7 +1712,7 @@ impl Navi31Submitter {
         let index = ring_index(self.epoch, id);
         let request = grab_request(vm, page_table_base, pasid, index);
         let context = entity(request.owner, submission.ctx_id);
-        let deadline = narf_time::monotonic_ns().saturating_add(THROTTLE_NS);
+        let mut deadline = narf_time::monotonic_ns().saturating_add(THROTTLE_NS);
         // The ring writes the user fence after the job fence when the
         // slot is 8-byte aligned (a 64-bit RELEASE_MEM needs it);
         // otherwise the CPU fallback writes on retire.
@@ -1589,8 +1722,12 @@ impl Navi31Submitter {
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
             // The admission permit is held only around one emit
-            // attempt: a throttle or VMID wait must not park it.
-            let _permit = self.admit(id).await?;
+            // attempt: a throttle or VMID wait must not park it. The reset
+            // of the ring's queue holds it too, and is bounded.
+            let _permit = self.admission[id].enter().await;
+            if self.watched() {
+                deadline = narf_time::monotonic_ns().saturating_add(THROTTLE_NS);
+            }
             if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
@@ -1663,7 +1800,7 @@ impl Navi31Submitter {
                     // first client job exists). Never retry that Ready
                     // future in a tight loop inside this executor poll.
                     if narf_time::monotonic_ns() >= deadline
-                        || !self.wait_hw(oldest, deadline).await?
+                        || (!self.wait_hw(oldest, deadline).await? && !self.watched())
                     {
                         let ring = if id == 0 { Ring::Gfx } else { Ring::Compute };
                         let sequence = self.rings[id].lock().seq.wrapping_add(1).max(1);

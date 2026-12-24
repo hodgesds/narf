@@ -30,12 +30,13 @@
 //! a context fails with the error, QUERY_STATE answers `UNKNOWN_RESET` once
 //! (Linux's ring reset bumps `gpu_reset_counter`), and QUERY_STATE2 reports
 //! RESET, plus GUILTY for a hang of its own. A ring reset loses no VRAM.
-//! LINUX-GAP: Linux's counter also moves for other contexts' ring resets;
-//! here only a context's own hang and full recoveries are reported.
+//! Phoenix counts its ring resets like recoveries, as Linux does, so every
+//! context sees RESET.
+//! LINUX-GAP: the other owners do not. There a context with no job on the ring
+//! that hung sees no RESET.
 //!
 //! LINUX-GAP: no hang count, no `RESET_IN_PROGRESS`, and no RAS CE/UE
-//! counters; a ring reset does not count as a device recovery, so a context
-//! with no job on the ring that hung sees no RESET.
+//! counters.
 //!
 //! LINUX-GAP: `SET_STABLE_PSTATE` validates and records, but does not reach the
 //! SMU. Pinning the shader clock is what `AMDGPU_CTX_STABLE_PSTATE_PEAK` asks
@@ -77,7 +78,8 @@ pub struct Context {
     pub hang_reported: bool,
 }
 
-/// GPU recoveries completed since boot (Navi22 and Navi48 owners).
+/// GPU recoveries completed since boot (`gpu_reset_counter`), with Phoenix's
+/// ring resets.
 /// LINUX-GAP: this historical counter is global, not per DRM card.
 pub fn recoveries() -> u64 {
     crate::amdgpu_navi22_recovery::recoveries()
