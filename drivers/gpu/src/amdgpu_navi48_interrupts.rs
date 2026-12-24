@@ -681,7 +681,7 @@ async fn worker(generation: u64) {
         // Snapshot the IRQ counter BEFORE draining. An IRQ arriving while we
         // drain or before the first wait poll will then make the wait ready.
         let wait = vector.map(narf_interrupts::wait_for_irq);
-        let pending = {
+        let (pending, drained) = {
             let mut slot = SERVICE.lock().await;
             if GENERATION.load(core::sync::atomic::Ordering::Acquire) != generation {
                 return;
@@ -695,11 +695,14 @@ async fn worker(generation: u64) {
                     if !pending {
                         crate::amdgpu_vmid::ih_drained();
                     }
-                    pending
+                    (pending, service.drained != 0)
                 }
                 Err(_) => return,
             }
         };
+        if drained {
+            crate::amdgpu_navi48_platform::fence_interrupt();
+        }
         if pending {
             narf_scheduler::yield_now().await;
             cause = Cause::Pending;

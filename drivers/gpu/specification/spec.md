@@ -5042,6 +5042,13 @@ handles, PRIME exports and BO lists do not pin placement by themselves.
 its constructors now allocate shared state at runtime. `amdgpu_vm::relocate`
 requires the card's placement guard: it waits for every affected VM's last job
 on each ring and for reservation fences before releasing GPU address leases.
+A move by the card's transfer engine waits for KERNEL fences alone; its
+replaced backing is then kept (`amdgpu_cs::hold_for_jobs`) until the last job
+of every space that maps the buffer is gone (`Submitter::gone`), whether or
+not a job listed the buffer. A strict VRAM allocation waits for those jobs, up
+to five seconds under the card's gate, before it takes the range of a buffer
+it evicted; after that it evicts only buffers no job can reach. When no engine
+takes a move after all, the CPU copy is refused while such a job is left.
 Wait failure or cancellation leaves mappings untouched. CPU-visible copying and PTE
 rewriting run synchronously under admission exclusion; errors restore
 leases to unchanged backing. Existing table allocations and virtual addresses
@@ -9709,7 +9716,9 @@ monitor behind a separate
 async mutex. The final framebuffer handoff starts its executor task; HDMI scans
 and firmware/display owner locks cannot delay its draining. The worker snapshots
 the IRQ counter before draining, releases its lock before all waits/yields, and
-uses a 100 ms watchdog drain in MSI mode. Unsupported/unavailable MSI keeps
+uses a 100 ms watchdog drain in MSI mode. After a pass that found vectors it
+samples the client rings (`amdgpu_navi48_platform::fence_interrupt`), so what
+finished jobs held goes at the interrupt. Unsupported/unavailable MSI keeps
 diagnosed polling at 1 ms. Partial setup is disabled where authority permits;
 an IH arming error fails the handoff with its owners retained. ARM hardware MSI
 is explicitly refused until ITS has real ITT backing; register models still
@@ -13767,7 +13776,7 @@ aborts on terminal card loss. A zero input handle or a syncobj without a
 submitted payload is `InvalidData`; an unknown handle is `NotFound`, and a
 nonempty array at a null pointer is `BadAddress`, before any VA mutation.
 Admission is acquired afterwards, then the
-VM's prior jobs are sampled anew and physical retirement is required before
+VM's prior jobs are sampled anew and must be gone (`Submitter::gone`) before
 a destructive edit. The ioctl snapshots
 its request before parking and executes that same snapshot; disjoint MAP
 does not drain older jobs. Holding backing references alone is insufficient:
@@ -13807,8 +13816,10 @@ marks the oldest pending context on that ring guilty (`TimedOut`), with
 other unfinished work `Canceled`; explicit unregister/reset also cancels
 unfinished jobs and loss escalates them to `NoDevice`. Already observed
 physical completions retain success. Only same-generation physical
-writebacks permit retirement; error signalling and a replacement submitter
-never release old BOs, VMIDs or page tables. Late publication racing an error
+writebacks permit retirement; error signalling never releases old BOs, VMIDs
+or page tables. The submitter of a later generation is registered after the
+reset that ended the earlier one's jobs, so `Submitter::gone` holds for their
+tickets there. Late publication racing an error
 still returns its ticket so generic CS attaches resource retention.
 
 Generic paths it uses (shared with Navi48): the `FENCE` chunk
@@ -15291,7 +15302,8 @@ paths; only the tables differ.
   (opaque `SyncobjFile` fds and EXPORT/IMPORT_SYNC_FILE), WAIT, RESET,
   SIGNAL and, when `timeline` (amdgpu; EOPNOTSUPP otherwise),
   TIMELINE_WAIT, QUERY, TRANSFER, TIMELINE_SIGNAL and EVENTFD, with
-  `drm_syncobj.c`'s errnos. amdgpu reports `DRM_CAP_SYNCOBJ_TIMELINE` = 1
+  `drm_syncobj.c`'s errnos. The task that waits for a fence to signal an
+  eventfd runs on any CPU. amdgpu reports `DRM_CAP_SYNCOBJ_TIMELINE` = 1
   (`drm_ioctl_bridge::amdgpu_cap_value` / `amdgpu_get_cap`). Without a submitter, CS parses and is refused as before
   and GEM_WAIT_IDLE reports idle. `pm4::Pm4Builder::vm_flush` builds the in-ring VM flush
   (shared by GMC 11 and 12).
@@ -15309,7 +15321,8 @@ Dependencies must name a ring the engine serves and a handle of that ring.
 A `FENCE` chunk (`Submission::user_fence`: handle, offset) names a
 one-page GEM buffer of the open with the 8 bytes at `offset` inside it
 (EINVAL otherwise, as amdgpu_cs_p1_user_fence); the job's handle is stored
-there by the CPU when a fence read retires the job (`GemMapping` retains
+there by the CPU when a fence interrupt or read finds the job gone, on every
+engine that takes the chunk (`GemMapping` retains
 the exact placement through `defer_until`), never replacing a newer handle of the same ring.
 
 Timeouts (`amdgpu_ring_watch`): `Submitter::submit` takes the submitting
@@ -15326,12 +15339,15 @@ ticket is reserved at queue time and published with its hardware fence
 at emission, so two jobs queued before either emits never share a ticket.
 On RDNA2 and GFX11, live scheduler tickets are indexed by their full handle. Each
 ring retires the completed prefix of its hardware emission FIFO. A fence
-read rechecks deferred holds when a ticket has retired or a hold has been
-registered since the last sweep. Writeback
+read rechecks deferred holds when a ticket has retired or failed before
+emission, or a hold has been registered, since the last sweep. Writeback
 observations advance monotonically across 32-bit wrap. Publication checks
 the last writeback in case the interrupt arrived first. A failure before
-emission retains its error and blocks physical retirement for the lifetime
-of that submitter, including after bounded diagnostic histories turn over.
+emission retains its error for the lifetime of that submitter, including
+after bounded diagnostic histories turn over. Its ticket never counts as
+retired; what waits for it goes (`Submitter::gone`) once no job before it on
+its ring is left, since an address space keeps only the last ticket of each
+context.
 A wrapped ticket allocator returns `Busy` on a still-tracked handle.
 On RDNA2, ring-space and VMID waits recheck writeback on a 1 ms timer
 fallback while keeping their overall deadlines. GFX11 uses its own poll
@@ -15676,11 +15692,13 @@ requires both physical constituent fences. An independent context's fence may si
 Successive gangs on a common context keep their order on both hardware rings. VM/PTE/BO retirement uses this full
 aggregate completion, never an error signal or only the leader's fence.
 `Submitter::signalled` may wake API waiters with an error while hardware
-still owns resources; `Submitter::retired` alone answers whether a backend
-completion/reset witness permits freeing BOs or page tables. The default
+still owns resources; `Submitter::retired` answers whether a backend
+completion/reset witness permits freeing BOs or page tables, and
+`Submitter::gone` adds the jobs that never reached the hardware. Holds, VA
+edits and relocations ask `gone`. The default
 requires a successful signalled fence; Navi4 independently checks physical
 aggregate progress. Global deferred retirement during an unrelated BO's
-relocation uses `retired`, so it cannot free an errored gang or other job
+relocation uses `gone`, so it cannot free an errored gang or other job
 which that relocation did not itself wait for.
 A timeout/fault while a gang is outstanding escalates to whole-device
 recovery, rechecking under OWNER before any independent ring reset.

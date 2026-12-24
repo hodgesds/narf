@@ -12,7 +12,7 @@ Linux RCU — see spec §1 and [`research/summaries/linux-rcu-variants.md`](./re
 - Spec: [`specification/spec.md`](./specification/spec.md)
 - Research: [`research/README.md`](./research/README.md)
 - Stage: **Stage 3 landed.** Real QSBR with per-CPU reader counters +
-  global epoch + per-CPU deferred-drop buckets; Epoch variant with
+  global epoch + per-CPU segmented deferred-drop lists; Epoch variant with
   pin/unpin/advance/min_pinned; Hazard + Sleepable shape-only stubs.
   `scheduler/` calls `narf_rcu::report_quiescent()` after every poll
   so every cooperative yield advances the grace period (rcu/ §3.7).

@@ -35,7 +35,9 @@
 //! Readers take a seqlock snapshot and read the counter inside it, which
 //! keeps the clock monotonic across a re-anchor. An NMI that lands in the
 //! middle of one reads the timekeeper from before it, of which there is a
-//! second copy (Linux `tk_fast_mono`): it would wait for its own CPU.
+//! second copy (Linux `tk_fast_mono`): it would wait for its own CPU. The
+//! panicking CPU reads that copy too, since the CPU it stopped may have been
+//! the writer.
 //!
 //! Until a rate is first set (`mult == 0`) the steered clock IS the counter
 //! clock.
@@ -110,7 +112,8 @@ impl Anchor {
 /// The timekeeper, whole while [`SEQ`] is even.
 static ANCHOR: Anchor = Anchor::new();
 static SEQ: AtomicU32 = AtomicU32::new(0);
-/// What [`ANCHOR`] was while [`SEQ`] is odd, for an NMI on [`WRITER_CPU`].
+/// What [`ANCHOR`] was while [`SEQ`] is odd, for an NMI on [`WRITER_CPU`] and
+/// for the panicking CPU.
 static ANCHOR_BEFORE: Anchor = Anchor::new();
 /// The CPU inside [`write`], or [`NO_CPU`].
 static WRITER_CPU: AtomicUsize = AtomicUsize::new(NO_CPU);
@@ -211,21 +214,31 @@ fn unsteered() -> Params {
     }
 }
 
+/// The copy of the timekeeper that is whole at sequence number `seq`, or `None`
+/// for a reader that waits for the writer. An NMI inside [`write`] on this CPU
+/// cannot wait, and neither can the panicking CPU: it may have stopped the
+/// writer there.
+#[inline]
+fn whole_copy(seq: u32) -> Option<&'static Anchor> {
+    if seq & 1 == 0 {
+        return Some(&ANCHOR);
+    }
+    let cannot_wait = WRITER_CPU.load(Ordering::Relaxed) == narf_lib::percpu::current_cpu()
+        || narf_lib::panic_cpu::on_this_cpu();
+    cannot_wait.then_some(&ANCHOR_BEFORE)
+}
+
 /// Read the timekeeper and, inside the same seqlock section, `f` (Linux reads
 /// the clocksource inside `read_seqcount_begin/retry`). Any context.
 #[inline]
 fn read<T>(f: impl Fn() -> T) -> (Params, T) {
     loop {
         let seq = SEQ.load(Ordering::Acquire);
-        let params = if seq & 1 == 0 {
-            ANCHOR.load()
-        } else if WRITER_CPU.load(Ordering::Relaxed) == narf_lib::percpu::current_cpu() {
-            // An NMI inside `write` on this CPU.
-            ANCHOR_BEFORE.load()
-        } else {
+        let Some(copy) = whole_copy(seq) else {
             core::hint::spin_loop();
             continue;
         };
+        let params = copy.load();
         let value = f();
         fence(Ordering::Acquire);
         if SEQ.load(Ordering::Relaxed) == seq {
@@ -448,6 +461,30 @@ mod tests {
         "time/steer",
         smoke_steer_reanchoring_at_rate_zero_keeps_the_counter_clock
     );
+
+    /// Which copy a reader takes while another CPU is inside [`write`]: none,
+    /// except on the panicking CPU, which would wait for a stopped writer.
+    fn smoke_steer_panic_reads_past_a_stopped_writer() -> TestResult {
+        narf_lib::sync::without_interrupts(|| {
+            // With the lock held nobody writes, so `WRITER_CPU` is not us.
+            let _no_writer = WRITER.lock();
+            let me = narf_lib::percpu::current_cpu();
+            let (even, odd) = (2, 3);
+            let waits = whole_copy(odd).is_none();
+            narf_lib::panic_cpu::__test_set_panic_cpu(Some(me));
+            let before = whole_copy(odd).is_some_and(|c| core::ptr::eq(c, &ANCHOR_BEFORE));
+            let present = whole_copy(even).is_some_and(|c| core::ptr::eq(c, &ANCHOR));
+            narf_lib::panic_cpu::__test_set_panic_cpu(None);
+            if !waits {
+                return TestResult::Fail("a reader took a copy in the middle of an update");
+            }
+            if !before || !present {
+                return TestResult::Fail("the panicking CPU waits for the writer it stopped");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!("time/steer", smoke_steer_panic_reads_past_a_stopped_writer);
 
     /// A rate change re-anchors without a step: at the anchor and one cycle
     /// before it the new timekeeper reads what the old one did.

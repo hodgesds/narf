@@ -53,8 +53,9 @@
 //! copy engine when it has one (`KernelOp::Copy`): the move is issued with a
 //! move fence and does not wait for the buffer to go idle, so a buffer in
 //! flight every frame can still be promoted — Linux's TTM move shape. The
-//! replaced source backing is retained until the outstanding fences signal,
-//! so in-flight readers never see freed memory. Only the CPU-copy fallback
+//! replaced source backing is retained until the buffer's fences signal and
+//! the jobs of every space that maps it have ended, so in-flight readers
+//! never see freed memory. Only the CPU-copy fallback
 //! waits for idle. `NO_CPU_ACCESS` promotion goes to the heap's VRAM past
 //! the BAR (the hidden pool), never to scarce visible VRAM; a lookup that
 //! cannot place it there leaves the buffer in GTT rather than misplacing
@@ -1434,6 +1435,46 @@ impl GemPlacement {
         Some(())
     }
 
+    /// Copy `data` to byte `offset` of a buffer the CPU reaches, as
+    /// [`Self::read_bytes`] reads it.
+    fn write_bytes(&self, offset: u64, data: &[u8]) -> Option<()> {
+        let end = offset.checked_add(data.len() as u64)?;
+        if end > self.byte_len {
+            return None;
+        }
+        match &self.backing {
+            Backing::Unmapped { .. } => return None,
+            Backing::Vram { _held } => {
+                let at = _held.mapping().virt + offset;
+                // SAFETY: the reservation's BAR window covers `byte_len`
+                // bytes and lives while `self` does; bounds checked above.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len());
+                }
+            }
+            _ => {
+                let mut done = 0;
+                while done < data.len() {
+                    let (phys, run) = self.locate(offset + done as u64)?;
+                    let count = (run as usize).min(data.len() - done);
+                    // SAFETY: locate bounds the run inside this buffer's
+                    // retained frames, which the kernel maps.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(done),
+                            narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>(),
+                            count,
+                        );
+                    }
+                    done += count;
+                }
+            }
+        }
+        // Drain the write-combining stores.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        Some(())
+    }
+
     /// The 64-bit value at byte `offset`, read by the CPU.
     pub fn load_u64(&self, offset: u64) -> Option<u64> {
         let at = self.cpu_ptr(offset)?;
@@ -1448,8 +1489,16 @@ impl GemPlacement {
     /// Store `value` at byte `offset` from the CPU.
     pub fn store_u64(&self, offset: u64, value: u64) -> Option<()> {
         let at = self.cpu_ptr(offset)?;
-        // SAFETY: as `load_u64`.
-        unsafe { core::ptr::write_volatile(at.cast::<[u8; 8]>(), value.to_le_bytes()) };
+        let word = at.cast::<u64>();
+        // SAFETY: as `load_u64`; the one-word store, which a reader that
+        // polls the value sees whole, is used where it is aligned.
+        unsafe {
+            if word.is_aligned() {
+                core::ptr::write_volatile(word, value.to_le());
+            } else {
+                core::ptr::write_volatile(at.cast::<[u8; 8]>(), value.to_le_bytes());
+            }
+        }
         Some(())
     }
 
@@ -1823,8 +1872,24 @@ async fn reclaim_vram_locked(
 ) -> bool {
     let card = gate.card();
     let no_cpu = flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0;
+    let fits = || {
+        reserve_visible(heap, Some(card), flags, size, align).is_ok()
+            || (no_cpu
+                && heap.unmapped.as_ref().is_some_and(|u| {
+                    reserve_hidden(heap, u, Some(card), flags, size, align).is_ok()
+                }))
+    };
+    let deadline = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
     for object in eviction_candidates(card) {
         if object.system() || excluded.iter().any(|target| Arc::ptr_eq(target, &object)) {
+            continue;
+        }
+        // The time to wait is spent. Only a buffer that no job can reach
+        // gives its range back at once; moving the others would empty VRAM
+        // in vain.
+        if narf_time::monotonic_ns() >= deadline
+            && !crate::amdgpu_cs::jobs_gone(card, &crate::amdgpu_vm::jobs_reaching(card, &object))
+        {
             continue;
         }
         if crate::amdgpu_vm::relocate(gate, &object, false)
@@ -1832,13 +1897,16 @@ async fn reclaim_vram_locked(
             .is_ok()
         {
             object.record_eviction();
+            if !fits() {
+                // The vacated range returns once the jobs that can reach it
+                // have ended. TTM hands it on at once, behind the move's
+                // fence (`man->move`); here the allocation waits for them.
+                let jobs = crate::amdgpu_vm::jobs_reaching(card, &object);
+                crate::amdgpu_cs::settle_jobs(card, jobs, deadline).await;
+                object.prune_retired();
+            }
         }
-        if reserve_visible(heap, Some(card), flags, size, align).is_ok()
-            || (no_cpu
-                && heap.unmapped.as_ref().is_some_and(|u| {
-                    reserve_hidden(heap, u, Some(card), flags, size, align).is_ok()
-                }))
-        {
+        if fits() {
             return true;
         }
     }

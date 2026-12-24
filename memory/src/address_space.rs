@@ -1024,8 +1024,8 @@ struct DeferredFlush {
 
 impl DeferredFlush {
     /// Drain threshold in 4 KiB pages: one tag-wide broadcast per this much
-    /// quarantined memory. 512 pages (2 MiB) matches the ranged-flush
-    /// ceiling — past it a single flush was already tag-wide, so batching
+    /// quarantined memory. 512 pages (2 MiB) is well past the longest ranged
+    /// flush, so a single unmap of that size is tag-wide as well and batching
     /// N unmaps into one costs no extra invalidation breadth. Charged with
     /// the pages of the unmapped mappings, never with the invalidation
     /// span: a span is at least one 512-page granule whenever the unmap
@@ -9608,9 +9608,7 @@ impl AddressSpace {
     /// conservative residency history. A tag-0 root is cached only by the CPUs
     /// whose CR3 holds it, which includes a CPU that keeps it loaded after its
     /// task stopped running (lazy TLB); those are the CPUs the remote half
-    /// reaches. Ranged
-    /// invalidation covers small spans; a tag-wide invalidation is used past
-    /// the ceiling (mirroring Linux's `tlb_single_page_flush_ceiling`). Callers
+    /// reaches. `tlb_shootdown` makes a long range tag-wide. Callers
     /// MUST have already torn down / rewritten the covered leaves and must call
     /// this before frame reuse.
     fn flush_region_broadcast(&self, base: VirtAddr, pages: u64) {
@@ -9624,19 +9622,14 @@ impl AddressSpace {
     fn flush_region_broadcast_tables(&self, base: VirtAddr, pages: u64, freed_tables: bool) {
         #[cfg(target_arch = "x86_64")]
         {
-            const FULL_FLUSH_PAGE_CEILING: u64 = 512;
             if pages == 0 || !self.needs_remote_tlb_invalidation() {
                 return;
             }
-            let req = if pages > FULL_FLUSH_PAGE_CEILING {
-                crate::tlb_shootdown::ShootdownRequest::for_tag(self.translation_tag())
-            } else {
-                crate::tlb_shootdown::ShootdownRequest::for_range(
-                    self.translation_tag(),
-                    base.as_u64(),
-                    pages,
-                )
-            };
+            let req = crate::tlb_shootdown::ShootdownRequest::for_range(
+                self.translation_tag(),
+                base.as_u64(),
+                pages,
+            );
             if freed_tables {
                 crate::tlb_shootdown::shootdown_owned_freeing_tables(self.root.as_u64(), req);
             } else {
@@ -9657,25 +9650,17 @@ impl AddressSpace {
     /// on the writer CPU.
     #[cfg(target_arch = "x86_64")]
     fn flush_range_all_cpus(&self, base: VirtAddr, pages: u64) {
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
         if pages == 0 {
             return;
         }
-        if pages > FULL_FLUSH_PAGE_CEILING {
-            crate::tlb_shootdown::shootdown_owned(
-                self.root.as_u64(),
-                crate::tlb_shootdown::ShootdownRequest::for_tag(self.translation_tag()),
-            );
-        } else {
-            crate::tlb_shootdown::shootdown_owned(
-                self.root.as_u64(),
-                crate::tlb_shootdown::ShootdownRequest::for_range(
-                    self.translation_tag(),
-                    base.as_u64(),
-                    pages,
-                ),
-            );
-        }
+        crate::tlb_shootdown::shootdown_owned(
+            self.root.as_u64(),
+            crate::tlb_shootdown::ShootdownRequest::for_range(
+                self.translation_tag(),
+                base.as_u64(),
+                pages,
+            ),
+        );
     }
 
     /// Reclaim the resident private anonymous frames of this address
@@ -14222,7 +14207,7 @@ impl AddressSpace {
         guards: &BTreeSet<u64>,
         cow_readonly: bool,
     ) {
-        use crate::x86_64::paging::rewrite_4kb_scatter_range;
+        use crate::x86_64::paging::{rewrite_4kb_scatter_range, TLB_SINGLE_PAGE_FLUSH_CEILING};
         if self.root.as_u64() == 0 {
             return;
         }
@@ -14238,9 +14223,8 @@ impl AddressSpace {
         // A nonzero lifetime PCID can remain cached on any CPU where this AS
         // ran. Tag 0 flushes on context switch and needs remote invalidation
         // only while CLONE_VM permits concurrent execution.
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
         let broadcast = self.needs_remote_tlb_invalidation();
-        let use_full_flush = broadcast && total_pages > FULL_FLUSH_PAGE_CEILING;
+        let use_full_flush = broadcast && total_pages > TLB_SINGLE_PAGE_FLUSH_CEILING;
         for r in regions {
             // Fork rematerialize (`cow_readonly`) only re-marks the COW regions
             // clone_for_fork touched; every other region's perms are unchanged,
@@ -14424,7 +14408,7 @@ impl AddressSpace {
         let root_live = self.root.as_u64() != 0;
 
         #[cfg(target_arch = "x86_64")]
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
+        use crate::x86_64::paging::TLB_SINGLE_PAGE_FLUSH_CEILING;
         #[cfg(target_arch = "x86_64")]
         let broadcast = self.needs_remote_tlb_invalidation();
         #[cfg(target_arch = "x86_64")]
@@ -14445,7 +14429,7 @@ impl AddressSpace {
             changed_pages += changed;
             // Per-run remote invalidation up to the ceiling; past it, the
             // single full flush after the walk covers every restricted leaf.
-            if broadcast && changed != 0 && changed_pages <= FULL_FLUSH_PAGE_CEILING {
+            if broadcast && changed != 0 && changed_pages <= TLB_SINGLE_PAGE_FLUSH_CEILING {
                 crate::tlb_shootdown::shootdown_owned(
                     self.root.as_u64(),
                     crate::tlb_shootdown::ShootdownRequest::for_range(
@@ -14599,7 +14583,7 @@ impl AddressSpace {
         }
 
         #[cfg(target_arch = "x86_64")]
-        if broadcast && changed_pages > FULL_FLUSH_PAGE_CEILING {
+        if broadcast && changed_pages > TLB_SINGLE_PAGE_FLUSH_CEILING {
             crate::tlb_shootdown::shootdown_owned(
                 self.root.as_u64(),
                 crate::tlb_shootdown::ShootdownRequest::for_tag(self.translation_tag()),
@@ -17164,12 +17148,16 @@ impl AddressSpace {
             // A lifetime-scoped nonzero ASID keeps this address space's cached
             // translations across switches. Pool exhaustion falls back to
             // ASID 0 and the local full-invalidation path.
-            // SAFETY: `new_for_user` created `self.root` as a live L0 table;
-            // TTBR1 carries the executing kernel across this low-half switch.
-            // SAFETY: Valid memory or trusted environment
-            unsafe {
-                crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
-            }
+            // Interrupts stay off, as on x86_64: that invalidation is local, so
+            // it must run on the CPU whose TTBR0 was written.
+            narf_lib::sync::without_interrupts(|| {
+                // SAFETY: `new_for_user` created `self.root` as a live L0
+                // table; TTBR1 carries the executing kernel across this
+                // low-half switch.
+                unsafe {
+                    crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
+                }
+            });
             Ok(())
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

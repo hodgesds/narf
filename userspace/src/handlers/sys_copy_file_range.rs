@@ -307,6 +307,9 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
         cur_out = start_out.saturating_add(copied as u64);
     }
 
+    if copied != 0 {
+        crate::mqueue::notify_modify_description(&output.description, &*output.ops);
+    }
     // `generic_write_sync` for the destination, as in `copy_fd_to_fd`: an
     // `O_SYNC`/`O_DSYNC` description or an `MS_SYNC` mount commits the
     // copied range before returning, reflinked or copied byte by byte.
