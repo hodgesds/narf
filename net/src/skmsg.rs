@@ -1312,12 +1312,16 @@ pub fn pump(psock: &Arc<Psock>) {
 /// `schedule_delayed_work(&psock->work, delay)`: drain `psock`'s backlog from
 /// its work item, `delay` jiffies from now.
 pub fn schedule(psock: &Arc<Psock>, delay: u64) {
+    // The work's own reference comes first: the work may run, and give it
+    // back, before this function goes on.
+    let queued = Arc::into_raw(Arc::clone(psock));
     // SAFETY: the work lives in the psock's `Arc` allocation, which the
-    // reference taken below keeps until the work function gives it back; the
-    // caller's own reference covers the moment in between.
-    if unsafe { workqueue::schedule_delayed_work(&psock.work, delay) } {
-        // SAFETY: the caller holds a strong reference.
-        unsafe { Arc::increment_strong_count(Arc::as_ptr(psock)) };
+    // reference just taken keeps until the work function gives it back.
+    if !unsafe { workqueue::schedule_delayed_work(&psock.work, delay) } {
+        // Queued already, with a reference of its own.
+        // SAFETY: `queued` is from `Arc::into_raw` above, and the work did
+        // not take it.
+        drop(unsafe { Arc::from_raw(queued) });
     }
 }
 
