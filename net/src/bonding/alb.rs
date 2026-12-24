@@ -808,6 +808,14 @@ fn dev_addr_set(name: &str, mac: [u8; 6]) {
     let _ = iface::with_features(name, |e| e.mac = mac);
 }
 
+/// In balance-tlb the hardware of every slave has the bond's address `mac`,
+/// whatever `dev->dev_addr` says. It has to say so before the device gets
+/// another address, or setting the one it already shows would be no change,
+/// and the hardware would keep the bond's.
+pub(super) fn hardware_has(name: &str, mac: [u8; 6]) {
+    dev_addr_set(name, mac);
+}
+
 /// `alb_set_slave_mac_addr`: "for rlb each slave must have a unique hw mac
 /// addresses so that each slave will receive packets destined to a different
 /// mac".

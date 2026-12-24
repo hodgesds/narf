@@ -811,8 +811,12 @@ fn bond_enslave_dev(
         let s = bond.state.lock();
         let restore =
             s.params.fail_over_mac == BOND_FOM_NONE || s.params.mode != BOND_MODE_ACTIVEBACKUP;
+        let tlb = s.params.mode == BOND_MODE_TLB;
         drop(s);
         if restore {
+            if tlb {
+                alb::hardware_has(name, bond_mac);
+            }
             let _ = iface::try_set_mac(name, slave.mac);
         }
         restore_mtu();
@@ -1043,11 +1047,13 @@ pub(super) fn bond_release_one(
         return Err(EINVAL);
     }
     let slave_dev = iface::lookup_ifindex(ifindex).or_else(|| slave_gone.cloned());
+    // Before a bond without slaves gets another one.
+    let bond_mac = bond.dev().or_else(|| bond_gone.cloned()).map(|dev| dev.mac);
     let up = slaves_up(bond);
     let mut actions = ad::Actions::default();
     // "unregister rx_handler early so bond_handle_frame wouldn't be called
     // for this slave anymore."
-    let (mut slave, was_active, keep_mac, lb) = {
+    let (mut slave, was_active, keep_mac, lb, tlb) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let Some(at) = s.slaves.iter().position(|sl| sl.ifindex == ifindex) else {
@@ -1067,6 +1073,7 @@ pub(super) fn bond_release_one(
             s.curr_active == ifindex,
             s.params.fail_over_mac == BOND_FOM_ACTIVE && s.params.mode == BOND_MODE_ACTIVEBACKUP,
             s.params.is_lb(),
+            s.params.mode == BOND_MODE_TLB,
         )
     };
     iface::netdev_rx_handler_unregister(&slave.name);
@@ -1114,6 +1121,9 @@ pub(super) fn bond_release_one(
         iface::set_link_state(&slave.name, false);
     }
     if !keep_mac {
+        if let Some(mac) = bond_mac.filter(|_| tlb) {
+            alb::hardware_has(&slave.name, mac);
+        }
         let _ = iface::try_set_mac(&slave.name, slave.perm_hwaddr);
     }
     let _ = iface::try_set_mtu(&slave.name, slave.original_mtu);

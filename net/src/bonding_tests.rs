@@ -2232,6 +2232,40 @@ fn smoke_bond_balance_tlb() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_balance_tlb);
 
+/// The address the hardware of [`NotesMac`] was given last.
+static HW_MAC: IrqSafeSpinLock<[u8; 6]> = IrqSafeSpinLock::new([0; 6]);
+
+#[derive(Debug)]
+struct NotesMac;
+impl iface::DeviceControl for NotesMac {
+    fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
+        *HW_MAC.lock() = config.mac;
+        Ok(())
+    }
+}
+
+/// balance-tlb gives the hardware of every slave the bond's address, while
+/// the device shows its own. A backup slave that is released gives it back.
+fn smoke_bond_tlb_release_restores_hardware_address() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_TLB)?;
+        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        enslave_and_up()?;
+        if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC0 {
+            return Err("the backup's hardware does not have the bond's address");
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC1 {
+            return Err("the hardware of a released slave kept the bond's address");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "net/bonding",
+    smoke_bond_tlb_release_restores_hardware_address
+);
+
 const CLIENT1: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 1], [192, 0, 2, 11]);
 const CLIENT2: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 2], [192, 0, 2, 12]);
 const CLIENT3: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 3], [192, 0, 2, 13]);
