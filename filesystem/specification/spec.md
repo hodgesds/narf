@@ -1594,7 +1594,9 @@ to ENXIO (6), `StreamSuspended` to ESTRPIPE (86), and `StreamXrun` to EPIPE
 
 `mmap_backing` returns physical frames and an optional `Arc<dyn MmapLifetime>`
 together. Providers with replaceable storage must acquire both under the same
-lock. `MmapBacking { frames, lifetime, memory_type }`: `memory_type:
+lock. `MmapBacking { frames, lifetime, memory_type }`: a 0 in `frames` of a
+`MAP_SHARED` mapping is a page the device has nothing for, where an access is
+`SIGBUS`; `memory_type:
 narf_memory::MemoryType` is the device's typed request for its user leaves
 (Linux `pgprot_writecombine` / `pgprot_noncached` on `vm_page_prot`);
 `WriteBack` keeps today's mapping. `sys_mmap` records it in the VMA and the
