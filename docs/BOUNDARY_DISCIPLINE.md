@@ -131,9 +131,14 @@ change nothing except log the refusal — by design.
 
 Deliberate-fault fixture:
 `smoke_frame_close_deliberate_fault` (nvme/boundary) proves on
-live PKS that a FRAME-static load under `enter_domain_only`
-raises #PF and that recovery restores PKRS from a register
-without touching the FRAME stack; skips where PKS is inactive.
+live PKS that the `enter_domain_only` rights go live and are
+restored from a register in a scope that touches no memory, and
+that a load the scope denies (another domain's page, FRAME open)
+raises #PF on its protection key and recovers the same way; skips
+where PKS is inactive. It cannot fault with FRAME closed: the CPU
+reads the IDT, GDT and TSS and pushes the trap frame with the
+rights in force, so the #PF is undeliverable and the CPU triple
+faults (prerequisite 4).
 `smoke_nvme_boundary_pilot_classification` pins the pilot
 classification and the gate refusal mask.
 
