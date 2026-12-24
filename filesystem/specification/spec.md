@@ -1168,6 +1168,16 @@ pub trait DirOps {
         uid: u32,
         gid: u32,
     ) -> FsFuture<'_, Arc<dyn FileOps>>;
+    fn mknod_with_attrs(
+        &self,
+        name: &str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'_, Arc<dyn FileOps>>;
+    fn mkdir_with_attrs(&self, name: &str, attrs: NewDirAttrs) -> FsFuture<'_, Arc<dyn DirOps>>;
 }
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
@@ -1355,6 +1365,15 @@ first, and if the owner or the mode is then refused, it removes the file and
 reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
+
+`DirOps::mknod_with_attrs(name, file_type, rdev, perms, uid, gid)` and
+`DirOps::mkdir_with_attrs(name, NewDirAttrs)` do the same for device nodes,
+FIFOs and directories. A `DirOps::mknod` without attributes makes a node of
+root's with mode 0600, so the default, which sets the attributes afterwards,
+opens it to no one too early; what is refused removes the node again. A tmpfs
+directory, FIFO or device node counts against the inode quota of its owner, and
+a chown moves the charge. FIFOs and device nodes there keep an access ACL
+(`shmem_special_inode_operations`), and a FIFO keeps its special mode bits.
 
 `DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
 way: with its mode and owner and charged to that owner's quota, or not at all.

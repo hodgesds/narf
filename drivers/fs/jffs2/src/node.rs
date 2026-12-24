@@ -26,7 +26,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{
-    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, InodeAttrs, Mode, ReaddirEntry, Stat,
+    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, InodeAttrs, Mode, NewDirAttrs,
+    ReaddirEntry, Stat,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -520,6 +521,18 @@ impl DirOps for Jffs2Node {
         ft: FileType,
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, ft, rdev, 0o600, 0, 0)
+    }
+
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        ft: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let mode = match ft {
                 FileType::Special => S_IFCHR,
@@ -528,15 +541,30 @@ impl DirOps for Jffs2Node {
                 FileType::Socket => S_IFSOCK,
                 _ => return Err(FsError::Unsupported),
             };
-            Ok(self
-                .create_node(name, NewKind::Special(mode, split_dev(rdev)), 0o644, 0, 0)
-                .await? as Arc<dyn FileOps>)
+            let kind = NewKind::Special(mode, split_dev(rdev));
+            let made = self.create_node(name, kind, u32::from(perms), uid, gid);
+            Ok(made.await? as Arc<dyn FileOps>)
         })
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        let attrs = NewDirAttrs {
+            perms: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        self.mkdir_with_attrs(name, attrs)
+    }
+
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            Ok(self.create_node(name, NewKind::Dir, 0o755, 0, 0).await? as Arc<dyn DirOps>)
+            let perms = u32::from(attrs.perms);
+            let made = self.create_node(name, NewKind::Dir, perms, attrs.uid, attrs.gid);
+            Ok(made.await? as Arc<dyn DirOps>)
         })
     }
 

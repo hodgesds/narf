@@ -531,11 +531,19 @@ impl Inode {
         }
     }
 
+    /// Build a fresh FIFO inode.
+    pub fn new_fifo(perms: u16) -> Self {
+        Self {
+            mode: S_IFIFO | (perms & 0o7777),
+            ..Self::new_regular(perms)
+        }
+    }
+
     /// Build a fresh directory inode.
     pub fn new_directory(perms: u16) -> Self {
         Self {
             ino: 0,
-            mode: S_IFDIR | (perms & 0o777),
+            mode: S_IFDIR | (perms & 0o7777),
             uid: 0,
             size: 0,
             atime: 0,

@@ -5252,12 +5252,40 @@ fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
         Some(Ok(file)) if file.owners() == (0, 0) && file.stat().mode.perms == 0o644 => {}
         _ => return TestResult::Fail("a plain create is not root's 0644 file"),
     }
+    // The other kinds of inode: a directory, a FIFO and a socket.
+    let attrs = narf_filesystem::NewDirAttrs {
+        perms: 0o2700,
+        uid: 1000,
+        gid: 1001,
+    };
+    match poll_once(vol.root().mkdir_with_attrs("dir", attrs)) {
+        Some(Ok(dir)) if dir.dir_owners() == (1000, 1001) && dir.dir_mode() == 0o2700 => {}
+        _ => return TestResult::Fail("the new directory has another owner or mode"),
+    }
+    let fifo = narf_filesystem::FileType::Fifo;
+    for made in [
+        vol.root()
+            .mknod_with_attrs("fifo", fifo, 0, 0o620, 1000, 1001),
+        vol.root()
+            .create_socket_with_attrs("sock", 0o620, 1000, 1001),
+    ] {
+        match poll_once(made) {
+            Some(Ok(node)) if node.owners() == (1000, 1001) && node.stat().mode.perms == 0o620 => {}
+            _ => return TestResult::Fail("the new node has another owner or mode"),
+        }
+    }
     let _ = poll_once(vol.sync_to_disk());
     let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
         Some(Ok(v)) => v,
         _ => return TestResult::Fail("remount failed"),
     };
-    for (name, perms) in [("item", 0o600), ("own", 0o4750)] {
+    let names = [
+        ("item", 0o600),
+        ("own", 0o4750),
+        ("fifo", 0o620),
+        ("sock", 0o620),
+    ];
+    for (name, perms) in names {
         match poll_once(again.root().lookup_async(name)) {
             Some(Ok(file)) if file.owners() == (1000, 1001) && file.stat().mode.perms == perms => {}
             _ => return TestResult::Fail("the disk has another owner or mode"),
