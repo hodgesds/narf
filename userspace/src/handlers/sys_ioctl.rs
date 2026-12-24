@@ -2413,6 +2413,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 return;
             }
+            // `pidfd_ioctl`: a task without an `nsproxy`.
+            if flavour.is_some() && crate::task::task_has_exited(target_task) {
+                ctx.set_return(errno_ret(ESRCH));
+                return;
+            }
         }
         // Not a pidfd / unmodelled flavour: fall through → generic
         // ENOTTY, which systemd tolerates (pre-pidfs kernel shape).
