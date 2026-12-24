@@ -1314,6 +1314,14 @@ impl FileOps for IntelPrimeDmaBufFile {
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         self.object.backing(offset, len)
     }
+    fn dma_buf_vmap<'a>(
+        &'a self,
+    ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
+        Some(Box::pin(crate::intel_gpu_gem::cpu_mapping::vmap(
+            self.card,
+            self.object.clone(),
+        )))
+    }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         crate::intel_gpu_gem::cpu_mapping::published(lifetime);
     }
@@ -1721,6 +1729,13 @@ impl FileOps for AmdgpuDmaBufFile {
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         crate::amdgpu_gem::cpu_mapping::backing(self.object.clone(), offset, len)
+    }
+    fn dma_buf_vmap<'a>(
+        &'a self,
+    ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
+        Some(Box::pin(crate::amdgpu_gem::cpu_mapping::vmap(
+            self.object.clone(),
+        )))
     }
     /// The buffer's pending clear or move.
     fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {

@@ -2744,6 +2744,14 @@ pub trait FileOps: Send + Sync {
         })
     }
 
+    /// Linux `dma_buf_ops.vmap` of a dma-buf whose memory may be the
+    /// exporter's device's: the kernel's way to write the whole buffer from
+    /// its start, once it can be used. `None`, the default, leaves the kernel
+    /// the frames of [`Self::mmap_backing`], which are then RAM.
+    fn dma_buf_vmap<'a>(&'a self) -> Option<FsFuture<'a, Arc<dyn dma_buf::DmaBufVmap>>> {
+        None
+    }
+
     /// [`Self::mmap_backing`] for a `MAP_SHARED` `mmap` whose `PROT_*` bits
     /// (as [`Self::validate_mmap`] left them) are `prot`: what a driver's
     /// `f_op->mmap` reads from `vma->vm_flags`. Linux `perf_mmap` makes a
