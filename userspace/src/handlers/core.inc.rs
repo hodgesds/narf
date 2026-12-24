@@ -22040,6 +22040,10 @@ impl narf_filesystem::cgroupfs::Credential for CgroupCred {
             },
         )
     }
+
+    fn fsids(&self) -> (u32, u32) {
+        (self.0.ids.fsuid, self.0.ids.fsgid)
+    }
 }
 
 /// `current_cred()` for a cgroup file that is opened or a clone into a cgroup.

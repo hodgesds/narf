@@ -103,6 +103,32 @@ fn attach_pid(dir: &Arc<dyn DirOps>, pid: u64) -> Result<(), ()> {
     write_attr(dir, "cgroup.procs", pid.to_string().as_bytes())
 }
 
+/// Run `body` with the credential of an ordinary user, [`USER_ID`], who may write
+/// what is their own.
+fn as_user<R>(body: impl FnOnce() -> R) -> R {
+    use crate::cgroupfs::{Credential, __test_swap_current_cred_hook};
+
+    struct User;
+    impl Credential for User {
+        fn may_write(&self, uid: u32, _gid: u32, perms: u16) -> bool {
+            uid == USER_ID && perms & 0o200 != 0
+        }
+
+        fn fsids(&self) -> (u32, u32) {
+            (USER_ID, USER_ID)
+        }
+    }
+    fn user() -> Arc<dyn Credential> {
+        Arc::new(User)
+    }
+
+    let saved = __test_swap_current_cred_hook(Some(user));
+    let result = body();
+    __test_swap_current_cred_hook(saved);
+    result
+}
+const USER_ID: u32 = 1000;
+
 fn enumerate_has(dir: &Arc<dyn DirOps>, name: &str, ft: FileType) -> bool {
     dir.enumerate(0, 256)
         .into_iter()
@@ -3217,16 +3243,13 @@ fn smoke_cgroup_delegation_chown_persists() -> TestResult {
                 return TestResult::Fail("cgroup attribute file missing");
             }
         };
-        // NOTE: this used to assert the file was still root-owned here, i.e.
-        // that chowning the DIRECTORY left its files behind. That expectation
-        // was wrong and actively harmful: a new cgroup's files belong to its
-        // creator (`cgroup_kn_set_ugid`), and reporting root/0644 to an
-        // unprivileged `systemd --user` made open(O_WRONLY) on cgroup.procs
-        // fail, killing every user unit with 219/EXIT_CGROUP. The directory
-        // was chowned to 1000 above, so the file follows it — see
-        // smoke_cgroup_new_child_files_inherit_creator. The per-file
-        // independence this test cares about is still checked, by the
-        // explicit chown below and the sibling check at the end.
+        // A file belongs to who made the cgroup
+        // (smoke_cgroup_new_child_files_inherit_creator), and a chown of the
+        // directory leaves it there.
+        if file.owners() != (0, 0) {
+            let _ = poll_once(root.rmdir("t_delegate"));
+            return TestResult::Fail("a chown of the directory changed a file's owner");
+        }
         match poll_once(file.set_owners(1000, 1000)) {
             Some(Ok(())) => {}
             _ => {
@@ -3353,15 +3376,16 @@ kernel_test_in!(
 /// whole session bus — died 219/EXIT_CGROUP.
 fn smoke_cgroup_new_child_files_inherit_creator() -> TestResult {
     let root = root_dir();
-    let group = match poll_once(root.mkdir("t_creator")) {
+    // Everything below must follow from the mkdir alone — no explicit per-file
+    // chown.
+    let group = match as_user(|| poll_once(root.mkdir("t_creator"))) {
         Some(Ok(group)) => group,
         _ => return TestResult::Fail("creator cgroup mkdir failed"),
     };
-
-    // Stand in for what sys_mkdir does: stamp the creating task's ids on the
-    // new directory. Everything below must follow from that alone — no
-    // explicit per-file chown.
-    group.set_dir_owners(1000, 1000);
+    if group.dir_owners() != (USER_ID, USER_ID) {
+        let _ = poll_once(root.rmdir("t_creator"));
+        return TestResult::Fail("a new cgroup does not belong to its creator");
+    }
 
     for name in ["cgroup.procs", "cgroup.subtree_control", "memory.pressure"] {
         let file = match group.lookup(name) {
@@ -3689,22 +3713,9 @@ kernel_test_in!(
 /// A `cgroup.threads` write needs write permission on the `cgroup.procs` of
 /// the common ancestor, and it is the opener's that counts.
 fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
-    use crate::cgroupfs::{
-        __test_swap_current_cred_hook, fork_thread_inherit, thread_exited, Credential,
-    };
-    const UID: u32 = 1000;
+    use crate::cgroupfs::{fork_thread_inherit, thread_exited};
     const PID: u64 = 3_300_000_731;
     const TID: u64 = 3_300_000_732;
-
-    struct User;
-    impl Credential for User {
-        fn may_write(&self, uid: u32, _gid: u32, perms: u16) -> bool {
-            uid == UID && perms & 0o200 != 0
-        }
-    }
-    fn user() -> Arc<dyn Credential> {
-        Arc::new(User)
-    }
 
     let root = root_dir();
     let result = (|| {
@@ -3719,7 +3730,6 @@ fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
         for dir in [&from, &to] {
             write_attr(dir, "cgroup.type", b"threaded")
                 .map_err(|()| "a cgroup could not become threaded")?;
-            dir.set_dir_owners(UID, UID);
         }
         attach_pid(&dom, PID).map_err(|()| "attaching the process failed")?;
         fork_thread_inherit(PID, PID, TID);
@@ -3733,16 +3743,18 @@ fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
         if !matches!(file.open_instance_checked(false), Ok(None)) {
             return Err("an open for reading made a file of its own");
         }
-        let saved = __test_swap_current_cred_hook(Some(user));
-        let opened = file.open_instance_checked(true);
-        __test_swap_current_cred_hook(saved);
-        let Ok(Some(opened)) = opened else {
+        let Ok(Some(opened)) = as_user(|| file.open_instance_checked(true)) else {
             return Err("an open for writing did not keep who opened it");
         };
         if poll_once(opened.write(0, tid.as_bytes())) != Some(Err(FsError::PermissionDenied)) {
             return Err("a thread moved without write permission on the common ancestor");
         }
-        dom.set_dir_owners(UID, UID);
+        let procs = dom
+            .lookup("cgroup.procs")
+            .ok_or("cgroup.procs of the common ancestor is missing")?;
+        if poll_once(procs.set_owners(USER_ID, USER_ID)) != Some(Ok(())) {
+            return Err("chown of cgroup.procs failed");
+        }
         if !matches!(poll_once(opened.write(0, tid.as_bytes())), Some(Ok(_))) {
             return Err("the owner of the common ancestor could not move a thread");
         }
@@ -3765,6 +3777,51 @@ kernel_test_in!(
     smoke_cgroup_threads_write_needs_the_common_ancestor
 );
 
+/// `cgroup_add_file`: the files of a controller belong to who enables it, not to
+/// who made the cgroup.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_controller_files_belong_to_who_enables_it() -> TestResult {
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    let root = root_dir();
+    let result = (|| {
+        write_attr(&root, "cgroup.subtree_control", b"+pids").map_err(|()| "+pids at the root")?;
+        let Some(Ok(outer)) = poll_once(root.mkdir("t_enabler")) else {
+            return Err("mkdir of the outer cgroup failed");
+        };
+        let Some(Ok(inner)) = as_user(|| poll_once(outer.mkdir("inner"))) else {
+            return Err("mkdir of the inner cgroup failed");
+        };
+        for write in [&b"+pids"[..], b"-pids", b"+pids"] {
+            write_attr(&outer, "cgroup.subtree_control", write)
+                .map_err(|()| "a write of cgroup.subtree_control failed")?;
+            let Some(max) = inner.lookup("pids.max") else {
+                continue;
+            };
+            if max.owners() != (0, 0) {
+                return Err("pids.max does not belong to who enabled the controller");
+            }
+            if poll_once(max.set_owners(USER_ID, USER_ID)) != Some(Ok(())) {
+                return Err("chown of pids.max failed");
+            }
+        }
+        match inner.lookup("cgroup.procs") {
+            Some(procs) if procs.owners() == (USER_ID, USER_ID) => Ok(()),
+            _ => Err("cgroup.procs does not belong to the maker of the cgroup"),
+        }
+    })();
+    if let Some(outer) = root.lookup_dir("t_enabler") {
+        let _ = poll_once(outer.rmdir("inner"));
+    }
+    let _ = poll_once(root.rmdir("t_enabler"));
+    let _ = write_attr(&root, "cgroup.subtree_control", b"-pids");
+    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_controller_files_belong_to_who_enables_it
+);
+
 /// A task that exits while its move is being decided is not placed again: the
 /// write is `ESRCH`, for a thread and for a process.
 fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
@@ -3781,6 +3838,10 @@ fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
         fn may_write(&self, _uid: u32, _gid: u32, _perms: u16) -> bool {
             (self.0)();
             true
+        }
+
+        fn fsids(&self) -> (u32, u32) {
+            (0, 0)
         }
     }
     fn thread_exits() -> Arc<dyn Credential> {

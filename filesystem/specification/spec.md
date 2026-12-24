@@ -1969,7 +1969,8 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+perms)` and `fsids()`, whom the files belong to that it makes. A kernel task
+whose CPUs are the kernel's decision, one bound to a CPU
 or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
 `PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
 descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
@@ -1995,6 +1996,14 @@ source or destination cgroup is outside its namespace. `favordynmods` and
 `memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
 `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
+
+A new cgroup's directory and interface files belong to who made it
+(`cgroup_kn_set_ugid`), the directory with the mode `mkdir` gave. A chown moves
+only the inode it names: a cgroup is delegated with a chown of its directory and
+of `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control`, and its limit
+files stay with its maker. The files of a controller that is enabled later are
+new ones, and belong to who enabled it (`css_populate_dir`). The files' inode
+numbers go with the cgroup.
 
 `can_fork(parent_pid, parent_tid) -> bool` is Linux `cgroup_can_fork`: fork
 and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks and

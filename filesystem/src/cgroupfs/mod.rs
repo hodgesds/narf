@@ -146,8 +146,6 @@ static NEXT_CGROUP_INO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0x2000_0000);
 static NEXT_CGROUP_ATTR_INO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0x3000_0000);
-static CGROUP_ATTR_INOS: IrqSafeSpinLock<BTreeMap<(u64, &'static str), u64>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// Runtime toggle for the `CGEVT` populated-transition trace (kernel cmdline
 /// `cgevt_trace`, set by boot-init). Off by default. Diagnostic only: prints
@@ -181,16 +179,6 @@ pub fn cgevt_trace_enabled() -> bool {
 
 fn alloc_cgroup_ino() -> u64 {
     NEXT_CGROUP_INO.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Stable kernfs-style inode identity for one named attribute in one cgroup.
-/// Lookup creates fresh `FileOps` objects, so the identity must live outside
-/// the open object to remain stable across path walks.
-pub(crate) fn cgroup_attr_ino(cgroup_ino: u64, name: &'static str) -> u64 {
-    let mut inos = CGROUP_ATTR_INOS.lock();
-    *inos
-        .entry((cgroup_ino, name))
-        .or_insert_with(|| NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed))
 }
 
 /// One node in the cgroup-v2 hierarchy. The root has an empty `name`
@@ -269,8 +257,16 @@ pub struct Cgroup {
     /// then `cgroup.procs` / `cgroup.subtree_control` / `cgroup.threads`
     /// INDIVIDUALLY, and Linux tracks each kernfs node separately, so a
     /// per-file entry is required rather than one owner for the whole
-    /// cgroup. Absent entry = root-owned, matching the kernfs default.
+    /// cgroup. Absent entry = [`Self::creator`].
     file_owners: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>>,
+    /// Who made the cgroup: `cgroup_add_file` gives them its interface files.
+    /// Those of a controller that is enabled later have an entry in
+    /// `file_owners` instead ([`Self::add_files`]).
+    creator: (u32, u32),
+    /// The inode numbers of the interface files, by name. Lookup makes fresh
+    /// `FileOps` objects, so what keeps a number the same across path walks is
+    /// here; it goes with the cgroup.
+    attr_inos: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
     /// Directory permission bits (kernfs default 0755).
     mode: IrqSafeSpinLock<u16>,
     /// Per-attribute-file permission bits, keyed by the file's inode.
@@ -333,6 +329,8 @@ impl Cgroup {
             last_populated: AtomicBool::new(false),
             owner: IrqSafeSpinLock::new((0, 0)),
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            creator: (0, 0),
+            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
             xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -340,7 +338,7 @@ impl Cgroup {
         })
     }
 
-    fn new_child(name: String, parent: Arc<Cgroup>) -> Arc<Self> {
+    fn new_child(name: String, parent: Arc<Cgroup>, creator: (u32, u32)) -> Arc<Self> {
         let depth = parent.depth + 1;
         // The child's active controllers = the parent's enabled set.
         // Build each child state, linking to the parent cgroup's state
@@ -375,8 +373,10 @@ impl Cgroup {
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
-            owner: IrqSafeSpinLock::new((0, 0)),
+            owner: IrqSafeSpinLock::new(creator),
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            creator,
+            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
             xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -401,23 +401,39 @@ impl Cgroup {
         !self.dead.load(Ordering::Acquire)
     }
 
-    /// The owner of the interface file whose inode is `ino`.
+    /// The inode number of the interface file `name`.
+    fn attr_ino(&self, name: &'static str) -> u64 {
+        *self
+            .attr_inos
+            .lock()
+            .entry(name)
+            .or_insert_with(|| NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The owner of the interface file whose inode is `ino`: who it was last
+    /// given to, or who made the cgroup (`cgroup_kn_set_ugid`). That lets an
+    /// unprivileged `systemd --user` write the `cgroup.procs` of the cgroups
+    /// it makes. It does not follow the directory: a cgroup is delegated with
+    /// a chown of the directory and of `cgroup.procs`, `cgroup.threads` and
+    /// `cgroup.subtree_control`, and its limits stay with who set them.
     fn attr_owners(&self, ino: u64) -> (u32, u32) {
-        // No explicit chown yet ⇒ inherit the CGROUP DIRECTORY's owner, not
-        // a hardcoded root. Linux stamps a new cgroup's interface files with
-        // the creating task's ids (`cgroup_mkdir` → `cgroup_kn_set_ugid`),
-        // which is what lets an unprivileged `systemd --user` write its own
-        // `cgroup.procs`. Reporting (0,0) with 0644 put uid 1000 in the
-        // "other" triplet (read-only), so open(O_WRONLY) was refused and the
-        // user manager's children died 219/EXIT_CGROUP.
-        //
-        // Bind the first lookup to a `let` so its lock guard is dropped at
-        // the end of the statement — matching on the guard directly would
-        // hold `file_owners` while taking `owner`.
-        let explicit = self.file_owners.lock().get(&ino).copied();
-        match explicit {
-            Some(owner) => owner,
-            None => *self.owner.lock(),
+        let given = self.file_owners.lock().get(&ino).copied();
+        given.unwrap_or(self.creator)
+    }
+
+    /// `css_populate_dir`: the interface files `files` of a controller that
+    /// `maker` enables on the cgroup are new ones, and belong to `maker`.
+    fn add_files(&self, files: &[&'static str], maker: (u32, u32)) {
+        // `cpu.stat` is there without the controller too.
+        for &name in files.iter().filter(|&&name| name != "cpu.stat") {
+            let ino = NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed);
+            let old = self.attr_inos.lock().insert(name, ino);
+            if let Some(old) = old {
+                self.file_owners.lock().remove(&old);
+                self.file_modes.lock().remove(&old);
+                self.xattrs.lock().remove(&old);
+            }
+            self.file_owners.lock().insert(ino, maker);
         }
     }
 
@@ -734,7 +750,7 @@ impl Cgroup {
                         path: &format!("{}{rel}/cgroup.events", mount.point),
                         superblock: mount.superblock,
                         dir: self.ino,
-                        ino: cgroup_attr_ino(self.ino, "cgroup.events"),
+                        ino: self.attr_ino("cgroup.events"),
                     });
                 }
             }
@@ -2490,6 +2506,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     };
     vet_subtree_control_enable(cg, &newly_enabled)?;
 
+    let maker = Mover::current().fsids();
     // `children` before `enabled`, as `mkdir` takes them.
     let children = cg.children.lock();
     let mut enabled = cg.enabled.lock();
@@ -2518,6 +2535,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                         continue;
                     }
                     let state = ctrl.new_state(parent_cs.clone());
+                    child.add_files(state.files(), maker);
                     mutate_ctrl_state(child, |states| {
                         states.entry(name).or_insert(state);
                     });
@@ -2745,7 +2763,7 @@ impl CgroupAttrFile {
             FileKind::Ctrl(_, file) => file,
             FileKind::CpuStatBase => "cpu.stat",
         };
-        let ino = cgroup_attr_ino(cg.ino, name);
+        let ino = cg.attr_ino(name);
         Arc::new(CgroupAttrFile {
             cg,
             kind,
@@ -3245,6 +3263,8 @@ impl DirOps for CgroupDir {
             // Enforce cgroup.max.depth / cgroup.max.descendants up the
             // ancestor chain.
             check_limits_for_new_child(&self.cg)?;
+            // `cgroup_kn_set_ugid`: `current_fsuid()` and `current_fsgid()`.
+            let creator = Mover::current().fsids();
             let mut children = self.cg.children.lock();
             // `cgroup_kn_lock_live`: this directory can outlive its cgroup, as
             // the root of a mount does.
@@ -3254,7 +3274,7 @@ impl DirOps for CgroupDir {
             if children.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let child = Cgroup::new_child(name.to_string(), self.cg.clone());
+            let child = Cgroup::new_child(name.to_string(), self.cg.clone(), creator);
             children.insert(name.to_string(), child.clone());
             Ok(Arc::new(CgroupDir { cg: child }) as Arc<dyn DirOps>)
         })
