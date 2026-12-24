@@ -1616,9 +1616,10 @@ pub struct TaskSpec {
   asym packing is on and the group with the smaller cache has a more preferred
   core, there is no preference. On AMD parts with extra L3 on one die the
   firmware ranks that die first in the `amd_x3d_mode` "cache" and the other one
-  in "frequency", so the mode decides. The resident memory is an upper bound
-  for what a process works with, which is why the weight is small. It is the
-  only signal; no performance counter and no cache monitoring is read. New
+  in "frequency", so the mode decides. Nor is there a preference where the group
+  with the smaller cache has a CPU of more capacity. The resident memory is an
+  upper bound for what a process works with, which is why the weight is small. It
+  is the only signal; no performance counter and no cache monitoring is read. New
   processes (fork, and vfork and posix_spawn, which share the memory only until
   the child executes a program), execs, wakes and stealing do not look at sizes.
   On a machine with equal caches the search makes the same choices as without.
@@ -1722,6 +1723,12 @@ pub struct TaskSpec {
     few milliseconds; for the 70 ms after that any CPU may take the thread. A
     CPU that does not reschedule keeps nothing. Linux refuses as long as the
     averages say so (`LBF_LLC_PINNED` keeps `nr_balance_failed` from growing).
+  - On CPUs of unequal capacity a thread that fits its CPU neither goes to the
+    preferred cache on a CPU that is too small for it, nor is it taken by one
+    while its own cache has an idle CPU for it (`task_misfits_asym_cpu`, within
+    the limits of a refusal above). A thread that is too big for its CPU goes to
+    a bigger one first (*Misfit*, `llc_balance`). The capacity of a cache is what
+    its CPUs have left (`capacity_of`).
   - NUMA balancing comes first (`get_pref_llc`): a thread whose memory was found
     on another node than that of the preferred cache has no preferred cache. The
     process layer tells the scheduler that node with
@@ -1729,8 +1736,8 @@ pub struct TaskSpec {
     faults ends, when a thread starts and when one takes over its process.
   - On a node whose caches differ in size, a process with more memory resident
     than its cache holds prefers the largest cache that its running threads fit
-    in and whose best core is not ranked lower. Not in Linux;
-    `sched/llc_size_bias_pct` of 0 turns it off.
+    in, whose best core is not ranked lower and whose biggest CPU is no smaller.
+    Not in Linux; `sched/llc_size_bias_pct` of 0 turns it off.
   - The switch and the values are in `sched/llc_balancing/`. Not taken over:
     the limit by the pages that NUMA balancing saw in use
     (`exceed_llc_capacity`).

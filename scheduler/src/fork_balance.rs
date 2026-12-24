@@ -33,7 +33,7 @@
 
 use narf_lib::cpumask::CpuMask;
 
-use crate::cpu_capacity::{fits_capacity, SCHED_CAPACITY_SCALE};
+use crate::cpu_capacity::{capacity_greater, fits_capacity, SCHED_CAPACITY_SCALE};
 use crate::topology::SchedTopology;
 
 /// Linux `SCHED_CAPACITY_SCALE`, the capacity of every CPU of a machine whose
@@ -471,6 +471,7 @@ impl Request<'_> {
     ///   extra L3 on one die `amd_x3d_mode` sets that ranking: "cache" ranks
     ///   the die with the large cache first and agrees with the bias,
     ///   "frequency" ranks the other one first and turns the bias off.
+    /// - Nor is a group with a CPU of more capacity passed over.
     ///
     /// A machine whose caches are all of one size pays one load.
     #[inline]
@@ -493,6 +494,9 @@ impl Request<'_> {
             (b, a, a_bytes)
         };
         if a_bytes == b_bytes || small_bytes == 0 || footprint <= small_bytes {
+            return (0, 0);
+        }
+        if capacity_greater(small.max_capacity, large.max_capacity) {
             return (0, 0);
         }
         // Fewer tasks than cores leave a core idle.

@@ -8,9 +8,10 @@
 // Modified for NARF, 2026-12-24. account_mm_sched, __update_mm_sched,
 // fraction_mm_sched, task_cache_work, update_avg_scale, invalid_llc_nr,
 // fits_llc_nr, get_sched_cache_scale, get_pref_llc, can_migrate_llc,
-// can_migrate_llc_task, fits_llc_capacity and llc_balance are adapted from that
-// file. The run time is sampled by the tick, the scan runs there as well, and
-// the preference for a larger cache and the limits of a refusal are NARF's own.
+// can_migrate_llc_task, task_misfits_asym_cpu, fits_llc_capacity and llc_balance
+// are adapted from that file. The run time is sampled by the tick, the scan runs
+// there as well, and the preference for a larger cache and the limits of a
+// refusal are NARF's own.
 
 //! Cache-aware scheduling (Linux `CONFIG_SCHED_CACHE`): the threads of one
 //! process gather on one last-level cache while that cache has room for them.
@@ -24,7 +25,8 @@
 //! to an idle CPU of its own ([`Pull`]). Both look at how busy the two caches
 //! are first ([`can_migrate_llc`]), so a process spreads out when its cache is
 //! full. Where NUMA balancing wants a thread on another node than that of the
-//! preferred cache, the node wins ([`preferred_cache`]).
+//! preferred cache, the node wins ([`preferred_cache`]), and so does a CPU that
+//! is big enough for it where another is not ([`fitting`]).
 //!
 //! This needs no performance counter: only the time that threads ran, how many
 //! ran at once, and the utilisation of the CPUs.
@@ -54,6 +56,8 @@ use narf_memory::sched_cache::SchedCacheGroup;
 use narf_memory::AddressSpace;
 
 use crate::affinity::CpuId;
+use crate::cpu_capacity::{capacity_of, fits_capacity};
+use crate::cputime::TaskCputime;
 use crate::priority::SchedClass;
 use crate::topology::{self, ActivePush, CpuView, SchedTopology};
 use crate::{isolation, tunables};
@@ -343,8 +347,9 @@ fn note_running(topology: &SchedTopology, group: &SchedCacheGroup, cpu: usize, r
 }
 
 /// The preferred cache of a process whose resident memory outgrows the cache of
-/// `cpu`: the largest on the same node, if the running threads fit there and
-/// the platform does not rank its cores lower. Otherwise that of `cpu`.
+/// `cpu`: the largest on the same node, if the running threads fit there, its
+/// best CPU has as much capacity, and the platform does not rank its cores
+/// lower. Otherwise that of `cpu`.
 ///
 /// Not in Linux, where the process stays where it happened to start. The
 /// resident memory is an upper bound for what the process works with. A wrong
@@ -360,6 +365,8 @@ fn larger_cache(look: &Look<'_>, cpu: usize, footprint: u64) -> usize {
     }
     let rank = |span: &CpuMask| span.iter().map(|cpu| topology.core_prio(cpu)).max();
     let own_rank = rank(&topology.llc_span(cpu));
+    let biggest = |span: &CpuMask| span.iter().map(|cpu| topology.cpu_capacity(cpu)).max();
+    let own_biggest = biggest(&topology.llc_span(cpu));
     let mut best = cpu;
     let mut rest = topology.node_peers(cpu) & look.online;
     while let Some(at) = rest.first() {
@@ -367,6 +374,7 @@ fn larger_cache(look: &Look<'_>, cpu: usize, footprint: u64) -> usize {
         rest = rest.and_not(&span);
         if topology.llc_bytes(at) > topology.llc_bytes(best)
             && !(topology.asym_packing() && own_rank > rank(&span))
+            && !(topology.asym_capacity() && own_biggest > biggest(&span))
             && !threads_do_not_fit(topology, look.group, look.threads, at)
         {
             best = at;
@@ -571,6 +579,18 @@ fn can_migrate_task(
     can_migrate_llc(from, to, task(), to_preferred, topology.smt_threads())
 }
 
+/// `task_misfits_asym_cpu`: those of `cpus` that are big enough for a task of
+/// `src` with the estimated utilisation `util`, or all of them if `src` is too
+/// small for it itself. "Doing so would turn the task into a misfit on the
+/// destination, trading a cache-locality gain for a capacity loss."
+fn fitting(cpus: CpuMask, src: usize, util: u64, capacity_of: &dyn Fn(usize) -> u64) -> CpuMask {
+    let fits = |cpu: usize| fits_capacity(util, capacity_of(cpu));
+    if !fits(src) {
+        return cpus;
+    }
+    cpus.iter().filter(|&cpu| fits(cpu)).collect()
+}
+
 /// How long idle CPUs of other caches are kept from a task that an idle CPU of
 /// its own cache could run.
 const HOLD_NS: u64 = 10_000_000;
@@ -651,6 +671,13 @@ impl Pull {
 
     fn verdict(&self, slot: &crate::TaskSlot) -> Verdict {
         let time = slot.awake.cputime.as_deref();
+        if topology::current().asym_capacity() {
+            let util = time.map_or(0, TaskCputime::util_est);
+            let dst = CpuMask::single(self.dst);
+            if fitting(dst, self.src, util, &|cpu| capacity_of(cpu, self.now)).is_empty() {
+                return Verdict::Forbid;
+            }
+        }
         let verdict = slot.awake.mm.with(|space| {
             let group = space.sched_cache_group()?;
             let topology = topology::current();
@@ -705,14 +732,22 @@ pub(crate) fn push_target(
     if !active() {
         return None;
     }
-    let mut node = None;
-    crate::cputime::with_current_task(|task| node = task.numa_preferred());
+    let topology = topology::current();
+    let unequal = topology.asym_capacity();
+    let (mut node, mut util) = (None, 0);
+    crate::cputime::with_current_task(|task| {
+        node = task.numa_preferred();
+        util = if unequal { task.util_est() } else { 0 };
+    });
     let slot = crate::ACTIVE_USER_AS[src].slot.try_lock()?;
     let space = slot.as_ref()?;
     let group = space.sched_cache_group()?;
-    let topology = topology::current();
     let preferred = preferred_cache(topology, group, node)?;
     let threads = space.scheduler_user_tasks();
+    let mut candidates = candidates & topology.llc_span(preferred);
+    if unequal {
+        candidates = fitting(candidates, src, util, &|cpu| capacity_of(cpu, now));
+    }
     push_to_preferred(
         topology,
         group,

@@ -331,6 +331,34 @@ kernel_test_in!(
     smoke_cache_aware_never_queues_beside_idle_cpus
 );
 
+/// `task_misfits_asym_cpu`: a thread does not leave a CPU that is big enough for
+/// a smaller one, whatever its process prefers.
+fn smoke_cache_aware_thread_stays_where_it_fits() -> TestResult {
+    let capacity = |cpu: usize| -> u64 {
+        match cpu {
+            0..=3 => 1024,
+            _ => 400,
+        }
+    };
+    let there = CpuMask::from_u64(0b1111_0000);
+    // Fits everywhere, fits the big CPUs only, fits none.
+    for (src, util, expected) in [
+        (0, 100, there),
+        (0, 600, CpuMask::EMPTY),
+        (0, 1000, there),
+        (4, 600, there),
+    ] {
+        if fitting(there, src, util, &capacity) != expected {
+            return TestResult::Fail("not the CPUs that the thread fits");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/cache_aware",
+    smoke_cache_aware_thread_stays_where_it_fits
+);
+
 /// A process whose memory outgrows its cache prefers the larger one, unless the
 /// platform ranks that lower. One that fits stays.
 fn smoke_cache_aware_prefers_the_larger_cache() -> TestResult {
@@ -351,6 +379,18 @@ fn smoke_cache_aware_prefers_the_larger_cache() -> TestResult {
     if group.preferred() != Some(1) {
         return TestResult::Fail("without a size the run time does not decide");
     }
+    for cpu in 4..8usize {
+        model.set_cpu_capacity(cpu, 700);
+    }
+    model.rebuild_capacity_domains();
+    look(&model, &group, 10, 0b10, Some(200 * MIB));
+    if group.preferred() != Some(1) {
+        return TestResult::Fail("the cache size outweighed the capacity");
+    }
+    for cpu in 4..8usize {
+        model.set_cpu_capacity(cpu, 1024);
+    }
+    model.rebuild_capacity_domains();
     // `amd_x3d_mode` "frequency".
     for cpu in 0..8usize {
         model.set_core_prio(if cpu < 4 { 230 } else { 180 }, cpu);

@@ -12,7 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::cpumask::CpuMask;
 
 use crate::affinity::CpuId;
-use crate::fork_balance::{find_dst_cpu, Request, RunQueue};
+use crate::fork_balance::{find_dst_cpu, Capacities, Request, RunQueue};
 use crate::topology::SchedTopology;
 use crate::tunables::DEFAULT_LLC_SIZE_BIAS_PCT;
 
@@ -95,7 +95,10 @@ impl New {
                     ..RunQueue::default()
                 },
             },
-            capacities: None,
+            capacities: topology.asym_capacity().then_some(Capacities {
+                util: 0,
+                capacity_of: &|cpu| u64::from(topology.cpu_capacity(cpu)),
+            }),
         })
     }
 }
@@ -231,6 +234,27 @@ fn smoke_sched_cache_size_yields_to_core_ranking() -> TestResult {
 kernel_test_in!(
     "scheduler/topology",
     smoke_sched_cache_size_yields_to_core_ranking
+);
+
+/// Where the CPUs with the larger cache are the smaller ones, the size does not
+/// draw a thread to them.
+fn smoke_sched_cache_size_yields_to_capacity() -> TestResult {
+    for (large_cache, target) in [(1024, 1), (512, 8)] {
+        let model = two_dies(96 * MIB, 32 * MIB);
+        for cpu in 0..32usize {
+            let capacity = if cpu % 16 < 8 { large_cache } else { 1024 };
+            model.set_cpu_capacity(cpu, capacity);
+        }
+        model.rebuild_capacity_domains();
+        if New::on(0).with(64).place(&model, 0b1) != target {
+            return TestResult::Fail("the wrong one of cache size and capacity decided");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/topology",
+    smoke_sched_cache_size_yields_to_capacity
 );
 
 /// With caches of one size, or none known, a known footprint changes nothing.

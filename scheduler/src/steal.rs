@@ -110,6 +110,8 @@ pub fn publish_firmware_llc(cpu: u32, id: u64, bytes: u64) {
     let topology = crate::topology::current();
     topology.register(index, None, Some(id));
     topology.register_cache(index, None, bytes);
+    // Which CPUs a search by capacity covers depends on the caches.
+    topology.rebuild_capacity_domains();
     TOPOLOGY_GENERATION.fetch_add(1, Ordering::Release);
 }
 
