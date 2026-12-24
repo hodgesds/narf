@@ -209,6 +209,7 @@ fn cs_kill_ends_the_wait_for_a_reset() -> TestResult {
         current: || 0x5165,
         pending: |_| KILLED.load(Ordering::Acquire),
         interrupted: |_| KILLED.load(Ordering::Acquire),
+        freezing: || false,
         interruptible: |_| {},
         arm: |_, _| {},
         disarm: |_| {},

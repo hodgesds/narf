@@ -1005,6 +1005,7 @@ pub(crate) fn abandon(error: FsError) {
 /// Queues that a reset is about to replace count as ready: `accel_working`
 /// stays set over a reset in Linux.
 pub(crate) fn ready(card: u32) -> bool {
+    use crate::amdgpu_cs::Submitter as _;
     current()
         .filter(|s| s.card == card && s.die == Gfx11Die::Phoenix && s.preamble_installed())
         .is_some_and(|s| s.resetting() || s.progress().is_some())
