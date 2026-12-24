@@ -13,8 +13,8 @@
 //! slave, carrier), `xmit` (its transmit and receive paths), `hash` (its
 //! transmit hash), `monitor` (its works), `options` (`bond_options.c`),
 //! `netlink` (`bond_netlink.c`), `sysfs` (`bond_sysfs.c`), `proc`
-//! (`bond_procfs.c`), `ad` (`bond_3ad.c`: LACP) and `alb` (the load
-//! accounting of `bond_alb.c`).
+//! (`bond_procfs.c`), `ad` (`bond_3ad.c`: LACP), `arp` (`bond_main.c`: the
+//! ARP and NS monitor) and `alb` (the load accounting of `bond_alb.c`).
 //!
 //! # Locking
 //!
@@ -37,13 +37,13 @@
 //! # What is not here yet
 //!
 //! `balance-tlb` and `balance-alb` pick the least loaded slave per frame, and
-//! `balance-alb` does not balance received traffic. ARP monitoring is checked
-//! as Linux checks it, then refused (-EOPNOTSUPP), never stored and ignored.
+//! `balance-alb` does not balance received traffic.
 
 extern crate alloc;
 
 mod ad;
 mod alb;
+mod arp;
 mod hash;
 mod main;
 mod monitor;
@@ -80,9 +80,11 @@ pub use sysfs::{
 };
 
 #[cfg(any(test, feature = "kernel-test"))]
+pub use arp::__advance_arp_clock_for_test;
+#[cfg(any(test, feature = "kernel-test"))]
 pub use monitor::{
-    __ad_work_for_test, __mii_monitor_for_test, __set_manual_works_for_test,
-    __works_pending_for_test,
+    __ad_work_for_test, __arp_monitor_for_test, __mii_monitor_for_test,
+    __set_manual_works_for_test, __works_pending_for_test,
 };
 
 /// `enum bond_mode` (include/uapi/linux/if_bonding.h).
@@ -115,7 +117,7 @@ const BOND_FOM_FOLLOW: u8 = 2;
 const BOND_PRI_RESELECT_BETTER: u8 = 1;
 const BOND_PRI_RESELECT_FAILURE: u8 = 2;
 
-/// `BOND_MAX_ARP_TARGETS`.
+/// `BOND_MAX_ARP_TARGETS` and `BOND_MAX_NS_TARGETS`.
 const BOND_MAX_ARP_TARGETS: usize = 16;
 /// `BOND_DEFAULT_MIIMON`.
 const BOND_DEFAULT_MIIMON: u32 = 100;
@@ -150,6 +152,7 @@ struct BondParams {
     arp_validate: u32,
     arp_all_targets: u32,
     arp_targets: Vec<[u8; 4]>,
+    ns_targets: Vec<[u8; 16]>,
     fail_over_mac: u8,
     /// `updelay`, `downdelay` and `peer_notif_delay` in `miimon` intervals.
     updelay: u32,
@@ -187,6 +190,7 @@ impl BondParams {
             arp_validate: 0,
             arp_all_targets: 0,
             arp_targets: Vec::new(),
+            ns_targets: Vec::new(),
             fail_over_mac: BOND_FOM_NONE,
             updelay: 0,
             downdelay: 0,
@@ -273,6 +277,8 @@ struct Slave {
     /// The role or `rx_disabled` changed and listeners were not told yet.
     should_notify: bool,
     should_notify_rx: bool,
+    /// The same for `link`.
+    should_notify_link: bool,
     /// `None` is `SPEED_UNKNOWN` / `DUPLEX_UNKNOWN`.
     speed: Option<u32>,
     duplex: Option<LinkDuplex>,
@@ -285,6 +291,8 @@ struct Slave {
     tx_bytes: u64,
     /// The port and aggregator of an 802.3ad bond's slave (`ad_info`).
     ad: ad::AdSlave,
+    /// When something was last sent and received (the ARP monitor).
+    arp: arp::Times,
 }
 
 /// What `BondDev::state` guards.
@@ -296,6 +304,8 @@ struct BondState {
     curr_active: u32,
     primary: u32,
     force_primary: bool,
+    /// `current_arp_slave`: the slave that probes while none is active.
+    curr_arp_slave: u32,
     /// `ndo_open` ran and `ndo_stop` did not since.
     open: bool,
     rr_tx_counter: u32,
@@ -333,6 +343,7 @@ struct BondDev {
     ifindex: u32,
     state: IrqSafeSpinLock<BondState>,
     mii_work: DelayedWork,
+    arp_work: DelayedWork,
     ad_work: DelayedWork,
     mcast_work: DelayedWork,
 }
@@ -526,6 +537,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             curr_active: 0,
             primary: 0,
             force_primary: false,
+            curr_arp_slave: 0,
             open: false,
             rr_tx_counter: 0,
             usable: Vec::new(),
@@ -535,6 +547,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             ad: ad::AdBond::default(),
         }),
         mii_work: monitor::mii_work(),
+        arp_work: monitor::arp_work(),
         ad_work: monitor::ad_work(),
         mcast_work: monitor::mcast_work(),
     });

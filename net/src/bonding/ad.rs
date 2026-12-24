@@ -505,7 +505,7 @@ pub(super) fn has_carrier(s: &BondState) -> bool {
 
 /// Do `change` as with `BOND_SLAVE_NOTIFY_LATER`: remember that listeners
 /// have not heard of a new role yet.
-fn notify_later(slave: &mut Slave, change: impl FnOnce(&mut Slave)) {
+pub(super) fn notify_later(slave: &mut Slave, change: impl FnOnce(&mut Slave)) {
     let (backup, rx_disabled) = (slave.backup, slave.rx_disabled);
     let (pending, rx_pending) = (slave.should_notify, slave.should_notify_rx);
     change(slave);

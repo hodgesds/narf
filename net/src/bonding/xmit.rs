@@ -12,9 +12,9 @@ use alloc::vec::Vec;
 
 use super::main::slave_dev_is_up;
 use super::{
-    ad, alb, bond_by_id, bond_of_ifindex, hash, BondDev, BondState, BOND_LINK_UP, BOND_MODE_8023AD,
-    BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_TLB, BOND_MODE_XOR,
-    BOND_TX_QUEUES,
+    ad, alb, arp, bond_by_id, bond_of_ifindex, hash, BondDev, BondState, BOND_LINK_UP,
+    BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_TLB,
+    BOND_MODE_XOR, BOND_TX_QUEUES,
 };
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::pkt::ETH_HDR_LEN;
@@ -341,16 +341,21 @@ pub(super) fn bond_handle_frame(
     if frame.len() < ETH_HDR_LEN {
         return Consumed;
     }
-    let (mode, inactive, open) = {
+    let (mode, inactive, probe) = {
         let s = bond.state.lock();
         let Some(sl) = s.slave(slave.ifindex) else {
             return Pass(None);
         };
-        (s.params.mode, sl.inactive, s.open)
+        let probe = s.open && (s.params.mode == BOND_MODE_8023AD || s.params.arp_interval != 0);
+        (s.params.mode, sl.inactive, probe)
     };
     // `bond->recv_probe`, set while the bond is up.
-    if open && mode == BOND_MODE_8023AD && ad::bond_3ad_lacpdu_recv(&bond, slave.ifindex, frame) {
-        return Consumed;
+    if probe {
+        if mode != BOND_MODE_8023AD {
+            arp::rcv_validate(&bond, slave, frame);
+        } else if ad::bond_3ad_lacpdu_recv(&bond, slave.ifindex, frame) {
+            return Consumed;
+        }
     }
     let multicast = frame[0] & 1 != 0;
     // balance-alb takes unicast on every slave.

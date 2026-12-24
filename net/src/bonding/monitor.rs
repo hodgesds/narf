@@ -3,8 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The delayed works of `drivers/net/bonding/bond_main.c`: the MII link
-//! monitor (`bond_mii_monitor`), the timer of the 802.3ad state machines
-//! (`bond_3ad_state_machine_handler`, in `ad`) and the resending of IGMP
+//! monitor (`bond_mii_monitor`), the timers of the ARP monitor
+//! (`bond_arp_monitor`, in `arp`) and the 802.3ad state machines
+//! (`bond_3ad_state_machine_handler`, in `ad`), and the resending of IGMP
 //! joins (`bond_resend_igmp_join_requests_delayed`).
 //!
 //! All bonds share one ordered workqueue, where Linux gives each its own. A
@@ -26,7 +27,7 @@ use super::main::{
     lower_state_changed, set_slave_inactive_flags, slaves_up, update_speed_duplex,
 };
 use super::{
-    ad, netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
+    ad, arp, netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
     BOND_LINK_UP, BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
 };
 use crate::iface;
@@ -48,6 +49,11 @@ pub(super) fn ensure_workqueue() {
 /// `INIT_DELAYED_WORK(&bond->mii_work, bond_mii_monitor)`.
 pub(super) fn mii_work() -> DelayedWork {
     DelayedWork::new(WorkFn::Sync(mii_work_fn), false)
+}
+
+/// `INIT_DELAYED_WORK(&bond->arp_work, bond_arp_monitor)`.
+pub(super) fn arp_work() -> DelayedWork {
+    DelayedWork::new(WorkFn::Sync(arp_work_fn), false)
 }
 
 /// `INIT_DELAYED_WORK(&bond->ad_work, bond_3ad_state_machine_handler)`.
@@ -124,6 +130,11 @@ pub(super) fn queue_mii_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.mii_work, delay_jiffies);
 }
 
+/// Queue the ARP monitor.
+pub(super) fn queue_arp_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+    queue(bond, &bond.arp_work, delay_jiffies);
+}
+
 /// Queue the 802.3ad state machines.
 pub(super) fn queue_ad_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.ad_work, delay_jiffies);
@@ -139,9 +150,15 @@ pub(super) fn cancel_mii_work(bond: &Arc<BondDev>) {
     cancel(bond, &bond.mii_work);
 }
 
+/// Take the ARP monitor off its timer.
+pub(super) fn cancel_arp_work(bond: &Arc<BondDev>) {
+    cancel(bond, &bond.arp_work);
+}
+
 /// `bond_work_cancel_all`.
 pub(super) fn bond_work_cancel_all(bond: &Arc<BondDev>) {
     cancel_mii_work(bond);
+    cancel_arp_work(bond);
     cancel(bond, &bond.ad_work);
     cancel(bond, &bond.mcast_work);
 }
@@ -151,6 +168,14 @@ fn mii_work_fn(work: WorkRef) {
     let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, mii_work)) };
     if let Some(delay) = bond_mii_monitor(&bond) {
         queue_mii_work(&bond, delay);
+    }
+}
+
+fn arp_work_fn(work: WorkRef) {
+    // SAFETY: only `BondDev::arp_work` uses this function.
+    let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, arp_work)) };
+    if let Some(delay) = arp::bond_arp_monitor(&bond) {
+        queue_arp_work(&bond, delay);
     }
 }
 
@@ -218,6 +243,7 @@ fn bond_miimon_inspect(s: &mut BondState, up: &[u32]) -> bool {
                 if link_state {
                     // "recovered before downdelay expired"
                     sl.link_new_state = Some(BOND_LINK_UP);
+                    sl.arp.last_link_up = arp::now();
                     commit = true;
                 } else if sl.delay == 0 {
                     sl.link_new_state = Some(BOND_LINK_DOWN);
@@ -309,6 +335,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &[u32]) {
             match new {
                 BOND_LINK_UP => {
                     sl.link = BOND_LINK_UP;
+                    sl.arp.last_link_up = arp::now();
                     if mode == BOND_MODE_8023AD {
                         // "prevent it from being the active one"
                         sl.backup = true;
@@ -393,6 +420,14 @@ pub fn __mii_monitor_for_test(bond_name: &str) -> Option<u64> {
     bond_mii_monitor(&bond)
 }
 
+/// Run one round of the ARP monitor of `bond_name` (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __arp_monitor_for_test(bond_name: &str) -> Option<u64> {
+    let bond = super::bond_by_name(bond_name)?;
+    arp::bond_arp_monitor(&bond)
+}
+
 /// Run one tick of the 802.3ad state machines of `bond_name` (tests).
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
@@ -413,7 +448,7 @@ pub fn __set_manual_works_for_test(on: bool) {
 #[doc(hidden)]
 pub fn __works_pending_for_test(bond_name: &str) -> bool {
     super::bond_by_name(bond_name).is_some_and(|b| {
-        [&b.mii_work, &b.ad_work, &b.mcast_work]
+        [&b.mii_work, &b.arp_work, &b.ad_work, &b.mcast_work]
             .iter()
             .any(|work| work.is_pending())
     })

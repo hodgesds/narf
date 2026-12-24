@@ -3177,14 +3177,14 @@ info "bonding" with firmware version 2. A bond never changes its namespace
 its slaves and unregister it.
 
 Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
-`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `alb`.
+`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `arp`, `alb`.
 
 - Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
   spinlock over the parameters and slaves, never held over a transmit, an
   interface setter, a notifier or the proc and sysfs hooks. Works
-  (`mii_work`, `ad_work`, `mcast_work`, one ordered workqueue "bonding") only
-  try rtnl and come back after a jiffy; a pending work holds a reference on
-  its bond, and none is queued once the bond is closed.
+  (`mii_work`, `arp_work`, `ad_work`, `mcast_work`, one ordered workqueue
+  "bonding") only try rtnl and come back after a jiffy; a pending work holds
+  a reference on its bond, and none is queued once the bond is closed.
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master or `rx_handler`,
@@ -3204,15 +3204,25 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   each option's names, range, modes and state. -EINVAL for a value outside
   it, -EACCES in a mode that has no such option, -ENOTEMPTY with slaves,
   -EBUSY while up, -EPERM for a delay without `miimon`; netlink answers
-  -ERANGE for an attribute shorter than its type. Not implemented, and
-  therefore -EOPNOTSUPP after those checks unless set to what the bond does
-  anyway: ARP and NS monitoring (`arp_interval`, `arp_validate`,
-  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`). `arp_missed_max` and
-  `lp_interval` are stored and reported.
+  -ERANGE for an attribute shorter than its type. `lp_interval` is stored and
+  reported without effect.
 - Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
   up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
   and `peer_notif_delay` count its rounds. The up delay is ignored while no
   slave is usable. With `miimon` 0 a slave's link always counts as up.
+- ARP and NS monitor (`arp`, `bond_arp_monitor`, every `arp_interval` ms, in
+  balance-rr, active-backup, balance-xor and broadcast): takes the place of
+  the MII monitor, each switching the other off. ARP requests go to up to 16
+  `arp_ip_target`, neighbour solicitations to up to 16 `ns_ip6_target`, with
+  the source address and VLAN tags of the route to the target, or from no
+  address without a route; a target behind another device is skipped. In
+  active-backup the active slave sends them and goes down after
+  `arp_missed_max` and a half intervals without a frame; without an active
+  slave the others probe in turn and the first that gets an answer takes
+  over. In the other modes every slave probes. `arp_validate` counts, on the
+  active slave, only answers of a target to an address of the bond, and on a
+  backup the probes of the active slave (`filter`: any ARP or IPv6 frame);
+  with `arp_all_targets` "all" the target silent for longest decides.
 - Active slave (`bond_select_active_slave`): the primary by
   `primary_reselect`, else the current one, else the first of the highest
   priority, else the one whose up delay ends first. A change moves the

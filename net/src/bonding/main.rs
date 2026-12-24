@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{ad, monitor, xmit};
+use super::{ad, arp, monitor, xmit};
 use super::{
     bond_by_id, bond_by_name, bond_of_ifindex, eth_random_addr, netdev_event, valid_ether_addr,
     BondDev, BondParams, BondState, RxMode, Slave, BOND_FOM_ACTIVE, BOND_FOM_FOLLOW, BOND_FOM_NONE,
@@ -63,17 +63,19 @@ pub(super) fn set_slave_active_flags(slave: &mut Slave) {
     slave.rx_disabled = false;
 }
 
-/// `bond_slave_state_notify`: tell listeners of the roles that changed under
-/// the state lock (`BOND_SLAVE_NOTIFY_LATER`). rtnl held.
+/// `bond_slave_state_notify` and `bond_slave_link_notify`: tell listeners of
+/// the roles and links that changed under the state lock
+/// (`BOND_SLAVE_NOTIFY_LATER`). rtnl held.
 pub(super) fn slave_state_notify(bond: &BondDev) {
     let changed: Vec<String> = {
         let mut s = bond.state.lock();
         s.slaves
             .iter_mut()
-            .filter(|sl| sl.should_notify || sl.should_notify_rx)
+            .filter(|sl| sl.should_notify || sl.should_notify_rx || sl.should_notify_link)
             .map(|sl| {
                 sl.should_notify = false;
                 sl.should_notify_rx = false;
+                sl.should_notify_link = false;
                 sl.name.clone()
             })
             .collect()
@@ -285,9 +287,12 @@ fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i3
 /// `bond_change_rx_flags`, `bond_set_rx_mode` and `bond_hw_addr_swap` in one:
 /// the bond's promiscuity and allmulti go to the active slave of a mode that
 /// has one, else to every slave; its address lists go there too while the
-/// bond is up (`bond_hw_addr_flush` in `bond_close`).
+/// bond is up (`bond_hw_addr_flush` in `bond_close`). A slave that is not the
+/// active one may listen for the ARP monitor's solicitations
+/// (`bond_slave_ns_maddrs_add`).
 pub(super) fn bond_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
-    let plan: Vec<(u32, RxMode, RxMode)> = {
+    // `(slave, gets the bond's mode, held now, wanted)`.
+    let plan: Vec<(u32, bool, RxMode, RxMode)> = {
         let s = bond.state.lock();
         let mut want = s.rx_mode.clone();
         let lacpdu = (ad::LACPDU_MCAST_ADDR, false);
@@ -297,27 +302,25 @@ pub(super) fn bond_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
             // `dev_mc_add(slave->dev, lacpdu_mcast_addr)`.
             want.addrs.push(lacpdu);
         }
+        let backup = RxMode {
+            addrs: arp::ns_maddrs(&s.params),
+            ..RxMode::default()
+        };
         s.slaves
             .iter()
             .map(|sl| {
                 let gets = !s.params.uses_primary() || sl.ifindex == s.curr_active;
-                let want = if gets {
-                    want.clone()
-                } else {
-                    RxMode::default()
-                };
-                (sl.ifindex, sl.rx.clone(), want)
+                let want = if gets { &want } else { &backup };
+                (sl.ifindex, gets, sl.rx.clone(), want.clone())
             })
-            .filter(|(_, have, want)| have != want)
+            .filter(|(_, _, have, want)| have != want)
             .collect()
     };
     let mut result = Ok(());
     // The old active slave gives its references back before the new one takes
     // them, as `bond_hw_addr_swap` orders it.
-    let (off, on): (Vec<_>, Vec<_>) = plan
-        .into_iter()
-        .partition(|(_, _, want)| *want == RxMode::default());
-    for (ifindex, mut have, want) in off.into_iter().chain(on) {
+    let (on, off): (Vec<_>, Vec<_>) = plan.into_iter().partition(|(_, gets, ..)| *gets);
+    for (ifindex, _, mut have, want) in off.into_iter().chain(on) {
         result = result.and(push_rx_mode(ifindex, &mut have, &want));
         if let Some(sl) = bond.state.lock().slave_mut(ifindex) {
             sl.rx = have;
@@ -514,6 +517,7 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: u32) {
         for (at, sl) in s.slaves.iter_mut().enumerate() {
             let before = (sl.link, sl.backup);
             if sl.ifindex == new_active {
+                sl.arp.last_link_up = arp::now();
                 // "It is apparently the best available slave we have, even
                 // though its updelay hasn't timed out yet."
                 if sl.link == BOND_LINK_BACK {
@@ -800,6 +804,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot) {
         rx_disabled: false,
         should_notify: false,
         should_notify_rx: false,
+        should_notify_link: false,
         speed: None,
         duplex: None,
         link_failure_count: 0,
@@ -808,6 +813,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot) {
         rx: RxMode::default(),
         tx_bytes: 0,
         ad: ad::AdSlave::default(),
+        arp: arp::Times::default(),
     };
     update_speed_duplex(&mut new, dev.as_ref());
     // "check for initial state": without a link monitor a slave counts as up.
@@ -820,7 +826,10 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot) {
         } else {
             BOND_LINK_UP
         };
+    } else if s.params.arp_interval != 0 && !up {
+        new.link = BOND_LINK_DOWN;
     }
+    arp::seed_slave(&s.params, &mut new);
     if s.params.uses_primary() && s.params.primary == new.name {
         s.primary = new.ifindex;
         s.force_primary = true;
@@ -903,6 +912,7 @@ pub(super) fn bond_release_one(
         }
         let slave = s.slaves.remove(at);
         s.usable.retain(|i| *i != ifindex);
+        s.curr_arp_slave = 0;
         if s.primary == ifindex {
             s.primary = 0;
         }
@@ -978,7 +988,8 @@ pub(super) fn bond_open_stop(name: &str, up: bool) -> Result<(), i32> {
 
 /// `bond_open`.
 fn bond_open(bond: &Arc<BondDev>) {
-    let (miimon, mode, hashes) = {
+    let up = slaves_up(bond);
+    let (miimon, arp_interval, mode, hashes) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         // "reset slave->backup and slave->inactive"; the ports of an 802.3ad
@@ -993,13 +1004,20 @@ fn bond_open(bond: &Arc<BondDev>) {
         if s.params.mode == BOND_MODE_8023AD {
             ad::open(s);
         }
+        if s.params.arp_interval != 0 {
+            arp::reseed_slaves(s, &up);
+        }
         s.open = true;
-        (s.params.miimon, s.params.mode, s.params.can_use_xmit_hash())
+        let p = &s.params;
+        (p.miimon, p.arp_interval, p.mode, p.can_use_xmit_hash())
     };
     // `dev_set_rx_mode` of `__dev_open`: the address lists go down.
     let _ = bond_sync_rx_mode(bond);
     if miimon != 0 {
         monitor::queue_mii_work(bond, 0);
+    }
+    if arp_interval != 0 {
+        monitor::queue_arp_work(bond, 0);
     }
     if mode == BOND_MODE_8023AD {
         monitor::queue_ad_work(bond, 0);

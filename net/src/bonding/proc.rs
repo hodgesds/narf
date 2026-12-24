@@ -132,7 +132,23 @@ fn show_master(out: &mut String, s: &BondState, carrier: bool) -> core::fmt::Res
         out,
         "Peer Notification Delay (ms): {}",
         p.delay_ms(p.peer_notif_delay)
-    )
+    )?;
+    if p.arp_interval == 0 {
+        return Ok(());
+    }
+    writeln!(out, "ARP Polling Interval (ms): {}", p.arp_interval)?;
+    writeln!(out, "ARP Missed Max: {}", p.missed_max)?;
+    write!(out, "ARP IP target/s (n.n.n.n form):")?;
+    for (i, a) in p.arp_targets.iter().enumerate() {
+        let comma = if i == 0 { "" } else { "," };
+        write!(out, "{comma} {}.{}.{}.{}", a[0], a[1], a[2], a[3])?;
+    }
+    write!(out, "\nNS IPv6 target/s (xx::xx form):")?;
+    for (i, a) in p.ns_targets.iter().enumerate() {
+        let comma = if i == 0 { "" } else { "," };
+        write!(out, "{comma} {}", core::net::Ipv6Addr::from(*a))?;
+    }
+    writeln!(out)
 }
 
 /// `bond_info_show_slave`.

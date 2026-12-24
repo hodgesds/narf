@@ -439,8 +439,8 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
                 return Err("out-of-range mode not -EINVAL, or it left a device");
             }
         }
-        // ARP monitoring is refused, not stored and ignored; with miimon it
-        // is -EINVAL as on Linux.
+        // ARP monitoring excludes `miimon` in one request (this test used to
+        // expect -EOPNOTSUPP for ARP monitoring alone).
         let arp = |ms: u32| {
             let mut data = Vec::new();
             attr(
@@ -450,9 +450,8 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
             );
             data
         };
-        if newlink(&arp(1000)) != Err(95) {
-            return Err("arp_interval not -EOPNOTSUPP");
-        }
+        newlink(&arp(1000)).map_err(|_| "arp_interval was refused")?;
+        bonding::__reset_for_test();
         let mut both = bond_data(bonding::BOND_MODE_ACTIVEBACKUP);
         both.extend_from_slice(&arp(1000));
         if newlink(&both) != Err(22) {
@@ -912,7 +911,6 @@ kernel_test_in!("net/bonding", smoke_bond_rx_mode_follows_active_slave);
 fn smoke_bond_option_errnos() -> TestResult {
     const EINVAL: Result<(), i32> = Err(22);
     const EACCES: Result<(), i32> = Err(13);
-    const ENOTSUP: Result<(), i32> = Err(95);
     fn check(cases: &[(&'static str, &str, Result<(), i32>)]) -> Result<(), &'static str> {
         for &(attr, value, want) in cases {
             if store(attr, value) != want {
@@ -968,17 +966,21 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("ad_user_port_key", "0", EACCES),
             ("primary", "x", EACCES),
             ("active_slave", "x", EACCES),
-            // ARP monitoring: checked, then refused.
+            // ARP monitoring; the values Linux takes were -EOPNOTSUPP while
+            // there was no monitor.
             ("arp_interval", "2147483648", EINVAL),
-            ("arp_interval", "100", ENOTSUP),
             ("arp_interval", "0", Ok(())),
             ("arp_validate", "7", EINVAL),
-            ("arp_validate", "active", ENOTSUP),
-            ("arp_all_targets", "all", ENOTSUP),
+            ("arp_validate", "filter_backup", Ok(())),
+            ("arp_all_targets", "all", Ok(())),
             ("arp_ip_target", "+0.0.0.0", EINVAL),
+            ("arp_ip_target", "+0.1.2.3", EINVAL),
             ("arp_ip_target", "192.0.2.1", Err(1)),
-            ("arp_ip_target", "+192.0.2.1", ENOTSUP),
             ("arp_ip_target", "-192.0.2.1", EINVAL),
+            ("arp_ip_target", "+192.0.2.1", Ok(())),
+            ("arp_ip_target", "+192.0.2.1", EINVAL),
+            ("arp_ip_target", "+192.0.2.2", Ok(())),
+            ("arp_ip_target", "-192.0.2.1", Ok(())),
             ("arp_missed_max", "0", EINVAL),
             ("arp_missed_max", "3", Ok(())),
             // Slaves.
@@ -989,7 +991,11 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("mode", "7", EINVAL),
             ("mode", "802.3ad", Ok(())),
         ])?;
-        if show("xmit_hash_policy") != "vlan+srcmac 5\n" || show("updelay") != "300\n" {
+        if show("xmit_hash_policy") != "vlan+srcmac 5\n"
+            || show("updelay") != "300\n"
+            || show("arp_ip_target") != "192.0.2.2\n"
+            || show("arp_all_targets") != "all 1\n"
+        {
             return Err("a stored option does not read back");
         }
         // 802.3ad, down.
@@ -1618,3 +1624,391 @@ fn smoke_bond_8023ad_actor_and_marker() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_8023ad_actor_and_marker);
+
+/// The ARP monitor's interval in these tests: far above what a round takes.
+const ARP_MS: u64 = 10_000;
+const ARP_ADDR: [u8; 4] = [192, 0, 2, 1];
+const TARGET: [u8; 4] = [192, 0, 2, 9];
+const OTHER_TARGET: [u8; 4] = [192, 0, 2, 10];
+
+/// A bond of `mode` with the address [`ARP_ADDR`] and the ARP monitor, which
+/// probes [`TARGET`], both slaves enslaved and up.
+fn setup_arp(mode: u8) -> Result<(), &'static str> {
+    setup(mode)?;
+    crate::tcp_stack::init();
+    iface::del_addr(BOND, ARP_ADDR, 24);
+    store("arp_interval", "10000").map_err(|_| "arp_interval")?;
+    if show("miimon") != "0\n" {
+        return Err("arp_interval did not disable miimon");
+    }
+    store("arp_ip_target", "+192.0.2.9").map_err(|_| "arp_ip_target")?;
+    enslave_and_up()?;
+    iface::add_addr(BOND, ARP_ADDR, 24);
+    TX0.lock().clear();
+    TX1.lock().clear();
+    Ok(())
+}
+
+fn arp_result(r: Result<(), &'static str>) -> TestResult {
+    iface::del_addr(BOND, ARP_ADDR, 24);
+    result(r)
+}
+
+/// One round of the ARP monitor after `ARP_MS`, in which each `(slave,
+/// frame)` came in.
+fn arp_round(received: &[(&str, &[u8])]) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    bonding::__advance_arp_clock_for_test(ARP_MS);
+    for &(slave, frame) in received {
+        receive(slave, frame.to_vec())?;
+    }
+    bonding::__arp_monitor_for_test(BOND).ok_or("the ARP monitor stopped")?;
+    Ok(())
+}
+
+fn arp_rounds(n: usize, received: &[(&str, &[u8])]) -> Result<(), &'static str> {
+    for _ in 0..n {
+        arp_round(received)?;
+    }
+    Ok(())
+}
+
+/// `sender` answers the bond's request.
+fn arp_reply(sender: [u8; 4]) -> Vec<u8> {
+    let mut f = alloc::vec![0u8; 60];
+    let request = crate::pkt::ArpPacket {
+        op: crate::pkt::ARP_OP_REQUEST,
+        sha: MAC0,
+        spa: ARP_ADDR,
+        tha: [0; 6],
+        tpa: sender,
+    };
+    let _ = crate::pkt::build_arp_reply(&mut f, PEER, sender, &request);
+    f
+}
+
+/// The bond's own request for `target`, as the switch floods it.
+fn arp_probe(target: [u8; 4]) -> Vec<u8> {
+    let mut f = alloc::vec![0u8; 60];
+    let _ = crate::pkt::build_arp_request(&mut f, MAC0, ARP_ADDR, target);
+    f
+}
+
+/// How many of the captured frames are the bond's request for [`TARGET`].
+fn probes(tx: &Tx) -> usize {
+    let probe = arp_probe(TARGET);
+    let tx = tx.lock();
+    tx.iter()
+        .filter(|f| f.get(..42) == Some(&probe[..42]))
+        .count()
+}
+
+fn link_of(name: &str) -> Option<u8> {
+    bonding::slave_info(name).map(|(link, ..)| link)
+}
+
+/// active-backup with the ARP monitor: probes from the active slave, a
+/// failover when it hears nothing for `arp_missed_max` intervals, a search
+/// for a slave that works when none does.
+fn smoke_bond_arp_monitor_active_backup() -> TestResult {
+    arp_result((|| {
+        setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let reply = arp_reply(TARGET);
+        let probe = arp_probe(TARGET);
+        let (r, p) = (reply.as_slice(), probe.as_slice());
+        arp_rounds(6, &[(S0, r), (S1, p)])?;
+        expect_active(S0, "failover while the target answers")?;
+        // Requests with the bond's address, from the active slave only.
+        if probes(&TX0) != 6 || probes(&TX1) != 0 {
+            return Err("not one request per round on the active slave");
+        }
+        // Two and a half intervals (`arp_missed_max` 2) without a frame.
+        arp_rounds(2, &[(S1, p)])?;
+        expect_active(S0, "failover before arp_missed_max")?;
+        arp_round(&[(S1, p)])?;
+        expect_active(S1, "no failover after arp_missed_max")?;
+        if bonding::slave_info(S0) != Some((bonding::BOND_LINK_DOWN, true, true, 1)) {
+            return Err("the silent slave is not a down backup with one failure");
+        }
+        if !iface::lookup(BOND).is_some_and(|d| d.carrier) {
+            return Err("no carrier with a slave that works");
+        }
+        // The first one hears something again: up, but not active.
+        arp_round(&[(S0, p), (S1, r)])?;
+        if link_of(S0) != Some(bonding::BOND_LINK_UP) {
+            return Err("a slave that receives did not come up");
+        }
+        expect_active(S1, "a slave without preference took over")?;
+        // Silence on both: they take turns probing.
+        arp_rounds(12, &[])?;
+        expect_active("", "an active slave that hears nothing")?;
+        if iface::lookup(BOND).is_some_and(|d| d.carrier) {
+            return Err("carrier without a slave that works");
+        }
+        TX0.lock().clear();
+        TX1.lock().clear();
+        arp_rounds(4, &[])?;
+        if probes(&TX0) != 2 || probes(&TX1) != 2 {
+            return Err("the slaves did not take turns probing");
+        }
+        // Whichever gets an answer becomes active.
+        let prober = if link_of(S0) == Some(bonding::BOND_LINK_BACK) {
+            S0
+        } else {
+            S1
+        };
+        arp_round(&[(prober, r)])?;
+        expect_active(prober, "the slave that got an answer is not active")?;
+        if !iface::lookup(BOND).is_some_and(|d| d.carrier) {
+            return Err("no carrier after the answer");
+        }
+        // miimon ends it.
+        store("miimon", "100").map_err(|_| "miimon")?;
+        if show("arp_interval") != "0\n" || bonding::__arp_monitor_for_test(BOND).is_some() {
+            return Err("miimon did not end the ARP monitor");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_monitor_active_backup);
+
+/// `arp_validate`: only answers of a target count on the active slave, and
+/// on a backup the active slave's requests; `arp_all_targets` wants them all.
+fn smoke_bond_arp_validate() -> TestResult {
+    arp_result((|| {
+        let reply = arp_reply(TARGET);
+        let other = arp_reply(OTHER_TARGET);
+        let probe = arp_probe(TARGET);
+        let ip = frame(MAC0);
+        let (r, o, p) = (reply.as_slice(), other.as_slice(), probe.as_slice());
+        setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        store("arp_validate", "all").map_err(|_| "arp_validate")?;
+        arp_rounds(6, &[(S0, r), (S1, p)])?;
+        expect_active(S0, "failover with valid answers")?;
+        if link_of(S1) != Some(bonding::BOND_LINK_UP) {
+            return Err("the backup did not take the requests it heard");
+        }
+        // Other traffic, and an answer of no target, count for nothing.
+        arp_rounds(3, &[(S0, &ip), (S0, o), (S1, p)])?;
+        expect_active(S1, "frames that are not valid kept the slave up")?;
+
+        // The same traffic is enough without validation, and with "filter"
+        // the ARP frame in it is.
+        for (policy, frames, stays) in [
+            ("none", [(S0, ip.as_slice()), (S1, p)], true),
+            ("filter", [(S0, o), (S1, p)], true),
+            ("filter", [(S0, ip.as_slice()), (S1, p)], false),
+        ] {
+            setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+            store("arp_validate", policy).map_err(|_| "arp_validate")?;
+            arp_rounds(5, &frames)?;
+            if (active() == S0) != stays {
+                return Err("arp_validate counts the wrong frames");
+            }
+        }
+
+        // With two targets one is enough, unless all are asked for.
+        for (all, stays) in [("any", true), ("all", false)] {
+            setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+            store("arp_ip_target", "+192.0.2.10").map_err(|_| "second target")?;
+            store("arp_validate", "active").map_err(|_| "arp_validate")?;
+            store("arp_all_targets", all).map_err(|_| "arp_all_targets")?;
+            arp_rounds(3, &[(S0, r), (S0, o), (S1, p)])?;
+            expect_active(S0, "failover while both targets answer")?;
+            arp_rounds(4, &[(S0, r), (S1, p)])?;
+            if (active() == S0) != stays {
+                return Err("arp_all_targets counts the wrong targets");
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_validate);
+
+/// The other modes: every slave probes, and one that hears nothing is left
+/// out until it does.
+fn smoke_bond_arp_monitor_load_balance() -> TestResult {
+    arp_result((|| {
+        for mode in [bonding::BOND_MODE_ROUNDROBIN, bonding::BOND_MODE_XOR] {
+            setup_arp(mode)?;
+            let reply = arp_reply(TARGET);
+            let r = reply.as_slice();
+            arp_rounds(4, &[(S0, r), (S1, r)])?;
+            if probes(&TX0) != 4 || probes(&TX1) != 4 {
+                return Err("not one request per round and slave");
+            }
+            arp_rounds(3, &[(S1, r)])?;
+            if bonding::slave_info(S0) != Some((bonding::BOND_LINK_DOWN, true, false, 1))
+                || link_of(S1) != Some(bonding::BOND_LINK_UP)
+            {
+                return Err("the silent slave, and only it, is not down");
+            }
+            TX0.lock().clear();
+            TX1.lock().clear();
+            for last in 0..8 {
+                let mut dst = PEER;
+                dst[5] = last;
+                xmit_bond(dst)?;
+            }
+            let data = |tx: &Tx| {
+                let tx = tx.lock();
+                tx.iter().filter(|f| f[..5] == PEER[..5]).count()
+            };
+            if data(&TX0) != 0 || data(&TX1) != 8 {
+                return Err("frames went out on the silent slave");
+            }
+            arp_round(&[(S0, r), (S1, r)])?;
+            if link_of(S0) != Some(bonding::BOND_LINK_UP) {
+                return Err("the slave did not come back");
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_monitor_load_balance);
+
+/// IPv6 targets: neighbour solicitations to the solicited-node group, which
+/// the backup listens to with `arp_validate`, and advertisements in answer.
+fn smoke_bond_ns_monitor() -> TestResult {
+    const TARGET6: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3];
+    const GROUP_MAC: [u8; 6] = [0x33, 0x33, 0xff, 1, 2, 3];
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let ops = rtnl_link_ops_get("bond").ok_or("ops")?;
+        let change = ops.changelink.ok_or("changelink")?;
+        let set_targets = |targets: &[[u8; 16]]| {
+            let mut nest = Vec::new();
+            for (i, target) in targets.iter().enumerate() {
+                attr(&mut nest, i as u16, target);
+            }
+            let mut data = Vec::new();
+            attr(&mut data, bonding::IFLA_BOND_NS_IP6_TARGET, &nest);
+            change(BOND, Some(&data))
+        };
+        let mut loopback = [0u8; 16];
+        loopback[15] = 1;
+        if set_targets(&[loopback]) != Err(22) || set_targets(&[TARGET6, TARGET6]) != Err(22) {
+            return Err("a target that cannot be, or is there, not -EINVAL");
+        }
+        store("arp_interval", "10000").map_err(|_| "arp_interval")?;
+        store("arp_validate", "active").map_err(|_| "arp_validate")?;
+        set_targets(&[TARGET6]).map_err(|_| "ns_ip6_target")?;
+        enslave_and_up()?;
+        let info = (ops.fill_info)(BOND).ok_or("fill_info")?;
+        if !info.windows(16).any(|w| w == TARGET6)
+            || proc_lines("NS IPv6 target/s (xx::xx form): 2001:db8::1:203") != 1
+        {
+            return Err("the target is not reported");
+        }
+        let listens = |name: &str| {
+            iface::ifindex_of(name).is_some_and(|index| {
+                let addrs = iface::dev_hw_addrs(0, index);
+                addrs.iter().any(|a| a.addr == GROUP_MAC)
+            })
+        };
+        if listens(S0) || !listens(S1) {
+            return Err("not the backup alone listens for the solicitations");
+        }
+        // An advertisement of the target to all nodes.
+        let mut all_nodes = [0u8; 16];
+        (all_nodes[0], all_nodes[1], all_nodes[15]) = (0xff, 2, 1);
+        let mut advert = Vec::new();
+        crate::ipv6_stack::build_frame(
+            &mut advert,
+            crate::ipv6_stack::Ipv6FrameSpec {
+                src_mac: PEER,
+                dst_mac: [0x33, 0x33, 0, 0, 0, 1],
+                src_ip: TARGET6,
+                dst_ip: all_nodes,
+                next_header: 58,
+                hop_limit: 255,
+                body: &crate::ipv6::ndp::build_unsolicited_na(TARGET6, PEER),
+            },
+        );
+        // The route goes with the bond.
+        use crate::ipv6::route;
+        route::add(route::Route {
+            prefix: TARGET6,
+            prefix_len: 64,
+            gateway: None,
+            iface: String::from(BOND),
+            metric: 0,
+            valid_deadline_ns: 0,
+            protocol: route::RTPROT_KERNEL,
+            pref: route::PREF_MEDIUM,
+        });
+        let ip = frame(MAC0);
+        TX0.lock().clear();
+        arp_rounds(5, &[(S0, advert.as_slice()), (S1, &ip)])?;
+        expect_active(S0, "failover while the target advertises itself")?;
+        let sent = core::mem::take(&mut *TX0.lock());
+        let is_solicitation = |f: &Vec<u8>| {
+            f[..6] == GROUP_MAC
+                && f.get(12..14) == Some(&[0x86, 0xdd][..])
+                && f.get(54) == Some(&135)
+                && f.get(62..78) == Some(&TARGET6[..])
+        };
+        if sent.iter().filter(|f| is_solicitation(f)).count() != 5 {
+            return Err("not one solicitation per round");
+        }
+        arp_rounds(3, &[(S0, &ip), (S1, &ip)])?;
+        expect_active(S1, "no failover without advertisements")?;
+        if !listens(S0) || listens(S1) {
+            return Err("the solicited-node group did not change slaves");
+        }
+        store("arp_validate", "none").map_err(|_| "arp_validate off")?;
+        if listens(S0) || listens(S1) {
+            return Err("a slave listens without arp_validate");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_ns_monitor);
+
+/// A target behind a VLAN device on the bond is probed with its tag; one
+/// behind another device is not probed.
+fn smoke_bond_arp_probe_tagged() -> TestResult {
+    const VLAN: &str = "bondt0.7";
+    const OTHER: &str = "bondto0";
+    let r = (|| {
+        iface::unregister(VLAN);
+        iface::unregister(OTHER);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        store("arp_interval", "10000").map_err(|_| "arp_interval")?;
+        store("arp_ip_target", "+192.0.2.9").map_err(|_| "arp_ip_target")?;
+        store("arp_ip_target", "+198.51.100.9").map_err(|_| "arp_ip_target")?;
+        enslave_and_up()?;
+        let mut data = Vec::new();
+        attr(&mut data, 1, &7u16.to_ne_bytes());
+        let ops = rtnl_link_ops_get("vlan").ok_or("vlan kind not registered")?;
+        let vreq = LinkReq {
+            ifname: Some(VLAN),
+            link: iface::ifindex_of(BOND),
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&vreq, Some(&data)).map_err(|_| "vlan newlink")?;
+        iface::set_link_state(VLAN, true);
+        iface::add_addr(VLAN, ARP_ADDR, 24);
+        iface::register(OTHER, PMAC0, peer_capture0);
+        iface::set_link_state(OTHER, true);
+        iface::add_addr(OTHER, [198, 51, 100, 1], 24);
+        TX0.lock().clear();
+        PTX0.lock().clear();
+        arp_round(&[])?;
+        let mut sent = core::mem::take(&mut *TX0.lock());
+        sent.retain(|f| f.windows(2).skip(12).take(5).any(|ty| ty == [0x08, 0x06]));
+        let [probe] = sent.as_slice() else {
+            return Err("not one probe");
+        };
+        if *probe != crate::vlan_reinsert(&arp_probe(TARGET)[..42], 7) {
+            return Err("the probe does not have the VLAN's tag and address");
+        }
+        Ok(())
+    })();
+    iface::del_addr(VLAN, ARP_ADDR, 24);
+    iface::unregister(VLAN);
+    iface::del_addr(OTHER, [198, 51, 100, 1], 24);
+    iface::unregister(OTHER);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_probe_tagged);

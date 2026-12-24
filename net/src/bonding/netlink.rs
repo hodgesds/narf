@@ -10,10 +10,11 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::main::bond_sync_rx_mode;
 use super::options::{bond_opt_set, Input, Opt};
 use super::{
-    ad, bond_by_name, valid_ether_addr, BondDev, BOND_MODE_8023AD, EADDRNOTAVAIL, EINVAL, ENODEV,
-    ERANGE,
+    ad, arp, bond_by_name, valid_ether_addr, BondDev, BOND_MODE_8023AD, EADDRNOTAVAIL, EINVAL,
+    ENODEV, ERANGE,
 };
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq};
@@ -194,13 +195,24 @@ fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
     set(Opt::ArpInterval, arp_interval)?;
     if let Some(nest) = tb.get(&IFLA_BOND_ARP_IP_TARGET) {
         // `bond_option_arp_ip_targets_clear`, then each address.
-        bond.state.lock().params.arp_targets.clear();
+        {
+            let mut s = bond.state.lock();
+            s.params.arp_targets.clear();
+            arp::targets_forget(&mut s);
+        }
         for_each_attr(nest, |_, v| {
             let target = number(v.get(..4).ok_or(EINVAL)?);
             bond_opt_set(bond, Opt::ArpTargets, Input::Val(target))
         })?;
     }
     if let Some(nest) = tb.get(&IFLA_BOND_NS_IP6_TARGET) {
+        // `bond_option_ns_ip6_targets_clear`.
+        {
+            let mut s = bond.state.lock();
+            s.params.ns_targets.clear();
+            arp::targets_forget(&mut s);
+        }
+        let _ = bond_sync_rx_mode(bond);
         for_each_attr(nest, |_, v| {
             let addr = v.get(..16).and_then(|v| <[u8; 16]>::try_from(v).ok());
             let Some(addr) = addr else {
@@ -266,6 +278,18 @@ fn put_u32(out: &mut Vec<u8>, kind: u16, val: u32) {
     put_attr(out, kind, &val.to_ne_bytes());
 }
 
+/// A nest of the monitor's targets, each under its number; none without one.
+fn put_targets<const N: usize>(out: &mut Vec<u8>, kind: u16, targets: &[[u8; N]]) {
+    if targets.is_empty() {
+        return;
+    }
+    let mut nest = Vec::new();
+    for (slot, target) in targets.iter().enumerate() {
+        put_attr(&mut nest, slot as u16, target);
+    }
+    put_attr(out, kind, &nest);
+}
+
 /// `bond_fill_info`: the `IFLA_INFO_DATA` attributes.
 pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
     let bond = bond_by_name(name)?;
@@ -288,13 +312,11 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
         put_u32(&mut out, kind, val);
     }
     put_u8(&mut out, IFLA_BOND_USE_CARRIER, 1);
-    for (kind, val) in [
-        (IFLA_BOND_ARP_INTERVAL, p.arp_interval),
-        (IFLA_BOND_ARP_VALIDATE, p.arp_validate),
-        (IFLA_BOND_ARP_ALL_TARGETS, p.arp_all_targets),
-    ] {
-        put_u32(&mut out, kind, val);
-    }
+    put_u32(&mut out, IFLA_BOND_ARP_INTERVAL, p.arp_interval);
+    put_targets(&mut out, IFLA_BOND_ARP_IP_TARGET, &p.arp_targets);
+    put_u32(&mut out, IFLA_BOND_ARP_VALIDATE, p.arp_validate);
+    put_u32(&mut out, IFLA_BOND_ARP_ALL_TARGETS, p.arp_all_targets);
+    put_targets(&mut out, IFLA_BOND_NS_IP6_TARGET, &p.ns_targets);
     if primary != 0 {
         put_u32(&mut out, IFLA_BOND_PRIMARY, primary);
     }
