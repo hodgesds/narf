@@ -3853,6 +3853,10 @@ References (public-only, all IETF documents):
   that has not answered within 3 s loses its queue and its `Incomplete` entry
   by the next IPv6 packet that has to wait, or by the neighbour table's
   periodic collection.
+- `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
+  namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
+  namespace a message arrived in and deliver to that namespace's sockets
+  only (`raw_v6_match`).
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup otherwise),

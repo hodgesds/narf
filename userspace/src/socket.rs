@@ -2398,7 +2398,7 @@ impl SocketFile {
             }
         } else if domain == AF_INET6 && kind == SOCK_RAW {
             let icmp6_sock_id = if protocol == IPPROTO_ICMPV6 {
-                Some(narf_net::ipv6::icmp6_sock::open(0))
+                Some(narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0))
             } else {
                 None
             };
@@ -3651,6 +3651,14 @@ impl SocketFile {
         };
         if let Some(retired) = retired {
             retired.notify();
+            // The net-layer half of a raw ICMPv6 socket filters by namespace.
+            if let SocketState::Inet6Raw {
+                icmp6_sock_id: Some(sock),
+                ..
+            } = &*self.state.lock()
+            {
+                narf_net::ipv6::icmp6_sock::set_net_ns(*sock, id);
+            }
         }
     }
 
@@ -10952,7 +10960,14 @@ impl SocketFile {
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if dest.0 == LOOPBACK_V6 {
                     if protocol == IPPROTO_ICMPV6 && buf.len() >= 2 {
-                        narf_net::ipv6::icmp6_sock::on_rx(LOOPBACK_V6, dest.0, buf[0], buf[1], buf);
+                        narf_net::ipv6::icmp6_sock::on_rx(
+                            self.net_ns_id(),
+                            LOOPBACK_V6,
+                            dest.0,
+                            buf[0],
+                            buf[1],
+                            buf,
+                        );
                     }
                     return self.deliver_icmp6_loopback(buf, dest);
                 }
@@ -19262,8 +19277,9 @@ fn smoke_socket_inet6_raw_icmp6_filter_and_loopback() -> TestResult {
     let ra_body = [134u8, 0, 0, 0, 64, 0, 0x1e, 0];
     let echo_body = [128u8, 0, 0, 0, 0, 1, 0, 1];
     // Deliver blocked type 128 first, then allowed type 134:
-    narf_net::ipv6::icmp6_sock::on_rx(src, dst, 128, 0, &echo_body);
-    narf_net::ipv6::icmp6_sock::on_rx(src, dst, 134, 0, &ra_body);
+    let net_ns_id = socket.net_ns_id();
+    narf_net::ipv6::icmp6_sock::on_rx(net_ns_id, src, dst, 128, 0, &echo_body);
+    narf_net::ipv6::icmp6_sock::on_rx(net_ns_id, src, dst, 134, 0, &ra_body);
 
     // Now recv on socket: should receive the RA (134), while echo (128) was filtered out!
     let mut rx_buf = [0u8; 32];
