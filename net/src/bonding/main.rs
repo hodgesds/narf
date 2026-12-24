@@ -36,12 +36,22 @@ pub(super) fn slave_dev_is_up(dev: &NetIfaceSnapshot) -> bool {
     dev.link_up && (!dev.carrier_known || dev.carrier)
 }
 
+/// The ifindexes of slaves whose device is up, in ascending order.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UpSet(Vec<u32>);
+
+impl UpSet {
+    pub(super) fn has(&self, ifindex: u32) -> bool {
+        self.0.binary_search(&ifindex).is_ok()
+    }
+}
+
 /// The slaves whose device is up, looked up with no lock held.
-pub(super) fn slaves_up(bond: &BondDev) -> Vec<u32> {
-    let all: Vec<u32> = bond.state.lock().slaves.iter().map(|s| s.ifindex).collect();
-    all.into_iter()
-        .filter(|i| iface::lookup_ifindex(*i).is_some_and(|d| slave_dev_is_up(&d)))
-        .collect()
+pub(super) fn slaves_up(bond: &BondDev) -> UpSet {
+    let mut up: Vec<u32> = bond.state.lock().slaves.iter().map(|s| s.ifindex).collect();
+    up.retain(|i| iface::lookup_ifindex(*i).is_some_and(|d| slave_dev_is_up(&d)));
+    up.sort_unstable();
+    UpSet(up)
 }
 
 // ── Slave state ─────────────────────────────────────────────────────────
@@ -116,7 +126,7 @@ pub(super) fn bond_update_slave_arr(bond: &BondDev) {
         .slaves
         .iter()
         .filter(|sl| !ad || active.is_some_and(|owner| ad::is_port_of(sl, owner)))
-        .filter(|sl| !sl.backup && sl.link == BOND_LINK_UP && up.contains(&sl.ifindex))
+        .filter(|sl| !sl.backup && sl.link == BOND_LINK_UP && up.has(sl.ifindex))
         .map(|sl| sl.ifindex)
         .collect();
 }
@@ -473,7 +483,7 @@ fn choose_primary_or_current(s: &mut BondState) -> Option<u32> {
 
 /// `bond_find_best_slave`: else the slave whose up delay ends first. `up`
 /// are the slaves whose device is up. 0 for none.
-fn find_best_slave(s: &mut BondState, up: &[u32]) -> u32 {
+fn find_best_slave(s: &mut BondState, up: &UpSet) -> u32 {
     if let Some(best) = choose_primary_or_current(s) {
         return best;
     }
@@ -483,7 +493,7 @@ fn find_best_slave(s: &mut BondState, up: &[u32]) -> u32 {
         if sl.link == BOND_LINK_UP {
             return sl.ifindex;
         }
-        if sl.link == BOND_LINK_BACK && up.contains(&sl.ifindex) && sl.delay < mintime {
+        if sl.link == BOND_LINK_BACK && up.has(sl.ifindex) && sl.delay < mintime {
             mintime = sl.delay;
             best = sl.ifindex;
         }

@@ -21,7 +21,7 @@ use super::ad::notify_later;
 use super::main::{
     bond_peer_notify_may_events, bond_select_active_slave, bond_set_carrier, bond_update_slave_arr,
     lower_state_changed, set_slave_active_flags, set_slave_inactive_flags, slave_state_notify,
-    slaves_up,
+    slaves_up, UpSet,
 };
 use super::{
     BondDev, BondParams, BondState, Slave, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
@@ -116,7 +116,7 @@ pub(super) fn seed_slave(p: &BondParams, slave: &mut Slave) {
 
 /// `bond_arp_reseed_slaves`: the monitor starts. The timestamps of a slave
 /// that is not up and running (`up`) only move back.
-pub(super) fn reseed_slaves(s: &mut BondState, up: &[u32]) {
+pub(super) fn reseed_slaves(s: &mut BondState, up: &UpSet) {
     let seed = down_seed(&s.params);
     let age = |at: &mut u64| {
         if time_after(*at, seed) {
@@ -124,7 +124,7 @@ pub(super) fn reseed_slaves(s: &mut BondState, up: &[u32]) {
         }
     };
     for sl in &mut s.slaves {
-        if sl.link == BOND_LINK_UP && up.contains(&sl.ifindex) {
+        if sl.link == BOND_LINK_UP && up.has(sl.ifindex) {
             seed_slave(&s.params, sl);
             continue;
         }
@@ -490,7 +490,7 @@ pub(super) fn bond_arp_monitor(bond: &Arc<BondDev>) -> Option<u64> {
 
 /// `bond_loadbalance_arp_mon`: a slave is up while it both sent and received
 /// something within the last intervals; each one sends its own probes.
-fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &[u32]) {
+fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &UpSet) {
     let mut do_failover = false;
     let mut state_changed = false;
     let probers: Vec<u32> = {
@@ -518,7 +518,7 @@ fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &[u32]) {
             }
         }
         let slaves = s.slaves.iter().map(|sl| sl.ifindex);
-        slaves.filter(|i| up.contains(i)).collect()
+        slaves.filter(|i| up.has(*i)).collect()
     };
     for ifindex in probers {
         send_validate(bond, ifindex);
@@ -563,7 +563,7 @@ fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &[u32]) {
 }
 
 /// `bond_activebackup_arp_mon`. `false`: rtnl is taken, come back at once.
-fn activebackup_arp_mon(bond: &Arc<BondDev>, up: &[u32]) -> bool {
+fn activebackup_arp_mon(bond: &Arc<BondDev>, up: &UpSet) -> bool {
     let commit = ab_arp_inspect(&mut bond.state.lock());
     if commit {
         let Some(_rtnl) = rtnl_trylock() else {
@@ -686,7 +686,7 @@ fn ab_arp_commit(bond: &Arc<BondDev>) {
 /// `bond_ab_arp_probe`: the active slave sends probes; without one, the
 /// slaves that have a link take turns. Returns whether listeners must be
 /// told of a slave's new state.
-fn ab_arp_probe(bond: &BondDev, up: &[u32]) -> bool {
+fn ab_arp_probe(bond: &BondDev, up: &UpSet) -> bool {
     let (prober, notify) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
@@ -704,7 +704,7 @@ fn ab_arp_probe(bond: &BondDev, up: &[u32]) -> bool {
             // The next one behind the current one, else the first.
             let (mut found, mut before, mut next) = (false, None, None);
             for (at, sl) in s.slaves.iter_mut().enumerate() {
-                let running = up.contains(&sl.ifindex);
+                let running = up.has(sl.ifindex);
                 if running && !found {
                     before = before.or(Some(at));
                 }

@@ -238,6 +238,19 @@ pub fn is_bridge_master(name: &str) -> bool {
     active() && BRIDGES.lock().iter().any(|b| b.name == name)
 }
 
+/// Whether IPv4 address `ip` of namespace `net_ns_id` belongs to a bridge
+/// (`ip_dev_find` and `netif_is_any_bridge_master`).
+pub(crate) fn has_ip(net_ns_id: u64, ip: [u8; 4]) -> bool {
+    if !active() {
+        return false;
+    }
+    let names: Vec<String> = BRIDGES.lock().iter().map(|b| b.name.clone()).collect();
+    names.iter().any(|name| {
+        let mut addrs = iface::get_addrs(name).into_iter();
+        addrs.any(|(addr, _)| addr.0 == ip) && iface::lookup_in(net_ns_id, name).is_some()
+    })
+}
+
 /// The bridge a port belongs to, if any.
 pub fn bridge_of_port(name: &str) -> Option<String> {
     if !active() {

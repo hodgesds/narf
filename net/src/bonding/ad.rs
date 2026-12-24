@@ -20,7 +20,7 @@ use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 
 use super::main::{
     bond_peer_notify_reset, bond_set_carrier, bond_update_slave_arr, set_slave_active_flags,
-    set_slave_inactive_flags, slave_state_notify, slaves_up,
+    set_slave_inactive_flags, slave_state_notify, slaves_up, UpSet,
 };
 use super::{BondDev, BondParams, BondState, Slave, BOND_LINK_UP, BOND_MODE_8023AD};
 use crate::iface::{self, LinkDuplex};
@@ -404,11 +404,6 @@ fn lag_ports(slaves: &[Slave], agg: usize) -> impl Iterator<Item = &Slave> + '_ 
         .filter(move |sl| sl.ad.port.aggregator == Some(owner))
 }
 
-/// Whether an aggregator has ports beside slave `own`'s.
-fn has_other_ports(slaves: &[Slave], agg: usize, own: u32) -> bool {
-    lag_ports(slaves, agg).any(|sl| sl.ifindex != own)
-}
-
 /// `__agg_active_ports`.
 fn agg_active_ports(slaves: &[Slave], agg: usize) -> usize {
     lag_ports(slaves, agg)
@@ -424,14 +419,6 @@ fn agg_usable_ports(slaves: &[Slave], agg: usize) -> usize {
         .count()
 }
 
-/// `__agg_ports_priority`.
-fn agg_ports_priority(slaves: &[Slave], agg: usize) -> u32 {
-    lag_ports(slaves, agg)
-        .filter(|sl| sl.ad.port.is_enabled)
-        .map(|sl| u32::from(sl.ad.port.actor.port_priority))
-        .sum()
-}
-
 /// `__get_link_speed`: the speed's number in the port key, 0 while the link
 /// is down or its speed is none of the table's.
 fn link_speed(slave: &Slave) -> u16 {
@@ -445,22 +432,33 @@ fn link_speed(slave: &Slave) -> u16 {
         .unwrap_or(0) as u16
 }
 
-/// `__get_agg_bandwidth`: by the speed of the first port.
-fn agg_bandwidth(slaves: &[Slave], agg: usize) -> u32 {
-    let head = lag_ports(slaves, agg).max_by_key(|sl| sl.ad.port.joined);
-    let speed = head.map_or(0, |sl| AD_LINK_SPEEDS[usize::from(link_speed(sl))]);
-    speed.saturating_mul(agg_active_ports(slaves, agg) as u32)
+/// What the ports of one aggregator amount to.
+#[derive(Clone, Copy, Debug, Default)]
+struct AggPorts {
+    /// `num_of_ports`.
+    ports: u32,
+    /// `__agg_active_ports`.
+    active: u32,
+    /// `__agg_ports_priority`.
+    priority: u32,
+    /// `agg_device_up`: the device of one is up.
+    up: bool,
+    /// The first port of the list: its [`Port::joined`] and its speed.
+    head: (u32, u32),
 }
 
-/// The slave whose aggregator is the active one, as
-/// `__bond_3ad_get_active_agg_info` finds it: through a port.
+impl AggPorts {
+    /// `__get_agg_bandwidth`: by the speed of the first port.
+    fn bandwidth(&self) -> u32 {
+        self.head.1.saturating_mul(self.active)
+    }
+}
+
+/// The slave whose aggregator is the active one, if that has a port
+/// (`__bond_3ad_get_active_agg_info` finds it through one).
 pub(super) fn active_aggregator(slaves: &[Slave]) -> Option<usize> {
-    slaves.iter().find_map(|sl| {
-        let owner = sl.ad.port.aggregator?;
-        slaves
-            .iter()
-            .position(|o| o.ifindex == owner && o.ad.aggregator.is_active)
-    })
+    let at = slaves.iter().position(|sl| sl.ad.aggregator.is_active)?;
+    lag_ports(slaves, at).next().map(|_| at)
 }
 
 /// Whether a slave's port is one of aggregator `owner` (an ifindex).
@@ -763,23 +761,75 @@ struct Machines<'a> {
     slaves: &'a mut [Slave],
     params: &'a BondParams,
     ad: &'a mut AdBond,
-    /// The slaves whose device is up, looked up before the lock was taken.
-    up: &'a [u32],
+    /// Whether each slave's device is up.
+    up: Vec<bool>,
+    /// `port->aggregator` of each slave: [`Port::aggregator`] as a number.
+    member: Vec<Option<usize>>,
+    /// What [`Self::count_ports`] found for each aggregator.
+    aggs: Vec<AggPorts>,
     actions: &'a mut Actions,
 }
 
 impl<'a> Machines<'a> {
-    fn new(s: &'a mut BondState, up: &'a [u32], actions: &'a mut Actions) -> Self {
+    /// `up` are the slaves whose device is up, looked up before the lock was
+    /// taken.
+    fn new(s: &'a mut BondState, up: &UpSet, actions: &'a mut Actions) -> Self {
         let BondState {
             slaves, params, ad, ..
         } = s;
+        let mut numbers: Vec<(u32, usize)> = slaves
+            .iter()
+            .enumerate()
+            .map(|(at, sl)| (sl.ifindex, at))
+            .collect();
+        numbers.sort_unstable();
+        let number = |owner: u32| {
+            let at = numbers.binary_search_by_key(&owner, |(ifindex, _)| *ifindex);
+            at.ok().map(|at| numbers[at].1)
+        };
+        let member = slaves
+            .iter()
+            .map(|sl| sl.ad.port.aggregator.and_then(number))
+            .collect();
         Self {
+            up: slaves.iter().map(|sl| up.has(sl.ifindex)).collect(),
+            member,
+            aggs: alloc::vec![AggPorts::default(); slaves.len()],
             slaves,
             params,
             ad,
-            up,
             actions,
         }
+    }
+
+    /// Count the ports of every aggregator, in one pass over the slaves.
+    fn count_ports(&mut self) {
+        self.aggs.fill(AggPorts::default());
+        for (at, sl) in self.slaves.iter().enumerate() {
+            let Some(agg) = self.member[at] else {
+                continue;
+            };
+            let agg = &mut self.aggs[agg];
+            let port = &sl.ad.port;
+            agg.ports += 1;
+            agg.up |= self.up[at];
+            if port.is_enabled {
+                agg.active += 1;
+                let priority = u32::from(port.actor.port_priority);
+                agg.priority = agg.priority.saturating_add(priority);
+            }
+            if agg.ports == 1 || port.joined > agg.head.0 {
+                let speed = AD_LINK_SPEEDS[usize::from(link_speed(sl))];
+                agg.head = (port.joined, speed);
+            }
+        }
+    }
+
+    /// Put port `at` on the list of aggregator `agg`, or on none.
+    fn set_member(&mut self, at: usize, agg: Option<usize>) {
+        let owner = agg.map(|agg| self.slaves[agg].ifindex);
+        self.member[at] = agg;
+        self.port(at).aggregator = owner;
     }
 
     fn port(&mut self, at: usize) -> &mut Port {
@@ -788,12 +838,6 @@ impl<'a> Machines<'a> {
 
     fn agg(&mut self, at: usize) -> &mut Aggregator {
         &mut self.slaves[at].ad.aggregator
-    }
-
-    /// `port->aggregator`.
-    fn agg_of(&self, port: usize) -> Option<usize> {
-        let owner = self.slaves[port].ad.port.aggregator?;
-        self.slaves.iter().position(|sl| sl.ifindex == owner)
     }
 
     /// `bond_3ad_state_machine_handler`, the part under `mode_lock`.
@@ -862,17 +906,22 @@ impl<'a> Machines<'a> {
         let Some(agg) = agg else {
             return;
         };
-        let ready = lag_ports(self.slaves, agg).all(|sl| sl.ad.port.ready_n);
-        let owner = self.slaves[agg].ifindex;
-        for sl in self.slaves.iter_mut().filter(|sl| is_port_of(sl, owner)) {
-            sl.ad.port.ready = ready;
+        let on_list = |member: &Option<usize>| *member == Some(agg);
+        let mut ready = true;
+        for (sl, member) in self.slaves.iter().zip(&self.member) {
+            ready &= !on_list(member) || sl.ad.port.ready_n;
+        }
+        for (sl, member) in self.slaves.iter_mut().zip(&self.member) {
+            if on_list(member) {
+                sl.ad.port.ready = ready;
+            }
         }
     }
 
     /// `__enable_port`: collect and distribute, if the slave is up.
     fn enable_port(&mut self, at: usize) {
         let slave = &mut self.slaves[at];
-        if slave.link == BOND_LINK_UP && self.up.contains(&slave.ifindex) {
+        if slave.link == BOND_LINK_UP && self.up[at] {
             notify_later(slave, set_slave_active_flags);
         }
     }
@@ -888,7 +937,7 @@ impl<'a> Machines<'a> {
     /// `ad_enable_collecting`: receive, if the slave is up.
     fn enable_collecting(&mut self, at: usize) {
         let slave = &mut self.slaves[at];
-        if slave.link == BOND_LINK_UP && self.up.contains(&slave.ifindex) {
+        if slave.link == BOND_LINK_UP && self.up[at] {
             // `bond_set_slave_rx_enabled_flags`.
             notify_later(slave, |sl| {
                 sl.inactive = false;
@@ -932,7 +981,7 @@ impl<'a> Machines<'a> {
     /// `ad_mux_machine`: attach the port to its aggregator, then let it
     /// collect and distribute as both ends agree.
     fn mux_machine(&mut self, at: usize) {
-        let agg = self.agg_of(at);
+        let agg = self.member[at];
         let active = agg.is_some_and(|a| self.slaves[a].ad.aggregator.is_active);
         let coupled = self.params.coupled_control != 0;
         let select_timer = self.ad.agg_select_timer != 0;
@@ -1071,17 +1120,18 @@ impl<'a> Machines<'a> {
         if self.port(at).selected {
             return;
         }
-        if let Some(old) = self.agg_of(at) {
-            self.port(at).aggregator = None;
-            if lag_ports(self.slaves, old).next().is_none() {
+        if let Some(old) = self.member[at] {
+            self.set_member(at, None);
+            if !self.member.contains(&Some(old)) {
                 self.agg(old).clear();
             }
         }
+        self.count_ports();
         let (actor, partner) = (self.port(at).actor, self.port(at).partner);
         let mut free = None;
         let mut found = None;
         for candidate in 0..self.slaves.len() {
-            if lag_ports(self.slaves, candidate).next().is_none() {
+            if self.aggs[candidate].ports == 0 {
                 free = free.or(Some(candidate));
                 continue;
             }
@@ -1110,9 +1160,9 @@ impl<'a> Machines<'a> {
             return;
         };
         self.ad.joins = self.ad.joins.wrapping_add(1);
-        let (owner, joined) = (self.slaves[agg].ifindex, self.ad.joins);
+        let joined = self.ad.joins;
+        self.set_member(at, Some(agg));
         let port = self.port(at);
-        port.aggregator = Some(owner);
         port.joined = joined;
         port.selected = true;
         self.refresh_ready(Some(agg));
@@ -1127,6 +1177,7 @@ impl<'a> Machines<'a> {
     fn agg_selection_test(&self, best: usize, curr: usize) -> usize {
         let slaves = &*self.slaves;
         let (b, c) = (&slaves[best].ad.aggregator, &slaves[curr].ad.aggregator);
+        let (b_ports, c_ports) = (&self.aggs[best], &self.aggs[curr]);
         if b.is_individual != c.is_individual {
             return if b.is_individual { curr } else { best };
         }
@@ -1134,45 +1185,31 @@ impl<'a> Machines<'a> {
             return if c.has_partner() { curr } else { best };
         }
         let mode = self.params.ad_select;
-        if mode == BOND_AD_PRIO {
-            let (b, c) = (
-                agg_ports_priority(slaves, best),
-                agg_ports_priority(slaves, curr),
-            );
-            if b != c {
-                return if c > b { curr } else { best };
-            }
+        if mode == BOND_AD_PRIO && b_ports.priority != c_ports.priority {
+            let better = c_ports.priority > b_ports.priority;
+            return if better { curr } else { best };
         }
-        if matches!(mode, BOND_AD_PRIO | BOND_AD_COUNT) {
-            let (b, c) = (
-                agg_active_ports(slaves, best),
-                agg_active_ports(slaves, curr),
-            );
-            if b != c {
-                return if c > b { curr } else { best };
-            }
+        if matches!(mode, BOND_AD_PRIO | BOND_AD_COUNT) && b_ports.active != c_ports.active {
+            let better = c_ports.active > b_ports.active;
+            return if better { curr } else { best };
         }
-        if agg_bandwidth(slaves, curr) > agg_bandwidth(slaves, best) {
+        if c_ports.bandwidth() > b_ports.bandwidth() {
             curr
         } else {
             best
         }
     }
 
-    /// `agg_device_up`.
-    fn agg_device_up(&self, agg: usize) -> bool {
-        lag_ports(self.slaves, agg).any(|sl| self.up.contains(&sl.ifindex))
-    }
-
     /// `ad_agg_selection_logic`: choose the one active aggregator. "stable"
     /// keeps it while it has ports and a partner; the other policies choose
     /// again each time.
     fn agg_selection_logic(&mut self) {
+        self.count_ports();
         let active = self.slaves.iter().position(|sl| sl.ad.aggregator.is_active);
-        let mut best = active.filter(|a| self.agg_device_up(*a));
+        let mut best = active.filter(|a| self.aggs[*a].up);
         for agg in 0..self.slaves.len() {
             self.agg(agg).is_active = false;
-            if agg_active_ports(self.slaves, agg) != 0 && self.agg_device_up(agg) {
+            if self.aggs[agg].active != 0 && self.aggs[agg].up {
                 best = Some(best.map_or(agg, |b| self.agg_selection_test(b, agg)));
             }
         }
@@ -1183,7 +1220,7 @@ impl<'a> Machines<'a> {
             );
             let keep = new == old
                 || (self.params.ad_select == BOND_AD_STABLE
-                    && agg_active_ports(self.slaves, old) != 0
+                    && self.aggs[old].active != 0
                     && (o.has_partner() || !n.has_partner())
                     && (o.actor_oper_key != 0 || n.actor_oper_key == 0));
             if keep {
@@ -1194,9 +1231,8 @@ impl<'a> Machines<'a> {
         if let Some(best) = best {
             self.agg(best).is_active = true;
             if let Some(old) = active {
-                let owner = self.slaves[old].ifindex;
                 for at in 0..self.slaves.len() {
-                    if is_port_of(&self.slaves[at], owner) {
+                    if self.member[at] == Some(old) {
                         self.disable_port(at);
                     }
                 }
@@ -1208,11 +1244,10 @@ impl<'a> Machines<'a> {
         let active = self
             .slaves
             .iter()
-            .find(|sl| sl.ad.aggregator.is_active && !sl.ad.aggregator.has_partner())
-            .map(|sl| sl.ifindex);
-        if let Some(owner) = active {
+            .position(|sl| sl.ad.aggregator.is_active && !sl.ad.aggregator.has_partner());
+        if active.is_some() {
             for at in 0..self.slaves.len() {
-                if is_port_of(&self.slaves[at], owner) {
+                if self.member[at] == active {
                     self.enable_port(at);
                 }
             }
@@ -1229,42 +1264,46 @@ impl<'a> Machines<'a> {
             | LACP_STATE_DISTRIBUTING
             | LACP_STATE_AGGREGATION);
         self.lacpdu_send(at);
-        let own = self.slaves[at].ifindex;
-        if has_other_ports(self.slaves, at, own) {
+        self.count_ports();
+        let own = self.member[at];
+        // Whether an aggregator has ports beside this one.
+        let others = |aggs: &[AggPorts], agg: usize| aggs[agg].ports > u32::from(own == Some(agg));
+        if others(&self.aggs, at) {
             // One without ports, or with this one only.
-            let target =
-                (0..self.slaves.len()).find(|agg| !has_other_ports(self.slaves, *agg, own));
+            let target = (0..self.slaves.len()).find(|agg| !others(&self.aggs, *agg));
             if let Some(new) = target {
                 let mut select = false;
-                if self.agg_of(at) == Some(new) {
+                if own == Some(new) {
                     select = self.agg(new).is_active;
-                    self.port(at).aggregator = None;
+                    self.set_member(at, None);
                 }
                 let moved = self.agg(at).clone();
                 let id = self.agg(new).id;
                 *self.agg(new) = Aggregator { id, ..moved };
                 self.agg(at).clear();
-                let owner = self.slaves[new].ifindex;
-                for sl in self.slaves.iter_mut().filter(|sl| is_port_of(sl, own)) {
-                    sl.ad.port.aggregator = Some(owner);
+                for port in 0..self.slaves.len() {
+                    if self.member[port] == Some(at) {
+                        self.set_member(port, Some(new));
+                    }
                 }
                 if select {
                     self.agg_selection_logic();
                 }
             }
-        } else if self.agg_of(at) == Some(at) {
+        } else if own == Some(at) {
             let was_active = self.agg(at).is_active;
-            self.port(at).aggregator = None;
+            self.set_member(at, None);
             self.agg(at).clear();
             if was_active {
                 self.agg_selection_logic();
             }
         }
-        if let Some(agg) = self.agg_of(at) {
-            self.port(at).aggregator = None;
-            if agg_active_ports(self.slaves, agg) == 0 {
+        if let Some(agg) = self.member[at] {
+            self.set_member(at, None);
+            self.count_ports();
+            if self.aggs[agg].active == 0 {
                 let was_active = self.agg(agg).is_active;
-                if lag_ports(self.slaves, agg).next().is_none() {
+                if self.aggs[agg].ports == 0 {
                     self.agg(agg).clear();
                 }
                 if was_active {
@@ -1337,7 +1376,7 @@ pub(super) fn bind_slave(s: &mut BondState, slave: &mut Slave, bond_mac: [u8; 6]
 }
 
 /// `bond_3ad_unbind_slave` for slave number `at`, which leaves the list next.
-pub(super) fn unbind_slave(s: &mut BondState, at: usize, up: &[u32], actions: &mut Actions) {
+pub(super) fn unbind_slave(s: &mut BondState, at: usize, up: &UpSet, actions: &mut Actions) {
     Machines::new(s, up, actions).unbind(at);
 }
 
@@ -1352,7 +1391,7 @@ pub(super) fn handle_link_change(
     s: &mut BondState,
     at: usize,
     link_up: bool,
-    up: &[u32],
+    up: &UpSet,
     actions: &mut Actions,
 ) {
     s.slaves[at].ad.port.is_enabled = link_up;

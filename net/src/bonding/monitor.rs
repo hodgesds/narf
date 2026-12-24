@@ -247,7 +247,7 @@ fn bond_resend_igmp_join_requests_delayed(bond: &Arc<BondDev>) {
 /// up) with its link state and propose the next one, counting the up and
 /// down delays in monitor intervals. Returns whether there is something to
 /// commit.
-fn bond_miimon_inspect(s: &mut BondState, up: &[u32]) -> bool {
+fn bond_miimon_inspect(s: &mut BondState, up: &UpSet) -> bool {
     let (updelay, downdelay) = (s.params.updelay, s.params.downdelay);
     // With no slave to send on, one that comes up is used at once.
     let mut ignore_updelay = if s.params.mode == BOND_MODE_ACTIVEBACKUP {
@@ -258,7 +258,7 @@ fn bond_miimon_inspect(s: &mut BondState, up: &[u32]) -> bool {
     let mut commit = false;
     for sl in &mut s.slaves {
         sl.link_new_state = None;
-        let link_state = up.contains(&sl.ifindex);
+        let link_state = up.has(sl.ifindex);
         match sl.link {
             BOND_LINK_UP | BOND_LINK_FAIL => {
                 if sl.link == BOND_LINK_UP {
@@ -314,7 +314,7 @@ fn bond_miimon_inspect(s: &mut BondState, up: &[u32]) -> bool {
 /// `bond_miimon_commit`: take over what [`bond_miimon_inspect`] proposed
 /// (`up`: the slaves whose device is up), choose another active slave where
 /// that calls for it, and set the bond's carrier. rtnl held.
-fn bond_miimon_commit(bond: &Arc<BondDev>, up: &[u32]) {
+fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
     let devs: Vec<iface::NetIfaceSnapshot> = {
         let ids: Vec<u32> = {
             let s = bond.state.lock();
