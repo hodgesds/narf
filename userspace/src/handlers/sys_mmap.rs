@@ -41,8 +41,7 @@ fn try_raw_region_backing(
 /// `memfd_secret` file are on such a superblock. A file opened by path is on
 /// the superblock its description holds ([`narf_filesystem::SuperActive`])
 /// and the mount it was opened through (`FileName::mount_id`), in whichever
-/// namespace that is; a mount that is gone is looked up by the file's path
-/// instead.
+/// namespace that is, also once that is gone.
 pub(crate) fn path_noexec(
     ops: &dyn narf_filesystem::FileOps,
     description: Option<&fd::OpenFileDescription>,
@@ -62,14 +61,8 @@ pub(crate) fn path_noexec(
     if !narf_filesystem::any_restricted_mounts() {
         return false;
     }
-    let Some(name) = description.name() else {
-        return false;
-    };
-    let mount_flags = name
-        .mount_id
-        .and_then(narf_filesystem::mount_flags_of)
-        .or_else(|| name.path.starts_with('/').then(|| current_mount_flags_at(&name.path)));
-    mount_flags.is_some_and(|flags| flags & narf_filesystem::mnt_flags::NOEXEC != 0)
+    let flags = description.name().map_or(0, |name| name.mount_flags());
+    flags & narf_filesystem::mnt_flags::NOEXEC != 0
 }
 
 /// The lowest address a user `MAP_FIXED` (or `MREMAP_FIXED`) may name in

@@ -1058,12 +1058,13 @@ fn fs_notify_nameless(file: &dyn FileOps, mask: u32, is_dir: bool) {
     }
 }
 
-/// [`fs_notify`] for the open file `file` with the name `name`.
+/// [`fs_notify`] for the open file `file` with the name `name`. It may have one
+/// and be watched without: what covers it does not cover it for its descriptors.
 fn fs_notify_file(name: Option<names::FileName>, file: &dyn FileOps, mask: u32) {
-    match name.filter(|name| name.leads_there()) {
-        Some(name) => fs_notify(&name.path, mask, false),
-        None => fs_notify_nameless(file, mask, false),
+    if let Some(name) = name.filter(|name| name.leads_there()) {
+        fs_notify(&name.path, mask, false);
     }
+    fs_notify_nameless(file, mask, false);
 }
 
 /// [`fs_notify`] for the file that the walk of `abs_path` ended at, which may be

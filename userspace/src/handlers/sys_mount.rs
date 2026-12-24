@@ -132,14 +132,37 @@ fn target_is_non_dir(path: &str) -> bool {
 ///
 /// The path is all that is returned. The mount table is keyed by it, and is to be
 /// asked what is there now, not where the walk ended.
-fn walk_mount_path(name: &str) -> Result<alloc::string::String, i64> {
+fn walk_mount_path(name: &str, is_target: bool) -> Result<alloc::string::String, i64> {
     let task = current_task_id();
     let walked = walk_path(task, name, WalkStart::default())?;
     let is_fd_link = matches!(walked.link_at_end(), Some((_, OpenLink::Fd(_))));
     if walked.starts_with("/proc/") && walked.is_in_procfs() && !is_fd_link {
         return Ok(walked.into_path());
     }
+    if is_target {
+        return mount_point_of(walked);
+    }
     Ok(walked.follow()?.into_path())
+}
+
+/// Where a mount on what `walked` leads to goes, in host coordinates. Another
+/// mount on a file that is covered already goes on top (`lock_mount`), so the name
+/// of an open file will do as long as its mount is here. Errors are negative
+/// errnos.
+pub(crate) fn mount_point_of(walked: CheckedPath) -> Result<alloc::string::String, i64> {
+    let followed = walked.follow_to_open_file(false)?;
+    let is_here = |id| match current_mount_namespace() {
+        Some(ns) => ns.mount_by_id(id),
+        None => narf_filesystem::registry().mount_by_id(id),
+    }
+    .is_some();
+    let covered = open_file_at(&followed)
+        .and_then(|(_, opened)| opened.name())
+        .filter(|name| name.leads_there() && name.mount_id.is_some_and(is_here));
+    match covered {
+        Some(name) => Ok(alloc::string::String::from(&*name.path)),
+        None => Ok(followed.with_a_name()?.into_path()),
+    }
 }
 
 /// `graft_tree`'s `d_is_dir(mountpoint) != d_is_dir(mnt_root)` for a bind,
@@ -351,7 +374,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // `chdir("/tmp"); mkdir("newroot"); mount("newroot", "newroot", NULL,
     // MS_BIND | MS_REC, NULL)` — and treating "newroot" as "/newroot" made
     // that -ENOENT.
-    let target = match walk_mount_path(&target_raw) {
+    let target = match walk_mount_path(&target_raw, true) {
         Ok(target) => target,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -440,7 +463,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     let source_resolved = if !source_unused
         && (source.starts_with('/') || (!source.is_empty() && flags & SOURCE_IS_PATH != 0))
     {
-        match walk_mount_path(&source) {
+        match walk_mount_path(&source, false) {
             Ok(source) => source,
             // A label may look like a path that leads nowhere.
             Err(_)

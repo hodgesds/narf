@@ -3142,6 +3142,7 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
 ///
 /// LINUX-GAP: a directory that is covered counts as the one that covers it, as a
 /// walk that goes on from there goes by the path of it.
+#[inline(never)]
 fn leads_to(
     name: &crate::fd::names::FileName,
     ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
@@ -7494,19 +7495,11 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
     if !narf_filesystem::any_restricted_mounts() {
         return Ok(());
     }
-    let Some(name) = file.name() else {
-        return Ok(());
-    };
-    let Some(id) = name.mount_id else {
-        return mnt_want_write(&name.path);
-    };
-    match narf_filesystem::mount_flags_of(id) {
-        Some(flags) if flags & narf_filesystem::mnt_flags::READONLY == 0 => Ok(()),
-        // LINUX-GAP: a mount that was detached (`umount -l`) took its flags with
-        // it. Linux still knows them, and lets a file on a writable one change
-        // the filesystem.
-        _ => Err(-EROFS),
+    let flags = file.name().map_or(0, |name| name.mount_flags());
+    if flags & narf_filesystem::mnt_flags::READONLY != 0 {
+        return Err(-EROFS);
     }
+    Ok(())
 }
 
 /// `IS_DIRSYNC(dir)`: after a namespace change under `path` (create,
@@ -11508,8 +11501,8 @@ fn set_proc_exe_image(pid: u64, path: &str, file: Option<crate::proc_identity::E
 }
 
 /// Test-only: `task` runs no program, like a kernel thread.
-#[cfg(feature = "kernel-test")]
-pub(crate) fn __test_forget_program(task: u64) {
+#[doc(hidden)]
+pub fn __test_forget_program(task: u64) {
     drop(crate::proc_identity::update(task, |state| {
         (state.exe.take(), state.exe_file.take())
     }));
@@ -22755,6 +22748,7 @@ mod handler_sys_mmap;
 pub(crate) use handler_sys_mmap::{load_file_demand_page, path_noexec, user_fixed_floor};
 #[path = "sys_mount.rs"]
 mod handler_sys_mount;
+pub(crate) use handler_sys_mount::mount_point_of;
 #[path = "sys_mount_for_test.rs"]
 mod handler_sys_mount_for_test;
 #[path = "sys_move_pages.rs"]

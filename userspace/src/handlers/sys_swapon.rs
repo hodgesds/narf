@@ -31,9 +31,9 @@ const SWAP_FLAGS_VALID: u32 = SWAP_FLAG_PRIO_MASK
 const MEMORY_RETRIES: u32 = 1000;
 
 /// `file_open_name(name, O_RDWR | O_LARGEFILE, 0)` without a descriptor: the
-/// resolved path and the file. Errors are positive errnos, in the order
+/// path where its walk ended and the file. Errors are positive errnos, in the order
 /// `open(2)` finds them.
-fn open_area(name: u64) -> Result<(alloc::string::String, Arc<dyn FileOps>), i64> {
+fn open_area(name: u64) -> Result<(CheckedPath, Arc<dyn FileOps>), i64> {
     let raw = copy_user_cstr_checked(name, 4096)?;
     let task = current_task_id();
     let found = user_path_lookup(task, -100, &raw, true, false)?;
@@ -97,7 +97,7 @@ fn open_area(name: u64) -> Result<(alloc::string::String, Arc<dyn FileOps>), i64
     {
         return Err(EACCES);
     }
-    Ok((path.into_path(), ops))
+    Ok((path, ops))
 }
 
 /// The registered block devices that a claim on the block node `device`
@@ -157,6 +157,7 @@ fn swapon(name: u64, flags: u32) -> Result<(), i64> {
         return Err(EBUSY);
     }
     let in_use = || is_device && device_is_mounted(node.as_ref());
+    // That of the file, so before the walk is let go of.
     let mount = (!is_device)
         .then(|| mount_active_at(current_task_id(), &path))
         .flatten();
@@ -170,6 +171,7 @@ fn swapon(name: u64, flags: u32) -> Result<(), i64> {
         discard_area: discard && (once || !pages),
         discard_pages: discard && !once,
     };
+    let path = path.into_path();
     swapfile::activate(path, file, mount, options, in_use).map_err(|error| match error {
         SwapOnError::Busy => EBUSY,
         SwapOnError::Invalid => EINVAL,

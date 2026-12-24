@@ -1590,7 +1590,7 @@ reads its class: `pipe:[ino]`, `socket:[ino]`, `<nstype>:[ino]`,
 `anon_inode:<class>` with the class name Linux's creator passes to
 `anon_inode_getfile`, `/memfd:<name> (deleted)`, `/secretmem (deleted)`,
 `/dmabuf:`. The helpers that re-resolve a descriptor (`fd_path_for_task`: a
-`*at` directory, a reopen or `stat` through the magic link, `fexecve`) return
+`*at` directory, `fexecve`; a call that follows the link goes by the walk) return
 a path only while it leads to the file; one whose name was removed is reached
 as an object, like one that never had a name. So is one that something was
 mounted over since it was opened, or that only another mount namespace has at its
@@ -2900,10 +2900,12 @@ path of the link. `resolve_file_absolute_ext`, `resolve_dir_absolute`, the path
 `stat` and the functions that ask for the mount answer for it, so `chmod`, `chown`,
 `utimensat`, `truncate`, `statfs`, `access`, `stat`, `file_getattr`, `file_setattr`,
 the xattr calls, `inotify_add_watch`, `fanotify_mark`, `swapon` and `quotactl` act on the
-file as on one with a name: its mode, the flags of the mount that it was opened on, and
+file as on one with a name: its mode, the flags of the mount that it was opened on
+(`FileName::mount_flags`, also once that is mounted nowhere), and
 Landlock's rules for the directory that it is or was in count. A call that needs a name
-(`CheckedPath::follow`: `mount`, `umount2`, `move_mount`, `open_tree`, a `#!`
-interpreter) is `ENOENT`. A handle with the inode number is made for such a file
+(`CheckedPath::follow`: the source of a `mount`, `umount2`, `open_tree`, a `#!`
+interpreter) is `ENOENT`. A mount on a file that is only covered goes on top of what
+covers it (`mount_point_of`). A handle with the inode number is made for such a file
 (`name_to_handle_at`); one that carries the path is `EOPNOTSUPP`.
 A link is known by the directory it is in. What only has the form of one, in a root
 whose `/proc` is no procfs, is the file or directory that is there (`is_on_procfs`),
@@ -3034,12 +3036,13 @@ is in another mount namespace. Its mode and the flags of the mount it is on coun
 either way, and so do Landlock's rules, except that a file whose directory the
 caller has not at that path gets none of the handled rights. A descriptor opened
 from a file that its name does not lead to shows that name but is never followed
-by it (`FileName::covered`). `O_TRUNC` empties such a file as any other. Opening the link for writing is ETXTBSY. The link of a
-task without a program, such as a kernel thread, is ENOENT, and so is that of one
-which runs an image built into the kernel. `linkat(2)` with `AT_SYMLINK_FOLLOW`
-gives the running file another name. The link is told by
-the directory that the walk ended in, so a file of that name in an ordinary
-directory is only a file.
+by it (`FileName::covered`). `O_TRUNC` empties such a file as any other. The
+attributes of a descriptor (`f*xattr`) are its own file's. Opening the link for
+writing is ETXTBSY. The link of a task without a program, such as a kernel thread, is
+ENOENT, and so is that of one which runs an image built into the kernel. `linkat(2)`
+with `AT_SYMLINK_FOLLOW` gives the running file another name. The link is told by the
+directory that the walk ended in, so a file of that name in an ordinary directory is
+only a file.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;

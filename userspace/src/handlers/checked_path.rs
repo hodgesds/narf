@@ -229,7 +229,7 @@ impl Place {
         if let Some((_, opened)) = self.open_file() {
             let superblock = opened.mount_reference();
             let read_only = superblock.is_some_and(|sb| sb.sb_flags() & sb_flags::RDONLY != 0);
-            return mount_flags_of_name(opened.name().as_ref())
+            return opened.name().map_or(0, |name| name.mount_flags())
                 | if read_only { mnt_flags::READONLY } else { 0 };
         }
         let (id, _) = self.mount_identity();
@@ -661,6 +661,11 @@ impl CheckedPath {
         let Some((mount, (file, opened))) = mount.zip(linked_file(owner, link)) else {
             return Err(-ENOENT);
         };
+        // Asked again with the file in hand: `owner` may have started another
+        // program since, and the file may be one of that.
+        if !may_follow_proc_fd(task, owner, self.creds) {
+            return Err(-EACCES);
+        }
         let place = Place {
             path: String::from(bare(&self.path)),
             mount,

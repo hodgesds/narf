@@ -3691,18 +3691,6 @@ fn truncate_on_open(
     }
 }
 
-/// The flags of the mount that a file named `name` was opened on. 0 for one that
-/// was opened on none, or on one that is mounted nowhere any more.
-fn mount_flags_of_name(name: Option<&crate::fd::names::FileName>) -> u64 {
-    if !narf_filesystem::any_restricted_mounts() {
-        return 0;
-    }
-    name.map_or(0, |name| match name.mount_id {
-        Some(id) => narf_filesystem::mount_flags_of(id).unwrap_or(0),
-        None => current_mount_flags_at(&name.path),
-    })
-}
-
 /// `may_open` and `mnt_want_write` for the open file `source` that is opened
 /// again through its descriptor when no path leads to it: its name is gone, or
 /// it never had one. Its inode, its mount and the device controller are asked
@@ -3736,10 +3724,10 @@ fn may_reopen(
         return Err(EISDIR);
     }
     may_open_inode(task, ops, want_r, may_write)?;
+    let mnt = name.as_ref().map_or(0, |name| name.mount_flags());
     if stored && (truncates || crate::fd::opened_for_writing(access_mode as u32)) {
-        // The mount that it was opened on, which the path need not lead to. What
-        // is left of one that was detached is the superblock.
-        if mount_flags_of_name(name.as_ref()) & narf_filesystem::mnt_flags::READONLY != 0 {
+        // The mount that it was opened on, which the path need not lead to.
+        if mnt & narf_filesystem::mnt_flags::READONLY != 0 {
             return Err(EROFS);
         }
         // `sb_permission`: a read-only superblock.
@@ -3749,7 +3737,6 @@ fn may_reopen(
         }
     }
     if device {
-        let mnt = mount_flags_of_name(name.as_ref());
         if mnt & narf_filesystem::mnt_flags::NODEV != 0 {
             return Err(EACCES);
         }
@@ -5196,24 +5183,8 @@ fn stat_linux_common(ctx: &mut dyn TrapContext, path_ptr: u64, out_arg: u64, fol
     stat_linux_path(ctx, &raw, WalkStart::default(), out_arg, follow_final);
 }
 
-/// `fstat`-shaped stat of a descriptor's node, used when a `/proc/self/fd/N`
-/// magic symlink names a pathless/anonymous object (memfd, socket, O_TMPFILE).
-/// Mirrors the `AT_EMPTY_PATH` branch of `sys_newfstatat`.
-fn stat_linux_fd(ctx: &mut dyn TrapContext, n: u32, out_ptr: *mut linux_compat::Stat) {
-    let task = current_task_id();
-    // Clone the FileOps out from under the fd-table lock before querying:
-    // `owners()` on a procfs node reaches `proc_task_info` →
-    // `with_table(same task)` (a non-reentrant IrqSafeSpinLock), so querying
-    // inside the closure self-deadlocks when `/proc/self/fd/N` names a procfs
-    // node. See sys_fstat_linux.
-    let ops = fd::with_table(task, |t| t.get(n).map(|e| e.ops.clone()));
-    match ops {
-        Some(Some(ops)) => stat_linux_ops(ctx, &ops, out_ptr),
-        _ => ctx.set_return(errno_ret(EBADF)),
-    }
-}
-
 /// `cp_new_stat` of an already-resolved file object.
+#[cfg(feature = "container")]
 fn stat_linux_ops(
     ctx: &mut dyn TrapContext,
     ops: &Arc<dyn narf_filesystem::FileOps>,
@@ -10086,10 +10057,16 @@ const XATTR_REPLACE: u64 = 2;
 /// the initial root as any other that a lookup takes, whatever the caller's root
 /// is. One that no path leads to has a name like `anon_inode:[Type]` here, which
 /// other files may have too: it is reached as an object ([`xattr_at_path`]).
-fn xattr_fd_key(fd: u32) -> Option<alloc::string::String> {
+fn xattr_fd_key(
+    fd: u32,
+    ops: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+) -> Option<alloc::string::String> {
     let task = current_task_id();
     match crate::mqueue::fd_name(task, fd) {
-        Some(name) if name.leads_there() => Some(alloc::string::String::from(&*name.path)),
+        Some(name) if ops.is_some_and(|ops| leads_to(&name, ops)) => {
+            Some(alloc::string::String::from(&*name.path))
+        }
+        Some(name) if name.leads_there() => Some(alloc::format!("covered:{}", name.path)),
         _ => fd_path_string_of(task, fd),
     }
 }
@@ -10121,15 +10098,15 @@ const XATTR_AT_FDCWD: i64 = -100;
 /// list/remove bodies lack that guard (see `cwd_ok` below).
 ///
 /// Returns the resolved absolute path (or the `f*xattr` fd key). With it comes
-/// the descriptor's own inode when it has no name, or when its filesystem does
-/// not admit the caller: no walk leads there, and the core has to check and act
-/// on that inode.
+/// the descriptor's own inode when no name leads to it, or when its filesystem
+/// does not admit the caller: no walk leads there, and the core has to check and
+/// act on that inode.
 fn xattr_at_path(
     dfd: i64,
     path_ptr: u64,
     at_flags: u32,
     cwd_ok: bool,
-) -> Result<(CheckedPath, Option<XattrTarget>), i64> {
+) -> Result<(CheckedPath, Option<HeldXattr>), i64> {
     // The caller (`xattr_*_at`) has already run the `at_flags` check and
     // imported the name/value: `path_*xattrat` does both BEFORE it touches
     // the pathname, so a bad name is -ERANGE even when the path or the
@@ -10174,22 +10151,23 @@ fn xattr_at_path(
         }
         // `CLASS(fd, f)(dfd)` is `fdget`, which does not hand out O_PATH
         // files: `fgetxattr(open(p, O_PATH), ...)` is -EBADF.
-        let (ops, status) = fd::with_table(task, |t| {
+        let (ops, opened, status) = fd::with_table(task, |t| {
             let ops = t.get(dfd as u32).map(|entry| entry.ops.clone());
-            (ops, t.status_flags(dfd as u32))
+            let opened = t.description(dfd as u32);
+            (ops, opened, t.status_flags(dfd as u32))
         })
         .unwrap_or_default();
         if status.is_some_and(|flags| flags & crate::fd::O_PATH != 0) {
             return Err(XE_BADF);
         }
         // The same key for an AT_EMPTY_PATH call and an `f*xattr` call.
-        let key = xattr_fd_key(dfd as u32).ok_or(XE_BADF)?;
+        let key = xattr_fd_key(dfd as u32, ops.as_ref()).ok_or(XE_BADF)?;
         let nameless = !key.starts_with('/');
         let held = ops
             .filter(|ops| nameless || !ops.admits_caller())
-            .map(|ops| match ops.as_dir() {
-                Some(dir) => XattrTarget::Dir(dir),
-                None => XattrTarget::File(ops),
+            .map(|ops| HeldXattr {
+                target: XattrTarget::of(ops),
+                opened,
             });
         return Ok((CheckedPath::unwalked(key), held));
     }
@@ -10577,7 +10555,28 @@ pub(crate) enum XattrTarget {
     Dir(alloc::sync::Arc<dyn narf_filesystem::DirOps>),
 }
 
+/// The inode of a descriptor that an xattr call is about, and the open file.
+pub(crate) struct HeldXattr {
+    target: XattrTarget,
+    opened: Option<fd::Description>,
+}
+
+/// `mnt_want_write` or, for a descriptor, `mnt_want_write_file`.
+fn xattr_want_write(path: &str, held: Option<&HeldXattr>) -> Result<(), i64> {
+    match held.and_then(|held| held.opened.as_deref()) {
+        Some(opened) => mnt_want_write_file(opened),
+        None => mnt_want_write(path),
+    }
+}
+
 impl XattrTarget {
+    fn of(file: alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> Self {
+        match file.as_dir() {
+            Some(dir) => Self::Dir(dir),
+            None => Self::File(file),
+        }
+    }
+
     /// The filesystem's own say on who may use it (`admits_caller`).
     fn admits_caller(&self) -> bool {
         match self {
@@ -10651,10 +10650,7 @@ impl XattrTarget {
 /// directory, in ONE walk.
 fn xattr_target(path: &str) -> Option<XattrTarget> {
     if let Some((file, _)) = open_file_at(path) {
-        return Some(match file.as_dir() {
-            Some(dir) => XattrTarget::Dir(dir),
-            None => XattrTarget::File(file),
-        });
+        return Some(XattrTarget::of(file));
     }
     if let Some(file) = xattr_file(path) {
         return Some(XattrTarget::File(file));
@@ -10982,7 +10978,7 @@ fn xattr_set_copy(ctx: &mut dyn TrapContext) -> Result<XattrSetArgs, i64> {
 /// below.
 fn xattr_set_core(
     path: CheckedPath,
-    held: Option<XattrTarget>,
+    held: Option<HeldXattr>,
     args: XattrSetArgs,
     ctx: &mut dyn TrapContext,
 ) {
@@ -10994,12 +10990,14 @@ fn xattr_set_core(
     let task = current_task_id();
     // `filename_setxattr` -> `mnt_want_write` before anything else touches
     // the inode: an attribute is state on the filesystem like any other.
-    if let Err(errno) = mnt_want_write(&path) {
+    if let Err(errno) = xattr_want_write(&path, held.as_ref()) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
     // A path can name a file or a directory; both are inodes with xattrs.
-    let target = held.or_else(|| xattr_target(&path));
+    let target = held
+        .map(|held| held.target)
+        .or_else(|| xattr_target(&path));
     // `vfs_setxattr`: `cap_convert_nscap` for `security.capability`, then
     // `xattr_permission` + the LSM hook, then `xattr_resolve_name`.
     let checked = (if name == XATTR_NAME_CAPS {
@@ -11095,11 +11093,13 @@ fn xattr_set_core(
 /// arg2, size at arg3).
 fn xattr_get_core(
     path: CheckedPath,
-    held: Option<XattrTarget>,
+    held: Option<HeldXattr>,
     name: alloc::string::String,
     ctx: &mut dyn TrapContext,
 ) {
-    let target = held.or_else(|| xattr_target(&path));
+    let target = held
+        .map(|held| held.target)
+        .or_else(|| xattr_target(&path));
     // `vfs_getxattr`: `xattr_permission(MAY_READ)`, then the handler lookup.
     if let Err(errno) = xattr_permission_check(target.as_ref(), &name, false, current_task_id())
         .and_then(|()| xattr_resolve_name(&name))
@@ -11184,14 +11184,16 @@ fn hide_trusted_names(names: &mut alloc::vec::Vec<u8>) {
 }
 
 /// `listxattr` / `llistxattr` / `flistxattr` core (list at arg1, size at arg2).
-fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn TrapContext) {
+fn xattr_list_core(path: CheckedPath, held: Option<HeldXattr>, ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let size = a.arg2 as usize;
     // `vfs_listxattr` makes no permission check at all: only
     // `security_inode_listxattr`, which commoncap does not implement. A
     // mode-000 file owned by someone else still lists (probed on Linux
     // 6.18), so demanding READ here answered EACCES where Linux succeeds.
-    let target = held.or_else(|| xattr_target(&path));
+    let target = held
+        .map(|held| held.target)
+        .or_else(|| xattr_target(&path));
     // The filesystem may have one of its own (`fuse_listxattr`).
     if target
         .as_ref()
@@ -11262,16 +11264,18 @@ fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn T
 /// `removexattr` / `lremovexattr` / `fremovexattr` core (name at arg1).
 fn xattr_remove_core(
     path: CheckedPath,
-    held: Option<XattrTarget>,
+    held: Option<HeldXattr>,
     name: alloc::string::String,
     ctx: &mut dyn TrapContext,
 ) {
     let task = current_task_id();
-    if let Err(errno) = mnt_want_write(&path) {
+    if let Err(errno) = xattr_want_write(&path, held.as_ref()) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
-    let target = held.or_else(|| xattr_target(&path));
+    let target = held
+        .map(|held| held.target)
+        .or_else(|| xattr_target(&path));
     // `vfs_removexattr`: `xattr_permission(MAY_WRITE)`, the LSM hook, then
     // the handler lookup in `__vfs_removexattr`.
     if let Err(errno) = xattr_permission_check(target.as_ref(), &name, true, task)
@@ -11577,9 +11581,13 @@ pub(crate) fn do_utimes(
     }
     let mut is_dir = false;
     if let Some(target) = target.as_ref() {
-        if let Err(errno) = utimes_permission(target, touch, task) {
-            ctx.set_return(SyscallReturn::ok(errno as u64));
-            return;
+        // A pipe or a socket, which a `/proc` link led to: see `utimes_fd`.
+        let modelled = open_file_at(&path).is_none_or(|(file, _)| has_modelled_owner(&*file));
+        if modelled {
+            if let Err(errno) = utimes_permission(target, touch, task) {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
         }
         match target {
             // Filesystems without `set_times` keep the lenient accept: the
@@ -11594,6 +11602,16 @@ pub(crate) fn do_utimes(
     // inotify: a successful timestamp change is IN_ATTRIB on the path.
     crate::mqueue::notify_attrib(&path, is_dir);
     ctx.set_return(SyscallReturn::ok(0));
+}
+
+/// Only inodes whose ownership NARF models faithfully are gated: an
+/// anonymous object (pipe, socket, eventfd) reports the default (0, 0)
+/// owner, which would wrongly refuse its own creator.
+fn has_modelled_owner(ops: &dyn narf_filesystem::FileOps) -> bool {
+    matches!(
+        ops.stat().mode.file_type,
+        narf_filesystem::FileType::File | narf_filesystem::FileType::Dir
+    )
 }
 
 /// `vfs_utimes` on the file behind a descriptor.
@@ -11611,13 +11629,7 @@ fn utimes_fd(
             return;
         }
     };
-    // Only inodes whose ownership NARF models faithfully are gated: an
-    // anonymous object (pipe, socket, eventfd) reports the default (0, 0)
-    // owner, which would wrongly refuse its own creator.
-    let modelled = matches!(
-        ops.stat().mode.file_type,
-        narf_filesystem::FileType::File | narf_filesystem::FileType::Dir
-    );
+    let modelled = has_modelled_owner(&*ops);
     let target = XattrTarget::File(ops);
     if modelled {
         if let Err(errno) = utimes_permission(&target, touch, task) {

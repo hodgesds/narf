@@ -46,8 +46,8 @@ use crate::handlers::{
     current_change_propagation, current_clone_mount_tree, current_fs_arc_at,
     current_has_locked_children, current_mount_devname_at, current_mount_id_at, current_mount_list,
     current_mount_tree_on_top, current_share_mount_group, current_task_id, fd_path_for_task,
-    mount_admin, path_at_or_under, stat_path_dir_aware, unrevealing_mount_flags, walk_empty_path,
-    walk_path_at, CheckedPath, OpenLink,
+    mount_admin, mount_point_of, path_at_or_under, stat_path_dir_aware, unrevealing_mount_flags,
+    walk_empty_path, walk_path_at, CheckedPath, OpenLink,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -1902,10 +1902,9 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     } else {
         walk_path_at(task, a.arg2 as i64, &to_path)
             .and_then(|walked| match walked.link_at_end() {
-                Some((_, OpenLink::Fd(_))) => walked.follow(),
-                _ => Ok(walked),
+                Some((_, OpenLink::Fd(_))) => mount_point_of(walked),
+                _ => Ok(mount_table_path(walked)),
             })
-            .map(mount_table_path)
             .map_err(|errno| -errno)
     };
     let target = match target {

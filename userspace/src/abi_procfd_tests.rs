@@ -1630,6 +1630,84 @@ kernel_test_in!(
     smoke_abi_procfd_calls_by_name_ask_the_mount_of_the_file
 );
 
+/// Whether a watch by `link`, of the open file `fd`, reports a write to that.
+fn is_write_reported(fd: u64, link: &str) -> Result<bool, &'static str> {
+    const IN_MODIFY: u64 = 2;
+    const O_NONBLOCK: u64 = 0o4000;
+    let link = alloc::format!("{link}\0");
+    let watcher = new_fd(
+        call(Syscall::InotifyInit1.raw(), a0(O_NONBLOCK)),
+        "inotify_init1 failed",
+    )?;
+    let args = a2(watcher, link.as_ptr() as u64, IN_MODIFY);
+    let added = call(Syscall::InotifyAddWatch.raw(), args);
+    let args = a2(fd, c"text".as_ptr() as u64, 4);
+    let written = call(Syscall::Write.raw(), args);
+    let mut event = [0u8; 64];
+    let args = a2(watcher, event.as_mut_ptr() as u64, 64);
+    let read = call(Syscall::Read.raw(), args);
+    close(watcher);
+    Ok(matches!(added, Some(wd) if wd > 0) && written == Some(4) && read == Some(16))
+}
+
+/// The restrictions of the mount that a file was opened on hold for its link also
+/// when that mount went with its namespace, and something covers the file.
+#[cfg(feature = "container")]
+fn smoke_abi_procfd_link_keeps_the_flags_of_a_mount_that_is_gone() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    const MS_BIND: u64 = 4096;
+    with_fs(|| {
+        let unshare = || call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) == Some(0);
+        let result = (|| {
+            let read_only = unshare()
+                && crate::handlers::current_mount_namespace().is_some_and(|ns| {
+                    ns.store()
+                        .set_flags_at("/pf", narf_filesystem::mnt_flags::READONLY)
+                });
+            let fd = open("/pf/f", O_RDONLY, "open failed")?;
+            let ino = st_ino(fd);
+            let mounted = unshare()
+                && call(
+                    Syscall::Mount.raw(),
+                    a4(
+                        c"/pf/d/f".as_ptr() as u64,
+                        c"/pf/f".as_ptr() as u64,
+                        0,
+                        MS_BIND,
+                        0,
+                    ),
+                ) == Some(0);
+            let link = alloc::format!("/proc/self/fd/{fd}");
+            let done = by_name(&link);
+            let writes = opens(&link, O_RDWR);
+            let name = c"user.k".as_ptr() as u64;
+            let by_fd = call(Syscall::Fsetxattr.raw(), a4(fd, name, name, 1, 0));
+            let found = ino_at(&link);
+            close(fd);
+            if !read_only || !mounted {
+                return Err("fixture: could not cover the file");
+            }
+            if found? != ino? {
+                return Err("the link led to what is mounted over the file");
+            }
+            if done[..5] != [Some(EROFS); 5] || done[5..] != [Some(0); 5] {
+                return Err("a file of a read-only mount that is gone was changed");
+            }
+            if writes != Some(EROFS) || by_fd != Some(EROFS) {
+                return Err("a file of a read-only mount that is gone was opened for writing");
+            }
+            Ok(())
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        result
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_link_keeps_the_flags_of_a_mount_that_is_gone
+);
+
 /// What is mounted over a file that is open is not what the link leads to.
 fn smoke_abi_procfd_link_leads_below_a_later_mount() -> TestResult {
     use narf_filesystem::{bootstrap_mount_authority, registry};
@@ -1647,8 +1725,16 @@ fn smoke_abi_procfd_link_leads_below_a_later_mount() -> TestResult {
             Ok([st_ino(fd)?, inode?, ino_at(&link)?])
         })();
         let changed = by_name(&link);
+        let watched = is_write_reported(fd, &link);
+        let reset = call(Syscall::Ftruncate.raw(), a1(fd, 7)) == Some(0);
         let above = open("/pf/f", O_RDONLY, "the mounted file was not opened")?;
         let above_is = attributes(above);
+        let name = c"user.k".as_ptr() as u64;
+        let [own, others] = [fd, above].map(|fd| {
+            let args = a3(fd, name, core::ptr::null::<u8>() as u64, 0);
+            call(Syscall::Fgetxattr.raw(), args)
+        });
+        let taken = call(Syscall::Fremovexattr.raw(), a1(fd, name));
         close(above);
         let _ = registry().unmount(&mount, "/pf/f");
         let below = attributes(fd);
@@ -1658,8 +1744,15 @@ fn smoke_abi_procfd_link_leads_below_a_later_mount() -> TestResult {
         if opened != ino || described != ino {
             return Err("the link led to what is mounted over the file");
         }
-        if changed != [Some(0); 10] || below? != [0o604, ino, 7, 2000] {
+        let [mode, is, size, _] = below?;
+        if changed != [Some(0); 10] || !reset || [mode, is, size] != [0o604, ino, 7] {
             return Err("a call by the link did not reach the covered file");
+        }
+        if [own, taken] != [Some(1), Some(0)] || others != Some(ENODATA) {
+            return Err("an xattr call by descriptor did not reach the covered file");
+        }
+        if !watched? {
+            return Err("a watch by the link of a covered file missed a write");
         }
         if above_is?[0] != 0o644 {
             return Err("a call by the link changed what is mounted over the file");
