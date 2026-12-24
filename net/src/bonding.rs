@@ -542,9 +542,13 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
 
 /// `bond_dellink` / `unregister_netdevice`: the device is closed, `bond_uninit`
 /// releases every slave, then it goes. Works still pending hold the bond, find
-/// it closed and end.
+/// it closed and end. Nothing happens to a bond that is already gone.
 fn bond_destroy(bond: &Arc<BondDev>) {
     let _rtnl = rtnl_lock();
+    if bond_by_id(bond.id).is_none() {
+        // Deleted while this waited; the name may be another device's now.
+        return;
+    }
     let up = bond.dev().is_some_and(|d| d.link_up);
     if up {
         iface::set_link_state(&bond.name, false);
@@ -606,6 +610,7 @@ pub static BOND_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
 };
 
 fn bond_dellink(name: &str) -> Result<(), i32> {
+    let _rtnl = rtnl_lock();
     let bond = bond_by_name(name).ok_or(ENODEV)?;
     bond_destroy(&bond);
     Ok(())
@@ -643,8 +648,10 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 // The registry dropped the device by another way than
                 // `bond_destroy`.
                 let _rtnl = rtnl_lock();
-                bond_uninit(&bond, Some(dev));
-                proc::proc_rem_dev(&bond.name);
+                if bond_by_id(bond.id).is_some() {
+                    bond_uninit(&bond, Some(dev));
+                    proc::proc_rem_dev(&bond.name);
+                }
             }
             if let Some(bond) = bond_of_ifindex(dev.ifindex) {
                 let _rtnl = rtnl_lock();
