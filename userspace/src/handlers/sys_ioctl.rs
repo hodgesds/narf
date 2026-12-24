@@ -336,11 +336,18 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+        self.file_opened(number).map(|(file, _)| file)
+    }
+    fn file_opened(
+        &self,
+        number: i32,
+    ) -> Result<(Arc<dyn narf_filesystem::FileOps>, bool), narf_filesystem::FsError> {
         // `fget`, which does not hand out an `O_PATH` file.
         crate::fd::with_table(current_task_id(), |t| {
             let flags = t.status_flags(number as u32)?;
             let entry = t.get(number as u32)?;
-            (flags & crate::fd::O_PATH == 0).then(|| entry.ops.clone())
+            (flags & crate::fd::O_PATH == 0)
+                .then(|| (entry.ops.clone(), crate::fd::opened_for_writing(flags)))
         })
         .flatten()
         .ok_or(narf_filesystem::FsError::BadFd)

@@ -1554,6 +1554,10 @@ the backing object's lock; overlay forwards the operation to its active file.
 `write(address, bytes)`, `nonblocking()`, `file(fd)` and `process_id()` to
 device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
+`file_opened(fd) -> Result<(Arc<dyn FileOps>, bool), FsError>` is that lookup
+with whether the description is open for writing (default `false`). A loop
+device is read-only unless its node and its backing file both are, and
+`BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
