@@ -3567,7 +3567,8 @@ Linux without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
 The exporter translates the compact x86 trap register image to Linux indices:
 AX..SS at 0..11, R8..R15 at 16..23 (mask `0xff0fff`); DS/ES/FS/GS and XMM
 registers remain unsupported. Register records carry Linux's
-`PERF_SAMPLE_REGS_ABI_64` tag (2), or `ABI_32` (1) for a task in 32-bit code.
+`PERF_SAMPLE_REGS_ABI_64` tag (2), or `ABI_32` (1) for a task in 32-bit code and,
+as x86's `perf_reg_abi` goes by the user CS, for an x86 kernel thread.
 `REGS_USER` of a kernel sample are the registers the task entered the kernel
 with; a task without a user mode has `ABI_NONE` (0) and no register words.
 `REGS_INTR` are the interrupted registers, the kernel's too. An event that

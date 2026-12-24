@@ -28,9 +28,11 @@ const PAGE: u64 = 4096;
 /// reads allocated, so keep it only for a bounded number of reads.
 pub struct NofaultReader<'a> {
     space: &'a AddressSpace,
-    regions: IrqSafeSpinLockGuard<'a, RegionTable>,
-    /// Taken by the first address that no 4 KiB region covers.
+    /// Taken by the first address that no 4 KiB region covers. Before
+    /// `regions`, so that it is dropped first: dropping `regions` may unmask
+    /// interrupts, and no lock may still be held then.
     huge: Option<IrqSafeSpinLockGuard<'a, alloc::vec::Vec<HugeRegion>>>,
+    regions: IrqSafeSpinLockGuard<'a, RegionTable>,
     /// The page last read and where the direct map has it.
     page: Option<(u64, *const u8)>,
     /// The protection-key rights of the running thread, with keys enabled.
@@ -66,8 +68,8 @@ impl<'a> NofaultReader<'a> {
     fn new(space: &'a AddressSpace, regions: IrqSafeSpinLockGuard<'a, RegionTable>) -> Self {
         Self {
             space,
-            regions,
             huge: None,
+            regions,
             page: None,
             #[cfg(target_arch = "x86_64")]
             pkru: narf_arch::x86_64::pku::enabled().then(|| {

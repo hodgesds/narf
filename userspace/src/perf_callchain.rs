@@ -667,9 +667,15 @@ impl<'a> SampledContext<'a> {
             .map(|state| (self.regs_abi(), state))
     }
 
-    /// `perf_reg_abi`: that of the task's user mode.
+    /// `perf_reg_abi`: that of the task's user mode. x86 goes by the CS that
+    /// the task entered the kernel with. A kernel thread's is 0, which is not
+    /// that of 64-bit code.
     fn regs_abi(&self) -> u64 {
-        if self.user.is_some_and(is_compat) {
+        let compat = match self.user {
+            Some(user) => is_compat(user),
+            None => cfg!(target_arch = "x86_64"),
+        };
+        if compat {
             PERF_SAMPLE_REGS_ABI_32
         } else {
             PERF_SAMPLE_REGS_ABI_64
@@ -833,6 +839,12 @@ mod tests {
 
     /// Marks, exclusions and limits of the chain that an event gets.
     fn smoke_perf_callchain_parts() -> TestResult {
+        // perf_reg_abi of a kernel thread, by its CS on x86.
+        const KERNEL_THREAD_ABI: u64 = if cfg!(target_arch = "x86_64") {
+            PERF_SAMPLE_REGS_ABI_32
+        } else {
+            PERF_SAMPLE_REGS_ABI_64
+        };
         let user = user_state(0x1000, 0);
         let mut kernel = user;
         kernel.user = false;
@@ -903,6 +915,10 @@ mod tests {
             || in_user.misc() != PERF_RECORD_MISC_USER
             || in_kernel.regs_intr(&attr(0, 127, 0)).is_none()
             || kernel_thread.regs_user().is_some()
+            || !matches!(
+                kernel_thread.regs_intr(&attr(0, 127, 0)),
+                Some((KERNEL_THREAD_ABI, _))
+            )
         {
             return TestResult::Fail("the registers and the IP are not those of the right mode");
         }
