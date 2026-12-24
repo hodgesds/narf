@@ -241,14 +241,34 @@ pub struct BtListener {
 /// What a socket may want to know of the link under its channel.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BtLinkState {
-    /// The link's transmit queue has room: a send would not wait.
-    pub tx_ready: bool,
     /// `BT_SECURITY_*` level the link has (Linux `hcon->sec_level`).
     pub sec_level: u8,
     /// Encryption key length in bytes, 0 while the link is not
     /// encrypted (Linux `hcon->enc_key_size`).
     pub key_size: u8,
 }
+
+/// What a poll of a connected L2CAP or RFCOMM socket finds.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BtChannelReady {
+    /// Received data waits to be read.
+    pub readable: bool,
+    /// Less than half of the send buffer is in use (Linux
+    /// `sock_writeable`).
+    pub writable: bool,
+}
+
+/// A Bluetooth socket's `SO_SNDBUF` and `SO_RCVBUF`, as `getsockopt`
+/// reports them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BtBuffers {
+    pub snd: usize,
+    pub rcv: usize,
+}
+
+/// Both buffers of a new RFCOMM socket, in bytes: Linux's
+/// `RFCOMM_MAX_CREDITS * RFCOMM_DEFAULT_MTU * 10`.
+pub const RFCOMM_SOCKET_BUFFER: usize = 40 * 127 * 10;
 
 /// Outcome of registering a PSM for a listening L2CAP socket, or a
 /// server channel for a listening RFCOMM socket.
@@ -303,7 +323,6 @@ pub type BtPendingChannelHandler = fn(dev: u16, psm: u16, le: bool) -> bool;
 pub type BtSendChannelHandler =
     fn(dev: u16, handle: u16, cid: u16, payload: &[u8]) -> Result<usize, BtSendError>;
 pub type BtDrainChannelHandler = fn(dev: u16, handle: u16, cid: u16) -> Option<Vec<Vec<u8>>>;
-pub type BtChannelRxPendingHandler = fn(dev: u16, handle: u16, cid: u16) -> bool;
 pub type BtDisconnectChannelHandler = fn(dev: u16, handle: u16, cid: u16) -> bool;
 pub type BtTakePendingRfcommHandler = fn(dev: u16, channel: u8) -> Option<BtPendingRfcomm>;
 pub type BtPendingRfcommHandler = fn(dev: u16, channel: u8) -> bool;
@@ -311,8 +330,10 @@ pub type BtSendRfcommHandler =
     fn(dev: u16, handle: u16, cid: u16, dlci: u8, payload: &[u8]) -> Result<usize, BtSendError>;
 pub type BtDrainRfcommHandler =
     fn(dev: u16, handle: u16, cid: u16, dlci: u8) -> Option<Vec<Vec<u8>>>;
-pub type BtRfcommRxPendingHandler = fn(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool;
 pub type BtCloseRfcommHandler = fn(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool;
+pub type BtChannelReadyHandler =
+    fn(dev: u16, handle: u16, cid: u16, dlci: u8) -> Option<BtChannelReady>;
+pub type BtSetBuffersHandler = fn(dev: u16, handle: u16, cid: u16, dlci: u8, buffers: BtBuffers);
 
 static BT_REGISTER_PSM: AtomicUsize = AtomicUsize::new(0);
 static BT_UNREGISTER_PSM: AtomicUsize = AtomicUsize::new(0);
@@ -320,19 +341,18 @@ static BT_TAKE_PENDING_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static BT_PENDING_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static BT_SEND_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static BT_DRAIN_CHANNEL: AtomicUsize = AtomicUsize::new(0);
-static BT_CHANNEL_RX_PENDING: AtomicUsize = AtomicUsize::new(0);
 static BT_DISCONNECT_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static BT_TAKE_PENDING_RFCOMM: AtomicUsize = AtomicUsize::new(0);
 static BT_PENDING_RFCOMM: AtomicUsize = AtomicUsize::new(0);
 static BT_SEND_RFCOMM: AtomicUsize = AtomicUsize::new(0);
 static BT_DRAIN_RFCOMM: AtomicUsize = AtomicUsize::new(0);
-static BT_RFCOMM_RX_PENDING: AtomicUsize = AtomicUsize::new(0);
 static BT_CLOSE_RFCOMM: AtomicUsize = AtomicUsize::new(0);
+static BT_CHANNEL_READY: AtomicUsize = AtomicUsize::new(0);
+static BT_SET_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the L2CAP channel handlers (narf_bluetooth::pump).
 /// Each handler type is distinct, so a swapped argument is a
 /// compile error, not a silent misroute.
-#[allow(clippy::too_many_arguments)]
 pub fn install_bt_l2cap_handlers(
     register: BtRegisterPsmHandler,
     unregister: BtUnregisterPsmHandler,
@@ -340,7 +360,6 @@ pub fn install_bt_l2cap_handlers(
     pending: BtPendingChannelHandler,
     send: BtSendChannelHandler,
     drain: BtDrainChannelHandler,
-    rx_pending: BtChannelRxPendingHandler,
     disconnect: BtDisconnectChannelHandler,
 ) {
     BT_REGISTER_PSM.store(register as usize, Ordering::Release);
@@ -349,7 +368,6 @@ pub fn install_bt_l2cap_handlers(
     BT_PENDING_CHANNEL.store(pending as usize, Ordering::Release);
     BT_SEND_CHANNEL.store(send as usize, Ordering::Release);
     BT_DRAIN_CHANNEL.store(drain as usize, Ordering::Release);
-    BT_CHANNEL_RX_PENDING.store(rx_pending as usize, Ordering::Release);
     BT_DISCONNECT_CHANNEL.store(disconnect as usize, Ordering::Release);
 }
 
@@ -359,15 +377,21 @@ pub fn install_bt_rfcomm_handlers(
     pending: BtPendingRfcommHandler,
     send: BtSendRfcommHandler,
     drain: BtDrainRfcommHandler,
-    rx_pending: BtRfcommRxPendingHandler,
     close: BtCloseRfcommHandler,
 ) {
     BT_TAKE_PENDING_RFCOMM.store(take_pending as usize, Ordering::Release);
     BT_PENDING_RFCOMM.store(pending as usize, Ordering::Release);
     BT_SEND_RFCOMM.store(send as usize, Ordering::Release);
     BT_DRAIN_RFCOMM.store(drain as usize, Ordering::Release);
-    BT_RFCOMM_RX_PENDING.store(rx_pending as usize, Ordering::Release);
     BT_CLOSE_RFCOMM.store(close as usize, Ordering::Release);
+}
+
+/// Install what L2CAP and RFCOMM channels have in common
+/// (narf_bluetooth::pump): what a poll asks, and the buffer sizes, which
+/// SCO links take too.
+pub fn install_bt_channel_handlers(ready: BtChannelReadyHandler, set_buffers: BtSetBuffersHandler) {
+    BT_CHANNEL_READY.store(ready as usize, Ordering::Release);
+    BT_SET_BUFFERS.store(set_buffers as usize, Ordering::Release);
 }
 
 // ── L2CAP / RFCOMM outbound-connect bridge (issue #1532) ───────────
@@ -410,10 +434,6 @@ pub enum BtConnectStatus {
     /// initiator is busy with another link setup; retry after the
     /// step / link completes. Nothing was started.
     Busy,
-    /// BR/EDR only: the peer was never discovered by inquiry, so
-    /// the pump has no paging parameters for it (it never guesses
-    /// them). Discover the peer first.
-    UnknownPeer,
 }
 
 /// `sec_level` is the `BT_SECURITY_*` level the link must have before the
@@ -602,8 +622,8 @@ pub fn bt_send_channel(
     f(dev, handle, cid, payload)
 }
 
-/// Drain staged inbound SDUs for the open channel (`handle`, `cid`).
-/// `None` when no such channel exists or no stack is installed.
+/// Take staged inbound SDUs of the open channel (`handle`, `cid`): the
+/// next, or as many as the stack hands out for one read. `None` when no such channel exists or no stack is installed.
 pub fn bt_drain_channel(dev: u16, handle: u16, cid: u16) -> Option<Vec<Vec<u8>>> {
     let h = BT_DRAIN_CHANNEL.load(Ordering::Acquire);
     if h == 0 {
@@ -615,17 +635,31 @@ pub fn bt_drain_channel(dev: u16, handle: u16, cid: u16) -> Option<Vec<Vec<u8>>>
     f(dev, handle, cid)
 }
 
-/// Whether staged inbound data awaits on the open channel
-/// (`handle`, `cid`) — non-consuming peek for poll readability.
-pub fn bt_channel_rx_pending(dev: u16, handle: u16, cid: u16) -> bool {
-    let h = BT_CHANNEL_RX_PENDING.load(Ordering::Acquire);
+/// What a poll of the open channel (`handle`, `cid`), or of the DLC `dlci`
+/// on it for RFCOMM (0 for L2CAP), finds. `None` when there is no such
+/// channel, or a pump step has it just now.
+pub fn bt_channel_ready(dev: u16, handle: u16, cid: u16, dlci: u8) -> Option<BtChannelReady> {
+    let h = BT_CHANNEL_READY.load(Ordering::Acquire);
     if h == 0 {
-        return false;
+        return None;
     }
-    // SAFETY: only ever stored as `BtChannelRxPendingHandler as usize`.
-    let f: BtChannelRxPendingHandler =
-        unsafe { core::mem::transmute::<usize, BtChannelRxPendingHandler>(h) };
-    f(dev, handle, cid)
+    // SAFETY: only ever stored as `BtChannelReadyHandler as usize`.
+    let f: BtChannelReadyHandler =
+        unsafe { core::mem::transmute::<usize, BtChannelReadyHandler>(h) };
+    f(dev, handle, cid, dlci)
+}
+
+/// Give the socket on a channel, named as in [`bt_channel_ready`], the
+/// buffer sizes `buffers`. For a SCO link `handle` is its own and `cid`
+/// is 0. No-op when no stack is installed.
+pub fn bt_set_buffers(dev: u16, handle: u16, cid: u16, dlci: u8, buffers: BtBuffers) {
+    let h = BT_SET_BUFFERS.load(Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: only ever stored as `BtSetBuffersHandler as usize`.
+    let f: BtSetBuffersHandler = unsafe { core::mem::transmute::<usize, BtSetBuffersHandler>(h) };
+    f(dev, handle, cid, dlci, buffers)
 }
 
 /// Tear down the open channel (`handle`, `cid`) on controller `dev`:
@@ -700,19 +734,6 @@ pub fn bt_drain_rfcomm(dev: u16, handle: u16, cid: u16, dlci: u8) -> Option<Vec<
     f(dev, handle, cid, dlci)
 }
 
-/// Whether staged inbound data awaits on the open RFCOMM DLC
-/// (`handle`, `cid`, `dlci`) — non-consuming peek for poll.
-pub fn bt_rfcomm_rx_pending(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
-    let h = BT_RFCOMM_RX_PENDING.load(Ordering::Acquire);
-    if h == 0 {
-        return false;
-    }
-    // SAFETY: only ever stored as `BtRfcommRxPendingHandler as usize`.
-    let f: BtRfcommRxPendingHandler =
-        unsafe { core::mem::transmute::<usize, BtRfcommRxPendingHandler>(h) };
-    f(dev, handle, cid, dlci)
-}
-
 /// Close the open RFCOMM DLC (`handle`, `cid`, `dlci`) on controller
 /// `dev`: send the peer a DISC and forget the DLC. The L2CAP
 /// channel (shared mux) survives. `false` when no stack is installed
@@ -753,9 +774,6 @@ pub enum BtScoConnectResult {
     /// A pump step currently owns the core, or another SCO setup is
     /// already in flight on this controller; retry after the step.
     Busy,
-    /// The peer cannot be paged: it was never discovered, so the
-    /// pump holds no paging parameters for it (never guessed).
-    UnknownPeer,
     /// A SCO link (or setup) to this peer already exists and belongs
     /// to another socket (Linux `sco_chan_add` EBUSY).
     AlreadyConnected,
@@ -1135,13 +1153,13 @@ static PROVIDER_SLOTS: [&AtomicUsize; 42] = [
     &BT_PENDING_CHANNEL,
     &BT_SEND_CHANNEL,
     &BT_DRAIN_CHANNEL,
-    &BT_CHANNEL_RX_PENDING,
+    &BT_CHANNEL_READY,
     &BT_DISCONNECT_CHANNEL,
     &BT_TAKE_PENDING_RFCOMM,
     &BT_PENDING_RFCOMM,
     &BT_SEND_RFCOMM,
     &BT_DRAIN_RFCOMM,
-    &BT_RFCOMM_RX_PENDING,
+    &BT_SET_BUFFERS,
     &BT_CLOSE_RFCOMM,
     &BT_CONNECT,
     &BT_CONNECT_READY,

@@ -3350,6 +3350,75 @@ kernel_test_in!(
     smoke_abi_af_xdp_umem_is_memory_the_caller_may_write
 );
 
+/// `xdp_umem_account_pages`: the pages of a UMEM count for the caller's user.
+/// -ENOBUFS if they are more than `RLIMIT_MEMLOCK` lets it have, which charges
+/// nothing. They are given back with the socket, and `CAP_IPC_LOCK` is charged
+/// nothing.
+fn smoke_abi_af_xdp_umem_counts_against_memlock() -> TestResult {
+    const SOL_XDP: u64 = 283;
+    const XDP_UMEM_REG: u64 = 4;
+    const RLIMIT_MEMLOCK: usize = 8;
+    const CAP_IPC_LOCK_BIT: u64 = 1 << 14;
+    const PAGE: u64 = 4096;
+    /// A user that nothing else locks memory for.
+    const UID: u32 = 990_211;
+    // Without an address the UMEM is the kernel's memory alone.
+    fn register(fd: u64, pages: u64) -> Option<i64> {
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&(pages * PAGE).to_ne_bytes());
+        reg[16..20].copy_from_slice(&2048u32.to_ne_bytes());
+        setsockopt(fd, SOL_XDP, XDP_UMEM_REG, &reg)
+    }
+    let run = || {
+        crate::handlers::__test_set_caps(
+            FAKE_TASK,
+            u64::MAX & !CAP_IPC_LOCK_BIT,
+            u64::MAX & !CAP_IPC_LOCK_BIT,
+        );
+        if !crate::handlers::__test_set_rlimit(FAKE_TASK, RLIMIT_MEMLOCK, 3 * PAGE, 3 * PAGE) {
+            return Err("RLIMIT_MEMLOCK could not be set");
+        }
+        let user = crate::locked_vm::UserStruct::of(UID);
+        let (first, second) = (open(44, SOCK_RAW, 0)?, open(44, SOCK_RAW, 0)?);
+        expect(
+            register(first, 2) == Some(0) && user.locked_vm() == 2,
+            "a UMEM within RLIMIT_MEMLOCK",
+        )?;
+        expect(
+            register(second, 2) == Some(ENOBUFS) && user.locked_vm() == 2,
+            "a UMEM past RLIMIT_MEMLOCK is ENOBUFS and charges nothing",
+        )?;
+        close(first);
+        expect(
+            user.locked_vm() == 0,
+            "a closed socket gives its pages back",
+        )?;
+        expect(
+            register(second, 3) == Some(0) && user.locked_vm() == 3,
+            "a UMEM of all of RLIMIT_MEMLOCK",
+        )?;
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let third = open(44, SOCK_RAW, 0)?;
+        expect(
+            register(third, 4) == Some(0) && user.locked_vm() == 3,
+            "CAP_IPC_LOCK is not limited and not charged",
+        )?;
+        close(second);
+        close(third);
+        expect(
+            user.locked_vm() == 0,
+            "the last socket gives its pages back",
+        )
+    };
+    with_setup(|| {
+        crate::cred::update(FAKE_TASK, |cred| cred.ids.uid = UID);
+        let result = run();
+        crate::cred::update(FAKE_TASK, |cred| cred.ids.uid = 0);
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_af_xdp_umem_counts_against_memlock);
+
 /// A `BPF_PROG_TYPE_SOCKET_FILTER` program in NARF's socket-filter context
 /// (word 2 is `__sk_buff.protocol`): keep 20 bytes of IPv4, drop the rest.
 fn ip_snap20_socket_filter() -> [u8; 48] {

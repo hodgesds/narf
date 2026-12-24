@@ -376,12 +376,12 @@ fn nvme1_pm() -> Option<super::NvmePm> {
 
 /// System suspend/resume round-trip on QEMU's nvme1 (#926, replacing
 /// `smoke_nvme_suspend_is_refused`): suspend quiesces and tears the
-/// controller down — I/O is refused while it is down, not served by
-/// stale queues — resume re-initialises it, and the first command
-/// afterwards lands: the block written and flushed before suspend
-/// reads back intact on the rebuilt queues, and the datapath (write +
-/// Flush) is fully alive again. A rollback resume is a no-op, and a
-/// second full cycle works.
+/// controller down — I/O of a caller that cannot sleep, as this one, is
+/// refused while it is down, not served by stale queues — resume
+/// re-initialises it, and the first command afterwards lands: the block
+/// written and flushed before suspend reads back intact on the rebuilt
+/// queues, and the datapath (write + Flush) is fully alive again. A
+/// rollback resume is a no-op, and a second full cycle works.
 fn smoke_nvme_suspend_resume_qemu() -> TestResult {
     use narf_power::device_pm::DevicePmOps;
     if super::controller_count() < 2 {
@@ -455,6 +455,200 @@ fn smoke_nvme_suspend_resume_qemu() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/nvme/flush", smoke_nvme_suspend_resume_qemu);
+
+/// Counts its wakes.
+struct WakeCount(core::sync::atomic::AtomicUsize);
+
+impl alloc::task::Wake for WakeCount {
+    fn wake(self: alloc::sync::Arc<Self>) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A read of block 0 of nvme1n1, on the queue the filesystems use.
+fn nvme1_read(
+    cap: &narf_capabilities::Cap<narf_io::DmaBuffer, narf_capabilities::Read>,
+) -> narf_block::BoxedCompletion {
+    use narf_block::BlockQueue;
+    let queue = super::req::NvmeQueue {
+        instance: 1,
+        nsid: 1,
+    };
+    queue.submit(narf_block::BlockRequest {
+        op: narf_block::BlockOp::Read,
+        lba: 0,
+        blocks: 1,
+        buffer: *cap,
+        qos: narf_block::QosHint::Latency,
+        user_tag: 0,
+    })
+}
+
+/// Whether one poll leaves `fut` waiting.
+fn is_pending<F: core::future::Future + ?Sized>(
+    fut: core::pin::Pin<&mut F>,
+    cx: &mut core::task::Context<'_>,
+) -> bool {
+    fut.poll(cx).is_pending()
+}
+
+/// `nvme_quiesce_io_queues` .. `nvme_unquiesce_io_queues`: a request that
+/// comes while the controller is suspended waits, asleep, and is served after
+/// the resume. One by the task that runs the transition fails at once, since
+/// the resume waits for that task. When the resume fails the waiting request
+/// fails too, and a later resume that works serves I/O again.
+fn smoke_nvme_requests_wait_for_the_resume() -> TestResult {
+    use core::sync::atomic::Ordering::SeqCst;
+    use core::task::{Context, Waker};
+    use narf_block::BlockQueue;
+    use narf_power::device_pm::{DevicePmOps, TransitionTask};
+    if super::controller_count() < 2 {
+        return TestResult::Skip("needs the kernel-test NVMe controllers");
+    }
+    let (Some(pm), Some(slot)) = (nvme1_pm(), super::slot_of(1)) else {
+        return TestResult::Fail("nvme1 is not there");
+    };
+    let Ok(buffer) = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0) else {
+        return TestResult::Fail("alloc_coherent failed");
+    };
+    let owner = narf_io::register_with_cap(buffer);
+    let Ok(cap) = owner.derive::<narf_capabilities::Read>() else {
+        narf_io::unregister(owner);
+        return TestResult::Fail("could not derive a buffer cap");
+    };
+    let queue = super::req::NvmeQueue {
+        instance: 1,
+        nsid: 1,
+    };
+    let wakes = alloc::sync::Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let limits = queue.limits();
+
+    if pm.suspend().is_err() {
+        narf_io::unregister(owner);
+        return TestResult::Fail("NVMe suspend failed on a healthy controller");
+    }
+    // Nothing returns before the last resume below.
+    let same_limits = queue.limits() == limits;
+    let mut lost = nvme1_read(&cap);
+    let mut kept = nvme1_read(&cap);
+    let lost_waits = is_pending(lost.as_mut(), &mut cx);
+    let mut own = nvme1_read(&cap);
+    let transition = TransitionTask::enter();
+    let refused = poll_ready(own.as_mut()).map(|c| c.result.is_err());
+    drop(transition);
+    let asleep = wakes.0.load(SeqCst) == 0;
+    // A resume that never gets the gate fails.
+    let failed = super::resume_slot(slot, &pm.cap, 1, &mut |_, _| false);
+    let woken_to_fail = wakes.0.swap(0, SeqCst) == 1;
+    let lost = poll_ready(lost.as_mut()).map(|c| c.result.is_err());
+    // The next suspend finds it suspended still, and nothing to resume it is
+    // promised: requests go on failing.
+    let again = pm.suspend();
+    let fails = poll_ready(kept.as_mut()).map(|c| c.result.is_err());
+    let resumed = pm.resume();
+
+    // Once more, with a resume that works.
+    let suspended = pm.suspend();
+    let mut kept = nvme1_read(&cap);
+    let kept_waits = is_pending(kept.as_mut(), &mut cx);
+    let resumed_again = pm.resume();
+    let woken = wakes.0.load(SeqCst) == 1;
+    // Its command ends by an interrupt or by its own timeout.
+    let served = kept_waits
+        && suspended.is_ok()
+        && resumed_again.is_ok()
+        && narf_scheduler::block_on(kept).result.is_ok();
+    narf_io::unregister(owner);
+
+    if !same_limits {
+        return TestResult::Fail("the queue's limits changed with the suspend");
+    }
+    if !lost_waits || !asleep {
+        return TestResult::Fail("a request to a suspended controller must wait for its resume");
+    }
+    if refused != Some(true) {
+        return TestResult::Fail("the transition's own request must fail, not wait");
+    }
+    if failed != super::SlotResume::Busy || !woken_to_fail || lost != Some(true) {
+        return TestResult::Fail("a failed resume must fail the requests that waited for it");
+    }
+    if again.is_err() || fails != Some(true) || resumed.is_err() {
+        return TestResult::Fail("a controller that did not resume must fail requests");
+    }
+    if !woken || !served {
+        return TestResult::Fail("a waiting request must be served after the resume");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/nvme/flush",
+    smoke_nvme_requests_wait_for_the_resume
+);
+
+/// A resume that finds another controller in the slot fails, and withdraws
+/// the slot with its disk, its partitions and its device nodes: nothing of
+/// the old disk is left that a re-probe under the same instance could turn
+/// into a name for the new one. The re-probe then brings the disk back.
+fn smoke_nvme_resume_withdraws_a_foreign_controller() -> TestResult {
+    use narf_bus::{bootstrap_registry_authority, claim_device_cap};
+    use narf_power::device_pm::DevicePmOps;
+    if super::controller_count() < 2 {
+        return TestResult::Skip("needs the kernel-test NVMe controllers");
+    }
+    let (Some(pm), Some(slot)) = (nvme1_pm(), super::slot_of(1)) else {
+        return TestResult::Fail("nvme1 is not there");
+    };
+    let Some(Some(dev)) = super::with_controller_at(1, |c| c.bus_device()) else {
+        return TestResult::Fail("nvme1 has no bus device");
+    };
+    if narf_block::find_block_device("nvme1n1").is_none() {
+        return TestResult::Fail("nvme1n1 not registered");
+    }
+    if pm.suspend().is_err() {
+        return TestResult::Fail("NVMe suspend failed on a healthy controller");
+    }
+    // The controller that answers has another serial than the one suspended.
+    let changed = super::controller_at(1)
+        .and_then(|mut ctrl| {
+            let snapshot = ctrl.suspend_snapshot.as_mut()?;
+            snapshot.identify.sn[0] ^= 1;
+            Some(())
+        })
+        .is_some();
+    let refused = pm.resume().is_err();
+    let removed = slot.removed.load(core::sync::atomic::Ordering::Acquire);
+    let left = narf_block::block_devices()
+        .iter()
+        .any(|entry| entry.name.starts_with("nvme1n"));
+    let mut sector = [0u8; 512];
+    let block = super::NvmeNamespaceBlock::new(1, 1);
+    let read = narf_block::BlockDeviceSync::read(&block, 0, 1, &mut sector);
+
+    // Bring it back before any verdict: later tests use the disk.
+    let authority = bootstrap_registry_authority();
+    let Ok((_h, cap)) = claim_device_cap(&authority, dev.addr) else {
+        return TestResult::Fail("claim_device_cap(nvme1) failed after the resume");
+    };
+    if super::probe(dev, cap).is_err() {
+        return TestResult::Fail("re-probe of nvme1 failed");
+    }
+    if !changed || !refused || !removed {
+        return TestResult::Fail("a foreign controller must fail the resume and lose the slot");
+    }
+    if left || read != Err(narf_block::BlockIoError::DeviceRemoved) {
+        return TestResult::Fail("the old disk is still published after a foreign resume");
+    }
+    match narf_block::find_block_device("nvme1n1") {
+        Some(disk) if disk.read(0, 1, &mut sector).is_ok() => TestResult::Pass,
+        _ => TestResult::Fail("nvme1n1 not back after the re-probe"),
+    }
+}
+kernel_test_in!(
+    "drivers/nvme/flush",
+    smoke_nvme_resume_withdraws_a_foreign_controller
+);
 
 /// Suspend drains the in-flight command before quiescing: with nvme1's
 /// request gate held (a command mid-flight), a wait that never sees

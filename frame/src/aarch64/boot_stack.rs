@@ -50,6 +50,26 @@ pub fn usage() -> Usage {
     scan(guard, bottom, top, word)
 }
 
+/// Record the stack for walks of this CPU's frames: the boot CPU's executor
+/// stays on it. Call on the boot CPU.
+pub fn register() {
+    unsafe extern "C" {
+        static __boot_stack_bounds: [u64; 3];
+    }
+    // SAFETY: as in [`usage`].
+    let [_, bottom, top] = unsafe { core::ptr::addr_of!(__boot_stack_bounds).read() };
+    // `boot.S` runs Rust on the stack's address in the linear map.
+    let virt = |link_phys: u64| {
+        PhysAddr::new(narf_memory::kaslr::image_link_phys(link_phys)).kernel_ptr::<u8>() as u64
+    };
+    narf_memory::kstack::set_cpu_stack(
+        narf_memory::kstack::CpuStack::Executor,
+        0,
+        virt(bottom),
+        virt(top),
+    );
+}
+
 /// Pure paint scan behind [`usage`] (#4036): given the guard/stack
 /// bounds and a word reader, compute high-water use and guard
 /// damage. Split out so the audit logic is fixture-testable

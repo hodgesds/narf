@@ -1693,9 +1693,10 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
     /// Generate the file's content at this moment.
     fn read(&self) -> Vec<u8>;
 
-    /// Bind a network table to the calling thread (`None`) or to an outer
-    /// PID/TID. Tables that implement this are also visible under that task's
-    /// `net/` directory. Each open keeps its selected network namespace.
+    /// Bind a network table or a `net.*` sysctl to the calling thread
+    /// (`None`) or to an outer PID/TID. Tables that implement this are also
+    /// visible under that task's `net/` directory. A lookup binds the file, so
+    /// each open keeps its selected network namespace.
     fn net_view(&self, _outer_id: Option<u64>) -> Option<Arc<dyn ProcFile>> {
         None
     }
@@ -1727,10 +1728,27 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         Err(FsError::ReadOnly)
     }
 
+    /// [`Self::write`] at a place in the file, which most files take no notice
+    /// of.
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        self.write(buf)
+    }
+
+    /// See [`FileOps::owners`]. Host root owns a proc file unless it belongs to
+    /// a namespace.
+    fn owners(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// See [`FileOps::grants_owner_mode`].
+    fn grants_owner_mode(&self) -> bool {
+        false
+    }
+
     /// The file's permission bits, as reported by `stat(2)` and therefore as
     /// the DAC check on `open(2)` sees them.
     ///
-    /// Proc files are root-owned (`FileOps::owners` defaults to `(0, 0)`), so
+    /// Most proc files are root-owned ([`Self::owners`]), so
     /// these bits are what decides whether an unprivileged task may write
     /// one. The default mirrors Linux: 0444 read-only, 0644 writable — NOT
     /// 0666, which would grant every task write access through the `other`
@@ -2061,10 +2079,16 @@ impl FileOps for ProcDynFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move { self.file.read_at(offset, buf) })
     }
-    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+    fn owners(&self) -> (u32, u32) {
+        self.file.owners()
+    }
+    fn grants_owner_mode(&self) -> bool {
+        self.file.grants_owner_mode()
+    }
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         let writable = self.file.writable();
         let result = if writable {
-            self.file.write(buf)
+            self.file.write_at(offset, buf)
         } else {
             Err(FsError::ReadOnly)
         };
@@ -3520,11 +3544,7 @@ impl DirOps for ProcDynamicDir {
         match lookup_registry(&path) {
             Some(ProcNodeSnapshot::File(file)) if !in_callers_net(file.as_ref()) => None,
             Some(ProcNodeSnapshot::File(file)) => {
-                let file = if self.path_components.as_slice() == ["net"] {
-                    file.net_view(None).unwrap_or(file)
-                } else {
-                    file
-                };
+                let file = file.net_view(None).unwrap_or(file);
                 Some(Arc::new(ProcDynFile { file, ino }))
             }
             Some(ProcNodeSnapshot::Dir(_)) => Some(Arc::new(ProcDirMarker::new(ino))),

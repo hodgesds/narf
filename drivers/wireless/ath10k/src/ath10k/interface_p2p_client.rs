@@ -284,6 +284,7 @@ impl Native {
             if station.prepared_peer().is_some() {
                 station.disconnect_station().await?;
             }
+            station.release_station().await?;
         }
         let mut radio = self.radio.lock().await;
         validate()?;
@@ -343,12 +344,20 @@ async fn serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, deli
             let _ = device.flush_management().await;
             let _ = device.apply_power_save().await;
         }
-        if !matches!(device.cleanup_failed_scan().await, Ok(false)) {
-            // Failed station or scan cleanup, or a stopped scan that leaves
-            // the radio failed: whole-radio recovery retires this netdev
-            // with the generation.
-            super::super::pci::scan_cleanup_failed(device.radio.clone());
-            break;
+        match device.cleanup_worker_step().await {
+            Ok(false) => {}
+            // The loop starts with these.
+            _ if device.retired.load(Ordering::Acquire)
+                || device.deleting.load(Ordering::Acquire) =>
+            {
+                continue
+            }
+            // Station or scan cleanup that firmware did not confirm:
+            // whole-radio recovery retires this netdev with the generation.
+            _ => {
+                super::super::pci::scan_cleanup_failed(device.radio.clone());
+                break;
+            }
         }
         if progressed {
             narf_scheduler::yield_now().await;

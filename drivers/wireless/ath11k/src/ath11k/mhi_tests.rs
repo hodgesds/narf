@@ -554,6 +554,9 @@ impl MhiBus for FakeMhi {
     fn irqs_pending(&self) -> bool {
         self.d.borrow().irqs != 0
     }
+    fn intvec_pending(&self) -> bool {
+        self.d.borrow().irqs & 1 != 0
+    }
     fn hif_power(&self, step: HifPower) {
         let d = &mut *self.d.borrow_mut();
         d.hif.push(step);
@@ -2589,6 +2592,256 @@ kernel_test_in!(
     smoke_mhi_sys_error_without_rddm_image
 );
 
+// ── no MHI register reads while the device may sleep ─────────────
+
+const SYSERR_STATUS: u32 = (0xff << 8) | MHISTATUS_SYSERR_MASK;
+
+/// The registers read since `ops()[from]`.
+fn reads(h: &Host, from: usize) -> Vec<u32> {
+    h.bus.ops()[from..]
+        .iter()
+        .filter_map(|op| match *op {
+            Op::R(offset, _) => Some(offset),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The device goes idle: M1, then the host lets it enter M2.
+fn enter_m2(h: &mut Host) -> bool {
+    h.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::M1.0));
+    h.service();
+    set_mhistate(h, MhiState::M2);
+    h.pm_state == pm::M2
+}
+
+/// Linux reads MHISTATUS and the EE only in `mhi_intvec_threaded_handler`,
+/// for a taken interrupt ("MHI register reading in M2 causes system hang",
+/// ath11k_pci_start). The periodic service must leave them alone in M2 and
+/// still find what the device writes to the rings in host memory; a taken
+/// `irq[0]` must still read them, so that a crash is noticed.
+fn smoke_mhi_periodic_service_reads_no_register_in_m2() -> TestResult {
+    const INTVEC_READS: [u32; 2] = [MHISTATUS, BHI + BHI_EXECENV];
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    check!(enter_m2(&mut h), "host in M2");
+    let n = h.bus.ops().len();
+    for _ in 0..20 {
+        h.service();
+        h.poll();
+        run(h.wait_and_poll(10));
+    }
+    check!(
+        reads(&h, n).is_empty(),
+        "periodic service read an MHI register in M2"
+    );
+    // An event-ring interrupt concerns host memory only.
+    check!(h.bus.send_dl(21, b"dl in m2", ccs::EOT), "DL buffer posted");
+    check!(h.irqs_pending(), "event-ring MSI pending");
+    h.service();
+    check!(
+        h.take_dl().map(|p| p.data) == Some(b"dl in m2".to_vec()),
+        "DL packet delivered in M2"
+    );
+    check!(
+        reads(&h, n).is_empty(),
+        "an event-ring interrupt read an MHI register"
+    );
+    // irq[0] without an error: one look at MHISTATUS and the EE.
+    let mhistatus = FakeMhi::reg(&h.bus.d.borrow(), MHISTATUS);
+    raise_intvec(&h, mhistatus, MhiEe::AMSS);
+    h.service();
+    check!(
+        reads(&h, n) == INTVEC_READS,
+        "a taken irq[0] reads MHISTATUS and the EE"
+    );
+    check!(
+        h.pm_state == pm::M2 && h.take_reset_request().is_none(),
+        "no error reported: nothing changes"
+    );
+
+    // A crash in M2: SYS_ERR, then RDDM, each with its own interrupt.
+    let n = h.bus.ops().len();
+    raise_intvec(&h, SYSERR_STATUS, MhiEe::AMSS);
+    h.service();
+    check!(reads(&h, n) == INTVEC_READS, "SYS_ERR interrupt read");
+    check!(h.pm_state == pm::SYS_ERR_DETECT, "SYS_ERR noticed in M2");
+    let n = h.bus.ops().len();
+    h.service();
+    check!(reads(&h, n).is_empty(), "no read without a new interrupt");
+    raise_intvec(&h, SYSERR_STATUS, MhiEe::RDDM);
+    h.service();
+    check!(
+        h.take_reset_request() == Some(MhiNotify::EeRddm) && h.ee == MhiEe::RDDM,
+        "RDDM entry asks for the reset"
+    );
+
+    // Lost event-ring interrupts: the poll still finds the state change and
+    // the RDDM event.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    check!(enter_m2(&mut h), "host in M2");
+    let n = h.bus.ops().len();
+    h.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::M0.0));
+    h.bus.d.borrow_mut().irqs = 0;
+    h.service();
+    check!(h.pm_state == pm::M0, "M0 event found without its interrupt");
+    h.bus.post_ctrl(MhiRingElement::ee_event(MhiEe::RDDM.0));
+    h.bus.d.borrow_mut().irqs = 0;
+    h.service();
+    check!(
+        h.take_reset_request() == Some(MhiNotify::EeRddm),
+        "RDDM event found without its interrupt"
+    );
+    // A SYS_ERR state change: the event says it all (mhi_process_ctrl_ev_ring).
+    let mut h2 = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    let n2 = h2.bus.ops().len();
+    h2.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::SYS_ERR.0));
+    h2.service();
+    check!(
+        h2.pm_state == pm::SYS_ERR_DETECT && h2.failure.is_none(),
+        "SYS_ERR event noticed"
+    );
+    check!(
+        reads(&h, n).is_empty() && reads(&h2, n2).is_empty(),
+        "ring events need no register read"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_periodic_service_reads_no_register_in_m2
+);
+
+/// `__mhi_device_get_sync` (pm.c): DEV_WAKE, then sleep until the M0 state
+/// change or an error state. Neither the controller's own wait nor the
+/// register accessors' may poll the sleeping device.
+fn smoke_mhi_wake_from_m2_completes_on_the_m0_event() -> TestResult {
+    // The controller itself: a channel start from M2.
+    let (mut h, r) = boot(
+        Behaviour::default(),
+        firmware(ATH11K_SBL_SIZE + 4096, false),
+    );
+    check!(r.is_ok(), "boot");
+    check!(enter_m2(&mut h), "host in M2");
+    h.bus.d.borrow_mut().wake_exits_m2 = true;
+    let n = h.bus.ops().len();
+    check!(
+        run(h.prepare_for_transfer("IPCR")).is_ok(),
+        "channels start from M2"
+    );
+    check!(h.pm_state == pm::M0, "the M0 event woke the host");
+    check!(
+        reads(&h, n).is_empty(),
+        "the controller's wake read a register"
+    );
+    check!(h.dev_wake_count() == 0, "votes released");
+
+    // An accessor outside the controller, with the event arriving late.
+    check!(enter_m2(&mut h), "host in M2 again");
+    h.bus.d.borrow_mut().wake_exits_m2 = false;
+    let wake = h.dev_wake_handle();
+    let waited = core::cell::Cell::new(0u32);
+    let n = h.bus.ops().len();
+    let r = wake.device_get_sync(&h.bus, |ms| {
+        waited.set(waited.get() + ms);
+        if waited.get() == 5 {
+            h.bus
+                .post_ctrl(MhiRingElement::state_change_event(MhiState::M0.0));
+        }
+    });
+    check!(
+        r.is_ok() && waited.get() == 5,
+        "the wait ends with the M0 event"
+    );
+    check!(
+        reads(&h, n).is_empty(),
+        "the accessor's wake read a register"
+    );
+    check!(h.dev_wake_count() == 1, "vote held for the access");
+    wake.device_put(&h.bus);
+    h.service();
+    check!(
+        h.pm_state == pm::M0,
+        "the controller still processes the event"
+    );
+
+    // A crash ends the wait: a SYS_ERR event on the ring.
+    check!(enter_m2(&mut h), "host in M2 for the crash");
+    h.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::SYS_ERR.0));
+    waited.set(0);
+    let delay = |ms: u32| waited.set(waited.get() + ms);
+    let n = h.bus.ops().len();
+    let r = wake.device_get_sync(&h.bus, delay);
+    check!(
+        matches!(r, Err(e) if e.errno == errno::EIO) && waited.get() == 0,
+        "a SYS_ERR event fails the wake at once"
+    );
+    check!(reads(&h, n).is_empty(), "the event needs no register read");
+    check!(h.dev_wake_count() == 0, "failed wake leaves no vote");
+    h.service();
+    check!(h.pm_state == pm::SYS_ERR_DETECT, "SYS_ERR processed");
+
+    // The same with only irq[0] raised: read once, left for the controller.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    check!(enter_m2(&mut h), "host in M2 for the irq[0] crash");
+    let wake = h.dev_wake_handle();
+    raise_intvec(&h, SYSERR_STATUS, MhiEe::RDDM);
+    waited.set(0);
+    let n = h.bus.ops().len();
+    let r = wake.device_get_sync(&h.bus, delay);
+    check!(
+        matches!(r, Err(e) if e.errno == errno::EIO) && waited.get() == 0,
+        "a pending SYS_ERR interrupt fails the wake at once"
+    );
+    check!(reads(&h, n) == [MHISTATUS], "MHISTATUS read once");
+    check!(h.irqs_pending(), "the interrupt stays for the controller");
+    h.service();
+    check!(
+        h.take_reset_request() == Some(MhiNotify::EeRddm),
+        "the crash is handled"
+    );
+    // The interrupt is consumed and no M0 will come. The recovery wakes the
+    // device before it powers it down, and must not wait there.
+    check!(
+        h.pm_state == pm::SYS_ERR_DETECT,
+        "SYS_ERR with the EE already RDDM enters SYS_ERR_DETECT"
+    );
+    check!(!h.irqs_pending(), "no interrupt left to end a wait");
+    let r = wake.device_get_sync(&h.bus, delay);
+    check!(
+        matches!(r, Err(e) if e.errno == errno::EIO) && waited.get() == 0,
+        "a wake after the crash fails at once"
+    );
+
+    // Powered down: the ring view is withdrawn and the wake fails at once.
+    run(h.power_down());
+    waited.set(0);
+    check!(
+        wake.device_get_sync(&h.bus, delay).is_err() && waited.get() == 0,
+        "no wake after power-down"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_wake_from_m2_completes_on_the_m0_event
+);
+
 // ── ath11k register access wake (ath11k_pcic_read32 / write32) ────
 
 /// The fake device's MHISTATUS with MHISTATE = `state`, READY kept.
@@ -2632,7 +2885,7 @@ fn smoke_ath11k_pcic_access_wakes_device_above_always_off() -> TestResult {
     let delays = core::cell::Cell::new(0u32);
     let delay = |ms: u32| delays.set(delays.get() + ms);
 
-    // Below 0xFE0 after INIT_DONE: no doorbell, no MHISTATUS read.
+    // Below 0xFE0 after INIT_DONE: no doorbell.
     let rung = h.bus.d.borrow().wake_writes.len();
     let n = h.bus.ops().len();
     let _ = pcic_access(true, Some(&*wake), 0xfdc, &h.bus, delay, || {
@@ -2671,12 +2924,11 @@ fn smoke_ath11k_pcic_access_wakes_device_above_always_off() -> TestResult {
         ops == [
             Op::W(wake_db + 4, 0),
             Op::W(wake_db, 1),
-            Op::R(MHISTATUS, m0),
             Op::W(0xfe0, 0x55),
             Op::W(wake_db + 4, 0),
             Op::W(wake_db, 0),
         ],
-        "M2: DEV_WAKE 1, device in M0, access, DEV_WAKE 0"
+        "M2: DEV_WAKE 1, the M0 event seen without a register read, access, DEV_WAKE 0"
     );
     check!(delays.get() == 0, "the device answered at once");
     check!(
@@ -2714,7 +2966,12 @@ fn smoke_ath11k_pcic_access_wakes_device_above_always_off() -> TestResult {
     set_mhistate(&h, MhiState::M2);
     h.bus.d.borrow_mut().wake_exits_m2 = false;
     delays.set(0);
+    let n = h.bus.ops().len();
     let r = wake.device_get_sync(&h.bus, delay);
+    check!(
+        reads(&h, n).is_empty(),
+        "the wait reads no register of a sleeping device"
+    );
     check!(
         matches!(
             r,

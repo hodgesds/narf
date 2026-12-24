@@ -32,17 +32,19 @@
 //!   on the transport's interrupt signal or the polling backstop.
 //!
 //! - **recovery** — the built-in automatic recovery (`pci.rs`, `restart.rs`)
-//!   runs unchanged: a firmware crash or a closed station retires the
-//!   generation ([`retire`]) and boots a fresh-ROM one, bounded by
+//!   runs unchanged: a firmware crash, or a station whose end firmware did not
+//!   confirm, retires the generation ([`retire`]) and boots a fresh-ROM one, bounded by
 //!   `restart::Budget`. The netdev, its `WIFI` session and wiphy outlive the
 //!   generation (mac80211 `ieee80211_restart_hw` keeps the netdev too): the
 //!   next generation's [`wait_publish`] rebinds them, and replays the
 //!   retained association like the built-in `replay_retained`
 //!   (`ieee80211_sta_restart` + wpa_supplicant reconnecting).
 //!
-//! As built in, a disconnect or an abandoned association closes the
-//! retained radio owner (`Radio::disconnect_station`); a later association
-//! needs a fresh generation, which the worker then requests.
+//! As built in, a disconnect, a lost link or an abandoned association closes
+//! the netdev until firmware confirmed the end of the peer and its vdev
+//! (`Radio::release_station`); the same radio then takes the next
+//! association. Only without that proof does the worker request a fresh
+//! generation.
 //!
 //! - **system PM** — `narf_register_device_pm` (`pci_kabi.rs`) delivers
 //!   suspend/resume: the cold, non-WoW cycle (`pci::suspend` retires
@@ -57,6 +59,7 @@
 //! control (the awake default is still submitted) and the userspace SME.
 //! The regulatory domain is the kernel's live one (`platform::reg`).
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -161,6 +164,11 @@ pub(super) struct ModuleNetdev {
     up: AtomicBool,
     /// Data faults close the netdev, as the built-in `close`.
     closed: AtomicBool,
+    /// Counts `reopen`, as the built-in `epoch`: what began before a teardown
+    /// has no part in the association after it.
+    epoch: IrqSafeSpinLock<u64>,
+    /// A lost link's network is still retained: the worker joins it again.
+    rejoin: AtomicBool,
     /// This generation was retired for recovery (`retire`).
     dead: AtomicBool,
     /// An association is being set up (refuses a second one).
@@ -298,15 +306,16 @@ fn bss_info(b: wmi_runtime::ScanBss) -> BssInfo {
 }
 
 /// Closes the netdev if an attempt is abandoned half way (the built-in
-/// `Attempt`).
+/// `StationAttempt`).
 struct Attempt<'a> {
     device: &'a ModuleNetdev,
+    epoch: u64,
     armed: bool,
 }
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.device.close();
+            self.device.close_since(self.epoch);
         }
     }
 }
@@ -388,6 +397,23 @@ impl ModuleNetdev {
         self.signal.raise();
     }
 
+    fn epoch(&self) -> u64 {
+        *self.epoch.lock()
+    }
+
+    /// `close`, unless the radio was opened again since `epoch`.
+    fn close_since(&self, epoch: u64) {
+        {
+            let current = self.epoch.lock();
+            if *current != epoch {
+                return;
+            }
+            self.closed.store(true, Ordering::Release);
+        }
+        self.publish_link(None, (wifi::REASON_UNSPECIFIED, true));
+        self.signal.raise();
+    }
+
     /// The built-in `Device::scan_frequencies`, station subset.
     fn scan_frequencies(
         &self,
@@ -448,12 +474,18 @@ impl ModuleNetdev {
         &self,
         mut request: ScanRequest,
     ) -> Result<Vec<(BssInfo, Vec<u8>)>, WirelessError> {
+        let epoch = self.epoch();
         if self.stopped() {
             return Err(WirelessError::HardwareError);
         }
         let (mut frequencies, implicit) = self.scan_frequencies(&mut request)?;
         let mut radio = self.radio.lock().await;
-        if radio.roc_active() || (radio.prepared_peer().is_some() && radio.station_link().is_none())
+        if self.stopped() {
+            return Err(WirelessError::HardwareError);
+        }
+        if radio.roc_active()
+            || self.epoch() != epoch
+            || (radio.prepared_peer().is_some() && radio.station_link().is_none())
         {
             return Err(WirelessError::Busy);
         }
@@ -484,10 +516,11 @@ impl ModuleNetdev {
         };
         let mut attempt = Attempt {
             device: self,
+            epoch,
             armed: true,
         };
         let current = || {
-            if self.dead.load(Ordering::Acquire) {
+            if self.stopped() || self.epoch() != epoch {
                 return Err(Error::Failed);
             }
             current_domain()
@@ -545,23 +578,30 @@ impl ModuleNetdev {
     /// reconnect profile: coexistence preflight, peer preparation, Open /
     /// WPA2-PSK / WPA3-SAE association, then the data owner (in-driver
     /// 4-way handshake for RSN) and carrier.
-    pub(super) async fn associate(&self, request: AssociateRequest) -> Result<(), WirelessError> {
+    /// `epoch`: the radio's when this join was asked for. A teardown since
+    /// then ended the request too.
+    pub(super) async fn associate(
+        &self,
+        request: AssociateRequest,
+        epoch: u64,
+    ) -> Result<(), WirelessError> {
         if self.stopped() {
             return Err(WirelessError::HardwareError);
         }
         if self.up.load(Ordering::Acquire) || self.joining.swap(true, Ordering::AcqRel) {
             return Err(WirelessError::Busy);
         }
-        let profile = Profile::capture(&request);
-        let result = self.associate_inner(request).await;
+        let result = self.associate_inner(request, epoch).await;
         self.joining.store(false, Ordering::Release);
-        if result.is_ok() {
-            *PROFILE.lock() = profile;
-        }
         result
     }
 
-    async fn associate_inner(&self, request: AssociateRequest) -> Result<(), WirelessError> {
+    async fn associate_inner(
+        &self,
+        request: AssociateRequest,
+        epoch: u64,
+    ) -> Result<(), WirelessError> {
+        let profile = Profile::capture(&request);
         if u16::try_from(request.frequency_mhz)
             .ok()
             .is_none_or(|f| !Permission::station_frequency(f) || !self.frequencies.contains(&f))
@@ -588,11 +628,17 @@ impl ModuleNetdev {
             _ => return Err(WirelessError::NotSupported),
         };
         let mut radio = self.radio.lock().await;
-        if radio.roc_active() {
+        // Another join may have had the radio first; its link stays.
+        if radio.roc_active()
+            || self.epoch() != epoch
+            || self.up.load(Ordering::Acquire)
+            || radio.prepared_peer().is_some()
+        {
             return Err(WirelessError::Busy);
         }
         let mut attempt = Attempt {
             device: self,
+            epoch,
             armed: true,
         };
         self.tx.lock().clear();
@@ -688,13 +734,15 @@ impl ModuleNetdev {
             radio.fail_station_data();
             return Err(WirelessError::HardwareError);
         }
+        // Under the radio, as built in: a teardown sees all of it or nothing.
         let source = radio.htt.wmi.htc.transport.current_sources();
-        drop(radio);
         super::firmware_source::invoke(source.as_ref(), || {
             self.publish_link(Some(link.bssid), (wifi::REASON_UNSPECIFIED, true))
         })
         .map_err(|_| WirelessError::HardwareError)?;
         attempt.armed = false;
+        *PROFILE.lock() = profile;
+        drop(radio);
         let _ = self.report(
             wifi::OP_CONNECT_RESULT,
             &encode_connect_result(0, link.bssid, u32::from(link.frequency)),
@@ -703,24 +751,66 @@ impl ModuleNetdev {
         Ok(())
     }
 
-    /// The built-in `Device::disassociate`: native peer/vdev teardown. The
-    /// netdev stays closed afterwards, as built in, until the worker has
-    /// requested a fresh generation.
+    /// The built-in `Device::disassociate`: native peer/vdev teardown, after
+    /// which the same radio takes the next association.
     pub(super) async fn disassociate(&self) -> Result<(), WirelessError> {
         // An operator disconnect ends the network block's automatic reuse.
         *PROFILE.lock() = None;
         self.close();
         let mut radio = self.radio.lock().await;
+        // Also what a join that was just completing retained.
+        *PROFILE.lock() = None;
         self.tx.lock().clear();
         if radio.scan_in_progress() {
             radio.fail_station_data();
             self.signal.raise();
             return Err(WirelessError::Busy);
         }
-        if radio.station_retired() {
+        if radio.prepared_peer().is_some() {
+            radio.disconnect_station().await.map_err(error)?;
+        }
+        radio.release_station().await.map_err(error)?;
+        self.reopen().map_err(error)
+    }
+
+    /// The built-in `Device::reuse_radio`: retire what is left of the closed
+    /// station, and open the same radio for the next association.
+    async fn reuse_radio(&self) -> Result<(), Error> {
+        let mut radio = self.radio.lock().await;
+        if !self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        radio.disconnect_station().await.map(|_| ()).map_err(error)
+        self.tx.lock().clear();
+        wmi_runtime::checked_policy(radio.release_station(), &|| self.current()).await?;
+        self.reopen()
+    }
+
+    /// This generation still owns the hardware.
+    fn current(&self) -> Result<(), Error> {
+        if self.dead.load(Ordering::Acquire) || self.quarantine.load(Ordering::Acquire) {
+            return Err(Error::Failed);
+        }
+        Ok(())
+    }
+
+    /// The caller holds the radio, whose station was retired.
+    fn reopen(&self) -> Result<(), Error> {
+        self.current()?;
+        let rejoin = PROFILE.lock().is_some();
+        self.rejoin.store(rejoin, Ordering::Release);
+        let mut epoch = self.epoch.lock();
+        *epoch += 1;
+        self.closed.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// The built-in `Device::settle`: a request waits for a teardown still
+    /// to be done.
+    async fn settle(&self) {
+        if self.closed.load(Ordering::Acquire) && self.current().is_ok() {
+            // Boxed: the teardown is rare, and its state is large.
+            let _ = Box::pin(self.reuse_radio()).await;
+        }
     }
 
     /// A `CONNECT` that left the BSS to the driver (all-zero BSSID or no
@@ -760,6 +850,7 @@ impl ModuleNetdev {
         let Some(mut radio) = self.radio.try_lock() else {
             return false;
         };
+        let epoch = self.epoch();
         if radio.roc_active() {
             return false;
         }
@@ -805,7 +896,7 @@ impl ModuleNetdev {
                 for mut frame in frames {
                     // The radio lock is released before the stack runs: an
                     // ARP/ND reply may come straight back through TX.
-                    if self.stopped() || permission.is_none() {
+                    if self.stopped() || self.epoch() != epoch || permission.is_none() {
                         break;
                     }
                     // SAFETY: `frame` names `len` bytes the call may rewrite.
@@ -822,7 +913,6 @@ impl ModuleNetdev {
             }
             Err(_) => {
                 radio.fail_station_data();
-                drop(radio);
                 self.tx.lock().clear();
                 self.close();
                 false
@@ -893,7 +983,6 @@ impl ModuleNetdev {
             .is_err()
         {
             radio.fail_station_data();
-            drop(radio);
             self.close();
         }
     }
@@ -904,16 +993,18 @@ impl ModuleNetdev {
             if self.dead.load(Ordering::Acquire) || self.quarantine.load(Ordering::Acquire) {
                 return;
             }
-            // The built-in `cleanup_worker_step`: a closed station is final
-            // for its generation, however clean the teardown was, and only a
-            // fresh generation brings the radio back.
+            // The built-in `cleanup_worker_step`: a closed station is retired
+            // and its radio used again. Without firmware's proof only a fresh
+            // generation brings the radio back.
             let closed = self.closed.load(Ordering::Acquire);
-            match self.cleanup_failed_scan().await {
-                Ok(false) if !closed => {}
-                _ => {
-                    super::pci::scan_cleanup_failed(self.radio.clone());
-                    return;
-                }
+            let cleaned = self.cleanup_failed_scan().await;
+            let done = cleaned == Ok(false) && !(closed && self.closed.load(Ordering::Acquire));
+            if !done && Box::pin(self.reuse_radio()).await.is_err() {
+                super::pci::scan_cleanup_failed(self.radio.clone());
+                return;
+            }
+            if self.rejoin.swap(false, Ordering::AcqRel) {
+                platform::spawn(replay(self.clone()));
             }
             let seen = self.signal.count();
             let progressed = self.drain();
@@ -979,11 +1070,18 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
             };
             platform::spawn(async move {
                 let (bssid, frequency) = (req.bssid, req.frequency_mhz);
+                dev.settle().await;
+                // This join replaces the worker's own.
+                dev.rejoin.store(false, Ordering::Release);
                 let result = match dev.resolve_bss(req) {
-                    Some(req) => dev.associate(req).await,
+                    Some(req) => {
+                        let epoch = dev.epoch();
+                        dev.associate(req, epoch).await
+                    }
                     None => Err(WirelessError::InvalidArgs),
                 };
                 if let Err(e) = result {
+                    dev.settle().await;
                     log(format_args!("connect failed: {:?}", e));
                     let _ = dev.report(
                         wifi::OP_CONNECT_RESULT,
@@ -996,6 +1094,7 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
         wifi::EVENT_DISCONNECT => {
             platform::spawn(async move {
                 let was = dev.up.load(Ordering::Acquire);
+                dev.settle().await;
                 let _ = dev.disassociate().await;
                 // A disconnect while not associated still completes the
                 // host's wait (`close` reported it if carrier was up).
@@ -1016,6 +1115,7 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
 }
 
 async fn scan_and_report(dev: &ModuleNetdev, req: ScanRequest) {
+    dev.settle().await;
     let status = match dev.scan(req).await {
         Ok(results) => {
             for (bss, ies) in results {
@@ -1225,6 +1325,8 @@ pub(super) fn retire(radio: &SharedRadio) {
 /// channel, then associate with the retained credentials. One attempt; the
 /// profile is retained again only by a completed association.
 async fn replay(device: Arc<ModuleNetdev>) {
+    // An operator disconnect from here on ends this too.
+    let epoch = device.epoch();
     let Some(profile) = PROFILE.lock().take() else {
         return;
     };
@@ -1252,12 +1354,12 @@ async fn replay(device: Arc<ModuleNetdev>) {
         })
     });
     if !present {
-        log(format_args!("retained network not found after recovery"));
+        log(format_args!("retained network not found"));
         return;
     }
-    match device.associate(request).await {
-        Ok(()) => log(format_args!("reassociated after recovery")),
-        Err(e) => log(format_args!("reassociation after recovery failed: {:?}", e)),
+    match device.associate(request, epoch).await {
+        Ok(()) => log(format_args!("reassociated")),
+        Err(e) => log(format_args!("reassociation failed: {:?}", e)),
     }
 }
 
@@ -1310,6 +1412,8 @@ fn install(
         bssid: AtomicU64::new(0),
         up: AtomicBool::new(false),
         closed: AtomicBool::new(false),
+        epoch: IrqSafeSpinLock::new(0),
+        rejoin: AtomicBool::new(false),
         dead: AtomicBool::new(false),
         joining: AtomicBool::new(false),
         tx: IrqSafeSpinLock::new(VecDeque::new()),

@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2007 Red Hat, Inc., Ingo Molnar <mingo@redhat.com>
+// Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+// Linux sources for portions of this file:
+// - kernel/sched/fair.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/sched/fair.c
+//   Original authors: Ingo Molnar, Peter Zijlstra
+// - kernel/sched/topology.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/sched/topology.c
+// Modified for NARF, 2026-12-24. sched_balance_find_dst_cpu,
+// sched_balance_find_dst_group, sched_balance_find_dst_group_cpu,
+// update_sg_wakeup_stats, update_pick_idlest, group_classify,
+// adjust_numa_imbalance and the calculation of imb_numa_nr are adapted from
+// those files. The scheduling domains are worked out from the topology's CPU
+// masks on each call instead of being kept as a tree.
+
+//! Where a new task starts and where an exec goes on: Linux's slow path for
+//! `WF_FORK` and `WF_EXEC` (`sched_balance_find_dst_cpu`).
+//!
+//! The search goes down the scheduling domains of the CPU that asks: the
+//! nodes within `node_reclaim_distance`, its node, its last-level cache, its
+//! core. At each level it compares the groups (the domains one level below)
+//! and goes on in the group with the most idle CPUs, or in its own when no
+//! other is really better. Across nodes a small imbalance is allowed, so a
+//! few tasks that work together stay near each other.
+//!
+//! Nothing here takes a lock. The caller's [`Request::run_queue`] says what a
+//! CPU has to do, and the result is advisory like every other placement.
+
+use narf_lib::cpumask::CpuMask;
+
+use crate::topology::SchedTopology;
+
+/// Linux `SCHED_CAPACITY_SCALE`, the capacity of every CPU here.
+const CAPACITY: u64 = 1024;
+
+/// Linux `NUMA_IMBALANCE_MIN`.
+const NUMA_IMBALANCE_MIN: u32 = 2;
+
+/// One CPU as `update_sg_wakeup_stats` and `sched_balance_find_dst_group_cpu`
+/// read it, without the task that is to be placed.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RunQueue {
+    /// Linux `rq->nr_running`: the running task, the queued ones that may run
+    /// and those on their way.
+    pub nr_running: u32,
+    /// Linux `sched_idle_rq`: all of these have the `SCHED_IDLE` policy.
+    pub sched_idle: bool,
+    /// Linux `cpu_load`: the weighted load average of its fair tasks.
+    pub load: u64,
+    /// Linux `cpu_util`, up to 1024.
+    pub util: u64,
+    /// `exit_latency` of the idle state the CPU is in, in microseconds;
+    /// `u32::MAX` when it is in none.
+    pub exit_latency: u32,
+}
+
+/// One search.
+pub(crate) struct Request<'a> {
+    pub topology: &'a SchedTopology,
+    /// The CPUs that have a scheduling domain: active, and not isolated.
+    pub domain: CpuMask,
+    /// Linux `p->cpus_ptr`.
+    pub allowed: CpuMask,
+    /// The CPU that asks, which is the task's (`task_cpu(p)`).
+    pub cpu: usize,
+    /// Where to start looking among equals. Linux takes a random idle CPU of
+    /// those with the same exit latency; a caller that rotates this spreads a
+    /// burst whose tasks sleep before the next one is placed.
+    pub first: usize,
+    /// Linux `task_has_idle_policy(p)`.
+    pub idle_policy: bool,
+    /// Linux `p->numa_preferred_nid`, where NUMA balancing found most of the
+    /// task's memory.
+    pub numa_preferred: Option<u32>,
+    pub run_queue: &'a dyn Fn(usize) -> RunQueue,
+}
+
+/// The levels of the scheduling domains, lowest first.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Level {
+    /// The threads of a core.
+    Smt,
+    /// The CPUs of a last-level cache.
+    Llc,
+    /// The CPUs of a NUMA node.
+    Node,
+    /// The nodes up to this distance.
+    Numa(u32),
+}
+
+/// Linux `enum group_type`, those that the slow wakeup path knows on CPUs of
+/// equal capacity.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum GroupType {
+    HasSpare,
+    FullyBusy,
+    Overloaded,
+}
+
+/// Linux `struct sg_lb_stats`.
+#[derive(Copy, Clone, Debug)]
+struct Group {
+    span: CpuMask,
+    kind: GroupType,
+    nr_running: u32,
+    idle_cpus: u32,
+    util: u64,
+    avg_load: u64,
+}
+
+/// Linux `group_classify`, `group_is_overloaded` and `group_has_capacity`.
+/// The runnable average is not kept per CPU here; the tasks that are runnable
+/// now stand for it.
+fn group_classify(imbalance_pct: u64, weight: u32, nr_running: u32, util: u64) -> GroupType {
+    let capacity = u64::from(weight) * CAPACITY;
+    let runnable = u64::from(nr_running) * CAPACITY;
+    let queues = capacity * imbalance_pct < runnable * 100;
+    if nr_running > weight && (capacity * 100 < util * imbalance_pct || queues) {
+        return GroupType::Overloaded;
+    }
+    if nr_running < weight || (!queues && capacity * 100 > util * imbalance_pct) {
+        GroupType::HasSpare
+    } else {
+        GroupType::FullyBusy
+    }
+}
+
+/// Linux `update_pick_idlest`: whether `group` is idler than the idlest so
+/// far.
+fn idler(group: &Group, idlest: &Group) -> bool {
+    if group.kind != idlest.kind {
+        return group.kind < idlest.kind;
+    }
+    match group.kind {
+        GroupType::Overloaded | GroupType::FullyBusy => group.avg_load < idlest.avg_load,
+        GroupType::HasSpare => {
+            group.idle_cpus > idlest.idle_cpus
+                || (group.idle_cpus == idlest.idle_cpus && group.util < idlest.util)
+        }
+    }
+}
+
+/// Linux `adjust_numa_imbalance`: an imbalance between nodes that is small
+/// while few tasks run counts as none.
+fn adjust_numa_imbalance(imbalance: u32, dst_running: u32, imb_numa_nr: u32) -> u32 {
+    if dst_running <= imb_numa_nr && imbalance <= NUMA_IMBALANCE_MIN {
+        0
+    } else {
+        imbalance
+    }
+}
+
+/// `sd->imbalance_pct` (`sd_init`).
+const fn imbalance_pct(level: Level) -> u64 {
+    match level {
+        Level::Smt => 110,
+        Level::Llc | Level::Node | Level::Numa(_) => 117,
+    }
+}
+
+impl Request<'_> {
+    /// Call `f` with one CPU of each NUMA node in the domains and that node's
+    /// span.
+    fn each_node(&self, f: &mut dyn FnMut(usize, &CpuMask)) {
+        let mut rest = self.domain;
+        while let Some(cpu) = rest.first() {
+            let node = self.topology.node_peers(cpu).with(cpu);
+            f(cpu, &node);
+            rest = rest.and_not(&node);
+        }
+    }
+
+    /// The nodes up to `distance` away from `cpu` (`sched_domains_numa_masks`).
+    fn nodes_within(&self, cpu: usize, distance: u32) -> CpuMask {
+        let mut span = CpuMask::EMPTY;
+        self.each_node(&mut |other, node| {
+            if self.topology.node_distance(cpu, other) <= distance {
+                span |= node;
+            }
+        });
+        span
+    }
+
+    /// The distance of the furthest node from `cpu` that is not its own and
+    /// nearer than `limit`: the NUMA level below that distance.
+    fn numa_level_below(&self, cpu: usize, limit: u32) -> Option<u32> {
+        let local = self.topology.node_distance(cpu, cpu);
+        let mut furthest: Option<u32> = None;
+        self.each_node(&mut |other, _| {
+            let distance = self.topology.node_distance(cpu, other);
+            if distance > local && distance < limit {
+                furthest = furthest.max(Some(distance));
+            }
+        });
+        furthest
+    }
+
+    /// Linux `sched_domain_span(sd)`.
+    fn span(&self, cpu: usize, level: Level) -> CpuMask {
+        let mut span = self.topology.smt_mask(cpu);
+        if level != Level::Smt {
+            span |= self.topology.llc_peers(cpu);
+        }
+        if matches!(level, Level::Node | Level::Numa(_)) {
+            span |= self.topology.node_peers(cpu);
+        }
+        if let Level::Numa(distance) = level {
+            span |= self.nodes_within(cpu, distance);
+        }
+        (span & self.domain).with(cpu)
+    }
+
+    /// Linux `sched_group_span`: the span of `cpu`'s domain below `level`.
+    fn group_span(&self, cpu: usize, level: Level) -> CpuMask {
+        match level {
+            Level::Smt => CpuMask::single(cpu),
+            Level::Llc => self.span(cpu, Level::Smt),
+            Level::Node => self.span(cpu, Level::Llc),
+            Level::Numa(distance) => match distance.checked_sub(1) {
+                Some(nearer) => self.span(cpu, Level::Numa(nearer)),
+                None => self.span(cpu, Level::Node),
+            },
+        }
+    }
+
+    /// `sd->child`.
+    fn child(&self, cpu: usize, level: Level) -> Option<Level> {
+        match level {
+            Level::Smt => None,
+            Level::Llc => Some(Level::Smt),
+            Level::Node => Some(Level::Llc),
+            Level::Numa(distance) => Some(
+                self.numa_level_below(cpu, distance)
+                    .map_or(Level::Node, Level::Numa),
+            ),
+        }
+    }
+
+    /// The highest domain of `cpu` that balances forks and execs. `sd_init`
+    /// takes `SD_BALANCE_FORK` and `SD_BALANCE_EXEC` from the levels beyond
+    /// `node_reclaim_distance`.
+    fn top(&self, cpu: usize) -> Level {
+        let limit = self.topology.node_reclaim_distance().saturating_add(1);
+        self.numa_level_below(cpu, limit)
+            .map_or(Level::Node, Level::Numa)
+    }
+
+    /// Linux `sd->imb_numa_nr` (kernel/sched/topology.c,
+    /// `adjust_numa_imbalance`) of `cpu`'s domain that has `weight` CPUs.
+    fn imb_numa_nr(&self, cpu: usize, weight: u32) -> u32 {
+        let llc = self.span(cpu, Level::Llc).count() as u32;
+        let node = self.span(cpu, Level::Node).count() as u32;
+        let imbalance = match node / llc.max(1) {
+            0 | 1 => node >> 3,
+            llcs => llcs,
+        }
+        .max(1);
+        // The first NUMA domain: the nearest other nodes.
+        let local = self.topology.node_distance(cpu, cpu);
+        let mut nearest: Option<u32> = None;
+        self.each_node(&mut |other, _| {
+            let distance = self.topology.node_distance(cpu, other);
+            if distance > local && nearest.is_none_or(|nearest| distance < nearest) {
+                nearest = Some(distance);
+            }
+        });
+        let first = nearest.map_or(node, |nearest| {
+            self.span(cpu, Level::Numa(nearest)).count() as u32
+        });
+        imbalance.saturating_mul((weight / first.max(1)).max(1))
+    }
+
+    /// Linux `update_sg_wakeup_stats`.
+    #[inline(never)]
+    fn stats(&self, span: CpuMask, level: Level) -> Group {
+        let weight = span.count() as u32;
+        let (mut nr_running, mut idle_cpus) = (0u32, 0u32);
+        let (mut load, mut util) = (0u64, 0u64);
+        for cpu in (span & self.allowed).iter() {
+            let queue = (self.run_queue)(cpu);
+            nr_running = nr_running.saturating_add(queue.nr_running);
+            idle_cpus += u32::from(queue.nr_running == 0);
+            load = load.saturating_add(queue.load);
+            util += queue.util.min(CAPACITY);
+        }
+        let kind = group_classify(imbalance_pct(level), weight, nr_running, util);
+        Group {
+            span,
+            kind,
+            nr_running,
+            idle_cpus,
+            util,
+            avg_load: load / u64::from(weight.max(1)),
+        }
+    }
+
+    /// Linux `sched_balance_find_dst_group`: the group of `cpu`'s domain at
+    /// `level` to go on in, or `None` to stay in `cpu`'s own.
+    #[inline(never)]
+    fn find_group(&self, cpu: usize, level: Level, span: &CpuMask) -> Option<CpuMask> {
+        // One group has nowhere else to go, so do not read its queues. Linux
+        // has no such domains (`sd_parent_degenerate`).
+        if self.group_span(cpu, level) & span == *span {
+            return None;
+        }
+        let (mut local, mut idlest): (Option<Group>, Option<Group>) = (None, None);
+        let mut covered = CpuMask::EMPTY;
+        // The groups of a NUMA domain may overlap and are built from the
+        // CPU's own on (`build_overlap_sched_groups`).
+        let from = match level {
+            Level::Numa(_) => cpu,
+            _ if span.contains(self.first) => self.first,
+            _ => cpu,
+        };
+        for at in span.iter_wrap(from) {
+            if covered.contains(at) {
+                continue;
+            }
+            let group = self.group_span(at, level) & span;
+            covered |= &group;
+            if !group.intersects(&self.allowed) {
+                continue;
+            }
+            let group = self.stats(group, level);
+            if group.span.contains(cpu) {
+                local = Some(group);
+            } else if idlest.as_ref().is_none_or(|idlest| idler(&group, idlest)) {
+                idlest = Some(group);
+            }
+        }
+        let idlest = idlest?;
+        // Affinity left the own group out.
+        let Some(local) = local else {
+            return Some(idlest.span);
+        };
+        if local.kind != idlest.kind {
+            return (local.kind > idlest.kind).then_some(idlest.span);
+        }
+        let pct = imbalance_pct(level);
+        let go = match local.kind {
+            GroupType::Overloaded | GroupType::FullyBusy => {
+                // `scale_load_down(NICE_0_LOAD) * (sd->imbalance_pct-100) / 100`
+                let imbalance = CAPACITY * (pct - 100) / 100;
+                let near = matches!(level, Level::Numa(_))
+                    && idlest.avg_load + imbalance >= local.avg_load;
+                !near
+                    && idlest.avg_load < local.avg_load + imbalance
+                    && 100 * local.avg_load > pct * idlest.avg_load
+            }
+            GroupType::HasSpare => self
+                .numa_choice(cpu, level, span, &local, &idlest)
+                .unwrap_or(local.idle_cpus < idlest.idle_cpus),
+        };
+        go.then_some(idlest.span)
+    }
+
+    /// The `SD_NUMA` part of `sched_balance_find_dst_group` for groups with
+    /// spare capacity: whether to leave the own group, or `None` when the
+    /// number of idle CPUs decides.
+    fn numa_choice(
+        &self,
+        cpu: usize,
+        level: Level,
+        span: &CpuMask,
+        local: &Group,
+        idlest: &Group,
+    ) -> Option<bool> {
+        if !matches!(level, Level::Numa(_)) {
+            return None;
+        }
+        // "If there is spare capacity at NUMA, try to select the preferred
+        // node."
+        if self.numa_preferred.is_some() {
+            if self.topology.node_of(cpu) == self.numa_preferred {
+                return Some(false);
+            }
+            let there = idlest.span.first();
+            if there.and_then(|cpu| self.topology.node_of(cpu)) == self.numa_preferred {
+                return Some(true);
+            }
+        }
+        let mut allowance = self.imb_numa_nr(cpu, span.count() as u32);
+        // A task bound to some CPUs may have fewer of them here.
+        if self.allowed != CpuMask::FULL {
+            allowance = allowance.min((local.span & self.allowed).count() as u32);
+        }
+        let imbalance = local.idle_cpus.abs_diff(idlest.idle_cpus);
+        let running = local.nr_running.saturating_add(1);
+        match adjust_numa_imbalance(imbalance, running, allowance) {
+            0 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Linux `sched_balance_find_dst_group_cpu`: a CPU that only has
+    /// `SCHED_IDLE` tasks, else the idle one that wakes soonest, else the one
+    /// with the least load.
+    #[inline(never)]
+    fn find_cpu(&self, cpu: usize, group: &CpuMask) -> usize {
+        if group.count() == 1 {
+            return group.first().unwrap_or(cpu);
+        }
+        let mut idle: Option<(usize, u32)> = None;
+        let mut least: Option<(usize, u64)> = None;
+        for at in (*group & self.allowed).iter_wrap(self.first) {
+            let queue = (self.run_queue)(at);
+            if queue.sched_idle && !self.idle_policy {
+                return at;
+            }
+            if queue.nr_running == 0 {
+                if idle.is_none_or(|(_, latency)| queue.exit_latency < latency) {
+                    idle = Some((at, queue.exit_latency));
+                }
+            } else if least.is_none_or(|(_, load)| queue.load < load) {
+                least = Some((at, queue.load));
+            }
+        }
+        idle.map(|(at, _)| at)
+            .or(least.map(|(at, _)| at))
+            .unwrap_or(cpu)
+    }
+}
+
+/// Linux `select_task_rq_fair` for `WF_FORK` and `WF_EXEC`, with
+/// `sched_balance_find_dst_cpu`. The answer can be a CPU outside
+/// [`Request::allowed`] when no domain holds an allowed one: Linux then
+/// returns `prev_cpu` and leaves the rest to `select_fallback_rq`.
+pub(crate) fn find_dst_cpu(request: &Request<'_>) -> usize {
+    let mut cpu = request.cpu;
+    // An isolated CPU has no domain: its new tasks stay with it.
+    if !request.domain.contains(cpu) {
+        return cpu;
+    }
+    let mut level = request.top(cpu);
+    let mut span = request.span(cpu, level);
+    if !span.intersects(&request.allowed) {
+        return cpu;
+    }
+    loop {
+        let found = request
+            .find_group(cpu, level, &span)
+            .map_or(cpu, |group| request.find_cpu(cpu, &group));
+        if found == cpu {
+            // Balance at the next lower level of the same CPU.
+            let Some(child) = request.child(cpu, level) else {
+                return cpu;
+            };
+            level = child;
+            span = request.span(cpu, level);
+            continue;
+        }
+        // Go on in the highest domain of the new CPU that is smaller.
+        cpu = found;
+        let weight = span.count();
+        level = request.top(cpu);
+        span = request.span(cpu, level);
+        while span.count() >= weight {
+            let Some(child) = request.child(cpu, level) else {
+                return cpu;
+            };
+            level = child;
+            span = request.span(cpu, level);
+        }
+    }
+}
+
+/// Linux `__select_fallback_rq`: of the CPUs that a task may use, the first on
+/// the node of `cpu`, where it cannot run, else the first.
+pub(crate) fn fallback_cpu(
+    topology: &SchedTopology,
+    cpu: usize,
+    usable: &CpuMask,
+) -> Option<usize> {
+    (topology.node_peers(cpu) & usable)
+        .first()
+        .or_else(|| usable.first())
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use core::cell::Cell;
+
+    use super::{fallback_cpu, find_dst_cpu, group_classify, GroupType, Request, RunQueue};
+    use crate::topology::SchedTopology;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::cpumask::CpuMask;
+
+    /// The kernel-test suite runs one test at a time, and each one here
+    /// builds this topology anew.
+    static MODEL: SchedTopology = SchedTopology::new();
+
+    /// Two nodes `distance` apart, each with two caches of four CPUs.
+    fn two_nodes(distance: u32) {
+        MODEL.__reset_for_test();
+        for cpu in 0..16usize {
+            MODEL.register(cpu, None, Some(cpu as u64 / 4));
+        }
+        MODEL.set_nodes(|cpu| (cpu < 16).then_some(cpu as u32 / 8));
+        MODEL.set_node_distances(|from, to| if from == to { 10 } else { distance });
+    }
+
+    /// Place a task of `cpu` when the CPUs of `busy` run one normal task each.
+    fn place(cpu: usize, busy: u64, allowed: CpuMask, domain: u64) -> usize {
+        place_near(cpu, busy, allowed, domain, None)
+    }
+
+    /// [`place`] for a task that NUMA balancing wants on `node`.
+    fn place_near(
+        cpu: usize,
+        busy: u64,
+        allowed: CpuMask,
+        domain: u64,
+        node: Option<u32>,
+    ) -> usize {
+        let queues = |at: usize| match (busy >> at) & 1 {
+            0 => RunQueue::default(),
+            _ => RunQueue {
+                nr_running: 1,
+                load: 1024,
+                util: 1024,
+                ..RunQueue::default()
+            },
+        };
+        find_dst_cpu(&Request {
+            topology: &MODEL,
+            domain: CpuMask::from_u64(domain),
+            allowed,
+            cpu,
+            first: 1,
+            idle_policy: false,
+            numa_preferred: node,
+            run_queue: &queues,
+        })
+    }
+
+    /// Without a cache identity the node counts as the cache
+    /// (`cpu_coregroup_mask`): the imbalance allowed between nodes is an eighth
+    /// of the node, not one task per CPU.
+    fn smoke_sched_fork_balance_without_cache_identities() -> TestResult {
+        const ALL: u64 = 0xffff;
+        MODEL.__reset_for_test();
+        for cpu in 0..16usize {
+            MODEL.register(cpu, None, None);
+        }
+        MODEL.set_nodes(|cpu| (cpu < 16).then_some(cpu as u32 / 8));
+        MODEL.set_node_distances(|from, to| if from == to { 10 } else { 20 });
+        if place(0, 0b1, CpuMask::FULL, ALL) != 8 {
+            return TestResult::Fail("the second task did not go to the idle node");
+        }
+        let node = CpuMask::from_u64(0xff);
+        if place(0, 0b1, node, ALL) != 1 {
+            return TestResult::Fail("the second task did not find an idle CPU on its node");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_without_cache_identities
+    );
+
+    /// CPUs that the firmware's table leaves out are a node of their own, for
+    /// the span and the distance alike.
+    fn smoke_sched_fork_balance_with_cpus_outside_the_srat() -> TestResult {
+        const ALL: u64 = 0xff;
+        MODEL.__reset_for_test();
+        for cpu in 0..8usize {
+            MODEL.register(cpu, None, None);
+        }
+        MODEL.set_nodes(|cpu| (cpu < 4).then_some(0));
+        MODEL.set_node_distances(|_, _| 10);
+        if MODEL.node_peers(5) != CpuMask::FULL.and_not(&CpuMask::from_u64(0xf))
+            || MODEL.node_peers(1) != CpuMask::from_u64(0xf)
+        {
+            return TestResult::Fail("the CPUs without a node are not one group");
+        }
+        if place(5, 0, CpuMask::FULL, ALL) != 5 || place(0, 0, CpuMask::FULL, ALL) != 0 {
+            return TestResult::Fail("a task left an idle CPU");
+        }
+        if place(5, 1 << 5, CpuMask::FULL, ALL) >= 4 {
+            return TestResult::Fail("a CPU without a node did not reach the known node");
+        }
+        if place(0, 0b1, CpuMask::FULL, ALL) < 4 {
+            return TestResult::Fail("the known node did not reach the CPUs without one");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_with_cpus_outside_the_srat
+    );
+
+    /// A level of one group chooses nothing, so it reads no queue: a search
+    /// over one node with one cache looks at each CPU once.
+    fn smoke_sched_fork_balance_reads_each_queue_once() -> TestResult {
+        MODEL.__reset_for_test();
+        for cpu in 0..8usize {
+            MODEL.register(cpu, None, Some(7));
+        }
+        MODEL.set_nodes(|cpu| (cpu < 8).then_some(0));
+        let reads = Cell::new(0usize);
+        let at = find_dst_cpu(&Request {
+            topology: &MODEL,
+            domain: CpuMask::from_u64(0xff),
+            allowed: CpuMask::FULL,
+            cpu: 0,
+            first: 1,
+            idle_policy: false,
+            numa_preferred: None,
+            run_queue: &|_| {
+                reads.set(reads.get() + 1);
+                RunQueue::default()
+            },
+        });
+        if at != 0 {
+            return TestResult::Fail("a task left an idle CPU");
+        }
+        if reads.get() != 8 {
+            return TestResult::Fail("fork balance read the queues of a level with one group");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_reads_each_queue_once
+    );
+
+    /// `__select_fallback_rq`: a CPU of the same node, else the first.
+    fn smoke_sched_fallback_cpu_stays_on_the_node() -> TestResult {
+        two_nodes(20);
+        let usable = CpuMask::from_u64(0b1_0000_0000_0010);
+        if fallback_cpu(&MODEL, 9, &usable) != Some(12)
+            || fallback_cpu(&MODEL, 3, &usable) != Some(1)
+        {
+            return TestResult::Fail("a task did not go to a CPU of the same node");
+        }
+        if fallback_cpu(&MODEL, 9, &CpuMask::from_u64(0b110)) != Some(1) {
+            return TestResult::Fail("without one on the node the first CPU was not taken");
+        }
+        if fallback_cpu(&MODEL, 9, &CpuMask::EMPTY).is_some() {
+            return TestResult::Fail("a CPU was found among none");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fallback_cpu_stays_on_the_node
+    );
+
+    /// `sched_balance_find_dst_group` across nodes and caches: a first few
+    /// tasks stay on their node, on the cache with the most idle CPUs; more
+    /// go to the other node, unless it is too far away.
+    fn smoke_sched_fork_balance_reads_nodes_and_caches() -> TestResult {
+        const ALL: u64 = 0xffff;
+        let any = CpuMask::FULL;
+        two_nodes(20);
+        if place(0, 0b1, any, ALL) != 4 {
+            return TestResult::Fail("the second task did not go to the node's idle cache");
+        }
+        if place(0, 0b1_0011, any, ALL) != 8 {
+            return TestResult::Fail("a node over its allowed imbalance kept a new task");
+        }
+        // Bound to one CPU of the node, the task may leave no imbalance.
+        let far = CpuMask::single(12);
+        if place(0, 0b1, far, ALL) != 12 {
+            return TestResult::Fail("affinity did not reach the other node");
+        }
+        // With room on both, the node that holds the task's memory wins.
+        if place_near(0, 0b1, any, ALL, Some(1)) != 8
+            || place_near(0, 0b1_0011, any, ALL, Some(0)) >= 8
+        {
+            return TestResult::Fail("the preferred node did not decide");
+        }
+        // Beyond node_reclaim_distance, no fork or exec balancing.
+        two_nodes(40);
+        let at = place(0, 0xff, any, ALL);
+        if at >= 8 {
+            return TestResult::Fail("fork balance crossed node_reclaim_distance");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_reads_nodes_and_caches
+    );
+
+    /// A CPU of an isolated partition has no domain (`select_task_rq_fair`
+    /// returns `prev_cpu`), and no other CPU's search ends there.
+    fn smoke_sched_fork_balance_leaves_isolated_cpus_alone() -> TestResult {
+        two_nodes(20);
+        let domain = 0xffff & !(1 << 5);
+        if place(5, 1 << 5, CpuMask::FULL, domain) != 5 {
+            return TestResult::Fail("a task of an isolated CPU was placed elsewhere");
+        }
+        for busy in [0b1u64, 0b1_0001, 0xffff & !(1 << 5)] {
+            if place(0, busy, CpuMask::FULL, domain) == 5 {
+                return TestResult::Fail("fork balance chose an isolated CPU");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_leaves_isolated_cpus_alone
+    );
+
+    /// `sched_balance_find_dst_group_cpu`: a CPU with only `SCHED_IDLE` tasks
+    /// is as good as free, then the shallowest idle state wins, then the
+    /// lowest load.
+    fn smoke_sched_fork_balance_picks_the_cpu_of_a_group() -> TestResult {
+        two_nodes(20);
+        let busy = |load: u64| RunQueue {
+            nr_running: 1,
+            load,
+            ..RunQueue::default()
+        };
+        let idle = |exit_latency: u32| RunQueue {
+            exit_latency,
+            ..RunQueue::default()
+        };
+        let sched_idle = RunQueue {
+            sched_idle: true,
+            ..busy(3)
+        };
+        let pick = |queues: [RunQueue; 4], idle_policy: bool| {
+            let group = CpuMask::from_u64(0b1111);
+            Request {
+                topology: &MODEL,
+                domain: group,
+                allowed: CpuMask::FULL,
+                cpu: 0,
+                first: 0,
+                idle_policy,
+                numa_preferred: None,
+                run_queue: &|cpu| queues[cpu],
+            }
+            .find_cpu(0, &group)
+        };
+        let all_busy = [busy(2048), busy(1024), sched_idle, busy(1)];
+        if pick(all_busy, false) != 2 {
+            return TestResult::Fail("a CPU with only SCHED_IDLE tasks did not count as free");
+        }
+        if pick(all_busy, true) != 3 {
+            return TestResult::Fail("a SCHED_IDLE task did not go to the least loaded CPU");
+        }
+        if pick([busy(0), idle(200), idle(1), idle(1)], false) != 2 {
+            return TestResult::Fail("the shallowest idle CPU was not taken");
+        }
+        if pick([busy(2048), busy(1024), busy(15), busy(88761)], false) != 2 {
+            return TestResult::Fail("the lowest weighted load was not taken");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_picks_the_cpu_of_a_group
+    );
+
+    /// An idle core comes before the idle thread of a busy one, and a group
+    /// is what `group_classify` says.
+    fn smoke_sched_fork_balance_prefers_an_idle_core() -> TestResult {
+        MODEL.__reset_for_test();
+        for cpu in 0..12usize {
+            MODEL.register(cpu, Some(cpu as u64 / 2), Some(7));
+        }
+        MODEL.set_nodes(|cpu| (cpu < 12).then_some(0));
+        if place(0, 0b1_0101, CpuMask::FULL, 0xfff) != 6 {
+            return TestResult::Fail("a half-busy core was chosen before an idle one");
+        }
+        if place(0, 0xfff & !(1 << 3), CpuMask::FULL, 0xfff) != 3 {
+            return TestResult::Fail("the last idle thread was not found");
+        }
+        if group_classify(117, 4, 3, 4096) != GroupType::HasSpare
+            || group_classify(117, 4, 4, 4096) != GroupType::FullyBusy
+            || group_classify(117, 4, 4, 400) != GroupType::HasSpare
+            || group_classify(117, 4, 5, 4096) != GroupType::Overloaded
+        {
+            return TestResult::Fail("group_classify differs from Linux");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_prefers_an_idle_core
+    );
+}

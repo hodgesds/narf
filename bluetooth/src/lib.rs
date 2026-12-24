@@ -278,17 +278,19 @@ pub fn register_initcalls() {
             crate::pump::take_pending_channel,
             crate::pump::pending_channel,
             crate::pump::send_channel,
-            crate::pump::drain_channel_rx,
-            crate::pump::channel_rx_pending,
+            crate::pump::read_channel,
             crate::pump::disconnect_channel,
         );
         narf_filesystem::bluetooth::install_bt_rfcomm_handlers(
             crate::pump::take_pending_rfcomm,
             crate::pump::pending_rfcomm,
             crate::pump::send_rfcomm,
-            crate::pump::drain_rfcomm_rx,
-            crate::pump::rfcomm_rx_pending,
+            crate::pump::read_rfcomm,
             crate::pump::close_rfcomm_dlc,
+        );
+        narf_filesystem::bluetooth::install_bt_channel_handlers(
+            crate::pump::channel_ready,
+            crate::pump::set_buffers,
         );
         // BNEP (PAN): the BNEPCONNADD family of ioctls on
         // BTPROTO_BNEP sockets (net/bluetooth/bnep/sock.c).
@@ -319,7 +321,7 @@ pub fn register_initcalls() {
             crate::pump::sco_connect,
             crate::pump::sco_connect_status,
             crate::pump::send_sco,
-            crate::pump::drain_sco_rx,
+            crate::pump::read_sco,
             crate::pump::sco_rx_pending,
             crate::pump::disconnect_sco,
             crate::pump::cancel_sco_connect,

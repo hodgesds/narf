@@ -457,6 +457,7 @@ pub fn guard_ist_stacks() {
         let Ok(stack) = narf_memory::kstack::KernelStack::alloc(IST_STACK_BYTES) else {
             return; // keep the remaining boot-time stacks
         };
+        let base = stack.base();
         let top = stack.top() & !0xF;
         core::mem::forget(stack); // per-CPU, lives as long as the CPU
                                   // SAFETY: `tss` is this CPU's live TSS; `ist[i]` is at byte offset
@@ -467,6 +468,7 @@ pub fn guard_ist_stacks() {
                 .cast::<u64>()
                 .write_unaligned(top);
         }
+        narf_memory::kstack::set_cpu_stack(narf_memory::kstack::CpuStack::Exception, i, base, top);
     }
 }
 
@@ -487,8 +489,10 @@ pub fn guard_rsp0_stack() {
     let Ok(stack) = narf_memory::kstack::KernelStack::alloc(KERNEL_RSP0_BYTES) else {
         return;
     };
+    let base = stack.base();
     let top = stack.top() & !0xF;
     core::mem::forget(stack); // per-CPU baseline, lives as long as the CPU
+    narf_memory::kstack::set_cpu_stack(narf_memory::kstack::CpuStack::Entry, 0, base, top);
     let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
     let old = KERNEL_STACK_BASELINE
         .get(cpu)
