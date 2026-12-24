@@ -990,8 +990,11 @@ impl VmInner {
                 .collect()
         };
         let mut closed = closed;
+        // After a reset the engine that ran the job is gone, and the one that
+        // replaced it knows that the job was stopped.
         closed.retain(|(_, r)| {
             r.ticket() == 0
+                || engine.retired(r.ticket())
                 || r.engine
                     .upgrade()
                     .is_some_and(|engine| engine.retired(r.ticket()))

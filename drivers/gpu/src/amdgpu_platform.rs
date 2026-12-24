@@ -1700,7 +1700,7 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     }
     if let Some(card) = crate::amdgpu_phoenix_client::drm_card() {
         crate::amdgpu_info_phoenix::withdraw(card);
-        crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
+        crate::amdgpu_gfx11_submit::Navi31Submitter::unregister_for_reset(card);
         crate::amdgpu_gem::unregister_vram_heap(card);
         crate::amdgpu_vm::unregister_table_heap(card);
     }
@@ -1792,7 +1792,9 @@ async fn rebuild_graphics_phoenix(
     let Some(mes_start) = loader.mes_start_addrs() else {
         return Err(RecoveryError::NoGraphics);
     };
-    if let Some(old) = graphics.take() {
+    let mut heap = None;
+    if let Some(mut old) = graphics.take() {
+        heap = old.take_client_heap();
         retired.push(*old);
     }
     let hardware = loader
@@ -1803,6 +1805,9 @@ async fn rebuild_graphics_phoenix(
         .as_mut()
         .filter(|g| g.queues_verified())
         .ok_or(RecoveryError::Graphics)?;
+    if let Some(heap) = heap {
+        new.adopt_client_heap(heap);
+    }
     alloc::boxed::Box::pin(media_boot_phoenix(new)).await;
     RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     serve_clients_phoenix(new, loader.phoenix_versions()).await;

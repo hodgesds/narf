@@ -327,19 +327,39 @@ fn start_service(epoch: u64, card: u32, engine: &Arc<submit::Navi31Submitter>) {
                     .ok_or(crate::amdgpu_phoenix_boot::Error::Busy)
                     .and_then(|boot| boot.pump_clients())
             };
-            if let Err(error) = result {
-                submit::Navi31Submitter::unregister(card);
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "amdgpu: phoenix IH service failed {error:?}; client queues withdrawn"
-                );
-                return;
+            let pumped = match result {
+                Ok(pumped) => pumped,
+                Err(error) => {
+                    use core::fmt::Write as _;
+                    // A ring in an unknown state needs a reset, whose rebuilt
+                    // owner starts its own service. A device that is gone
+                    // cannot be reset.
+                    let reset =
+                        !error.device_lost() && crate::amdgpu_platform::gpu_recovery_enabled();
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: phoenix IH service failed {error:?}; {}",
+                        if reset {
+                            "resetting the GPU"
+                        } else {
+                            "client queues withdrawn"
+                        }
+                    );
+                    if reset {
+                        engine.request_reset();
+                    } else {
+                        submit::Navi31Submitter::unregister(card);
+                    }
+                    return;
+                }
+            };
+            for ring in (0..submit::RING_IDS).filter(|&ring| pumped.hung[ring]) {
+                engine.ring_fault(ring);
             }
             if !engine.poll_clients() {
                 return;
             }
-            if result == Ok(true) {
+            if pumped.pending {
                 narf_scheduler::yield_now().await;
             } else {
                 // Idle: park on the fence change sequence, capped at the

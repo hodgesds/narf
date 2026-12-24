@@ -85,6 +85,9 @@ impl<T> History<T> {
 #[derive(Debug)]
 pub(crate) struct Jobs<const RING_IDS: usize> {
     epoch: u64,
+    /// A reset stopped every engine that ran a job of an older epoch, so
+    /// what those jobs held can be freed.
+    older_stopped: bool,
     retirements: u64,
     last_sweep: Option<(u64, u64)>,
     rings: [RingJobs; RING_IDS],
@@ -613,6 +616,7 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
     pub fn new(epoch: u64) -> Self {
         Self {
             epoch,
+            older_stopped: false,
             retirements: 0,
             last_sweep: None,
             rings: core::array::from_fn(|_| RingJobs::default()),
@@ -622,6 +626,15 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
             never_emitted: TicketMap::default(),
             timed_out: Default::default(),
             signalled_at: History::new(SIGNAL_TIMES),
+        }
+    }
+
+    /// The ledger of the queues built after a reset that stopped every
+    /// engine of the older epochs.
+    pub fn after_reset(epoch: u64) -> Self {
+        Self {
+            older_stopped: true,
+            ..Self::new(epoch)
         }
     }
 
@@ -678,11 +691,11 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
     }
 
     pub fn retired(&self, ticket: u64) -> bool {
-        let index = (ticket >> 32) as u32;
-        if index & !15 != ring_index(self.epoch, 0)
-            || self.pending.contains_key(&ticket)
-            || self.never_emitted.contains_key(&ticket)
-        {
+        let (base, own) = ((ticket >> 32) as u32 & !15, ring_index(self.epoch, 0));
+        if base != own {
+            return self.older_stopped && base < own;
+        }
+        if self.pending.contains_key(&ticket) || self.never_emitted.contains_key(&ticket) {
             return false;
         }
         self.rings

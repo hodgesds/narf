@@ -16706,9 +16706,24 @@ No secondary GFX, SDMA or media client queue is published by this owner.
 
 `RingBackend::withdraw()` closes physical admission; it does not supply a
 retirement receipt. Every native lifetime uses a distinct ticket epoch.
-Unregister, faults, cancellation and the 10-second hang watcher wake API
-waiters with errors while unconfirmed hardware resources remain retained.
-Only observed writebacks retire client jobs. Late init gates GFX with or
+Unregister, cancellation and the hang watcher wake API waiters with errors
+while unconfirmed hardware resources remain retained. The watcher acts on a
+ring whose oldest job is pending for 10 seconds. `ring_fault(ring)`
+(`drm_sched_fault`) makes it act on that job at once, and on nothing if the
+ring runs no job. `request_reset()` asks for a reset with no job to blame. In
+each case the watcher withdraws the queues and runs
+`amdgpu_platform::recover()`, at most three times per boot, the budget Navi22
+and Raphael have (`claim_automatic_recovery`). With `amdgpu.gpu_recovery=0`,
+after the budget or after a failed reset the queues stay withdrawn, one line
+says so, and the display goes on. The hung job's
+context gets `TimedOut`, every other unfinished job `Canceled`
+(`unregister_for_reset`). The rebuilt owner adopts the client VRAM heap of the
+one it replaces: the carve-out survives a mode 2 reset, and client buffers and
+page tables stay in it.
+Only observed writebacks retire client jobs, and a mode 2 reset: the ledger of
+the queues built after it (`Jobs::after_reset`) answers that every job of an
+older epoch is retired, so address spaces that outlive a reset can be edited
+and give their memory back. Late init gates GFX with or
 without clients (`gate_graphics_phoenix`, `gfx_v11_0_set_powergating_state`
 GATE: RLC power gating on, `AllowGfxOff` 100 ms later through the
 `amdgpu_gfx_off_ctrl` count). As in Linux a job takes no GFXOFF reference:
@@ -16725,8 +16740,12 @@ resamples real fence slots even after a recovered overflow. This is a polling
 service, not an IRQ-delivery proof. Client context fault masks preserve the
 existing geometry/default-page policy. GC/VMC source0 faults read the proper
 hub status, perform GC's dummy read, acknowledge only status bit0 and cache
-the PASID/address/status/hub. A nonzero VM fault or GC CP source183–185
-withdraws all client queues. EOP181 is only a wake hint. Released PASIDs
+the PASID/address/status/hub. As in `gmc_v11_0_process_interrupt` a VM fault is
+recorded and printed (ten lines in five seconds at most) and every queue goes
+on. A GC CP fault, source183–185, is a `ring_fault` of the client ring that its
+ME, pipe and queue name (`gfx_v11_0_handle_priv_fault`). An interrupt ring that
+failed asks for a reset. Only a device that stopped answering or lost its
+authority ends the service for good. EOP181 is only a wake hint. Released PASIDs
 remain quarantined until subsequent complete IH drains. Service generations
 are closed before reset so stale tasks cannot drain a replacement owner.
 

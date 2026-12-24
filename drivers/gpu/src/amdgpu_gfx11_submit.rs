@@ -86,7 +86,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -892,6 +892,32 @@ pub struct Navi31Submitter {
     /// Submissions before it are refused: the CP would run client IBs
     /// against whatever context state the ring held before.
     preamble: AtomicBool,
+    /// What the hang watcher must act on without waiting out a job timeout:
+    /// one bit for each ring that reported a fault, and [`RESET`].
+    reports: AtomicU8,
+}
+
+/// The bit of [`Navi31Submitter::reports`] that asks for a GPU reset no
+/// single ring is to blame for.
+const RESET: u8 = 1 << RING_IDS;
+
+/// The oldest job the hang watcher saw on each ring, and since when.
+type Watched = [Option<(u64, u64)>; RING_IDS];
+
+/// What one pass of the hang watcher found.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Healthy,
+    /// The device stopped answering, or the queues were withdrawn.
+    Gone,
+    /// Ring `ring`'s oldest job `ticket` hangs.
+    Hung {
+        ring: usize,
+        ticket: u64,
+        vmid: u8,
+    },
+    /// A reset was asked for ([`Navi31Submitter::request_reset`]).
+    Reset,
 }
 
 static CURRENT: IrqSafeSpinLock<Option<alloc::sync::Weak<Navi31Submitter>>> =
@@ -943,7 +969,9 @@ impl Navi31Submitter {
     }
 
     /// A fresh physical queue lifetime must use a fresh ticket epoch, so
-    /// its completions cannot retire an older owner's quarantined work.
+    /// its completions cannot retire an older owner's work. It is published
+    /// only after a reset stopped every engine of the older lifetimes, whose
+    /// jobs are retired from then on.
     pub(crate) fn new_epoch(
         card: u32,
         config: SubmitterConfig,
@@ -972,11 +1000,12 @@ impl Navi31Submitter {
                 crate::amdgpu_admission::Queue::new(),
             ],
             queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
-            jobs: IrqSafeSpinLock::new(Jobs::new(epoch)),
+            jobs: IrqSafeSpinLock::new(Jobs::after_reset(epoch)),
             last_change: core::sync::atomic::AtomicU64::new(0),
             sampled_at: core::sync::atomic::AtomicU64::new(0),
             workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
             preamble: AtomicBool::new(false),
+            reports: AtomicU8::new(0),
         })
     }
 
@@ -1021,13 +1050,21 @@ impl Navi31Submitter {
 
     /// Stop accepting submissions for DRM card `card`.
     pub fn unregister(card: u32) {
+        Self::withdraw(card, FsError::NoDevice);
+    }
+    /// [`unregister`](Self::unregister) for a GPU reset: the device comes
+    /// back, so unfinished jobs end canceled instead of losing their device.
+    pub(crate) fn unregister_for_reset(card: u32) {
+        Self::withdraw(card, FsError::Canceled);
+    }
+    fn withdraw(card: u32, error: FsError) {
         crate::amdgpu_cs::unregister_submitter(card);
         if let Some(submitter) = current().filter(|s| s.card == card) {
             let _ = submitter.progress();
             submitter.backend.withdraw();
-            submitter.jobs.lock().finish(FsError::NoDevice);
+            submitter.jobs.lock().finish(error);
             for queue in &submitter.queues {
-                queue.close(FsError::NoDevice);
+                queue.close(error);
             }
         }
     }
@@ -1083,79 +1120,126 @@ impl Navi31Submitter {
         }
         self.progress_ring(0).is_some() && self.jobs.lock().has_pending(0)
     }
+    /// `drm_sched_fault`: ring `ring` reported a fault, so the hang watcher
+    /// handles its oldest job now instead of after the job timeout.
+    pub(crate) fn ring_fault(&self, ring: usize) {
+        self.reports.fetch_or(1 << ring, Ordering::AcqRel);
+    }
+    /// Have the hang watcher reset the GPU though no job hangs.
+    pub(crate) fn request_reset(&self) {
+        self.reports.fetch_or(RESET, Ordering::AcqRel);
+    }
+    /// One pass of the hang watcher at `now`. As `drm_sched_job_timedout`, a
+    /// fault on a ring with no job running blames nobody.
+    fn check_hang(&self, watched: &mut Watched, now: u64) -> Verdict {
+        let reports = self.reports.swap(0, Ordering::AcqRel);
+        if self.progress().is_none() {
+            return Verdict::Gone;
+        }
+        if reports & RESET != 0 {
+            return Verdict::Reset;
+        }
+        for (ring, watched) in watched.iter_mut().enumerate() {
+            let oldest = self.jobs.lock().oldest(ring).map(|(ticket, _)| ticket);
+            if oldest != watched.map(|(ticket, _)| ticket) {
+                *watched = oldest.map(|ticket| (ticket, now));
+            }
+            let Some((ticket, since)) = *watched else {
+                continue;
+            };
+            if reports & 1 << ring == 0 && now.saturating_sub(since) < THROTTLE_NS {
+                continue;
+            }
+            // A completion may have landed at the deadline. Observe
+            // once more before blaming the still-pending oldest job.
+            if self.progress().is_none() {
+                return Verdict::Gone;
+            }
+            let oldest = self.jobs.lock().oldest(ring);
+            if let Some((_, vmid)) = oldest.filter(|&(oldest, _)| oldest == ticket) {
+                return Verdict::Hung { ring, ticket, vmid };
+            }
+        }
+        Verdict::Healthy
+    }
     /// One bounded hang watcher for a published native queue lifetime.
     /// It observes normal writebacks first; a timeout wakes clients with
     /// errors but never supplies a physical-retirement receipt.
     pub(crate) fn start_watchdog(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         narf_scheduler::spawn(async move {
-            let mut seen = [None; RING_IDS];
+            use core::fmt::Write as _;
+            let mut watched = [None; RING_IDS];
             loop {
                 narf_time::SleepUntil::new(narf_time::Deadline::after_ms(10).as_instant()).await;
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
-                if engine.progress().is_none() {
-                    engine.backend.withdraw();
-                    return;
-                }
-                let now = narf_time::monotonic_ns();
-                let mut timed_out = None;
-                for (ring, seen) in seen.iter_mut().enumerate() {
-                    let oldest = engine.jobs.lock().oldest(ring).map(|j| j.0);
-                    let previous = seen.as_ref().map(|&(ticket, _)| ticket);
-                    if oldest != previous {
-                        *seen = oldest.map(|t| (t, now));
-                    }
-                    if seen.is_some_and(|(_, at)| now.saturating_sub(at) >= THROTTLE_NS) {
-                        timed_out = Some(ring);
-                        break;
-                    }
-                }
-                if let Some(ring) = timed_out {
-                    // A completion may have landed at the deadline. Observe
-                    // once more before blaming the still-pending oldest job.
-                    if engine.progress().is_none() {
+                match engine.check_hang(&mut watched, narf_time::monotonic_ns()) {
+                    Verdict::Healthy => continue,
+                    Verdict::Gone => {
                         engine.backend.withdraw();
                         return;
                     }
-                    let pending = engine.jobs.lock().oldest(ring);
-                    let Some((ticket, vmid)) = pending else {
-                        continue;
-                    };
-                    if seen[ring].map(|(previous, _)| previous) != Some(ticket) {
-                        continue;
+                    Verdict::Hung { ring, ticket, vmid } => {
+                        // The diagnosis names the job's hardware fence, not
+                        // its scheduler ticket.
+                        let hw = engine.jobs.lock().hw(ticket).unwrap_or(ticket);
+                        engine.backend.diagnose_timeout(
+                            if ring == 0 { Ring::Gfx } else { Ring::Compute },
+                            hw as u32,
+                            vmid,
+                        );
+                        engine.jobs.lock().hang(ring);
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "amdgpu: Phoenix client ring {ring} hangs; unconfirmed memory retained"
+                        );
                     }
-                    // The diagnosis names the job's hardware fence, not
-                    // its scheduler ticket.
-                    let hw = engine.jobs.lock().hw(ticket).unwrap_or(ticket);
-                    engine.backend.diagnose_timeout(
-                        if ring == 0 { Ring::Gfx } else { Ring::Compute },
-                        hw as u32,
-                        vmid,
-                    );
-                    engine.jobs.lock().hang(ring);
-                    engine.backend.withdraw();
-                    crate::amdgpu_fence_navi22::notify_all();
-                    use core::fmt::Write as _;
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "amdgpu: Phoenix client ring {ring} timed out; unconfirmed memory retained"
-                    );
-                    if engine.die == Gfx11Die::Phoenix
-                        && crate::amdgpu_platform::gpu_recovery_enabled()
-                    {
-                        if let Err(error) = crate::amdgpu_platform::recover().await {
-                            let _ = writeln!(
-                                narf_console::Writer,
-                                "amdgpu: phoenix recovery failed: {error:?}"
-                            );
-                        }
-                    }
-                    return;
+                    Verdict::Reset => engine.jobs.lock().finish(FsError::Canceled),
                 }
+                engine.backend.withdraw();
+                crate::amdgpu_fence_navi22::notify_all();
+                if engine.die == Gfx11Die::Phoenix {
+                    engine.recover().await;
+                }
+                return;
             }
         });
+    }
+    /// Reset the GPU after these queues failed, under the per-boot budget that
+    /// Navi22 and Raphael have: each reset keeps the memory of the owner it
+    /// replaces. Without a reset the queues stay withdrawn. The display uses
+    /// none of them and goes on.
+    async fn recover(self: &Arc<Self>) {
+        use crate::amdgpu_navi22_tdr::{claim_automatic_recovery, MAX_AUTOMATIC_RECOVERIES};
+        use core::fmt::Write as _;
+        if !crate::amdgpu_platform::gpu_recovery_enabled() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix GPU recovery disabled (amdgpu.gpu_recovery=0); client queues withdrawn, the display stays on"
+            );
+        } else if !claim_automatic_recovery() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix GPU recovery limit ({MAX_AUTOMATIC_RECOVERIES} per boot) reached; client queues withdrawn, the display stays on"
+            );
+        } else {
+            // Out of line: the recovery holds a whole bring-up, too large for
+            // the watcher's poll frame.
+            match crate::out_of_line::boxed!(crate::amdgpu_platform::recover()).await {
+                Ok(()) => return,
+                Err(error) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: phoenix recovery failed: {error:?}; client queues withdrawn"
+                    );
+                }
+            }
+        }
+        if current().is_some_and(|engine| Arc::ptr_eq(&engine, self)) {
+            Self::unregister(self.card);
+        }
     }
 
     /// The die this submitter runs on.
