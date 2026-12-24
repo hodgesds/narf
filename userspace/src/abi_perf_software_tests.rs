@@ -523,6 +523,9 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
             sample_period_or_freq: 1_000_000_000,
             sample_type: PERF_SAMPLE_IP,
             flags: PERF_ATTR_FLAG_DISABLED,
+            // Wake at each sample. With zero, readers are woken only when
+            // half the data area is in (`rb->watermark`).
+            wakeup_events_or_watermark: 1,
             ..PerfEventAttr::default()
         };
         let fd = match call(
