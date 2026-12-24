@@ -1850,7 +1850,8 @@ mod native_authority_tests {
                 cfg_phys: narf_memory::PhysAddr::new(0),
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let io = NativeIo {
             static_window: None,
             device,
@@ -1958,7 +1959,8 @@ mod native_authority_tests {
         let io = NativeIo {
             static_window: None,
             device,
-            cap: Cap::<BusDeviceCap, Write>::bootstrap(),
+            cap: Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             mmio: MmioRegion {
                 phys: narf_memory::PhysAddr::new(0),
                 virt: words.as_mut_ptr() as u64,
@@ -2046,7 +2048,8 @@ mod native_authority_tests {
         let io = NativeIo {
             static_window: None,
             device,
-            cap: Cap::<BusDeviceCap, Write>::bootstrap(),
+            cap: Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             mmio: MmioRegion {
                 phys: narf_memory::PhysAddr::new(0),
                 virt: words.as_mut_ptr() as u64,
@@ -2114,7 +2117,8 @@ mod native_authority_tests {
                 cfg_phys: physical,
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         if pci_enable_device(&device, &cap).is_err() {
             return TestResult::Fail("pci_enable_device refused a D3hot function");
         }

@@ -62,7 +62,14 @@ fn rembrandt_boot_refuses_other_gpus_before_allocation() -> TestResult {
         },
     };
     // SAFETY: inert fixture mappings; the identity check precedes any I/O.
-    let result = unsafe { ColdBoot::new(&gpu, Cap::bootstrap(), &pool, device) };
+    let result = unsafe {
+        ColdBoot::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            device,
+        )
+    };
     if !matches!(result, Err(Error::Invalid)) || pool.available() != available {
         return TestResult::Fail("Rembrandt cold boot accepted another GPU or allocated first");
     }

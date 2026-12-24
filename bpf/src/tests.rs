@@ -70,7 +70,7 @@ unsafe impl narf_tracing::TypedProbe for OtherTypedTraceSample {
 mod jit_fuzz;
 mod sockmap;
 
-// Minted once, at first use, and cached — `Cap::bootstrap()` allocates an
+// Minted once, at first use, and cached — `Cap::bootstrap_with` allocates an
 // object-table slot per call, so calling it per test would leak a slot per
 // smoke run.
 fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
@@ -79,10 +79,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -1473,8 +1473,11 @@ fn smoke_bpf_probe_attach_fires() -> TestResult {
         return TestResult::Fail("load rejected the probe program");
     };
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
 
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
@@ -1540,8 +1543,11 @@ fn smoke_bpf_typed_probe_reads_declared_field() -> TestResult {
         return TestResult::Fail("typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("typed attach failed");
@@ -1595,8 +1601,11 @@ fn smoke_bpf_typed_probe_direct_field_load_reads_bytes() -> TestResult {
         return TestResult::Fail("direct typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("direct typed attach failed");
@@ -1667,8 +1676,11 @@ fn smoke_bpf_probe_attach_rejects_sleepable_program() -> TestResult {
     let Ok(prog) = load("sleepy", insns, Context::Sleepable) else {
         return TestResult::Fail("load rejected a sleepable program");
     };
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     // A probe site runs with IRQs masked, so it provides `Atomic` and only
     // `Atomic`. The mismatch is a type error at attach (spec §4.5).
@@ -4346,7 +4358,7 @@ use crate::map::{
     BpfMap, BpfMapCap, MapAttr, MapError, MapKind, BPF_ANY, BPF_EXIST, BPF_F_LOCK, BPF_NOEXIST,
 };
 
-/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap()` allocates an
+/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap_with` allocates an
 /// object-table slot per call.
 fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
     use narf_lib::sync::IrqSafeSpinLock;
@@ -4354,8 +4366,10 @@ fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfMapCap, Grant>::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -4966,7 +4980,8 @@ fn smoke_bpf_map_create_needs_live_cap() -> TestResult {
     checked(|| {
         // Possession is not authority: the cap is checked live at every entry,
         // so a revoked one fails even though the caller still holds it.
-        let cap = Cap::<BpfMapCap, Grant>::bootstrap();
+        let cap = Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let attr = MapAttr {
             kind: MapKind::Array,
             key_size: 4,

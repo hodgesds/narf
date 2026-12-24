@@ -355,7 +355,8 @@ pub fn claim_device_cap(
 ) -> Result<(BusDeviceHandle, Cap<BusDeviceCap, Write>), ClaimError> {
     authority.check_live()?;
     let handle = claim_device(addr)?;
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     Ok((handle, cap))
 }
 
@@ -363,5 +364,6 @@ pub fn claim_device_cap(
 /// this at boot and hands the result to whichever subsystem is meant
 /// to broker `claim_device_cap` + hot-plug listener registration.
 pub fn bootstrap_registry_authority() -> Cap<BusRegistryCap, Grant> {
-    Cap::<BusRegistryCap, Grant>::bootstrap()
+    Cap::<BusRegistryCap, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }

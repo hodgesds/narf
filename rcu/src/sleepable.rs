@@ -88,10 +88,11 @@ impl CapType for SleepableReader {
 
 impl SleepableReader {
     /// Mint a fresh reader cap. Convenience wrapper around
-    /// `Cap::<SleepableReader, Read>::bootstrap()` for tests and scope
+    /// `Cap::<SleepableReader, Read>::bootstrap_with` for tests and scope
     /// owners that don't already hold a `Grant` parent.
     pub fn bootstrap_cap() -> Cap<SleepableReader, Read> {
-        Cap::<SleepableReader, Read>::bootstrap()
+        Cap::<SleepableReader, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)")
     }
 }
 

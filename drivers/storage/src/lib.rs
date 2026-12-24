@@ -46,6 +46,8 @@ pub use narf_drivers_storage_core::*;
 
 // Smokes reach into driver + helper internals via the re-exports above, so
 // gate on all driver features. `default` enables them all.
+#[cfg(feature = "kernel-test")]
+mod creator;
 #[cfg(all(
     feature = "ahci",
     feature = "ata_piix",
@@ -58,7 +60,6 @@ pub use narf_drivers_storage_core::*;
     feature = "vmd"
 ))]
 mod e2e_tests;
-#[cfg(feature = "kernel-test")]
 mod scsi_tests;
 #[cfg(all(
     feature = "ahci",

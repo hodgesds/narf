@@ -138,7 +138,8 @@ pub fn init() {
     // The audit topic is kernel-minted with reserved-root authority.
     // We bypass the create_topic privilege check by manufacturing a
     // synthetic kernel registry cap with `Write` rights.
-    let reg_cap: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg_cap: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let res = create_topic_inner::<crate::audit::AuditEvent>(
         &reg_cap.slot(),
         Write::BITS,
@@ -244,10 +245,11 @@ fn create_topic_inner<T: Event>(
 
     // Mint the publisher cap up front (and reserve the subscriber
     // object-table entry) so we record the indices for revocation
-    // tracking. `Cap::bootstrap` registers the fresh
+    // tracking. `Cap::bootstrap_with` registers the fresh
     // EventPublisher entry and mints the cap for it (SEC-B5,
     // #1293: `Cap::mint` is crate-private to `capabilities/`).
-    let publisher_cap: Cap<PublisherCap, Invoke> = Cap::bootstrap();
+    let publisher_cap: Cap<PublisherCap, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let pub_index = publisher_cap.slot().index;
     let (sub_index, _sub_gen) = object_table::register(CapKind::EventSubscriber);
 
@@ -314,10 +316,11 @@ pub fn lookup_topic<T: Event>(
         .downcast::<Ring<T>>()
         .map_err(|_| LookupError::PayloadMismatch)?;
     let cursor = ring.attach_cursor();
-    // `Cap::bootstrap` registers a fresh EventSubscriber entry and
+    // `Cap::bootstrap_with` registers a fresh EventSubscriber entry and
     // mints the cap for it (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    let sub_cap: Cap<SubscriberCap, Invoke> = Cap::bootstrap();
+    let sub_cap: Cap<SubscriberCap, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     Ok(Subscriber::new(sub_cap, ring, entry.arena.clone(), cursor))
 }
 
@@ -347,10 +350,11 @@ pub fn audit_subscribe_kernel(
         .downcast::<Ring<crate::audit::AuditEvent>>()
         .map_err(|_| LookupError::PayloadMismatch)?;
     let cursor = ring.attach_cursor();
-    // `Cap::bootstrap` registers a fresh EventSubscriber entry and
+    // `Cap::bootstrap_with` registers a fresh EventSubscriber entry and
     // mints the cap for it (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    let sub_cap: Cap<SubscriberCap, Invoke> = Cap::bootstrap();
+    let sub_cap: Cap<SubscriberCap, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     Ok(Subscriber::new(sub_cap, ring, entry.arena.clone(), cursor))
 }
 

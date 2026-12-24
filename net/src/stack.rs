@@ -107,7 +107,11 @@ struct AdminSource {
 /// can operate only on `lo`, which has ifindex 1 and is always up. The Linux
 /// syscall ABI never accepts a serialized admin handle.
 pub fn initial_loopback_admin() -> AdminHandle {
-    AdminHandle::new(Cap::<AdminCap, Invoke>::bootstrap(), String::from("lo"))
+    AdminHandle::new(
+        Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
+        String::from("lo"),
+    )
 }
 
 /// Kernel-held administrative handles, one per interface name, minted on
@@ -135,7 +139,11 @@ pub fn kernel_admin(iface: &str) -> Option<AdminHandle> {
     let minted = if iface == "lo" {
         initial_loopback_admin()
     } else {
-        AdminHandle::new(Cap::<AdminCap, Invoke>::bootstrap(), String::from(iface))
+        AdminHandle::new(
+            Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            String::from(iface),
+        )
     };
     Some(
         KERNEL_ADMIN
@@ -717,7 +725,8 @@ impl narf_capabilities::CapOp<NetIface, Write> for InterfaceControl {
                 }
                 Some(StackAttachReply {
                     admin: AdminHandle {
-                        cap: Cap::<AdminCap, Invoke>::bootstrap(),
+                        cap: Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)"),
                         iface_name: String::from(iface.name()),
                         source: Some(AdminSource {
                             attach: self.0,

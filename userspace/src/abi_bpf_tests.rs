@@ -6611,7 +6611,7 @@ fn smoke_bpf_syscall_link_info_xdp() -> TestResult {
 kernel_test_in!("bpf", smoke_bpf_syscall_link_info_xdp);
 /// The mount authority every bpffs test mount is created under.
 ///
-/// Minted once and cached: `Cap::bootstrap()` allocates an object-table slot
+/// Minted once and cached: `Cap::bootstrap_with` allocates an object-table slot
 /// per call, so a per-test `bootstrap_mount_authority()` would leak one slot
 /// per smoke. `registry().mount_arc` runs `check_live()` on it at every use,
 /// which is the part that proves the grant is still valid — possession alone

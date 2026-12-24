@@ -1076,7 +1076,8 @@ mod tests {
         let Some(_reservation) = test_reserve(device.addr) else {
             return TestResult::Skip("RTL8852B fixture function unavailable");
         };
-        let authority = Cap::bootstrap();
+        let authority =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // Pure ownership fixture: deliberately no Reset or native producer.
         // Any attempted config access to its zero ECAM would be invalid.
         let owner = Arc::new(Bootstrap {
@@ -1123,7 +1124,8 @@ mod tests {
     ) -> Arc<Bootstrap> {
         Arc::new(Bootstrap {
             device,
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             reset: Mutex::new(None),
             lifecycle: IrqSafeSpinLock::new(lifecycle),
             shell: IrqSafeSpinLock::new(None),
@@ -1159,7 +1161,10 @@ mod tests {
         install(owner.clone());
         let mut other = device;
         other.addr = narf_bus::BusAddr::Pcie(narf_bus::PcieAddr::new(u16::MAX, u8::MAX, 30, 7));
-        remove(other, Cap::bootstrap());
+        remove(
+            other,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        );
         if owner.removed.load(Ordering::Acquire) {
             return TestResult::Fail("remove hook acted on a different function");
         }
@@ -1192,11 +1197,19 @@ mod tests {
             return TestResult::Fail("unproven removal released the function reservation");
         }
         // A quarantined address re-probe returns without configuration access.
-        if probe(device, Cap::bootstrap()).is_err() {
+        if probe(
+            device,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .is_err()
+        {
             return TestResult::Fail("quarantined function re-probe touched the device");
         }
         // A second hook invocation never schedules another retirement.
-        remove(device, Cap::bootstrap());
+        remove(
+            device,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        );
         TestResult::Pass
     }
     fn smoke_rtw8852b_generation_supervisor_regenerates_only_proven_station_closures() -> TestResult

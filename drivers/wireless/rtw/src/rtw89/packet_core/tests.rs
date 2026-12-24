@@ -108,9 +108,10 @@ impl Model {
     }
     pub(in crate::rtw89) fn new() -> Self {
         // Fresh live BusDevice/Write fixture authority, minted via the
-        // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+        // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
         // crate-private to `capabilities/`).
-        let authority = Cap::bootstrap();
+        let authority =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let mut registers = vec![0; 65536];
         registers[0x1010..0x1014].copy_from_slice(&format::STOP_ALL.to_le_bytes());
         Self {

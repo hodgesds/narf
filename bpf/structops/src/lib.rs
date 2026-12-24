@@ -28,6 +28,7 @@ use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
 
+mod creator;
 pub mod structops;
 
 /// The `narf-bpf` runtime pieces the `struct_ops!` adapter runs a program

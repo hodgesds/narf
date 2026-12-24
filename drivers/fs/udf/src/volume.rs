@@ -46,7 +46,7 @@ use super::{AVDP_PRIMARY_SECTOR, SECTOR_SIZE};
 /// Cap → DmaBuffer pair owned by a `UdfVolume`. Minted once at
 /// `mount()` via `narf_io::register_with_cap`; every sector op
 /// derives a `Read` cap from this `Write` cap (per memory:
-/// `Cap::bootstrap()` is forbidden in hot paths). `Drop` calls
+/// `Cap::bootstrap_with` is forbidden in hot paths). `Drop` calls
 /// `unregister`, releasing the registry slot and the underlying
 /// frame.
 #[derive(Debug)]

@@ -105,7 +105,8 @@ impl Generation {
             let grant = ht::Source::Verified {
                 bytes: ht::tests::record(&facts, 255),
                 signer: Some([0x85; 32]),
-                cap: Cap::<FirmwareBlob, Read>::bootstrap(),
+                cap: Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
             }
             .load(facts)
             .map_err(|_| "idle fresh H source")?;
@@ -131,7 +132,8 @@ impl Generation {
         let base = ht::Source::Verified {
             bytes: ht::tests::record(&base_facts, 255),
             signer: Some([0x85; 32]),
-            cap: Cap::<FirmwareBlob, Read>::bootstrap(),
+            cap: Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(base_facts)
         .map_err(|_| "idle wide nominal source")?;
@@ -171,7 +173,8 @@ impl Generation {
         let grant = ht40::Source::Verified {
             bytes,
             signer: Some([0x85; 32]),
-            cap: Cap::<FirmwareBlob, Read>::bootstrap(),
+            cap: Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(facts)
         .map_err(|_| "idle current full40 source")?;

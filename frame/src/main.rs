@@ -34,9 +34,10 @@ mod external_composition {
     include!(env!("NARF_COMPOSITION_RS"));
 }
 
+mod bare;
 #[cfg(target_os = "none")]
 #[path = "bare_main.rs"]
-mod bare;
+mod creator;
 
 #[cfg(target_os = "none")]
 #[path = "efi_runtime.rs"]

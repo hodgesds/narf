@@ -99,6 +99,7 @@ pub mod bridge;
 pub mod bypass;
 pub mod can;
 pub mod cbpf;
+mod creator;
 pub mod dhcp;
 pub mod dns;
 pub mod dummy;
@@ -834,7 +835,8 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         if entries.iter().any(|entry| entry.name == name) {
             return Ok(Err(ControlRegisterError::DuplicateName));
         }
-        let handle = Cap::<NetIface, Write>::bootstrap();
+        let handle = Cap::<NetIface, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         entries.push(Entry {
             iface: Box::new(self.iface),
             name,
@@ -908,7 +910,9 @@ impl Registry {
         if q.iter().any(|e| e.name == name) {
             return Err(RegisterError::DuplicateName);
         }
-        let handle: Cap<NetIface, Write> = Cap::<NetIface, Write>::bootstrap();
+        let handle: Cap<NetIface, Write> =
+            Cap::<NetIface, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         q.push(Entry {
             iface: Box::new(iface),
             name,
@@ -1023,7 +1027,8 @@ impl Registry {
 /// calls this at boot and hands the result to whatever subsystem
 /// actually registers interfaces.
 pub fn bootstrap_authority() -> Cap<NetIface, Grant> {
-    Cap::<NetIface, Grant>::bootstrap()
+    Cap::<NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Trusted network authority — a Grant cap minted once at boot and

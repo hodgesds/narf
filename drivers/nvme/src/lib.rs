@@ -22,6 +22,7 @@ use narf_driver_macros::narf_driver;
 extern crate alloc;
 
 #[cfg(feature = "builtin")]
+mod creator;
 mod imp;
 #[cfg(feature = "builtin")]
 pub use imp::*;

@@ -284,7 +284,11 @@ pub(super) fn __test_scratch_waitqueue_wakes_and_handoffs() -> bool {
 
     // A returned buffer selects the oldest waiter. Cancelling that selected
     // future before it polls again must hand the free capacity to the next.
-    return_scratch(&io, Cap::<DmaBuffer, Write>::bootstrap());
+    return_scratch(
+        &io,
+        Cap::<DmaBuffer, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
+    );
     if FIRST_WAKES.load(Ordering::Relaxed) != 1 || SECOND_WAKES.load(Ordering::Relaxed) != 0 {
         return false;
     }

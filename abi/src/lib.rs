@@ -75,6 +75,7 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_tracing::FnTime;
 
+mod creator;
 mod tests;
 
 /// Per-call latency accumulator for `Dispatcher::dispatch_one`.

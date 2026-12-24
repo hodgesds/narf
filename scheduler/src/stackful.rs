@@ -7355,7 +7355,8 @@ pub mod tests {
 
         crate::__reset_queues_for_test();
         let cap: narf_capabilities::Cap<crate::SchedPolicy, narf_capabilities::Grant> =
-            narf_capabilities::Cap::bootstrap();
+            narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, CountsTicks).is_err() {
             return TestResult::Fail("install_scheduler(CountsTicks) failed");
         }
@@ -10161,7 +10162,7 @@ pub mod tests {
 
     /// N tasks each bootstrap a fresh capability of the same
     /// kind; verify every returned slot index is distinct.
-    /// Catches a regression where `Cap::bootstrap`'s table slot
+    /// Catches a regression where `Cap::bootstrap_with`'s table slot
     /// allocation hands out the same index to two concurrent
     /// callers.
     #[cfg(target_arch = "x86_64")]
@@ -10187,7 +10188,9 @@ pub mod tests {
         impl Future for Booter {
             type Output = ();
             fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-                let cap: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap();
+                let cap: Cap<TestObj, Write> =
+                    Cap::<TestObj, Write>::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)");
                 let slot_idx = cap.slot().index;
                 self.collected.lock().push(slot_idx);
                 cap.revoke();
@@ -10215,7 +10218,9 @@ pub mod tests {
         slots.sort();
         slots.dedup();
         if slots.len() != before {
-            return TestResult::Fail("Cap::bootstrap returned duplicate slot index to two callers");
+            return TestResult::Fail(
+                "Cap::bootstrap_with returned duplicate slot index to two callers",
+            );
         }
         TestResult::Pass
     }
@@ -10237,7 +10242,9 @@ pub mod tests {
 
         // Build cap on this thread; share via Arc<Mutex<Option>>
         // so the revoker can take() it (Cap::revoke consumes).
-        let cap: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap();
+        let cap: Cap<TestObj, Write> =
+            Cap::<TestObj, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         let cap_clone = cap; // Cap is Copy
         let revoker_slot: Arc<IrqSafeSpinLock<Option<Cap<TestObj, Write>>>> =
             Arc::new(IrqSafeSpinLock::new(Some(cap_clone)));
@@ -11191,7 +11198,8 @@ pub mod tests {
             failed: AtomicBool,
         }
         crate::__reset_queues_for_test();
-        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        let cap: Cap<crate::SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
             return TestResult::Fail("install_scheduler(Class) failed");
         }
@@ -11342,7 +11350,8 @@ pub mod tests {
             }
         }
         crate::__reset_queues_for_test();
-        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        let cap: Cap<crate::SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
             return TestResult::Fail("install_scheduler(Class) failed");
         }
@@ -11551,7 +11560,8 @@ pub mod tests {
             }
         }
         crate::__reset_queues_for_test();
-        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        let cap: Cap<crate::SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
             return TestResult::Fail("install_scheduler(Class) failed");
         }
@@ -11813,7 +11823,8 @@ pub mod tests {
         }
 
         crate::__reset_queues_for_test();
-        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        let cap: Cap<crate::SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
             return TestResult::Fail("install_scheduler(Class) failed");
         }
@@ -12014,7 +12025,8 @@ pub mod tests {
             }
         }
         crate::__reset_queues_for_test();
-        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        let cap: Cap<crate::SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
             return TestResult::Fail("install_scheduler(Class) failed");
         }
@@ -12207,7 +12219,8 @@ pub mod tests {
             }
         }
         crate::__reset_queues_for_test();
-        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        let cap: Cap<crate::SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
             return TestResult::Fail("install_scheduler(Class) failed");
         }
@@ -12421,7 +12434,8 @@ pub mod tests {
             failed: AtomicBool,
         }
         crate::__reset_queues_for_test();
-        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        let cap: Cap<crate::SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
             return TestResult::Fail("install_scheduler(Class) failed");
         }

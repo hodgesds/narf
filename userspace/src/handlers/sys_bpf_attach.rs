@@ -133,7 +133,7 @@ const BPF_F_REPLACE: u32 = 1 << 2;
 
 /// The capabilities every attach on this path presents.
 ///
-/// Minted once and cached. `Cap::bootstrap()` allocates an object-table slot
+/// Minted once and cached. `Cap::bootstrap_with` allocates an object-table slot
 /// per call, so minting per attach would leak one per `BPF_LINK_CREATE` — and
 /// links are created in loops by real loaders.
 ///
@@ -149,12 +149,14 @@ fn link_caps() -> LinkCaps {
     static SLOT: IrqSafeSpinLock<Option<LinkCaps>> = IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let attach: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfAttach, Grant>::bootstrap()));
-        let probe_install: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(
-                Cap::<ProbeHandlerInstall, Grant>::bootstrap(),
-            ));
+        let attach: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
+        let probe_install: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(LinkCaps {
             attach,
             probe_install,
@@ -476,7 +478,13 @@ fn cgroup_device_attach(attr: &[u8; ATTR_BUF]) -> i64 {
     } else {
         None
     };
-    match crate::cgroup_bpf::attach(&cg, prog, flags, replace, u64_at(attr, PA_EXPECTED_REVISION)) {
+    match crate::cgroup_bpf::attach(
+        &cg,
+        prog,
+        flags,
+        replace,
+        u64_at(attr, PA_EXPECTED_REVISION),
+    ) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -561,7 +569,10 @@ fn cgroup_device_query(attr_uptr: u64, size: usize, attr: &[u8; ATTR_BUF]) -> i6
         if prog_attach_flags != 0 {
             // SAFETY: as above, for the parallel `prog_attach_flags` array.
             let r = unsafe {
-                copy_to_user(prog_attach_flags + 4 * i as u64, &result.attach_flags.to_le_bytes())
+                copy_to_user(
+                    prog_attach_flags + 4 * i as u64,
+                    &result.attach_flags.to_le_bytes(),
+                )
             };
             if let Err(e) = r {
                 return -(e as i64);
@@ -621,7 +632,9 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
     };
 
     let ops: Arc<dyn narf_filesystem::FileOps> = Arc::new(LinkFile::new(bpf_link));
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    match fd::install(
+        current_task_id(),
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             // As for program and map fds: Linux's `bpf_link_new_fd` passes
@@ -630,7 +643,8 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
             // only when its last fd closes.
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         // `with_table` yields `None` when the calling task has no fd table at
         // all, so the closure never ran and `ops` is dropped here — which runs
@@ -645,12 +659,15 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
 /// errno. Shared by the link and iterator create paths; `O_CLOEXEC` because a
 /// leaked bpf object fd is a leaked capability (Linux does the same).
 fn open_cloexec_fd(ops: Arc<dyn narf_filesystem::FileOps>) -> i64 {
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    match fd::install(
+        current_task_id(),
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         None => -EMFILE,
     }

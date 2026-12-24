@@ -3617,9 +3617,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
                     .map(|_| {
                         narf_capabilities::Cap::<
-                            narf_scheduler::CpuBudget,
-                            narf_capabilities::Spend,
-                        >::bootstrap()
+                                narf_scheduler::CpuBudget,
+                                narf_capabilities::Spend,
+                            >::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)")
                     })
                     .collect();
                 narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
@@ -4219,9 +4220,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
                     .map(|_| {
                         narf_capabilities::Cap::<
-                            narf_scheduler::CpuBudget,
-                            narf_capabilities::Spend,
-                        >::bootstrap()
+                                narf_scheduler::CpuBudget,
+                                narf_capabilities::Spend,
+                            >::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)")
                     })
                     .collect();
                 narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(

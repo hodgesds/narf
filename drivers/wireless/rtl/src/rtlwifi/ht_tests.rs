@@ -90,7 +90,7 @@ fn smoke_rtl8188ee_ht20_signed_program_exact_legacy_identity_and_curves() -> Tes
     let bytes = artifact(&base, firmware);
     let mut different_firmware = firmware;
     different_firmware.digest[0] ^= 1;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if Grant::parse(base.clone(), different_firmware, &bytes, Some([7; 32]), cap).is_ok() {
         return TestResult::Fail("different executable inherited HT measurements");
     }
@@ -185,7 +185,7 @@ fn smoke_rtl8188ee_ht20_channel_record_cannot_alias_old_or_other_channel() -> Te
     let base = Arc::new(p::calibration_for_channel(&p::factory(), 6));
     let firmware = super::super::firmware_transport::Identity::model();
     let bytes = artifact_on_channel(&base, firmware, 6);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let grant = Grant::parse(base.clone(), firmware, &bytes, Some([7; 32]), cap).unwrap();
     let permission = base.permission(&p::domain(17), 6).unwrap();
     if grant.gains(&p::domain(17), permission) != Ok([25, 25, 25, 25, 25, 25, 25, 23]) {

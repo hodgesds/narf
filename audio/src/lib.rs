@@ -40,6 +40,7 @@ pub use narf_drivers_audio_acp::{
 #[allow(unused_imports)]
 use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pcm};
 pub use narf_drivers_audio_hda::{hda, hda_codec};
+mod creator;
 pub mod hda_params;
 pub mod msbc;
 pub mod sbc;
@@ -493,7 +494,8 @@ impl AudioReader {
 /// initcalls call this; userspace consumers eventually receive a
 /// derived cap from the audio server.
 pub fn bootstrap_writer() -> Cap<AudioStreamCap, Write> {
-    Cap::<AudioStreamCap, Write>::bootstrap()
+    Cap::<AudioStreamCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 // ── Init wiring ─────────────────────────────────────────────────────

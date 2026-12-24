@@ -1052,9 +1052,9 @@ mod tests {
     }
     fn authority() -> Cap<BusDeviceCap, Write> {
         // Fresh live BusDevice/Write fixture authority, minted via
-        // the safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint`
+        // the safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint`
         // is crate-private to `capabilities/`).
-        Cap::bootstrap()
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
     }
     fn smoke_rtw89_cold_claim_revocation_precedes_unmapped_pci_and_dma() -> TestResult {
         let cap = authority();

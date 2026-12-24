@@ -68,7 +68,7 @@ fn rx6750xt_later_display_layouts_accept_captured_discovery() -> TestResult {
         amdgpu_navi22_display::{Connector, Signal},
     };
     let gpu = gpu();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // Actual VBIOS paths, decoded independently from the GPIO LUT. HDMI is
     // transmitter A/DDC4/HPD4; the DP paths have intentionally crossed wiring.
@@ -109,7 +109,7 @@ kernel_test_in!(
 
 fn rx6750xt_queue_preflight_uses_real_banks_and_high_mc_addresses() -> TestResult {
     let gpu = gpu();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     let mapping = narf_bus::MmioRegion {
         phys: narf_memory::PhysAddr::new(gpu.vram.base + (16 << 20)),

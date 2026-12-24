@@ -3832,7 +3832,8 @@ pub fn setsockopt_str(id: u32, opt: i32, val: &str) -> Result<(), ()> {
             // the cap-gated install path runs on every setsockopt.
             // Userspace gating happens at the syscall boundary (a
             // future Wave-I will pass an explicit cap through).
-            let cap = Cap::<Cc, Grant>::bootstrap();
+            let cap = Cap::<Cc, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let boxed: Box<dyn CongestionControl> = match val {
                 "cubic" => install_cc(&cap, Cubic).map_err(|_| ())?,
                 "reno" => install_cc(&cap, Reno).map_err(|_| ())?,

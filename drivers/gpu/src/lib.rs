@@ -144,7 +144,6 @@ pub enum GpuError {
     InvalidSubmission,
 }
 
-#[cfg(feature = "amdgpu")]
 pub mod amdgpu;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_apu_platform;
@@ -180,6 +179,8 @@ pub mod amdgpu_poll_caps;
 #[path = "amdgpu_cp_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_cp;
+#[cfg(feature = "amdgpu")]
+mod creator;
 pub mod fixture_deadline;
 pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]

@@ -59,6 +59,7 @@ pub mod rtw89;
 pub mod rtw89_rx_dma_recalc;
 
 #[cfg(feature = "module")]
+mod creator;
 mod module_probe;
 
 narf_driver! {

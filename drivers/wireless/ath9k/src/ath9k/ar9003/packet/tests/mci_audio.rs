@@ -262,7 +262,9 @@ fn concurrent_power_radio(chip: Chip, fail: bool) -> Result<(), &'static str> {
     let fixture =
         concurrent::tests::fixture(if chip == Chip::Ar9462 { 0x0034 } else { 0x0036 }, 2412)?;
     let base = fixture.base;
-    model.mci_pci.set(Some(Cap::bootstrap()));
+    model.mci_pci.set(Some(
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    ));
     model.set(0x7044, 2);
     concurrent::tests::install(&model, &fixture).map_err(|_| "native MCI power install")?;
     *model.mci_power.borrow_mut() = Some(fixture);

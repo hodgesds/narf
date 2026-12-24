@@ -78,7 +78,9 @@ fn smoke_cap_derive_narrows_rights() -> TestResult {
         const KIND: CapKind = CapKind::Domain;
     }
 
-    let parent: Cap<TestObj, Grant> = Cap::<TestObj, Grant>::bootstrap();
+    let parent: Cap<TestObj, Grant> =
+        Cap::<TestObj, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let derived: Cap<TestObj, Write> = parent.derive::<Write>().unwrap();
 
     let p = parent.slot();
@@ -103,7 +105,9 @@ fn smoke_cap_bootstrap_and_invoke() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
 
-    let cap: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap();
+    let cap: Cap<TestObj, Write> =
+        Cap::<TestObj, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     if !cap.is_live() {
         return TestResult::Fail("fresh cap not live");
     }
@@ -130,7 +134,9 @@ fn smoke_cap_revoke_invalidates() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
 
-    let parent: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap();
+    let parent: Cap<TestObj, Write> =
+        Cap::<TestObj, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let clone = parent; // Cap is Copy
     let derived: Cap<TestObj, Write> = parent.derive::<Write>().unwrap();
     parent.revoke();
@@ -169,7 +175,8 @@ fn smoke_cap_revoke_subtree_enumerates_derivations() -> TestResult {
     // trigger triple), so only the Grant mint derives Invoke — a
     // Write cap weakens to Read, never to Invoke.
     // Rooted at Read: only Read itself.
-    let g: Cap<TestObj, Grant> = Cap::bootstrap();
+    let g: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let w: Cap<TestObj, Write> = g.derive().unwrap();
     let r1: Cap<TestObj, Read> = w.derive().unwrap();
     let i1: Cap<TestObj, Invoke> = g.derive().unwrap();
@@ -181,7 +188,8 @@ fn smoke_cap_revoke_subtree_enumerates_derivations() -> TestResult {
         return TestResult::Fail("revoke_subtree(Read) left a sibling live");
     }
     // Rooted at Invoke: Invoke + Read.
-    let g: Cap<TestObj, Grant> = Cap::bootstrap();
+    let g: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let w: Cap<TestObj, Write> = g.derive().unwrap();
     let _r1: Cap<TestObj, Read> = w.derive().unwrap();
     let i1: Cap<TestObj, Invoke> = g.derive().unwrap();
@@ -193,7 +201,8 @@ fn smoke_cap_revoke_subtree_enumerates_derivations() -> TestResult {
         return TestResult::Fail("revoke_subtree(Invoke) left the parent live");
     }
     // Rooted at the mint (Grant): the whole tree.
-    let g: Cap<TestObj, Grant> = Cap::bootstrap();
+    let g: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let w: Cap<TestObj, Write> = g.derive().unwrap();
     let _r1: Cap<TestObj, Read> = w.derive().unwrap();
     let _i1: Cap<TestObj, Invoke> = g.derive().unwrap();
@@ -202,7 +211,8 @@ fn smoke_cap_revoke_subtree_enumerates_derivations() -> TestResult {
         return TestResult::Fail("revoke_subtree(Grant) did not cover the whole tree");
     }
     // An already-dead cap revokes nothing.
-    let w: Cap<TestObj, Write> = Cap::bootstrap();
+    let w: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let dead = w;
     dead.revoke();
     if dead.revoke_subtree() != 0 {
@@ -226,7 +236,8 @@ fn smoke_cap_derive_from_revoked_parent_fails() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
 
-    let w: Cap<TestObj, Write> = Cap::bootstrap();
+    let w: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     w.revoke();
     match w.derive::<Read>() {
         Err(CapError::Revoked) => TestResult::Pass,
@@ -245,8 +256,10 @@ fn smoke_cap_independent_objects() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
 
-    let a: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap();
-    let b: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap();
+    let a: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let b: Cap<TestObj, Write> = Cap::<TestObj, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if a.slot().index == b.slot().index {
         return TestResult::Fail("distinct bootstraps produced the same index");
     }
@@ -274,7 +287,8 @@ fn smoke_rights_lattice_derive() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
 
-    let w: Cap<TestObj, Write> = Cap::bootstrap();
+    let w: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let r: Cap<TestObj, Read> = match w.derive() {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("Read ⊂ Write derive failed"),
@@ -283,13 +297,15 @@ fn smoke_rights_lattice_derive() -> TestResult {
         return TestResult::Fail("derived Read cap not live");
     }
 
-    let i: Cap<TestObj, Invoke> = Cap::bootstrap();
+    let i: Cap<TestObj, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let _ir: Cap<TestObj, Read> = match i.derive() {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("Read ⊂ Invoke derive failed"),
     };
 
-    let s: Cap<TestObj, Spend> = Cap::bootstrap();
+    let s: Cap<TestObj, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let _sr: Cap<TestObj, Read> = match s.derive() {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("Read ⊂ Spend derive failed"),
@@ -348,7 +364,8 @@ fn smoke_cap_grant_derives_every_lesser_right() -> TestResult {
         const KIND: CapKind = CapKind::Domain;
     }
 
-    let g: Cap<TestObj, Grant> = Cap::bootstrap();
+    let g: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if g.derive::<Read>().is_err() {
         return TestResult::Fail("Read ⊂ Grant failed");
     }
@@ -537,7 +554,8 @@ fn smoke_cap_clone_preserves_slot() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
 
-    let a: Cap<TestObj, Write> = Cap::bootstrap();
+    let a: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let b = a; // Copy
     let c = a; // Copy again from the same source
     if a.slot() != b.slot() || a.slot() != c.slot() {
@@ -613,7 +631,8 @@ fn smoke_cap_table_bootstrap_region() -> TestResult {
     }
     let mut t = CapTable::new();
     for expect in 0..16u32 {
-        let cap: Cap<TestObj, Read> = Cap::bootstrap();
+        let cap: Cap<TestObj, Read> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         match t.install_bootstrap(&cap) {
             Ok(at) if at == expect => {}
             Ok(_) => return TestResult::Fail("bootstrap slot out of order"),
@@ -627,7 +646,8 @@ fn smoke_cap_table_bootstrap_region() -> TestResult {
             Err(_) => return TestResult::Fail("installed bootstrap slot did not resolve"),
         }
     }
-    let extra: Cap<TestObj, Read> = Cap::bootstrap();
+    let extra: Cap<TestObj, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if t.install_bootstrap(&extra) != Err(CapError::CapTableFull) {
         return TestResult::Fail("17th bootstrap install did not report CapTableFull");
     }
@@ -644,7 +664,8 @@ fn smoke_cap_table_transfer() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let mut target = CapTable::new();
     let at = match grant.transfer(&read, &mut target) {
@@ -667,14 +688,16 @@ fn smoke_cap_table_transfer() -> TestResult {
         Err(_) => return TestResult::Fail("transferred slot did not resolve"),
     }
     // Mismatched objects: a Grant for A cannot hand out B's cap.
-    let other_grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let other_grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let other_read: Cap<TestObj, Read> = other_grant.derive().unwrap();
     let mut target2 = CapTable::new();
     if grant.transfer(&other_read, &mut target2) != Err(CapError::ObjectMismatch) {
         return TestResult::Fail("cross-object transfer did not report ObjectMismatch");
     }
     // Revoked transferred cap refuses (grant still live, cap dead).
-    let grant3: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant3: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read3: Cap<TestObj, Read> = grant3.derive().unwrap();
     let dead = read3;
     dead.revoke();
@@ -683,7 +706,8 @@ fn smoke_cap_table_transfer() -> TestResult {
         return TestResult::Fail("revoked-cap transfer did not report Revoked");
     }
     // Revoked grant refuses.
-    let grant4: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant4: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read4: Cap<TestObj, Read> = grant4.derive().unwrap();
     let dead_grant = grant4;
     dead_grant.revoke();
@@ -705,7 +729,8 @@ fn smoke_cap_table_cross_task_isolation() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant_a: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant_a: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read_a: Cap<TestObj, Read> = grant_a.derive().unwrap();
     let mut table_a = CapTable::new();
     let at_a = grant_a.transfer(&read_a, &mut table_a).unwrap();
@@ -718,7 +743,8 @@ fn smoke_cap_table_cross_task_isolation() -> TestResult {
     }
     // B with its own entry at the same position: resolves to B's
     // object, never A's.
-    let grant_b: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant_b: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read_b: Cap<TestObj, Read> = grant_b.derive().unwrap();
     let mut table_b = CapTable::new();
     let at_b = grant_b.transfer(&read_b, &mut table_b).unwrap();
@@ -744,7 +770,8 @@ fn smoke_cap_table_lookup_validation() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let mut t = CapTable::new();
     let at = grant.transfer(&read, &mut t).unwrap();
@@ -771,7 +798,8 @@ fn smoke_cap_table_lookup_validation() -> TestResult {
         return TestResult::Fail("subset-rights presentation refused");
     }
     // Revoked object: lookup fails even with correct presentation.
-    let grant2: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant2: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read2: Cap<TestObj, Read> = grant2.derive().unwrap();
     let mut t2 = CapTable::new();
     let at2 = grant2.transfer(&read2, &mut t2).unwrap();
@@ -797,8 +825,10 @@ fn smoke_cap_table_revoke_slot() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
 
-    let a: Cap<TestObj, Write> = Cap::bootstrap();
-    let b: Cap<TestObj, Write> = Cap::bootstrap();
+    let a: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let b: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut t = CapTable::new();
     let at_a = t.install_bootstrap(&a).unwrap();
     let at_b = t.install_bootstrap(&b).unwrap();
@@ -827,7 +857,8 @@ fn smoke_cap_table_revoke_slot() -> TestResult {
     // The cleared position is never reused: the next bootstrap
     // install lands at the next fresh position, so a stale presented
     // slot can never alias a new grant.
-    let c: Cap<TestObj, Write> = Cap::bootstrap();
+    let c: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let at_c = t.install_bootstrap(&c).unwrap();
     if at_c == at_a {
         return TestResult::Fail("revoke_slot freed its position for reuse");
@@ -845,7 +876,8 @@ fn smoke_cap_table_growth_and_cap() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let mut t = CapTable::new();
     // Fill the general region to the first growth boundary: 240
@@ -896,7 +928,8 @@ fn smoke_cap_table_install_transfer() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let mut sender = CapTable::new();
     let grant_at = sender.install_bootstrap(&grant).unwrap();
@@ -940,7 +973,8 @@ fn smoke_cap_table_install_transfer() -> TestResult {
         return TestResult::Fail("non-Grant install_transfer did not report RightsTooWeak");
     }
     // Different objects refuse: ObjectMismatch.
-    let other_grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let other_grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let other_read: Cap<TestObj, Read> = other_grant.derive().unwrap();
     let mut sender2 = CapTable::new();
     sender2.install_bootstrap(&other_grant).unwrap();
@@ -963,7 +997,8 @@ fn smoke_cap_table_install_transfer() -> TestResult {
     // Revoke between resolve and install: the install still lands (the
     // §9.5 check-then-install race, shared with the typed transfer),
     // but the installed entry is dead — a later lookup fails Revoked.
-    let grant2: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant2: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read2: Cap<TestObj, Read> = grant2.derive().unwrap();
     let mut sender3 = CapTable::new();
     sender3.install_bootstrap(&grant2).unwrap();
@@ -997,9 +1032,10 @@ kernel_test_in!("capabilities", smoke_cap_table_install_transfer);
 // `CreatorObj` below models `scheduler::Task` (`KIND == CapKind::Task`)
 // — capabilities/ cannot name that type (no scheduler dependency),
 // so the gate is generic over `C: CapType` with a runtime Task check.
-// The creator caps in these fixtures come from the legacy ungated
-// `bootstrap()`: the root creator's boot provenance is the migration
-// lane's decision (#1538), not this mechanism lane's.
+// The creator caps in these fixtures are minted through this
+// crate's scoped creator (#1538); the root creator's one-shot
+// claim lives in the scheduler and is not exercised here, since
+// claiming it in a fixture would steal it from task creation.
 
 fn smoke_cap_create_bit_value() -> TestResult {
     // The Create bit is the next free singleton (0b10_0000) per spec
@@ -1031,7 +1067,8 @@ fn smoke_cap_bootstrap_with_mints_live_cap() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let creator: Cap<CreatorObj, Create> = Cap::bootstrap();
+    let creator: Cap<CreatorObj, Create> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let minted: Cap<TestObj, Write> = match Cap::bootstrap_with(&creator) {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("bootstrap_with refused a live creator"),
@@ -1077,7 +1114,8 @@ fn smoke_cap_bootstrap_with_refuses_revoked_creator() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let creator: Cap<CreatorObj, Create> = Cap::bootstrap();
+    let creator: Cap<CreatorObj, Create> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let dead = creator;
     dead.revoke();
     match Cap::<TestObj, Write>::bootstrap_with(&creator) {
@@ -1100,7 +1138,8 @@ fn smoke_cap_bootstrap_with_refuses_wrong_type_creator() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let wrong_kind: Cap<TestObj, Create> = Cap::bootstrap();
+    let wrong_kind: Cap<TestObj, Create> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match Cap::<TestObj, Write>::bootstrap_with(&wrong_kind) {
         Err(CapError::TypeMismatch) => {}
         _ => return TestResult::Fail("non-Task creator minted"),
@@ -1126,7 +1165,8 @@ fn smoke_cap_bootstrap_with_refuses_forged_rights() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let real: Cap<CreatorObj, Create> = Cap::bootstrap();
+    let real: Cap<CreatorObj, Create> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut slot = real.slot();
     slot.rights = Read::BITS;
     // SAFETY: the slot names a live registered object of Task kind;
@@ -1157,7 +1197,8 @@ fn smoke_cap_creator_derive_reflexive() -> TestResult {
     impl CapType for CreatorObj {
         const KIND: CapKind = CapKind::Task;
     }
-    let creator: Cap<CreatorObj, Create> = Cap::bootstrap();
+    let creator: Cap<CreatorObj, Create> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let shared: Cap<CreatorObj, Create> = match creator.derive::<Create>() {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("creator could not derive Create reflexively"),
@@ -1201,7 +1242,8 @@ fn smoke_cap_invoke_refuses_wrong_type_tag() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let real: Cap<TestObj, Write> = Cap::bootstrap();
+    let real: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut slot = real.slot();
     slot.type_tag = CapKind::Domain as u32;
     // SAFETY: the slot names a live registered Endpoint object; only
@@ -1233,7 +1275,8 @@ fn smoke_cap_invoke_refuses_wrong_object_kind() -> TestResult {
     impl CapType for OtherObj {
         const KIND: CapKind = CapKind::Domain;
     }
-    let other: Cap<OtherObj, Write> = Cap::bootstrap();
+    let other: Cap<OtherObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let o = other.slot();
     let aliased = CapSlot::new(o.generation, o.index, o.rights, CapKind::Endpoint as u32);
     // SAFETY: the slot names a live registered object (of Domain
@@ -1258,7 +1301,8 @@ fn smoke_cap_invoke_refuses_insufficient_rights() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let real: Cap<TestObj, Write> = Cap::bootstrap();
+    let real: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut slot = real.slot();
     slot.rights = Read::BITS;
     // SAFETY: the slot names a live registered Endpoint object; only
@@ -1284,7 +1328,8 @@ fn smoke_cap_invoke_accepts_derived_cap() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let parent: Cap<TestObj, Grant> = Cap::bootstrap();
+    let parent: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let derived: Cap<TestObj, Read> = match parent.derive::<Read>() {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("derive of a live cap failed"),
@@ -1308,7 +1353,8 @@ fn smoke_cap_epoch_and_kind_single_read() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let cap: Cap<TestObj, Write> = Cap::bootstrap();
+    let cap: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match object_table::epoch_and_kind(cap.slot().index) {
         Some((1, CapKind::Endpoint)) => {}
         _ => return TestResult::Fail("epoch_and_kind did not return (1, Endpoint)"),
@@ -1343,7 +1389,8 @@ fn smoke_cap_derive_refuses_forged_rights() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let real: Cap<TestObj, Write> = Cap::bootstrap();
+    let real: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut slot = real.slot();
     slot.rights = Read::BITS;
     // SAFETY: the slot names a live registered Endpoint object; only
@@ -1391,7 +1438,8 @@ fn smoke_cap_derive_refuses_wrong_type_tag() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let real: Cap<TestObj, Write> = Cap::bootstrap();
+    let real: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut slot = real.slot();
     slot.type_tag = CapKind::Domain as u32;
     // SAFETY: the slot names a live registered Endpoint object; only
@@ -1417,7 +1465,8 @@ fn smoke_cap_delegate_grant_gated_derivation() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let write: Cap<TestObj, Write> = grant.derive().unwrap();
     let read: Cap<TestObj, Read> = match grant.delegate(&write) {
         Ok(c) => c,
@@ -1448,8 +1497,10 @@ fn smoke_cap_delegate_refuses_wrong_object() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
-    let other_write: Cap<TestObj, Write> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let other_write: Cap<TestObj, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match grant.delegate::<Write, Read>(&other_write) {
         Err(CapError::ObjectMismatch) => {}
         _ => return TestResult::Fail("cross-object delegate did not report ObjectMismatch"),
@@ -1469,7 +1520,8 @@ fn smoke_cap_delegate_refuses_forged_grant() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let real: Cap<TestObj, Grant> = Cap::bootstrap();
+    let real: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let write: Cap<TestObj, Write> = real.derive().unwrap();
     let mut slot = real.slot();
     slot.rights = Read::BITS;
@@ -1494,7 +1546,8 @@ fn smoke_cap_delegate_refuses_forged_source_rights() -> TestResult {
     impl CapType for TestObj {
         const KIND: CapKind = CapKind::Endpoint;
     }
-    let grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let real_write: Cap<TestObj, Write> = grant.derive().unwrap();
     let mut slot = real_write.slot();
     slot.rights = Read::BITS;
@@ -1524,7 +1577,8 @@ fn smoke_cap_transfer_refuses_forged_rights() -> TestResult {
         const KIND: CapKind = CapKind::Endpoint;
     }
     // Forged grant.
-    let real_grant: Cap<TestObj, Grant> = Cap::bootstrap();
+    let real_grant: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read: Cap<TestObj, Read> = real_grant.derive().unwrap();
     let mut slot = real_grant.slot();
     slot.rights = Read::BITS;
@@ -1539,7 +1593,8 @@ fn smoke_cap_transfer_refuses_forged_rights() -> TestResult {
     }
     // Forged transferred cap: live Read cap for the same object,
     // but the slot's rights downgraded to zero.
-    let grant2: Cap<TestObj, Grant> = Cap::bootstrap();
+    let grant2: Cap<TestObj, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let real_read: Cap<TestObj, Read> = grant2.derive().unwrap();
     let mut slot2 = real_read.slot();
     slot2.rights = 0;
@@ -1573,7 +1628,8 @@ fn smoke_cap_bootstrap_census() -> TestResult {
     if t.bootstrap_count() != 0 || t.bootstrap_populated() {
         return TestResult::Fail("empty table must report unpopulated");
     }
-    let cap: Cap<TestObj, Read> = Cap::bootstrap();
+    let cap: Cap<TestObj, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if t.install_bootstrap(&cap).is_err() {
         return TestResult::Fail("bootstrap install failed");
     }
@@ -1583,3 +1639,31 @@ fn smoke_cap_bootstrap_census() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("capabilities", smoke_cap_bootstrap_census);
+
+fn smoke_cap_creator_cell_claims_once() -> TestResult {
+    // #1538: this crate's scoped creator is claimed exactly once
+    // and every call returns the same live cap; it mints through
+    // bootstrap_with. (A second cell for the same scope panics by
+    // design and is not exercised here.)
+    use crate::{Cap, CapKind, CapType, Write};
+    struct TestObj;
+    impl CapType for TestObj {
+        const KIND: CapKind = CapKind::Endpoint;
+    }
+    let first = crate::creator::creator();
+    let second = crate::creator::creator();
+    if first.slot() != second.slot() {
+        return TestResult::Fail("creator cell returned two creators");
+    }
+    if !first.is_live() {
+        return TestResult::Fail("scoped creator is not live");
+    }
+    if first.slot().type_tag != CapKind::Task as u32 {
+        return TestResult::Fail("scoped creator is not Task-kind");
+    }
+    match Cap::<TestObj, Write>::bootstrap_with(&first) {
+        Ok(cap) if cap.is_live() => TestResult::Pass,
+        _ => TestResult::Fail("scoped creator could not mint"),
+    }
+}
+kernel_test_in!("capabilities", smoke_cap_creator_cell_claims_once);

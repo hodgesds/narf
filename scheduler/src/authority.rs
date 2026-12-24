@@ -104,13 +104,17 @@ impl CapType for BootstrapClock {
 /// the task creator; it mints its `Cap<Task, Create>` once
 /// at first task preparation and holds it kernel-side
 /// forever. It is never installed into any task table.
-fn root_creator() -> Cap<crate::Task, Create> {
+pub(crate) fn root_creator() -> Cap<crate::Task, Create> {
     static CREATOR: IrqSafeSpinLock<Option<Cap<crate::Task, Create>>> = IrqSafeSpinLock::new(None);
     let mut slot = CREATOR.lock();
     if let Some(cap) = *slot {
         return cap;
     }
-    let cap = Cap::<crate::Task, Create>::bootstrap();
+    // Primordial mint (#1538): the root creator is claimed
+    // exactly once, here, by the task creator; there is no
+    // ungated path left to mint it (or anything else) with.
+    let cap = narf_capabilities::claim_root_creator::<crate::Task>()
+        .expect("root creator claimed exactly once (#1538)");
     *slot = Some(cap);
     cap
 }
@@ -701,7 +705,8 @@ mod tests {
         }
         let a = CallerAuthority::prepared(TaskId(0xfa01_0002), DomainId::USERSPACE_K);
         let b = CallerAuthority::prepared(TaskId(0xfa01_0003), DomainId::USERSPACE_K);
-        let cap: Cap<Endpoint, narf_capabilities::Read> = Cap::bootstrap();
+        let cap: Cap<Endpoint, narf_capabilities::Read> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let position = a.install_bootstrap(&cap).unwrap();
         a.publish();
         b.publish();

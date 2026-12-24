@@ -58,6 +58,7 @@ use narf_memory::PhysAddr;
 
 pub mod acpi_scan;
 pub mod buttons;
+mod creator;
 pub mod ec;
 pub mod ec_events;
 pub mod ec_transaction;

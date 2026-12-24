@@ -172,10 +172,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -328,7 +328,7 @@ pub(crate) fn sys_bpf(ctx: &mut dyn TrapContext) {
     // euid 0 is a placeholder for the per-task capability table NARF does not
     // have yet (`sys_bootstrap` still hands out ad-hoc integer ids). It is
     // coarse, but it is a real check against real per-task state, which
-    // `Cap::bootstrap()` is not. Spec §4.10 — there is no unprivileged mode.
+    // `Cap::bootstrap_with` is not. Spec §4.10 — there is no unprivileged mode.
     if !task_may_load_bpf() {
         ctx.set_return(SyscallReturn::ok((-EPERM) as u64));
         return;
@@ -721,7 +721,9 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(ProgFile::new(prog));
     let task = current_task_id();
-    match fd::install(task, crate::fd::FdEntry {
+    match fd::install(
+        task,
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             // Linux always sets close-on-exec on a bpf fd
@@ -729,7 +731,8 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             // because a leaked program fd is a leaked capability.
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         None => -EMFILE,
     }
@@ -1037,7 +1040,7 @@ fn prog_test_run_xdp(prog: &BpfProg, attr_uptr: u64, size: usize, attr: &[u8; AT
 ///
 /// Minted and cached once, for the same two reasons as [`load_cap`]: it is
 /// plumbing rather than the authorisation check ([`task_may_load_bpf`] is
-/// that), and `Cap::bootstrap()` allocates an object-table slot per call, so
+/// that), and `Cap::bootstrap_with` allocates an object-table slot per call, so
 /// minting per syscall would leak one per `BPF_MAP_CREATE`.
 fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
     use narf_lib::sync::IrqSafeSpinLock;
@@ -1045,8 +1048,10 @@ fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfMapCap, Grant>::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -1110,14 +1115,17 @@ pub(crate) fn install_map_fd(map: alloc::sync::Arc<BpfMap>, access: MapAccess) -
     };
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(MapFile::with_access(map, access));
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    match fd::install(
+        current_task_id(),
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             // Linux's `bpf_map_new_fd` always adds `O_CLOEXEC`: a leaked map
             // fd is a leaked authority, regardless of its access mode.
             flags: crate::fd::FD_CLOEXEC,
             status_flags,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         None => -EMFILE,
     }
@@ -1295,12 +1303,15 @@ fn enable_stats(attr_uptr: u64, size: usize) -> i64 {
         Err(narf_bpf::stats::StatsError::Busy) => return -EBUSY,
     };
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(file);
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    match fd::install(
+        current_task_id(),
+        crate::fd::FdEntry {
             ops,
             offset: 0,
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
-        }) {
+        },
+    ) {
         Some(n) => n as i64,
         None => -EMFILE,
     }

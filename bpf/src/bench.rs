@@ -443,7 +443,7 @@ fn cache() -> Option<&'static Cache> {
 
 /// The load authority, minted once.
 ///
-/// `Cap::bootstrap()` allocates an object-table slot per call, so minting one
+/// `Cap::bootstrap_with` allocates an object-table slot per call, so minting one
 /// per sample would leak a slot per sample — and 50 samples across a suite is
 /// exactly the loop that rule exists for.
 fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
@@ -451,7 +451,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        *g = Some(Box::leak(Box::new(Cap::<BpfProgLoad, Grant>::bootstrap())));
+        *g = Some(Box::leak(Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        )));
     }
     g.expect("just installed")
 }
@@ -467,7 +470,8 @@ fn jit_cap() -> &'static Cap<narf_memory::bpf_text::Jit, Grant> {
     let mut g = SLOT.lock();
     if g.is_none() {
         *g = Some(Box::leak(Box::new(
-            Cap::<narf_memory::bpf_text::Jit, Grant>::bootstrap(),
+            Cap::<narf_memory::bpf_text::Jit, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         )));
     }
     g.expect("just installed")

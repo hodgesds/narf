@@ -321,7 +321,8 @@ pub(in crate::iwlwifi) fn create_for_format(
     full: bool,
     format: rx_rfh::CompletionFormat,
 ) -> Result<(Hardware, Firmware), &'static str> {
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut registers = vec![0u32; 0x10000 / 4].into_boxed_slice();
     let region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),

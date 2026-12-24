@@ -54,10 +54,10 @@ impl<T, R: Rights> Cap<T, R> {
         T: CapType;
     pub fn badge(&self, badge: Badge)          -> Cap<T, R>;
 
-    /// Legacy ungated mint (SEC-B1, #1281) — removal tracked in #1538.
-    pub fn bootstrap() -> Self;
-    /// Creator-gated mint (§9.8): mints only when presented with a
-    /// live `Cap<C, Create>` naming a Task-kind object.
+    /// Creator-gated mint (§9.8): the only mint. Mints only when
+    /// presented with a live `Cap<C, Create>` naming a Task-kind
+    /// object; creators are obtained by one-shot claim
+    /// (`claim_root_creator` / `CreatorCell`, #1538).
     pub fn bootstrap_with<C: CapType>(creator: &Cap<C, Create>) -> Result<Self, CapError>;
 
     /// Authority check. Returns `Err(Revoked)` if the stored epoch is
@@ -93,11 +93,12 @@ impl<T, R: Rights> Cap<T, R> {
 }
 
 impl<T: CapType, R: Rights> Cap<T, R> {
-    /// The only public mint: allocates a fresh object-table entry
-    /// with `T::KIND` and `R::BITS`. `Cap::mint` itself is
+    /// The only public mint is `bootstrap_with` above (creator-
+    /// gated, §9.8): it allocates a fresh object-table entry with
+    /// `T::KIND` and `R::BITS`. `Cap::mint` itself is
     /// crate-private (SEC-B5, #1293) — no external crate can
-    /// construct a `Cap` from a hand-built `CapSlot`.
-    pub fn bootstrap() -> Self;
+    /// construct a `Cap` from a hand-built `CapSlot`, and the
+    /// legacy ungated `bootstrap()` was removed in #1538.
 }
 
 impl<T: CapType> Cap<T, Grant> {
@@ -328,10 +329,10 @@ and, where relevant, the badge value separately.
 - `Cap<T, R>` cannot be constructed outside `capabilities/` — enforced
   by the compiler, not by convention: `Cap::mint` is crate-private
   (SEC-B5, #1293), so the only ways in are derivation from an existing
-  cap, the creator-gated mint (`bootstrap_with`, §9.8), the legacy
-  ungated `bootstrap()` at task creation (removal tracked in #1538;
-  until it lands, "bootstrap at task creation" is a convention, not an
-  enforced gate — SEC-B1), or Grant-gated `Cap::transfer`. A `CapSlot`
+  cap, the creator-gated mint (`bootstrap_with`, §9.8; the legacy
+  ungated `bootstrap()` was removed in #1538, so minting without a
+  creator cap is not expressible — SEC-B1 closed), or Grant-gated
+  `Cap::transfer`. A `CapSlot`
   is ABI data, not authority — its fields and constructor stay public
   so syscall arguments can carry it, but no public constructor consumes
   a slot, so a hand-built slot cannot be re-typed into a `Cap`.
@@ -651,12 +652,21 @@ via `CapTable::install_bootstrap`. No second install path, no second
 table, no change to `derive` / `transfer` / `invoke` / `revoke` or
 to the semantics of any existing granted cap.
 
-Remainders (tracked in #1538): the root creator's boot provenance
-(which boot path mints the first `Cap<Task, Create>` and where it is
-held), migration of all 807 `::bootstrap()` call sites (285 files at
-1307de44), and removal of the ungated `bootstrap()`. Until removal
-lands, the gate is a mechanism, not an enforcement: `bootstrap()`
-still mints without authority.
+Provenance and migration (#1538, landed): the root creator is
+claimed exactly once by `claim_root_creator` from the scheduler's
+task-creation path (`scheduler::authority::root_creator`) and held
+kernel-side there, never installed into a task table. Every other
+minting subsystem crate holds one scoped creator
+(`Cap<Creator, Create>`) claimed exactly once through its
+crate-private `CreatorCell<S>`, where `S` is the crate's sealed
+scope marker in `creator_scopes` — declaring a scope is a change
+to this TCB crate, so mint authority is granted by review, not
+self-granted by a subsystem or a loadable module. Driver loading
+mints through the drivers crate's scoped creator
+(`drivers::bootstrap_authority`). All 1,115 former ungated call
+sites migrated to `bootstrap_with`, and the ungated `bootstrap()`
+is removed: the gate is enforcement, not mechanism. Scope
+granularity is the crate; per-kind scoped creators stay §11.
 
 ### 9.9 Invoke-time kind/rights checks (SEC-B2, #1282)
 
@@ -754,9 +764,8 @@ sites (73 files) weaken locally-held caps (`Write` → `Read`
 for firmware/authority handoffs, `Grant` → operational rights)
 under the lattice §3 documents, and none of them holds a `Grant`
 cap for the object — gating `derive` on `Grant` would force
-minting `Grant` caps at every site through the legacy ungated
-`bootstrap()` (§9.8, removal tracked in #1538), widening the
-SEC-B1 hole to close SEC-B4.
+minting `Grant` caps at every site through the mint path
+(§9.8), widening the SEC-B1 surface to close SEC-B4.
 
 **What `derive` verifies at runtime, before minting** (the
 pre-fix hole: it checked only liveness, then overwrote
@@ -766,7 +775,7 @@ whose slot carried `Read`, or nothing, derived a fully valid
 first), slot type tag equals `T::KIND` (`TypeMismatch`), slot
 rights equal `R::BITS` exactly (`RightsTooWeak`). Exact
 equality, not coverage: every legitimate construction path
-(`bootstrap`, `bootstrap_with`, `derive`, `transfer`) stamps
+(`bootstrap_with`, `derive`, `transfer`) stamps
 exactly its type's bits, so a slot carrying more, fewer, or
 different bits than its type claims is forged. The same legs
 land on the Grant-gated paths in the same change:
@@ -837,5 +846,5 @@ backward-compatible.
 - **Scoped creators.** Should a creator mint only certain `CapKind`s
   (e.g. a driver loader that may mint `Driver`-kind caps but not
   `Task`-kind ones)? The §9.8 mechanism is all-or-nothing mint
-  authority; per-kind scoping is future work for the migration lane
-  (#1538) or a follow-on.
+  authority within a crate's scope (#1538 landed crate-granular
+  scopes); per-kind scoping is future work.

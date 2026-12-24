@@ -58,6 +58,7 @@ pub mod intel_ipu3;
 pub mod intel_ipu6;
 
 // ── devfs / sysfs bridge ────────────────────────────────────────────
+mod creator;
 pub mod devfs_bridge;
 
 // ── V4L2 VIDIOC_* ioctl surface + MMAP streaming ────────────────────

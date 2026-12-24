@@ -61,7 +61,8 @@ pub struct NetfilterAdminHandle {
 impl NetfilterAdminHandle {
     pub fn mint(net_ns_id: u64, rights: NetfilterRights) -> Self {
         Self {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             net_ns_id,
             rights,
         }

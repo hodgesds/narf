@@ -4498,7 +4498,8 @@ pub mod tests {
                     subsystem_id: 0,
                 },
             };
-            let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+            let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let result = probe(device, cap);
             cap.revoke();
             if !matches!(result, Err(ProbeError::NotForThisDriver)) || config[1] != 1 {

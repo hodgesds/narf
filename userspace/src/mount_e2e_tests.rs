@@ -3135,8 +3135,7 @@ fn detach_for_test(path: &[u8]) {
 // authority gate.
 fn unmount_for_test(path: &str) -> Result<(), ()> {
     let handle: narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write> =
-        narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap(
-        );
+        narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     narf_filesystem::registry()
         .unmount(&handle, path)
         .map_err(|_| ())

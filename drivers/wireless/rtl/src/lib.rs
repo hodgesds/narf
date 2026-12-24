@@ -48,6 +48,7 @@
 extern crate alloc;
 
 /// Kernel services under one name in both builds.
+mod creator;
 pub mod platform;
 
 /// The id tables `rtl.ko` registers (also read by its e2e load test).

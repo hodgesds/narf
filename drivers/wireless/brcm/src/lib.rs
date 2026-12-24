@@ -45,6 +45,7 @@ use narf_driver_macros::narf_driver;
 #[cfg(feature = "builtin")]
 pub(crate) use narf_drivers_wireless_core::future_heap;
 #[cfg(feature = "module")]
+mod creator;
 mod future_heap;
 
 /// Kernel services under one name in both builds: the kernel's crates built

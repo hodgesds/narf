@@ -48,6 +48,7 @@ use narf_driver_macros::narf_driver;
 /// Retirement smokes for the removed copy-mode family host.
 #[cfg(feature = "builtin")]
 #[path = "module_tests.rs"]
+mod creator;
 mod tests;
 
 /// Kernel services under one name in both builds.
