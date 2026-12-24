@@ -220,7 +220,8 @@ fn smoke_sched_capacity_domains_follow_the_caches() -> TestResult {
     // How many CPUs know their cache, and what CPUs 0 and 9 search then. The
     // CPUs that do not know theirs yet count as one cache.
     type Step = (usize, u64, u64);
-    let cases: [(fn(usize) -> u64, &[Step]); 2] = [
+    type Case<'a> = (fn(usize) -> u64, &'a [Step]);
+    let cases: [Case<'_>; 2] = [
         // Two caches with four LITTLE cores and four big ones each.
         (
             |cpu| cpu as u64 / 8,

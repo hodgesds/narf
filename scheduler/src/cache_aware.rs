@@ -377,13 +377,16 @@ fn larger_cache(look: &Look<'_>, cpu: usize, footprint: u64) -> usize {
     while let Some(at) = rest.first() {
         let span = topology.llc_span(at).with(at);
         rest = rest.and_not(&span);
-        if topology.llc_bytes(at) > topology.llc_bytes(best)
-            && !(topology.asym_packing() && own_rank > rank(&span))
-            && !(topology.asym_capacity() && own_biggest > biggest(&span))
-            && !threads_do_not_fit(topology, look.group, look.threads, at)
+        let ranked_lower = topology.asym_packing() && own_rank > rank(&span);
+        let smaller_cpus = topology.asym_capacity() && own_biggest > biggest(&span);
+        if topology.llc_bytes(at) <= topology.llc_bytes(best)
+            || ranked_lower
+            || smaller_cpus
+            || threads_do_not_fit(topology, look.group, look.threads, at)
         {
-            best = at;
+            continue;
         }
+        best = at;
     }
     best
 }
