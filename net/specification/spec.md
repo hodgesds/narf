@@ -2051,10 +2051,24 @@ of the peer's window once it has shrunk that to end before it
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
-An active open without a bound port walks 32768-60999 from an offset keyed by
-the namespace, both addresses and the remote port, and advances it by a small
-random step (`__inet_hash_connect`, RFC 6056 §3.3.4). UDP's own allocator
-(`udp_sock`) starts each search at a random port of the same range.
+`local_ports` keeps `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
+ip_unprivileged_port_start, ip_autobind_reuse}` of each network namespace (defaults 32768-60999,
+none, 1024, 0) and picks every port the kernel hands out, for IPv4 and IPv6.
+`LocalPorts::of(ns, sk_range)` is the namespace's range narrowed by a socket's
+`IP_LOCAL_PORT_RANGE`; none of its walks gives out a reserved port.
+- `connect_port`, an active open without a bound port: from an offset keyed by
+  the namespace, both addresses and the remote port, which advances by a small
+  random step (RFC 6056 §3.3.4), first the ports with the parity of the lower
+  bound, then the others (`__inet_hash_connect`). Ports that sockets were bound
+  to are left out for every active open, the kernel's own included; the socket
+  layer names them (`tcp::core::set_bound_ports`). A socket with a range of its
+  own takes both parities in turn.
+- `bind_port`, TCP `bind` to port 0: from a random port on, the parities in the
+  opposite order; with `SO_REUSEADDR` the lower half of the range first
+  (`inet_csk_find_open_port`). When none is left, `ip_autobind_reuse` (0 by
+  default) lets sockets with `SO_REUSEADDR` that do not listen share one.
+- `udp_port`: from a random port on in random odd steps (`udp_lib_get_port`).
+A bound address and port are kept by an active open of either family.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link

@@ -3243,6 +3243,26 @@ fn smoke_v6_icmp6_dest_unreach_aborts_syn_sent() -> TestResult {
         deadline_ns: u64::MAX,
     });
 
+    // A socket that was bound keeps its address and port.
+    let bound = crate::tcp::core::connect6_start_in(
+        0,
+        REMOTE_IP,
+        8079,
+        crate::tcp::core::ConnectOptions {
+            local_addr6: Some(LOCAL_IP),
+            local_port: 40_123,
+            ..Default::default()
+        },
+    );
+    let Ok(id) = bound else {
+        return TestResult::Fail("connect6_start_in of a bound socket failed");
+    };
+    let name = crate::tcp::core::endpoints6(id).map(|(addr, port, _, _)| (addr, port));
+    crate::tcp::core::remove_tcb(id);
+    if name != Some((LOCAL_IP, 40_123)) {
+        return TestResult::Fail("connect6_start_in did not keep the bound address and port");
+    }
+
     let cases = [
         (0u8, narf_lib::errno::ENETUNREACH as i32),
         (3u8, narf_lib::errno::EHOSTUNREACH as i32),

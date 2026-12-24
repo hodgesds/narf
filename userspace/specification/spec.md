@@ -4282,9 +4282,31 @@ the address `accept(2)` returns are the TCB's four-tuple
 (`tcp_stack::endpoints`/`endpoints6`). A loopback connect keeps a bound
 address and port, otherwise takes the route's source (127.0.0.1 for 127/8,
 else the local destination itself; an unspecified destination is loopback)
-and an ephemeral port (`EADDRNOTAVAIL` when none is free); the accepted
+and a port of `ip_local_port_range` (`EADDRNOTAVAIL` when none is free). That
+port may serve connections to different destinations at once, and is never one
+that a `bind` took. The accepted
 socket carries the mirror image. The local port stays reserved until the
-socket is released or disconnected with `connect(AF_UNSPEC)`.
+socket is released or its connection ends (a failed connect,
+`connect(AF_UNSPEC)`). A port and an address that `bind` named are kept beyond
+that (`SOCK_BINDPORT_LOCK`, `SOCK_BINDADDR_LOCK`).
+
+`socket/tcp_port.rs` holds the TCP ports that sockets of either family are bound
+to. `bind` is `EADDRINUSE` when another socket of the family has the port, an
+address that overlaps and a compatible device, unless both set `SO_REUSEPORT`
+and have one uid, or both set `SO_REUSEADDR` and the other one does not listen
+(`inet_bind_conflict`). With `IP_BIND_ADDRESS_NO_PORT`, `bind` to port 0 takes
+the address alone, and `connect` or `listen` the port.
+
+`/proc/sys/net/ipv4/{ip_local_port_range, ip_local_reserved_ports,
+ip_unprivileged_port_start, ip_autobind_reuse}` (`local_port_files.rs`) are
+`net.*` sysctls with a value for each network namespace (`net_sysctl.rs`, 0644,
+owned by root of the user namespace that owns it). Bounds that are out of order
+or reach below `ip_unprivileged_port_start` are `EINVAL`, and so is a start
+above the range's lower bound. A port below the start needs
+`CAP_NET_BIND_SERVICE` over the socket's network namespace (`EACCES`). The range
+and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
+DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
+`IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
 A followed pathname permission probe of `/proc/<pid>/ns/<flavour>` resolves
 the retained nsfs object, rather than treating its rendered
@@ -4304,7 +4326,7 @@ address of this host on the interface that has the address.
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
 (`sk_uid`), or when both have `SO_REUSEADDR` and the other one does not listen
-(`inet_bind_conflict`, `socket/inet_listen.rs`). The options count as they are
+(`inet_bind_conflict`, `socket/tcp_port.rs`). The options count as they are
 at the time of the test, for both sockets. A port that the kernel picks is shared
 with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
 when another socket began to listen on the port since the bind
@@ -4386,9 +4408,9 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
 - `bind` requires a 16-byte `sockaddr_in` (`EINVAL`), `AF_INET` or
   `AF_UNSPEC`+`INADDR_ANY` (`EAFNOSUPPORT`), and a local, broadcast,
   multicast or wildcard address (`EADDRNOTAVAIL`); a second bind is `EINVAL`.
-  Port 0 allocates a port of 32768-60999, searched from a random one
-  (`udp_lib_get_port`; TCP `bind` to port 0 does the same, and IPv4 and IPv6
-  sockets share the ports in use). Bindings conflict (`EADDRINUSE`) when
+  Port 0 allocates a port of `ip_local_port_range`, searched from a random one
+  (`udp_lib_get_port`), that conflicts with no binding of either family.
+  Bindings conflict (`EADDRINUSE`) when
   their addresses overlap (`INADDR_ANY` overlaps everything) and their
   devices are compatible, unless both set `SO_REUSEADDR`, or both set
   `SO_REUSEPORT` with one uid.

@@ -60,13 +60,14 @@
 //!
 //! - `tcp_congestion_control` / `tcp_cong_alg_name()` — no caller outside
 //!   tests; the TCP stack does not select its algorithm from this.
-//! - `ip_local_port_range` / `ephemeral_port_range()` — no caller outside
-//!   tests. `tcp::core` and `udp_sock` in `narf-net` and `ephemeral_port` in
-//!   `narf-userspace` use the default range as constants.
 //! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — stored in
 //!   `narf_lib::sysctl::ipv6` with the per-device keys (#2034); the
 //!   forwarding datapath that reads it is the remaining lane.
 //! - everything else registered below.
+//!
+//! `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
+//! ip_unprivileged_port_start}` differ between network namespaces, which this
+//! crate cannot tell apart: `narf-userspace`'s `local_port_files` registers them.
 //!
 //! ## Write validation
 //!
@@ -175,9 +176,6 @@ static UDP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
 // answering from a second, untouched copy.
 use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
 static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
-// ephemeral port range
-pub static PORT_RANGE_LO: AtomicU32 = AtomicU32::new(32768);
-pub static PORT_RANGE_HI: AtomicU32 = AtomicU32::new(60999);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
 /// with. systemd raises it to 512 before it opens any.
@@ -377,14 +375,6 @@ pub fn ipv6_forwarding() -> bool {
 /// Current default congestion control algorithm name.
 pub fn tcp_cong_alg_name() -> String {
     read_cstring_16(&TCP_CONG_ALG)
-}
-
-/// Default ephemeral port range [lo, hi].
-#[inline]
-pub fn ephemeral_port_range() -> (u16, u16) {
-    let lo = PORT_RANGE_LO.load(Ordering::Relaxed) as u16;
-    let hi = PORT_RANGE_HI.load(Ordering::Relaxed) as u16;
-    (lo, hi)
 }
 
 /// Default TCP options flags (window_scaling, timestamps, sack).
@@ -749,31 +739,6 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
-        path: "net/ipv4/ip_local_port_range",
-        read: || {
-            format!(
-                "{}\t{}\n",
-                PORT_RANGE_LO.load(Ordering::Relaxed),
-                PORT_RANGE_HI.load(Ordering::Relaxed)
-            )
-        },
-        write: Some(|s| {
-            let parts: alloc::vec::Vec<&str> = s.split_whitespace().collect();
-            if parts.len() != 2 {
-                return Err(FsError::InvalidData);
-            }
-            let lo = parse_u32(parts[0])?;
-            let hi = parse_u32(parts[1])?;
-            if lo > hi || hi > 65535 {
-                return Err(FsError::InvalidData);
-            }
-            PORT_RANGE_LO.store(lo, Ordering::Relaxed);
-            PORT_RANGE_HI.store(hi, Ordering::Relaxed);
-            Ok(())
-        }),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
         path: "net/unix/max_dgram_qlen",
         read: || read_atomic(&UNIX_MAX_DGRAM_QLEN),
         write: Some(|s| write_uint_atomic(&UNIX_MAX_DGRAM_QLEN, s)),
@@ -1119,34 +1084,6 @@ fn smoke_tcp_rmem_returns_3_int_format() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_net",
     smoke_tcp_rmem_returns_3_int_format
-);
-
-fn smoke_ip_local_port_range_roundtrip() -> TestResult {
-    register_all();
-    PORT_RANGE_LO.store(32768, Ordering::Relaxed);
-    PORT_RANGE_HI.store(60999, Ordering::Relaxed);
-    let snap = lookup_registry(&["sys", "net", "ipv4", "ip_local_port_range"]);
-    let ok = match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let _ = f.write(b"1024\t65000\n");
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            let parts: alloc::vec::Vec<&str> = s.split_whitespace().collect();
-            parts.len() == 2 && parts[0] == "1024" && parts[1] == "65000"
-        }
-        _ => return TestResult::Fail("ip_local_port_range not found"),
-    };
-    PORT_RANGE_LO.store(32768, Ordering::Relaxed);
-    PORT_RANGE_HI.store(60999, Ordering::Relaxed);
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("port_range round-trip failed")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_ip_local_port_range_roundtrip
 );
 
 fn smoke_icmp_echo_ignore_all_0_1() -> TestResult {

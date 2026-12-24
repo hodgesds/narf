@@ -253,7 +253,7 @@ pub fn get_random_bytes(buf: &mut [u8]) {
     }
 }
 
-fn get_random_u32() -> u32 {
+pub(crate) fn get_random_u32() -> u32 {
     let mut b = [0u8; 4];
     get_random_bytes(&mut b);
     u32::from_ne_bytes(b)

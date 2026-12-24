@@ -52,6 +52,7 @@ use narf_lib::errno;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
+use crate::local_ports::{LocalPorts, PortSet};
 use crate::pkt::{
     self, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN,
     IP_PROTO_TCP,
@@ -1679,53 +1680,8 @@ fn fresh_tcb_id() -> u32 {
     NEXT_TCB_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// `net.ipv4.ip_local_port_range` default (`inet_init_net`: 32768 60999).
-pub const LOCAL_PORT_LOW: u16 = 32768;
-pub const LOCAL_PORT_HIGH: u16 = 60999;
-
-/// `INET_TABLE_PERTURB_SIZE`.
-const PORT_PERTURB_SIZE: usize = 1 << 16;
-/// `table_perturb` (net/ipv4/inet_hashtables.c): how far each group of
-/// destinations has moved through the port range. A destination's place in
-/// the range is its keyed hash plus this, so a zeroed table gives nothing
-/// away.
-static PORT_PERTURB: [AtomicU32; PORT_PERTURB_SIZE] =
-    [const { AtomicU32::new(0) }; PORT_PERTURB_SIZE];
-
-/// Pick the local port for an active open, Linux `__inet_hash_connect`:
-/// walk `ip_local_port_range` from an offset that belongs to this
-/// destination and take the first port whose 4-tuple with it is unused — a
-/// TIME-WAIT connection counts as in use (`tcp_tw_reuse` only applies to
-/// loopback) — and that no listener holds. `None` when the range is
-/// exhausted for this destination: connect() fails with EADDRNOTAVAIL.
-///
-/// `port_offset` is the keyed hash of the addresses and the remote port
-/// ([`ipv4_port_offset`] / [`ipv6_port_offset`]). Its high half is where the
-/// walk starts and its low half selects the table entry that advances it by
-/// a random step, so the ports one peer sees do not tell the ports used
-/// towards another (RFC 6056 §3.3.4).
-fn pick_local_port(port_offset: u64, mut in_use: impl FnMut(u16) -> bool) -> Option<u16> {
-    let span = u32::from(LOCAL_PORT_HIGH - LOCAL_PORT_LOW) + 1;
-    let perturb = &PORT_PERTURB[port_offset as usize & (PORT_PERTURB_SIZE - 1)];
-    let offset = perturb
-        .load(Ordering::Relaxed)
-        .wrapping_add((port_offset >> 32) as u32)
-        % span;
-    for i in 0..span {
-        let port = LOCAL_PORT_LOW + ((offset + i) % span) as u16;
-        if !in_use(port) {
-            // Resume after this port next time, past a random few when the
-            // walk was short.
-            let step = i.max(crate::ip_output::get_random_u32_below(8)) + 1;
-            perturb.fetch_add(step, Ordering::Relaxed);
-            return Some(port);
-        }
-    }
-    None
-}
-
 /// `secure_ipv4_port_ephemeral` (net/core/secure_seq.c): the keyed hash
-/// [`pick_local_port`] starts from. The word count keeps it apart from
+/// [`LocalPorts::connect_port`] starts from. The word count keeps it apart from
 /// [`secure_tcp_seq`] under the same key.
 fn ipv4_port_offset(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], dport: u16) -> u64 {
     crate::ip_output::siphash24(
@@ -1755,14 +1711,56 @@ fn addr6_words(addr: &[u8; 16]) -> [u64; 2] {
     [word(&addr[..8]), word(&addr[8..])]
 }
 
-/// Serialises an active open's port choice with its index insertion.
+/// Serialises an active open's last look at its 4-tuple with its index
+/// insertion.
 static CONNECT_BIND_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
-/// IPv4 port choice for `connect`: see [`pick_local_port`].
-fn pick_local_port4(net_ns_id: u64, local: [u8; 4], remote: [u8; 4], rport: u16) -> Option<u16> {
-    pick_local_port(ipv4_port_offset(net_ns_id, local, remote, rport), |port| {
-        local_port4_in_use(net_ns_id, local, remote, rport, port)
-    })
+/// The port `connect()` gives `local`'s end of a connection to
+/// `remote:rport`, of those that are not `taken` (`tcp_v4_connect` →
+/// `inet_hash_connect`): see [`LocalPorts::connect_port`].
+pub fn connect_port4(
+    net_ns_id: u64,
+    port_range: u32,
+    local: [u8; 4],
+    remote: [u8; 4],
+    rport: u16,
+    taken: impl FnMut(u16) -> bool,
+) -> Option<u16> {
+    LocalPorts::of(net_ns_id, port_range)
+        .connect_port(ipv4_port_offset(net_ns_id, local, remote, rport), taken)
+}
+
+/// [`connect_port4`] for IPv6 (`tcp_v6_connect` → `inet6_hash_connect`).
+pub fn connect_port6(
+    net_ns_id: u64,
+    port_range: u32,
+    local: [u8; 16],
+    remote: [u8; 16],
+    rport: u16,
+    taken: impl FnMut(u16) -> bool,
+) -> Option<u16> {
+    LocalPorts::of(net_ns_id, port_range)
+        .connect_port(ipv6_port_offset(net_ns_id, local, remote, rport), taken)
+}
+
+/// IPv4 port choice for [`connect_start_in`]: a TIME-WAIT connection holds
+/// its 4-tuple (`tcp_tw_reuse` only applies to loopback).
+fn pick_local_port4(
+    net_ns_id: u64,
+    options: &ConnectOptions,
+    local: [u8; 4],
+    remote: [u8; 4],
+    rport: u16,
+) -> Option<u16> {
+    let bound = ports_bound_in(net_ns_id);
+    connect_port4(
+        net_ns_id,
+        options.port_range,
+        local,
+        remote,
+        rport,
+        |port| bound.contains(port) || local_port4_in_use(net_ns_id, local, remote, rport, port),
+    )
 }
 
 /// Whether `port` cannot be `local`'s end of a new connection to
@@ -1800,11 +1798,6 @@ pub fn __secure_tcpv6_seq_for_test(
 }
 
 #[doc(hidden)]
-pub fn __pick_local_port_with_for_test(in_use: impl FnMut(u16) -> bool) -> Option<u16> {
-    pick_local_port(0, in_use)
-}
-
-#[doc(hidden)]
 pub fn __local_port4_in_use_for_test(
     net_ns_id: u64,
     local: [u8; 4],
@@ -1822,15 +1815,30 @@ pub fn __pick_local_port4_for_test(
     remote: [u8; 4],
     rport: u16,
 ) -> Option<u16> {
-    pick_local_port4(net_ns_id, local, remote, rport)
+    pick_local_port4(net_ns_id, &ConnectOptions::default(), local, remote, rport)
 }
 
-/// IPv6 port choice for `connect`: see [`pick_local_port`].
-fn pick_local_port6(net_ns_id: u64, local: [u8; 16], remote: [u8; 16], rport: u16) -> Option<u16> {
-    pick_local_port(ipv6_port_offset(net_ns_id, local, remote, rport), |port| {
-        conn_index6_lookup((net_ns_id, remote, rport, local, port)).is_some()
-            || !listen_index6_group(net_ns_id, local, port).is_empty()
-    })
+/// IPv6 port choice for [`connect6_start_in`].
+fn pick_local_port6(
+    net_ns_id: u64,
+    options: &ConnectOptions,
+    local: [u8; 16],
+    remote: [u8; 16],
+    rport: u16,
+) -> Option<u16> {
+    let bound = ports_bound_in(net_ns_id);
+    connect_port6(
+        net_ns_id,
+        options.port_range,
+        local,
+        remote,
+        rport,
+        |port| {
+            bound.contains(port)
+                || conn_index6_lookup((net_ns_id, remote, rport, local, port)).is_some()
+                || !listen_index6_group(net_ns_id, local, port).is_empty()
+        },
+    )
 }
 
 /// Look up a TCB by id.
@@ -2673,9 +2681,13 @@ pub struct ConnectOptions {
     pub syn_retries: u8,
     /// `inet->inet_saddr` of a bound socket; `None` takes the route's.
     pub local_addr: Option<[u8; 4]>,
+    /// The same of an IPv6 socket (`sk->sk_v6_rcv_saddr`).
+    pub local_addr6: Option<[u8; 16]>,
     /// `inet->inet_num` of a bound socket, kept by `inet_hash_connect`; 0
     /// picks an ephemeral port.
     pub local_port: u16,
+    /// IP_LOCAL_PORT_RANGE of the connecting socket, see [`LocalPorts::of`].
+    pub port_range: u32,
     /// `sk->sk_bound_dev_if`: only this device's routes count and the
     /// connection leaves through it; 0 routes freely.
     pub oif: u32,
@@ -2691,12 +2703,31 @@ impl Default for ConnectOptions {
         Self {
             syn_retries: 6,
             local_addr: None,
+            local_addr6: None,
             local_port: 0,
+            port_range: 0,
             oif: 0,
             priority: 0,
             mark: 0,
         }
     }
+}
+
+/// The ports of a namespace that sockets above this stack were bound to.
+pub type BoundPorts = fn(u64) -> PortSet;
+
+static BOUND_PORTS: IrqSafeSpinLock<Option<BoundPorts>> = IrqSafeSpinLock::new(None);
+
+/// Let the socket layer say which ports are bound. The choice of a port for
+/// an active open passes over them, whoever they connect to
+/// (`tb->fastreuse >= 0` in `__inet_hash_connect`). Returns what did before.
+pub fn set_bound_ports(ports: Option<BoundPorts>) -> Option<BoundPorts> {
+    core::mem::replace(&mut *BOUND_PORTS.lock(), ports)
+}
+
+fn ports_bound_in(net_ns_id: u64) -> PortSet {
+    let ports = *BOUND_PORTS.lock();
+    ports.map(|ports| ports(net_ns_id)).unwrap_or_default()
 }
 
 /// Active open. On failure returns the errno Linux's `connect(2)` reports
@@ -2754,28 +2785,27 @@ pub fn connect_start_in(
     // A bound source address is kept (`inet->inet_saddr`).
     let local_addr = options.local_addr.filter(|a| *a != [0; 4]).unwrap_or(src);
     let id = fresh_tcb_id();
-    // Port choice and index insertion are one step, so two racing connects
-    // to the same destination cannot both take a free port.
-    let (id, arc) = {
-        let _bind = CONNECT_BIND_LOCK.lock();
-        // `inet_hash_connect`: a bound port is kept unless its 4-tuple is
-        // taken (`__inet_check_established` → -EADDRNOTAVAIL).
+    let (id, arc) = loop {
         let local_port = if options.local_port != 0 {
-            let key = conn_key(
-                net_ns_id,
-                remote_addr,
-                remote_port,
-                local_addr,
-                options.local_port,
-            );
-            if conn_index_lookup(key).is_some() {
-                return Err(errno::EADDRNOTAVAIL as i32);
-            }
             options.local_port
         } else {
-            pick_local_port4(net_ns_id, local_addr, remote_addr, remote_port)
+            pick_local_port4(net_ns_id, &options, local_addr, remote_addr, remote_port)
                 .ok_or(errno::EADDRNOTAVAIL as i32)?
         };
+        // The last look at the 4-tuple and its insertion are one step, so two
+        // racing connects to the same destination cannot both take a port.
+        // The walk that found the port, which can be long, is not under the
+        // lock; whoever lost the race walks on.
+        let _bind = CONNECT_BIND_LOCK.lock();
+        let key = conn_key(net_ns_id, remote_addr, remote_port, local_addr, local_port);
+        if conn_index_lookup(key).is_some() {
+            // `inet_hash_connect`: a bound port is kept unless its 4-tuple is
+            // taken (`__inet_check_established` → -EADDRNOTAVAIL).
+            if options.local_port != 0 {
+                return Err(errno::EADDRNOTAVAIL as i32);
+            }
+            continue;
+        }
         let iss = secure_tcp_seq(net_ns_id, local_addr, remote_addr, local_port, remote_port);
         let mut tcb = Tcb::new_active(
             id,
@@ -2793,7 +2823,7 @@ pub fn connect_start_in(
         tcb.egress = Some(iface.into());
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
-        install_tcb(tcb)
+        break install_tcb(tcb);
     };
 
     // Emit the SYN with our negotiation options.
@@ -3062,17 +3092,33 @@ pub fn connect6_start_in(
     if iface::lookup_in(net_ns_id, &iface_name).is_none() {
         return Err(errno::ENETUNREACH as i32);
     }
-    let local_addr = crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr)
+    // A bound source address is kept (`sk->sk_v6_rcv_saddr`).
+    let local_addr = options
+        .local_addr6
+        .filter(|a| *a != [0; 16])
+        .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr))
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
     // An unknown neighbour is asked for when the SYN is sent, which waits for
     // its answer; the connect fails when there is none.
     let mac =
         crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
     let id = fresh_tcb_id();
-    let (id, arc) = {
+    let (id, arc) = loop {
+        let local_port = if options.local_port != 0 {
+            options.local_port
+        } else {
+            pick_local_port6(net_ns_id, &options, local_addr, remote_addr, remote_port)
+                .ok_or(errno::EADDRNOTAVAIL as i32)?
+        };
+        // As in `connect_start_in`.
         let _bind = CONNECT_BIND_LOCK.lock();
-        let local_port = pick_local_port6(net_ns_id, local_addr, remote_addr, remote_port)
-            .ok_or(errno::EADDRNOTAVAIL as i32)?;
+        let key = (net_ns_id, remote_addr, remote_port, local_addr, local_port);
+        if conn_index6_lookup(key).is_some() {
+            if options.local_port != 0 {
+                return Err(errno::EADDRNOTAVAIL as i32);
+            }
+            continue;
+        }
         let iss = secure_tcpv6_seq(net_ns_id, local_addr, remote_addr, local_port, remote_port);
         let mut tcb = Tcb::new_active6(
             id,
@@ -3087,7 +3133,7 @@ pub fn connect6_start_in(
         tcb.priority = options.priority;
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
-        install_tcb(tcb)
+        break install_tcb(tcb);
     };
     send_syn(&arc, false);
     Ok(id)
