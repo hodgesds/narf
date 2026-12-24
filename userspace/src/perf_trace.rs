@@ -631,13 +631,13 @@ fn ensure_buffers() -> bool {
         .all(|cpu| ensure(&cpu.ring, ring) && ensure(&cpu.contexts, contexts))
 }
 
-/// Have `slot` point to zeroed memory of this `layout`, for which zeros must be
-/// a valid value.
-fn ensure<T>(slot: &AtomicPtr<T>, layout: core::alloc::Layout) -> bool {
+/// Have `slot` point to zeroed memory of this `layout`, that of a `T` or of an
+/// array of them, for which zeros must be a valid value.
+pub(super) fn ensure<T>(slot: &AtomicPtr<T>, layout: core::alloc::Layout) -> bool {
     if !slot.load(Ordering::Acquire).is_null() {
         return true;
     }
-    // SAFETY: neither caller's `layout` has size 0.
+    // SAFETY: no caller's `layout` has size 0.
     let memory = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<T>();
     if memory.is_null() {
         return false;

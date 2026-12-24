@@ -3703,7 +3703,10 @@ task's event a `PERF_RECORD_SWITCH` each time the task leaves a CPU, with
 `MISC_SWITCH_OUT` and, if it was preempted, `MISC_SWITCH_OUT_PREEMPT`, or comes to
 one; a CPU's event gets `PERF_RECORD_SWITCH_CPU_WIDE` with the ids of the task on
 the other side, 0 for the idle task. The record of a task that left the CPU is
-made when the next one is known, with the time at which it left. `namespaces`
+made when the next one is known or the CPU goes idle, with the time at which it
+left. These records are staged in a ring of the CPU that has nothing else
+(`perf_switches.rs`), so that they take no room from the samples, and the drain
+merges both by time. `namespaces`
 gives `PERF_RECORD_NAMESPACES` at fork, `unshare` and `setns`. `ksymbol` and
 `bpf_event` give a record for each BPF program that is loaded or goes. With
 `inherit` and `inherit_stat`, a thread that inherited the event leaves its own

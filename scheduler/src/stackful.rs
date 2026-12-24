@@ -874,6 +874,7 @@ pub fn __reset_user_own_stack_for_test() {
 static USER_FPU_SAVE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static USER_FPU_RESTORE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static USER_PERF_SWITCH_HOOK: AtomicUsize = AtomicUsize::new(0);
+static USER_PERF_IDLE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Mirrors CR0.TS for the scheduler-owned deferred user-FPU protocol. All
 /// transitions of that bit after own-stack user execution begins go through
@@ -950,6 +951,27 @@ pub fn set_user_fpu_hooks(save: fn(), restore: fn()) {
 /// work.
 pub fn set_user_perf_switch_hook(hook: fn(u64, bool)) {
     USER_PERF_SWITCH_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Install what perf does when a CPU goes idle (`perf_event_switch` for the
+/// switch to the idle task). It runs with interrupts masked, after the last look
+/// for work, and leaves what it finds to do to `narf_lib::deferred_wake`.
+pub fn set_user_perf_idle_hook(hook: fn()) {
+    USER_PERF_IDLE_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// This CPU goes idle.
+#[inline]
+pub(crate) fn user_perf_idle() {
+    if !narf_lib::perf::enabled() {
+        return;
+    }
+    let hook = USER_PERF_IDLE_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `set_user_perf_idle_hook` writes this slot.
+        let hook: fn() = unsafe { core::mem::transmute(hook) };
+        hook();
+    }
 }
 
 /// Whether the task that each CPU last told the perf hook of leaving it was

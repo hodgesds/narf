@@ -68,6 +68,8 @@ pub(crate) mod sched;
 mod software_clock;
 #[path = "perf_swevent.rs"]
 mod swevent;
+#[path = "perf_switches.rs"]
+mod switches;
 #[path = "perf_trace.rs"]
 pub(crate) mod trace;
 use callchain::{Needs, PendingContext, SampledContext};
@@ -102,16 +104,15 @@ use narf_linux_perf_uapi::{
     PERF_FORMAT_ID, PERF_FORMAT_LOST, PERF_FORMAT_TOTAL_TIME_ENABLED,
     PERF_FORMAT_TOTAL_TIME_RUNNING, PERF_RECORD_COMM, PERF_RECORD_EXIT, PERF_RECORD_FORK,
     PERF_RECORD_LOST, PERF_RECORD_MISC_COMM_EXEC, PERF_RECORD_MISC_KERNEL, PERF_RECORD_MISC_USER,
-    PERF_RECORD_SAMPLE, PERF_RECORD_SWITCH, PERF_SAMPLE_ADDR, PERF_SAMPLE_AUX,
-    PERF_SAMPLE_BRANCH_STACK, PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CGROUP,
-    PERF_SAMPLE_CODE_PAGE_SIZE, PERF_SAMPLE_CPU, PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC,
-    PERF_SAMPLE_ID, PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD,
-    PERF_SAMPLE_PHYS_ADDR, PERF_SAMPLE_RAW, PERF_SAMPLE_READ, PERF_SAMPLE_REGS_ABI_64,
-    PERF_SAMPLE_REGS_ABI_NONE, PERF_SAMPLE_REGS_INTR, PERF_SAMPLE_REGS_USER,
-    PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID, PERF_SAMPLE_TIME,
-    PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT, PERF_TYPE_BREAKPOINT,
-    PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE,
-    PERF_TYPE_TRACEPOINT,
+    PERF_RECORD_SAMPLE, PERF_SAMPLE_ADDR, PERF_SAMPLE_AUX, PERF_SAMPLE_BRANCH_STACK,
+    PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CGROUP, PERF_SAMPLE_CODE_PAGE_SIZE, PERF_SAMPLE_CPU,
+    PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC, PERF_SAMPLE_ID, PERF_SAMPLE_IDENTIFIER,
+    PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_PHYS_ADDR, PERF_SAMPLE_RAW, PERF_SAMPLE_READ,
+    PERF_SAMPLE_REGS_ABI_64, PERF_SAMPLE_REGS_ABI_NONE, PERF_SAMPLE_REGS_INTR,
+    PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID,
+    PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT,
+    PERF_TYPE_BREAKPOINT, PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW,
+    PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
 };
 use pages::SampledPages;
 use pmu_sample::PmuSample;
@@ -122,6 +123,7 @@ pub(crate) use records::text_poke_for_test;
 pub(crate) use records::{on_bpf_load, on_bpf_unload, on_mmap, on_namespaces, ProtectionChange};
 use records::{BuildId, EventNs, PerfMapping};
 use sched::{SchedState, Slot, NO_TASK};
+pub(crate) use switches::on_idle;
 
 static ACTIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 static SAMPLE_DRAIN_TASK_STARTED: AtomicBool = AtomicBool::new(false);
@@ -864,7 +866,7 @@ fn publish_perf_event(registry: &mut EventRegistry, file: &Arc<PerfEventFile>) {
         }
     }
     if file.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0 {
-        records::SWITCH_EVENTS.fetch_add(1, Ordering::Release);
+        switches::count_event(true);
     }
     if file.attr.flags & PERF_ATTR_FLAG_TEXT_POKE != 0 {
         records::count_text_poke_event(true);
@@ -939,7 +941,7 @@ fn unpublish_perf_event(file: &PerfEventFile) -> bool {
     }
     drop(inherited);
     if file.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0 {
-        records::SWITCH_EVENTS.fetch_sub(1, Ordering::AcqRel);
+        switches::count_event(false);
     }
     if file.attr.flags & PERF_ATTR_FLAG_TEXT_POKE != 0 {
         records::count_text_poke_event(false);
@@ -1485,9 +1487,8 @@ struct PendingSample {
     /// counter's ([`PerfClock::is_counter_clock`]): the software clock's own,
     /// or CLOCK_MONOTONIC for a counter slot whose event asked for it.
     clock_time: AtomicU64,
-    /// 0 for a sample; for a throttle or switch record its type
-    /// ([`stage_throttle_record`], [`records::on_switch`]), with the event in
-    /// `event_ids[0]`.
+    /// 0 for a sample; for a throttle record its type
+    /// ([`stage_throttle_record`]), with the event in `event_ids[0]`.
     record_type: AtomicU32,
     counters: AtomicU32,
     /// Those of `counters` whose overflow used the last of their event's
@@ -6033,6 +6034,19 @@ pub(crate) fn drain_irq_samples() {
     SAMPLE_DRAINERS.fetch_sub(1, Ordering::AcqRel);
 }
 
+/// The time of a staged record on the clock of its event, from those that it was
+/// staged with.
+fn time_of(clock: PerfClock, counter_time: u64, monotonic: u64) -> u64 {
+    match clock {
+        PerfClock::Monotonic => monotonic,
+        clock if clock.is_counter_clock() => counter_time,
+        // As far back on the event's clock as on the monotonic one.
+        clock => clock
+            .now()
+            .saturating_sub(narf_time::monotonic_ns().saturating_sub(monotonic)),
+    }
+}
+
 #[inline(never)]
 fn drain_irq_samples_active(cpus: &CpuMask) {
     let mut notify = false;
@@ -6049,6 +6063,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
         let Some(rings) = sample_rings(source_cpu) else {
             continue;
         };
+        let switches = switches::Reader::of(source_cpu);
         // The slot that the next sample would take holds the oldest.
         let oldest = PENDING_SAMPLE_CURSOR[source_cpu].load(Ordering::Relaxed);
         for offset in 0..PENDING_SAMPLE_DEPTH {
@@ -6065,24 +6080,14 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             let counter_time = pending.time.load(Ordering::Relaxed);
             let clock_time = pending.clock_time.load(Ordering::Relaxed);
             let record_type = pending.record_type.load(Ordering::Relaxed);
+            if let Some(switches) = &switches {
+                notify |= switches.deliver(counter_time, &mut snapshot);
+            }
             if record_type != 0 {
                 let id = pending.event_ids[0].load(Ordering::Relaxed);
                 if let Some(event) = snapshot.find(source_cpu, task, id) {
-                    let now = match event.clock {
-                        PerfClock::Monotonic => clock_time,
-                        clock if clock.is_counter_clock() => counter_time,
-                        // As far back on the event's clock as on the monotonic
-                        // one.
-                        clock => clock
-                            .now()
-                            .saturating_sub(narf_time::monotonic_ns().saturating_sub(clock_time)),
-                    };
-                    notify |= if record_type == PERF_RECORD_SWITCH {
-                        let misc = pending.counters.load(Ordering::Relaxed) as u16;
-                        event.switch_record(task, ip, misc, now, source_cpu)
-                    } else {
-                        event.throttle_record(record_type, task, now, source_cpu)
-                    };
+                    let now = time_of(event.clock, counter_time, clock_time);
+                    notify |= event.throttle_record(record_type, task, now, source_cpu);
                 }
                 pending.state.store(0, Ordering::Release);
                 continue;
@@ -6136,6 +6141,9 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             // SAFETY: this consumer owns the slot, and `context` is done with.
             unsafe { pending.context.release(source_cpu) };
             pending.state.store(0, Ordering::Release);
+        }
+        if let Some(switches) = &switches {
+            notify |= switches.deliver(u64::MAX, &mut snapshot);
         }
     }
     if notify {
@@ -6675,7 +6683,7 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
         narf_lib::perf::note_sw_event(task, PERF_COUNT_SW_CPU_MIGRATIONS);
     }
     note_cgroup_switch(task, running, cpu);
-    records::on_switch(task, running, cpu);
+    switches::on_switch(task, running, cpu);
     // `perf_sched_events`: per-CPU events (perf top / perf record -a) need no
     // context-switch work at all.
     if TASK_BOUND_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
@@ -7577,7 +7585,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
 
     // Sampling events stage records into per-CPU rings from IRQ context, which
     // cannot allocate them, and so does a task switch.
-    if (staged || attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0) && !ensure_sample_rings() {
+    let of_switches = attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0;
+    if ((staged || of_switches) && !ensure_sample_rings()) || (of_switches && !switches::ensure()) {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }

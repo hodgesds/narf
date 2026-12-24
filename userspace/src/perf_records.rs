@@ -3,9 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The side-band records that are not about a sample: which files are mapped
-//! where, which task runs, in which namespaces it is, which BPF programs there
-//! are, what changes in the kernel's text, and the call chains that come after
-//! their samples.
+//! where, in which namespaces a task is, which BPF programs there are, what
+//! changes in the kernel's text, and the call chains that come after their
+//! samples. `perf_switches.rs` has when the one of a context switch is made.
 //!
 //! # Linux references (GPL-2.0-or-later)
 //!
@@ -18,14 +18,14 @@
 //! - `mm/mprotect.c`: `mprotect_fixup`
 
 use super::{
-    claim_pending_sample, context, current_task_id, deferred, perf_hook_idle, perf_task_identity,
-    queue_sample_drain, record_event_loss, PerfEventFile, RecordIdentity, SampleIdTrailer,
-    ACTIVE_PERF_EVENTS, PERF_EVENT_REGISTRY, SAMPLE_CPU_SLOTS,
+    current_task_id, deferred, perf_hook_idle, perf_task_identity, queue_sample_drain,
+    PerfEventFile, RecordIdentity, SampleIdTrailer, ACTIVE_PERF_EVENTS, PERF_EVENT_REGISTRY,
+    SAMPLE_CPU_SLOTS,
 };
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::procfs::ProcVma;
 use narf_filesystem::FileOps;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -36,10 +36,9 @@ use narf_linux_perf_uapi::{
     PERF_ATTR_FLAG_TEXT_POKE, PERF_BPF_EVENT_PROG_LOAD, PERF_BPF_EVENT_PROG_UNLOAD,
     PERF_RECORD_BPF_EVENT, PERF_RECORD_CALLCHAIN_DEFERRED, PERF_RECORD_KSYMBOL,
     PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF, PERF_RECORD_MISC_KERNEL,
-    PERF_RECORD_MISC_MMAP_BUILD_ID, PERF_RECORD_MISC_MMAP_DATA, PERF_RECORD_MISC_SWITCH_OUT,
-    PERF_RECORD_MISC_SWITCH_OUT_PREEMPT, PERF_RECORD_MISC_USER, PERF_RECORD_MMAP,
-    PERF_RECORD_MMAP2, PERF_RECORD_NAMESPACES, PERF_RECORD_SWITCH, PERF_RECORD_SWITCH_CPU_WIDE,
-    PERF_RECORD_TEXT_POKE,
+    PERF_RECORD_MISC_MMAP_BUILD_ID, PERF_RECORD_MISC_MMAP_DATA, PERF_RECORD_MISC_USER,
+    PERF_RECORD_MMAP, PERF_RECORD_MMAP2, PERF_RECORD_NAMESPACES, PERF_RECORD_SWITCH,
+    PERF_RECORD_SWITCH_CPU_WIDE, PERF_RECORD_TEXT_POKE,
 };
 
 const PROT_READ: u32 = 1;
@@ -610,177 +609,6 @@ pub(super) fn file_at(task: u64, path: &str) -> Option<Arc<dyn FileOps>> {
         .and_then(Result::ok)
 }
 
-// ── context switches ─────────────────────────────────────────────
-
-/// Registered events with `attr.context_switch` (`nr_switch_events`).
-pub(super) static SWITCH_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-/// Who left a CPU last, while it is not known who comes next. Only the CPU
-/// itself writes its entry.
-struct Departure {
-    /// The scheduler's id of the task and 1 more; 0 when nobody is noted.
-    task: AtomicU64,
-    time: AtomicU64,
-    monotonic: AtomicU64,
-    /// The `misc` bits of its record.
-    misc: AtomicU32,
-    /// How long the CPU had been idle in all then.
-    idle_ns: AtomicU64,
-}
-
-static DEPARTURES: [Departure; narf_lib::percpu::MAX_CPUS] = [const {
-    Departure {
-        task: AtomicU64::new(0),
-        time: AtomicU64::new(0),
-        monotonic: AtomicU64::new(0),
-        misc: AtomicU32::new(0),
-        idle_ns: AtomicU64::new(0),
-    }
-}; narf_lib::percpu::MAX_CPUS];
-
-/// The idle task's id.
-const IDLE: u64 = 0;
-
-/// One end of a context switch: `task` left its CPU, or came there, and `other`
-/// is on the other side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SwitchEnd {
-    task: u64,
-    other: u64,
-    out: bool,
-}
-
-/// The switches between a task `prev` that left a CPU and `next` that came
-/// there. If the CPU was idle in between, that is a switch to the idle task and
-/// one from it. Each end comes with whether it was when `prev` left.
-fn switch_ends(prev: u64, next: u64, idled: bool) -> [Option<(bool, SwitchEnd)>; 4] {
-    let end =
-        |then: bool, task: u64, other: u64, out: bool| Some((then, SwitchEnd { task, other, out }));
-    if idled {
-        [
-            end(true, prev, IDLE, true),
-            end(true, IDLE, prev, false),
-            end(false, IDLE, next, true),
-            end(false, next, IDLE, false),
-        ]
-    } else {
-        [
-            end(true, prev, next, true),
-            end(false, next, prev, false),
-            None,
-            None,
-        ]
-    }
-}
-
-/// `perf_event_switch`: `task` leaves the current CPU, `cpu`, or comes to it
-/// (`running`). A record of an event of a task is made at once. Who comes next
-/// is known when it comes, so those of a CPU's events about `task` leaving
-/// follow then, with the time it left.
-pub(super) fn on_switch(task: u64, running: bool, cpu: usize) {
-    if SWITCH_EVENTS.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let now = (narf_time::local_clock(), narf_time::monotonic_ns());
-    let misc = if running {
-        0
-    } else if narf_scheduler::stackful::perf_switch_preempted() {
-        PERF_RECORD_MISC_SWITCH_OUT | PERF_RECORD_MISC_SWITCH_OUT_PREEMPT
-    } else {
-        PERF_RECORD_MISC_SWITCH_OUT
-    };
-    let own = SwitchEnd {
-        task,
-        other: IDLE,
-        out: !running,
-    };
-    let mut staged = stage_for(cpu, own, misc, now, |event| event.owns_task_ctx(task));
-    let departure = &DEPARTURES[cpu];
-    let idle_ns = narf_scheduler::cpu_idle_ns(cpu);
-    if running {
-        let prev = departure.task.swap(0, Ordering::AcqRel);
-        if prev != 0 {
-            let then = (
-                departure.time.load(Ordering::Relaxed),
-                departure.monotonic.load(Ordering::Relaxed),
-            );
-            let left = departure.misc.load(Ordering::Relaxed) as u16;
-            let idled = departure.idle_ns.load(Ordering::Relaxed) != idle_ns;
-            let ends = switch_ends(prev - 1, task, idled);
-            for (before, end) in ends.into_iter().flatten() {
-                let time = if before { then } else { now };
-                let misc = match (end.out, end.task == IDLE) {
-                    (false, _) => 0,
-                    // The idle task goes on whenever nobody else runs.
-                    (true, true) => {
-                        PERF_RECORD_MISC_SWITCH_OUT | PERF_RECORD_MISC_SWITCH_OUT_PREEMPT
-                    }
-                    (true, false) => left,
-                };
-                // No cgroup has the idle task.
-                staged |= stage_for(cpu, end, misc, time, |event| {
-                    !event.owns_task_ctx(end.task) && (end.task != IDLE || !event.is_cgroup_event())
-                });
-            }
-        }
-    } else {
-        departure.time.store(now.0, Ordering::Relaxed);
-        departure.monotonic.store(now.1, Ordering::Relaxed);
-        departure.misc.store(u32::from(misc), Ordering::Relaxed);
-        departure.idle_ns.store(idle_ns, Ordering::Relaxed);
-        departure.task.store(task + 1, Ordering::Release);
-    }
-    if staged {
-        queue_sample_drain(cpu.min(SAMPLE_CPU_SLOTS - 1));
-    }
-}
-
-/// Stage `end` for the events with `attr.context_switch` that `takes` picks.
-/// Nothing is allocated here, in the middle of a switch, and the registry is not
-/// locked.
-fn stage_for(
-    cpu: usize,
-    end: SwitchEnd,
-    misc: u16,
-    time: (u64, u64),
-    takes: impl Fn(&PerfEventFile) -> bool,
-) -> bool {
-    let mut staged = false;
-    let contexts = context::lock(cpu, end.task);
-    for event in contexts.all() {
-        // The record of a departure is made when the next task arrives.
-        if event.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0
-            && event.was_enabled_at(time.0)
-            && takes(event)
-            && event.takes_sideband(end.task, cpu)
-        {
-            stage(cpu, event.id, end, misc, time);
-            staged = true;
-        }
-    }
-    staged
-}
-
-/// Stage a switch record for the event `event_id` in the order of the samples of
-/// `cpu`. `time` is that of the switch on the CPU's clock and on
-/// CLOCK_MONOTONIC.
-fn stage(cpu: usize, event_id: u64, end: SwitchEnd, misc: u16, time: (u64, u64)) {
-    let Some(pending) = claim_pending_sample(cpu) else {
-        record_event_loss(cpu, event_id);
-        return;
-    };
-    pending.task.store(end.task, Ordering::Relaxed);
-    pending.ip.store(end.other, Ordering::Relaxed);
-    pending.time.store(time.0, Ordering::Relaxed);
-    pending.clock_time.store(time.1, Ordering::Relaxed);
-    pending.counters.store(u32::from(misc), Ordering::Relaxed);
-    pending.event_ids[0].store(event_id, Ordering::Relaxed);
-    pending
-        .record_type
-        .store(PERF_RECORD_SWITCH, Ordering::Relaxed);
-    pending.state.store(2, Ordering::Release);
-}
-
 // ── namespaces ───────────────────────────────────────────────────
 
 /// `perf_fill_ns_link_info` for each namespace of `task`.
@@ -1054,28 +882,13 @@ fn smoke_perf_records_build_ids() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("syscall_abi/perf_records", smoke_perf_records_build_ids);
 
-/// The two halves of a device number, and who a switch is between when the CPU
-/// was idle and when it was not.
-fn smoke_perf_records_devices_and_switches() -> narf_kernel_test::TestResult {
+/// The two halves of a device number.
+fn smoke_perf_records_devices() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     // new_encode_dev(MKDEV(8, 1)) and a minor past 8 bits.
     if major_minor(0x801) != (8, 1) || major_minor(0x1034_0056) != (0x400, 0x1_0356) {
         return TestResult::Fail("a device number was taken apart wrongly");
     }
-    let end = |then, task, other, out| Some((then, SwitchEnd { task, other, out }));
-    let direct = [end(true, 5, 6, true), end(false, 6, 5, false), None, None];
-    let idled = [
-        end(true, 5, IDLE, true),
-        end(true, IDLE, 5, false),
-        end(false, IDLE, 6, true),
-        end(false, 6, IDLE, false),
-    ];
-    if switch_ends(5, 6, false) != direct || switch_ends(5, 6, true) != idled {
-        return TestResult::Fail("a switch has the wrong ends");
-    }
     TestResult::Pass
 }
-narf_kernel_test::kernel_test_in!(
-    "syscall_abi/perf_records",
-    smoke_perf_records_devices_and_switches
-);
+narf_kernel_test::kernel_test_in!("syscall_abi/perf_records", smoke_perf_records_devices);

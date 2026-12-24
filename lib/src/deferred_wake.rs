@@ -83,8 +83,10 @@ pub enum Work {
     TraceRecords = 0,
     /// Tell the readers of BPF ring buffers of new records.
     BpfRecords = 1,
+    /// Tell the reader of the perf samples of context switches.
+    PerfSwitches = 2,
 }
-const WORK_KINDS: usize = 2;
+const WORK_KINDS: usize = 3;
 static WORK: [OnceLock<fn()>; WORK_KINDS] = [const { OnceLock::new() }; WORK_KINDS];
 
 /// Set what [`raise_work`] has done, once.

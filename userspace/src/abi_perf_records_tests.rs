@@ -155,6 +155,76 @@ fn smoke_abi_perf_switch_records() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_switch_records);
 
+/// A CPU that goes idle tells who it left at once, and the idle task is in both
+/// switches. Many switches between two drains lose nothing.
+fn smoke_abi_perf_switch_to_idle_and_in_a_row() -> TestResult {
+    const ROUNDS: u64 = 100;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let attr = dummy(PERF_ATTR_FLAG_CONTEXT_SWITCH);
+        let wide = open_fd(&attr, -1, cpu, -1)?;
+        let ring = map(wide)?;
+        // { header; next_prev_pid, next_prev_tid }: OUT or not, and the other tid.
+        let told = |from: u64| {
+            let mut ends = alloc::vec::Vec::new();
+            let mut at = from;
+            while at < head(&ring).min(4096) {
+                let (_, misc, size) = header(&ring, at);
+                let out = misc & PERF_RECORD_MISC_SWITCH_OUT != 0;
+                ends.push((out, word(&ring, 1, at + 8) >> 32));
+                at += size.max(8);
+            }
+            (ends, at)
+        };
+        let me = u64::from(FAKE_TASK as u32);
+        // No switch of the scheduler's own comes in between.
+        narf_lib::sync::without_interrupts(|| {
+            crate::perf_event::on_task_switch(FAKE_TASK, false);
+            crate::perf_event::on_idle();
+        });
+        crate::perf_event::drain_irq_samples();
+        let (left, at) = told(0);
+        narf_lib::sync::without_interrupts(|| {
+            crate::perf_event::on_task_switch(FAKE_TASK, false);
+            crate::perf_event::on_idle();
+            crate::perf_event::on_task_switch(FAKE_TASK, true);
+        });
+        crate::perf_event::drain_irq_samples();
+        let (back, _) = told(at);
+        drop(ring);
+        close(wide);
+        if !left.windows(2).any(|ends| ends == [(true, 0), (false, me)]) {
+            return Err("a CPU that went idle did not tell of the task that left it");
+        }
+        let round = [(true, 0), (false, me), (true, me), (false, 0)];
+        if !back.windows(4).any(|ends| ends == round) {
+            return Err("the idle task is not in the switches to it and from it");
+        }
+
+        let own = open_fd(&attr, 0, -1, -1)?;
+        let own_ring = map(own)?;
+        narf_lib::sync::without_interrupts(|| {
+            for _ in 0..ROUNDS {
+                crate::perf_event::on_task_switch(FAKE_TASK, false);
+                crate::perf_event::on_task_switch(FAKE_TASK, true);
+            }
+        });
+        crate::perf_event::drain_irq_samples();
+        let written = head(&own_ring);
+        let last = header(&own_ring, (2 * ROUNDS - 1) * 8);
+        drop(own_ring);
+        close(own);
+        if written != 2 * ROUNDS * 8 || last != (PERF_RECORD_SWITCH, 0, 8) {
+            return Err("many switches in a row lost some of their records");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_switch_to_idle_and_in_a_row
+);
+
 /// `perf_event_namespaces_output` has the device and inode of each of the seven
 /// namespaces.
 fn smoke_abi_perf_namespaces_record() -> TestResult {
