@@ -12812,7 +12812,12 @@ pub fn publish_mempolicy_for_fault(va: u64) {
         mode,
         narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
     ) {
-        task_interleave_index(task, true)
+        // `get_vma_policy`: a fault picks its node by the page's place in the
+        // mapping (for anonymous memory, its page number), so the pattern
+        // does not depend on which page is touched first or how often. The
+        // task's own position is for hugetlb mappings, which are filled at
+        // mmap time in one go.
+        va >> 12
     } else {
         0
     };

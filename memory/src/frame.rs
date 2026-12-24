@@ -2407,10 +2407,12 @@ fn memcg_limit_hit(node: usize, id: u32, pid: u64, bytes: u64) -> FrameAllocErro
 /// `mem_cgroup_swapin_charge_folio`), and to the current task's only when `id`
 /// is 0 or offline.
 ///
-/// A page that is only read ahead (`needed` clear) does not have its cgroup
-/// reclaimed when that is at its `memory.max`.
+/// `ahead` is the page's distance from the one that is needed. A page that is
+/// only read ahead does not have its cgroup reclaimed when that is at its
+/// `memory.max`.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) fn alloc_swapped_in(id: u32, needed: bool) -> Result<PhysFrame, FrameAllocError> {
+pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, FrameAllocError> {
+    let needed = ahead == 0;
     let node = current_cpu_node();
     #[cfg(feature = "cgroup")]
     let charge = {
@@ -2431,7 +2433,7 @@ pub(crate) fn alloc_swapped_in(id: u32, needed: bool) -> Result<PhysFrame, Frame
         let _ = (id, needed);
         UserCharge(0)
     };
-    let frame = crate::mempolicy::alloc_frame_policied_uncharged(node);
+    let frame = crate::mempolicy::alloc_frame_policied_uncharged(node, ahead as u64);
     commit_user_charge(charge, &frame, PAGE_SIZE);
     frame
 }

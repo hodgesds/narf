@@ -837,6 +837,42 @@ kernel_test_in!(
     smoke_abi_mem_interleave_index_inherited_by_child
 );
 
+/// A page fault takes its interleave position from the address, so touching
+/// a page twice, or in another order, does not move the pattern
+/// (`get_vma_policy`). The task's own position stays where it was.
+fn smoke_abi_mem_fault_interleaves_by_address() -> TestResult {
+    with_setup(|| {
+        const VA: u64 = 0x5000_3000;
+        let mask = 1u64;
+        // MPOL_INTERLEAVE and MPOL_WEIGHTED_INTERLEAVE.
+        for mode in [3u64, 6] {
+            if call(
+                Syscall::SetMempolicy.raw(),
+                a2(mode, &mask as *const u64 as u64, 64),
+            ) != Some(0)
+            {
+                return Err("set_mempolicy failed");
+            }
+            crate::handlers::__test_advance_interleave_index(FAKE_TASK);
+            let cursor = crate::handlers::__test_interleave_index(FAKE_TASK);
+            let mut seen = [0u64; 3];
+            for (index, va) in seen.iter_mut().zip([VA + 0x1000, VA, VA]) {
+                crate::handlers::publish_mempolicy_for_fault(va);
+                *index = narf_memory::mempolicy_active().interleave_index;
+                crate::handlers::clear_mempolicy_for_fault();
+            }
+            if seen != [0x50004, 0x50003, 0x50003] {
+                return Err("a fault's interleave position is not its page number");
+            }
+            if crate::handlers::__test_interleave_index(FAKE_TASK) != cursor {
+                return Err("a fault moved the task's interleave position");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mem_fault_interleaves_by_address);
+
 /// The NUMA-balancing scan cursor belongs to the ADDRESS SPACE; only the
 /// pacing belongs to the task.
 ///

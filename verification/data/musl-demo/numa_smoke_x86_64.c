@@ -133,12 +133,16 @@ int main(void) {
         w("numa-fail: weighted-set\n");
         return 1;
     }
-    unsigned char *weighted = mmap(0, 4 * 4096, PROT_READ | PROT_WRITE,
-                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (weighted == MAP_FAILED) {
+    // A fault's node follows from its page number. Start the four pages at
+    // a multiple of the cycle's length.
+    unsigned char *weighted_map = mmap(0, 8 * 4096, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (weighted_map == MAP_FAILED) {
         w("numa-fail: weighted-mmap\n");
         return 1;
     }
+    unsigned char *weighted = (unsigned char *)
+        (((unsigned long)weighted_map + 4 * 4096 - 1) & ~(4 * 4096ul - 1));
     void *weighted_pages[4];
     int weighted_status[4] = { -1, -1, -1, -1 };
     for (int i = 0; i < 4; i++) {
@@ -160,7 +164,7 @@ int main(void) {
         return 1;
     }
     syscall(SYS_set_mempolicy, 0, 0, 0);
-    munmap(weighted, 4 * 4096);
+    munmap(weighted_map, 8 * 4096);
     cpu_set_t all_cpus;
     CPU_ZERO(&all_cpus);
     for (int cpu = 0; cpu < 16; cpu++) CPU_SET(cpu, &all_cpus);
