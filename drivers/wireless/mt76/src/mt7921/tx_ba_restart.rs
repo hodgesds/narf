@@ -30,6 +30,7 @@ impl<B: Backend> Session<B> {
             || self.station.ht20_profile.is_none()
             || self.station.wmm.is_none()
             || self.station.tx_restart.is_some()
+            || self.station.tx_ba_asked.is_some()
             || !self.data_pending.is_empty()
             || !self.station.tx_fragments.is_empty()
             || self.data_controls_pending()
@@ -117,17 +118,31 @@ impl<B: Backend> Session<B> {
         if !self.data_pending.is_empty() {
             return Ok(());
         }
-        if self.backend.now_ns().saturating_sub(since) >= 3_000_000_000 {
-            return Err(self.fail_data(Error::Timeout));
-        }
         if self.data_controls_pending() {
             return Ok(());
         }
         let observed = match self.backend.poll_transmit_sequence(request.tid) {
             Ok(value) => value,
+            Err(Error::Rejected(_)) => {
+                // The sampled frame got no ACK. Try again with a later one.
+                self.cancel_transmit_ba_restart();
+                let now = self.backend.now_ns();
+                let agreement = self.station.tx_ba.get_mut(request.tid)?;
+                agreement.count_request(now);
+                self.station.tx_ba_failed = Some(request.tid);
+                return Ok(());
+            }
             Err(error) => return Err(self.fail_data(error)),
         };
         let Some(observed) = observed else {
+            // mt76 forgets a frame whose status is missing after
+            // `MT_TX_STATUS_SKB_TIMEOUT`, but takes one that is there by now.
+            // Without the status the sequence number is unknown, so the TID
+            // goes on without a session.
+            if self.backend.now_ns().saturating_sub(since) >= 250_000_000 {
+                self.cancel_transmit_ba_restart();
+                self.station.tx_ba.get_mut(request.tid)?.give_up();
+            }
             return Ok(());
         };
         // Keep same-TID publication fenced across all protocol/native waits.
@@ -135,9 +150,9 @@ impl<B: Backend> Session<B> {
         // sequence uses next SN. Linux's TX_OPERATIONAL WTBL SN stays zero.
         let next = (observed + 1) & 0x0fff;
         let result = self
-            .negotiate_transmit_ba_tid_at(associated, restore, request.tid, Some(next))
+            .ask_transmit_ba(associated, restore, request.tid, next)
             .await;
         self.station.tx_restart = None;
-        result.map(|_| ())
+        result
     }
 }

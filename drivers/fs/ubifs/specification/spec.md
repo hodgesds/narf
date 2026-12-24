@@ -74,7 +74,10 @@ Nothing is written to the volume.
 - File data is read in 4 KiB blocks; a block with no data node is a hole of
   zeros, and data past the inode's size is never shown. Every data node's
   CRC is checked, and its data must decompress to the size it records.
-  A zstd frame that asks for a window past 8 MiB is refused (`EINVAL`).
+  A zstd frame may ask for any window: a node's data is never more than 4 KiB,
+  so the decoder keeps no more than 128 KiB. A frame that states or yields
+  more data than a node holds, or yields another size than it states, is
+  refused (`EINVAL`).
 - Symlink targets and device numbers (4- or 8-byte, as Linux encodes them)
   come from the inode's inline data. Inodes are checked as
   `validate_inode` and `ubifs_iget` do.

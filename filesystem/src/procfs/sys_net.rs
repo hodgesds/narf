@@ -33,6 +33,8 @@
 //! | `ipv6/conf/<dev>/use_tempaddr` | ditto, RFC 8981 temporary addresses    |
 //! | `ipv6/conf/<dev>/max_addresses` | ditto, how many addresses it may add  |
 //! | `ipv6/conf/<dev>/accept_redirects` | `net::ipv6::ndp::on_redirect`      |
+//! | `ipv6/conf/{all,<dev>}/accept_dad` | `net::ipv6::addrs`: DAD off where both are below 1 (2 is as 1) |
+//! | `ipv6/conf/<dev>/dad_transmits` | ditto, how many probes DAD sends      |
 //!
 //! `ipv6/conf/*/{disable_ipv6, addr_gen_mode, hop_limit, mtu}` are stored
 //! with Linux's bounds and read by nothing yet (`conf/all/disable_ipv6`
@@ -46,7 +48,7 @@
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
-//! | `net/core/optmem_max`          | `sendmsg` control copies, `AF_ALG` key |
+//! | `net/core/optmem_max`          | option memory of a userspace socket    |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
 //! Named individually because each one previously carried, or still carries,
@@ -99,7 +101,7 @@ static WMEM_MAX: AtomicU32 = AtomicU32::new(212992);
 /// `net.core.optmem_max`: the per-socket budget for option and ancillary
 /// memory (`sock_kmalloc`), 128 KiB by default as in Linux
 /// (`net/core/net_namespace.c`). Read through [`optmem_max`].
-static OPTMEM_MAX: AtomicU32 = AtomicU32::new(128 * 1024);
+pub static OPTMEM_MAX: AtomicU32 = AtomicU32::new(128 * 1024);
 static BPF_JIT_ENABLE: AtomicU32 = AtomicU32::new(0);
 static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
@@ -305,8 +307,8 @@ fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
 
 // ── Public accessors (consulted by net stack) ────────────────────────────
 
-/// `net.core.optmem_max` in bytes: the largest option buffer a socket may
-/// allocate (`sock_kmalloc`'s `optmem` bound).
+/// `net.core.optmem_max` in bytes: what a socket's option memory
+/// (`sk_omem_alloc`) stays below, by `sock_kmalloc` and `sk_filter_charge`.
 #[inline]
 pub fn optmem_max() -> usize {
     OPTMEM_MAX.load(Ordering::Relaxed) as usize
@@ -805,6 +807,16 @@ pub fn register_all() {
         "net/ipv6/conf/all/max_addresses",
         "net/ipv6/conf/default/max_addresses",
         V6::MaxAddresses
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/accept_dad",
+        "net/ipv6/conf/default/accept_dad",
+        V6::AcceptDad
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/dad_transmits",
+        "net/ipv6/conf/default/dad_transmits",
+        V6::DadTransmits
     );
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",

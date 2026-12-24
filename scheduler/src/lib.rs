@@ -2050,6 +2050,9 @@ fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option
 /// directly ([`wake_affine::current_hands_over`]), with no IPI and no idle
 /// exit.
 ///
+/// With interrupts masked no idle CPU is looked for, as in
+/// [`wake_place_and_kick`], and the waker's CPU is all that is left.
+///
 /// The two moves take cross-CPU locks without blocking: if the source policy or
 /// run queue is busy, ownership stays unchanged.
 #[inline(never)]
@@ -2068,6 +2071,7 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
         return None;
     }
     if STEAL_ENABLED.load(Ordering::Acquire)
+        && narf_arch::interrupts_enabled()
         && !wake_affine::current_hands_over(class_fifo_uniform(current))
     {
         // SAFETY: the wake path's live Waker pins cell through this call.
@@ -7919,6 +7923,20 @@ where
     let mut adapter = stackful::StackfulAdapter::with_options(f, opts);
     adapter.apply_options();
     spawn_with_spec_in_domain(adapter, spec, opts.domain)
+}
+
+/// [`spawn_stackful_with_spec`] for work that can do without the task: `f`
+/// comes back, unpolled, when there is no memory for a kernel stack.
+pub fn try_spawn_stackful_with_spec<F>(
+    f: F,
+    spec: TaskSpec,
+    opts: StackfulOptions,
+) -> Result<TaskId, F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let adapter = stackful::StackfulAdapter::try_with_options(f, opts)?;
+    Ok(spawn_with_spec_in_domain(adapter, spec, opts.domain))
 }
 
 /// Spawn a stackful task HARD-pinned to `cpu` (otherwise default

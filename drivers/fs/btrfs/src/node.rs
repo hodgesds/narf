@@ -716,6 +716,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             ctime_ns: self.inode().ctime_ns(),
             mtime_ns: self.inode().mtime_ns(),
             has_times: true,
+            nlink: self.inode().nlink,
             ..Default::default()
         }
     }
@@ -1523,7 +1524,7 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     fn inode_key(&self) -> narf_filesystem::InodeKey {
         narf_filesystem::InodeKey {
             dev: 0,
-            space: self.tree_id.unwrap_or(0),
+            space: self.anchor.tree,
             ino: self.ino,
         }
     }
@@ -1729,6 +1730,10 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
 impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     fn ino(&self) -> u64 {
         self.ino
+    }
+
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        <Self as FileOps>::inode_key(self)
     }
 
     /// A directory's `fsync`/`syncfs` makes every returned write durable, as
@@ -2403,6 +2408,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 }
 
 impl<B: BlockDevice + 'static> FsInstance for BtrfsVolume<B> {
+    /// Every mount is a view of its own, of one `fs_info`.
+    fn inode_identity(&self) -> usize {
+        Arc::as_ptr(self.core()) as *const () as usize
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         let inode = self.root_inode().expect("btrfs root inode cached at mount");
         // `None` = mounted subvolume, resolved dynamically so a COW write's new

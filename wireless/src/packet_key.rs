@@ -78,6 +78,15 @@ impl AmsduAdmission {
             limit: crate::amsdu::Limit::Ht3839,
         }
     }
+    /// Every Ack Policy and EOSP value, as mac80211 takes them: it looks at the
+    /// policy only to choose between reordering and plain delivery.
+    pub const fn any() -> Self {
+        Self::new()
+            .with_block_ack(true)
+            .with_no_ack(true)
+            .with_no_explicit_ack(true)
+            .with_eosp(true)
+    }
     pub const fn with_block_ack(mut self, enabled: bool) -> Self {
         self.block_ack = enabled;
         self
@@ -728,13 +737,14 @@ impl Key {
 pub(crate) fn aggregate_header_with(header: &[u8], admission: AmsduAdmission) -> Result<u8, Error> {
     // FromDS, protected QoS DATA, no fragments/Address4/HT control. Ack policy
     // and EOSP follow the explicit admission; the original26-byte station
-    // header is never rewritten.
+    // header is never rewritten. The second QoS Control octet (TXOP limit,
+    // queue size, AP PS buffer state) says nothing about the frame itself, and
+    // CCMP does not cover it.
     if header.len() != 26
         || header[0] != 0x88
         || header[1] & 0xc7 != 0x42
         || header[22] & 15 != 0
         || header[24] & 0x80 == 0
-        || header[25] != 0
     {
         return Err(Error::Header);
     }

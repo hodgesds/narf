@@ -1011,7 +1011,7 @@ pub fn set_mtu (admin: &AdminHandle, mtu: u32) -> Result<(), AdminError>;
 pub fn set_mac (admin: &AdminHandle, mac: [u8; 6]) -> Result<(), AdminError>;
 pub fn add_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
-pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
+pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv4_route(admin: &AdminHandle, route: Ipv4Route) -> Result<(), AdminError>;
 pub fn del_ipv4_route(admin: &AdminHandle, route: Ipv4RouteKey) -> Result<(), AdminError>;
@@ -1315,7 +1315,9 @@ interface-bound `AdminHandle`, which authorizes exactly that interface.
 `RTM_NEWADDR`/`RTM_DELADDR` plus `RTM_NEWROUTE`/`RTM_DELROUTE` invoke the
 typed operations in §3.3. An IPv4 `RTM_NEWADDR` passes its IFA_F_* flags
 (`ifa_flags`, replaced by the IFA_FLAGS attribute when present) to
-`AdminHandle::add_ipv4_flags`; IFA_F_NOPREFIXROUTE adds the address without
+`AdminHandle::add_ipv4_flags`, an IPv6 one passes them with the lifetimes of
+IFA_CACHEINFO and IFA_RT_PRIORITY to `AdminHandle::add_ipv6`;
+IFA_F_NOPREFIXROUTE adds the IPv4 address without
 the kernel's metric-0 prefix route (`fib_add_ifaddr`, via
 `iface::add_addr_with` / `ifaddr::iface_add_addr_with`), and removing an
 address removes only the kernel's own prefix route (metric 0,
@@ -2203,7 +2205,11 @@ user-to-user port-ID delivery, but a send to kernel port ID zero returns
 messages use port ID zero. A send may contain
 multiple `NLMSG_ALIGN`-framed requests; replies preserve request order and
 sequence numbers. `NLM_F_ACK` requests receive `NLMSG_ERROR` with error zero
-after successful handling, while malformed framing fails with `EINVAL`.
+after successful handling. As in `netlink_rcv_skb`, a message with an invalid
+`nlmsg_len` ends the datagram without an answer, and the send still succeeds;
+a message that is no request, or a control message, is acknowledged if it asks
+for that and ignored otherwise. A generic-netlink message without a whole
+`genlmsghdr` is answered with `EINVAL` if its family exists.
 `SIOCINQ`/`FIONREAD` reports the complete size of the next queued route or
 generic-netlink datagram without consuming it.
 `MSG_PEEK` copies the next queued route or generic-netlink datagram without
@@ -2221,6 +2227,7 @@ protocol_be)` is `packet_do_bind` (`ENODEV`; a down device leaves the hook
 off with `sk_err = ENETDOWN`); `recv(peek)` reports a pending `sk_err` first,
 then the head `PacketRecord` (`EAGAIN` when empty); `sendmsg(data, sockaddr)`
 is `packet_snd` / `packet_sendmsg_spkt` with Linux's errno order;
+`check_send(len, name)` is what they judge before they copy the data;
 `mc_add`/`mc_drop` are `packet_mc_add`/`packet_mc_drop`;
 `take_statistics`, `take_error`, `inq`, `poll_mask`, `readiness` (a durable
 cell set on every enqueue, error and device event), `set_filter`,
@@ -4073,9 +4080,25 @@ References (public-only, all IETF documents):
   (16), refreshes the lifetimes of those it has without changing their state
   (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
   prefix is still preferred. A new address is tentative until its duplicate
-  address detection ends (`addrs::dad_pass`, RFC 4862 §5.4): one probe within a
-  second, with a nonce (RFC 7527), and a second for an answer. Another node's
-  probe or advertisement for the address removes it. Expired routes and addresses leave within 30 s
+  address detection ends (`addrs::dad_pass`, RFC 4862 §5.4):
+  `net.ipv6.conf.<dev>.dad_transmits` (1) probes from within a second on, a
+  second apart, with a nonce (RFC 7527), and a second for an answer. A tentative
+  address is neither a source nor local (`is_local_in`). Another node's
+  probe or advertisement for an address with a lifetime removes it; another
+  random one replaces a temporary one while `use_tempaddr` is above 0, and
+  after the third taken one the device gives up temporary addresses
+  (`use_tempaddr` -1). An address configured by
+  hand (`addrs::configure_in`) is checked in the same way once the link is
+  ready; a duplicate without an end stays, unused, as
+  `IFA_F_TENTATIVE | IFA_F_DADFAILED`. A configured address takes the lifetimes
+  it is given, and its prefix gets an on-link route (metric 256 or
+  IFA_RT_PRIORITY, `RTPROT_KERNEL`) that ends with the last address that needs
+  it (`check_cleanup_prefix_route`); there is none with `IFA_F_NOPREFIXROUTE`,
+  or beside a route that somebody else installed for the prefix and interface.
+  There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
+  where `accept_dad` is below 1 for the device and for `all`; 2 is as 1. The
+  end of a detection, and an autoconfigured address that needs none, is
+  announced to `RTNLGRP_IPV6_IFADDR`. Expired routes leave within 30 s
   (`ip6_rt_gc_interval`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,

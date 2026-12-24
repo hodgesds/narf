@@ -645,18 +645,21 @@ fn build_one(
     crate::macsec::genl::ensure_registered();
     crate::netdev_genl::ensure_registered();
     crate::wireguard::netlink::ensure_registered();
-    if request.len() < NLMSG_HDRLEN + 4 {
+    if request.len() < NLMSG_HDRLEN {
         return Err(());
     }
     let len = u32::from_ne_bytes(request[0..4].try_into().map_err(|_| ())?) as usize;
-    if len < NLMSG_HDRLEN + 4 || len > request.len() {
+    if len < NLMSG_HDRLEN || len > request.len() {
         return Err(());
     }
     let kind = u16::from_ne_bytes(request[4..6].try_into().map_err(|_| ())?);
     let flags = u16::from_ne_bytes(request[6..8].try_into().map_err(|_| ())?);
     let seq = u32::from_ne_bytes(request[8..12].try_into().map_err(|_| ())?);
-    let command = request[NLMSG_HDRLEN];
     let request = &request[..len];
+    // `genl_family_rcv_msg`: once the family is known, a message without a
+    // whole `genlmsghdr` is -EINVAL.
+    let whole = len >= NLMSG_HDRLEN + 4;
+    let command = request.get(NLMSG_HDRLEN).copied().unwrap_or(0);
     if kind != GENL_ID_CTRL {
         let family = FAMILIES
             .lock()
@@ -667,6 +670,9 @@ fn build_one(
         let Some(family) = family else {
             return Ok(vec![error(ENOENT, seq, request)]);
         };
+        if !whole {
+            return Ok(vec![error(EINVAL, seq, request)]);
+        }
         let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
         // `genl_family_rcv_msg` → `genl_get_cmd()`: the command must be in
         // the family's op table with the DO or DUMP capability the request
@@ -786,6 +792,9 @@ fn build_one(
         }
         return Ok(out);
     }
+    if !whole {
+        return Ok(vec![error(EINVAL, seq, request)]);
+    }
     if command != CTRL_CMD_GETFAMILY {
         return Ok(vec![error(EOPNOTSUPP, seq, request)]);
     }
@@ -891,7 +900,7 @@ fn build_routed_replies(
             return Err(());
         }
         let len = u32::from_ne_bytes(remaining[0..4].try_into().map_err(|_| ())?) as usize;
-        if len < NLMSG_HDRLEN + 4 || len > remaining.len() {
+        if len < NLMSG_HDRLEN || len > remaining.len() {
             return Err(());
         }
         replies.extend(build_one(
@@ -1603,6 +1612,32 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/netlink_generic", malformed_batch_length_is_rejected);
+
+    /// `genl_rcv_msg` looks for the family before it looks for the
+    /// `genlmsghdr`.
+    fn a_message_without_genlmsghdr_is_answered() -> narf_kernel_test::TestResult {
+        let mut request = request(Some(b"nlctrl\0"), 1);
+        request.truncate(NLMSG_HDRLEN + 1);
+        request[0..4].copy_from_slice(&(NLMSG_HDRLEN as u32 + 1).to_ne_bytes());
+        for (family, errno) in [(GENL_ID_CTRL, EINVAL), (u16::MAX, ENOENT)] {
+            request[4..6].copy_from_slice(&family.to_ne_bytes());
+            let replies = build_replies(&request).unwrap();
+            narf_kernel_test::kt_assert_eq!(replies.len(), 1);
+            narf_kernel_test::kt_assert_eq!(
+                i32::from_ne_bytes(
+                    replies[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
+                        .try_into()
+                        .unwrap()
+                ),
+                -errno
+            );
+        }
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!(
+        "net/netlink_generic",
+        a_message_without_genlmsghdr_is_answered
+    );
 
     fn registered_family_is_discoverable_and_dispatched() -> narf_kernel_test::TestResult {
         fn handler(command: u8, _: &[u8], _: bool) -> Result<Vec<GenlReply>, i32> {

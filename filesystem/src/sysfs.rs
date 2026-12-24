@@ -6826,6 +6826,9 @@ impl FsInstance for SysFs {
     fn name(&self) -> &str {
         "sysfs"
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::SYSFS
+    }
 }
 
 // ── VFS nodes ─────────────────────────────────────────────────────────

@@ -144,7 +144,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         let payload = match unsafe { copy_from_user_vec(user_ptr, count.min(MAX_USER_COPY)) } {
             Ok(payload) => payload,
             Err(e) => {
-                ctx.set_return(errno_ret(e as i64));
+                ctx.set_return(errno_ret(packet.packet_copy_errno(count, None, e as i64)));
                 return;
             }
         };
