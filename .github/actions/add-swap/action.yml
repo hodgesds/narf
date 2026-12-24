@@ -1,0 +1,44 @@
+name: Add swap for the largest crates
+description: Give a kernel build more memory.
+
+runs:
+  using: composite
+  steps:
+    # Several jobs that compile the whole kernel lost their runner while its
+    # largest crates (narf-userspace, narf-drivers-gpu,
+    # narf-drivers-wireless-rtw) were compiling: "lost communication" or
+    # "received a shutdown signal", and no other error. Running out of memory
+    # is the suspected cause; `kernel-test build` logs its memory use, which
+    # should confirm or refute it.
+    - name: Add swap
+      shell: bash
+      # Never a reason to fail a build.
+      continue-on-error: true
+      run: |
+        set -u
+        show() {
+          free -m
+          swapon --show || true
+          df -h / /mnt || true
+        }
+        show
+        # The roomier disk. The swap leaves 15 GiB of it to the build.
+        read -r free dir < <({ df --output=avail,target -BG / /mnt 2>/dev/null || true; } \
+          | tail -n +2 | tr -d G | sort -rn | head -1)
+        file="${dir%/}/narf-swap"
+        added=
+        for size in 12 8 4; do
+          [ "$free" -ge $((size + 15)) ] || continue
+          if sudo fallocate -l "${size}G" "$file" && sudo chmod 600 "$file" \
+            && sudo mkswap "$file" > /dev/null && sudo swapon "$file"; then
+            added=$size
+            break
+          fi
+          sudo rm -f "$file" || true
+        done
+        if [ -n "$added" ]; then
+          echo "added ${added} GiB of swap on $dir"
+          show
+        else
+          echo "::warning::no swap added: ${free} GiB free on $dir"
+        fi

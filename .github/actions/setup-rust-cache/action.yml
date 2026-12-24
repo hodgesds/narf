@@ -48,3 +48,8 @@ runs:
         echo 'RUSTC_WRAPPER=sccache' >> "$GITHUB_ENV"
         echo 'SCCACHE_GHA_ENABLED=true' >> "$GITHUB_ENV"
         echo 'SCCACHE_GHA_VERSION=narf-ci-v1' >> "$GITHUB_ENV"
+        # The server quits after 10 minutes without a new crate, also while
+        # crates are still compiling. narf-userspace alone can take that
+        # long. The clients then compile their crates again, beside the
+        # compilers that are still running. 0 means never.
+        echo 'SCCACHE_IDLE_TIMEOUT=0' >> "$GITHUB_ENV"

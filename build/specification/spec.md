@@ -556,7 +556,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   while the wrapper is active; registry and git sources are cached separately.
   This avoids restoring large immutable target snapshots across jobs while
   still reusing objects whose source, target, toolchain, features, and flags
-  match.
+  match. The `sccache` server runs for the whole job (`SCCACHE_IDLE_TIMEOUT=0`):
+  one that quits while large crates compile makes its clients compile them a
+  second time.
 - **Fat LTO + domain switches is a correctness hazard.** With whole-
   program LTO, LLVM sees the inline asm / intrinsic that writes PKRS
   (x86_64) or `SCTLR_EL1.TCF` (aarch64) as just another memory-barrier-
