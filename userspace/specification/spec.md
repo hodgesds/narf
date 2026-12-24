@@ -3485,7 +3485,8 @@ into a bounded 64-entry per-CPU ring without allocation or user faults
 (`perf_callchain.rs`). A slot holds chains of up to 127 kernel and 127 user
 frames itself; longer ones and stack copies take a buffer (8 to 64 KiB, 512 KiB
 of each size per CPU, allocated by the first event that can need the size and
-kept). A sample for which no buffer is free is lost and counted. The locks
+kept). A sample for which no buffer is free is lost and counted. All of it is
+captured before the counters go on, where the PMU has a global control. The locks
 involved, those of the running address space, are only tried, in the clock and
 PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
 address alone and the stack copy is empty. A dedicated task is
@@ -3498,9 +3499,9 @@ references under the registry lock, then releases it before record encoding,
 readiness callbacks, refresh expiry or reference destruction. It emits
 `PERF_RECORD_SAMPLE`/`LOST`, advances `data_head` with release ordering, and wakes
 poll/epoll readers.
-If that IRQ ring is full, loss is aggregated by the event ID active on each
-overflowed physical counter, so later counter reuse cannot transfer loss to a
-different event; 256 events, and as many tracepoints, can lose records on one
+If that IRQ ring is full, or no buffer is free, loss is aggregated by the event
+ID active on each overflowed physical counter, so later counter reuse cannot
+transfer loss to a different event; 256 events, and as many tracepoints, can lose records on one
 CPU between two drains and have each loss counted. Staged samples are written
 oldest first, to the event that took them even if it was disabled or its task
 has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
@@ -3508,9 +3509,10 @@ of an event that is on, and the close of an event's descriptor have them in the
 ring before they return. An exiting thread's events leave its CPU first, then
 what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
 events' `POLLHUP` (`perf_event_exit_task_context`).
-Task-scoped samples are admitted by task/inheritance ownership; system-wide
-samples are admitted by the pending slot's source CPU matching the event's
-owning CPU, without requiring a synthetic target task.
+A tracepoint record names no event. It is for each event of that tracepoint that
+was enabled when the record was made: a task's event if it tracks the task, a
+system-wide one if the record was made on its CPU, and a cgroup event if, on its
+CPU, the task was in its cgroup then or is in one below it.
 On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
 and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
 system-wide hardware event.

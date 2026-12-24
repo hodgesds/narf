@@ -5781,7 +5781,12 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
                         clock.stop(cpu);
                     }
                 }
-                if let Some(slot) = state.task_ctx_out(cpu, tid, now) {
+                let slot = state.task_ctx_out(cpu, tid, now);
+                // As in `PerfEventFile::task_ctx_out`.
+                if event.cpu_time && event.enabled.load(Ordering::Acquire) {
+                    state.times.start_enabled(cpu, now);
+                }
+                if let Some(slot) = slot {
                     if cpu == narf_lib::percpu::current_cpu() {
                         event.retire_slot(cpu, slot);
                     } else {
