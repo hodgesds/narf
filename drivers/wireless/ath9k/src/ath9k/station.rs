@@ -21,6 +21,17 @@ use narf_wireless::{
 };
 use zeroize::Zeroizing;
 
+/// Ring entries read in one step, at least twice what a receive ring holds. The
+/// two EDMA FIFOs take turns, so a step that reads this many has read all that
+/// was in either when it began.
+pub(super) const RX_STEP: usize = 32;
+/// From this many queued frames on, later ones stay in the ring.
+const INCOMING: usize = 64;
+/// Bound of `incoming` and `received`.
+const QUEUE_MAX: usize = 256;
+/// Answers to ADDBA requests that wait for a power-save receipt.
+const PS_CONTROLS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
     State,
@@ -179,7 +190,9 @@ struct Entry {
 struct Incoming {
     frame: Mpdu,
     admitted: bool,
-    ba_token: Option<(u8, u64)>,
+    /// It came through the reorder buffer or the stage of a Block Ack session.
+    /// It stays valid when that session ends, as in mac80211.
+    ordered: bool,
     epoch: u64,
 }
 struct Attempt {
@@ -220,6 +233,9 @@ pub(super) struct Radio<P: Port, E: Environment, K: Engine = Packet<P>> {
     ps: Option<super::ps::Owner>,
     ps_bound: bool,
     delivered_ps: Option<Pending>,
+    /// Queued frames that `delivered_ps` still waits for: those read before
+    /// the ring counted as idle.
+    ps_fence: Option<usize>,
     // Bounded unpublished BA replies while an actual PS receipt owns TX.
     // Key/peer epoch retirement withdraws these before any publication.
     ps_controls: VecDeque<(Vec<u8>, Kind)>,
@@ -280,6 +296,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             ps: None,
             ps_bound: false,
             delivered_ps: None,
+            ps_fence: None,
             ps_controls: VecDeque::new(),
             rx_idle: false,
             tx_sequence: None,
@@ -806,7 +823,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
     /// fresh-idle fence. The same epoch owner clears this queue on rekey.
     fn transmit_or_defer_ps_control(&mut self, bytes: Vec<u8>, kind: Kind) -> Result<(), Error> {
         if self.delivered_ps.is_some() {
-            if self.ps_controls.len() == 8 {
+            if self.ps_controls.len() >= PS_CONTROLS {
                 return Err(Error::State);
             }
             self.ps_controls.push_back((bytes, kind));
@@ -1274,13 +1291,25 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         self.delivery()?;
         self.rx_idle = false;
         let mut idle = false;
+        let mut drained = false;
         let mut serviced = false;
-        for _ in 0..32 {
+        for left in (0..RX_STEP).rev() {
+            // Leave later frames in the ring until a backlog is worked off. A
+            // receipt counts only once the ring was read, so go on for one.
+            if self.incoming.len() >= INCOMING
+                && self.delivered_reply.is_none()
+                && self.delivered_ba.is_none()
+                && (self.delivered_ps.is_none() || self.ps_fence.is_some())
+            {
+                break;
+            }
             let step = self.packet.receive()?;
             if !step.consumed {
                 idle = true;
+                drained = true;
                 break;
             }
+            drained = left == 0;
             if !serviced {
                 // `ath9k_tasklet`: one `rx_active_count` per RX service.
                 serviced = true;
@@ -1320,9 +1349,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     }
                 }
                 if self.phase != Phase::Passive {
-                    if self.incoming.len() == 256 {
-                        return Err(Error::State);
-                    }
                     let admitted = self.receive_open();
                     if !admitted {
                         if let Some(ba) = &mut self.ba {
@@ -1350,18 +1376,16 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         let mut item = Incoming {
                             frame,
                             admitted,
-                            ba_token: None,
+                            ordered: false,
                             epoch: self.epoch,
                         };
                         match route {
                             super::rx_ba::Route::Drop => {}
-                            super::rx_ba::Route::Pass => self.incoming.push_back(item),
-                            super::rx_ba::Route::Ordered {
-                                tid,
-                                sequence,
-                                generation,
-                            } => {
-                                item.ba_token = Some((tid, generation));
+                            super::rx_ba::Route::Pass => {
+                                self.queue_originals(vec![item])?;
+                            }
+                            super::rx_ba::Route::Ordered { tid, sequence } => {
+                                item.ordered = true;
                                 let batch = self.ba.as_mut().ok_or(Error::State)?.push(
                                     tid,
                                     sequence,
@@ -1371,11 +1395,10 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 self.queue_originals(batch)?;
                             }
                             super::rx_ba::Route::Pending {
-                                tid,
                                 sequence,
                                 generation,
                             } => {
-                                item.ba_token = Some((tid, generation));
+                                item.ordered = true;
                                 self.ba.as_mut().ok_or(Error::State)?.stage(
                                     generation,
                                     sequence,
@@ -1391,7 +1414,8 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             }
         }
         self.rx_idle = idle;
-        if self.established {
+        // With a backlog the reorder timers wait for room for what they release.
+        if self.established && self.incoming.len() < INCOMING {
             if let (Some(ba), Some(peer)) = (&mut self.ba, self.peer.as_ref()) {
                 let frames = ba.expire(now.saturating_mul(1_000_000), self.own, peer.bss.bssid)?;
                 self.queue_originals(frames)?;
@@ -1399,7 +1423,11 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         }
         // A CRC/report descriptor is consumed input, never an RX-idle fence.
         // Inspect all queued peer loss before committing an exact M4 receipt.
-        if idle {
+        // Steady traffic may never leave the ring idle, so a full step will do.
+        if drained {
+            if self.delivered_ps.is_some() && self.ps_fence.is_none() {
+                self.ps_fence = Some(self.incoming.len());
+            }
             if let Some(receipt) = self.delivered_ba.take() {
                 if let Kind::BaResponse(Some(ticket)) = receipt.kind {
                     let staged = self.ba.as_mut().ok_or(Error::State)?.activate(
@@ -1470,18 +1498,21 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     .security
                     .as_ref()
                     .is_some_and(|s| s.pending_frame().is_some())
+                || self.established
+                    && self.received.len() + narf_wireless::amsdu::MAX_SUBFRAMES > QUEUE_MAX
             {
                 break;
             }
             let Some(Incoming {
                 frame,
                 admitted,
-                ba_token,
+                ordered,
                 epoch,
             }) = self.incoming.pop_front()
             else {
                 break;
             };
+            self.ps_fence = self.ps_fence.map(|left| left.saturating_sub(1));
             if (self.pair_pending.is_some()
                 || self
                     .pending
@@ -1492,7 +1523,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 self.incoming.push_back(Incoming {
                     frame,
                     admitted,
-                    ba_token,
+                    ordered,
                     epoch,
                 });
                 continue;
@@ -1579,11 +1610,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     if epoch != self.epoch && !plaintext_eapol(frame.bytes()) {
                         continue;
                     }
-                    if let Some((tid, generation)) = ba_token {
-                        if self.ba.as_ref().is_none_or(|b| !b.live(tid, generation)) {
-                            continue;
-                        }
-                    }
                     if admitted && self.receive_open() {
                         let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
                         if self.recipient_delba(frame.bytes(), ap) {
@@ -1624,6 +1650,11 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                             self.own,
                             self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                         ) {
+                            // The peer repeats a request that gets no answer.
+                            if self.delivered_ps.is_some() && self.ps_controls.len() >= PS_CONTROLS
+                            {
+                                continue;
+                            }
                             let answer = if let Some(ba) = &mut self.ba {
                                 ba.request(
                                     frame.bytes(),
@@ -1683,7 +1714,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         }
                         // Reserve the complete worst-case subframe owner
                         // before Security can commit this original MPDU PN.
-                        if self.received.len() + narf_wireless::amsdu::MAX_SUBFRAMES > 256 {
+                        if self.received.len() + narf_wireless::amsdu::MAX_SUBFRAMES > QUEUE_MAX {
                             return Err(Error::State);
                         }
                         self.received
@@ -1691,7 +1722,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                             .map_err(|_| Error::State)?;
                         let batch = if let Some(security) = &mut self.security {
                             if frame.bytes()[24] & 0xf0 == 0xe0 {
-                                if ba_token.is_some() {
+                                if ordered {
                                     security.receive_amsdu_block_ack(&frame).ok().flatten()
                                 } else {
                                     None
@@ -1711,7 +1742,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         };
                         if let Some(batch) = batch {
                             self.ps_data(frame.bytes());
-                            if self.received.len() + batch.len() > 256 {
+                            if self.received.len() + batch.len() > QUEUE_MAX {
                                 return Err(Error::State);
                             }
                             self.last_peer = now;
@@ -1734,7 +1765,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 ) {
                                     self.ps_data(frame.bytes());
                                     self.last_peer = now;
-                                    if self.received.len() == 256 {
+                                    if self.received.len() == QUEUE_MAX {
                                         return Err(Error::State);
                                     }
                                     self.received.push_back(bytes);
@@ -1762,7 +1793,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     }) {
                         self.ps_data(frame.bytes());
                         self.last_peer = now;
-                        if self.received.len() == 256 {
+                        if self.received.len() == QUEUE_MAX {
                             return Err(Error::State);
                         }
                         self.received.push_back(bytes);
@@ -1785,7 +1816,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 self.transmit(reply, Kind::Security)?;
             }
         }
-        if idle
+        if drained
             && self.incoming.is_empty()
             && self.pending.is_none()
             && self.delivered_reply.is_none()
@@ -1809,7 +1840,11 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 self.ps_bound = true;
             }
         }
-        if idle && self.incoming.is_empty() {
+        if self
+            .ps_fence
+            .is_some_and(|left| left == 0 || self.incoming.is_empty())
+        {
+            self.ps_fence = None;
             if let Some(receipt) = self.delivered_ps.take() {
                 let ticket = match receipt.kind {
                     Kind::PsNull(ticket) | Kind::PsPoll(ticket) => ticket,
@@ -1824,9 +1859,10 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 }
             }
         }
-        if idle
-            && self.incoming.is_empty()
-            && self.receive_open()
+        // These waited only for the power-save receipt. With steady traffic the
+        // ring and the queue may never be empty, and a DELBA has already
+        // withdrawn its answer when it was read.
+        if self.receive_open()
             && self.pending.is_none()
             && self.pair_pending.is_none()
             && self.delivered_ps.is_none()
@@ -1953,20 +1989,27 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 return Err(Error::Timeout);
             }
         }
-        if idle
-            && self.incoming.is_empty()
-            && self.established
-            && self.security.as_ref().is_none_or(Security::port_open)
+        // No interrupt announces what this step left in the ring or the queue.
+        if (!drained || !self.incoming.is_empty())
+            && self.pending.is_none()
+            && self.pair_pending.is_none()
         {
+            if let Some(signal) = self.packet.interrupt() {
+                signal.raise();
+            }
+        }
+        // Linux `ath_rx_tasklet` hands up each frame as it is read. Waiting for
+        // an idle ring would hold frames back for as long as traffic keeps it busy.
+        if self.established && self.security.as_ref().is_none_or(Security::port_open) {
             Ok(self.received.drain(..).collect())
         } else {
             Ok(Vec::new())
         }
     }
-    fn queue_originals(&mut self, batch: Vec<Incoming>) -> Result<(), Error> {
-        if self.incoming.len() + batch.len() > 256 {
-            return Err(Error::State);
-        }
+    /// Full only when large reorder releases meet a reply in flight. Drop the
+    /// rest then: the peer controls how much arrives.
+    fn queue_originals(&mut self, mut batch: Vec<Incoming>) -> Result<(), Error> {
+        batch.truncate(QUEUE_MAX.saturating_sub(self.incoming.len()));
         self.incoming
             .try_reserve(batch.len())
             .map_err(|_| Error::State)?;

@@ -442,6 +442,22 @@ fn check_packet_path(model: &Model) -> Result<(), &'static str> {
     if !matches!(packet.receive(), Ok(step) if !step.consumed) {
         return Err("idle FIFO reported a buffer");
     }
+    // The HP FIFO never runs empty, and the LP one still gets every other turn.
+    for _ in 0..RX_LP {
+        model.receive(false, &received(), false);
+    }
+    for _ in 0..2 * RX_LP {
+        if model.hp.borrow().len() == RX_HP {
+            model.receive(true, &high, false);
+        }
+        if !matches!(packet.receive(), Ok(step) if step.consumed) {
+            return Err("busy FIFO reported no buffer");
+        }
+    }
+    if model.lp.borrow().len() != RX_LP {
+        return Err("a busy HP FIFO held back the LP one");
+    }
+    while matches!(packet.receive(), Ok(step) if step.consumed) {}
     // A two-series rate-control frame: 11 Mbps x2 then 1 Mbps x4.
     let series = crate::ath9k::rates::Series {
         rates: [3, 0, 0, 0],

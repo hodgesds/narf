@@ -1450,7 +1450,7 @@ impl State {
                 if self.receive_open() && self.rx_ba_grant.is_some() {
                     let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
                     if let Some(tid) = super::rx_ba::delba(frame.bytes(), self.own, ap) {
-                        self.rx_ba.retire(tid);
+                        self.rx_ba.cancel(tid);
                         // Requests captured earlier in this same native batch
                         // have not produced a Table proposal yet. Retire those
                         // too, so a later loop cannot emit stale success.
@@ -1458,16 +1458,26 @@ impl State {
                             super::rx_ba::request(f.bytes(), self.own, ap)
                                 .is_none_or(|r| r.tid() != tid)
                         });
+                        // A live session still orders the data read before the
+                        // DELBA, so it ends behind that data. Without room it
+                        // ends now: the peer sends a DELBA only once.
+                        if self.rx_ba.active(tid) && self.incoming.len() < 64 {
+                            let epoch = self.admission.receive_generation();
+                            self.incoming.push_back((frame, true, epoch, true));
+                        } else {
+                            self.rx_ba.retire(tid);
+                        }
                         continue;
                     }
-                    if let Some((tid, ssn)) = super::rx_ba::bar(frame.bytes(), self.own, ap) {
-                        let epoch = self.admission.receive_generation();
-                        self.ordered.extend(
-                            self.rx_ba
-                                .advance(tid, ssn, now)?
-                                .into_iter()
-                                .map(|f| (f, epoch)),
-                        );
+                    if let Some((tid, _)) = super::rx_ba::bar(frame.bytes(), self.own, ap) {
+                        // Data read before the BAR can still be queued. The BAR
+                        // waits its turn behind it: a window that has moved on
+                        // drops those frames as old. Without room for the BAR
+                        // the reorder timer releases what it would have.
+                        if self.rx_ba.active(tid) && self.incoming.len() < 64 {
+                            let epoch = self.admission.receive_generation();
+                            self.incoming.push_back((frame, true, epoch, true));
+                        }
                         continue;
                     }
                     frame = match self.rx_ba.stage_pending(
@@ -1573,6 +1583,15 @@ impl State {
                     .peer
                     .as_ref()
                     .is_some_and(|p| plaintext_eapol(frame.bytes(), self.own, p.bss.bssid));
+            // Power tracking and IQK retire the receive epoch but keep the
+            // session. Its DELBA still counts then: the peer sends it only once.
+            if !ordered && self.receive_open() && data_admitted && self.rx_ba_grant.is_some() {
+                let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+                if let Some(tid) = super::rx_ba::delba(frame.bytes(), self.own, ap) {
+                    self.rx_ba.retire(tid);
+                    continue;
+                }
+            }
             if epoch != self.admission.receive_generation() {
                 if !private_eapol {
                     continue;
@@ -1584,6 +1603,15 @@ impl State {
             }
             if !ordered && self.receive_open() && data_admitted && self.rx_ba_grant.is_some() {
                 let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+                if let Some((tid, ssn)) = super::rx_ba::bar(frame.bytes(), self.own, ap) {
+                    self.ordered.extend(
+                        self.rx_ba
+                            .advance(tid, ssn, now)?
+                            .into_iter()
+                            .map(|f| (f, epoch)),
+                    );
+                    continue;
+                }
                 if let Some((tid, seq)) = super::rx_ba::data(frame.bytes(), self.own, ap) {
                     if self.rx_ba.active(tid) {
                         // Originals observed before the agreement's terminal
@@ -1780,8 +1808,13 @@ impl State {
                                         self.admission.receive_generation(),
                                     )? {
                                         if !self.rx_ba.active(r.tid()) {
+                                            // Neither data nor a BAR of an earlier
+                                            // agreement counts for this one.
                                             self.incoming.retain(|(f, _, _, _)| {
                                                 super::rx_ba::data(f.bytes(), self.own, ap)
+                                                    .or_else(|| {
+                                                        super::rx_ba::bar(f.bytes(), self.own, ap)
+                                                    })
                                                     .is_none_or(|(tid, _)| tid != r.tid())
                                             });
                                         }
@@ -1834,7 +1867,8 @@ impl State {
                         continue;
                     }
                     let qos = frame.bytes().get(24..26);
-                    let live_ba = ordered && qos.is_some_and(|q| self.rx_ba.active(q[0] & 15));
+                    // The session that released the frame may have ended since.
+                    let live_ba = ordered;
                     let aggregate = frame.bytes().first() == Some(&0x88)
                         && qos.is_some_and(|q| q[0] & 0x80 != 0);
                     if frame.bytes().first() == Some(&0x88)

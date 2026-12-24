@@ -31,6 +31,14 @@ mod tx_amsdu;
 /// A-MSDU must fit after a bounded ordinary-frame batch.
 pub(super) const RX_POLL_BUDGET: usize = 64;
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
+/// Received frames queued for processing. From `INCOMING` on the receive
+/// loop leaves the rest in the ring. One release of the reorder buffer adds
+/// up to a window to a queue just short of that.
+const INCOMING: usize = 64;
+pub(super) const INCOMING_MAX: usize = INCOMING + super::block_ack::MAX_BUF as usize;
+/// Answers to the peer's ADDBA requests and SA Queries that wait for room to
+/// send, or for the BA CAM programming of an accepted request.
+pub(super) const MGMT_OUT: usize = 8;
 
 /// Same retained cold/firmware/radio owner. Implementations must invoke
 /// current device and exact ordinary RF/response authority at publication;
@@ -702,7 +710,9 @@ pub(super) struct State {
     security: Option<Security>,
     /// SAE exchange in progress (password element, scalars), boxed.
     sae: Option<Box<narf_wireless::sae::SaeSession>>,
-    incoming: VecDeque<Mpdu>,
+    /// The flag marks a frame that a Block Ack session has put in order. It
+    /// stays valid when that session ends, as in mac80211.
+    incoming: VecDeque<(Mpdu, bool)>,
     received: VecDeque<Vec<u8>>,
     /// Frames in flight, oldest first. More than one only for aggregated
     /// QoS DATA on an operational originator session.
@@ -734,6 +744,8 @@ pub(super) struct State {
     amsdu_rc: Option<usize>,
     /// Actual RX prefix was drained to idle by the last retained worker pass.
     rx_idle: bool,
+    /// The last step left input that the next one can work on.
+    rx_left: bool,
     /// Data TXWD `DATA_ER` (Linux `er_cap`: HE operation allows ER SU).
     er: bool,
     /// Random scan address live in the address CAM during an active scan.
@@ -960,6 +972,7 @@ impl State {
             htc_rate: false,
             amsdu_rc: None,
             rx_idle: false,
+            rx_left: false,
             er: false,
             scan: None,
             ba: core::array::from_fn(|_| None),
@@ -1130,6 +1143,7 @@ impl State {
         self.htc_rate = false;
         self.amsdu_rc = None;
         self.rx_idle = false;
+        self.rx_left = false;
         self.er = false;
         self.scan = None;
         self.witness.clear();
@@ -1756,14 +1770,22 @@ impl State {
         self.ba_ops.clear();
         self.mgmt_out.clear();
     }
-    fn queue_incoming(&mut self, frames: Vec<Mpdu>) -> Result<(), Error> {
-        for frame in frames {
-            if self.incoming.len() == 64 {
-                return Err(Error::State);
-            }
-            self.incoming.push_back(frame);
-        }
-        Ok(())
+    /// The queue is full only while `receive_blocked` holds it. Drop the rest
+    /// then: the peer controls how much arrives, and it retries what it needs
+    /// an answer to.
+    fn queue_incoming(&mut self, frames: impl IntoIterator<Item = Mpdu>, ordered: bool) {
+        let room = INCOMING_MAX.saturating_sub(self.incoming.len());
+        let frames = frames.into_iter().take(room);
+        self.incoming.extend(frames.map(|frame| (frame, ordered)));
+    }
+    /// Room for one more answer to the peer, which controls how many it asks for.
+    fn answer_room(&self) -> bool {
+        let starting = self
+            .ba_ops
+            .iter()
+            .filter(|op| matches!(op, BaOp::Start(..)))
+            .count();
+        self.mgmt_out.len() + starting < MGMT_OUT
     }
     /// mac80211 Block Ack receive steps for an open link: ADDBA/DELBA
     /// actions, BlockAckReq and reorder admission of QoS DATA on a live
@@ -1781,6 +1803,10 @@ impl State {
         if let Some(action) = ba::parse_action(frame.bytes(), self.own, peer) {
             match action {
                 ba::Action::AddbaRequest(request) => {
+                    // The peer repeats a request that gets no answer.
+                    if !self.answer_room() {
+                        return Ok(None);
+                    }
                     let (status, buf) = ba::decide(&request, self.ht);
                     if status == ba::STATUS_SUCCESS {
                         let tid = usize::from(request.tid);
@@ -1857,7 +1883,7 @@ impl State {
             if let Some(session) = self.ba.get_mut(usize::from(tid)).and_then(Option::as_mut) {
                 session.last_ms = now;
                 let released = session.reorder.advance(ssn, now_ns).unwrap_or_default();
-                self.queue_incoming(released)?;
+                self.queue_incoming(released, true);
             }
             return Ok(None);
         }
@@ -1876,7 +1902,7 @@ impl State {
                         .reorder
                         .push(sequence, now_ns, frame)
                         .unwrap_or_default();
-                    self.queue_incoming(released)?;
+                    self.queue_incoming(released, true);
                     return Ok(None);
                 }
             }
@@ -1895,13 +1921,18 @@ impl State {
             self.stop_originator(tid, true);
         }
         for tid in 0..8u8 {
+            // With a backlog the timers wait for a step that has room for
+            // what they release.
+            if self.incoming.len() >= INCOMING {
+                break;
+            }
             let Some(session) = self.ba[usize::from(tid)].as_mut() else {
                 continue;
             };
             let released = session.reorder.expire(now_ns).unwrap_or_default();
             let idle_ms = (u64::from(session.timeout_tu) * 1024).div_ceil(1000);
             let expired = session.timeout_tu != 0 && now.saturating_sub(session.last_ms) > idle_ms;
-            self.queue_incoming(released)?;
+            self.queue_incoming(released, true);
             if expired {
                 self.ba[usize::from(tid)] = None;
                 self.ba_ops.push_back(BaOp::Stop(tid));
@@ -2102,6 +2133,33 @@ impl State {
         }
         result
     }
+    /// Queued input waits for a join or key reply in flight, its uncommitted
+    /// receipt or an uncommitted peer. Data and Block Ack actions in flight
+    /// hold nothing back: input of an associated peer only queues an answer.
+    fn receive_blocked(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|pending| !matches!(pending.kind, Kind::Data | Kind::Action))
+            || self.fragment_blocks_incoming()
+            || self.delivered_reply.is_some()
+            || self.peer_commit.is_some()
+            || self
+                .security
+                .as_ref()
+                .is_some_and(|s| s.pending_frame().is_some())
+    }
+    /// The last step left input in the ring, or queued input that no reply in
+    /// flight holds back. Nothing raises a new interrupt for either.
+    pub(super) fn receive_left(&self) -> bool {
+        self.rx_left
+    }
+    /// Queue one Ethernet frame for the interface. Full only before the link
+    /// is open.
+    fn output(&mut self, bytes: Vec<u8>) {
+        if self.received.len() < RECEIVE_OUTPUTS {
+            self.received.push_back(bytes);
+        }
+    }
     fn progress(&mut self, io: &mut impl Io) -> Result<Vec<Vec<u8>>, Error> {
         if self.admission.closed()
             || matches!(self.phase, Phase::Prepared | Phase::Failed | Phase::Stopped)
@@ -2113,9 +2171,10 @@ impl State {
         let mut idle = false;
         self.rx_idle = false;
         for _ in 0..RX_POLL_BUDGET {
-            // Backpressure instead of the incoming bound erroring the
-            // station when a full budget arrives behind queued work.
-            if self.incoming.len() >= 64 {
+            // Leave later frames in the ring until this step works off a
+            // backlog. While a reply holds the queue, keep polling for its
+            // receipt.
+            if self.incoming.len() >= INCOMING && !self.receive_blocked() {
                 break;
             }
             let step = io.packet_poll()?;
@@ -2148,7 +2207,7 @@ impl State {
                 let Some(frame) = self.admit_management(frame)? else {
                     continue;
                 };
-                if self.phase == Phase::Open && self.mgmt_out.len() < 8 {
+                if self.phase == Phase::Open && self.answer_room() {
                     let peer = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
                     if let Some(response) = sa_query_response(frame.bytes(), self.own, peer) {
                         self.mgmt_out.push_back(response);
@@ -2180,10 +2239,7 @@ impl State {
                 };
                 self.cache(&frame, now);
                 if self.phase != Phase::Passive {
-                    if self.incoming.len() == 64 {
-                        return Err(Error::State);
-                    }
-                    self.incoming.push_back(frame);
+                    self.queue_incoming([frame], false);
                 }
             }
         }
@@ -2200,18 +2256,12 @@ impl State {
             }
         }
         for _ in 0..64 {
-            if !self.pending.is_empty()
-                || self.fragment_blocks_incoming()
-                || self.delivered_reply.is_some()
-                || self.peer_commit.is_some()
-                || self
-                    .security
-                    .as_ref()
-                    .is_some_and(|s| s.pending_frame().is_some())
-            {
+            // Before the link is open nothing takes the outputs. Go on then:
+            // the link opens only once the queue is empty.
+            if self.established && self.received.len() >= RX_POLL_BUDGET || self.receive_blocked() {
                 break;
             }
-            let Some(frame) = self.incoming.pop_front() else {
+            let Some((frame, ordered)) = self.incoming.pop_front() else {
                 break;
             };
             match self.phase {
@@ -2286,16 +2336,13 @@ impl State {
                     // original (Security PN/replay, P1) or decoded
                     // plaintext on an open link, never delivered as a
                     // single MSDU. BlockAck-policy aggregates are only
-                    // admitted after BA reorder released them in SN
-                    // order on a live session for the TID.
+                    // admitted after a live session for the TID released
+                    // them in SN order.
                     let aggregate = frame.bytes().first() == Some(&0x88)
                         && frame.bytes().get(24).is_some_and(|qos| qos & 0x80 != 0);
                     if aggregate {
                         let b = frame.bytes();
                         let peer = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
-                        let live_ba = b.get(24).is_some_and(|qos| {
-                            qos & 0xf < 8 && self.ba[usize::from(qos & 7)].is_some()
-                        });
                         if (self.ht || self.he)
                             && self.established
                             && b.len() >= 26
@@ -2310,7 +2357,7 @@ impl State {
                             let decoded = if let Some(s) = &mut self.security {
                                 if !s.port_open() {
                                     None
-                                } else if live_ba && b[24] & 0x60 == 0x60 {
+                                } else if ordered && b[24] & 0x60 == 0x60 {
                                     s.receive_amsdu_block_ack(&frame)?
                                 } else {
                                     s.receive_amsdu(&frame)?
@@ -2353,10 +2400,7 @@ impl State {
                                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                 ) {
                                     self.last_peer = now;
-                                    if self.received.len() >= RECEIVE_OUTPUTS {
-                                        return Err(Error::State);
-                                    }
-                                    self.received.push_back(bytes);
+                                    self.output(bytes);
                                 }
                             }
                             station_security::Rx::ReplyReady => {
@@ -2380,10 +2424,7 @@ impl State {
                                 .or_else(|| ethernet(b, self.own, peer))
                         }) {
                             self.last_peer = now;
-                            if self.received.len() >= RECEIVE_OUTPUTS {
-                                return Err(Error::State);
-                            }
-                            self.received.push_back(bytes);
+                            self.output(bytes);
                         }
                     }
                 }
@@ -2469,7 +2510,12 @@ impl State {
                 return Err(Error::Timeout);
             }
         }
-        if idle && self.established && self.security.as_ref().is_none_or(Security::port_open) {
+        self.rx_left = !idle || !self.incoming.is_empty() && !self.receive_blocked();
+        // Without `idle` the receive loop used its whole budget or stopped for a
+        // backlog. Those frames go up now, as `rtw89_pci_napi_poll` hands up what
+        // it polled and leaves the rest to the next poll. Waiting for an idle ring
+        // would hold them back for as long as traffic keeps the ring busy.
+        if self.established && self.security.as_ref().is_none_or(Security::port_open) {
             Ok(self.received.drain(..).collect())
         } else {
             Ok(Vec::new())

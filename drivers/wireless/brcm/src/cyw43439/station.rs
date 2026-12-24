@@ -371,7 +371,7 @@ impl<R: Fullmac> Station<R> {
             return Err(error);
         }
         self.power_save = enabled;
-        self.poll()
+        self.poll().map(|_| ())
     }
 
     pub async fn scan(&mut self, request: ScanRequest) -> Result<Vec<BssInfo>, Error> {
@@ -962,7 +962,9 @@ impl<R: Fullmac> Station<R> {
         Ok(())
     }
 
-    pub fn poll(&mut self) -> Result<(), Error> {
+    /// Poll the transport and apply its events. Returns the records consumed;
+    /// zero means that the bus is idle ([`Fullmac::poll`]).
+    pub fn poll(&mut self) -> Result<usize, Error> {
         // Control operations hold the device mutex. Observing this flag in
         // the worker means cancellation happened between completed IOCTLs.
         if self.operation {
@@ -974,13 +976,16 @@ impl<R: Fullmac> Station<R> {
             return Err(Error::Failed);
         }
         self.check_connection_policy()?;
-        if let Err(error) = self.runtime.poll() {
-            self.bssid = None;
-            self.roam = None;
-            self.connection = None;
-            self.runtime.set_link(None);
-            return Err(error);
-        }
+        let consumed = match self.runtime.poll() {
+            Ok(consumed) => consumed,
+            Err(error) => {
+                self.bssid = None;
+                self.roam = None;
+                self.connection = None;
+                self.runtime.set_link(None);
+                return Err(error);
+            }
+        };
         self.check_connection_policy()?;
         while let Some(event) = self.runtime.pop_event() {
             if self.roam_event(&event) {
@@ -1011,7 +1016,7 @@ impl<R: Fullmac> Station<R> {
         }
         self.check_connection_policy()?;
         self.runtime.set_link(self.bssid);
-        Ok(())
+        Ok(consumed)
     }
 }
 

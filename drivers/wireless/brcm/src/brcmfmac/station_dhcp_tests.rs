@@ -760,6 +760,40 @@ kernel_test_in!(
     smoke_brcmf_native_wpa2_station_to_dhcp_and_bidirectional_ip
 );
 
+/// Delivering a frame polls the rings too. With more traffic waiting there than
+/// the receive queue holds, those polls must not read ahead of it.
+fn steady_traffic() -> Result<(), &'static str> {
+    let harness = Harness::new(6, false, false)?;
+    harness.associate(false)?;
+    let mut expected = Vec::new();
+    for tag in 0..300u16 {
+        let mut frame = OWN.to_vec();
+        frame.extend_from_slice(&AP);
+        frame.extend_from_slice(&[0x88, 0xb5]);
+        frame.extend_from_slice(&tag.to_be_bytes());
+        frame.resize(60, 0);
+        harness.bus.downlink(&frame);
+        expected.push(frame);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..24 {
+        let captured = harness.device.step();
+        seen.extend(captured.iter().map(|received| received.bytes.clone()));
+        let _ = harness.device.deliver_received(captured);
+    }
+    if seen != expected || !harness.device.link_up() {
+        return Err("delivery read past the PCIe receive queue and lost frames");
+    }
+    Ok(())
+}
+fn smoke_brcmf_native_steady_traffic_stays_in_the_ring() -> TestResult {
+    steady_traffic().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac/station",
+    smoke_brcmf_native_steady_traffic_stays_in_the_ring
+);
+
 fn smoke_brcmf_native_missing_offload_keys_and_cancel_keep_port_closed() -> TestResult {
     let harness = match Harness::new(6, true, false) {
         Ok(h) => h,

@@ -25,6 +25,7 @@ use narf_io::DmaBuffer;
 const STRIDE: usize = 128; // a96-byte descriptor never straddles a4KiB boundary.
 const _: () = assert!(descriptor::BYTES <= STRIDE && 4096 % STRIDE == 0);
 const RX_DEPTH: usize = 8;
+const _: () = assert!(RX_DEPTH <= super::station::RX_STEP);
 const TX_DEPTH: usize = 2;
 const RXDP: u64 = 0xc;
 const CR: u64 = 8;

@@ -74,6 +74,8 @@ const RX_BUFFER: usize = 4096;
 /// `ath9k_hw_set_rx_bufsize(rx_bufsize - rx_status_len)`.
 const RX_DATA: u16 = (RX_BUFFER - RXS_BYTES) as u16;
 const _: () = assert!(RX_HP <= edma::RX_HP_QDEPTH && RX_LP <= edma::RX_LP_QDEPTH);
+const _: () = assert!(2 * RX_HP <= crate::ath9k::station::RX_STEP);
+const _: () = assert!(2 * RX_LP <= crate::ath9k::station::RX_STEP);
 const _: () = assert!((RX_DATA as usize) <= 0xfff && TXC_BYTES == 128);
 
 const CR: u64 = 8;
@@ -350,6 +352,8 @@ pub(in crate::ath9k) struct Packet<P: Port> {
     next_tx: usize,
     pending: Option<Pending>,
     fifos: [Fifo; 2],
+    /// The next `receive` starts with the low-priority FIFO.
+    low_first: bool,
     reclaimed: bool,
     irq: Option<irq::Mask>,
     full_imr: u32,
@@ -462,6 +466,7 @@ impl<P: Port> Packet<P> {
                     discarding: false,
                 },
             ],
+            low_first: false,
             reclaimed: false,
             irq: None,
             full_imr: 0,
@@ -815,7 +820,9 @@ impl<P: Port> Packet<P> {
         self.phase = Phase::Running;
         Ok(delivery)
     }
-    /// `ath_edma_get_buffers` on the high-priority FIFO, then the low one.
+    /// `ath_edma_get_buffers` on one FIFO, then on the other if it is empty.
+    /// `ath9k_tasklet` starts with the high-priority one; here the two take
+    /// turns, or a busy one would use up every step of the station.
     pub(in crate::ath9k) fn receive(&mut self) -> Result<ReceiveStep, Error> {
         if self.phase != Phase::Running {
             return Err(Error::State);
@@ -825,7 +832,14 @@ impl<P: Port> Packet<P> {
         self.port.transmit_allowed()?;
         let port = &self.port;
         let reset = &mut self.reset;
-        for fifo in self.fifos.iter_mut() {
+        let [high, low] = &mut self.fifos;
+        let order = if self.low_first {
+            [low, high]
+        } else {
+            [high, low]
+        };
+        self.low_first = !self.low_first;
+        for fifo in order {
             let index = *fifo.order.first().ok_or(Error::State)?;
             let buffer = &storage.rx[index];
             let step = port.access(true, || {

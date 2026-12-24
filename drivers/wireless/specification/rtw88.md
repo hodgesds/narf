@@ -1981,7 +1981,15 @@ original before any authenticated subframes are handed to publication.
 
 Genuine compressed single-TID20-byte BARs are admitted through a separate
 native control envelope and bound RA/TA/reserved/fragment/SSN checks. They
-advance only the matching active window. Hole expiry runs at100ms even when
+advance only the matching active window. A BAR takes its turn behind the data
+read before it, as mac80211 handles the frames of a queue in order; one that
+finds 64 frames queued is dropped, and the hole timer does its work. A peer
+DELBA cancels proposals when it is read, but ends a live session only in its
+turn behind that data, or at once if 64 frames are queued. mac80211 handles it
+in a work item, so there too it never overtakes earlier data, although later data
+can overtake it. It also counts if
+power tracking or an IQK retired the receive epoch while it was queued. Hole
+expiry runs at100ms even when
 RX is idle; negotiated nonzero inactivity is separately measured in1024us
 TUs. Timeout zero creates no inactivity timer. Inactivity retires host
 admission before a native30-byte recipient DELBA/CCX; a peer's recipient
@@ -1997,12 +2005,14 @@ CPU staging can be dropped; no such transition reclaims native DMA without
 terminal ownership. Under R without the separate T extension, TX AGG_EN/count
 stay zero and host TX stays BE/TID0.
 
-Twenty-six native smokes: twelve per chip plus literal protocol
+Twenty-eight native smokes: thirteen per chip plus literal protocol
 and native separate-grant/CCX cases. They cover Open/WPA2 real DHCP through
 out-of-order native replies and exact IP; explicit SSN/wrap/windows/BAR/100ms/
 TU inactivity; original3839 A-MSDU, bad PHY/MIC-to-same-PN retry, independent
 TID replay and many-subframe admission; held success/peer DELBA/old-capture;
 the per-step receive budget and a receive backlog behind A-MSDUs or a held reply;
+a BAR or DELBA behind queued data, a BAR behind a replaced agreement and a DELBA
+across a retired receive epoch;
 signed asset refusal/retry/H fallback; every preceding source, R/policy loss,
 cancel/uncertain payload and retained DMA; and a genuine held group-key reply
 retiring an old window. Two additional native reply-epoch regressions, one per chip, inject a real

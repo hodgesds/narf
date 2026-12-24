@@ -8,6 +8,14 @@ use crate::rtw89::{packet_core as packet, power, rx_dma, rx_packet, station_cont
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 
+/// Events read ahead of the station, most of them while a firmware command
+/// waits for its answer. Frames and their PHY status are dropped at the first
+/// bound: the peer controls their rate, and the ring is still read for the
+/// answer. The station waits for firmware messages and TX releases, so these
+/// have room beyond it and end the owner when they do not fit.
+pub(super) const FRAME_BACKLOG: usize = 256;
+pub(super) const EVENT_BACKLOG: usize = 512;
+
 #[derive(Default)]
 pub(super) struct Runtime {
     pub(super) monitor: Option<super::monitor::Mode>,
@@ -109,8 +117,18 @@ impl Native {
         .map_err(|_| rx_dma::Error::Register(power::Error::Access))?
     }
     pub(super) fn retain_event(&mut self, event: rx_packet::Event) -> Result<(), power::Error> {
-        if self.station_runtime.backlog.len() >= 256 {
-            return Err(power::Error::Terminal);
+        let (bound, droppable) = match &event {
+            rx_packet::Event::Firmware(_) | rx_packet::Event::Releases(_) => (EVENT_BACKLOG, false),
+            rx_packet::Event::Wifi(..)
+            | rx_packet::Event::PhyStatus(_)
+            | rx_packet::Event::Dropped => (FRAME_BACKLOG, true),
+        };
+        if self.station_runtime.backlog.len() >= bound {
+            return if droppable {
+                Ok(())
+            } else {
+                Err(power::Error::Terminal)
+            };
         }
         self.station_runtime.backlog.push_back(event);
         Ok(())

@@ -195,7 +195,11 @@ impl Live {
             Phase::Noise(began) => {
                 self.receipt.readback(io, false)?;
                 let now = io.now_us();
-                if now < began || now - began >= 222_000 || io.read(0x9860)? & 0x28000 != 0x28000 {
+                let agc = io.read(0x9860)?;
+                // Only a measurement that still runs can be too old. A busy
+                // ring keeps a finished one from being read.
+                if now < began || agc & 2 != 0 && now - began >= 222_000 || agc & 0x28000 != 0x28000
+                {
                     return Err(Error::Descriptor);
                 }
             }

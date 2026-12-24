@@ -103,6 +103,11 @@ impl<I: Io> Owner<I> {
         self.io.irq_rearm().map_err(super::station::Error::Native)?;
         Ok(frames)
     }
+    pub(super) fn station_receive_left(&self) -> bool {
+        self.station
+            .as_ref()
+            .is_some_and(super::station::State::receive_left)
+    }
     pub(super) fn station_sleep_blocked(&self) -> bool {
         self.io.station_sleep_blocked()
     }

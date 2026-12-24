@@ -140,10 +140,15 @@ impl Owner {
                 }
             }
             Phase::NoiseMeasurement(began) => {
-                if now < *began || now - *began >= 222_000 {
+                // Busy traffic can keep this probe from running for longer than
+                // the limit, so a finished measurement counts however late it is.
+                if io.read(0x9860)? & 2 == 0 {
+                    Some(Work::Noise)
+                } else if now < *began || now - *began >= 222_000 {
                     return Err(Error::Timeout);
+                } else {
+                    None
                 }
-                (io.read(0x9860)? & 2 == 0).then_some(Work::Noise)
             }
             Phase::NoiseLoad(_, began) => {
                 if now < *began || now - *began >= 222_000 {
