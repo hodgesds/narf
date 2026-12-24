@@ -2291,7 +2291,10 @@ fn smoke_dri_card_file_ioctl_routes_through_bridge() -> TestResult {
     use narf_filesystem::DirOps;
     let dir = crate::drm_devfs_bridge::DriDir;
     let name = format!("card{}", idx);
-    let f = match dir.lookup(&name) {
+    let f = match dir
+        .lookup(&name)
+        .and_then(crate::drm_devfs_bridge::open_node)
+    {
         Some(f) => f,
         None => return TestResult::Fail("DriDir::lookup failed"),
     };
@@ -2326,7 +2329,10 @@ fn smoke_dri_card_virtgpu_version_matches_linux() -> TestResult {
     use narf_filesystem::DirOps;
     let dir = crate::drm_devfs_bridge::DriDir;
     let name = format!("card{}", idx);
-    let f = match dir.lookup(&name) {
+    let f = match dir
+        .lookup(&name)
+        .and_then(crate::drm_devfs_bridge::open_node)
+    {
         Some(f) => f,
         None => return TestResult::Fail("DriDir::lookup(card) failed"),
     };
@@ -2460,7 +2466,10 @@ fn smoke_dri_card_virtgpu_ioctl_routed() -> TestResult {
     use narf_filesystem::DirOps;
     let dir = crate::drm_devfs_bridge::DriDir;
     let name = format!("card{}", idx);
-    let f = match dir.lookup(&name) {
+    let f = match dir
+        .lookup(&name)
+        .and_then(crate::drm_devfs_bridge::open_node)
+    {
         Some(f) => f,
         None => return TestResult::Fail("DriDir::lookup(card) failed"),
     };
@@ -2495,7 +2504,10 @@ fn smoke_dri_card_virtgpu_ioctl_bochs_unsupported() -> TestResult {
     use narf_filesystem::DirOps;
     let dir = crate::drm_devfs_bridge::DriDir;
     let name = format!("card{}", idx);
-    let f = match dir.lookup(&name) {
+    let f = match dir
+        .lookup(&name)
+        .and_then(crate::drm_devfs_bridge::open_node)
+    {
         Some(f) => f,
         None => return TestResult::Fail("DriDir::lookup(card) failed"),
     };
@@ -2527,7 +2539,10 @@ fn smoke_dri_card_virtio_kms_still_routes() -> TestResult {
     use narf_filesystem::DirOps;
     let dir = crate::drm_devfs_bridge::DriDir;
     let name = format!("card{}", idx);
-    let f = match dir.lookup(&name) {
+    let f = match dir
+        .lookup(&name)
+        .and_then(crate::drm_devfs_bridge::open_node)
+    {
         Some(f) => f,
         None => return TestResult::Fail("DriDir::lookup(card) failed"),
     };
@@ -2553,7 +2568,10 @@ fn smoke_dri_render_file_setcrtc_eacces() -> TestResult {
     use narf_filesystem::DirOps;
     let dir = crate::drm_devfs_bridge::DriDir;
     let name = format!("renderD{}", idx + 128);
-    let f = match dir.lookup(&name) {
+    let f = match dir
+        .lookup(&name)
+        .and_then(crate::drm_devfs_bridge::open_node)
+    {
         Some(f) => f,
         None => return TestResult::Fail("DriDir::lookup for renderD failed"),
     };

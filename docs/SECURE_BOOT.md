@@ -16,8 +16,10 @@ executable:
 - Explicit legacy `--limine-efi` packages retain the enrolled configuration
   digest and BLAKE2b-bound kernel path enforced by Limine's Secure Boot policy.
 - On aarch64, packaging binds the exact kernel's BLAKE2b-512 digest into the
-  NARF EFI loader before signing. The loader rejects a missing binding or a
-  different kernel before parsing its ELF headers or copying any segment.
+  NARF EFI loader before signing. The loader reads the kernel file once into
+  place and hashes the bytes it places; a missing binding, a different kernel
+  or a medium that answers two reads differently ends the boot before
+  ExitBootServices, with nothing of the kernel run.
 
 Changing the loader, configuration, or kernel therefore breaks the verified
 chain. Signing only an unbound loader is intentionally not treated as Secure

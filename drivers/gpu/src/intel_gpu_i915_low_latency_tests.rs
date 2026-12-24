@@ -226,7 +226,10 @@ fn smoke_i915_context_freq_hint_live_discovery_and_no_wake_refusal() -> TestResu
         alloc::format!("card{card}"),
         alloc::format!("renderD{}", card + 128),
     ] {
-        let node = crate::drm_devfs_bridge::DriDir.lookup(&name).unwrap();
+        let node = crate::drm_devfs_bridge::DriDir
+            .lookup(&name)
+            .and_then(crate::drm_devfs_bridge::open_node)
+            .unwrap();
         get_hint(&file, card, &user);
         let mut call = core::pin::pin!(node.ioctl_user(abi::GETPARAM, 64, &user));
         assert_eq!(

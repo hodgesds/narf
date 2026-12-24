@@ -1401,6 +1401,35 @@ filter). A created device gets the request's `ifi_index` when it is
 non-zero (`rtnl_newlink_create`: `dev->ifindex = ifm->ifi_index`; the kinds
 register with `try_register_with_context`).
 
+`IFLA_LINK` names a device of the request's network namespace (`ENODEV`
+otherwise). A created device is in that namespace, or in the one that
+`IFLA_NET_NS_PID` or `IFLA_NET_NS_FD` names, over which opener and sender need
+CAP_NET_ADMIN (`EPERM`; `rtnl_link_get_net_capable`). The socket layer resolves
+them through `LinkNets`. More than one of these attributes is `EINVAL`, and so is
+an id (`IFLA_TARGET_NETNSID`, `IFLA_LINK_NETNSID`), because NARF assigns none.
+`RTM_SETLINK` with one of them moves the device: it leaves its master and loses
+its addresses and routes, the old namespace gets `RTM_DELLINK` and the new one
+`RTM_NEWLINK`. `lo`, bridges, bonds and the devices of a wiphy
+(`install_wireless_dev_hook`) do not move (`EINVAL`). The move, `RTM_DELLINK` and
+the address requests hold `rtnl_lock`. A process that has exited has no
+namespaces but its PID and user ones: `IFLA_NET_NS_PID` is `ESRCH`, its
+`/proc/<pid>/ns` files cannot be opened, and its pidfd's namespace ioctls are
+`ESRCH`.
+
+The peer of a `veth` device takes its name, address, MTU, namespace, index and
+`IFF_UP` from `VETH_INFO_PEER`. The lower device of a `macvlan` is an Ethernet
+device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
+names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
+`dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
+which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device.
+
+Every device of a link kind goes with its network namespace, through its kind's
+`dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
+of either end, and a `vxlan` device goes with the one that it sends in. The other
+devices return to the initial namespace, down and without addresses, routes or
+master (`default_device_exit_net`). Devices leave before the namespace's protocol
+state does.
+
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
 (`dev_new_index`) and keeps it for its lifetime, including across a
@@ -2264,15 +2293,24 @@ the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
 CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
 families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
 route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
-(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol.
+(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol
+and network namespace (`EADDRINUSE`). A socket that asks for none gets the
+process ID, or when that is taken one below -4096 as a signed number
+(`netlink_autobind`).
 When `NETLINK_PKTINFO` is enabled, `recvmsg` emits a `SOL_NETLINK` /
 `NETLINK_PKTINFO` control message whose `nl_pktinfo.group` identifies the
 multicast group of the datagram actually dequeued (zero for unicast replies).
 `sendto` or connected send to a live userspace port delivers one datagram and
 reports the sender's port ID through `recvfrom`; a missing destination returns
-`ECONNREFUSED`. Userspace multicast is rejected because NARF does not infer
-Linux ambient broadcast authority; kernel protocol notifications still fan out
-to subscribed sockets. A protocol with no registered kernel responder retains
+`ECONNREFUSED`, and so does one that is connected to another port ID
+(`netlink_getsockbyportid`). A send to a group reaches its members, if any, and
+then goes to the port ID of its address as well, whose result is that of the call;
+port ID 0 is the kernel.
+Both stay in the sender's network namespace, and a destination other than the
+kernel, in `sendto` or `connect`, needs CAP_NET_ADMIN over it (`EPERM`) except
+for `NETLINK_USERSOCK` (`NL_CFG_F_NONROOT_SEND`). The notifications of a route
+request reach the subscribed sockets of the request's namespace.
+A protocol with no registered kernel responder retains
 user-to-user port-ID delivery, but a send to kernel port ID zero returns
 `ECONNREFUSED` instead of silently discarding the request. Kernel-originated
 messages use port ID zero. A send may contain

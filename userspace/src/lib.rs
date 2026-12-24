@@ -232,6 +232,7 @@ mod abi_misc_tests;
 // The owners of namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_mount_owner_tests;
+mod abi_mq_descriptor_tests;
 mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
@@ -259,6 +260,9 @@ mod abi_procfd_tests;
 mod abi_propagation_tests;
 mod abi_ptrace_seize_tests;
 mod abi_pty_tests;
+// The owner of a user namespace is who may not.
+#[cfg(feature = "container")]
+mod abi_quota_owner_tests;
 mod abi_readahead_tests;
 mod abi_readdir_tests;
 mod abi_record_lock_tests;
