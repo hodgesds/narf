@@ -597,7 +597,7 @@ static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static LIVE_USER_TASKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Live `TaskSlot` count (every kernel + user task), maintained by the
-/// three `TaskSlot` construction sites (`spawn_with_spec_in_domain`,
+/// three `TaskSlot` construction sites (`spawn_placed`,
 /// `spawn_realtime_with_options`, `spawn_user`) and `Drop for TaskSlot`
 /// — the O(1) source for `/proc/stat`'s `processes` and `/proc/loadavg`'s
 /// total, replacing the per-read `all_task_ids()` enumeration (issue
@@ -5431,24 +5431,30 @@ struct TaskAffinityEntry {
 
 /// What decides where a task may run besides its own masks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Placement {
-    /// A user task.
-    User,
-    /// A kernel task that may run anywhere: Linux keeps such a kthread on the
-    /// housekeeping CPUs, away from isolated ones (`kthread_affine_node`).
-    Unbound,
-    /// A kernel task that its spawner bound to some CPUs (`kthread_bind`,
-    /// `PF_NO_SETAFFINITY`).
-    Bound,
+struct Placement {
+    /// The task runs on the housekeeping CPUs, away from isolated ones, and
+    /// moves when that set changes: Linux does this for a kthread that may run
+    /// anywhere (`kthread_affine_node`) and for the workers of unbound
+    /// workqueues (`wq_unbound_cpumask`).
+    housekeeping: bool,
+    /// Its CPUs are the kernel's decision, not user space's
+    /// (`PF_NO_SETAFFINITY`).
+    fixed: bool,
 }
 
 impl Placement {
-    /// Of a kernel task spawned with `affinity`.
+    const USER: Self = Self {
+        housekeeping: false,
+        fixed: false,
+    };
+
+    /// Of a kernel task spawned with `affinity`. One that is not to run
+    /// everywhere is bound to its CPUs (`kthread_bind`).
     fn of_kernel_task(affinity: &Affinity) -> Self {
-        if affinity.allowed == CpuSet::ALL {
-            Self::Unbound
-        } else {
-            Self::Bound
+        let anywhere = affinity.allowed == CpuSet::ALL;
+        Self {
+            housekeeping: anywhere,
+            fixed: !anywhere,
         }
     }
 }
@@ -5519,7 +5525,7 @@ fn register_task_affinity_with_inheritance(
 ) -> (u64, Affinity) {
     register_placed_task(
         id,
-        Placement::User,
+        Placement::USER,
         affinity,
         realtime_pinned,
         inherit_request,
@@ -5537,7 +5543,7 @@ fn register_placed_task(
     let mut entries = TASK_AFFINITY[shard].lock();
     // Under the shard's lock: a change of the isolated CPUs either is seen
     // here, or finds this entry (`update_unbound_kernel_tasks`).
-    if placement == Placement::Unbound {
+    if placement.housekeeping {
         affinity.allowed = isolation::housekeeping_cpus();
     }
     // A pending entry (cpuset attach and/or an explicit setaffinity
@@ -5818,15 +5824,16 @@ pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
         .map(|entry| entry.user_mask)
 }
 
-/// Whether the kernel bound `id` to its CPUs (Linux `PF_NO_SETAFFINITY`), so
-/// that a request from user space to move it is refused. The kernel itself may
-/// still move it with [`set_task_affinity`], as an interrupt thread follows its
-/// interrupt.
+/// Whether the CPUs of `id` are the kernel's decision (Linux
+/// `PF_NO_SETAFFINITY`), so that a request from user space to move it is
+/// refused: a kernel task that is bound to some CPUs, and every worker and
+/// rescuer of a workqueue. The kernel itself may still move it with
+/// [`set_task_affinity`], as an interrupt thread follows its interrupt.
 pub fn task_affinity_is_bound(id: TaskId) -> bool {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
         .iter()
-        .any(|entry| entry.id == id && entry.placement == Placement::Bound)
+        .any(|entry| entry.id == id && entry.placement.fixed)
 }
 
 /// Move the kernel tasks that may run anywhere to the housekeeping CPUs after
@@ -5843,9 +5850,7 @@ pub(crate) fn update_unbound_kernel_tasks() {
                 let allowed = isolation::housekeeping_cpus();
                 entries
                     .iter_mut()
-                    .find(|entry| {
-                        entry.placement == Placement::Unbound && entry.user_mask != allowed
-                    })
+                    .find(|entry| entry.placement.housekeeping && entry.user_mask != allowed)
                     .map(|entry| {
                         entry.user_mask = allowed;
                         entry.affinity = effective_affinity(
@@ -5954,7 +5959,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
         if !entries.iter().any(|entry| entry.id == id) {
             entries.push(TaskAffinityEntry {
                 id,
-                placement: Placement::User,
+                placement: Placement::USER,
                 user_mask: CpuSet::ALL,
                 cpuset_mask: CpuSet::ALL,
                 affinity: Affinity::any(),
@@ -7420,6 +7425,17 @@ where
     spawn_with_spec_in_domain(f, spec, DomainId::FRAME)
 }
 
+/// [`spawn_with_spec`] for a worker or a rescuer of a workqueue, whose CPUs
+/// user space cannot change even when it may run anywhere: Linux
+/// `create_worker` and `init_rescuer` with `kthread_bind_mask`.
+#[track_caller]
+pub(crate) fn spawn_worker<F>(f: F, spec: TaskSpec) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_placed(f, spec, DomainId::FRAME, true)
+}
+
 /// [`spawn_with_spec`] with an explicit spawn-time active domain for
 /// the task-owned §8 step-5 authority. Plain tasks
 /// and start in `FRAME`; stackful spawns pass
@@ -7428,6 +7444,16 @@ where
 /// agree from the task's first poll.
 #[track_caller]
 fn spawn_with_spec_in_domain<F>(f: F, spec: TaskSpec, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_placed(f, spec, domain, false)
+}
+
+/// [`spawn_with_spec_in_domain`]; `fixed` keeps user space from changing the
+/// affinity of a task that may run anywhere ([`Placement::fixed`]).
+#[track_caller]
+fn spawn_placed<F>(f: F, spec: TaskSpec, domain: DomainId, fixed: bool) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -7450,7 +7476,10 @@ where
     // Registration merges any pending cpuset mask; the slot carries
     // the effective affinity so its first dispatch is already inside
     // the cpuset.
-    let (affinity_generation, effective) = register_task_affinity(id, spec.affinity, false);
+    let mut placement = Placement::of_kernel_task(&spec.affinity);
+    placement.fixed |= fixed;
+    let (affinity_generation, effective) =
+        register_placed_task(id, placement, spec.affinity, false, false);
     spec.affinity = effective;
     let cpu = target_cpu(&spec);
     let awake = new_wake_cell(id, 0, false);

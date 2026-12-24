@@ -732,7 +732,7 @@ fn create_worker(pool: &'static Pool) {
         // nice -20, ahead of every default-priority task in their class.
         spec.priority = crate::priority::Priority(HIGHPRI_NICE_LEVEL);
     }
-    crate::spawn_with_spec(worker_main(pool, id), spec);
+    crate::spawn_worker(worker_main(pool, id), spec);
 }
 
 /// `HIGHPRI_NICE_LEVEL` (`MIN_NICE`).
@@ -1417,7 +1417,7 @@ fn send_mayday(pool: &'static Pool) {
         // `wake_up_process(wq->rescuer)`: start it unless it is running (a
         // running rescuer takes the work before it exits).
         if !r.running.swap(true, Ordering::AcqRel) {
-            crate::spawn_with_spec(rescuer_main(wq), TaskSpec::kernel_any());
+            crate::spawn_worker(rescuer_main(wq), TaskSpec::kernel_any());
         }
     }
 }

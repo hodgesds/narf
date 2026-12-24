@@ -202,7 +202,8 @@ pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
 /// Move the running task, which is about to exec, to the best CPU for it.
 pub fn sched_exec(node: Option<u32>) -> bool;
 pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
-/// Whether the kernel bound the task to its CPUs (`PF_NO_SETAFFINITY`).
+/// Whether the task's CPUs are the kernel's decision (`PF_NO_SETAFFINITY`): a
+/// kernel task bound to some, or a workqueue worker or rescuer.
 pub fn task_affinity_is_bound(task: TaskId) -> bool;
 pub fn set_task_affinity(task: TaskId, requested: CpuSet)
     -> Result<(), SetAffinityError>;
@@ -1475,10 +1476,12 @@ pub struct TaskSpec {
   existing ones when the set changes (`kthreads_update_housekeeping`,
   `workqueue_unbound_housekeeping_update`), which also replaces a mask given to
   one with `sched_setaffinity`. A kernel task spawned with a narrower mask is
-  bound (`kthread_bind`): it stays on its CPUs, isolated or not, and
-  `task_affinity_is_bound` has `sched_setaffinity(2)` and a cgroup move refuse
-  it with `EINVAL` before any permission check (`PF_NO_SETAFFINITY`). The kernel
-  itself can still move it, as an interrupt thread follows its interrupt.
+  bound (`kthread_bind`): it stays on its CPUs, isolated or not. Bound tasks,
+  and the workers and rescuers of every workqueue (`kthread_bind_mask`), are
+  not user space's to move: `task_affinity_is_bound` has
+  `sched_setaffinity(2)` and a cgroup move refuse them with `EINVAL` before any
+  permission check (`PF_NO_SETAFFINITY`). The kernel itself can still move one,
+  as an interrupt thread follows its interrupt.
 - **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
   `select_task_rq_fair`, for a new process and a new thread alike
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
