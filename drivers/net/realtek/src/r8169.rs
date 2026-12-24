@@ -749,6 +749,17 @@ impl RtlNic {
         *self.mac.lock()
     }
 
+    /// The address the chip shows at probe, before the reset of
+    /// [`RtlNic::open`]; all zeros when it shows no valid one. Only the
+    /// choice of the interface name (`ifname=`) goes by it.
+    fn probed_mac(&self) -> [u8; 6] {
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: probe owns BAR2 exclusively; the open has not started.
+        let (addr, _) =
+            unsafe { crate::rtl8168::mac::init_mac_address(&mut regs, self.ver(), || [0; 6]) };
+        addr
+    }
+
     /// Whether the asynchronous open has completed.
     pub fn is_up(&self) -> bool {
         self.up.load(Ordering::Acquire)
@@ -2140,27 +2151,43 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
     // The rest of probe and `rtl8169_up` wait on the chip (the OOB
     // hand-over can take seconds), so they run as a task; the netdev
-    // is published once the controller is up, as Linux registers it
-    // at the end of probe.
+    // is published once the controller is up. Its name is taken here:
+    // Linux's probe ends with `register_netdev`, so the ports are numbered
+    // in probe order, whichever open ends first.
+    let probed_mac = dev.probed_mac();
+    let reserved = narf_net::iface::reserve_ethernet_name(probed_mac);
     // `.shutdown = rtl_shutdown`: quiesce the chip and restore the
     // permanent MAC before reboot / power-off (idempotent by name).
     narf_power::system::register_shutdown_hook("r8169", shutdown_all);
     narf_scheduler::spawn(async move {
         match dev.open().await {
-            Ok(()) => publish_controller(&dev, index),
-            Err(e) => log_line(format_args!("  r8169: open failed: {:?}", e)),
+            Ok(()) => {
+                // An `ifname=` goes by the address that the open settled on.
+                let name = if dev.mac() == probed_mac {
+                    reserved
+                } else {
+                    narf_net::iface::release_reserved_name(reserved);
+                    "eth%d"
+                };
+                publish_controller(&dev, index, name);
+            }
+            Err(e) => {
+                narf_net::iface::release_reserved_name(reserved);
+                log_line(format_args!("  r8169: open failed: {:?}", e));
+            }
         }
     });
     Ok(())
 }
 
-/// Publish an opened controller to the stack and start its pumps.
-fn publish_controller(dev: &Arc<RtlNic>, index: usize) {
-    // Publish to the kernel-side stack (issue #784): a dynamic `eth%d`
-    // name + carrier metadata via the shared helper, keyed by the
-    // `CONTROLLERS` index so each port's send path resolves to its
-    // own NIC (i40e pattern).
-    let name = crate::publish::publish_netdev_with_context(
+/// Publish an opened controller to the stack as `name` (reserved at probe,
+/// or `eth%d`) and start its pumps.
+fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
+    // Publish to the kernel-side stack (issue #784): the name + carrier
+    // metadata via the shared helper, keyed by the `CONTROLLERS` index so
+    // each port's send path resolves to its own NIC (i40e pattern).
+    let name = crate::publish::publish_named_netdev(
+        name,
         dev.mac(),
         index as u64,
         r8169_send_frame,

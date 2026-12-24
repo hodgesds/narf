@@ -990,6 +990,13 @@ fn reserve_device_name(pattern: &str, mac: Option<[u8; 6]>) -> &'static str {
     alloc::boxed::Box::leak(name.into_boxed_str())
 }
 
+/// Give back a name of [`reserve_name`] / [`reserve_ethernet_name`] whose
+/// device never registered (its probe failed): the number is free again. A
+/// name that is registered or not reserved is left alone.
+pub fn release_reserved_name(name: &str) {
+    RESERVED.lock().retain(|held| held != name);
+}
+
 /// Interfaces retired by [`retire_for_rebind`]: their exact names stay
 /// reserved and their entries (ifindex, userspace configuration, counters)
 /// are restored when the same name registers again.
@@ -1487,7 +1494,7 @@ fn register_inner(
     const EBUSY: i32 = 16;
     const EINVAL: i32 = 22;
     let _capture = monitor::PUBLISH.lock();
-    let enumerated_name = name.contains("%d");
+    let mut enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
     // A new same-name data representation permanently retires its old
     // control-only proof before that representation becomes observable.
@@ -1507,8 +1514,12 @@ fn register_inner(
     let name = {
         let mut reserved = RESERVED.lock();
         let name = alloc_name(v, &reserved, name, Some(mac));
-        // Registering a reserved name consumes the reservation.
+        // Registering a reserved name consumes the reservation. The number
+        // in it was chosen here, as `dev_alloc_name` in Linux
+        // (NET_NAME_ENUM).
+        let before = reserved.len();
         reserved.retain(|held| *held != name);
+        enumerated_name |= reserved.len() < before;
         name
     };
     let retired_control = typed

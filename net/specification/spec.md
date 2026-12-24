@@ -1442,7 +1442,10 @@ BPF XDP attach path and
 `iface::send_on_ifindex` all use that one number. A name containing `%d` takes
 the lowest unused number (`dev_alloc_name`): e1000 and virtio-net register as
 `eth%d` and wireless drivers as `wlan%d`, each device under one name in both
-registries (a driver needing its name before registering reserves it). The link dump lists
+registries (a driver needing its name before registering reserves it, and gives
+it back when its bring-up fails; r8169, whose bring-up goes on after its probe,
+reserves in the probe, so ports are numbered in probe order). A reserved name
+reports `name_assign_type` 1 (`NET_NAME_ENUM`), as a `%d` one. The link dump lists
 exactly one loopback, `lo`, and a running device reports `IFF_LOWER_UP`
 (`dev_get_flags`). A device registers administratively down (no `IFF_UP`) and
 with no address, as `register_netdevice` leaves it, while its driver reports
